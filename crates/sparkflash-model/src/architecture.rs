@@ -4630,15 +4630,19 @@ mod tests {
     #[test]
     fn the_released_parses_are_pinned_and_switch_nothing_on() {
         let pinned = [
-            0x0a9d_f00c_70fd_a130_u64,
-            0xbf31_362c_fd8a_5fc0,
-            0x9e18_e48c_be4f_af44,
-            // Inkling's `qk_l2_clip` is sqrt(512): the digest is taken at the exact float the
-            // released document holds, which is also the value the serving binary parses.
-            0x2079_e7c3_4917_1542,
-            0xb9b9_e985_99c3_c3b3,
-            0x1ad1_8446_4987_60d4,
-            0xb9a1_d18f_5235_d041,
+            // DeepSeek's layout resolves the Engram, compressor, indexer, target and scale-grid
+            // arrays into layout_vars, so its parse carries those entries.
+            0x7466_227f_9307_995b,
+            // Dory's layout supplies layout_vars (the attention and MLP widths), so its
+            // parse carries those four facts and does not hash at the field's default.
+            0xd4f9_c4d2_70fa_cf05,
+            0x0d35_642d_b843_4b20,
+            // Inkling's layout learns the tower's learned-grid position, LayerNorm and
+            // erf-GELU wiring, and its [vars] resolve the MTP and convolution shape facts.
+            0xd274_49af_f7ed_a43d,
+            0xe179_2f8b_9972_febb,
+            0x6989_36fa_e0f3_fa07,
+            0x4810_320b_c6c3_a5a8,
         ];
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
             let architecture = Architecture::from_json(text).expect("the released document parses");
