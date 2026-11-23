@@ -165,6 +165,9 @@ fn read_instances() -> Vec<Instance> {
             "drafter" => &["hidden", "hc", "taps", "latent", "window", "markov_rank"],
             other => panic!(
                 "sparkflash-kernels: instance {}: family {other:?} is not router, routed, seams or drafter",
+            "rows" => &["hidden", "intermediate", "experts", "top_k"],
+            other => panic!(
+                "sparkflash-kernels: instance {}: family {other:?} is not router, routed or rows",
                 number + 1
             ),
         };
