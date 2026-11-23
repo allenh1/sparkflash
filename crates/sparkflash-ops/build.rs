@@ -102,6 +102,14 @@ fn generate() -> String {
     let mut index_topk: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut index_heads: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut positions: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    // The compression ratio a CSA2 instance proves. The source takes the ratio at run time, so
+    // the catalogue carries the minimum the released instances name rather than an equality.
+    let mut ratio: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut claims_intermediate: BTreeMap<String, bool> = BTreeMap::new();
+    let mut claims_hidden: BTreeMap<String, bool> = BTreeMap::new();
+    let mut dims: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut max_top_k: BTreeMap<String, u64> = BTreeMap::new();
+    let mut intermediate_multiple: BTreeMap<String, u64> = BTreeMap::new();
     for row in rows {
         let table = row
             .as_table()
@@ -132,25 +140,49 @@ fn generate() -> String {
                 "sparkflash-ops: catalogue key {key} is used by two shape vocabularies"
             );
         }
-        if family == "router" || family == "routed" {
-            let shape = (get("hidden"), get("experts"), get("top_k"));
-            keys.entry(key.to_owned()).or_default().insert(shape);
-            hidden.entry(key.to_owned()).or_default().insert(shape.0);
-            let claims = table
-                .get("catalogue_intermediate")
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(true);
-            *claims_intermediate.entry(key.to_owned()).or_insert(true) &= claims;
-            if let Some(width) = table.get("intermediate").and_then(toml::Value::as_integer) {
-                assert!(
-                    width > 0,
-                    "sparkflash-ops: {key} names a zero intermediate width"
+        if family == "mla" || family == "select" || family == "csa2" {
+            family_of.insert(key.clone(), family.to_owned());
+            let width_key = if family == "select" {
+                "index_head_dim"
+            } else {
+                "head_dim"
+            };
+            head_dim
+                .entry(key.clone())
+                .or_default()
+                .insert(positive(width_key).unwrap_or_else(|| {
+                    panic!("sparkflash-ops: {key} has no positive integer {width_key}")
+                }));
+            if family == "select" {
+                index_topk.entry(key.clone()).or_default().insert(
+                    positive("index_topk").unwrap_or_else(|| {
+                        panic!("sparkflash-ops: {key} has no positive integer index_topk")
+                    }),
+                );
+                index_heads.entry(key.clone()).or_default().insert(
+                    positive("index_heads").unwrap_or_else(|| {
+                        panic!("sparkflash-ops: {key} has no positive integer index_heads")
+                    }),
                 );
                 intermediate
                     .entry(key.to_owned())
                     .or_default()
                     .insert(width as u64);
             }
+            if family == "csa2" {
+                ratio
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(positive("ratio").unwrap_or_else(|| {
+                        panic!("sparkflash-ops: {key} has no positive integer ratio")
+                    }));
+            }
+            positions
+                .entry(key.clone())
+                .or_default()
+                .insert(positive("positions").unwrap_or_else(|| {
+                    panic!("sparkflash-ops: {key} has no positive integer positions")
+                }));
             continue;
         }
         // MLA and selection instances: only the fields a ShapeConstraint can name. `head_dim` is
@@ -173,9 +205,67 @@ fn generate() -> String {
             index_topk
                 .entry(key.to_owned())
                 .or_default()
-                .insert(get("index_topk"));
-            index_heads
-                .entry(key.to_owned())
+                .insert((width, ranks * shard));
+            continue;
+        }
+
+        // The drafter's key shares its routed triple with the routed-expert instances; the
+        // drafter rows themselves contribute only the hidden width they compile against.
+        if let Some(multiple) = table.get("catalogue_dims").and_then(toml::Value::as_array) {
+            let names: BTreeSet<String> = multiple
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .unwrap_or_else(|| {
+                            panic!("sparkflash-ops: {key} has a non-string catalogue dimension")
+                        })
+                        .to_owned()
+                })
+                .collect();
+            assert!(
+                names.iter().all(|name| {
+                    matches!(
+                        name.as_str(),
+                        "hidden"
+                            | "head_dim"
+                            | "intermediate"
+                            | "experts"
+                            | "top_k"
+                            | "ratio"
+                            | "positions"
+                    )
+                }) && !names.is_empty(),
+                "sparkflash-ops: {key} names catalogue dimensions outside hidden/intermediate/experts/top_k"
+            );
+            let slot = dims.entry(key.clone()).or_default();
+            assert!(
+                slot.is_empty() || *slot == names,
+                "sparkflash-ops: every {key} instance must name the same catalogue dimensions"
+            );
+            *slot = names;
+        }
+
+        let claims = table
+            .get("catalogue_intermediate")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(true);
+        *claims_intermediate.entry(key.clone()).or_insert(true) &= claims;
+        // A runtime-width body (the quantisers, which take cols as a launch word) has no compiled
+        // hidden shape to claim; its instances say so and the generated rule stays open.
+        let claims_hidden_flag = table
+            .get("catalogue_hidden")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(true);
+        *claims_hidden.entry(key.clone()).or_insert(true) &= claims_hidden_flag;
+
+        if let Some(width) = table.get("intermediate").and_then(toml::Value::as_integer) {
+            assert!(
+                width > 0,
+                "sparkflash-ops: {key} names a zero intermediate width"
+            );
+            intermediate
+                .entry(key.clone())
                 .or_default()
                 .insert(width as u64);
         }
@@ -251,6 +341,180 @@ fn generate() -> String {
             }
             let _ = write!(shape_list, "({h}usize, {e}usize, {k}usize)");
         }
+        if let Some(shapes) = vision.get(key) {
+            let fields = VISION_FIELDS
+                .iter()
+                .find_map(|(name, fields)| (*name == key.as_str()).then_some(*fields))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "sparkflash-ops: vision catalogue key {key:?} has no field list in VISION_FIELDS"
+                    )
+                });
+            let mut parts: Vec<String> = Vec::new();
+            if fields.contains(&"hidden") {
+                parts.push(format!(
+                    ".hidden_equals({})",
+                    one(&shapes.hidden, key, "hidden")
+                ));
+            }
+            if fields.contains(&"patch") {
+                assert!(
+                    !shapes.patch.is_empty(),
+                    "sparkflash-ops: {key} names no patch side"
+                );
+                let sides: Vec<String> = shapes
+                    .patch
+                    .iter()
+                    .map(|side| format!("{side}usize"))
+                    .collect();
+                parts.push(format!(".patch_sizes(&[{}])", sides.join(", ")));
+            }
+            if fields.contains(&"heads") {
+                let heads = one(&shapes.heads, key, "heads");
+                let hidden = one(&shapes.hidden, key, "hidden");
+                assert!(
+                    hidden % heads == 0,
+                    "sparkflash-ops: {key} has a {hidden}-wide tower over {heads} heads"
+                );
+                parts.push(format!(".heads_multiple({heads})"));
+                parts.push(format!(".max_heads({heads})"));
+                parts.push(format!(".head_dim_equals({})", hidden / heads));
+            }
+            if fields.contains(&"intermediate") {
+                parts.push(format!(
+                    ".intermediate_equals({})",
+                    one(&shapes.intermediate, key, "intermediate")
+                ));
+            }
+            if fields.contains(&"out_hidden") {
+                parts.push(format!(
+                    ".out_hidden_equals({})",
+                    one(&shapes.out_hidden, key, "out_hidden")
+                ));
+            }
+            let expression = if parts.is_empty() {
+                "ShapeConstraint::ANY".to_owned()
+            } else {
+                format!("ShapeConstraint::ANY\n    {}", parts.join("\n    "))
+            };
+            let _ = writeln!(
+                generated,
+                "#[allow(dead_code)] // a generated rule exists for every catalogue key, used or not"
+            );
+            let _ = writeln!(
+                generated,
+                "pub(crate) const {name}: ShapeConstraint = {expression};"
+            );
+            continue;
+        }
+        if let Some(family) = family_of.get(key) {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(values) = hidden.get(key) {
+                parts.push(format!(".hidden_equals({})", one(values, key, "hidden")));
+            }
+            if let Some(widths) = head_dim.get(key) {
+                parts.push(format!(
+                    ".head_dim_equals({})",
+                    one(widths, key, "head_dim")
+                ));
+            }
+            if family == "select" {
+                if let Some(values) = index_topk.get(key) {
+                    parts.push(format!(".top_k_equals({})", one(values, key, "index_topk")));
+                }
+                if let Some(values) = index_heads.get(key) {
+                    parts.push(format!(".max_heads({})", one(values, key, "index_heads")));
+                }
+            }
+            if family == "csa2"
+                && let Some(values) = ratio.get(key)
+            {
+                parts.push(format!(".min_ratio({})", one(values, key, "ratio")));
+            }
+            if let Some(values) = positions.get(key) {
+                parts.push(format!(".positions(0, {})", one(values, key, "positions")));
+            }
+            let expression = if parts.is_empty() {
+                "ShapeConstraint::ANY".to_owned()
+            } else {
+                format!("ShapeConstraint::ANY\n    {}", parts.join("\n    "))
+            };
+            let _ = writeln!(
+                generated,
+                "#[allow(dead_code)] // a generated rule exists for every catalogue key, used or not"
+            );
+            let _ = writeln!(
+                generated,
+                "pub(crate) const {name}: ShapeConstraint = {expression};"
+            );
+            continue;
+        }
+        let unique = |values: &BTreeMap<String, BTreeSet<u64>>| -> Option<u64> {
+            let set = values.get(key)?;
+            (set.len() == 1).then(|| *set.iter().next().expect("one value"))
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(names) = dims.get(key) {
+            // The family names exactly the dimensions its sources fix, and the values the build
+            // produced. A dimension the body takes at run time is named only with its bound.
+            if names.contains("hidden")
+                && let Some(width) = unique(&hidden)
+            {
+                parts.push(format!(".hidden_equals({width})"));
+            }
+            if let Some(multiple) = intermediate_multiple.get(key) {
+                parts.push(format!(".intermediate_multiple({multiple})"));
+            } else if names.contains("intermediate")
+                && claims_intermediate.get(key).copied().unwrap_or(false)
+                && let Some(width) = unique(&intermediate)
+            {
+                parts.push(format!(".intermediate_equals({width})"));
+            }
+            if names.contains("experts")
+                && let Some(count) = unique(&experts)
+            {
+                parts.push(format!(".experts_equals({count})"));
+            }
+            if names.contains("top_k")
+                && let Some(count) = unique(&top_k)
+            {
+                parts.push(format!(".top_k_equals({count})"));
+            }
+            if let Some(maximum) = max_top_k.get(key) {
+                parts.push(format!(".max_top_k({maximum})"));
+            }
+        } else {
+            if claims_hidden.get(key).copied().unwrap_or(true)
+                && let Some(width) = unique(&hidden)
+            {
+                parts.push(format!(".hidden_equals({width})"));
+            }
+            if let Some(multiple) = intermediate_multiple.get(key) {
+                parts.push(format!(".intermediate_multiple({multiple})"));
+            } else if claims_intermediate.get(key).copied().unwrap_or(false)
+                && let Some(width) = unique(&intermediate)
+            {
+                parts.push(format!(".intermediate_equals({width})"));
+            }
+            if let Some(count) = unique(&streams) {
+                parts.push(format!(".streams_between({count}, {count})"));
+            }
+            if let Some(triples) = shapes.get(key)
+                && !triples.is_empty()
+            {
+                let list = triples
+                    .iter()
+                    .map(|(h, e, k)| format!("({h}usize, {e}usize, {k}usize)"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                parts.push(format!(".routed_shapes(&[{list}])"));
+            }
+        }
+        let expression = if parts.is_empty() {
+            "ShapeConstraint::ANY".to_owned()
+        } else {
+            format!("ShapeConstraint::ANY\n    {}", parts.join("\n    "))
+        };
         let _ = writeln!(
             generated,
             "#[allow(dead_code)] // a generated rule exists for every catalogue key, used or not"
