@@ -66,8 +66,16 @@ fn instances() -> Vec<Instance> {
                 "intermediate",
                 "padded",
                 "heads",
-                "patch",
-                "out_hidden",
+                "head_dim",
+                "kv_lora",
+                "window",
+                "index_heads",
+                "index_head_dim",
+                "index_topk",
+                "hsi_blocks",
+                "hsi_block_tokens",
+                "ring_capacity",
+                "positions",
             ] {
                 if let Some(value) = table.get(key).and_then(toml::Value::as_integer) {
                     assert!(value > 0, "{key} is positive");
@@ -120,25 +128,33 @@ fn every_instance_names_a_source_and_an_entry_the_source_carries() {
             instance.entry,
             path.display()
         );
-        assert!(
-            ["router", "routed", "vision"].contains(&instance.family.as_str()),
-            "{} names family {:?}",
-            instance.entry,
-            instance.family
-        );
-        for key in match instance.family.as_str() {
-            "router" => &["hidden", "experts", "top_k"][..],
-            "routed" => &["hidden", "intermediate", "padded", "experts", "top_k"][..],
-            _ => &[
+        let keys: &[&str] = match instance.family.as_str() {
+            "router" => &["hidden", "experts", "top_k"],
+            "routed" => &["hidden", "intermediate", "padded", "experts", "top_k"],
+            "mla" => &[
                 "hidden",
                 "heads",
-                "patch",
-                "intermediate",
-                "out_hidden",
-                "experts",
-                "top_k",
-            ][..],
-        } {
+                "head_dim",
+                "kv_lora",
+                "window",
+                "index_heads",
+                "index_head_dim",
+                "index_topk",
+                "hsi_blocks",
+                "hsi_block_tokens",
+                "ring_capacity",
+                "positions",
+            ],
+            "select" => &[
+                "hidden",
+                "index_heads",
+                "index_head_dim",
+                "index_topk",
+                "positions",
+            ],
+            other => panic!("{} names family {other:?}", instance.entry),
+        };
+        for key in keys {
             assert!(
                 instance.shapes.contains_key(*key),
                 "{} ({}) has no {key}",
@@ -218,56 +234,56 @@ fn the_router_family_has_its_released_shapes_and_a_second_shape() {
         );
     }
 }
-
 #[test]
-fn the_vision_family_has_its_released_shape_and_a_second_shape() {
+fn the_attention_and_selection_families_have_their_released_shapes_and_a_second_shape() {
     let rows = instances();
-    let vision: Vec<&Instance> = rows.iter().filter(|row| row.family == "vision").collect();
-    let released: Vec<&&Instance> = vision
+    let mla: Vec<&Instance> = rows.iter().filter(|row| row.family == "mla").collect();
+    let released = mla
         .iter()
-        .filter(|row| row.cubin == "opt_vision_sm121")
-        .collect();
-    assert_eq!(
-        released.len(),
-        10,
-        "the released vision image's ten entries"
-    );
-    assert_eq!(released[0].shapes["hidden"], 1024);
-    assert_eq!(released[0].shapes["heads"], 16);
-    assert_eq!(released[0].shapes["intermediate"], 2816);
-    assert_eq!(released[0].shapes["out_hidden"], 5120);
-    assert_eq!(released[0].shapes["experts"], 384);
-    assert_eq!(released[0].shapes["top_k"], 6);
-    let sides: BTreeSet<u64> = released.iter().map(|row| row.shapes["patch"]).collect();
-    assert_eq!(sides, BTreeSet::from([14, 16]), "both patchify bodies");
+        .find(|row| row.cubin == "flash_mla_csa2_sm121")
+        .expect("the released base MLA entry");
+    assert_eq!(released.shapes["kv_lora"], 512);
+    assert_eq!(released.shapes["heads"], 64);
+    assert_eq!(released.shapes["head_dim"], 512);
+    assert_eq!(released.shapes["window"], 128);
+    assert_eq!(released.shapes["index_heads"], 32);
+    assert_eq!(released.shapes["index_head_dim"], 128);
+    assert_eq!(released.shapes["index_topk"], 512);
+    assert_eq!(released.shapes["hsi_blocks"], 2048);
+    assert_eq!(released.shapes["hsi_block_tokens"], 8);
+    assert_eq!(released.shapes["ring_capacity"], 134);
 
-    let second = vision
+    // The proof shape is the ring entry compiled for 32 query heads, a 256-id candidate list and
+    // a 64-token window. Its cubin is not a released stem, so the baseline must not name it.
+    let second = mla
         .iter()
-        .find(|row| row.entry == "opt_vision_span_rows_4096_sm121")
+        .find(|row| row.entry == "flash_mla_csa2_ring_32h256k_sm121")
         .expect("the second-shape proof instance");
-    assert_eq!(second.shapes["out_hidden"], 4096);
-    assert_eq!(second.shapes["hidden"], 1024);
-    assert_ne!(
-        second.cubin, "opt_vision_sm121",
-        "the proof has its own cubin"
-    );
+    assert_eq!(second.shapes["heads"], 32);
+    assert_eq!(second.shapes["index_heads"], 16);
+    assert_eq!(second.shapes["index_topk"], 256);
+    assert_eq!(second.shapes["window"], 64);
+    assert_eq!(second.shapes["hsi_blocks"], 1024);
+    assert_ne!(second.cubin, released.cubin, "the proof has its own cubin");
 
-    let keys: BTreeSet<&str> = vision
+    let select: Vec<&Instance> = rows.iter().filter(|row| row.family == "select").collect();
+    let indexer = select
+        .iter()
+        .find(|row| row.cubin == "opt_select_sm121")
+        .expect("the released opt_select entries");
+    assert_eq!(indexer.shapes["index_heads"], 32);
+    assert_eq!(indexer.shapes["index_head_dim"], 128);
+    assert_eq!(indexer.shapes["index_topk"], 512);
+    assert_eq!(indexer.shapes["positions"], 1 << 21);
+
+    let keys: BTreeSet<&str> = rows
         .iter()
         .filter_map(|row| row.catalogue.as_deref())
         .collect();
-    for key in [
-        "deepseek-vision-patch-embed",
-        "deepseek-vision-position",
-        "deepseek-vision-norm",
-        "deepseek-vision-attention",
-        "deepseek-vision-mlp",
-        "deepseek-vision-downsample",
-        "deepseek-vision-merger",
-    ] {
+    for key in ["deepseek-mla", "deepseek-indexer"] {
         assert!(
             keys.contains(key),
-            "the catalogue key {key} has no vision instance"
+            "the catalogue key {key} has no instance"
         );
     }
 }
