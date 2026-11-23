@@ -177,7 +177,54 @@ fn generate() -> String {
             index_heads
                 .entry(key.to_owned())
                 .or_default()
-                .insert(get("index_heads"));
+                .insert(width as u64);
+        }
+        // The residual-stream count is a seams shape: the drafter's copies are its own compile
+        // geometry and the Mtp part has no stream field to check.
+        if family != "drafter"
+            && let Some(count) = positive("hc")
+        {
+            streams.entry(key.clone()).or_default().insert(count);
+        }
+        if let Some(value) = positive("experts") {
+            experts.entry(key.clone()).or_default().insert(value);
+        }
+        if let Some(value) = positive("top_k") {
+            top_k.entry(key.clone()).or_default().insert(value);
+        }
+        // The router/routed convention inserts the triple; a key with catalogue_dims states its
+        // own dimensions, and the drafter has no triple of its own.
+        if !dims.contains_key(&key)
+            && family != "drafter"
+            && family != "seams"
+            && let (Some(e), Some(k)) = (positive("experts"), positive("top_k"))
+        {
+            shapes.entry(key.clone()).or_default().insert((width, e, k));
+        }
+        if let Some(multiple) = table.get("intermediate_multiple") {
+            let multiple = multiple
+                .as_integer()
+                .filter(|value| *value > 0)
+                .unwrap_or_else(|| {
+                    panic!("sparkflash-ops: {key} names a non-positive intermediate_multiple")
+                }) as u64;
+            let slot = intermediate_multiple.entry(key.clone()).or_insert(multiple);
+            assert_eq!(
+                *slot, multiple,
+                "sparkflash-ops: every {key} instance must name the same intermediate_multiple"
+            );
+        }
+        if let Some(maximum) = table.get("max_top_k") {
+            let maximum = maximum
+                .as_integer()
+                .filter(|value| *value > 0)
+                .unwrap_or_else(|| panic!("sparkflash-ops: {key} names a non-positive max_top_k"))
+                as u64;
+            let slot = max_top_k.entry(key.clone()).or_insert(maximum);
+            assert_eq!(
+                *slot, maximum,
+                "sparkflash-ops: every {key} instance must name the same max_top_k"
+            );
         }
         positions
             .entry(key.to_owned())
