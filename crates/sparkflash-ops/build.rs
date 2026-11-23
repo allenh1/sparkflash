@@ -55,130 +55,44 @@ fn generate() -> String {
     let mut keys: BTreeMap<String, BTreeSet<(u64, u64, u64)>> = BTreeMap::new();
     let mut hidden: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut intermediate: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-<<<<<<< HEAD
-    let mut streams: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
     let mut claims_intermediate: BTreeMap<String, bool> = BTreeMap::new();
-    let mut claims_hidden: BTreeMap<String, bool> = BTreeMap::new();
-=======
-    let mut experts: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    let mut top_k: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
-    let mut claims_intermediate: BTreeMap<String, bool> = BTreeMap::new();
-    // The rows family names exactly which dimensions a catalogue rule constrains. A key without
-    // this field keeps the router/routed rule (every compiled (hidden, experts, top-k) shape).
-    let mut dims: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut max_top_k: BTreeMap<String, u64> = BTreeMap::new();
-    let mut intermediate_multiple: BTreeMap<String, u64> = BTreeMap::new();
->>>>>>> 90346793 (ops: generate the rows and bulk catalogue rules from instances)
+    // The head family's catalogue key names a compiled (hidden, vocabulary) pair: one rank's
+    // vocabulary shard times the four shards is the model's vocabulary. It has no expert or
+    // intermediate field, so it is collected separately from the routed shape triples.
+    let mut head_shapes: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
     for row in rows {
         let table = row
             .as_table()
             .unwrap_or_else(|| panic!("sparkflash-ops: an instance is not a table"));
-        let positive = |key: &str| -> Option<u64> {
+        let get = |key: &str| -> u64 {
             table
                 .get(key)
                 .and_then(toml::Value::as_integer)
                 .filter(|value| *value > 0)
-                .map(|value| value as u64)
+                .unwrap_or_else(|| {
+                    panic!("sparkflash-ops: an instance has no positive integer {key}")
+                }) as u64
         };
         let Some(key) = table.get("catalogue").and_then(toml::Value::as_str) else {
             continue;
         };
-<<<<<<< HEAD
-        let hidden_width = positive("hidden")
-            .unwrap_or_else(|| panic!("sparkflash-ops: {key} has no positive integer hidden"));
-        hidden
-            .entry(key.to_owned())
-            .or_default()
-            .insert(hidden_width);
-        keys.entry(key.to_owned()).or_default();
-        // The router and routed-expert keys are the only shapes with an expert count; the seam
-        // keys carry a hidden width (and, for the hyper-connection body, a stream count) and must
-        // not claim a routed shape that was never built. A drafter's instances carry
-        // hidden alone: its latent, stream, tap and Markov values have no PartGeometry
-        // field, and its experts and top-k belong to the routed bodies that carry them.
-        if let (Some(experts), Some(top_k)) = (positive("experts"), positive("top_k")) {
-            keys.entry(key.to_owned())
-                .or_default()
-                .insert((hidden_width, experts, top_k));
+        let family = table
+            .get("family")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("sparkflash-ops: an instance has no family"));
+        if family == "head" {
+            let shape = (get("hidden"), get("ranks") * get("vocab_per_rank"));
+            head_shapes.entry(key.to_owned()).or_default().insert(shape);
+            continue;
         }
-        if let Some(count) = positive("hc") {
-            streams.entry(key.to_owned()).or_default().insert(count);
-=======
         let shape = (get("hidden"), get("experts"), get("top_k"));
         keys.entry(key.to_owned()).or_default().insert(shape);
         hidden.entry(key.to_owned()).or_default().insert(shape.0);
-        experts.entry(key.to_owned()).or_default().insert(shape.1);
-        top_k.entry(key.to_owned()).or_default().insert(shape.2);
-        if let Some(list) = table.get("catalogue_dims").and_then(toml::Value::as_array) {
-            let names: BTreeSet<String> = list
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .unwrap_or_else(|| {
-                            panic!("sparkflash-ops: {key} has a non-string catalogue dimension")
-                        })
-                        .to_owned()
-                })
-                .collect();
-            assert!(
-                names.iter().all(|name| {
-                    matches!(
-                        name.as_str(),
-                        "hidden" | "intermediate" | "experts" | "top_k"
-                    )
-                }) && !names.is_empty(),
-                "sparkflash-ops: {key} names catalogue dimensions outside hidden/intermediate/experts/top_k"
-            );
-            let slot = dims.entry(key.to_owned()).or_default();
-            assert!(
-                slot.is_empty() || *slot == names,
-                "sparkflash-ops: every {key} instance must name the same catalogue dimensions"
-            );
-            *slot = names;
-        }
-        if let Some(multiple) = table.get("intermediate_multiple") {
-            let multiple = multiple
-                .as_integer()
-                .filter(|value| *value > 0)
-                .unwrap_or_else(|| {
-                    panic!("sparkflash-ops: {key} names a non-positive intermediate_multiple")
-                }) as u64;
-            let slot = intermediate_multiple
-                .entry(key.to_owned())
-                .or_insert(multiple);
-            assert_eq!(
-                *slot, multiple,
-                "sparkflash-ops: every {key} instance must name the same intermediate_multiple"
-            );
-        }
-        if let Some(maximum) = table.get("max_top_k") {
-            let maximum = maximum
-                .as_integer()
-                .filter(|value| *value > 0)
-                .unwrap_or_else(|| panic!("sparkflash-ops: {key} names a non-positive max_top_k"))
-                as u64;
-            let slot = max_top_k.entry(key.to_owned()).or_insert(maximum);
-            assert_eq!(
-                *slot, maximum,
-                "sparkflash-ops: every {key} instance must name the same max_top_k"
-            );
->>>>>>> 90346793 (ops: generate the rows and bulk catalogue rules from instances)
-        }
         let claims = table
             .get("catalogue_intermediate")
             .and_then(toml::Value::as_bool)
             .unwrap_or(true);
         *claims_intermediate.entry(key.to_owned()).or_insert(true) &= claims;
-        // A runtime-width body (the quantisers, which take cols as a launch word) has no compiled
-        // hidden shape to claim; its instances say so and the generated rule stays open.
-        let claims_hidden_flag = table
-            .get("catalogue_hidden")
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(true);
-        *claims_hidden
-            .entry(key.to_owned())
-            .or_insert(true) &= claims_hidden_flag;
         if let Some(width) = table.get("intermediate").and_then(toml::Value::as_integer) {
             assert!(
                 width > 0,
@@ -191,7 +105,7 @@ fn generate() -> String {
         }
     }
     assert!(
-        !keys.is_empty(),
+        !keys.is_empty() || !head_shapes.is_empty(),
         "sparkflash-ops: no instance in {INSTANCES} names a catalogue key"
     );
 
@@ -201,42 +115,12 @@ fn generate() -> String {
     );
     for (key, shapes) in &keys {
         let name = format!("CATALOGUE_{}", key.to_ascii_uppercase().replace('-', "_"));
-        let mut method = String::new();
-        if let Some(widths) = hidden.get(key)
-            && widths.len() == 1
-            && claims_hidden.get(key).copied().unwrap_or(true)
-        {
-            let _ = write!(
-                method,
-                "    .hidden_equals({})\n",
-                widths.iter().next().expect("one width")
-            );
-        }
-        if let Some(widths) = intermediate.get(key)
-            && widths.len() == 1
-            && claims_intermediate.get(key).copied().unwrap_or(false)
-        {
-            let _ = write!(
-                method,
-                "    .intermediate_equals({})\n",
-                widths.iter().next().expect("one width")
-            );
-        }
-        if let Some(counts) = streams.get(key)
-            && counts.len() == 1
-        {
-            let count = counts.iter().next().expect("one count");
-            let _ = write!(method, "    .streams_between({count}, {count})\n");
-        }
-        if !shapes.is_empty() {
-            let mut shape_list = String::new();
-            for (index, (h, e, k)) in shapes.iter().enumerate() {
-                if index > 0 {
-                    shape_list.push_str(", ");
-                }
-                let _ = write!(shape_list, "({h}usize, {e}usize, {k}usize)");
+        let mut shape_list = String::new();
+        for (index, (h, e, k)) in shapes.iter().enumerate() {
+            if index > 0 {
+                shape_list.push_str(", ");
             }
-            let _ = write!(method, "    .routed_shapes(&[{shape_list}])\n");
+            let _ = write!(shape_list, "({h}usize, {e}usize, {k}usize)");
         }
         let _ = writeln!(
             generated,
@@ -246,61 +130,48 @@ fn generate() -> String {
             generated,
             "pub(crate) const {name}: ShapeConstraint = ShapeConstraint::ANY"
         );
-<<<<<<< HEAD
-        let _ = writeln!(generated, "{};", method.trim_end());
-=======
-        if let Some(names) = dims.get(key) {
-            // The rows family: claim exactly the dimensions the source fixes and the values the
-            // build produced. A dimension the source takes at run time is not named here unless the
-            // instance list gives it a bound (max_top_k), which is what the source states.
-            let one = |values: &BTreeMap<String, BTreeSet<u64>>, name: &str| -> Option<u64> {
-                let set = values.get(key)?;
-                (names.contains(name) && set.len() == 1)
-                    .then(|| *set.iter().next().expect("one value"))
-            };
-            if let Some(value) = one(&hidden, "hidden") {
-                let _ = writeln!(generated, "    .hidden_equals({value})");
-            }
-            if let Some(multiple) = intermediate_multiple.get(key) {
-                let _ = writeln!(generated, "    .intermediate_multiple({multiple})");
-            } else if let Some(value) = one(&intermediate, "intermediate")
-                && claims_intermediate.get(key).copied().unwrap_or(false)
-            {
-                let _ = writeln!(generated, "    .intermediate_equals({value})");
-            }
-            if let Some(value) = one(&experts, "experts") {
-                let _ = writeln!(generated, "    .experts_equals({value})");
-            }
-            if let Some(value) = one(&top_k, "top_k") {
-                let _ = writeln!(generated, "    .top_k_equals({value})");
-            }
-            if let Some(value) = max_top_k.get(key) {
-                let _ = writeln!(generated, "    .max_top_k({value})");
-            }
-            let _ = writeln!(generated, ";");
-        } else {
-            if let Some(widths) = hidden.get(key)
-                && widths.len() == 1
-            {
-                let _ = writeln!(
-                    generated,
-                    "    .hidden_equals({})",
-                    widths.iter().next().expect("one width")
-                );
-            }
-            if let Some(widths) = intermediate.get(key)
-                && widths.len() == 1
-                && claims_intermediate.get(key).copied().unwrap_or(false)
-            {
-                let _ = writeln!(
-                    generated,
-                    "    .intermediate_equals({})",
-                    widths.iter().next().expect("one width")
-                );
-            }
-            let _ = writeln!(generated, "    .routed_shapes(&[{shape_list}]);");
+        if let Some(widths) = hidden.get(key)
+            && widths.len() == 1
+        {
+            let _ = writeln!(
+                generated,
+                "    .hidden_equals({})",
+                widths.iter().next().expect("one width")
+            );
         }
->>>>>>> 90346793 (ops: generate the rows and bulk catalogue rules from instances)
+        if let Some(widths) = intermediate.get(key)
+            && widths.len() == 1
+            && claims_intermediate.get(key).copied().unwrap_or(false)
+        {
+            let _ = writeln!(
+                generated,
+                "    .intermediate_equals({})",
+                widths.iter().next().expect("one width")
+            );
+        }
+        let _ = writeln!(generated, "    .routed_shapes(&[{shape_list}]);");
+    }
+    for (key, shapes) in &head_shapes {
+        // A head body is compiled for one (hidden, vocabulary) pair. Refuse to emit a looser
+        // rule if a key ever names two pairs: the generated rule is an equality, not a bound.
+        assert_eq!(
+            shapes.len(),
+            1,
+            "sparkflash-ops: {key} names {} head shapes; one catalogue key is one compiled pair",
+            shapes.len()
+        );
+        let (hidden, vocab) = shapes.iter().next().expect("one head shape");
+        let name = format!("CATALOGUE_{}", key.to_ascii_uppercase().replace('-', "_"));
+        let _ = writeln!(
+            generated,
+            "#[allow(dead_code)] // a generated rule exists for every catalogue key, used or not"
+        );
+        let _ = writeln!(
+            generated,
+            "pub(crate) const {name}: ShapeConstraint = ShapeConstraint::ANY"
+        );
+        let _ = writeln!(generated, "    .hidden_equals({hidden})");
+        let _ = writeln!(generated, "    .vocab_equals({vocab});");
     }
     generated
 }
