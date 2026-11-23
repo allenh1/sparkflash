@@ -76,6 +76,7 @@ fn instances() -> Vec<Instance> {
                 "hsi_block_tokens",
                 "ring_capacity",
                 "positions",
+                "ratio",
             ] {
                 if let Some(value) = table.get(key).and_then(toml::Value::as_integer) {
                     assert!(value > 0, "{key} is positive");
@@ -128,6 +129,16 @@ fn every_instance_names_a_source_and_an_entry_the_source_carries() {
             instance.entry,
             path.display()
         );
+        assert!(
+            [
+                "router", "routed", "seams", "drafter", "rows", "head", "vision", "mla", "select",
+                "csa2",
+            ]
+            .contains(&instance.family.as_str()),
+            "{} names family {:?}",
+            instance.entry,
+            instance.family
+        );
         let keys: &[&str] = match instance.family.as_str() {
             "router" => &["hidden", "experts", "top_k"],
             "routed" => &["hidden", "intermediate", "padded", "experts", "top_k"],
@@ -152,7 +163,8 @@ fn every_instance_names_a_source_and_an_entry_the_source_carries() {
                 "index_topk",
                 "positions",
             ],
-            other => panic!("{} names family {other:?}", instance.entry),
+            "csa2" => &["hidden", "head_dim", "ratio", "positions"],
+            other => panic!("{} names family {other}", instance.entry),
         };
         for key in keys {
             assert!(
@@ -234,6 +246,327 @@ fn the_router_family_has_its_released_shapes_and_a_second_shape() {
         );
     }
 }
+
+#[test]
+fn the_seams_family_has_its_released_shapes_and_a_second_shape() {
+    let rows = instances();
+    let seams: Vec<&Instance> = rows.iter().filter(|row| row.family == "seams").collect();
+    assert!(!seams.is_empty(), "the seams family has instances");
+
+    // Every released seam entry records the model hidden width, and the compiled mHC bodies also
+    // name the residual-stream count the source needs.
+    for row in &seams {
+        if row.entry == "opt_mhc_seam_4096h2_sm121" {
+            continue;
+        }
+        assert_eq!(row.shapes["hidden"], 5120, "{}", row.entry);
+    }
+    for entry in [
+        "opt_mhc_seam",
+        "opt_mhc_post",
+        "mhc_entry_bf16",
+        "mhc_ffn_seams",
+        "mhc_attn_residual",
+        "mhc_ffn_epilogue",
+    ] {
+        let row = seams
+            .iter()
+            .find(|row| row.entry == entry)
+            .unwrap_or_else(|| panic!("{entry} is not in the seams family"));
+        assert_eq!(row.shapes.get("hc").copied(), Some(4), "{entry}");
+    }
+    // The runtime-width entries record only the hidden width; they must not claim a stream count
+    // they do not compile against.
+    for entry in [
+        "rope_rotate_bf16",
+        "kv_norm_rope_bf16",
+        "window_quant_fp8_bf16",
+        "kv_append_bf16",
+        "rope_rotate_rows_bf16",
+        "w8a8_prologue_e4m3",
+        "w8a8_prologue_bf16_e4m3",
+        "shared_swiglu_f32",
+        "rmsnorm_sm121",
+    ] {
+        let row = seams
+            .iter()
+            .find(|row| row.entry == entry)
+            .unwrap_or_else(|| panic!("{entry} is not in the seams family"));
+        assert!(!row.shapes.contains_key("hc"), "{entry} claims hc");
+    }
+
+    let second = seams
+        .iter()
+        .find(|row| row.entry == "opt_mhc_seam_4096h2_sm121")
+        .expect("the seams second-shape proof instance");
+    assert_eq!(second.shapes["hidden"], 4096);
+    assert_eq!(second.shapes["hc"], 2);
+    assert_ne!(second.cubin, "opt_seams_sm121");
+    let released = seams
+        .iter()
+        .find(|row| row.cubin == "opt_seams_sm121")
+        .expect("the released seams cubin");
+    assert_ne!(second.cubin, released.cubin, "the proof has its own cubin");
+
+    let keys: BTreeSet<&str> = seams
+        .iter()
+        .filter_map(|row| row.catalogue.as_deref())
+        .collect();
+    for key in [
+        "deepseek-hyperconnection",
+        "deepseek-rope",
+        "deepseek-quantize",
+        "deepseek-rows-norm",
+    ] {
+        assert!(
+            keys.contains(key),
+            "the catalogue key {key} has no seam instance"
+        );
+    }
+}
+
+#[test]
+fn the_drafter_family_has_its_released_shape_and_a_second_shape() {
+    let rows = instances();
+    let drafter: Vec<&Instance> = rows.iter().filter(|row| row.family == "drafter").collect();
+    let released: Vec<&Instance> = drafter
+        .iter()
+        .copied()
+        .filter(|row| row.cubin == "opt_draft_sm121")
+        .collect();
+    assert_eq!(
+        released.len(),
+        15,
+        "the released drafter cubin carries fifteen entries"
+    );
+    for row in &released {
+        assert_eq!(row.shapes["hidden"], 5120);
+        assert_eq!(row.shapes["hc"], 4);
+        assert_eq!(row.shapes["taps"], 3);
+        assert_eq!(row.shapes["latent"], 512);
+        assert_eq!(row.shapes["window"], 128);
+        assert_eq!(row.shapes["markov_rank"], 256);
+        assert_eq!(row.catalogue.as_deref(), Some("deepseek-mtp"));
+    }
+
+    let second = drafter
+        .iter()
+        .find(|row| row.entry == "opt_draft_taps_4096h2c2t_sm121")
+        .expect("the second-shape proof instance");
+    assert_eq!(second.shapes["hidden"], 4096);
+    assert_eq!(second.shapes["hc"], 2);
+    assert_eq!(second.shapes["taps"], 2);
+    assert_ne!(
+        second.cubin, "opt_draft_sm121",
+        "the proof has its own cubin"
+    );
+    assert!(
+        second.catalogue.is_none(),
+        "the proof is not a catalogue shape"
+    );
+}
+
+#[test]
+fn the_rows_family_has_its_released_shapes_and_a_second_shape() {
+    let rows = instances();
+    let family: Vec<&Instance> = rows.iter().filter(|row| row.family == "rows").collect();
+    assert!(!family.is_empty(), "the rows family has instances");
+    let released = family
+        .iter()
+        .find(|row| row.entry == "opt_rows_lm_head")
+        .expect("the released rows LM head");
+    assert_eq!(released.shapes["hidden"], 5120);
+    assert_eq!(released.cubin, "opt_rows_sm121");
+    assert_eq!(released.shapes["intermediate"], 576);
+    assert_eq!(released.shapes["experts"], 384);
+    assert_eq!(released.shapes["top_k"], 6);
+
+    let second = family
+        .iter()
+        .find(|row| row.entry == "b12x_hostw_gemv_m1_bf16w_4096_sm121")
+        .expect("the rows family's second-shape proof instance");
+    assert_eq!(second.shapes["hidden"], 4096);
+    assert_ne!(second.cubin, "b12x_hostw_gemv_m1_sm121");
+    assert!(
+        second.catalogue.is_none(),
+        "the proof claims no catalogue shape"
+    );
+
+    for key in [
+        "deepseek-rows-norm",
+        "deepseek-rows-mlp",
+        "deepseek-rows-gemm",
+        "deepseek-rows-activation",
+        "deepseek-rows-combine",
+    ] {
+        assert!(
+            family
+                .iter()
+                .any(|row| row.catalogue.as_deref() == Some(key)),
+            "the catalogue key {key} has no rows instance"
+        );
+    }
+}
+
+#[test]
+fn the_csa2_family_has_its_released_shapes_and_a_second_shape() {
+    let rows = instances();
+    let family: Vec<&Instance> = rows.iter().filter(|row| row.family == "csa2").collect();
+    assert!(!family.is_empty(), "the csa2 family has instances");
+
+    let released = family
+        .iter()
+        .find(|row| row.entry == "compressed_append_sm121")
+        .expect("the released compression append");
+    assert_eq!(released.shapes["hidden"], 5120);
+    assert_eq!(released.shapes["head_dim"], 512);
+    assert_eq!(released.shapes["ratio"], 1);
+    assert_eq!(released.shapes["positions"], 1 << 21);
+    assert_eq!(released.cubin, "compressed_append_sm121");
+    assert_eq!(released.catalogue.as_deref(), Some("deepseek-csa2"));
+
+    for entry in [
+        "compressed_selected_fill_sm121",
+        "pool_group_f32",
+        "opt_rows_group_append",
+    ] {
+        let row = family
+            .iter()
+            .find(|row| row.entry == entry)
+            .unwrap_or_else(|| panic!("{entry} has no csa2 instance"));
+        assert_eq!(row.catalogue.as_deref(), Some("deepseek-csa2"), "{entry}");
+        assert_eq!(row.shapes["head_dim"], 512, "{entry}");
+    }
+
+    let second = family
+        .iter()
+        .find(|row| row.entry == "compressed_append_256_sm121")
+        .expect("the csa2 second-shape proof instance");
+    assert_eq!(second.shapes["hidden"], 4096);
+    assert_eq!(second.shapes["head_dim"], 256);
+    assert_eq!(second.shapes["ratio"], 2);
+    assert_eq!(second.shapes["positions"], 1 << 20);
+    assert_eq!(second.cubin, "compressed_append_256_sm121");
+    assert_ne!(second.cubin, released.cubin, "the proof has its own cubin");
+    assert!(
+        second.catalogue.is_none(),
+        "the proof shape is not a released catalogue claim"
+    );
+    let baseline = pins().expect("the baseline parses");
+    assert!(
+        !baseline.iter().any(|pin| pin.name == second.cubin),
+        "the proof cubin is not in the baseline"
+    );
+    assert!(
+        baseline.iter().any(|pin| pin.name == released.cubin),
+        "the released cubin keeps its baseline pin"
+    );
+}
+
+#[test]
+fn the_head_family_has_its_released_shape_and_a_second_shape() {
+    let rows = instances();
+    let heads: Vec<&Instance> = rows.iter().filter(|row| row.family == "head").collect();
+
+    // Both released entries of each source carry the released one-rank shape and share the
+    // source's cubin, so the released symbol sets are whole.
+    for entry in [
+        "cert_lm_head_sm121",
+        "cert_lm_head_batched_sm121",
+        "lm_head_reduce_sm121",
+        "lm_head_reduce_batched_sm121",
+    ] {
+        let row = heads
+            .iter()
+            .find(|row| row.entry == entry)
+            .unwrap_or_else(|| panic!("{entry} has no head instance"));
+        assert_eq!(row.shapes["hidden"], 5120, "{entry}");
+        assert_eq!(row.shapes["vocab_per_rank"], 32320, "{entry}");
+        assert_eq!(row.shapes["ranks"], 4, "{entry}");
+        assert!(row.catalogue.as_deref() == Some("deepseek-head"), "{entry}");
+    }
+    for source in ["cert_lm_head_sm121.cu", "lm_head_reduce_sm121.cu"] {
+        let cubins: BTreeSet<&str> = heads
+            .iter()
+            .filter(|row| row.source.ends_with(source) && row.catalogue.is_some())
+            .map(|row| row.cubin.as_str())
+            .collect();
+        assert_eq!(cubins.len(), 1, "{source} entries share one released cubin");
+    }
+
+    let second = heads
+        .iter()
+        .find(|row| row.entry == "cert_lm_head_4096v16384_sm121")
+        .expect("the head second-shape proof instance");
+    assert_eq!(second.shapes["hidden"], 4096);
+    assert_eq!(second.shapes["vocab_per_rank"], 16384);
+    assert_eq!(second.shapes["ranks"], 4);
+    assert_eq!(second.cubin, "cert_lm_head_4096v16384_sm121");
+    assert!(
+        second.catalogue.is_none(),
+        "the proof shape is not a released catalogue claim"
+    );
+    assert!(
+        !heads
+            .iter()
+            .any(|row| row.entry == second.entry && row.cubin == "cert_lm_head_sm121"),
+        "the proof has its own cubin"
+    );
+}
+
+#[test]
+fn the_vision_family_has_its_released_shape_and_a_second_shape() {
+    let rows = instances();
+    let vision: Vec<&Instance> = rows.iter().filter(|row| row.family == "vision").collect();
+    let released: Vec<&&Instance> = vision
+        .iter()
+        .filter(|row| row.cubin == "opt_vision_sm121")
+        .collect();
+    assert_eq!(
+        released.len(),
+        10,
+        "the released vision image's ten entries"
+    );
+    assert_eq!(released[0].shapes["hidden"], 1024);
+    assert_eq!(released[0].shapes["heads"], 16);
+    assert_eq!(released[0].shapes["intermediate"], 2816);
+    assert_eq!(released[0].shapes["out_hidden"], 5120);
+    assert_eq!(released[0].shapes["experts"], 384);
+    assert_eq!(released[0].shapes["top_k"], 6);
+    let sides: BTreeSet<u64> = released.iter().map(|row| row.shapes["patch"]).collect();
+    assert_eq!(sides, BTreeSet::from([14, 16]), "both patchify bodies");
+
+    let second = vision
+        .iter()
+        .find(|row| row.entry == "opt_vision_span_rows_4096_sm121")
+        .expect("the second-shape proof instance");
+    assert_eq!(second.shapes["out_hidden"], 4096);
+    assert_eq!(second.shapes["hidden"], 1024);
+    assert_ne!(
+        second.cubin, "opt_vision_sm121",
+        "the proof has its own cubin"
+    );
+
+    let keys: BTreeSet<&str> = vision
+        .iter()
+        .filter_map(|row| row.catalogue.as_deref())
+        .collect();
+    for key in [
+        "deepseek-vision-patch-embed",
+        "deepseek-vision-position",
+        "deepseek-vision-norm",
+        "deepseek-vision-attention",
+        "deepseek-vision-mlp",
+        "deepseek-vision-downsample",
+        "deepseek-vision-merger",
+    ] {
+        assert!(
+            keys.contains(key),
+            "the catalogue key {key} has no vision instance"
+        );
+    }
+}
+
 #[test]
 fn the_attention_and_selection_families_have_their_released_shapes_and_a_second_shape() {
     let rows = instances();
