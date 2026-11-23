@@ -81,7 +81,9 @@ fn generate() -> String {
         keys.entry(key.to_owned()).or_default();
         // The router and routed-expert keys are the only shapes with an expert count; the seam
         // keys carry a hidden width (and, for the hyper-connection body, a stream count) and must
-        // not claim a routed shape that was never built.
+        // not claim a routed shape that was never built. A drafter's instances carry
+        // hidden alone: its latent, stream, tap and Markov values have no PartGeometry
+        // field, and its experts and top-k belong to the routed bodies that carry them.
         if let (Some(experts), Some(top_k)) = (positive("experts"), positive("top_k")) {
             keys.entry(key.to_owned())
                 .or_default()
