@@ -65,8 +65,9 @@ fn instances() -> Vec<Instance> {
                 "top_k",
                 "intermediate",
                 "padded",
-                "vocab_per_rank",
-                "ranks",
+                "heads",
+                "patch",
+                "out_hidden",
             ] {
                 if let Some(value) = table.get(key).and_then(toml::Value::as_integer) {
                     assert!(value > 0, "{key} is positive");
@@ -120,7 +121,7 @@ fn every_instance_names_a_source_and_an_entry_the_source_carries() {
             path.display()
         );
         assert!(
-            ["router", "routed", "head"].contains(&instance.family.as_str()),
+            ["router", "routed", "vision"].contains(&instance.family.as_str()),
             "{} names family {:?}",
             instance.entry,
             instance.family
@@ -128,8 +129,15 @@ fn every_instance_names_a_source_and_an_entry_the_source_carries() {
         for key in match instance.family.as_str() {
             "router" => &["hidden", "experts", "top_k"][..],
             "routed" => &["hidden", "intermediate", "padded", "experts", "top_k"][..],
-            "head" => &["hidden", "vocab_per_rank", "ranks"][..],
-            _ => unreachable!("the family was checked above"),
+            _ => &[
+                "hidden",
+                "heads",
+                "patch",
+                "intermediate",
+                "out_hidden",
+                "experts",
+                "top_k",
+            ][..],
         } {
             assert!(
                 instance.shapes.contains_key(*key),
@@ -212,52 +220,54 @@ fn the_router_family_has_its_released_shapes_and_a_second_shape() {
 }
 
 #[test]
-fn the_head_family_has_its_released_shape_and_a_second_shape() {
+fn the_vision_family_has_its_released_shape_and_a_second_shape() {
     let rows = instances();
-    let heads: Vec<&Instance> = rows.iter().filter(|row| row.family == "head").collect();
-
-    // Both released entries of each source carry the released one-rank shape and share the
-    // source's cubin, so the released symbol sets are whole.
-    for entry in [
-        "cert_lm_head_sm121",
-        "cert_lm_head_batched_sm121",
-        "lm_head_reduce_sm121",
-        "lm_head_reduce_batched_sm121",
-    ] {
-        let row = heads
-            .iter()
-            .find(|row| row.entry == entry)
-            .unwrap_or_else(|| panic!("{entry} has no head instance"));
-        assert_eq!(row.shapes["hidden"], 5120, "{entry}");
-        assert_eq!(row.shapes["vocab_per_rank"], 32320, "{entry}");
-        assert_eq!(row.shapes["ranks"], 4, "{entry}");
-        assert!(row.catalogue.as_deref() == Some("deepseek-head"), "{entry}");
-    }
-    for source in ["cert_lm_head_sm121.cu", "lm_head_reduce_sm121.cu"] {
-        let cubins: BTreeSet<&str> = heads
-            .iter()
-            .filter(|row| row.source.ends_with(source) && row.catalogue.is_some())
-            .map(|row| row.cubin.as_str())
-            .collect();
-        assert_eq!(cubins.len(), 1, "{source} entries share one released cubin");
-    }
-
-    let second = heads
+    let vision: Vec<&Instance> = rows.iter().filter(|row| row.family == "vision").collect();
+    let released: Vec<&&Instance> = vision
         .iter()
-        .find(|row| row.entry == "cert_lm_head_4096v16384_sm121")
-        .expect("the head second-shape proof instance");
-    assert_eq!(second.shapes["hidden"], 4096);
-    assert_eq!(second.shapes["vocab_per_rank"], 16384);
-    assert_eq!(second.shapes["ranks"], 4);
-    assert_eq!(second.cubin, "cert_lm_head_4096v16384_sm121");
-    assert!(
-        second.catalogue.is_none(),
-        "the proof shape is not a released catalogue claim"
+        .filter(|row| row.cubin == "opt_vision_sm121")
+        .collect();
+    assert_eq!(
+        released.len(),
+        10,
+        "the released vision image's ten entries"
     );
-    assert!(
-        !heads
-            .iter()
-            .any(|row| row.entry == second.entry && row.cubin == "cert_lm_head_sm121"),
+    assert_eq!(released[0].shapes["hidden"], 1024);
+    assert_eq!(released[0].shapes["heads"], 16);
+    assert_eq!(released[0].shapes["intermediate"], 2816);
+    assert_eq!(released[0].shapes["out_hidden"], 5120);
+    assert_eq!(released[0].shapes["experts"], 384);
+    assert_eq!(released[0].shapes["top_k"], 6);
+    let sides: BTreeSet<u64> = released.iter().map(|row| row.shapes["patch"]).collect();
+    assert_eq!(sides, BTreeSet::from([14, 16]), "both patchify bodies");
+
+    let second = vision
+        .iter()
+        .find(|row| row.entry == "opt_vision_span_rows_4096_sm121")
+        .expect("the second-shape proof instance");
+    assert_eq!(second.shapes["out_hidden"], 4096);
+    assert_eq!(second.shapes["hidden"], 1024);
+    assert_ne!(
+        second.cubin, "opt_vision_sm121",
         "the proof has its own cubin"
     );
+
+    let keys: BTreeSet<&str> = vision
+        .iter()
+        .filter_map(|row| row.catalogue.as_deref())
+        .collect();
+    for key in [
+        "deepseek-vision-patch-embed",
+        "deepseek-vision-position",
+        "deepseek-vision-norm",
+        "deepseek-vision-attention",
+        "deepseek-vision-mlp",
+        "deepseek-vision-downsample",
+        "deepseek-vision-merger",
+    ] {
+        assert!(
+            keys.contains(key),
+            "the catalogue key {key} has no vision instance"
+        );
+    }
 }
