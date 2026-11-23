@@ -59,7 +59,22 @@ fn instances() -> Vec<Instance> {
                     .to_owned()
             };
             let mut shapes = BTreeMap::new();
+<<<<<<< HEAD
             for key in ["hidden", "experts", "top_k", "intermediate", "padded", "hc"] {
+=======
+            for key in [
+                "hidden",
+                "experts",
+                "top_k",
+                "intermediate",
+                "padded",
+                "hc",
+                "taps",
+                "latent",
+                "window",
+                "markov_rank",
+            ] {
+>>>>>>> 7ed9dbba (kernels: build the DeepSeek drafter from kernel instances)
                 if let Some(value) = table.get(key).and_then(toml::Value::as_integer) {
                     assert!(value > 0, "{key} is positive");
                     shapes.insert(key.to_owned(), value as u64);
@@ -112,17 +127,31 @@ fn every_instance_names_a_source_and_an_entry_the_source_carries() {
             path.display()
         );
         assert!(
+<<<<<<< HEAD
             ["router", "routed", "seams"].contains(&instance.family.as_str()),
+=======
+            ["router", "routed", "drafter"].contains(&instance.family.as_str()),
+>>>>>>> 7ed9dbba (kernels: build the DeepSeek drafter from kernel instances)
             "{} names family {:?}",
             instance.entry,
             instance.family
         );
+<<<<<<< HEAD
         for key in match instance.family.as_str() {
             "router" => &["hidden", "experts", "top_k"][..],
             "routed" => &["hidden", "intermediate", "padded", "experts", "top_k"][..],
             "seams" => &["hidden"][..],
             _ => unreachable!(),
         } {
+=======
+        let keys: &[&str] = match instance.family.as_str() {
+            "router" => &["hidden", "experts", "top_k"],
+            "routed" => &["hidden", "intermediate", "padded", "experts", "top_k"],
+            "drafter" => &["hidden", "hc", "taps", "latent", "window", "markov_rank"],
+            other => panic!("{} names family {other}", instance.entry),
+        };
+        for key in keys {
+>>>>>>> 7ed9dbba (kernels: build the DeepSeek drafter from kernel instances)
             assert!(
                 instance.shapes.contains_key(*key),
                 "{} ({}) has no {key}",
@@ -202,6 +231,7 @@ fn the_router_family_has_its_released_shapes_and_a_second_shape() {
         );
     }
 }
+<<<<<<< HEAD
 
 #[test]
 fn the_seams_family_has_its_released_shapes_and_a_second_shape() {
@@ -273,4 +303,45 @@ fn the_seams_family_has_its_released_shapes_and_a_second_shape() {
     ] {
         assert!(keys.contains(key), "the catalogue key {key} has no seam instance");
     }
+=======
+#[test]
+fn the_drafter_family_has_its_released_shape_and_a_second_shape() {
+    let rows = instances();
+    let drafter: Vec<&Instance> = rows.iter().filter(|row| row.family == "drafter").collect();
+    let released: Vec<&Instance> = drafter
+        .iter()
+        .copied()
+        .filter(|row| row.cubin == "opt_draft_sm121")
+        .collect();
+    assert_eq!(
+        released.len(),
+        15,
+        "the released drafter cubin carries fifteen entries"
+    );
+    for row in &released {
+        assert_eq!(row.shapes["hidden"], 5120);
+        assert_eq!(row.shapes["hc"], 4);
+        assert_eq!(row.shapes["taps"], 3);
+        assert_eq!(row.shapes["latent"], 512);
+        assert_eq!(row.shapes["window"], 128);
+        assert_eq!(row.shapes["markov_rank"], 256);
+        assert_eq!(row.catalogue.as_deref(), Some("deepseek-mtp"));
+    }
+
+    let second = drafter
+        .iter()
+        .find(|row| row.entry == "opt_draft_taps_4096h2c2t_sm121")
+        .expect("the second-shape proof instance");
+    assert_eq!(second.shapes["hidden"], 4096);
+    assert_eq!(second.shapes["hc"], 2);
+    assert_eq!(second.shapes["taps"], 2);
+    assert_ne!(
+        second.cubin, "opt_draft_sm121",
+        "the proof has its own cubin"
+    );
+    assert!(
+        second.catalogue.is_none(),
+        "the proof is not a catalogue shape"
+    );
+>>>>>>> 7ed9dbba (kernels: build the DeepSeek drafter from kernel instances)
 }

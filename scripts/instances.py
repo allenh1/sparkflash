@@ -46,6 +46,7 @@ FAMILIES = {
     # The layer seams: the hidden width is required; hc is the residual-stream count the
     # hyper-connection bodies are compiled for, omitted by the runtime-width seam entries.
     "seams": ("hidden",),
+    "drafter": ("hidden", "hc", "taps", "latent", "window", "markov_rank"),
 }
 OPTIONAL = {"seams": ("hc",)}
 ALLOWED = {
