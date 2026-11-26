@@ -3,7 +3,7 @@
 //! - D1: GLM's MTP layer (`mtp.0.*`) run as a stated draft stack using the base's own
 //!   `AbsorbedMla`, `PooledIndexer`, `Router`, and `stated_ffn` bodies.
 //! - D2: DFlash 2 drafter (`sparkflash_ops::dflash::GpuDflash2`) attached when
-//!   `active_profile().speculation.drafter` (`SPARKFLASH_GLM_DFLASH2`) names a drafter directory.
+//!   `active_profile().speculation.drafter` (`SPARKFLASH_DRAFTER`) names a drafter directory.
 //! - D3: E4M3 copy of this rank's BF16 LM head slice (`GpuMatE4m3::quantize`) shared by DFlash 2
 //!   and (when `drafter.head_fp8()` is on) GLM's MTP layer.
 

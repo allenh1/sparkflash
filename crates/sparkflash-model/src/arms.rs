@@ -614,7 +614,9 @@ impl Arm for Glm {
             // test); the family has no arm crate of its own.
             crate_name: "sparkflash-model-deepseek-v41",
             route: Route::Base,
-            switches: &["SPARKFLASH_GLM_"],
+            // Its per-model names are refused (profile.rs's REFUSED_ENV): the shared prefixes at
+            // the top of the launcher's list cover every setting it reads.
+            switches: &[],
         }
     }
 }

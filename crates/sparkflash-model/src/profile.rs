@@ -656,7 +656,6 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_ROWS", "runtime.rows"),
     ("SPARKFLASH_ROWS_FROM", "runtime.rows_from"),
     ("SPARKFLASH_PREFILL", "prefill.enabled"),
-    ("SPARKFLASH_GLM_PREFILL", "prefill.enabled"),
     ("SPARKFLASH_PREFILL_CHUNK", "prefill.chunk"),
     ("SPARKFLASH_PREFILL_EXACT", "prefill.exact"),
     ("SPARKFLASH_PREFILL_CHUNK_BUSY", "prefill.chunk_busy"),
@@ -673,14 +672,11 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_WARMUP_STEPS", "prefill.warmup_steps"),
     ("SPARKFLASH_TICK_AHEAD", "prefill.tick_ahead"),
     ("SPARKFLASH_QWEN4_PREFILL_CHUNK", "prefill.chunk"),
-    ("SPARKFLASH_GLM_PREFILL_CHUNK", "prefill.chunk"),
     ("SPARKFLASH_QWEN4_PREFILL_MMA", "prefill.tensor_cores"),
-    ("SPARKFLASH_GLM_PREFILL_EXACT", "prefill.exact"),
     ("SPARKFLASH_PREFILL_DRAFTING", "prefill.drafting_prompt"),
-    ("SPARKFLASH_GLM_PREFILL_DRAFTING", "prefill.drafting_prompt"),
-    ("SPARKFLASH_GLM_PREFILL_ACTIVATION", "prefill.activation"),
+    ("SPARKFLASH_PREFILL_ACTIVATION", "prefill.activation"),
     ("SPARKFLASH_DECODE_MMA", "decode.tensor_cores"),
-    ("SPARKFLASH_GLM_LATENT_CACHE", "attention.latent_cache"),
+    ("SPARKFLASH_LATENT_CACHE", "attention.latent_cache"),
     ("SPARKFLASH_DSPARK", "speculation.enabled"),
     ("SPARKFLASH_DRAFT_DEPTH", "speculation.depth"),
     ("SPARKFLASH_DRAFT_DRAFTS", "speculation.drafts"),
@@ -706,8 +702,8 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_QWEN4_MTP_FOLD", "speculation.mtp_fold_scale"),
     ("SPARKFLASH_QWEN4_DFLASH2", "speculation.drafter"),
     ("SPARKFLASH_DRAFT", "speculation.enabled"),
-    ("SPARKFLASH_GLM_DFLASH2", "speculation.drafter"),
-    ("SPARKFLASH_GLM_PROF", "diagnostics.profile"),
+    ("SPARKFLASH_DRAFTER", "speculation.drafter"),
+    ("SPARKFLASH_PROF", "diagnostics.profile"),
     ("SPARKFLASH_SEQUENCE_PARALLEL", "sequence.parallel"),
     ("SPARKFLASH_PLAN_THREADS", "plan.threads"),
     ("SPARKFLASH_SEQUENCE_OVERLAP", "sequence.overlap"),
@@ -846,10 +842,12 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
 /// A process that sets one is refused at boot with a message naming its replacement; the
 /// neutral name writes the same typed field. Inkling's own drafting switch and its depth/policy
 /// names remain aliases because phase 0's console launches Inkling with them and the arm reads
-/// them directly; they move when that arm's settings do. The vision switch has moved: its
-/// neutral name is the [ENV_OVERRIDES] alias for `diagnostics.vision`, which DeepSeek's device
-/// path reads through the profile and Inkling's group reads at open under the same name, so the
-/// Inkling name is refused here. The deployed site file that still sets the old name changes in
+/// them directly; they move when that arm's settings do. GLM's own names have all moved: the
+/// family serves on the base, so its per-model spellings are refused in favour of the shared
+/// names below (four needed a shared name, added to [ENV_OVERRIDES] with this rename). The
+/// vision switch has moved too: its neutral name is the [ENV_OVERRIDES] alias for
+/// `diagnostics.vision`, which DeepSeek's device path reads through the profile and Inkling's
+/// group reads at open under the same name, so the Inkling name is refused here. The deployed site file that still sets the old name changes in
 /// the deploy that carries this rename, and that deploy waits for the owner's go-ahead.
 pub const REFUSED_ENV: &[(&str, &str)] = &[
     ("SPARKFLASH_GLM_SPEC", "SPARKFLASH_DRAFT"),
@@ -860,6 +858,17 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "SPARKFLASH_GLM_DRAFT_MIN_DEPTH",
         "SPARKFLASH_DRAFT_MIN_DEPTH",
     ),
+    // Every `SPARKFLASH_GLM_*` name: GLM serves on the base, so its settings are the shared ones
+    // and its per-model spelling is refused wherever the profile is read. The shared name writes
+    // the same typed field the alias did.
+    ("SPARKFLASH_GLM_PREFILL", "SPARKFLASH_PREFILL"),
+    ("SPARKFLASH_GLM_PREFILL_CHUNK", "SPARKFLASH_PREFILL_CHUNK"),
+    ("SPARKFLASH_GLM_PREFILL_EXACT", "SPARKFLASH_PREFILL_EXACT"),
+    ("SPARKFLASH_GLM_PREFILL_DRAFTING", "SPARKFLASH_PREFILL_DRAFTING"),
+    ("SPARKFLASH_GLM_PREFILL_ACTIVATION", "SPARKFLASH_PREFILL_ACTIVATION"),
+    ("SPARKFLASH_GLM_LATENT_CACHE", "SPARKFLASH_LATENT_CACHE"),
+    ("SPARKFLASH_GLM_DFLASH2", "SPARKFLASH_DRAFTER"),
+    ("SPARKFLASH_GLM_PROF", "SPARKFLASH_PROF"),
     ("SPARKFLASH_QWEN4_SPEC", "SPARKFLASH_DRAFT"),
     ("SPARKFLASH_QWEN4_SPEC_DEPTH", "SPARKFLASH_DRAFT_DEPTH"),
     ("SPARKFLASH_QWEN4_DFLASH2_DEPTH", "SPARKFLASH_DRAFT_POLICY"),

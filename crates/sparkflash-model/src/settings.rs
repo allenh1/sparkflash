@@ -188,8 +188,8 @@ mod tests {
         let mut profile = ModelProfile::default();
         profile
             .apply_env(|name| match name {
-                "SPARKFLASH_GLM_PREFILL_CHUNK" => Some("512".to_owned()),
-                "SPARKFLASH_GLM_PREFILL_DRAFTING" => Some("0".to_owned()),
+                "SPARKFLASH_PREFILL_CHUNK" => Some("512".to_owned()),
+                "SPARKFLASH_PREFILL_DRAFTING" => Some("0".to_owned()),
                 _ => None,
             })
             .expect("the overrides parse");
@@ -218,7 +218,7 @@ mod tests {
     fn a_disabled_prefill_reports_no_chunk() {
         let mut profile = ModelProfile::default();
         profile
-            .apply_env(|name| (name == "SPARKFLASH_GLM_PREFILL").then(|| "0".to_owned()))
+            .apply_env(|name| (name == "SPARKFLASH_PREFILL").then(|| "0".to_owned()))
             .expect("the override parses");
         assert_eq!(value(&profile, "prefill.chunk_rows"), Value::Count(0));
     }
