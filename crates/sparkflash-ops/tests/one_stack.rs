@@ -557,8 +557,11 @@ fn the_ops_crate_is_a_workspace_member() {
 /// first-MoE lookup, so the gate is one above it.
 /// Milestone 4 (2026-11-26) took 1,220 lines out with GLM's move onto the base: `glm_tp4.rs`
 /// (782), the GLM pack arm and its tests (352), and the two GLM rank openers (63). The tree
-/// measured 34,719 after the crate was deleted, so the gate is one above that.
-const CLI_SOURCE_LINE_LIMIT: usize = 34_720;
+/// measured 34,719 after the crate was deleted, so the gate is one above that. It rose by 25 with
+/// the stop token: the device path now takes the tokenizer's own stop token when the engine's name
+/// is absent, and the refusal that used to be a list of candidates became the choice between them.
+/// The tree measured 34,725 then, so the gate is one above that.
+const CLI_SOURCE_LINE_LIMIT: usize = 34_726;
 
 #[test]
 fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {

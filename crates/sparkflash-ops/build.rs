@@ -44,6 +44,9 @@ const VISION_FIELDS: &[(&str, &[&str])] = &[
     ("deepseek-vision-patch-embed", &["hidden", "patch"]),
     ("deepseek-vision-position", &["hidden", "heads"]),
     ("deepseek-vision-norm", &["hidden"]),
+    // The same norm body with the epsilon as a launch argument: its shape is the row width alone,
+    // because the epsilon is not a shape the kernel fixes.
+    ("deepseek-vision-norm-eps", &["hidden"]),
     ("deepseek-vision-attention", &["hidden", "heads"]),
     ("deepseek-vision-mlp", &["hidden", "intermediate"]),
     ("deepseek-vision-downsample", &["hidden"]),
