@@ -307,8 +307,19 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_gemm(
 }
 #endif
 
+// Either norm entry may be the only one an instance names: the released one for DeepSeek's tower,
+// the epsilon-taking one for a description that states another (GLM's 1e-5). They share this body,
+// so a build that names both must name the same width.
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
+static_assert(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN == SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN,
+              "the two norm entries share one body, so they share one width");
+#endif
 #if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN)
 #define OV_DIM SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN
+#elif defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN
+#endif
+#if defined(OV_DIM)
 static_assert(OV_DIM % 256u == 0u, "a lane's share of the row is whole uint4 words");
 // The body, with the epsilon as an argument: DeepSeek's tower passes the 1e-6 this entry used to
 // hardcode, and a model whose description states another (GLM's 1e-5) passes its own. The two
@@ -357,19 +368,23 @@ __device__ __forceinline__ void ov_rmsnorm_body(
 }
 
 // The released entry: DeepSeek's tower words, whose epsilon the body keeps.
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
     __nv_bfloat16 *__restrict__ out, const uint32_t m) {
     ov_rmsnorm_body(x, weight, out, m, 1e-6f);
 }
+#endif
 
 // The same body with the epsilon the caller states: a model whose description sets
 // `rms_norm_eps` to anything else (GLM's vision tower is 1e-5) names this entry instead.
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
     __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
     ov_rmsnorm_body(x, weight, out, m, eps);
 }
+#endif
 
 #undef OV_DIM
 #endif
