@@ -1148,6 +1148,21 @@ capture has not yet been run with it, so A.3 remains owed.
     interleaved one, and it is applied **after q/k RMSNorm per head** (`head_dim` 64, eps 1e-5),
     which is the part both existing bases declare off.
 
+  **The kernel set is complete (2026-11-26).** Two more entries landed: `opt_vision_patchify_glm`
+  — the two-frame, CLIP-normalised, block-major patch embed, whose three differences from the
+  released body (1,176 values a token, the processor's mean/std, and the reference's block-major
+  token order) are each a reason it is its own entry — and `opt_vision_merge_2x2`, the 2 x 2 merge
+  with a group's feature at `c * 4 + ky * 2 + kx`. With them, **one nvcc build produces every
+  symbol GLM's tower needs**: `opt_vision_patchify_glm`, `opt_vision_rope` and `opt_vision_gemm`
+  (shared bodies the reference's arithmetic matches), `opt_vision_attn` (16 heads of 64,
+  bidirectional), `opt_vision_head_rmsnorm` (q/k), `opt_vision_swiglu_clamped` (the MLP),
+  `opt_vision_merge_2x2` (the downsample) and the two norm entries (`opt_vision_rmsnorm`,
+  `_eps`). A 272,864-byte cubin carries the eight. The merger's LayerNorm needs no new body:
+  `q4e_layer_norm` already takes its row width at run time, and `opt_vision_gemm`'s GELU flag
+  gives the activation between the projection and the gate.
+  The guard at the top of the source now lists every entry, so an isolated instance build trips the
+  "no instance macros" error only when it really passed none.
+
   **Three entries landed (2026-11-26):** `opt_vision_rmsnorm_eps`, `opt_vision_head_rmsnorm`
   (one warp a row of a 64-wide head, the q/k norm GLM applies before its rotary embedding) and
   `opt_vision_swiglu_clamped` (the same SwiGLU with the description's clamps). All three are
