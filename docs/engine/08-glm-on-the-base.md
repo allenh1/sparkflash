@@ -782,8 +782,14 @@ capture has not yet been run with it, so A.3 remains owed.
   `rank-{r}-of-W.bin` at W = 1, 2 and 4 from the stated splits: 567 tensors a rank, no B12x and
   no 640-padded MoE tile (GLM's dense and routed weights are already the producer's 128-wide FP8
   tiles), and `convert --inspect --verify-weights` reports `weights_verified=true` on each. The
-  stated stack does not yet read those files: it streams the checkpoint, and reading a converted
-  rank is S-series work.
+  stated stack reads them. Staging one as `SPARKFLASH_CONVERTED_DIR` makes the rank bind the
+  slab instead of streaming the checkpoint, and the arena's own evidence line says so
+  (`2026-11-26`, `faaec934`): `tp4-chain r0: tp4-resident arena (converted): 567 tensors
+  (0 b12x), 1083217376 bytes stored -> 1083217376 bytes uploaded (1083229696 allocated, 1.009
+  GiB), 14 groups, mode device, direct_io=true`, with `hash 0x7cc6a129c82847e4` and the weight
+  audit run over the read bytes. The loop path used to drop that line, so a converted run and a
+  streaming one looked alike in the log; it is printed once per rank now. The rank then serves:
+  `readyz` 200 and completions on the base at world 1 with the released GLM tokenizer.
 
   **The released DeepSeek is unchanged.** `scripts/open-manifest-ab.py ab` with the
   pre-milestone-4 build (`2f99fbe7`, sha `cf91afd3`) against this one (sha `8333cc15`), both on
