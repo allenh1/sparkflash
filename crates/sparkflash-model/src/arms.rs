@@ -186,6 +186,11 @@ pub enum Route {
     Pack,
     /// The dynamic path: the checkpoint's own arm, opened from its configuration.
     Dynamic,
+    /// The base's engine, serving the checkpoint from its own description: the V4.1 path,
+    /// with no arm crate of its own. The checkpoint's `config.json` is the description, so the
+    /// weights, the plan and the prompt are read from one document ([`Route::Reference`] is the
+    /// base's own family, this is another family on it).
+    Base,
 }
 
 /// Where an arm's code lives and how the scripts name it.
@@ -606,7 +611,7 @@ impl Arm for Glm {
     fn source(&self) -> Source {
         Source {
             crate_name: "sparkflash-model-glm5-next",
-            route: Route::Pack,
+            route: Route::Base,
             switches: &["SPARKFLASH_GLM_"],
         }
     }

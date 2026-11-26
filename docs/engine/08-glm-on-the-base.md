@@ -46,7 +46,7 @@ names the number it got.
 | I1-I3 vision tower | in part, host side: `plan::glm` plans a canvas in tokens exactly as `Glm5NextImageProcessor` does (12 image and 3 video goldens from the installed processor), and `glm::patchify` and `glm::normalise` reproduce the processor's tensors (16-token golden under torch 2.9.0). Not started: the resize, zero-pad and `1/255` pipeline into those planes, the merger, the 3-D patch convolution, the tower's bodies, and the served splice | `7bd1b2f8`, `adf72e6a` |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
-| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S2 landed** (`GlmCodec` is `sparkflash_api::glm_codec`, the crate's `codec.rs` deleted); **S5's first cut** (`glm_tp4.rs` and its `--run-stage glm-tp4` harness deleted, nothing called them). Open: S1 (the base's route, no `GlmArm`/`TYPED_PACKS`), S3 (kernel renames), S4 (numerics v4), the rest of S5 | `58898436`, `dcc4f57d` |
+| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed except the alias refusal** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers are deleted; `--model` resolves to the base's path with a checkpoint and is refused by name without one); **S2 landed** (`GlmCodec` is `sparkflash_api::glm_codec`, the crate's `codec.rs` deleted); **S5's first cut** (`glm_tp4.rs` and its harness deleted). Open: the `SPARKFLASH_GLM_*` alias refusal, S3 (kernel renames), S4 (numerics v4), the rest of S5 | `58898436`, `dcc4f57d`, this commit |
 | Proof: synthetic, worlds 1, 2, 4 | `glm-wiring` PASS at all three worlds (largest seam median 1.63e-2, 2.77e-2, 2.65e-2 against the 7e-2 bar); `glm` reported | section 3 |
 | Proof: producer capture | PASS on decisive BF16 `glm-tiny` (both expanded and absorbed meet the unchanged 1e-2 / 20-of-20 / 0.02 bar); the GPU run over the release's dynamic FP8 scheme is measured (A.3, section 3): every same-input sublayer is `pos0 = median = 0.000e+00` and at most `8.31e-4`, top-1 is 20 of 20 in both forms, and the `1e-2` per-position row is missed at `2.39e-2` inside the producer's own `2.07e-2`-`2.41e-2` kernel spread, so the miss is the fixture's | `68074500`, `0f526464`, `edccea24`, `89b08da4`, `66f3fa84`, `e87c28fb`, `309061a9`, section 3 |
 | Proof: conformance on the `glm` variant | PASS, 8 of 8, and the bit record is written and then replayed: `bits_equal_the_record` records 12, 1 and 1 lines at TP 1, 2 and 4 and a second pass replays each of them equal, on the second-shape GLM checkpoint with its own staged `_s2w1` cubins (section 3) | section 3 |
@@ -1122,6 +1122,19 @@ capture has not yet been run with it, so A.3 remains owed.
   `TYPED_PACKS`. The `struct Glm` source in `arms.rs` goes, and the descriptor comes from the
   scan. The `SPARKFLASH_GLM_*` aliases are refused by name with the shared switch that replaces
   each one.
+  **Landed in part (2026-11-26):** GLM is `Route::Base` — a new variant whose doc says a family
+  serves on the V4.1 engine from its own description. `GlmArm`, its `Release` impl, the
+  `TYPED_PACKS` row, `apply_speculation` and the CLI's two GLM rank openers (`open_glm_tp4_rank`,
+  `open_glm_lanes`, with `glm_latent_cache`) are deleted; the CLI's conversion takes the base's
+  path for `Converter::Glm` unconditionally, so `SPARKFLASH_ON_BASE` no longer selects a
+  converter branch. `--model zai-org/GLM-5.3-Flash` still resolves, and with `--checkpoint` it
+  drops the name so the run takes the base's path; without one it is refused by name ("this
+  family serves on the base from its own checkpoint; pass --checkpoint"). `Pack::serve` refuses
+  a `Route::Base` pack the same way rather than panicking. The gate the pack route used to run
+  is now the base's plan check: `Pack::missing_parts` gives a base-served family the language
+  parts, never the tower, so a GLM checkpoint parses without an embedded image.
+  Not yet: the `SPARKFLASH_GLM_*` aliases are still read (`profile.rs`'s typed overrides), and
+  `struct Glm` still names the crystal as its crate until the crate is deleted (S5).
 * **S2. Prompt and dialect.** `GlmCodec` moves to the shared codec home, named by what the
   template emits. It is the one hand-written codec this milestone carries, and plan 05 section
   5.3 (milestone 6) replaces it with the template engine. `GlmResponseEngine` stays in

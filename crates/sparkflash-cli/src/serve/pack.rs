@@ -33,7 +33,6 @@ use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
 use sparkflash_kernels::images::CUDA_ARCH;
 use sparkflash_model::numerics::ConfigKey;
 use sparkflash_model::{Dialect, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec, Target};
-use sparkflash_model_glm5_next::Glm5NextConfig;
 use sparkflash_model_qwen4_exp::Qwen4ExpConfig;
 use sparkflash_ops::EngineBuilder;
 use sparkflash_ops::engine_plan::EnginePlan;
@@ -46,7 +45,7 @@ use super::{CHECKPOINT_CONFIG_NAME, EXIT_REFUSED, ServeOptions, serve_with_seam}
 use super::{
     ClusterStatsSnapshot, DSparkStepStats, RequestTimingStats, RoceTransportStats,
     TP4_CONTROL_TIMEOUT, Tp4Driver, Tp4EngineSpec, Tp4RankApi, Tp4RankConfig, Tp4ServeOptions,
-    default_engram_layers, empty_kv_snapshot, open_glm_lanes, open_glm_tp4_rank, open_qwen_lanes,
+    default_engram_layers, empty_kv_snapshot, open_qwen_lanes,
     open_qwen_tp4_rank, pack_tp4_worker, tp4_rank_config,
 };
 
@@ -403,158 +402,6 @@ impl Release for sparkflash_model::Qwen36 {
     }
 }
 
-/// GLM-5.3-Flash, the FP8 checkpoint.
-///
-/// The release is 328.3 GB, so one node holds only the tiny fixture; the release is served by the
-/// four-rank group.
-pub(super) struct GlmArm;
-
-impl PackArm for GlmArm {
-    type Config = Glm5NextConfig;
-    type Backend = sparkflash_model_glm5_next::Glm5NextDeviceBackend;
-
-    const FUSED_BATCH: bool = true;
-    const KV_BUDGET: bool = true;
-    #[cfg(feature = "tp4-serve")]
-    const OPEN_RANK: fn(&Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> = open_glm_tp4_rank;
-    #[cfg(feature = "tp4-serve")]
-    fn open_lanes(
-        config: &Tp4RankConfig,
-        lanes: Option<usize>,
-    ) -> Result<(Option<Box<dyn ModelBackend>>, usize), String> {
-        open_glm_lanes(config, lanes)
-    }
-
-    fn write_fixture(directory: &Path, config: &Self::Config) -> Result<(), String> {
-        sparkflash_model_glm5_next::checkpoint::write_synthetic_checkpoint(directory, config, 7, 2)
-    }
-
-    /// The checkpoint's `config.json`. A checkpoint without one is refused rather than served
-    /// from a compiled-in release document.
-    fn read_config(directory: &Path) -> Result<Self::Config, String> {
-        let path = directory.join(CHECKPOINT_CONFIG_NAME);
-        if !path.is_file() {
-            return Err(format!(
-                "{} has no {CHECKPOINT_CONFIG_NAME}: a GLM-5.3 checkpoint is read from its own configuration, not the carried release",
-                directory.display()
-            ));
-        }
-        Glm5NextConfig::from_checkpoint_dir(directory)
-            .map_err(|error| format!("{}: {error}", path.display()))
-    }
-
-    fn architecture(config: &Self::Config) -> &sparkflash_model::Architecture {
-        &config.architecture
-    }
-
-    fn window(config: &Self::Config) -> usize {
-        config.max_position_embeddings
-    }
-
-    fn descriptor(config: &Self::Config, context: usize) -> Result<ModelDescriptor, String> {
-        Ok(sparkflash_model_glm5_next::serve::descriptor_for(
-            config, context,
-        ))
-    }
-
-    fn codec(tokenizer: &Path, config: &Self::Config) -> Result<Arc<dyn PromptCodec>, String> {
-        Ok(Arc::new(
-            sparkflash_api::glm_codec::GlmCodec::from_path_with_architecture(
-                tokenizer,
-                &config.architecture,
-            )?,
-        ))
-    }
-
-    fn check_host(
-        options: &ServeOptions,
-        config: &Self::Config,
-        context: usize,
-        _profile: &ModelProfile,
-    ) -> Result<(), String> {
-        // The FP8 release is 82 GB a rank over four nodes. One rank holding all four shards is
-        // not the served shape, and the server says so before it tries a 328.3 GB upload.
-        if config.num_hidden_layers >= 45 {
-            return Err(format!(
-                "{} is the released 321B-parameter FP8 checkpoint (328.3 GB): one TP=1 rank cannot hold it. Serve the tiny fixture at TP=1 (--synthetic), or serve the release with the four-rank group: build with --features tp4-serve and pass --tp4-rank/--tp4-world-size/--tp4-peers with --checkpoint.",
-                sparkflash_model::descriptor::GLM53_FLASH_ID
-            ));
-        }
-        // Each worker opens its own window: at the 1M default that is 18.8 GiB of caches a
-        // session, so a worker count the node cannot hold is refused before the upload rather
-        // than at the first request.
-        //
-        // The admitted plan is the one the single-node rank sizes its session caches by:
-        // [Glm5NextDeviceBackend] opens TP=1 with the explicit F32 latent, and
-        // [single_rank_kv_plan] is the same choice. It is the shared plan's cache ledger, not
-        // every device allocation (its documented Qwen GDN/PLE exclusions do not apply here).
-        // The profile's `attention.latent_cache` belongs to the TP=4 arm; the single-node
-        // backend does not read it. The checkpoint-wide `fp8_block` flag must not choose here:
-        // it tiles the block-scaled projections, while `kv_b_proj.weight` is BF16 in the tensor
-        // plan, so deriving E4M3 from it under-admits the f32 latent by 18,240 bytes a token at
-        // the release geometry.
-        admit(
-            sparkflash_model_glm5_next::single_rank_kv_plan(config),
-            sparkflash_model_glm5_next::CONCURRENCY_KV_BUDGET_BYTES,
-            options,
-            context,
-        )
-    }
-
-    fn open_host(
-        directory: &Path,
-        config: Self::Config,
-        context: usize,
-        profile: &ModelProfile,
-        plan: Option<&EnginePlan>,
-    ) -> Result<Self::Backend, String> {
-        if let Some(plan) = plan {
-            check_backend_plan(plan, "glm5_next", config.num_hidden_layers)?;
-        }
-        let mut backend = match plan {
-            // The plan-aware open is the arm's EngineBuilder: its plan gate and the shared rank
-            // boot check run before the arm opens a device.
-            Some(plan) => {
-                let source = SafeTensorsSource::open(directory, &directory.join(INDEX_NAME))
-                    .map_err(|error| error.to_string())?;
-                <sparkflash_model_glm5_next::Glm5NextDeviceBackend as EngineBuilder>::open(
-                    plan, &source, context,
-                )
-                .map(|backend| backend.into_arm())
-                .map_err(|error| error.to_string())
-            }
-            None => {
-                let cuda = sparkflash_kernels::cuda_driver::Cuda::load()
-                    .map_err(|error| format!("CUDA: {error}"))?;
-                let cuda = Arc::new(sparkflash_model_glm5_next::device::CudaHandle::new(cuda));
-                sparkflash_model_glm5_next::Glm5NextDeviceBackend::open_single_rank(
-                    cuda, config, directory, context,
-                )
-                .map_err(|error| error.to_string())
-            }
-        }?;
-        apply_speculation(&mut backend, profile)?;
-        Ok(backend)
-    }
-
-    fn fuse(backend: &mut Self::Backend, concurrency: usize) -> Result<(), String> {
-        backend
-            .enable_fusion(concurrency)
-            .map_err(|error| error.to_string())
-    }
-}
-
-impl Release for sparkflash_model::Glm {
-    type Arm = GlmArm;
-    const ARM: &'static dyn sparkflash_model::Arm = &Self;
-    const NAME: &'static str = sparkflash_model_glm5_next::rank::ARM_NAME;
-    const FIXTURE: &'static str = "glm53";
-
-    fn tiny() -> Glm5NextConfig {
-        Glm5NextConfig::tiny()
-    }
-}
-
 /// Serves a resolved checkpoint of a pack's family under the checkpoint's own identity
 /// ([serve_arm_identity]).
 type ServeIdentity = fn(
@@ -604,7 +451,6 @@ static TYPED_PACKS: &[TypedPack] = &[
     TypedPack::of::<sparkflash_model::Qwen>(),
     TypedPack::of::<sparkflash_model::QwenFp8>(),
     TypedPack::of::<sparkflash_model::Qwen36>(),
-    TypedPack::of::<sparkflash_model::Glm>(),
 ];
 
 /// The typed pack a weights selector names, if this build carries its [Release].
@@ -746,7 +592,7 @@ impl Pack {
             {
                 return Vec::new();
             }
-            Some(pack) if pack.route == Route::Pack => {
+            Some(pack) if pack.route == Route::Pack || pack.route == Route::Base => {
                 sparkflash_ops::parts::serving_language(sparkflash_model::Target::Sm121)
             }
             Some(_) | None => sparkflash_ops::parts::serving(sparkflash_model::Target::Sm121),
@@ -765,6 +611,12 @@ impl Pack {
     /// Whether this pack is served by the V4.1 reference/TP4 engine.
     pub(super) const fn is_reference(self) -> bool {
         matches!(self.route, Route::Reference)
+    }
+
+    /// Whether this pack is another family served by that same engine from its own
+    /// description, with no arm crate and no typed pack of its own.
+    pub(super) const fn is_base(self) -> bool {
+        matches!(self.route, Route::Base)
     }
 
     /// Whether this pack is Inkling-2-Small, whose `--rank` device group is its own path.
@@ -858,6 +710,13 @@ impl Pack {
                     .expect("a typed pack is in TYPED_PACKS");
                 (pack.serve)(options)
             }
+            Route::Base => {
+                eprintln!(
+                    "sparkflash serve: {} is served by the base's engine from the checkpoint's own description: pass --checkpoint <dir> without --model",
+                    self.descriptor.id
+                );
+                return ExitCode::from(EXIT_REFUSED);
+            }
             Route::Dynamic => {
                 return super::dynamic::serve(options).unwrap_or_else(|message| {
                     eprintln!("sparkflash serve: {message}");
@@ -890,36 +749,6 @@ pub(super) use sparkflash_serve::tp4::checkpoint_directory;
 pub(super) fn read_config<R: Release>(directory: &Path) -> Result<ConfigOf<R>, String> {
     R::Arm::read_config(directory)
         .map_err(|error| format!("cannot read the {} configuration: {error}", R::NAME))
-}
-
-/// Turns the profile's speculation section into the GLM arm's drafter and depth.
-///
-/// The fields are the typed ones ([sparkflash_model::profile::SpeculationProfile]) and the
-/// environment names that set them are declared in [sparkflash_model::profile::ENV_OVERRIDES], so
-/// a switch here is a documented field rather than a new variable read at the point of use. The
-/// drafts and their depth rule are [sparkflash_model_glm5_next::glm_drafting]'s, which the
-/// four-rank group reads too.
-fn apply_speculation(
-    backend: &mut sparkflash_model_glm5_next::Glm5NextDeviceBackend,
-    profile: &ModelProfile,
-) -> Result<(), String> {
-    let spec = &profile.speculation;
-    if let Some(drafter) = spec.drafter.as_deref() {
-        backend
-            .load_block_drafter(Path::new(drafter))
-            .map_err(|error| format!("the DFlash 2 drafter {drafter}: {error}"))?;
-        eprintln!("sparkflash serve: GLM drafting with the DFlash 2 drafter {drafter}");
-    }
-    let (block, most) = backend
-        .drafting_limits()
-        .map_err(|error| error.to_string())?;
-    let Some(drafting) = sparkflash_model_glm5_next::glm_drafting(spec, block, most)? else {
-        return Ok(());
-    };
-    eprintln!("sparkflash serve: GLM speculating {}", drafting.label());
-    backend
-        .enable_speculation(drafting.drafts, Some(drafting.policy))
-        .map_err(|error| error.to_string())
 }
 
 /// The one KV admission rule every single-node arm runs before it uploads a weight.
@@ -1479,6 +1308,10 @@ mod tests {
     use super::*;
 
     /// The profile a release carries.
+    /// GLM's carried profile. The arm's [Release] impl is gone (it serves on the base), so the
+    /// tests that read its settings read the document the arm itself carries.
+    const GLM_PROFILE_TOML: &str = include_str!("../../../../models/profiles/glm53_flash.toml");
+
     fn toml<R: Release>() -> &'static str {
         R::ARM.profile_toml().expect("a release carries a profile")
     }
@@ -1555,7 +1388,7 @@ mod tests {
             ("deepseek_v41", DEEPSEEK_PROFILE_TOML),
             ("qwen4_exp", toml::<Qwen>()),
             ("qwen3_5_moe", toml::<Qwen36>()),
-            ("glm5_next", toml::<Glm>()),
+            ("glm5_next", GLM_PROFILE_TOML),
             ("dory", DORY_PROFILE_TOML),
             ("inkling2", sparkflash_model_inkling2::PROFILE_TOML),
         ] {
@@ -1573,7 +1406,7 @@ mod tests {
         for (name, toml) in [
             ("DeepSeek-V4.1-Flash", DEEPSEEK_PROFILE_TOML),
             ("Qwen3.8-Flash-Next", toml::<Qwen>()),
-            ("GLM-5.3-Flash", toml::<Glm>()),
+            ("GLM-5.3-Flash", GLM_PROFILE_TOML),
             ("Dory1.0-4B", DORY_PROFILE_TOML),
         ] {
             let profile = ModelProfile::from_toml(toml)
@@ -1624,21 +1457,33 @@ mod tests {
     fn glm_refuses_tensor_core_decode_where_its_profile_is_read() {
         // Version 3's token row is the tiled row GEMV, so the switch that would run the FP8 body
         // is refused with that row's reason.
-        let error = Glm::profile_from(|name| match name {
-            "SPARKFLASH_DECODE_MMA" => Some("on".to_owned()),
-            _ => None,
-        })
-        .expect_err("version 3 does not run the tile's few-row body");
+        let mut profile =
+            sparkflash_model::ModelProfile::from_toml(GLM_PROFILE_TOML).expect("the profile");
+        let error = profile
+            .apply_env(|name| match name {
+                "SPARKFLASH_DECODE_MMA" => Some("on".to_owned()),
+                _ => None,
+            })
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                sparkflash_model::arms::check_profile(&Glm, &profile)
+                    .map_err(|error| error.to_string())
+            })
+            .expect_err("version 3 does not run the tile's few-row body");
         assert!(error.contains("row GEMV"), "{error}");
         // The carried profile leaves the field unset, and the code default is the GEMV; =off is
         // the same route and is accepted.
-        let carried = Glm::profile_from(|_| None).expect("the carried GLM profile boots");
+        let carried = sparkflash_model::ModelProfile::from_toml(GLM_PROFILE_TOML)
+            .expect("the carried GLM profile boots");
         assert_eq!(carried.decode.tensor_cores, None);
-        Glm::profile_from(|name| match name {
+        let mut off = sparkflash_model::ModelProfile::from_toml(GLM_PROFILE_TOML)
+            .expect("the carried GLM profile");
+        off.apply_env(|name| match name {
             "SPARKFLASH_DECODE_MMA" => Some("off".to_owned()),
             _ => None,
         })
         .expect("off is the served route");
+        sparkflash_model::arms::check_profile(&Glm, &off).expect("off is the served route");
     }
 
     #[test]
@@ -1805,6 +1650,15 @@ mod tests {
                     );
                 }
                 Route::Reference => assert!(pack.is_reference(), "{}", arm.id()),
+                Route::Base => {
+                    assert!(pack.is_base(), "{}", arm.id());
+                    assert!(!pack.has_pack_arm(), "{}", arm.id());
+                    assert!(
+                        typed_pack(&pack.descriptor.weights_id).is_none(),
+                        "{} is on the base and has a typed pack",
+                        arm.id()
+                    );
+                }
                 Route::Dynamic => assert!(!pack.has_pack_arm(), "{}", arm.id()),
             }
         }
@@ -1858,65 +1712,6 @@ mod tests {
         // GLM's tiny fixture is not device-servable (its 32-wide hidden size is refused by the
         // mixer's 256-column threads); its group width is the world-2 plan above, and the
         // runtime's Limits are what `open_lanes` reads on the released checkpoint.
-    }
-
-    #[test]
-    fn the_glm_host_admits_the_latent_the_single_rank_allocates() {
-        // The fixture's checkpoint-wide FP8 tiling says nothing about `kv_b_proj.weight`, and
-        // the single-node rank allocates the f32 latent. One whole FP8 tile of latent keeps
-        // the E4M3 plan the old admission chose measurably smaller; the fixture's own 16-wide
-        // latent is below a tile and falls back to f32 in both plans.
-        let mut config = Glm5NextConfig::tiny();
-        config.kv_lora_rank = 128;
-        for layer in &mut config.architecture.layers {
-            if let sparkflash_model::architecture::AttentionKind::Mla { kv_lora_rank, .. } =
-                &mut layer.attention.kind
-            {
-                *kv_lora_rank = 128;
-            }
-        }
-        assert_eq!(config.fp8_block, Some(8));
-        let context = 10_000;
-        let budget = sparkflash_model::kv_budget_bytes(1);
-        let f32_plan = sparkflash_model_glm5_next::kv_plan_with_latent(&config, false);
-        let fp8_plan = sparkflash_model_glm5_next::kv_plan_with_latent(&config, true);
-        assert!(
-            f32_plan.concurrency_bytes(context, 64) > budget,
-            "the allocated f32 latent does not fit 1 GiB at 64 sessions"
-        );
-        assert!(
-            fp8_plan.concurrency_bytes(context, 64) <= budget,
-            "the old fp8_block-derived plan fit 1 GiB, the bug"
-        );
-        let options = |concurrency: &str| {
-            ServeOptions::parse(vec![
-                "--model".to_owned(),
-                Glm::model_id().to_owned(),
-                "--synthetic".to_owned(),
-                "--context".to_owned(),
-                context.to_string(),
-                "--concurrency".to_owned(),
-                concurrency.to_owned(),
-                "--kv-budget-gib".to_owned(),
-                "1".to_owned(),
-            ])
-            .expect("the GLM host options parse")
-        };
-        let profile = Glm::profile_from(|_| None).expect("the carried profile parses");
-        let over = options("64");
-        let error = GlmArm::check_host(&over, &config, context, &profile)
-            .expect_err("the f32 latent the rank allocates is over 1 GiB at 64 sessions");
-        assert!(error.contains("--concurrency"), "{error}");
-        // One fewer worker fits the same window and budget.
-        GlmArm::check_host(&options("63"), &config, context, &profile)
-            .expect("63 sessions fit the budget");
-        // The profile's choice belongs to the TP=4 arm: even an explicit Fp8 request is
-        // admitted against the single-node f32 latent and is still refused here.
-        let mut fp8_profile = profile.clone();
-        fp8_profile.attention.latent_cache = Some(sparkflash_model::profile::LatentCacheMode::Fp8);
-        let error = GlmArm::check_host(&over, &config, context, &fp8_profile)
-            .expect_err("the single-node arm ignores the profile's latent cache");
-        assert!(error.contains("--concurrency"), "{error}");
     }
 
     #[test]
@@ -2064,24 +1859,6 @@ mod tests {
             "the Qwen open did not reach the builder: {error}"
         );
 
-        let glm_directory = tempfile::tempdir().expect("a temporary GLM checkpoint");
-        let glm_config = fixture::<Glm>(glm_directory.path());
-        let glm_plan =
-            EnginePlan::for_architecture(glm_config.architecture.clone(), Target::Sm121, 2, 0)
-                .expect("the tiny GLM architecture plans at TP2");
-        let profile = Glm::profile_from(|_| None).expect("the GLM profile");
-        let error = <GlmArm as PackArm>::open_host(
-            glm_directory.path(),
-            glm_config,
-            glm_plan.architecture().max_position_embeddings,
-            &profile,
-            Some(&glm_plan),
-        )
-        .expect_err("the builder refuses a TP2 plan");
-        assert!(
-            error.contains("single-rank builder opens TP1/rank0") && error.contains("TP2/rank0"),
-            "the GLM open did not reach the builder: {error}"
-        );
     }
 
     /// The plan-aware Qwen open is the serve path's `--checkpoint` arm, not `--synthetic`: it
@@ -2123,47 +1900,6 @@ mod tests {
             Some(&plan),
         )
         .expect("the plan-aware Qwen open serves the fixture");
-        assert_eq!(backend.descriptor().context_tokens, context);
-        assert_eq!(backend.context_limit(), context);
-    }
-
-    /// The same regression on the GLM arm: its plan-aware open must carry the admitted window
-    /// into `open_single_rank_with_plan`, not reopen at the architecture's full window.
-    #[test]
-    fn the_plan_aware_glm_open_keeps_the_requested_context() {
-        if sparkflash_kernels::cuda_driver::Cuda::load().is_err()
-            || !sparkflash_model_glm5_next::cubin_available()
-        {
-            eprintln!("skipped: no GLM CUDA image");
-            return;
-        }
-        let directory = tempfile::tempdir().expect("a temporary GLM checkpoint");
-        let config = fixture::<Glm>(directory.path());
-        let window = <GlmArm as PackArm>::window(&config);
-        let context = window / 2;
-        assert!(context < window);
-        let options = ServeOptions::parse(vec![
-            "--model".to_owned(),
-            Glm::model_id().to_owned(),
-            "--checkpoint".to_owned(),
-            directory.path().to_string_lossy().into_owned(),
-            "--context".to_owned(),
-            context.to_string(),
-        ])
-        .expect("the GLM serve options parse");
-        let admitted = pack_context::<Glm>(&options, &config).expect("the context is admitted");
-        assert_eq!(admitted, context);
-        let plan = EnginePlan::for_architecture(config.architecture.clone(), Target::Sm121, 1, 0)
-            .expect("the tiny GLM architecture plans");
-        let profile = Glm::profile_from(|_| None).expect("the GLM profile");
-        let backend = <GlmArm as PackArm>::open_host(
-            directory.path(),
-            config.clone(),
-            admitted,
-            &profile,
-            Some(&plan),
-        )
-        .expect("the plan-aware GLM open serves the fixture");
         assert_eq!(backend.descriptor().context_tokens, context);
         assert_eq!(backend.context_limit(), context);
     }

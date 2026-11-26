@@ -7,16 +7,15 @@ use futures::StreamExt;
 use super::*;
 
 #[test]
-fn the_glm_and_qwen_packs_may_take_the_group_flags() {
-    for model in [
-        sparkflash_model_glm5_next::MODEL_ID,
-        sparkflash_model_qwen4_exp::MODEL_ID,
-    ] {
-        let options = ServeOptions::parse(tp4_args(&["--model", model]))
-            .expect("the pack takes the group flags");
-        assert_eq!(options.model.as_deref(), Some(model));
-        assert!(options.tp4.is_some());
-    }
+fn the_qwen_pack_may_take_the_group_flags() {
+    // GLM used to be in this loop. It serves on the base now, so its name resolves to the base's
+    // path: with a checkpoint it takes the group flags with no model set (serve.rs's parse test
+    // holds that), and without one it is refused by name.
+    let model = sparkflash_model_qwen4_exp::MODEL_ID;
+    let options =
+        ServeOptions::parse(tp4_args(&["--model", model])).expect("the pack takes the group flags");
+    assert_eq!(options.model.as_deref(), Some(model));
+    assert!(options.tp4.is_some());
 }
 
 #[test]
@@ -31,10 +30,7 @@ fn a_model_without_a_pack_takes_the_group_flags_to_the_dynamic_route() {
 
 #[test]
 fn a_group_refuses_the_host_drivers_knobs() {
-    for model in [
-        sparkflash_model_glm5_next::MODEL_ID,
-        sparkflash_model_qwen4_exp::MODEL_ID,
-    ] {
+    for model in [sparkflash_model_qwen4_exp::MODEL_ID] {
         for (extra, flags) in [
             (&["--concurrency", "2"][..], &["--concurrency"][..]),
             (
@@ -64,10 +60,8 @@ fn a_group_refuses_the_host_drivers_knobs() {
 
 #[test]
 fn a_group_steps_fused_lanes_unless_told_one_at_a_time() {
-    for model in [
-        sparkflash_model_glm5_next::MODEL_ID,
-        sparkflash_model_qwen4_exp::MODEL_ID,
-    ] {
+    let model = sparkflash_model_qwen4_exp::MODEL_ID;
+    {
         // No flags: the group's arm opens lanes, so it steps four of them.
         let options = ServeOptions::parse(tp4_args(&["--model", model])).expect("parses");
         assert!(options.fuse_batch, "{model}: the group fuses by default");
@@ -95,7 +89,7 @@ fn a_group_steps_fused_lanes_unless_told_one_at_a_time() {
 #[test]
 fn every_rank_of_a_group_derives_the_same_window() {
     use pack::{PackArm, QwenArm, Release};
-    use sparkflash_model::{Glm, Qwen};
+    use sparkflash_model::Qwen;
     let dir = tempfile::tempdir().expect("tempdir");
     let config = Qwen::tiny();
     QwenArm::write_fixture(dir.path(), &config).expect("fixture");
@@ -127,9 +121,9 @@ fn every_rank_of_a_group_derives_the_same_window() {
     let error = pack::pack_context::<Qwen>(&wide, &read).expect_err("past the window");
     assert!(error.contains("outside 1..="), "{error}");
     // A checkpoint without a config.json is refused rather than served from a carried release.
+    // (GLM's single-node arm had the same refusal; it serves on the base now, where the plan's
+    // own config check answers.)
     let empty = tempfile::tempdir().expect("tempdir");
-    let error = pack::read_config::<Glm>(empty.path()).expect_err("no config");
-    assert!(error.contains("has no config.json"), "{error}");
     let error = pack::read_config::<Qwen>(empty.path()).expect_err("no config");
     assert!(
         error.contains("cannot read the Qwen3.8-Flash-Next configuration"),
@@ -1163,7 +1157,7 @@ fn tp4_stats_keep_the_reference_shape_and_name_the_fabric() {
 
 #[test]
 fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
-    // Qwen and GLM stage no vision tower; DeepSeek's device arm runs the 14-patch one.
+    // Qwen stages no vision tower; DeepSeek's device arm runs the 14-patch one.
     let cubins = std::env::var_os(sparkflash_ops::parts::CUBIN_DIR_ENV);
     for (name, text) in [
         (
@@ -1172,10 +1166,8 @@ fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
                 "../../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"
             ),
         ),
-        (
-            "GLM",
-            include_str!("../../../../models/configs/glm53_flash.hf.json"),
-        ),
+        // GLM is not a pack any more: its checkpoint takes the base's path, whose gate is the
+        // plan check (`check_checkpoint_plan`), not the pack catalogue.
     ] {
         let dir = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(dir.path().join(CHECKPOINT_CONFIG_NAME), text).expect("the config");
@@ -1226,9 +1218,7 @@ fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
 
 #[test]
 fn glm_drafting_reads_the_carried_profile_and_refuses_a_count_it_cannot_draft() {
-    use pack::Release;
-    use sparkflash_model::Glm;
-    use sparkflash_model::profile::{DepthMode, SpeculationProfile};
+    use sparkflash_model::profile::{DepthMode, ModelProfile, SpeculationProfile};
     use sparkflash_model_glm5_next::glm_drafting;
     let drafts = |spec: &SpeculationProfile, block, most| {
         glm_drafting(spec, block, most).map(|drafting| {
@@ -1237,19 +1227,22 @@ fn glm_drafting_reads_the_carried_profile_and_refuses_a_count_it_cannot_draft() 
     };
     // The carried profile: the MTP layer's chain of three, adaptive as DeepSeek's is, and a block
     // drafter's whole block.
-    let carried = Glm::profile_from(|_| None)
+    const CARRIED: &str = include_str!("../../../../models/profiles/glm53_flash.toml");
+    let carried = ModelProfile::from_toml(CARRIED)
         .expect("the carried profile")
         .speculation;
     assert_eq!(drafts(&carried, false, 15), Ok(Some((3, true))));
     assert_eq!(drafts(&carried, true, 7), Ok(Some((7, true))));
     // The environment picks the chain and the rule.
-    let env = Glm::profile_from(|name| match name {
-        "SPARKFLASH_DRAFT_DRAFTS" => Some("2".to_owned()),
-        "SPARKFLASH_DRAFT_POLICY" => Some("fixed".to_owned()),
-        _ => None,
-    })
-    .expect("the profile under the environment")
-    .speculation;
+    let mut profile = ModelProfile::from_toml(CARRIED).expect("the carried profile");
+    profile
+        .apply_env(|name| match name {
+            "SPARKFLASH_DRAFT_DRAFTS" => Some("2".to_owned()),
+            "SPARKFLASH_DRAFT_POLICY" => Some("fixed".to_owned()),
+            _ => None,
+        })
+        .expect("the profile under the environment");
+    let env = profile.speculation;
     assert_eq!(env.depth_policy, Some(DepthMode::Fixed));
     assert_eq!(drafts(&env, false, 15), Ok(Some((2, false))));
     let spec = |enabled, drafts| SpeculationProfile {
