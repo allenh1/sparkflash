@@ -89,7 +89,7 @@ where marked. Additional/uncertain ones:
 | `fused.rs:185`, `:246`, `:259`, `:287`, `:311`, `:374`, `:398` | hold exactly; 7 required, 14 defaulted methods confirmed by reading the trait |
 | `fused.rs:35` "prompt chunks of two requests are not batched" | holds (line 35) |
 | `pack.rs:73`, `:121`, `:748` | hold exactly |
-| `serve.rs:4161` GLM context fallback | holds: `unwrap_or(sparkflash_model_glm5_next::DEFAULT_DEVICE_CONTEXT)` |
+| `serve.rs:4161` GLM context fallback | holds: `unwrap_or(the_deleted_glm_crate::DEFAULT_DEVICE_CONTEXT)` |
 | `web/config.rs:1773` GLM spec for any non-Inkling lane group | holds; `false` in that match arm means "not Inkling", so Dory/Qwen are also given `SPARKFLASH_GLM_SPEC` |
 | `dense/lib.rs:110` fixed 256-row chunk | holds (`CHUNK_ROWS = 256`) |
 | `dense/lib.rs:2661` "the walk already has this signature" | holds only in the loose sense: `fn walk(shared, b, segments: &mut [(&mut Sequence, &[u32])], policy: Option<WidePolicy>, trace)` is segments+policy, but it is a free function, not `&self`, and has no `Pass`/`Hidden`/`head` |
@@ -101,7 +101,7 @@ where marked. Additional/uncertain ones:
 | `tp.rs:60-75` `RowSums` refuses every wire but F32 | holds (refusal at 62-80) |
 | `one_stack.rs:130` 34,000 cap | holds; the test at 132 is the one that now fails |
 | `serve.rs:4658`, `glm_tp4.rs:394` `DeviceExchange` users | hold as construction sites; the type is the forward's, re-exported at `cli/src/lib.rs:52`; `recurrence.rs:278` uses `open_exchange_reduce` but not `DeviceExchange` |
-| `serve.rs:1202-1246` GLM resume, `device.rs:6319-6360` Qwen resume | hold as ranges; `begin_prompt` starts at `model-glm5-next/src/serve.rs:1192` and `model-qwen4-exp/src/device.rs:6306`, and both call `sparkflash_runtime::resume` with near-identical comments |
+| `serve.rs:1202-1246` GLM resume, `device.rs:6319-6360` Qwen resume | hold as ranges; `begin_prompt` starts at `the (deleted) GLM crate's src/serve.rs:1192` and `model-qwen4-exp/src/device.rs:6306`, and both call `sparkflash_runtime::resume` with near-identical comments |
 | `group.rs:592-700` Inkling's second single-lane group path | holds for `crates/sparkflash-model-inkling2/src/group.rs` (the `GroupSession` impl of `ModelSession` is 594-668). The bare filename is ambiguous with `crates/sparkflash-runtime/src/group.rs:473` (`GroupLanes`), which is a different object |
 | `batch.rs:886` `tick`, `:2035` `prefill_together`, `:1348` `adopt` | hold exactly |
 | `03-runtime.md:266` | holds at 266 (see measurement table for the misleading part) |
@@ -255,12 +255,12 @@ moves.
 
 | Phase | Smallest honest first commit | Main files | Can run beside | Collides with |
 |---|---|---|---|---|
-| 0 | Raise `one_stack` cap to the measured 35,657 and add the six missing crates to both CI files in the same commit, so the cap test at least does not fail on the first run; any other failure this exposes is the point of the phase | `ops/tests/one_stack.rs:130`, `.gitlab-ci.yml:194-216`, `.github/workflows/ci.yml:158-203` | 3a (ops only); 1 only until the ledger/refusal commits | 1 on `model-glm5-next/src/device.rs`, `model-inkling2/src/device.rs`, `runtime/src/fused.rs`; 2 on `cli/serve.rs` and `web/config.rs`; 5 on `numerics/registry.toml` and arm ledgers; 7 on the same arm files |
+| 0 | Raise `one_stack` cap to the measured 35,657 and add the six missing crates to both CI files in the same commit, so the cap test at least does not fail on the first run; any other failure this exposes is the point of the phase | `ops/tests/one_stack.rs:130`, `.gitlab-ci.yml:194-216`, `.github/workflows/ci.yml:158-203` | 3a (ops only); 1 only until the ledger/refusal commits | 1 on `the (deleted) GLM crate's src/device.rs`, `model-inkling2/src/device.rs`, `runtime/src/fused.rs`; 2 on `cli/serve.rs` and `web/config.rs`; 5 on `numerics/registry.toml` and arm ledgers; 7 on the same arm files |
 | 1 | Add `Walk`, `StateLayout`, `ChunkPolicy` and a CPU unit test in `sparkflash-runtime`; move no arm (no bits, no `FusedEngine` rewrite yet) | new `runtime/src/walk.rs`, `runtime/src/lib.rs`; then `fused.rs`, dense `lib.rs` | 0 (except ledger), 3a | 0 on `fused.rs`/arm ledgers; 4/5/7 on dense/GLM/Qwen/Inkling device files; 6 on `fused.rs` and the group engine |
 | 2 | Add the `ARMS` table and one read-only consumer (`sparkflash arms --list`) using it; do not rename settings yet | new `model/src/arms.rs`, `cli/src/models.rs` | 3a; 1 if no shared model file | 0 on `serve.rs`/`web/config.rs`; 6 on `serve.rs`; 8 on CLI |
 | 3a | Add `ComputeClass` + row band to `KernelSymbol`, a first `WAIVERS` table, and the const check over `CATALOGUE` with all current gaps waived | `ops/src/plan.rs:508`, `ops/src/parts.rs:398`, new `ops/src/waivers.rs` | 0, 1, 2 (ops-only) | none for 3a; 3b collides with 5 on GLM token bodies and 6 on `deepseek-forward`/catalogue |
 | 4 | Dense's step passes a decode policy (one call at `dense/lib.rs:2799`) plus the generated check; bits move, first dense reference | `model-dense/src/lib.rs:2774-2799`, `numerics/registry.toml` | 2, 3a, 5 (different families) | 1 on dense (must follow the dense move); 5 on dense if the shared token body is picked up first |
-| 5 | One arm: GLM token body through the shared typed kernel, its numerics entry and waiver deleted/added; then Inkling experts/head, then Dory | `model-glm5-next/src/device.rs`, `numerics/registry.toml`, `docs/numerics/glm53/*` | 4 (dense), 6 (different crates), other arms in 5 | 0 (ledger/refusal), 1 (device files), 7 (same call sites) |
+| 5 | One arm: GLM token body through the shared typed kernel, its numerics entry and waiver deleted/added; then Inkling experts/head, then Dory | `the (deleted) GLM crate's src/device.rs`, `numerics/registry.toml`, `docs/numerics/glm53/*` | 4 (dense), 6 (different crates), other arms in 5 | 0 (ledger/refusal), 1 (device files), 7 (same call sites) |
 | 6 | Move `Batch`, `serve_ticks` and `Ahead` into `sparkflash-runtime` behind `Walk`, re-exported from the forward crate, with no logic change; then tick trace | `deepseek-forward/src/tp4_forward/batch.rs:886`, `spec.rs`, runtime | 5 (different crates), 8 (docs) | 2 on `cli/serve.rs`; 3b and 7 on `deepseek-forward`; 1 on `fused.rs`/group engine |
 | 7 | One arm (dense) converts its call sites to `Mat<F>`/bound handles; add the string-lookup ban with that arm exempted | `model-dense/src/lib.rs`, then each arm | by arm, once that arm's phase 5 is done | 5 on every arm's device file; 6 on the forward; 4 on dense |
 | 8 | `sparkflash onboard <hf-id>` reading `ARMS` + `CATALOGUE`, printing parts/formats/fit; no enforcement yet | new `cli/src/onboard.rs`, `docs/adding-a-model.md` | 7 (docs/CLI) after 2 | 2 (CLI/ARMS), 0 (docs) |
@@ -303,7 +303,7 @@ phase 7 starts only after the corresponding phase 5 arm.
   count. The 57-62% above is my file-set approximation; a per-function classification was not
   attempted.
 * **"More than a third of GLM's `device.rs` is sequence, lane and prefill orchestration"**
-  was not measured; it needs a function-span classification of `model-glm5-next/src/device.rs`.
+  was not measured; it needs a function-span classification of `the (deleted) GLM crate's src/device.rs`.
 * The **survey's 9-match-site notion** may have counted a different enum or the `matches!` in
   `is_arm`; 8 is what stops compilation, 9 is what a match-site count including `is_arm`
   gives.

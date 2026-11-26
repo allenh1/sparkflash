@@ -61,10 +61,10 @@ about nine points and the -3% single-request guard by about six. The quality cos
 
 ## What changed
 
-- `crates/sparkflash-model-glm5-next/src/device.rs`: the code default for `decode.tensor_cores`
+- `the (deleted) GLM crate's src/device.rs`: the code default for `decode.tensor_cores`
   is off (`unwrap_or(false)`); the shipped `glm53_flash.toml` still leaves the field unset, so the
   served default is the tiled row GEMV.
-- `crates/sparkflash-model-glm5-next/src/lib.rs`: `TOKEN_DECODE` states the row GEMV, and the
+- `the (deleted) GLM crate's src/lib.rs`: `TOKEN_DECODE` states the row GEMV, and the
   serving profile check refuses `decode.tensor_cores = true` with that reason. The ledger row and
   the check are the same constant, as before.
 - The FP8 few-row body is still in the catalogue and on the device path; a build that wants to
