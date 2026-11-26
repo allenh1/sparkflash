@@ -3131,11 +3131,15 @@ pub const CUBIN_DIR_ENV: &str = "SPARKFLASH_CUBINS";
 /// * an embedded image answers for itself;
 /// * [Image::Deepseek] is the shared PTX/cubin set loaded at run time, so it is loadable only
 ///   when the cubin directory is configured;
+/// * [Image::GlmVision] is built as its own cubin by the same run-time directory (`glm_vision_sm121`
+///   is staged beside `opt_vision_sm121`), so it follows the same rule;
 /// * [Image::Rocenante] compiles its own image at run time, so it is loadable whenever the
 ///   collective is built.
 #[must_use]
 pub fn image_loadable(image: Image, cubin_dir: bool) -> bool {
-    image.available() || (image == Image::Deepseek && cubin_dir) || image == Image::Rocenante
+    image.available()
+        || (matches!(image, Image::Deepseek | Image::GlmVision) && cubin_dir)
+        || image == Image::Rocenante
 }
 
 /// The parts the catalogue can load for target, using lookup for the environment.

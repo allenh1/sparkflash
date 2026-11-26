@@ -1302,6 +1302,31 @@ fn the_glm_tower_resolves_to_glm_bodies() {
     );
 }
 
+/// A run-time cubin directory makes the GLM tower's image loadable, the same way it does
+/// DeepSeek's: both are staged as cubins rather than embedded, and the boot check must not refuse
+/// the released GLM checkpoint for a tower this build can in fact load.
+#[test]
+fn the_glm_tower_image_is_loadable_with_a_cubin_directory() {
+    use sparkflash_ops::parts::{image_loadable, loadable};
+    assert!(!image_loadable(Image::GlmVision, false));
+    assert!(image_loadable(Image::GlmVision, true));
+    let parts = loadable(
+        Target::Sm121,
+        |name| (name == sparkflash_ops::parts::CUBIN_DIR_ENV).then(|| "/nonexistent".to_owned()),
+    );
+    for part in [
+        Part::VisionPatchEmbed,
+        Part::VisionPosition,
+        Part::VisionNorm,
+        Part::VisionAttention,
+        Part::VisionMlp,
+        Part::VisionDownsample,
+        Part::VisionMerger,
+    ] {
+        assert!(parts.contains(part), "{part} is not loadable with a cubin dir");
+    }
+}
+
 /// The 16-patch kernel exists: `opt_vision_sm121.cu` exports `opt_vision_patchify_16` and
 /// the generated DeepSeek rule claims both compiled patch sides (D.2). Qwen's release still asks
 /// for a 1,152-wide tower, which the shared image does not compile, so it is refused by width even
