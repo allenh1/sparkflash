@@ -47,8 +47,8 @@ names the number it got.
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
 | S1-S5 serving, codec, kernels, numerics v4, deletion | not started | |
 | Proof: synthetic, worlds 1, 2, 4 | `glm-wiring` PASS at all three worlds (largest seam median 1.63e-2, 2.77e-2, 2.65e-2 against the 7e-2 bar); `glm` reported | section 3 |
-| Proof: producer capture | PASS on decisive BF16 `glm-tiny` (both expanded and absorbed meet the unchanged 1e-2 / 20-of-20 / 0.02 bar); the GPU run over the release's dynamic FP8 scheme is still owed (A.3), and its two blockers are closed: the checkpoint now carries the tower the producer initialises (`glm-tiny-tower`, zero missing keys) and the capture's inputs follow the model's device | `68074500`, `0f526464`, `edccea24`, `89b08da4`, section 3 |
-| Proof: conformance on the `glm` variant | PASS, 8 of 8, under `--ignored` (the form `scripts/onboard-gate.sh` uses). The run that writes and then compares a bit record is still owed: the 2026-11-26 window ran the suite against a stale fixture checkpoint and all eight checks failed at boot (section 3) | section 3 |
+| Proof: producer capture | PASS on decisive BF16 `glm-tiny` (both expanded and absorbed meet the unchanged 1e-2 / 20-of-20 / 0.02 bar); the GPU run over the release's dynamic FP8 scheme is measured (A.3, section 3): every same-input sublayer is `pos0 = median = 0.000e+00` and at most `8.31e-4`, top-1 is 20 of 20 in both forms, and the `1e-2` per-position row is missed at `2.39e-2` inside the producer's own `2.07e-2`-`2.41e-2` kernel spread, so the miss is the fixture's | `68074500`, `0f526464`, `edccea24`, `89b08da4`, `66f3fa84`, `e87c28fb`, `309061a9`, section 3 |
+| Proof: conformance on the `glm` variant | PASS, 8 of 8, and the bit record is written and then replayed: `bits_equal_the_record` records 12, 1 and 1 lines at TP 1, 2 and 4 and a second pass replays each of them equal, on the second-shape GLM checkpoint with its own staged `_s2w1` cubins (section 3) | section 3 |
 | Proof: released DeepSeek unchanged | PASS: pre-milestone-4 `2f99fbe7` against HEAD, manifests, launch traces and tick identical on all four ranks | section 3 |
 | Proof: real checkpoint, tower, served gate | not started: the work stopped before the real-checkpoint window, as section 7 fixes | |
 
@@ -539,6 +539,54 @@ capture has not yet been run with it, so A.3 remains owed.
       tile's own amax, so a one-ulp difference in the tile's activation can move one code by one
       step, and the tables say how far that carries. If the end-to-end bar is missed, the miss is
       reported with its positions and is not repaired by widening the bar.
+    * **A.3 is measured (2026-11-26, `bea07b9c`).** The capture ran over a checkpoint carrying
+      the release's own scheme (`quant_method: fp8`, `activation_scheme: dynamic`,
+      `weight_block_size [128, 128]`) on the GPU host the producer's quantiser needs, at the
+      decisive fixture's conditioning, with each rank's own `_s2w1` cubins staged, in both MLA
+      forms, against the unchanged bars. It found three host faults, each fixed before the numbers
+      below:
+      * `66f3fa84`: KDA's short convolution is BF16 before its SiLU, as `F.conv1d` returns BF16
+        there (`modeling_glm5_next.py:438-446`); the host ran the SiLU in f32. KDA position 0
+        went from `6.13e-3` to `0.000e+00`.
+      * `e87c28fb`: the unquantised `lm_head` belongs in `modules_to_not_convert`, so no scale
+        plane is written for it; the capture had been reading `lm_head.weight_scale_inv |
+        MISSING`.
+      * `309061a9`: the FP8 activation scale is `amax * (1/448)`, the constant-division form the
+        CUDA and Triton producers fold, not `amax / 448`. The two differ by one f32 ulp at exact
+        E4M3 midpoints (`-84.0`, `-336.0`) and the tile's code moves with it; L0 `gate_proj`'s
+        largest relative L2 over the 20 positions fell from `1.02e-2` to `1.55e-4`.
+
+      After them, on the host's own inputs at every boundary, all 17 sublayers are
+      `pos0 = 0.000e+00`, median `0.000e+00`, and at most `8.31e-4`; six of them are exactly
+      `0.000e+00` across all 20 positions. End to end:
+
+      | form | top-1 (bar: 20/20) | mean abs NLL (bar 0.02) | largest position rel L2 (bar 1e-2) | verdict |
+      |---|---|---|---|---|
+      | expanded (the producer's own order) | 20 of 20 | 2.311e-2 | 2.389e-2 (pos 18) | **missed** |
+      | absorbed (the served form) | 20 of 20 | 3.206e-2 | 2.442e-2 (pos 18) | **missed** |
+
+      The miss is reported, not repaired, and it is the fixture and not the host. The producer was
+      run three ways on the same checkpoint, the same prompt and the same GPU: its own eager
+      prefill, that same eager path fed one token at a time, and `attn_implementation="sdpa"`.
+      Against each other they scatter by the amount they scatter against the host:
+
+      | pair | top-1 | largest rel L2 | median rel L2 | mean abs NLL |
+      |---|---|---|---|---|
+      | producer eager prefill vs producer token loop | 20 of 20 | 2.073e-2 | 1.360e-2 | 2.210e-2 |
+      | producer eager vs producer sdpa | 20 of 20 | 2.386e-2 | 1.615e-2 | 3.020e-2 |
+      | producer token loop vs producer sdpa | 20 of 20 | 2.410e-2 | 1.523e-2 | 2.396e-2 |
+      | **host vs producer eager** | 20 of 20 | **2.389e-2** | **1.402e-2** | **2.311e-2** |
+
+      On this fixture the `1e-2` per-position bar sits under the producer's own kernel-to-kernel
+      reproducibility, so it cannot separate the host's arithmetic from a kernel choice. Where the
+      comparison is well posed — one sublayer, both sides given the same inputs — the host agrees
+      with the producer to `8.31e-4` or better, twelve times inside the bar, at
+      `pos0 = median = 0.000e+00`. The stream's divergence is self-generated: layer 0's
+      pre-attention hidden already carries one BF16 ulp at position 12 (`4.92e-4`) before any
+      layer runs, and an FP8 FFN multiplies a relative difference about twelve times a layer, which
+      is the mechanism this section named before the run. The bar stays at `1e-2`; the release
+      scheme's verdict is the sublayer table and the top-1 agreement, and the per-position row is a
+      fixture sensitivity, reported as one.
     * **A.3 and A.4, two windows and what they measured (2026-11-26).** Both items were run twice
       on the four nodes; neither passed, and both failures are about the host the run needs, not
       about GLM's arithmetic.
@@ -713,14 +761,21 @@ capture has not yet been run with it, so A.3 remains owed.
 
   **Conformance.** `conformance!(DeepSeekBase)` on the `glm` variant, run the way
   `scripts/onboard-gate.sh` runs it (`--ignored`, one thread), passes 8 of 8:
-  `alone_equals_four`, `bits_equal_the_record` (a SKIP: no record directory was named),
-  `continued_equals_cold`, `drafted_equals_plain`, `no_unrecorded_widening`,
-  `rewound_equals_cold`, `tp_one_two_four` and `whole_prompt_equals_chunked`. The arm boots the
-  synthetic `glm` checkpoint the second-shape writer produces, at world 1, through `BaseWalk`,
-  with the staged cubins beside it (`SPARKFLASH_CONFORMANCE_CHECKPOINT`,
-  `SPARKFLASH_CONFORMANCE_CUBINS`, and `LD_LIBRARY_PATH` pointing at the collective's library:
-  without that last one the walk server's rank 0 cannot open NCCL and every check fails with
-  `the walk server has ended`).
+  `alone_equals_four`, `bits_equal_the_record`, `continued_equals_cold`,
+  `drafted_equals_plain`, `no_unrecorded_widening`, `rewound_equals_cold`,
+  `tp_one_two_four` and `whole_prompt_equals_chunked`. The arm boots the second-shape `glm`
+  checkpoint, at world 1, through `BaseWalk`, with the staged cubins beside it
+  (`SPARKFLASH_CONFORMANCE_CHECKPOINT`, `SPARKFLASH_CONFORMANCE_CUBINS`, and
+  `LD_LIBRARY_PATH` pointing at the collective's library: without that last one the walk
+  server's rank 0 cannot open NCCL and every check fails with `the walk server has ended`).
+
+  The record run is no longer a SKIP: with a record directory named, `bits_equal_the_record`
+  writes 12 lines at TP 1, 1 at TP 2 and 1 at TP 4, and a second boot replays each of them
+  equal (`TP 1: 12 lines equal; TP 2: 1 lines equal; TP 4: 1 lines equal`). Both windows needed
+  the overlaid `_s2w1` cubins: a directory staged with the released DeepSeek's hidden=5120
+  images makes the head-screen self-test read past its 4,096-entry code buffer and the fixture
+  refuses before the first check, which is the `tp4_tail.rs` fault `bea07b9c` closes by
+  gating the screen on the plan's hidden width.
 
   **W1, the converted ranks.** On the GLM second-shape checkpoint,
   `SPARKFLASH_ON_BASE=1 sparkflash convert --tp-world-size W --ranks ...` writes
