@@ -771,10 +771,69 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_patchify_glm"
-cubin = "opt_vision_sm121"
+cubin = "glm_vision_sm121"
 family = "vision"
 format = "bf16"
 catalogue = "glm-vision-patch-embed"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 4096
+out_hidden = 4096
+experts = 384
+top_k = 6
+
+# The shared entries GLM's tower also runs, exported from its own cubin so one image carries the
+# whole tower: the second-shape rule the build script states (a second shape exports the released
+# symbols from its own cubin on purpose). No catalogue key: the shapes are the shared rows'.
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_gemm"
+cubin = "glm_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 4096
+out_hidden = 4096
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_rope"
+cubin = "glm_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 4096
+out_hidden = 4096
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_attn"
+cubin = "glm_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 4096
+out_hidden = 4096
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_rmsnorm_eps"
+cubin = "glm_vision_sm121"
+family = "vision"
+format = "bf16"
 hidden = 1024
 heads = 16
 patch = 14
@@ -788,7 +847,7 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_merge_2x2"
-cubin = "opt_vision_sm121"
+cubin = "glm_vision_sm121"
 family = "vision"
 format = "bf16"
 catalogue = "glm-vision-downsample"
@@ -805,7 +864,7 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_head_rmsnorm"
-cubin = "opt_vision_sm121"
+cubin = "glm_vision_sm121"
 family = "vision"
 format = "bf16"
 catalogue = "glm-vision-qk-norm"
@@ -822,7 +881,7 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_swiglu_clamped"
-cubin = "opt_vision_sm121"
+cubin = "glm_vision_sm121"
 family = "vision"
 format = "bf16"
 catalogue = "glm-vision-mlp-clamped"
