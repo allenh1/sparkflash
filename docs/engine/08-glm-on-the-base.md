@@ -975,6 +975,33 @@ capture has not yet been run with it, so A.3 remains owed.
   video chats answer on the served model, and the scan's vision rows for GLM are resolved. This
   is also half of what holds the gate of plan 05 step 1c.
 
+* **What the tree already carries, read before any I work starts (2026-11-26).** The tower's
+  *shape* side is not the work: `sparkflash_model::VisionGeometry` already parses GLM's
+  `vision_config` (depth 24, hidden 1,024, intermediate 4,096, heads 16, patch 14, temporal 2,
+  spatial merge 2, out 4,096, projection intermediate 10,240, `swiglu_limit` 10, `rms_norm_eps`
+  1e-5) and `vision_geometry.rs` keeps a `glm()` fixture beside `qwen()`; `sparkflash-ops`'s
+  `tower.rs` builds the tower's whole tensor list from that geometry and also keeps a `glm()`
+  fixture; `sparkflash-model/src/stack.rs` builds the vision stack's part instances from it. What
+  is DeepSeek-shaped, and therefore the work, is the front end and the token splice:
+  * `sparkflash_vision::Geometry` has one constant, `V41` (patch 14, downsample 3, 1,024 tokens,
+    `min_pixels` 295,936), and no temporal frame. GLM's is patch 14, merge 2, 16 to 8,000 tokens
+    and two frames a patch, so a cell is 28 pixels and a token is `2 * 28 * 28 = 1,568` pixels.
+  * `span::IMAGE_TOKEN_ID` is the constant `129_264` and `span::expand` reads it. GLM's ids are
+    in its config, not in ours: `image_token_id` 154,854, `video_token_id` 154,855,
+    `image_start_token_id` 154,830, `image_end_token_id` 154,831, `video_start_token_id`
+    154,832, `video_end_token_id` 154,833. So `expand` takes the placeholder as an argument, the
+    way Inkling's own splice already does.
+  * `Glm5NextImageProcessor` (`image_processing_glm5_next.py:59-120`) plans in **tokens**, not
+    pixels: `smart_resize(num_frames, height, width, temporal_factor=2, factor=28,
+    min_pixels=min_image_tokens, max_pixels=max_image_tokens)` multiplies both budgets by
+    `pixels_per_token`, binary-searches the largest aspect-preserving `ceil`-to-28 canvas inside
+    the budget, and raises the canvas only when the image is under `min_image_tokens`. It then
+    resizes BICUBIC to the content box and **zero-pads** (`fill=0`, line 183), where DeepSeek pads
+    127 grey. The video path is the same resize with `num_frames` and `max_image_tokens` 240,000
+    at 2 fps.
+  * The preprocessing constants are ImageNet's mean and std (`OPENAI_CLIP_MEAN`/`STD`), a
+    `1/255` rescale, `do_convert_rgb`, and BICUBIC.
+
 ### W. Weights
 
 * **W1. GLM's ranks in the base's converted format**, computed from the description (plan 05
