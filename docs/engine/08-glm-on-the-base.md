@@ -1148,6 +1148,14 @@ capture has not yet been run with it, so A.3 remains owed.
     interleaved one, and it is applied **after q/k RMSNorm per head** (`head_dim` 64, eps 1e-5),
     which is the part both existing bases declare off.
 
+  **First entry landed (2026-11-26):** `opt_vision_rmsnorm_eps` — the shared norm body with the
+  epsilon as a launch argument, added *beside* the released entry rather than changing its
+  signature, so a binary and a cubin built before this change stay a matched pair and DeepSeek's
+  own call keeps the 1e-6 the body had. It compiles under the node's nvcc
+  (`-arch=sm_121a -cubin`, 18,200 bytes, both symbols present), its instance row names the width
+  and not the epsilon (an epsilon is not a shape the kernel fixes), and its catalogue key
+  `deepseek-vision-norm-eps` is registered in the ops generator's field list.
+
   So I1 is a kernel port of roughly four to six entries, and it needs a window to build and to
   check against the reference. That is the critical path: **C, the served gate and the end battery
   all sit behind it.**
