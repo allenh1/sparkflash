@@ -555,7 +555,10 @@ fn the_ops_crate_is_a_workspace_member() {
 /// Milestone 3 (2026-11-25) left 35,939 measured, formatted, with the DeepSeek base's conformance
 /// fixture beside the serving chain it boots (`serve/device.rs`) reading the architecture's one
 /// first-MoE lookup, so the gate is one above it.
-const CLI_SOURCE_LINE_LIMIT: usize = 35_940;
+/// Milestone 4 (2026-11-26) took 1,220 lines out with GLM's move onto the base: `glm_tp4.rs`
+/// (782), the GLM pack arm and its tests (352), and the two GLM rank openers (63). The tree
+/// measured 34,719 after the crate was deleted, so the gate is one above that.
+const CLI_SOURCE_LINE_LIMIT: usize = 34_720;
 
 #[test]
 fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
