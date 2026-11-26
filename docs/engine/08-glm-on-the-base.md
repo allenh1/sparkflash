@@ -19,7 +19,7 @@ describe what it was.
 
 Line numbers are the tree's at `m3/finish` `bdeb563a`.
 
-## Progress (2026-11-26, `dcc4f57d`)
+## Progress (2026-11-26, `11cf56b0`)
 
 Items 1 to 9 of section 5 are in the tree and measured on four nodes: GLM's text stack runs on
 the base from its description, `glm-wiring` passes at worlds 1, 2 and 4 (section 3),
