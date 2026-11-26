@@ -2341,6 +2341,55 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         true,
     ),
+    // GLM's tower, from its own image: the four bodies only it carries and the shared ones its
+    // tower also runs, all exported from `glm_vision_sm121`. Not canonical: a canonical body is
+    // the one a family with no entry of its own falls back to, and GLM's tower must never be
+    // handed DeepSeek's.
+    sm121(
+        Part::VisionPatchEmbed,
+        Image::GlmVision,
+        &[sym("opt_vision_patchify_glm", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionPosition,
+        Image::GlmVision,
+        &[sym("opt_vision_rope", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionNorm,
+        Image::GlmVision,
+        &[sym("opt_vision_rmsnorm_eps", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionAttention,
+        Image::GlmVision,
+        &[sym("opt_vision_attn", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMlp,
+        Image::GlmVision,
+        &[
+            sym("opt_vision_gemm", &[Precision::Bf16]),
+            sym("opt_vision_swiglu_clamped", &[Precision::Bf16]),
+        ],
+        false,
+    ),
+    sm121(
+        Part::VisionDownsample,
+        Image::GlmVision,
+        &[sym("opt_vision_merge_2x2", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMerger,
+        Image::GlmVision,
+        &[sym("opt_vision_gemm", &[Precision::Bf16])],
+        false,
+    ),
     sm121(
         Part::VisionPosition,
         Image::Deepseek,

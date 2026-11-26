@@ -1154,6 +1154,22 @@ capture has not yet been run with it, so A.3 remains owed.
   script's own rule that "a second shape exports the released symbols from its own cubin on
   purpose". Compiled as the instance list states, it is 272,864 bytes with seven symbols.
 
+  **The image and its catalogue rows (2026-11-26).** `Image::GlmVision` exists: its own cubin
+  `glm_vision_sm121`, its own symbol list, its own build export, seven catalogue entries (one a
+  part) and seven shape rows carrying GLM's numbers, plus the resolver's family guard so no other
+  plan is handed GLM's bodies. The first three parts resolve end to end — **patch embed, position
+  and norm** — which is what proves the wiring: the patch embed lands on
+  `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
+  `opt_vision_rmsnorm_eps`.
+
+  **VisionAttention does not resolve yet, and it is a semantics question before it is code.** The
+  plan's requirement carries `qk_norm: Some(true)` — GLM's description states it — while the
+  attention body is the shared bidirectional one, which does not normalise. My design runs the q/k
+  norm as the separate `VisionNorm` part before attention (that is what
+  `opt_vision_head_rmsnorm` is for), so the body is right for the plan only if the constraint says
+  so. Claiming `qk_norm(true)` on a body that leaves the normalisation to its caller is the
+  decision to make explicitly, not by widening the constraint until the test passes.
+
   **The eps-norm defect is fixed and checked three ways (2026-11-26).** `opt_vision_rmsnorm_eps`
   used to live inside the block gated on `SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN`, so a build
   from the instance list alone never compiled it — my earlier check passed only because it defined
