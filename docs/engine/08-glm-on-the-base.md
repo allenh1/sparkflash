@@ -41,7 +41,7 @@ names the number it got.
 | M1 mHC | landed | `cca81db7`, `9e079a17` |
 | M2-M4 dense, router, routed experts | landed on the stated FFN | `87190912`, `070d13b5`, `1cabde0b` |
 | M5 embedding and head | landed on the stated walk | `stated.rs` |
-| M6 the sum on the BF16 wire | in part: the host check against the f32 sum rounded once passes; the live RDMA exchange is not proved for GLM (the launcher pins the reduce to NCCL whenever a cubin directory is staged) | `fb0ee21d`, section 3 |
+| M6 the sum on the BF16 wire | in part: the host check against the f32 sum rounded once passes, and the GLM group opens the live exchange over four ranks (log in section 3); the compared `SPARKFLASH_EXCHANGE=rdma` / `=nccl` run is what is missing | `fb0ee21d`, section 3 |
 | D1-D3 drafting | landed: the MTP layer is the draft stack, DFlash 2 attaches, the draft head is E4M3, and `drafted = plain` passes on the synthetic | `8fba8f8e`, `2957348b` |
 | I1-I3 vision tower | not started | |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
@@ -875,11 +875,17 @@ capture has not yet been run with it, so A.3 remains owed.
   not resolve from any of the four hosts; rank 0 runs locally through `SPARK_LOCAL_RANKS=0` and
   every ssh goes to node1, node2 or node3 by its own name.
 
-  **Still open.** The live RDMA exchange is not proved for GLM: `scripts/serve-four-node.sh`
-  pins `SPARK_COMM_REDUCE=nccl` whenever a cubin directory is staged, and the device arm always
-  stages one, so the GLM group ran `requested="nccl" path=nccl` with no RoCE call. Proving it
-  needs a packed-arm launch with no cubin directory, which is the branch the launcher already
-  carries for a model that brings its own kernels. The host side of M6 is proved.
+  **The live exchange, and what is still open.** Section 3 quotes the 04:10 log showing the
+  group opening the exchange over four ranks even though `requested="nccl" path=nccl`: a TP
+  group opens it by default, and `SPARKFLASH_EXCHANGE` decides only whether it *replaces* the
+  NCCL group (`sparkflash-kernels/src/write_exchange.rs`: "a group opens the exchange by default
+  without being told twice"). So the earlier premise here - that the GLM group ran with no RoCE
+  call - is wrong, and the host side of M6 is not the only half that is proved.
+
+  What is still missing is the **compared** run, not a reachable one: `scripts/serve-four-node.sh`
+  forwards `SPARKFLASH_EXCHANGE` (line 229), so one window launches with `=rdma` and again with
+  `=nccl` on the same prompt and compares the ids. The launcher pinning `SPARK_COMM_REDUCE=nccl`
+  never stood in the way of that, because the two switches are different channels.
 
 ## 4. The work
 
