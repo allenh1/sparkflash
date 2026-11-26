@@ -169,6 +169,83 @@ pub mod glm {
     pub const MAX_VIDEO_TOKENS: usize = 240_000;
     /// Pixels per side of one LLM token: `patch * merge`.
     pub const CELL: usize = PATCH * MERGE;
+    /// Image channels a patch carries (`in_channels`).
+    pub const CHANNEL: usize = 3;
+    /// The normalisation the processor applies after its `1/255` rescale
+    /// (`OPENAI_CLIP_MEAN` and `OPENAI_CLIP_STD`, per channel).
+    pub const MEAN: [f32; CHANNEL] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
+    /// The per-channel spread of the same normalisation.
+    pub const STD: [f32; CHANNEL] = [0.268_629_54, 0.261_302_58, 0.275_777_11];
+    /// Values in one patch: channel, frame, patch row, patch column.
+    pub const PATCH_DIM: usize = CHANNEL * TEMPORAL * PATCH * PATCH;
+
+    /// One 8-bit channel value after the processor's rescale and normalisation.
+    #[must_use]
+    pub fn normalise(value: u8, channel: usize) -> f32 {
+        (f32::from(value) / 255.0 - MEAN[channel]) / STD[channel]
+    }
+
+    /// One image's patches in the flat layout the tower reads: `grid_h * grid_w` rows of
+    /// [`PATCH_DIM`] values.
+    ///
+    /// `Glm5NextImageProcessor.patchify` (`image_processing_glm5_next.py:185-215`) without torch.
+    /// The canvas is cut into `grid_h x grid_w` patches, each merge block's `merge x merge`
+    /// patches become consecutive tokens, and a token's values are ordered channel, frame, patch
+    /// row, patch column. The reference's `unsqueeze(6).expand(...)` repeats one frame across the
+    /// temporal axis, so an image's token carries the same frame in both slots; a video's
+    /// tokens carry two different frames, which is a separate entry point when the vision work
+    /// reaches video.
+    ///
+    /// `canvas` is [`CHANNEL`] row-major planes of `height x width` normalised pixels.
+    ///
+    /// # Panics
+    /// When `canvas` is shorter than `CHANNEL * height * width`. A caller that planned the canvas
+    /// with [`smart_resize`] has the planes it asked for.
+    #[must_use]
+    pub fn patchify(canvas: &[f32], height: usize, width: usize) -> Vec<f32> {
+        assert!(
+            canvas.len() >= CHANNEL * height * width,
+            "patchify: {} values for a {height}x{width} canvas of {CHANNEL} planes",
+            canvas.len()
+        );
+        let grid_h = height / PATCH;
+        let grid_w = width / PATCH;
+        let (blocks_h, blocks_w) = (grid_h / MERGE, grid_w / MERGE);
+        let mut tokens = vec![0.0f32; grid_h * grid_w * PATCH_DIM];
+        for block_h in 0..blocks_h {
+            for block_w in 0..blocks_w {
+                for merge_h in 0..MERGE {
+                    for merge_w in 0..MERGE {
+                        let patch_h = block_h * MERGE + merge_h;
+                        let patch_w = block_w * MERGE + merge_w;
+                        // The reference's `permute(0, 2, 5, 3, 6, 1, 4, 7)` puts the block
+                        // column outside the merge row, so a merge block's tokens are not
+                        // consecutive in the token axis: the block index varies slowest, then
+                        // the merge row, then the merge column.
+                        let token = ((block_h * blocks_w + block_w) * MERGE + merge_h) * MERGE
+                            + merge_w;
+                        let mut at = token * PATCH_DIM;
+                        for channel in 0..CHANNEL {
+                            let plane = channel * height * width;
+                            // One frame, repeated across the temporal axis as the reference's
+                            // expand does.
+                            for _frame in 0..TEMPORAL {
+                                for row in 0..PATCH {
+                                    let y = patch_h * PATCH + row;
+                                    for column in 0..PATCH {
+                                        let x = patch_w * PATCH + column;
+                                        tokens[at] = canvas[plane + y * width + x];
+                                        at += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tokens
+    }
 
     /// Python's `round`: half to even, which `f64::round` is not.
     fn python_round(value: f64) -> f64 {
@@ -435,6 +512,83 @@ mod glm_plan_tests {
         }
     }
 
+
+    /// The first and last value of each of a 4x4-patch canvas's 16 tokens, from the reference
+    /// `patchify` run under torch 2.9.0 on `arange(3*56*56)/1000` reshaped to (1, 3, 56, 56).
+    const FIRST: [f32; 16] = [
+        0.0, 0.014, 0.784, 0.798, 0.028, 0.042, 0.812, 0.826, 1.568, 1.582, 2.352, 2.366, 1.596,
+        1.61, 2.38, 2.394,
+    ];
+    const LAST: [f32; 16] = [
+        7.013, 7.027, 7.797, 7.811, 7.041, 7.055, 7.825, 7.839, 8.581, 8.595, 9.365, 9.379, 8.609,
+        8.623, 9.393, 9.407,
+    ];
+
+    #[test]
+    fn patchify_matches_the_processor() {
+        let (height, width) = (56usize, 56usize);
+        let canvas: Vec<f32> = (0..glm::CHANNEL * height * width)
+            .map(|index| index as f32 / 1000.0)
+            .collect();
+        let tokens = glm::patchify(&canvas, height, width);
+        assert_eq!(tokens.len(), 16 * glm::PATCH_DIM);
+        assert_eq!(glm::PATCH_DIM, 1176);
+        for token in 0..16 {
+            let row = &tokens[token * glm::PATCH_DIM..(token + 1) * glm::PATCH_DIM];
+            assert!(
+                (row[0] - FIRST[token]).abs() < 1e-6,
+                "token {token} first {} != {}",
+                row[0],
+                FIRST[token]
+            );
+            assert!(
+                (row[glm::PATCH_DIM - 1] - LAST[token]).abs() < 1e-6,
+                "token {token} last {} != {}",
+                row[glm::PATCH_DIM - 1],
+                LAST[token]
+            );
+        }
+    }
+
+    /// A token's two temporal slots carry the same frame (the reference's `expand`), and the
+    /// token's 1,176 values are the patch's 196 pixels, three channels, in channel order.
+    #[test]
+    fn a_token_is_one_patch_in_channel_frame_row_column_order() {
+        let (height, width) = (28usize, 28usize);
+        let canvas: Vec<f32> = (0..glm::CHANNEL * height * width)
+            .map(|index| index as f32)
+            .collect();
+        let tokens = glm::patchify(&canvas, height, width);
+        assert_eq!(tokens.len(), 4 * glm::PATCH_DIM, "one merge block is four tokens");
+        let patch = glm::PATCH * glm::PATCH;
+        for token in 0..4 {
+            let row = &tokens[token * glm::PATCH_DIM..(token + 1) * glm::PATCH_DIM];
+            for channel in 0..glm::CHANNEL {
+                let first_frame = &row[channel * 2 * patch..(channel * 2 + 1) * patch];
+                let second_frame = &row[(channel * 2 + 1) * patch..(channel * 2 + 2) * patch];
+                assert_eq!(first_frame, second_frame, "token {token} channel {channel}");
+            }
+        }
+        // Token 0 is the top-left patch: its first value is pixel (0, 0) of plane 0, and the
+        // value one patch row in is pixel (1, 0), which is one canvas row on.
+        assert_eq!(tokens[0], 0.0);
+        assert_eq!(tokens[glm::PATCH], width as f32);
+        // Token 1 is the patch beside it, so its first value is pixel (0, 14).
+        assert_eq!(tokens[glm::PATCH_DIM], 14.0);
+        // Token 2 is the patch below it: pixel (14, 0) is 14 canvas rows in.
+        assert_eq!(tokens[2 * glm::PATCH_DIM], 14.0 * width as f32);
+    }
+
+    #[test]
+    fn normalisation_is_the_processors() {
+        // 1/255 rescale, then the CLIP mean and std: mid-grey is not zero, white is not one.
+        let grey = glm::normalise(128, 0);
+        assert!((grey - 0.076_336_1).abs() < 1e-3, "{grey}");
+        let white = glm::normalise(255, 1);
+        assert!((white - (1.0 - glm::MEAN[1]) / glm::STD[1]).abs() < 1e-6, "{white}");
+        let black = glm::normalise(0, 2);
+        assert!((black + glm::MEAN[2] / glm::STD[2]).abs() < 1e-6, "{black}");
+    }
     /// An image under the floor is raised to it, and one over the ceiling is cut into it: both
     /// sides of the reference's two branches, measured in tokens.
     #[test]
