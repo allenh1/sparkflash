@@ -201,8 +201,9 @@ synthetic checkpoint, as in milestone 3.
   `fit.rs`, `hf.rs`; `sparkflash-cli`: `convert.rs`, `serve/pack.rs`, the serve tests). GLM policy
   is named in `sparkflash-ops` (`images.rs`, `plan.rs:792-941`, `projection.rs`, `roles.rs`,
   `attention.rs`, `epilogue.rs`, `resolver.rs`, `tower.rs`, `engine_plan.rs`). The profile has
-  `SPARKFLASH_GLM_*` aliases (`profile.rs:643-694`). The CLI has `glm_tp4.rs` (782 lines),
-  `open_glm_tp4_rank` and `open_glm_lanes`. Scripts: `serve-four-node.sh`, `one-host-group.sh`,
+  `SPARKFLASH_GLM_*` aliases (`profile.rs:643-694`). The CLI has `open_glm_tp4_rank` and
+  `open_glm_lanes`; `glm_tp4.rs` (782 lines), its `--run-stage glm-tp4` harness, was deleted on
+  2026-11-26 with nothing calling it (S5's first cut). Scripts: `serve-four-node.sh`, `one-host-group.sh`,
   `owed-cluster-window.sh`, `onboard-gate.sh`, `numerics.py`. The `qwen4-exp` tests exercise GLM
   kernels.
 
