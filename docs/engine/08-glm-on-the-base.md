@@ -1148,6 +1148,20 @@ capture has not yet been run with it, so A.3 remains owed.
     interleaved one, and it is applied **after q/k RMSNorm per head** (`head_dim` 64, eps 1e-5),
     which is the part both existing bases declare off.
 
+  **The tower's own cubin (2026-11-26).** The four GLM-only entries and the shared ones the tower
+  also runs (`gemm`, `rope`, `attn`, `rmsnorm_eps`) now name `cubin = "glm_vision_sm121"`, so
+  GLM's tower is one image of its own rather than extra symbols inside DeepSeek's — the build
+  script's own rule that "a second shape exports the released symbols from its own cubin on
+  purpose". Compiled as the instance list states, it is 272,864 bytes with seven symbols.
+
+  **One open defect, found and not yet fixed:** `opt_vision_rmsnorm_eps` lives inside the block
+  gated on `SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN`, but its instance row defines
+  `..._RMSNORM_EPS_HIDDEN`, so a build from the instance list alone never compiles it (my earlier
+  nvcc check passed only because it defined the other macro by hand). The fix is to make the body a
+  template on the row width and gate each entry on its own macro. I reverted a first attempt that
+  cut the neighbouring entries out of the file rather than leave a half-edited kernel; the source
+  builds clean at `ee6856de` and the defect is recorded here for the next round.
+
   **The kernel set is complete (2026-11-26).** Two more entries landed: `opt_vision_patchify_glm`
   — the two-frame, CLIP-normalised, block-major patch embed, whose three differences from the
   released body (1,176 values a token, the processor's mean/std, and the reference's block-major
