@@ -893,7 +893,9 @@ pub fn quantize_activation_fp8_tiles(
         let amax = block
             .iter()
             .fold(0.0f32, |amax, value| amax.max(value.abs()));
-        let scale = amax / FP8_E4M3_MAX;
+        // Match Triton/CUDA constant-division folding (`amax * (1.0 / 448.0)`), which shifts
+        // exact E4M3 midpoints (e.g. 3/4 * amax -> 336) by 1 f32 ULP relative to IEEE `amax / 448`.
+        let scale = amax * (1.0f32 / FP8_E4M3_MAX);
         scales.push(scale);
         for &value in block {
             codes.push(if scale == 0.0 {
