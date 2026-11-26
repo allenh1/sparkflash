@@ -855,6 +855,19 @@ capture has not yet been run with it, so A.3 remains owed.
   streaming one looked alike in the log; it is printed once per rank now. The rank then serves:
   `readyz` 200 and completions on the base at world 1 with the released GLM tokenizer.
 
+  **The real checkpoint converts one rank a node, in parallel (2026-11-26).** The released
+  306 GB checkpoint is on every node's own disk, so the conversion that C needs is four
+  processes, one a node, each writing only its own `rank-{r}-of-4.bin` into that node's cache —
+  which is also the layout the four-rank serve reads (the hash directory is the same string on
+  every node, so one `SPARKFLASH_CONVERTED_DIR` names all four). The first attempt ran one
+  process over `--ranks 0,1,2,3` on the head node: it wrote 74 GB in half an hour, kept the other
+  three nodes' disks idle, and put every rank's file on one machine. Four processes cut the wall
+  clock to about half an hour in total. The old caches that were not the base's format (the
+  crate's 78 GB GLM rank files, and the DeepSeek, heretic and Inkling conversions from 21-24
+  November) were deleted on all four nodes — 315 GB on the head node alone; a DeepSeek restart now
+  streams the checkpoint instead of loading converted ranks, which the resident loader already
+  falls back to (`find_converted_rank_file` returns `None` for a missing file).
+
   **The released DeepSeek is unchanged.** `scripts/open-manifest-ab.py ab` with the
   pre-milestone-4 build (`2f99fbe7`, sha `cf91afd3`) against this one (sha `8333cc15`), both on
   the same cubin directory, one repetition: the model manifest is identical on all four ranks
