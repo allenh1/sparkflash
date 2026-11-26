@@ -169,9 +169,12 @@ pub enum ReduceSwitch {
     Tcp,
     /// The host arm's canonical RoCE one-shot: the same schedule driver and the same reduction rule.
     Roce,
-    /// The device arm: both per-layer collectives enqueue on the run's NCCL communicator. This host
-    /// slot then counts zero calls, except under the `SPARKFLASH_DEVICE_DIFF` debug twin, whose host
-    /// stages reduce over the reference TCP exchange and are counted in `tcp_calls`.
+    /// The device arm: the per-layer collectives `SPARK_COMM_REDUCE` governs enqueue on the run's
+    /// NCCL communicator. This host slot then counts zero calls, except under the
+    /// `SPARKFLASH_DEVICE_DIFF` debug twin, whose host stages reduce over the reference TCP
+    /// exchange and are counted in `tcp_calls`. It does not describe the direct-RDMA exchange:
+    /// with `SPARKFLASH_EXCHANGE=rdma` the exchange carries the per-layer one-shot reduce and the
+    /// step's slot exchanges, and the report says so.
     Nccl,
 }
 
@@ -346,9 +349,22 @@ impl<'a> ForwardReduce<'a> {
                 None
             }
             ReduceSwitch::Nccl => {
+                // The switch governs the reduce path this report names, and says nothing about
+                // the direct-RDMA exchange: an open exchange still carries the per-layer
+                // one-shot reduce and the step's slot exchanges (tp4_forward.rs, the one-shot
+                // arm's `reduce_rows_through_exchange`). Saying "both per-layer collectives"
+                // unconditionally made a run with the exchange open report an arm it had not
+                // taken, so the line states which one it did.
                 report.push_str(
-                    "path=nccl (device arm: both per-layer collectives enqueue on the run's NCCL communicator; this host slot makes no reduce call outside the SPARKFLASH_DEVICE_DIFF debug twin, whose host stages use the tcp exchange)",
+                    "path=nccl (device arm: the per-layer collectives SPARK_COMM_REDUCE governs stay on the run's NCCL communicator; this host slot makes no reduce call outside the SPARKFLASH_DEVICE_DIFF debug twin, whose host stages use the tcp exchange",
                 );
+                #[cfg(all(feature = "cuda", feature = "rdma"))]
+                if crate::rdma_exchange::is_open() {
+                    report.push_str(
+                        "; the direct-RDMA exchange is open, so the per-layer one-shot reduce and the step's slot exchanges go over it instead",
+                    );
+                }
+                report.push(')');
                 None
             }
             ReduceSwitch::Roce => {

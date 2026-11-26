@@ -41,7 +41,7 @@ names the number it got.
 | M1 mHC | landed | `cca81db7`, `9e079a17` |
 | M2-M4 dense, router, routed experts | landed on the stated FFN | `87190912`, `070d13b5`, `1cabde0b` |
 | M5 embedding and head | landed on the stated walk | `stated.rs` |
-| M6 the sum on the BF16 wire | in part: the host check against the f32 sum rounded once passes, and the GLM group opens the live exchange over four ranks (log in section 3); the compared `SPARKFLASH_EXCHANGE=rdma` / `=nccl` run is what is missing | `fb0ee21d`, section 3 |
+| M6 the sum on the BF16 wire | PASS: the host check against the f32 sum rounded once passes, and the compared four-rank run is equal: `SPARKFLASH_EXCHANGE=rdma` opens on all four ranks and carries 531 rounds a rank with the peer arrivals landing, `=nccl` opens none, and both arms answer byte-identical | `fb0ee21d`, `44fb67df`, section 3 |
 | D1-D3 drafting | landed: the MTP layer is the draft stack, DFlash 2 attaches, the draft head is E4M3, and `drafted = plain` passes on the synthetic | `8fba8f8e`, `2957348b` |
 | I1-I3 vision tower | not started | |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
@@ -882,10 +882,34 @@ capture has not yet been run with it, so A.3 remains owed.
   without being told twice"). So the earlier premise here - that the GLM group ran with no RoCE
   call - is wrong, and the host side of M6 is not the only half that is proved.
 
-  What is still missing is the **compared** run, not a reachable one: `scripts/serve-four-node.sh`
-  forwards `SPARKFLASH_EXCHANGE` (line 229), so one window launches with `=rdma` and again with
-  `=nccl` on the same prompt and compares the ids. The launcher pinning `SPARK_COMM_REDUCE=nccl`
-  never stood in the way of that, because the two switches are different channels.
+  **Measured (2026-11-26T17:17Z, `cluster-tests/20261126T171635Z`).** The compared run, on the
+  same fixture, prompt and binary, one launch each way:
+
+  ```
+  # RUN A, SPARKFLASH_EXCHANGE=rdma - opened on all four ranks
+  direct-RDMA exchange: opened rank 0 of 4 over ["rocep1s0f1", "roceP2p1s0f1"], 4 x 524288 -byte rows in a 4196944 -byte pinned slab, control port 18515
+  direct-RDMA exchange: replacing the per-layer one-shot all-reduce and the step's one-shot slot exchanges; bulk prefill, the ring gathers and the overlapped collectives stay on NCCL
+  sparkflash serve: rdma_exchange rank=2 rounds=531 mean_row_bytes=23574 post_us=0.95 arrivals=530 arrival_us=22.54 arrival_max_us=1220.02 peer_arrival_us=[11.17, 13.66, 0.00, 12.06] parks=6
+  sparkflash serve: rdma_exchange rank=3 rounds=531 mean_row_bytes=23574 post_us=0.90 arrivals=531 arrival_us=44.58 arrival_max_us=4604.32 peer_arrival_us=[21.87, 27.65, 34.10, 0.00] parks=6
+  # RUN B, SPARKFLASH_EXCHANGE=nccl - zero direct-RDMA lines on any rank
+  ```
+
+  Both `/readyz` 200 (17 s and 14 s), and both answers **byte-identical**:
+  `" treesujLoginujLogin fastLoginLogin"` four times (two requests an arm),
+  `207472656573756a4c6f67696e756a4c6f67696e20666173744c6f67696e4c6f67696e`. The JSON diff
+  between the arms is timing only (`decode_tok_per_s` 311.24 against 287.24, `ttft_ms` 47.71
+  against 48.84); no output field differs. `rounds` and `arrivals` are what makes this a traffic
+  record rather than an open banner: the exchange rang 531 times a rank and every peer's arrival
+  landed, with rank 3 counting 531 arrivals and rank 2 counting 530 with its own slot at 0.00 us.
+
+  **A line that lied, fixed here.** The arm's reduce report read `path=nccl (device arm: both
+  per-layer collectives enqueue on the run's NCCL communicator ...)` in both runs, because it
+  describes `SPARK_COMM_REDUCE` and never mentioned an open exchange. A reader comparing the two
+  logs sees the same sentence and concludes the arms did not differ, while the per-layer one-shot
+  reduce was in fact going over the exchange (531 rounds). The report now appends `; the
+  direct-RDMA exchange is open, so the per-layer one-shot reduce and the step's slot exchanges go
+  over it instead` when it is open, and the enum doc says which collects it does and does not
+  describe.
 
 ## 4. The work
 
