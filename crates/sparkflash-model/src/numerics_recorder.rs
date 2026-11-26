@@ -223,6 +223,11 @@ impl State {
     ///
     /// `experts` is the description's per-layer routed-expert count and `width` its hidden width;
     /// `rank0` is whether this rank owns the dump's tensor-parallel share.
+    ///
+    /// Eight arguments is one more than clippy's default: the description's geometry, the step's
+    /// three coordinates and the rank's role are what a dump needs, and bundling them into a
+    /// struct here would only move the same fields behind a name the caller has to build.
+    #[allow(clippy::too_many_arguments)]
     pub fn begin(
         &mut self,
         model: &str,
