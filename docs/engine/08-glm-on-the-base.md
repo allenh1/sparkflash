@@ -56,7 +56,7 @@ names the number it got.
 | Proof: producer capture | PASS on decisive BF16 `glm-tiny` (both expanded and absorbed meet the unchanged 1e-2 / 20-of-20 / 0.02 bar); the GPU run over the release's dynamic FP8 scheme is measured (A.3, section 3): every same-input sublayer is `pos0 = median = 0.000e+00` and at most `8.31e-4`, top-1 is 20 of 20 in both forms, and the `1e-2` per-position row is missed at `2.39e-2` inside the producer's own `2.07e-2`-`2.41e-2` kernel spread, so the miss is the fixture's | `68074500`, `0f526464`, `edccea24`, `89b08da4`, `66f3fa84`, `e87c28fb`, `309061a9`, section 3 |
 | Proof: conformance on the `glm` variant | PASS, 8 of 8, and the bit record is written and then replayed: `bits_equal_the_record` records 12, 1 and 1 lines at TP 1, 2 and 4 and a second pass replays each of them equal, on the second-shape GLM checkpoint with its own staged `_s2w1` cubins (section 3) | section 3 |
 | Proof: released DeepSeek unchanged | PASS: pre-milestone-4 `2f99fbe7` against HEAD, manifests, launch traces and tick identical on all four ranks | section 3 |
-| Proof: real checkpoint, tower, served gate | not started: the work stopped before the real-checkpoint window, as section 7 fixes | |
+| Proof: real checkpoint, tower, served gate | the conversion is done and verified (four rank files at TP4, 75,761 tensors each); the four-rank serve **refuses at the vision tower**, so this row is blocked on I1 and the refusal names every part and constant (section 3) | this commit |
 
 Closed fault (`78d009c5`): a forward refused at world above 1 used to be written only to the
 rank's evidence file (`tp4-token-r<rank>.json`), because the refusal was reported after the TCP
@@ -871,6 +871,31 @@ capture has not yet been run with it, so A.3 remains owed.
   is `Exec format error` on every rank — the window's binary must be built on a node, which is
   cheap incrementally from the existing `target-m4` but must happen after the server stops
   (114 GB of resident weights is what leaves the memory free for rustc).
+
+  **C, the released checkpoint on the base: the conversion is done and the serve refuses at
+  the tower (2026-11-26).** Four rank files exist, one a node, each 82,263,924,736 bytes with
+  75,761 tensors, 0 B12x and 0 640-padded MoE, and each re-reads as `weights_verified=true`.
+  The four-rank serve then refuses before its first bind, and the refusal is the finding:
+
+  ```
+  sparkflash serve: --checkpoint …/snapshots/03eb5366… cannot execute glm5_next at TP4:
+  vision_patch_embed on sm121 at BF16 (unscaled, row-major) in the prefill pass:
+    deepseek_ptx is the DeepSeek arm's body, not this plan's;
+    inkling_sm121: vision patch 14 is not one of [20]; …
+  ```
+
+  The released checkpoint declares a **vision tower**, and the base has no body for GLM's tower
+  parts: `deepseek_ptx` is not this plan's body, and `inkling_sm121` declares different
+  constants (patch 20, 3-D position, norm width 2, q/k norm off, activation 2). So C is blocked
+  by **I1**, not by the serving route, the conversion or the launch command — the second-shape
+  fixture served at four ranks precisely because it has no tower. Every constant the tower bodies
+  must gain is named in that refusal, which is the work list I1 now has.
+
+  Two window lessons the run cost: the preflight must not demand all four rank files on the head
+  node (each node holds only its own), and a remote rank's log path must exist on that node. The
+  build inside the window takes 1m02s from `target-m4` and the restore path is
+  `serve-four-node.sh launch` with the production process's own captured environment (20
+  variables) — 10m31s of downtime, both restores inside the 55-minute bound.
 
   **The released DeepSeek is unchanged.** `scripts/open-manifest-ab.py ab` with the
   pre-milestone-4 build (`2f99fbe7`, sha `cf91afd3`) against this one (sha `8333cc15`), both on
