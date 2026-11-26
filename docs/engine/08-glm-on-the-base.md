@@ -1134,6 +1134,20 @@ capture has not yet been run with it, so A.3 remains owed.
   | downsample | `opt_vision_unfold`: 3×3, feature `c*9 + ky*3 + kx` | 2×2 | a K argument, or a new entry |
   | merger | `opt_vision_route`: DeepSeek's biased expert re-route | projection, LayerNorm, GELU, gated SwiGLU with clamps | a genuinely different body |
 
+  **The tower's rotary contract, read from the reference (2026-11-26), because a port gets these
+  four things wrong first:**
+  * Position ids are **(h, w) only**, `(N, 2)`, with `include_temporal` false; the merge block is
+    applied to the grid before flattening (`reshape(h/m, m, w/m, m).transpose(1, 2)`), so the
+    token order is block-major exactly as `glm::patchify` already lays it.
+  * `spatial_dim = head_dim / 2` (64 → 32); `inv_freq = 1 / base^(arange(0, spatial_dim, 2) /
+    spatial_dim)`, i.e. **16 frequencies**, one per quarter of the head.
+  * `freqs = pos[h or w] * inv_freq`; then `cos = cat([cat([cos_h, cos_w]), cat([cos_h, cos_w])])`
+    — the (h, w) half is **doubled** to fill the head, which is why the comment says the
+    frequencies use `head_dim // 4`.
+  * The application is the **half-split** rotation (`q*cos + rotate_half(q)*sin`), not the
+    interleaved one, and it is applied **after q/k RMSNorm per head** (`head_dim` 64, eps 1e-5),
+    which is the part both existing bases declare off.
+
   So I1 is a kernel port of roughly four to six entries, and it needs a window to build and to
   check against the reference. That is the critical path: **C, the served gate and the end battery
   all sit behind it.**
