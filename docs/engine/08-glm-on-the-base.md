@@ -777,6 +777,28 @@ capture has not yet been run with it, so A.3 remains owed.
   refuses before the first check, which is the `tp4_tail.rs` fault `bea07b9c` closes by
   gating the screen on the plan's hidden width.
 
+  **The four-rank base plan opens; the four-rank serve window is blocked by ssh, not by GLM
+  (2026-11-26).** `sparkflash device-chain --run-stage tp4-chain --plan-only` at
+  `--tp4-world-size 4` plans the second-shape GLM checkpoint on all four ranks, exit 0 each:
+  40 chain layers and 3 MTP layers, **567 tensors a rank, 340,556,984 resident bytes (0.317 GiB)
+  a rank, 272,728 ranges**, the same plan hash on ranks 0 to 3 (`SPARKFLASH_ON_BASE=1
+  SPARKFLASH_UNPINNED_SECOND_SHAPE=1`). So the four-rank plan is not what is missing.
+
+  What is missing is the launcher's own access. `scripts/serve-four-node.sh launch` ssh's to
+  every node in `SPARK_NODES`, rank 0 included, and on the head node
+  `ssh -n allenh1@sg1-oneill.local` answers `Permission denied (publickey,password)`: the head
+  node has no key that authorises itself, while ranks 1 to 3 accept it and `hostname` returns.
+  The launch therefore dies before any rank starts, which is why `logs-serve-4/w4` is empty. The
+  generated rank-0 command is otherwise the right one —
+  `serve --checkpoint <glm> --tokenizer <glm> --tp4-rank 0 --tp4-world-size 4 --tp4-peers
+  <four> --tp4-base-port 29601 --tp4-control-port 29701 --tp4-device <cubins-w4> --bind
+  0.0.0.0:8000` with `SPARKFLASH_ON_BASE=1`, `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`,
+  `SPARK_COMM_REDUCE=nccl` and `SPARKFLASH_CUBINS` forwarded to every rank — and ranks 2 and 3
+  generate identically. A run therefore starts rank 0 locally and ranks 1 to 3 over ssh, or gives
+  the head node a key for its own name; both are the operator's call, not the model's. The window
+  was opened and closed twice on 2026-11-26 with production restored to `readyz` 200 each time,
+  and it made no measurement.
+
   **W1, the converted ranks.** On the GLM second-shape checkpoint,
   `SPARKFLASH_ON_BASE=1 sparkflash convert --tp-world-size W --ranks ...` writes
   `rank-{r}-of-W.bin` at W = 1, 2 and 4 from the stated splits: 567 tensors a rank, no B12x and
