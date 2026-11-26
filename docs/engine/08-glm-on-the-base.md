@@ -1162,6 +1162,14 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **Loadable, not just resolvable (2026-11-26).** The boot check asks
+  `parts::loadable(Runtime)`, which until now knew only three ways to load an image: embedded, the
+  shared DeepSeek PTX set behind a cubin directory, or RoCEnante's run-time compile.
+  `Image::GlmVision` is a cubin in that same directory (`glm_vision_sm121.cubin` beside
+  `opt_vision_sm121.cubin`), so `image_loadable` treats it like DeepSeek's, and
+  `the_glm_tower_image_is_loadable_with_a_cubin_directory` holds both halves: not loadable with no
+  directory, loadable with one, and all seven vision parts present in the loadable set.
+
   **All seven parts resolve, and three things had to be said out loud to get there.**
 
   1. *The q/k norm is the caller's.* GLM's description sets `qk_norm`, while the attention body is
