@@ -14,7 +14,7 @@ tower runs as a stack. Then `crates/sparkflash-model-glm5-next` is deleted.
 
 Line numbers are the tree's at `m3/finish` `bdeb563a`.
 
-## Progress (2026-11-26, `c0793f36`)
+## Progress (2026-11-26, `dcc4f57d`)
 
 Items 1 to 9 of section 5 are in the tree and measured on four nodes: GLM's text stack runs on
 the base from its description, `glm-wiring` passes at worlds 1, 2 and 4 (section 3),
@@ -43,10 +43,10 @@ names the number it got.
 | M5 embedding and head | landed on the stated walk | `stated.rs` |
 | M6 the sum on the BF16 wire | PASS: the host check against the f32 sum rounded once passes, and the compared four-rank run is equal: `SPARKFLASH_EXCHANGE=rdma` opens on all four ranks and carries 531 rounds a rank with the peer arrivals landing, `=nccl` opens none, and both arms answer byte-identical | `fb0ee21d`, `44fb67df`, section 3 |
 | D1-D3 drafting | landed: the MTP layer is the draft stack, DFlash 2 attaches, the draft head is E4M3, and `drafted = plain` passes on the synthetic | `8fba8f8e`, `2957348b` |
-| I1-I3 vision tower | not started | |
+| I1-I3 vision tower | in part, host side: `plan::glm` plans a canvas in tokens exactly as `Glm5NextImageProcessor` does (12 image and 3 video goldens from the installed processor), and `glm::patchify` and `glm::normalise` reproduce the processor's tensors (16-token golden under torch 2.9.0). Not started: the resize, zero-pad and `1/255` pipeline into those planes, the merger, the 3-D patch convolution, the tower's bodies, and the served splice | `7bd1b2f8`, `adf72e6a` |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
-| S1-S5 serving, codec, kernels, numerics v4, deletion | not started | |
+| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S2 landed** (`GlmCodec` is `sparkflash_api::glm_codec`, the crate's `codec.rs` deleted); **S5's first cut** (`glm_tp4.rs` and its `--run-stage glm-tp4` harness deleted, nothing called them). Open: S1 (the base's route, no `GlmArm`/`TYPED_PACKS`), S3 (kernel renames), S4 (numerics v4), the rest of S5 | `58898436`, `dcc4f57d` |
 | Proof: synthetic, worlds 1, 2, 4 | `glm-wiring` PASS at all three worlds (largest seam median 1.63e-2, 2.77e-2, 2.65e-2 against the 7e-2 bar); `glm` reported | section 3 |
 | Proof: producer capture | PASS on decisive BF16 `glm-tiny` (both expanded and absorbed meet the unchanged 1e-2 / 20-of-20 / 0.02 bar); the GPU run over the release's dynamic FP8 scheme is measured (A.3, section 3): every same-input sublayer is `pos0 = median = 0.000e+00` and at most `8.31e-4`, top-1 is 20 of 20 in both forms, and the `1e-2` per-position row is missed at `2.39e-2` inside the producer's own `2.07e-2`-`2.41e-2` kernel spread, so the miss is the fixture's | `68074500`, `0f526464`, `edccea24`, `89b08da4`, `66f3fa84`, `e87c28fb`, `309061a9`, section 3 |
 | Proof: conformance on the `glm` variant | PASS, 8 of 8, and the bit record is written and then replayed: `bits_equal_the_record` records 12, 1 and 1 lines at TP 1, 2 and 4 and a second pass replays each of them equal, on the second-shape GLM checkpoint with its own staged `_s2w1` cubins (section 3) | section 3 |
