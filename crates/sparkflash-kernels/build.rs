@@ -779,13 +779,6 @@ const MODEL_IMAGES: &[(&str, &str, &str)] = &[
         "glm_decode_sm121.cubin",
         "SPARKFLASH_GLM_DECODE_CUBIN",
     ),
-    // The GLM vision tower's image: the same source as DeepSeek's tower, compiled from GLM's
-    // instances into a cubin of its own, so a GLM plan names bodies that are its family's.
-    (
-        "opt_vision_sm121.cu",
-        "glm_vision_sm121.cubin",
-        "SPARKFLASH_GLM_VISION_CUBIN",
-    ),
     // The one plan kernel every arm's routed experts share, so a change to the counting pass
     // reaches Qwen's token path, GLM's bulk prefill and DeepSeek's bulk prefill at once.
     (

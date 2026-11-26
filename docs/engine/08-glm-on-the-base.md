@@ -1162,6 +1162,21 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **A build break of mine, and the two fixes (2026-11-26).** The window proved the branch did not
+  compile: `cargo build` on `sparkflash-kernels` ran nvcc on `opt_vision_sm121.cu` with **no
+  instance defines** and hit the source's own `#error`. Cause: I had added that source to
+  `MODEL_IMAGES`, and that table's compiles are deliberately define-free (it is the list of
+  sources that need no instance); an instanced source can never go there. The fix is the design
+  the file already had for DeepSeek's tower: `Image::GlmVision` carries **no embedded bytes** and
+  loads from the run-time cubin directory, exactly as `Image::Deepseek` does — `scripts/build-cubins.sh`
+  builds `glm_vision_sm121.cubin` from the instance plan, and `image_loadable` already treats the
+  two images alike. The `include_bytes!` and its export row are gone.
+
+  The window also found a fault in the window script: it logged a failed build and then served the
+  **stale binary already in `target-m4`**, because its only guard was `[ -x $BIN ]`. It now deletes
+  the binary before the build, aborts on a non-zero exit, and prints the new sha256 — so a build
+  failure ends the window instead of testing last week's code.
+
   **Loadable, not just resolvable (2026-11-26).** The boot check asks
   `parts::loadable(Runtime)`, which until now knew only three ways to load an image: embedded, the
   shared DeepSeek PTX set behind a cubin directory, or RoCEnante's run-time compile.

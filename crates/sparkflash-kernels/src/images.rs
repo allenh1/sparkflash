@@ -115,11 +115,6 @@ const GLM_DECODE: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_DECODE_CUBIN"));
 const GLM_DECODE: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const GLM_VISION: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_VISION_CUBIN"));
-#[cfg(not(sparkflash_model_cubin))]
-const GLM_VISION: &[u8] = &[];
-
-#[cfg(sparkflash_model_cubin)]
 const MOE_PLAN: &[u8] = include_bytes!(env!("SPARKFLASH_MOE_PLAN_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
 const MOE_PLAN: &[u8] = &[];
@@ -174,12 +169,6 @@ pub fn dflash2_cubin() -> &'static [u8] {
 #[must_use]
 pub fn glm_prefill_cubin() -> &'static [u8] {
     GLM_PREFILL
-}
-
-/// The GLM-5.3 vision tower's image, empty on a CPU-only build.
-#[must_use]
-pub fn glm_vision_cubin() -> &'static [u8] {
-    GLM_VISION
 }
 
 /// The GLM-5.3 sparse MLA attention image, empty on a CPU-only build.
@@ -810,13 +799,13 @@ impl Image {
             Self::GlmAttention => glm_attention_cubin(),
             Self::GlmMoe => glm_moe_cubin(),
             Self::GlmDecode => glm_decode_cubin(),
-            Self::GlmVision => glm_vision_cubin(),
             Self::MoePlan => moe_plan_cubin(),
             Self::Inkling => inkling_cubin(),
             Self::Dory => dory_cubin(),
-            // DeepSeek loads its kernels through the shared driver from the PTX set, and the
-            // RoCEnante path compiles its own image at run time.
-            Self::Deepseek | Self::Rocenante => &[],
+            // DeepSeek loads its kernels through the shared driver from the PTX set; the GLM
+            // vision tower's image is built beside it by scripts/build-cubins.sh and loaded from
+            // the same run-time directory; the RoCEnante path compiles its own image at run time.
+            Self::Deepseek | Self::GlmVision | Self::Rocenante => &[],
         }
     }
 
