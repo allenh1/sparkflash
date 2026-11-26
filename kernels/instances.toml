@@ -765,6 +765,24 @@ out_hidden = 5120
 experts = 384
 top_k = 6
 
+# The same norm with the epsilon as a launch argument. DeepSeek's tower keeps the entry above
+# (1e-6 in the body); a model whose description states another epsilon names this one and passes
+# it, so the two cannot disagree about which rounding the tower ran.
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_rmsnorm_eps"
+cubin = "opt_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "deepseek-vision-norm-eps"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 2816
+out_hidden = 5120
+experts = 384
+top_k = 6
+
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_rope"

@@ -305,9 +305,12 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_gemm(
 #if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN)
 #define OV_DIM SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN
 static_assert(OV_DIM % 256u == 0u, "a lane's share of the row is whole uint4 words");
-extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
+// The body, with the epsilon as an argument: DeepSeek's tower passes the 1e-6 this entry used to
+// hardcode, and a model whose description states another (GLM's 1e-5) passes its own. The two
+// entries below share this body so the two epilons cannot drift apart.
+__device__ __forceinline__ void ov_rmsnorm_body(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
-    __nv_bfloat16 *__restrict__ out, const uint32_t m) {
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
     OPT_PDL_ENTRY();
     const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
     const uint32_t lane = threadIdx.x & 31u;
@@ -330,7 +333,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) squares += __shfl_xor_sync(0xffffffffu, squares, offset);
-    const float r = rsqrtf(squares / (float)OV_DIM + 1e-6f);
+    const float r = rsqrtf(squares / (float)OV_DIM + eps);
     const uint4 *wsrc = reinterpret_cast<const uint4 *>(weight);
     uint4 *dst = reinterpret_cast<uint4 *>(out + (uint64_t)row * OV_DIM);
 #pragma unroll
@@ -346,6 +349,21 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
         }
         dst[lane + 32u * i] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
     }
+}
+
+// The released entry: DeepSeek's tower words, whose epsilon the body keeps.
+extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out, const uint32_t m) {
+    ov_rmsnorm_body(x, weight, out, m, 1e-6f);
+}
+
+// The same body with the epsilon the caller states: a model whose description sets
+// `rms_norm_eps` to anything else (GLM's vision tower is 1e-5) names this entry instead.
+extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
+    ov_rmsnorm_body(x, weight, out, m, eps);
 }
 
 #undef OV_DIM
