@@ -1187,6 +1187,14 @@ capture has not yet been run with it, so A.3 remains owed.
   band is now the shared rule's alone). What remains is the **call sites**: the base's step must
   open a `Switches` once, begin a recorder a forward, pass each layer's chosen ids and sampled
   rows, and finish it at the step's end. Until that lands, a GLM run still records nothing.
+  **The handle a path holds is in (2026-11-26):** `numerics_recorder::State` — `begin` (the
+  switches read once, then a forward's recorders), `routing`, `probe`, `end` — with its own
+  test proving off is one `Option` check and on writes the dump. The call site is **not**
+  `moe_device.rs`: that is the host MoE backend. The four-rank path is `DeviceLayer`'s stages in
+  `tp4_forward.rs` (`moe_router`/`moe_routed`, the ids stay in `workspace.moe_ids` on the
+  device), and the position loop at `tp4_forward.rs:18998` is where a forward begins and ends. A
+  coverage hit therefore costs one `moe_ids` read-back a layer, which is why the hook must stay
+  behind the switch and is deferred to a window that can measure it.
 * **S5. The deletion.** The crate leaves the workspace, `sparkflash-cli`'s dependencies, the
   `include_str!` users (V3), `glm_tp4.rs`, the scripts and the docs. The `one_stack` allow-list
   shrinks by it, and the CLI line limit falls.
