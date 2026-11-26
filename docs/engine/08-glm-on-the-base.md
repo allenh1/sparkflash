@@ -1122,6 +1122,22 @@ capture has not yet been run with it, so A.3 remains owed.
   Until the tower runs, **C cannot pass** — the released checkpoint declares the tower and the
   engine refuses a plan whose parts have no body.
 
+  Read against GLM's numbers, the seven entries come out like this (each is its own decision):
+
+  | part | shared body today | GLM needs | what it costs |
+  |---|---|---|---|
+  | patch embed | `opt_vision_patchify`: 3×14×14 = 588 features, `(v/255 − 0.5)/0.5`, row-major (vh, vw) | 3×**2**×14×14 = 1,176 features, CLIP mean/std, zero pad | a new entry: feature count, normalisation and patch order all differ |
+  | position | `opt_vision_rope`: 2-D, `(hpos, wpos)`, pair (i, i+32), f = 1/10000^(2j/32) | axial over (t, h, w) | a new entry or a frequency-table argument |
+  | norm | `opt_vision_rmsnorm`: rows of 1,024, eps **1e-6** | rows of 1,024, eps **1e-5** | an epsilon argument, if the row width is unchanged |
+  | attention | `opt_vision_attn`: 16 heads of 64, bidirectional, no q/k norm | same, **plus q/k RMSNorm** | a second small entry over 64-wide heads, or a flag |
+  | mlp | `opt_vision_swiglu`: `silu(g) * up` | same, with gate clamped to 10 and up to ±10 | a clamp flag on the same body |
+  | downsample | `opt_vision_unfold`: 3×3, feature `c*9 + ky*3 + kx` | 2×2 | a K argument, or a new entry |
+  | merger | `opt_vision_route`: DeepSeek's biased expert re-route | projection, LayerNorm, GELU, gated SwiGLU with clamps | a genuinely different body |
+
+  So I1 is a kernel port of roughly four to six entries, and it needs a window to build and to
+  check against the reference. That is the critical path: **C, the served gate and the end battery
+  all sit behind it.**
+
 * **I2. The front end.** Preprocessing comes from `preprocessor_config.json`: the image side,
   merge and temporal patch. The image and video tokens and their start and end tokens are
   spliced into the prompt, and the codec stops refusing image parts. Video runs through the same
