@@ -185,6 +185,47 @@ pub mod glm {
         (f32::from(value) / 255.0 - MEAN[channel]) / STD[channel]
     }
 
+    /// The canvas the reference hands to [`patchify`]: each channel's resized content in the
+    /// canvas's top-left corner, zero everywhere else.
+    ///
+    /// `Glm5NextImageProcessor.resize` ends with
+    /// `tvF.pad(images, [0, 0, target_w - content_w, target_h - content_h], fill=0)` — padding on
+    /// the right and the bottom only, not centred, and zero rather than DeepSeek's 127 grey.
+    ///
+    /// # Panics
+    /// When `planes` is not [`CHANNEL`] planes of `content_height * content_width`, or the content
+    /// box is larger than the canvas. A caller that planned the box with [`content_box`] has both.
+    #[must_use]
+    pub fn padded_canvas(
+        planes: &[Vec<f32>],
+        content_height: usize,
+        content_width: usize,
+        canvas_height: usize,
+        canvas_width: usize,
+    ) -> Vec<f32> {
+        assert_eq!(planes.len(), CHANNEL, "one plane a channel");
+        assert!(
+            content_height <= canvas_height && content_width <= canvas_width,
+            "the content box {content_height}x{content_width} is larger than the {canvas_height}x{canvas_width} canvas"
+        );
+        let mut canvas = vec![0.0f32; CHANNEL * canvas_height * canvas_width];
+        for (channel, plane) in planes.iter().enumerate() {
+            assert_eq!(
+                plane.len(),
+                content_height * content_width,
+                "channel {channel} is not a {content_height}x{content_width} plane"
+            );
+            let base = channel * canvas_height * canvas_width;
+            for row in 0..content_height {
+                let source = row * content_width;
+                let target = base + row * canvas_width;
+                canvas[target..target + content_width]
+                    .copy_from_slice(&plane[source..source + content_width]);
+            }
+        }
+        canvas
+    }
+
     /// One image's patches in the flat layout the tower reads: `grid_h * grid_w` rows of
     /// [`PATCH_DIM`] values.
     ///
@@ -478,6 +519,12 @@ mod glm_plan_tests {
         (2, 8192, 8192, 2492, 2492, 2492, 2492),
         (5, 480, 640, 504, 644, 480, 640),
         (3, 720, 1280, 728, 1288, 720, 1280),
+        // The content floor: an image whose short side rounds below the canvas.
+        (2, 56, 56, 112, 112, 112, 112),
+        (2, 100, 40, 196, 84, 196, 78),
+        (2, 37, 91, 84, 196, 79, 196),
+        (2, 300, 200, 308, 224, 300, 200),
+        (2, 17, 200, 56, 392, 33, 392),
     ];
 
     /// (frames, height, width, canvas height, canvas width) at the video budget.
@@ -577,6 +624,29 @@ mod glm_plan_tests {
         assert_eq!(tokens[glm::PATCH_DIM], 14.0);
         // Token 2 is the patch below it: pixel (14, 0) is 14 canvas rows in.
         assert_eq!(tokens[2 * glm::PATCH_DIM], 14.0 * width as f32);
+    }
+
+    /// The canvas is the content in the top-left corner and zero elsewhere: the reference's
+    /// `tvF.pad(images, [0, 0, right, bottom], fill=0)`.
+    #[test]
+    fn the_canvas_pads_the_right_and_the_bottom_with_zero() {
+        let planes = vec![
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+            vec![13.0, 14.0, 15.0, 16.0, 17.0, 18.0],
+        ];
+        let canvas = glm::padded_canvas(&planes, 2, 3, 4, 5);
+        assert_eq!(canvas.len(), glm::CHANNEL * 4 * 5);
+        // The content is rows 0 and 1, columns 0 to 2; every other value is zero.
+        let plane = 4 * 5;
+        assert_eq!(&canvas[..5], &[1.0, 2.0, 3.0, 0.0, 0.0]);
+        assert_eq!(&canvas[5..10], &[4.0, 5.0, 6.0, 0.0, 0.0]);
+        assert!(canvas[10..plane].iter().all(|value| *value == 0.0));
+        assert_eq!(&canvas[plane..plane + 3], &[7.0, 8.0, 9.0]);
+        assert_eq!(&canvas[2 * plane..2 * plane + 3], &[13.0, 14.0, 15.0]);
+        // A full-bleed box needs no padding at all.
+        let full = glm::padded_canvas(&planes, 2, 3, 2, 3);
+        assert_eq!(&full[..6], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 
     #[test]

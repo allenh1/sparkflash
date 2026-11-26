@@ -48,7 +48,7 @@ names the number it got.
 | M5 embedding and head | landed on the stated walk | `stated.rs` |
 | M6 the sum on the BF16 wire | PASS: the host check against the f32 sum rounded once passes, and the compared four-rank run is equal: `SPARKFLASH_EXCHANGE=rdma` opens on all four ranks and carries 531 rounds a rank with the peer arrivals landing, `=nccl` opens none, and both arms answer byte-identical | `fb0ee21d`, `44fb67df`, section 3 |
 | D1-D3 drafting | landed: the MTP layer is the draft stack, DFlash 2 attaches, the draft head is E4M3, and `drafted = plain` passes on the synthetic | `8fba8f8e`, `2957348b` |
-| I1-I3 vision tower | in part, host side: `plan::glm` plans a canvas in tokens exactly as `Glm5NextImageProcessor` does (12 image and 3 video goldens from the installed processor), and `glm::patchify` and `glm::normalise` reproduce the processor's tensors (16-token golden under torch 2.9.0). Not started: the resize, zero-pad and `1/255` pipeline into those planes, the merger, the 3-D patch convolution, the tower's bodies, and the served splice | `7bd1b2f8`, `adf72e6a` |
+| I1-I3 vision tower | in part, host side: `plan::glm` plans a canvas in tokens exactly as `Glm5NextImageProcessor` does (17 image and 3 video goldens from the installed processor, the five new ones covering the content floor), `glm::patchify` and `glm::normalise` reproduce the processor's tensors (16-token golden under torch 2.9.0), and `glm::padded_canvas` puts the content where the reference's `pad(fill=0)` puts it. Not started: the BICUBIC resampler (its golden needs a host with PIL), the merger, the 3-D patch convolution, the tower's bodies, and the served splice | `7bd1b2f8`, `adf72e6a`, this commit |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
 | S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4 is now the long pole**: its recorders lived in the deleted crate (761 lines) and need re-homing on the base before version 4 can be captured. Open: S3 (kernel renames), S4, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, this commit |
@@ -1110,9 +1110,16 @@ capture has not yet been run with it, so A.3 remains owed.
     `permute(0, 2, 5, 3, 6, 1, 4, 7)` puts the **block column** outside the merge row, so a merge
     block's four tokens are not consecutive in the token axis, and the first implementation that
     assumed row-major patch order was wrong. `glm::normalise` carries the processor's `1/255`
-    rescale and the CLIP mean and std. Still to come: the resize/patchify plumbing into the image
-    pipeline (resampling, zero-pad), the merger, the 3-D patch convolution, and the served splice
-    that lays GLM's span across its own placeholder.
+    rescale and the CLIP mean and std. **Taken (2026-11-26):** `glm::padded_canvas` places a
+    channel's resized content in the canvas's top-left corner and zero everywhere else, which is
+    the reference's last line (`tvF.pad(images, [0, 0, right, bottom], fill=0)` — right and
+    bottom, not centred, zero rather than DeepSeek's 127 grey); the five image cases the goldens
+    lacked now cover the **content floor** (`max(1, min(target, floor(side * scale)))`), e.g.
+    100x40 planning a 196x84 canvas with a 196x78 box and 37x91 a 84x196 canvas with a 79x196 box.
+    The crate is 25 lib tests and 4 golden tests, clippy-clean. Still to come: the resampler
+    itself (the reference's BICUBIC is PIL's, and no venv here can run it, so its golden has to
+    come from a host that has PIL), the merger, the 3-D patch convolution, the tower's bodies and
+    the served splice that lays GLM's span across its own placeholder.
 
 ### W. Weights
 
