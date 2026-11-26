@@ -20,8 +20,9 @@ Items 1 to 9 of section 5 are in the tree and measured on four nodes: GLM's text
 the base from its description, `glm-wiring` passes at worlds 1, 2 and 4 (section 3),
 `conformance!(DeepSeekBase)` passes on the `glm` variant (8 of 8), the converter writes GLM's
 ranks in the base's format, and the released DeepSeek is unchanged against the pre-milestone-4
-build (manifest, launch and tick identical on all four ranks). Nothing is served from the base
-yet, and the crate is not deleted: the work stopped where it agreed to (section 7). "Landed"
+build (manifest, launch and tick identical on all four ranks). The second-shape fixture serves
+from the base at four ranks (section 3, `logs-serve-4/w4`); the released checkpoint is not served
+from it yet, and the crate is not deleted: the work stopped where it agreed to (section 7). "Landed"
 below means it is in the tree and runs under that proof, and a line that asked for a measurement
 names the number it got.
 
@@ -784,24 +785,53 @@ capture has not yet been run with it, so A.3 remains owed.
   a rank, 272,728 ranges**, the same plan hash on ranks 0 to 3 (`SPARKFLASH_ON_BASE=1
   SPARKFLASH_UNPINNED_SECOND_SHAPE=1`). So the four-rank plan is not what is missing.
 
-  The failed attempt was the invocation, not the cluster. `scripts/serve-four-node.sh` runs a
-  rank on its own host only when `SPARK_LOCAL_RANKS` names it — `is_local` consults nothing else
-  (line 323) — so a launch without it ssh's to rank 0 as well, and `ssh -n
-  allenh1@sg1-oneill.local` on the head node answers `Permission denied (publickey,password)`
-  because the head node holds no key that authorises itself. The launch died before any rank
-  started, which is why `logs-serve-4/w4` is empty. With `SPARK_LOCAL_RANKS=0` the launcher
-  runs rank 0 with `bash -c` in place and never asks ssh for this host, which is how the
-  production V4.1 run has always started; ranks 1 to 3 are reached by name, and
-  `ssh allenh1@sg1-jackson.local` from the head node logs in without trouble. Nothing about the
-  cluster, the model or the base stands in the way of a four-rank GLM run, and the two windows
-  opened on 2026-11-26 measured nothing for that reason alone. Production was restored to
-  `readyz` 200 after each.
+  **It has already served at four ranks (2026-11-26T04:10:39Z).** `s2-glm/logs-serve-4/w4`
+  holds a four-rank base serve of this fixture that bound and answered, and its own log says so
+  line by line:
 
-  The generated rank-0 command is the right one — `serve --checkpoint <glm> --tokenizer <glm>
-  --tp4-rank 0 --tp4-world-size 4 --tp4-peers <four> --tp4-base-port 29601 --tp4-control-port
-  29701 --tp4-device <cubins-w4> --bind 0.0.0.0:8000` with `SPARKFLASH_ON_BASE=1`,
-  `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, `SPARK_COMM_REDUCE=nccl` and `SPARKFLASH_CUBINS`
-  forwarded to every rank; ranks 1 to 3 generate it identically.
+  ```
+  sparkflash serve: plan glm5_next on sm121 TP0/4: 8 layers, 38 part instances, dense Fp8E4M3, experts Fp8E4M3
+  sparkflash numerics: deepseek-ai/DeepSeek-V4.1-Flash world=4 profile=reference plan=tp arch=sm_121a status=overridden registered_version=1 fingerprint=4e513949b99c263e evidence=text overrides=SPARKFLASH_ON_BASE=1,SPARKFLASH_GLM_LATENT_CACHE=f32
+  sparkflash serve: TP=4 device rank 0/4: waiting for the workers on control 192.168.1.85:29701
+  direct-RDMA exchange: opened rank 0 of 4 over ["rocep1s0f1", "roceP2p1s0f1"], 4 x 524288 -byte rows in a 4196944 -byte pinned slab, control port 18515
+  sparkflash serve: serve_timeline phase=bind epoch_ms=1795666239906 addr=0.0.0.0:8126
+  sparkflash serve: listening on http://0.0.0.0:8126
+  sparkflash serve: device_request prompt_tokens=4 cached_tokens=0 completion_tokens=8 finish=Length prefill_ms=45.7 ttft_ms=50.0 decode_tok_s=304.61 steps=7 accept_length=1.000
+  ```
+
+  So the four-rank half of the gate's second condition is a measured fact, not a hope, and the
+  same log carries the live exchange opening over four ranks (the M6 exchange: `direct-RDMA
+  exchange: opened rank 0 of 4`), which is the evidence M6 wanted. What is still missing for
+  that condition is the **released** checkpoint at four ranks (section 3's C). The invocation was
+  `--checkpoint <fixture> --tokenizer <the DeepSeek tokenizer> --tp4-rank R --tp4-world-size 4
+  --tp4-peers 192.168.1.85,192.168.1.63,192.168.1.88,192.168.1.68 --tp4-base-port 29601
+  --tp4-control-port 29701 --tp4-device <cubins-w4> --bind 0.0.0.0:8126` with
+  `SPARKFLASH_ON_BASE=1`, `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, `SPARKFLASH_GLM_LATENT_CACHE=f32`
+  and `SPARK_COMM_REDUCE=nccl`.
+
+  **Two things went wrong on 2026-11-26 before that record was read, and neither was the
+  cluster.** The first launch died because `scripts/serve-four-node.sh` runs a rank on its own
+  host only when `SPARK_LOCAL_RANKS` names it — `is_local` consults nothing else (line 323) — so
+  a launch without it ssh's to rank 0 as well, and `ssh -n allenh1@sg1-oneill.local` on the head
+  node answers `Permission denied (publickey,password)` because the head node holds no key for
+  itself. With `SPARK_LOCAL_RANKS=0` rank 0 runs in place under `bash -c` and ssh is never asked
+  for this host, which is how the production V4.1 run always starts; ranks 1 to 3 are reached by
+  name (`ssh allenh1@sg1-jackson.local` from the head node logs in). The second got past the
+  plan — all four ranks printed `plan glm5_next on sm121 TP0/4: 8 layers, 38 part instances` —
+  and then rank 0 refused to boot, before any device binding:
+
+  ```
+  sparkflash serve: --tokenizer .../models--zai-org--GLM-5.3-Flash/.../tokenizer.json:
+    no <｜end▁of▁sentence｜> token to stop on
+  ```
+
+  That is `crates/sparkflash-cli/src/serve/device.rs` making `<｜end▁of▁sentence｜>` a load-time
+  precondition. The released GLM tokenizer has no such token — its end of sentence is
+  `<|endoftext|>`, and the fixture's vocabulary is 32,768 either way — which is why the 04:10 run
+  served this checkpoint with the DeepSeek tokenizer, whose id 1 is that token. The refusal names
+  the token it wants and not the ones the file has; a refusal that also printed the candidate end
+  tokens would have cost one line here instead of a window. Production was restored to `readyz`
+  200 both times, 76 s of downtime on the second.
 
   **W1, the converted ranks.** On the GLM second-shape checkpoint,
   `SPARKFLASH_ON_BASE=1 sparkflash convert --tp-world-size W --ranks ...` writes
