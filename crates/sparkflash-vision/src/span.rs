@@ -151,7 +151,25 @@ pub fn expand(
     prompt: &[u32],
     images: &[PreparedImage],
 ) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
-    let placeholders = prompt.iter().filter(|&&t| t == IMAGE_TOKEN_ID).count();
+    expand_with(prompt, images, IMAGE_TOKEN_ID)
+}
+
+/// [`expand`] with the placeholder id as an argument.
+///
+/// The placeholder is a fact of the checkpoint, not of this crate: V4.1's is
+/// [`IMAGE_TOKEN_ID`] (129,264), and GLM-5.3-Flash's is 154,854 with its span's delimiters at
+/// 154,830 to 154,833 (`config.json`'s `image_token_id` and friends). A model whose ids differ
+/// passes its own and gets the same layout, which is what the base's shared splice needs.
+///
+/// # Errors
+///
+/// [`VisionError::PlaceholderCount`] when the placeholders and images differ in number.
+pub fn expand_with(
+    prompt: &[u32],
+    images: &[PreparedImage],
+    placeholder: u32,
+) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
+    let placeholders = prompt.iter().filter(|&&t| t == placeholder).count();
     if placeholders != images.len() {
         return Err(VisionError::PlaceholderCount {
             placeholders,
@@ -163,7 +181,7 @@ pub fn expand(
     let mut spans = Vec::with_capacity(images.len());
     let mut next = images.iter();
     for &t in prompt {
-        if t != IMAGE_TOKEN_ID {
+        if t != placeholder {
             ids.push(t);
             continue;
         }
@@ -173,7 +191,7 @@ pub fn expand(
             grid: image.grid,
             key: image.key,
         };
-        ids.extend(std::iter::repeat_n(IMAGE_TOKEN_ID, span.len()));
+        ids.extend(std::iter::repeat_n(placeholder, span.len()));
         spans.push(span);
     }
     Ok((ids, spans))
@@ -249,5 +267,28 @@ mod tests {
                 images: 1
             })
         );
+    }
+
+    /// GLM-5.3-Flash's placeholder is its own (`config.json`'s `image_token_id` 154,854), and the
+    /// layout it gets is the same one V4.1's placeholder gets: the id is data, the span is the
+    /// layout.
+    #[test]
+    fn another_models_placeholder_gets_the_same_span() {
+        const GLM53_IMAGE_TOKEN_ID: u32 = 154_854;
+        let (ids, spans) = expand_with(
+            &[5, GLM53_IMAGE_TOKEN_ID, 6],
+            &[image(2, 2)],
+            GLM53_IMAGE_TOKEN_ID,
+        )
+        .unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start, 1);
+        assert_eq!(spans[0].len(), 8);
+        assert_eq!(ids.len(), 10);
+        assert!(ids[1..9].iter().all(|&t| t == GLM53_IMAGE_TOKEN_ID));
+        // V4.1's id in the same prompt is an ordinary token, so nothing is spliced.
+        let (same, none) = expand_with(&[5, IMAGE_TOKEN_ID, 6], &[], GLM53_IMAGE_TOKEN_ID).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(same, vec![5, IMAGE_TOKEN_ID, 6]);
     }
 }

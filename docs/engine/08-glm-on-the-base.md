@@ -989,8 +989,10 @@ capture has not yet been run with it, so A.3 remains owed.
   * `span::IMAGE_TOKEN_ID` is the constant `129_264` and `span::expand` reads it. GLM's ids are
     in its config, not in ours: `image_token_id` 154,854, `video_token_id` 154,855,
     `image_start_token_id` 154,830, `image_end_token_id` 154,831, `video_start_token_id`
-    154,832, `video_end_token_id` 154,833. So `expand` takes the placeholder as an argument, the
-    way Inkling's own splice already does.
+    154,832, `video_end_token_id` 154,833. **Taken (2026-11-26):** `span::expand_with` splices
+    a caller's placeholder and `expand` delegates to it with V4.1's, so the layout is one function
+    for both models; `another_models_placeholder_gets_the_same_span` splices 154,854 and shows
+    V4.1's id in the same prompt staying an ordinary token.
   * `Glm5NextImageProcessor` (`image_processing_glm5_next.py:59-120`) plans in **tokens**, not
     pixels: `smart_resize(num_frames, height, width, temporal_factor=2, factor=28,
     min_pixels=min_image_tokens, max_pixels=max_image_tokens)` multiplies both budgets by
