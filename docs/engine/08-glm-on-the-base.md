@@ -1101,6 +1101,27 @@ capture has not yet been run with it, so A.3 remains owed.
   * the 3-D patch convolution over two frames;
   * the 2 x 2 downsample convolution;
   * the merger: projection, LayerNorm, GELU, gated SwiGLU.
+  **Scoped from the refusal and the instance list (2026-11-26).** The tower's *shape* is
+  already the shared one: `kernels/instances.toml` declares the vision instances at
+  `hidden = 1024`, `heads = 16` (64 wide), and its own comment says the patchify body is
+  compiled at **both** sides it exports, "14 for DeepSeek's and GLM's towers and 16 for Qwen's".
+  What separates GLM is five of the seven parts, and the refusal names each:
+  * `vision_position`: GLM is axial over (t, h, w); DeepSeek's instance is 2-D rotary and
+    Inkling's body is the 3-D one.
+  * `vision_attention`: GLM has q/k RMSNorm, which both existing bodies declare off.
+  * `vision_mlp`: GLM is SwiGLU with the reference's clamps (gate max 10, up ±10), where
+    DeepSeek's body is SwiGLU without them and Inkling's is GELU.
+  * `vision_downsample`: GLM is a 2×2 convolution; DeepSeek's body is the 3×3 unfold.
+  * `vision_merger`: GLM is projection, LayerNorm, GELU, then a gated SwiGLU with the same
+    clamps.
+  Two of those (`vision_attention`'s q/k norm and `vision_mlp`'s activation) are catalogue
+  shape terms, not kernel internals, so they may be instance arguments rather than new bodies;
+  the position, downsample and merger differences are arithmetic and are new work. The first
+  step is therefore not a kernel: it is asking which of these the `opt_vision_sm121.cu`
+  entries already take as launch words, by reading their signatures against GLM's numbers.
+  Until the tower runs, **C cannot pass** — the released checkpoint declares the tower and the
+  engine refuses a plan whose parts have no body.
+
 * **I2. The front end.** Preprocessing comes from `preprocessor_config.json`: the image side,
   merge and temporal patch. The image and video tokens and their start and end tokens are
   spliced into the prompt, and the codec stops refusing image parts. Video runs through the same
