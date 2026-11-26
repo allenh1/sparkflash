@@ -765,6 +765,24 @@ out_hidden = 5120
 experts = 384
 top_k = 6
 
+# GLM's image patch embedding: the two-frame, CLIP-normalised, block-major patchify its processor
+# produces. The patch side is the instance; the temporal count (2) and the feature order are the
+# body's, because the reference fixes both for this family.
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_patchify_glm"
+cubin = "opt_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "glm-vision-patch-embed"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 4096
+out_hidden = 4096
+experts = 384
+top_k = 6
+
 # GLM's vision tower applies a per-head RMSNorm to q and k before its rotary embedding. The body
 # is one warp a row of 64, so the instance names the width and the head count the row divides by.
 [[instance]]

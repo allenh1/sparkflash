@@ -369,6 +369,64 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
 #undef OV_DIM
 #endif
 
+// GLM's image patch embedding: the canvas to the two-frame patches its reference's torch
+// processor makes (Glm5NextImageProcessor.patchify over an image expanded across the temporal
+// axis). Three differences from the released patchify above, each of which is why this is its own
+// entry rather than a flag:
+//   * a token carries channel, frame, patch row, patch column — 3 * 2 * 14 * 14 = 1,176 values,
+//     where the released body carries channel, patch row, patch column (588);
+//   * a sample is normalised with the processor's CLIP mean and std (`(v / 255 - mean[c]) /
+//     std[c]`), not the released body's `(v / 255 - 0.5) / 0.5`;
+//   * tokens are in the reference's block-major order: the merge block's column varies outside its
+//     row, so a block's four tokens are not consecutive patches.
+// A sample past the right or bottom edge is zero, which is the processor's `fill=0` pad after its
+// normalisation. Both temporal slots of an image token carry the same frame.
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN)
+#define OV_PATCH SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_PATCH
+#define OV_CH 3u
+#define OV_TF 2u
+#define OV_P2 (OV_PATCH * OV_PATCH)
+#define OV_FRAME (OV_CH * OV_P2)
+#define OV_KP (OV_TF * OV_FRAME)
+__device__ __forceinline__ float ov_glm_normalise(uint32_t v, uint32_t c) {
+    // OPENAI_CLIP_MEAN / OPENAI_CLIP_STD, per channel, as the processor carries them.
+    const float mean[OV_CH] = {0.48145466f, 0.4578275f, 0.40821073f};
+    const float std[OV_CH] = {0.26862954f, 0.2613026f, 0.2757771f};
+    return __fdiv_rn(__fsub_rn(__fmul_rn((float)v, 0.00392156862745098f), mean[c]), std[c]);
+}
+extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_glm(
+    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
+    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t token = t / OV_KP;
+    const uint32_t f = (uint32_t)(t % OV_KP);
+    if (token >= patches) return;
+    const uint32_t px = f % OV_PATCH;
+    const uint32_t py = (f / OV_PATCH) % OV_PATCH;
+    const uint32_t frame = (f / OV_P2) % OV_TF;
+    const uint32_t channel = f / OV_FRAME;
+    (void)frame;  // one image frame fills both temporal slots
+    const uint32_t block = (uint32_t)(token / 4u);
+    const uint32_t inner = (uint32_t)(token % 4u);
+    const uint32_t patch_h = (block / cells_w) * 2u + (inner >> 1);
+    const uint32_t patch_w = (block % cells_w) * 2u + (inner & 1u);
+    const uint32_t row = patch_h * OV_PATCH + py;
+    const uint32_t col = patch_w * OV_PATCH + px;
+    float value = 0.0f;
+    if (row < height && col < width) {
+        value = ov_glm_normalise(canvas[((uint64_t)row * width + col) * OV_CH + channel], channel);
+    }
+    out[token * OV_KP + f] = __float2bfloat16_rn(value);
+}
+#undef OV_PATCH
+#undef OV_CH
+#undef OV_TF
+#undef OV_P2
+#undef OV_FRAME
+#undef OV_KP
+#endif
+
 // The per-head norm a vision tower applies to q and k before its rotary embedding (GLM's
 // reference: Glm5NextRMSNorm(head_dim, eps=rms_norm_eps) on each head's slice). One warp a row of
 // head_dim, the row being one head of one patch; the statistics are a warp sum in f32, and the
