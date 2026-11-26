@@ -91,7 +91,11 @@
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_UNFOLD_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SPAN_ROWS_HIDDEN) && \
-    !defined(SPARK_INSTANCE_OPT_VISION_ROUTE_HIDDEN)
+    !defined(SPARK_INSTANCE_OPT_VISION_ROUTE_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN)
 #error "opt_vision_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
 #endif
 
