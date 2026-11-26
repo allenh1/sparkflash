@@ -369,6 +369,68 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
 #undef OV_DIM
 #endif
 
+// The per-head norm a vision tower applies to q and k before its rotary embedding (GLM's
+// reference: Glm5NextRMSNorm(head_dim, eps=rms_norm_eps) on each head's slice). One warp a row of
+// head_dim, the row being one head of one patch; the statistics are a warp sum in f32, and the
+// output is weight * (x * rsqrt(mean + eps)) rounded once.
+#if defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HEADS)
+#define OV_HEADS SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HEADS
+#define OV_QK_DIM (SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN / OV_HEADS)
+static_assert(OV_QK_DIM == 64u, "a lane holds two values of a 64-wide head");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_head_rmsnorm(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= m) return;
+    const uint64_t at = (uint64_t)row * OV_QK_DIM + 2u * lane;
+    const float2 f = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(x + at));
+    float squares = __fadd_rn(__fmul_rn(f.x, f.x), __fmul_rn(f.y, f.y));
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        squares = __fadd_rn(squares, __shfl_xor_sync(0xffffffffu, squares, offset));
+    }
+    const float r = rsqrtf(__fdiv_rn(squares, (float)OV_QK_DIM) + eps);
+    const float2 wf = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(weight + 2u * lane));
+    *reinterpret_cast<uint32_t *>(out + at) =
+        ov_pack(__fmul_rn(wf.x, __fmul_rn(f.x, r)), __fmul_rn(wf.y, __fmul_rn(f.y, r)));
+}
+#undef OV_QK_DIM
+#undef OV_HEADS
+#endif
+
+// The same SwiGLU with the reference's clamps (GLM's vision MLP: gate clamped above at the
+// description's swiglu limit, up clamped to its two sides, then silu(gate) * up). The released
+// entry keeps no clamps, so a model that states a limit names this one.
+#if defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN)
+#define OV_INTER SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_INTERMEDIATE
+static_assert(OV_INTER % 2u == 0u, "the gate and up halves are whole pairs");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu_clamped(
+    const __nv_bfloat16 *__restrict__ g, __nv_bfloat16 *__restrict__ out, const uint32_t m,
+    const float limit) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t row = t / (OV_INTER / 2u);
+    if (row >= m) return;
+    const uint32_t j = (uint32_t)(t % (OV_INTER / 2u)) * 2u;
+    const __nv_bfloat16 *src = g + row * (2u * OV_INTER) + j;
+    const float2 gate = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src));
+    const float2 up = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + OV_INTER));
+    const float gx = fminf(gate.x, limit);
+    const float gy = fminf(gate.y, limit);
+    const float2 act = __bfloat1622float2(__floats2bfloat162_rn(ov_silu(gx), ov_silu(gy)));
+    const float ux = fminf(fmaxf(up.x, -limit), limit);
+    const float uy = fminf(fmaxf(up.y, -limit), limit);
+    *reinterpret_cast<__nv_bfloat162 *>(out + row * OV_INTER + j) =
+        __floats2bfloat162_rn(__fmul_rn(act.x, ux), __fmul_rn(act.y, uy));
+}
+#undef OV_INTER
+#endif
+
 #if defined(SPARK_INSTANCE_OPT_VISION_ROPE_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ROPE_HEADS)
 #define OV_DIM SPARK_INSTANCE_OPT_VISION_ROPE_HIDDEN
 #define OV_HEADS SPARK_INSTANCE_OPT_VISION_ROPE_HEADS

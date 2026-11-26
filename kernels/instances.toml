@@ -765,6 +765,40 @@ out_hidden = 5120
 experts = 384
 top_k = 6
 
+# GLM's vision tower applies a per-head RMSNorm to q and k before its rotary embedding. The body
+# is one warp a row of 64, so the instance names the width and the head count the row divides by.
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_head_rmsnorm"
+cubin = "opt_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "glm-vision-qk-norm"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 4096
+out_hidden = 4096
+experts = 384
+top_k = 6
+
+# GLM's vision MLP clamps its gate above and its up on both sides before the SwiGLU (the
+# description's swiglu_limit); the released body has no clamps, so this instance names its own.
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_swiglu_clamped"
+cubin = "opt_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "glm-vision-mlp-clamped"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 4096
+out_hidden = 4096
+experts = 384
+top_k = 6
+
 # The same norm with the epsilon as a launch argument. DeepSeek's tower keeps the entry above
 # (1e-6 in the body); a model whose description states another epsilon names this one and passes
 # it, so the two cannot disagree about which rounding the tower ran.
