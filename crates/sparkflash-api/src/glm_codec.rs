@@ -12,7 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The prompt codec the serving surface tokenizes with.
+//! GLM-5.3-Flash's prompt codec: the released chat template over its tokenizer.
+//!
+//! This is the model's prompt and dialect layer, held by the API crate beside
+//! [crate::glm]'s response parser, because it is the surface a request arrives on and not a
+//! property of any execution engine. It takes the checkpoint's [Architecture] from the caller
+//! (the scan reads it from `config.json`) rather than carrying a compiled-in copy: a second
+//! description of the same checkpoint is a second thing to keep in step, and the sign of it
+//! going wrong is a prompt the model reads as ordinary text.
 //!
 //! GLM-5.3-Flash ships a Jinja template over a tokenizer whose special tokens are
 //! `[gMASK]`, `<sop>`, `<|system|>`, `<|user|>`, `<|assistant|>` and
@@ -85,17 +92,6 @@ impl std::fmt::Debug for GlmCodec {
 }
 
 impl GlmCodec {
-    /// Load a `tokenizer.json` from disk.
-    ///
-    /// # Errors
-    /// When the file is missing, is not a tokenizer, or does not carry the released special tokens
-    /// at ids inside the checkpoint's vocabulary.
-    pub fn from_path(path: &Path) -> Result<Self, String> {
-        let architecture = crate::architecture::architecture_from_carried()
-            .map_err(|error| format!("cannot read the carried configuration: {error}"))?;
-        Self::from_path_with_architecture(path, &architecture)
-    }
-
     /// Load a `tokenizer.json` and validate it against a checkpoint's parsed architecture.
     ///
     /// # Errors
@@ -107,16 +103,6 @@ impl GlmCodec {
         let tokenizer = tokenizers::Tokenizer::from_file(path)
             .map_err(|error| format!("cannot load tokenizer {}: {error}", path.display()))?;
         Self::new_with_architecture(tokenizer, architecture)
-    }
-
-    /// Wrap an already loaded tokenizer with the released configuration carried in this crate.
-    ///
-    /// # Errors
-    /// As [Self::new_with_architecture].
-    pub fn new(tokenizer: tokenizers::Tokenizer) -> Result<Self, String> {
-        let architecture = crate::architecture::architecture_from_carried()
-            .map_err(|error| format!("cannot read the carried configuration: {error}"))?;
-        Self::new_with_architecture(tokenizer, &architecture)
     }
 
     /// Wrap an already loaded tokenizer and validate it against `architecture`.
@@ -597,14 +583,24 @@ mod tests {
             .expect("the toy tokenizer document parses")
     }
 
+    /// The released GLM-5.3-Flash description, read the way the scan reads it.
+    fn architecture() -> sparkflash_model::Architecture {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../models/configs/glm53_flash.hf.json"
+        );
+        let text = std::fs::read_to_string(path).expect("the released description is in the tree");
+        sparkflash_model::Architecture::from_json(&text).expect("the released description parses")
+    }
+
     fn codec() -> GlmCodec {
-        GlmCodec::new(tiny_tokenizer()).expect("the toy tokenizer carries the specials")
+        GlmCodec::new_with_architecture(tiny_tokenizer(), &architecture())
+            .expect("the toy tokenizer carries the specials")
     }
 
     #[test]
     fn a_checkpoint_with_no_eos_is_refused() {
-        let mut architecture =
-            crate::architecture::architecture_from_carried().expect("the carried configuration");
+        let mut architecture = architecture();
         architecture.tokens.eos_token_ids.clear();
         let error = GlmCodec::new_with_architecture(tiny_tokenizer(), &architecture)
             .expect_err("a codec without a stop id would never end a generation");

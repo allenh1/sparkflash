@@ -289,10 +289,10 @@ fn codec(
         .map_err(|error| format!("cannot read {}: {error}", tokenizer.display()))?;
     let declared = sparkflash_model::arm_for_family(&architecture.family)
         .and_then(|arm| arm.tokenizer().dialect);
-    if text.contains(sparkflash_model_glm5_next::codec::GMASK)
-        && text.contains(sparkflash_model_glm5_next::codec::SOP)
+    if text.contains(sparkflash_api::glm_codec::GMASK)
+        && text.contains(sparkflash_api::glm_codec::SOP)
     {
-        let codec = sparkflash_model_glm5_next::GlmCodec::from_path_with_architecture(
+        let codec = sparkflash_api::glm_codec::GlmCodec::from_path_with_architecture(
             &tokenizer,
             architecture,
         )?;

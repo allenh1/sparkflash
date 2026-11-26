@@ -459,7 +459,7 @@ impl PackArm for GlmArm {
 
     fn codec(tokenizer: &Path, config: &Self::Config) -> Result<Arc<dyn PromptCodec>, String> {
         Ok(Arc::new(
-            sparkflash_model_glm5_next::GlmCodec::from_path_with_architecture(
+            sparkflash_api::glm_codec::GlmCodec::from_path_with_architecture(
                 tokenizer,
                 &config.architecture,
             )?,

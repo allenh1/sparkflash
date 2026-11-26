@@ -107,7 +107,6 @@ pub const TOKEN_DECODE: sparkflash_model::ledger::State =
 
 pub mod architecture;
 pub mod checkpoint;
-pub mod codec;
 pub mod config;
 pub mod convert;
 pub mod device;
@@ -238,7 +237,6 @@ pub fn cubin_available() -> bool {
 }
 
 pub use architecture::{architecture_from_carried, architecture_from_json, tiny_architecture};
-pub use codec::GlmCodec;
 pub use config::{ConfigError, Glm5NextConfig, IndexerKind, LayerKind, MlpKind, VisionConfig};
 pub use device::{DFLASH2_STEP_COST, DeviceRank, DeviceSequence, MAX_ROWS, MTP_STEP_COST};
 pub use forward::{Glm5NextWeights, ReferenceState};

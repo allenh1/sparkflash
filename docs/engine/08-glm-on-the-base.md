@@ -1117,6 +1117,17 @@ capture has not yet been run with it, so A.3 remains owed.
   template emits. It is the one hand-written codec this milestone carries, and plan 05 section
   5.3 (milestone 6) replaces it with the template engine. `GlmResponseEngine` stays in
   `sparkflash-api` as a parser chosen by the template's tags.
+  **Landed (2026-11-26):** the home is `sparkflash-api`, beside the response parser it already
+  held, and the module is `sparkflash_api::glm_codec`. The api crate already depended on
+  `sparkflash-model` (the `PromptCodec` trait and `Architecture`) and already carried
+  `tokenizers` as a dev-dependency; it now carries it as a dependency, and no crate gained a
+  dependency it did not have. Two constructors did **not** move: `from_path` and `new` read
+  `architecture_from_carried()`, the crystal's compiled-in copy of the description, and the
+  moved codec takes the checkpoint's `Architecture` from its caller — the scan reads it from
+  `config.json`, so one description serves the prompt and the weights. The nine codec tests moved
+  with it and now read `models/configs/glm53_flash.hf.json` themselves; `sparkflash-api` is 213
+  unit tests, and the crystal's `codec.rs` (787 lines) and its two exports are deleted, with the
+  crystal still compiling.
 * **S3. Kernels.** Each GLM-only source either supplies the surviving shared body, renamed by
   operation and on the instance list, or is deleted. Inkling's `glm_prefill_bf16_wide` follows
   the renamed body, and the `qwen4-exp` tests of GLM kernels move with them.
