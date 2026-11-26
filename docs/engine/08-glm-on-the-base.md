@@ -1148,6 +1148,23 @@ capture has not yet been run with it, so A.3 remains owed.
     interleaved one, and it is applied **after q/k RMSNorm per head** (`head_dim` 64, eps 1e-5),
     which is the part both existing bases declare off.
 
+  **Three entries landed (2026-11-26):** `opt_vision_rmsnorm_eps`, `opt_vision_head_rmsnorm`
+  (one warp a row of a 64-wide head, the q/k norm GLM applies before its rotary embedding) and
+  `opt_vision_swiglu_clamped` (the same SwiGLU with the description's clamps). All three are
+  added beside the released symbols, not in place of them, so a binary and a cubin built before
+  them stay a matched pair. The node's nvcc compiles all five symbols into one 38,992-byte cubin
+  (`opt_vision_rmsnorm`, `opt_vision_rmsnorm_eps`, `opt_vision_head_rmsnorm`,
+  `opt_vision_swiglu`, `opt_vision_swiglu_clamped`), and the ops generator has a field list for
+  each new catalogue key. The epsilon, the head count and the clamp limit are launch arguments;
+  the instance rows name only the widths.
+
+  **A pre-existing red set, found while checking the tower work:** `cargo test -p sparkflash-ops
+  --test plans` fails three tests — `a_layer_norm_at_an_unimplemented_width_is_refused_not_fallen_back_to_rms`,
+  `a_scan_resolves_only_the_implemented_head_template` and
+  `norm_rope_activation_and_quantize_resolve_their_own_parts` — and they fail identically at
+  `fe86e65b`, at `58898436` and at `c0793f36`, so they predate every commit in this stretch of
+  work and are not the tower's. They are recorded here because the end battery will meet them.
+
   **First entry landed (2026-11-26):** `opt_vision_rmsnorm_eps` — the shared norm body with the
   epsilon as a launch argument, added *beside* the released entry rather than changing its
   signature, so a binary and a cubin built before this change stay a matched pair and DeepSeek's
