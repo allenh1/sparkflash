@@ -1170,6 +1170,16 @@ capture has not yet been run with it, so A.3 remains owed.
   base's device path, not a copy. Until it lands, a GLM run records no coverage or monitor dump,
   and `docs/NUMERICS.md` says so at each row that used to name the crate. The lesson for the
   order in section 5: S4 belongs before S5, because the recorders' home was the crate.
+  **The first half is back (2026-11-26):** the 761-line adapter now lives in
+  `sparkflash-model::numerics_recorder` — the switches a rank reads once, the recorders one
+  forward opens and finishes, and the two calls a device path makes (`record_routing`,
+  `record_probe`), plus `floats` and `experts` for a device read-back. It moved unchanged
+  because it was already generic: its only dependencies are the shared
+  `numerics_coverage`/`numerics_monitors` writers, and its 17 tests still pass with no GPU
+  (one test, that the probe band equals the crystal's `MAX_ROWS`, went with the crystal; the
+  band is now the shared rule's alone). What remains is the **call sites**: the base's step must
+  open a `Switches` once, begin a recorder a forward, pass each layer's chosen ids and sampled
+  rows, and finish it at the step's end. Until that lands, a GLM run still records nothing.
 * **S5. The deletion.** The crate leaves the workspace, `sparkflash-cli`'s dependencies, the
   `include_str!` users (V3), `glm_tp4.rs`, the scripts and the docs. The `one_stack` allow-list
   shrinks by it, and the CLI line limit falls.
