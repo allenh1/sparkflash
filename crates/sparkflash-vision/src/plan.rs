@@ -175,7 +175,7 @@ pub mod glm {
     /// (`OPENAI_CLIP_MEAN` and `OPENAI_CLIP_STD`, per channel).
     pub const MEAN: [f32; CHANNEL] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
     /// The per-channel spread of the same normalisation.
-    pub const STD: [f32; CHANNEL] = [0.268_629_54, 0.261_302_58, 0.275_777_11];
+    pub const STD: [f32; CHANNEL] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
     /// Values in one patch: channel, frame, patch row, patch column.
     pub const PATCH_DIM: usize = CHANNEL * TEMPORAL * PATCH * PATCH;
 
