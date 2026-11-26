@@ -144,7 +144,7 @@ fn a_checkpoint_names_its_pack_from_its_own_config() {
     std::fs::write(glm.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
     assert_eq!(
         pack::Pack::detect(glm.path()).map(pack::Pack::model_id),
-        Some(sparkflash_model_glm5_next::MODEL_ID)
+        Some(sparkflash_model::descriptor::GLM53_FLASH_ID)
     );
 
     let qwen = tempfile::tempdir().expect("tempdir");
@@ -212,8 +212,8 @@ fn only_a_read_timeout_counts_as_an_idle_control_wait() {
 
 #[test]
 fn the_glm_cluster_snapshot_names_the_model_the_fabric_and_the_served_context() {
-    let snapshot = pack::pack_cluster_snapshot(sparkflash_model_glm5_next::MODEL_ID, 4_096);
-    assert_eq!(snapshot.model, sparkflash_model_glm5_next::MODEL_ID);
+    let snapshot = pack::pack_cluster_snapshot(sparkflash_model::descriptor::GLM53_FLASH_ID, 4_096);
+    assert_eq!(snapshot.model, sparkflash_model::descriptor::GLM53_FLASH_ID);
     assert_eq!(snapshot.fabric_mode, "tp4-tcp");
     assert_eq!(snapshot.max_seq_len, 4_096);
     assert!(snapshot.nodes.is_empty());
@@ -1216,51 +1216,7 @@ fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
         .expect("a 16-patch tower uses the compiled 16-patch body");
 }
 
-#[test]
-fn glm_drafting_reads_the_carried_profile_and_refuses_a_count_it_cannot_draft() {
-    use sparkflash_model::profile::{DepthMode, ModelProfile, SpeculationProfile};
-    use sparkflash_model_glm5_next::glm_drafting;
-    let drafts = |spec: &SpeculationProfile, block, most| {
-        glm_drafting(spec, block, most).map(|drafting| {
-            drafting.map(|drafting| (drafting.drafts, drafting.policy.is_adaptive()))
-        })
-    };
-    // The carried profile: the MTP layer's chain of three, adaptive as DeepSeek's is, and a block
-    // drafter's whole block.
-    const CARRIED: &str = include_str!("../../../../models/profiles/glm53_flash.toml");
-    let carried = ModelProfile::from_toml(CARRIED)
-        .expect("the carried profile")
-        .speculation;
-    assert_eq!(drafts(&carried, false, 15), Ok(Some((3, true))));
-    assert_eq!(drafts(&carried, true, 7), Ok(Some((7, true))));
-    // The environment picks the chain and the rule.
-    let mut profile = ModelProfile::from_toml(CARRIED).expect("the carried profile");
-    profile
-        .apply_env(|name| match name {
-            "SPARKFLASH_DRAFT_DRAFTS" => Some("2".to_owned()),
-            "SPARKFLASH_DRAFT_POLICY" => Some("fixed".to_owned()),
-            _ => None,
-        })
-        .expect("the profile under the environment");
-    let env = profile.speculation;
-    assert_eq!(env.depth_policy, Some(DepthMode::Fixed));
-    assert_eq!(drafts(&env, false, 15), Ok(Some((2, false))));
-    let spec = |enabled, drafts| SpeculationProfile {
-        enabled,
-        drafts,
-        ..SpeculationProfile::default()
-    };
-    assert_eq!(drafts(&spec(None, None), false, 15), Ok(Some((2, true))));
-    // SPARKFLASH_DRAFT=off decodes a token a step, as drafts=0 does.
-    assert_eq!(drafts(&spec(Some(false), None), true, 7), Ok(None));
-    assert_eq!(drafts(&spec(Some(false), Some(0)), true, 7), Ok(None));
-    assert_eq!(drafts(&spec(None, Some(0)), false, 15), Ok(None));
-    assert!(
-        drafts(&spec(Some(false), Some(2)), true, 7)
-            .is_err_and(|error| error.contains("speculation.enabled=false"))
-    );
-    assert!(drafts(&spec(None, Some(8)), true, 7).is_err_and(|error| error.contains("past the 7")));
-}
+
 
 #[test]
 fn a_one_request_rank_gets_the_whole_sampler_and_a_penalized_request_does_not_draft() {

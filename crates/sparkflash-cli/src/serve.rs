@@ -8972,11 +8972,11 @@ mod tests {
         // refused rather than served as the wrong family.
         let arm_id = |pack: pack::Pack| pack.arm().id();
         assert_eq!(
-            pack::Pack::named(&sparkflash_model_glm5_next::MODEL_ID.to_ascii_lowercase())
+            pack::Pack::named(&sparkflash_model::descriptor::GLM53_FLASH_ID.to_ascii_lowercase())
                 .map(arm_id),
             Some("GLM")
         );
-        let error = parse(sparkflash_model_glm5_next::MODEL_ID, &[])
+        let error = parse(sparkflash_model::descriptor::GLM53_FLASH_ID, &[])
             .expect_err("a base-served family has no pack to serve");
         assert!(error.contains("serves on the base"), "{error}");
         assert_eq!(

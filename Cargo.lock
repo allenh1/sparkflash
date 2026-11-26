@@ -2375,7 +2375,6 @@ dependencies = [
  "sparkflash-model-deepseek-v41",
  "sparkflash-model-dense",
  "sparkflash-model-dory",
- "sparkflash-model-glm5-next",
  "sparkflash-model-inkling2",
  "sparkflash-model-qwen4-exp",
  "sparkflash-ops",
@@ -2581,29 +2580,6 @@ dependencies = [
  "sparkflash-runtime",
  "sparkflash-weights",
  "tempfile",
-]
-
-[[package]]
-name = "sparkflash-model-glm5-next"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytemuck",
- "http-body-util",
- "serde",
- "serde_json",
- "sparkflash-api",
- "sparkflash-comm",
- "sparkflash-kernels",
- "sparkflash-model",
- "sparkflash-ops",
- "sparkflash-runtime",
- "sparkflash-serve",
- "sparkflash-weights",
- "tempfile",
- "tokenizers",
- "tokio",
- "tower",
 ]
 
 [[package]]

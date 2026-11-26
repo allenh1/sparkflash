@@ -236,7 +236,6 @@ fn a_converted_arm_holds_no_string_lookup() {
     let found = lookups();
     for arm in [
         "sparkflash-model-dense",
-        "sparkflash-model-glm5-next",
         "sparkflash-model-qwen4-exp",
         "sparkflash-model-inkling2",
         "sparkflash-model-dory",

@@ -535,8 +535,9 @@ fn the_ops_crate_is_a_workspace_member() {
 /// zero-code dynamic HF seam (`serve/dynamic_host.rs`, `serve/dynamic.rs` and `dynamic.rs`,
 /// about 2.4k lines) landed inside `sparkflash-cli/src` because it reads `ServeOptions`, the
 /// pack registry and the shared architecture directly. Phase 6's first fold moved the packed
-/// arms' group-rank openers into the arm crates (`sparkflash-model-glm5-next/src/rank.rs`,
-/// `sparkflash-model-qwen4-exp/src/rank.rs`) and the rank seam into `sparkflash-serve::tp4`:
+/// arms' group-rank openers into the arm crates (the GLM and Qwen arm crates at the time;
+/// GLM's has since been deleted, its family serving on the base) and the rank seam into
+/// `sparkflash-serve::tp4`:
 /// 36,987 -> 36,566 measured. The second fold moved the seam's step contract (`Tp4RankApi` and
 /// the step shapes) into `sparkflash-serve::tp4` and the GLM and Qwen step adapters into their
 /// arms: 36,566 -> 35,972 measured, so the gate is one above it. The one-serve-entry fold moved

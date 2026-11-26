@@ -610,7 +610,9 @@ impl Arm for Glm {
     }
     fn source(&self) -> Source {
         Source {
-            crate_name: "sparkflash-model-glm5-next",
+            // The base crate carries this family's hosted proof (its described_glm
+            // test); the family has no arm crate of its own.
+            crate_name: "sparkflash-model-deepseek-v41",
             route: Route::Base,
             switches: &["SPARKFLASH_GLM_"],
         }
@@ -882,7 +884,7 @@ mod tests {
                 assert_eq!(found, Some(krate), "{name} resolves to {found:?}");
             }
         }
-        assert_eq!(crate_for("glm"), Some("sparkflash-model-glm5-next"));
+        assert_eq!(crate_for("glm"), Some("sparkflash-model-deepseek-v41"));
         assert_eq!(crate_for("no-such-arm"), None);
     }
 

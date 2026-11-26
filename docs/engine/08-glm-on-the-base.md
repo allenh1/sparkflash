@@ -12,6 +12,11 @@ as an instance of a shared body or as a shared part kind of its own. The move re
 puts each value in the producer's type, and that is GLM's one declared bit change. The vision
 tower runs as a stack. Then `crates/sparkflash-model-glm5-next` is deleted.
 
+**The crate is deleted (2026-11-26).** It left the workspace, `sparkflash-cli`'s dependencies and
+every code reference; what it still names are historical documents and recorded measurements,
+which say what was true when they were written. The paragraphs below that describe the crate
+describe what it was.
+
 Line numbers are the tree's at `m3/finish` `bdeb563a`.
 
 ## Progress (2026-11-26, `dcc4f57d`)
@@ -46,7 +51,7 @@ names the number it got.
 | I1-I3 vision tower | in part, host side: `plan::glm` plans a canvas in tokens exactly as `Glm5NextImageProcessor` does (12 image and 3 video goldens from the installed processor), and `glm::patchify` and `glm::normalise` reproduce the processor's tensors (16-token golden under torch 2.9.0). Not started: the resize, zero-pad and `1/255` pipeline into those planes, the merger, the 3-D patch convolution, the tower's bodies, and the served splice | `7bd1b2f8`, `adf72e6a` |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
-| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed except the alias refusal** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers are deleted; `--model` resolves to the base's path with a checkpoint and is refused by name without one); **S2 landed** (`GlmCodec` is `sparkflash_api::glm_codec`, the crate's `codec.rs` deleted); **S5's first cut** (`glm_tp4.rs` and its harness deleted). Open: the `SPARKFLASH_GLM_*` alias refusal, S3 (kernel renames), S4 (numerics v4), the rest of S5 | `58898436`, `dcc4f57d`, this commit |
+| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed except the alias refusal** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers are deleted; `--model` resolves to the base's path with a checkpoint and is refused by name without one); **S2 landed** (`GlmCodec` is `sparkflash_api::glm_codec`); **S5's core landed: the crate is deleted** — workspace member, `sparkflash-cli` dependency, `glm_tp4.rs`, `walk`-format inspection, the host-twin tests and the two exemption rows gone, and the workspace checks without it. Open: the `SPARKFLASH_GLM_*` alias refusal, S3 (kernel renames), S4 (numerics v4), the documentation sweep and the CLI line limit (the rest of S5) | `58898436`, `dcc4f57d`, `74a65a22`, this commit |
 | Proof: synthetic, worlds 1, 2, 4 | `glm-wiring` PASS at all three worlds (largest seam median 1.63e-2, 2.77e-2, 2.65e-2 against the 7e-2 bar); `glm` reported | section 3 |
 | Proof: producer capture | PASS on decisive BF16 `glm-tiny` (both expanded and absorbed meet the unchanged 1e-2 / 20-of-20 / 0.02 bar); the GPU run over the release's dynamic FP8 scheme is measured (A.3, section 3): every same-input sublayer is `pos0 = median = 0.000e+00` and at most `8.31e-4`, top-1 is 20 of 20 in both forms, and the `1e-2` per-position row is missed at `2.39e-2` inside the producer's own `2.07e-2`-`2.41e-2` kernel spread, so the miss is the fixture's | `68074500`, `0f526464`, `edccea24`, `89b08da4`, `66f3fa84`, `e87c28fb`, `309061a9`, section 3 |
 | Proof: conformance on the `glm` variant | PASS, 8 of 8, and the bit record is written and then replayed: `bits_equal_the_record` records 12, 1 and 1 lines at TP 1, 2 and 4 and a second pass replays each of them equal, on the second-shape GLM checkpoint with its own staged `_s2w1` cubins (section 3) | section 3 |
@@ -83,6 +88,8 @@ The release fits at four ranks only (164 GB a rank at two). Worlds 1 and 2 are p
 synthetic checkpoint, as in milestone 3.
 
 ### 1.2 What the crate is
+
+Deleted on 2026-11-26; this section is its inventory as it stood. The size below is what left.
 
 * **Size.** About 21.5k lines: `device.rs` 7,847, `walk.rs` 1,365, `forward.rs` (the host
   reference) 1,478, `config.rs` 1,335, `tensor.rs` 1,014, `rank.rs` 833, `codec.rs` 787,

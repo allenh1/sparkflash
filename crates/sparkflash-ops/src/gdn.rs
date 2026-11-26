@@ -830,7 +830,7 @@ mod tests {
     }
 
     /// The KDA calls keep the argument order GLM-5.3's host spelled (its `kda`, `scan` and
-    /// `recur`, `sparkflash-model-glm5-next/src/device.rs`): 16 heads of 128 at a rank of four.
+    /// `recur`): 16 heads of 128 at a rank of four.
     #[test]
     fn the_kda_calls_keep_the_kernels_argument_order() {
         let geometry = GdnGeometry::kda(16, 128, 4);

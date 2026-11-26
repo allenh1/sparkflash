@@ -23,8 +23,9 @@
 //! - A 4096-byte-aligned header block at the start of the file holds the tensor index
 //!   (`name -> offset, length`), `header_hash`, and `file_digest`.
 //!
-//! A checkpoint whose `config.json` names GLM-5.3's or Qwen4-Exp's model type is converted by
-//! its pack instead ([sparkflash_model_glm5_next::convert], [sparkflash_model_qwen4_exp::convert])
+//! A checkpoint whose `config.json` names Qwen4-Exp's model type is converted by its pack
+//! instead ([sparkflash_model_qwen4_exp::convert]); GLM-5.3's converts through the base's
+//! converter (W1), the same walk over the description's stated splits.
 //! into the same container, one walk-ordered file a rank of the `--tp-world-size` world holding
 //! that rank's share ([sparkflash_weights::rank_file::SlotIndex]); one path converts and inspects
 //! both. `--inspect` tells the three apart by the model a file's index names.
