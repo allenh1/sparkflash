@@ -866,7 +866,11 @@ capture has not yet been run with it, so A.3 remains owed.
   crate's 78 GB GLM rank files, and the DeepSeek, heretic and Inkling conversions from 21-24
   November) were deleted on all four nodes — 315 GB on the head node alone; a DeepSeek restart now
   streams the checkpoint instead of loading converted ranks, which the resident loader already
-  falls back to (`find_converted_rank_file` returns `None` for a missing file).
+  falls back to (`find_converted_rank_file` returns `None` for a missing file). One trap worth
+  recording: the workstation is x86_64 and the nodes are aarch64, so a binary built off-cluster
+  is `Exec format error` on every rank — the window's binary must be built on a node, which is
+  cheap incrementally from the existing `target-m4` but must happen after the server stops
+  (114 GB of resident weights is what leaves the memory free for rustc).
 
   **The released DeepSeek is unchanged.** `scripts/open-manifest-ab.py ab` with the
   pre-milestone-4 build (`2f99fbe7`, sha `cf91afd3`) against this one (sha `8333cc15`), both on
