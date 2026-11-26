@@ -1162,13 +1162,27 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
-  **VisionAttention does not resolve yet, and it is a semantics question before it is code.** The
-  plan's requirement carries `qk_norm: Some(true)` — GLM's description states it — while the
-  attention body is the shared bidirectional one, which does not normalise. My design runs the q/k
-  norm as the separate `VisionNorm` part before attention (that is what
-  `opt_vision_head_rmsnorm` is for), so the body is right for the plan only if the constraint says
-  so. Claiming `qk_norm(true)` on a body that leaves the normalisation to its caller is the
-  decision to make explicitly, not by widening the constraint until the test passes.
+  **All seven parts resolve, and three things had to be said out loud to get there.**
+
+  1. *The q/k norm is the caller's.* GLM's description sets `qk_norm`, while the attention body is
+     the shared bidirectional one. The constraint gained `qk_norm_by_caller()`: a body that
+     attends without normalising accepts a plan whose norm runs before it (here
+     `opt_vision_head_rmsnorm` over q and k between the projection and the launch). The old
+     `qk_norm(false)` remains for a body that neither normalises nor is preceded by a norm, and
+     `qk_norm(true)` for one that normalises itself — three states, because the model really does
+     have three.
+  2. *The downsample is a convolution, not an unfold.* The description's `downsample` is
+     `VisionDownsample::Conv(2)` (code 3), and my row had said `Unfold(2)` (code 1). The body is
+     the data movement the convolution reads; the projection is the merger's GEMM.
+  3. *The merger reads the merge cell, not the tower.* Its constraint is `out_hidden_equals(4096)`
+     and `merger_intermediate_equals(10_240)`; `hidden` is the tower's 1,024 and the activation
+     the plan carries is the MLP's SwiGLU, so the merger states only its own widths and leaves its
+     activation to its body.
+
+  `the_glm_tower_resolves_to_glm_bodies` now holds all seven: patch embed, position, norm,
+  attention, mlp, downsample and merger, each to its `glm_vision_sm121` symbol, and it checks
+  that the MLP's entry also carries `opt_vision_swiglu_clamped` after the GEMM. The plan suite is
+  36 passed with the same three pre-existing failures and no new ones.
 
   **The eps-norm defect is fixed and checked three ways (2026-11-26).** `opt_vision_rmsnorm_eps`
   used to live inside the block gated on `SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN`, so a build

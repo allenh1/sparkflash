@@ -174,6 +174,7 @@ const GLM_VISION_DIM: usize = 1024;
 const GLM_VISION_HEADS: usize = 16;
 const GLM_VISION_HEAD_DIM: usize = 64;
 const GLM_VISION_OUT_HIDDEN: usize = 4096;
+const GLM_VISION_MERGER_INTERMEDIATE: usize = 10_240;
 
 /// The epsilon `opt_vision_rmsnorm` hardcodes.
 const VISION_EPSILON_BITS: u64 = 1e-6f64.to_bits();
@@ -492,21 +493,32 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::VisionNorm, Image::GlmVision) => ShapeConstraint::ANY
             .hidden_equals(GLM_VISION_DIM)
             .vision_norm(VisionNorm::Rms.code()),
+        // The q/k norm is a step before this body, not inside it: GLM's description sets
+        // `qk_norm`, and the tower runs `opt_vision_head_rmsnorm` over q and k between the
+        // projection and this launch (`glm-vision-qk-norm`'s instance). The body therefore
+        // declares the arrangement rather than refusing the plan.
         (Part::VisionAttention, Image::GlmVision) => ShapeConstraint::ANY
             .hidden_equals(GLM_VISION_DIM)
             .heads_multiple(GLM_VISION_HEADS)
             .head_dim_equals(GLM_VISION_HEAD_DIM)
             .attention_bias(true)
-            .qk_norm(false)
+            .qk_norm_by_caller()
             .vision_position(VisionPosition::Rotary.code()),
         (Part::VisionMlp, Image::GlmVision) => CATALOGUE_GLM_VISION_MLP_CLAMPED
             .vision_activation(VisionActivation::SwiGlu.code()),
+        // GLM's description says `conv`, not `unfold`: the merge is a learned 2 x 2 convolution,
+        // and this image's body is the data movement it reads (`opt_vision_merge_2x2`) with the
+        // projection left to the merger's GEMM.
         (Part::VisionDownsample, Image::GlmVision) => CATALOGUE_GLM_VISION_DOWNSAMPLE
             .spatial_merge_equals(2)
-            .vision_downsample(VisionDownsample::Unfold(2).code()),
+            .vision_downsample(VisionDownsample::Conv(2).code()),
+        // The merger reads the merge cell's 4,096 values, not the tower's 1,024: the plan carries
+        // the two widths separately, and the activation the plan names is the tower's (GLM's
+        // SwiGLU), so the merger states only its widths and leaves the activation to its own body
+        // (the projection, a LayerNorm, an erf GELU, then the gated SwiGLU).
         (Part::VisionMerger, Image::GlmVision) => ShapeConstraint::ANY
-            .hidden_equals(GLM_VISION_OUT_HIDDEN)
-            .vision_activation(VisionActivation::GeluErf.code()),
+            .out_hidden_equals(GLM_VISION_OUT_HIDDEN)
+            .merger_intermediate_equals(GLM_VISION_MERGER_INTERMEDIATE),
         (Part::VisionNorm, Image::Inkling) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .vision_norm(VisionNorm::Layer.code()),
