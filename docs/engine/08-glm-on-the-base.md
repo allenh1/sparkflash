@@ -1154,13 +1154,15 @@ capture has not yet been run with it, so A.3 remains owed.
   script's own rule that "a second shape exports the released symbols from its own cubin on
   purpose". Compiled as the instance list states, it is 272,864 bytes with seven symbols.
 
-  **One open defect, found and not yet fixed:** `opt_vision_rmsnorm_eps` lives inside the block
-  gated on `SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN`, but its instance row defines
-  `..._RMSNORM_EPS_HIDDEN`, so a build from the instance list alone never compiles it (my earlier
-  nvcc check passed only because it defined the other macro by hand). The fix is to make the body a
-  template on the row width and gate each entry on its own macro. I reverted a first attempt that
-  cut the neighbouring entries out of the file rather than leave a half-edited kernel; the source
-  builds clean at `ee6856de` and the defect is recorded here for the next round.
+  **The eps-norm defect is fixed and checked three ways (2026-11-26).** `opt_vision_rmsnorm_eps`
+  used to live inside the block gated on `SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN`, so a build
+  from the instance list alone never compiled it — my earlier check passed only because it defined
+  the other macro by hand. The block now selects `OV_DIM` from whichever macro is defined, asserts
+  that a build naming both names the same width (they share one body), and gates each entry on its
+  own macro. nvcc confirms the three cases: shared only → `opt_vision_rmsnorm`; eps only →
+  `opt_vision_rmsnorm_eps`; both → both. The complete GLM image, built from its instance list, is
+  280,776 bytes with eight symbols: `patchify_glm`, `gemm`, `rope`, `attn`, `head_rmsnorm`,
+  `rmsnorm_eps`, `swiglu_clamped`, `merge_2x2`.
 
   **The kernel set is complete (2026-11-26).** Two more entries landed: `opt_vision_patchify_glm`
   — the two-frame, CLIP-normalised, block-major patch embed, whose three differences from the
