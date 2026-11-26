@@ -189,6 +189,92 @@ impl Switches {
     }
 }
 
+/// The recorder as one device path holds it: the switches read once, and the forward in flight.
+///
+/// A path keeps one of these and calls [`State::begin`] when a forward starts, [`State::routing`]
+/// and [`State::probe`] as its layers run, and [`State::end`] when the forward's logits are out.
+/// Both switches unset is the default and costs one `Option` check a call: no environment read, no
+/// formatting, no allocation.
+#[derive(Default)]
+pub struct State {
+    switches: Option<Switches>,
+    forward: Option<Forward>,
+}
+
+impl State {
+    /// A recorder for a rank that has not begun a forward.
+    #[must_use]
+    pub const fn off() -> Self {
+        Self {
+            switches: None,
+            forward: None,
+        }
+    }
+
+    /// Whether a switch named a dump path, so the path pays a read-back a layer.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.forward
+            .as_ref()
+            .is_some_and(numerics_forward_enabled)
+    }
+
+    /// Begin a forward: the switches are read on the first call and kept for the process.
+    ///
+    /// `experts` is the description's per-layer routed-expert count and `width` its hidden width;
+    /// `rank0` is whether this rank owns the dump's tensor-parallel share.
+    pub fn begin(
+        &mut self,
+        model: &str,
+        experts: Vec<usize>,
+        width: usize,
+        tokens: &[u32],
+        position: usize,
+        rows: usize,
+        rank0: bool,
+    ) {
+        if self.switches.is_none() {
+            let switches = Switches::from_env(model, experts, width);
+            if switches.is_off() {
+                return;
+            }
+            self.switches = Some(switches);
+        }
+        let Some(switches) = self.switches.as_ref() else {
+            return;
+        };
+        self.forward = switches.begin(tokens, position, rows, rank0);
+    }
+
+    /// Count one layer's chosen experts; `None` is a draft pass with no decoder layer.
+    pub fn routing(&mut self, layer: Option<usize>, selected: &[usize]) {
+        record_routing(&mut self.forward, layer, selected);
+    }
+
+    /// Record one layer's probe rows.
+    pub fn probe(
+        &mut self,
+        layer: usize,
+        routed: &[(usize, f32)],
+        values: &[f32],
+        experts: &[Vec<f32>],
+    ) {
+        record_probe(&mut self.forward, layer, routed, values, experts);
+    }
+
+    /// Finish the forward: both dumps are written, and a failure is logged once.
+    pub fn end(&mut self) {
+        if let Some(forward) = self.forward.take() {
+            forward.finish();
+        }
+    }
+}
+
+/// Whether an opened forward records anything.
+fn numerics_forward_enabled(forward: &Forward) -> bool {
+    forward.coverage_enabled() || forward.monitors_enabled()
+}
+
 /// One layer's read-back for the monitor dump: the router's routed ids and weights, the layer's
 /// combined row and each slot's row as its down projection wrote it.
 pub struct ProbeRow {
@@ -207,6 +293,11 @@ impl Forward {
     /// Whether this forward counts routing decisions.
     pub fn coverage_enabled(&self) -> bool {
         self.coverage.is_some()
+    }
+
+    /// Whether this forward probes a decode step.
+    pub fn monitors_enabled(&self) -> bool {
+        self.monitors.is_some()
     }
 
     /// Count one layer's chosen experts.
@@ -337,6 +428,39 @@ static MONITOR_READ_BACK_WARNED: Once = Once::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The state is one `Option` check when off, and a begun forward reaches the writers when on.
+    #[test]
+    fn the_state_is_off_until_a_switch_names_a_path() {
+        let mut state = State::off();
+        assert!(!state.is_recording());
+        // Off: no recorder, but the calls are still safe.
+        state.begin("glm", vec![4, 4], 16, &[1, 2], 0, 1, true);
+        assert!(!state.is_recording());
+        state.routing(Some(0), &[1]);
+        state.probe(0, &[(1, 0.5)], &values(16), &[values(16)]);
+        state.end();
+
+        // On: the coverage switch opens a forward and the hit lands in the dump.
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("coverage.json");
+        let mut state = State::off();
+        state.switches = Some(Switches::from_lookup(
+            |name| match name {
+                crate::numerics_coverage::ENV => Some(path.to_string_lossy().into_owned()),
+                _ => None,
+            },
+            "glm",
+            vec![4, 4],
+            16,
+        ));
+        state.begin("glm", vec![4, 4], 16, &[3, 5], 0, 1, true);
+        assert!(state.is_recording());
+        state.routing(Some(1), &[2, 3]);
+        state.end();
+        let text = std::fs::read_to_string(&path).expect("the coverage dump");
+        assert!(text.contains("glm"), "{text}");
+    }
     use serde_json::{Value, json};
     use crate::numerics_coverage::input_name;
     use std::path::Path;
