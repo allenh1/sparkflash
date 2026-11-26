@@ -35,7 +35,7 @@ names the number it got.
 |---|---|---|
 | V1 value table by part | landed | `43fa53db`, `36323243` |
 | V2 the split is data | landed | `83f22afe`, `f9782ba0` (resident plan) |
-| V3 facts leave the crate | in part: the base reads the description; the crate's own parse and `include_str!`s remain until S5 | `43fa53db` |
+| V3 facts leave the crate | landed: the base reads the description, and the crate's own parse and `include_str!`s left with the crate (S5) | `43fa53db`, `11cf56b0` |
 | A1 absorbed MLA | landed on the stated walk, and measured against the base's four-launch split: the base's split wins at every sequence, so it is kept (section 3). A7 extends it to 8 rows and to the release's own windows: at 13,312, 100,000 and 1,048,576 positions the split is 22x to 33x faster (section 3) | `cca81db7`, `63e6c220`, `84a98d8d`, `2744c47b` |
 | A2 latent cache | landed: `attention.latent_cache` selects E4M3 or f32, a prefix is adopted, the ring slides, and the 1M window is proved in the stated code's own test | `99989c80` |
 | A3 pooled indexer | landed | `cca81db7`, `63e6c220` |
