@@ -148,6 +148,133 @@ pub fn plan_grid(width: usize, height: usize, geometry: &Geometry) -> Grid {
     grid
 }
 
+/// GLM-5.3-Flash's plan constants (`Glm5NextImageProcessor`, `image_processing_glm5_next.py`).
+///
+/// Its budgets are counted in **tokens**, not pixels: one token is `temporal * cell * cell`
+/// pixels, where the cell is `patch * merge` = 28. V4.1's plan ([`plan_grid`]) is the other
+/// convention - pixels in, tokens out - so the two are separate functions rather than one with a
+/// flag, and a checkpoint states which one it takes.
+pub mod glm {
+    /// ViT patch side in pixels (`patch_size`).
+    pub const PATCH: usize = 14;
+    /// Downsample per side into the LLM (`merge_size`).
+    pub const MERGE: usize = 2;
+    /// Frames one patch spans (`temporal_patch_size`).
+    pub const TEMPORAL: usize = 2;
+    /// Fewest tokens an image is planned at (`min_image_tokens`).
+    pub const MIN_TOKENS: usize = 16;
+    /// Most tokens an image is planned at (`max_image_tokens`).
+    pub const MAX_TOKENS: usize = 8_000;
+    /// Most tokens a video is planned at (the video processor's `max_image_tokens`).
+    pub const MAX_VIDEO_TOKENS: usize = 240_000;
+    /// Pixels per side of one LLM token: `patch * merge`.
+    pub const CELL: usize = PATCH * MERGE;
+
+    /// Python's `round`: half to even, which `f64::round` is not.
+    fn python_round(value: f64) -> f64 {
+        let floor = value.floor();
+        if value - floor == 0.5 {
+            if (floor as i64) % 2 == 0 {
+                floor
+            } else {
+                floor + 1.0
+            }
+        } else {
+            value.round()
+        }
+    }
+
+    /// `math.ceil(value / factor) * factor` for positive integers, without the float.
+    fn align(value: usize, factor: usize) -> usize {
+        value.div_ceil(factor) * factor
+    }
+
+    /// `smart_resize`: the canvas a frame batch is resized to, in pixels.
+    ///
+    /// `None` where the reference raises `ValueError`: a budget too small for one aligned patch.
+    /// `min_tokens` and `max_tokens` are in tokens; this is where the reference multiplies both
+    /// by `pixels_per_token`.
+    #[must_use]
+    pub fn smart_resize(
+        num_frames: usize,
+        height: usize,
+        width: usize,
+        temporal_factor: usize,
+        factor: usize,
+        min_tokens: usize,
+        max_tokens: usize,
+    ) -> Option<(usize, usize)> {
+        let pixels_per_token = temporal_factor * factor * factor;
+        let min_pixels = min_tokens * pixels_per_token;
+        let max_pixels = max_tokens * pixels_per_token;
+        let frames = python_round(num_frames as f64 / temporal_factor as f64) as usize;
+        let aligned_frames = temporal_factor.max(frames * temporal_factor);
+        let mut aligned_height = align(height, factor);
+        let mut aligned_width = align(width, factor);
+        let mut budget = aligned_frames * aligned_height * aligned_width;
+        // Readjust the budget when the image is under the floor.
+        if budget < min_pixels {
+            let area = (num_frames * height * width) as f64;
+            let scale = (min_pixels as f64 / area).sqrt();
+            aligned_height = align(1.max((height as f64 * scale).ceil() as usize), factor);
+            aligned_width = align(1.max((width as f64 * scale).ceil() as usize), factor);
+            budget = aligned_frames * aligned_height * aligned_width;
+        }
+        // Cut the canvas into the budget with the reference's bisection over the content height.
+        if budget > max_pixels {
+            if max_pixels < aligned_frames * factor * factor {
+                return None;
+            }
+            let (mut best_height, mut best_width) = (factor, factor);
+            let (mut low, mut high) = (1usize, height);
+            while low <= high {
+                let content_height = (low + high) / 2;
+                let content_width =
+                    1.max(((width * content_height) as f64 / height as f64).floor() as usize);
+                let candidate_height = align(content_height, factor);
+                let candidate_width = align(content_width, factor);
+                if aligned_frames * candidate_height * candidate_width <= max_pixels {
+                    best_height = candidate_height;
+                    best_width = candidate_width;
+                    low = content_height + 1;
+                } else {
+                    high = content_height - 1;
+                }
+            }
+            aligned_height = best_height;
+            aligned_width = best_width;
+        }
+        Some((aligned_height, aligned_width))
+    }
+
+    /// `Glm5NextImageProcessor.resize`'s content box: the part of the canvas the image fills,
+    /// the rest zero-padded.
+    ///
+    /// The reference passes `num_frames = temporal_factor` for an image, so the canvas it plans is
+    /// two frames' worth; the scale it then applies is measured on `temporal_factor * height *
+    /// width`, which is the frame count it planned with - not the caller's.
+    #[must_use]
+    pub fn content_box(
+        height: usize,
+        width: usize,
+        target_height: usize,
+        target_width: usize,
+        temporal_factor: usize,
+        factor: usize,
+        min_tokens: usize,
+    ) -> (usize, usize) {
+        let pixels_per_token = temporal_factor * factor * factor;
+        let mut scale = (target_height as f64 / height as f64).min(target_width as f64 / width as f64);
+        if temporal_factor * height * width >= pixels_per_token * min_tokens {
+            scale = scale.min(1.0);
+        }
+        (
+            1.max(target_height.min((height as f64 * scale) as usize)),
+            1.max(target_width.min((width as f64 * scale) as usize)),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +374,89 @@ mod tests {
                 assert_eq!(grid.best_width % g.patch, 0);
                 assert_eq!(grid.best_height % g.patch, 0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod glm_plan_tests {
+    use super::glm;
+
+    /// (frames, height, width, canvas height, canvas width, content height, content width)
+    ///
+    /// Computed by running `smart_resize` and `resize`'s content box out of the installed
+    /// `image_processing_glm5_next.py` (the function body is executed from the file itself, so
+    /// nothing here is a transcription of it), at `factor` 28, `temporal_factor` 2,
+    /// `min_image_tokens` 16 and `max_image_tokens` 8000.
+    const IMAGES: &[(usize, usize, usize, usize, usize, usize, usize)] = &[
+        (2, 224, 224, 224, 224, 224, 224),
+        (2, 480, 640, 504, 644, 480, 640),
+        (2, 1080, 1920, 1092, 1932, 1080, 1920),
+        (2, 4000, 3000, 2884, 2156, 2874, 2156),
+        (2, 3000, 4000, 2156, 2884, 2156, 2874),
+        (2, 100, 100, 112, 112, 112, 112),
+        (2, 64, 64, 112, 112, 112, 112),
+        (2, 1000, 100, 1008, 112, 1000, 100),
+        (2, 100, 1000, 112, 1008, 100, 1000),
+        (2, 8192, 8192, 2492, 2492, 2492, 2492),
+        (5, 480, 640, 504, 644, 480, 640),
+        (3, 720, 1280, 728, 1288, 720, 1280),
+    ];
+
+    /// (frames, height, width, canvas height, canvas width) at the video budget.
+    const VIDEO: &[(usize, usize, usize, usize, usize)] = &[
+        (2, 1080, 1920, 1092, 1932),
+        (16, 720, 1280, 728, 1288),
+        (2, 224, 224, 224, 224),
+    ];
+
+    #[test]
+    fn the_plan_matches_the_processor() {
+        for &(frames, h, w, canvas_h, canvas_w, box_h, box_w) in IMAGES {
+            let plan = glm::smart_resize(frames, h, w, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_TOKENS)
+                .unwrap_or_else(|| panic!("{frames}x{h}x{w}: the budget admits no patch"));
+            assert_eq!(plan, (canvas_h, canvas_w), "{frames}x{h}x{w}");
+            let content = glm::content_box(h, w, canvas_h, canvas_w, 2, glm::CELL, glm::MIN_TOKENS);
+            assert_eq!(content, (box_h, box_w), "{frames}x{h}x{w}");
+            // The canvas is a whole number of cells, and the content box fits inside it.
+            assert_eq!(canvas_h % glm::CELL, 0, "{h}x{w}");
+            assert_eq!(canvas_w % glm::CELL, 0, "{h}x{w}");
+            assert!(box_h <= canvas_h && box_w <= canvas_w, "{h}x{w}");
+        }
+    }
+
+    #[test]
+    fn the_video_budget_plans_the_same_way() {
+        for &(frames, h, w, canvas_h, canvas_w) in VIDEO {
+            let plan =
+                glm::smart_resize(frames, h, w, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_VIDEO_TOKENS)
+                    .unwrap_or_else(|| panic!("{frames}x{h}x{w}"));
+            assert_eq!(plan, (canvas_h, canvas_w), "{frames}x{h}x{w}");
+        }
+    }
+
+    /// An image under the floor is raised to it, and one over the ceiling is cut into it: both
+    /// sides of the reference's two branches, measured in tokens.
+    #[test]
+    fn the_budget_brackets_the_canvas() {
+        let pixels_per_token = 2 * glm::CELL * glm::CELL;
+        let floor_plan = glm::smart_resize(2, 64, 64, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_TOKENS)
+            .expect("the floor is reachable");
+        let floor_tokens = 2 * floor_plan.0 * floor_plan.1 / pixels_per_token;
+        assert!(
+            floor_tokens >= glm::MIN_TOKENS,
+            "raised to {floor_tokens} tokens, under the {} floor",
+            glm::MIN_TOKENS
+        );
+        for (h, w) in [(8192, 8192), (6000, 4000), (4000, 6000), (16384, 2048)] {
+            let (ch, cw) = glm::smart_resize(2, h, w, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_TOKENS)
+                .expect("the ceiling admits a patch");
+            let tokens = 2 * ch * cw / pixels_per_token;
+            assert!(
+                tokens <= glm::MAX_TOKENS,
+                "{h}x{w}: {tokens} tokens over the {} ceiling",
+                glm::MAX_TOKENS
+            );
         }
     }
 }

@@ -1025,6 +1025,14 @@ capture has not yet been run with it, so A.3 remains owed.
     at 2 fps.
   * The preprocessing constants are ImageNet's mean and std (`OPENAI_CLIP_MEAN`/`STD`), a
     `1/255` rescale, `do_convert_rgb`, and BICUBIC.
+  * **Taken (2026-11-26):** `vision::plan::glm` carries the constants and ports `smart_resize`
+    and the content box. The port is checked against the processor itself, not a transcription:
+    the golden generator parses the installed `image_processing_glm5_next.py`, executes its
+    `smart_resize` function object, and prints the twelve image cases and three video cases the
+    Rust asserts on. `the_plan_matches_the_processor`, `the_video_budget_plans_the_same_way` and
+    `the_budget_brackets_the_canvas` pass, and the crate is 21 tests and clippy-clean. Still to
+    come: the resize/patchify body (the 3-D patch convolution over two frames, the 2x2 merge, the
+    merger) and the served splice that lays GLM's span across its own placeholder.
 
 ### W. Weights
 
