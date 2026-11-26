@@ -49,6 +49,9 @@ pub enum Image {
     GlmMoe,
     /// The GLM-5.3 decode/token kernels: hyper-connection mixers, router, indexer and absorbed MLA.
     GlmDecode,
+    /// The GLM-5.3 vision tower: its patch embed, per-head norm, clamped SwiGLU and 2 x 2 merge,
+    /// with the shared gemm, rope, attention and norm bodies exported from the same image.
+    GlmVision,
     /// The routed-expert plan every arm shares.
     MoePlan,
     /// The Inkling-2 relative attention, short convolution and softcapped epilogues.
@@ -112,6 +115,11 @@ const GLM_DECODE: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_DECODE_CUBIN"));
 const GLM_DECODE: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
+const GLM_VISION: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_VISION_CUBIN"));
+#[cfg(not(sparkflash_model_cubin))]
+const GLM_VISION: &[u8] = &[];
+
+#[cfg(sparkflash_model_cubin)]
 const MOE_PLAN: &[u8] = include_bytes!(env!("SPARKFLASH_MOE_PLAN_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
 const MOE_PLAN: &[u8] = &[];
@@ -166,6 +174,12 @@ pub fn dflash2_cubin() -> &'static [u8] {
 #[must_use]
 pub fn glm_prefill_cubin() -> &'static [u8] {
     GLM_PREFILL
+}
+
+/// The GLM-5.3 vision tower's image, empty on a CPU-only build.
+#[must_use]
+pub fn glm_vision_cubin() -> &'static [u8] {
+    GLM_VISION
 }
 
 /// The GLM-5.3 sparse MLA attention image, empty on a CPU-only build.
@@ -374,6 +388,16 @@ impl Image {
                 "glm_moe_q8_mma",
                 "glm_moe_swiglu",
                 "glm_moe_swiglu_q8",
+            ],
+            Self::GlmVision => &[
+                "opt_vision_attn",
+                "opt_vision_gemm",
+                "opt_vision_head_rmsnorm",
+                "opt_vision_merge_2x2",
+                "opt_vision_patchify_glm",
+                "opt_vision_rmsnorm_eps",
+                "opt_vision_rope",
+                "opt_vision_swiglu_clamped",
             ],
             Self::GlmDecode => &[
                 "glm_decode_fp8b128_rows",
@@ -786,6 +810,7 @@ impl Image {
             Self::GlmAttention => glm_attention_cubin(),
             Self::GlmMoe => glm_moe_cubin(),
             Self::GlmDecode => glm_decode_cubin(),
+            Self::GlmVision => glm_vision_cubin(),
             Self::MoePlan => moe_plan_cubin(),
             Self::Inkling => inkling_cubin(),
             Self::Dory => dory_cubin(),
@@ -815,6 +840,7 @@ impl Image {
             Self::GlmAttention => "glm_attention_sm121",
             Self::GlmMoe => "glm_moe_sm121",
             Self::GlmDecode => "glm_decode_sm121",
+            Self::GlmVision => "glm_vision_sm121",
             Self::MoePlan => "moe_plan_sm121",
             Self::Inkling => "inkling_sm121",
             Self::Dory => "dory_sm121",

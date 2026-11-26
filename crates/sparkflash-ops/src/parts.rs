@@ -167,6 +167,14 @@ const INKLING_VISION_DIM: usize = 1024;
 const INKLING_VISION_HEADS: usize = 16;
 const INKLING_VISION_HEAD_DIM: usize = 64;
 
+/// GLM's vision tower: 1,024 wide, 16 query heads of 64, and a 4,096-wide merger input. The
+/// reference's own numbers (its `vision_config`), named once here so the catalogue rows and the
+/// instance list cannot drift apart.
+const GLM_VISION_DIM: usize = 1024;
+const GLM_VISION_HEADS: usize = 16;
+const GLM_VISION_HEAD_DIM: usize = 64;
+const GLM_VISION_OUT_HIDDEN: usize = 4096;
+
 /// The epsilon `opt_vision_rmsnorm` hardcodes.
 const VISION_EPSILON_BITS: u64 = 1e-6f64.to_bits();
 
@@ -471,6 +479,34 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::VisionNorm, Image::Deepseek) => CATALOGUE_DEEPSEEK_VISION_NORM
             .vision_norm(VisionNorm::Rms.code())
             .norm_epsilon_bits(VISION_EPSILON_BITS),
+        // GLM's tower, from its own image: the constants its description states, each of which the
+        // shared DeepSeek and Inkling rows refuse (patch 14 is theirs, temporally two frames is
+        // not, q/k norm on is not, and the activation clamps at the description's limit).
+        (Part::VisionPatchEmbed, Image::GlmVision) => CATALOGUE_GLM_VISION_PATCH_EMBED
+            .in_channels_equals(3)
+            .temporal_patch_equals(2),
+        (Part::VisionPosition, Image::GlmVision) => ShapeConstraint::ANY
+            .hidden_equals(GLM_VISION_DIM)
+            .head_dim_equals(GLM_VISION_HEAD_DIM)
+            .vision_position(VisionPosition::Rotary.code()),
+        (Part::VisionNorm, Image::GlmVision) => ShapeConstraint::ANY
+            .hidden_equals(GLM_VISION_DIM)
+            .vision_norm(VisionNorm::Rms.code()),
+        (Part::VisionAttention, Image::GlmVision) => ShapeConstraint::ANY
+            .hidden_equals(GLM_VISION_DIM)
+            .heads_multiple(GLM_VISION_HEADS)
+            .head_dim_equals(GLM_VISION_HEAD_DIM)
+            .attention_bias(true)
+            .qk_norm(false)
+            .vision_position(VisionPosition::Rotary.code()),
+        (Part::VisionMlp, Image::GlmVision) => CATALOGUE_GLM_VISION_MLP_CLAMPED
+            .vision_activation(VisionActivation::SwiGlu.code()),
+        (Part::VisionDownsample, Image::GlmVision) => CATALOGUE_GLM_VISION_DOWNSAMPLE
+            .spatial_merge_equals(2)
+            .vision_downsample(VisionDownsample::Unfold(2).code()),
+        (Part::VisionMerger, Image::GlmVision) => ShapeConstraint::ANY
+            .hidden_equals(GLM_VISION_OUT_HIDDEN)
+            .vision_activation(VisionActivation::GeluErf.code()),
         (Part::VisionNorm, Image::Inkling) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .vision_norm(VisionNorm::Layer.code()),
