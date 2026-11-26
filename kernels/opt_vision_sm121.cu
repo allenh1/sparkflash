@@ -95,7 +95,8 @@
     !defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
-    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN)
+    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN)
 #error "opt_vision_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
 #endif
 
@@ -429,6 +430,26 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_glm(
 #undef OV_P2
 #undef OV_FRAME
 #undef OV_KP
+#endif
+
+// GLM's 2 x 2 spatial merge: the ViT rows to the aligner's input, [groups][4 * hidden] with a
+// group's feature at (c, ky, kx) = c * 4 + ky * 2 + kx holding token 4 * group + ky * 2 + kx. The
+// released unfold above is the same idea at 3 x 3 for another family's merge; this one is 2 x 2 and
+// has no edge padding, because the merge grid divides the token grid exactly.
+#if defined(SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN
+extern "C" __global__ void __launch_bounds__(256) opt_vision_merge_2x2(
+    const __nv_bfloat16 *__restrict__ x, __nv_bfloat16 *__restrict__ out, const uint32_t groups) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t group = t / (4u * OV_DIM);
+    const uint32_t f = (uint32_t)(t % (4u * OV_DIM));
+    if (group >= groups) return;
+    const uint32_t c = f >> 2;
+    const uint32_t inner = f & 3u;
+    out[group * (4u * OV_DIM) + f] = x[(4u * group + inner) * OV_DIM + c];
+}
+#undef OV_DIM
 #endif
 
 // The per-head norm a vision tower applies to q and k before its rotary embedding (GLM's

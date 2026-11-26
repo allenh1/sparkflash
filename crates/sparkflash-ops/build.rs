@@ -48,6 +48,7 @@ const VISION_FIELDS: &[(&str, &[&str])] = &[
     // because the epsilon is not a shape the kernel fixes.
     ("deepseek-vision-norm-eps", &["hidden"]),
     ("glm-vision-patch-embed", &["hidden", "patch"]),
+    ("glm-vision-downsample", &["hidden"]),
     ("glm-vision-qk-norm", &["hidden", "heads"]),
     ("glm-vision-mlp-clamped", &["hidden", "intermediate"]),
     ("deepseek-vision-attention", &["hidden", "heads"]),

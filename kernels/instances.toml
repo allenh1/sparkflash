@@ -783,6 +783,23 @@ out_hidden = 4096
 experts = 384
 top_k = 6
 
+# GLM's 2 x 2 merge of the ViT rows into the aligner's input: one group a merge block, its
+# feature order (channel, row, column) the convolution's kernel order.
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_merge_2x2"
+cubin = "opt_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "glm-vision-downsample"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 4096
+out_hidden = 4096
+experts = 384
+top_k = 6
+
 # GLM's vision tower applies a per-head RMSNorm to q and k before its rotary embedding. The body
 # is one warp a row of 64, so the instance names the width and the head count the row divides by.
 [[instance]]
