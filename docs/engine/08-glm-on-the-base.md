@@ -1162,6 +1162,17 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The tower's placement is no longer a family table (2026-11-27).** `place_from_shapes` lays a
+  tower out from the shapes a *plan* declares — rank, row width, 256-byte alignment, arena size —
+  with no ten-tensor table and no `3 * patch * patch` constant, so GLM's
+  `[1024, 3, 2, 14, 14]` patch kernel and its q/k norms and merger fit the same rule DeepSeek's
+  tower does. `a_towers_shapes_layout_without_a_family_table` holds it without a device.
+
+  What is still missing for I1's driver is the rest of the path: the **encode** (patchify, the
+  blocks with q/k norm and clamped SwiGLU, the 2 x 2 merge and the merger), the wiring that hands
+  the plan's shapes to this placement, and the splice into the language model's rows. The bind
+  that refuses images by name stands until that lands, and the refusal is by name, not a crash.
+
   **The twin rows are a loader family, not a catalogue identity (2026-11-27).** The two red
   tests were not about canonical ordering after all: the catalogue's shape rules are *generated*
   from `kernels/instances.toml`, and the twins kept their rows' `catalogue` keys, so generating

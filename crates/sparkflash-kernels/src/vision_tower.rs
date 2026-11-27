@@ -808,3 +808,48 @@ mod tests {
         assert!(VisionShape::of_with_patch(32, 48, 0).is_err());
     }
 }
+/// Where a tower's tensors go, from the shapes a plan declares rather than a family's table.
+///
+/// The DeepSeek driver's `place` closure lays out ten tensors of known sizes; a tower whose
+/// stored shapes differ (GLM's 3-D patch kernel, its q/k norms, its 2 x 2 merge and merger MLP)
+/// cannot use it, because the table is the family. This lays out whatever the plan declares: each
+/// tensor takes its stored rank and shape, rows are padded to `ALIGN` bytes, and the result is the
+/// placement plus the arena's size. Pure arithmetic, so it is tested without a device.
+#[must_use]
+pub fn place_from_shapes(tensors: &[(String, Vec<usize>)]) -> (Vec<(String, Vec<usize>, usize, usize)>, usize) {
+    let mut placed = Vec::with_capacity(tensors.len());
+    let mut at = 0usize;
+    for (name, shape) in tensors {
+        let row = shape.last().copied().unwrap_or(1);
+        let rows: usize = shape.iter().rev().skip(1).product::<usize>().max(1);
+        let stride = row;
+        let bytes = rows * stride * 2;
+        let offset = at;
+        at += bytes.next_multiple_of(ALIGN);
+        placed.push((name.clone(), shape.clone(), stride, offset));
+    }
+    (placed, at)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn a_towers_shapes_layout_without_a_family_table() {
+        let tensors = vec![
+            ("vision.patch_embed.proj.weight".to_owned(), vec![1024, 3, 2, 14, 14]),
+            ("vision.patch_embed.proj.bias".to_owned(), vec![1024]),
+            ("vision.blocks.0.attn.wqkv.weight".to_owned(), vec![3072, 1024]),
+        ];
+        let (placed, total) = place_from_shapes(&tensors);
+        assert_eq!(placed.len(), 3);
+        // The first tensor is the convolution's kernel: rows are its 3x2x14 leading dims, the
+        // row is the 14-wide last one, and no family constant appears anywhere.
+        assert_eq!(placed[0].1, vec![1024, 3, 2, 14, 14]);
+        assert_eq!(placed[0].3, 0);
+        assert_eq!(placed[1].3, (1024usize * 3 * 2 * 14 * 14 * 2).next_multiple_of(ALIGN));
+        assert!(total > placed[1].3);
+    }
+}
+
