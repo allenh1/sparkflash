@@ -646,9 +646,6 @@ impl GlmTower {
                 if let Some(dst) = probes.vit {
                     cuda.copy_dtod(&dst, &merger_x, groups * OUT_HIDDEN * 2)?;
                 }
-                if let Some(dst) = probes.merger_proj {
-                    cuda.copy_dtod(&dst, &merger_normed, groups * OUT_HIDDEN * 2)?;
-                }
                 self.gemm(
                     cuda,
                     merger_x,
@@ -662,6 +659,9 @@ impl GlmTower {
                     OUT_HIDDEN,
                     0,
                 )?;
+                if let Some(dst) = probes.merger_proj {
+                    cuda.copy_dtod(&dst, &merger_normed, groups * OUT_HIDDEN * 2)?;
+                }
                 // The merger's norm and GELU, then its bias-free gated SwiGLU.
                 cuda.launch(
                     self.kernels.layernorm_gelu,

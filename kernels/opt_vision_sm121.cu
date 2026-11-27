@@ -436,8 +436,11 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_glm(
     if (f < OV_KP) {
         const uint32_t px = f % OV_PATCH;
         const uint32_t py = (f / OV_PATCH) % OV_PATCH;
+        // A token's features are the weight's own trailing axes `[c, temporal, py, px]`, so the
+        // channel is `(f / 196) % 3` - not `f / 588`, which would read the first frame's second
+        // channel as part of the first and permute every feature against the matrix that reads it.
         // One image frame fills both temporal slots, so the frame index changes nothing here.
-        const uint32_t channel = f / OV_FRAME;
+        const uint32_t channel = (f / OV_P2) % OV_CH;
         const uint32_t block = (uint32_t)(token / 4u);
         const uint32_t inner = (uint32_t)(token % 4u);
         const uint32_t patch_h = (block / cells_w) * 2u + (inner >> 1);
