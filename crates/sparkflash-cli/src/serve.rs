@@ -5480,7 +5480,14 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     let metrics = driver.metrics();
     let state = AppState::new(Arc::new(driver))
         .with_metrics(metrics)
-        .with_model_descriptor(Arc::new(sparkflash_model::default_model().clone()))
+        // The card's id is the served weights', not the released default: this path builds its own
+        // state, and it served the released id for whatever it was handed until it asked the
+        // checkpoint. A family the base serves has no pack to select it, and a coverage sweep
+        // refuses to record a dump whose model disagrees with the card, so the id is load-bearing.
+        .with_model_descriptor(Arc::new(served_descriptor(
+            options.model.as_deref(),
+            options.checkpoint.as_deref(),
+        )))
         .with_max_logprobs(options.max_logprobs)
         .with_tokenizer(seam)
         .with_api_key(options.api_key.clone())
@@ -5823,10 +5830,24 @@ fn served_descriptor(
     model: Option<&str>,
     checkpoint: Option<&std::path::Path>,
 ) -> sparkflash_model::ModelDescriptor {
-    let detected = checkpoint
-        .and_then(pack::Pack::detect)
-        .map(|family| family.model_id().to_owned());
+    let detected = checkpoint.and_then(|directory| {
+        pack::Pack::detect(directory)
+            .map(|family| family.model_id().to_owned())
+            .or_else(|| family_of_checkpoint(directory))
+    });
     reference_descriptor(model.or(detected.as_deref()))
+}
+
+/// The family a checkpoint's own `config.json` declares, whether or not this build carries a pack
+/// for it.
+///
+/// A family served by the base engine has no pack to select it (S1 deleted GLM's arm), and its
+/// document is then the only thing that names it: the registry's family lookup is the same one the
+/// pack route uses, minus the pack.
+fn family_of_checkpoint(directory: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(directory.join(CHECKPOINT_CONFIG_NAME)).ok()?;
+    let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
+    sparkflash_model::find_model_by_type(&architecture.family).map(|family| family.id.clone())
 }
 
 /// Loads the tokenizer seam, builds the app state and serves the router until stopped.

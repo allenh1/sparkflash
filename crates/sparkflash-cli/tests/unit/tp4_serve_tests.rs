@@ -36,6 +36,15 @@ fn a_checkpoints_family_names_the_card_it_serves() {
     // An operator's own id still wins over the checkpoint's family.
     let named = served_descriptor(Some("example/finetune"), Some(directory.path()));
     assert_eq!(named.id, "example/finetune");
+    // And the family is named from the document alone, without asking the pack registry: a family
+    // the base serves has no pack, and the four-rank serve builds its own state from this.
+    assert_eq!(
+        family_of_checkpoint(directory.path()).as_deref(),
+        Some(sparkflash_model::descriptor::GLM53_FLASH_ID)
+    );
+    // A directory with no config.json names nothing rather than guessing the default.
+    let empty = tempfile::tempdir().expect("a temporary directory");
+    assert_eq!(family_of_checkpoint(empty.path()), None);
 }
 
 #[test]
