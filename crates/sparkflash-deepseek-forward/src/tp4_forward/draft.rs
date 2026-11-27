@@ -1256,7 +1256,7 @@ impl DeviceLayer<'_> {
                     lane,
                     d,
                     anchor,
-                    sampler: sampler.clone(),
+                    sampler: *sampler,
                 };
                 let mut res = s.draft_blocks(self, rows, tail, transport, &[block], k)?;
                 let (ids, probs) = res.pop().ok_or("stated draft: empty block result")?;

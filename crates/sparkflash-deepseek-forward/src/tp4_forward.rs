@@ -12463,7 +12463,7 @@ impl<'a> DeviceLayer<'a> {
                 .opt_gemv
                 .unwrap_or(true)
         {
-            let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&dir, "opt_gemv_sm121"))
+            let (cubin, _sha) = cached_cubin(&crate::rows_family::path(dir, "opt_gemv_sm121"))
                 .map_err(|error| format!("layer device opt gemv: {error}"))?;
             let _ = sparkflash_kernels::mxfp8_gemv_launch::install_opt(cuda, &cubin)?;
             let _ = sparkflash_kernels::bf16a_mxfp8w_wo_a_launch::install_opt(cuda, &cubin)?;
@@ -12484,7 +12484,7 @@ impl<'a> DeviceLayer<'a> {
                     .opt_misc
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&dir, "opt_misc_sm121"))
+                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(dir, "opt_misc_sm121"))
                     .map_err(|error| format!("layer device opt misc: {error}"))?;
                 let _ = sparkflash_kernels::rmsnorm_launch::install_opt(cuda, &cubin)?;
                 let _ = sparkflash_kernels::engram_wkv_launch::install_opt(cuda, &cubin)?;
@@ -12550,7 +12550,7 @@ impl<'a> DeviceLayer<'a> {
                     .oneshot
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&dir, "opt_misc_sm121"))
+                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(dir, "opt_misc_sm121"))
                     .map_err(|error| format!("layer device opt oneshot: {error}"))?;
                 let (module, kernel) = cuda.load_named(&cubin, "opt_sum_ranks_bf16")?;
                 let mut total = 0usize;

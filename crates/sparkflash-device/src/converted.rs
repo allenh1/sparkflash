@@ -277,21 +277,20 @@ pub struct ConvertedLoadReport {
     pub weights_verified: bool,
 }
 
+/// A description's stated rank splits, and its stored formats for the projections that state one
+/// (the attention path and the FFN), when it states them.
+type DescribedHeader = (
+    BTreeMap<String, crate::shard::ShardRule>,
+    Option<(
+        sparkflash_model::format::StoredFormat,
+        sparkflash_model::format::StoredFormat,
+    )>,
+);
+
 /// The stated rank splits and stored formats from a checkpoint's description (`config.json` +
 /// layout), when `config.json` is present. A bare synthetic fixture without `config.json` gets
 /// empty maps and keeps its name rules.
-fn described_header_metadata(
-    checkpoint_dir: &Path,
-) -> Result<
-    (
-        BTreeMap<String, crate::shard::ShardRule>,
-        Option<(
-            sparkflash_model::format::StoredFormat,
-            sparkflash_model::format::StoredFormat,
-        )>,
-    ),
-    String,
-> {
+fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, String> {
     use sparkflash_model::architecture::WeightFormat;
     use sparkflash_model::format::{FormatLayout, StoredFormat};
     use sparkflash_model::layout::TensorSplit;

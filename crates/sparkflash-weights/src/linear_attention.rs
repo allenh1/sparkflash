@@ -473,6 +473,10 @@ pub struct KdaActivations<'a> {
     pub narrow: &'a dyn Fn(f32) -> f32,
 }
 
+/// A layer's four inputs after its projections: q, k and v (each `[width]`), then the low-rank
+/// forget projection's, the write gate's and the output gate's rows.
+type KdaInputs<'a> = ([Vec<f32>; 3], &'a [f32], &'a [f32], &'a [f32]);
+
 /// One token through a Kimi Delta Attention layer after its projections (GLM-5.3-Flash's linear
 /// attention, `modeling_glm5_next.py` 357-391 and 533): q, k and v each convolved over its own
 /// history (then appended to it), each head's q and k L2-normalised (q scaled by `1 /
@@ -486,11 +490,12 @@ pub struct KdaActivations<'a> {
 pub fn kda_token(
     heads: KdaHeads,
     tensors: KdaTensors<'_>,
-    (qkv, forget, write, gate): ([Vec<f32>; 3], &[f32], &[f32], &[f32]),
+    inputs: KdaInputs<'_>,
     state: &mut KdaState,
     (epsilon, lower_bound): (f32, f32),
     activations: KdaActivations<'_>,
 ) -> Result<Vec<f32>, String> {
+    let (qkv, forget, write, gate) = inputs;
     let KdaHeads {
         heads: count,
         head_dim,

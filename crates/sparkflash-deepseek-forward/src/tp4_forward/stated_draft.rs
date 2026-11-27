@@ -98,7 +98,7 @@ fn all_gather_u32_words(
         .all_gather_bf16(&local_u16, &mut out_u16, seq)
         .map_err(|error| format!("stated draft gather: {error}"))?;
     let mut out = Vec::with_capacity(local.len() * world);
-    for pair in out_u16.chunks_exact(2) {
+    for pair in out_u16.as_chunks::<2>().0 {
         out.push(u32::from(pair[0]) | (u32::from(pair[1]) << 16));
     }
     Ok(out)
@@ -460,11 +460,15 @@ impl DFlash2Draft {
                 device.cuda.copy_dtoh(&mut lv_bytes, &self.local_cand_v)?;
                 device.cuda.copy_dtoh(&mut li_bytes, &self.local_cand_i)?;
                 let lv: Vec<u32> = lv_bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
                 let li: Vec<u32> = li_bytes
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
                 let seq = self.gather_seq.get();
@@ -916,6 +920,9 @@ impl MtpDraft {
         )
     }
 
+    /// One MTP step's eh_proj and absorbed MLA over the draft row: the device, the rows, the
+    /// lane, the step's token, its hidden row, the position it drafts at and whether it attends.
+    #[allow(clippy::too_many_arguments)]
     fn run_eh_and_attn(
         &self,
         device: &DeviceLayer<'_>,
@@ -1042,7 +1049,9 @@ impl MtpDraft {
             .cuda
             .copy_dtoh(&mut tok_bytes, &Deviceptr(rows.b.row_ids))?;
         let toks: Vec<u32> = tok_bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         for seg in device.step_segs(p0, n) {
@@ -1127,10 +1136,11 @@ impl MtpDraft {
                 .cuda
                 .copy_dtod_async(&self.cur_hidden, &src_hidden, dim * 4)?;
             let mut cur_tok = block.anchor;
-            let mut mtp_pos = block.d.saturating_sub(1);
             let mut ids = Vec::with_capacity(k);
             let mut probs = Vec::with_capacity(k);
-            for _step in 0..k {
+            // The step's position past the anchor is the counter the loop carries: step n drafts
+            // at d - 1 + n, so the position is the loop variable and not a second one beside it.
+            for mtp_pos in block.d.saturating_sub(1)..block.d.saturating_sub(1) + k {
                 // 1. eh_proj + absorbed MLA attention
                 self.run_eh_and_attn(device, rows, lane, cur_tok, self.cur_hidden, mtp_pos, true)?;
                 if world > 1 {
@@ -1246,7 +1256,9 @@ impl MtpDraft {
                         let mut lb = vec![0u8; local_vocab * 4];
                         device.cuda.copy_dtoh(&mut lb, &self.head_logits_local)?;
                         let lw: Vec<u32> = lb
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
                         let seq = self.gather_seq.get();
@@ -1290,7 +1302,6 @@ impl MtpDraft {
                 ids.push(tok);
                 probs.push(prob);
                 cur_tok = tok;
-                mtp_pos += 1;
             }
             out.push((ids, probs));
         }
@@ -1332,7 +1343,7 @@ impl StatedDraftState {
             .clone();
         let (kind, block_size) = if let Some(dir) = drafter_dir {
             let dflash = DFlash2Draft::open(device, arena, Path::new(&dir), max_rows)?;
-            let block = dflash.block_size().min(super::rows::R_MAX - 1).max(1);
+            let block = dflash.block_size().clamp(1, super::rows::R_MAX - 1);
             (StatedDraftKind::DFlash2(Box::new(dflash)), block)
         } else {
             let mtp = MtpDraft::open(device, arena)?;

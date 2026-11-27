@@ -342,7 +342,7 @@ mod device {
             allocated: &mut usize,
         ) -> Result<Self, String> {
             let (cubin, _sha) = crate::tp4_forward::cached_cubin(&crate::rows_family::path(
-                &kernel_dir,
+                kernel_dir,
                 "opt_rows_sm121",
             ))
             .map_err(|error| format!("head screen: {error}"))?;

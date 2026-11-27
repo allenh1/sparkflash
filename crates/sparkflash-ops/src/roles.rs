@@ -1723,14 +1723,17 @@ impl<L: ?Sized> GdnLayer<'_, L> {
     }
 }
 
+/// One recurrent region as the kernels take it: the slab's address, the segment's rows and the
+/// region's stride in floats. `(0, 0, 0)` is no region.
+type RecurrentRegion = (u64, usize, u64);
+
 /// A recurrent segment's two regions, its conv history and its state, and the snapshot each
-/// keeps on a verify pass: (slab, rows, region stride in floats), or (0, 0, 0) for none. `what`
-/// names the layer kind in a refusal.
+/// keeps on a verify pass. `what` names the layer kind in a refusal.
 fn recurrent_regions(
     segment: &SegmentRows<'_>,
     geometry: &crate::gdn::GdnGeometry,
     what: &str,
-) -> Result<(Deviceptr, Deviceptr, ((u64, usize, u64), (u64, usize, u64))), BackendError> {
+) -> Result<(Deviceptr, Deviceptr, (RecurrentRegion, RecurrentRegion)), BackendError> {
     let &[history, state] = segment.regions else {
         return Err(BackendError::new(
             ROLE,

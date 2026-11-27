@@ -808,6 +808,20 @@ mod tests {
         assert!(VisionShape::of_with_patch(32, 48, 0).is_err());
     }
 }
+/// One placed tower tensor: its name, its stored shape, the row width its arena row takes (the
+/// shape's last dimension) and its byte offset in the arena.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedTensor {
+    /// The tensor's plan name.
+    pub name: String,
+    /// The shape the checkpoint stores it in, unflattened.
+    pub shape: Vec<usize>,
+    /// The row width the arena row takes: the shape's last dimension.
+    pub stride: usize,
+    /// The tensor's first byte in the arena.
+    pub offset: usize,
+}
+
 /// Where a tower's tensors go, from the shapes a plan declares rather than a family's table.
 ///
 /// The DeepSeek driver's `place` closure lays out ten tensors of known sizes; a tower whose
@@ -816,19 +830,21 @@ mod tests {
 /// tensor takes its stored rank and shape, rows are padded to `ALIGN` bytes, and the result is the
 /// placement plus the arena's size. Pure arithmetic, so it is tested without a device.
 #[must_use]
-pub fn place_from_shapes(
-    tensors: &[(String, Vec<usize>)],
-) -> (Vec<(String, Vec<usize>, usize, usize)>, usize) {
+pub fn place_from_shapes(tensors: &[(String, Vec<usize>)]) -> (Vec<PlacedTensor>, usize) {
     let mut placed = Vec::with_capacity(tensors.len());
     let mut at = 0usize;
     for (name, shape) in tensors {
-        let row = shape.last().copied().unwrap_or(1);
+        let stride = shape.last().copied().unwrap_or(1);
         let rows: usize = shape.iter().rev().skip(1).product::<usize>().max(1);
-        let stride = row;
         let bytes = rows * stride * 2;
         let offset = at;
         at += bytes.next_multiple_of(ALIGN);
-        placed.push((name.clone(), shape.clone(), stride, offset));
+        placed.push(PlacedTensor {
+            name: name.clone(),
+            shape: shape.clone(),
+            stride,
+            offset,
+        });
     }
     (placed, at)
 }
@@ -854,12 +870,13 @@ mod placement_tests {
         assert_eq!(placed.len(), 3);
         // The first tensor is the convolution's kernel: rows are its 3x2x14 leading dims, the
         // row is the 14-wide last one, and no family constant appears anywhere.
-        assert_eq!(placed[0].1, vec![1024, 3, 2, 14, 14]);
-        assert_eq!(placed[0].3, 0);
+        assert_eq!(placed[0].shape, vec![1024, 3, 2, 14, 14]);
+        assert_eq!(placed[0].stride, 14);
+        assert_eq!(placed[0].offset, 0);
         assert_eq!(
-            placed[1].3,
+            placed[1].offset,
             (1024usize * 3 * 2 * 14 * 14 * 2).next_multiple_of(ALIGN)
         );
-        assert!(total > placed[1].3);
+        assert!(total > placed[1].offset);
     }
 }

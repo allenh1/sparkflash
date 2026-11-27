@@ -66,7 +66,7 @@ pub fn shared(
                 "{EXCHANGE_ENV} asked for the direct-RDMA exchange but this run was opened without a cubin directory, so its kernel cannot be loaded"
             )
         })?;
-        crate::tp4_forward::cached_cubin(&crate::rows_family::path(&directory, "opt_misc_sm121"))
+        crate::tp4_forward::cached_cubin(&crate::rows_family::path(directory, "opt_misc_sm121"))
             .map(|(bytes, _sha)| bytes)
     })
 }

@@ -338,7 +338,9 @@ impl DeviceLayer<'_> {
             let mut bits = vec![0u8; count * 2];
             self.cuda.copy_dtoh(&mut bits, &tensor.ptr)?;
             let widened: Vec<u8> = bits
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .flat_map(|word| {
                     sparkflash_weights::quant::bf16_to_f32(u16::from_le_bytes([word[0], word[1]]))
                         .to_le_bytes()
@@ -410,7 +412,9 @@ impl DeviceLayer<'_> {
                     let key_t_dev = self.stated_upload(&key_t, allocations)?;
                     bf16_pair = Some((stored.weight, key_t_dev));
                 }
-                bits.chunks_exact(2)
+                bits.as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|word| {
                         sparkflash_weights::quant::bf16_to_f32(u16::from_le_bytes([
                             word[0], word[1],
