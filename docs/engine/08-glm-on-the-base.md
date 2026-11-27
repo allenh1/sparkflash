@@ -1311,6 +1311,22 @@ capture has not yet been run with it, so A.3 remains owed.
   | `downsample.weight`, `.bias` — the 2 x 2 convolution | 2 |
   | `merger.proj.weight`; `merger.post_projection_norm.weight`, `.bias`; `merger.gate_proj.weight`; `merger.up_proj.weight`; `merger.down_proj.weight` | 6 |
 
+  Their stored shapes, read from the safetensors headers (`scripts/dump_safetensors_headers.py`
+  does the same job over a whole checkpoint): `patch_embed.proj.weight` `[1024, 3, 2, 14, 14]`,
+  its bias `[1024]`; per block `qkv` `[3072, 1024]` + `[3072]`, `q_norm` and `k_norm` `[64]`,
+  `proj` `[1024, 1024]` + `[1024]`, `norm1`/`norm2` `[1024]`, `gate_proj`/`up_proj` `[4096, 1024]` +
+  `[4096]`, `down_proj` `[1024, 4096]` + `[1024]`; `post_layernorm` `[1024]`; `downsample.weight`
+  `[4096, 1024, 2, 2]` + `[4096]`; `merger.proj` `[4096, 4096]` with no bias;
+  `post_projection_norm` `[4096]` + `[4096]`; `merger.gate_proj`/`up_proj` `[10240, 4096]` and
+  `merger.down_proj` `[4096, 10240]`, all three bias-free. Every tensor is BF16.
+
+  Two of those shapes decide the arithmetic. The patch kernel's `[1024, 3, 2, 14, 14]` is a
+  `[1024, 1176]` matrix — `opt_vision_patchify_glm` already writes a token's 1,176 features in
+  exactly that order — so the patch embed is a GEMM with a bias, not a convolution. And
+  `downsample.weight`'s `[4096, 1024, 2, 2]` is a `[4096, 4096]` matrix whose inner index is
+  `c * 4 + ky * 2 + kx`, which is exactly the feature order `opt_vision_merge_2x2` writes, so the
+  2 x 2 convolution is that reorder followed by a GEMM with a bias — no im2col and no conv body.
+
   Three things that list settles: the biases are real and everywhere (the first of the five
   differences in I1); the merger is a projection, a post-projection norm and a bias-free gated
   SwiGLU; and the 2 x 2 *convolution* is the `downsample` pair, which is arithmetic, while
