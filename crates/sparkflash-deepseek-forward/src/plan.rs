@@ -2099,6 +2099,31 @@ mod tests {
         check_language_parts(description).expect("every DeepSeek language part has a body");
     }
 
+    /// The mHC seam class is the backbone's: the released GLM checkpoint carries 382 of its
+    /// tensors, and a vision block — claimed under its own index space from zero — must not
+    /// answer a backbone suffix and make the bind expect 383.
+    #[test]
+    fn the_glm_seam_class_is_the_backbone_s() {
+        const GLM_CFG: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        let plan = EnginePlan::from_json(GLM_CFG, Target::Sm121, 4, 0).expect("the GLM plan");
+        crate::plan::install(plan.clone()).expect("the GLM description installs");
+        let values = values_from_plan(&plan).expect("the GLM values");
+        let names = crate::resident_weights::mhc_seam_plan_names(&values);
+        assert_eq!(names.len(), 382, "the released checkpoint's own count");
+        assert!(
+            names.iter().all(|name| name.starts_with("layers.")),
+            "the seam class holds a name outside the backbone"
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.ends_with("attn.q_norm.weight"))
+                .count(),
+            11,
+            "one q norm a compound-attention layer"
+        );
+    }
+
     /// GLM-5.3-Flash's description fills the value table by part at every world: the KDA
     /// geometry and schedule, the absorbed latent, and zeros for the rotary, grouped-output and
     /// compressor facts it plans no part for. Its stated wiring opens every block on the stated

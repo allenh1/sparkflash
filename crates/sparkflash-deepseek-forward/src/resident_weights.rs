@@ -541,7 +541,13 @@ pub fn mhc_seam_plan_names(config: &ModelConfig) -> Vec<String> {
         // A block claims the ones its parts hold: a grouped-query block has no q/kv norm.
         for (suffix, _dtype) in MHC_SEAM_PARTS {
             if let Some(name) = crate::plan::layer_claim_if(layer, suffix) {
-                names.push(name.to_owned());
+                // The class is the backbone's. A vision block is claimed under its own block
+                // index, which shares this index space from zero, so `vision.blocks.0.attn.q_norm.weight`
+                // ends with the same suffix a backbone q norm does and must not answer for it —
+                // that put 383 expected names against the released checkpoint's 382.
+                if name.starts_with("layers.") {
+                    names.push(name.to_owned());
+                }
             }
         }
     }
