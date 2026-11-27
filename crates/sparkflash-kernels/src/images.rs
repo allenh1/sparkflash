@@ -382,6 +382,7 @@ impl Image {
                 "opt_vision_attn",
                 "opt_vision_gemm",
                 "opt_vision_head_rmsnorm",
+                "opt_vision_layernorm_gelu",
                 "opt_vision_merge_2x2",
                 "opt_vision_patchify_glm",
                 "opt_vision_rmsnorm_eps",

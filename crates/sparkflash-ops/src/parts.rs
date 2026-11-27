@@ -2596,7 +2596,12 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::VisionMerger,
         Image::GlmVision,
-        &[sym("opt_vision_gemm", &[Precision::Bf16])],
+        &[
+            sym("opt_vision_gemm", &[Precision::Bf16]),
+            // The merger's norm and its activation: a LayerNorm over a merged row (a weight and a
+            // bias) then the reference's erf GELU, which no other vision entry computes.
+            sym("opt_vision_layernorm_gelu", &[Precision::Bf16]),
+        ],
         false,
     ),
 ];

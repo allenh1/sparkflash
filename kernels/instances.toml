@@ -892,6 +892,24 @@ intermediate = 4096
 out_hidden = 4096
 experts = 384
 top_k = 6
+# GLM's vision merger normalises a merged row with a weight and a bias (a LayerNorm, not the
+# tower's RMSNorm) and activates it with the reference's erf GELU; the image had neither, and the
+# merger's projection and its gate/up/down gates are the gemm instance above, so this row is the
+# arithmetic that was missing.
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_layernorm_gelu"
+cubin = "glm_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "glm-vision-merger"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 4096
+out_hidden = 4096
+experts = 384
+top_k = 6
 
 # The same norm with the epsilon as a launch argument. DeepSeek's tower keeps the entry above
 # (1e-6 in the body); a model whose description states another epsilon names this one and passes

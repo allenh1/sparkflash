@@ -96,7 +96,8 @@
     !defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN) && \
-    !defined(SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN)
+    !defined(SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_HIDDEN)
 #error "opt_vision_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
 #endif
 
@@ -527,6 +528,54 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu_clamped(
         __floats2bfloat162_rn(__fmul_rn(act.x, ux), __fmul_rn(act.y, uy));
 }
 #undef OV_INTER
+#endif
+
+// The merger's norm and activation: LayerNorm over a merged row (a weight *and* a bias, so it is
+// not the tower's RMSNorm), then the reference's erf GELU, one warp a row. GLM's vision merger is
+// a projection, this, then a gated SwiGLU; the projection and the gate/up/down matrices are
+// opt_vision_gemm launches, so this body is the only arithmetic the image was missing for it.
+#if defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_HIDDEN
+static_assert(OV_DIM % 64u == 0u, "a row is a whole number of 64-value passes");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_gelu(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *__restrict__ out, const uint32_t m,
+    const float eps) {
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= m) return;
+    const __nv_bfloat16 *src = x + (uint64_t)row * OV_DIM;
+    // The mean and the variance in f32, a warp sum over the row: two values a lane a pass.
+    float sum = 0.0f;
+    float squares = 0.0f;
+    for (uint32_t at = lane * 2u; at < OV_DIM; at += 64u) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + at));
+        sum = __fadd_rn(sum, __fadd_rn(f.x, f.y));
+        squares = __fadd_rn(squares, __fadd_rn(__fmul_rn(f.x, f.x), __fmul_rn(f.y, f.y)));
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, offset));
+        squares = __fadd_rn(squares, __shfl_xor_sync(0xffffffffu, squares, offset));
+    }
+    const float n = (float)OV_DIM;
+    const float mean = __fdiv_rn(sum, n);
+    const float var = __fsub_rn(__fdiv_rn(squares, n), __fmul_rn(mean, mean));
+    const float r = rsqrtf(__fadd_rn(var, eps));
+    for (uint32_t at = lane * 2u; at < OV_DIM; at += 64u) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + at));
+        const float2 w =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(weight + at));
+        const float2 b =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(bias + at));
+        const float y0 = __fadd_rn(__fmul_rn(w.x, __fmul_rn(__fsub_rn(f.x, mean), r)), b.x);
+        const float y1 = __fadd_rn(__fmul_rn(w.y, __fmul_rn(__fsub_rn(f.y, mean), r)), b.y);
+        *reinterpret_cast<__nv_bfloat162 *>(out + (uint64_t)row * OV_DIM + at) =
+            __floats2bfloat162_rn(ov_gelu(y0), ov_gelu(y1));
+    }
+}
+#undef OV_DIM
 #endif
 
 #if defined(SPARK_INSTANCE_OPT_VISION_ROPE_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ROPE_HEADS)
