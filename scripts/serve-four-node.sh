@@ -425,6 +425,10 @@ case "$MODE" in
         printf 'serve-four-node: in-flight requests drain for up to %s ms\n' "$DRAIN_TIMEOUT_MS"
         ;;
     status)
+        # Name the order this report is read in. Two operators have now read a status from the
+        # wrong SPARK_NODES order and concluded a live rank was down: the ranks are positional, so
+        # the order is part of the answer.
+        printf 'serve-four-node: ranks in this order: %s\n' "$NODES_RAW"
         for rank in "${RANKS[@]}"; do
             if remote "$rank" "pgrep -f '[s]parkflash[^ ]* serve --checkpoint .*-rank $rank ' >/dev/null" >/dev/null 2>&1; then
                 printf 'serve-four-node: rank %s running on %s\n' "$rank" "${NODES[$rank]}"
