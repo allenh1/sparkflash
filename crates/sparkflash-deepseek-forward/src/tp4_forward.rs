@@ -18736,6 +18736,19 @@ fn run_forward_loop(
         if device.embed_table.is_none() {
             device.replicate_embedding(bind.tail.embed.0)?;
         }
+        // The rows engine's bodies index a row with a compiled-in stride (OR_ROWS_HIDDEN, which
+        // the instance list compiles at 5,120), so a plan of another width cannot run on them:
+        // the first launch reads past its tensors and the driver reports an illegal address.
+        // Refuse by name instead, before a weight is read. A second width needs its own
+        // instances, not a wider catalogue rule.
+        if config.dim != sparkflash_kernels::moe_routed_device::HIDDEN {
+            return Err(format!(
+                "the rows engine is built for hidden {} and this plan is {}: its bodies index a \
+                 row at the built width, so this plan needs its own instance set",
+                sparkflash_kernels::moe_routed_device::HIDDEN,
+                config.dim
+            ));
+        }
         let lane_count = planned_lanes(link.is_some() || walk.is_some())?;
         if lane_count > 0 {
             device.attach_lanes(&lanes::LaneGeometry {

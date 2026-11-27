@@ -170,6 +170,10 @@ const INKLING_VISION_HEAD_DIM: usize = 64;
 /// GLM's vision tower: 1,024 wide, 16 query heads of 64, and a 4,096-wide merger input. The
 /// reference's own numbers (its `vision_config`), named once here so the catalogue rows and the
 /// instance list cannot drift apart.
+/// The width every `opt_rows_*` body is compiled at (`kernels/instances.toml`, family `rows`):
+/// the rows engine reads a row with this stride, so a plan of another width is refused by name.
+const DEEPSEEK_ROWS_HIDDEN: usize = 5120;
+
 const GLM_VISION_DIM: usize = 1024;
 const GLM_VISION_HEADS: usize = 16;
 const GLM_VISION_HEAD_DIM: usize = 64;
@@ -243,7 +247,8 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::RmsNorm, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_multiple(2),
         // The certified head and its device reduction are compiled at the instance's hidden
         // width and vocabulary shard, so the generated rule names that exact pair.
-        (Part::LmHead, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD,
+        // The head family is built at one width (see the entry's note), so the rule states it.
+        (Part::LmHead, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD.hidden_equals(DEEPSEEK_ROWS_HIDDEN),
         // q4e_argmax_slices and q4e_argmax_prob_slices take the rank-local vocabulary width
         // as a runtime argument (`kernels/qwen4_exp_sm121.cu:336-397`); neither rounds it to
         // 128. The head screen is not the matrix projection, which is Part::DenseGemm.
@@ -792,6 +797,12 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[sym("q4e_layer_norm", &[Precision::Bf16, Precision::F32])],
         true,
     ),
+    // The head's bodies index a row with OR_LM_HIDDEN, which the instance list compiles at 5,120:
+    // `opt_rows_lm_head` reads `w + entry * OR_LM_HIDDEN` and stages `hidden_all` rows at the same
+    // stride (kernels/opt_rows_sm121.cu:1828-1840). A plan whose hidden is another width therefore
+    // must not resolve these bodies — before this rule a 4,096-wide plan resolved them and the
+    // first launch read past the head shard (CUDA 700). The rule is the width the family is built
+    // at, not a preference: a second width needs its own instances.
     sm121(
         Part::LmHead,
         Image::Deepseek,

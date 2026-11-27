@@ -1162,6 +1162,32 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The 700 is a compiled-in stride, and it is the real remaining distance to C (2026-11-27).**
+  `opt_rows_lm_head` indexes a row with `OR_LM_HIDDEN`, which is `OR_ROWS_HIDDEN`
+  (`kernels/opt_rows_sm121.cu:1759`), and the instance list compiles the whole `rows` family at
+  **5,120** (`scripts/instances.py --defines-for-cubin opt_rows_sm121`). The released GLM is
+  **4,096** wide, so the kernel read past its own tensors: grid 1x38x1 is the rank's own head
+  shard, the plan's head is sized right (the new
+  `the_glm_plan_sizes_the_head_from_the_checkpoint_s_vocabulary`), and the pointer was valid — the
+  stride was not.
+
+  Two things now say so instead of launching into an illegal address:
+
+  * the catalogue's DeepSeek head rule states the width its bodies are built at, so no 5,120 body
+    is handed a 4,096 plan (`a_head_of_another_width_is_refused_by_the_rows_family`);
+  * the forward refuses the epoch itself, by name, when `config.dim` is not the family's compiled
+    width: "the rows engine is built for hidden 5120 and this plan is 4096: its bodies index a row
+    at the built width, so this plan needs its own instance set".
+
+  That is the honest state of C: **the language path is a 5,120-compiled family, and GLM needs its
+  own instance set at 4,096** — the same work the vision tower needed, over a much bigger surface
+  (the `rows` entries the loop launches: the head, the mHC seam and partials, the attention and
+  MoE bodies, the norms). Until that set exists, the four-rank GLM serve cannot pass setup, and a
+  speed table cannot be measured. This is the next piece of work and it is mechanical, not
+  exploratory: one `family = "rows"` instance block at 4,096 into its own cubin, catalogue rows
+  for the parts the loop launches, and the head's certified screen — which is itself 5,120-wide
+  (`head_screen_ref::HIDDEN`) — either instantiated at 4,096 or refused by name for GLM.
+
   **Past the tower, into the device loop (2026-11-27).** With the guard reading the checkpoint,
   rank 3 printed its notice (`the checkpoint stores its patch kernel as [1024, 3, 2, 14, 14]; this
   epoch binds no tower and refuses every image by name`) and the group got further than ever:

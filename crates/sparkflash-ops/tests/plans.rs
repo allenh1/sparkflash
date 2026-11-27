@@ -1285,6 +1285,24 @@ fn the_glm_plan_sizes_the_head_from_the_checkpoint_s_vocabulary() {
     assert_eq!(head.rank_shape[0] * 4, embed.rank_shape[0], "the head's rows are the vocabulary split four ways");
 }
 
+/// The rows engine's head bodies index a row with a compiled-in stride, so a plan of another
+/// width must be refused by name rather than launched: the released GLM checkpoint is 4,096 wide
+/// and the family is built at 5,120, which is what the first four-rank serve hit as CUDA 700 on
+/// `opt_rows_lm_head`.
+#[test]
+fn a_head_of_another_width_is_refused_by_the_rows_family() {
+    let glm = arm(GLM, 4);
+    // The DeepSeek entries refuse it. Another family's head body may still answer — the point of
+    // the rule is that no 5,120-compiled row body is handed a 4,096-wide plan, and the engine
+    // refuses the epoch itself when no family can serve it (`check_rows_width` in the forward).
+    let resolved = CTX
+        .resolver()
+        .resolve_for(&requirement(&glm, Part::LmHead), KernelPhase::Prefill);
+    if let Ok(kernel) = resolved {
+        assert_ne!(kernel.image, Image::Deepseek, "a 5,120 body answered a 4,096 plan");
+    }
+}
+
 /// The GLM tower's parts resolve to bodies of GLM's own image, not to DeepSeek's: the family
 /// rule keeps a plan from being handed a body because its widths happen to fit, and GLM's
 /// description states constants the shared rows refuse (two temporal frames, a q/k norm the
