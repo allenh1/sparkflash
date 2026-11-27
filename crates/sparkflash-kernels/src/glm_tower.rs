@@ -284,7 +284,7 @@ impl GlmTower {
             rmsnorm: kernel("opt_vision_rmsnorm_eps")?,
             head_norm: kernel("opt_vision_head_rmsnorm")?,
             rope: kernel("opt_vision_rope")?,
-            attn: kernel("opt_vision_attn_glm")?,
+            attn: kernel("opt_vision_attn")?,
             swiglu: kernel("opt_vision_swiglu_clamped")?,
             swiglu_merger: kernel("opt_vision_swiglu_merger")?,
             layernorm_gelu: kernel("opt_vision_layernorm_gelu")?,

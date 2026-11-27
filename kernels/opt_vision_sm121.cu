@@ -43,9 +43,6 @@
 // opt_vision_attn: bidirectional attention over the image's patches, scale 1/8, one head per
 //   blockIdx.y. Grid (ceil(n / 64), 16), 128 threads: a block owns 64 queries (16 per warp) and
 //   walks the keys 64 at a time with an online softmax, K and V double-buffered through cp.async.
-//   opt_vision_attn_glm is the same body with each score rounded to bf16 before the softmax,
-//   because GLM's producer multiplies a bf16 matmul output; the scale (0.125) is exact, so one
-//   rounding is that entire boundary.
 // opt_vision_swiglu: out[m][j] = bf16(bf16(silu(g[m][j])) * g[m][2816 + j]), one thread per two
 //   outputs.
 // opt_vision_unfold: the aligner's 3 x 3 unfold of the ViT rows, [rows][9216] with feature
@@ -697,30 +694,15 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rope(
 #undef OV_DIM
 #endif
 
-#if (defined(SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ATTN_HEADS)) || \
-    (defined(SPARK_INSTANCE_OPT_VISION_ATTN_GLM_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ATTN_GLM_HEADS))
-#if defined(SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ATTN_GLM_HIDDEN)
-static_assert(SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN == SPARK_INSTANCE_OPT_VISION_ATTN_GLM_HIDDEN,
-              "the two attention entries share one body, so they share one width");
-static_assert(SPARK_INSTANCE_OPT_VISION_ATTN_HEADS == SPARK_INSTANCE_OPT_VISION_ATTN_GLM_HEADS,
-              "the two attention entries share one body, so they share one head count");
-#endif
-#if defined(SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN)
+#if defined(SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ATTN_HEADS)
 #define OV_DIM SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN
 #define OV_HEADS SPARK_INSTANCE_OPT_VISION_ATTN_HEADS
-#else
-#define OV_DIM SPARK_INSTANCE_OPT_VISION_ATTN_GLM_HIDDEN
-#define OV_HEADS SPARK_INSTANCE_OPT_VISION_ATTN_GLM_HEADS
-#endif
 #define OV_QKV (3u * OV_DIM)
 #define OV_HEAD_DIM (OV_DIM / OV_HEADS)
 static_assert(OV_HEADS > 0u, "the instance names a head count");
 static_assert(OV_DIM % OV_HEADS == 0u, "the width divides into whole heads");
 static_assert(OV_HEAD_DIM == 64u, "the attention tiles load a 64-wide head");
-// One body, two instances: DeepSeek's tower reads the score matrix straight out of the mma
-// accumulators, and GLM's rounds it the way its producer's bf16 matmul does.
-template <bool RoundScores>
-__device__ __forceinline__ void ov_attn_body(
+extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
     const __nv_bfloat16 *__restrict__ qkv, __nv_bfloat16 *__restrict__ out, const uint32_t n) {
     OPT_PDL_ENTRY();
     __shared__ __align__(16) __nv_bfloat16 s_q[OV_AQ * OV_ALD];
@@ -818,18 +800,6 @@ __device__ __forceinline__ void ov_attn_body(
                 for (uint32_t e = 0; e < 4u; ++e)
                     if (tile * OV_AK + nt * 8u + 2u * q + (e & 1u) >= n) s[nt][e] = -INFINITY;
         }
-        // GLM's score matrix is a bf16 matmul output: SDPA rounds q . k to bf16 before the
-        // softmax scales it, so a tower matching the producer rounds here too. The scale is
-        // 0.125, exact in bf16, so this one rounding is that whole boundary (the producer with
-        // its scores kept f32 lands 0.0732 from its own gold; this tower measured 0.0731).
-        // DeepSeek's own tower is this same body with RoundScores false, so its bits do not move.
-        if constexpr (RoundScores) {
-#pragma unroll
-            for (uint32_t nt = 0; nt < 8u; ++nt)
-#pragma unroll
-                for (uint32_t e = 0; e < 4u; ++e)
-                    s[nt][e] = __bfloat162float(__float2bfloat16_rn(s[nt][e]));
-        }
 #pragma unroll
         for (uint32_t r = 0; r < 2u; ++r) {
             float top = -INFINITY;
@@ -884,22 +854,6 @@ __device__ __forceinline__ void ov_attn_body(
                 __floats2bfloat162_rn(o[nt][2u * r] * inv, o[nt][2u * r + 1u] * inv);
     }
 }
-
-// DeepSeek's tower: the released symbol, the score matrix read straight from the accumulators.
-#if defined(SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN)
-extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
-    const __nv_bfloat16 *__restrict__ qkv, __nv_bfloat16 *__restrict__ out, const uint32_t n) {
-    ov_attn_body<false>(qkv, out, n);
-}
-#endif
-
-// GLM's tower: the same body with the producer's bf16 score boundary.
-#if defined(SPARK_INSTANCE_OPT_VISION_ATTN_GLM_HIDDEN)
-extern "C" __global__ void __launch_bounds__(128) opt_vision_attn_glm(
-    const __nv_bfloat16 *__restrict__ qkv, __nv_bfloat16 *__restrict__ out, const uint32_t n) {
-    ov_attn_body<true>(qkv, out, n);
-}
-#endif
 
 #undef OV_HEAD_DIM
 #undef OV_QKV

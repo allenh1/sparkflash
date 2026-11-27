@@ -828,22 +828,6 @@ out_hidden = 4096
 experts = 384
 top_k = 6
 
-# GLM's attention: the same body with the producer's bf16 score boundary (its producer
-# multiplies a bf16 matmul output, so the score matrix is rounded before the softmax).
-[[instance]]
-source = "opt_vision_sm121.cu"
-entry = "opt_vision_attn_glm"
-cubin = "glm_vision_sm121"
-family = "vision"
-format = "bf16"
-hidden = 1024
-heads = 16
-patch = 14
-intermediate = 4096
-out_hidden = 4096
-experts = 384
-top_k = 6
-
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_rmsnorm_eps"
