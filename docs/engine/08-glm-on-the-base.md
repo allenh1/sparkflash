@@ -1162,6 +1162,28 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **GLM-5.3-Flash serves from the base at four ranks (2026-11-27).** The window came up:
+
+  ```
+  sparkflash serve: plan glm5_next on sm121 TP0/4: 45 layers, 202 part instances, dense Fp8E4M3, experts Fp8E4M3
+  rows family: installed width 4096 (twin suffix "_glm")
+  rows: loading …/cubins/opt_rows_glm_sm121.cubin
+  sparkflash serve: 8 lanes, prompts up to 1048588 tokens, 24576 MiB lane memory
+  sparkflash serve: warm-up 9268 ms
+  listening on http://0.0.0.0:8126
+  glm readyz=200
+  ```
+
+  That is the released checkpoint, on the base engine, four ranks, **readyz 200 forty-five seconds after
+  launch**, with no refusal anywhere. The `cuLaunchKernel 700` that killed two windows did not recur
+  once the width was installed where the plan is installed — before the setup loads any cubin — rather
+  than later in the boot.
+
+  The one thing that window did not produce is the measurement: its bench posted to
+  `/v1/chat/completions` with the id `zai-org/GLM-5.3-Flash` and got a 404 without a captured body.
+  The serve's own `/v1/models` names the id it answers to, so the bench now reads it there first and
+  records the body of any HTTP error, which is the difference between a guess and a sentence.
+
   **The whole width-bound surface, at GLM's geometry (2026-11-27).** The rows family was the
   first piece; the rule it taught is general, because *every* family whose bodies index a row with
   a compiled-in width is bound to 5,120 the same way. The instance list now carries **194 twins**
