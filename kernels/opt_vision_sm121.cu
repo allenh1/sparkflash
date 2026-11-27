@@ -324,9 +324,11 @@ static_assert(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN == SPARK_INSTANCE_OPT_VIS
 #endif
 #if defined(OV_DIM)
 static_assert(OV_DIM % 256u == 0u, "a lane's share of the row is whole uint4 words");
-// The body, with the epsilon as an argument: DeepSeek's tower passes the 1e-6 this entry used to
-// hardcode, and a model whose description states another (GLM's 1e-5) passes its own. The two
-// entries below share this body so the two epilons cannot drift apart.
+// The body, with the epsilon as an argument: DeepSeek's tower keeps the single-round body
+// (RoundBeforeWeight = false, matching DeepSeek's reference); GLM's Glm5NextRMSNorm casts
+// hidden_states * rsqrt(...) back to bf16 before multiplying by self.weight, so
+// opt_vision_rmsnorm_eps instantiates RoundBeforeWeight = true to match that boundary.
+template <bool RoundBeforeWeight>
 __device__ __forceinline__ void ov_rmsnorm_body(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
     __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
@@ -363,8 +365,14 @@ __device__ __forceinline__ void ov_rmsnorm_body(
 #pragma unroll
         for (uint32_t j = 0; j < 4u; ++j) {
             const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&words[j]));
-            packed[j] = ov_pack(__fmul_rn(wf.x, __fmul_rn(v[8u * i + 2u * j], r)),
-                                __fmul_rn(wf.y, __fmul_rn(v[8u * i + 2u * j + 1u], r)));
+            float n0 = __fmul_rn(v[8u * i + 2u * j], r);
+            float n1 = __fmul_rn(v[8u * i + 2u * j + 1u], r);
+            if constexpr (RoundBeforeWeight) {
+                const float2 nf = __bfloat1622float2(__floats2bfloat162_rn(n0, n1));
+                n0 = nf.x;
+                n1 = nf.y;
+            }
+            packed[j] = ov_pack(__fmul_rn(wf.x, n0), __fmul_rn(wf.y, n1));
         }
         dst[lane + 32u * i] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
     }
@@ -375,17 +383,17 @@ __device__ __forceinline__ void ov_rmsnorm_body(
 extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
     __nv_bfloat16 *__restrict__ out, const uint32_t m) {
-    ov_rmsnorm_body(x, weight, out, m, 1e-6f);
+    ov_rmsnorm_body<false>(x, weight, out, m, 1e-6f);
 }
 #endif
 
-// The same body with the epsilon the caller states: a model whose description sets
-// `rms_norm_eps` to anything else (GLM's vision tower is 1e-5) names this entry instead.
+// The same body with the epsilon the caller states and the producer's pre-weight bf16 boundary
+// (Glm5NextRMSNorm rounds hidden_states * rsqrt(...) to bf16 before multiplying by self.weight).
 #if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
     __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
-    ov_rmsnorm_body(x, weight, out, m, eps);
+    ov_rmsnorm_body<true>(x, weight, out, m, eps);
 }
 #endif
 
@@ -490,7 +498,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_merge_2x2(
 // The per-head norm a vision tower applies to q and k before its rotary embedding (GLM's
 // reference: Glm5NextRMSNorm(head_dim, eps=rms_norm_eps) on each head's slice). One warp a row of
 // head_dim, the row being one head of one patch; the statistics are a warp sum in f32, and the
-// output is weight * (x * rsqrt(mean + eps)) rounded once.
+// normalized value is rounded to bf16 before multiplying by the weight, matching Glm5NextRMSNorm.
 #if defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
     defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HEADS)
 #define OV_HEADS SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HEADS
@@ -522,8 +530,10 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_head_rmsnorm(
     const float r = rsqrtf(__fdiv_rn(squares, (float)OV_QK_DIM) + eps);
     const float2 wf = __bfloat1622float2(
         *reinterpret_cast<const __nv_bfloat162 *>(weight + 2u * lane));
+    const float2 nf = __bfloat1622float2(
+        __floats2bfloat162_rn(__fmul_rn(f.x, r), __fmul_rn(f.y, r)));
     *reinterpret_cast<uint32_t *>(out + at) =
-        ov_pack(__fmul_rn(wf.x, __fmul_rn(f.x, r)), __fmul_rn(wf.y, __fmul_rn(f.y, r)));
+        ov_pack(__fmul_rn(wf.x, nf.x), __fmul_rn(wf.y, nf.y));
 }
 #undef OV_QK_DIM
 #undef OV_HEADS
@@ -626,8 +636,9 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_gelu(
             __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(bias + at));
         const float y0 = __fadd_rn(__fmul_rn(w.x, __fmul_rn(__fsub_rn(f.x, mean), r)), b.x);
         const float y1 = __fadd_rn(__fmul_rn(w.y, __fmul_rn(__fsub_rn(f.y, mean), r)), b.y);
+        const float2 yn = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
         *reinterpret_cast<__nv_bfloat162 *>(out + (uint64_t)row * OV_DIM + at) =
-            __floats2bfloat162_rn(ov_gelu(y0), ov_gelu(y1));
+            __floats2bfloat162_rn(ov_gelu(yn.x), ov_gelu(yn.y));
     }
 }
 #undef OV_DIM

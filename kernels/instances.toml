@@ -928,9 +928,9 @@ out_hidden = 4096
 experts = 384
 top_k = 6
 
-# The same norm with the epsilon as a launch argument. DeepSeek's tower keeps the entry above
-# (1e-6 in the body); a model whose description states another epsilon names this one and passes
-# it, so the two cannot disagree about which rounding the tower ran.
+# The same norm with the epsilon as a launch argument and the producer's pre-weight bf16
+# boundary (Glm5NextRMSNorm). DeepSeek's tower keeps the single-round entry above (1e-6 in
+# the body), so DeepSeek's bits do not change.
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_rmsnorm_eps"
