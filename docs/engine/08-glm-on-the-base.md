@@ -1,9 +1,11 @@
 # Milestone 4: GLM runs on the base, and its crate is deleted
 
-Status: **C landed; four rows open**, 2026-11-27 (`86c65ccb`); see *Progress* below. The released
-GLM-5.3-Flash serves from the base at four ranks and is measured (*Progress*, "real checkpoint").
-Still open: I1's tower encode and splice, S3's kernel renames, S4's monitor dump and a captured
-version 4 dump, and the end battery — each with its exact next step recorded in section 4.
+Status: **C landed; four rows open**, 2026-11-27 (`6a8b6be4`); see *Progress* below. The released
+GLM-5.3-Flash serves from the base at four ranks and is measured (*Progress*, "real checkpoint"),
+and the coverage half of its numerics evidence is captured and passes the declared bar
+([v4-coverage.md](../numerics/glm53/v4-coverage.md)). Still open: I1's tower encode and splice, S3's
+kernel renames, S4's monitor pair and version 4's registration, and the end battery (E) — each with
+its exact next step recorded in section 4.
 
 **The branch gate is green (2026-11-27, `86c65ccb`).** `scripts/branch-gate.sh` exits 0: fmt, both
 clippy steps under `-D warnings`, the workspace's rustdoc job under `-D missing_docs`, and
