@@ -1293,6 +1293,30 @@ capture has not yet been run with it, so A.3 remains owed.
   | `opt_vision_rmsnorm_eps` | shared | the block norms at the description's epsilon |
   | `opt_vision_merge_2x2` | `(x bf16, out bf16, groups)` | the 2 x 2 spatial merge, `[groups][4·hidden]`, feature `(c, ky, kx) = c·4 + ky·2 + kx` |
 
+  **The tower's tensors, as the released checkpoint stores them (2026-11-27).** The bind has been
+  the guesswork in this row; it is not any more. The checkpoint spells the tower
+  `model.visual.*`, not `vision.*` — the `vision.*` names in the tree are the *base's* names for
+  them (the layout's vision stack), and the synthetic `glm-tiny-tower` fixture spells them the
+  base's way, which is why a fixture-level test could pass while the released names were never
+  written down. Its `vision_config`: depth 24, hidden 1024, 16 heads of 64, intermediate 4096,
+  patch 14, temporal patch 2, spatial merge 2, out hidden 4096, eps 1e-5. Every tensor it holds:
+
+  | role | count |
+  |---|---|
+  | `patch_embed.proj.weight` (`[1024, 3, 2, 14, 14]`) and `.bias` | 2 |
+  | `blocks.N.attn.qkv.weight`, `.bias`; `attn.q_norm.weight`; `attn.k_norm.weight` | 4 a block |
+  | `blocks.N.attn.proj.weight`, `.bias`; `blocks.N.norm1.weight`; `blocks.N.norm2.weight` | 4 a block |
+  | `blocks.N.mlp.gate_proj`, `.up_proj`, `.down_proj`, each with a bias | 6 a block |
+  | `post_layernorm.weight` | 1 |
+  | `downsample.weight`, `.bias` — the 2 x 2 convolution | 2 |
+  | `merger.proj.weight`; `merger.post_projection_norm.weight`, `.bias`; `merger.gate_proj.weight`; `merger.up_proj.weight`; `merger.down_proj.weight` | 6 |
+
+  Three things that list settles: the biases are real and everywhere (the first of the five
+  differences in I1); the merger is a projection, a post-projection norm and a bias-free gated
+  SwiGLU; and the 2 x 2 *convolution* is the `downsample` pair, which is arithmetic, while
+  `opt_vision_merge_2x2` is the reorder that runs beside it. Nothing in the release needs the
+  `opt_vision_unfold` body.
+
   `VisionTower::run` cannot be parameterised into that: it is one monolithic DeepSeek encode
   (patchify, its own rotary, the unfold, the aligner) with `LAYERS` and the ten-tensor table
   compiled into its flow, so a GLM encode is a driver that *calls* these entries, not a variant of
