@@ -752,7 +752,7 @@ impl RowsState {
             );
         }
         let cuda = device.cuda;
-        let (cubin, _sha) = cached_cubin(&kernel_dir.join("opt_rows_sm121.cubin"))
+        let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&kernel_dir, "opt_rows_sm121"))
             .map_err(|error| format!("rows: {error}"))?;
         let mut modules = Vec::new();
         let mut load = |name: &'static str| -> Result<Kernel, String> {
@@ -833,7 +833,7 @@ impl RowsState {
         let prologue = load("opt_rows_prologue_bf16")?;
         let swiglu = load("opt_rows_shared_swiglu")?;
         let hc_collapse = load("opt_rows_hc_pre_collapse")?;
-        let (misc, _sha) = cached_cubin(&kernel_dir.join("opt_misc_sm121.cubin"))
+        let (misc, _sha) = cached_cubin(&crate::rows_family::path(&kernel_dir, "opt_misc_sm121"))
             .map_err(|error| format!("rows: {error}"))?;
         let mut load_misc = |name: &'static str| -> Result<Kernel, String> {
             let (module, kernel) = cuda.load_named(&misc, name)?;

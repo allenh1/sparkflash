@@ -342,7 +342,7 @@ mod device {
             allocated: &mut usize,
         ) -> Result<Self, String> {
             let (cubin, _sha) =
-                crate::tp4_forward::cached_cubin(&kernel_dir.join("opt_rows_sm121.cubin"))
+                crate::tp4_forward::cached_cubin(&crate::rows_family::path(&kernel_dir, "opt_rows_sm121"))
                     .map_err(|error| format!("head screen: {error}"))?;
             let mut modules = Vec::new();
             let mut load = |name: &'static str| -> Result<Kernel, String> {

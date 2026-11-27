@@ -32,6 +32,7 @@ pub mod device_link;
 pub mod doctor;
 pub mod engram_device_state;
 pub mod layer_attention_stages;
+pub mod rows_family;
 pub mod layer_device;
 pub mod logits_dump;
 #[cfg(feature = "cuda")]

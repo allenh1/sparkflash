@@ -282,8 +282,16 @@ impl DSparkState {
         }
         let mut modules = Vec::new();
         let mut load = |file: &str, name: &'static str| -> Result<Kernel, String> {
-            let (cubin, _sha) =
-                cached_cubin(&kernel_dir.join(file)).map_err(|error| format!("draft: {error}"))?;
+            // A rows-family cubin moves to its twin set when the plan is of another width; the
+            // draft's own cubins keep their names (they carry no compiled-in row stride).
+            let stem = file.strip_suffix(".cubin").unwrap_or(file);
+            let resolved = if crate::rows_family::STEMS.contains(&stem) {
+                crate::rows_family::stem(stem)
+            } else {
+                stem.to_owned()
+            };
+            let (cubin, _sha) = cached_cubin(&kernel_dir.join(format!("{resolved}.cubin")))
+                .map_err(|error| format!("draft: {error}"))?;
             let (module, kernel) = cuda.load_named(&cubin, name)?;
             modules.push(module);
             Ok(kernel)

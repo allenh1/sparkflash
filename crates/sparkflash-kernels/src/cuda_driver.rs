@@ -794,8 +794,21 @@ pub fn cubin_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
             })?
             .cubin_names()
     };
+    // A rows-family stem resolves at this process's installed width first, so a plan of another
+    // width never loads a build whose compiled-in row stride is the released arm's. The plain name
+    // stays as the fallback: a cubin that is not part of the rows family keeps one build.
     let mut tried = Vec::new();
+    let mut order: Vec<String> = Vec::with_capacity(candidates.len() * 2);
     for candidate in candidates {
+        let family = crate::rows_family::stem(candidate);
+        if !order.contains(&family) {
+            order.push(family);
+        }
+        if *candidate != crate::rows_family::stem(candidate) {
+            order.push((*candidate).to_owned());
+        }
+    }
+    for candidate in &order {
         let path = dir.join(format!("{candidate}.cubin"));
         if path.is_file() {
             return Ok(path);

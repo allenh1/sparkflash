@@ -12452,7 +12452,7 @@ impl<'a> DeviceLayer<'a> {
                 .opt_gemv
                 .unwrap_or(true)
         {
-            let (cubin, _sha) = cached_cubin(&dir.join("opt_gemv_sm121.cubin"))
+            let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&dir, "opt_gemv_sm121"))
                 .map_err(|error| format!("layer device opt gemv: {error}"))?;
             let _ = sparkflash_kernels::mxfp8_gemv_launch::install_opt(cuda, &cubin)?;
             let _ = sparkflash_kernels::bf16a_mxfp8w_wo_a_launch::install_opt(cuda, &cubin)?;
@@ -12473,7 +12473,7 @@ impl<'a> DeviceLayer<'a> {
                     .opt_misc
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&dir.join("opt_misc_sm121.cubin"))
+                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&dir, "opt_misc_sm121"))
                     .map_err(|error| format!("layer device opt misc: {error}"))?;
                 let _ = sparkflash_kernels::rmsnorm_launch::install_opt(cuda, &cubin)?;
                 let _ = sparkflash_kernels::engram_wkv_launch::install_opt(cuda, &cubin)?;
@@ -12539,7 +12539,7 @@ impl<'a> DeviceLayer<'a> {
                     .oneshot
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&dir.join("opt_misc_sm121.cubin"))
+                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&dir, "opt_misc_sm121"))
                     .map_err(|error| format!("layer device opt oneshot: {error}"))?;
                 let (module, kernel) = cuda.load_named(&cubin, "opt_sum_ranks_bf16")?;
                 let mut total = 0usize;
@@ -18741,14 +18741,19 @@ fn run_forward_loop(
         // the first launch reads past its tensors and the driver reports an illegal address.
         // Refuse by name instead, before a weight is read. A second width needs its own
         // instances, not a wider catalogue rule.
-        if config.dim != sparkflash_kernels::moe_routed_device::HIDDEN {
+        if config.dim != crate::rows_family::RELEASED_WIDTH && config.dim != crate::rows_family::TWIN_WIDTH
+        {
             return Err(format!(
-                "the rows engine is built for hidden {} and this plan is {}: its bodies index a \
-                 row at the built width, so this plan needs its own instance set",
-                sparkflash_kernels::moe_routed_device::HIDDEN,
+                "the rows engine is built at hidden {} and hidden {} only, and this plan is {}: its \
+                 bodies index a row at the built width, so a plan of another width needs its own \
+                 instance set",
+                crate::rows_family::RELEASED_WIDTH,
+                crate::rows_family::TWIN_WIDTH,
                 config.dim
             ));
         }
+        // Every cubin this epoch loads resolves at the plan's width from here on.
+        crate::rows_family::install(config.dim);
         let lane_count = planned_lanes(link.is_some() || walk.is_some())?;
         if lane_count > 0 {
             device.attach_lanes(&lanes::LaneGeometry {
