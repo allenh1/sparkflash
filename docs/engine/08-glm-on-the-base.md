@@ -1162,6 +1162,18 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **A tower this driver cannot place is not bound at all (2026-11-27).** `open_vision` now reads
+  the plan's own patch kernel before it loads anything: the driver places a matrix
+  (`[width, 3 * patch * patch]`) and runs a ten-tensor block, and a plan that stores the 3-D
+  convolution's kernel instead is a tower it cannot place. For such a plan no tower is bound, the
+  epoch says so on one line, and every image is refused with the message the path already had
+  ("this epoch does not run the vision tower") — by name, at the request, not as a silent drop and
+  not as a boot failure. Binding GLM's tensors with DeepSeek's layout would have put the wrong
+  bytes behind the right names, which is worse than binding nothing.
+
+  This is a step for C, not the end of I1: the tower's *bind and encode* for GLM is still the
+  remaining work, and it is what I3's "the tower runs" means.
+
   **The frame cap was the whole of that refusal; the next one is the tower's bind
   (2026-11-27).** With the 16 MiB cap the four ranks bound the arena — `75761 tensors … 76.595 GiB,
   14 groups, mode device, direct_io=true`, upload 9,561 ms, `hash 0xe826b2767bce1b39` — and entered

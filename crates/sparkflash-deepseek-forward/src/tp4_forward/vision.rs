@@ -86,6 +86,25 @@ impl DeviceLayer<'_> {
         source: Option<&sparkflash_engine::safetensors::SafeTensorsSource>,
         cap: usize,
     ) -> Result<(), String> {
+        // The tower this epoch binds is the one whose patch kernel is a matrix: the driver places
+        // [width, 3 * patch * patch] and runs a ten-tensor block. A plan whose tower stores its
+        // patch kernel any other way (GLM's is the 3-D convolution's [width, 3, 2, 14, 14]) is a
+        // tower this driver cannot place, so no tower is bound and an image is refused by name
+        // ("this epoch does not run the vision tower") rather than bound wrongly.
+        if let Some(patch) = crate::plan::description()
+            .plan()
+            .tensors()
+            .iter()
+            .find(|tensor| tensor.name.ends_with("patch_embed.proj.weight"))
+            && patch.shape.len() != 2
+        {
+            eprintln!(
+                "vision: the plan's tower stores its patch kernel as {:?}; this epoch binds no \
+                 tower and refuses every image by name",
+                patch.shape
+            );
+            return Ok(());
+        }
         let cuda = self.cuda;
         let path = dir.join(crate::device_link::VISION_CUBIN);
         let (cubin, _) = cached_cubin(&path).map_err(|error| format!("vision: {error}"))?;
