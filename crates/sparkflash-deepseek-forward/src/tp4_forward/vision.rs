@@ -33,7 +33,86 @@ use super::*;
 use crate::device_link::tower_rank;
 use sparkflash_api::VisionImage;
 use sparkflash_kernels::cuda_driver::{Kernel, Module};
+use sparkflash_kernels::glm_tower::GlmTower;
 use sparkflash_kernels::vision_tower::{Delimiter, ROW, VisionTower};
+
+/// The tower this epoch binds: the released ten-tensor one, or GLM's stack.
+///
+/// Which one is the checkpoint's to say, not the plan's: the released tower stores its patch
+/// kernel as a matrix and GLM's as a 3-D convolution, and a plan flattens the convolution to two
+/// dimensions.
+pub(super) enum Tower {
+    /// The released ten-tensor tower, with its learned delimiter rows.
+    Deepseek(VisionTower),
+    /// GLM's stack: 24 blocks of q/k norm and clamped SwiGLU, a 2 x 2 merge and a merger.
+    Glm(GlmTower),
+}
+
+impl Tower {
+    /// Encodes one canvas into `out`, answering the LLM grid it made `(rows, columns)`.
+    fn encode(
+        &mut self,
+        cuda: &Cuda,
+        pixels: &[u8],
+        height: usize,
+        width: usize,
+        limit: f32,
+        out: Deviceptr,
+    ) -> Result<(usize, usize), String> {
+        match self {
+            Self::Deepseek(tower) => {
+                let shape = tower.encode(cuda, pixels, height, width, out)?;
+                Ok((shape.n_llm_h, shape.n_llm_w))
+            }
+            Self::Glm(tower) => {
+                let grid = tower.encode(cuda, pixels, height, width, limit, out)?;
+                let merge = sparkflash_kernels::glm_tower::MERGE;
+                let rows = grid.tokens / (merge * merge);
+                Ok((rows / grid.cells_w.max(1), grid.cells_w))
+            }
+        }
+    }
+
+    /// A learned delimiter row. Only the released tower has them: GLM's image delimiters are the
+    /// language model's own vocabulary rows, which this splice does not write yet, so a GLM tower
+    /// answers the reason instead of a row.
+    fn delimiter(&self, which: Delimiter) -> Result<Deviceptr, String> {
+        match self {
+            Self::Deepseek(tower) => Ok(tower.delimiter(which)),
+            Self::Glm(_) => Err(
+                "vision: GLM's image delimiters are the language model's own rows, \
+                 which this splice does not write yet"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Copies the chunk's span rows into `slot`.
+    fn copy_rows(
+        &self,
+        cuda: &Cuda,
+        table: Deviceptr,
+        slot: Deviceptr,
+        count: usize,
+    ) -> Result<(), String> {
+        match self {
+            Self::Deepseek(tower) => tower.copy_rows(cuda, table, slot, count),
+            Self::Glm(_) => Err(
+                "vision: GLM's image delimiters are the language model's own rows, \
+                 which this splice does not write yet"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// The weights this tower holds, for the boot line.
+    fn device_bytes(&self) -> usize {
+        match self {
+            Self::Deepseek(tower) => tower.device_bytes(),
+            Self::Glm(tower) => tower.arena_bytes,
+        }
+    }
+}
 use sparkflash_model::vision::SpanRow;
 use sparkflash_vision::Geometry;
 use std::collections::HashMap;
@@ -46,7 +125,7 @@ pub(super) struct VisionState {
     _module: Module,
     route: Kernel,
     /// The tower, on the tower rank only.
-    tower: Option<VisionTower>,
+    tower: Option<Tower>,
     /// The chunk's span rows (u32 offsets in the chunk) for the routing kernel.
     rows: Deviceptr,
     /// The tower rank's span-row table for the chunk: (offset in the chunk, source row address).
@@ -86,28 +165,23 @@ impl DeviceLayer<'_> {
         source: Option<&sparkflash_engine::safetensors::SafeTensorsSource>,
         cap: usize,
     ) -> Result<(), String> {
-        // The tower this epoch binds is the one whose patch kernel the checkpoint stores as a
-        // matrix: the driver places [width, 3 * patch * patch] and runs a ten-tensor block. The
-        // authority is the checkpoint's own index, not the plan: the plan flattens a 3-D
-        // convolution's kernel to two dimensions, so a plan-level check sees a matrix where the
-        // checkpoint stores [width, 3, 2, 14, 14] (GLM's). Such a tower is one this driver cannot
-        // place, so no tower is bound and every image is refused by name ("this epoch does not run
-        // the vision tower") rather than bound behind the wrong layout.
-        if self.tp_rank == tower_rank()
-            && let Some(source) = source
-            && let Ok(spec) = sparkflash_weights::weights::WeightSource::spec(
-                source,
-                "vision.patch_embed.proj.weight",
-            )
-            && spec.shape.len() != 2
-        {
-            eprintln!(
-                "vision: the checkpoint stores its patch kernel as {:?}; this epoch binds no \
-                 tower and refuses every image by name",
-                spec.shape
-            );
-            return Ok(());
-        }
+        // Which tower this epoch binds is the checkpoint's to say, not the plan's: the released
+        // tower stores its patch kernel as a matrix ([width, 3 * patch * patch]) and GLM's as a 3-D
+        // convolution ([width, 3, 2, 14, 14]), and a plan flattens the convolution to two
+        // dimensions, so a plan-level check cannot tell them apart. The checkpoint's own index can.
+        let glm_tower = self.tp_rank == tower_rank()
+            && source
+                .and_then(|source| {
+                    [
+                        "vision.patch_embed.proj.weight",
+                        "model.visual.patch_embed.proj.weight",
+                    ]
+                    .iter()
+                    .find_map(|name| {
+                        sparkflash_weights::weights::WeightSource::spec(source, name).ok()
+                    })
+                })
+                .is_some_and(|spec| spec.shape.len() != 2);
         let cuda = self.cuda;
         let path = dir.join(crate::device_link::VISION_CUBIN);
         let (cubin, _) = cached_cubin(&path).map_err(|error| format!("vision: {error}"))?;
@@ -115,12 +189,28 @@ impl DeviceLayer<'_> {
         let tower = if self.tp_rank == tower_rank() {
             let source = source.ok_or("vision: the tower rank has no checkpoint source")?;
             let started = std::time::Instant::now();
-            let mut tower = VisionTower::load(cuda, &cubin, source)?;
-            let (height, width) = VisionState::widest();
+            let (mut tower, height, width) = if glm_tower {
+                // GLM allocates its scratch a canvas, so its warm-up is one small canvas rather
+                // than the widest one: the point is to fail a launch at open, not to size anything.
+                let cell =
+                    sparkflash_kernels::glm_tower::PATCH * sparkflash_kernels::glm_tower::MERGE;
+                (
+                    Tower::Glm(GlmTower::load(cuda, &cubin, source)?),
+                    2 * cell,
+                    2 * cell,
+                )
+            } else {
+                let (height, width) = VisionState::widest();
+                (
+                    Tower::Deepseek(VisionTower::load(cuda, &cubin, source)?),
+                    height,
+                    width,
+                )
+            };
             let canvas = vec![sparkflash_vision::prep::PAD; height * width * 3];
             let mut total = 0usize;
             let out = cuda.alloc(SLOT_ROWS * ROW * 2, &mut total)?;
-            let warmed = tower.encode(cuda, &canvas, height, width, out);
+            let warmed = tower.encode(cuda, &canvas, height, width, 10.0, out);
             cuda.synchronize()?;
             cuda.free_buffers(&[&out]);
             warmed?;
@@ -180,6 +270,18 @@ impl DeviceLayer<'_> {
         };
         let vision = &mut **vision;
         vision.current = None;
+        // GLM's tower encodes, and its span rows are the language model's own delimiter rows rather
+        // than a learned table, so the splice below — which writes the released tower's delimiter
+        // rows into the chunk's gather slot — is not its rule. Refuse by name rather than write
+        // rows the model would read as something else; settling GLM's rule is the open piece of I1.
+        if !images.is_empty() && matches!(vision.tower.as_ref(), Some(Tower::Glm(_))) {
+            return Err(
+                "vision: the GLM tower encodes images, but the span-row splice writes the released \
+                 tower's learned delimiters; GLM's are the language model's own rows, and that rule \
+                 is not wired"
+                    .to_owned(),
+            );
+        }
         let end = p + n;
         let touched: Vec<usize> = (0..images.len())
             .filter(|&index| {
@@ -222,17 +324,18 @@ impl DeviceLayer<'_> {
                                 }
                             };
                             vision.encoded.insert((seq, index), slot);
-                            let shape = tower.encode(
+                            let (rows, columns) = tower.encode(
                                 cuda,
                                 &image.pixels,
                                 grid.best_height,
                                 grid.best_width,
+                                10.0,
                                 slot,
                             )?;
-                            if (shape.n_llm_h, shape.n_llm_w) != (grid.n_llm_h, grid.n_llm_w) {
+                            if (rows, columns) != (grid.n_llm_h, grid.n_llm_w) {
                                 return Err(format!(
                                     "vision: sequence {seq} image {index}: the canvas makes a {} x {} grid, the span says {} x {}",
-                                    shape.n_llm_w, shape.n_llm_h, grid.n_llm_w, grid.n_llm_h
+                                    columns, rows, grid.n_llm_w, grid.n_llm_h
                                 ));
                             }
                             slot
@@ -246,9 +349,9 @@ impl DeviceLayer<'_> {
                 offsets.push((pos - p) as u32);
                 if let Some((tower, slot)) = &source {
                     let row = match span.row(pos) {
-                        SpanRow::Start => tower.delimiter(Delimiter::Start).0,
-                        SpanRow::NewLine => tower.delimiter(Delimiter::NewLine).0,
-                        SpanRow::End => tower.delimiter(Delimiter::End).0,
+                        SpanRow::Start => tower.delimiter(Delimiter::Start)?.0,
+                        SpanRow::NewLine => tower.delimiter(Delimiter::NewLine)?.0,
+                        SpanRow::End => tower.delimiter(Delimiter::End)?.0,
                         SpanRow::Image(i) => slot.0 + (i * ROW * 2) as u64,
                     };
                     table.extend([(pos - p) as u64, row]);
@@ -372,7 +475,10 @@ impl DeviceLayer<'_> {
             buffers.extend(vision.slots.iter());
             cuda.free_buffers(&buffers);
             if let Some(tower) = vision.tower {
-                tower.free(cuda);
+                match tower {
+                    Tower::Deepseek(tower) => tower.free(cuda),
+                    Tower::Glm(tower) => cuda.free_buffers(&[&tower.arena]),
+                }
             }
         }
     }
