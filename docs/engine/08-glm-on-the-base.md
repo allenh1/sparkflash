@@ -1162,6 +1162,20 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The released checkpoint bound its weights and reached the forward (2026-11-27).** With the
+  seam fix in, the four ranks loaded the converted arena — `75761 tensors … 82243547128 bytes
+  stored -> … uploaded (76.595 GiB)` — and opened the model. The next refusal is the transport's
+  frame cap, not a model defect: rank 0's shared-expert gather sent a **12 MiB** shard
+  (`layer 0 w1.weight`, [1,536 x 4,096] bf16) against a **8 MiB** cap, so the group stopped at
+  `frame of 12582912 bytes exceeds the 8388608 byte limit`. `DEFAULT_MAX_FRAME_BYTES` is now
+  16 MiB, with the shard named in its doc; a transport that ever needs more should chunk, and the
+  receive side allocates what the header names.
+
+  That window also needed the production NCCL environment: without it all four ranks refused at
+  `could not load the NCCL library` before reaching the plan. The window script now carries the
+  captured production environment into the GLM launch and uses `setsid` for the remote ranks, so
+  the ssh client returns instead of holding the channel.
+
   **The first serve that got as far as the node's own bind, and the defect it found
   (2026-11-27).** With a current binary and the cubins built, the four-rank serve passed the plan
   check, opened the converted arena and refused at the layer seams:
