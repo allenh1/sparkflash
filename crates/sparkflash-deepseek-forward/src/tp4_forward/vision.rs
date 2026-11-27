@@ -74,14 +74,15 @@ impl Tower {
     }
 
     /// A learned delimiter row. Only the released tower has them: GLM's image delimiters are the
-    /// language model's own vocabulary rows, which this splice does not write yet, so a GLM tower
-    /// answers the reason instead of a row.
+    /// language model's own vocabulary rows, so the splice skips a GLM span's delimiter positions
+    /// and this is never asked for one. It refuses anyway, so a caller that forgets the skip fails
+    /// by name rather than writing a row.
     fn delimiter(&self, which: Delimiter) -> Result<Deviceptr, String> {
         match self {
             Self::Deepseek(tower) => Ok(tower.delimiter(which)),
             Self::Glm(_) => Err(
-                "vision: GLM's image delimiters are the language model's own rows, \
-                 which this splice does not write yet"
+                "vision: GLM's image delimiters are the language model's own rows, so nothing is \
+                 spliced at one"
                     .to_owned(),
             ),
         }
@@ -97,11 +98,9 @@ impl Tower {
     ) -> Result<(), String> {
         match self {
             Self::Deepseek(tower) => tower.copy_rows(cuda, table, slot, count),
-            Self::Glm(_) => Err(
-                "vision: GLM's image delimiters are the language model's own rows, \
-                 which this splice does not write yet"
-                    .to_owned(),
-            ),
+            // GLM splices no delimiter rows, so its gather slot keeps the chunk's own embeddings
+            // and there is nothing to copy over them.
+            Self::Glm(_) => Ok(()),
         }
     }
 
@@ -270,18 +269,11 @@ impl DeviceLayer<'_> {
         };
         let vision = &mut **vision;
         vision.current = None;
-        // GLM's tower encodes, and its span rows are the language model's own delimiter rows rather
-        // than a learned table, so the splice below — which writes the released tower's delimiter
-        // rows into the chunk's gather slot — is not its rule. Refuse by name rather than write
-        // rows the model would read as something else; settling GLM's rule is the open piece of I1.
-        if !images.is_empty() && matches!(vision.tower.as_ref(), Some(Tower::Glm(_))) {
-            return Err(
-                "vision: the GLM tower encodes images, but the span-row splice writes the released \
-                 tower's learned delimiters; GLM's are the language model's own rows, and that rule \
-                 is not wired"
-                    .to_owned(),
-            );
-        }
+        // GLM's span rows differ from the released tower's: a delimiter position is the language
+        // model's own embedding (its vocabulary has the image tokens), so the splice skips those and
+        // writes only the tower's patch rows. The released tower owns learned rows for all four
+        // kinds. `glm_span` is what the loop below branches on.
+        let glm_span = matches!(vision.tower.as_ref(), Some(Tower::Glm(_)));
         let end = p + n;
         let touched: Vec<usize> = (0..images.len())
             .filter(|&index| {
@@ -346,6 +338,11 @@ impl DeviceLayer<'_> {
                 None => None,
             };
             for pos in span.start.max(p)..span.end().min(end) {
+                // A GLM delimiter position already holds the language model's embedding: it is not a
+                // row this tower owns, so the routing kernel is not asked for it either.
+                if glm_span && !matches!(span.row(pos), SpanRow::Image(_)) {
+                    continue;
+                }
                 offsets.push((pos - p) as u32);
                 if let Some((tower, slot)) = &source {
                     let row = match span.row(pos) {

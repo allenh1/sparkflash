@@ -1274,6 +1274,13 @@ capture has not yet been run with it, so A.3 remains owed.
   `[1024, 3, 2, 14, 14]` patch kernel and its q/k norms and merger fit the same rule DeepSeek's
   tower does. `a_towers_shapes_layout_without_a_family_table` holds it without a device.
 
+  **The splice is GLM's own (2026-11-27).** A span's delimiter positions are the language model's
+  own embeddings in GLM — its vocabulary carries the image tokens — so the splice skips them and
+  routes only the tower's patch rows into the chunk; the released tower owns a learned row for all
+  four kinds and keeps writing them. That is the whole difference: `vision_begin` branches on the
+  tower once, the delimiter positions cost a `continue`, and `copy_rows` is a no-op for GLM because
+  its gather slot already holds the chunk's embeddings.
+
   What is still missing for I1's driver is the rest of the path: the **encode** (patchify, the
   blocks with q/k norm and clamped SwiGLU, the 2 x 2 merge and the merger), the wiring that hands
   the plan's shapes to this placement, and the splice into the language model's rows.
