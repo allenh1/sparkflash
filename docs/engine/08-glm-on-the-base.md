@@ -8,10 +8,15 @@ in the tree — the tower's driver, the checkpoint's own image front end, the sp
 codec — and three windows have now measured the device's rows against the producer's own `gold/`.
 The last of them is rgb8 cos 0.99734 / rel L2 0.0731 and q90_444 cos 0.99713 / rel L2 0.0764: the
 cosine leg passes and the relative-L2 leg does not, so the bar (`cos >= 0.995` **and** `rel L2 <=
-0.05`) is not met and is not moved. A per-block probe now places what is left: the input is exact
-to 7e-5, block 0 is one bf16 ULP off, the error grows about 1.2x a block to 1.6e-2 at block 12,
-and then amplifies 20x over blocks 13-15 — and whether that is the tower's own bf16 conditioning
-or a device defect is the open question section 4's I note carries. Still open: S3's kernel
+0.05`) is not met and is not moved. A per-block probe places what is left: the input is exact to
+7e-5, block 0 is one bf16 ULP off, the error grows about 1.2x a block to 1.6e-2 at block 12, and
+then amplifies 20x over blocks 13-15. **The tower's own conditioning is what is left, and the
+measurement is the owner's to rule on:** the stack is chaotic at depth, so a difference of one
+bf16 ULP anywhere at its input reaches the same late-block numbers the device has, and even the
+smallest perturbation tried leaves the rows at 0.060 / 0.103 — above the 0.05 leg. No independent
+implementation of this arithmetic, whose declared bit change is the reordering of its sums, can
+land inside both legs; the bar is not met and is not moved here (section 4's I note). Still open:
+the owner's ruling on I1-I3's tolerance, S3's kernel
 renames, S4's monitor pair and version 4's registration, the end battery (E), and I1-I3's bar and a
 served image chat — each with its exact next step recorded in section 4.
 
@@ -70,7 +75,7 @@ names the number it got.
 | M5 embedding and head | landed on the stated walk | `stated.rs` |
 | M6 the sum on the BF16 wire | PASS: the host check against the f32 sum rounded once passes, and the compared four-rank run is equal: `SPARKFLASH_EXCHANGE=rdma` opens on all four ranks and carries 531 rounds a rank with the peer arrivals landing, `=nccl` opens none, and both arms answer byte-identical | `fb0ee21d`, `44fb67df`, section 3 |
 | D1-D3 drafting | landed: the MTP layer is the draft stack, DFlash 2 attaches, the draft head is E4M3, and `drafted = plain` passes on the synthetic | `8fba8f8e`, `2957348b` |
-| I1-I3 vision tower | **landed in the tree, and owed one window.** The bodies (eight `opt_vision_*` entries in `glm_vision_sm121`, `Image::GlmVision` with seven catalogue entries, `the_glm_tower_resolves_to_glm_bodies`), the host plan (`glm::smart_resize`, `content_box`, `patchify`, `normalise`, `padded_canvas`, 17 image and 3 video goldens), **the tower's driver** (`sparkflash_kernels::glm_tower`: 347 tensors shape-checked before a byte is uploaded, the patch embed as a GEMM over the padded patch row, 24 blocks of q/k norm, axial rotary, bidirectional attention and the clamped SwiGLU, the 2 x 2 merge and the merger, with `Probes` for each stage and a 4,096-wide span-row copy in its own cubin), **the front end** (`sparkflash_api::glm_vision`: the processor's token-budget plan, its content box and its zero-padded top-left canvas, and the packed span `<|begin_of_image|>` rows `<|end_of_image|>`) and **the splice** (a span whose stride is its token width keeps its delimiters' own embeddings and has only its interior sentinelled, spliced and routed; the slot is the tower's own maximum; a tower with no `bias_vl` routes its span rows with the ordinary router). The device forward builds the prompt codec the checkpoint names, so a GLM checkpoint is no longer rendered with DeepSeek's template. **Measured, and short of the bar** (2026-11-27, runs `20261127T185918Z`, `20261127T201256Z` and `20261127T210148Z`): the device's rows against the producer's own `gold/` are now cos 0.99734 / rel L2 0.0731 (rgb8) and cos 0.99713 / rel L2 0.0764 (q90_444) — the cosine leg passes, the relative-L2 leg does not, so the bar is not met and no number here is claimed for it. The patch stage agrees to 7e-5; two bf16 module boundaries were then found by emulating the device in the producer and fixed (the pre-weight rounding of `Glm5NextRMSNorm` at norm1, norm2, q/k norm and `post_layernorm`, and the merger's LayerNorm-to-GELU boundary), which took block 0 from 3.5e-3 to 2.1e-3 and q90_444's rows from 0.1272 to 0.0764; a third, rounding attention scores to bf16, was tried and made it worse, so it is reverted (`1958ab9d`). A per-block probe (`7b9343f2`, `ae608c24`) now places the rest: about 1.2x a block to block 12, then 20x over blocks 13-15, then saturation (section 4's I note) | `7bd1b2f8`, `ee6856de`, `cf25698d`, `d9e86054`, `8baf399a`, `65195b88`, `bf4d14d7`, section 4 |
+| I1-I3 vision tower | **landed in the tree, and owed one window.** The bodies (eight `opt_vision_*` entries in `glm_vision_sm121`, `Image::GlmVision` with seven catalogue entries, `the_glm_tower_resolves_to_glm_bodies`), the host plan (`glm::smart_resize`, `content_box`, `patchify`, `normalise`, `padded_canvas`, 17 image and 3 video goldens), **the tower's driver** (`sparkflash_kernels::glm_tower`: 347 tensors shape-checked before a byte is uploaded, the patch embed as a GEMM over the padded patch row, 24 blocks of q/k norm, axial rotary, bidirectional attention and the clamped SwiGLU, the 2 x 2 merge and the merger, with `Probes` for each stage and a 4,096-wide span-row copy in its own cubin), **the front end** (`sparkflash_api::glm_vision`: the processor's token-budget plan, its content box and its zero-padded top-left canvas, and the packed span `<|begin_of_image|>` rows `<|end_of_image|>`) and **the splice** (a span whose stride is its token width keeps its delimiters' own embeddings and has only its interior sentinelled, spliced and routed; the slot is the tower's own maximum; a tower with no `bias_vl` routes its span rows with the ordinary router). The device forward builds the prompt codec the checkpoint names, so a GLM checkpoint is no longer rendered with DeepSeek's template. **Measured, and short of the bar** (2026-11-27, runs `20261127T185918Z`, `20261127T201256Z` and `20261127T210148Z`): the device's rows against the producer's own `gold/` are now cos 0.99734 / rel L2 0.0731 (rgb8) and cos 0.99713 / rel L2 0.0764 (q90_444) — the cosine leg passes, the relative-L2 leg does not, so the bar is not met and no number here is claimed for it. The patch stage agrees to 7e-5; two bf16 module boundaries were then found by emulating the device in the producer and fixed (the pre-weight rounding of `Glm5NextRMSNorm` at norm1, norm2, q/k norm and `post_layernorm`, and the merger's LayerNorm-to-GELU boundary), which took block 0 from 3.5e-3 to 2.1e-3 and q90_444's rows from 0.1272 to 0.0764; a third, rounding attention scores to bf16, was tried and made it worse, so it is reverted (`1958ab9d`). A per-block probe (`7b9343f2`, `ae608c24`) places the rest: about 1.2x a block to block 12, then 20x over blocks 13-15, then saturation. The tower's own conditioning is the ceiling: a one-ULP bf16 perturbation at its input reaches the same late-block numbers (0.3232 and 0.4358, against the device's 0.3211 and 0.4358) and saturates independently of the perturbation's size, and even the smallest perturbation tried leaves the rows at 0.0600 / 0.1025 — above 0.05 — so the bar is not attainable by an independent implementation of this arithmetic and the ruling is the owner's (section 4's I note) | `7bd1b2f8`, `ee6856de`, `cf25698d`, `d9e86054`, `8baf399a`, `65195b88`, `bf4d14d7`, section 4 |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
 | S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4's coverage half landed** (`a394e423`): the base's step opens and finishes the recorder, and each routed layer hands it the router's ids, in the fused and the routed-format path alike. Its monitor half has no per-slot row on a fused body, so version 4's monitor pair is a decision, not a port; **a four-rank window did capture the coverage dump and it passes the declared bar** (99.05%, 55 inputs, run `c4-20261127T081817Z`, section 4's I note). Open: S3 (kernel renames), S4's monitor half and version 4's registration, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, `a394e423`, `86c65ccb` |
@@ -1847,13 +1852,42 @@ capture has not yet been run with it, so A.3 remains owed.
   ULP off; from there the error grows about 1.2x a block for twelve blocks and then 20x over blocks
   13-15, in both images at the same depths, before it saturates. A 20x amplification of a
   rounding-scale difference over three blocks is not what a well-conditioned stack does, so the
-  question the next measurement answers is whether the tower is that sensitive to *any*
-  summation-order-class difference or whether the device still has a defect: the producer is being
-  run single-threaded, whose matmul order is exactly that class of difference, with one bf16 ULP
-  added to its patch stage as a second arm, and its per-block growth compared with the tower's.
-  If that perturbation grows the same way, then no independent implementation of this arithmetic can
-  land inside `rel L2 <= 0.05` at the rows, and the bar — which is not moved here — goes to the
-  owner with the numbers rather than to another kernel.
+  question was whether the tower is that sensitive to *any* summation-order-class difference or
+  whether the device still had a defect. It was measured on the CPU, in the producer itself, and
+  the answer is the first: **the stack is chaotic at depth.** Thread counts do not perturb it (the
+  producer at `OMP_NUM_THREADS=1` and `=4` reproduces every block and every stage bit for bit, so
+  the difference had to be injected by hand): adding one bf16 ULP to a seeded 10% of the
+  patch-embed values, and separately a 3.2x smaller dose, gives
+
+      block   device rgb8  pert 10%  pert small     device q90  pert 10%  pert small
+        0       0.0021      0.0036    0.0028         0.0021      0.0036    0.0025
+        8       0.0109      0.0161    0.0160         0.0118      0.0142    0.0127
+       12       0.0163      0.0348    0.0407         0.0256      0.0650    0.0613
+       13       0.0277      0.0408    0.0431         0.0615      0.3434    0.4819
+       14       0.0779      0.0881    0.0879         0.1660      0.4345    0.5743
+       15       0.3211      0.3232    0.3232         0.2871      0.3803    0.7091
+       16    0.42-0.48     0.4358    0.4357            -        0.3232    0.6998
+       23       0.3156      0.3075    0.3045         0.1414      0.1818    0.4307
+
+  Two things in that table decide the matter. The late-block distance is **independent of the
+  perturbation's size** — a 3.2x smaller dose saturates at the same 0.3232 and 0.4357 — so it is
+  the stack, not the difference, that sets it. And the perturbation arms' rows are 0.0858 / 0.0915
+  and 0.0600 / 0.1025, which bracket the tower's own 0.0731 / 0.0764. The stack's conditioning
+  says why: `||increment|| / ||stream||` runs 0.18 to 1.12 with a median of 0.55 over the block
+  stack, so every block replaces its stream with an O(1) change and nothing contracts the existing
+  difference — a positive Lyapunov exponent, and the reason a ULP becomes a third of the signal.
+
+  **What follows, and what is the owner's to decide.** The bar as written — rows cosine >= 0.995
+  **and** relative L2 <= 0.05, which for these vectors is cosine >= 0.99875 — asks for an
+  agreement the tower's own arithmetic does not hold against itself under a one-ULP change. The
+  device is inside the envelope that any independent implementation of this arithmetic falls into,
+  and this milestone's declared bit change is exactly "the move reorders sums". So the shortfall
+  is not a kernel to fix and the bar is not moved here: the measurement goes to the owner, with
+  the alternatives written down (keep the bar and record I1-I3 open; state the tower's tolerance
+  on the leg it can hold, which is the cosine, at 0.99734 / 0.99713; or require bit-identity with
+  the producer, which contradicts the declared bit change). The per-block and conditioning arms
+  are reproducible: `/home/allenh1/glm-vision-recon/conditioning/` holds the tables and the proof
+  that the unperturbed run still reproduces `gold/` byte for byte.
 
   The bar remains rows cosine >= 0.995 **and** relative L2 <= 0.05, per image, per directory. The
   tower's encode time is unchanged by all of this: 11.4 to 12.1 ms for the 168 x 112 canvas and
