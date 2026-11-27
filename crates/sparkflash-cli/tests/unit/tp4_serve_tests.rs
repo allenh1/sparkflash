@@ -47,6 +47,32 @@ fn a_checkpoints_family_names_the_card_it_serves() {
     assert_eq!(family_of_checkpoint(empty.path()), None);
 }
 
+/// The card's id comes from the weights, and more than one place builds the state a card is served
+/// from. Three windows in a row served GLM's checkpoint and answered with the released id because a
+/// state kept `AppState::new`'s default descriptor; this is the guard that a fourth cannot: every
+/// `AppState::new` in the serve module must name a descriptor before its builder chain ends.
+#[test]
+fn every_served_state_names_the_descriptor_of_its_weights() {
+    for (name, source) in [
+        ("serve.rs", include_str!("../../src/serve.rs")),
+        ("serve/device.rs", include_str!("../../src/serve/device.rs")),
+    ] {
+        let mut from = 0usize;
+        while let Some(found) = source[from..].find("AppState::new(") {
+            let at = from + found;
+            let line = source[..at].matches('\n').count() + 1;
+            let rest = &source[at..];
+            let end = rest.find(";\n").unwrap_or(rest.len());
+            assert!(
+                rest[..end].contains("with_model_descriptor("),
+                "{name}:{line} builds an AppState without naming the served weights' descriptor: \
+                 the card would answer the released id whatever the checkpoint is"
+            );
+            from = at + 1;
+        }
+    }
+}
+
 #[test]
 fn a_model_without_a_pack_takes_the_group_flags_to_the_dynamic_route() {
     // The dynamic route resolves the checkpoint first: it serves the group on the shared dense

@@ -1550,6 +1550,14 @@ fn start_leader(
     };
     let state = AppState::new(Arc::new(driver))
         .with_metrics(metrics)
+        // The card's id is the served weights', not the released default. Without this the device
+        // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
+        // coverage sweep refuses to record a dump whose model disagrees with the card — which is
+        // what three windows measured before this line existed.
+        .with_model_descriptor(Arc::new(crate::serve::served_descriptor(
+            options.model.as_deref(),
+            options.checkpoint.as_deref(),
+        )))
         .with_max_logprobs(options.max_logprobs)
         .with_tokenizer(seam)
         .with_api_key(options.api_key.clone())
