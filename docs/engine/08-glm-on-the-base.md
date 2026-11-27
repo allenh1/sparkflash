@@ -1338,7 +1338,7 @@ capture has not yet been run with it, so A.3 remains owed.
   compiled into its flow, so a GLM encode is a driver that *calls* these entries, not a variant of
   that function. The entries themselves are shared, which is the part S3's rename is about.
 
-  **The merger's body exists now (2026-11-27).** `opt_vision_layernorm_gelu` is in
+  **The merger's bodies exist now (2026-11-27).** Two, not one: `opt_vision_layernorm_gelu` and
   `kernels/opt_vision_sm121.cu` and on the instance list (`glm_vision_sm121`, one instance at
   4,096), in the image's symbol list and in the merger's catalogue row. It is one warp a row: the
   LayerNorm's mean and variance as f32 warp sums, then `w * (x - mean) * rsqrt(var + eps) + b`
@@ -1347,7 +1347,10 @@ capture has not yet been run with it, so A.3 remains owed.
   sources and 156 compile groups, `sparkflash-ops`' 118 unit tests and `sparkflash-kernels`' 631
   pass, and the tower's two catalogue tests hold. What it has not had is `nvcc`: the cubin is
   built by `scripts/build-cubins.sh` on a CUDA host, so the first window that builds the branch
-  also builds this entry.
+  also builds these entries. The second body is `opt_vision_swiglu_merger`: the merger's gated
+  half is the same clamps at its own intermediate width (10,240), and it needs its own entry
+  because a cubin may hold one instance of an entry and the width is a compile-time define that
+  drives the thread map — the tower's 4,096-wide `opt_vision_swiglu_clamped` cannot serve both.
 
   **The correction that stopped the driver at the merger (2026-11-27, before the body).** Reading every entry the
   image actually exports (`opt_vision_patchify`, `_16`, `_glm`, `_gemm`, `_rmsnorm`, `_rmsnorm_eps`,

@@ -2601,6 +2601,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             // The merger's norm and its activation: a LayerNorm over a merged row (a weight and a
             // bias) then the reference's erf GELU, which no other vision entry computes.
             sym("opt_vision_layernorm_gelu", &[Precision::Bf16]),
+            // The gated half at the merger's own intermediate width (10,240): the same clamps as
+            // the tower's MLP body, at a width whose define could not share one cubin with it.
+            sym("opt_vision_swiglu_merger", &[Precision::Bf16]),
         ],
         false,
     ),

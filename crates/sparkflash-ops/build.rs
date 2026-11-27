@@ -54,6 +54,7 @@ const VISION_FIELDS: &[(&str, &[&str])] = &[
     // The merger's norm is one row of the projection's width; the gated half's intermediate is the
     // merger's own (10,240) and is claimed by the attention-free rule, not by this body.
     ("glm-vision-merger", &["hidden", "out_hidden"]),
+    ("glm-vision-merger-swiglu", &["intermediate"]),
     ("deepseek-vision-attention", &["hidden", "heads"]),
     ("deepseek-vision-mlp", &["hidden", "intermediate"]),
     ("deepseek-vision-downsample", &["hidden"]),

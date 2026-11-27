@@ -910,6 +910,23 @@ intermediate = 4096
 out_hidden = 4096
 experts = 384
 top_k = 6
+# The merger's gated SwiGLU is the same clamps at the merger's own intermediate width (10,240);
+# a second entry rather than a second instance of the tower's, because a cubin may hold one
+# instance of an entry and the width is a compile-time define.
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_swiglu_merger"
+cubin = "glm_vision_sm121"
+family = "vision"
+format = "bf16"
+catalogue = "glm-vision-merger-swiglu"
+hidden = 1024
+heads = 16
+patch = 14
+intermediate = 10240
+out_hidden = 4096
+experts = 384
+top_k = 6
 
 # The same norm with the epsilon as a launch argument. DeepSeek's tower keeps the entry above
 # (1e-6 in the body); a model whose description states another epsilon names this one and passes

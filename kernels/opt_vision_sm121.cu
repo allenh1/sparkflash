@@ -97,7 +97,8 @@
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN) && \
-    !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_HIDDEN)
+    !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE)
 #error "opt_vision_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
 #endif
 
@@ -509,6 +510,34 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_head_rmsnorm(
 #define OV_INTER SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_INTERMEDIATE
 static_assert(OV_INTER % 2u == 0u, "the gate and up halves are whole pairs");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu_clamped(
+    const __nv_bfloat16 *__restrict__ g, __nv_bfloat16 *__restrict__ out, const uint32_t m,
+    const float limit) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t row = t / (OV_INTER / 2u);
+    if (row >= m) return;
+    const uint32_t j = (uint32_t)(t % (OV_INTER / 2u)) * 2u;
+    const __nv_bfloat16 *src = g + row * (2u * OV_INTER) + j;
+    const float2 gate = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src));
+    const float2 up = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + OV_INTER));
+    const float gx = fminf(gate.x, limit);
+    const float gy = fminf(gate.y, limit);
+    const float2 act = __bfloat1622float2(__floats2bfloat162_rn(ov_silu(gx), ov_silu(gy)));
+    const float ux = fminf(fmaxf(up.x, -limit), limit);
+    const float uy = fminf(fmaxf(up.y, -limit), limit);
+    *reinterpret_cast<__nv_bfloat162 *>(out + row * OV_INTER + j) =
+        __floats2bfloat162_rn(__fmul_rn(act.x, ux), __fmul_rn(act.y, uy));
+}
+#undef OV_INTER
+#endif
+
+// The merger's gated SwiGLU, the same body at the merger's own intermediate width. A second entry
+// rather than a second instance: the width is a compile-time define that drives the thread map, and
+// one cubin may hold one instance of an entry, so the wider gated half gets its own name.
+#if defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE)
+#define OV_INTER SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE
+static_assert(OV_INTER % 2u == 0u, "the gate and up halves are whole pairs");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu_merger(
     const __nv_bfloat16 *__restrict__ g, __nv_bfloat16 *__restrict__ out, const uint32_t m,
     const float limit) {
     OPT_PDL_ENTRY();
