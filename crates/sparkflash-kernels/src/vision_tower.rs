@@ -529,7 +529,8 @@ impl VisionTower {
                 k.rope,
                 (blocks_for(n * 1024, 256), 1, 1),
                 (256, 1, 1),
-                &[qkv.0, n as u64, shape.n_vit_w as u64],
+                // One patch a cell: this tower's tokens are a plain grid, so the merge is 1.
+                &[qkv.0, n as u64, shape.n_vit_w as u64, 1],
             )?;
             cuda.launch(
                 k.attn,

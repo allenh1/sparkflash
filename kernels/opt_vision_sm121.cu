@@ -635,7 +635,8 @@ static_assert(OV_HEADS > 0u, "the instance names a head count");
 static_assert(OV_DIM % OV_HEADS == 0u, "the width divides into whole heads");
 static_assert(OV_HEAD_DIM == 64u, "the rope layout is 32 pairs of a 64-wide head");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_rope(
-    __nv_bfloat16 *__restrict__ qkv, const uint32_t m, const uint32_t n_w) {
+    __nv_bfloat16 *__restrict__ qkv, const uint32_t m, const uint32_t n_w,
+    const uint32_t merge) {
     OPT_PDL_ENTRY();
     // Thread t is pair i of head slot s of row r: t = (r * 32 + s) * 32 + i; slots 0..15 are the q
     // heads and 16..31 the k heads, so slot s starts at column 64 s.
@@ -646,7 +647,15 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rope(
     const uint32_t i = (uint32_t)t % OV_PAIRS;
     const uint32_t j = i % OV_HALF;
     const float freq = __fdiv_rn(1.0f, powf(10000.0f, __fdiv_rn((float)(2u * j), (float)OV_PAIRS)));
-    const float pos = (float)(i < OV_HALF ? row / n_w : row % n_w);
+    // The token order is a merge cell's `merge * merge` patches, cell-major: a token's patch row
+    // is (cell row) * merge + (inner / merge) and its column (cell column) * merge + (inner %
+    // merge). A tower whose tokens are a plain grid passes merge = 1, which reduces to row / n_w
+    // and row % n_w.
+    const uint32_t per_cell = merge * merge;
+    const uint32_t cell = per_cell == 0u ? row : row / per_cell;
+    const uint32_t inner = per_cell == 0u ? 0u : row - cell * per_cell;
+    const float pos = (float)(i < OV_HALF ? (cell / n_w) * merge + inner / merge
+                                       : (cell % n_w) * merge + (inner % merge));
     const float angle = __fmul_rn(pos, freq);
     const float c = cosf(angle);
     const float s = sinf(angle);

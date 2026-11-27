@@ -1338,6 +1338,13 @@ capture has not yet been run with it, so A.3 remains owed.
   compiled into its flow, so a GLM encode is a driver that *calls* these entries, not a variant of
   that function. The entries themselves are shared, which is the part S3's rename is about.
 
+  **The rotary knows the merge (2026-11-27).** `opt_vision_rope` derived a token's position as
+  `row / n_w` and `row % n_w`, a plain grid. GLM's tokens are a merge cell's four patches,
+  cell-major, so a token's patch row is `(cell row) * merge + inner / merge` and its column
+  `(cell column) * merge + inner % merge`. The entry takes the merge size, and a tower whose tokens
+  are a plain grid passes 1, which reduces to the old arithmetic — the released tower's launch now
+  passes that 1 explicitly.
+
   **The q/k norm can address a fused qkv row (2026-11-27).** `opt_vision_head_rmsnorm` assumed a
   head sits at `row * 64`, which is true of a contiguous tensor and false of the tower's: q and k
   are 1,024-wide stretches of a 3,072-wide fused qkv row, so a head sits at
