@@ -150,6 +150,9 @@ struct Kernels {
 
 /// The tower's weights in one arena, with the kernels that read them.
 pub struct GlmTower {
+    /// The modules the kernels were loaded from. Dropping them unloads the code the handles point
+    /// at, so the tower owns them for as long as it lives.
+    _modules: Vec<crate::cuda_driver::Module>,
     /// The arena holding every weight, 256-byte aligned rows.
     pub arena: Deviceptr,
     /// Each tensor's absolute device address, by the base name [tower_tensors] gives it.
@@ -257,6 +260,7 @@ impl GlmTower {
             merge: kernel("opt_vision_merge_2x2")?,
         };
         Ok(Self {
+            _modules: modules,
             arena,
             offsets,
             arena_bytes: total,

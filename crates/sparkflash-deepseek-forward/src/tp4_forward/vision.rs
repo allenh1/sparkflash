@@ -182,9 +182,20 @@ impl DeviceLayer<'_> {
                 })
                 .is_some_and(|spec| spec.shape.len() != 2);
         let cuda = self.cuda;
-        let path = dir.join(crate::device_link::VISION_CUBIN);
+        // The routing kernel is the released image's, whichever tower this epoch binds.
+        let route_path = dir.join(crate::device_link::VISION_CUBIN);
+        let (route_cubin, _) =
+            cached_cubin(&route_path).map_err(|error| format!("vision: {error}"))?;
+        let (module, route) = cuda.load_named(&route_cubin, "opt_vision_route")?;
+        // The tower's own bodies follow the tower: GLM's are their own cubin, and looking them up in
+        // the released tower's image fails at the first kernel (`cuModuleGetFunction ... 500`),
+        // which is how the first window that bound the tower found this.
+        let path = dir.join(if glm_tower {
+            crate::device_link::GLM_VISION_CUBIN
+        } else {
+            crate::device_link::VISION_CUBIN
+        });
         let (cubin, _) = cached_cubin(&path).map_err(|error| format!("vision: {error}"))?;
-        let (module, route) = cuda.load_named(&cubin, "opt_vision_route")?;
         let tower = if self.tp_rank == tower_rank() {
             let source = source.ok_or("vision: the tower rank has no checkpoint source")?;
             let started = std::time::Instant::now();

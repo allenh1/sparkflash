@@ -41,6 +41,11 @@ use std::sync::{Arc, Mutex};
 /// there and SPARKFLASH_VISION is not 0.
 pub const VISION_CUBIN: &str = "opt_vision_sm121.cubin";
 
+/// GLM's vision tower, which is its own image: the four GLM-only bodies (the patch kernel, the
+/// merge, the per-head q/k norm and the clamped activation, plus the merger's two) live here, not
+/// in the released tower's cubin.
+pub const GLM_VISION_CUBIN: &str = "glm_vision_sm121.cubin";
+
 /// Whether the device path serves images with the cubins in `cubins`: every rank asks the same
 /// question of the same staged directory, so every rank gives the same answer.
 #[must_use]
