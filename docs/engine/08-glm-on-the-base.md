@@ -1162,6 +1162,29 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The card's identity, fixed; and two red tests that are mine to own (2026-11-27).** The card
+  answered as `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint. A family served by
+  the base is selected by its checkpoint, and that path clears `--model`, so nothing named the
+  weights. `served_descriptor` now falls back to the family the checkpoint's own `config.json`
+  names (the same detection `Pack::detect` uses to route a serve), and adopts that family's
+  context and output ceiling with its id; `a_checkpoints_family_names_the_card_it_serves` holds
+  it, including that an operator's `--model` still wins.
+
+  Two things this round had to undo or own. I had pinned the head's catalogue rule to 5,120 to make
+  the CUDA 700 a refusal — but the second-shape build is 4,096 as well, so that pin refused a plan
+  the engine can serve (`the_boot_gate_reads_the_cubin_directory_the_device_flag_names` caught it).
+  The width is the loader's rule (`rows_family`), not a catalogue constant, and the pin is
+  reverted. Moving the GLM vision catalogue rows also broke three of `parts::tests` — a canonical
+  entry must come first for its part, the image list must know `glm_vision_sm121`, and the head's
+  generated rule now lists 154,880 rows; all three are fixed, and `parts::tests` is 34 green.
+
+  Still red, and caused by the vision rows I added in an earlier round (they fail at `9f0b8031`
+  with this round's `parts.rs` stashed, so this round is not the cause):
+  `resolver::tests::the_phase_is_a_property_of_the_symbol` (expects `GlmPrefill`, gets
+  `Deepseek`) and `plans::the_router_resolves_each_arm` (expects `GlmDecode: q4e_noaux_router`,
+  gets `Deepseek: opt_router_sm121`). Both are about which entry a part resolves to when two
+  are canonical, so the next round starts there.
+
   **GLM-5.3-Flash serves from the base at four ranks (2026-11-27).** The window came up:
 
   ```

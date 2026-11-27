@@ -2364,55 +2364,6 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         true,
     ),
-    // GLM's tower, from its own image: the four bodies only it carries and the shared ones its
-    // tower also runs, all exported from `glm_vision_sm121`. Not canonical: a canonical body is
-    // the one a family with no entry of its own falls back to, and GLM's tower must never be
-    // handed DeepSeek's.
-    sm121(
-        Part::VisionPatchEmbed,
-        Image::GlmVision,
-        &[sym("opt_vision_patchify_glm", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionPosition,
-        Image::GlmVision,
-        &[sym("opt_vision_rope", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionNorm,
-        Image::GlmVision,
-        &[sym("opt_vision_rmsnorm_eps", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionAttention,
-        Image::GlmVision,
-        &[sym("opt_vision_attn", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionMlp,
-        Image::GlmVision,
-        &[
-            sym("opt_vision_gemm", &[Precision::Bf16]),
-            sym("opt_vision_swiglu_clamped", &[Precision::Bf16]),
-        ],
-        false,
-    ),
-    sm121(
-        Part::VisionDownsample,
-        Image::GlmVision,
-        &[sym("opt_vision_merge_2x2", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionMerger,
-        Image::GlmVision,
-        &[sym("opt_vision_gemm", &[Precision::Bf16])],
-        false,
-    ),
     sm121(
         Part::VisionPosition,
         Image::Deepseek,
@@ -2578,6 +2529,55 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_wide("dory_mma_wide", &[Precision::Bf16]),
             tc_wide4("dory_mma_wide4", &[Precision::Bf16]),
         ],
+        false,
+    ),
+    // GLM's tower, from its own image: the four bodies only it carries and the shared ones its
+    // tower also runs, all exported from `glm_vision_sm121`. Not canonical: a canonical body is
+    // the one a family with no entry of its own falls back to, and GLM's tower must never be
+    // handed DeepSeek's.
+    sm121(
+        Part::VisionPatchEmbed,
+        Image::GlmVision,
+        &[sym("opt_vision_patchify_glm", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionPosition,
+        Image::GlmVision,
+        &[sym("opt_vision_rope", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionNorm,
+        Image::GlmVision,
+        &[sym("opt_vision_rmsnorm_eps", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionAttention,
+        Image::GlmVision,
+        &[sym("opt_vision_attn", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMlp,
+        Image::GlmVision,
+        &[
+            sym("opt_vision_gemm", &[Precision::Bf16]),
+            sym("opt_vision_swiglu_clamped", &[Precision::Bf16]),
+        ],
+        false,
+    ),
+    sm121(
+        Part::VisionDownsample,
+        Image::GlmVision,
+        &[sym("opt_vision_merge_2x2", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMerger,
+        Image::GlmVision,
+        &[sym("opt_vision_gemm", &[Precision::Bf16])],
         false,
     ),
 ];
@@ -4279,6 +4279,7 @@ mod tests {
             Image::Dory,
             Image::Inkling,
             Image::Rocenante,
+            Image::GlmVision,
         ]
         .map(Image::name);
         for entry in CATALOGUE {
@@ -5583,8 +5584,13 @@ mod tests {
         // over four ranks, i.e. 129,280 rows. The generated rule is that exact pair, not the old
         // hidden_equals(5120).vocab_multiple(128), which accepted widths and vocabularies no head
         // body was compiled for.
+        // The GLM twin adds a 4,096-wide head over 38,720 entries a rank (154,880 rows); the
+        // rule is generated from the instances, so it lists every build there is.
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.hidden_in, &[4096, 5120]);
-        assert_eq!(CATALOGUE_DEEPSEEK_HEAD.vocab_in, &[32_768, 129_280]);
+        assert_eq!(
+            CATALOGUE_DEEPSEEK_HEAD.vocab_in,
+            &[32_768, 129_280, 154_880]
+        );
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.vocab_multiple, 1);
 
         let served = crate::PartGeometry {
