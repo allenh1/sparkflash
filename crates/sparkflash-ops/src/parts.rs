@@ -170,10 +170,6 @@ const INKLING_VISION_HEAD_DIM: usize = 64;
 /// GLM's vision tower: 1,024 wide, 16 query heads of 64, and a 4,096-wide merger input. The
 /// reference's own numbers (its `vision_config`), named once here so the catalogue rows and the
 /// instance list cannot drift apart.
-/// The width every `opt_rows_*` body is compiled at (`kernels/instances.toml`, family `rows`):
-/// the rows engine reads a row with this stride, so a plan of another width is refused by name.
-const DEEPSEEK_ROWS_HIDDEN: usize = 5120;
-
 const GLM_VISION_DIM: usize = 1024;
 const GLM_VISION_HEADS: usize = 16;
 const GLM_VISION_HEAD_DIM: usize = 64;
@@ -246,11 +242,14 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::RmsNorm, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_NORM.hidden_multiple(2),
         (Part::RmsNorm, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_multiple(2),
         // The certified head and its device reduction are compiled at the instance's hidden
-        // width and vocabulary shard, so the generated rule names that exact pair.
-        // The head family is built at one width (see the entry's note), so the rule states it.
-        (Part::LmHead, Image::Deepseek) => {
-            CATALOGUE_DEEPSEEK_HEAD.hidden_equals(DEEPSEEK_ROWS_HIDDEN)
-        }
+        // width and vocabulary shard, so the generated rule names the pairs the instance list
+        // builds: 5,120 for the released head, 4,096 for the second shape's `_s2w1` staging and
+        // for the width-bound twins. A width no instance was built for is refused by name before
+        // a weight is read. Which *build* a 4,096-wide plan then runs is the loader's rule
+        // (`sparkflash_kernels::rows_family`), not this one: the strided rows bodies are loaded
+        // from the family's own build at the plan's width, which is what a 5,120-strided body
+        // resolved for a 4,096-wide plan used to get wrong (CUDA 700).
+        (Part::LmHead, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD,
         // q4e_argmax_slices and q4e_argmax_prob_slices take the rank-local vocabulary width
         // as a runtime argument (`kernels/qwen4_exp_sm121.cu:336-397`); neither rounds it to
         // 128. The head screen is not the matrix projection, which is Part::DenseGemm.
@@ -5606,6 +5605,18 @@ mod tests {
             ..served
         };
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.accepts(&second), Ok(()));
+        // The rule the resolver hands a plan is the generated one, not a narrowing of it: a
+        // 4,096-wide second shape used to be refused here by a hidden_equals(5,120) that was
+        // written before the width-bound families had a 4,096 build, and the boot gate's own test
+        // caught it (serve::device, the second shape's TP1 plan).
+        assert_eq!(
+            shape_for(Part::LmHead, Image::Deepseek),
+            CATALOGUE_DEEPSEEK_HEAD
+        );
+        assert_eq!(
+            shape_for(Part::LmHead, Image::Deepseek).accepts(&second),
+            Ok(())
+        );
         for wrong in [
             crate::PartGeometry {
                 hidden: 3584,
