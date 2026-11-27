@@ -136,17 +136,28 @@ pub struct PartKernel {
 /// head to 1024, key head to 256), so it carries the same list.
 const SCAN_HEAD_PAIRS: &[(usize, usize)] = &[(64, 64), (128, 128), (128, 256)];
 
-/// The head-width templates the shared KDA scan serves.
+/// The one head-width template the released KDA host launches.
 ///
-/// The image exports `q4p_kda_scan_64_64` and `q4p_kda_scan_128_256` beside `q4p_kda_scan`
-/// (`kernels/qwen4_scan_sm121.cu`), and the shared role launches any of the three
-/// ([crate::gdn::KDA_SCANS]), so the pairs are the GDN scan's.
-const KDA_SCAN_HEAD_PAIRS: &[(usize, usize)] = SCAN_HEAD_PAIRS;
+/// `qwen4_scan_sm121.cu` exports `q4p_kda_scan_64_64` and `q4p_kda_scan_128_256` beside
+/// `q4p_kda_scan`, but the only KDA arms in the tree (GLM-5.3-Flash, and the DeepSeek layout's
+/// KDA blocks) state a 128-wide key and value head, so `q4p_kda_scan` is the template a plan
+/// actually selects. The catalogue claims only that template: a 64/64 or 128/256 request is
+/// refused by name rather than launched on a body no host asks for.
+const KDA_SCAN_HEAD_PAIRS: &[(usize, usize)] = &[(128, 128)];
 
 /// The widest hidden row the GLM decode image's bodies address: the manifold mixer holds
 /// `Q4E_MHC_COLUMNS` (16) 256-wide column groups a stream (`kernels/glm_decode_sm121.cu:715`).
 /// The GLM bodies otherwise take their widths at run time, in whole 128-value FP8 tiles.
 const GLM_MAX_HIDDEN: usize = 16 * 256;
+
+/// The hidden width GLM-5.3-Flash's text stack is released at.
+///
+/// GLM's LayerNorm and fused-activation bodies take their row width as a launch word, so this is
+/// not a bound the kernels state; it is the width the release's plans are built at. A
+/// family-free request has no family for the resolver's GLM guard to refuse, so the shape rule
+/// itself has to name this width: a 2,560-wide Qwen activation once resolved GLM's
+/// `glm_moe_swiglu_q8` on a rule that admitted any 128-multiple.
+const GLM_HIDDEN: usize = 4096;
 
 /// The GLM indexer's score bodies stage at most 32 heads of at most 128 values
 /// (`Q4E_GLM_MAX_INDEX_HEADS`, `Q4E_GLM_MAX_INDEX_DIM`).
@@ -289,7 +300,8 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::GqaAttention, Image::Qwen4Attn) => ShapeConstraint::ANY
             .head_dim_multiple(16)
             .gqa_groups(GQA_GROUPS),
-        // GDN and KDA instantiate the templated scan at all three pairs.
+        // GDN instantiates the templated scan at all three pairs; KDA's released host selects
+        // only the 128/128 template, so its rule names only that pair.
         (Part::GdnScan, Image::Qwen4Scan | Image::Qwen4Exp) => ShapeConstraint::ANY
             .head_pairs(SCAN_HEAD_PAIRS)
             .window_between(2, 9),
@@ -377,8 +389,12 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::Activation, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_ACTIVATION,
         (Part::Activation, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_equals(2560),
         (Part::Activation, Image::Qwen4Prefill) => ShapeConstraint::ANY.hidden_equals(2560),
+        // GLM's fused-activation bodies take their width at run time, but the only release that
+        // names them is GLM's 4,096-hidden stack. The rule states that width, as Qwen's rows do,
+        // so a family-free 2,560-wide request falls through to Qwen's own body instead of
+        // resolving `glm_moe_swiglu_q8`: the request belongs to Qwen's MoE pipeline, not GLM's.
         (Part::Activation, Image::GlmMoe | Image::GlmDecode) => {
-            ShapeConstraint::ANY.hidden_multiple(128)
+            ShapeConstraint::ANY.hidden_equals(GLM_HIDDEN)
         }
         (Part::Rope, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROPE,
         (Part::Rope, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_equals(2560),
@@ -408,9 +424,10 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::Quantize, Image::Deepseek) => CATALOGUE_DEEPSEEK_QUANTIZE,
         (Part::Quantize, _) => ShapeConstraint::ANY,
         // Only the GLM decode image exports a LayerNorm body; RMSNorm is a different part and
-        // the resolver must never fall back to it.
-        // q4e_layer_norm takes its row width at run time.
-        (Part::LayerNorm, Image::GlmDecode) => ShapeConstraint::ANY,
+        // the resolver must never fall back to it. The body takes its row width as a launch word,
+        // but the only LayerNorm the release builds is GLM's 4,096-wide one, so the rule claims
+        // that width: an unimplemented width is refused, not resolved onto a GLM body.
+        (Part::LayerNorm, Image::GlmDecode) => ShapeConstraint::ANY.hidden_equals(GLM_HIDDEN),
         // The router bodies that exist are the two instances in kernels/instances.toml: 384
         // experts top-6 and the MTP 128 top-3. The old rule admitted any count up to 512, which
         // no built body serves.
