@@ -61,6 +61,35 @@ pub const EPS: f32 = 1e-5;
 /// A tensor's first byte is 256-byte aligned, as the arena's rows are.
 const ALIGN: usize = 256;
 
+/// A tensor's matrix shape in the arena: `(rows, width)`.
+///
+/// The two convolutions are stored `[out, c, ky, kx]` and `[out, c, 2, 2]`, and every body that
+/// reads them walks their trailing axes as one reduction, so their rows are their output channels
+/// and their width is the product of everything after it. Treating the last axis as the width
+/// instead would scatter a patch weight into 86,016 fourteen-value rows and read zeros, which is
+/// exactly the fault the first device run of this tower found. Everything else is already a matrix
+/// (`[n, k]`) or a vector, whose width is its last axis.
+fn matrix_shape(name: &str, shape: &[usize]) -> (usize, usize) {
+    let tail = shape[1..].iter().product::<usize>().max(1);
+    if name.ends_with("patch_embed.proj.weight") || name.ends_with("downsample.weight") {
+        return (shape[0], tail);
+    }
+    let width = shape[shape.len() - 1].max(1);
+    let rows = shape[..shape.len() - 1].iter().product::<usize>().max(1);
+    (rows, width)
+}
+
+/// A row's pitch in the arena: the patch weight's rows are a token's features and the GEMM that
+/// reads them walks K in whole 32-value steps, so they are stored at the padded pitch (1,176 ->
+/// 1,184). Every other row is its own width.
+fn stride_for(name: &str, width: usize) -> usize {
+    if name.ends_with("patch_embed.proj.weight") {
+        PATCH_STRIDE
+    } else {
+        width
+    }
+}
+
 /// Every tensor the tower reads, as the base names it, with the shape the body that reads it
 /// expects. The order is the placement's order, and [TowerWeights] indexes into it by name.
 #[must_use]
@@ -187,13 +216,8 @@ impl GlmTower {
         let mut placed = Vec::with_capacity(tensors.len());
         let mut at = 0usize;
         for (name, shape) in &tensors {
-            let width = shape[shape.len() - 1];
-            let stride = if name.ends_with("patch_embed.proj.weight") {
-                PATCH_STRIDE
-            } else {
-                width
-            };
-            let rows: usize = shape[..shape.len() - 1].iter().product::<usize>().max(1);
+            let (rows, width) = matrix_shape(name, shape);
+            let stride = stride_for(name, width);
             placed.push(PlacedTensor {
                 name: name.clone(),
                 shape: shape.clone(),
@@ -228,7 +252,7 @@ impl GlmTower {
                 let bytes = source
                     .read(&name)
                     .map_err(|error| format!("{name}: {error}"))?;
-                let width = item.shape[item.shape.len() - 1];
+                let (_, width) = matrix_shape(&item.name, &item.shape);
                 let dst = arena.offset(item.offset);
                 if item.stride == width {
                     cuda.copy_htod(&dst, &bytes)?;
@@ -325,6 +349,19 @@ impl GlmTower {
     }
 }
 
+/// Where an encode may leave its intermediates, for a comparison with the reference's own stage
+/// outputs. A `None` stage is skipped; the buffers are the caller's, so an encode allocates
+/// nothing extra.
+#[derive(Default, Clone, Copy)]
+pub struct Probes {
+    /// The patch embed's output: `[tokens][DIM]` BF16, before any block.
+    pub patches: Option<Deviceptr>,
+    /// The stream after block 0: `[tokens][DIM]` BF16.
+    pub block0: Option<Deviceptr>,
+    /// The post-norm, post-downsample rows: `[groups][OUT_HIDDEN]` BF16, before the merger.
+    pub vit: Option<Deviceptr>,
+}
+
 /// What one encode produced: the token grid the tower saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grid {
@@ -357,6 +394,27 @@ impl GlmTower {
         width: usize,
         limit: f32,
         out: Deviceptr,
+    ) -> Result<Grid, String> {
+        self.encode_probed(cuda, canvas, height, width, limit, out, &Probes::default())
+    }
+
+    /// Encodes one canvas and leaves the stages `probes` names for a comparison with the
+    /// reference's own: the patch embed's output, the stream after block 0, and the rows after the
+    /// downsample but before the merger.
+    ///
+    /// # Errors
+    /// A canvas whose sides are not whole patch-merge cells, the driver's failure, or a launch
+    /// whose shape its body cannot take.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_probed(
+        &self,
+        cuda: &Cuda,
+        canvas: &[u8],
+        height: usize,
+        width: usize,
+        limit: f32,
+        out: Deviceptr,
+        probes: &Probes,
     ) -> Result<Grid, String> {
         let cell = PATCH * MERGE;
         if height == 0 || width == 0 || !height.is_multiple_of(cell) || !width.is_multiple_of(cell)
@@ -432,6 +490,9 @@ impl GlmTower {
                     DIM,
                     0,
                 )?;
+                if let Some(dst) = probes.patches {
+                    cuda.copy_dtod(&dst, &x, tokens * DIM * 2)?;
+                }
                 let eps = u64::from(EPS.to_bits());
                 for layer in 0..LAYERS {
                     let at = |suffix: &str| format!("{BASE_PREFIX}blocks.{layer}.{suffix}");
@@ -543,6 +604,11 @@ impl GlmTower {
                         DIM,
                         1,
                     )?;
+                    if layer == 0
+                        && let Some(dst) = probes.block0
+                    {
+                        cuda.copy_dtod(&dst, &x, tokens * DIM * 2)?;
+                    }
                 }
                 let post = self.at(&format!("{BASE_PREFIX}post_layernorm.weight"))?;
                 cuda.launch(
@@ -573,6 +639,9 @@ impl GlmTower {
                     OUT_HIDDEN,
                     0,
                 )?;
+                if let Some(dst) = probes.vit {
+                    cuda.copy_dtod(&dst, &merger_x, groups * OUT_HIDDEN * 2)?;
+                }
                 self.gemm(
                     cuda,
                     merger_x,
@@ -731,5 +800,49 @@ mod tests {
         assert_eq!(by("vision.merger.gate_proj.weight"), vec![10_240, 4096]);
         assert_eq!(PATCH_STRIDE, 1184);
         assert_eq!(PATCH_FEATURES, 1176);
+    }
+
+    /// A stored shape is a matrix shape or it is not, and the two convolutions are the ones that
+    /// are not: their trailing axes are one reduction. Reading the last axis as the width instead
+    /// would have scattered the patch weight across 86,016 fourteen-value rows, which is the fault
+    /// the first device run of the tower found (cosine 0.10 against the producer's rows).
+    #[test]
+    fn a_convolution_is_placed_as_its_output_channels_by_its_reduction() {
+        assert_eq!(
+            matrix_shape("vision.patch_embed.proj.weight", &[1024, 3, 2, 14, 14]),
+            (1024, 1176)
+        );
+        assert_eq!(
+            stride_for("vision.patch_embed.proj.weight", 1176),
+            PATCH_STRIDE
+        );
+        assert_eq!(
+            matrix_shape("vision.downsample.weight", &[4096, 1024, 2, 2]),
+            (4096, 4096)
+        );
+        assert_eq!(stride_for("vision.downsample.weight", 4096), 4096);
+        assert_eq!(
+            matrix_shape("vision.blocks.0.attn.qkv.weight", &[3072, 1024]),
+            (3072, 1024)
+        );
+        assert_eq!(matrix_shape("vision.norm1", &[1024]), (1, 1024));
+        // What the GEMM reads is what the arena holds: the patch weight's 1,024 rows of 1,184.
+        let tensors = tower_tensors();
+        let bytes: usize = tensors
+            .iter()
+            .map(|(name, shape)| {
+                let (rows, width) = matrix_shape(name, shape);
+                rows * stride_for(name, width) * 2
+            })
+            .sum();
+        // 563.6 M parameters in BF16, plus the patch weight's padding to 1,184.
+        let parameters: usize = tensors
+            .iter()
+            .map(|(_, shape)| shape.iter().product::<usize>())
+            .sum();
+        assert!(
+            bytes <= parameters * 2 + 1024 * 8 * 2,
+            "the arena holds {bytes} bytes for {parameters} parameters"
+        );
     }
 }

@@ -126,8 +126,13 @@ fn run() -> Result<(), String> {
         println!(
             "{name}: {width} x {height} canvas, {groups} rows of {OUT_HIDDEN} (reference cells {cells_w})"
         );
+        let patch = sparkflash_kernels::glm_tower::PATCH;
+        let tokens = (height / patch) * (width / patch);
         let mut total = 0usize;
         let out = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
+        let patch_stage = cuda.alloc(tokens * 1024 * 2, &mut total)?;
+        let block_stage = cuda.alloc(tokens * 1024 * 2, &mut total)?;
+        let vit_stage = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
         let mut times = Vec::new();
         for _ in 0..3 {
             cuda.synchronize()?;
@@ -136,8 +141,32 @@ fn run() -> Result<(), String> {
             cuda.synchronize()?;
             times.push(started.elapsed().as_secs_f64() * 1e3);
         }
+        let probes = sparkflash_kernels::glm_tower::Probes {
+            patches: Some(patch_stage),
+            block0: Some(block_stage),
+            vit: Some(vit_stage),
+        };
+        tower.encode_probed(&cuda, &canvas, height, width, 10.0, out, &probes)?;
+        cuda.synchronize()?;
+        for (stage, pointer, values) in [
+            ("patches", patch_stage, tokens * 1024),
+            ("block0", block_stage, tokens * 1024),
+            ("vit", vit_stage, groups * OUT_HIDDEN),
+        ] {
+            let path = args.gold.join(format!("{name}.{stage}.bin"));
+            if !path.exists() {
+                continue;
+            }
+            let got = download(&cuda, pointer, values)?;
+            let want = bf16s(&read(&path)?);
+            if want.len() == got.len() {
+                report(stage, &got, &want);
+            } else {
+                println!("  {stage}: {} values, reference {}", got.len(), want.len());
+            }
+        }
         let got = download(&cuda, out, groups * OUT_HIDDEN)?;
-        cuda.free_buffers(&[&out]);
+        cuda.free_buffers(&[&out, &patch_stage, &block_stage, &vit_stage]);
         let want = bf16s(&read(&args.gold.join(format!("{name}.rows.bin")))?);
         if want.len() != groups * OUT_HIDDEN {
             return Err(format!(
