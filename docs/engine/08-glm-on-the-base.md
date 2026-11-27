@@ -1274,6 +1274,27 @@ capture has not yet been run with it, so A.3 remains owed.
   `[1024, 3, 2, 14, 14]` patch kernel and its q/k norms and merger fit the same rule DeepSeek's
   tower does. `a_towers_shapes_layout_without_a_family_table` holds it without a device.
 
+  **The tower binds and warms on the released checkpoint (2026-11-27, `04aa8dc4`).** A four-rank
+  window served the released GLM with the tower bound and it reported, on rank 3 (the tower rank):
+
+  ```
+  vision: the tower holds 1266 MiB of weights, ready in 1.1 s
+  ```
+
+  That is `GlmTower::load` reading all 344 tensors of the real checkpoint, shape-checking each
+  against the body that reads it, placing them in one arena, and then the warm-up encode running a
+  56 x 56 canvas through the whole stack — the patch embed, the block loop, the merge, the downsample
+  and the merger — without a launch error. Ten `opt_vision` symbols were exported by
+  `glm_vision_sm121.cubin` (298,760 bytes), including the merge body whose guard had been spelled
+  wrong. The same run's coverage sweep reached **100.00% of routed slots over 560 inputs** (see
+  [v4-coverage.md](../numerics/v4-coverage.md)).
+
+  Three defects fell to this campaign and only the device found them: the tower loaded the released
+  tower's cubin (`cuModuleGetFunction ... 500`), `GlmTower` dropped its modules at load (which would
+  have failed the second launch), and `opt_vision_merge_2x2`'s guard dropped the `_2X2` from the
+  macro the instance list defines, so the body compiled to nothing and the cubin exported nine
+  symbols instead of ten.
+
   **The splice is GLM's own (2026-11-27).** A span's delimiter positions are the language model's
   own embeddings in GLM — its vocabulary carries the image tokens — so the splice skips them and
   routes only the tower's patch rows into the chunk; the released tower owns a learned row for all

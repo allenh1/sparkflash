@@ -42,6 +42,19 @@ restored itself and answered the same id and build). The four prompts still prod
 
 ## The result
 
+**The suite reached every routed slot (2026-11-27, `04aa8dc4`, run `c4-20261127T152914Z`).** A later
+window let the sweep run to exhaustion against the same bar:
+
+```
+PASS coverage: achieved 100.00% of routed (layer, expert) slots over 560 input(s)
+              at or above the declared 93.00% bar; 0 of 12096 slot(s) unreached.
+```
+
+`coverage-gaps` agrees ("0 missing (100.00% covered)") and the sweep reported "the dump now reaches
+every routed expert of every layer" after 38 prompts and 24 selections.
+
+## The first result
+
 ```
 python3 scripts/numerics.py coverage --dump coverage-rank0.json \
     --layout numerics/layouts/glm53.json --min-inputs 8
