@@ -1,14 +1,17 @@
 # Milestone 4: GLM runs on the base, and its crate is deleted
 
 Status: **C landed; I1-I3 measured short of its bar; three rows open**, 2026-11-27
-(`a148eb1d`); see *Progress* below. The released GLM-5.3-Flash serves from the base at four ranks
+(`ae608c24`); see *Progress* below. The released GLM-5.3-Flash serves from the base at four ranks
 and is measured (*Progress*, "real checkpoint"), and the coverage half of its numerics evidence is
 captured and passes the declared bar ([v4-coverage.md](../numerics/glm53/v4-coverage.md)). I1-I3 are
 in the tree — the tower's driver, the checkpoint's own image front end, the splice and the served
-codec — and the window of 2026-11-27 measured the device's rows against the producer's own
-`gold/`: rgb8 is inside the cosine bar at 0.99779 and past the relative-L2 bar at 0.0667, and
-q90_444 misses both at 0.99239 and 0.1272. The bar is unchanged; the shortfall is a device
-divergence to localize, not a reference to argue with (section 4's I note). Still open: S3's kernel
+codec — and three windows have now measured the device's rows against the producer's own `gold/`.
+The last of them is rgb8 cos 0.99734 / rel L2 0.0731 and q90_444 cos 0.99713 / rel L2 0.0764: the
+cosine leg passes and the relative-L2 leg does not, so the bar (`cos >= 0.995` **and** `rel L2 <=
+0.05`) is not met and is not moved. A per-block probe now places what is left: the input is exact
+to 7e-5, block 0 is one bf16 ULP off, the error grows about 1.2x a block to 1.6e-2 at block 12,
+and then amplifies 20x over blocks 13-15 — and whether that is the tower's own bf16 conditioning
+or a device defect is the open question section 4's I note carries. Still open: S3's kernel
 renames, S4's monitor pair and version 4's registration, the end battery (E), and I1-I3's bar and a
 served image chat — each with its exact next step recorded in section 4.
 
@@ -67,7 +70,7 @@ names the number it got.
 | M5 embedding and head | landed on the stated walk | `stated.rs` |
 | M6 the sum on the BF16 wire | PASS: the host check against the f32 sum rounded once passes, and the compared four-rank run is equal: `SPARKFLASH_EXCHANGE=rdma` opens on all four ranks and carries 531 rounds a rank with the peer arrivals landing, `=nccl` opens none, and both arms answer byte-identical | `fb0ee21d`, `44fb67df`, section 3 |
 | D1-D3 drafting | landed: the MTP layer is the draft stack, DFlash 2 attaches, the draft head is E4M3, and `drafted = plain` passes on the synthetic | `8fba8f8e`, `2957348b` |
-| I1-I3 vision tower | **landed in the tree, and owed one window.** The bodies (eight `opt_vision_*` entries in `glm_vision_sm121`, `Image::GlmVision` with seven catalogue entries, `the_glm_tower_resolves_to_glm_bodies`), the host plan (`glm::smart_resize`, `content_box`, `patchify`, `normalise`, `padded_canvas`, 17 image and 3 video goldens), **the tower's driver** (`sparkflash_kernels::glm_tower`: 347 tensors shape-checked before a byte is uploaded, the patch embed as a GEMM over the padded patch row, 24 blocks of q/k norm, axial rotary, bidirectional attention and the clamped SwiGLU, the 2 x 2 merge and the merger, with `Probes` for each stage and a 4,096-wide span-row copy in its own cubin), **the front end** (`sparkflash_api::glm_vision`: the processor's token-budget plan, its content box and its zero-padded top-left canvas, and the packed span `<|begin_of_image|>` rows `<|end_of_image|>`) and **the splice** (a span whose stride is its token width keeps its delimiters' own embeddings and has only its interior sentinelled, spliced and routed; the slot is the tower's own maximum; a tower with no `bias_vl` routes its span rows with the ordinary router). The device forward builds the prompt codec the checkpoint names, so a GLM checkpoint is no longer rendered with DeepSeek's template. **Measured, and short of the bar** (2026-11-27, run `20261127T185918Z`): the device's rows against the producer's own `gold/` are cos 0.99779 / rel L2 0.0667 (rgb8) and cos 0.99239 / rel L2 0.1272 (q90_444) — the first is past the relative bar, the second past both — so the bar is not met and no number here is claimed for it. The patch stage agrees with the reference (rel L2 0.00007) and the drift grows through the ViT (0.0035 at block 0, 0.0295 at its output) and the merger; localizing it needs stages from the kept producer, which `gold/` does not carry, so that is the next window's first step (section 4's I note). Still owed: the bar, and a served image chat | `7bd1b2f8`, `ee6856de`, `cf25698d`, `d9e86054`, `8baf399a`, `65195b88`, `bf4d14d7`, section 4 |
+| I1-I3 vision tower | **landed in the tree, and owed one window.** The bodies (eight `opt_vision_*` entries in `glm_vision_sm121`, `Image::GlmVision` with seven catalogue entries, `the_glm_tower_resolves_to_glm_bodies`), the host plan (`glm::smart_resize`, `content_box`, `patchify`, `normalise`, `padded_canvas`, 17 image and 3 video goldens), **the tower's driver** (`sparkflash_kernels::glm_tower`: 347 tensors shape-checked before a byte is uploaded, the patch embed as a GEMM over the padded patch row, 24 blocks of q/k norm, axial rotary, bidirectional attention and the clamped SwiGLU, the 2 x 2 merge and the merger, with `Probes` for each stage and a 4,096-wide span-row copy in its own cubin), **the front end** (`sparkflash_api::glm_vision`: the processor's token-budget plan, its content box and its zero-padded top-left canvas, and the packed span `<|begin_of_image|>` rows `<|end_of_image|>`) and **the splice** (a span whose stride is its token width keeps its delimiters' own embeddings and has only its interior sentinelled, spliced and routed; the slot is the tower's own maximum; a tower with no `bias_vl` routes its span rows with the ordinary router). The device forward builds the prompt codec the checkpoint names, so a GLM checkpoint is no longer rendered with DeepSeek's template. **Measured, and short of the bar** (2026-11-27, runs `20261127T185918Z`, `20261127T201256Z` and `20261127T210148Z`): the device's rows against the producer's own `gold/` are now cos 0.99734 / rel L2 0.0731 (rgb8) and cos 0.99713 / rel L2 0.0764 (q90_444) — the cosine leg passes, the relative-L2 leg does not, so the bar is not met and no number here is claimed for it. The patch stage agrees to 7e-5; two bf16 module boundaries were then found by emulating the device in the producer and fixed (the pre-weight rounding of `Glm5NextRMSNorm` at norm1, norm2, q/k norm and `post_layernorm`, and the merger's LayerNorm-to-GELU boundary), which took block 0 from 3.5e-3 to 2.1e-3 and q90_444's rows from 0.1272 to 0.0764; a third, rounding attention scores to bf16, was tried and made it worse, so it is reverted (`1958ab9d`). A per-block probe (`7b9343f2`, `ae608c24`) now places the rest: about 1.2x a block to block 12, then 20x over blocks 13-15, then saturation (section 4's I note) | `7bd1b2f8`, `ee6856de`, `cf25698d`, `d9e86054`, `8baf399a`, `65195b88`, `bf4d14d7`, section 4 |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
 | S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4's coverage half landed** (`a394e423`): the base's step opens and finishes the recorder, and each routed layer hands it the router's ids, in the fused and the routed-format path alike. Its monitor half has no per-slot row on a fused body, so version 4's monitor pair is a decision, not a port; **a four-rank window did capture the coverage dump and it passes the declared bar** (99.05%, 55 inputs, run `c4-20261127T081817Z`, section 4's I note). Open: S3 (kernel renames), S4's monitor half and version 4's registration, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, `a394e423`, `86c65ccb` |
@@ -1807,47 +1810,55 @@ capture has not yet been run with it, so A.3 remains owed.
   canvases. It now builds the codec the checkpoint names, through the same selection the dynamic
   path uses.
 
-  *What the two windows measured, and what the second one settles.* The `glm_vision_golden` run
-  of 2026-11-27 (`/home/allenh1/cluster-tests/20261127T181338Z`) compared the device's rows only
-  with `gold-stages/` and got cos 0.99843 (rgb8) and 0.99634 (q90_444) with relative L2 0.0565 and
-  0.0873: inside the cosine bar, past the 0.05 relative bar. The producer's own tower, run on the
-  CPU at the config's BF16 from the same checkpoint over the same canvas, reproduces
-  `gold/rows.bin` exactly (relative L2 0.000000) and sits 0.0537 / 0.0898 from `gold-stages`.
-  That was read at the time as "the device is exactly as far from that directory as the producer
-  itself is". **The reading was wrong**, and the second window settles it: run
-  `20261127T185918Z` (worktree `a148eb1d`, the same example, built in 3m15s, two cubins compiled
-  from the instance plan's own defines and their symbols checked) measured the device against the
-  producer's kept `gold/`:
+  *Five windows on the tower's rows, and where the measurement now stands.* The first window
+  (`20261127T181338Z`) compared the device only with `gold-stages/` and read its 0.99843 /
+  0.99634 cosine as "the reference is what is wrong", because the producer itself sits 0.0537 /
+  0.0898 from that directory. **That reading was wrong.** The producer is 0.000000 from `gold/`
+  and the device was 0.0667 and 0.1272 from it (`20261127T185918Z`): equal-looking distances to a
+  third point do not pin a difference vector, and treating them as if they did cost a window.
+  `gold/` carries only three files a name, so the next step was a stage and per-block reference
+  from the kept path — generated on the CPU with forward hooks that change no byte, and proved so
+  (six of six files `cmp`-identical to `gold/`, every stage tensor stable across two runs).
 
-      rgb8     168 x 112 canvas, 24 rows of 4096   rows cos 0.99779184  rel L2 0.066669
-      q90_444  140 x 112 canvas, 20 rows of 4096   rows cos 0.99238707  rel L2 0.127154
+  Emulating the device's arithmetic inside that producer is what found the boundaries. Two were
+  real and are fixed (`21fa2b83`): `Glm5NextRMSNorm` casts `hidden_states * rsqrt(var + eps)` back
+  to bf16 *before* multiplying by `self.weight`, and the merger's LayerNorm hands its bf16 result to
+  the erf GELU; the tower multiplied in f32 and rounded once at both. Rounding the pre-weight value
+  at norm1, norm2, the per-head q/k norm and `post_layernorm`, and rounding the merger's norm before
+  its GELU, took block 0 from 3.5e-3 to 2.1e-3 — one bf16 ULP — and q90_444's rows from 0.1272 to
+  0.0764. A third candidate, rounding the attention score matrix to bf16 (which is what the
+  producer's eager path does), was measured in a window and made the tower *worse* — rows 0.0731 to
+  0.1110, block 0 0.0021 to 0.0030 — so it is reverted (`1958ab9d`) and DeepSeek's own attention
+  entry was never touched by it: the body is one template and `opt_vision_attn_glm` is gone with the
+  revert.
 
-  So the device is not where the producer is: the producer is 0.000000 from `gold/` and the device
-  is 0.0667 and 0.1272 from it. Equal-looking distances to `gold-stages/` do not pin a difference
-  vector — two points can sit the same distance from a third and still be far apart — and reading
-  them as if they did cost a window. The bar was fixed before the run and was not moved: rows
-  cosine >= 0.995 **and** relative L2 <= 0.05, per image, per directory. rgb8 is inside the cosine
-  bar and past the relative bar; q90_444 misses both, which is why the example exited 1. The tower's
-  encode time is 11.4 to 12.1 ms for the 168 x 112 canvas and 11.1 to 12.0 ms for the 140 x 112
-  one, both on rank 0's GB10, after a 0.3 s load of 1,127 MB.
+  The per-block probe (`7b9343f2`, `ae608c24`) is what the record needed, and the last window
+  (`20261127T210148Z`) filled it in. Against the kept producer, by block:
 
-  `gold/` carries only `name.json`, `name.canvas.bin` and `name.rows.bin`, so that run says the
-  rows are off but not where. The same run's second invocation, against `gold-stages/`, reproduced
-  the first window's numbers to the printed digit: patches 0.000074 and 0.000054, block 0 0.003482
-  and 0.003450, ViT 0.029519 and 0.067399, merger proj 0.014245 and 0.026232, merger gelu 0.018987
-  and 0.032212, rows 0.056542 and 0.087270. `gold/` is what the kept generator
-  (`glm-vision-goldens.py`, whose docstring names those three files) writes; `gold-stages/` was
-  written at 12:24 by a variant that is not in the tree and carries the same canvas hash with
-  different rows, so its stage tensors mix any drift of its own with the device's. What the growth
-  shape does say is where to look: the patch stage is exact to 7e-5, block 0 is a third of a percent
-  off, the ViT's output three percent, and the merger and the rows carry it to 5.7 to 8.7 percent.
-  The divergence therefore lives inside the 24 blocks or the merger, not in the front end or the
-  patch embed.
+      block    rgb8      q90_444        block    rgb8      q90_444
+        0    0.00214    0.00213         13    0.02775    0.06153
+        4    0.00504    0.00503         14    0.07788    0.16603
+        8    0.01090    0.01179         15    0.32115    0.28706
+       12    0.01625    0.02565         16-21  0.42-0.48  0.15-0.24
+                                       23    0.31561    0.14140
 
-  **The next window's first step is a fresh stage dump from the kept producer** — the path that
-  reproduces `gold/` byte for byte — over these two canvases (CPU, no device, production still
-  serving), so every stage has a reference the producer itself matches, and the device's stages
-  against that; only then does a kernel change. The served image chat is owed as well.
+  and then the post norm, the 2 x 2 merge and the downsample bring it back to 0.0539 / 0.0507 at
+  the ViT's output and 0.0731 / 0.0764 at the rows. The input is exact to 7e-5 and block 0 is one
+  ULP off; from there the error grows about 1.2x a block for twelve blocks and then 20x over blocks
+  13-15, in both images at the same depths, before it saturates. A 20x amplification of a
+  rounding-scale difference over three blocks is not what a well-conditioned stack does, so the
+  question the next measurement answers is whether the tower is that sensitive to *any*
+  summation-order-class difference or whether the device still has a defect: the producer is being
+  run single-threaded, whose matmul order is exactly that class of difference, with one bf16 ULP
+  added to its patch stage as a second arm, and its per-block growth compared with the tower's.
+  If that perturbation grows the same way, then no independent implementation of this arithmetic can
+  land inside `rel L2 <= 0.05` at the rows, and the bar — which is not moved here — goes to the
+  owner with the numbers rather than to another kernel.
+
+  The bar remains rows cosine >= 0.995 **and** relative L2 <= 0.05, per image, per directory. The
+  tower's encode time is unchanged by all of this: 11.4 to 12.1 ms for the 168 x 112 canvas and
+  11.0 to 12.0 ms for the 140 x 112 one on rank 0's GB10, after a 0.3 s load of 1,127 MB. A served
+  image chat is still owed.
 
 * **I2. The front end.** Preprocessing comes from `preprocessor_config.json`: the image side,
   merge and temporal patch. The image and video tokens and their start and end tokens are
