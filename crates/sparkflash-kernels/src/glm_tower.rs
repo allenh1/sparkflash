@@ -306,6 +306,11 @@ impl GlmTower {
         )
     }
 
+    /// Frees the arena. The modules unload when the tower itself drops.
+    pub fn free(self, cuda: &Cuda) {
+        cuda.free_buffers(&[&self.arena]);
+    }
+
     /// One tensor's device address.
     ///
     /// # Errors

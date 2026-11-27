@@ -513,7 +513,8 @@ impl DeviceLayer<'_> {
             if let Some(tower) = vision.tower {
                 match tower {
                     Tower::Deepseek(tower) => tower.free(cuda),
-                    Tower::Glm(tower) => cuda.free_buffers(&[&tower.arena]),
+                    // The tower's modules unload with it; its arena is the only buffer it holds.
+                    Tower::Glm(tower) => tower.free(cuda),
                 }
             }
         }
