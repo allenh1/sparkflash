@@ -1,9 +1,18 @@
 # Milestone 4: GLM runs on the base, and its crate is deleted
 
-Status: **C landed; four rows open**, 2026-11-27 (`0e379b97`); see *Progress* below. The released
+Status: **C landed; four rows open**, 2026-11-27 (`86c65ccb`); see *Progress* below. The released
 GLM-5.3-Flash serves from the base at four ranks and is measured (*Progress*, "real checkpoint").
-Still open: I1's tower encode and splice, S3's kernel renames, S4's recorder call site, and the end
-battery — each with its exact next step recorded in section 4. It details milestone 4 of
+Still open: I1's tower encode and splice, S3's kernel renames, S4's monitor dump and a captured
+version 4 dump, and the end battery — each with its exact next step recorded in section 4.
+
+**The branch gate is green (2026-11-27, `86c65ccb`).** `scripts/branch-gate.sh` exits 0: fmt, both
+clippy steps under `-D warnings`, the workspace's rustdoc job under `-D missing_docs`, and
+`sparkflash-cli`'s 284 lib tests. It had not been run since the 5,120 head pin landed, and it was
+red on three counts that the `cargo check` this milestone had been using cannot see: 35 files of
+formatting drift, nine clippy findings in dependencies a cached run never re-emitted, and five
+public items without docs. One of its steps found a real defect rather than a style one — the head
+pin itself, whose note is in section 4 under S4. Four commits, mechanical or narrowly argued; the
+pin's removal rests on the width-bound families now having a 4,096 build. It details milestone 4 of
 [05-runtime-models.md](05-runtime-models.md) (section 5.2, "Then the models move"). After
 [milestone 3](07-base-ranks-formats-seam.md) the base runs at one, two and four ranks, takes FP8
 tiles, BF16, NVFP4 and row-scaled MXFP8, and runs a foreign part through the seam, all proved on
@@ -54,7 +63,7 @@ names the number it got.
 | I1-I3 vision tower | in part: the **bodies, the image and the catalogue landed** — eight `opt_vision_*` entries in `glm_vision_sm121` (280,776 bytes: patchify_glm, gemm, rope, attn, head_rmsnorm, rmsnorm_eps, swiglu_clamped, merge_2x2), `Image::GlmVision` with seven catalogue entries, and `the_glm_tower_resolves_to_glm_bodies` holding all seven parts to it; the host side plans the canvas in tokens exactly as `Glm5NextImageProcessor` does (17 image and 3 video goldens) and `glm::patchify`/`normalise`/`padded_canvas` reproduce the processor's tensors. **Not started: the tower's driver** — the bind places DeepSeek's ten-tensor block at `[width, 3*patch*patch]`, so for GLM `open_vision` binds nothing and refuses every image by name (the window shows the notice); and the BICUBIC resampler, the merger and the served splice follow it | `7bd1b2f8`, `ee6856de`, `cf25698d`, `d9e86054`, section 3 |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
-| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4 is now the long pole**: its recorders lived in the deleted crate (761 lines) and need re-homing on the base before version 4 can be captured. Open: S3 (kernel renames), S4, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, this commit |
+| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4's coverage half landed** (`a394e423`): the base's step opens and finishes the recorder, and each routed layer hands it the router's ids, in the fused and the routed-format path alike. Its monitor half has no per-slot row on a fused body, so version 4's monitor pair is a decision, not a port, and no dump has been captured yet. Open: S3 (kernel renames), S4's monitor half and a captured dump, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, `a394e423`, `86c65ccb` |
 | Proof: synthetic, worlds 1, 2, 4 | `glm-wiring` PASS at all three worlds (largest seam median 1.63e-2, 2.77e-2, 2.65e-2 against the 7e-2 bar); `glm` reported | section 3 |
 | Proof: producer capture | PASS on decisive BF16 `glm-tiny` (both expanded and absorbed meet the unchanged 1e-2 / 20-of-20 / 0.02 bar); the GPU run over the release's dynamic FP8 scheme is measured (A.3, section 3): every same-input sublayer is `pos0 = median = 0.000e+00` and at most `8.31e-4`, top-1 is 20 of 20 in both forms, and the `1e-2` per-position row is missed at `2.39e-2` inside the producer's own `2.07e-2`-`2.41e-2` kernel spread, so the miss is the fixture's | `68074500`, `0f526464`, `edccea24`, `89b08da4`, `66f3fa84`, `e87c28fb`, `309061a9`, section 3 |
 | Proof: conformance on the `glm` variant | PASS, 8 of 8, and the bit record is written and then replayed: `bits_equal_the_record` records 12, 1 and 1 lines at TP 1, 2 and 4 and a second pass replays each of them equal, on the second-shape GLM checkpoint with its own staged `_s2w1` cubins (section 3) | section 3 |
@@ -1189,8 +1198,40 @@ capture has not yet been run with it, so A.3 remains owed.
   * `State::end()` belongs where a step's logits are out — the caller of the layer walk, not the
     walk itself.
 
-  That is the next round's work: expose the identity, add the field, call begin/end, and reuse the
-  existing read-back for the routing. Then a window captures version 4's coverage dump.
+  **The call site is in (2026-11-27, `a394e423`).** `DeviceLayer` holds the recorder and its
+  per-layer routed-expert counts, built once at open (`plan::expert_counts`: a dense-FFN layer is
+  listed with none, as the committed layout does, so a hit is never attributed to a layer that
+  routes nothing). `rows_moe_routed` hands the router's chosen ids to the recorder once the layer's
+  routed body has run, in both the routed-format and the fused path: the ids are already on the
+  device, so a recording build pays the read-back a layer that the `moe_ids` dump already pays and
+  every other build pays one `Option` check. The recorder's check is its own gate, so coverage does
+  not need that dump's switch on. The two steps that *are* one forward on the base open and finish
+  it — an exact prefill chunk, named by its own ids, and a decode step, named by its anchors and
+  finished once its logits are out and before the draft pass, which is the same step's speculation.
+  `State::begin_coverage` is the entry point a fused body needs: the monitor format compares each
+  routed slot's row and a fused body never materialises one, so opening a monitor recorder there
+  would write a document with no layers in it — a dump that looks like a measurement and is not one.
+  The bulk prefill path says once that it records nothing, because a tick runs several chunks
+  against paired row states and is not one input a forward; a suite is captured with exact prefill.
+  The recorder's 19 tests pass, including the new one for the coverage-only entry, and the new
+  expert-count test passes.
+
+  Still open, and it is not the wiring: **the monitor dump has no per-slot row to compare on the
+  base's fused route**, so version 4's monitor pair needs either a per-slot mode in the routed body
+  or an approved change to what the pair compares; and a four-rank window must capture the coverage
+  dump (>= 8 inputs) that `scripts/numerics.py coverage` reads. Neither is a port of the old crate's
+  code.
+
+  **The head's shape rule, found by the gate (2026-11-27, `86c65ccb`).** `aad359f3` narrowed
+  `(LmHead, Deepseek)` to hidden 5,120 because the rows and head bodies read a row with a
+  compiled-in 5,120 stride, and a 4,096-wide plan that resolved them launched a body that read past
+  its shard (CUDA 700). That was right while the width-bound families had one build. They have two
+  now, and which build a plan runs is the loader's rule (`rows_family`, installed where the plan is
+  installed), so the narrowing had become the defect: the *second shape* could not resolve a head at
+  all, which `serve::device::tests::the_boot_gate_reads_the_cubin_directory_the_device_flag_names`
+  asserts and which is one of the branch gate's steps. The rule is the generated constant again —
+  the widths and vocabularies the instance list builds, refused by name otherwise — and the
+  head-shape test now asserts the rule the resolver hands a plan, not only the constant.
 
   **The tower's placement is no longer a family table (2026-11-27).** `place_from_shapes` lays a
   tower out from the shapes a *plan* declares — rank, row width, 256-byte alignment, arena size —
@@ -1670,6 +1711,14 @@ capture has not yet been run with it, so A.3 remains owed.
   device), and the position loop at `tp4_forward.rs:18998` is where a forward begins and ends. A
   coverage hit therefore costs one `moe_ids` read-back a layer, which is why the hook must stay
   behind the switch and is deferred to a window that can measure it.
+  **The call sites are in (2026-11-27, `a394e423`):** the base's device layer holds the recorder and
+  its per-layer routed-expert counts, each routed layer hands it the router's ids once its routed
+  body has run (both the fused and the routed-format path), and an exact prefill chunk and a decode
+  step open and finish it. The monitor half is not wired, and deliberately not: the fused body has
+  no per-slot expert row for the monitor format to compare, so `begin_coverage` opens coverage alone
+  on rank 0 too rather than writing a document with no layers in it. Section 4's I note carries the
+  details (the identity, the dense-layer seeding, the bulk path's one-time notice). What a window
+  still owes: a coverage dump of at least eight inputs, and a decision on the monitor pair.
 * **S5. The deletion.** The crate leaves the workspace, `sparkflash-cli`'s dependencies, the
   `include_str!` users (V3), `glm_tp4.rs`, the scripts and the docs. The `one_stack` allow-list
   shrinks by it, and the CLI line limit falls.
