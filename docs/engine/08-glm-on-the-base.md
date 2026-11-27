@@ -1338,6 +1338,25 @@ capture has not yet been run with it, so A.3 remains owed.
   compiled into its flow, so a GLM encode is a driver that *calls* these entries, not a variant of
   that function. The entries themselves are shared, which is the part S3's rename is about.
 
+  **The correction that stops the driver at the merger (2026-11-27).** Reading every entry the
+  image actually exports (`opt_vision_patchify`, `_16`, `_glm`, `_gemm`, `_rmsnorm`, `_rmsnorm_eps`,
+  `_head_rmsnorm`, `_swiglu`, `_swiglu_clamped`, `_rope`, `_attn`, `_unfold`, `_merge_2x2`,
+  `_span_rows`, `_span_rows_4096_sm121`, `_route`) leaves two holes in the merger, and they are not
+  arguments of an existing body:
+
+  * its **LayerNorm** has a weight *and* a bias, so it is a LayerNorm and not an RMSNorm, and the
+    image exports no LayerNorm at any width;
+  * its **GELU** exists only as `opt_vision_gemm`'s `flags & 2` epilogue, which applies it to a
+    matrix product's rounded result — there is no elementwise GELU entry to apply to the normed
+    row.
+
+  So the merger is the one part of I1 that needs a **new entry** (one body: LayerNorm, erf GELU,
+  then the gated SwiGLU at the description's clamps, over `[groups][4096]` in and `[groups][4096]`
+  out), and a new entry means `nvcc` and a cubin rebuild — a cluster step, not a local one. The
+  patch embed, the twenty-four blocks and the downsample are compositions of entries that exist,
+  as the notes above establish. Two of the doc's five differences (the biases, and the clamps) are
+  indeed arguments; the merger is the third and it is arithmetic.
+
   The order those calls go in is the reference's ViT, which is the next session's job to write:
   patch embed, then each block's norm, qkv, q/k norm, rotary, attention, output projection, norm,
   gate/up, clamped SwiGLU, down projection and residual, then the final norm, the merge and the
