@@ -98,7 +98,7 @@
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN) && \
-    !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_OUT_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE)
 #error "opt_vision_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
 #endif
@@ -436,11 +436,11 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_glm(
     if (f < OV_KP) {
         const uint32_t px = f % OV_PATCH;
         const uint32_t py = (f / OV_PATCH) % OV_PATCH;
-        // A token's features are the weight's own trailing axes `[c, temporal, py, px]`, so the
-        // channel is `(f / 196) % 3` - not `f / 588`, which would read the first frame's second
-        // channel as part of the first and permute every feature against the matrix that reads it.
-        // One image frame fills both temporal slots, so the frame index changes nothing here.
-        const uint32_t channel = (f / OV_P2) % OV_CH;
+        // A token's features are the weight's own trailing axes `[c, temporal, py, px]` (sizes
+        // [3, 2, 14, 14]), so `c` is the outermost axis at stride `OV_TF * OV_P2 = 392`: `f / 392`
+        // (whereas `(f / 196) % 3` swaps the temporal and channel axes, and `f / 588` divides at
+        // half the feature vector). One image frame fills both temporal slots, so `t` is unused.
+        const uint32_t channel = f / (OV_TF * OV_P2);
         const uint32_t block = (uint32_t)(token / 4u);
         const uint32_t inner = (uint32_t)(token % 4u);
         const uint32_t patch_h = (block / cells_w) * 2u + (inner >> 1);
@@ -589,8 +589,8 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu_merger(
 // not the tower's RMSNorm), then the reference's erf GELU, one warp a row. GLM's vision merger is
 // a projection, this, then a gated SwiGLU; the projection and the gate/up/down matrices are
 // opt_vision_gemm launches, so this body is the only arithmetic the image was missing for it.
-#if defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_HIDDEN)
-#define OV_DIM SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_HIDDEN
+#if defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_OUT_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_OUT_HIDDEN
 static_assert(OV_DIM % 64u == 0u, "a row is a whole number of 64-value passes");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_gelu(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
@@ -616,7 +616,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_gelu(
     }
     const float n = (float)OV_DIM;
     const float mean = __fdiv_rn(sum, n);
-    const float var = __fsub_rn(__fdiv_rn(squares, n), __fmul_rn(mean, mean));
+    const float var = fmaxf(0.0f, __fsub_rn(__fdiv_rn(squares, n), __fmul_rn(mean, mean)));
     const float r = rsqrtf(__fadd_rn(var, eps));
     for (uint32_t at = lane * 2u; at < OV_DIM; at += 64u) {
         const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + at));
