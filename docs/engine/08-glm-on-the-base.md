@@ -1162,6 +1162,29 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **Past the tower, into the device loop (2026-11-27).** With the guard reading the checkpoint,
+  rank 3 printed its notice (`the checkpoint stores its patch kernel as [1024, 3, 2, 14, 14]; this
+  epoch binds no tower and refuses every image by name`) and the group got further than ever:
+  setup completed on every rank — shared expert gathered (`2201 ms`), seams, tail, layer device,
+  attachments, `setup done: 6247 ms` — the lanes opened, the direct-RDMA exchange completed its
+  `180` rounds, and then the device loop's **first kernel launch** faulted:
+
+  ```
+  the device loop failed, exiting: cuLaunchKernel failed: 700 on opt_rows_lm_head (grid 1x38x1, block 512x1x1, 0 B shared)
+  ```
+
+  A diagnostic window with `SPARKFLASH_SETUP_TRACE=1 CUDA_LAUNCH_BLOCKING=1` moved the reported
+  call from `cuMemcpyDtoH` to `cuLaunchKernel` and put it here, so the previous window's 700 was
+  the same fault surfacing at the next synchronising copy. The grid is plausible (38 tiles of a
+  38,720-row head shard), and the plan's head is right:
+  `the_glm_plan_sizes_the_head_from_the_checkpoint_s_vocabulary` holds rows × 4 = the embedding's
+  rows and non-zero bytes. What is not established is the pointer: the arena's summary line,
+  which the earlier window printed *before* the loop and these two windows never printed at all,
+  so the next round starts by reading `bind_device_sets_in_arena_with` and `run_with_arena` in
+  `tp4_chain.rs:984-1040` and saying precisely when the arena's lines are emitted relative to the
+  closure — the two windows' logs disagree about that order, and that disagreement is itself the
+  clue.
+
   **The guard's first form read the wrong authority (2026-11-27).** `open_vision`'s guard asked
   the *plan* for the patch kernel's rank, and the plan flattens a 3-D convolution's kernel to a
   matrix (`stack.rs:339`), so it saw two dimensions where the checkpoint stores five and let the

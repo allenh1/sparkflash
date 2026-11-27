@@ -1266,6 +1266,25 @@ fn glm_prefill_row_bodies_resolve_in_the_prefill_pass() {
     assert_eq!(plan.kernel().image, Image::GlmDecode);
 }
 
+#[test]
+fn the_glm_plan_sizes_the_head_from_the_checkpoint_s_vocabulary() {
+    let glm = arm(GLM, 4);
+    let head = glm
+        .tensors()
+        .iter()
+        .find(|tensor| tensor.name == "lm_head.weight")
+        .expect("the plan holds the head");
+    assert_eq!(head.rank_shape.len(), 2, "a head is a matrix");
+    assert!(head.rank_shape[0] > 0, "the head has rows: {head:?}");
+    assert!(head.shard_bytes > 0, "the head has bytes: {head:?}");
+    let embed = glm
+        .tensors()
+        .iter()
+        .find(|tensor| tensor.name.ends_with("embed_tokens.weight"))
+        .expect("the plan holds the embedding");
+    assert_eq!(head.rank_shape[0] * 4, embed.rank_shape[0], "the head's rows are the vocabulary split four ways");
+}
+
 /// The GLM tower's parts resolve to bodies of GLM's own image, not to DeepSeek's: the family
 /// rule keeps a plan from being handed a body because its widths happen to fit, and GLM's
 /// description states constants the shared rows refuse (two temporal frames, a q/k norm the
