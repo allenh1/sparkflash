@@ -1523,7 +1523,7 @@ impl DeviceLayer<'_> {
     /// routed body fuses a layer's experts into one pass, so there is no per-slot row for the
     /// monitor format to compare, and opening one would write a document with no layers in it.
     /// With both switches unset this is one `Option` check a step.
-    pub(super) fn begin_numerics(&mut self, tokens: &[u32], position: usize, n: usize) {
+    pub(super) fn begin_numerics(&self, tokens: &[u32], position: usize, n: usize) {
         let model = crate::plan::description().identity();
         let experts = &self.numerics_experts;
         let width = self.dim;
@@ -1533,12 +1533,12 @@ impl DeviceLayer<'_> {
 
     /// Write this step's dump, if it had one. A write that fails is logged once and serving goes
     /// on: the dumps are diagnostics, not part of the answer.
-    pub(super) fn finish_numerics(&mut self) {
+    pub(super) fn finish_numerics(&self) {
         self.numerics.end();
     }
 
     /// Say once that a stage this build does not record is running, when a switch named a path.
-    pub(super) fn note_unrecorded(&mut self, what: &str) {
+    pub(super) fn note_unrecorded(&self, what: &str) {
         let model = crate::plan::description().identity();
         let experts = &self.numerics_experts;
         let width = self.dim;
@@ -5456,7 +5456,7 @@ impl DeviceLayer<'_> {
     /// recorder's own check is the gate, so coverage does not need the diagnostic dump on. A
     /// read-back that fails is logged once and the layer's arithmetic is untouched, because a
     /// diagnostic must never fail a request.
-    fn record_routing(&mut self, ids: u64, layer: usize, n: usize, top_k: usize) {
+    pub(super) fn record_routing(&self, ids: u64, layer: usize, n: usize, top_k: usize) {
         if !self.numerics.is_recording() {
             return;
         }

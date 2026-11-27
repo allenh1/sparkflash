@@ -1193,7 +1193,9 @@ impl MtpDraft {
                     dim,
                     eps,
                 )?;
-                device.stated_ffn((stated, state), &self.ffn, rows.b, 0, 1, share)?;
+                // The MTP layer's draft pass routes experts too, but it is not a decoder layer:
+                // the coverage dump counts decoder layers only, as the producer's does.
+                device.stated_ffn((stated, state), &self.ffn, rows.b, 0, 1, share, true)?;
                 device.reduce_layer_rows(
                     rows,
                     "mtp_ffn_ar",

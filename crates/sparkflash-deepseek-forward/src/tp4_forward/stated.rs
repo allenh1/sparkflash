@@ -1156,7 +1156,7 @@ impl DeviceLayer<'_> {
                 )
                 .map_err(what)?;
             } else {
-                self.stated_ffn((stated, state), &tensors.ffn, b, layer, n, share)?;
+                self.stated_ffn((stated, state), &tensors.ffn, b, layer, n, share, false)?;
             }
             self.reduce_layer_rows(
                 rows,
@@ -1419,6 +1419,7 @@ impl DeviceLayer<'_> {
     }
 
     /// The FFN over the normed rows into the BF16 rows the reduce sums (`attn_out`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn stated_ffn<'s>(
         &self,
         (stated, state): (&'s StatedDevice, &'s StatedRows),
@@ -1427,6 +1428,7 @@ impl DeviceLayer<'_> {
         layer: usize,
         n: usize,
         share: Option<sparkflash_model::TpPlan>,
+        draft: bool,
     ) -> Result<(), String> {
         let what =
             |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
@@ -1515,6 +1517,15 @@ impl DeviceLayer<'_> {
                         n,
                     )
                     .map_err(what)?;
+                // The coverage dump counts this layer's chosen experts. The ids are already on the
+                // device, where the router just wrote them, so a recording build pays one read-back
+                // a layer and every other build pays one `Option` check. This is the stated stack's
+                // seam: GLM's FFN runs here, not through the part walk's `rows_moe_routed`, so a
+                // recorder wired only there would have counted nothing on a GLM run — which is what
+                // the first coverage window measured (19 inputs, every layer's hits empty).
+                if !draft {
+                    self.record_routing(state.router.indices.0, layer, n, top_k);
+                }
                 let rounding = stated.tiled.rounding();
                 let quantise = u64::from(stated.quantise);
                 for first in (0..n).step_by(CHUNK) {

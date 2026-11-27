@@ -193,10 +193,15 @@ impl Switches {
 /// and [`State::probe`] as its layers run, and [`State::end`] when the forward's logits are out.
 /// Both switches unset is the default and costs one `Option` check a call: no environment read, no
 /// formatting, no allocation.
+/// Interior mutability, because a device path's stages are not all `&mut`: the base's stated FFN
+/// answers every layer from `&self` (its launches are queued through a shared context), and a
+/// recorder reachable only through `&mut self` would have had to skip that path's routing — which
+/// is exactly the path GLM's stack runs. The cell is touched only on a build that named a dump
+/// path, and the methods keep their one-`Option`-check shape for a build that did not.
 #[derive(Default)]
 pub struct State {
-    switches: Option<Switches>,
-    forward: Option<Forward>,
+    switches: std::cell::RefCell<Option<Switches>>,
+    forward: std::cell::RefCell<Option<Forward>>,
 }
 
 impl State {
@@ -204,15 +209,18 @@ impl State {
     #[must_use]
     pub const fn off() -> Self {
         Self {
-            switches: None,
-            forward: None,
+            switches: std::cell::RefCell::new(None),
+            forward: std::cell::RefCell::new(None),
         }
     }
 
     /// Whether a switch named a dump path, so the path pays a read-back a layer.
     #[must_use]
     pub fn is_recording(&self) -> bool {
-        self.forward.as_ref().is_some_and(numerics_forward_enabled)
+        self.forward
+            .borrow()
+            .as_ref()
+            .is_some_and(numerics_forward_enabled)
     }
 
     /// Begin a forward: the switches are read on the first call and kept for the process.
@@ -225,7 +233,7 @@ impl State {
     /// struct here would only move the same fields behind a name the caller has to build.
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
-        &mut self,
+        &self,
         model: &str,
         experts: &[usize],
         width: usize,
@@ -234,19 +242,16 @@ impl State {
         rows: usize,
         rank0: bool,
     ) {
-        // The switches are read on the first forward and kept, an off answer included: re-reading
-        // them a forward would cost four environment reads and their strings on a build nobody
-        // asked to record.
-        if self.switches.is_none() {
-            self.switches = Some(Switches::from_env(model, experts, width));
-        }
-        let Some(switches) = self.switches.as_ref() else {
+        self.switches(model, experts, width);
+        let switches = self.switches.borrow();
+        let Some(switches) = switches.as_ref() else {
             return;
         };
         if switches.is_off() {
             return;
         }
-        self.forward = switches.begin(tokens, position, rows, rank0);
+        self.forward
+            .replace(switches.begin(tokens, position, rows, rank0));
     }
 
     /// Begin a forward for the **coverage** dump alone, on every rank.
@@ -257,7 +262,7 @@ impl State {
     /// dump that looks like a measurement and is not one. Coverage needs only the router's chosen
     /// ids, which every rank holds, so it opens as it does on any other path.
     pub fn begin_coverage(
-        &mut self,
+        &self,
         model: &str,
         experts: &[usize],
         width: usize,
@@ -266,22 +271,25 @@ impl State {
         rows: usize,
     ) {
         self.switches(model, experts, width);
-        let Some(switches) = self.switches.as_ref() else {
+        let switches = self.switches.borrow();
+        let Some(switches) = switches.as_ref() else {
             return;
         };
         if switches.is_off() {
             return;
         }
-        self.forward = switches.begin(tokens, position, rows, false);
+        self.forward
+            .replace(switches.begin(tokens, position, rows, false));
     }
 
     /// Whether a switch named a dump path, reading them on the first call as [State::begin] does.
     ///
     /// A path asks this to say once what it does not record, so a dump that is missing a stage is
     /// never mistaken for a dump that covered everything.
-    pub fn is_armed(&mut self, model: &str, experts: &[usize], width: usize) -> bool {
+    pub fn is_armed(&self, model: &str, experts: &[usize], width: usize) -> bool {
         self.switches(model, experts, width);
         self.switches
+            .borrow()
             .as_ref()
             .is_some_and(|switches| !switches.is_off())
     }
@@ -293,6 +301,7 @@ impl State {
     pub fn note_unrecorded(&self, what: &str) {
         if !self
             .switches
+            .borrow()
             .as_ref()
             .is_some_and(|switches| !switches.is_off())
         {
@@ -305,31 +314,38 @@ impl State {
     }
 
     /// The switches, read on the first call and kept, an off answer included.
-    fn switches(&mut self, model: &str, experts: &[usize], width: usize) {
-        if self.switches.is_none() {
-            self.switches = Some(Switches::from_env(model, experts, width));
+    fn switches(&self, model: &str, experts: &[usize], width: usize) {
+        if self.switches.borrow().is_none() {
+            self.switches
+                .replace(Some(Switches::from_env(model, experts, width)));
         }
     }
 
     /// Count one layer's chosen experts; `None` is a draft pass with no decoder layer.
-    pub fn routing(&mut self, layer: Option<usize>, selected: &[usize]) {
-        record_routing(&mut self.forward, layer, selected);
+    pub fn routing(&self, layer: Option<usize>, selected: &[usize]) {
+        record_routing(&mut self.forward.borrow_mut(), layer, selected);
     }
 
     /// Record one layer's probe rows.
     pub fn probe(
-        &mut self,
+        &self,
         layer: usize,
         routed: &[(usize, f32)],
         values: &[f32],
         experts: &[Vec<f32>],
     ) {
-        record_probe(&mut self.forward, layer, routed, values, experts);
+        record_probe(
+            &mut self.forward.borrow_mut(),
+            layer,
+            routed,
+            values,
+            experts,
+        );
     }
 
     /// Finish the forward: both dumps are written, and a failure is logged once.
-    pub fn end(&mut self) {
-        if let Some(forward) = self.forward.take() {
+    pub fn end(&self) {
+        if let Some(forward) = self.forward.replace(None) {
             forward.finish();
         }
     }
@@ -510,7 +526,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let path = directory.path().join("coverage.json");
         let mut state = State::off();
-        state.switches = Some(Switches::from_lookup(
+        state.switches = std::cell::RefCell::new(Some(Switches::from_lookup(
             |name| match name {
                 crate::numerics_coverage::ENV => Some(path.to_string_lossy().into_owned()),
                 _ => None,
@@ -518,7 +534,7 @@ mod tests {
             "glm",
             &[4, 4],
             16,
-        ));
+        )));
         state.begin("glm", &[4, 4], 16, &[3, 5], 0, 1, true);
         assert!(state.is_recording());
         state.routing(Some(1), &[2, 3]);
@@ -881,7 +897,7 @@ mod tests {
             16,
         );
         let mut state = State::off();
-        state.switches = Some(switches);
+        state.switches = std::cell::RefCell::new(Some(switches));
         // Both switches name a path and this step is one row, which is the probe's band: a path
         // whose routed body fuses the slots still opens no monitor recorder, because it has no
         // per-slot row to put in one.
