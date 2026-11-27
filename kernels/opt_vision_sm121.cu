@@ -96,7 +96,7 @@
     !defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN) && \
-    !defined(SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE)
 #error "opt_vision_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
@@ -462,8 +462,13 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_glm(
 // group's feature at (c, ky, kx) = c * 4 + ky * 2 + kx holding token 4 * group + ky * 2 + kx. The
 // released unfold above is the same idea at 3 x 3 for another family's merge; this one is 2 x 2 and
 // has no edge padding, because the merge grid divides the token grid exactly.
-#if defined(SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN)
-#define OV_DIM SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN
+// The macro is the instance list's, derived from the entry's own name: `opt_vision_merge_2x2`
+// and its `hidden` key make SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN. A guard written without
+// the `_2X2` compiles the body to nothing, and the cubin then exports no such symbol — which is
+// exactly what the first window that looked found, after the instance validator had accepted the
+// row (it checks that the entry's name appears in the source, and it does).
+#if defined(SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN
 extern "C" __global__ void __launch_bounds__(256) opt_vision_merge_2x2(
     const __nv_bfloat16 *__restrict__ x, __nv_bfloat16 *__restrict__ out, const uint32_t groups) {
     OPT_PDL_ENTRY();
