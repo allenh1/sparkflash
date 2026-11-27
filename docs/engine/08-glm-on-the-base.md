@@ -1293,6 +1293,11 @@ capture has not yet been run with it, so A.3 remains owed.
   | `opt_vision_rmsnorm_eps` | shared | the block norms at the description's epsilon |
   | `opt_vision_merge_2x2` | `(x bf16, out bf16, groups)` | the 2 x 2 spatial merge, `[groups][4·hidden]`, feature `(c, ky, kx) = c·4 + ky·2 + kx` |
 
+  `VisionTower::run` cannot be parameterised into that: it is one monolithic DeepSeek encode
+  (patchify, its own rotary, the unfold, the aligner) with `LAYERS` and the ten-tensor table
+  compiled into its flow, so a GLM encode is a driver that *calls* these entries, not a variant of
+  that function. The entries themselves are shared, which is the part S3's rename is about.
+
   The order those calls go in is the reference's ViT, which is the next session's job to write:
   patch embed, then each block's norm, qkv, q/k norm, rotary, attention, output projection, norm,
   gate/up, clamped SwiGLU, down projection and residual, then the final norm, the merge and the
