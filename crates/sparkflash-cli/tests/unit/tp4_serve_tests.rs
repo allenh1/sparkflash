@@ -434,6 +434,7 @@ fn control_frames_round_trip_on_a_loopback_socket() {
                 n_llm_w: 2,
                 best_height: 40,
                 best_width: 80,
+                line_stride: 3,
                 key: sparkflash_comm::control::Tp4DeviceImage::hex_key(&[0xab; 32]),
             }],
             keep: false,

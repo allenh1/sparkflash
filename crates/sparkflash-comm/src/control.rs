@@ -324,6 +324,14 @@ pub struct Tp4DeviceImage {
     pub best_height: u32,
     /// Canvas width in pixels.
     pub best_width: u32,
+    /// Positions one image row occupies in the span, including the row separator when the model
+    /// writes one. A span without separators (GLM's, Qwen's) has a stride equal to `n_llm_w`; the
+    /// released tower writes a newline after every row, so its stride is one wider.
+    ///
+    /// The frame carries it because it is the sender's fact - it has the span - and a receiver that
+    /// assumed one model's layout would splice another model's delimiters.
+    #[serde(default)]
+    pub line_stride: u32,
     /// The canvas's content key, hex.
     pub key: String,
 }

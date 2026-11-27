@@ -93,6 +93,7 @@ pub fn image_frames(images: &[VisionImage]) -> Vec<Tp4DeviceImage> {
                 n_llm_w: narrow(span.grid.n_llm_w),
                 best_height: narrow(span.grid.best_height),
                 best_width: narrow(span.grid.best_width),
+                line_stride: narrow(span.grid.line_stride),
                 key: Tp4DeviceImage::hex_key(&span.key),
             }
         })

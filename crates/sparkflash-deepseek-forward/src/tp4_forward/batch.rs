@@ -74,7 +74,6 @@ use sparkflash_runtime::tick::{
     decode_plan, decoder_resume, pick_lane, prefill_order, recurrent_start, reusable_shared,
     runs_decoder, save_cut, save_point, skip_end_after, tick_prefill, tick_rows, whole_chunk_fits,
 };
-use sparkflash_vision::IMAGE_TOKEN_ID;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -800,7 +799,17 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                         tokens.len()
                     ));
                 }
-                tokens[span.start..span.end()].fill(HASH_SENTINEL);
+                // The placeholder marks the positions the tower overwrites. A span whose stride
+                // is its token width is packed - no newline position - and its two delimiters are
+                // the language model's own vocabulary rows, so they keep their ids; a span with a
+                // wider stride has rows for every position, delimiters included.
+                let packed = span.grid.line_stride == span.grid.n_llm_w;
+                let (first, last) = if packed {
+                    (span.start + 1, span.end() - 1)
+                } else {
+                    (span.start, span.end())
+                };
+                tokens[first..last].fill(HASH_SENTINEL);
                 next = span.end();
             }
         }
@@ -3076,15 +3085,10 @@ fn bulk_staging<'s>(state: &'s RowsState, inputs: &SpecInputs<'_>) -> Option<&'s
 /// A chunk's token ids as the embedding upload takes them: an image span's positions are the
 /// placeholder's row (the tower rank overwrites them before the exchange).
 fn upload_ids(tokens: &[u32]) -> Vec<u8> {
+    let image_token = crate::device_link::image_token_id();
     tokens
         .iter()
-        .map(|&id| {
-            if id == HASH_SENTINEL {
-                IMAGE_TOKEN_ID
-            } else {
-                id
-            }
-        })
+        .map(|&id| if id == HASH_SENTINEL { image_token } else { id })
         .flat_map(u32::to_le_bytes)
         .collect()
 }

@@ -57,10 +57,19 @@ pub fn vision_enabled(cubins: &Path) -> bool {
         && cubins.join(VISION_CUBIN).is_file()
 }
 
+/// The image placeholder's id, from the plan's own description.
+///
+/// It is a fact of the checkpoint, not of this crate: V4.1's is 129,264 and GLM-5.3-Flash's is
+/// 154,854, and the plan reads whichever the served description names.
+#[must_use]
+pub fn image_token_id() -> u32 {
+    crate::plan::cached_values().image_token_id
+}
+
 /// The rank that runs the vision tower: the owner of the image placeholder's embedding row.
 #[must_use]
 pub fn tower_rank() -> usize {
-    sparkflash_vision::IMAGE_TOKEN_ID as usize / crate::plan::vocab_per_rank()
+    image_token_id() as usize / crate::plan::vocab_per_rank()
 }
 
 /// A structured-output constraint a request carries: the schema, and the table that turns it into

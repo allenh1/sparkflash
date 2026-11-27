@@ -70,7 +70,6 @@ use crate::device_link::{DeviceFinish, DeviceJob, DeviceLink, DeviceOutcome, Dev
 use sparkflash_api::VisionImage;
 use sparkflash_comm::control::{exit_now, watch_workers};
 use sparkflash_model::vision::{ImageGrid as Grid, ImageSpan};
-use sparkflash_vision::{Geometry, IMAGE_TOKEN_ID};
 
 /// Positions kept past `--max-model-len` for the last verify block (k drafts, the draft block and
 /// the bonus row), so a request that fills the context still has its rows.
@@ -305,34 +304,25 @@ fn unsupported(request: &EngineRequest) -> Option<&'static str> {
 }
 
 /// Why the prompt's image spans cannot be what the router built (each span in bounds, in order and
-/// apart, every span position and no other holding the placeholder, the grid the canvas makes, and
-/// a canvas of that size), if they are not.
-fn bad_spans(prompt: &[u32], images: &[VisionImage]) -> Option<String> {
+/// apart, its length the grid's, every position the tower fills holding the placeholder, and a
+/// canvas of the grid's size), if they are not.
+///
+/// The checks read the span's own layout rather than one model's geometry: a span whose stride is
+/// its token width is packed, so only the positions between its two delimiters hold the
+/// placeholder; a wider stride has a row for every position. That is the difference between GLM's
+/// span and the released tower's, and it is the span that states which one it is.
+fn bad_spans(prompt: &[u32], images: &[VisionImage], image_token: u32) -> Option<String> {
     let mut next = 0usize;
     for (index, image) in images.iter().enumerate() {
         let span = &image.span;
         let grid = span.grid;
-        let patch = Geometry::V41.patch;
+        let packed = grid.line_stride == grid.n_llm_w;
         if grid.best_height == 0
             || grid.best_width == 0
-            || grid.best_height % patch != 0
-            || grid.best_width % patch != 0
-            || {
-                let made = Geometry::V41.grid(grid.best_height, grid.best_width);
-                (
-                    made.n_llm_h,
-                    made.n_llm_w,
-                    made.best_height,
-                    made.best_width,
-                    made.n_llm_w + 1,
-                ) != (
-                    grid.n_llm_h,
-                    grid.n_llm_w,
-                    grid.best_height,
-                    grid.best_width,
-                    grid.line_stride,
-                )
-            }
+            || grid.n_llm_h == 0
+            || grid.n_llm_w == 0
+            || (!packed && grid.line_stride != grid.n_llm_w + 1)
+            || span.len() != grid.tokens()
         {
             return Some(format!("image {index}: {grid:?} is not a canvas's grid"));
         }
@@ -354,17 +344,16 @@ fn bad_spans(prompt: &[u32], images: &[VisionImage]) -> Option<String> {
         }
         if let Some(offset) = prompt[next..span.start]
             .iter()
-            .position(|&id| id == IMAGE_TOKEN_ID)
+            .position(|&id| id == image_token)
         {
             return Some(format!(
                 "position {}: the image placeholder outside an image span",
                 next + offset
             ));
         }
-        if prompt[span.start..span.end()]
-            .iter()
-            .any(|&id| id != IMAGE_TOKEN_ID)
-        {
+        let first = span.start + usize::from(packed);
+        let last = span.end() - usize::from(packed);
+        if prompt[first..last].iter().any(|&id| id != image_token) {
             return Some(format!(
                 "image {index}: a position of its span does not hold the placeholder"
             ));
@@ -373,7 +362,7 @@ fn bad_spans(prompt: &[u32], images: &[VisionImage]) -> Option<String> {
     }
     prompt[next..]
         .iter()
-        .position(|&id| id == IMAGE_TOKEN_ID)
+        .position(|&id| id == image_token)
         .map(|offset| {
             format!(
                 "position {}: the image placeholder outside an image span",
@@ -404,7 +393,11 @@ impl ApiInferenceEngine for DeviceDriver {
         if let Some(reason) = unsupported(&request) {
             return refused(reason, REFUSED_CODE);
         }
-        if let Some(reason) = bad_spans(&request.prompt_tokens, &request.vision) {
+        if let Some(reason) = bad_spans(
+            &request.prompt_tokens,
+            &request.vision,
+            crate::device_link::image_token_id(),
+        ) {
             return refused(&reason, REFUSED_CODE);
         }
         let prompt_tokens = request.prompt_tokens.len();
@@ -814,6 +807,7 @@ fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
                     n_llm_w: narrow(span.grid.n_llm_w),
                     best_height: narrow(span.grid.best_height),
                     best_width: narrow(span.grid.best_width),
+                    line_stride: narrow(span.grid.line_stride),
                     key: Tp4DeviceImage::hex_key(&span.key),
                 }
             })
@@ -846,9 +840,9 @@ fn admitted_job(
                     n_llm_w: image.n_llm_w as usize,
                     best_height: image.best_height as usize,
                     best_width: image.best_width as usize,
-                    // This admission path is the V4.1 TP=4 group; V4.1 writes a newline after
-                    // each image row, so its stride is one longer than the token width.
-                    line_stride: image.n_llm_w as usize + 1,
+                    // The sender's own span layout: a stride of zero is a frame that named none,
+                    // and `ImageGrid::stride` then reads the packed width.
+                    line_stride: image.line_stride as usize,
                 },
                 key,
             },
@@ -1451,13 +1445,23 @@ fn start_leader(
         None => default_tokenizer()?,
     };
     let tokenizer = load_tokenizer(&tokenizer_path)?;
-    let seam = Arc::new(TokenizerSeam::new(load_tokenizer(&tokenizer_path)?));
+    // The prompt codec the served checkpoint names, not this path's own: it is the checkpoint's
+    // template that renders the turns and the checkpoint's front end that plans an image. A GLM
+    // checkpoint served here used to be rendered with DeepSeek's template and have its images
+    // planned as DeepSeek canvases, because the seam was built unconditionally.
+    let checkpoint = options
+        .checkpoint
+        .as_deref()
+        .ok_or("--tp4-device requires --checkpoint DIR")?;
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
+        .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
+    let codec = crate::serve::dynamic::codec(checkpoint, &architecture, Some(&tokenizer_path))?;
     // The vocabulary table a structured-output constraint masks with: built once here from the
     // same tokenizer every rank loads, so every rank admits the same ids.
     crate::device_link::install_vocabulary(Arc::new(
         sparkflash_api::vocab::TokenBytes::from_codec(
-            seam.as_ref(),
-            seam.tokenizer().get_vocab_size(true),
+            codec.0.as_ref(),
+            tokenizer.tokenizer().get_vocab_size(true),
         ),
     ));
     let id = |name: &str| tokenizer.tokenizer().token_to_id(name);
@@ -1559,7 +1563,8 @@ fn start_leader(
             options.checkpoint.as_deref(),
         )))
         .with_max_logprobs(options.max_logprobs)
-        .with_tokenizer(seam)
+        // The checkpoint's own codec: its template, its vision front end and its tokenizer.
+        .with_tokenizer(codec.0)
         .with_api_key(options.api_key.clone())
         .with_cors(options.cors.clone())
         .with_model_aliases(crate::serve::model_aliases())
@@ -1727,18 +1732,21 @@ mod tests {
         assert_eq!(admitted_job(admit, &mut pixels), Ok((9, job)));
     }
 
-    /// A 42 x 84 canvas: one token row of two tokens, a span of 1 + 3 + 1 positions.
+    /// The released tower's placeholder id (V4.1's `image_token_id`).
+    const PLACEHOLDER: u32 = 129_264;
+
+    /// A 42 x 84 canvas of the released tower: one token row of two tokens with its newline, so
+    /// the span is 1 + (2 + 1) + 1 positions and every one of them holds the placeholder.
     fn image(start: usize) -> VisionImage {
-        let made = Geometry::V41.grid(42, 84);
         VisionImage {
             span: ImageSpan {
                 start,
                 grid: Grid {
-                    n_llm_h: made.n_llm_h,
-                    n_llm_w: made.n_llm_w,
-                    best_height: made.best_height,
-                    best_width: made.best_width,
-                    line_stride: made.n_llm_w + 1,
+                    n_llm_h: 1,
+                    n_llm_w: 2,
+                    best_height: 42,
+                    best_width: 84,
+                    line_stride: 3,
                 },
                 key: [0xa5; 32],
             },
@@ -1746,10 +1754,30 @@ mod tests {
         }
     }
 
+    /// The same canvas in a packed layout (GLM's): no newline position, so four positions, and
+    /// the two delimiters hold the model's own ids rather than the placeholder.
+    fn packed_image(start: usize, placeholder: u32) -> (VisionImage, [u32; 4]) {
+        let image = VisionImage {
+            span: ImageSpan {
+                start,
+                grid: Grid {
+                    n_llm_h: 1,
+                    n_llm_w: 2,
+                    best_height: 42,
+                    best_width: 84,
+                    line_stride: 2,
+                },
+                key: [0xa5; 32],
+            },
+            pixels: vec![7u8; 42 * 84 * 3].into(),
+        };
+        (image, [400_001, placeholder, placeholder, 400_002])
+    }
+
     #[test]
     fn an_image_admission_round_trips_its_spans_and_takes_its_canvas() {
         let mut prompt = vec![0, 5];
-        prompt.extend([IMAGE_TOKEN_ID; 5]);
+        prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
         let job = DeviceJob {
             prompt,
@@ -1762,7 +1790,7 @@ mod tests {
             images: vec![image(2)],
             constraint: None,
         };
-        assert_eq!(bad_spans(&job.prompt, &job.images), None);
+        assert_eq!(bad_spans(&job.prompt, &job.images, PLACEHOLDER), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
         let admit: Tp4DeviceAdmit = serde_json::from_slice(&wire).unwrap();
         // The tower rank: its canvas came ahead of the admission.
@@ -1782,20 +1810,66 @@ mod tests {
     #[test]
     fn spans_that_are_not_the_routers_are_refused() {
         let mut prompt = vec![0, 5];
-        prompt.extend([IMAGE_TOKEN_ID; 5]);
+        prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
-        assert!(bad_spans(&prompt, &[image(4)]).is_some(), "past the prompt");
-        assert!(bad_spans(&prompt, &[image(1)]).is_some(), "a text position");
-        assert!(bad_spans(&prompt, &[]).is_some(), "a stray placeholder");
+        assert!(
+            bad_spans(&prompt, &[image(4)], PLACEHOLDER).is_some(),
+            "past the prompt"
+        );
+        assert!(
+            bad_spans(&prompt, &[image(1)], PLACEHOLDER).is_some(),
+            "a text position"
+        );
+        assert!(
+            bad_spans(&prompt, &[], PLACEHOLDER).is_some(),
+            "a stray placeholder"
+        );
         let mut short = image(2);
         short.pixels = vec![0u8; 3].into();
-        assert!(bad_spans(&prompt, &[short]).is_some(), "the canvas size");
-        let mut two = prompt.clone();
-        two.extend([IMAGE_TOKEN_ID; 5]);
-        assert_eq!(bad_spans(&two, &[image(2), image(8)]), None);
         assert!(
-            bad_spans(&two, &[image(8), image(2)]).is_some(),
+            bad_spans(&prompt, &[short], PLACEHOLDER).is_some(),
+            "the canvas size"
+        );
+        // A grid whose span length is not the grid's own is refused before any position is read.
+        let mut straggle = image(2);
+        straggle.span.grid.n_llm_h = 2;
+        assert!(
+            bad_spans(&prompt, &[straggle], PLACEHOLDER).is_some(),
+            "a span that is not its grid's length"
+        );
+        let mut two = prompt.clone();
+        two.extend([PLACEHOLDER; 5]);
+        assert_eq!(bad_spans(&two, &[image(2), image(8)], PLACEHOLDER), None);
+        assert!(
+            bad_spans(&two, &[image(8), image(2)], PLACEHOLDER).is_some(),
             "out of order"
+        );
+    }
+
+    /// A packed span is admitted with its delimiters in place, and only its interior is read as
+    /// the placeholder: that is GLM's layout, and reading it as the released tower's would refuse
+    /// every image the model serves.
+    #[test]
+    fn a_packed_span_keeps_its_delimiters() {
+        const GLM_PLACEHOLDER: u32 = 154_854;
+        let (packed, span) = packed_image(2, GLM_PLACEHOLDER);
+        let mut prompt = vec![0, 5];
+        prompt.extend(span);
+        prompt.push(9);
+        assert_eq!(
+            bad_spans(&prompt, std::slice::from_ref(&packed), GLM_PLACEHOLDER),
+            None
+        );
+        let mut interior = prompt.clone();
+        interior[3] = 7;
+        assert!(
+            bad_spans(&interior, std::slice::from_ref(&packed), GLM_PLACEHOLDER).is_some(),
+            "an interior position that is not the placeholder"
+        );
+        // The released layout is not this span, and this one is not the released tower's.
+        assert!(
+            bad_spans(&prompt, &[image(2)], GLM_PLACEHOLDER).is_some(),
+            "a packed span is not the released tower's"
         );
     }
     /// The reference tokenizer the device path uses in production.

@@ -33,12 +33,15 @@
 //! * a run of `tool` messages merged into one `<|observation|>` turn;
 //! * the generation prompt `<|assistant|><think>`.
 //!
-//! The vision placeholders are not rendered: this arm does not load the vision tower, so an image
-//! part is refused rather than encoded as tokens the model cannot see. The template's tool-result
-//! reordering (matching a response's id to its call) is not reproduced; tool messages keep the
-//! caller's order, which is the order the protocol returns them in. A tool signature's and a tool
-//! call's argument keys serialize in sorted order (the parsed body's map), where the template writes
-//! the caller's insertion order; the XML carries the same JSON either way.
+//! An image part renders as the template's own span opener - `<|begin_of_image|><|image|><|end_of_image|>`
+//! - so the prompt carries one placeholder per part and [crate::glm_vision] expands it to the
+//! tower's rows. A video or audio part is refused by name: the front end has no video processor
+//! (frame extraction at the checkpoint's rate) or audio tower, and a span with no canvas behind it
+//! would answer the request from its text alone. The template's tool-result reordering (matching a
+//! response's id to its call) is not reproduced; tool messages keep the caller's order, which is
+//! the order the protocol returns them in. A tool signature's and a tool call's argument keys
+//! serialize in sorted order (the parsed body's map), where the template writes the caller's
+//! insertion order; the XML carries the same JSON either way.
 
 use std::path::Path;
 
@@ -62,6 +65,12 @@ pub const OBSERVATION: &str = "<|observation|>";
 pub const THINK_OPEN: &str = "<think>";
 /// The reasoning block's closing delimiter.
 pub const THINK_CLOSE: &str = "</think>";
+/// The image span's opener (`image_start_token_id`).
+pub const IMAGE_START: &str = "<|begin_of_image|>";
+/// The image placeholder and every position inside a span (`image_token_id`).
+pub const IMAGE: &str = "<|image|>";
+/// The image span's closer (`image_end_token_id`).
+pub const IMAGE_END: &str = "<|end_of_image|>";
 
 /// A GLM-5.3-Flash prompt codec over a HuggingFace tokenizer.
 pub struct GlmCodec {
@@ -73,6 +82,8 @@ pub struct GlmCodec {
     assistant: u32,
     observation: u32,
     endoftext: u32,
+    /// The image front end, when the checkpoint carries a tower.
+    vision: Option<crate::glm_vision::GlmVisionCodec>,
 }
 
 impl std::fmt::Debug for GlmCodec {
@@ -87,6 +98,7 @@ impl std::fmt::Debug for GlmCodec {
             .field("assistant", &self.assistant)
             .field("observation", &self.observation)
             .field("endoftext", &self.endoftext)
+            .field("vision", &self.vision.is_some())
             .finish()
     }
 }
@@ -142,6 +154,25 @@ impl GlmCodec {
                 architecture.tokens.eos_token_ids
             ));
         }
+        // A checkpoint that carries a tower names its three image ids; the tokenizer must spell
+        // them at those ids, or a rendered span would decode to a position the model does not read
+        // as an image. A checkpoint with no tower renders no span and needs none of them.
+        let vision = crate::glm_vision::GlmVisionCodec::from_architecture(architecture)?;
+        if let Some(vision) = vision {
+            let tokens = vision.tokens();
+            for (spelling, declared) in [
+                (IMAGE_START, tokens.start),
+                (IMAGE, tokens.image),
+                (IMAGE_END, tokens.end),
+            ] {
+                let spelled = special(spelling)?;
+                if spelled != declared {
+                    return Err(format!(
+                        "the tokenizer's {spelling} is {spelled}, but the checkpoint configuration names {declared}"
+                    ));
+                }
+            }
+        }
         Ok(Self {
             gmask: special(GMASK)?,
             sop: special(SOP)?,
@@ -151,6 +182,7 @@ impl GlmCodec {
             observation: special(OBSERVATION)?,
             endoftext,
             tokenizer,
+            vision,
         })
     }
 
@@ -341,12 +373,31 @@ impl GlmCodec {
                                 text.push_str(part);
                             }
                         }
-                        Some(
-                            "image" | "image_url" | "video" | "video_url" | "audio" | "audio_url"
-                            | "input_audio",
-                        ) => {
+                        Some("image" | "image_url") => {
+                            // The template's `emit_image`: one placeholder, which
+                            // [crate::glm_vision] expands to the tower's span. A checkpoint with
+                            // no tower refuses the part rather than dropping it.
+                            if self.vision.is_none() {
+                                return Err(PromptError::invalid(
+                                    "this checkpoint carries no vision tower, so an image part has no tokens to become",
+                                    Some("messages"),
+                                    Some("invalid_request_error"),
+                                ));
+                            }
+                            text.push_str(IMAGE_START);
+                            text.push_str(IMAGE);
+                            text.push_str(IMAGE_END);
+                        }
+                        Some("video" | "video_url") => {
                             return Err(PromptError::invalid(
-                                "this arm serves text only: the vision and audio towers are not loaded",
+                                "video is refused by name: this front end has no video processor, so the frames a span would carry cannot be made; send still images",
+                                Some("messages"),
+                                Some("invalid_request_error"),
+                            ));
+                        }
+                        Some("audio" | "audio_url" | "input_audio") => {
+                            return Err(PromptError::invalid(
+                                "audio is refused by name: this checkpoint has no audio tower",
                                 Some("messages"),
                                 Some("invalid_request_error"),
                             ));
@@ -495,6 +546,14 @@ impl PromptCodec for GlmCodec {
         self.tokenizer.id_to_token(id)
     }
 
+    /// The image front end the checkpoint's own description names: the processor's plan and canvas
+    /// and the model's span, or None for a checkpoint with no tower.
+    fn vision_codec(&self) -> Option<std::sync::Arc<dyn sparkflash_model::vision::VisionCodec>> {
+        self.vision.map(|vision| {
+            std::sync::Arc::new(vision) as std::sync::Arc<dyn sparkflash_model::vision::VisionCodec>
+        })
+    }
+
     /// The template writes a turn without reasoning as `<think></think>`, so a turn that must
     /// not reason closes the block the generation prompt opened: the next turn's rendering of
     /// this one then extends the prompt, and a kept lane continues it.
@@ -539,6 +598,9 @@ mod tests {
             (USER, 154_813),
             (ASSISTANT, 154_814),
             (OBSERVATION, 154_815),
+            (IMAGE_START, 154_830),
+            (IMAGE_END, 154_831),
+            (IMAGE, 154_854),
         ] {
             vocab.insert(token.to_owned(), json!(id));
         }
@@ -553,6 +615,9 @@ mod tests {
             (USER, 154_813),
             (ASSISTANT, 154_814),
             (OBSERVATION, 154_815),
+            (IMAGE_START, 154_830),
+            (IMAGE_END, 154_831),
+            (IMAGE, 154_854),
         ] {
             added.push(json!({
                 "id": id,
@@ -758,18 +823,53 @@ mod tests {
         );
     }
 
+    /// The template's `emit_image`: one span opener per part, which the front end expands to the
+    /// tower's rows. The text around it keeps its place.
     #[test]
-    fn an_image_part_is_refused_rather_than_rendered_unseen() {
+    fn an_image_part_renders_the_models_span_opener() {
         let codec = codec();
         let request = json!({"messages": [{
             "role": "user",
             "content": [
                 {"type": "text", "text": "hello"},
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "there"},
             ],
         }]});
-        let error = codec.render(&request).expect_err("vision is not loaded");
-        assert!(error.message().contains("text only"), "{}", error.message());
+        let text = codec.render(&request).expect("the image part renders");
+        assert!(
+            text.contains("<|user|>hello<|begin_of_image|><|image|><|end_of_image|>there"),
+            "{text}"
+        );
+        let ids = codec.encode_chat(&request).expect("the span tokenizes");
+        let start = ids.iter().position(|&id| id == 154_830).expect("a span");
+        assert_eq!(&ids[start..start + 3], &[154_830, 154_854, 154_831]);
+        let vision = codec
+            .vision_codec()
+            .expect("the released tower names its ids");
+        assert_eq!(vision.image_token_id(), 154_854);
+    }
+
+    /// A video or audio part is refused by name: neither has a front end behind it, so dropping
+    /// the part would answer the request from its text alone.
+    #[test]
+    fn a_video_or_audio_part_is_refused_by_name() {
+        let codec = codec();
+        for (kind, named) in [
+            ("video_url", "no video processor"),
+            ("input_audio", "no audio tower"),
+        ] {
+            let request = json!({"messages": [{
+                "role": "user",
+                "content": [{"type": kind, kind: {"url": "data:,"}}],
+            }]});
+            let error = codec.render(&request).expect_err("no front end behind it");
+            assert!(
+                error.message().contains(named),
+                "{kind}: {}",
+                error.message()
+            );
+        }
     }
 
     #[test]

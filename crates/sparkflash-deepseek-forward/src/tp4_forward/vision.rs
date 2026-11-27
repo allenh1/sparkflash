@@ -115,6 +115,22 @@ impl Tower {
         }
     }
 
+    /// The rows one encoded image occupies at most: the widest span this tower's plan admits.
+    ///
+    /// The released tower owns a row for every position of a span, so its maximum is the
+    /// description's `vision_max_n_token`. A GLM span's positions are its patch rows plus two
+    /// delimiters the language model owns, so its slot is `max_image_tokens` patch rows - four a
+    /// merge cell - and not the span's length.
+    fn slot_rows(&self) -> usize {
+        match self {
+            Self::Deepseek(_) => Geometry::V41.max_tokens,
+            Self::Glm(_) => {
+                sparkflash_vision::plan::glm::MAX_TOKENS
+                    / (sparkflash_kernels::glm_tower::MERGE * sparkflash_kernels::glm_tower::MERGE)
+            }
+        }
+    }
+
     /// The weights this tower holds, for the boot line.
     fn device_bytes(&self) -> usize {
         match self {
@@ -126,9 +142,6 @@ impl Tower {
 use sparkflash_model::vision::SpanRow;
 use sparkflash_vision::Geometry;
 use std::collections::HashMap;
-
-/// The rows one encoded image holds at most: a span is at most `vision_max_n_token` positions.
-const SLOT_ROWS: usize = Geometry::V41.max_tokens;
 
 /// The vision path's device state.
 pub(super) struct VisionState {
@@ -239,7 +252,7 @@ impl DeviceLayer<'_> {
             };
             let canvas = vec![sparkflash_vision::prep::PAD; height * width * 3];
             let mut total = 0usize;
-            let out = cuda.alloc(SLOT_ROWS * tower.row_width() * 2, &mut total)?;
+            let out = cuda.alloc(tower.slot_rows() * tower.row_width() * 2, &mut total)?;
             let warmed = tower.encode(cuda, &canvas, height, width, 10.0, out);
             cuda.synchronize()?;
             cuda.free_buffers(&[&out]);
@@ -300,11 +313,6 @@ impl DeviceLayer<'_> {
         };
         let vision = &mut **vision;
         vision.current = None;
-        // GLM's span rows differ from the released tower's: a delimiter position is the language
-        // model's own embedding (its vocabulary has the image tokens), so the splice skips those and
-        // writes only the tower's patch rows. The released tower owns learned rows for all four
-        // kinds. `glm_span` is what the loop below branches on.
-        let glm_span = matches!(vision.tower.as_ref(), Some(Tower::Glm(_)));
         let end = p + n;
         let touched: Vec<usize> = (0..images.len())
             .filter(|&index| {
@@ -341,8 +349,10 @@ impl DeviceLayer<'_> {
                                 Some(slot) => slot,
                                 None => {
                                     let mut total = 0usize;
-                                    let slot =
-                                        cuda.alloc(SLOT_ROWS * tower.row_width() * 2, &mut total)?;
+                                    let slot = cuda.alloc(
+                                        tower.slot_rows() * tower.row_width() * 2,
+                                        &mut total,
+                                    )?;
                                     vision.slots.push(slot);
                                     slot
                                 }
@@ -369,10 +379,12 @@ impl DeviceLayer<'_> {
                 }
                 None => None,
             };
+            // A span whose stride is its token width is packed: its delimiters already hold the
+            // language model's own embeddings, so the splice writes only the tower's rows. A span
+            // with a wider stride carries a row for every position, delimiters included.
+            let packed = span.grid.line_stride == span.grid.n_llm_w;
             for pos in span.start.max(p)..span.end().min(end) {
-                // A GLM delimiter position already holds the language model's embedding: it is not a
-                // row this tower owns, so the routing kernel is not asked for it either.
-                if glm_span && !matches!(span.row(pos), SpanRow::Image(_)) {
+                if packed && !matches!(span.row(pos), SpanRow::Image(_)) {
                     continue;
                 }
                 offsets.push((pos - p) as u32);
@@ -474,17 +486,16 @@ impl DeviceLayer<'_> {
         let Some(count) = vision.current else {
             return Ok(());
         };
-        // The routing kernel rewrites a chunk's span rows through the released tower's own router
-        // biases (bias_vl). GLM's spans are its language model's embeddings plus the tower's patch
-        // rows, with no such router, so it launches nothing here — asking for a bias_vl would refuse
-        // a layer that never had one.
-        if matches!(vision.tower.as_ref(), Some(Tower::Glm(_))) {
+        // The routing kernel rewrites a chunk's span rows through the router bias a tower carries
+        // for image tokens (bias_vl). A checkpoint with no such tensor - GLM-5.3-Flash's gate has
+        // only its own correction bias - routes its span rows with the ordinary router, so there is
+        // nothing to re-route and nothing to ask a layer for.
+        let Some(biases) = self.router_vl.as_ref() else {
             return Ok(());
-        }
-        let bias_vl = self
-            .router_vl
-            .as_ref()
-            .and_then(|biases| biases.get(layer).copied())
+        };
+        let bias_vl = biases
+            .get(layer)
+            .copied()
             .filter(|bias| bias.0 != 0)
             .ok_or_else(|| format!("vision route: layer {layer} has no bias_vl"))?;
         self.cuda.launch(
