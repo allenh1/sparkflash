@@ -223,6 +223,19 @@ impl State {
             .is_some_and(numerics_forward_enabled)
     }
 
+    /// Whether this forward opened a **monitor** recorder, so the path pays the probe's read-backs.
+    ///
+    /// Coverage alone is the common case and costs no read-back beyond the router's ids; the probe
+    /// additionally copies the layer's combined row and each routed slot's row, which is worth one
+    /// `Option` check a layer to avoid on a build serving normally.
+    #[must_use]
+    pub fn is_probing(&self) -> bool {
+        self.forward
+            .borrow()
+            .as_ref()
+            .is_some_and(Forward::monitors_enabled)
+    }
+
     /// Begin a forward: the switches are read on the first call and kept for the process.
     ///
     /// `experts` is the description's per-layer routed-expert count and `width` its hidden width;

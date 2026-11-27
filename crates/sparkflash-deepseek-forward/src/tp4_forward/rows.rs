@@ -1527,8 +1527,24 @@ impl DeviceLayer<'_> {
         let model = crate::plan::description().identity();
         let experts = &self.numerics_experts;
         let width = self.dim;
-        self.numerics
-            .begin_coverage(model, experts, width, tokens, position, n);
+        // A stated stack materialises each routed slot's row before its combine (`state.expert_out`),
+        // so it can open the monitor recorder too; the part walk's fused body cannot, and opening one
+        // there would write a document with no layers in it. `begin` also applies the one-probe rule
+        // (rank 0, a few-row band), so a prefill still opens coverage alone.
+        if crate::plan::stated_stack() {
+            self.numerics.begin(
+                model,
+                experts,
+                width,
+                tokens,
+                position,
+                n,
+                self.tp_rank == 0,
+            );
+        } else {
+            self.numerics
+                .begin_coverage(model, experts, width, tokens, position, n);
+        }
     }
 
     /// Write this step's dump, if it had one. A write that fails is logged once and serving goes
@@ -5474,6 +5490,78 @@ impl DeviceLayer<'_> {
             .map(|word| u32::from_le_bytes(*word) as usize)
             .collect();
         self.numerics.routing(Some(layer), &selected);
+    }
+
+    /// Record one layer's monitor probe: the router's routed ids and weights, the layer's combined
+    /// row, and each routed slot's row as its down projection wrote it.
+    ///
+    /// The probe is the first eligible decode step of the run (the recorder enforces that), one row,
+    /// on rank 0: four small read-backs a layer, and only when a monitor switch named a path. The
+    /// rows are the ones the stated FFN has just written — `expert_out` per slot before the combine,
+    /// and the combined row the combine left in the block's output — so nothing is recomputed. The
+    /// monitor format compares an expert as its body, the row divided by its combine weight, so each
+    /// slot's row is scaled here and the recorder divides it back out.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_probe_rows(
+        &self,
+        layer: usize,
+        ids: u64,
+        weights: u64,
+        experts: u64,
+        values: u64,
+        top_k: usize,
+        dim: usize,
+    ) {
+        use sparkflash_model::numerics_recorder as numerics;
+        if !self.numerics.is_probing() {
+            return;
+        }
+        let mut id_bytes = vec![0u8; top_k * 4];
+        let mut weight_bytes = vec![0u8; top_k * 4];
+        let mut expert_bytes = vec![0u8; top_k * dim * 4];
+        let mut value_bytes = vec![0u8; dim * 2];
+        for (bytes, at, what) in [
+            (&mut id_bytes, ids, "router ids"),
+            (&mut weight_bytes, weights, "router weights"),
+            (&mut expert_bytes, experts, "expert rows"),
+            (&mut value_bytes, values, "layer row"),
+        ] {
+            if let Err(error) = self.cuda.copy_dtoh(bytes, &Deviceptr(at)) {
+                numerics::warn_monitor_read_back(&format!("{what}, layer {layer}: {error}"));
+                return;
+            }
+        }
+        let selected: Vec<usize> = id_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word) as usize)
+            .collect();
+        let routed_weights = numerics::floats(&weight_bytes);
+        let bodies = numerics::floats(&expert_bytes);
+        let row: Vec<f32> = value_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|word| {
+                sparkflash_weights::quant::bf16_to_f32(u16::from_le_bytes([word[0], word[1]]))
+            })
+            .collect();
+        let routed: Vec<(usize, f32)> = selected
+            .iter()
+            .copied()
+            .zip(routed_weights.iter().copied())
+            .collect();
+        let experts: Vec<Vec<f32>> = (0..top_k)
+            .map(|slot| {
+                let weight = routed_weights.get(slot).copied().unwrap_or(0.0);
+                bodies[slot * dim..(slot + 1) * dim]
+                    .iter()
+                    .map(|value| value * weight)
+                    .collect()
+            })
+            .collect();
+        self.numerics.probe(layer, &routed, &row, &experts);
     }
 
     /// (world, rank) when the run's reduce handle carries the one-shot exchange: the argmax and

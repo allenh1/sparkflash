@@ -1606,6 +1606,20 @@ impl DeviceLayer<'_> {
                     )
                     .map_err(what)?;
                 }
+                // The monitor probe: one row, read once the layer's combine has written it. The
+                // recorder's own checks make this a no-op outside the probe step and off rank 0, and
+                // the numbers are the ones just computed rather than a second pass over the experts.
+                if n == 1 && !draft {
+                    self.record_probe_rows(
+                        layer,
+                        state.router.indices.0,
+                        state.router.weights.0,
+                        state.expert_out.0,
+                        b.attn_out,
+                        top_k,
+                        dim,
+                    );
+                }
                 Ok(())
             }
         }
