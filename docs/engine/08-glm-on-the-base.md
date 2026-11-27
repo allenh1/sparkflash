@@ -1338,6 +1338,14 @@ capture has not yet been run with it, so A.3 remains owed.
   compiled into its flow, so a GLM encode is a driver that *calls* these entries, not a variant of
   that function. The entries themselves are shared, which is the part S3's rename is about.
 
+  **The patch row is padded to the GEMM's K step (2026-11-27).** 3 x 2 x 14 x 14 = 1,176 features a
+  token, and 1,176 is not a multiple of 32: the shared `opt_vision_gemm` walks K in whole
+  32-value steps and the tower's own guard refuses a width that is not one. So
+  `opt_vision_patchify_glm` now writes a token's row at 1,184 (its features rounded up, the tail
+  zeroed) and its thread map covers the padded row, exactly as the released tower's patchify
+  writes at a stride that is not its feature count. Without that, the patch embed's GEMM could not
+  be launched at all — the defect is the kind that only shows up at the first launch.
+
   **The merger's bodies exist now (2026-11-27).** Two, not one: `opt_vision_layernorm_gelu` and
   `kernels/opt_vision_sm121.cu` and on the instance list (`glm_vision_sm121`, one instance at
   4,096), in the image's symbol list and in the merger's catalogue row. It is one warp a row: the

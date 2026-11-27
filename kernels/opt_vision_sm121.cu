@@ -410,6 +410,11 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
 #define OV_P2 (OV_PATCH * OV_PATCH)
 #define OV_FRAME (OV_CH * OV_P2)
 #define OV_KP (OV_TF * OV_FRAME)
+// The gemm that consumes a token's features walks K in whole 32-value steps and refuses a width
+// that is not one, so the patch row is written at its features rounded up to that step (1,176 to
+// 1,184 at patch 14) and the padding is zero. The released tower's patchify does the same, which is
+// why its stride is not its feature count.
+#define OV_KPAD ((OV_KP + 31u) & ~31u)
 __device__ __forceinline__ float ov_glm_normalise(uint32_t v, uint32_t c) {
     // OPENAI_CLIP_MEAN / OPENAI_CLIP_STD, per channel, as the processor carries them.
     const float mean[OV_CH] = {0.48145466f, 0.4578275f, 0.40821073f};
@@ -420,26 +425,30 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_glm(
     const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
     const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
     OPT_PDL_ENTRY();
+    // Threads cover the padded row, so a token's stride is OV_KPAD and the tail a launched feature
+    // count leaves is zero rather than another token's data.
     const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
-    const uint64_t token = t / OV_KP;
-    const uint32_t f = (uint32_t)(t % OV_KP);
+    const uint64_t token = t / OV_KPAD;
+    const uint32_t f = (uint32_t)(t % OV_KPAD);
     if (token >= patches) return;
-    const uint32_t px = f % OV_PATCH;
-    const uint32_t py = (f / OV_PATCH) % OV_PATCH;
-    const uint32_t frame = (f / OV_P2) % OV_TF;
-    const uint32_t channel = f / OV_FRAME;
-    (void)frame;  // one image frame fills both temporal slots
-    const uint32_t block = (uint32_t)(token / 4u);
-    const uint32_t inner = (uint32_t)(token % 4u);
-    const uint32_t patch_h = (block / cells_w) * 2u + (inner >> 1);
-    const uint32_t patch_w = (block % cells_w) * 2u + (inner & 1u);
-    const uint32_t row = patch_h * OV_PATCH + py;
-    const uint32_t col = patch_w * OV_PATCH + px;
     float value = 0.0f;
-    if (row < height && col < width) {
-        value = ov_glm_normalise(canvas[((uint64_t)row * width + col) * OV_CH + channel], channel);
+    if (f < OV_KP) {
+        const uint32_t px = f % OV_PATCH;
+        const uint32_t py = (f / OV_PATCH) % OV_PATCH;
+        // One image frame fills both temporal slots, so the frame index changes nothing here.
+        const uint32_t channel = f / OV_FRAME;
+        const uint32_t block = (uint32_t)(token / 4u);
+        const uint32_t inner = (uint32_t)(token % 4u);
+        const uint32_t patch_h = (block / cells_w) * 2u + (inner >> 1);
+        const uint32_t patch_w = (block % cells_w) * 2u + (inner & 1u);
+        const uint32_t row = patch_h * OV_PATCH + py;
+        const uint32_t col = patch_w * OV_PATCH + px;
+        if (row < height && col < width) {
+            value = ov_glm_normalise(
+                canvas[((uint64_t)row * width + col) * OV_CH + channel], channel);
+        }
     }
-    out[token * OV_KP + f] = __float2bfloat16_rn(value);
+    out[token * OV_KPAD + f] = __float2bfloat16_rn(value);
 }
 #undef OV_PATCH
 #undef OV_CH
