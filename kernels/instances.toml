@@ -11294,3 +11294,18 @@ experts = 288
 top_k = 8
 catalogue = "deepseek-rows-gemm"
 catalogue_dims = ["hidden"]
+
+# The one csa2 entry the misc cubin carries (its source includes compressed_append_sm121.cu,
+# whose guard reads the latent width): the same twin rule as the rows entries above.
+[[instance]]
+source = "opt_misc_sm121.cu"
+entry = "opt_rows_group_append"
+cubin = "opt_misc_glm_sm121"
+family = "csa2"
+format = "f32"
+catalogue = "deepseek-csa2"
+hidden = 4096
+head_dim = 512
+ratio = 1
+positions = 2097152
+
