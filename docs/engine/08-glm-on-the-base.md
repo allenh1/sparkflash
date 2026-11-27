@@ -1,6 +1,9 @@
 # Milestone 4: GLM runs on the base, and its crate is deleted
 
-Status: in progress, 2026-11-26 (`c0793f36`); see *Progress* below. It details milestone 4 of
+Status: **C landed; four rows open**, 2026-11-27 (`0e379b97`); see *Progress* below. The released
+GLM-5.3-Flash serves from the base at four ranks and is measured (*Progress*, "real checkpoint").
+Still open: I1's tower encode and splice, S3's kernel renames, S4's recorder call site, and the end
+battery — each with its exact next step recorded in section 4. It details milestone 4 of
 [05-runtime-models.md](05-runtime-models.md) (section 5.2, "Then the models move"). After
 [milestone 3](07-base-ranks-formats-seam.md) the base runs at one, two and four ranks, takes FP8
 tiles, BF16, NVFP4 and row-scaled MXFP8, and runs a foreign part through the seam, all proved on
