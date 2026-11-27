@@ -1162,6 +1162,28 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The whole width-bound surface, at GLM's geometry (2026-11-27).** The rows family was the
+  first piece; the rule it taught is general, because *every* family whose bodies index a row with
+  a compiled-in width is bound to 5,120 the same way. The instance list now carries **194 twins**
+  — the rows entries, the certified head and its reduce, the seams, router, routed, select,
+  drafter, mla, csa2 and misc bodies — at hidden 4,096, 288 experts, top-k 8 and a 2,048-wide
+  expert intermediate (512 a rank), spread over **32 twin cubins**. All 32 compile on a node with
+  no failures: 63 + 41 + 29 + 28 + 21 + 19 + 15 + 11 + 9 + 7 + 6 + 6 + 4 + 4 + 4 + 4 + 3 + 3 + 3 +
+  2 + 2 + 2 + 2 + 2 + 2 + 2 + 2 + 1 + 1 + 1 symbols. The instance list validates at 990 instances
+  in 156 compile groups, and the default build still passes.
+
+  The naming rule had to be fixed to match the files: a twin inserts its `_glm` **before**
+  `_sm121` (`opt_rows_sm121` → `opt_rows_glm_sm121`), because that is how the cubins are named;
+  the first version appended it and pointed every loader at a file that would not exist. That is
+  now held by `the_twin_keeps_sm121_last`.
+
+  The generator taught a second lesson worth more than the rows: it must emit **every** key of the
+  row it copies. A first pass enumerated the keys it expected and silently dropped `hc`, `taps`,
+  `latent`, `window` and `markov_rank` from the drafter's rows, which the instance checker caught
+  with "hc is a positive integer". A second pass emitted Python's `False` where TOML wants
+  `false`. Both are the kind of mistake a checker exists for, and both cost a minute rather than a
+  window.
+
   **Wiring: one place decides which build of the family an epoch loads (2026-11-27).** The rule
   lives in `sparkflash_kernels::rows_family`: the epoch installs its width once at boot
   (`install(config.dim)`), and every loader resolves through it — the shared driver's
