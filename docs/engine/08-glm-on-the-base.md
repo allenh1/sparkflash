@@ -1162,6 +1162,27 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The frame cap was the whole of that refusal; the next one is the tower's bind
+  (2026-11-27).** With the 16 MiB cap the four ranks bound the arena — `75761 tensors … 76.595 GiB,
+  14 groups, mode device, direct_io=true`, upload 9,561 ms, `hash 0xe826b2767bce1b39` — and entered
+  the forward. What stopped them is the piece of I1 that is still missing, and it names itself:
+
+  ```
+  vision.patch_embed.proj.weight: BF16 [1024, 3, 2, 14, 14], expected BF16 [1024, 588]
+  ```
+
+  The checkpoint stores the 3-D convolution's kernel, [out, in, temporal, patch, patch]; the bind
+  expects [out, 3 * 14 * 14] because it is **DeepSeek's tower driver** (`VisionTower::load_with_patch`,
+  `kernels/src/vision_tower.rs`): its placement table fixes `patch_features(patch) = 3 * patch *
+  patch` and its ten-tensor block layout, the 3 x 3 aligner and the `opt_vision_*` entry names.
+  GLM's tower is [out, 3 * 2 * 14 * 14], a 2 x 2 merge and a merger MLP. So C is blocked on the
+  host driver, exactly as the I1 section says: the kernels, the image and the catalogue rows are
+  all in place, and the driver that places and launches them for GLM is not.
+
+  A text-only serve still has to bind the tower's tensors, so there is no way past this without
+  the driver (or a bind-only path that refuses image requests by name until it lands). That is
+  the next piece of work, and it is the last one between here and a speed table.
+
   **The released checkpoint bound its weights and reached the forward (2026-11-27).** With the
   seam fix in, the four ranks loaded the converted arena — `75761 tensors … 82243547128 bytes
   stored -> … uploaded (76.595 GiB)` — and opened the model. The next refusal is the transport's
