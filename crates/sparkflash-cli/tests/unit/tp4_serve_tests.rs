@@ -18,6 +18,29 @@ fn the_qwen_pack_may_take_the_group_flags() {
     assert!(options.tp4.is_some());
 }
 
+/// A family served by the base engine is selected by its checkpoint, so nothing names it: the
+/// card must take its identity from the checkpoint's own `config.json`, or it answers as the
+/// default arm while serving another family's weights (and a client asking for that family gets a
+/// 404). This is the defect the first bench of the released GLM found.
+#[test]
+fn a_checkpoints_family_names_the_card_it_serves() {
+    const GLM: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
+    let directory = tempfile::tempdir().expect("a temporary checkpoint");
+    std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
+    let descriptor = served_descriptor(None, Some(directory.path()));
+    assert_eq!(
+        descriptor.id,
+        sparkflash_model::descriptor::GLM53_FLASH_ID
+    );
+    assert_eq!(
+        descriptor.context_tokens,
+        sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS
+    );
+    // An operator's own id still wins over the checkpoint's family.
+    let named = served_descriptor(Some("example/finetune"), Some(directory.path()));
+    assert_eq!(named.id, "example/finetune");
+}
+
 #[test]
 fn a_model_without_a_pack_takes_the_group_flags_to_the_dynamic_route() {
     // The dynamic route resolves the checkpoint first: it serves the group on the shared dense

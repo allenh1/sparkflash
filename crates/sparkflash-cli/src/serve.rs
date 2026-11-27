@@ -5798,9 +5798,32 @@ fn reference_descriptor(model: Option<&str>) -> sparkflash_model::ModelDescripto
             sparkflash_model::find_model(requested).map_or(requested, |known| known.id.as_str());
         if served != descriptor.id {
             descriptor.id = served.to_owned();
+            // The card's other widths come with the identity: a family's context is its own, and
+            // reporting the default arm's for another family's weights is the same mistake as
+            // reporting its id. A family this build has no card for keeps the default's, which is
+            // what a fine-tune of the default arm expects.
+            if let Some(known) = sparkflash_model::find_model(served) {
+                descriptor.context_tokens = known.context_tokens;
+                descriptor.max_output_tokens = known.max_output_tokens;
+            }
         }
     }
     descriptor
+}
+
+/// The descriptor for a serve: the operator's `--model` when given, else the family the
+/// checkpoint's own `config.json` names.
+///
+/// A family served by the base engine is selected by its checkpoint, and that path clears
+/// `--model` (there is no pack to select), so nothing would otherwise name the weights: the card
+/// answered as the default arm while serving GLM's checkpoint, and a client asking for GLM got a
+/// 404. The checkpoint's own configuration is the authority, which is the same detection
+/// `Pack::detect` uses to route a serve.
+fn served_descriptor(model: Option<&str>, checkpoint: Option<&std::path::Path>) -> sparkflash_model::ModelDescriptor {
+    let detected = checkpoint
+        .and_then(pack::Pack::detect)
+        .map(|family| family.model_id().to_owned());
+    reference_descriptor(model.or(detected.as_deref()))
 }
 
 /// Loads the tokenizer seam, builds the app state and serves the router until stopped.
@@ -5831,7 +5854,7 @@ fn serve_with_engine(
             return ExitCode::from(EXIT_REFUSED);
         }
     };
-    let descriptor = reference_descriptor(options.model.as_deref());
+    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
     // The reference engine and the M1 fake session run on the host; only the M2 session with a
     // cubin launches kernels.
     let arch = match (options.engine, options.device_cubin.is_some()) {
