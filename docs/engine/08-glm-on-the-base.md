@@ -1162,6 +1162,17 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **Wiring: one place decides which build of the family an epoch loads (2026-11-27).** The rule
+  lives in `sparkflash_kernels::rows_family`: the epoch installs its width once at boot
+  (`install(config.dim)`), and every loader resolves through it — the shared driver's
+  `cubin_path` tries the installed width's stem first and keeps the plain name as the fallback for
+  cubins that are not part of the family, and the forward's own lookups (`opt_rows`, `opt_misc`,
+  `opt_mma`, `opt_gemv` in the rows loop, the bulk path, the tail, the RDMA exchange and the
+  draft) go through the same helper. The boot guard now admits the two widths that have builds —
+  the released 5,120 and the twin 4,096 — and refuses anything else by name, with both numbers in
+  the sentence. A plan of a width with no build can no longer reach a cubin of another width by any
+  path.
+
   **The rows family now exists at GLM's geometry (2026-11-27).** 121 instance rows — the 120
   served entries plus the misc cubin's one `csa2` entry its source includes — carry GLM's numbers
   (hidden 4,096, routed-expert intermediate 2,048 a rank, 288 experts, top-k 8) instead of the
