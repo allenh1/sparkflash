@@ -113,8 +113,10 @@ pub fn released_values() -> Result<ModelConfig, ConfigError> {
 /// No plan is installed (outside tests).
 #[must_use]
 pub fn cached_values() -> &'static ModelConfig {
+    // `install` published this description's geometry once. Publishing it again on a read would
+    // clear what open set after it - the stated drafter's block - so a read from a chunk's upload
+    // made every later draft block zero deep.
     if let Some(description) = installed() {
-        publish_geometry(&description.values);
         return &description.values;
     }
     #[cfg(any(test, feature = "test-support"))]
