@@ -1683,6 +1683,34 @@ capture has not yet been run with it, so A.3 remains owed.
 * **S3. Kernels.** Each GLM-only source either supplies the surviving shared body, renamed by
   operation and on the instance list, or is deleted. Inkling's `glm_prefill_bf16_wide` follows
   the renamed body, and the `qwen4-exp` tests of GLM kernels move with them.
+  **What the catalogue says GLM's bodies answer (2026-11-27, `4c462e4c`).** Three of GLM's shape
+  rules claimed shapes no GLM body is launched at. A *family-free* synthetic request has no family
+  for the resolver's GLM guard to refuse, so the shape rule itself is what has to name what the
+  release serves, and it did not:
+
+  * `(Part::LayerNorm, Image::GlmDecode)` was `ANY`, so a 2,560-wide LayerNorm resolved
+    `q4e_layer_norm` — the body takes its width as a launch word, but the only LayerNorm this
+    release builds is GLM's 4,096-wide one.
+  * `(Part::Activation, Image::GlmMoe | Image::GlmDecode)` was `hidden_multiple(128)`, so a Qwen
+    2,560-wide FP8 MoE SwiGLU resolved `glm_moe_swiglu_q8` ahead of the Qwen body that computes
+    it. The bodies again take their width at run time; only GLM's 4,096-hidden stack names them.
+  * `KDA_SCAN_HEAD_PAIRS` was the GDN scan's three templates, so a 64/64 KDA request resolved
+    `q4p_kda_scan_64_64`. The image exports it, but every KDA arm in the tree states a 128-wide
+    key and value head, so 128/128 is the only template a plan selects.
+
+  The rules now name GLM's released width (`GLM_HIDDEN = 4096`, documented as the release width and
+  not a kernel bound) and KDA's one selected template; no test was changed and no bar was widened.
+  The three tests that had been red on this branch for it are green — `plans.rs`'s
+  `a_layer_norm_at_an_unimplemented_width_is_refused_not_fallen_back_to_rms`,
+  `a_scan_resolves_only_the_implemented_head_template` and
+  `norm_rope_activation_and_quantize_resolve_their_own_parts` — which is the first time this file has
+  run green since the GLM bodies landed.
+  Deliberately not changed: the same `hidden_multiple(128).max_hidden(GLM_MAX_HIDDEN)` relaxation on
+  GLM's `DenseMlp`, `Moe`, `DenseGemm`, `MoeRouter`, `GroupedMoeGemm`, `MlaAttention`,
+  `SparseIndexer` and `ManifoldHyperConnection` entries, and the KDA image's two unselected symbols.
+  No released plan resolves them wrongly (their plans name bodies explicitly, or the family guard
+  covers them), so narrowing them now would be a guess; if an arm ever launches one of the two
+  scan templates, the constant and `crate::gdn::KDA_SCANS` have to change together.
 * **S4. Numerics.** Version 4 is registered with its report under `docs/numerics/glm53/`. The
   coverage and monitor recorders (`device/numerics.rs`) move to the base's shared recorder. The
   registry's GLM entries name the description, not the crate.
