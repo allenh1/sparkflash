@@ -134,9 +134,7 @@ pub fn tower_tensors() -> Vec<(String, Vec<usize>)> {
 
 /// One kernel handle the encode launches.
 ///
-/// The encode that launches them is the next increment; the handles are loaded at open so a
-/// missing symbol fails the boot rather than the first image.
-#[allow(dead_code)]
+/// The handles are loaded at open so a missing symbol fails the boot rather than the first image.
 struct Kernels {
     patchify: Kernel,
     gemm: Kernel,
@@ -155,11 +153,9 @@ pub struct GlmTower {
     /// The arena holding every weight, 256-byte aligned rows.
     pub arena: Deviceptr,
     /// Each tensor's absolute device address, by the base name [tower_tensors] gives it.
-    #[allow(dead_code)]
     offsets: std::collections::BTreeMap<String, u64>,
     /// The arena's byte length, for the release.
     pub arena_bytes: usize,
-    #[allow(dead_code)]
     kernels: Kernels,
 }
 
@@ -273,13 +269,391 @@ impl GlmTower {
     /// # Errors
     /// A name the tower does not hold, which only an encode written against another list can ask
     /// for.
-    #[allow(dead_code)]
     fn at(&self, name: &str) -> Result<Deviceptr, String> {
         self.offsets
             .get(name)
             .copied()
             .map(Deviceptr)
             .ok_or_else(|| format!("glm tower: no tensor named {name}"))
+    }
+}
+
+/// What one encode produced: the token grid the tower saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grid {
+    /// Patch tokens the canvas made (the merge's input).
+    pub tokens: usize,
+    /// Merge cells, and the rows the encode writes.
+    pub groups: usize,
+    /// The token grid's width in merge cells.
+    pub cells_w: usize,
+}
+
+impl GlmTower {
+    /// Encodes one canvas (`height * width * 3` bytes, rows of RGB) into `groups` BF16 rows of
+    /// `OUT_HIDDEN`, at `out`.
+    ///
+    /// The stack is the reference's ViT: the patch embed as a GEMM over the patch kernel's padded
+    /// row, twenty-four blocks of norm, qkv, per-head q/k norm, rotary, attention, projection and a
+    /// clamped SwiGLU MLP, each with its residual, then the post norm, the 2 x 2 merge, the
+    /// downsample convolution as a GEMM, and the merger (projection, LayerNorm with its GELU, and a
+    /// bias-free gated SwiGLU).
+    ///
+    /// # Errors
+    /// A canvas whose sides are not whole patch-merge cells, the driver's failure, or a launch
+    /// whose shape its body cannot take.
+    pub fn encode(
+        &self,
+        cuda: &Cuda,
+        canvas: &[u8],
+        height: usize,
+        width: usize,
+        limit: f32,
+        out: Deviceptr,
+    ) -> Result<Grid, String> {
+        let cell = PATCH * MERGE;
+        if height == 0 || width == 0 || !height.is_multiple_of(cell) || !width.is_multiple_of(cell)
+        {
+            return Err(format!(
+                "glm tower: a {width} x {height} canvas is not whole {cell}-pixel cells (patch {PATCH}, merge {MERGE})"
+            ));
+        }
+        if canvas.len() != height * width * 3 {
+            return Err(format!(
+                "glm tower: a {width} x {height} canvas is {} bytes, not {}",
+                canvas.len(),
+                height * width * 3
+            ));
+        }
+        let (n_patch_h, n_patch_w) = (height / PATCH, width / PATCH);
+        let tokens = n_patch_h * n_patch_w;
+        let groups = tokens / (MERGE * MERGE);
+        let cells_w = n_patch_w / MERGE;
+        let grid = Grid {
+            tokens,
+            groups,
+            cells_w,
+        };
+        let mut total = 0usize;
+        let mut buffers = Vec::new();
+        let mut alloc = |bytes: usize| -> Result<Deviceptr, String> {
+            let ptr = cuda.alloc(bytes.max(2), &mut total)?;
+            buffers.push(ptr);
+            Ok(ptr)
+        };
+        let run =
+            |alloc: &mut dyn FnMut(usize) -> Result<Deviceptr, String>| -> Result<(), String> {
+                let bf16 = |count: usize| count * 2;
+                let canvas_dev = alloc(height * width * 3)?;
+                let patched = alloc(bf16(tokens * PATCH_STRIDE))?;
+                let x = alloc(bf16(tokens * DIM))?;
+                let normed = alloc(bf16(tokens * DIM))?;
+                let qkv = alloc(bf16(tokens * 3 * DIM))?;
+                let attn_out = alloc(bf16(tokens * DIM))?;
+                let gate_up = alloc(bf16(tokens * 2 * INTERMEDIATE))?;
+                let act = alloc(bf16(tokens * INTERMEDIATE))?;
+                let merged = alloc(bf16(groups * OUT_HIDDEN))?;
+                let merger_x = alloc(bf16(groups * OUT_HIDDEN))?;
+                let merger_normed = alloc(bf16(groups * OUT_HIDDEN))?;
+                let merger_gate_up = alloc(bf16(groups * 2 * MERGER_INTERMEDIATE))?;
+                let merger_act = alloc(bf16(groups * MERGER_INTERMEDIATE))?;
+                cuda.copy_htod(&canvas_dev, canvas)?;
+                // The patch embed: the kernel writes a token's padded row, the GEMM reads it.
+                cuda.launch(
+                    self.kernels.patchify,
+                    ((tokens * PATCH_STRIDE).div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        canvas_dev.0,
+                        patched.0,
+                        height as u64,
+                        width as u64,
+                        cells_w as u64,
+                        tokens as u64,
+                    ],
+                )?;
+                self.gemm(
+                    cuda,
+                    patched,
+                    self.at("vision.patch_embed.proj.weight")?,
+                    Some(self.at("vision.patch_embed.proj.bias")?),
+                    x,
+                    tokens,
+                    DIM,
+                    PATCH_STRIDE,
+                    PATCH_STRIDE,
+                    DIM,
+                    0,
+                )?;
+                let eps = u64::from(EPS.to_bits());
+                for layer in 0..LAYERS {
+                    let at = |suffix: &str| format!("{BASE_PREFIX}blocks.{layer}.{suffix}");
+                    let norm = |normed: Deviceptr, weight: &str| {
+                        let weight = self.at(&at(weight))?;
+                        cuda.launch(
+                            self.kernels.rmsnorm,
+                            ((tokens.div_ceil(8)) as u32, 1, 1),
+                            (256, 1, 1),
+                            &[x.0, weight.0, normed.0, tokens as u64, eps],
+                        )
+                    };
+                    norm(normed, "norm1.weight")?;
+                    // The qkv projection, then the per-head q/k norm on the fused row's q and k thirds.
+                    self.gemm(
+                        cuda,
+                        normed,
+                        self.at(&at("attn.qkv.weight"))?,
+                        Some(self.at(&at("attn.qkv.bias"))?),
+                        qkv,
+                        tokens,
+                        3 * DIM,
+                        DIM,
+                        DIM,
+                        3 * DIM,
+                        0,
+                    )?;
+                    for (third, weight) in
+                        [(0usize, "attn.q_norm.weight"), (1, "attn.k_norm.weight")]
+                    {
+                        let weight = self.at(&at(weight))?;
+                        let base = qkv.offset(third * DIM * 2);
+                        cuda.launch(
+                            self.kernels.head_norm,
+                            ((tokens * HEADS).div_ceil(8) as u32, 1, 1),
+                            (256, 1, 1),
+                            &[
+                                base.0,
+                                weight.0,
+                                base.0,
+                                (tokens * HEADS) as u64,
+                                eps,
+                                (3 * DIM) as u64,
+                                HEADS as u64,
+                            ],
+                        )?;
+                    }
+                    cuda.launch(
+                        self.kernels.rope,
+                        ((tokens * DIM).div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        &[qkv.0, tokens as u64, cells_w as u64, MERGE as u64],
+                    )?;
+                    cuda.launch(
+                        self.kernels.attn,
+                        (tokens.div_ceil(64) as u32, HEADS as u32, 1),
+                        (128, 1, 1),
+                        &[qkv.0, attn_out.0, tokens as u64],
+                    )?;
+                    // The projection adds into the stream's row (flags 1), then the MLP.
+                    self.gemm(
+                        cuda,
+                        attn_out,
+                        self.at(&at("attn.proj.weight"))?,
+                        Some(self.at(&at("attn.proj.bias"))?),
+                        x,
+                        tokens,
+                        DIM,
+                        DIM,
+                        DIM,
+                        DIM,
+                        1,
+                    )?;
+                    norm(normed, "norm2.weight")?;
+                    for (half, suffix) in [(0usize, "mlp.gate_proj"), (1, "mlp.up_proj")] {
+                        let weight = self.at(&at(&format!("{suffix}.weight")))?;
+                        let bias = self.at(&at(&format!("{suffix}.bias")))?;
+                        let dst = gate_up.offset(half * INTERMEDIATE * 2);
+                        self.gemm(
+                            cuda,
+                            normed,
+                            weight,
+                            Some(bias),
+                            dst,
+                            tokens,
+                            INTERMEDIATE,
+                            DIM,
+                            DIM,
+                            2 * INTERMEDIATE,
+                            0,
+                        )?;
+                    }
+                    cuda.launch(
+                        self.kernels.swiglu,
+                        ((tokens * (INTERMEDIATE / 2)).div_ceil(256) as u32, 1, 1),
+                        (256, 1, 1),
+                        &[gate_up.0, act.0, tokens as u64, u64::from(limit.to_bits())],
+                    )?;
+                    self.gemm(
+                        cuda,
+                        act,
+                        self.at(&at("mlp.down_proj.weight"))?,
+                        Some(self.at(&at("mlp.down_proj.bias"))?),
+                        x,
+                        tokens,
+                        DIM,
+                        INTERMEDIATE,
+                        INTERMEDIATE,
+                        DIM,
+                        1,
+                    )?;
+                }
+                let post = self.at(&format!("{BASE_PREFIX}post_layernorm.weight"))?;
+                cuda.launch(
+                    self.kernels.rmsnorm,
+                    (tokens.div_ceil(8) as u32, 1, 1),
+                    (256, 1, 1),
+                    &[x.0, post.0, normed.0, tokens as u64, eps],
+                )?;
+                // The merge reorders the cells' four tokens into one 4,096-wide row; the downsample
+                // convolution is then a GEMM over that row (the weight's [4096, 1024, 2, 2] is
+                // [4096, 4096] in exactly this feature order).
+                cuda.launch(
+                    self.kernels.merge,
+                    ((groups * 4 * DIM).div_ceil(256) as u32, 1, 1),
+                    (256, 1, 1),
+                    &[normed.0, merged.0, groups as u64],
+                )?;
+                self.gemm(
+                    cuda,
+                    merged,
+                    self.at(&format!("{BASE_PREFIX}downsample.weight"))?,
+                    Some(self.at(&format!("{BASE_PREFIX}downsample.bias"))?),
+                    merger_x,
+                    groups,
+                    OUT_HIDDEN,
+                    OUT_HIDDEN,
+                    OUT_HIDDEN,
+                    OUT_HIDDEN,
+                    0,
+                )?;
+                self.gemm(
+                    cuda,
+                    merger_x,
+                    self.at(&format!("{BASE_PREFIX}merger.proj.weight"))?,
+                    None,
+                    merger_normed,
+                    groups,
+                    OUT_HIDDEN,
+                    OUT_HIDDEN,
+                    OUT_HIDDEN,
+                    OUT_HIDDEN,
+                    0,
+                )?;
+                // The merger's norm and GELU, then its bias-free gated SwiGLU.
+                cuda.launch(
+                    self.kernels.layernorm_gelu,
+                    (groups.div_ceil(8) as u32, 1, 1),
+                    (256, 1, 1),
+                    &[
+                        merger_normed.0,
+                        self.at(&format!("{BASE_PREFIX}merger.post_projection_norm.weight"))?
+                            .0,
+                        self.at(&format!("{BASE_PREFIX}merger.post_projection_norm.bias"))?
+                            .0,
+                        merger_x.0,
+                        groups as u64,
+                        eps,
+                    ],
+                )?;
+                for (half, suffix) in [(0usize, "merger.gate_proj"), (1, "merger.up_proj")] {
+                    let weight = self.at(&format!("{BASE_PREFIX}{suffix}.weight"))?;
+                    let dst = merger_gate_up.offset(half * MERGER_INTERMEDIATE * 2);
+                    self.gemm(
+                        cuda,
+                        merger_x,
+                        weight,
+                        None,
+                        dst,
+                        groups,
+                        MERGER_INTERMEDIATE,
+                        OUT_HIDDEN,
+                        OUT_HIDDEN,
+                        2 * MERGER_INTERMEDIATE,
+                        0,
+                    )?;
+                }
+                cuda.launch(
+                    self.kernels.swiglu_merger,
+                    (
+                        (groups * (MERGER_INTERMEDIATE / 2)).div_ceil(256) as u32,
+                        1,
+                        1,
+                    ),
+                    (256, 1, 1),
+                    &[
+                        merger_gate_up.0,
+                        merger_act.0,
+                        groups as u64,
+                        u64::from(limit.to_bits()),
+                    ],
+                )?;
+                self.gemm(
+                    cuda,
+                    merger_act,
+                    self.at(&format!("{BASE_PREFIX}merger.down_proj.weight"))?,
+                    None,
+                    out,
+                    groups,
+                    OUT_HIDDEN,
+                    MERGER_INTERMEDIATE,
+                    MERGER_INTERMEDIATE,
+                    OUT_HIDDEN,
+                    0,
+                )?;
+                Ok(())
+            };
+        let mut take = |bytes: usize| alloc(bytes);
+        let result = run(&mut take);
+        let refs: Vec<&Deviceptr> = buffers.iter().collect();
+        cuda.free_buffers(&refs);
+        result?;
+        Ok(grid)
+    }
+
+    /// One BF16 GEMM launch, with the guards the body needs (K in whole 32-value steps, N in whole
+    /// 8-value steps, both strides in bytes a multiple of 16).
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &self,
+        cuda: &Cuda,
+        a: Deviceptr,
+        w: Deviceptr,
+        bias: Option<Deviceptr>,
+        out: Deviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        lda: usize,
+        ldo: usize,
+        flags: u64,
+    ) -> Result<(), String> {
+        if k == 0 || !k.is_multiple_of(32) {
+            return Err(format!(
+                "glm tower gemm: reduction width {k} is not a positive multiple of 32"
+            ));
+        }
+        if n == 0 || !n.is_multiple_of(8) {
+            return Err(format!(
+                "glm tower gemm: output width {n} is not a positive multiple of 8"
+            ));
+        }
+        cuda.launch(
+            self.kernels.gemm,
+            (n.div_ceil(128) as u32, m.div_ceil(128) as u32, 1),
+            (256, 1, 1),
+            &[
+                a.0,
+                w.0,
+                bias.map_or(0, |b| b.0),
+                out.0,
+                m as u64,
+                n as u64,
+                k as u64,
+                lda as u64,
+                ldo as u64,
+                flags,
+            ],
+        )
     }
 }
 
