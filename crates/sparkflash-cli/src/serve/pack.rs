@@ -45,8 +45,8 @@ use super::{CHECKPOINT_CONFIG_NAME, EXIT_REFUSED, ServeOptions, serve_with_seam}
 use super::{
     ClusterStatsSnapshot, DSparkStepStats, RequestTimingStats, RoceTransportStats,
     TP4_CONTROL_TIMEOUT, Tp4Driver, Tp4EngineSpec, Tp4RankApi, Tp4RankConfig, Tp4ServeOptions,
-    default_engram_layers, empty_kv_snapshot, open_qwen_lanes,
-    open_qwen_tp4_rank, pack_tp4_worker, tp4_rank_config,
+    default_engram_layers, empty_kv_snapshot, open_qwen_lanes, open_qwen_tp4_rank, pack_tp4_worker,
+    tp4_rank_config,
 };
 
 /// The variable naming a directory of Qwen3.8-Flash-Next rank files (`sparkflash convert`).
@@ -1858,7 +1858,6 @@ mod tests {
             error.contains("single-rank builder opens TP1/rank0") && error.contains("TP2/rank0"),
             "the Qwen open did not reach the builder: {error}"
         );
-
     }
 
     /// The plan-aware Qwen open is the serve path's `--checkpoint` arm, not `--synthetic`: it

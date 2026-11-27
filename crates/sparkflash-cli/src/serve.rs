@@ -5819,7 +5819,10 @@ fn reference_descriptor(model: Option<&str>) -> sparkflash_model::ModelDescripto
 /// answered as the default arm while serving GLM's checkpoint, and a client asking for GLM got a
 /// 404. The checkpoint's own configuration is the authority, which is the same detection
 /// `Pack::detect` uses to route a serve.
-fn served_descriptor(model: Option<&str>, checkpoint: Option<&std::path::Path>) -> sparkflash_model::ModelDescriptor {
+fn served_descriptor(
+    model: Option<&str>,
+    checkpoint: Option<&std::path::Path>,
+) -> sparkflash_model::ModelDescriptor {
     let detected = checkpoint
         .and_then(pack::Pack::detect)
         .map(|family| family.model_id().to_owned());
@@ -9035,7 +9038,10 @@ mod tests {
                     .is_some_and(|arm| arm.source().route == sparkflash_model::Route::Base)
                 {
                     let error = parsed.expect_err("a base-served family has no pack");
-                    assert!(error.contains("serves on the base"), "--model {id}: {error}");
+                    assert!(
+                        error.contains("serves on the base"),
+                        "--model {id}: {error}"
+                    );
                     continue;
                 }
                 let options = parsed.unwrap_or_else(|error| panic!("--model {id}: {error}"));

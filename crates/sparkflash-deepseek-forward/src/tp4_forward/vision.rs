@@ -95,8 +95,10 @@ impl DeviceLayer<'_> {
         // the vision tower") rather than bound behind the wrong layout.
         if self.tp_rank == tower_rank()
             && let Some(source) = source
-            && let Ok(spec) =
-                sparkflash_weights::weights::WeightSource::spec(source, "vision.patch_embed.proj.weight")
+            && let Ok(spec) = sparkflash_weights::weights::WeightSource::spec(
+                source,
+                "vision.patch_embed.proj.weight",
+            )
             && spec.shape.len() != 2
         {
             eprintln!(

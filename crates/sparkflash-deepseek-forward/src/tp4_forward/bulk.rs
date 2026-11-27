@@ -580,8 +580,9 @@ impl BulkState {
             .map_err(|error| format!("bulk: {error}"))?;
         let (misc, _) = cached_cubin(&crate::rows_family::path(&kernel_dir, "opt_misc_sm121"))
             .map_err(|error| format!("bulk: {error}"))?;
-        let (rows_cubin, _) = cached_cubin(&crate::rows_family::path(&kernel_dir, "opt_rows_sm121"))
-            .map_err(|error| format!("bulk: {error}"))?;
+        let (rows_cubin, _) =
+            cached_cubin(&crate::rows_family::path(&kernel_dir, "opt_rows_sm121"))
+                .map_err(|error| format!("bulk: {error}"))?;
         let mut load = |cubin: &[u8], name: &'static str| -> Result<Kernel, String> {
             let (module, kernel) = cuda.load_named(cubin, name)?;
             modules.push(module);

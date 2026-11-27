@@ -816,7 +816,9 @@ mod tests {
 /// tensor takes its stored rank and shape, rows are padded to `ALIGN` bytes, and the result is the
 /// placement plus the arena's size. Pure arithmetic, so it is tested without a device.
 #[must_use]
-pub fn place_from_shapes(tensors: &[(String, Vec<usize>)]) -> (Vec<(String, Vec<usize>, usize, usize)>, usize) {
+pub fn place_from_shapes(
+    tensors: &[(String, Vec<usize>)],
+) -> (Vec<(String, Vec<usize>, usize, usize)>, usize) {
     let mut placed = Vec::with_capacity(tensors.len());
     let mut at = 0usize;
     for (name, shape) in tensors {
@@ -838,9 +840,15 @@ mod placement_tests {
     #[test]
     fn a_towers_shapes_layout_without_a_family_table() {
         let tensors = vec![
-            ("vision.patch_embed.proj.weight".to_owned(), vec![1024, 3, 2, 14, 14]),
+            (
+                "vision.patch_embed.proj.weight".to_owned(),
+                vec![1024, 3, 2, 14, 14],
+            ),
             ("vision.patch_embed.proj.bias".to_owned(), vec![1024]),
-            ("vision.blocks.0.attn.wqkv.weight".to_owned(), vec![3072, 1024]),
+            (
+                "vision.blocks.0.attn.wqkv.weight".to_owned(),
+                vec![3072, 1024],
+            ),
         ];
         let (placed, total) = place_from_shapes(&tensors);
         assert_eq!(placed.len(), 3);
@@ -848,8 +856,10 @@ mod placement_tests {
         // row is the 14-wide last one, and no family constant appears anywhere.
         assert_eq!(placed[0].1, vec![1024, 3, 2, 14, 14]);
         assert_eq!(placed[0].3, 0);
-        assert_eq!(placed[1].3, (1024usize * 3 * 2 * 14 * 14 * 2).next_multiple_of(ALIGN));
+        assert_eq!(
+            placed[1].3,
+            (1024usize * 3 * 2 * 14 * 14 * 2).next_multiple_of(ALIGN)
+        );
         assert!(total > placed[1].3);
     }
 }
-

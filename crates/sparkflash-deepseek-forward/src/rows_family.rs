@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub(crate) use sparkflash_kernels::rows_family::{install, RELEASED_WIDTH};
+pub(crate) use sparkflash_kernels::rows_family::{RELEASED_WIDTH, install};
 
 /// The width the twin set is built at (the released GLM-5.3-Flash checkpoint's).
 pub(crate) const TWIN_WIDTH: usize = 4096;

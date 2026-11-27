@@ -125,9 +125,9 @@ impl TiledMatrix {
 
     /// Part `first..end`'s rows as a one-part matrix.
     fn part(&self, first: usize, end: usize) -> Self {
-        let scales = self.scales.map(|scales| {
-            scales.offset((first / FP8_BLOCK) * (self.columns / FP8_BLOCK) * 4)
-        });
+        let scales = self
+            .scales
+            .map(|scales| scales.offset((first / FP8_BLOCK) * (self.columns / FP8_BLOCK) * 4));
         Self::whole(
             self.weight.offset(first * self.columns * self.element()),
             scales,
@@ -537,7 +537,10 @@ impl TiledProjection {
         let warps = rows * columns / FP8_BLOCK;
         cx.launch(
             self.prefill[0],
-            (((warps * 32).div_ceil(BLOCK as usize) as u32, 1, 1), (BLOCK, 1, 1)),
+            (
+                ((warps * 32).div_ceil(BLOCK as usize) as u32, 1, 1),
+                (BLOCK, 1, 1),
+            ),
             &[
                 input.0,
                 scratch.codes.0,

@@ -75,8 +75,7 @@ fn engine_in_mla_form_over(config_text: &str, expanded: bool) -> (Scratch, Infer
     let scratch = Scratch(directory.clone());
     std::fs::create_dir_all(&directory).expect("a scratch directory");
     std::fs::write(directory.join("config.json"), config_text).expect("the config writes");
-    let architecture =
-        sparkflash_model::Architecture::from_json(config_text).expect("GLM parses");
+    let architecture = sparkflash_model::Architecture::from_json(config_text).expect("GLM parses");
     write_described_checkpoint(&directory, &architecture, 7, 2).expect("the checkpoint writes");
     let mut config = host_config(config_text).expect("the host runs GLM's description");
     if let Some(latent) = config.absorbed_latent.as_mut() {
@@ -182,7 +181,9 @@ fn the_expanded_mla_form_meets_the_absorbed_form_as_a_reorder() {
         let tensor = row
             .tensors()
             .iter()
-            .find(|tensor| tensor.name() == sparkflash_model_deepseek_v41::forward::boundary::ATTENTION_OUT)
+            .find(|tensor| {
+                tensor.name() == sparkflash_model_deepseek_v41::forward::boundary::ATTENTION_OUT
+            })
             .expect("the block's attention output");
         attention.push(tensor.data().as_f32().expect("f32 rows").to_vec());
         drop(scratch);
@@ -202,11 +203,7 @@ fn the_expanded_mla_form_meets_the_absorbed_form_as_a_reorder() {
                 .map(|(a, e)| (f64::from(*a) - f64::from(*e)).powi(2))
                 .sum::<f64>()
                 .sqrt();
-            let norm: f64 = e
-                .iter()
-                .map(|v| f64::from(*v).powi(2))
-                .sum::<f64>()
-                .sqrt();
+            let norm: f64 = e.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
             difference / norm
         })
         .collect();

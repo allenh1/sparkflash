@@ -46,7 +46,14 @@ pub fn install(width: usize) {
         "the width-bound families have no build at hidden {width}"
     );
     if std::env::var_os("SPARKFLASH_SETUP_TRACE").is_some() {
-        eprintln!("rows family: installed width {width} (twin suffix {suffix:?})", suffix = if width == RELEASED_WIDTH { "" } else { TWIN_SUFFIX });
+        eprintln!(
+            "rows family: installed width {width} (twin suffix {suffix:?})",
+            suffix = if width == RELEASED_WIDTH {
+                ""
+            } else {
+                TWIN_SUFFIX
+            }
+        );
     }
     let _ = WIDTH.set(width);
 }
@@ -102,15 +109,24 @@ mod tests {
     #[test]
     fn the_released_width_keeps_its_own_stems() {
         assert_eq!(stem_for(RELEASED_WIDTH, "opt_rows_sm121"), "opt_rows_sm121");
-        assert_eq!(stem_for(RELEASED_WIDTH, "cert_lm_head_sm121"), "cert_lm_head_sm121");
+        assert_eq!(
+            stem_for(RELEASED_WIDTH, "cert_lm_head_sm121"),
+            "cert_lm_head_sm121"
+        );
     }
 
     #[test]
     fn the_twin_keeps_sm121_last() {
         assert_eq!(stem_for(TWIN_WIDTH, "opt_rows_sm121"), "opt_rows_glm_sm121");
         assert_eq!(stem_for(TWIN_WIDTH, "opt_mma_sm121"), "opt_mma_glm_sm121");
-        assert_eq!(stem_for(TWIN_WIDTH, "cert_lm_head_sm121"), "cert_lm_head_glm_sm121");
-        assert_eq!(stem_for(TWIN_WIDTH, "lm_head_reduce_sm121"), "lm_head_reduce_glm_sm121");
+        assert_eq!(
+            stem_for(TWIN_WIDTH, "cert_lm_head_sm121"),
+            "cert_lm_head_glm_sm121"
+        );
+        assert_eq!(
+            stem_for(TWIN_WIDTH, "lm_head_reduce_sm121"),
+            "lm_head_reduce_glm_sm121"
+        );
         assert_eq!(stem_for(TWIN_WIDTH, "no_ending"), "no_ending_glm");
     }
 

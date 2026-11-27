@@ -1457,7 +1457,11 @@ fn cuda_toolkit_nvcc() -> Option<PathBuf> {
             roots.push((version.0, version.1, entry.path()));
         }
     }
-    roots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    roots.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     roots
         .into_iter()
         .map(|(_, _, root)| root.join("bin").join("nvcc"))

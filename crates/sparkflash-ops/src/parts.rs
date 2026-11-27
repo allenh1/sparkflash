@@ -248,7 +248,9 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // The certified head and its device reduction are compiled at the instance's hidden
         // width and vocabulary shard, so the generated rule names that exact pair.
         // The head family is built at one width (see the entry's note), so the rule states it.
-        (Part::LmHead, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD.hidden_equals(DEEPSEEK_ROWS_HIDDEN),
+        (Part::LmHead, Image::Deepseek) => {
+            CATALOGUE_DEEPSEEK_HEAD.hidden_equals(DEEPSEEK_ROWS_HIDDEN)
+        }
         // q4e_argmax_slices and q4e_argmax_prob_slices take the rank-local vocabulary width
         // as a runtime argument (`kernels/qwen4_exp_sm121.cu:336-397`); neither rounds it to
         // 128. The head screen is not the matrix projection, which is Part::DenseGemm.
@@ -509,8 +511,9 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .attention_bias(true)
             .qk_norm_by_caller()
             .vision_position(VisionPosition::Rotary.code()),
-        (Part::VisionMlp, Image::GlmVision) => CATALOGUE_GLM_VISION_MLP_CLAMPED
-            .vision_activation(VisionActivation::SwiGlu.code()),
+        (Part::VisionMlp, Image::GlmVision) => {
+            CATALOGUE_GLM_VISION_MLP_CLAMPED.vision_activation(VisionActivation::SwiGlu.code())
+        }
         // GLM's description says `conv`, not `unfold`: the merge is a learned 2 x 2 convolution,
         // and this image's body is the data movement it reads (`opt_vision_merge_2x2`) with the
         // projection left to the merger's GEMM.

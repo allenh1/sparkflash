@@ -1077,11 +1077,31 @@ mod tests {
         // same channels, the decay vector by heads, f_a whole and o_proj by its inner axis.
         let entries = || {
             [
-                ("q_proj.weight", "BF16", vec![512, 256], Some(ShardRule::Column)),
-                ("q_conv1d.weight", "BF16", vec![512, 1, 4], Some(ShardRule::Column)),
+                (
+                    "q_proj.weight",
+                    "BF16",
+                    vec![512, 256],
+                    Some(ShardRule::Column),
+                ),
+                (
+                    "q_conv1d.weight",
+                    "BF16",
+                    vec![512, 1, 4],
+                    Some(ShardRule::Column),
+                ),
                 ("A_log", "F32", vec![8], Some(ShardRule::Column)),
-                ("f_a_proj.weight", "BF16", vec![64, 256], Some(ShardRule::Replicated)),
-                ("o_proj.weight", "BF16", vec![256, 512], Some(ShardRule::Row)),
+                (
+                    "f_a_proj.weight",
+                    "BF16",
+                    vec![64, 256],
+                    Some(ShardRule::Replicated),
+                ),
+                (
+                    "o_proj.weight",
+                    "BF16",
+                    vec![256, 512],
+                    Some(ShardRule::Row),
+                ),
             ]
             .into_iter()
             .map(|(leaf, dtype, shape, split)| {
@@ -1092,18 +1112,39 @@ mod tests {
         let plan = ResidentPlan::plan(1, 4, entries()).expect("a stated split plans");
         let shape = |leaf: &str| {
             let name = format!("layers.0.attn.{leaf}");
-            let shard = plan.shards().iter().find(|shard| shard.name == name).expect("planned");
+            let shard = plan
+                .shards()
+                .iter()
+                .find(|shard| shard.name == name)
+                .expect("planned");
             (shard.group, shard.shard_shape.clone())
         };
-        assert_eq!(shape("q_proj.weight"), (ResidentGroup::AttentionColumn, vec![128, 256]));
-        assert_eq!(shape("q_conv1d.weight"), (ResidentGroup::AttentionColumn, vec![128, 1, 4]));
+        assert_eq!(
+            shape("q_proj.weight"),
+            (ResidentGroup::AttentionColumn, vec![128, 256])
+        );
+        assert_eq!(
+            shape("q_conv1d.weight"),
+            (ResidentGroup::AttentionColumn, vec![128, 1, 4])
+        );
         assert_eq!(shape("A_log"), (ResidentGroup::AttentionColumn, vec![2]));
-        assert_eq!(shape("f_a_proj.weight"), (ResidentGroup::AttentionReplicated, vec![64, 256]));
-        assert_eq!(shape("o_proj.weight"), (ResidentGroup::AttentionRow, vec![256, 128]));
+        assert_eq!(
+            shape("f_a_proj.weight"),
+            (ResidentGroup::AttentionReplicated, vec![64, 256])
+        );
+        assert_eq!(
+            shape("o_proj.weight"),
+            (ResidentGroup::AttentionRow, vec![256, 128])
+        );
 
         // One rank holds every tensor whole whatever the layout states.
         let whole = ResidentPlan::plan(0, 1, entries()).expect("one rank");
-        assert!(whole.shards().iter().all(|shard| shard.shard_shape == shard.stored_shape));
+        assert!(
+            whole
+                .shards()
+                .iter()
+                .all(|shard| shard.shard_shape == shard.stored_shape)
+        );
 
         // A group with no stated split is refused by name, never held whole silently.
         let unstated = entries().into_iter().map(|entry| entry.with_split(None));

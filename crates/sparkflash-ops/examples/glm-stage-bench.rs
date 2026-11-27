@@ -160,11 +160,16 @@ fn main() -> Result<(), String> {
         kv_b_bf16: None,
     };
     let w_bulk = AbsorbedWeights {
-        kv_b_bf16: Some((kv_b_bf16, kv_b_bf16.offset(geom.heads * geom.nope * geom.latent * 2))),
+        kv_b_bf16: Some((
+            kv_b_bf16,
+            kv_b_bf16.offset(geom.heads * geom.nope * geom.latent * 2),
+        )),
         ..w_four
     };
 
-    println!("=== A1: Absorbed MLA decode (1-launch q4e_glm_mla_attend vs 4-launch split, E4M3 cache, H=16, D=256, L=512) ===");
+    println!(
+        "=== A1: Absorbed MLA decode (1-launch q4e_glm_mla_attend vs 4-launch split, E4M3 cache, H=16, D=256, L=512) ==="
+    );
     // A7: the row counts and the positions the release serves - the smallest prompts, the
     // attention's written window (2k), a long prompt (13k), a 100k document and the 1M window.
     let positions = [256usize, 512, 2048, 13_312, 100_000, 1_048_576];
@@ -220,12 +225,26 @@ fn main() -> Result<(), String> {
                 regions: &regs,
                 snapshots: &[],
             }];
-            let cx = NoopCx { cuda: &cuda, rows, segs: &segs };
+            let cx = NoopCx {
+                cuda: &cuda,
+                rows,
+                segs: &segs,
+            };
             let four_us = time_us(&cuda, 10, 100, || {
-                mla.attend(&cx, &w_four, &ar, (selected, selected_count), out, (true, false))
-                    .map_err(|e| e.to_string())
+                mla.attend(
+                    &cx,
+                    &w_four,
+                    &ar,
+                    (selected, selected_count),
+                    out,
+                    (true, false),
+                )
+                .map_err(|e| e.to_string())
             })?;
-            println!("A1 rows={rows:<3} S={seq:<4}  1-launch={one_us:7.1} us   4-launch={four_us:7.1} us   ratio(4L/1L)={:.2}x", four_us / one_us);
+            println!(
+                "A1 rows={rows:<3} S={seq:<4}  1-launch={one_us:7.1} us   4-launch={four_us:7.1} us   ratio(4L/1L)={:.2}x",
+                four_us / one_us
+            );
         }
 
         // A4 measures the prefill body, whose cost is rows x selected positions: the long
@@ -233,7 +252,9 @@ fn main() -> Result<(), String> {
         if seq > 2048 {
             continue;
         }
-        println!("--- A4: Bulk prefill attention (glm_prefill_mla_attend+BF16 MMA vs 4-launch, S={seq}) ---");
+        println!(
+            "--- A4: Bulk prefill attention (glm_prefill_mla_attend+BF16 MMA vs 4-launch, S={seq}) ---"
+        );
         for &rows in &[32usize, 64, 128] {
             let regs = [codes, scales];
             let segs = [SegmentRows {
@@ -243,16 +264,37 @@ fn main() -> Result<(), String> {
                 regions: &regs,
                 snapshots: &[],
             }];
-            let cx = NoopCx { cuda: &cuda, rows, segs: &segs };
+            let cx = NoopCx {
+                cuda: &cuda,
+                rows,
+                segs: &segs,
+            };
             let four_us = time_us(&cuda, 5, 40, || {
-                mla.attend(&cx, &w_four, &ar, (selected, selected_count), out, (true, false))
-                    .map_err(|e| e.to_string())
+                mla.attend(
+                    &cx,
+                    &w_four,
+                    &ar,
+                    (selected, selected_count),
+                    out,
+                    (true, false),
+                )
+                .map_err(|e| e.to_string())
             })?;
             let bulk_us = time_us(&cuda, 5, 40, || {
-                mla.attend(&cx, &w_bulk, &ar, (selected, selected_count), out, (true, false))
-                    .map_err(|e| e.to_string())
+                mla.attend(
+                    &cx,
+                    &w_bulk,
+                    &ar,
+                    (selected, selected_count),
+                    out,
+                    (true, false),
+                )
+                .map_err(|e| e.to_string())
             })?;
-            println!("A4 rows={rows:<3} S={seq:<4}  4-launch={four_us:7.1} us   glm-bulk={bulk_us:7.1} us   speedup={:.2}x", four_us / bulk_us);
+            println!(
+                "A4 rows={rows:<3} S={seq:<4}  4-launch={four_us:7.1} us   glm-bulk={bulk_us:7.1} us   speedup={:.2}x",
+                four_us / bulk_us
+            );
         }
     }
 
@@ -320,7 +362,9 @@ fn main() -> Result<(), String> {
         hold: None,
     };
     let inp = alloc(64 * 4096 * 4)?;
-    println!("=== K5: KdaLayer (scan+conv+decay, no GEMM) on GLM TP4 geometry (H=16, D=128, K=4) ===");
+    println!(
+        "=== K5: KdaLayer (scan+conv+decay, no GEMM) on GLM TP4 geometry (H=16, D=128, K=4) ==="
+    );
     for &rows in &[1usize, 64] {
         let regs = [conv_state, rec_state];
         let segs = [SegmentRows {
@@ -330,13 +374,27 @@ fn main() -> Result<(), String> {
             regions: &regs,
             snapshots: &[],
         }];
-        let cx = NoopCx { cuda: &cuda, rows, segs: &segs };
+        let cx = NoopCx {
+            cuda: &cuda,
+            rows,
+            segs: &segs,
+        };
         let us = time_us(&cuda, 10, 100, || {
             kda_layer
-                .run(&cx, (&chunk, scan), &gdn_geom, &kda_rows, (inp, out), (1e-5, -5.0))
+                .run(
+                    &cx,
+                    (&chunk, scan),
+                    &gdn_geom,
+                    &kda_rows,
+                    (inp, out),
+                    (1e-5, -5.0),
+                )
                 .map_err(|e| e.to_string())
         })?;
-        println!("K5 rows={rows:<3}  KdaLayer={us:7.1} us/layer  (34 layers = {:.2} ms)", us * 34.0 / 1000.0);
+        println!(
+            "K5 rows={rows:<3}  KdaLayer={us:7.1} us/layer  (34 layers = {:.2} ms)",
+            us * 34.0 / 1000.0
+        );
     }
 
     let borrowed: Vec<&Deviceptr> = allocs.iter().collect();

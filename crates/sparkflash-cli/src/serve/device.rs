@@ -1480,9 +1480,12 @@ fn start_leader(
     let end_of_sequence = match id(END_OF_SEQUENCE) {
         Some(id) => id,
         None => {
-            let chosen = END_OF_SEQUENCE_CANDIDATES
-                .iter()
-                .find_map(|name| tokenizer.tokenizer().token_to_id(name).map(|id| (*name, id)));
+            let chosen = END_OF_SEQUENCE_CANDIDATES.iter().find_map(|name| {
+                tokenizer
+                    .tokenizer()
+                    .token_to_id(name)
+                    .map(|id| (*name, id))
+            });
             match chosen {
                 Some((name, id)) => {
                     println!(

@@ -3482,10 +3482,9 @@ split = "whole"
 
     #[test]
     fn a_tower_free_checkpoint_skips_the_layouts_vision_stack_facts() {
-        let mut root: Value = serde_json::from_str(include_str!(
-            "../../../models/configs/glm53_flash.hf.json"
-        ))
-        .expect("released GLM config");
+        let mut root: Value =
+            serde_json::from_str(include_str!("../../../models/configs/glm53_flash.hf.json"))
+                .expect("released GLM config");
         root.as_object_mut()
             .expect("root object")
             .remove("vision_config");

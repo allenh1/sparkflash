@@ -169,8 +169,11 @@ fn the_baseline_list_matches_the_manifest_and_the_kernels_on_disk() {
     // must be probed, must exist, and must not appear in the manifest. The two format routes are
     // the same case: their cubins are second-shape builds, one per weight format, and no stem
     // cubin exists for the baseline to pin.
-    const PROBED_NOT_BASELINED: &[&str] =
-        &["nvfp4_prefill_sm121", "dense_format_sm121", "routed_format_sm121"];
+    const PROBED_NOT_BASELINED: &[&str] = &[
+        "nvfp4_prefill_sm121",
+        "dense_format_sm121",
+        "routed_format_sm121",
+    ];
     let mut expected_probed = sorted_listed
         .iter()
         .map(|name| (*name).to_owned())

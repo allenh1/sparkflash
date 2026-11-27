@@ -41,9 +41,7 @@ fn main() -> Result<(), String> {
     while let Some(flag) = args.peek() {
         if flag == "--boundaries" {
             args.next();
-            let dir = args
-                .next()
-                .ok_or("--boundaries needs a directory path")?;
+            let dir = args.next().ok_or("--boundaries needs a directory path")?;
             boundaries_dir = Some(PathBuf::from(dir));
         } else if flag == "--mla-form" {
             args.next();
@@ -68,7 +66,11 @@ fn main() -> Result<(), String> {
         .next()
         .ok_or("usage: dump-host-logits [--boundaries DIR] [--mla-form absorbed|expanded] CHECKPOINT_DIR OUT.json [TOKEN ...]")?;
     let tokens: Vec<u32> = args
-        .map(|token| token.parse().map_err(|error| format!("token {token}: {error}")))
+        .map(|token| {
+            token
+                .parse()
+                .map_err(|error| format!("token {token}: {error}"))
+        })
         .collect::<Result<_, _>>()?;
     let tokens = if tokens.is_empty() {
         TOKENS.to_vec()
@@ -142,8 +144,15 @@ fn main() -> Result<(), String> {
         "ids": ids,
         "logits": rows,
     });
-    std::fs::write(&out, serde_json::to_vec(&body).map_err(|error| error.to_string())?)
-        .map_err(|error| format!("{out}: {error}"))?;
-    println!("{out}: {} positions, {} values a row", rows.len(), body["vocab"]);
+    std::fs::write(
+        &out,
+        serde_json::to_vec(&body).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("{out}: {error}"))?;
+    println!(
+        "{out}: {} positions, {} values a row",
+        rows.len(),
+        body["vocab"]
+    );
     Ok(())
 }

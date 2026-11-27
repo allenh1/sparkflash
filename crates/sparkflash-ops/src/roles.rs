@@ -2865,13 +2865,19 @@ impl AbsorbedMla {
         let use_bulk = quantise
             && total_rows > 1
             && self.bulk.is_some()
-            && !matches!(std::env::var("SPARKFLASH_ABSORBED_BULK").as_deref(), Ok("0"));
+            && !matches!(
+                std::env::var("SPARKFLASH_ABSORBED_BULK").as_deref(),
+                Ok("0")
+            );
         if let Some(bulk) = self.bulk.filter(|_| use_bulk) {
             let row_tiles = total_rows.div_ceil(128) as u32;
             match weights.kv_b_bf16 {
                 Some((_, key_t)) => cx.launch(
                     bulk.heads_bf16,
-                    (((latent / 128) as u32, row_tiles, heads as u32), (BLOCK, 1, 1)),
+                    (
+                        ((latent / 128) as u32, row_tiles, heads as u32),
+                        (BLOCK, 1, 1),
+                    ),
                     &[
                         key_t.0,
                         rows.query.0,
@@ -2889,7 +2895,11 @@ impl AbsorbedMla {
                 None => cx.launch(
                     self.kernels[2],
                     (
-                        (heads as u32, total_rows as u32, latent.div_ceil(BLOCK as usize) as u32),
+                        (
+                            heads as u32,
+                            total_rows as u32,
+                            latent.div_ceil(BLOCK as usize) as u32,
+                        ),
                         (BLOCK, 1, 1),
                     ),
                     &[
@@ -2938,7 +2948,10 @@ impl AbsorbedMla {
                     let value_weight = raw_kv_b.offset(nope * latent * 2);
                     cx.launch(
                         bulk.heads_bf16,
-                        (((value / 128) as u32, row_tiles, heads as u32), (BLOCK, 1, 1)),
+                        (
+                            ((value / 128) as u32, row_tiles, heads as u32),
+                            (BLOCK, 1, 1),
+                        ),
                         &[
                             value_weight.0,
                             rows.absorbed.0,
@@ -2957,7 +2970,11 @@ impl AbsorbedMla {
                 None => cx.launch(
                     self.kernels[6],
                     (
-                        (heads as u32, (value as u32).div_ceil(MLA_PROJECT_THREADS), 1),
+                        (
+                            heads as u32,
+                            (value as u32).div_ceil(MLA_PROJECT_THREADS),
+                            1,
+                        ),
                         (MLA_PROJECT_THREADS, 1, 1),
                     ),
                     &[

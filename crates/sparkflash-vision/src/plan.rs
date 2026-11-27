@@ -263,8 +263,8 @@ pub mod glm {
                         // column outside the merge row, so a merge block's tokens are not
                         // consecutive in the token axis: the block index varies slowest, then
                         // the merge row, then the merge column.
-                        let token = ((block_h * blocks_w + block_w) * MERGE + merge_h) * MERGE
-                            + merge_w;
+                        let token =
+                            ((block_h * blocks_w + block_w) * MERGE + merge_h) * MERGE + merge_w;
                         let mut at = token * PATCH_DIM;
                         for channel in 0..CHANNEL {
                             let plane = channel * height * width;
@@ -382,7 +382,8 @@ pub mod glm {
         min_tokens: usize,
     ) -> (usize, usize) {
         let pixels_per_token = temporal_factor * factor * factor;
-        let mut scale = (target_height as f64 / height as f64).min(target_width as f64 / width as f64);
+        let mut scale =
+            (target_height as f64 / height as f64).min(target_width as f64 / width as f64);
         if temporal_factor * height * width >= pixels_per_token * min_tokens {
             scale = scale.min(1.0);
         }
@@ -537,8 +538,9 @@ mod glm_plan_tests {
     #[test]
     fn the_plan_matches_the_processor() {
         for &(frames, h, w, canvas_h, canvas_w, box_h, box_w) in IMAGES {
-            let plan = glm::smart_resize(frames, h, w, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_TOKENS)
-                .unwrap_or_else(|| panic!("{frames}x{h}x{w}: the budget admits no patch"));
+            let plan =
+                glm::smart_resize(frames, h, w, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_TOKENS)
+                    .unwrap_or_else(|| panic!("{frames}x{h}x{w}: the budget admits no patch"));
             assert_eq!(plan, (canvas_h, canvas_w), "{frames}x{h}x{w}");
             let content = glm::content_box(h, w, canvas_h, canvas_w, 2, glm::CELL, glm::MIN_TOKENS);
             assert_eq!(content, (box_h, box_w), "{frames}x{h}x{w}");
@@ -552,13 +554,19 @@ mod glm_plan_tests {
     #[test]
     fn the_video_budget_plans_the_same_way() {
         for &(frames, h, w, canvas_h, canvas_w) in VIDEO {
-            let plan =
-                glm::smart_resize(frames, h, w, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_VIDEO_TOKENS)
-                    .unwrap_or_else(|| panic!("{frames}x{h}x{w}"));
+            let plan = glm::smart_resize(
+                frames,
+                h,
+                w,
+                2,
+                glm::CELL,
+                glm::MIN_TOKENS,
+                glm::MAX_VIDEO_TOKENS,
+            )
+            .unwrap_or_else(|| panic!("{frames}x{h}x{w}"));
             assert_eq!(plan, (canvas_h, canvas_w), "{frames}x{h}x{w}");
         }
     }
-
 
     /// The first and last value of each of a 4x4-patch canvas's 16 tokens, from the reference
     /// `patchify` run under torch 2.9.0 on `arange(3*56*56)/1000` reshaped to (1, 3, 56, 56).
@@ -606,7 +614,11 @@ mod glm_plan_tests {
             .map(|index| index as f32)
             .collect();
         let tokens = glm::patchify(&canvas, height, width);
-        assert_eq!(tokens.len(), 4 * glm::PATCH_DIM, "one merge block is four tokens");
+        assert_eq!(
+            tokens.len(),
+            4 * glm::PATCH_DIM,
+            "one merge block is four tokens"
+        );
         let patch = glm::PATCH * glm::PATCH;
         for token in 0..4 {
             let row = &tokens[token * glm::PATCH_DIM..(token + 1) * glm::PATCH_DIM];
@@ -655,7 +667,10 @@ mod glm_plan_tests {
         let grey = glm::normalise(128, 0);
         assert!((grey - 0.076_336_1).abs() < 1e-3, "{grey}");
         let white = glm::normalise(255, 1);
-        assert!((white - (1.0 - glm::MEAN[1]) / glm::STD[1]).abs() < 1e-6, "{white}");
+        assert!(
+            (white - (1.0 - glm::MEAN[1]) / glm::STD[1]).abs() < 1e-6,
+            "{white}"
+        );
         let black = glm::normalise(0, 2);
         assert!((black + glm::MEAN[2] / glm::STD[2]).abs() < 1e-6, "{black}");
     }
@@ -664,8 +679,9 @@ mod glm_plan_tests {
     #[test]
     fn the_budget_brackets_the_canvas() {
         let pixels_per_token = 2 * glm::CELL * glm::CELL;
-        let floor_plan = glm::smart_resize(2, 64, 64, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_TOKENS)
-            .expect("the floor is reachable");
+        let floor_plan =
+            glm::smart_resize(2, 64, 64, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_TOKENS)
+                .expect("the floor is reachable");
         let floor_tokens = 2 * floor_plan.0 * floor_plan.1 / pixels_per_token;
         assert!(
             floor_tokens >= glm::MIN_TOKENS,
@@ -673,8 +689,9 @@ mod glm_plan_tests {
             glm::MIN_TOKENS
         );
         for (h, w) in [(8192, 8192), (6000, 4000), (4000, 6000), (16384, 2048)] {
-            let (ch, cw) = glm::smart_resize(2, h, w, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_TOKENS)
-                .expect("the ceiling admits a patch");
+            let (ch, cw) =
+                glm::smart_resize(2, h, w, 2, glm::CELL, glm::MIN_TOKENS, glm::MAX_TOKENS)
+                    .expect("the ceiling admits a patch");
             let tokens = 2 * ch * cw / pixels_per_token;
             assert!(
                 tokens <= glm::MAX_TOKENS,

@@ -1455,9 +1455,8 @@ fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
     };
     described::refuse_unrun_wiring(&facts(DEEPSEEK), "the device", &described::BASE_RUNS)
         .expect("the released DeepSeek's wiring is the base's");
-    let refusal =
-        described::refuse_unrun_wiring(&facts(GLM), "the device", &described::BASE_RUNS)
-            .expect_err("GLM's stated wiring on the base walk");
+    let refusal = described::refuse_unrun_wiring(&facts(GLM), "the device", &described::BASE_RUNS)
+        .expect_err("GLM's stated wiring on the base walk");
     for unrun in [
         "language.mla_attention.form = absorbed",
         "language.sparse_indexer.scores = f32",
@@ -1467,5 +1466,8 @@ fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
     ] {
         assert!(refusal.contains(unrun), "{unrun}: {refusal}");
     }
-    assert!(!refusal.contains("kda_scan") && !refusal.contains("router_dtype"), "{refusal}");
+    assert!(
+        !refusal.contains("kda_scan") && !refusal.contains("router_dtype"),
+        "{refusal}"
+    );
 }

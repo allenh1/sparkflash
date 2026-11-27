@@ -34,7 +34,7 @@ use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{
     AbsorbedGeometry, AbsorbedMla, AbsorbedRows, AbsorbedWeights, Bound, KdaLayer, KernelTable,
     Launcher, ManifoldMixer, ManifoldRows, ManifoldWeights, PooledGeometry, PooledIndexer,
-    PooledRows, PooledWeights, Router, RouterRule, RouterRows,
+    PooledRows, PooledWeights, Router, RouterRows, RouterRule,
 };
 use sparkflash_ops::tiled::{TiledMatrix, TiledProjection, TiledScratch};
 
@@ -349,7 +349,11 @@ impl DeviceLayer<'_> {
         Err(format!(
             "stated: {name} holds {} bytes, not {count} {} values",
             tensor.bytes,
-            if wide { "f32 (or BF16 to widen)" } else { "BF16" }
+            if wide {
+                "f32 (or BF16 to widen)"
+            } else {
+                "BF16"
+            }
         ))
     }
 
@@ -471,9 +475,18 @@ impl DeviceLayer<'_> {
         let values = description.values();
         let wiring = values.stated();
         for (on, what) in [
-            (wiring.own_mix, "each sublayer collapses with its own mix (own_mix)"),
-            (wiring.mean_fold, "the head folds the copies by their mean (mean_fold)"),
-            (wiring.bf16_stream, "the stream holds BF16 values (bf16_stream)"),
+            (
+                wiring.own_mix,
+                "each sublayer collapses with its own mix (own_mix)",
+            ),
+            (
+                wiring.mean_fold,
+                "the head folds the copies by their mean (mean_fold)",
+            ),
+            (
+                wiring.bf16_stream,
+                "the stream holds BF16 values (bf16_stream)",
+            ),
         ] {
             if !on {
                 return Err(format!(
@@ -512,7 +525,9 @@ impl DeviceLayer<'_> {
             if count.is_multiple_of(world) {
                 Ok(count / world)
             } else {
-                Err(format!("stated: {count} {what} do not split over {world} ranks"))
+                Err(format!(
+                    "stated: {count} {what} do not split over {world} ranks"
+                ))
             }
         };
         let absorbed_geometry = match values.absorbed_latent {
@@ -577,7 +592,11 @@ impl DeviceLayer<'_> {
             let mixes = (2 + hc) * hc;
             let mix = |sub: &str, norm: &str, allocations: &mut Vec<Deviceptr>| {
                 Ok::<_, String>(Mix {
-                    projection: matrix(arena, claim(layer, &format!("hc_{sub}_fn"))?, (mixes, hc * dim))?,
+                    projection: matrix(
+                        arena,
+                        claim(layer, &format!("hc_{sub}_fn"))?,
+                        (mixes, hc * dim),
+                    )?,
                     scale: self.stated_vector(
                         arena,
                         claim(layer, &format!("hc_{sub}_scale"))?,
@@ -590,7 +609,12 @@ impl DeviceLayer<'_> {
                         (mixes, true),
                         allocations,
                     )?,
-                    norm: self.stated_vector(arena, claim(layer, norm)?, (dim, false), allocations)?,
+                    norm: self.stated_vector(
+                        arena,
+                        claim(layer, norm)?,
+                        (dim, false),
+                        allocations,
+                    )?,
                 })
             };
             let mixes = [
@@ -613,10 +637,11 @@ impl DeviceLayer<'_> {
                     let m = |tail: &str, shape: (usize, usize)| {
                         matrix(arena, claim(layer, tail)?, shape).map_err(what)
                     };
-                    let vector = |tail: &str, shape: (usize, bool), allocations: &mut Vec<Deviceptr>| {
-                        self.stated_vector(arena, claim(layer, tail)?, shape, allocations)
-                            .map_err(what)
-                    };
+                    let vector =
+                        |tail: &str, shape: (usize, bool), allocations: &mut Vec<Deviceptr>| {
+                            self.stated_vector(arena, claim(layer, tail)?, shape, allocations)
+                                .map_err(what)
+                        };
                     columns = columns.max(width).max(low);
                     MixerTensors::Kda(KdaTensors {
                         qkv: [
@@ -624,8 +649,14 @@ impl DeviceLayer<'_> {
                             m(names.qkv[1], (part, dim))?,
                             m(names.qkv[2], (width, dim))?,
                         ],
-                        forget: (m(names.forget[0], (low, dim))?, m(names.forget[1], (width, low))?),
-                        gate: (m(names.gate[0], (low, dim))?, m(names.gate[1], (width, low))?),
+                        forget: (
+                            m(names.forget[0], (low, dim))?,
+                            m(names.forget[1], (width, low))?,
+                        ),
+                        gate: (
+                            m(names.gate[0], (low, dim))?,
+                            m(names.gate[1], (width, low))?,
+                        ),
                         b: m(names.b, (heads, dim))?,
                         out: m(names.out, (dim, width))?,
                         conv: [
@@ -660,21 +691,39 @@ impl DeviceLayer<'_> {
                     columns = columns.max(q_lora).max(heads * value);
                     let indexer = if own_indexer {
                         any_indexer = true;
-                        let PooledGeometry { heads, head_dim, pool, .. } = pooled_geometry;
-                        let vector = |tail: &str, shape: (usize, bool), allocations: &mut Vec<Deviceptr>| {
-                            self.stated_vector(arena, claim(layer, tail)?, shape, allocations)
-                                .map_err(what)
-                        };
+                        let PooledGeometry {
+                            heads,
+                            head_dim,
+                            pool,
+                            ..
+                        } = pooled_geometry;
+                        let vector =
+                            |tail: &str, shape: (usize, bool), allocations: &mut Vec<Deviceptr>| {
+                                self.stated_vector(arena, claim(layer, tail)?, shape, allocations)
+                                    .map_err(what)
+                            };
                         Some(IndexerTensors {
                             keys: m("attn.indexer.wk.weight", (head_dim, dim))?,
                             gates: m("attn.indexer.kpool_gate", (head_dim, dim))?,
                             head_weights: m("attn.indexer.weights_proj.weight", (heads, dim))?,
                             queries: m("attn.indexer.wq_b.weight", (heads * head_dim, q_lora))?,
                             key_norm: (
-                                vector("attn.indexer.k_norm.weight", (head_dim, false), &mut allocations)?,
-                                vector("attn.indexer.k_norm.bias", (head_dim, false), &mut allocations)?,
+                                vector(
+                                    "attn.indexer.k_norm.weight",
+                                    (head_dim, false),
+                                    &mut allocations,
+                                )?,
+                                vector(
+                                    "attn.indexer.k_norm.bias",
+                                    (head_dim, false),
+                                    &mut allocations,
+                                )?,
                             ),
-                            ape: vector("attn.indexer.kpool_ape", (pool * head_dim, false), &mut allocations)?,
+                            ape: vector(
+                                "attn.indexer.kpool_ape",
+                                (pool * head_dim, false),
+                                &mut allocations,
+                            )?,
                         })
                     } else {
                         None
@@ -693,10 +742,20 @@ impl DeviceLayer<'_> {
                         q_b: m("attn.wq_b.weight", (heads * nope, q_lora))?,
                         out: m("attn.wo.weight", (dim, heads * value))?,
                         norms: (
-                            self.stated_vector(arena, claim(layer, "attn.q_norm.weight")?, (q_lora, false), &mut allocations)
-                                .map_err(what)?,
-                            self.stated_vector(arena, claim(layer, "attn.kv_norm.weight")?, (latent, false), &mut allocations)
-                                .map_err(what)?,
+                            self.stated_vector(
+                                arena,
+                                claim(layer, "attn.q_norm.weight")?,
+                                (q_lora, false),
+                                &mut allocations,
+                            )
+                            .map_err(what)?,
+                            self.stated_vector(
+                                arena,
+                                claim(layer, "attn.kv_norm.weight")?,
+                                (latent, false),
+                                &mut allocations,
+                            )
+                            .map_err(what)?,
                         ),
                         kv_b,
                         kv_b_bf16,
@@ -743,7 +802,12 @@ impl DeviceLayer<'_> {
                     FfnTensors::Moe {
                         router: m("ffn.gate.weight", (geometry.experts, dim))?,
                         bias: self
-                            .stated_vector(arena, claim(layer, "ffn.gate.bias")?, (geometry.experts, true), &mut allocations)
+                            .stated_vector(
+                                arena,
+                                claim(layer, "ffn.gate.bias")?,
+                                (geometry.experts, true),
+                                &mut allocations,
+                            )
                             .map_err(what)?,
                         tables,
                         shared: if shared_inter == 0 {
@@ -781,7 +845,9 @@ impl DeviceLayer<'_> {
             layers,
             widths: Widths {
                 columns,
-                kda_part: kda.map_or(0, |geometry| geometry.key_width().max(geometry.value_width())),
+                kda_part: kda.map_or(0, |geometry| {
+                    geometry.key_width().max(geometry.value_width())
+                }),
                 experts: geometry.experts,
                 top_k: geometry.top_k,
                 routed_inter: geometry.local_inter,
@@ -839,7 +905,8 @@ impl StatedRows {
         let mut f32s = |count: usize| alloc(count * 4).map(Deviceptr);
         let (partials, counters) = TiledScratch::gemv_bytes();
         let values = d * widths.columns;
-        let (code_bytes, code_scale_bytes) = TiledScratch::code_bytes(values.next_multiple_of(ACTIVATION_TILE));
+        let (code_bytes, code_scale_bytes) =
+            TiledScratch::code_bytes(values.next_multiple_of(ACTIVATION_TILE));
         let scratch = TiledScratch {
             partials: f32s(partials.div_ceil(4))?,
             counters: f32s(counters.div_ceil(4))?,
@@ -997,7 +1064,11 @@ impl DeviceLayer<'_> {
         let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None);
         stated
             .mixer
-            .head(&cx, (Deviceptr(b.stream), norm_weight, state.head), (eps, true))
+            .head(
+                &cx,
+                (Deviceptr(b.stream), norm_weight, state.head),
+                (eps, true),
+            )
             .map_err(|error| format!("rows head: {error}"))?;
         cx.call(
             stated.token[3],
@@ -1039,9 +1110,8 @@ impl DeviceLayer<'_> {
                 tensors.block
             ));
         }
-        let what = |error: sparkflash_model::backend::BackendError| {
-            format!("rows layer {layer}: {error}")
-        };
+        let what =
+            |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
         let share = self.stated_share()?;
         let b = rows.b;
         let dim = self.dim;
@@ -1129,9 +1199,8 @@ impl DeviceLayer<'_> {
         layer: usize,
         (p0, n): (usize, usize),
     ) -> Result<(), String> {
-        let what = |error: sparkflash_model::backend::BackendError| {
-            format!("rows layer {layer}: {error}")
-        };
+        let what =
+            |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
         let share = self.stated_share()?;
         let b = rows.b;
         let eps = crate::plan::description().values().norm_eps as f32;
@@ -1253,9 +1322,9 @@ impl DeviceLayer<'_> {
         let scratch = state
             .absorbed
             .ok_or_else(|| format!("{label}: no absorbed rows were carved"))?;
-        let selection = state
-            .pooled
-            .ok_or_else(|| format!("{label}: an absorbed block with no indexer rows to select by"))?;
+        let selection = state.pooled.ok_or_else(|| {
+            format!("{label}: an absorbed block with no indexer rows to select by")
+        })?;
         let (q_a, kv_a, q_b, out) = (
             linear(absorbed.q_a),
             linear(absorbed.kv_a),
@@ -1288,8 +1357,14 @@ impl DeviceLayer<'_> {
             let picked = selection.count.offset(first * 4);
             let attention = chunk_segments(attention, first, count);
             let cx = RowsCx::new(self.cuda, count, share).with_segments(&attention);
-            body.cache(&cx, &weights, &scratch, input, (eps, stated.e4m3_latent, true))
-                .map_err(what)?;
+            body.cache(
+                &cx,
+                &weights,
+                &scratch,
+                input,
+                (eps, stated.e4m3_latent, true),
+            )
+            .map_err(what)?;
             if let Some((keys, gates, head_weights, queries, tensors)) = indexer.as_ref() {
                 let picker = stated
                     .indexer
@@ -1319,11 +1394,7 @@ impl DeviceLayer<'_> {
                             &pooled_weights,
                             &pooled_rows,
                             scratch.q_latent,
-                            (
-                                picker.score_stride(self.max_positions),
-                                usize::MAX,
-                                true,
-                            ),
+                            (picker.score_stride(self.max_positions), usize::MAX, true),
                         )
                         .map_err(what)?;
                 }
@@ -1353,9 +1424,8 @@ impl DeviceLayer<'_> {
         n: usize,
         share: Option<sparkflash_model::TpPlan>,
     ) -> Result<(), String> {
-        let what = |error: sparkflash_model::backend::BackendError| {
-            format!("rows layer {layer}: {error}")
-        };
+        let what =
+            |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
         let dim = self.dim;
         let limit = crate::plan::description().values().swiglu_limit as f32;
         let [_, swiglu, combine, narrow] = stated.token;
@@ -1450,39 +1520,45 @@ impl DeviceLayer<'_> {
                     let indices = state.router.indices.offset(first * top_k * 4);
                     // gate and up on the token's input, down on the pair's activation; each
                     // output held, as the producer's FP8 experts return BF16.
-                    let expert = |table: Deviceptr,
-                                  (x, y): (Deviceptr, Deviceptr),
-                                  (outputs, inputs, per_slot): (usize, usize, u64)| {
-                        for group in (0..count).step_by(EXPERT_TOKENS) {
-                            let tokens = EXPERT_TOKENS.min(count - group);
-                            let pairs = tokens * top_k;
-                            let x_row = if per_slot == 0 {
-                                group * inputs
-                            } else {
-                                group * top_k * inputs
-                            };
-                            cx.launch(
-                                stated.expert,
-                                (
-                                    (outputs.div_ceil(EXPERT_TILE) as u32, 1, pairs as u32),
-                                    (EXPERT_THREADS, 1, 1),
-                                ),
-                                &[
-                                    table.0,
-                                    indices.offset(group * top_k * 4).0,
-                                    0,
-                                    x.offset(x_row * 4).0,
-                                    y.offset(group * top_k * outputs * 4).0,
-                                    outputs as u64,
-                                    inputs as u64,
-                                    top_k as u64,
-                                    per_slot,
-                                    quantise,
-                                ],
-                            )?;
-                        }
-                        sparkflash_ops::roles::round_bf16(&cx, rounding, y, count * top_k * outputs)
-                    };
+                    let expert =
+                        |table: Deviceptr,
+                         (x, y): (Deviceptr, Deviceptr),
+                         (outputs, inputs, per_slot): (usize, usize, u64)| {
+                            for group in (0..count).step_by(EXPERT_TOKENS) {
+                                let tokens = EXPERT_TOKENS.min(count - group);
+                                let pairs = tokens * top_k;
+                                let x_row = if per_slot == 0 {
+                                    group * inputs
+                                } else {
+                                    group * top_k * inputs
+                                };
+                                cx.launch(
+                                    stated.expert,
+                                    (
+                                        (outputs.div_ceil(EXPERT_TILE) as u32, 1, pairs as u32),
+                                        (EXPERT_THREADS, 1, 1),
+                                    ),
+                                    &[
+                                        table.0,
+                                        indices.offset(group * top_k * 4).0,
+                                        0,
+                                        x.offset(x_row * 4).0,
+                                        y.offset(group * top_k * outputs * 4).0,
+                                        outputs as u64,
+                                        inputs as u64,
+                                        top_k as u64,
+                                        per_slot,
+                                        quantise,
+                                    ],
+                                )?;
+                            }
+                            sparkflash_ops::roles::round_bf16(
+                                &cx,
+                                rounding,
+                                y,
+                                count * top_k * outputs,
+                            )
+                        };
                     expert(tables[0], (input, state.gate), (inter, dim, 0)).map_err(what)?;
                     expert(tables[1], (input, state.up), (inter, dim, 0)).map_err(what)?;
                     cx.call(
@@ -1582,7 +1658,10 @@ mod tests {
         world: usize,
     ) -> (
         sparkflash_kernels::lane_memory::LaneShape,
-        Vec<(usize, [Option<usize>; super::super::lanes::ABSORBED_REGIONS])>,
+        Vec<(
+            usize,
+            [Option<usize>; super::super::lanes::ABSORBED_REGIONS],
+        )>,
         usize,
     ) {
         let mut layout = Layout::default();
@@ -1621,7 +1700,11 @@ mod tests {
         let description = glm_description(4);
         let plans_fp8 = absorbed_regions_for(&description, true).expect("fp8 plans");
         let plans_f32 = absorbed_regions_for(&description, false).expect("f32 plans");
-        assert_eq!(plans_fp8.len(), 11, "GLM-5.3-Flash has 11 sparse MLA layers");
+        assert_eq!(
+            plans_fp8.len(),
+            11,
+            "GLM-5.3-Flash has 11 sparse MLA layers"
+        );
         assert_eq!(
             plans_fp8.iter().filter(|p| p.indexer.is_some()).count(),
             11,
@@ -1668,7 +1751,11 @@ mod tests {
         let mut lane1 = LaneSpan::new(0x2000_0000, &shape_fp8);
 
         let rows = 65_536;
-        assert!(lane0.ensure(&device, &shape_fp8, &mut pool, rows).expect("grow"));
+        assert!(
+            lane0
+                .ensure(&device, &shape_fp8, &mut pool, rows)
+                .expect("grow")
+        );
         let mapped_before = lane0.mapped();
         let floor = super::super::lanes::slide_floor(rows);
         assert!(floor > 0);
@@ -1704,13 +1791,19 @@ mod tests {
             "prefix adoption must copy the E4M3 block scales"
         );
         assert_eq!(copies.len(), 11 * 2 + 11 * 3);
-        lane0.release(&device, &shape_fp8, &mut pool).expect("release 0");
-        lane1.release(&device, &shape_fp8, &mut pool).expect("release 1");
+        lane0
+            .release(&device, &shape_fp8, &mut pool)
+            .expect("release 0");
+        lane1
+            .release(&device, &shape_fp8, &mut pool)
+            .expect("release 1");
     }
 
     #[test]
     fn a2_shared_indexer_layer_allocates_no_indexer_regions() {
-        const TINY: &str = include_str!("../../../sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json");
+        const TINY: &str = include_str!(
+            "../../../sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json"
+        );
         let plan = sparkflash_ops::engine_plan::EnginePlan::from_json(
             TINY,
             sparkflash_model::Target::Sm121,
@@ -1729,16 +1822,24 @@ mod tests {
     #[test]
     fn a2_profile_switch_selects_e4m3_by_default_and_f32_when_asked() {
         assert!(latent_cache_fp8_for(None));
-        assert!(latent_cache_fp8_for(Some(sparkflash_model::profile::LatentCacheMode::Auto)));
-        assert!(latent_cache_fp8_for(Some(sparkflash_model::profile::LatentCacheMode::Fp8)));
-        assert!(!latent_cache_fp8_for(Some(sparkflash_model::profile::LatentCacheMode::F32)));
+        assert!(latent_cache_fp8_for(Some(
+            sparkflash_model::profile::LatentCacheMode::Auto
+        )));
+        assert!(latent_cache_fp8_for(Some(
+            sparkflash_model::profile::LatentCacheMode::Fp8
+        )));
+        assert!(!latent_cache_fp8_for(Some(
+            sparkflash_model::profile::LatentCacheMode::F32
+        )));
     }
 
     #[test]
     fn k4_kda_interleaves_prompt_chunks_while_gdn_stays_refused() {
         assert!(crate::plan::interleaves(sparkflash_model::Part::KdaScan));
         assert!(!crate::plan::interleaves(sparkflash_model::Part::GdnScan));
-        assert!(!crate::plan::interleaves(sparkflash_model::Part::GqaAttention));
+        assert!(!crate::plan::interleaves(
+            sparkflash_model::Part::GqaAttention
+        ));
 
         let description = glm_description(4);
         let non_interleaving = description
@@ -1754,6 +1855,9 @@ mod tests {
                     .find(|instance| !crate::plan::interleaves(instance.part))
                     .map(|instance| (block.index, instance.part))
             });
-        assert_eq!(non_interleaving, None, "every GLM language block interleaves");
+        assert_eq!(
+            non_interleaving, None,
+            "every GLM language block interleaves"
+        );
     }
 }

@@ -1282,7 +1282,11 @@ fn the_glm_plan_sizes_the_head_from_the_checkpoint_s_vocabulary() {
         .iter()
         .find(|tensor| tensor.name.ends_with("embed_tokens.weight"))
         .expect("the plan holds the embedding");
-    assert_eq!(head.rank_shape[0] * 4, embed.rank_shape[0], "the head's rows are the vocabulary split four ways");
+    assert_eq!(
+        head.rank_shape[0] * 4,
+        embed.rank_shape[0],
+        "the head's rows are the vocabulary split four ways"
+    );
 }
 
 /// The GLM tower's parts resolve to bodies of GLM's own image, not to DeepSeek's: the family
@@ -1329,10 +1333,9 @@ fn the_glm_tower_image_is_loadable_with_a_cubin_directory() {
     use sparkflash_ops::parts::{image_loadable, loadable};
     assert!(!image_loadable(Image::GlmVision, false));
     assert!(image_loadable(Image::GlmVision, true));
-    let parts = loadable(
-        Target::Sm121,
-        |name| (name == sparkflash_ops::parts::CUBIN_DIR_ENV).then(|| "/nonexistent".to_owned()),
-    );
+    let parts = loadable(Target::Sm121, |name| {
+        (name == sparkflash_ops::parts::CUBIN_DIR_ENV).then(|| "/nonexistent".to_owned())
+    });
     for part in [
         Part::VisionPatchEmbed,
         Part::VisionPosition,
@@ -1342,7 +1345,10 @@ fn the_glm_tower_image_is_loadable_with_a_cubin_directory() {
         Part::VisionDownsample,
         Part::VisionMerger,
     ] {
-        assert!(parts.contains(part), "{part} is not loadable with a cubin dir");
+        assert!(
+            parts.contains(part),
+            "{part} is not loadable with a cubin dir"
+        );
     }
 }
 

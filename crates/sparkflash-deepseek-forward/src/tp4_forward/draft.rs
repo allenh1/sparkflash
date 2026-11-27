@@ -653,10 +653,7 @@ impl DraftState {
         noise_row: Vec<f32>,
     ) -> Result<Self, String> {
         Ok(Self::DSpark(Box::new(DSparkState::open(
-            device,
-            arena,
-            kernel_dir,
-            noise_row,
+            device, arena, kernel_dir, noise_row,
         )?)))
     }
 
@@ -1270,7 +1267,16 @@ impl DeviceLayer<'_> {
                     let bytes: Vec<u8> =
                         verify_ids.iter().flat_map(|id| id.to_le_bytes()).collect();
                     self.cuda.copy_htod(&Deviceptr(s.ids()), &bytes)?;
-                    self.embed_rows_on_device(rows, embed, s.ids(), v_rows, v_rows, 0, exchange, false)?;
+                    self.embed_rows_on_device(
+                        rows,
+                        embed,
+                        s.ids(),
+                        v_rows,
+                        v_rows,
+                        0,
+                        exchange,
+                        false,
+                    )?;
                 }
                 return Ok((ids, probs));
             }
@@ -1364,7 +1370,10 @@ impl DeviceLayer<'_> {
                     return Ok(Vec::new());
                 }
                 if k == 0 || k > s.block_size() {
-                    return Err(format!("stated draft: k={k} outside 1..={}", s.block_size()));
+                    return Err(format!(
+                        "stated draft: k={k} outside 1..={}",
+                        s.block_size()
+                    ));
                 }
                 return s.draft_blocks(self, rows, tail, transport, blocks, k);
             }

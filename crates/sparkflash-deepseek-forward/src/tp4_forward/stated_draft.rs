@@ -73,10 +73,9 @@ fn resolve_embed_table(
     {
         return Ok(s.ptr);
     }
-    device
-        .embed_table
-        .map(Deviceptr)
-        .ok_or_else(|| "stated draft: full embed.weight table is not resident on device".to_string())
+    device.embed_table.map(Deviceptr).ok_or_else(|| {
+        "stated draft: full embed.weight table is not resident on device".to_string()
+    })
 }
 
 /// All-gathers a `count`-element slice of 32-bit values across `world` ranks through `transport`.
@@ -152,9 +151,14 @@ impl GemvDevice for StatedDraftDevice<'_, '_> {
             .ok_or_else(|| BackendError::new("stated_draft", "no stated rows"))?;
         let cx = RowsCx::<TiledLinear<'_>>::new(self.device.cuda, rows, None);
         let tiled_mat = TiledMatrix::whole(matrix.pointer, None, matrix.rows, matrix.columns);
-        stated
-            .tiled
-            .project(&cx, &state.scratch, &tiled_mat, (input, output), rows, (true, false))
+        stated.tiled.project(
+            &cx,
+            &state.scratch,
+            &tiled_mat,
+            (input, output),
+            rows,
+            (true, false),
+        )
     }
 
     fn tiled_scratch(&self) -> (Deviceptr, Deviceptr) {
@@ -177,7 +181,10 @@ impl DraftDevice for StatedDraftDevice<'_, '_> {
             .ok_or_else(|| BackendError::new("stated_draft", "no stated device"))?;
         let count = rows * width;
         let cx = RowsCx::<TiledLinear<'_>>::new(self.device.cuda, rows, None);
-        cx.call(stated.token[3], calls::narrow(self.reduce_in.0, partial.0, count))?;
+        cx.call(
+            stated.token[3],
+            calls::narrow(self.reduce_in.0, partial.0, count),
+        )?;
         self.device
             .reduce_layer_rows(
                 self.rows,
@@ -197,7 +204,14 @@ impl DraftDevice for StatedDraftDevice<'_, '_> {
         self.launch(
             embed_kernel,
             ((count.div_ceil(256) as u32, 1, 1), (256, 1, 1)),
-            &[self.reduce_out.0, self.reduce_f32.0, 0, count as u64, count as u64, 0],
+            &[
+                self.reduce_out.0,
+                self.reduce_f32.0,
+                0,
+                count as u64,
+                count as u64,
+                0,
+            ],
         )?;
         self.launch(
             add_kernel,
@@ -334,7 +348,12 @@ impl DFlash2Draft {
         )
     }
 
-    fn ensure_scratch(&self, cuda: &Cuda, lane: usize, reset_rings: bool) -> Result<DraftScratch, String> {
+    fn ensure_scratch(
+        &self,
+        cuda: &Cuda,
+        lane: usize,
+        reset_rings: bool,
+    ) -> Result<DraftScratch, String> {
         let mut scratches = self.scratches.borrow_mut();
         let scratch = match scratches.get(&lane) {
             Some(&scratch) => scratch,
@@ -358,7 +377,13 @@ impl DFlash2Draft {
         Ok(scratch)
     }
 
-    fn seed(&self, device: &DeviceLayer<'_>, rows: &RowsState, p0: usize, n: usize) -> Result<(), String> {
+    fn seed(
+        &self,
+        device: &DeviceLayer<'_>,
+        rows: &RowsState,
+        p0: usize,
+        n: usize,
+    ) -> Result<(), String> {
         if n == 0 {
             return Ok(());
         }
@@ -480,7 +505,9 @@ impl DFlash2Draft {
                 u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]])
             };
             let ids: Vec<u32> = (1..=k).map(word).collect();
-            let probs: Vec<f32> = (1..=k).map(|i| f32::from_bits(word(block_size + i))).collect();
+            let probs: Vec<f32> = (1..=k)
+                .map(|i| f32::from_bits(word(block_size + i)))
+                .collect();
             out.push((ids, probs));
         }
         Ok(out)
@@ -562,7 +589,9 @@ impl MtpDraft {
             if count.is_multiple_of(world) {
                 Ok(count / world)
             } else {
-                Err(format!("stated mtp: {count} {what} do not split over {world} ranks"))
+                Err(format!(
+                    "stated mtp: {count} {what} do not split over {world} ranks"
+                ))
             }
         };
         let latent_cfg = values
@@ -592,12 +621,8 @@ impl MtpDraft {
         let ffn_norm = vec_bf16("mtp.0.ffn_norm.weight", &mut allocations)?;
         let head_norm = vec_bf16("mtp.0.norm.weight", &mut allocations)?;
         let eh_proj = matrix(arena, "mtp.0.eh_proj.weight", (dim, 2 * dim))?;
-        let (kv_b, kv_b_bf16) = device.stated_kv_b(
-            arena,
-            "mtp.0.attn.wkv_b.weight",
-            geom,
-            &mut allocations,
-        )?;
+        let (kv_b, kv_b_bf16) =
+            device.stated_kv_b(arena, "mtp.0.attn.wkv_b.weight", geom, &mut allocations)?;
         let indexer = if arena.slice("mtp.0.attn.indexer.wk.weight").is_some() {
             let index_dim = values.index_head_dim;
             let index_heads = values.index_n_heads;
@@ -685,9 +710,21 @@ impl MtpDraft {
             None
         } else {
             Some(Mlp {
-                gate: matrix(arena, "mtp.0.ffn.shared_experts.w1.weight", (shared_inter, dim))?,
-                up: matrix(arena, "mtp.0.ffn.shared_experts.w3.weight", (shared_inter, dim))?,
-                down: matrix(arena, "mtp.0.ffn.shared_experts.w2.weight", (dim, shared_inter))?,
+                gate: matrix(
+                    arena,
+                    "mtp.0.ffn.shared_experts.w1.weight",
+                    (shared_inter, dim),
+                )?,
+                up: matrix(
+                    arena,
+                    "mtp.0.ffn.shared_experts.w3.weight",
+                    (shared_inter, dim),
+                )?,
+                down: matrix(
+                    arena,
+                    "mtp.0.ffn.shared_experts.w2.weight",
+                    (dim, shared_inter),
+                )?,
             })
         };
         let ffn = FfnTensors::Moe {
@@ -794,9 +831,7 @@ impl MtpDraft {
             .as_ref()
             .ok_or("stated mtp: no stated device")?;
         let values = crate::plan::description().values();
-        let latent = values
-            .absorbed_latent
-            .map_or(512, |cfg| cfg.kv_lora_rank);
+        let latent = values.absorbed_latent.map_or(512, |cfg| cfg.kv_lora_rank);
         let cap = device.max_positions;
         let mut extra = self.lane_allocs.borrow_mut();
         let mut alloc = |bytes: usize| -> Result<Deviceptr, String> {
@@ -809,8 +844,14 @@ impl MtpDraft {
             .cuda
             .memset_d8_async(recent_hiddens, 0, super::rows::R_MAX * device.dim * 4)?;
         let last_hidden = alloc(device.dim * 4)?;
-        device.cuda.memset_d8_async(last_hidden, 0, device.dim * 4)?;
-        let latent_row = if stated.e4m3_latent { latent } else { latent * 4 };
+        device
+            .cuda
+            .memset_d8_async(last_hidden, 0, device.dim * 4)?;
+        let latent_row = if stated.e4m3_latent {
+            latent
+        } else {
+            latent * 4
+        };
         let latent_buf = alloc(cap * latent_row)?;
         let scale_row = if stated.e4m3_latent {
             latent.div_ceil(ACTIVATION_TILE) * 4
@@ -849,12 +890,29 @@ impl MtpDraft {
         Ok(entry)
     }
 
-    fn rmsnorm(&self, cuda: &Cuda, x: Deviceptr, w: Deviceptr, out: Deviceptr, dim: usize, eps: f32) -> Result<(), String> {
+    fn rmsnorm(
+        &self,
+        cuda: &Cuda,
+        x: Deviceptr,
+        w: Deviceptr,
+        out: Deviceptr,
+        dim: usize,
+        eps: f32,
+    ) -> Result<(), String> {
         cuda.launch(
             self.rmsnorm_kernel,
             (1, 1, 1),
             (256, 1, 1),
-            &[x.0, w.0, out.0, dim as u64, dim as u64, u64::from(eps.to_bits()), 0, 1],
+            &[
+                x.0,
+                w.0,
+                out.0,
+                dim as u64,
+                dim as u64,
+                u64::from(eps.to_bits()),
+                0,
+                1,
+            ],
         )
     }
 
@@ -872,10 +930,7 @@ impl MtpDraft {
             .stated
             .as_ref()
             .ok_or("stated mtp: no stated device")?;
-        let state = rows
-            .stated
-            .as_ref()
-            .ok_or("stated mtp: no stated rows")?;
+        let state = rows.stated.as_ref().ok_or("stated mtp: no stated rows")?;
         let dim = device.dim;
         let eps = crate::plan::description().values().norm_eps as f32;
         let embed = self.embed_table.0;
@@ -883,9 +938,23 @@ impl MtpDraft {
             self.embed_kernel,
             (dim.div_ceil(256) as u32, 1, 1),
             (256, 1, 1),
-            &[embed, self.embed_f32.0, u64::from(tok), dim as u64, dim as u64, 0],
+            &[
+                embed,
+                self.embed_f32.0,
+                u64::from(tok),
+                dim as u64,
+                dim as u64,
+                0,
+            ],
         )?;
-        self.rmsnorm(device.cuda, self.embed_f32, self.enorm, self.eh_in, dim, eps)?;
+        self.rmsnorm(
+            device.cuda,
+            self.embed_f32,
+            self.enorm,
+            self.eh_in,
+            dim,
+            eps,
+        )?;
         self.rmsnorm(
             device.cuda,
             hidden,
@@ -897,7 +966,14 @@ impl MtpDraft {
         let cx = RowsCx::<TiledLinear<'_>>::new(device.cuda, 1, None);
         stated
             .tiled
-            .project(&cx, &state.scratch, &self.eh_proj, (self.eh_in, self.mtp_x), 1, (true, true))
+            .project(
+                &cx,
+                &state.scratch,
+                &self.eh_proj,
+                (self.eh_in, self.mtp_x),
+                1,
+                (true, true),
+            )
             .map_err(|error| format!("stated mtp eh_proj: {error}"))?;
         self.rmsnorm(
             device.cuda,
@@ -948,20 +1024,23 @@ impl MtpDraft {
             .stated
             .as_ref()
             .ok_or("stated mtp: no stated device")?;
-        let state = rows
-            .stated
-            .as_ref()
-            .ok_or("stated mtp: no stated rows")?;
+        let state = rows.stated.as_ref().ok_or("stated mtp: no stated rows")?;
         let dim = device.dim;
         let eps = crate::plan::description().values().norm_eps as f32;
         let cx = RowsCx::<TiledLinear<'_>>::new(device.cuda, n, None);
         stated
             .mixer
-            .head(&cx, (Deviceptr(rows.b.stream), norm_weight, state.head), (eps, true))
+            .head(
+                &cx,
+                (Deviceptr(rows.b.stream), norm_weight, state.head),
+                (eps, true),
+            )
             .map_err(|error| format!("stated mtp seed head: {error}"))?;
         // Read back the pass's token IDs so MTP can populate its own KV cache for positions < last.
         let mut tok_bytes = vec![0u8; n * 4];
-        device.cuda.copy_dtoh(&mut tok_bytes, &Deviceptr(rows.b.row_ids))?;
+        device
+            .cuda
+            .copy_dtoh(&mut tok_bytes, &Deviceptr(rows.b.row_ids))?;
         let toks: Vec<u32> = tok_bytes
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -994,7 +1073,9 @@ impl MtpDraft {
                 )?;
             }
             let last_h = state.head.offset((seg.row0 + seg.n - 1) * dim * 4);
-            device.cuda.copy_dtod_async(&lane.last_hidden, &last_h, dim * 4)?;
+            device
+                .cuda
+                .copy_dtod_async(&lane.last_hidden, &last_h, dim * 4)?;
             let keep = seg.n.min(super::rows::R_MAX);
             let skip = seg.n - keep;
             let src = state.head.offset((seg.row0 + skip) * dim * 4);
@@ -1022,10 +1103,7 @@ impl MtpDraft {
             .stated
             .as_ref()
             .ok_or("stated mtp: no stated device")?;
-        let state = rows
-            .stated
-            .as_ref()
-            .ok_or("stated mtp: no stated rows")?;
+        let state = rows.stated.as_ref().ok_or("stated mtp: no stated rows")?;
         let dim = device.dim;
         let world = device.routed_geometry.world;
         let local_vocab = crate::plan::vocab_per_rank();
@@ -1045,22 +1123,16 @@ impl MtpDraft {
             } else {
                 lane.last_hidden
             };
-            device.cuda.copy_dtod_async(&self.cur_hidden, &src_hidden, dim * 4)?;
+            device
+                .cuda
+                .copy_dtod_async(&self.cur_hidden, &src_hidden, dim * 4)?;
             let mut cur_tok = block.anchor;
             let mut mtp_pos = block.d.saturating_sub(1);
             let mut ids = Vec::with_capacity(k);
             let mut probs = Vec::with_capacity(k);
             for _step in 0..k {
                 // 1. eh_proj + absorbed MLA attention
-                self.run_eh_and_attn(
-                    device,
-                    rows,
-                    lane,
-                    cur_tok,
-                    self.cur_hidden,
-                    mtp_pos,
-                    true,
-                )?;
+                self.run_eh_and_attn(device, rows, lane, cur_tok, self.cur_hidden, mtp_pos, true)?;
                 if world > 1 {
                     cx1.call(
                         stated.token[3],
@@ -1079,7 +1151,14 @@ impl MtpDraft {
                         self.embed_kernel,
                         (dim.div_ceil(256) as u32, 1, 1),
                         (256, 1, 1),
-                        &[rows.b.reduced, self.branch_f32.0, 0, dim as u64, dim as u64, 0],
+                        &[
+                            rows.b.reduced,
+                            self.branch_f32.0,
+                            0,
+                            dim as u64,
+                            dim as u64,
+                            0,
+                        ],
                     )?;
                     device.cuda.launch(
                         self.add_kernel,
@@ -1116,7 +1195,14 @@ impl MtpDraft {
                     self.embed_kernel,
                     (dim.div_ceil(256) as u32, 1, 1),
                     (256, 1, 1),
-                    &[rows.b.reduced, self.branch_f32.0, 0, dim as u64, dim as u64, 0],
+                    &[
+                        rows.b.reduced,
+                        self.branch_f32.0,
+                        0,
+                        dim as u64,
+                        dim as u64,
+                        0,
+                    ],
                 )?;
                 device.cuda.launch(
                     self.add_kernel,

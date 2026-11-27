@@ -28,10 +28,7 @@ fn a_checkpoints_family_names_the_card_it_serves() {
     let directory = tempfile::tempdir().expect("a temporary checkpoint");
     std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
     let descriptor = served_descriptor(None, Some(directory.path()));
-    assert_eq!(
-        descriptor.id,
-        sparkflash_model::descriptor::GLM53_FLASH_ID
-    );
+    assert_eq!(descriptor.id, sparkflash_model::descriptor::GLM53_FLASH_ID);
     assert_eq!(
         descriptor.context_tokens,
         sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS
@@ -1238,8 +1235,6 @@ fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
     check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
         .expect("a 16-patch tower uses the compiled 16-patch body");
 }
-
-
 
 #[test]
 fn a_one_request_rank_gets_the_whole_sampler_and_a_penalized_request_does_not_draft() {
