@@ -894,6 +894,10 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
     let open_plan = tp4_resident::plan_for_chain(&refs)?;
     let description =
         crate::plan::install(open_plan).map_err(|error| format!("forward open: {error}"))?;
+    // The plan names the width; the width names every cubin this epoch loads. Installing it here —
+    // the first moment the plan exists — is what makes every later loader agree, including the
+    // ones the setup opens (the tail's head and norm, the seams, the shared expert's gather).
+    sparkflash_kernels::rows_family::install(description.values().dim);
     sparkflash_deepseek_forward::open_manifest::record_model_config(
         description.values(),
         args.rank,

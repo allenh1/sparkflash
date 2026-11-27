@@ -45,6 +45,9 @@ pub fn install(width: usize) {
         width == RELEASED_WIDTH || width == TWIN_WIDTH,
         "the width-bound families have no build at hidden {width}"
     );
+    if std::env::var_os("SPARKFLASH_SETUP_TRACE").is_some() {
+        eprintln!("rows family: installed width {width} (twin suffix {suffix:?})", suffix = if width == RELEASED_WIDTH { "" } else { TWIN_SUFFIX });
+    }
     let _ = WIDTH.set(width);
 }
 

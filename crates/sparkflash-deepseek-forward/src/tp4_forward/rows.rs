@@ -752,7 +752,11 @@ impl RowsState {
             );
         }
         let cuda = device.cuda;
-        let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&kernel_dir, "opt_rows_sm121"))
+        let rows_cubin_path = crate::rows_family::path(&kernel_dir, "opt_rows_sm121");
+        if std::env::var_os("SPARKFLASH_SETUP_TRACE").is_some() {
+            eprintln!("rows: loading {}", rows_cubin_path.display());
+        }
+        let (cubin, _sha) = cached_cubin(&rows_cubin_path)
             .map_err(|error| format!("rows: {error}"))?;
         let mut modules = Vec::new();
         let mut load = |name: &'static str| -> Result<Kernel, String> {
