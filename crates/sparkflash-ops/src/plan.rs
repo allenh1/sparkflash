@@ -1543,6 +1543,9 @@ impl ShapeConstraint {
         self
     }
 
+    /// State whether this vision body runs the q/k norm itself (`true`) or has none (`false`),
+    /// as opposed to [Self::qk_norm_by_caller], which says the norm runs before the body.
+    #[must_use]
     pub const fn qk_norm(mut self, norm: bool) -> Self {
         self.qk_norm = Some(norm);
         self

@@ -343,8 +343,12 @@ fn numerics_forward_enabled(forward: &Forward) -> bool {
 /// One layer's read-back for the monitor dump: the router's routed ids and weights, the layer's
 /// combined row and each slot's row as its down projection wrote it.
 pub struct ProbeRow {
+    /// The router's `(expert id, combine weight)` in slot order.
     pub routed: Vec<(usize, f32)>,
+    /// The layer's combined row, as the combine kernel wrote it.
     pub values: Vec<f32>,
+    /// Each routed slot's row as the expert's down projection wrote it, weighted: the recorder
+    /// divides by the weight to compare the body.
     pub experts: Vec<Vec<f32>>,
 }
 

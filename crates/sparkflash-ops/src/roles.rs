@@ -2612,6 +2612,8 @@ struct BulkAbsorbed {
     heads_bf16: Bound,
 }
 
+/// An absorbed MLA body: the rank's geometry and its eight kernels, plus the bulk prefill
+/// attention kernels when the geometry's latent and value widths are the ones they serve.
 #[derive(Debug, Clone, Copy)]
 pub struct AbsorbedMla {
     geometry: AbsorbedGeometry,
@@ -2727,10 +2729,6 @@ impl AbsorbedMla {
         Ok(geometry)
     }
 
-    /// Opens the attention over `geometry`, its kernels loaded at `precision`.
-    ///
-    /// # Errors
-    /// As [Self::geometry] and [KernelTable::load].
     /// The bulk prefill attention kernels from [Image::GlmAttention].
     #[must_use]
     pub const fn bulk_table() -> KernelTable<2> {
@@ -2743,6 +2741,10 @@ impl AbsorbedMla {
         }
     }
 
+    /// Opens the attention over `geometry`, its kernels loaded at `precision`.
+    ///
+    /// # Errors
+    /// As [Self::geometry] and [KernelTable::load].
     pub fn open(
         cuda: &Cuda,
         geometry: AbsorbedGeometry,

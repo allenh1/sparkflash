@@ -971,6 +971,12 @@ pub fn has_stated_mtp() -> bool {
             .any(|tensor| tensor.slot.as_deref() == Some("mtp.0.enorm.weight"))
 }
 
+/// The draft depth a stated stack runs: the description's stated block when it states one, the
+/// run's `SPARKFLASH_DSPARK_K` block otherwise, refused by name when it is zero or past the
+/// block the draft bodies were compiled for.
+///
+/// # Errors
+/// A depth outside `1..=block`.
 pub fn draft_depth(stated: Option<usize>) -> Result<usize, String> {
     let block = active_draft_block();
     let depth = stated.unwrap_or(block);
