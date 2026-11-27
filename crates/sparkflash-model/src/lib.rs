@@ -39,6 +39,7 @@ pub mod coverage;
 pub mod defaults;
 pub mod descriptor;
 pub mod dflash2;
+pub mod dfly2;
 pub mod engine;
 pub mod facts;
 pub mod format;

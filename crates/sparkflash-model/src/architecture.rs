@@ -1059,6 +1059,16 @@ impl Architecture {
         root: &Value,
         tensors: Option<&[String]>,
     ) -> Result<(Self, ConfigCoverage), ConfigError> {
+        // A drafter checkpoint is not a model: it carries the target's own model_type and
+        // text_config, so every read below would describe 40 backbone layers of a 3-layer
+        // drafter and then fail on the first fact the drafter does not state (its Markov rank).
+        // Name what the document is instead.
+        if let Some(note) = crate::dfly2::drafter_note(root) {
+            return Err(ConfigError::Invalid(format!(
+                "{note}; a drafter is not a servable checkpoint, and no layout describes a \
+                 drafter-only checkpoint yet (docs/models/ds41-dfly2-b6.md)"
+            )));
+        }
         let (parsed, mut coverage) = with_recording(root, || Self::parse(root, tensors));
         let mut architecture = parsed?;
         if let Some(layout) = crate::layout::matching(&architecture)
@@ -3909,6 +3919,24 @@ fn invalid(message: impl Into<String>) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A DFly2 drafter carries the target's own model_type and text_config, so it used to be
+    /// described as a 40-layer backbone and then refused on a fact a drafter does not have
+    /// (its Markov rank). The reader names it instead.
+    #[test]
+    fn a_drafter_only_checkpoint_is_refused_as_a_model() {
+        let error = Architecture::from_json(
+            r#"{"architectures":["DFlyDeepseekV41DraftModel"],"model_type":"deepseek_v41",
+                "text_config":{"num_hidden_layers":40,"num_nextn_predict_layers":3},
+                "dfly_config":{"block_size":6}}"#,
+        )
+        .expect_err("a drafter is not a model");
+        let text = error.to_string();
+        assert!(text.contains("DFly2 drafter"), "{text}");
+        assert!(text.contains("3 draft layers"), "{text}");
+        assert!(text.contains("blocks of 6"), "{text}");
+        assert!(text.contains("docs/models/ds41-dfly2-b6.md"), "{text}");
+    }
 
     const DEEPSEEK: &str =
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
