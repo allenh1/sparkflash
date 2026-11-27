@@ -1162,6 +1162,25 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The rows family now exists at GLM's geometry (2026-11-27).** 121 instance rows — the 120
+  served entries plus the misc cubin's one `csa2` entry its source includes — carry GLM's numbers
+  (hidden 4,096, routed-expert intermediate 2,048 a rank, 288 experts, top-k 8) instead of the
+  released 5,120/576/384/6, each into eight cubins of its own (`opt_rows_glm_sm121`,
+  `opt_mma_glm_sm121`, `opt_gemv_glm_sm121`, `opt_misc_glm_sm121`, `b12x_mxfp8_dense_glm_sm121`,
+  `b12x_mxfp8_dense_m1_glm_sm121`, `b12x_mxfp8_gemv_m1_glm_sm121`,
+  `b12x_hostw_gemv_m1_glm_sm121`). All eight compile on a node: **175 symbols**, 995 KB + 518 KB +
+  1.3 MB + 302 KB + 209 KB + 15 KB + 113 KB + 74 KB.
+
+  The instance list validates at 917 instances in 132 compile groups, and the first attempt taught
+  the shape of the rule: seven of eight compiled, and `opt_misc` failed because its source includes
+  `compressed_append_sm121.cu`, whose guard reads its own instance macros — so the twin set must
+  carry *every* row of a cubin it copies, whatever its family, not only the family under study.
+
+  What remains between this and a serving GLM is wiring, not shape work: a catalogue identity (or a
+  per-plan cubin selection) for these eight, the loop's choice of them when the plan is 4,096 wide,
+  and the boot guard taught to accept GLM instead of refusing it. The certified head screen is
+  still 5,120 (`head_screen_ref::HIDDEN`) and needs its own instance or a by-name refusal for GLM.
+
   **The 700 is a compiled-in stride, and it is the real remaining distance to C (2026-11-27).**
   `opt_rows_lm_head` indexes a row with `OR_LM_HIDDEN`, which is `OR_ROWS_HIDDEN`
   (`kernels/opt_rows_sm121.cu:1759`), and the instance list compiles the whole `rows` family at
