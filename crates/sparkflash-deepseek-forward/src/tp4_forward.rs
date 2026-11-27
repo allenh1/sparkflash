@@ -64,6 +64,7 @@ mod lanes;
 pub(crate) mod rows;
 #[cfg(feature = "cuda")]
 mod stated;
+#[cfg(feature = "cuda")]
 mod stated_draft;
 
 /// The number of hidden streams the row kernels are built for (kernels/opt_rows_sm121.cu's
