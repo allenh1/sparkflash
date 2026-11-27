@@ -81,13 +81,19 @@ block_size` = **646** keys a query (§4).
 
 8.24 GiB, 2392 tensors, every name under `model.`.
 
+Shapes are logical: an FP4 expert is stated at its unpacked width, `[2304, 5120]`, and stored
+`I8 [2304, 2560]`. The classes are the weight map's own report
+(`crates/sparkflash-ops/src/dfly2.rs`), and they sum to 8,437 MiB against the four shards'
+8,847,525,344 bytes, the rest being the headers.
+
 | group | bytes | contents |
 |---|---|---|
-| routed experts | 4320 MiB I8 codes + 810 MiB F8_E8M0 scales | 3 layers x 128 experts x {w1 [2304,2560], w2 [5120,1152], w3 [2304,2560]} |
-| attention | 724.5 MiB bf16 | 3 x {wq_a [1280,5120], wq_b [32768,1280], wkv [512,5120], q_norm, kv_norm, wo_a [8192,4096], wo_b [5120,8192], attn_sink f32 [64]}, plus the six hc_* per layer |
+| routed experts | 6885 MiB (6480 FP4 codes + 405 E8M0 scales) | 3 layers x 128 experts x {w1 [2304,5120], w2 [5120,2304], w3 [2304,5120]} |
+| attention and mHC | 739 MiB | 3 x {wq_a [1280,5120], wq_b [32768,1280], wkv [512,5120], q_norm [1280], kv_norm [512], wo_a [8192,4096], wo_b [5120,8192], attn_sink f32 [64], hc_attn/ffn_{fn f32 [24,20480], base f32 [24], scale f32 [3]}} |
 | hidden_correction | 510 MiB | hidden_norm, embed_norm, gate/up [5120,10240], down [5120,5120], attention.{q_in [1280,10240], kv_in [512,10240], q_norm, kv_norm, wq_b, wo_a, wo_b, attn_sink, block_gate [64,10240], block_gate_bias [64,16], block_rel_bias [64,16], block_sink [64]} |
+| shared_experts | 202 MiB | 3 x {w1 [2304,5120], w2 [5120,2304], w3 [2304,5120]} |
 | mtp_fusion | 100 MiB | enorm, hnorm, eh_proj [5120,10240], gate [5120] |
-| other | small | final_norm [5120], ffn_norm/attn_norm, ffn.gate.weight bf16 [128,5120], ffn.gate.bias / bias_vl f32 [128], shared_experts w1/w2/w3 |
+| final_norm | 0.01 MiB | [5120], plus ffn_norm/attn_norm, ffn.gate.weight [128,5120], ffn.gate.bias / bias_vl f32 [128] |
 
 Types (`AS`: the loader's casts, `AS/target_mlp_init.py:280-281` and `AS/draft/dflash.py:1027-1032`):
 everything dense is bf16; the six `hc_*` per layer, `attn_sink`, `ffn.gate.bias`, the correction's
@@ -205,8 +211,16 @@ acceptance, not just drafts.
 - [`Dfly2Config::unsourced`] names the two facts the release does **not** state — the drafter's
   routed-expert count and top-k — instead of reading the target's 384/top-6, with the training
   config's 128/top-3 as the citation a layout must carry;
-- 8 unit tests over a synthetic document of the release's shape, including the mutation tests
+- 9 unit tests over a synthetic document of the release's shape, including the mutation tests
   `a_block_the_arm_does_not_run_is_refused` and `a_pairing_that_is_not_a_ratio_one_index_source_is_refused`.
+- the **weight map** (`crates/sparkflash-ops/src/dfly2.rs`, with the release's `config.json`
+  vendored at `models/configs/dfly2_dsv41_flash.hf.json`): every tensor the release stores, by
+  name, dtype and logical shape, with the container's packed-FP4 spelling, a per-group byte
+  total, and `audit` against a directory's index. Against the real snapshot it is clean: 2,392 of
+  2,392 tensors, 8,437 MiB. It earned that run: the audit caught two shapes a paper-level reading
+  gets wrong — the correction's `block_gate_bias`/`block_rel_bias` are `[64, 16]`, the validated
+  `max_block_slots` and not the block's 6 rows, and `hc_*_scale` is `[3]`, three mix groups and
+  not `hc_mult`.
 
 Verified on the aarch64 build host: `cargo test -p sparkflash-model --lib dfly2` (8 passed) and
 `cargo clippy -p sparkflash-model --lib --tests` with no warning from this file.
@@ -233,32 +247,32 @@ than a wrong output:
 
 ## 8. What is missing, in the onboarding stages' order
 
-**Stage 2 (layout) — a draft-only checkpoint cannot be described today.**
-`models/layouts/deepseek-v41.toml` describes the *backbone plus* three MTP stages: `Repeat` has
-no draft-layer variant (`layout.rs:193`), the draft stack is forced from `architecture.mtp`
-(`layout.rs:1460`), which is one `Option<Mtp>` (`architecture.rs:673`), and the layer count
-comes from `text_config.num_hidden_layers` (40) while the checkpoint stores 3. So the scan
-(§9) plans 40 language layers over a 3-layer checkpoint. Two ways out, both real changes:
+**Stage 2 (layout) — not needed, and that is the point.** A drafter is a side-loaded artifact.
+DFlash 2 is one today: `speculation.drafter` names a directory, `GpuDflash2::load` reads it, and
+the target's layout is untouched. DFly2 takes the same route, so the released DeepSeek plan, its
+layout, its baseline manifest and the DeepSeek guard stay byte-identical whether or not a drafter
+is named. (An earlier revision of this note called this a layout problem — a draft-only
+checkpoint that no layout could describe. That reading was wrong: the file is not a model, which
+is exactly why the reader refuses it, and the drafter never goes through a layout at all.)
 
-- a `Repeat::DraftLayers` (count from `num_nextn_predict_layers`) and a second architecture
-  section, so `[stacks.draft]` can hold two drafters; or
-- refuse a drafter-only checkpoint in the reader and describe this one by hand in a
-  `replaces` layout.
+**Stage 1 (intake) — landed.** The weight map (§7) addresses every tensor, so the arithmetic has
+no unnamed input left.
 
-The 128/top-3 citation belongs in whichever lands.
+**Stage 3/4 (kernels) — the drafter's own bodies, in its own ops module.** No new `Part` and no
+position in `parts.rs`: DFlash 2 sets the precedent (`kernels/dflash2_sm121.cu` plus its own
+loader in `sparkflash-ops/src/dflash.rs`), and `mtp_fusion`/`hidden_correction` are the drafter's
+modules, not plan parts. What is needed: MLA over `[646 cached rows ; 6 block rows]` with the
+block appendix bidirectional, the mHC mixes at `hc_mult 4` (the target's own shapes), a
+128-expert FP4 MoE at top-3 with sqrtsoftplus routing and the 1.5 scale, the gated causal prefix
+attention, and the correction's SwiGLU.
 
-**Stage 3/4 (kernel instances, new part kinds).** The draft block needs bodies this tree does not
-have: MLA over `[window ; 646 selected]` with a bidirectional 6-row block appendix, the mHC
-mixes at `hc_mult 4` (the target's own `hc_*` path, already in the backbone), a 128-expert FP4
-MoE at top-3 with sqrtsoftplus routing and the 1.5 scale (DSpark's stage bodies are top-3 over 128
-too, `draft.rs`), the gated prefix attention, and the correction's SwiGLU. New part kinds:
-`mtp_fusion` and `hidden_correction` (nothing in `parts.rs` places them today).
-
-**Stage 5 (target port).** A new `StatedDraftKind::Dfly2` arm with the seven methods
-`StatedDraftState` forwards (`stated_draft.rs:1323-1418`), its own scratch, and the selection
-rings of §5. Note the enum is per-*stated*-stack: the released DeepSeek plan is *not* a stated
-stack (`plan::stated_stack()` is false for a release), so a DFly2 arm on the released plan
-either extends `DraftState` beside `DSpark` or replaces it when a drafter directory is named.
+**Stage 5 (target port).** A `DraftState::Dfly2` arm beside `DraftState::DSpark`
+(`draft.rs:183`, with `DraftState::open` / `open_stated` as the two entry points today), the
+seven methods `DraftState` forwards (`draft.rs:684-698, 930-1418`), its own per-lane scratch, and
+the selection rings of §5. It cannot be a `StatedDraftKind` variant: that enum belongs to the
+stated stack, and the released DeepSeek plan is not one (`plan::stated_stack()` is false for a
+release). Selection then reads: on the released plan, a DFly2 directory wins over DSpark, which
+is the branch §7's refusal stands in front of today.
 
 **Stage 7 (numerics).** Capture the reference's drafts for a fixed prompt set (§10) and compare
 ids and probabilities before acceptance is quoted.
@@ -298,11 +312,12 @@ block of 5; DFly2's block is 6 (5 drafts), so the profile's depth follows `set_s
    (docs/models/ds41-dfly2-b6.md)
    ```
 
-   Either way the substance is the same, and it is the whole of stage 2: the match sends this
-   checkpoint to the *target's* layout because the release copies the target's `model_type` and
-   `text_config`; the layout then reads 40 backbone layers that are not in the file (3 are) and
-   asks for the one DSpark fact the file cannot have (the Markov rank — the head whose absence
-   makes it DFly2). A drafter-only checkpoint needs a description of its own.
+   Either way the substance is the same: the match sends this checkpoint to the *target's* layout
+   because the release copies the target's `model_type` and `text_config`; the layout then reads
+   40 backbone layers that are not in the file (3 are) and asks for the one DSpark fact the file
+   cannot have (the Markov rank — the head whose absence makes it DFly2). Naming the document as
+   a drafter is the right answer and the end of it: it is not a model, and a drafter never needs
+   a layout.
 3. **Which layers are the window owners** for 28/32/36: the target's window cache is per layer
    (`01-csa2-attention.md:16, 101-103`) while the compressed store is shared, so the window read
    is the paired layer's *own* ring and the selected read is layer 20's store. Confirm against the
