@@ -756,8 +756,8 @@ impl RowsState {
         if std::env::var_os("SPARKFLASH_SETUP_TRACE").is_some() {
             eprintln!("rows: loading {}", rows_cubin_path.display());
         }
-        let (cubin, _sha) = cached_cubin(&rows_cubin_path)
-            .map_err(|error| format!("rows: {error}"))?;
+        let (cubin, _sha) =
+            cached_cubin(&rows_cubin_path).map_err(|error| format!("rows: {error}"))?;
         let mut modules = Vec::new();
         let mut load = |name: &'static str| -> Result<Kernel, String> {
             let (module, kernel) = cuda.load_named(&cubin, name)?;
@@ -1310,7 +1310,12 @@ impl RowsLinear for TiledLinear<'_> {
                     width,
                     rows,
                 );
-                sparkflash_ops::roles::Launcher::launch(cx, copy, (call.grid, call.block), &call.args)
+                sparkflash_ops::roles::Launcher::launch(
+                    cx,
+                    copy,
+                    (call.grid, call.block),
+                    &call.args,
+                )
             }
             _ => Ok(()),
         }
@@ -1510,6 +1515,38 @@ pub(super) fn span(device: u64, len: usize) -> DeviceSpan {
 }
 
 impl DeviceLayer<'_> {
+    /// Open this step's numerics coverage recorder, when a switch names a path.
+    ///
+    /// `tokens` are the step's token ids — the format is content-addressed, so the dump's input is
+    /// named by them and a repeated input adds no second entry — `position` is the step's first row
+    /// and `n` its row count. The monitor recorder is deliberately not opened here: this path's
+    /// routed body fuses a layer's experts into one pass, so there is no per-slot row for the
+    /// monitor format to compare, and opening one would write a document with no layers in it.
+    /// With both switches unset this is one `Option` check a step.
+    pub(super) fn begin_numerics(&mut self, tokens: &[u32], position: usize, n: usize) {
+        let model = crate::plan::description().identity();
+        let experts = &self.numerics_experts;
+        let width = self.dim;
+        self.numerics
+            .begin_coverage(model, experts, width, tokens, position, n);
+    }
+
+    /// Write this step's dump, if it had one. A write that fails is logged once and serving goes
+    /// on: the dumps are diagnostics, not part of the answer.
+    pub(super) fn finish_numerics(&mut self) {
+        self.numerics.end();
+    }
+
+    /// Say once that a stage this build does not record is running, when a switch named a path.
+    pub(super) fn note_unrecorded(&mut self, what: &str) {
+        let model = crate::plan::description().identity();
+        let experts = &self.numerics_experts;
+        let width = self.dim;
+        if self.numerics.is_armed(model, experts, width) {
+            self.numerics.note_unrecorded(what);
+        }
+    }
+
     /// Loads `n` rows' embeddings (`hidden` is `[n][dim]` f32) as rows p0..p0+n: each row's stream
     /// is the hc copies of its embedding and its pre mix the identity seed, as `begin_position`.
     ///
@@ -5307,7 +5344,7 @@ impl DeviceLayer<'_> {
             if self.sp_rows(rows, n).is_some() {
                 route.widen(self.cuda, b.ffn_x, b.seam_row, n * dim)?;
             }
-            return route.run(
+            route.run(
                 self.cuda,
                 layer,
                 n,
@@ -5319,7 +5356,9 @@ impl DeviceLayer<'_> {
                     delta_bf16: b.delta_bf16,
                     addend: b.shared_out,
                 },
-            );
+            )?;
+            self.record_routing(b.moe_ids, layer, n, top_k);
+            return Ok(());
         }
         let operand = |device: u64, len: usize| MoeSpan::new(Deviceptr(device), len);
         let operands = MoeRoutedOperands {
@@ -5404,7 +5443,37 @@ impl DeviceLayer<'_> {
                 }
             }
         }
-        routed
+        routed?;
+        self.record_routing(b.moe_ids, layer, n, top_k);
+        Ok(())
+    }
+
+    /// Count this layer's chosen experts in the numerics coverage dump.
+    ///
+    /// The ids are already on the device, where the router wrote them, so a recording build pays
+    /// one read-back a layer and every other build pays one `Option` check. The slice is the same
+    /// one the `moe_ids` performance dump copies below, but the two switches are independent: the
+    /// recorder's own check is the gate, so coverage does not need the diagnostic dump on. A
+    /// read-back that fails is logged once and the layer's arithmetic is untouched, because a
+    /// diagnostic must never fail a request.
+    fn record_routing(&mut self, ids: u64, layer: usize, n: usize, top_k: usize) {
+        if !self.numerics.is_recording() {
+            return;
+        }
+        let mut bytes = vec![0u8; n * top_k * 4];
+        if let Err(error) = self.cuda.copy_dtoh(&mut bytes, &Deviceptr(ids)) {
+            sparkflash_model::numerics_recorder::warn_coverage_read_back(&format!(
+                "moe ids, layer {layer}: {error}"
+            ));
+            return;
+        }
+        let selected: Vec<usize> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word) as usize)
+            .collect();
+        self.numerics.routing(Some(layer), &selected);
     }
 
     /// (world, rank) when the run's reduce handle carries the one-shot exchange: the argmax and

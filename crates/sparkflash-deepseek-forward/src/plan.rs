@@ -372,8 +372,6 @@ impl Description {
         &self.plan
     }
 
-    /// The model-wide values.
-    #[must_use]
     /// The family this epoch serves (`glm5_next`, `deepseek_v41`, ...): the description's own
     /// name for its weights.
     ///
@@ -385,6 +383,8 @@ impl Description {
         self.plan.family()
     }
 
+    /// The model-wide values.
+    #[must_use]
     pub fn values(&self) -> &ModelConfig {
         &self.values
     }
@@ -819,6 +819,24 @@ pub fn world() -> usize {
 pub fn hidden() -> usize {
     ensure_geometry();
     std::sync::atomic::AtomicUsize::load(&DIM, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The per-layer routed-expert counts a coverage recorder is seeded with.
+///
+/// A block whose FFN is one dense MLP is listed with none, which is how the committed layout
+/// states it: the dump's layer rows then carry an empty hit vector rather than the stack's expert
+/// count, so an expert hit is never attributed to a layer that routes none.
+#[must_use]
+pub fn expert_counts(config: &ModelConfig) -> Vec<usize> {
+    (0..config.n_layers)
+        .map(|layer| {
+            if config.dense_ffn_layers.contains(&layer) {
+                0
+            } else {
+                config.n_routed_experts
+            }
+        })
+        .collect()
 }
 
 /// The vocabulary size, read at open from the plan.
@@ -2112,6 +2130,17 @@ mod tests {
 
     /// The identity a numerics dump is named by is the description's own family, so a GLM run
     /// writes GLM-named dumps without the forward guessing at a Hub id.
+    /// A coverage recorder is seeded a routed-expert count a layer, and a layer whose FFN is one
+    /// dense MLP routes none: its row must be empty rather than the stack's count, or a hit would
+    /// be attributed to a layer that never chooses an expert.
+    #[test]
+    fn a_dense_layer_is_seeded_with_no_experts() {
+        let mut config = tiny_values();
+        assert_eq!(expert_counts(&config), vec![4, 4]);
+        config.dense_ffn_layers = vec![0];
+        assert_eq!(expert_counts(&config), vec![0, 4]);
+    }
+
     #[test]
     fn the_identity_is_the_descriptions_family() {
         const GLM_CFG: &str = include_str!("../../../models/configs/glm53_flash.hf.json");

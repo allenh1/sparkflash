@@ -1726,6 +1726,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 bulk: false,
             });
             let layers = self.prefill_layers(lane, p, n, target);
+            // The chunk's recorder opens before its first layer, named by the chunk's own ids: a
+            // coverage dump then holds one input a chunk of the prompt, as the reference's does.
+            self.device
+                .begin_numerics(&self.seqs[index].tokens[p..p + n], p, n);
             let seq = &self.seqs[index];
             if let Some(reader) = inputs.engram {
                 self.device
@@ -1789,6 +1793,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 self.seqs[index].constrain(picks[last]);
                 first = Some(picks[last].0);
             }
+            self.device.finish_numerics();
             self.seqs[index].pos = p + n;
             if save == Some(p + n) {
                 self.device.recurrent_save(lane, p + n)?;
@@ -1818,6 +1823,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let staging = bulk_staging(state, inputs);
         let pools = self.pools;
         let reads = pools.prefill.as_ref().filter(|_| staging.is_some());
+        // A bulk tick runs one to four chunks against paired row states and heads only the last
+        // one's last row, so it is not one input a forward: it records no coverage. Say so once
+        // rather than leave a dump that looks like it covered the prompt.
+        self.device.note_unrecorded(
+            "the bulk prefill path records no coverage (a tick runs several chunks against              paired row states); run with exact prefill for prompt coverage",
+        );
         let id = self.seqs[index].id;
         let p = self.seqs[index].pos;
         // The packed-key store holds whichever sequence ran last, and a chunk state is shared by
@@ -2394,7 +2405,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         ahead: Ahead<'_>,
     ) -> Result<usize, String> {
         let (rows, inputs, k) = (self.rows, self.inputs, self.k);
-        let draft = self.draft.ok_or("decode: a speculative step needs the drafter")?;
+        let draft = self
+            .draft
+            .ok_or("decode: a speculative step needs the drafter")?;
         let lane = self.seqs[index].lane.ok_or("decode: no lane")?;
         self.enter(lane)?;
         let (id, pos) = (self.seqs[index].id, self.seqs[index].pos);
@@ -2664,16 +2677,22 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
         }
         let gather = EngramGather::merge(parts)?;
-        let ids: Vec<u8> = group
+        // The step's rows are each sequence's anchor, so its tokens are those anchors in row
+        // order: the same list the device is handed as row ids, and the name a numerics dump gives
+        // this forward.
+        let tokens: Vec<u32> = group
             .iter()
-            .flat_map(|&index| {
-                let seq = &self.seqs[index];
-                seq.tokens[seq.pos].to_le_bytes()
-            })
+            .map(|&index| self.seqs[index].tokens[self.seqs[index].pos])
+            .collect();
+        let ids: Vec<u8> = tokens
+            .iter()
+            .flat_map(|token| token.to_le_bytes())
             .collect();
         self.device
             .cuda
             .copy_htod(&Deviceptr(rows.b.row_ids), &ids)?;
+        self.device
+            .begin_numerics(&tokens, self.seqs[group[0]].pos, tokens.len());
         let n = self.device.begin_rows_segments(
             rows,
             &segs,
@@ -2710,6 +2729,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 &samplers,
                 &constraints,
             )?;
+            // The step's dump is written once its logits are out and before the draft pass: the
+            // draft is this step's speculation, not a second forward's layers.
+            self.device.finish_numerics();
             self.device.draft_seed(rows, draft, 0, n)?;
             Ok::<_, String>(picks)
         })();
@@ -2852,7 +2874,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// and the drafter's probability of each.
     fn draft_group(&mut self, group: &[usize], depth: usize) -> Result<Vec<Drafted>, String> {
         let (rows, inputs) = (self.rows, self.inputs);
-        let draft = self.draft.ok_or("decode: a shared step needs the drafter")?;
+        let draft = self
+            .draft
+            .ok_or("decode: a shared step needs the drafter")?;
         let blocks = group
             .iter()
             .map(|&index| {

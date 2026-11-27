@@ -32,12 +32,8 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Once;
 
-use crate::numerics_coverage::{
-    ENV as COVERAGE_ENV, MODEL_ENV, Recorder as CoverageRecorder,
-};
-use crate::numerics_monitors::{
-    ENV as MONITOR_ENV, Probe, Recorder, SAMPLE_ENV, probe_eligible,
-};
+use crate::numerics_coverage::{ENV as COVERAGE_ENV, MODEL_ENV, Recorder as CoverageRecorder};
+use crate::numerics_monitors::{ENV as MONITOR_ENV, Probe, Recorder, SAMPLE_ENV, probe_eligible};
 
 /// The numerics switches a rank reads once, when it loads; both unset is the default.
 pub struct Switches {
@@ -65,7 +61,7 @@ struct MonitorSwitch {
 impl Switches {
     /// Read the switches from the process environment once, for a model with `experts` routed
     /// experts per decoder layer and a `width`-wide hidden state.
-    pub fn from_env(model: &str, experts: Vec<usize>, width: usize) -> Self {
+    pub fn from_env(model: &str, experts: &[usize], width: usize) -> Self {
         Self::from_lookup(|name| std::env::var(name).ok(), model, experts, width)
     }
 
@@ -74,7 +70,7 @@ impl Switches {
     fn from_lookup(
         lookup: impl Fn(&str) -> Option<String>,
         model: &str,
-        experts: Vec<usize>,
+        experts: &[usize],
         width: usize,
     ) -> Self {
         let model = lookup(MODEL_ENV)
@@ -85,7 +81,9 @@ impl Switches {
         let coverage = coverage_path.map(|path| CoverageSwitch {
             path: path.into(),
             model: model.clone(),
-            experts,
+            // The counts are copied only when the switch names a path: an off build allocates
+            // nothing a forward.
+            experts: experts.to_vec(),
         });
         let monitors = monitor_path.map(|path| MonitorSwitch {
             path: path.into(),
@@ -214,9 +212,7 @@ impl State {
     /// Whether a switch named a dump path, so the path pays a read-back a layer.
     #[must_use]
     pub fn is_recording(&self) -> bool {
-        self.forward
-            .as_ref()
-            .is_some_and(numerics_forward_enabled)
+        self.forward.as_ref().is_some_and(numerics_forward_enabled)
     }
 
     /// Begin a forward: the switches are read on the first call and kept for the process.
@@ -231,24 +227,88 @@ impl State {
     pub fn begin(
         &mut self,
         model: &str,
-        experts: Vec<usize>,
+        experts: &[usize],
         width: usize,
         tokens: &[u32],
         position: usize,
         rows: usize,
         rank0: bool,
     ) {
+        // The switches are read on the first forward and kept, an off answer included: re-reading
+        // them a forward would cost four environment reads and their strings on a build nobody
+        // asked to record.
         if self.switches.is_none() {
-            let switches = Switches::from_env(model, experts, width);
-            if switches.is_off() {
-                return;
-            }
-            self.switches = Some(switches);
+            self.switches = Some(Switches::from_env(model, experts, width));
         }
         let Some(switches) = self.switches.as_ref() else {
             return;
         };
+        if switches.is_off() {
+            return;
+        }
         self.forward = switches.begin(tokens, position, rows, rank0);
+    }
+
+    /// Begin a forward for the **coverage** dump alone, on every rank.
+    ///
+    /// This is the entry point for a path whose routed body fuses a layer's experts into one pass:
+    /// the monitor format compares each routed slot's row, and a fused body never materialises
+    /// one, so opening a monitor recorder there would write a document with no layers in it — a
+    /// dump that looks like a measurement and is not one. Coverage needs only the router's chosen
+    /// ids, which every rank holds, so it opens as it does on any other path.
+    pub fn begin_coverage(
+        &mut self,
+        model: &str,
+        experts: &[usize],
+        width: usize,
+        tokens: &[u32],
+        position: usize,
+        rows: usize,
+    ) {
+        self.switches(model, experts, width);
+        let Some(switches) = self.switches.as_ref() else {
+            return;
+        };
+        if switches.is_off() {
+            return;
+        }
+        self.forward = switches.begin(tokens, position, rows, false);
+    }
+
+    /// Whether a switch named a dump path, reading them on the first call as [State::begin] does.
+    ///
+    /// A path asks this to say once what it does not record, so a dump that is missing a stage is
+    /// never mistaken for a dump that covered everything.
+    pub fn is_armed(&mut self, model: &str, experts: &[usize], width: usize) -> bool {
+        self.switches(model, experts, width);
+        self.switches
+            .as_ref()
+            .is_some_and(|switches| !switches.is_off())
+    }
+
+    /// Say once, on stderr, that a stage records nothing, when a switch named a path.
+    ///
+    /// [State::is_armed] reads the switches, so this only speaks on a build that was asked to
+    /// record; a path calls it before the stage it does not record.
+    pub fn note_unrecorded(&self, what: &str) {
+        if !self
+            .switches
+            .as_ref()
+            .is_some_and(|switches| !switches.is_off())
+        {
+            return;
+        }
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            eprintln!("sparkflash numerics: {what}; the dump covers the stages that record");
+        });
+    }
+
+    /// The switches, read on the first call and kept, an off answer included.
+    fn switches(&mut self, model: &str, experts: &[usize], width: usize) {
+        if self.switches.is_none() {
+            self.switches = Some(Switches::from_env(model, experts, width));
+        }
     }
 
     /// Count one layer's chosen experts; `None` is a draft pass with no decoder layer.
@@ -333,11 +393,7 @@ impl Forward {
 /// Count one layer's routing decisions in the coverage dump: one [CoverageRecorder::hit] a selected
 /// expert. `layer` is the decoder layer; `None` is the MTP layer's draft pass, which has no
 /// decoder layer and records nothing. With no recorder this is one `Option` check.
-pub fn record_routing(
-    coverage: &mut Option<Forward>,
-    layer: Option<usize>,
-    selected: &[usize],
-) {
+pub fn record_routing(coverage: &mut Option<Forward>, layer: Option<usize>, selected: &[usize]) {
     let (Some(forward), Some(layer)) = (coverage.as_mut(), layer) else {
         return;
     };
@@ -440,7 +496,7 @@ mod tests {
         let mut state = State::off();
         assert!(!state.is_recording());
         // Off: no recorder, but the calls are still safe.
-        state.begin("glm", vec![4, 4], 16, &[1, 2], 0, 1, true);
+        state.begin("glm", &[4, 4], 16, &[1, 2], 0, 1, true);
         assert!(!state.is_recording());
         state.routing(Some(0), &[1]);
         state.probe(0, &[(1, 0.5)], &values(16), &[values(16)]);
@@ -456,18 +512,18 @@ mod tests {
                 _ => None,
             },
             "glm",
-            vec![4, 4],
+            &[4, 4],
             16,
         ));
-        state.begin("glm", vec![4, 4], 16, &[3, 5], 0, 1, true);
+        state.begin("glm", &[4, 4], 16, &[3, 5], 0, 1, true);
         assert!(state.is_recording());
         state.routing(Some(1), &[2, 3]);
         state.end();
         let text = std::fs::read_to_string(&path).expect("the coverage dump");
         assert!(text.contains("glm"), "{text}");
     }
-    use serde_json::{Value, json};
     use crate::numerics_coverage::input_name;
+    use serde_json::{Value, json};
     use std::path::Path;
 
     fn read(path: &Path) -> Value {
@@ -487,7 +543,7 @@ mod tests {
                 _ => None,
             },
             "toy/glm",
-            vec![16],
+            &[16],
             16,
         )
     }
@@ -496,7 +552,7 @@ mod tests {
         Switches::from_lookup(
             |name| (name == COVERAGE_ENV).then(|| path.to_string_lossy().into_owned()),
             "toy/glm",
-            vec![0, 2, 0, 3],
+            &[0, 2, 0, 3],
             16,
         )
     }
@@ -525,7 +581,7 @@ mod tests {
 
     #[test]
     fn an_unset_switch_opens_no_recorder() {
-        let switches = Switches::from_lookup(|_| None, "toy/glm", vec![16], 16);
+        let switches = Switches::from_lookup(|_| None, "toy/glm", &[16], 16);
         assert!(switches.is_off());
         assert!(!switches.coverage_enabled());
         assert!(switches.begin(&[1, 2], 0, 1, true).is_none());
@@ -593,10 +649,7 @@ mod tests {
         forward.take().expect("the probe").finish();
 
         let document = read(&path);
-        assert_eq!(
-            document["schema"],
-            crate::numerics_monitors::SCHEMA
-        );
+        assert_eq!(document["schema"], crate::numerics_monitors::SCHEMA);
         assert_eq!(document["model"], "toy/glm");
         assert_eq!(document["probe"]["name"], "decode-position-3");
         assert_eq!(document["probe"]["prompt_ids"], json!([7]));
@@ -636,7 +689,7 @@ mod tests {
                 _ => None,
             },
             "toy/glm",
-            vec![16],
+            &[16],
             16,
         );
         let mut forward = probe(&switches, &[1], 0, 1, 0, &[(1, 1.0)]);
@@ -718,7 +771,7 @@ mod tests {
     fn an_unset_coverage_switch_opens_no_recorder() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let path = directory.path().join("coverage.json");
-        let switches = Switches::from_lookup(|_| None, "toy/glm", vec![2], 16);
+        let switches = Switches::from_lookup(|_| None, "toy/glm", &[2], 16);
         assert!(switches.is_off());
         assert!(!switches.coverage_enabled());
         assert!(switches.begin(&[1], 0, 1, true).is_none());
@@ -743,10 +796,7 @@ mod tests {
         second.take().expect("the second forward").finish();
 
         let document = read(&path);
-        assert_eq!(
-            document["schema"],
-            crate::numerics_coverage::SCHEMA
-        );
+        assert_eq!(document["schema"], crate::numerics_coverage::SCHEMA);
         assert_eq!(document["model"], "toy/glm");
         assert_eq!(document["inputs"].as_array().map(Vec::len), Some(2));
         assert_eq!(document["inputs"][0]["name"], input_name(&[1, 2, 3]));
@@ -812,6 +862,37 @@ mod tests {
     }
 
     #[test]
+    fn a_fused_body_opens_the_coverage_recorder_and_no_monitor_dump() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let coverage = directory.path().join("coverage.json");
+        let monitors = directory.path().join("monitors.json");
+        let switches = Switches::from_lookup(
+            |name| match name {
+                COVERAGE_ENV => Some(coverage.to_string_lossy().into_owned()),
+                MONITOR_ENV => Some(monitors.to_string_lossy().into_owned()),
+                _ => None,
+            },
+            "toy/glm",
+            &[4, 4],
+            16,
+        );
+        let mut state = State::off();
+        state.switches = Some(switches);
+        // Both switches name a path and this step is one row, which is the probe's band: a path
+        // whose routed body fuses the slots still opens no monitor recorder, because it has no
+        // per-slot row to put in one.
+        state.begin_coverage("toy/glm", &[4, 4], 16, &[1], 0, 1);
+        assert!(state.is_recording());
+        state.routing(Some(1), &[2, 3]);
+        state.end();
+        assert!(coverage.exists(), "coverage is recorded");
+        assert!(
+            !monitors.exists(),
+            "a fused body opens no monitor dump rather than writing one with no layers in it"
+        );
+    }
+
+    #[test]
     fn the_coverage_model_id_prefers_the_environment_over_the_descriptor() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let path = directory.path().join("coverage.json");
@@ -822,7 +903,7 @@ mod tests {
                 _ => None,
             },
             "toy/glm",
-            vec![2],
+            &[2],
             16,
         );
         let mut forward = Some(switches.begin(&[1], 0, 1, true).expect("a recorder"));
@@ -843,7 +924,7 @@ mod tests {
                 _ => None,
             },
             "toy/glm",
-            vec![1],
+            &[1],
             16,
         );
         // Rank 1 opens the coverage recorder, which counts this rank's routing, and no monitor

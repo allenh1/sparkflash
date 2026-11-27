@@ -1536,9 +1536,7 @@ impl ShapeConstraint {
         self
     }
 
-    /// Require a vision q/k norm.
-    #[must_use]
-    /// Whether the plan's q/k norm runs before this body rather than inside it.
+    /// Require a vision q/k norm: it runs before this body rather than inside it.
     #[must_use]
     pub const fn qk_norm_by_caller(mut self) -> Self {
         self.qk_norm_by_caller = true;

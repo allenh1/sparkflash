@@ -11652,6 +11652,17 @@ struct DeviceLayer<'a> {
     sink_pool_bytes: usize,
     /// The three projection shapes, asserted against config at open (not at launch).
     projections: [ProjectionShape; 3],
+    /// The numerics recorder: the dumps' switches, read once, and the forward in flight.
+    ///
+    /// A step opens it ([Self::begin_numerics]), each routed layer hands it the router's chosen
+    /// ids ([crate::tp4_forward::rows], beside the existing read-back), and the step's caller
+    /// finishes it once the logits are out ([Self::finish_numerics]). With both switches unset
+    /// this is one `Option` check a step and a layer.
+    numerics: sparkflash_model::numerics_recorder::State,
+    /// The per-layer routed-expert counts the coverage recorder is seeded with, built once at
+    /// open: a recorder seeded a step would allocate its layer table on a build nobody asked to
+    /// record.
+    numerics_experts: Vec<usize>,
     /// The attention-path bind: the slab owns no weights (rule 2), so stages resolve the names
     /// they need once here rather than looking them up per position.
     #[allow(dead_code)]
@@ -13078,6 +13089,8 @@ impl<'a> DeviceLayer<'a> {
             sink_pool,
             sink_pool_bytes,
             projections,
+            numerics: sparkflash_model::numerics_recorder::State::off(),
+            numerics_experts: crate::plan::expert_counts(config),
             weights,
             seam_weights,
             attention,
@@ -18654,8 +18667,7 @@ fn run_forward_loop(
                 .speculation
                 .drafter
                 .is_some()
-                || (crate::plan::has_stated_mtp()
-                    && arena.slice("mtp.0.enorm.weight").is_some()));
+                || (crate::plan::has_stated_mtp() && arena.slice("mtp.0.enorm.weight").is_some()));
         let dspark_drafter = crate::plan::dspark_block_size() > 0;
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)
             .map(|layer| seam_wq_b.as_ref().and_then(|seam| seam.staged_for(layer)))
@@ -18741,7 +18753,8 @@ fn run_forward_loop(
         // the first launch reads past its tensors and the driver reports an illegal address.
         // Refuse by name instead, before a weight is read. A second width needs its own
         // instances, not a wider catalogue rule.
-        if config.dim != crate::rows_family::RELEASED_WIDTH && config.dim != crate::rows_family::TWIN_WIDTH
+        if config.dim != crate::rows_family::RELEASED_WIDTH
+            && config.dim != crate::rows_family::TWIN_WIDTH
         {
             return Err(format!(
                 "the rows engine is built at hidden {} and hidden {} only, and this plan is {}: its \
