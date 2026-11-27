@@ -63,7 +63,7 @@ names the number it got.
 | I1-I3 vision tower | in part: the **bodies, the image and the catalogue landed** — eight `opt_vision_*` entries in `glm_vision_sm121` (280,776 bytes: patchify_glm, gemm, rope, attn, head_rmsnorm, rmsnorm_eps, swiglu_clamped, merge_2x2), `Image::GlmVision` with seven catalogue entries, and `the_glm_tower_resolves_to_glm_bodies` holding all seven parts to it; the host side plans the canvas in tokens exactly as `Glm5NextImageProcessor` does (17 image and 3 video goldens) and `glm::patchify`/`normalise`/`padded_canvas` reproduce the processor's tensors. **Not started: the tower's driver** — the bind places DeepSeek's ten-tensor block at `[width, 3*patch*patch]`, so for GLM `open_vision` binds nothing and refuses every image by name (the window shows the notice); and the BICUBIC resampler, the merger and the served splice follow it | `7bd1b2f8`, `ee6856de`, `cf25698d`, `d9e86054`, section 3 |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
-| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4's coverage half landed** (`a394e423`): the base's step opens and finishes the recorder, and each routed layer hands it the router's ids, in the fused and the routed-format path alike. Its monitor half has no per-slot row on a fused body, so version 4's monitor pair is a decision, not a port, and no dump has been captured yet. Open: S3 (kernel renames), S4's monitor half and a captured dump, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, `a394e423`, `86c65ccb` |
+| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4's coverage half landed** (`a394e423`): the base's step opens and finishes the recorder, and each routed layer hands it the router's ids, in the fused and the routed-format path alike. Its monitor half has no per-slot row on a fused body, so version 4's monitor pair is a decision, not a port; **a four-rank window did capture the coverage dump and it passes the declared bar** (99.05%, 55 inputs, run `c4-20261127T081817Z`, section 4's I note). Open: S3 (kernel renames), S4's monitor half and a captured dump, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, `a394e423`, `86c65ccb` |
 | Proof: synthetic, worlds 1, 2, 4 | `glm-wiring` PASS at all three worlds (largest seam median 1.63e-2, 2.77e-2, 2.65e-2 against the 7e-2 bar); `glm` reported | section 3 |
 | Proof: producer capture | PASS on decisive BF16 `glm-tiny` (both expanded and absorbed meet the unchanged 1e-2 / 20-of-20 / 0.02 bar); the GPU run over the release's dynamic FP8 scheme is measured (A.3, section 3): every same-input sublayer is `pos0 = median = 0.000e+00` and at most `8.31e-4`, top-1 is 20 of 20 in both forms, and the `1e-2` per-position row is missed at `2.39e-2` inside the producer's own `2.07e-2`-`2.41e-2` kernel spread, so the miss is the fixture's | `68074500`, `0f526464`, `edccea24`, `89b08da4`, `66f3fa84`, `e87c28fb`, `309061a9`, section 3 |
 | Proof: conformance on the `glm` variant | PASS, 8 of 8, and the bit record is written and then replayed: `bits_equal_the_record` records 12, 1 and 1 lines at TP 1, 2 and 4 and a second pass replays each of them equal, on the second-shape GLM checkpoint with its own staged `_s2w1` cubins (section 3) | section 3 |
@@ -1216,11 +1216,44 @@ capture has not yet been run with it, so A.3 remains owed.
   The recorder's 19 tests pass, including the new one for the coverage-only entry, and the new
   expert-count test passes.
 
+  **The first coverage dump (2026-11-27, `526d07cb`, run `c4-20261127T081817Z`).** Four windows
+  captured it and the fourth passes the declared bar: **99.05% of routed (layer, expert) slots over
+  55 inputs, 115 of 12,096 unreached**, read by `scripts/numerics.py coverage --layout
+  numerics/layouts/glm53.json --min-inputs 8` against the layout's own 93% bar; `coverage-gaps`
+  agrees ("45 layer(s), 12096 routed slot(s): 115 missing (99.05% covered)"), and ranks 1-3 wrote
+  byte-identical dumps. Every routed layer (3-44) has a non-empty hit list; layers 0-2 are dense and
+  route none. The dump is `coverage-rank0.json` in that run directory, with the serve's four-rank
+  log, `coverage-check.log`, `gaps.json` and the cubin build beside it.
+
+  The four windows each named one defect, and three of them were the same defect wearing different
+  hats:
+  1. **0.00%, 19 inputs.** The recorder was on the part walk's `rows_moe_routed`, which GLM's stack
+     never runs: a stated block routes through `stated_ffn`'s own router. Fixed in `204bf20d`,
+     which is also when the recorder had to move to interior mutability, because a stated block
+     answers every layer from `&self`.
+  2. **79.92%, same 19 inputs.** The recorder now counted (8,512 hits a routed layer), but
+     `numerics.py` refused to sweep: the card said `deepseek-ai/DeepSeek-V4.1-Flash` while the dump
+     said `zai-org/GLM-5.3-Flash`, and it will not record another model's routing. The window's
+     serve was also inheriting production's five identity variables, which the window script now
+     clears.
+  3. **Same refusal at `b040b97f`.** The card fix had landed on the *host twin* path, not the one a
+     `--tp4-device` launch takes.
+  4. **PASS at `526d07cb`**, where the device leader's `AppState` finally names the served
+     descriptor, and a source-level test now requires every state in the serve module to name one.
+
+  What the last window also found, and it matters for the end battery: the sweep's fifth prompt
+  (`cuMemAlloc(2147516416) failed: 2`) drove the head node out of unified memory, and the kernel OOM
+  killer took the **web control plane** with it (restarted by hand; production itself restored in
+  11m35s and answered `readyz` 200 at the same id and build). A window that sends long prompts
+  through exact prefill on a 76 GiB arena is closer to the box's ceiling than it looks.
+
   Still open, and it is not the wiring: **the monitor dump has no per-slot row to compare on the
   base's fused route**, so version 4's monitor pair needs either a per-slot mode in the routed body
-  or an approved change to what the pair compares; and a four-rank window must capture the coverage
-  dump (>= 8 inputs) that `scripts/numerics.py coverage` reads. Neither is a port of the old crate's
-  code.
+  or an approved change to what the pair compares; the numerics boot line still names the base's
+  registered identity (`status=overridden`) inside a GLM run, which is what registering version 4
+  replaces; and the sweep itself died on that OOM after four prompts, so the suite is 55 recorded
+  inputs from four prompts rather than an exhausted corpus. The bar is met; the corpus is not
+  exhausted.
 
   **The head's shape rule, found by the gate (2026-11-27, `86c65ccb`).** `aad359f3` narrowed
   `(LmHead, Deepseek)` to hidden 5,120 because the rows and head bodies read a row with a
