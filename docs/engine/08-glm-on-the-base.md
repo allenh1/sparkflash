@@ -1162,6 +1162,23 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The first serve that got as far as the node's own bind, and the defect it found
+  (2026-11-27).** With a current binary and the cubins built, the four-rank serve passed the plan
+  check, opened the converted arena and refused at the layer seams:
+  `mhc_seam bind: 383 expected, 382 bound`. The expected set is
+  `mhc_seam_plan_names`: ten tensors a layer over layers 0..44. The extra name was
+  **`vision.blocks.0.attn.q_norm.weight`** — a *vision* block is claimed under its own block index,
+  which starts at zero like the backbone's, and its name ends with the same `.attn.q_norm.weight`
+  suffix the seam class looks for. Layer 0 is a KDA layer with no q norm of its own, so the
+  vision block's name was the only match and the class expected one tensor the released
+  checkpoint does not carry. The class now accepts only `layers.` names, and
+  `the_glm_seam_class_is_the_backbone_s` holds it: 382 names, all backbone, 11 q norms.
+
+  The window also exposed two faults in the window script, both fixed and staged: a remote launch
+  that inherited ssh's stdin (the script hung ~7 minutes on each worker while the rank itself ran
+  fine), and a bench that ran even with no server and degraded into the restore. It now redirects
+  the remote command's stdin and skips the bench when `readyz` is not 200, saying so.
+
   **A build break of mine, and the two fixes (2026-11-26).** The window proved the branch did not
   compile: `cargo build` on `sparkflash-kernels` ran nvcc on `opt_vision_sm121.cu` with **no
   instance defines** and hit the source's own `#error`. Cause: I had added that source to
