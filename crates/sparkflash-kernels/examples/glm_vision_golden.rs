@@ -152,22 +152,12 @@ fn run() -> Result<(), String> {
         };
         tower.encode_probed(&cuda, &canvas, height, width, 10.0, out, &probes)?;
         cuda.synchronize()?;
-        // The tower runs its tokens block-major (a merge cell's four patches adjacent) while the
-        // reference's patch_embed and block 0 are a plain raster grid, so a token-major stage is
-        // mapped back to the reference's row order before it is compared.
-        let grid_w = width / patch;
-        let cell = sparkflash_kernels::glm_tower::MERGE;
-        let cells_w = grid_w / cell;
-        let raster = |row: usize| -> usize {
-            let block = row / (cell * cell);
-            let inner = row % (cell * cell);
-            let cell_row = block / cells_w;
-            let cell_col = block % cells_w;
-            (cell_row * cell + inner / cell) * grid_w + cell_col * cell + inner % cell
-        };
+        // The reference's processor lays its tokens out block-major (a merge cell's four patches
+        // adjacent, block column outside block row), which is the order the tower keeps, so a
+        // token-major stage is compared row for row with no reordering.
         for (stage, pointer, values, permuted) in [
-            ("patches", patch_stage, tokens * 1024, true),
-            ("block0", block_stage, tokens * 1024, true),
+            ("patches", patch_stage, tokens * 1024, false),
+            ("block0", block_stage, tokens * 1024, false),
             ("vit", vit_stage, groups * OUT_HIDDEN, false),
             ("merger_proj", merger_proj, groups * OUT_HIDDEN, false),
             ("merger_gelu", merger_gelu, groups * OUT_HIDDEN, false),
@@ -182,17 +172,9 @@ fn run() -> Result<(), String> {
                 println!("  {stage}: {} values, reference {}", got.len(), want.len());
                 continue;
             }
-            if permuted {
-                let width = 1024;
-                let mut reordered = vec![0u16; got.len()];
-                for (row, chunk) in got.chunks_exact(width).enumerate() {
-                    let at = raster(row) * width;
-                    reordered[at..at + width].copy_from_slice(chunk);
-                }
-                report(stage, &reordered, &want);
-            } else {
-                report(stage, &got, &want);
-            }
+            let _ = permuted;
+            stats(stage, &got);
+            report(stage, &got, &want);
         }
         let got = download(&cuda, out, groups * OUT_HIDDEN)?;
         cuda.free_buffers(&[
@@ -253,6 +235,26 @@ fn download(
     let mut bytes = vec![0u8; values * 2];
     cuda.copy_dtoh(&mut bytes, &src)?;
     Ok(bf16s(&bytes))
+}
+
+/// The device stage's own distribution: a stage that should have been normalized but was not
+/// shows it here, before any comparison with the golden.
+fn stats(stage: &str, got: &[u16]) {
+    let n = got.len() as f64;
+    let (mut sum, mut sq, mut lo, mut hi) = (0.0f64, 0.0f64, f64::INFINITY, f64::NEG_INFINITY);
+    for &v in got {
+        let x = widen(v);
+        sum += x;
+        sq += x * x;
+        lo = lo.min(x);
+        hi = hi.max(x);
+    }
+    let mean = sum / n;
+    let var = (sq / n - mean * mean).max(0.0);
+    println!(
+        "  {stage} device: mean {mean:+.6} std {:.6} min {lo:+.5} max {hi:+.5}",
+        var.sqrt()
+    );
 }
 
 fn widen(v: u16) -> f64 {
