@@ -1162,6 +1162,11 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The identity a dump is named by (2026-11-27).** `Description::identity()` returns the
+  description's own family (`glm5_next` for the released GLM), so `State::begin` can name a
+  coverage dump without the forward guessing at a Hub id — the gap the previous round named as the
+  first step of S4's wiring. `the_identity_is_the_descriptions_family` holds it.
+
   **S4's call site, located (2026-11-27).** The recorder is landed and the hook points are now
   named, so the wiring is mechanical rather than exploratory:
 

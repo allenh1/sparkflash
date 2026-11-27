@@ -374,6 +374,17 @@ impl Description {
 
     /// The model-wide values.
     #[must_use]
+    /// The family this epoch serves (`glm5_next`, `deepseek_v41`, ...): the description's own
+    /// name for its weights.
+    ///
+    /// The numerics dumps are named by it. It is deliberately the *family*, not a Hub id: the
+    /// forward knows which description it installed and does not know, and must not guess, what a
+    /// serving layer chose to call it.
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        self.plan.family()
+    }
+
     pub fn values(&self) -> &ModelConfig {
         &self.values
     }
@@ -2097,6 +2108,16 @@ mod tests {
             return;
         };
         check_language_parts(description).expect("every DeepSeek language part has a body");
+    }
+
+    /// The identity a numerics dump is named by is the description's own family, so a GLM run
+    /// writes GLM-named dumps without the forward guessing at a Hub id.
+    #[test]
+    fn the_identity_is_the_descriptions_family() {
+        const GLM_CFG: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        let plan = EnginePlan::from_json(GLM_CFG, Target::Sm121, 4, 0).expect("the GLM plan");
+        let description = crate::plan::install(plan).expect("the GLM description installs");
+        assert_eq!(description.identity(), "glm5_next");
     }
 
     /// The mHC seam class is the backbone's: the released GLM checkpoint carries 382 of its
