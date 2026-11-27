@@ -91,7 +91,7 @@ fn run() -> Result<(), String> {
     let index = args.checkpoint.join("model.safetensors.index.json");
     let source = SafeTensorsSource::open(&args.checkpoint, &index)
         .map_err(|error| format!("checkpoint source: {error}"))?;
-    let cubin = read(&args.cubins.join("glm_vision_sm121.cubin"))?;
+    let cubin = read(&args.cubins.join("temporal_vision_sm121.cubin"))?;
     let span_rows = read(&args.cubins.join("opt_vision_span_rows_4096_sm121.cubin"))?;
     let started = Instant::now();
     let tower = GlmTower::load(&cuda, &cubin, &span_rows, &source)?;

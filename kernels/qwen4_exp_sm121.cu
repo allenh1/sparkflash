@@ -21,7 +21,7 @@
 // GLM-5.3-Flash decode/token family (hyper-connection mixers, clamped SwiGLU, noaux router,
 // LayerNorm, indexer pool/score/pick and the absorbed MLA) and the tiled decode GEMV wrappers
 // GLM loads (the fused-parts BF16 one, the block-scaled FP8 one, the routed-expert one and the L2
-// prefetch) live in kernels/glm_decode_sm121.cu, and its own cubin.
+// prefetch) live in kernels/decode_sm121.cu, and its own cubin.
 //
 // Attribution:
 //   - Model architecture (Qwen4ExpForConditionalGeneration: hybrid 3:1 Gated DeltaNet linear
@@ -42,7 +42,7 @@
 //     integration reads (Apache-2.0); no source is copied. Its wrappers (the fused-parts BF16,
 //     block-scaled FP8 and routed-expert entries) and the decode/token kernels (mHC mixers, the
 //     indexer and the absorbed MLA) are in
-//     kernels/glm_decode_sm121.cu, which carries its own inline copy of the tiled body; this file
+//     kernels/decode_sm121.cu, which carries its own inline copy of the tiled body; this file
 //     keeps the copy Qwen instantiates for q4e_gemv_tiled_bf16 and q4e_gemv_tiled_e4m3. The
 //     mixers are mHC (Xie et al., arXiv:2512.24880) and the indexer is DeepSeek Sparse
 //     Attention's (DeepSeek-V3.2, arXiv:2512.02556) with GLM-5.3-Flash's k-pool.

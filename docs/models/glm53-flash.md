@@ -216,11 +216,11 @@ stretch its launches, a slow tail that is the tracer's.
 
 A prompt of [MIN_PREFILL_ROWS](#the-released-model-at-tp4) (16) rows or more runs in chunks through
 the tensor cores
-(`kernels/glm_prefill_sm121.cu` for the dense GEMMs and `kernels/glm_moe_sm121.cu` for the
+(`kernels/block_prefill_sm121.cu` for the dense GEMMs and `kernels/block_routed_experts_sm121.cu` for the
 routed experts, embedded in the binary). The release quantises an FP8
 projection's input to E4M3 codes with an f32 scale per 128 columns, as the decode GEMV does, so
 by default the bulk GEMMs take it the same way: each chunk row is quantised once
-(`glm_quantise_rows`) and an `m16n8k32` E4M3 x E4M3 MMA runs against the block-scaled weight, both
+(`block_quantise_rows`) and an `m16n8k32` E4M3 x E4M3 MMA runs against the block-scaled weight, both
 scales folded into a per-block partial sum after every 128 K columns. A BF16 weight (the KDA
 projections) takes its f32 activation as a bf16 head and remainder, two `m16n8k16` chains a
 stage. The FP8 output tile is 128x128; the dense GEMMs visit their tiles in groups of eight output
@@ -231,7 +231,7 @@ version stored them, the expert stream held at about 126 GB/s against 205 GB/s f
 
 The BF16 GEMMs are bound by moving the f32 activation tile into the SMs, not by the MMAs:
 dropping the remainder chain, half the MMAs, still leaves three quarters of the time. So they run
-over a 128 x 256 tile (`glm_prefill_bf16_wide`, three cp.async stages in 96 KB of shared memory)
+over a 128 x 256 tile (`block_prefill_bf16_wide`, three cp.async stages in 96 KB of shared memory)
 that reads each activation tile once for twice the output columns. Each output's chain is the
 128-column kernel's: head, then remainder, for every 16 K in ascending order into one f32
 accumulator. The bits are therefore the same, and a GPU test (`tests/glm_prefill.rs`) compares
@@ -309,7 +309,7 @@ same and decode unchanged.
 
 The chunk's indexer scores then ran on the decode step's kernel, a row a block and a pool a warp,
 with five shuffles folding every four multiplies: shuffle-bound, it took 20.7 ms for a 2,798-row
-run over 1,723 pools and grew with the prompt. `glm_prefill_index_scores` takes 32 rows and 64
+run over 1,723 pools and grew with the prompt. `sparse_mla_index_scores` takes 32 rows and 64
 pools a block. A thread holds four heads of four pools, evaluates each lane chain the decode
 kernel's lane would, and adds the 32 chains in the shuffle fold's order, so every score is the
 decode kernel's float (a test holds the two to each other over every pool, bit for bit). The run
@@ -320,7 +320,7 @@ unchanged and the registered numerics check passing (fingerprint 827ec5f6).
 
 The exact router and indexer projections ran on the tiled GEMV in 512-row groups, five shuffles
 for every eight multiplies: 3.46 ms of a 4,096-row chunk for the router alone. Their shapes are
-ones the tiled GEMV splits one 256-column round a block, and for those `glm_prefill_exact_bf16`
+ones the tiled GEMV splits one 256-column round a block, and for those `block_prefill_exact_bf16`
 computes the same floats with a thread holding whole sums: each lane chain evaluated in the
 butterfly's leaf order, folded by the same carry as the index scores, and the rounds' partials
 added in split order (a test holds it to the tiled GEMV, bit for bit). The router takes 1.14-1.37
@@ -427,7 +427,7 @@ cannot take: its absorbed MLA stages run at most eight rows, so a prompt of 16 r
 the f32 cache falls back to the token path.
 
 Attention runs in latent space. The query is projected into the latent once a row
-(`q4e_glm_mla_absorb`), the softmax is over the latent (`q4e_glm_mla_attend`), and the weighted
+(`q4e_sparse_mla_absorb`), the softmax is over the latent (`q4e_sparse_mla_attend`), and the weighted
 latent sum is projected by kv_b's value rows: MLA absorption (arXiv:2405.04434) rather than the
 expanded per-head K/V an earlier version of the arm cached. A rank's kv_b rows are dequantised to
 f32 once at load (184 MB a rank) because absorption folds the block scales into the weight where
@@ -444,14 +444,14 @@ nothing on this arm (35.2 ms a harness step either way). With the loads ahead PD
 That one kernel still runs a block a head and row, so a decode step's attention uses 16 of the
 48 SMs and each block gathers its 2,048 selected latents one after another: past a few thousand
 positions it was the step's largest cost after the experts. The decode path now runs it in four
-launches (`q4e_glm_mla_scores`, a warp a selected position, reading its latent once for every
-head; `q4e_glm_mla_softmax`; `q4e_glm_mla_mix`, a lane a latent column; `q4e_glm_mla_project`,
+launches (`q4e_sparse_mla_scores`, a warp a selected position, reading its latent once for every
+head; `q4e_sparse_mla_softmax`; `q4e_sparse_mla_mix`, a lane a latent column; `q4e_sparse_mla_project`,
 every row of a run over one read of kv_b), each sum in the order the one kernel keeps and each
 reduction its tree, so the outputs are its bits (`tests/glm_kernels.rs` holds the four to the one
 kernel on both cache formats). The gathers are issued before any is decoded, and the scores
 kernel scores four positions a staged query read. At 13k positions the attention went from
 18.5 ms to about 2 ms a step, and the step from 64.2 to 48.3 ms, with the same greedy texts.
-`q4e_glm_mla_attend` remains the reference the split is tested against.
+`q4e_sparse_mla_attend` remains the reference the split is tested against.
 
 Keeping kv_b in BF16, widened exactly in the kernels, gives the same bits and halves the weight
 read: 0.3 ms a harness step, and the same 34 ms in serve. But at 2,204 positions it stepped 51.6 ms

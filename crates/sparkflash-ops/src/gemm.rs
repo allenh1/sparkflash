@@ -154,11 +154,11 @@ fn dense_symbols(precision: Precision, split_k: usize) -> Result<&'static [&'sta
         (Precision::Bf16, false) => Ok(&[
             "q4e_gemm_bf16",
             "opt_mma_bf16a_bf16o",
-            "glm_prefill_bf16_mma",
+            "block_prefill_bf16_mma",
             "q4p_dense_mma",
         ]),
         (Precision::Fp8E4M3, false) => Ok(&[
-            "glm_prefill_fp8b128_mma",
+            "block_prefill_fp8b128_mma",
             "q4p_dense_mma",
             "q4e_gemv_tiled_e4m3_block",
             "q4e_gemv_tiled_e4m3",
@@ -254,15 +254,15 @@ const FP8_TILED_SYMBOLS: &[&str] = &[
 ];
 
 /// The GLM dynamic-activation symbols, in the host's priority order. Its released profile
-/// quantises the chunk's activations (`PrefillActivation::Fp8`), so `glm_moe_q8_mma` is the
+/// quantises the chunk's activations (`PrefillActivation::Fp8`), so `block_experts_q8_mma` is the
 /// body a chunk launches; the split-activation block MMA is the first fallback and the
 /// BF16-activation one the second. A step of at most `MAX_ROWS` (8) token rows takes the
 /// decode GEMV, and the host groups from 9 tokens, which is why the GEMV precedes the token
 /// FP8 experts here.
 const FP8_QUANTIZED_SYMBOLS: &[&str] = &[
-    "glm_moe_q8_mma",
-    "glm_moe_fp8b128_mma",
-    "glm_moe_fp8b128_mma_bf16a",
+    "block_experts_q8_mma",
+    "block_experts_fp8b128_mma",
+    "block_experts_fp8b128_mma_bf16a",
     "q4p_moe_gate_up_fp8",
     "q4e_expert_gemv_e4m3_block",
     "q4e_expert_gate_up_fp8",
@@ -273,9 +273,9 @@ const FP8_QUANTIZED_SYMBOLS: &[&str] = &[
 /// first, then the split form and the dynamic q8 form. The decode GEMV and token FP8 experts
 /// follow so a step below the host's grouped threshold still resolves.
 const FP8_BF16_SYMBOLS: &[&str] = &[
-    "glm_moe_fp8b128_mma_bf16a",
-    "glm_moe_fp8b128_mma",
-    "glm_moe_q8_mma",
+    "block_experts_fp8b128_mma_bf16a",
+    "block_experts_fp8b128_mma",
+    "block_experts_q8_mma",
     "q4p_moe_gate_up_fp8",
     "q4e_expert_gemv_e4m3_block",
     "q4e_expert_gate_up_fp8",
@@ -285,9 +285,9 @@ const FP8_BF16_SYMBOLS: &[&str] = &[
 /// The GLM split-activation symbols (`prefill.activation = "split"`): the split block MMA
 /// first, then the BF16-activation and dynamic q8 forms, then the token bodies.
 const FP8_SPLIT_SYMBOLS: &[&str] = &[
-    "glm_moe_fp8b128_mma",
-    "glm_moe_fp8b128_mma_bf16a",
-    "glm_moe_q8_mma",
+    "block_experts_fp8b128_mma",
+    "block_experts_fp8b128_mma_bf16a",
+    "block_experts_q8_mma",
     "q4p_moe_gate_up_fp8",
     "q4e_expert_gemv_e4m3_block",
     "q4e_expert_gate_up_fp8",
@@ -443,7 +443,7 @@ impl GroupedMoeGemmPlan {
                 GroupedFp8Body::Bf16Activation => FP8_BF16_SYMBOLS,
                 GroupedFp8Body::SplitActivation => FP8_SPLIT_SYMBOLS,
             },
-            // glm_moe_fp8b128_mma_bf16a is an FP8 weight body (E4M3 codes, BF16 tile scale)
+            // block_experts_fp8b128_mma_bf16a is an FP8 weight body (E4M3 codes, BF16 tile scale)
             // whose `_bf16a` suffix names its activations; it is not a BF16 weight kernel. No
             // BF16 or F32 routed-expert body exists at all: `q4e_expert_gate_up`/`down` decode
             // packed E2M1 codes, `_fp8` decodes E4M3, and the GLM bodies read E4M3 with a BF16

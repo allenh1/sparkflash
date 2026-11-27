@@ -766,7 +766,8 @@ __device__ __forceinline__ void q4e_pick_pools(const float* scores, int* selecte
 
 // ---------------------------------------------------------------------------------------------
 // The sparse indexer's pool and score bodies, beside q4e_pick_pools. Qwen's q4e_qsa_pool /
-// q4e_qsa_scores and GLM's q4e_glm_pool / q4e_glm_index_scores are thin instantiations: a pool
+// q4e_qsa_scores and GLM's q4e_sparse_pool / q4e_sparse_index_scores are thin instantiations: a
+// pool
 // is one expression and a score is one selection rule, and the two arms had written each twice.
 // ---------------------------------------------------------------------------------------------
 

@@ -195,7 +195,7 @@ pub struct GlmTower {
 
 impl GlmTower {
     /// Binds the released tower from `source` and loads its bodies from `cubin`
-    /// (`glm_vision_sm121.cubin`).
+    /// (`temporal_vision_sm121.cubin`).
     ///
     /// Every tensor is named and shape-checked before it is uploaded: a checkpoint that stores
     /// another width, another layer count or another patch is refused by name with the shape it
@@ -279,7 +279,7 @@ impl GlmTower {
             Ok(kernel)
         };
         let kernels = Kernels {
-            patchify: kernel("opt_vision_patchify_glm")?,
+            patchify: kernel("opt_vision_patchify_temporal")?,
             gemm: kernel("opt_vision_gemm")?,
             rmsnorm: kernel("opt_vision_rmsnorm_eps")?,
             head_norm: kernel("opt_vision_head_rmsnorm")?,

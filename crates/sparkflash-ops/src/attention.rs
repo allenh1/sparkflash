@@ -396,22 +396,24 @@ const fn symbols_for(kind: AttentionKind, precision: Precision) -> &'static [&'s
             Precision::Bf16 => &[
                 "flash_mla_csa2_seq_sm121",
                 "opt_bulk_attn",
-                "glm_prefill_mla_attend",
+                "sparse_mla_attend",
             ],
             Precision::Fp8E4M3 => &[
-                "glm_prefill_mla_attend",
-                "glm_prefill_mla_attend_bf16a",
-                "q4e_glm_mla_attend",
+                "sparse_mla_attend",
+                "sparse_mla_attend_bf16a",
+                "q4e_sparse_mla_attend",
             ],
-            Precision::F32 => &["opt_bulk_attn", "glm_prefill_mla_attend"],
+            Precision::F32 => &["opt_bulk_attn", "sparse_mla_attend"],
             // No attention body reads 4-bit weights: the MLA projections are MXFP8 and the cache
             // is E4M3/mxfp8. A 4-bit operand here is a plan error, not a missing build.
             Precision::NvFp4 | Precision::MxFp4 => &[],
         },
         AttentionKind::Gqa { .. } => &["q4e_attn"], // replaced below for 4/6-head groups
-        AttentionKind::Sparse { .. } => {
-            &["flash_mla_csa2_seq_sm121", "q4e_qsa_pick", "q4e_glm_pick"]
-        }
+        AttentionKind::Sparse { .. } => &[
+            "flash_mla_csa2_seq_sm121",
+            "q4e_qsa_pick",
+            "q4e_sparse_pick",
+        ],
         AttentionKind::Csa2 { .. } => &["opt_pool_rows", "compressed_append_sm121"],
     }
 }
@@ -533,8 +535,8 @@ impl SplitKvDecodePlan {
                 KernelPhase::for_rows(attention.rows),
                 &[
                     "opt_flash_mla_csa2_seq",
-                    "glm_prefill_mla_attend",
-                    "q4e_glm_mla_attend",
+                    "sparse_mla_attend",
+                    "q4e_sparse_mla_attend",
                 ],
             )?
             .id();

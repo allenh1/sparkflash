@@ -760,24 +760,24 @@ const MODEL_IMAGES: &[(&str, &str, &str)] = &[
         "SPARKFLASH_QWEN4_DFLASH2_CUBIN",
     ),
     (
-        "glm_prefill_sm121.cu",
-        "glm_prefill_sm121.cubin",
-        "SPARKFLASH_GLM_PREFILL_CUBIN",
+        "block_prefill_sm121.cu",
+        "block_prefill_sm121.cubin",
+        "SPARKFLASH_BLOCK_PREFILL_CUBIN",
     ),
     (
-        "glm_attention_sm121.cu",
-        "glm_attention_sm121.cubin",
-        "SPARKFLASH_GLM_ATTENTION_CUBIN",
+        "sparse_mla_sm121.cu",
+        "sparse_mla_sm121.cubin",
+        "SPARKFLASH_SPARSE_MLA_CUBIN",
     ),
     (
-        "glm_moe_sm121.cu",
-        "glm_moe_sm121.cubin",
-        "SPARKFLASH_GLM_MOE_CUBIN",
+        "block_routed_experts_sm121.cu",
+        "block_routed_experts_sm121.cubin",
+        "SPARKFLASH_BLOCK_ROUTED_EXPERTS_CUBIN",
     ),
     (
-        "glm_decode_sm121.cu",
-        "glm_decode_sm121.cubin",
-        "SPARKFLASH_GLM_DECODE_CUBIN",
+        "decode_sm121.cu",
+        "decode_sm121.cubin",
+        "SPARKFLASH_DECODE_CUBIN",
     ),
     // The one plan kernel every arm's routed experts share, so a change to the counting pass
     // reaches Qwen's token path, GLM's bulk prefill and DeepSeek's bulk prefill at once.

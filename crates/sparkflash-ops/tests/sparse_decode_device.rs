@@ -31,12 +31,10 @@
 
 use half::bf16;
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
-use sparkflash_kernels::images::glm_decode_cubin;
+use sparkflash_kernels::images::Image;
+use sparkflash_kernels::images::decode_cubin;
 use sparkflash_kernels::test_io::{self, download, upload};
-use sparkflash_model_qwen4_exp::device::{
-    TILED_GEMV_PARTIALS, cubin_available, embedded_cubin, embedded_prefill_cubin,
-    embedded_scan_cubin, tiled_gemv_e4m3_splits,
-};
+use sparkflash_ops::gemv::{TILED_GEMV_PARTIALS, tiled_gemv_e4m3_splits};
 use sparkflash_weights::linalg::{self, ScaleGrid};
 use sparkflash_weights::linear_attention::{self, Decay};
 use sparkflash_weights::quant;
@@ -58,10 +56,10 @@ const EPS: f32 = 1e-5;
 const RELATIVE_TOLERANCE: f32 = 1e-5;
 
 fn open(prefill: bool) -> Option<Cuda> {
-    let missing = if !cubin_available() {
+    let missing = if !Image::TOKEN.available() {
         Some("Qwen4-Exp cubin")
     } else {
-        (prefill && embedded_prefill_cubin().is_empty()).then_some("Qwen4-Exp prefill cubin")
+        (prefill && Image::PREFILL.bytes().is_empty()).then_some("Qwen4-Exp prefill cubin")
     };
     test_io::cuda_or_skip(missing)
 }
@@ -227,7 +225,7 @@ fn upload_fixture(cuda: &Cuda, fixture: &Fixture) -> Uploaded {
     let dt_bias = upload::<f32>(cuda, &fixture.dt_bias);
     let decay = upload::<f32>(cuda, &vec![0.0; TOKENS * WIDTH]);
     let (_decay_module, decay_kernel) = cuda
-        .load_named(embedded_cubin(), "q4e_kda_decay")
+        .load_named(Image::TOKEN.bytes(), "q4e_kda_decay")
         .expect("q4e_kda_decay");
     cuda.launch(
         decay_kernel,
@@ -346,10 +344,14 @@ fn the_channel_decay_recurrence_matches_the_host_delta_rule_at_one_rank() {
     let fixture = Fixture::new();
     let device = upload_fixture(&cuda, &fixture);
     let staged = cuda
-        .load_named_shared(embedded_cubin(), "q4e_gdn_recur", (DIM * DIM * 4) as u32)
+        .load_named_shared(
+            Image::TOKEN.bytes(),
+            "q4e_gdn_recur",
+            (DIM * DIM * 4) as u32,
+        )
         .expect("q4e_gdn_recur with its staged state");
     let global = cuda
-        .load_named(embedded_cubin(), "q4e_gdn_recur")
+        .load_named(Image::TOKEN.bytes(), "q4e_gdn_recur")
         .expect("q4e_gdn_recur");
     for (label, (_module, kernel)) in [("staged", staged), ("global", global)] {
         let (out, state) = recurrence(&cuda, kernel, &device, &fixture, (1, &[]), TOKENS, true);
@@ -373,8 +375,8 @@ fn the_column_split_recurrence_keeps_the_whole_heads_bits() {
     let split = [counters.0];
     let load = |name: &'static str, staged: Option<usize>| {
         match staged {
-            Some(bytes) => cuda.load_named_shared(embedded_cubin(), name, bytes as u32),
-            None => cuda.load_named(embedded_cubin(), name),
+            Some(bytes) => cuda.load_named_shared(Image::TOKEN.bytes(), name, bytes as u32),
+            None => cuda.load_named(Image::TOKEN.bytes(), name),
         }
         .expect(name)
     };
@@ -419,11 +421,11 @@ fn the_tensor_core_prefill_scan_matches_the_host_delta_rule_at_one_rank() {
     };
     let fixture = Fixture::new();
     let device = upload_fixture(&cuda, &fixture);
-    if embedded_scan_cubin().is_empty() {
+    if Image::SCAN.bytes().is_empty() {
         eprintln!("skipped: this build embeds no Qwen4-Exp scan cubin");
         return;
     }
-    let scan_image = embedded_scan_cubin();
+    let scan_image = Image::SCAN.bytes();
     let (_prep_module, prep) = cuda
         .load_named(scan_image, "q4p_kda_prep")
         .expect("q4p_kda_prep");
@@ -595,7 +597,7 @@ fn device_fp8_linear(
     let tiles = rows.div_ceil(GEMV_TILE);
     let splits = tiled_gemv_e4m3_splits(tiles, columns);
     let (_module, kernel) = cuda
-        .load_named(glm_decode_cubin(), "q4e_gemv_tiled_e4m3_block")
+        .load_named(decode_cubin(), "q4e_gemv_tiled_e4m3_block")
         .expect("q4e_gemv_tiled_e4m3_block");
     let w = upload::<u8>(cuda, codes);
     let scales = upload::<f32>(cuda, scales);
@@ -744,14 +746,14 @@ fn the_fp8_gemv_matches_glms_host_fp8_linear_at_rank_shapes() {
 type Launch = (Kernel, (u32, u32, u32), u32, Vec<u64>);
 
 /// The absorbed MLA at one rank's geometry: GLM-5.3-Flash's 16 heads of 256 key and value
-/// columns over a 512-wide latent, and the indexer's 2,048 picks out of q4e_glm_pick's stride.
+/// columns over a 512-wide latent, and the indexer's 2,048 picks out of q4e_sparse_pick's stride.
 const MLA_NOPE: usize = 256;
 const MLA_VALUE: usize = 256;
 const MLA_LATENT: usize = 512;
 const MLA_STRIDE: usize = 2304;
 const MLA_POSITIONS: usize = 3000;
 
-/// The split attention (q4e_glm_mla_scores, _softmax, _mix and _project) against the one kernel
+/// The split attention (q4e_sparse_mla_scores, _softmax, _mix and _project) against the one kernel
 /// it replaces, bit for bit, over the E4M3 cache and the f32 one: a full selection, one that
 /// ends inside a tile, an empty one and a short one, in one run that starts past row 0.
 #[test]
@@ -759,17 +761,17 @@ fn the_split_latent_attention_keeps_the_attend_kernels_bits() {
     let Some(cuda) = open(false) else {
         return;
     };
-    if glm_decode_cubin().is_empty() {
+    if decode_cubin().is_empty() {
         eprintln!("skipped: this build embeds no GLM decode/token cubin");
         return;
     }
-    let load = |name: &'static str| cuda.load_named(glm_decode_cubin(), name).expect(name).1;
-    let attend = load("q4e_glm_mla_attend");
+    let load = |name: &'static str| cuda.load_named(decode_cubin(), name).expect(name).1;
+    let attend = load("q4e_sparse_mla_attend");
     let (scores, softmax, mix, project) = (
-        load("q4e_glm_mla_scores"),
-        load("q4e_glm_mla_softmax"),
-        load("q4e_glm_mla_mix"),
-        load("q4e_glm_mla_project"),
+        load("q4e_sparse_mla_scores"),
+        load("q4e_sparse_mla_softmax"),
+        load("q4e_sparse_mla_mix"),
+        load("q4e_sparse_mla_project"),
     );
     let mut rng = Lcg(0x6d6c_6121);
     let counts = [0, 2048, 1000, 0, 37, 2048];

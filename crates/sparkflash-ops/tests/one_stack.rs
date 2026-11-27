@@ -674,3 +674,104 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
     );
     assert!(sparkflash_ops::parts::kernels(Part::VisionPatchEmbed, Target::Sm121).count() > 0);
 }
+
+/// How many kernel files, `__global__` symbols, instance cubins, entries and catalogue keys, and
+/// image names still name each model family. A kernel is named by what it computes, so these only
+/// go down: a change that renames one lowers its family's count here in the same commit, and a new
+/// name that carries a family fails. GLM's reached zero when its images were renamed by operation
+/// (block prefill, sparse MLA, block routed experts, decode, the two-frame vision tower) and its
+/// 4,096-wide twins took their width as their suffix.
+const MODEL_NAMED_KERNELS: &[(&str, usize)] = &[
+    ("deepseek", 23),
+    ("dory", 14),
+    ("glm", 0),
+    ("inkling", 79),
+    ("qwen", 23),
+];
+
+/// The `__global__` entry names a kernel source defines.
+fn global_symbols(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (start, _) in source.match_indices("__global__") {
+        let rest = &source[start + "__global__".len()..];
+        let Some(open) = rest.find('(') else { continue };
+        let mut head = &rest[..open];
+        // `__launch_bounds__(n)` opens a parenthesis before the name does.
+        if head.trim_end().ends_with("__launch_bounds__") {
+            let after = &rest[open..];
+            let Some(close) = after.find(')') else {
+                continue;
+            };
+            let tail = &after[close + 1..];
+            let Some(next) = tail.find('(') else { continue };
+            head = &tail[..next];
+        }
+        if let Some(name) = head.split_whitespace().last() {
+            out.push(name.to_owned());
+        }
+    }
+    out
+}
+
+#[test]
+fn kernel_files_symbols_and_images_name_no_more_model_families_than_before() {
+    let root = workspace_root();
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let kernels = root.join("kernels");
+    for entry in std::fs::read_dir(&kernels).expect("the kernels directory") {
+        let path = entry.expect("a kernels entry").path();
+        let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !(file.ends_with(".cu") || file.ends_with(".cuh")) {
+            continue;
+        }
+        names.insert(format!("file {file}"));
+        let source = std::fs::read_to_string(&path).expect("a kernel source");
+        for symbol in global_symbols(&source) {
+            names.insert(format!("symbol {symbol}"));
+        }
+    }
+    let instances: toml::Value = std::fs::read_to_string(kernels.join("instances.toml"))
+        .expect("kernels/instances.toml")
+        .parse()
+        .expect("the instance list parses");
+    for row in instances["instance"].as_array().expect("[[instance]] rows") {
+        for key in ["cubin", "entry", "catalogue"] {
+            if let Some(value) = row.get(key).and_then(toml::Value::as_str) {
+                names.insert(format!("{key} {value}"));
+            }
+        }
+    }
+    let images = include_str!("../../sparkflash-kernels/src/images.rs");
+    for line in images.lines() {
+        let Some((_, quoted)) = line.split_once("=> \"") else {
+            continue;
+        };
+        if let Some(name) = quoted.strip_suffix("\",")
+            && name.ends_with("_sm121")
+        {
+            names.insert(format!("image {name}"));
+        }
+    }
+    let families = model_families();
+    for (family, ceiling) in MODEL_NAMED_KERNELS {
+        let named: Vec<&String> = names
+            .iter()
+            .filter(|name| name.to_lowercase().contains(family))
+            .collect();
+        assert_eq!(
+            named.len(),
+            *ceiling,
+            "{family}: {} kernel names carry the family (ceiling {ceiling}); a rename lowers the \
+             ceiling with it, and a new name is named by its operation: {named:?}",
+            named.len()
+        );
+    }
+    for family in &families {
+        assert!(
+            MODEL_NAMED_KERNELS.iter().any(|(name, _)| name == family),
+            "{family} has no row in MODEL_NAMED_KERNELS"
+        );
+    }
+}

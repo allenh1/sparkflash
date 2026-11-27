@@ -770,11 +770,11 @@ top_k = 6
 # body's, because the reference fixes both for this family.
 [[instance]]
 source = "opt_vision_sm121.cu"
-entry = "opt_vision_patchify_glm"
-cubin = "glm_vision_sm121"
+entry = "opt_vision_patchify_temporal"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
-catalogue = "glm-vision-patch-embed"
+catalogue = "temporal-vision-patch-embed"
 hidden = 1024
 heads = 16
 patch = 14
@@ -789,7 +789,7 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_gemm"
-cubin = "glm_vision_sm121"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
 hidden = 1024
@@ -803,7 +803,7 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_rope"
-cubin = "glm_vision_sm121"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
 hidden = 1024
@@ -817,7 +817,7 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_attn"
-cubin = "glm_vision_sm121"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
 hidden = 1024
@@ -831,7 +831,7 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_rmsnorm_eps"
-cubin = "glm_vision_sm121"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
 hidden = 1024
@@ -847,10 +847,10 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_merge_2x2"
-cubin = "glm_vision_sm121"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
-catalogue = "glm-vision-downsample"
+catalogue = "temporal-vision-downsample"
 hidden = 1024
 heads = 16
 patch = 14
@@ -864,10 +864,10 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_head_rmsnorm"
-cubin = "glm_vision_sm121"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
-catalogue = "glm-vision-qk-norm"
+catalogue = "temporal-vision-qk-norm"
 hidden = 1024
 heads = 16
 patch = 14
@@ -881,10 +881,10 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_swiglu_clamped"
-cubin = "glm_vision_sm121"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
-catalogue = "glm-vision-mlp-clamped"
+catalogue = "temporal-vision-mlp-clamped"
 hidden = 1024
 heads = 16
 patch = 14
@@ -899,10 +899,10 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_layernorm_gelu"
-cubin = "glm_vision_sm121"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
-catalogue = "glm-vision-merger"
+catalogue = "temporal-vision-merger"
 hidden = 1024
 heads = 16
 patch = 14
@@ -916,10 +916,10 @@ top_k = 6
 [[instance]]
 source = "opt_vision_sm121.cu"
 entry = "opt_vision_swiglu_merger"
-cubin = "glm_vision_sm121"
+cubin = "temporal_vision_sm121"
 family = "vision"
 format = "bf16"
-catalogue = "glm-vision-merger-swiglu"
+catalogue = "temporal-vision-merger-swiglu"
 hidden = 1024
 heads = 16
 patch = 14
@@ -9908,7 +9908,7 @@ hidden = 4096
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_seam"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -9919,7 +9919,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_partials_rb1"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -9930,7 +9930,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_partials_rb2"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -9941,7 +9941,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_partials_rb4"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -9952,7 +9952,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_tail"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -9963,7 +9963,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_bulk_mhc_partials"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -9974,7 +9974,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_bulk_mhc_post_partials"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -9985,7 +9985,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_bulk_mhc_tail"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -9996,7 +9996,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_bulk_seam_derive"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10007,7 +10007,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_mhc_post"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10018,7 +10018,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_kv"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "mx-fp8"
 hidden = 4096
@@ -10029,7 +10029,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_attn"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "mx-fp8"
 hidden = 4096
@@ -10040,7 +10040,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_attn_scores"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "mx-fp8"
 hidden = 4096
@@ -10051,7 +10051,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_attn_softmax"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "mx-fp8"
 hidden = 4096
@@ -10062,7 +10062,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_attn_values"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "mx-fp8"
 hidden = 4096
@@ -10073,7 +10073,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_inv_rope"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10084,7 +10084,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_lm_head"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10095,7 +10095,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_argmax_fold"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -10106,7 +10106,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_argmax_pick"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -10117,7 +10117,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_head_screen_build"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10128,7 +10128,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_head_screen_rows"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10139,7 +10139,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_head_screen_mma"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10150,7 +10150,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_head_screen_exact"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10161,7 +10161,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_topc"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -10172,7 +10172,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_prefetch_l2"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10183,7 +10183,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_hc_pre_collapse"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10194,7 +10194,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_store_u32"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -10205,7 +10205,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_embed_own"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10216,7 +10216,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_embed_stream"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10227,7 +10227,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_embed_table"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10238,7 +10238,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_engram_wkv"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10249,7 +10249,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_engram_wkv_s"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10260,7 +10260,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_rank_permute"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10271,7 +10271,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_prologue_bf16"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10282,7 +10282,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_shared_swiglu"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10295,7 +10295,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_hostw_bf16w"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10306,7 +10306,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_hostw_bf16w_f32o"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10317,7 +10317,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_hostw_f32w_f32o"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -10328,7 +10328,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_hostw_bf16w_f32o_ring"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10339,7 +10339,7 @@ top_k = 8
 [[instance]]
 source = "opt_rows_sm121.cu"
 entry = "opt_rows_hostw_f32w_f32o_ring"
-cubin = "opt_rows_glm_sm121"
+cubin = "opt_rows_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -10350,7 +10350,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_bf16o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10364,7 +10364,7 @@ intermediate_multiple = 16
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10375,7 +10375,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_rows_bf16o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10386,7 +10386,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_fp8_rowscale_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-row"
 hidden = 4096
@@ -10397,7 +10397,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_f32a_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10411,7 +10411,7 @@ intermediate_multiple = 16
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_f32a_bf16o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10422,7 +10422,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_bf16a_bf16o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10436,7 +10436,7 @@ intermediate_multiple = 16
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_bf16a_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10450,7 +10450,7 @@ intermediate_multiple = 16
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_bf16a_fp8row_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-row"
 hidden = 4096
@@ -10461,7 +10461,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_head_fp8t_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-row"
 hidden = 4096
@@ -10472,7 +10472,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16w"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10483,7 +10483,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16w_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10494,7 +10494,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_f32w_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -10505,7 +10505,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16a_bf16w"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10516,7 +10516,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16a_bf16w_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10527,7 +10527,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_hostw_bf16a_f32w_f32o"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -10538,7 +10538,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_router_dots"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10549,7 +10549,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_router_topk"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10560,7 +10560,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_moe_gate_up"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp4"
 hidden = 4096
@@ -10571,7 +10571,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_moe_down"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp4"
 hidden = 4096
@@ -10582,7 +10582,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_moe_combine"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -10596,7 +10596,7 @@ max_top_k = 64
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_bulk_fp4_pack"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -10607,7 +10607,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_mma_index_scores"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10618,7 +10618,7 @@ top_k = 8
 [[instance]]
 source = "opt_mma_sm121.cu"
 entry = "opt_bulk_attn"
-cubin = "opt_mma_glm_sm121"
+cubin = "opt_mma_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10629,7 +10629,7 @@ top_k = 8
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_bf16a_bf16o_t1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10642,7 +10642,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_fp8a_bf16o_t1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10655,7 +10655,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_f32a_f32o_t1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10668,7 +10668,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_f32a_bf16o_t1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10681,7 +10681,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_fp8a_f32o_t1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10694,7 +10694,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_bf16a_bf16o_t2"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10707,7 +10707,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_fp8a_bf16o_t2"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10720,7 +10720,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_f32a_f32o_t2"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10733,7 +10733,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_f32a_bf16o_t2"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10746,7 +10746,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_bf16a_bf16o_t4"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10759,7 +10759,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_fp8a_bf16o_t4"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10772,7 +10772,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_f32a_f32o_t4"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10785,7 +10785,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_f32a_bf16o_t4"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10798,7 +10798,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_bf16a_bf16o_t8"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10811,7 +10811,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_fp8a_bf16o_t8"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10824,7 +10824,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_fp8a_f32o_t8"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10837,7 +10837,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_f32a_f32o_t8"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10850,7 +10850,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_f32a_bf16o_t8"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10863,7 +10863,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_rows_fp8a_bf16o_r8c2"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10876,7 +10876,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_rows_fp8a_bf16o_r8c1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10889,7 +10889,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_rows_fp8a_bf16o_r4c1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10902,7 +10902,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_rows_bf16a_bf16o_r8c2"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10915,7 +10915,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_rows_bf16a_bf16o_r8c1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10928,7 +10928,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_rows_f32a_f32o_r4c2"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10941,7 +10941,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_rows_f32a_f32o_r4c1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10954,7 +10954,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_mma_fp8a_bf16o_m1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10967,7 +10967,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_mma_bf16a_bf16o_m1"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10980,7 +10980,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_gemv_sm121.cu"
 entry = "opt_gemv_mma_bf16a_bf16o_m2"
-cubin = "opt_gemv_glm_sm121"
+cubin = "opt_gemv_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -10993,7 +10993,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rope_heads_bf16"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11004,7 +11004,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rmsnorm_bf16"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11017,7 +11017,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_lm_head"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11028,7 +11028,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_engram_wkv"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11039,7 +11039,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_kv_norm_rope"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11050,7 +11050,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_engram_gate_write"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11061,7 +11061,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_sum_ranks_bf16"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11072,7 +11072,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_pool_rows"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -11083,7 +11083,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_k_norm_rows"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -11096,7 +11096,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_bulk_engram_embed"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11107,7 +11107,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_bulk_engram_post"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11118,7 +11118,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rows_engram_post"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11129,7 +11129,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rows_group_pool"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -11140,7 +11140,7 @@ top_k = 8
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rows_group_keys"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -11151,7 +11151,7 @@ top_k = 8
 [[instance]]
 source = "b12x_mxfp8_dense_sm121.cu"
 entry = "b12x_mxfp8_dense_sm121"
-cubin = "b12x_mxfp8_dense_glm_sm121"
+cubin = "b12x_mxfp8_dense_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11164,7 +11164,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_dense_sm121.cu"
 entry = "b12x_mxfp8_dense_warp_sm121"
-cubin = "b12x_mxfp8_dense_glm_sm121"
+cubin = "b12x_mxfp8_dense_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11177,7 +11177,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_dense_sm121.cu"
 entry = "b12x_mxfp8_dense_tile_sm121"
-cubin = "b12x_mxfp8_dense_glm_sm121"
+cubin = "b12x_mxfp8_dense_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11190,7 +11190,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_dense_sm121.cu"
 entry = "b12x_mxfp8_dense_par_k_sm121"
-cubin = "b12x_mxfp8_dense_glm_sm121"
+cubin = "b12x_mxfp8_dense_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11203,7 +11203,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_dense_sm121.cu"
 entry = "b12x_mxfp8_dense_split_k_sm121"
-cubin = "b12x_mxfp8_dense_glm_sm121"
+cubin = "b12x_mxfp8_dense_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11216,7 +11216,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_dense_sm121.cu"
 entry = "b12x_mxfp8_dense_split_k_combine_sm121"
-cubin = "b12x_mxfp8_dense_glm_sm121"
+cubin = "b12x_mxfp8_dense_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11229,7 +11229,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_dense_m1_sm121.cu"
 entry = "b12x_mxfp8_dense_m1_sm121"
-cubin = "b12x_mxfp8_dense_m1_glm_sm121"
+cubin = "b12x_mxfp8_dense_m1_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11242,7 +11242,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_gemv_m1_sm121.cu"
 entry = "b12x_mxfp8_gemv_m1_sm121"
-cubin = "b12x_mxfp8_gemv_m1_glm_sm121"
+cubin = "b12x_mxfp8_gemv_m1_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11255,7 +11255,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_gemv_m1_sm121.cu"
 entry = "b12x_mxfp8_gemv_m1_nf_sm121"
-cubin = "b12x_mxfp8_gemv_m1_glm_sm121"
+cubin = "b12x_mxfp8_gemv_m1_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11268,7 +11268,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_gemv_m1_sm121.cu"
 entry = "b12x_mxfp8_gemv_m1_nf_f32a_sm121"
-cubin = "b12x_mxfp8_gemv_m1_glm_sm121"
+cubin = "b12x_mxfp8_gemv_m1_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11281,7 +11281,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_mxfp8_gemv_m1_sm121.cu"
 entry = "b12x_mxfp8_gemv_m1_f32a_f32o_sm121"
-cubin = "b12x_mxfp8_gemv_m1_glm_sm121"
+cubin = "b12x_mxfp8_gemv_m1_h4096_sm121"
 family = "rows"
 format = "mx-fp8-tiled"
 hidden = 4096
@@ -11294,7 +11294,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_hostw_gemv_m1_sm121.cu"
 entry = "b12x_hostw_gemv_m1_bf16w_sm121"
-cubin = "b12x_hostw_gemv_m1_glm_sm121"
+cubin = "b12x_hostw_gemv_m1_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11307,7 +11307,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_hostw_gemv_m1_sm121.cu"
 entry = "b12x_hostw_gemv_m1_bf16w_f32o_sm121"
-cubin = "b12x_hostw_gemv_m1_glm_sm121"
+cubin = "b12x_hostw_gemv_m1_h4096_sm121"
 family = "rows"
 format = "bf16"
 hidden = 4096
@@ -11320,7 +11320,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "b12x_hostw_gemv_m1_sm121.cu"
 entry = "b12x_hostw_gemv_m1_f32w_f32o_sm121"
-cubin = "b12x_hostw_gemv_m1_glm_sm121"
+cubin = "b12x_hostw_gemv_m1_h4096_sm121"
 family = "rows"
 format = "f32"
 hidden = 4096
@@ -11335,7 +11335,7 @@ catalogue_dims = ["hidden"]
 [[instance]]
 source = "opt_misc_sm121.cu"
 entry = "opt_rows_group_append"
-cubin = "opt_misc_glm_sm121"
+cubin = "opt_misc_h4096_sm121"
 family = "csa2"
 format = "f32"
 catalogue = "deepseek-csa2"
@@ -11352,7 +11352,7 @@ positions = 2097152
 [[instance]]
 source = "opt_router_sm121.cu"
 entry = "opt_router_sm121"
-cubin = "opt_router_glm_sm121"
+cubin = "opt_router_h4096_sm121"
 family = "router"
 format = "bf16"
 catalogue = "deepseek-router"
@@ -11363,7 +11363,7 @@ top_k = 8
 [[instance]]
 source = "opt_router_sm121.cu"
 entry = "opt_router_e128k3_sm121"
-cubin = "opt_router_glm_sm121"
+cubin = "opt_router_h4096_sm121"
 family = "router"
 format = "bf16"
 catalogue = "deepseek-router"
@@ -11374,7 +11374,7 @@ top_k = 8
 [[instance]]
 source = "moe_router_sm121.cu"
 entry = "moe_router_sm121"
-cubin = "moe_router_glm_sm121"
+cubin = "moe_router_h4096_sm121"
 family = "router"
 format = "bf16"
 catalogue = "deepseek-router"
@@ -11385,7 +11385,7 @@ top_k = 8
 [[instance]]
 source = "routed_gate_up_sm121.cu"
 entry = "routed_gate_up_sm121"
-cubin = "routed_gate_up_glm_sm121"
+cubin = "routed_gate_up_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-moe"
@@ -11398,7 +11398,7 @@ top_k = 8
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_gate_up_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-moe"
@@ -11412,7 +11412,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_down_combine_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-moe"
@@ -11426,7 +11426,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_gate_up_dedup_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-moe"
@@ -11440,7 +11440,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_down_dedup_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-moe"
@@ -11454,7 +11454,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_combine_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "bf16"
 catalogue = "deepseek-moe"
@@ -11468,7 +11468,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_plan_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "bf16"
 catalogue = "deepseek-moe"
@@ -11482,7 +11482,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_gate_up_k3_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-mtp"
@@ -11497,7 +11497,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_down_combine_k3_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-mtp"
@@ -11512,7 +11512,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_gate_up_dedup_k3_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-mtp"
@@ -11527,7 +11527,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_moe_sm121.cu"
 entry = "opt_moe_combine_k3_sm121"
-cubin = "opt_moe_glm_sm121"
+cubin = "opt_moe_h4096_sm121"
 family = "routed"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11542,7 +11542,7 @@ plan_rows = 384
 [[instance]]
 source = "opt_seams_sm121.cu"
 entry = "opt_mhc_seam"
-cubin = "opt_seams_glm_sm121"
+cubin = "opt_seams_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
@@ -11552,7 +11552,7 @@ hc = 4
 [[instance]]
 source = "opt_seams_sm121.cu"
 entry = "opt_mhc_post"
-cubin = "opt_seams_glm_sm121"
+cubin = "opt_seams_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
@@ -11562,7 +11562,7 @@ hc = 4
 [[instance]]
 source = "layer_seams_sm121.cu"
 entry = "mhc_entry_bf16"
-cubin = "layer_seams_glm_sm121"
+cubin = "layer_seams_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
@@ -11572,7 +11572,7 @@ hc = 4
 [[instance]]
 source = "layer_seams_sm121.cu"
 entry = "mhc_ffn_seams"
-cubin = "layer_seams_glm_sm121"
+cubin = "layer_seams_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
@@ -11582,7 +11582,7 @@ hc = 4
 [[instance]]
 source = "layer_seams_sm121.cu"
 entry = "w8a8_prologue_bf16_e4m3"
-cubin = "layer_seams_glm_sm121"
+cubin = "layer_seams_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-quantize"
@@ -11592,7 +11592,7 @@ hidden = 4096
 [[instance]]
 source = "layer_seams_sm121.cu"
 entry = "w8a8_prologue_e4m3"
-cubin = "layer_seams_glm_sm121"
+cubin = "layer_seams_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-quantize"
@@ -11602,7 +11602,7 @@ hidden = 4096
 [[instance]]
 source = "layer_seams_sm121.cu"
 entry = "mhc_attn_residual"
-cubin = "layer_seams_glm_sm121"
+cubin = "layer_seams_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
@@ -11612,7 +11612,7 @@ hc = 4
 [[instance]]
 source = "layer_seams_sm121.cu"
 entry = "mhc_ffn_epilogue"
-cubin = "layer_seams_glm_sm121"
+cubin = "layer_seams_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
@@ -11622,7 +11622,7 @@ hc = 4
 [[instance]]
 source = "layer_seams_sm121.cu"
 entry = "shared_swiglu_f32"
-cubin = "layer_seams_glm_sm121"
+cubin = "layer_seams_h4096_sm121"
 family = "seams"
 format = "f32"
 hidden = 4096
@@ -11630,7 +11630,7 @@ hidden = 4096
 [[instance]]
 source = "layer_seams_sm121.cu"
 entry = "rope_rotate_rows_bf16"
-cubin = "layer_seams_glm_sm121"
+cubin = "layer_seams_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-rope"
@@ -11639,7 +11639,7 @@ hidden = 4096
 [[instance]]
 source = "kv_path_sm121.cu"
 entry = "rope_rotate_bf16"
-cubin = "kv_path_glm_sm121"
+cubin = "kv_path_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-rope"
@@ -11648,7 +11648,7 @@ hidden = 4096
 [[instance]]
 source = "kv_path_sm121.cu"
 entry = "kv_norm_rope_bf16"
-cubin = "kv_path_glm_sm121"
+cubin = "kv_path_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-rope"
@@ -11657,7 +11657,7 @@ hidden = 4096
 [[instance]]
 source = "kv_path_sm121.cu"
 entry = "window_quant_fp8_bf16"
-cubin = "kv_path_glm_sm121"
+cubin = "kv_path_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-quantize"
@@ -11667,7 +11667,7 @@ hidden = 4096
 [[instance]]
 source = "kv_path_sm121.cu"
 entry = "kv_append_bf16"
-cubin = "kv_path_glm_sm121"
+cubin = "kv_path_h4096_sm121"
 family = "seams"
 format = "mx-fp8-row"
 hidden = 4096
@@ -11675,7 +11675,7 @@ hidden = 4096
 [[instance]]
 source = "rmsnorm_sm121.cu"
 entry = "rmsnorm_sm121"
-cubin = "rmsnorm_glm_sm121"
+cubin = "rmsnorm_h4096_sm121"
 family = "seams"
 format = "bf16"
 catalogue = "deepseek-rows-norm"
@@ -11684,7 +11684,7 @@ hidden = 4096
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_taps"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11698,7 +11698,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_norm_quant"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11712,7 +11712,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_norm_quant_normed"
-cubin = "opt_draft_dense_glm_sm121"
+cubin = "opt_draft_dense_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11726,7 +11726,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_attn"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11740,7 +11740,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_logits"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11754,7 +11754,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_head_fp8"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "mx-fp8-row"
 catalogue = "deepseek-mtp"
@@ -11768,7 +11768,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_head_fp8t"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "mx-fp8-row"
 catalogue = "deepseek-mtp"
@@ -11782,7 +11782,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_logits_fp8"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "mx-fp8-row"
 catalogue = "deepseek-mtp"
@@ -11796,7 +11796,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_markov"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11810,7 +11810,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_fold_prob"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11824,7 +11824,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_pick_prob"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11838,7 +11838,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_embed_blocks"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11852,7 +11852,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_markov_seqs"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11866,7 +11866,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_markov_seqs_mma"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11880,7 +11880,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_fold_seqs"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11894,7 +11894,7 @@ markov_rank = 256
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_pick_seqs"
-cubin = "opt_draft_glm_sm121"
+cubin = "opt_draft_h4096_sm121"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -11908,7 +11908,7 @@ markov_rank = 256
 [[instance]]
 source = "cert_lm_head_sm121.cu"
 entry = "cert_lm_head_sm121"
-cubin = "cert_lm_head_glm_sm121"
+cubin = "cert_lm_head_h4096_sm121"
 family = "head"
 format = "bf16"
 catalogue = "deepseek-head"
@@ -11919,7 +11919,7 @@ ranks = 4
 [[instance]]
 source = "cert_lm_head_sm121.cu"
 entry = "cert_lm_head_batched_sm121"
-cubin = "cert_lm_head_glm_sm121"
+cubin = "cert_lm_head_h4096_sm121"
 family = "head"
 format = "bf16"
 catalogue = "deepseek-head"
@@ -11930,7 +11930,7 @@ ranks = 4
 [[instance]]
 source = "lm_head_reduce_sm121.cu"
 entry = "lm_head_reduce_sm121"
-cubin = "lm_head_reduce_glm_sm121"
+cubin = "lm_head_reduce_h4096_sm121"
 family = "head"
 format = "bf16"
 catalogue = "deepseek-head"
@@ -11941,7 +11941,7 @@ ranks = 4
 [[instance]]
 source = "lm_head_reduce_sm121.cu"
 entry = "lm_head_reduce_batched_sm121"
-cubin = "lm_head_reduce_glm_sm121"
+cubin = "lm_head_reduce_h4096_sm121"
 family = "head"
 format = "bf16"
 catalogue = "deepseek-head"
@@ -11952,7 +11952,7 @@ ranks = 4
 [[instance]]
 source = "flash_mla_csa2_sm121.cu"
 entry = "flash_mla_csa2_sm121"
-cubin = "flash_mla_csa2_glm_sm121"
+cubin = "flash_mla_csa2_h4096_sm121"
 family = "mla"
 format = "mx-fp8"
 catalogue = "deepseek-mla"
@@ -11972,7 +11972,7 @@ positions = 2097152
 [[instance]]
 source = "flash_mla_csa2_seq_sm121.cu"
 entry = "flash_mla_csa2_seq_sm121"
-cubin = "flash_mla_csa2_seq_glm_sm121"
+cubin = "flash_mla_csa2_seq_h4096_sm121"
 family = "mla"
 format = "mx-fp8"
 catalogue = "deepseek-mla"
@@ -11992,7 +11992,7 @@ positions = 2097152
 [[instance]]
 source = "flash_mla_csa2_seq_sm121.cu"
 entry = "flash_mla_csa2_seq_batched_sm121"
-cubin = "flash_mla_csa2_seq_glm_sm121"
+cubin = "flash_mla_csa2_seq_h4096_sm121"
 family = "mla"
 format = "mx-fp8"
 catalogue = "deepseek-mla"
@@ -12012,7 +12012,7 @@ positions = 2097152
 [[instance]]
 source = "flash_mla_csa2_ring_sm121.cu"
 entry = "flash_mla_csa2_ring_sm121"
-cubin = "flash_mla_csa2_ring_glm_sm121"
+cubin = "flash_mla_csa2_ring_h4096_sm121"
 family = "mla"
 format = "mx-fp8"
 catalogue = "deepseek-mla"
@@ -12032,7 +12032,7 @@ positions = 2097152
 [[instance]]
 source = "opt_attn_sm121.cu"
 entry = "opt_flash_mla_csa2_seq"
-cubin = "opt_attn_glm_sm121"
+cubin = "opt_attn_h4096_sm121"
 family = "mla"
 format = "mx-fp8"
 catalogue = "deepseek-mla"
@@ -12052,7 +12052,7 @@ positions = 2097152
 [[instance]]
 source = "ref_select_sm121.cu"
 entry = "ref_select_sm121"
-cubin = "ref_select_glm_sm121"
+cubin = "ref_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12065,7 +12065,7 @@ positions = 2097152
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_ref_select"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12079,7 +12079,7 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_ref_select_pre"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12093,7 +12093,7 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_ref_select_fast"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12107,7 +12107,7 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_select_rows"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12121,7 +12121,7 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_select_rows_bf16"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12135,7 +12135,7 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_select_rows_tab"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12149,7 +12149,7 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_select_scores"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12163,7 +12163,7 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_select_scores_rows"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12177,7 +12177,7 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_select_scores_seg"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12191,7 +12191,7 @@ score_blocks = 384
 [[instance]]
 source = "opt_select_sm121.cu"
 entry = "opt_select_scores_segs"
-cubin = "opt_select_glm_sm121"
+cubin = "opt_select_h4096_sm121"
 family = "select"
 format = "mx-fp8-tiled"
 catalogue = "deepseek-indexer"
@@ -12205,7 +12205,7 @@ score_blocks = 384
 [[instance]]
 source = "compressed_append_sm121.cu"
 entry = "compressed_append_sm121"
-cubin = "compressed_append_glm_sm121"
+cubin = "compressed_append_h4096_sm121"
 family = "csa2"
 format = "f32"
 catalogue = "deepseek-csa2"
@@ -12217,7 +12217,7 @@ positions = 2097152
 [[instance]]
 source = "compressed_append_sm121.cu"
 entry = "compressed_selected_fill_sm121"
-cubin = "compressed_append_glm_sm121"
+cubin = "compressed_append_h4096_sm121"
 family = "csa2"
 format = "f32"
 catalogue = "deepseek-csa2"
@@ -12229,7 +12229,7 @@ positions = 2097152
 [[instance]]
 source = "pool_group_sm121.cu"
 entry = "pool_group_f32"
-cubin = "pool_group_glm_sm121"
+cubin = "pool_group_h4096_sm121"
 family = "csa2"
 format = "f32"
 catalogue = "deepseek-csa2"
@@ -12241,7 +12241,7 @@ positions = 2097152
 [[instance]]
 source = "b12x_mxfp4_moe_sm121.cu"
 entry = "b12x_mxfp4_moe_sm121"
-cubin = "b12x_mxfp4_moe_glm_sm121"
+cubin = "b12x_mxfp4_moe_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-moe"
@@ -12254,7 +12254,7 @@ top_k = 8
 [[instance]]
 source = "b12x_mxfp4_moe_stored_sm121.cu"
 entry = "b12x_mxfp4_moe_stored_sm121"
-cubin = "b12x_mxfp4_moe_stored_glm_sm121"
+cubin = "b12x_mxfp4_moe_stored_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 catalogue = "deepseek-moe"
@@ -12267,7 +12267,7 @@ top_k = 8
 [[instance]]
 source = "moe_routed_device_sm121.cu"
 entry = "moe_expert_stage_sm121"
-cubin = "moe_routed_device_glm_sm121"
+cubin = "moe_routed_device_h4096_sm121"
 family = "routed"
 format = "mx-fp4"
 hidden = 4096
@@ -12279,7 +12279,7 @@ top_k = 8
 [[instance]]
 source = "moe_routed_device_sm121.cu"
 entry = "moe_routed_combine_sm121"
-cubin = "moe_routed_device_glm_sm121"
+cubin = "moe_routed_device_h4096_sm121"
 family = "routed"
 format = "bf16"
 hidden = 4096
@@ -12291,7 +12291,7 @@ top_k = 8
 [[instance]]
 source = "flash_mla_csa2_ring_sm121.cu"
 entry = "flash_mla_csa2_ring_32h256k_sm121"
-cubin = "flash_mla_csa2_ring_32h256k_glm_sm121"
+cubin = "flash_mla_csa2_ring_32h256k_h4096_sm121"
 family = "mla"
 format = "mx-fp8"
 hidden = 4096

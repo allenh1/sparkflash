@@ -36,10 +36,10 @@ exposed through `sparkflash_kernels::images`:
 | Qwen tensor-core bulk prefill | `qwen4_prefill_cubin()` |
 | Qwen Gated DeltaNet / KDA scan | `qwen4_scan_cubin()` |
 | DFlash 2 block drafter | `dflash2_cubin()` |
-| GLM block-scaled bulk prefill | `glm_prefill_cubin()` |
-| GLM bulk routed expert (MoE) | `glm_moe_cubin()` |
-| GLM decode/token (mHC, router, indexer, absorbed MLA, tiled GEMV wrappers) | `glm_decode_cubin()` |
-| GLM sparse MLA attention | `glm_attention_cubin()` |
+| Block-scaled bulk prefill | `block_prefill_cubin()` |
+| Block-scaled bulk routed experts (MoE) | `block_routed_experts_cubin()` |
+| Sparse-MLA decode/token (mHC, router, indexer, absorbed MLA, tiled GEMV wrappers) | `decode_cubin()` |
+| Sparse MLA attention | `sparse_mla_cubin()` |
 | Dory nGPT tensor-core projections, attention and cache kernels | `dory_cubin()` |
 
 A model crate may not contain a `.cu` or `.cuh` file and may not carry a build script that

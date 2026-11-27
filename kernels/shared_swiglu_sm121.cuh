@@ -16,7 +16,7 @@
 //
 // One SwiGLU epilogue: silu(gate) * up, with an optional clamp and an optional dynamic-q8
 // output. The token image (q4e_swiglu), GLM's decode epilogue (q4e_swiglu_limited) and GLM's
-// bulk prefill epilogues (glm_moe_swiglu and glm_moe_swiglu_q8) used to state the same
+// bulk prefill epilogues (block_experts_swiglu and block_experts_swiglu_q8) used to state the same
 // expression four times. They keep their own indexing and quantisation, and call this once.
 //
 // Two activation spellings are preserved because they round differently: the single division

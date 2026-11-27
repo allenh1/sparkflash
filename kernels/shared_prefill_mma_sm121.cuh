@@ -29,7 +29,7 @@
 // f32 after accumulation, and an unused branch is not parity.
 //
 // The activation is f32 split into a bf16 head and a bf16 remainder, or the head alone. The
-// output is f32. A routed-expert item's rows are its GLM_MOE_ROWS entries of the shared plan's
+// output is f32. A routed-expert item's rows are its BLOCK_MOE_ROWS entries of the shared plan's
 // sorted array, from the item's first rank: without route, row r reads the token row of slot
 // sorted[first + r]; with route, it reads the item row and writes slot row sorted[first + r]
 // times route[slot]. kSlotRows reads each item row from its slot row (Qwen's prefill); without
@@ -56,30 +56,31 @@
 #include "quant_decode_sm121.cuh"
 
 // The shared tile geometry: 128 rows x 128 columns, 32-column K stages.
-#define GLM_BM 128u
-#define GLM_BN 128u
-#define GLM_A_PER 4u
-#define GLM_W_TILES 4u
+#define BLOCK_BM 128u
+#define BLOCK_BN 128u
+#define BLOCK_A_PER 4u
+#define BLOCK_W_TILES 4u
 // A routed-expert item: up to this many of one expert's slots, one row tile.
-#define GLM_MOE_ROWS 128u
-// The row tiles a dense GEMM's grid walks down each column tile before the next ([glm_raster]).
-#define GLM_RASTER 8u
+#define BLOCK_MOE_ROWS 128u
+// The row tiles a dense GEMM's grid walks down each column tile before the next ([block_raster]).
+#define BLOCK_RASTER 8u
 
 // The q8 body's cp.async stages, and its dynamic shared memory: a stage's activation tile, weight
 // tiles and the tile rows' activation scales, then the tile rows' activation rows and the column
-// tile's weight scales (an inner of at most GLM_Q8_BLOCKS 128-column blocks).
-#define GLM_Q8_STAGES 4u
-#define GLM_Q8_BLOCKS 128u
-#define GLM_Q8_STAGE_BYTES (GLM_BM * 64u + GLM_BN * 64u + GLM_BM * 4u)
-#define GLM_Q8_SHARED (GLM_Q8_STAGES * GLM_Q8_STAGE_BYTES + GLM_BM * 4u + GLM_Q8_BLOCKS * 4u)
+// tile's weight scales (an inner of at most BLOCK_Q8_BLOCKS 128-column blocks).
+#define BLOCK_Q8_STAGES 4u
+#define BLOCK_Q8_BLOCKS 128u
+#define BLOCK_Q8_STAGE_BYTES (BLOCK_BM * 64u + BLOCK_BN * 64u + BLOCK_BM * 4u)
+#define BLOCK_Q8_SHARED                                                                            \
+    (BLOCK_Q8_STAGES * BLOCK_Q8_STAGE_BYTES + BLOCK_BM * 4u + BLOCK_Q8_BLOCKS * 4u)
 
-// The wide body's tile (128 rows x GLM_WIDE_BN columns), its cp.async stages and its dynamic
+// The wide body's tile (128 rows x BLOCK_WIDE_BN columns), its cp.async stages and its dynamic
 // shared memory: a stage's f32 activation tile (128 rows x 32 K) and BF16 weight tile
-// (GLM_WIDE_BN rows x 32 K).
-#define GLM_WIDE_BN 256u
-#define GLM_WIDE_STAGES 3u
-#define GLM_WIDE_STAGE_BYTES (GLM_BM * 128u + GLM_WIDE_BN * 64u)
-#define GLM_WIDE_SHARED (GLM_WIDE_STAGES * GLM_WIDE_STAGE_BYTES)
+// (BLOCK_WIDE_BN rows x 32 K).
+#define BLOCK_WIDE_BN 256u
+#define BLOCK_WIDE_STAGES 3u
+#define BLOCK_WIDE_STAGE_BYTES (BLOCK_BM * 128u + BLOCK_WIDE_BN * 64u)
+#define BLOCK_WIDE_SHARED (BLOCK_WIDE_STAGES * BLOCK_WIDE_STAGE_BYTES)
 
 // The weight formats the tile body serves.
 #define SPM_W_BF16 0
@@ -94,15 +95,15 @@
 #define SPM_W_MX8R 3
 
 // A dense GEMM block's (column tile, row tile) for the grid's (x column tiles, y row tiles): the
-// linear block order walks GLM_RASTER row tiles down each column tile before moving on, so the
+// linear block order walks BLOCK_RASTER row tiles down each column tile before moving on, so the
 // blocks resident at once share a few activation row tiles and weight column tiles. In the
 // grid's own order each row tile streams the whole weight, which from the DRAM, once the weight
 // is past the L2 (a 6144 x 4096 FP8 one), costs a GEMM four to five times its arithmetic.
-__device__ __forceinline__ uint2 glm_raster() {
+__device__ __forceinline__ uint2 block_raster() {
     const uint32_t id = blockIdx.y * gridDim.x + blockIdx.x;
-    const uint32_t per_group = GLM_RASTER * gridDim.x;
-    const uint32_t first = id / per_group * GLM_RASTER;
-    const uint32_t size = min(gridDim.y - first, GLM_RASTER);
+    const uint32_t per_group = BLOCK_RASTER * gridDim.x;
+    const uint32_t first = id / per_group * BLOCK_RASTER;
+    const uint32_t size = min(gridDim.y - first, BLOCK_RASTER);
     const uint32_t within = id % per_group;
     return make_uint2(within / size, first + within % size);
 }
@@ -111,7 +112,7 @@ __device__ __forceinline__ uint2 glm_raster() {
 // One 128-column block of a row, four columns a lane of a warp, as the release's dynamic
 // activation: its four codes (low byte first) and, in `scale`, amax / 448 (zero for an all-zero
 // block, whose codes are zero).
-__device__ __forceinline__ uint32_t glm_q8_codes(const float4 v, float &scale) {
+__device__ __forceinline__ uint32_t block_q8_codes(const float4 v, float &scale) {
     float largest = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
@@ -129,7 +130,7 @@ __device__ __forceinline__ uint32_t glm_q8_codes(const float4 v, float &scale) {
 // MMA blocks), swizzled as opt_mma_sm121.cu's om_a_off lays the activation out. A weight row's
 // 64 bytes stay together: split into opt_mma's two 32-K tiles, the cp.async stage streams the
 // weights ~40% slower (126 against 205 GB/s on a routed expert's shape).
-__device__ __forceinline__ uint32_t glm_q8_off(uint32_t row, uint32_t chunk) {
+__device__ __forceinline__ uint32_t block_q8_off(uint32_t row, uint32_t chunk) {
     return row * 64u + ((chunk ^ ((row >> 1) & 3u)) << 4);
 }
 
@@ -137,7 +138,7 @@ __device__ __forceinline__ uint32_t glm_q8_off(uint32_t row, uint32_t chunk) {
 // A stage's f32 activation tile is [128 rows][8 chunks of 16 B] (32 K), the chunks XOR-swizzled
 // by twice the row's low two bits: a fragment load reads two adjacent chunks of eight rows, and
 // each half-warp's four rows then fall on eight distinct chunks, every bank once.
-__device__ __forceinline__ uint32_t glm_wide_a_off(uint32_t row, uint32_t chunk) {
+__device__ __forceinline__ uint32_t block_wide_a_off(uint32_t row, uint32_t chunk) {
     return row * 128u + ((chunk ^ ((row & 3u) << 1)) << 4);
 }
 
@@ -158,7 +159,7 @@ __device__ __forceinline__ float spm_scale(const ScaleT value) {
 // matrix (dense; group z's is w_grp_stride bytes and ws_grp_stride scales on, a head's slice of a
 // per-head projection), or table names the experts' [weight, scales] pointer pairs and items the
 // per-group (expert, ..., count, ...) list (MoE): group z is item z, its count the rows. An MoE
-// item's rows are its GLM_MOE_ROWS entries of the shared plan's `sorted` array, from the item's
+// item's rows are its BLOCK_MOE_ROWS entries of the shared plan's `sorted` array, from the item's
 // first rank: without route, row r reads the token row of slot sorted[first + r] (a_tok_stride
 // floats a token) and writes the padded row; with route, it reads
 // the padded row and writes slot row sorted[first + r] (out_tok_stride floats a slot) times
@@ -189,19 +190,19 @@ __device__ __forceinline__ void shared_prefill_mma_body(
     // BF16 output is the f32 accumulator rounded once at the store.
     constexpr bool kBf16A = std::is_same<AT, __nv_bfloat16>::value;
     constexpr bool kBf16Out = std::is_same<OutT, __nv_bfloat16>::value;
-    __shared__ __align__(16) __nv_bfloat16 s_ah[GLM_BM * OB_LD];
-    __shared__ __align__(16) __nv_bfloat16 s_al[kLow ? GLM_BM * OB_LD : 1];
-    __shared__ __align__(16) __nv_bfloat16 s_w[GLM_BN * OB_LD];
+    __shared__ __align__(16) __nv_bfloat16 s_ah[BLOCK_BM * OB_LD];
+    __shared__ __align__(16) __nv_bfloat16 s_al[kLow ? BLOCK_BM * OB_LD : 1];
+    __shared__ __align__(16) __nv_bfloat16 s_w[BLOCK_BN * OB_LD];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
-    const uint2 place = kRoutedMoe ? make_uint2(blockIdx.x, blockIdx.y) : glm_raster();
-    const uint32_t n0 = place.x * GLM_BN;
-    const uint32_t m0 = place.y * GLM_BM;
+    const uint2 place = kRoutedMoe ? make_uint2(blockIdx.x, blockIdx.y) : block_raster();
+    const uint32_t n0 = place.x * BLOCK_BN;
+    const uint32_t m0 = place.y * BLOCK_BM;
     const uint32_t group = blockIdx.z;
     const uint32_t k_blocks = inner >> 5;
-    const uint32_t col_tiles = min(GLM_BN / 32u, (cols - n0) >> 5);
+    const uint32_t col_tiles = min(BLOCK_BN / 32u, (cols - n0) >> 5);
 
     const uint8_t *w_grp = w + group * w_grp_stride;
     // ws_grp_stride is a count of ScaleT elements, not bytes: GLM's f32 tile scales and Qwen's
@@ -213,7 +214,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
     if constexpr (kRoutedMoe) {
         const int4 item = items[group];
         if (item.z <= 0) return;
-        tokens = min((uint32_t)item.z, GLM_MOE_ROWS);
+        tokens = min((uint32_t)item.z, BLOCK_MOE_ROWS);
         w_grp = reinterpret_cast<const uint8_t *>(table[(uint64_t)item.x * kTableStride +
                                                         kTableOffset]);
         // Every scaled format reads its expert's scale plane beside the weight. An NVFP4 expert
@@ -233,9 +234,9 @@ __device__ __forceinline__ void shared_prefill_mma_body(
 
     // The four activation rows this thread loads every stage, resolved once: the element offset
     // of each row's first column, or -1 for a row past the tile's tokens (loaded as zero).
-    long long a_row[GLM_A_PER];
+    long long a_row[BLOCK_A_PER];
 #pragma unroll
-    for (uint32_t i = 0; i < GLM_A_PER; ++i) {
+    for (uint32_t i = 0; i < BLOCK_A_PER; ++i) {
         const uint32_t token = m0 + ((tid + i * OM_THREADS) >> 3);
         a_row[i] = -1;
         if (token < tokens) {
@@ -256,7 +257,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
     const uint32_t w_half = tid & 1u;
     const bool w_live = w_tile < col_tiles;
 
-    uint4 ra[GLM_A_PER];
+    uint4 ra[BLOCK_A_PER];
     uint4 rw[4];
     float rs = 0.0f;
     // The scale the current stage's weight tile was stored with: a 128 x 128 block of GLM's
@@ -266,7 +267,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
 
     auto load = [&](uint32_t kb) {
 #pragma unroll
-        for (uint32_t i = 0; i < GLM_A_PER; ++i) {
+        for (uint32_t i = 0; i < BLOCK_A_PER; ++i) {
             const uint32_t idx = tid + i * OM_THREADS;
             const uint32_t row = idx >> 3;
             const uint32_t c = idx & 7u;
@@ -321,7 +322,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
     };
     auto store = [&]() {
 #pragma unroll
-        for (uint32_t i = 0; i < GLM_A_PER; ++i) {
+        for (uint32_t i = 0; i < BLOCK_A_PER; ++i) {
             const uint32_t idx = tid + i * OM_THREADS;
             const uint32_t row = idx >> 3;
             const uint32_t c = idx & 7u;
@@ -707,17 +708,19 @@ struct SpmRowsFp4 {
 
 // A bf16x2 of two f32 (lo in the low half), each rounded as __float2bfloat16_rn rounds it, and
 // the two halves of one back as f32.
-__device__ __forceinline__ uint32_t glm_bf16x2(float lo, float hi) {
+__device__ __forceinline__ uint32_t block_bf16x2(float lo, float hi) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
     return *reinterpret_cast<const uint32_t *>(&v);
 }
-__device__ __forceinline__ float glm_bf16_lo(uint32_t v) { return __uint_as_float(v << 16); }
-__device__ __forceinline__ float glm_bf16_hi(uint32_t v) { return __uint_as_float(v & 0xFFFF0000u); }
+__device__ __forceinline__ float block_bf16_lo(uint32_t v) { return __uint_as_float(v << 16); }
+__device__ __forceinline__ float block_bf16_hi(uint32_t v) {
+    return __uint_as_float(v & 0xFFFF0000u);
+}
 
 
-// The dense BF16-weight projection over a wider tile: one block 128 token rows x GLM_WIDE_BN
+// The dense BF16-weight projection over a wider tile: one block 128 token rows x BLOCK_WIDE_BN
 // output columns (eight warps of 64 x 64), the f32 activation and BF16 weight tiles through
-// GLM_WIDE_STAGES cp.async stages. shared_prefill_mma_body's 128 x 128 tile reads each f32
+// BLOCK_WIDE_STAGES cp.async stages. shared_prefill_mma_body's 128 x 128 tile reads each f32
 // activation tile once a 128 columns, and on GLM's KDA projections that traffic, not the tensor
 // cores, sets its time; read once a 256 columns, the 6144 x 4096 projection over 4,096 rows takes
 // 4.4 ms instead of 5.5.
@@ -726,7 +729,7 @@ __device__ __forceinline__ float glm_bf16_hi(uint32_t v) { return __uint_as_floa
 // fragment splits each f32 into the bf16 head and the bf16 of what the head leaves, as that body
 // splits it when staging the tile, and every output's chain is the same MMA sequence, each 16-K
 // step's head and then (kLow) its remainder, ascending K, so the outputs are its bits. The grid
-// is (cols / GLM_WIDE_BN, rows / 128); cols and inner are multiples of 32.
+// is (cols / BLOCK_WIDE_BN, rows / 128); cols and inner are multiples of 32.
 //
 // shared_prefill_wide_tile is one block's tile at output column n0 and token row m0, so a caller
 // whose grid covers several matrices (dory_mma_wide4) places each block itself; an output's
@@ -737,15 +740,15 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
                                                          float *__restrict__ out, uint32_t cols,
                                                          uint32_t inner, uint32_t tokens,
                                                          uint32_t n0, uint32_t m0) {
-    extern __shared__ __align__(128) uint8_t glm_wide_shared[];
-    auto s_a = [&](uint32_t buf) { return glm_wide_shared + buf * GLM_WIDE_STAGE_BYTES; };
-    auto s_w = [&](uint32_t buf) { return s_a(buf) + GLM_BM * 128u; };
+    extern __shared__ __align__(128) uint8_t block_wide_shared[];
+    auto s_a = [&](uint32_t buf) { return block_wide_shared + buf * BLOCK_WIDE_STAGE_BYTES; };
+    auto s_w = [&](uint32_t buf) { return s_a(buf) + BLOCK_BM * 128u; };
 
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
     const uint32_t stages = inner >> 5;
-    const uint32_t col_tiles = min(GLM_WIDE_BN / 32u, (cols - n0) >> 5);
+    const uint32_t col_tiles = min(BLOCK_WIDE_BN / 32u, (cols - n0) >> 5);
 
     // A stage's tiles: eight 16-byte chunks of each activation row (zero past the tokens) and
     // four of each weight row (zero past the columns).
@@ -758,7 +761,7 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
             const uint32_t chunk = idx & 7u;
             const bool valid = m0 + row < tokens;
             const float *src = valid ? a + (uint64_t)(m0 + row) * inner + k0 + chunk * 4u : a;
-            om_cp16(om_smem(s_a(buf) + glm_wide_a_off(row, chunk)), src, valid);
+            om_cp16(om_smem(s_a(buf) + block_wide_a_off(row, chunk)), src, valid);
         }
 #pragma unroll
         for (uint32_t i = 0; i < 4u; ++i) {
@@ -768,7 +771,7 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
             const bool valid = (row >> 5) < col_tiles;
             const __nv_bfloat16 *src =
                 valid ? w + (uint64_t)(n0 + row) * inner + k0 + chunk * 8u : w;
-            om_cp16(om_smem(s_w(buf) + glm_q8_off(row, chunk)), src, valid);
+            om_cp16(om_smem(s_w(buf) + block_q8_off(row, chunk)), src, valid);
         }
     };
 
@@ -791,24 +794,24 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
             for (uint32_t e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
 
 #pragma unroll
-    for (uint32_t stage = 0; stage + 1u < GLM_WIDE_STAGES; ++stage) {
+    for (uint32_t stage = 0; stage + 1u < BLOCK_WIDE_STAGES; ++stage) {
         if (stage < stages) issue(stage, stage);
         om_commit();
     }
     for (uint32_t stage = 0; stage < stages; ++stage) {
         // This stage's group is in once at most the stages after it are still in flight; the
         // barrier also ends every warp's reads of the buffer the next issue overwrites.
-        om_wait<GLM_WIDE_STAGES - 2u>();
+        om_wait<BLOCK_WIDE_STAGES - 2u>();
         __syncthreads();
-        const uint32_t next = stage + GLM_WIDE_STAGES - 1u;
-        if (next < stages) issue(next, next % GLM_WIDE_STAGES);
+        const uint32_t next = stage + BLOCK_WIDE_STAGES - 1u;
+        if (next < stages) issue(next, next % BLOCK_WIDE_STAGES);
         om_commit();
         if (!active) continue;
-        const uint8_t *tile_a = s_a(stage % GLM_WIDE_STAGES);
-        const uint8_t *tile_w = s_w(stage % GLM_WIDE_STAGES);
+        const uint8_t *tile_a = s_a(stage % BLOCK_WIDE_STAGES);
+        const uint8_t *tile_w = s_w(stage % BLOCK_WIDE_STAGES);
         // Two adjacent f32 of row `row` from K offset `k` of the stage.
         auto pair = [&](uint32_t row, uint32_t k) {
-            return *reinterpret_cast<const float2 *>(tile_a + glm_wide_a_off(row, k >> 2) +
+            return *reinterpret_cast<const float2 *>(tile_a + block_wide_a_off(row, k >> 2) +
                                                      (k & 3u) * 4u);
         };
 #pragma unroll
@@ -819,7 +822,7 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
             for (uint32_t p = 0; p < 4u; ++p) {
                 const uint32_t n = wn * 64u + p * 16u + (lane & 7u) + 8u * (lane >> 4);
                 const uint32_t chunk = (k0 >> 3) + ((lane >> 3) & 1u);
-                om_ldsm4(om_smem(tile_w + glm_q8_off(n, chunk)), b[2 * p][0], b[2 * p][1],
+                om_ldsm4(om_smem(tile_w + block_q8_off(n, chunk)), b[2 * p][0], b[2 * p][1],
                          b[2 * p + 1][0], b[2 * p + 1][1]);
             }
 #pragma unroll
@@ -830,7 +833,7 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
                                      pair(r, k0 + 8u + 2u * q), pair(r + 8u, k0 + 8u + 2u * q)};
                 uint32_t head[4];
 #pragma unroll
-                for (uint32_t i = 0; i < 4u; ++i) head[i] = glm_bf16x2(x[i].x, x[i].y);
+                for (uint32_t i = 0; i < 4u; ++i) head[i] = block_bf16x2(x[i].x, x[i].y);
 #pragma unroll
                 for (uint32_t nt = 0; nt < 8u; ++nt)
                     if (nt < nt_live) ob_mma(acc[mt][nt], head, b[nt][0], b[nt][1]);
@@ -838,8 +841,8 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
                     uint32_t low[4];
 #pragma unroll
                     for (uint32_t i = 0; i < 4u; ++i)
-                        low[i] = glm_bf16x2(x[i].x - glm_bf16_lo(head[i]),
-                                            x[i].y - glm_bf16_hi(head[i]));
+                        low[i] = block_bf16x2(x[i].x - block_bf16_lo(head[i]),
+                                            x[i].y - block_bf16_hi(head[i]));
 #pragma unroll
                     for (uint32_t nt = 0; nt < 8u; ++nt)
                         if (nt < nt_live) ob_mma(acc[mt][nt], low, b[nt][0], b[nt][1]);
@@ -870,15 +873,15 @@ __device__ __forceinline__ void shared_prefill_wide_body(const __nv_bfloat16 *__
                                                          const float *__restrict__ a,
                                                          float *__restrict__ out, uint32_t cols,
                                                          uint32_t inner, uint32_t tokens) {
-    const uint2 place = glm_raster();
-    shared_prefill_wide_tile<kLow>(w, a, out, cols, inner, tokens, place.x * GLM_WIDE_BN,
-                                   place.y * GLM_BM);
+    const uint2 place = block_raster();
+    shared_prefill_wide_tile<kLow>(w, a, out, cols, inner, tokens, place.x * BLOCK_WIDE_BN,
+                                   place.y * BLOCK_BM);
 }
 
 
 // The FP8 E4M3 body's 128 x 128 tile with a block scale, kept for the q8 activation path: one
 // block 128 rows x 128 output columns over E4M3 activation codes, 64 K a stage through
-// GLM_Q8_STAGES cp.async stages. The FP8 weight scale is f32 (GLM) or bf16 (a caller that has
+// BLOCK_Q8_STAGES cp.async stages. The FP8 weight scale is f32 (GLM) or bf16 (a caller that has
 // one); the activation scale is f32.
 template <bool MOE, typename ScaleT = float, int kTableStride = 2, int kTableOffset = 0>
 __device__ __forceinline__ void shared_prefill_q8_body(
@@ -887,32 +890,32 @@ __device__ __forceinline__ void shared_prefill_q8_body(
     const int4 *__restrict__ items, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens, const int *__restrict__ sorted, uint32_t topk,
     const float *__restrict__ route) {
-    extern __shared__ __align__(128) uint8_t glm_q8_shared[];
-    auto s_a = [&](uint32_t buf) { return glm_q8_shared + buf * GLM_Q8_STAGE_BYTES; };
-    auto s_w = [&](uint32_t buf) { return s_a(buf) + GLM_BM * 64u; };
+    extern __shared__ __align__(128) uint8_t block_q8_shared[];
+    auto s_a = [&](uint32_t buf) { return block_q8_shared + buf * BLOCK_Q8_STAGE_BYTES; };
+    auto s_w = [&](uint32_t buf) { return s_a(buf) + BLOCK_BM * 64u; };
     auto s_as = [&](uint32_t buf) {
-        return reinterpret_cast<float *>(s_w(buf) + GLM_BN * 64u);
+        return reinterpret_cast<float *>(s_w(buf) + BLOCK_BN * 64u);
     };
-    int *s_row = reinterpret_cast<int *>(glm_q8_shared + GLM_Q8_STAGES * GLM_Q8_STAGE_BYTES);
-    float *s_ws = reinterpret_cast<float *>(s_row + GLM_BM);
+    int *s_row = reinterpret_cast<int *>(block_q8_shared + BLOCK_Q8_STAGES * BLOCK_Q8_STAGE_BYTES);
+    float *s_ws = reinterpret_cast<float *>(s_row + BLOCK_BM);
     const ScaleT *ws_typed = reinterpret_cast<const ScaleT *>(ws);
 
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
-    const uint2 place = MOE ? make_uint2(blockIdx.x, blockIdx.y) : glm_raster();
-    const uint32_t n0 = place.x * GLM_BN;
-    const uint32_t m0 = place.y * GLM_BM;
+    const uint2 place = MOE ? make_uint2(blockIdx.x, blockIdx.y) : block_raster();
+    const uint32_t n0 = place.x * BLOCK_BN;
+    const uint32_t m0 = place.y * BLOCK_BM;
     const uint32_t group = blockIdx.z;
-    const uint32_t col_tiles = min(GLM_BN / 32u, (cols - n0) >> 5);
+    const uint32_t col_tiles = min(BLOCK_BN / 32u, (cols - n0) >> 5);
     const uint32_t stages = inner >> 6;
     const uint32_t blocks = inner >> 7;
-    if (blocks > GLM_Q8_BLOCKS) return;
+    if (blocks > BLOCK_Q8_BLOCKS) return;
     const int *item_slots = nullptr;
     if constexpr (MOE) {
         const int4 item = items[group];
         if (item.z <= 0) return;
-        tokens = min((uint32_t)item.z, GLM_MOE_ROWS);
+        tokens = min((uint32_t)item.z, BLOCK_MOE_ROWS);
         w = reinterpret_cast<const uint8_t *>(table[(uint64_t)item.x * kTableStride + kTableOffset]);
         ws_typed = reinterpret_cast<const ScaleT *>(
             table[(uint64_t)item.x * kTableStride + kTableOffset + 1]);
@@ -925,7 +928,7 @@ __device__ __forceinline__ void shared_prefill_q8_body(
         s_ws[tid] = spm_scale<ScaleT>(sc);
     }
     // Each tile row's activation row, or -1 past the tile's tokens (loaded as zero).
-    if (tid < GLM_BM) {
+    if (tid < BLOCK_BM) {
         const uint32_t token = m0 + tid;
         int row = -1;
         if (token < tokens) {
@@ -935,7 +938,7 @@ __device__ __forceinline__ void shared_prefill_q8_body(
                 const int slot = item_slots[token];
                 row = slot >= 0 ? slot / (int)topk : -1;
             } else {
-                row = (int)(group * GLM_MOE_ROWS + token);
+                row = (int)(group * BLOCK_MOE_ROWS + token);
             }
         }
         s_row[tid] = row;
@@ -952,7 +955,7 @@ __device__ __forceinline__ void shared_prefill_q8_body(
             const uint32_t chunk = idx & 3u;
             const int r = s_row[row];
             const uint8_t *src = r >= 0 ? a + (uint64_t)r * inner + k0 + chunk * 16u : a;
-            om_cp16(om_smem(s_a(buf) + glm_q8_off(row, chunk)), src, r >= 0);
+            om_cp16(om_smem(s_a(buf) + block_q8_off(row, chunk)), src, r >= 0);
         }
         // Four threads a weight row's 64 bytes, so a warp asks the DRAM for whole 64-byte runs
         // of eight rows: split across two warps, a row's halves stream at half the bandwidth.
@@ -963,9 +966,9 @@ __device__ __forceinline__ void shared_prefill_q8_body(
             const uint32_t chunk = idx & 3u;
             const bool valid = (row >> 5) < col_tiles;
             const uint8_t *src = valid ? w + (uint64_t)(n0 + row) * inner + k0 + chunk * 16u : w;
-            om_cp16(om_smem(s_w(buf) + glm_q8_off(row, chunk)), src, valid);
+            om_cp16(om_smem(s_w(buf) + block_q8_off(row, chunk)), src, valid);
         }
-        if (tid < GLM_BM) {
+        if (tid < BLOCK_BM) {
             const int r = s_row[tid];
             om_cp4(om_smem(s_as(buf) + tid), r >= 0 ? as + (uint64_t)r * blocks + (stage >> 1) : as,
                    r >= 0);
@@ -989,35 +992,35 @@ __device__ __forceinline__ void shared_prefill_q8_body(
             for (uint32_t e = 0; e < 4; ++e) acc[i][j][e] = part[i][j][e] = 0.0f;
 
 #pragma unroll
-    for (uint32_t stage = 0; stage + 1u < GLM_Q8_STAGES; ++stage) {
+    for (uint32_t stage = 0; stage + 1u < BLOCK_Q8_STAGES; ++stage) {
         if (stage < stages) issue(stage, stage);
         om_commit();
     }
     for (uint32_t stage = 0; stage < stages; ++stage) {
         // This stage's group is in once at most the stages after it are still in flight; the
         // barrier also ends every warp's reads of the buffer the next issue overwrites.
-        om_wait<GLM_Q8_STAGES - 2u>();
+        om_wait<BLOCK_Q8_STAGES - 2u>();
         __syncthreads();
-        const uint32_t next = stage + GLM_Q8_STAGES - 1u;
-        if (next < stages) issue(next, next % GLM_Q8_STAGES);
+        const uint32_t next = stage + BLOCK_Q8_STAGES - 1u;
+        if (next < stages) issue(next, next % BLOCK_Q8_STAGES);
         om_commit();
-        const uint32_t buf = stage % GLM_Q8_STAGES;
+        const uint32_t buf = stage % BLOCK_Q8_STAGES;
         if (active) {
 #pragma unroll
             for (uint32_t j = 0; j < 2u; ++j) {
                 uint32_t b[4][2];
                 const uint32_t n = wn * 32u + 8u * (lane >> 4) + (lane & 7u);
                 const uint32_t chunk = 2u * j + ((lane >> 3) & 1u);
-                om_ldsm4(om_smem(s_w(buf) + glm_q8_off(n, chunk)), b[0][0], b[0][1], b[1][0],
+                om_ldsm4(om_smem(s_w(buf) + block_q8_off(n, chunk)), b[0][0], b[0][1], b[1][0],
                          b[1][1]);
-                om_ldsm4(om_smem(s_w(buf) + glm_q8_off(n + 16u, chunk)), b[2][0], b[2][1],
+                om_ldsm4(om_smem(s_w(buf) + block_q8_off(n + 16u, chunk)), b[2][0], b[2][1],
                          b[3][0], b[3][1]);
 #pragma unroll
                 for (uint32_t mt = 0; mt < 4u; ++mt) {
                     if (mt >= mt_live) break;
                     const uint32_t r = wm * 64u + mt * 16u + (lane & 7u) + ((lane >> 3) & 1u) * 8u;
                     uint32_t af[4];
-                    om_ldsm4(om_smem(s_a(buf) + glm_q8_off(r, 2u * j + (lane >> 4))), af[0],
+                    om_ldsm4(om_smem(s_a(buf) + block_q8_off(r, 2u * j + (lane >> 4))), af[0],
                              af[1], af[2], af[3]);
 #pragma unroll
                     for (uint32_t nt = 0; nt < 4u; ++nt)
@@ -1064,7 +1067,7 @@ __device__ __forceinline__ void shared_prefill_q8_body(
                     weight = route[slot];
                     scaled = true;
                 } else {
-                    row = ((uint64_t)group * GLM_MOE_ROWS + token) * cols;
+                    row = ((uint64_t)group * BLOCK_MOE_ROWS + token) * cols;
                 }
             }
             const uint64_t base = row + n0 + wn * 32u + 2u * q;

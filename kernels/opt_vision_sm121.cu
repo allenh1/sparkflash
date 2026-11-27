@@ -96,7 +96,7 @@
     !defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
-    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_OUT_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE)
@@ -412,8 +412,8 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
 //     row, so a block's four tokens are not consecutive patches.
 // A sample past the right or bottom edge is zero, which is the processor's `fill=0` pad after its
 // normalisation. Both temporal slots of an image token carry the same frame.
-#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN)
-#define OV_PATCH SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_PATCH
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN)
+#define OV_PATCH SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_PATCH
 #define OV_CH 3u
 #define OV_TF 2u
 #define OV_P2 (OV_PATCH * OV_PATCH)
@@ -424,13 +424,13 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
 // 1,184 at patch 14) and the padding is zero. The released tower's patchify does the same, which is
 // why its stride is not its feature count.
 #define OV_KPAD ((OV_KP + 31u) & ~31u)
-__device__ __forceinline__ float ov_glm_normalise(uint32_t v, uint32_t c) {
+__device__ __forceinline__ float ov_clip_normalise(uint32_t v, uint32_t c) {
     // OPENAI_CLIP_MEAN / OPENAI_CLIP_STD, per channel, as the processor carries them.
     const float mean[OV_CH] = {0.48145466f, 0.4578275f, 0.40821073f};
     const float std[OV_CH] = {0.26862954f, 0.2613026f, 0.2757771f};
     return __fdiv_rn(__fsub_rn(__fmul_rn((float)v, 0.00392156862745098f), mean[c]), std[c]);
 }
-extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_glm(
+extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_temporal(
     const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
     const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
     OPT_PDL_ENTRY();
@@ -456,7 +456,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_glm(
         const uint32_t row = patch_h * OV_PATCH + py;
         const uint32_t col = patch_w * OV_PATCH + px;
         if (row < height && col < width) {
-            value = ov_glm_normalise(
+            value = ov_clip_normalise(
                 canvas[((uint64_t)row * width + col) * OV_CH + channel], channel);
         }
     }

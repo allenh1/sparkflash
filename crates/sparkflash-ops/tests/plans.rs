@@ -287,11 +287,7 @@ fn the_glm_fp8_grouped_gemm_uses_its_eight_token_limit_and_q8_body() {
     assert_eq!(token.rows, 64, "eight tokens select eight experts each");
     assert_eq!(
         token.kernel(),
-        expected(
-            Target::Sm121,
-            Image::GlmDecode,
-            "q4e_expert_gemv_e4m3_block"
-        ),
+        expected(Target::Sm121, Image::Decode, "q4e_expert_gemv_e4m3_block"),
         "eight tokens is GLM's token path"
     );
     for tokens in [32, 64] {
@@ -300,7 +296,11 @@ fn the_glm_fp8_grouped_gemm_uses_its_eight_token_limit_and_q8_body() {
         assert_eq!(chunk.rows, tokens * 8);
         assert_eq!(
             chunk.kernel(),
-            expected(Target::Sm121, Image::GlmMoe, "glm_moe_q8_mma"),
+            expected(
+                Target::Sm121,
+                Image::BlockRoutedExperts,
+                "block_experts_q8_mma"
+            ),
             "{tokens} tokens takes GLM's q8 body, not the BF16-activation block MMA"
         );
     }
@@ -341,16 +341,19 @@ fn the_glm_fp8_grouped_gemm_names_the_profiles_activation_body() {
     requirement.geometry.experts = 288;
     requirement.geometry.top_k = 8;
     for (body, symbol) in [
-        (GroupedFp8Body::QuantizedActivation, "glm_moe_q8_mma"),
-        (GroupedFp8Body::Bf16Activation, "glm_moe_fp8b128_mma_bf16a"),
-        (GroupedFp8Body::SplitActivation, "glm_moe_fp8b128_mma"),
+        (GroupedFp8Body::QuantizedActivation, "block_experts_q8_mma"),
+        (
+            GroupedFp8Body::Bf16Activation,
+            "block_experts_fp8b128_mma_bf16a",
+        ),
+        (GroupedFp8Body::SplitActivation, "block_experts_fp8b128_mma"),
     ] {
         requirement.geometry.grouped_fp8_body = Some(body);
         let chunk = GroupedMoeGemmPlan::new(CTX, &requirement, 32, StreamId(0))
             .unwrap_or_else(|error| panic!("{body:?} GLM chunk: {error}"));
         assert_eq!(
             chunk.kernel(),
-            expected(Target::Sm121, Image::GlmMoe, symbol),
+            expected(Target::Sm121, Image::BlockRoutedExperts, symbol),
             "{body:?}"
         );
     }
@@ -360,11 +363,7 @@ fn the_glm_fp8_grouped_gemm_names_the_profiles_activation_body() {
         GroupedMoeGemmPlan::new(CTX, &requirement, 1, StreamId(0)).expect("a one-token GLM step");
     assert_eq!(
         token.kernel(),
-        expected(
-            Target::Sm121,
-            Image::GlmDecode,
-            "q4e_expert_gemv_e4m3_block"
-        )
+        expected(Target::Sm121, Image::Decode, "q4e_expert_gemv_e4m3_block")
     );
 }
 
@@ -546,7 +545,7 @@ fn attention_resolves_the_arm_the_requirement_describes() {
     .expect("GLM MLA");
     assert_eq!(
         mla.kernel(),
-        expected(Target::Sm121, Image::GlmAttention, "glm_prefill_mla_attend")
+        expected(Target::Sm121, Image::SparseMla, "sparse_mla_attend")
     );
 
     let glm_sparse = requirement(&arm(GLM, 4), Part::SparseIndexer);
@@ -565,7 +564,7 @@ fn attention_resolves_the_arm_the_requirement_describes() {
     .expect("GLM sparse attention");
     assert_eq!(
         sparse.kernel(),
-        expected(Target::Sm121, Image::GlmDecode, "q4e_glm_pick")
+        expected(Target::Sm121, Image::Decode, "q4e_sparse_pick")
     );
 
     let qwen_sparse = requirement(&arm(QWEN, 1), Part::SparseIndexer);
@@ -693,7 +692,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     .expect("GLM manifold hyper-connection");
     assert_eq!(
         norm.kernel(),
-        expected(Target::Sm121, Image::GlmDecode, "q4e_mhc_in")
+        expected(Target::Sm121, Image::Decode, "q4e_mhc_in")
     );
 
     let layer = synthetic(Part::LayerNorm, 4096, 0, 1, Precision::Bf16);
@@ -709,7 +708,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     .expect("GLM LayerNorm");
     assert_eq!(
         norm.kernel(),
-        expected(Target::Sm121, Image::GlmDecode, "q4e_layer_norm")
+        expected(Target::Sm121, Image::Decode, "q4e_layer_norm")
     );
 
     let qwen_rope = synthetic(Part::Rope, 2560, 0, 8, Precision::Bf16);
@@ -775,7 +774,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
             .expect("GLM SwiGLU");
     assert_eq!(
         activation.kernel(),
-        expected(Target::Sm121, Image::GlmDecode, "q4e_swiglu_limited")
+        expected(Target::Sm121, Image::Decode, "q4e_swiglu_limited")
     );
 
     let quantize = synthetic(Part::Quantize, 0, 0, 1, Precision::Bf16);
@@ -821,7 +820,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     .expect("f32 to FP8 quantizer");
     assert_eq!(
         plan.kernel(),
-        expected(Target::Sm121, Image::GlmPrefill, "glm_quantise_rows")
+        expected(Target::Sm121, Image::BlockPrefill, "block_quantise_rows")
     );
 }
 
@@ -946,7 +945,7 @@ fn the_router_resolves_each_arm() {
     let router = MoeRoutingPlan::new(CTX, &glm, 1, StreamId(0)).expect("GLM router");
     assert_eq!(
         router.kernel(),
-        expected(Target::Sm121, Image::GlmDecode, "q4e_noaux_router")
+        expected(Target::Sm121, Image::Decode, "q4e_noaux_router")
     );
 
     let deepseek = synthetic(Part::MoeRouter, 5120, 0, 1, Precision::Bf16);
@@ -1224,14 +1223,14 @@ fn glm_prefill_row_bodies_resolve_in_the_prefill_pass() {
     .expect("prefill-row LayerNorm");
     assert_eq!(
         norm.kernel(),
-        expected(Target::Sm121, Image::GlmDecode, "q4e_layer_norm")
+        expected(Target::Sm121, Image::Decode, "q4e_layer_norm")
     );
 
     let activation = synthetic(Part::Activation, 4096, 3072, 32, Precision::Bf16);
     let swiglu = CTX
         .resolve(&activation, KernelPhase::Prefill, &["q4e_swiglu_limited"])
         .expect("prefill-row GLM SwiGLU");
-    assert_eq!(swiglu.image, Image::GlmDecode);
+    assert_eq!(swiglu.image, Image::Decode);
     assert_eq!(swiglu.symbol_name(), "q4e_swiglu_limited");
     ActivationPlan::new(
         CTX,
@@ -1244,11 +1243,15 @@ fn glm_prefill_row_bodies_resolve_in_the_prefill_pass() {
     .expect("the GLM activation plan resolves a prefill body");
 
     let indexer = requirement(&glm, Part::SparseIndexer);
-    for symbol in ["q4e_glm_index_scores", "q4e_glm_pool", "q4e_glm_pick"] {
+    for symbol in [
+        "q4e_sparse_index_scores",
+        "q4e_sparse_pool",
+        "q4e_sparse_pick",
+    ] {
         let resolved = CTX
             .resolve(&indexer, KernelPhase::Prefill, &[symbol])
             .unwrap_or_else(|error| panic!("{symbol}: {error}"));
-        assert_eq!(resolved.image, Image::GlmDecode, "{symbol}");
+        assert_eq!(resolved.image, Image::Decode, "{symbol}");
     }
     let plan = AttentionPlan::new(
         CTX,
@@ -1263,7 +1266,7 @@ fn glm_prefill_row_bodies_resolve_in_the_prefill_pass() {
         StreamId(0),
     )
     .expect("the GLM sparse indexer resolves a prefill body");
-    assert_eq!(plan.kernel().image, Image::GlmDecode);
+    assert_eq!(plan.kernel().image, Image::Decode);
 }
 
 #[test]
@@ -1297,7 +1300,7 @@ fn the_glm_plan_sizes_the_head_from_the_checkpoint_s_vocabulary() {
 fn the_glm_tower_resolves_to_glm_bodies() {
     let glm = arm(GLM, 4);
     let expected = [
-        (Part::VisionPatchEmbed, "opt_vision_patchify_glm"),
+        (Part::VisionPatchEmbed, "opt_vision_patchify_temporal"),
         (Part::VisionPosition, "opt_vision_rope"),
         (Part::VisionNorm, "opt_vision_rmsnorm_eps"),
         (Part::VisionAttention, "opt_vision_attn"),
@@ -1312,11 +1315,11 @@ fn the_glm_tower_resolves_to_glm_bodies() {
             .resolver()
             .resolve_for(&requirement(&glm, part), KernelPhase::Prefill)
             .unwrap_or_else(|error| panic!("{part:?}: {error}"));
-        assert_eq!(resolved.image, Image::GlmVision, "{part:?}");
+        assert_eq!(resolved.image, Image::TemporalVision, "{part:?}");
         assert_eq!(resolved.symbol.name, symbol, "{part:?}");
     }
     let mlp: Vec<&str> = sparkflash_ops::parts::kernels(Part::VisionMlp, Target::Sm121)
-        .filter(|entry| entry.image == Image::GlmVision)
+        .filter(|entry| entry.image == Image::TemporalVision)
         .flat_map(|entry| entry.symbols.iter().map(|symbol| symbol.name))
         .collect();
     assert!(
@@ -1331,8 +1334,8 @@ fn the_glm_tower_resolves_to_glm_bodies() {
 #[test]
 fn the_glm_tower_image_is_loadable_with_a_cubin_directory() {
     use sparkflash_ops::parts::{image_loadable, loadable};
-    assert!(!image_loadable(Image::GlmVision, false));
-    assert!(image_loadable(Image::GlmVision, true));
+    assert!(!image_loadable(Image::TemporalVision, false));
+    assert!(image_loadable(Image::TemporalVision, true));
     let parts = loadable(Target::Sm121, |name| {
         (name == sparkflash_ops::parts::CUBIN_DIR_ENV).then(|| "/nonexistent".to_owned())
     });

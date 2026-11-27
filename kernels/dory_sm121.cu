@@ -57,7 +57,7 @@
 // ascending K. It replaced a 128 x 128 tile on the opt_mma_bf16_body with the same chain per
 // output, and so the same bits: reading each f32 activation tile once a 256 columns rather than
 // a 128 made prompt projections 23% faster.
-// Grid (ceil(rows / 256), ceil(tokens / 128)), 256 threads, GLM_WIDE_SHARED bytes of dynamic
+// Grid (ceil(rows / 256), ceil(tokens / 128)), 256 threads, BLOCK_WIDE_SHARED bytes of dynamic
 // shared memory; a contiguous [tokens][inner] activation and [tokens][rows] output.
 extern "C" __global__ void __launch_bounds__(OM_THREADS) dory_mma_wide(
     const __nv_bfloat16* __restrict__ w, const float* __restrict__ a, float* __restrict__ out,
@@ -72,7 +72,7 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS) dory_mma_wide(
 // tile is the one dory_mma_wide gives it and every output keeps that kernel's chain. Separate
 // launches leave each one's last wave part empty: at a 1,024-row chunk k and v are 32 blocks
 // on 48 SMs, a whole wave each.
-// Grid (sum of ceil(cols_j / 256), ceil(tokens / 128)), 256 threads, GLM_WIDE_SHARED bytes.
+// Grid (sum of ceil(cols_j / 256), ceil(tokens / 128)), 256 threads, BLOCK_WIDE_SHARED bytes.
 extern "C" __global__ void __launch_bounds__(OM_THREADS) dory_mma_wide4(
     const __nv_bfloat16* __restrict__ w0, const __nv_bfloat16* __restrict__ w1,
     const __nv_bfloat16* __restrict__ w2, const __nv_bfloat16* __restrict__ w3,
@@ -80,10 +80,10 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS) dory_mma_wide4(
     float* __restrict__ out2, float* __restrict__ out3, uint32_t cols0, uint32_t cols1,
     uint32_t cols2, uint32_t cols3, uint32_t inner, uint32_t tokens) {
     OPT_PDL_ENTRY();
-    const uint2 place = glm_raster();
-    const uint32_t tiles0 = (cols0 + GLM_WIDE_BN - 1u) / GLM_WIDE_BN;
-    const uint32_t tiles1 = (cols1 + GLM_WIDE_BN - 1u) / GLM_WIDE_BN;
-    const uint32_t tiles2 = (cols2 + GLM_WIDE_BN - 1u) / GLM_WIDE_BN;
+    const uint2 place = block_raster();
+    const uint32_t tiles0 = (cols0 + BLOCK_WIDE_BN - 1u) / BLOCK_WIDE_BN;
+    const uint32_t tiles1 = (cols1 + BLOCK_WIDE_BN - 1u) / BLOCK_WIDE_BN;
+    const uint32_t tiles2 = (cols2 + BLOCK_WIDE_BN - 1u) / BLOCK_WIDE_BN;
     uint32_t tile = place.x;
     const __nv_bfloat16* w = w0;
     float* out = out0;
@@ -100,8 +100,8 @@ extern "C" __global__ void __launch_bounds__(OM_THREADS) dory_mma_wide4(
             }
         }
     }
-    shared_prefill_wide_tile<true>(w, a, out, cols, inner, tokens, tile * GLM_WIDE_BN,
-                                   place.y * GLM_BM);
+    shared_prefill_wide_tile<true>(w, a, out, cols, inner, tokens, tile * BLOCK_WIDE_BN,
+                                   place.y * BLOCK_BM);
 }
 
 #define DORY_EPSILON 1e-6f

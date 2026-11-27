@@ -171,7 +171,7 @@ note = "Production's launch (debug build, NCCL reduce, prefix reuse on), 128 gre
 # GLM-5.3-Flash serves only at world 4. Its shipped default keeps the attention window's latent
 # cache in E4M3 and prefills in bulk with FP8 operands; v1-e4m3-window.md measures that trade
 # against the f32-cache anchor below. Version 2 decodes one-to-eight-row FP8 projections on the
-# shared tile's few-row body (glm_decode_fp8b128_rows), the first change to move this model's
+# shared tile's few-row body (decode_fp8b128_rows), the first change to move this model's
 # bits; v2-fp8-token-body.md declares it and records that the served delta is not measured yet.
 [[config]]
 model = "zai-org/GLM-5.3-Flash"

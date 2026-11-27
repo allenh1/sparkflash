@@ -47,19 +47,28 @@ const VISION_FIELDS: &[(&str, &[&str])] = &[
     // The same norm body with the epsilon as a launch argument: its shape is the row width alone,
     // because the epsilon is not a shape the kernel fixes.
     ("deepseek-vision-norm-eps", &["hidden"]),
-    ("glm-vision-patch-embed", &["hidden", "patch"]),
-    ("glm-vision-downsample", &["hidden"]),
-    ("glm-vision-qk-norm", &["hidden", "heads"]),
-    ("glm-vision-mlp-clamped", &["hidden", "intermediate"]),
+    ("temporal-vision-patch-embed", &["hidden", "patch"]),
+    ("temporal-vision-downsample", &["hidden"]),
+    ("temporal-vision-qk-norm", &["hidden", "heads"]),
+    ("temporal-vision-mlp-clamped", &["hidden", "intermediate"]),
     // The merger's norm is one row of the projection's width; the gated half's intermediate is the
     // merger's own (10,240) and is claimed by the attention-free rule, not by this body.
-    ("glm-vision-merger", &["hidden", "out_hidden"]),
-    ("glm-vision-merger-swiglu", &["intermediate"]),
+    ("temporal-vision-merger", &["hidden", "out_hidden"]),
+    ("temporal-vision-merger-swiglu", &["intermediate"]),
     ("deepseek-vision-attention", &["hidden", "heads"]),
     ("deepseek-vision-mlp", &["hidden", "intermediate"]),
     ("deepseek-vision-downsample", &["hidden"]),
     ("deepseek-vision-merger", &["hidden", "out_hidden"]),
 ];
+
+/// Whether `cubin` is a width twin: a released stem rebuilt at another width, named
+/// `<stem>_h<width>_sm121` (`sparkflash_kernels::rows_family::stem_for`).
+fn is_width_twin(cubin: &str) -> bool {
+    cubin
+        .strip_suffix("_sm121")
+        .and_then(|stem| stem.rsplit_once("_h"))
+        .is_some_and(|(_, width)| !width.is_empty() && width.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The one value a vision field has, or a panic naming the ambiguous key.
 fn one(values: &BTreeSet<u64>, key: &str, field: &str) -> u64 {
@@ -167,7 +176,7 @@ fn generate() -> String {
         if table
             .get("cubin")
             .and_then(toml::Value::as_str)
-            .is_some_and(|cubin| cubin.ends_with("_glm_sm121"))
+            .is_some_and(is_width_twin)
         {
             continue;
         }

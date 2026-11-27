@@ -328,8 +328,8 @@ fn expected_image(name: &str, part: Part, phase: KernelPhase) -> Option<Image> {
         ("DeepSeek", Part::LmHead | Part::DenseMlp) => Some(Image::Deepseek),
         (_, Part::LmHead) => Some(Image::Qwen4Exp),
         ("GLM FP8" | "GLM BF16", Part::DenseMlp) => Some(match phase {
-            KernelPhase::Decode => Image::GlmDecode,
-            KernelPhase::Prefill | KernelPhase::Both => Image::GlmPrefill,
+            KernelPhase::Decode => Image::Decode,
+            KernelPhase::Prefill | KernelPhase::Both => Image::BlockPrefill,
         }),
         _ => None,
     }
@@ -375,7 +375,7 @@ fn the_shared_head_and_dense_mlp_resolve_their_arm_specific_images() {
 
 /// The Qwen dense-MLP body the arm launches at bulk prefill. Qwen has no dense decoder FFN, but
 /// its prefill GEMM path is described by a DenseMlp requirement at the release geometry; the
-/// catalogue used to answer GlmPrefill for it because the GLM entry accepted any 128-wide hidden.
+/// catalogue used to answer BlockPrefill for it because the GLM entry accepted any 128-wide hidden.
 #[test]
 fn both_qwen_arms_resolve_their_own_dense_prefill_body() {
     for name in ["Qwen NVFP4", "Qwen FP8"] {
@@ -404,7 +404,7 @@ fn both_qwen_arms_resolve_their_own_dense_prefill_body() {
             .unwrap_or_else(|error| panic!("{name} dense prefill: {error}"));
         assert_eq!(prefill.image, Image::Qwen4Prefill, "{name}");
         assert_eq!(prefill.symbol_name(), "q4p_dense_mma", "{name}");
-        assert_ne!(prefill.image, Image::GlmPrefill, "{name}");
+        assert_ne!(prefill.image, Image::BlockPrefill, "{name}");
         let decode = resolver
             .resolve_for(&requirement, KernelPhase::Decode)
             .unwrap_or_else(|error| panic!("{name} dense decode: {error}"));
@@ -591,11 +591,7 @@ fn the_glm_fp8_arm_inherits_its_grouped_policy_from_the_plan() {
             .unwrap_or_else(|error| panic!("GLM FP8 TP4 {tokens}-token step: {error}"));
         assert_eq!(
             token.kernel(),
-            KernelId::new(
-                Target::Sm121,
-                Image::GlmDecode,
-                "q4e_expert_gemv_e4m3_block"
-            ),
+            KernelId::new(Target::Sm121, Image::Decode, "q4e_expert_gemv_e4m3_block"),
             "{tokens} tokens is GLM's decode GEMV"
         );
     }
@@ -603,7 +599,11 @@ fn the_glm_fp8_arm_inherits_its_grouped_policy_from_the_plan() {
         .unwrap_or_else(|error| panic!("GLM FP8 TP4 grouped prefill: {error}"));
     assert_eq!(
         chunk.kernel(),
-        KernelId::new(Target::Sm121, Image::GlmMoe, "glm_moe_q8_mma"),
+        KernelId::new(
+            Target::Sm121,
+            Image::BlockRoutedExperts,
+            "block_experts_q8_mma"
+        ),
         "nine tokens is GLM's grouped prefill"
     );
 }
@@ -626,15 +626,18 @@ fn the_glm_fp8_grouped_requirement_accepts_a_prefill_activation_override() {
     };
     let context = PlanContext::SM121_CATALOGUE;
     for (body, symbol) in [
-        (GroupedFp8Body::Bf16Activation, "glm_moe_fp8b128_mma_bf16a"),
-        (GroupedFp8Body::SplitActivation, "glm_moe_fp8b128_mma"),
+        (
+            GroupedFp8Body::Bf16Activation,
+            "block_experts_fp8b128_mma_bf16a",
+        ),
+        (GroupedFp8Body::SplitActivation, "block_experts_fp8b128_mma"),
     ] {
         requirement.geometry.grouped_fp8_body = Some(body);
         let chunk = GroupedMoeGemmPlan::new(context, &requirement, 9, StreamId(0))
             .unwrap_or_else(|error| panic!("{body:?} GLM grouped prefill: {error}"));
         assert_eq!(
             chunk.kernel(),
-            KernelId::new(Target::Sm121, Image::GlmMoe, symbol),
+            KernelId::new(Target::Sm121, Image::BlockRoutedExperts, symbol),
             "{body:?} override"
         );
     }
@@ -644,7 +647,7 @@ fn the_glm_fp8_grouped_requirement_accepts_a_prefill_activation_override() {
 /// one pass cannot hide behind a "Both"-pass resolution. GLM BF16 and Qwen BF16 are the
 /// explicit refusals: their routed experts are only catalogued as quantized weight bodies
 /// (the GLM block MMA and q8 prefill bodies, and the Qwen E2M1/E4M3 bodies), and
-/// `glm_moe_fp8b128_mma_bf16a` is one of those - its `_bf16a` suffix names BF16 activations,
+/// `block_experts_fp8b128_mma_bf16a` is one of those - its `_bf16a` suffix names BF16 activations,
 /// not a BF16 weight class - so both passes refuse the MoE. The Qwen document's 16-patch tower
 /// is still refused by the catalogue on the plan itself.
 #[test]
@@ -806,20 +809,23 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         .requirements()
         .find(|requirement| requirement.part == Part::Moe)
         .expect("a GLM MoE requirement");
-    assert_eq!(resolver.resolve(moe).expect("MoE").image, Image::GlmMoe);
+    assert_eq!(
+        resolver.resolve(moe).expect("MoE").image,
+        Image::BlockRoutedExperts
+    );
     assert_eq!(
         resolver
             .resolve_for(moe, KernelPhase::Prefill)
             .expect("prefill MoE")
             .image,
-        Image::GlmMoe
+        Image::BlockRoutedExperts
     );
     assert_eq!(
         resolver
             .resolve_for(moe, KernelPhase::Decode)
             .expect("decode MoE")
             .image,
-        Image::GlmDecode
+        Image::Decode
     );
     let head = glm
         .requirements()

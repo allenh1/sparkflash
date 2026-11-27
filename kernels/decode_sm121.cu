@@ -76,7 +76,7 @@ __device__ __forceinline__ float q4e_bf16r(float value) {
 // the FP8 tile's bits - the same E4M3 -> bf16 words, the same head-then-remainder chain over
 // K, and GLM's f32 128 x 128 block scale folded in ascending block order. The grid is
 // (cols / 32, 1, 1) rounded up, 128 threads; cols must be a multiple of 8 and inner of 128.
-extern "C" __global__ __launch_bounds__(128) void glm_decode_fp8b128_rows(
+extern "C" __global__ __launch_bounds__(128) void decode_fp8b128_rows(
     const uint8_t* __restrict__ w, const float* __restrict__ ws, const float* __restrict__ a,
     float* __restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
     OPT_PDL_ENTRY();
@@ -86,7 +86,7 @@ extern "C" __global__ __launch_bounds__(128) void glm_decode_fp8b128_rows(
 
 // The budget selection for GLM-5.3-Flash's indexer (topk::top_pools with the tail always kept);
 // q4e_qsa_pick's variant stays in the attention image.
-extern "C" __global__ void q4e_glm_pick(const float* scores, int* selected, int* count,
+extern "C" __global__ void q4e_sparse_pick(const float* scores, int* selected, int* count,
                                         int position, int ratio, int budget, int score_stride,
                                         int select_stride) {
     OPT_PDL_ENTRY();
@@ -123,16 +123,16 @@ extern "C" __global__ void q4e_glm_pick(const float* scores, int* selected, int*
 // FP8 GEMV applied to the latent, so the products are exactly the expansion's - the codes and
 // scales are the values it would have multiplied. A configuration without dynamic activation
 // quantisation (a BF16 release) caches the latent as f32 instead, and the attention reads either.
-#define Q4E_GLM_MAX_LATENT 512
+#define Q4E_SPARSE_MAX_LATENT 512
 
 // One row's normed latent into an f32 cache, for a configuration whose FP8 projections do not
 // quantise their activations (a BF16 release). grid (rows).
-extern "C" __global__ void q4e_glm_mla_cache(const float* __restrict__ latent,
+extern "C" __global__ void q4e_sparse_mla_cache(const float* __restrict__ latent,
                                              float* __restrict__ cache, int base, int rows,
                                              int width) {
     OPT_PDL_ENTRY();
     const int row = blockIdx.x;
-    if (row >= rows || width > Q4E_GLM_MAX_LATENT) {
+    if (row >= rows || width > Q4E_SPARSE_MAX_LATENT) {
         return;
     }
     const float* src = latent + (unsigned long long)row * width;
@@ -146,13 +146,13 @@ extern "C" __global__ void q4e_glm_mla_cache(const float* __restrict__ latent,
 // the largest magnitude over 448 as the scale, each value over it rounded to the nearest code, and
 // the scale kept beside the codes. grid (rows), Q4E_FP8_BLOCK threads: a warp a block, four values
 // a lane.
-extern "C" __global__ void q4e_glm_mla_cache_fp8(const float* __restrict__ latent,
+extern "C" __global__ void q4e_sparse_mla_cache_fp8(const float* __restrict__ latent,
                                                  unsigned char* __restrict__ codes,
                                                  float* __restrict__ scales, int base, int rows,
                                                  int width) {
     OPT_PDL_ENTRY();
     const int row = blockIdx.x;
-    if (row >= rows || width > Q4E_GLM_MAX_LATENT || width % Q4E_FP8_BLOCK != 0) {
+    if (row >= rows || width > Q4E_SPARSE_MAX_LATENT || width % Q4E_FP8_BLOCK != 0) {
         return;
     }
     const float* src = latent + (unsigned long long)row * width;
@@ -188,7 +188,7 @@ extern "C" __global__ void q4e_glm_mla_cache_fp8(const float* __restrict__ laten
 
 // One cached latent, decoded as the release's activation: the E4M3 code times its 128-column
 // block's scale, or the f32 cache when the configuration does not quantise.
-__device__ __forceinline__ float q4e_glm_mla_at(const float* __restrict__ latent,
+__device__ __forceinline__ float q4e_sparse_mla_at(const float* __restrict__ latent,
                                                 const unsigned char* __restrict__ codes,
                                                 const float* __restrict__ scales, int width,
                                                 int row, int column, int quantise) {
@@ -202,14 +202,14 @@ __device__ __forceinline__ float q4e_glm_mla_at(const float* __restrict__ latent
 
 // The operands the absorbed MLA's serial sums load at once before they fold them in, in order:
 // the sums are the same, and a thread has that many loads in flight instead of one.
-#define Q4E_GLM_MLA_AHEAD 8
+#define Q4E_SPARSE_MLA_AHEAD 8
 
 // The query half of the absorption: q_abs[row][head][c] = sum_j q[row][head][j] * kv_b[h][j][c],
 // kv_b's key rows, [nope][latent] a head. grid (heads, rows, latent / blockDim.x rounded up):
 // thread threadIdx.x of z-block z owns latent column z * blockDim.x + threadIdx.x, so a warp's
 // reads of the weight are consecutive words and its reads of the query one broadcast. With
 // `stated` the query is read as the producer's BF16 q_b output.
-extern "C" __global__ void q4e_glm_mla_absorb(const float* __restrict__ q,
+extern "C" __global__ void q4e_sparse_mla_absorb(const float* __restrict__ q,
                                               const float* __restrict__ kv_b,
                                               float* __restrict__ q_abs, int base, int nope,
                                               int value, int latent, int stated) {
@@ -217,21 +217,21 @@ extern "C" __global__ void q4e_glm_mla_absorb(const float* __restrict__ q,
     const int head = blockIdx.x;
     const int row = base + blockIdx.y;
     const int c = blockIdx.z * blockDim.x + threadIdx.x;
-    if (latent > Q4E_GLM_MAX_LATENT || c >= latent) {
+    if (latent > Q4E_SPARSE_MAX_LATENT || c >= latent) {
         return;
     }
     const float* qh = q + ((unsigned long long)row * gridDim.x + head) * nope;
     const float* wc = kv_b + (unsigned long long)head * (nope + value) * latent + c;
     float acc = 0.0f;
     int j = 0;
-    for (; j + Q4E_GLM_MLA_AHEAD <= nope; j += Q4E_GLM_MLA_AHEAD) {
-        float w[Q4E_GLM_MLA_AHEAD];
+    for (; j + Q4E_SPARSE_MLA_AHEAD <= nope; j += Q4E_SPARSE_MLA_AHEAD) {
+        float w[Q4E_SPARSE_MLA_AHEAD];
 #pragma unroll
-        for (int k = 0; k < Q4E_GLM_MLA_AHEAD; ++k) {
+        for (int k = 0; k < Q4E_SPARSE_MLA_AHEAD; ++k) {
             w[k] = wc[(unsigned long long)(j + k) * latent];
         }
 #pragma unroll
-        for (int k = 0; k < Q4E_GLM_MLA_AHEAD; ++k) {
+        for (int k = 0; k < Q4E_SPARSE_MLA_AHEAD; ++k) {
             acc = fmaf(w[k], stated ? q4e_bf16r(qh[j + k]) : qh[j + k], acc);
         }
     }
@@ -245,9 +245,9 @@ extern "C" __global__ void q4e_glm_mla_absorb(const float* __restrict__ q,
 // weighted latent sum projected by kv_b's value rows, which a head keeps transposed after its key
 // rows ([latent][value]) so a warp's reads of them are consecutive words. grid (heads, rows),
 // Q4E_BLOCK threads. The score and softmax phases are q4e_attn's, over the latent instead of an
-// expanded key. The decode step runs it split four ways (q4e_glm_mla_scores below); this kernel
+// expanded key. The decode step runs it split four ways (q4e_sparse_mla_scores below); this kernel
 // is the bits the split is held to (tests/glm_kernels.rs).
-extern "C" __global__ void q4e_glm_mla_attend(const float* __restrict__ q_abs,
+extern "C" __global__ void q4e_sparse_mla_attend(const float* __restrict__ q_abs,
                                               const float* __restrict__ latent_cache,
                                               const unsigned char* __restrict__ codes,
                                               const float* __restrict__ scales,
@@ -260,12 +260,12 @@ extern "C" __global__ void q4e_glm_mla_attend(const float* __restrict__ q_abs,
     OPT_PDL_ENTRY();
     __shared__ float logits[Q4E_MAX_SELECTED];
     __shared__ float reduce[Q4E_BLOCK];
-    __shared__ float mixed[Q4E_GLM_MAX_LATENT];
+    __shared__ float mixed[Q4E_SPARSE_MAX_LATENT];
     const int head = blockIdx.x;
     const int row = base + blockIdx.y;
     const int* sel = selected + (unsigned long long)row * select_stride;
     const int nsel = selected_count[row];
-    if (latent > Q4E_GLM_MAX_LATENT) {
+    if (latent > Q4E_SPARSE_MAX_LATENT) {
         return;
     }
     const float* qh = q_abs + ((unsigned long long)row * gridDim.x + head) * latent;
@@ -292,7 +292,7 @@ extern "C" __global__ void q4e_glm_mla_attend(const float* __restrict__ q_abs,
         const int at = sel[slot];
         float dot = 0.0f;
         for (int c = lane; c < latent; c += 32) {
-            dot += qh[c] * q4e_glm_mla_at(latent_cache, codes, scales, latent, at, c, quantise);
+            dot += qh[c] * q4e_sparse_mla_at(latent_cache, codes, scales, latent, at, c, quantise);
         }
         dot = q4e_warp_sum(dot);
         if (lane == 0) {
@@ -317,22 +317,22 @@ extern "C" __global__ void q4e_glm_mla_attend(const float* __restrict__ q_abs,
     for (int c = threadIdx.x; c < latent; c += blockDim.x) {
         float accumulator = 0.0f;
         int slot = 0;
-        for (; slot + Q4E_GLM_MLA_AHEAD <= nsel; slot += Q4E_GLM_MLA_AHEAD) {
-            float x[Q4E_GLM_MLA_AHEAD];
+        for (; slot + Q4E_SPARSE_MLA_AHEAD <= nsel; slot += Q4E_SPARSE_MLA_AHEAD) {
+            float x[Q4E_SPARSE_MLA_AHEAD];
 #pragma unroll
-            for (int k = 0; k < Q4E_GLM_MLA_AHEAD; ++k) {
-                x[k] = q4e_glm_mla_at(latent_cache, codes, scales, latent, sel[slot + k], c,
+            for (int k = 0; k < Q4E_SPARSE_MLA_AHEAD; ++k) {
+                x[k] = q4e_sparse_mla_at(latent_cache, codes, scales, latent, sel[slot + k], c,
                                       quantise);
             }
 #pragma unroll
-            for (int k = 0; k < Q4E_GLM_MLA_AHEAD; ++k) {
+            for (int k = 0; k < Q4E_SPARSE_MLA_AHEAD; ++k) {
                 accumulator = fmaf(logits[slot + k], x[k], accumulator);
             }
         }
         for (; slot < nsel; ++slot) {
             accumulator =
                 fmaf(logits[slot],
-                     q4e_glm_mla_at(latent_cache, codes, scales, latent, sel[slot], c, quantise),
+                     q4e_sparse_mla_at(latent_cache, codes, scales, latent, sel[slot], c, quantise),
                      accumulator);
         }
         mixed[c] = accumulator / total;
@@ -343,14 +343,14 @@ extern "C" __global__ void q4e_glm_mla_attend(const float* __restrict__ q_abs,
         const float* wj = wv + j;
         float accumulator = 0.0f;
         int c = 0;
-        for (; c + Q4E_GLM_MLA_AHEAD <= latent; c += Q4E_GLM_MLA_AHEAD) {
-            float w[Q4E_GLM_MLA_AHEAD];
+        for (; c + Q4E_SPARSE_MLA_AHEAD <= latent; c += Q4E_SPARSE_MLA_AHEAD) {
+            float w[Q4E_SPARSE_MLA_AHEAD];
 #pragma unroll
-            for (int k = 0; k < Q4E_GLM_MLA_AHEAD; ++k) {
+            for (int k = 0; k < Q4E_SPARSE_MLA_AHEAD; ++k) {
                 w[k] = wj[(unsigned long long)(c + k) * value];
             }
 #pragma unroll
-            for (int k = 0; k < Q4E_GLM_MLA_AHEAD; ++k) {
+            for (int k = 0; k < Q4E_SPARSE_MLA_AHEAD; ++k) {
                 accumulator = fmaf(w[k], mixed[c + k], accumulator);
             }
         }
@@ -361,27 +361,27 @@ extern "C" __global__ void q4e_glm_mla_attend(const float* __restrict__ q_abs,
     }
 }
 
-// q4e_glm_mla_attend's attention in four launches, so a full selection spreads over the GPU. The
+// q4e_sparse_mla_attend's attention in four launches, so a full selection spreads over the GPU. The
 // one kernel runs a block a head and a row: 16 of 48 SMs at a one-row step, each gathering its
 // 2,048 selected latents one after another, twice, 1.3-1.8 ms a launch past 2k positions. Every sum
 // here keeps the order it has there and every reduction its tree, so the outputs are its bits:
 //
-//   q4e_glm_mla_scores   a warp a selected position: its latent is read once for every head;
-//   q4e_glm_mla_softmax  the attend kernel's softmax, the weights over the logits in place;
-//   q4e_glm_mla_mix      the weighted latent sum, a lane a latent column and a warp a head;
-//   q4e_glm_mla_project  the value projection, every row of a run over one read of kv_b.
+//   q4e_sparse_mla_scores   a warp a selected position: its latent is read once for every head;
+//   q4e_sparse_mla_softmax  the attend kernel's softmax, the weights over the logits in place;
+//   q4e_sparse_mla_mix      the weighted latent sum, a lane a latent column and a warp a head;
+//   q4e_sparse_mla_project  the value projection, every row of a run over one read of kv_b.
 //
 // The logits are [row][head][Q4E_MAX_SELECTED], the mixed latents [row][head][latent], and the
 // softmax sums [row][head].
 // Heads one blockIdx.z tile stages. A tile size, not a rank cap: the host launches
-// heads.div_ceil(Q4E_GLM_MLA_HEADS) of them and the body masks the last partial tile.
-#define Q4E_GLM_MLA_HEADS 16
+// heads.div_ceil(Q4E_SPARSE_MLA_HEADS) of them and the body masks the last partial tile.
+#define Q4E_SPARSE_MLA_HEADS 16
 
-// q4e_glm_mla_at in two halves, so a thread's gathers are all in flight before the first is
+// q4e_sparse_mla_at in two halves, so a thread's gathers are all in flight before the first is
 // decoded: the load of a cached latent's word (its E4M3 code, or the f32 cache's bits) and block
 // scale, then the decode, the same product. The position and column are clamped in range by the
 // caller, so every load is unconditional.
-__device__ __forceinline__ void q4e_glm_mla_load(const float* __restrict__ latent_cache,
+__device__ __forceinline__ void q4e_sparse_mla_load(const float* __restrict__ latent_cache,
                                                  const unsigned char* __restrict__ codes,
                                                  const float* __restrict__ scales, int width,
                                                  int row, int column, int quantise,
@@ -396,21 +396,21 @@ __device__ __forceinline__ void q4e_glm_mla_load(const float* __restrict__ laten
     }
 }
 
-__device__ __forceinline__ float q4e_glm_mla_decode(unsigned int word, float scale,
+__device__ __forceinline__ float q4e_sparse_mla_decode(unsigned int word, float scale,
                                                     int quantise) {
     return quantise ? q4e_e4m3((unsigned char)word) * scale : __uint_as_float(word);
 }
-#define Q4E_GLM_MLA_SCORE_SLOTS 64
-#define Q4E_GLM_MLA_MIX_TILE 128
-#define Q4E_GLM_MLA_MIX_HEADS 8
-#define Q4E_GLM_MLA_PROJECT_ROWS 8
-#define Q4E_GLM_MLA_PROJECT_AHEAD 32
+#define Q4E_SPARSE_MLA_SCORE_SLOTS 64
+#define Q4E_SPARSE_MLA_MIX_TILE 128
+#define Q4E_SPARSE_MLA_MIX_HEADS 8
+#define Q4E_SPARSE_MLA_PROJECT_ROWS 8
+#define Q4E_SPARSE_MLA_PROJECT_AHEAD 32
 
-// The logits: grid (Q4E_MAX_SELECTED / Q4E_GLM_MLA_SCORE_SLOTS, rows, ceil(heads /
-// Q4E_GLM_MLA_HEADS)), Q4E_BLOCK threads. blockIdx.z is one Q4E_GLM_MLA_HEADS-head tile, so a
+// The logits: grid (Q4E_MAX_SELECTED / Q4E_SPARSE_MLA_SCORE_SLOTS, rows, ceil(heads /
+// Q4E_SPARSE_MLA_HEADS)), Q4E_BLOCK threads. blockIdx.z is one Q4E_SPARSE_MLA_HEADS-head tile, so a
 // rank's head count is not capped at 16. A lane sums its columns lane, lane + 32, ... and the warp
 // folds them as the attend kernel's warp does.
-extern "C" __global__ void q4e_glm_mla_scores(const float* __restrict__ q_abs,
+extern "C" __global__ void q4e_sparse_mla_scores(const float* __restrict__ q_abs,
                                               const float* __restrict__ latent_cache,
                                               const unsigned char* __restrict__ codes,
                                               const float* __restrict__ scales,
@@ -420,14 +420,14 @@ extern "C" __global__ void q4e_glm_mla_scores(const float* __restrict__ q_abs,
                                               int nope, int latent, int select_stride,
                                               int quantise) {
     OPT_PDL_ENTRY();
-    __shared__ float query[Q4E_GLM_MLA_HEADS * Q4E_GLM_MAX_LATENT];
+    __shared__ float query[Q4E_SPARSE_MLA_HEADS * Q4E_SPARSE_MAX_LATENT];
     const int row = base + blockIdx.y;
     const int nsel = selected_count[row];
-    const int first = blockIdx.x * Q4E_GLM_MLA_SCORE_SLOTS;
-    const int head_base = (int)blockIdx.z * Q4E_GLM_MLA_HEADS;
+    const int first = blockIdx.x * Q4E_SPARSE_MLA_SCORE_SLOTS;
+    const int head_base = (int)blockIdx.z * Q4E_SPARSE_MLA_HEADS;
     const int local_heads =
-        heads > head_base ? min(Q4E_GLM_MLA_HEADS, heads - head_base) : 0;
-    if (local_heads <= 0 || latent > Q4E_GLM_MAX_LATENT || nsel > Q4E_MAX_SELECTED ||
+        heads > head_base ? min(Q4E_SPARSE_MLA_HEADS, heads - head_base) : 0;
+    if (local_heads <= 0 || latent > Q4E_SPARSE_MAX_LATENT || nsel > Q4E_MAX_SELECTED ||
         first >= nsel) {
         return;
     }
@@ -446,13 +446,13 @@ extern "C" __global__ void q4e_glm_mla_scores(const float* __restrict__ q_abs,
     const int warp = threadIdx.x >> 5;
     const int warps = blockDim.x >> 5;
     const float scale = sqrtf((float)nope);
-    const int last = min(first + Q4E_GLM_MLA_SCORE_SLOTS, nsel);
+    const int last = min(first + Q4E_SPARSE_MLA_SCORE_SLOTS, nsel);
     const int mine = first + warp + warps * lane;
     const int positions = mine < last ? sel[mine] : 0;
     __syncthreads();
     // A warp scores GROUP positions at once, so each staged query word it reads serves all of
     // them; each (head, position) sum is still a lane's columns in order, then the warp's fold.
-    constexpr int SPAN = Q4E_GLM_MAX_LATENT / 32;
+    constexpr int SPAN = Q4E_SPARSE_MAX_LATENT / 32;
     constexpr int GROUP = 4;
     for (int group = 0; first + warp + warps * group < last; group += GROUP) {
         float x[GROUP][SPAN];
@@ -463,13 +463,13 @@ extern "C" __global__ void q4e_glm_mla_scores(const float* __restrict__ q_abs,
             float block[SPAN];
 #pragma unroll
             for (int k = 0; k < SPAN; ++k) {
-                q4e_glm_mla_load(latent_cache, codes, scales, latent, at,
+                q4e_sparse_mla_load(latent_cache, codes, scales, latent, at,
                                  min(lane + 32 * k, latent - 1), quantise, word[k], block[k]);
             }
 #pragma unroll
             for (int k = 0; k < SPAN; ++k) {
                 x[g][k] = lane + 32 * k < latent
-                              ? q4e_glm_mla_decode(word[k], block[k], quantise)
+                              ? q4e_sparse_mla_decode(word[k], block[k], quantise)
                               : 0.0f;
             }
         }
@@ -505,7 +505,7 @@ extern "C" __global__ void q4e_glm_mla_scores(const float* __restrict__ q_abs,
 
 // The softmax: grid (heads, rows), Q4E_BLOCK threads, the attend kernel's block max and sum. Each
 // logit becomes its unnormalised weight, and the sum goes to total.
-extern "C" __global__ void q4e_glm_mla_softmax(float* __restrict__ logits,
+extern "C" __global__ void q4e_sparse_mla_softmax(float* __restrict__ logits,
                                                const int* __restrict__ selected_count,
                                                float* __restrict__ total, int base) {
     OPT_PDL_ENTRY();
@@ -536,12 +536,13 @@ extern "C" __global__ void q4e_glm_mla_softmax(float* __restrict__ logits,
 }
 
 // The weighted latent sum over the selection, in its order, over the softmax's sum: grid
-// (latent / 32, heads / Q4E_GLM_MLA_MIX_HEADS, rows), 32 * Q4E_GLM_MLA_MIX_HEADS threads. A tile
+// (latent / 32, heads / Q4E_SPARSE_MLA_MIX_HEADS, rows), 32 * Q4E_SPARSE_MLA_MIX_HEADS threads. A
+// tile
 // of positions' 32 columns and its weights load into registers while the block folds the tile
 // before it, so a warp is never waiting on one position's gather. With `stated` each weight is
 // the producer's BF16 probability, its share of the total rounded before it multiplies, and the
 // sum is not divided again.
-extern "C" __global__ void q4e_glm_mla_mix(const float* __restrict__ latent_cache,
+extern "C" __global__ void q4e_sparse_mla_mix(const float* __restrict__ latent_cache,
                                            const unsigned char* __restrict__ codes,
                                            const float* __restrict__ scales,
                                            const int* __restrict__ selected,
@@ -552,14 +553,14 @@ extern "C" __global__ void q4e_glm_mla_mix(const float* __restrict__ latent_cach
                                            int latent, int select_stride, int quantise,
                                            int stated) {
     OPT_PDL_ENTRY();
-    constexpr int TILE = Q4E_GLM_MLA_MIX_TILE;
-    constexpr int WARPS = Q4E_GLM_MLA_MIX_HEADS;
+    constexpr int TILE = Q4E_SPARSE_MLA_MIX_TILE;
+    constexpr int WARPS = Q4E_SPARSE_MLA_MIX_HEADS;
     __shared__ int at[Q4E_MAX_SELECTED];
     __shared__ float xs[TILE][32];
     __shared__ float ws[WARPS][TILE];
     const int row = base + blockIdx.z;
     const int nsel = selected_count[row];
-    if (nsel <= 0 || nsel > Q4E_MAX_SELECTED || latent > Q4E_GLM_MAX_LATENT ||
+    if (nsel <= 0 || nsel > Q4E_MAX_SELECTED || latent > Q4E_SPARSE_MAX_LATENT ||
         blockDim.x != 32 * WARPS) {
         return;
     }
@@ -585,7 +586,7 @@ extern "C" __global__ void q4e_glm_mla_mix(const float* __restrict__ latent_cach
     auto fetch = [&](int first) {
 #pragma unroll
         for (int i = 0; i < TILE / WARPS; ++i) {
-            q4e_glm_mla_load(latent_cache, codes, scales, latent,
+            q4e_sparse_mla_load(latent_cache, codes, scales, latent,
                              at[min(first + warp + WARPS * i, nsel - 1)], read, quantise,
                              word[i], block[i]);
         }
@@ -601,7 +602,7 @@ extern "C" __global__ void q4e_glm_mla_mix(const float* __restrict__ latent_cach
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < TILE / WARPS; ++i) {
-            xs[warp + WARPS * i][lane] = q4e_glm_mla_decode(word[i], block[i], quantise);
+            xs[warp + WARPS * i][lane] = q4e_sparse_mla_decode(word[i], block[i], quantise);
         }
 #pragma unroll
         for (int i = 0; i < TILE / 32; ++i) {
@@ -633,19 +634,19 @@ extern "C" __global__ void q4e_glm_mla_mix(const float* __restrict__ latent_cach
 // mixed latent: grid (heads, value / blockDim.x rounded up), rows base .. base + rows at once, so
 // the weights are read once a run. A row with nothing selected is zero, as the attend kernel
 // leaves it. With `stated` a head's output is the producer's BF16 value.
-extern "C" __global__ void q4e_glm_mla_project(const float* __restrict__ mixed,
+extern "C" __global__ void q4e_sparse_mla_project(const float* __restrict__ mixed,
                                                const float* __restrict__ kv_b,
                                                const int* __restrict__ selected_count,
                                                float* __restrict__ out, int base, int rows,
                                                int nope, int value, int latent, int stated) {
     OPT_PDL_ENTRY();
-    constexpr int ROWS = Q4E_GLM_MLA_PROJECT_ROWS;
-    constexpr int AHEAD = Q4E_GLM_MLA_PROJECT_AHEAD;
-    __shared__ float ms[ROWS][Q4E_GLM_MAX_LATENT];
+    constexpr int ROWS = Q4E_SPARSE_MLA_PROJECT_ROWS;
+    constexpr int AHEAD = Q4E_SPARSE_MLA_PROJECT_AHEAD;
+    __shared__ float ms[ROWS][Q4E_SPARSE_MAX_LATENT];
     const int head = blockIdx.x;
     const int heads = gridDim.x;
     const int j = blockIdx.y * blockDim.x + threadIdx.x;
-    if (latent > Q4E_GLM_MAX_LATENT) {
+    if (latent > Q4E_SPARSE_MAX_LATENT) {
         return;
     }
     const float* wj = kv_b + (unsigned long long)head * (nope + value) * latent +
@@ -1342,7 +1343,7 @@ extern "C" __global__ void q4e_layer_norm(const float* __restrict__ x,
 }
 
 // The longest pool GLM's indexer softmaxes over in registers.
-#define Q4E_GLM_MAX_POOL 16
+#define Q4E_SPARSE_MAX_POOL 16
 
 // GLM's k-pool: when the token at `position` completes a pool of `pool` tokens, channel c of the
 // pooled key is the softmax over the pool's tokens of gate + ape (BF16 [pool][dim]) weighting
@@ -1352,14 +1353,14 @@ extern "C" __global__ void q4e_layer_norm(const float* __restrict__ x,
 // launches this whatever its position. grid (positions): block b pools for `position` + b, threads
 // over the channels; a pool reads only cached keys and gates, so a run's pools are one launch.
 // With `stated` the pool takes the producer's BF16 types (q4e_indexer_pool_body).
-extern "C" __global__ void q4e_glm_pool(const float* __restrict__ keys,
+extern "C" __global__ void q4e_sparse_pool(const float* __restrict__ keys,
                                         const float* __restrict__ gates,
                                         const __nv_bfloat16* __restrict__ ape,
                                         float* __restrict__ pooled, int dim, int pool,
                                         int position, int stated) {
     OPT_PDL_ENTRY();
     position += blockIdx.x;
-    if (pool <= 0 || pool > Q4E_GLM_MAX_POOL || (position + 1) % pool != 0) {
+    if (pool <= 0 || pool > Q4E_SPARSE_MAX_POOL || (position + 1) % pool != 0) {
         return;
     }
     const int first = position + 1 - pool;
@@ -1371,27 +1372,27 @@ extern "C" __global__ void q4e_glm_pool(const float* __restrict__ keys,
 }
 
 
-#define Q4E_GLM_MAX_INDEX_HEADS 32
-#define Q4E_GLM_MAX_INDEX_DIM 128
+#define Q4E_SPARSE_MAX_INDEX_HEADS 32
+#define Q4E_SPARSE_MAX_INDEX_DIM 128
 
 // GLM's indexer score of every complete pool for the query at `position`:
 // sum_h w_h max(q_h . k_pool * score_scale, 0) with w_h = head_weights[h] * head_scale, summed in
 // head order (forward.rs's Indexer::select). The query heads are staged in shared memory and a
-// warp scores a pool, Q4E_QSA_TILE pools a block, the layout q4e_glm_pick reads.
+// warp scores a pool, Q4E_QSA_TILE pools a block, the layout q4e_sparse_pick reads.
 #define Q4E_QSA_TILE 64
 // grid (ceil(pools / Q4E_QSA_TILE) of the last row, rows), Q4E_BLOCK threads: blockIdx.y is the
 // row at `position` + y, its query heads and head weights the y-th of the run's and its scores
 // `score_stride` floats on from the previous row's. With `stated` the query heads and the head
 // weights are read as the BF16 values their projections return.
-extern "C" __global__ void q4e_glm_index_scores(const float* __restrict__ query,
+extern "C" __global__ void q4e_sparse_index_scores(const float* __restrict__ query,
                                                 const float* __restrict__ head_weights,
                                                 const float* __restrict__ pooled,
                                                 float* __restrict__ scores, int position,
                                                 int heads, int dim, int pool, float score_scale,
                                                 float head_scale, int score_stride, int stated) {
     OPT_PDL_ENTRY();
-    __shared__ float staged[Q4E_GLM_MAX_INDEX_HEADS * Q4E_GLM_MAX_INDEX_DIM];
-    __shared__ float weight[Q4E_GLM_MAX_INDEX_HEADS];
+    __shared__ float staged[Q4E_SPARSE_MAX_INDEX_HEADS * Q4E_SPARSE_MAX_INDEX_DIM];
+    __shared__ float weight[Q4E_SPARSE_MAX_INDEX_HEADS];
     const int row = blockIdx.y;
     position += row;
     query += (unsigned long long)row * heads * dim;
@@ -1399,7 +1400,7 @@ extern "C" __global__ void q4e_glm_index_scores(const float* __restrict__ query,
     scores += (unsigned long long)row * score_stride;
     const int pools = (position + 1) / pool;
     const int first = blockIdx.x * Q4E_QSA_TILE;
-    if (first >= pools || heads > Q4E_GLM_MAX_INDEX_HEADS || dim > Q4E_GLM_MAX_INDEX_DIM) {
+    if (first >= pools || heads > Q4E_SPARSE_MAX_INDEX_HEADS || dim > Q4E_SPARSE_MAX_INDEX_DIM) {
         return;
     }
     for (int index = threadIdx.x; index < heads * dim; index += blockDim.x) {

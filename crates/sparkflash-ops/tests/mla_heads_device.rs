@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The absorbed MLA's logits above the old sixteen-head cap: q4e_glm_mla_scores at thirty-two
+//! The absorbed MLA's logits above the old sixteen-head cap: q4e_sparse_mla_scores at thirty-two
 //! heads (two blockIdx.z tiles) against the host dot product. The decode engine launches with
 //! heads.div_ceil(16) as the head-tile axis, so this is the shape a 32-head rank now takes.
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
+use sparkflash_kernels::images::Image;
 use sparkflash_kernels::test_io;
-use sparkflash_model_qwen4_exp::device::cubin_available;
 
 const HEADS: usize = 32;
 const LATENT: usize = 64;
@@ -29,7 +29,7 @@ const SCORE_SLOTS: usize = 64;
 
 fn open() -> Option<Cuda> {
     test_io::cuda_or_skip(
-        (!cubin_available() || sparkflash_kernels::images::glm_decode_cubin().is_empty())
+        (!Image::TOKEN.available() || sparkflash_kernels::images::decode_cubin().is_empty())
             .then_some("GLM decode image"),
     )
 }
@@ -84,10 +84,10 @@ fn the_absorbed_mla_scores_thirty_two_heads() {
     let logits_d = upload(&cuda, &vec![0.0; HEADS * MAX_SELECTED], &mut total);
     let (_, kernel) = cuda
         .load_named(
-            sparkflash_kernels::images::glm_decode_cubin(),
-            "q4e_glm_mla_scores",
+            sparkflash_kernels::images::decode_cubin(),
+            "q4e_sparse_mla_scores",
         )
-        .expect("q4e_glm_mla_scores");
+        .expect("q4e_sparse_mla_scores");
     cuda.launch(
         kernel,
         (

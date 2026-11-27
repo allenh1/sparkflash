@@ -425,9 +425,9 @@ impl ActivationPlan {
             ActivationKind::SwiGlu | ActivationKind::Silu => &[
                 "swiglu_mxfp8_quant_sm121",
                 "q4e_swiglu",
-                "glm_moe_swiglu",
+                "block_experts_swiglu",
                 "q4e_swiglu_limited",
-                "glm_moe_swiglu_q8",
+                "block_experts_swiglu_q8",
                 // The MoE pipeline's fused FP8 gated activation: a Qwen FP8 chunk's gate/up
                 // output is E4M3 at the tile, so its SwiGLU is this body, not a BF16 epilogue.
                 "q4p_moe_swiglu_fp8",
@@ -436,7 +436,7 @@ impl ActivationPlan {
                 "q4p_epilogue",
             ],
             ActivationKind::Sigmoid | ActivationKind::Tanh => {
-                &["q4p_epilogue", "q4e_swiglu", "glm_moe_swiglu"]
+                &["q4p_epilogue", "q4e_swiglu", "block_experts_swiglu"]
             }
         };
         // Resolve the plan's own geometry (its row count and intermediate width), not the
@@ -571,8 +571,8 @@ impl QuantizePlan {
         let symbols: &[&'static str] = match output_dtype {
             DType::NvFp4 => &["opt_bulk_fp4_pack"],
             DType::Fp8E4M3 => match input {
-                DType::F32 => &["glm_quantise_rows", "q4e_quantize_e4m3_rows"],
-                _ => &["q4e_quantize_e4m3_rows", "glm_quantise_rows"],
+                DType::F32 => &["block_quantise_rows", "q4e_quantize_e4m3_rows"],
+                _ => &["q4e_quantize_e4m3_rows", "block_quantise_rows"],
             },
             DType::MxFp8 => &["mxfp8_quantize_activations_sm121"],
             _ => &[],

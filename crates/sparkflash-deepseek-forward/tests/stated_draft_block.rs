@@ -41,5 +41,9 @@ fn reading_a_value_keeps_the_stated_draft_block() {
     let _ = plan::cached_values();
     let _ = device_link::image_token_id();
     let _ = plan::vocab_per_rank();
-    assert_eq!(plan::active_draft_block(), 3, "a read cleared the stated block");
+    assert_eq!(
+        plan::active_draft_block(),
+        3,
+        "a read cleared the stated block"
+    );
 }

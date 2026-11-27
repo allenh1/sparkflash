@@ -22,7 +22,7 @@
 //   * The table is [layer][expert][9] words: (weight, scales, wide) for w1, w3 and w2, in that
 //     order. `wide` is the f32 bit pattern of an NVFP4 convention's tensor-wide factor (zero
 //     words elsewhere), so the factor stays the expert's own.
-//   * The plan is the shared moe_plan (kernels/moe_plan_sm121.cu) cut at GLM_MOE_ROWS slots an
+//   * The plan is the shared moe_plan (kernels/moe_plan_sm121.cu) cut at BLOCK_MOE_ROWS slots an
 //     item: `sorted[first + i]` is the slot (token * top_k + choice) of item row i.
 //   * Gate and up read each slot's token row of the f32 FFN input and write that slot's row of a
 //     [slots][intermediate] f32 plane, one launch a matrix. The base's clamped SwiGLU maps the
@@ -63,12 +63,12 @@ __device__ __forceinline__ void rf_gate_up(const unsigned long long *__restrict_
     if (matrix == 0u) {
         shared_prefill_mma_body<kFormat, true, true, ScaleT, RF_TABLE_STRIDE, RF_GATE, false, true,
                                 kWide>(a, nullptr, nullptr, table, items, out, cols, inner,
-                                       GLM_MOE_ROWS, inner, cols, 0ull, 0ull, 0ull, 0ull, sorted,
+                                       BLOCK_MOE_ROWS, inner, cols, 0ull, 0ull, 0ull, 0ull, sorted,
                                        topk);
     } else {
         shared_prefill_mma_body<kFormat, true, true, ScaleT, RF_TABLE_STRIDE, RF_UP, false, true,
                                 kWide>(a, nullptr, nullptr, table, items, out, cols, inner,
-                                       GLM_MOE_ROWS, inner, cols, 0ull, 0ull, 0ull, 0ull, sorted,
+                                       BLOCK_MOE_ROWS, inner, cols, 0ull, 0ull, 0ull, 0ull, sorted,
                                        topk);
     }
 }
@@ -82,12 +82,12 @@ __device__ __forceinline__ void rf_down(const unsigned long long *__restrict__ t
                                         const int *__restrict__ sorted, uint32_t topk) {
     shared_prefill_mma_body<kFormat, true, true, ScaleT, RF_TABLE_STRIDE, RF_DOWN, true, false,
                             kWide>(a, nullptr, nullptr, table, items, out, cols, inner,
-                                   GLM_MOE_ROWS, inner, cols, 0ull, 0ull, 0ull, 0ull, sorted,
+                                   BLOCK_MOE_ROWS, inner, cols, 0ull, 0ull, 0ull, 0ull, sorted,
                                    topk, route, 0u);
 }
 
-// One gate/up and one down entry a format. gate/up: grid (ceil(intermediate / GLM_BN), 1,
-// max_items), `matrix` 0 for w1 into `out`, 1 for w3. down: grid (ceil(hidden / GLM_BN), 1,
+// One gate/up and one down entry a format. gate/up: grid (ceil(intermediate / BLOCK_BN), 1,
+// max_items), `matrix` 0 for w1 into `out`, 1 for w3. down: grid (ceil(hidden / BLOCK_BN), 1,
 // max_items). Both take OM_THREADS threads.
 
 // FP8 on 128 x 128 tiles, the inverse scale stored f32 (GLM's spelling).

@@ -215,7 +215,7 @@ impl DeviceLayer<'_> {
         // the released tower's image fails at the first kernel (`cuModuleGetFunction ... 500`),
         // which is how the first window that bound the tower found this.
         let path = dir.join(if glm_tower {
-            crate::device_link::GLM_VISION_CUBIN
+            crate::device_link::TEMPORAL_VISION_CUBIN
         } else {
             crate::device_link::VISION_CUBIN
         });

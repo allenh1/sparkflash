@@ -395,7 +395,7 @@ impl DeviceLayer<'_> {
                 let mut bits = vec![0u8; rows * latent * 2];
                 self.cuda.copy_dtoh(&mut bits, &stored.weight)?;
                 // A4: transpose each head's [nope][latent] BF16 key rows to [latent][nope] BF16
-                // for glm_prefill_heads_bf16_mma when latent == 512 and value is 128-aligned.
+                // for sparse_mla_heads_bf16_mma when latent == 512 and value is 128-aligned.
                 if latent == 512 && value.is_multiple_of(128) {
                     let mut key_t = vec![0u8; heads * latent * nope * 2];
                     for head in 0..heads {
@@ -552,12 +552,12 @@ impl DeviceLayer<'_> {
             always_select_tail: wiring.index_tail,
         };
         let [router] = KernelTable {
-            image: Image::DECODE,
+            image: Image::Decode,
             symbols: [("q4e_noaux_router", Precision::F32)],
         }
         .load(cuda)?;
         let [expert] = KernelTable {
-            image: Image::DECODE,
+            image: Image::Decode,
             symbols: [("q4e_expert_gemv_e4m3_block", Precision::Fp8E4M3)],
         }
         .load(cuda)?;

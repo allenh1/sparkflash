@@ -46,7 +46,7 @@ use sparkflash_kernels::cuda_driver::{
 };
 use sparkflash_kernels::images::Image;
 use sparkflash_kernels::images::{
-    glm_prefill_cubin, inkling_cubin, moe_plan_cubin, qwen4_exp_cubin, qwen4_prefill_cubin,
+    block_prefill_cubin, inkling_cubin, moe_plan_cubin, qwen4_exp_cubin, qwen4_prefill_cubin,
 };
 use sparkflash_kernels::lane_memory::{SequenceLane, SequenceLanes};
 use sparkflash_model::backend::{BackendError, ModelBackend, ModelSession, Sampling, StepOutput};
@@ -205,7 +205,7 @@ pub const PREFILL_ENV: &str = "SPARKFLASH_INKLING_PREFILL";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefillWalk {
     /// Chunks whose dense projections run on the tensor cores: the shared wide tile
-    /// (`glm_prefill_bf16_wide`, the body GLM's and Dory's prompt projections take), each f32
+    /// (`block_prefill_bf16_wide`, the body GLM's and Dory's prompt projections take), each f32
     /// activation split into a BF16 head and the BF16 of its remainder, accumulated in f32. A row's
     /// sums are in the tile's order and not the decode GEMV's, so a prompt row is not the bits a
     /// decode step would give it; it is the same bits at every chunk width, because an output's
@@ -920,11 +920,11 @@ impl Kernels {
                     .to_owned(),
             );
         }
-        let prefill = glm_prefill_cubin();
+        let prefill = block_prefill_cubin();
         if prefill.is_empty() {
             return Err(
                 "this build has no GLM prefill cubin: the tensor-core prefill's wide \
-                        tile is kernels/glm_prefill_sm121.cu's glm_prefill_bf16_wide"
+                        tile is kernels/block_prefill_sm121.cu's block_prefill_bf16_wide"
                     .to_owned(),
             );
         }
@@ -953,9 +953,9 @@ impl Kernels {
             Bound::shared(cuda, image, cubin, name, precision, bytes)
         };
         let wide = shared(
-            Image::GlmPrefill,
+            Image::BlockPrefill,
             prefill,
-            "glm_prefill_bf16_wide",
+            "block_prefill_bf16_wide",
             Precision::Bf16,
             WIDE_SHARED,
         )?;
@@ -1565,7 +1565,7 @@ impl Shared {
     }
 
     /// One dense BF16 projection of `batch` rows through `q4p_dense_rows`, the wide tile's
-    /// few-row body: the row is `glm_prefill_bf16_wide`'s, the tile Inkling's prompt walk runs.
+    /// few-row body: the row is `block_prefill_bf16_wide`'s, the tile Inkling's prompt walk runs.
     /// Version 2 serves the head on the row GEMV; the body stays for a later route and is
     /// tested directly.
     /// The body reads the matrix's packed copy only when the arm packed it in the body's tiled

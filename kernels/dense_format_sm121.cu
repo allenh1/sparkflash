@@ -28,7 +28,7 @@
 //     scale a 128 x 128 tile for the FP8 classes (f32 or BF16 words), none for BF16.
 //   * `out` is [groups][tokens][cols] f32 (out_tok_stride floats a token).
 //
-// Grid (ceil(cols / GLM_BN), ceil(tokens / GLM_BM), groups), OM_THREADS threads. `cols` and
+// Grid (ceil(cols / BLOCK_BN), ceil(tokens / BLOCK_BM), groups), OM_THREADS threads. `cols` and
 // `inner` are multiples of 32; the FP8 classes' scale plane is indexed by 128-wide tiles.
 
 #include <cstdint>

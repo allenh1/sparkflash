@@ -797,13 +797,13 @@ pub enum GroupedFp8Body {
     /// Qwen's grouped 128-tile over E4M3 weights (`q4p_moe_*_fp8`), with its f32
     /// activations and slot layout.
     Tiled,
-    /// GLM's dynamic-activation q8 MMA (`glm_moe_q8_mma`): activations quantised per row,
+    /// GLM's dynamic-activation q8 MMA (`block_experts_q8_mma`): activations quantised per row,
     /// with the split-activation and BF16-activation block MMAs as its fallbacks.
     QuantizedActivation,
     /// GLM's block MMA over an unquantised BF16 activation
-    /// (`glm_moe_fp8b128_mma_bf16a`), selected by `prefill.activation = "bf16"`.
+    /// (`block_experts_fp8b128_mma_bf16a`), selected by `prefill.activation = "bf16"`.
     Bf16Activation,
-    /// GLM's block MMA over a split bf16 activation (`glm_moe_fp8b128_mma`), the
+    /// GLM's block MMA over a split bf16 activation (`block_experts_fp8b128_mma`), the
     /// `prefill.activation = "split"` body.
     SplitActivation,
 }

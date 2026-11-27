@@ -41,17 +41,18 @@ pub enum Image {
     Qwen4Scan,
     /// The DFlash 2 block-drafter kernels.
     Dflash2,
-    /// The GLM-5.3 block-scaled FP8 bulk prefill.
-    GlmPrefill,
-    /// The GLM-5.3 sparse MLA attention and its per-head projections.
-    GlmAttention,
-    /// The GLM-5.3 bulk routed-expert (MoE) kernels.
-    GlmMoe,
-    /// The GLM-5.3 decode/token kernels: hyper-connection mixers, router, indexer and absorbed MLA.
-    GlmDecode,
-    /// The GLM-5.3 vision tower: its patch embed, per-head norm, clamped SwiGLU and 2 x 2 merge,
+    /// The block-scaled FP8 bulk prefill (first served by GLM-5.3).
+    BlockPrefill,
+    /// The sparse MLA attention and its per-head projections.
+    SparseMla,
+    /// The block-scaled bulk routed-expert (MoE) kernels.
+    BlockRoutedExperts,
+    /// The decode/token kernels: hyper-connection mixers, router, indexer and absorbed MLA.
+    Decode,
+    /// The two-frame patch vision tower (GLM-5.3's): its patch embed, per-head norm, clamped
+    /// SwiGLU and 2 x 2 merge,
     /// with the shared gemm, rope, attention and norm bodies exported from the same image.
-    GlmVision,
+    TemporalVision,
     /// The routed-expert plan every arm shares.
     MoePlan,
     /// The Inkling-2 relative attention, short convolution and softcapped epilogues.
@@ -95,24 +96,24 @@ const DFLASH2: &[u8] = include_bytes!(env!("SPARKFLASH_QWEN4_DFLASH2_CUBIN"));
 const DFLASH2: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const GLM_PREFILL: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_PREFILL_CUBIN"));
+const BLOCK_PREFILL: &[u8] = include_bytes!(env!("SPARKFLASH_BLOCK_PREFILL_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const GLM_PREFILL: &[u8] = &[];
+const BLOCK_PREFILL: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const GLM_ATTENTION: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_ATTENTION_CUBIN"));
+const SPARSE_MLA: &[u8] = include_bytes!(env!("SPARKFLASH_SPARSE_MLA_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const GLM_ATTENTION: &[u8] = &[];
+const SPARSE_MLA: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const GLM_MOE: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_MOE_CUBIN"));
+const BLOCK_ROUTED_EXPERTS: &[u8] = include_bytes!(env!("SPARKFLASH_BLOCK_ROUTED_EXPERTS_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const GLM_MOE: &[u8] = &[];
+const BLOCK_ROUTED_EXPERTS: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const GLM_DECODE: &[u8] = include_bytes!(env!("SPARKFLASH_GLM_DECODE_CUBIN"));
+const DECODE: &[u8] = include_bytes!(env!("SPARKFLASH_DECODE_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const GLM_DECODE: &[u8] = &[];
+const DECODE: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
 const MOE_PLAN: &[u8] = include_bytes!(env!("SPARKFLASH_MOE_PLAN_CUBIN"));
@@ -165,28 +166,28 @@ pub fn dflash2_cubin() -> &'static [u8] {
     DFLASH2
 }
 
-/// The GLM-5.3 bulk-prefill image, empty on a CPU-only build.
+/// The block-scaled bulk-prefill image, empty on a CPU-only build.
 #[must_use]
-pub fn glm_prefill_cubin() -> &'static [u8] {
-    GLM_PREFILL
+pub fn block_prefill_cubin() -> &'static [u8] {
+    BLOCK_PREFILL
 }
 
-/// The GLM-5.3 sparse MLA attention image, empty on a CPU-only build.
+/// The sparse MLA attention image, empty on a CPU-only build.
 #[must_use]
-pub fn glm_attention_cubin() -> &'static [u8] {
-    GLM_ATTENTION
+pub fn sparse_mla_cubin() -> &'static [u8] {
+    SPARSE_MLA
 }
 
-/// The GLM-5.3 routed-expert image, empty on a CPU-only build.
+/// The block-scaled routed-expert image, empty on a CPU-only build.
 #[must_use]
-pub fn glm_moe_cubin() -> &'static [u8] {
-    GLM_MOE
+pub fn block_routed_experts_cubin() -> &'static [u8] {
+    BLOCK_ROUTED_EXPERTS
 }
 
-/// The GLM-5.3 decode/token image, empty on a CPU-only build.
+/// The sparse-MLA decode/token image, empty on a CPU-only build.
 #[must_use]
-pub fn glm_decode_cubin() -> &'static [u8] {
-    GLM_DECODE
+pub fn decode_cubin() -> &'static [u8] {
+    DECODE
 }
 
 /// The routed-expert plan image every arm shares, empty on a CPU-only build.
@@ -349,64 +350,64 @@ impl Image {
                 "q4d_topk_final",
                 "q4d_topk_partial",
             ],
-            Self::GlmPrefill => &[
-                "glm_prefill_bf16_mma",
-                "glm_prefill_bf16_mma_bf16a",
-                "glm_prefill_bf16_wide",
-                "glm_prefill_bf16_wide_bf16a",
-                "glm_prefill_fp8b128_mma",
-                "glm_prefill_fp8b128_mma_bf16a",
-                "glm_prefill_exact_bf16",
-                "glm_prefill_skinny_bf16_1",
-                "glm_prefill_skinny_bf16_2",
-                "glm_prefill_skinny_bf16_3",
-                "glm_prefill_skinny_bf16_4",
-                "glm_prefill_q8_mma",
-                "glm_quantise_rows",
+            Self::BlockPrefill => &[
+                "block_prefill_bf16_mma",
+                "block_prefill_bf16_mma_bf16a",
+                "block_prefill_bf16_wide",
+                "block_prefill_bf16_wide_bf16a",
+                "block_prefill_fp8b128_mma",
+                "block_prefill_fp8b128_mma_bf16a",
+                "block_prefill_exact_bf16",
+                "block_prefill_skinny_bf16_1",
+                "block_prefill_skinny_bf16_2",
+                "block_prefill_skinny_bf16_3",
+                "block_prefill_skinny_bf16_4",
+                "block_prefill_q8_mma",
+                "block_quantise_rows",
             ],
-            Self::GlmAttention => &[
-                "glm_prefill_heads_bf16_mma",
-                "glm_prefill_heads_fp8b128_mma",
-                "glm_prefill_index_scores",
-                "glm_prefill_mla_attend",
-                "glm_prefill_mla_attend_bf16a",
+            Self::SparseMla => &[
+                "sparse_mla_heads_bf16_mma",
+                "sparse_mla_heads_fp8b128_mma",
+                "sparse_mla_index_scores",
+                "sparse_mla_attend",
+                "sparse_mla_attend_bf16a",
             ],
-            Self::GlmMoe => &[
-                "glm_moe_fp8b128_mma",
-                "glm_moe_fp8b128_mma_bf16a",
-                "glm_moe_q8_mma",
-                "glm_moe_swiglu",
-                "glm_moe_swiglu_q8",
+            Self::BlockRoutedExperts => &[
+                "block_experts_fp8b128_mma",
+                "block_experts_fp8b128_mma_bf16a",
+                "block_experts_q8_mma",
+                "block_experts_swiglu",
+                "block_experts_swiglu_q8",
             ],
-            Self::GlmVision => &[
+            Self::TemporalVision => &[
                 "opt_vision_attn",
                 "opt_vision_gemm",
                 "opt_vision_head_rmsnorm",
                 "opt_vision_layernorm_gelu",
                 "opt_vision_swiglu_merger",
                 "opt_vision_merge_2x2",
-                "opt_vision_patchify_glm",
+                "opt_vision_patchify_temporal",
                 "opt_vision_rmsnorm_eps",
                 "opt_vision_rope",
                 "opt_vision_swiglu_clamped",
             ],
-            Self::GlmDecode => &[
-                "glm_decode_fp8b128_rows",
+            Self::Decode => &[
+                "decode_fp8b128_rows",
                 "q4e_expert_gemv_e4m3_block",
                 "q4e_gemv_tiled_bf16_parts",
                 "q4e_gemv_tiled_e4m3_block",
                 "q4e_gemv_tiled_packed_parts",
-                "q4e_glm_index_scores",
-                "q4e_glm_mla_absorb",
-                "q4e_glm_mla_attend",
-                "q4e_glm_mla_cache",
-                "q4e_glm_mla_cache_fp8",
-                "q4e_glm_mla_mix",
-                "q4e_glm_mla_project",
-                "q4e_glm_mla_scores",
-                "q4e_glm_mla_softmax",
-                "q4e_glm_pick",
-                "q4e_glm_pool",
+                "q4e_sparse_index_scores",
+                "q4e_sparse_mla_absorb",
+                "q4e_sparse_mla_attend",
+                "q4e_sparse_mla_cache",
+                "q4e_sparse_mla_cache_fp8",
+                "q4e_sparse_mla_mix",
+                "q4e_sparse_mla_project",
+                "q4e_sparse_mla_scores",
+                "q4e_sparse_mla_softmax",
+                "q4e_sparse_pick",
+                "q4e_sparse_pool",
                 "q4e_layer_norm",
                 "q4e_mhc_head",
                 "q4e_mhc_in",
@@ -776,14 +777,6 @@ impl Image {
     pub const PREFILL: Self = Self::Qwen4Prefill;
     /// The shared linear-attention scan domain image (`Qwen4Scan`).
     pub const SCAN: Self = Self::Qwen4Scan;
-    /// The block-scaled bulk-prefill domain image (`GlmPrefill`).
-    pub const BLOCK_PREFILL: Self = Self::GlmPrefill;
-    /// The sparse latent-attention domain image (`GlmAttention`).
-    pub const SPARSE_MLA: Self = Self::GlmAttention;
-    /// The block-scaled routed-expert domain image (`GlmMoe`).
-    pub const BLOCK_ROUTED_EXPERTS: Self = Self::GlmMoe;
-    /// The token/decode domain image (`GlmDecode`).
-    pub const DECODE: Self = Self::GlmDecode;
     /// The block-drafter domain image (`Dflash2`).
     pub const DRAFTER: Self = Self::Dflash2;
 
@@ -797,17 +790,17 @@ impl Image {
             Self::Qwen4Prefill => qwen4_prefill_cubin(),
             Self::Qwen4Scan => qwen4_scan_cubin(),
             Self::Dflash2 => dflash2_cubin(),
-            Self::GlmPrefill => glm_prefill_cubin(),
-            Self::GlmAttention => glm_attention_cubin(),
-            Self::GlmMoe => glm_moe_cubin(),
-            Self::GlmDecode => glm_decode_cubin(),
+            Self::BlockPrefill => block_prefill_cubin(),
+            Self::SparseMla => sparse_mla_cubin(),
+            Self::BlockRoutedExperts => block_routed_experts_cubin(),
+            Self::Decode => decode_cubin(),
             Self::MoePlan => moe_plan_cubin(),
             Self::Inkling => inkling_cubin(),
             Self::Dory => dory_cubin(),
             // DeepSeek loads its kernels through the shared driver from the PTX set; the GLM
             // vision tower's image is built beside it by scripts/build-cubins.sh and loaded from
             // the same run-time directory; the RoCEnante path compiles its own image at run time.
-            Self::Deepseek | Self::GlmVision | Self::Rocenante => &[],
+            Self::Deepseek | Self::TemporalVision | Self::Rocenante => &[],
         }
     }
 
@@ -827,11 +820,11 @@ impl Image {
             Self::Qwen4Prefill => "qwen4_prefill_sm121",
             Self::Qwen4Scan => "qwen4_scan_sm121",
             Self::Dflash2 => "dflash2_sm121",
-            Self::GlmPrefill => "glm_prefill_sm121",
-            Self::GlmAttention => "glm_attention_sm121",
-            Self::GlmMoe => "glm_moe_sm121",
-            Self::GlmDecode => "glm_decode_sm121",
-            Self::GlmVision => "glm_vision_sm121",
+            Self::BlockPrefill => "block_prefill_sm121",
+            Self::SparseMla => "sparse_mla_sm121",
+            Self::BlockRoutedExperts => "block_routed_experts_sm121",
+            Self::Decode => "decode_sm121",
+            Self::TemporalVision => "temporal_vision_sm121",
             Self::MoePlan => "moe_plan_sm121",
             Self::Inkling => "inkling_sm121",
             Self::Dory => "dory_sm121",
@@ -854,10 +847,10 @@ mod tests {
             Image::Qwen4Prefill,
             Image::Qwen4Scan,
             Image::Dflash2,
-            Image::GlmPrefill,
-            Image::GlmAttention,
-            Image::GlmMoe,
-            Image::GlmDecode,
+            Image::BlockPrefill,
+            Image::SparseMla,
+            Image::BlockRoutedExperts,
+            Image::Decode,
             Image::Deepseek,
             Image::Dory,
             Image::Inkling,
@@ -871,10 +864,6 @@ mod tests {
         assert_eq!(Image::ROUTED_EXPERTS, Image::Qwen4Moe);
         assert_eq!(Image::PREFILL, Image::Qwen4Prefill);
         assert_eq!(Image::SCAN, Image::Qwen4Scan);
-        assert_eq!(Image::BLOCK_PREFILL, Image::GlmPrefill);
-        assert_eq!(Image::SPARSE_MLA, Image::GlmAttention);
-        assert_eq!(Image::BLOCK_ROUTED_EXPERTS, Image::GlmMoe);
-        assert_eq!(Image::DECODE, Image::GlmDecode);
         assert_eq!(Image::DRAFTER, Image::Dflash2);
     }
 }

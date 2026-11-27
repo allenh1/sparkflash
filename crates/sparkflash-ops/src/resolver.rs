@@ -523,11 +523,11 @@ impl KernelResolver {
         // family and is answered by shape alone.
         if matches!(
             entry.image,
-            Image::GlmAttention
-                | Image::GlmVision
-                | Image::GlmDecode
-                | Image::GlmPrefill
-                | Image::GlmMoe
+            Image::SparseMla
+                | Image::TemporalVision
+                | Image::Decode
+                | Image::BlockPrefill
+                | Image::BlockRoutedExperts
         ) && requirement
             .geometry
             .model
@@ -811,18 +811,18 @@ mod tests {
                 .resolve_for(&glm, KernelPhase::Prefill)
                 .expect("prefill")
                 .image,
-            Image::GlmPrefill
+            Image::BlockPrefill
         );
         assert_eq!(
             resolver
                 .resolve_for(&glm, KernelPhase::Decode)
                 .expect("decode")
                 .image,
-            Image::GlmDecode
+            Image::Decode
         );
         assert_eq!(
             resolver.resolve(&glm).expect("either").image,
-            Image::GlmPrefill
+            Image::BlockPrefill
         );
     }
 
