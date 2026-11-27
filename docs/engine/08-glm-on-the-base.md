@@ -1162,6 +1162,13 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The guard's first form read the wrong authority (2026-11-27).** `open_vision`'s guard asked
+  the *plan* for the patch kernel's rank, and the plan flattens a 3-D convolution's kernel to a
+  matrix (`stack.rs:339`), so it saw two dimensions where the checkpoint stores five and let the
+  bind through — the window refused at `[1024, 3, 2, 14, 14], expected [1024, 588]` a second time.
+  The authority is the checkpoint's own index: `WeightSource::spec` on the tower rank, whose stored
+  rank is what the driver has to place. That is now what the guard reads.
+
   **A tower this driver cannot place is not bound at all (2026-11-27).** `open_vision` now reads
   the plan's own patch kernel before it loads anything: the driver places a matrix
   (`[width, 3 * patch * patch]`) and runs a ten-tensor block, and a plan that stores the 3-D
