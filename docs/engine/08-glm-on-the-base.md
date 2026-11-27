@@ -1162,6 +1162,28 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **S4's call site, located (2026-11-27).** The recorder is landed and the hook points are now
+  named, so the wiring is mechanical rather than exploratory:
+
+  * `DeviceLayer` (`tp4_forward.rs:11589`) gains `numerics: sparkflash_model::numerics_recorder::State`
+    (start at `State::off()`); the struct is built once, so there is one place to initialise it.
+  * A step opens with `RowsState::begin_rows` (`tp4_forward/rows.rs:1518`) or
+    `begin_rows_device` (`:1554`) — both take `p0` and `n`, which are two of the four coordinates
+    `State::begin` wants. **No model-id helper exists in the forward crate**: the dump's name needs
+    `crate::plan::description()`'s identity, which the API keeps today, so the first step of the
+    wiring is to expose it rather than to duplicate a constant.
+  * The layer hook goes beside the existing per-layer read-back in `rows_moe_routed`
+    (`:5284`, the dump at `:5342-5380`): that block already does `copy_dtoh` of `n * top_k` words
+    from `workspace.moe_ids`, which is exactly the slice `State::routing(Some(layer), ids)` wants,
+    so a coverage build costs that copy a layer and nothing else. Keeping it inside the same
+    `if` as the dump would tie two switches together; the recorder's own `is_recording()` check is
+    the right gate.
+  * `State::end()` belongs where a step's logits are out — the caller of the layer walk, not the
+    walk itself.
+
+  That is the next round's work: expose the identity, add the field, call begin/end, and reuse the
+  existing read-back for the routing. Then a window captures version 4's coverage dump.
+
   **The tower's placement is no longer a family table (2026-11-27).** `place_from_shapes` lays a
   tower out from the shapes a *plan* declares — rank, row width, 256-byte alignment, arena size —
   with no ten-tensor table and no `3 * patch * patch` constant, so GLM's
