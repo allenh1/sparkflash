@@ -360,6 +360,10 @@ pub struct Probes {
     pub block0: Option<Deviceptr>,
     /// The post-norm, post-downsample rows: `[groups][OUT_HIDDEN]` BF16, before the merger.
     pub vit: Option<Deviceptr>,
+    /// The merger's projection: `[groups][OUT_HIDDEN]` BF16, before its norm.
+    pub merger_proj: Option<Deviceptr>,
+    /// The merger's LayerNorm and GELU: `[groups][OUT_HIDDEN]` BF16, before the gated SwiGLU.
+    pub merger_gelu: Option<Deviceptr>,
 }
 
 /// What one encode produced: the token grid the tower saw.
@@ -642,6 +646,9 @@ impl GlmTower {
                 if let Some(dst) = probes.vit {
                     cuda.copy_dtod(&dst, &merger_x, groups * OUT_HIDDEN * 2)?;
                 }
+                if let Some(dst) = probes.merger_proj {
+                    cuda.copy_dtod(&dst, &merger_normed, groups * OUT_HIDDEN * 2)?;
+                }
                 self.gemm(
                     cuda,
                     merger_x,
@@ -671,6 +678,9 @@ impl GlmTower {
                         eps,
                     ],
                 )?;
+                if let Some(dst) = probes.merger_gelu {
+                    cuda.copy_dtod(&dst, &merger_x, groups * OUT_HIDDEN * 2)?;
+                }
                 for (half, suffix) in [(0usize, "merger.gate_proj"), (1, "merger.up_proj")] {
                     let weight = self.at(&format!("{BASE_PREFIX}{suffix}.weight"))?;
                     let dst = merger_gate_up.offset(half * MERGER_INTERMEDIATE * 2);

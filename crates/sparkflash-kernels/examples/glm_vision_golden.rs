@@ -133,6 +133,8 @@ fn run() -> Result<(), String> {
         let patch_stage = cuda.alloc(tokens * 1024 * 2, &mut total)?;
         let block_stage = cuda.alloc(tokens * 1024 * 2, &mut total)?;
         let vit_stage = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
+        let merger_proj = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
+        let merger_gelu = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
         let mut times = Vec::new();
         for _ in 0..3 {
             cuda.synchronize()?;
@@ -145,13 +147,30 @@ fn run() -> Result<(), String> {
             patches: Some(patch_stage),
             block0: Some(block_stage),
             vit: Some(vit_stage),
+            merger_proj: Some(merger_proj),
+            merger_gelu: Some(merger_gelu),
         };
         tower.encode_probed(&cuda, &canvas, height, width, 10.0, out, &probes)?;
         cuda.synchronize()?;
-        for (stage, pointer, values) in [
-            ("patches", patch_stage, tokens * 1024),
-            ("block0", block_stage, tokens * 1024),
-            ("vit", vit_stage, groups * OUT_HIDDEN),
+        // The tower runs its tokens block-major (a merge cell's four patches adjacent) while the
+        // reference's patch_embed and block 0 are a plain raster grid, so a token-major stage is
+        // mapped back to the reference's row order before it is compared.
+        let grid_w = width / patch;
+        let cell = sparkflash_kernels::glm_tower::MERGE;
+        let cells_w = grid_w / cell;
+        let raster = |row: usize| -> usize {
+            let block = row / (cell * cell);
+            let inner = row % (cell * cell);
+            let cell_row = block / cells_w;
+            let cell_col = block % cells_w;
+            (cell_row * cell + inner / cell) * grid_w + cell_col * cell + inner % cell
+        };
+        for (stage, pointer, values, permuted) in [
+            ("patches", patch_stage, tokens * 1024, true),
+            ("block0", block_stage, tokens * 1024, true),
+            ("vit", vit_stage, groups * OUT_HIDDEN, false),
+            ("merger_proj", merger_proj, groups * OUT_HIDDEN, false),
+            ("merger_gelu", merger_gelu, groups * OUT_HIDDEN, false),
         ] {
             let path = args.gold.join(format!("{name}.{stage}.bin"));
             if !path.exists() {
@@ -159,14 +178,31 @@ fn run() -> Result<(), String> {
             }
             let got = download(&cuda, pointer, values)?;
             let want = bf16s(&read(&path)?);
-            if want.len() == got.len() {
-                report(stage, &got, &want);
-            } else {
+            if want.len() != got.len() {
                 println!("  {stage}: {} values, reference {}", got.len(), want.len());
+                continue;
+            }
+            if permuted {
+                let width = 1024;
+                let mut reordered = vec![0u16; got.len()];
+                for (row, chunk) in got.chunks_exact(width).enumerate() {
+                    let at = raster(row) * width;
+                    reordered[at..at + width].copy_from_slice(chunk);
+                }
+                report(stage, &reordered, &want);
+            } else {
+                report(stage, &got, &want);
             }
         }
         let got = download(&cuda, out, groups * OUT_HIDDEN)?;
-        cuda.free_buffers(&[&out, &patch_stage, &block_stage, &vit_stage]);
+        cuda.free_buffers(&[
+            &out,
+            &patch_stage,
+            &block_stage,
+            &vit_stage,
+            &merger_proj,
+            &merger_gelu,
+        ]);
         let want = bf16s(&read(&args.gold.join(format!("{name}.rows.bin")))?);
         if want.len() != groups * OUT_HIDDEN {
             return Err(format!(
