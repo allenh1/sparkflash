@@ -453,6 +453,13 @@ impl DeviceLayer<'_> {
         let Some(count) = vision.current else {
             return Ok(());
         };
+        // The routing kernel rewrites a chunk's span rows through the released tower's own router
+        // biases (bias_vl). GLM's spans are its language model's embeddings plus the tower's patch
+        // rows, with no such router, so it launches nothing here — asking for a bias_vl would refuse
+        // a layer that never had one.
+        if matches!(vision.tower.as_ref(), Some(Tower::Glm(_))) {
+            return Ok(());
+        }
         let bias_vl = self
             .router_vl
             .as_ref()
