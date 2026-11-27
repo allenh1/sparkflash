@@ -1,11 +1,13 @@
 # Milestone 4: GLM runs on the base, and its crate is deleted
 
-Status: **C landed; four rows open**, 2026-11-27 (`6a8b6be4`); see *Progress* below. The released
+Status: **C landed; three rows open**, 2026-11-27 (`bf4d14d7`); see *Progress* below. The released
 GLM-5.3-Flash serves from the base at four ranks and is measured (*Progress*, "real checkpoint"),
 and the coverage half of its numerics evidence is captured and passes the declared bar
-([v4-coverage.md](../numerics/glm53/v4-coverage.md)). Still open: I1's tower encode and splice, S3's
-kernel renames, S4's monitor pair and version 4's registration, and the end battery (E) — each with
-its exact next step recorded in section 4.
+([v4-coverage.md](../numerics/glm53/v4-coverage.md)). I1-I3 are in the tree — the tower's driver, the
+checkpoint's own image front end, the splice and the served codec — and owe one window for their
+device comparison and a served image chat. Still open: S3's kernel renames, S4's monitor pair and
+version 4's registration, and the end battery (E) — each with its exact next step recorded in
+section 4.
 
 **The branch gate is green (2026-11-27, `86c65ccb`).** `scripts/branch-gate.sh` exits 0: fmt, both
 clippy steps under `-D warnings`, the workspace's rustdoc job under `-D missing_docs`, and
@@ -62,7 +64,7 @@ names the number it got.
 | M5 embedding and head | landed on the stated walk | `stated.rs` |
 | M6 the sum on the BF16 wire | PASS: the host check against the f32 sum rounded once passes, and the compared four-rank run is equal: `SPARKFLASH_EXCHANGE=rdma` opens on all four ranks and carries 531 rounds a rank with the peer arrivals landing, `=nccl` opens none, and both arms answer byte-identical | `fb0ee21d`, `44fb67df`, section 3 |
 | D1-D3 drafting | landed: the MTP layer is the draft stack, DFlash 2 attaches, the draft head is E4M3, and `drafted = plain` passes on the synthetic | `8fba8f8e`, `2957348b` |
-| I1-I3 vision tower | in part: the **bodies, the image and the catalogue landed** — eight `opt_vision_*` entries in `glm_vision_sm121` (280,776 bytes: patchify_glm, gemm, rope, attn, head_rmsnorm, rmsnorm_eps, swiglu_clamped, merge_2x2), `Image::GlmVision` with seven catalogue entries, and `the_glm_tower_resolves_to_glm_bodies` holding all seven parts to it; the host side plans the canvas in tokens exactly as `Glm5NextImageProcessor` does (17 image and 3 video goldens) and `glm::patchify`/`normalise`/`padded_canvas` reproduce the processor's tensors. **Not started: the tower's driver** — the bind places DeepSeek's ten-tensor block at `[width, 3*patch*patch]`, so for GLM `open_vision` binds nothing and refuses every image by name (the window shows the notice); and the BICUBIC resampler, the merger and the served splice follow it | `7bd1b2f8`, `ee6856de`, `cf25698d`, `d9e86054`, section 3 |
+| I1-I3 vision tower | **landed in the tree, and owed one window.** The bodies (eight `opt_vision_*` entries in `glm_vision_sm121`, `Image::GlmVision` with seven catalogue entries, `the_glm_tower_resolves_to_glm_bodies`), the host plan (`glm::smart_resize`, `content_box`, `patchify`, `normalise`, `padded_canvas`, 17 image and 3 video goldens), **the tower's driver** (`sparkflash_kernels::glm_tower`: 347 tensors shape-checked before a byte is uploaded, the patch embed as a GEMM over the padded patch row, 24 blocks of q/k norm, axial rotary, bidirectional attention and the clamped SwiGLU, the 2 x 2 merge and the merger, with `Probes` for each stage and a 4,096-wide span-row copy in its own cubin), **the front end** (`sparkflash_api::glm_vision`: the processor's token-budget plan, its content box and its zero-padded top-left canvas, and the packed span `<|begin_of_image|>` rows `<|end_of_image|>`) and **the splice** (a span whose stride is its token width keeps its delimiters' own embeddings and has only its interior sentinelled, spliced and routed; the slot is the tower's own maximum; a tower with no `bias_vl` routes its span rows with the ordinary router). The device forward builds the prompt codec the checkpoint names, so a GLM checkpoint is no longer rendered with DeepSeek's template. **Owed:** the device comparison against the producer's rows and a served image chat — the window that ran the old harness measured the device at cos 0.99843/0.99634 against a reference directory that is not the producer's own rows (see section 4's I note) | `7bd1b2f8`, `ee6856de`, `cf25698d`, `d9e86054`, `8baf399a`, `65195b88`, `bf4d14d7`, section 4 |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
 | S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4's coverage half landed** (`a394e423`): the base's step opens and finishes the recorder, and each routed layer hands it the router's ids, in the fused and the routed-format path alike. Its monitor half has no per-slot row on a fused body, so version 4's monitor pair is a decision, not a port; **a four-rank window did capture the coverage dump and it passes the declared bar** (99.05%, 55 inputs, run `c4-20261127T081817Z`, section 4's I note). Open: S3 (kernel renames), S4's monitor half and version 4's registration, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, `a394e423`, `86c65ccb` |
@@ -1758,6 +1760,63 @@ capture has not yet been run with it, so A.3 remains owed.
   So I1 is a kernel port of roughly four to six entries, and it needs a window to build and to
   check against the reference. That is the critical path: **C, the served gate and the end battery
   all sit behind it.**
+
+* **The tower's driver, its front end and its splice landed (2026-11-27, `bf4d14d7`).** What the
+  note above called "the last one between here and a speed table" is in the tree, in four pieces,
+  and one measurement is owed.
+
+  *The driver.* `sparkflash_kernels::glm_tower` binds the released checkpoint's own tower from the
+  stated tensor list: 347 tensors, each named with the shape the body that reads it expects and
+  refused by name otherwise, placed in one arena at 256-byte-aligned rows (the patch weight's rows
+  at the GEMM's padded pitch, 1,176 -> 1,184). The encode is the reference's ViT — the patch embed
+  as a GEMM over the patch kernel's padded row, twenty-four blocks of norm, qkv, per-head q/k norm,
+  axial rotary, bidirectional attention, projection and the clamped SwiGLU, then the post norm, the
+  2 x 2 merge, the downsample convolution as a GEMM, and the merger (projection, LayerNorm with its
+  erf GELU, and a bias-free gated SwiGLU). Each stage can be probed against the producer's own.
+
+  *The front end.* `sparkflash_api::glm_vision::GlmVisionCodec` is the processor's preprocessing
+  with no torch in it: `glm::smart_resize` in tokens, its content box, a BICUBIC resize to that
+  box, and a canvas with the content in the top-left corner and zero to the right and below — not
+  V4.1's centred 127-grey fill. Its span is the model's: `<|begin_of_image|>`, the merger's rows,
+  `<|end_of_image|>`, packed with no newline position. `GlmCodec` renders an image part as that
+  opener and expands the placeholder, so an image part is served; a video or audio part is still
+  refused by name, so section 1.3's "video is in scope" is a named refusal rather than a silence
+  (this front end has no 2 fps frame extractor and no audio tower).
+
+  *The splice, and the five faults the packed span exposed.* A span whose `line_stride` is its
+  token width is packed: its two delimiters are the language model's own embeddings, so only the
+  interior is sentinelled for the tower, spliced and offered to the vision router. That one rule
+  replaced four separate model tests, and the rest followed:
+
+  1. the image placeholder's id was the constant 129,264 in three places (the tower rank, the
+     embedding upload and the span admission), so a GLM boot would have computed a different tower
+     rank and uploaded a different row; all three read the plan's `image_token_id`;
+  2. `vision_begin` asked the tower variant whether a delimiter belonged to the model, and that
+     variant is `None` on the three ranks that do not hold the tower — those ranks spliced rows
+     they do not have;
+  3. an image slot was sized by V4.1's 1,024-token maximum, and a GLM image is up to 8,000 tokens;
+  4. `vision_route` refused a layer with no `bias_vl`, which GLM's gate does not carry, so every
+     routed layer of an image chunk would have failed;
+  5. the control frame carried no stride, so a worker rebuilt V4.1's `n_llm_w + 1` for any model.
+
+  The device forward had also built V4.1's prompt codec for every checkpoint, so a GLM
+  checkpoint's turns were rendered with DeepSeek's template and its images planned as DeepSeek
+  canvases. It now builds the codec the checkpoint names, through the same selection the dynamic
+  path uses.
+
+  *What the window that ran the old harness measured, and what it did not.* The
+  `glm_vision_golden` run of 2026-11-27 (`/home/allenh1/cluster-tests/20261127T181338Z`) compared
+  the device's rows against `gold-stages/` and got cos 0.99843 (rgb8) and 0.99634 (q90_444) with
+  relative L2 0.0565 and 0.0873: inside the cosine bar, past the 0.05 relative bar. The reference
+  directory is what is wrong, and that is measurable without a device. The producer's own tower,
+  run on the CPU at the config's BF16 from the same checkpoint over the same canvas, reproduces
+  `gold/rows.bin` exactly (relative L2 0.000000) and sits 0.0537 / 0.0898 from `gold-stages` —
+  so the device is exactly as far from that directory as the producer itself is. `gold/` is what
+  the kept generator (`glm-vision-goldens.py`, whose docstring names those three files) writes;
+  `gold-stages/` was written at 12:24 by a variant that is not in the tree, and it carries the same
+  canvas hash with different rows. The device's rows have therefore not yet been compared with the
+  producer's rows at all. That comparison, and a served image chat, are what the next window runs,
+  with the bar unchanged.
 
 * **I2. The front end.** Preprocessing comes from `preprocessor_config.json`: the image side,
   merge and temporal patch. The image and video tokens and their start and end tokens are

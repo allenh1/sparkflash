@@ -33,15 +33,17 @@
 //! * a run of `tool` messages merged into one `<|observation|>` turn;
 //! * the generation prompt `<|assistant|><think>`.
 //!
-//! An image part renders as the template's own span opener - `<|begin_of_image|><|image|><|end_of_image|>`
-//! - so the prompt carries one placeholder per part and [crate::glm_vision] expands it to the
-//! tower's rows. A video or audio part is refused by name: the front end has no video processor
-//! (frame extraction at the checkpoint's rate) or audio tower, and a span with no canvas behind it
-//! would answer the request from its text alone. The template's tool-result reordering (matching a
-//! response's id to its call) is not reproduced; tool messages keep the caller's order, which is
-//! the order the protocol returns them in. A tool signature's and a tool call's argument keys
-//! serialize in sorted order (the parsed body's map), where the template writes the caller's
-//! insertion order; the XML carries the same JSON either way.
+//! An image part renders as the template's own span opener
+//! (`<|begin_of_image|><|image|><|end_of_image|>`), so the prompt carries one placeholder per
+//! part and [crate::glm_vision] expands it to the tower's rows. A video or audio part is refused
+//! by name: the front end has no video processor (frame extraction at the checkpoint's rate) or
+//! audio tower, and a span with no canvas behind it would answer the request from its text alone.
+//!
+//! The template's tool-result reordering (matching a response's id to its call) is not
+//! reproduced; tool messages keep the caller's order, which is the order the protocol returns
+//! them in. A tool signature's and a tool call's argument keys serialize in sorted order (the
+//! parsed body's map), where the template writes the caller's insertion order; the XML carries
+//! the same JSON either way.
 
 use std::path::Path;
 
