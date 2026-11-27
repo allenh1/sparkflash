@@ -358,6 +358,9 @@ pub struct Probes {
     pub patches: Option<Deviceptr>,
     /// The stream after block 0: `[tokens][DIM]` BF16.
     pub block0: Option<Deviceptr>,
+    /// The stream after every block: `[LAYERS][tokens][DIM]` BF16, block-major. A reference
+    /// that carries each block's output says where a divergence starts inside the stack.
+    pub blocks: Option<Deviceptr>,
     /// The post-norm, post-downsample rows: `[groups][OUT_HIDDEN]` BF16, before the merger.
     pub vit: Option<Deviceptr>,
     /// The merger's projection: `[groups][OUT_HIDDEN]` BF16, before its norm.
@@ -612,6 +615,13 @@ impl GlmTower {
                         && let Some(dst) = probes.block0
                     {
                         cuda.copy_dtod(&dst, &x, tokens * DIM * 2)?;
+                    }
+                    if let Some(dst) = probes.blocks {
+                        cuda.copy_dtod(
+                            &dst.offset(layer * tokens * DIM * 2),
+                            &x,
+                            tokens * DIM * 2,
+                        )?;
                     }
                 }
                 let post = self.at(&format!("{BASE_PREFIX}post_layernorm.weight"))?;

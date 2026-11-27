@@ -36,7 +36,7 @@
 
 use sparkflash_engine::safetensors::SafeTensorsSource;
 use sparkflash_kernels::cuda_driver::Cuda;
-use sparkflash_kernels::glm_tower::{GlmTower, OUT_HIDDEN};
+use sparkflash_kernels::glm_tower::{GlmTower, LAYERS, OUT_HIDDEN};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -135,6 +135,7 @@ fn run() -> Result<(), String> {
         let vit_stage = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
         let merger_proj = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
         let merger_gelu = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
+        let blocks = cuda.alloc(LAYERS * tokens * 1024 * 2, &mut total)?;
         let mut times = Vec::new();
         for _ in 0..3 {
             cuda.synchronize()?;
@@ -149,6 +150,7 @@ fn run() -> Result<(), String> {
             vit: Some(vit_stage),
             merger_proj: Some(merger_proj),
             merger_gelu: Some(merger_gelu),
+            blocks: Some(blocks),
         };
         tower.encode_probed(&cuda, &canvas, height, width, 10.0, out, &probes)?;
         cuda.synchronize()?;
@@ -176,6 +178,37 @@ fn run() -> Result<(), String> {
             stats(stage, &got);
             report(stage, &got, &want);
         }
+        // The per-block reference, when the directory carries one: a table of 24 lines says
+        // which block the divergence starts at, which the five stages above cannot.
+        if args.gold.join(format!("{name}.block00.bin")).exists() {
+            let all = download(&cuda, blocks, LAYERS * tokens * 1024)?;
+            let mut first_over = None;
+            for layer in 0..LAYERS {
+                let path = args.gold.join(format!("{name}.block{layer:02}.bin"));
+                if !path.exists() {
+                    continue;
+                }
+                let want = bf16s(&read(&path)?);
+                let got = &all[layer * tokens * 1024..(layer + 1) * tokens * 1024];
+                if want.len() != got.len() {
+                    println!(
+                        "  block{layer:02}: {} values, reference {}",
+                        got.len(),
+                        want.len()
+                    );
+                    continue;
+                }
+                let (rel_l2, cos) = report_at(&format!("block{layer:02}"), got, &want);
+                if rel_l2 > 5e-3 && first_over.is_none() {
+                    first_over = Some((layer, rel_l2, cos));
+                }
+            }
+            if let Some((layer, rel_l2, cos)) = first_over {
+                println!(
+                    "  first block past 5e-3: block{layer:02} rel L2 {rel_l2:.6} cos {cos:.8}"
+                );
+            }
+        }
         let got = download(&cuda, out, groups * OUT_HIDDEN)?;
         cuda.free_buffers(&[
             &out,
@@ -184,6 +217,7 @@ fn run() -> Result<(), String> {
             &vit_stage,
             &merger_proj,
             &merger_gelu,
+            &blocks,
         ]);
         let want = bf16s(&read(&args.gold.join(format!("{name}.rows.bin")))?);
         if want.len() != groups * OUT_HIDDEN {
@@ -263,6 +297,12 @@ fn widen(v: u16) -> f64 {
 
 /// One line comparing the device's rows with the reference's, answering the cosine similarity.
 fn report(stage: &str, got: &[u16], want: &[u16]) -> f64 {
+    report_at(stage, got, want).1
+}
+
+/// The same line, returning the relative L2 error beside the cosine: a stage's own distance is
+/// what says where a divergence starts, and the two numbers are not interchangeable.
+fn report_at(stage: &str, got: &[u16], want: &[u16]) -> (f64, f64) {
     let (mut equal, mut max_abs, mut sum_abs) = (0usize, 0f64, 0f64);
     let (mut dot, mut got_sq, mut want_sq, mut diff_sq) = (0f64, 0f64, 0f64, 0f64);
     for (&a, &b) in got.iter().zip(want) {
@@ -278,11 +318,11 @@ fn report(stage: &str, got: &[u16], want: &[u16]) -> f64 {
     }
     let count = got.len() as f64;
     let cos = dot / (got_sq.sqrt() * want_sq.sqrt());
+    let rel_l2 = (diff_sq / want_sq).sqrt();
     println!(
-        "  {stage}: equal {:.4}  max abs {max_abs:.4}  mean abs {:.6}  rel L2 {:.6}  cos {cos:.8}",
+        "  {stage}: equal {:.4}  max abs {max_abs:.4}  mean abs {:.6}  rel L2 {rel_l2:.6}  cos {cos:.8}",
         equal as f64 / count,
         sum_abs / count,
-        (diff_sq / want_sq).sqrt(),
     );
-    cos
+    (rel_l2, cos)
 }
