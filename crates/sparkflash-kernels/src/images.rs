@@ -380,6 +380,7 @@ impl Image {
             ],
             Self::GlmVision => &[
                 "opt_vision_attn",
+                "opt_vision_attn_glm",
                 "opt_vision_gemm",
                 "opt_vision_head_rmsnorm",
                 "opt_vision_layernorm_gelu",
