@@ -86,22 +86,23 @@ impl DeviceLayer<'_> {
         source: Option<&sparkflash_engine::safetensors::SafeTensorsSource>,
         cap: usize,
     ) -> Result<(), String> {
-        // The tower this epoch binds is the one whose patch kernel is a matrix: the driver places
-        // [width, 3 * patch * patch] and runs a ten-tensor block. A plan whose tower stores its
-        // patch kernel any other way (GLM's is the 3-D convolution's [width, 3, 2, 14, 14]) is a
-        // tower this driver cannot place, so no tower is bound and an image is refused by name
-        // ("this epoch does not run the vision tower") rather than bound wrongly.
-        if let Some(patch) = crate::plan::description()
-            .plan()
-            .tensors()
-            .iter()
-            .find(|tensor| tensor.name.ends_with("patch_embed.proj.weight"))
-            && patch.shape.len() != 2
+        // The tower this epoch binds is the one whose patch kernel the checkpoint stores as a
+        // matrix: the driver places [width, 3 * patch * patch] and runs a ten-tensor block. The
+        // authority is the checkpoint's own index, not the plan: the plan flattens a 3-D
+        // convolution's kernel to two dimensions, so a plan-level check sees a matrix where the
+        // checkpoint stores [width, 3, 2, 14, 14] (GLM's). Such a tower is one this driver cannot
+        // place, so no tower is bound and every image is refused by name ("this epoch does not run
+        // the vision tower") rather than bound behind the wrong layout.
+        if self.tp_rank == tower_rank()
+            && let Some(source) = source
+            && let Ok(spec) =
+                sparkflash_weights::weights::WeightSource::spec(source, "vision.patch_embed.proj.weight")
+            && spec.shape.len() != 2
         {
             eprintln!(
-                "vision: the plan's tower stores its patch kernel as {:?}; this epoch binds no \
+                "vision: the checkpoint stores its patch kernel as {:?}; this epoch binds no \
                  tower and refuses every image by name",
-                patch.shape
+                spec.shape
             );
             return Ok(());
         }
