@@ -81,6 +81,8 @@ pub struct Dfly2Target {
     pub o_groups: usize,
     /// The output path's low rank a group.
     pub o_lora_rank: usize,
+    /// The residual stream's hyper-connection multiplicity the draft layers share.
+    pub hc_mult: usize,
     /// The near window the target attends.
     pub sliding_window: usize,
     /// Compressed positions the target's indexer selects.
@@ -115,6 +117,7 @@ impl Dfly2Target {
             q_lora_rank: text.q_lora_rank,
             o_groups: text.o_groups,
             o_lora_rank: text.o_lora_rank,
+            hc_mult: text.hc_mult,
             sliding_window: text.sliding_window,
             index_topk: text.index_topk,
             kv_source_layers: text.kv_source_layer_ids,
@@ -152,6 +155,9 @@ impl Dfly2Target {
                 "index_topk {} and sliding_window {} must both be set",
                 self.index_topk, self.sliding_window
             ));
+        }
+        if self.hc_mult == 0 {
+            return invalid("hc_mult 0 leaves the residual stream no copies".to_owned());
         }
         Ok(())
     }
@@ -262,6 +268,8 @@ pub struct Dfly2Config {
     pub rms_norm_eps: f64,
     /// The released SwiGLU clamp limit.
     pub swiglu_limit: f64,
+    /// The residual stream's hyper-connection multiplicity (4 in the released target).
+    pub hc_mult: usize,
     /// The target's near window the drafter reads beside the selected positions.
     pub sliding_window: usize,
     /// The target layers whose cached KV the draft layers read, in draft-layer order.
@@ -321,6 +329,7 @@ struct TextSection {
     moe_intermediate_size: usize,
     rms_norm_eps: f64,
     swiglu_limit: f64,
+    hc_mult: usize,
     sliding_window: usize,
     index_topk: usize,
     compress_rope_theta: f64,
@@ -495,6 +504,7 @@ impl Dfly2Config {
             moe_intermediate_size: text.moe_intermediate_size,
             rms_norm_eps: text.rms_norm_eps,
             swiglu_limit: text.swiglu_limit,
+            hc_mult: text.hc_mult,
             sliding_window: text.sliding_window,
             target_kv_layers: section.target_kv_layers,
             target_index_layers: section.target_index_layers,
@@ -562,6 +572,9 @@ impl Dfly2Config {
                 "{} block slots hold fewer than the block's {} rows",
                 self.max_block_slots, self.block_size
             ));
+        }
+        if self.hc_mult == 0 {
+            return invalid("hc_mult 0 leaves the residual stream no copies".to_owned());
         }
         if self.hidden_correction == 0 || self.moe_intermediate_size == 0 {
             return invalid("a correction or expert width is zero".to_owned());
@@ -696,6 +709,12 @@ impl Dfly2Config {
                 target.o_lora_rank
             ));
         }
+        if self.hc_mult != target.hc_mult {
+            return invalid(format!(
+                "drafter hc_mult {} is not the target's {}",
+                self.hc_mult, target.hc_mult
+            ));
+        }
         if self.index_topk != target.index_topk || self.sliding_window != target.sliding_window {
             return invalid(format!(
                 "drafter reads top-{} and {} window rows, the target selects top-{} and {}",
@@ -775,7 +794,8 @@ mod tests {
             "vocab_size": 129280, "hidden_size": 5120, "moe_intermediate_size": 2304,
             "num_hidden_layers": 40, "num_attention_heads": 64, "head_dim": 512,
             "q_lora_rank": 1280, "o_lora_rank": 1024, "o_groups": 8,
-            "rms_norm_eps": 1e-20, "swiglu_limit": 10.0, "sliding_window": 128,
+            "rms_norm_eps": 1e-20, "swiglu_limit": 10.0, "hc_mult": 4,
+            "sliding_window": 128,
             "compress_rope_theta": 160000,
             "compress_ratios": [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
                                 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -812,6 +832,7 @@ mod tests {
         assert_eq!(config.o_width(), 8 * 1024);
         assert_eq!(config.correction_width(), 10_240);
         assert_eq!(config.expert_block, 32);
+        assert_eq!(config.hc_mult, 4);
         assert_eq!(config.mask_token_id, 128_799);
         assert!((config.rope.theta - 160_000.0).abs() < f64::EPSILON);
     }
