@@ -1162,6 +1162,21 @@ capture has not yet been run with it, so A.3 remains owed.
   `opt_vision_patchify_glm`, the position on `opt_vision_rope` and the norm on
   `opt_vision_rmsnorm_eps`.
 
+  **The twin rows are a loader family, not a catalogue identity (2026-11-27).** The two red
+  tests were not about canonical ordering after all: the catalogue's shape rules are *generated*
+  from `kernels/instances.toml`, and the twins kept their rows' `catalogue` keys, so generating
+  the released family's rules picked up GLM's numbers — `hidden_in` grew to include 4,096, 288
+  experts and top-k 8, and the released bodies then "accepted" a plan they cannot serve, winning
+  over GLM's own entries on order. `sparkflash-ops/build.rs` now skips a twin build
+  (`cubin` ending `_glm_sm121`) when it generates the rules: the twin rows still validate, still
+  build, and are still what the loader picks at 4,096, but they no longer widen another family's
+  claimed shapes. `the_phase_is_a_property_of_the_symbol` and `the_router_resolves_each_arm` pass.
+
+  The suite is back to its **three known reds and no others**: `a_layer_norm_at_an_unimplemented_width_is_refused_not_fallen_back_to_rms`,
+  `a_scan_resolves_only_the_implemented_head_template` and
+  `norm_rope_activation_and_quantize_resolve_their_own_parts`, all failing at `fe86e65b` /
+  `58898436` / `c0793f36` before this milestone's serving work and unrelated to GLM.
+
   **The card's identity, fixed; and two red tests that are mine to own (2026-11-27).** The card
   answered as `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint. A family served by
   the base is selected by its checkpoint, and that path clears `--model`, so nothing named the

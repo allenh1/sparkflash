@@ -156,6 +156,17 @@ fn generate() -> String {
         let table = row
             .as_table()
             .unwrap_or_else(|| panic!("sparkflash-ops: an instance is not a table"));
+        // A twin build (another model's width) is a *loader-level* family, not a catalogue
+        // identity: its rows keep their keys so the checker sees one shape per entry, but letting
+        // them into the generated rules would widen the released family's shapes to a model it
+        // does not serve — which made a 4,096-wide plan resolve the 5,120 build's bodies.
+        if table
+            .get("cubin")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|cubin| cubin.ends_with("_glm_sm121"))
+        {
+            continue;
+        }
         let positive = |key: &str| -> Option<u64> {
             table
                 .get(key)

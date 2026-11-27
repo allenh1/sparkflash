@@ -5584,13 +5584,11 @@ mod tests {
         // over four ranks, i.e. 129,280 rows. The generated rule is that exact pair, not the old
         // hidden_equals(5120).vocab_multiple(128), which accepted widths and vocabularies no head
         // body was compiled for.
-        // The GLM twin adds a 4,096-wide head over 38,720 entries a rank (154,880 rows); the
-        // rule is generated from the instances, so it lists every build there is.
+        // The released builds: 32,320 entries a rank over four ranks, and the 8,192-entry
+        // second shape. GLM's 4,096-wide head is a twin the loader family picks, not a shape this
+        // catalogue rule claims (build.rs skips twin builds on purpose).
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.hidden_in, &[4096, 5120]);
-        assert_eq!(
-            CATALOGUE_DEEPSEEK_HEAD.vocab_in,
-            &[32_768, 129_280, 154_880]
-        );
+        assert_eq!(CATALOGUE_DEEPSEEK_HEAD.vocab_in, &[32_768, 129_280]);
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.vocab_multiple, 1);
 
         let served = crate::PartGeometry {
