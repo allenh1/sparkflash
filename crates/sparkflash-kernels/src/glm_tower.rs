@@ -146,6 +146,8 @@ struct Kernels {
     swiglu_merger: Kernel,
     layernorm_gelu: Kernel,
     merge: Kernel,
+    /// The 4,096-wide span-row copy, from its own image.
+    span_rows: Kernel,
 }
 
 /// The tower's weights in one arena, with the kernels that read them.
@@ -173,7 +175,12 @@ impl GlmTower {
     /// # Errors
     /// A missing tensor, a stored shape or dtype that is not the one its body reads, or the
     /// driver's failure.
-    pub fn load(cuda: &Cuda, cubin: &[u8], source: &dyn WeightSource) -> Result<Self, String> {
+    pub fn load(
+        cuda: &Cuda,
+        cubin: &[u8],
+        span_rows_cubin: &[u8],
+        source: &dyn WeightSource,
+    ) -> Result<Self, String> {
         let tensors = tower_tensors();
         // The patch weight's rows are a token's features, and the GEMM that reads it walks K in
         // whole 32-value steps, so the rows are stored at the padded pitch (1,176 -> 1,184).
@@ -258,6 +265,13 @@ impl GlmTower {
             swiglu_merger: kernel("opt_vision_swiglu_merger")?,
             layernorm_gelu: kernel("opt_vision_layernorm_gelu")?,
             merge: kernel("opt_vision_merge_2x2")?,
+            // The span-row copy is the 4,096-wide instance, which lives in its own image.
+            span_rows: {
+                let (module, kernel) =
+                    cuda.load_named(span_rows_cubin, "opt_vision_span_rows_4096_sm121")?;
+                modules.push(module);
+                kernel
+            },
         };
         Ok(Self {
             _modules: modules,
@@ -266,6 +280,30 @@ impl GlmTower {
             arena_bytes: total,
             kernels,
         })
+    }
+
+    /// Copies `count` of the chunk's span rows: `table` pairs (chunk offset, source row), and the
+    /// rows are `OUT_HIDDEN` wide, so the body is the 4,096-wide span-row instance — its own cubin,
+    /// because one cubin may hold one instance of an entry and the released tower's rows are wider.
+    ///
+    /// # Errors
+    /// The driver's failure.
+    pub fn copy_rows(
+        &self,
+        cuda: &Cuda,
+        table: Deviceptr,
+        slot: Deviceptr,
+        count: usize,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        cuda.launch(
+            self.kernels.span_rows,
+            (count as u32, 1, 1),
+            (256, 1, 1),
+            &[table.0, slot.0],
+        )
     }
 
     /// One tensor's device address.

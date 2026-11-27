@@ -89,6 +89,10 @@ impl Tower {
     }
 
     /// Copies the chunk's span rows into `slot`.
+    ///
+    /// A GLM span's rows are the tower's own patch rows and nothing else — its delimiters are the
+    /// language model's embeddings — so the table holds only image rows and the copy is the whole
+    /// of the splice.
     fn copy_rows(
         &self,
         cuda: &Cuda,
@@ -98,9 +102,16 @@ impl Tower {
     ) -> Result<(), String> {
         match self {
             Self::Deepseek(tower) => tower.copy_rows(cuda, table, slot, count),
-            // GLM splices no delimiter rows, so its gather slot keeps the chunk's own embeddings
-            // and there is nothing to copy over them.
-            Self::Glm(_) => Ok(()),
+            Self::Glm(tower) => tower.copy_rows(cuda, table, slot, count),
+        }
+    }
+
+    /// How wide one spliced row is: the released tower's aligner writes 5,120 values, GLM's merger
+    /// 4,096, so a slot's rows are the tower's to size.
+    fn row_width(&self) -> usize {
+        match self {
+            Self::Deepseek(_) => ROW,
+            Self::Glm(_) => sparkflash_kernels::glm_tower::OUT_HIDDEN,
         }
     }
 
@@ -205,7 +216,16 @@ impl DeviceLayer<'_> {
                 let cell =
                     sparkflash_kernels::glm_tower::PATCH * sparkflash_kernels::glm_tower::MERGE;
                 (
-                    Tower::Glm(GlmTower::load(cuda, &cubin, source)?),
+                    Tower::Glm(GlmTower::load(
+                        cuda,
+                        &cubin,
+                        &cached_cubin(&dir.join("opt_vision_span_rows_4096_sm121.cubin"))
+                            .map_err(|error| {
+                                format!("vision: the 4,096-wide span-row copy: {error}")
+                            })?
+                            .0,
+                        source,
+                    )?),
                     2 * cell,
                     2 * cell,
                 )
@@ -219,7 +239,7 @@ impl DeviceLayer<'_> {
             };
             let canvas = vec![sparkflash_vision::prep::PAD; height * width * 3];
             let mut total = 0usize;
-            let out = cuda.alloc(SLOT_ROWS * ROW * 2, &mut total)?;
+            let out = cuda.alloc(SLOT_ROWS * tower.row_width() * 2, &mut total)?;
             let warmed = tower.encode(cuda, &canvas, height, width, 10.0, out);
             cuda.synchronize()?;
             cuda.free_buffers(&[&out]);
@@ -321,7 +341,8 @@ impl DeviceLayer<'_> {
                                 Some(slot) => slot,
                                 None => {
                                     let mut total = 0usize;
-                                    let slot = cuda.alloc(SLOT_ROWS * ROW * 2, &mut total)?;
+                                    let slot =
+                                        cuda.alloc(SLOT_ROWS * tower.row_width() * 2, &mut total)?;
                                     vision.slots.push(slot);
                                     slot
                                 }
@@ -360,7 +381,7 @@ impl DeviceLayer<'_> {
                         SpanRow::Start => tower.delimiter(Delimiter::Start)?.0,
                         SpanRow::NewLine => tower.delimiter(Delimiter::NewLine)?.0,
                         SpanRow::End => tower.delimiter(Delimiter::End)?.0,
-                        SpanRow::Image(i) => slot.0 + (i * ROW * 2) as u64,
+                        SpanRow::Image(i) => slot.0 + (i * tower.row_width() * 2) as u64,
                     };
                     table.extend([(pos - p) as u64, row]);
                 }

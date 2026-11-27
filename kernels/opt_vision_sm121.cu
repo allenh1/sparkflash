@@ -47,7 +47,8 @@
 //   outputs.
 // opt_vision_unfold: the aligner's 3 x 3 unfold of the ViT rows, [rows][9216] with feature
 //   c * 9 + ky * 3 + kx, zero past the patch grid's right and bottom edges. One thread per element.
-// opt_vision_span_rows: copies 5120-value bf16 rows into the gather slot: pair i of the table is
+// opt_vision_span_rows: copies one bf16 row, as wide as the instance's aligner, into the gather
+// slot (the released tower's 5,120, the 4,096 proof instance's own): pair i of the table is
 //   (destination row, source address). Grid count, 256 threads.
 // opt_vision_route: the image tokens' expert choice. The reference's gate picks an image-span
 //   token's experts with bias_vl instead of bias (model.py Gate); the router kernels have already
