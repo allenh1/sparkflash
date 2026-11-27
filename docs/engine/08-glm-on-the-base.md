@@ -1276,7 +1276,27 @@ capture has not yet been run with it, so A.3 remains owed.
 
   What is still missing for I1's driver is the rest of the path: the **encode** (patchify, the
   blocks with q/k norm and clamped SwiGLU, the 2 x 2 merge and the merger), the wiring that hands
-  the plan's shapes to this placement, and the splice into the language model's rows. The bind
+  the plan's shapes to this placement, and the splice into the language model's rows.
+
+  **The entries the encode calls, read from the sources (2026-11-27, `59daa2e2`).** Four of them are
+  GLM's own and already compiled into `glm_vision_sm121`; the rest are the shared bodies the tower
+  also runs. Each takes its shape from the instance defines, so a driver needs no family table:
+
+  | entry | signature (after the leading pointers) | what it computes |
+  |---|---|---|
+  | `opt_vision_patchify_glm` | `(canvas u8, out bf16, height, width, cells_w, patches)` | one token a `2·14·14` cell: CLIP normalise, `OV_TF` temporal slots from the one canvas (a still image fills both), block-major token order |
+  | `opt_vision_gemm` | shared | the qkv, mlp and projection matrices |
+  | `opt_vision_head_rmsnorm` | `(x bf16, weight bf16, out bf16, m, eps)` | per-head RMSNorm over a 64-wide head, one warp a head, `weight * x * rsqrt(mean + eps)` rounded once |
+  | `opt_vision_rope` | `(qkv bf16, m, n_w)` | the half-split rotation over `(h, w)`, applied after the q/k norm |
+  | `opt_vision_attn` | shared | bidirectional attention over the 16 heads of 64 |
+  | `opt_vision_swiglu_clamped` | `(g bf16, out bf16, m, limit)` | `silu(min(gate, limit)) * clamp(up, ±limit)`, the reference's clamps |
+  | `opt_vision_rmsnorm_eps` | shared | the block norms at the description's epsilon |
+  | `opt_vision_merge_2x2` | `(x bf16, out bf16, groups)` | the 2 x 2 spatial merge, `[groups][4·hidden]`, feature `(c, ky, kx) = c·4 + ky·2 + kx` |
+
+  The order those calls go in is the reference's ViT, which is the next session's job to write:
+  patch embed, then each block's norm, qkv, q/k norm, rotary, attention, output projection, norm,
+  gate/up, clamped SwiGLU, down projection and residual, then the final norm, the merge and the
+  merger. Nothing in that list is a new kernel. The bind
   that refuses images by name stands until that lands, and the refusal is by name, not a crash.
 
   **The twin rows are a loader family, not a catalogue identity (2026-11-27).** The two red
