@@ -1338,6 +1338,14 @@ capture has not yet been run with it, so A.3 remains owed.
   compiled into its flow, so a GLM encode is a driver that *calls* these entries, not a variant of
   that function. The entries themselves are shared, which is the part S3's rename is about.
 
+  **The q/k norm can address a fused qkv row (2026-11-27).** `opt_vision_head_rmsnorm` assumed a
+  head sits at `row * 64`, which is true of a contiguous tensor and false of the tower's: q and k
+  are 1,024-wide stretches of a 3,072-wide fused qkv row, so a head sits at
+  `token * 3,072 + head * 64`. It now takes the row's stride and its head count, so the driver
+  launches it twice — once at the q third, once at the k third, both with the qkv's stride — and
+  the rotary embedding still reads the fused row it expects. A contiguous caller passes its own
+  width and one head a row, which is the old behaviour.
+
   **The patch row is padded to the GEMM's K step (2026-11-27).** 3 x 2 x 14 x 14 = 1,176 features a
   token, and 1,176 is not a multiple of 32: the shared `opt_vision_gemm` walks K in whole
   32-value steps and the tower's own guard refuses a width that is not one. So

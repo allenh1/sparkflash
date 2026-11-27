@@ -487,14 +487,22 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_merge_2x2(
 #define OV_HEADS SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HEADS
 #define OV_QK_DIM (SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN / OV_HEADS)
 static_assert(OV_QK_DIM == 64u, "a lane holds two values of a 64-wide head");
+// `row_stride` and `heads` are the layout the heads live in: the tower's q and k are 1,024-wide
+// stretches of a 3,072-wide fused qkv row, so a head is not at row * 64 but at
+// (token * 3,072) + (head * 64). Both arguments carry that: a contiguous tensor passes its own
+// width and one head a row, and the caller offsets `x`/`out` to the q or the k third.
 extern "C" __global__ void __launch_bounds__(256) opt_vision_head_rmsnorm(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
-    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps,
+    const uint32_t row_stride, const uint32_t heads) {
     OPT_PDL_ENTRY();
     const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
     const uint32_t lane = threadIdx.x & 31u;
-    if (row >= m) return;
-    const uint64_t at = (uint64_t)row * OV_QK_DIM + 2u * lane;
+    if (row >= m || heads == 0u) return;
+    const uint32_t token = row / heads;
+    const uint32_t head = row - token * heads;
+    const uint64_t at =
+        (uint64_t)token * row_stride + (uint64_t)head * OV_QK_DIM + 2u * lane;
     const float2 f = __bfloat1622float2(
         *reinterpret_cast<const __nv_bfloat162 *>(x + at));
     float squares = __fadd_rn(__fmul_rn(f.x, f.x), __fmul_rn(f.y, f.y));
