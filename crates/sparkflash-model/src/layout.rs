@@ -2274,7 +2274,10 @@ impl Layout {
                     .map(|expression| evaluate(expression, &vars))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|detail| {
-                        LayoutError::refused(&self.id, format!("tensor {name:?} sections: {detail}"))
+                        LayoutError::refused(
+                            &self.id,
+                            format!("tensor {name:?} sections: {detail}"),
+                        )
                     })?;
                 if sections.iter().sum::<usize>() != shape.first().copied().unwrap_or(0) {
                     return Err(LayoutError::refused(
@@ -3725,7 +3728,9 @@ sections = ["hidden", "hidden", "vocab"]
             &source.replace(r#""hidden", "hidden", "vocab""#, r#""hidden", "vocab""#),
         )
         .expect("a layout");
-        let error = short.tensors(&architecture).expect_err("runs short of the stack");
+        let error = short
+            .tensors(&architecture)
+            .expect_err("runs short of the stack");
         assert!(error.to_string().contains("do not add up"), "{error}");
         for (from, to) in [
             (r#""hidden", "hidden", "vocab""#, r#""2 * hidden + vocab""#),

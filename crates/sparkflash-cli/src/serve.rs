@@ -117,8 +117,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sparkflash_serve::host::StopBuffer;
-use sparkflash_serve::logprobs::{LogprobDecoder, collapse_entries, token_logprob};
 pub(crate) use sparkflash_serve::logprobs::log_softmax;
+use sparkflash_serve::logprobs::{LogprobDecoder, collapse_entries, token_logprob};
 #[cfg(test)]
 pub(crate) use sparkflash_serve::logprobs::{competition_rank, top_k_indices};
 use std::time::{Duration, Instant};
