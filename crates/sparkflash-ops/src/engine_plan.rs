@@ -229,7 +229,9 @@ pub struct PlanTensor {
     pub part: Part,
     /// The decoder block that claims it, when it belongs to one.
     pub block: Option<usize>,
-    /// The layout's rank split.
+    /// The layout's rank split, or empty for a tensor no claim names (a weight's scale planes
+    /// the layout does not state): the plan states no split for it, so its loader keeps the
+    /// rule of its name.
     pub split: String,
     /// Whether this rank binds it on the device (`resident`) or a host seam reads it.
     pub placement: String,
@@ -962,10 +964,13 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
         };
         let (part, block, split, sections) = claims.get(&spec.name).map_or_else(
             || {
+                // No claim names it, so no layout states its split: "whole" here would read as
+                // a stated split and override the name's rule (an FP8 scale grid cut with its
+                // weight would be planned whole).
                 (
                     global.unwrap_or(Part::Collective),
                     None,
-                    "whole".to_owned(),
+                    String::new(),
                     Vec::new(),
                 )
             },

@@ -2126,3 +2126,28 @@ fn the_inkling_target_opens_on_the_base_value_table() {
         unplanned
     );
 }
+
+#[test]
+fn an_unstated_scale_plane_carries_no_split() {
+    // GLM's layout states its FP8 weights and not their 128-block scale planes. A plane no claim
+    // names states no split, so the resident stage keeps its name's rule (cut with its weight);
+    // "whole" here read as a stated split and planned GLM's expert scales whole at TP4.
+    let glm = EnginePlan::from_json(GLM, Target::Sm121, 4, 1).expect("GLM TP4");
+    let split = |name: &str| {
+        glm.tensors()
+            .iter()
+            .find(|tensor| tensor.base_name() == name)
+            .unwrap_or_else(|| panic!("the GLM plan holds {name}"))
+            .split
+            .clone()
+    };
+    for (weight, stated) in [
+        ("layers.10.ffn.experts.0.w1", "expert_rows"),
+        ("layers.10.ffn.experts.0.w2", "expert_columns"),
+        ("layers.10.ffn.shared_experts.w1", "rows"),
+        ("layers.10.ffn.shared_experts.w2", "columns"),
+    ] {
+        assert_eq!(split(&format!("{weight}.weight")), stated, "{weight}");
+        assert_eq!(split(&format!("{weight}.scale")), "", "{weight}'s scale plane");
+    }
+}
