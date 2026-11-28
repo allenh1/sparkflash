@@ -6350,6 +6350,10 @@ impl DeviceLayer<'_> {
         let id_base = self.device_exchange().map_or(0, |(_, rank)| rank * vocab);
         // The head's noise arguments, the screen's too (tp4_tail.rs HeadNoise).
         let noise = [inv_t, seed, index0 as u64, id_base as u64, params];
+        // A capped head (`logit_softcap`, Inkling's) scores every id: its logits are capped and
+        // cut at the unpadded vocabulary in place, and the chunk maxima are the capped ones (the
+        // screen's bound is the raw logits', so it never runs under a cap).
+        let capped = self.stated.as_ref().and_then(|stated| stated.head_cap);
         // One launch: HEAD_ROWS rows a block, the row groups' blocks of a chunk reading its weight
         // rows from L2 after the first.
         let full_head = || {
@@ -6364,7 +6368,7 @@ impl DeviceLayer<'_> {
                     b.lm_block_arg,
                     vocab as u64,
                     n as u64,
-                    if any_truncated || any_constrained || any_scored {
+                    if any_truncated || any_constrained || any_scored || capped.is_some() {
                         b.logits
                     } else {
                         0
@@ -6375,7 +6379,33 @@ impl DeviceLayer<'_> {
                     noise[3],
                     noise[4],
                 ],
-            )
+            )?;
+            if let Some((kernel, cap)) = capped {
+                use sparkflash_ops::roles::Launcher as _;
+                let values = crate::plan::description().values();
+                let scored = match values.unpadded_vocab {
+                    0 => vocab * self.device_exchange().map_or(1, |(world, _)| world),
+                    unpadded => unpadded,
+                };
+                RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None)
+                    .call(
+                        kernel,
+                        sparkflash_ops::calls::logit_softcap_scores(
+                            (b.logits, b.lm_block_max, b.lm_block_arg),
+                            (n, vocab, crate::tp4_tail::CHUNK as usize),
+                            (scored, cap),
+                            sparkflash_ops::calls::HeadNoise {
+                                inv_t: noise[0],
+                                seed: noise[1],
+                                position: noise[2],
+                                id_base: noise[3],
+                                row_params: noise[4],
+                            },
+                        ),
+                    )
+                    .map_err(|error| format!("rows head: {error}"))?;
+            }
+            Ok::<(), String>(())
         };
         // A step with no constrained or truncated row wants only each row's best score (the
         // logit, or for a temperature-sampled row the logit through its noise), so the screen
@@ -6385,7 +6415,7 @@ impl DeviceLayer<'_> {
         match tail
             .head_screen
             .as_ref()
-            .filter(|_| !any_truncated && !any_constrained && !any_scored)
+            .filter(|_| !any_truncated && !any_constrained && !any_scored && capped.is_none())
         {
             Some(screen) => {
                 let maxima = (b.lm_block_max, b.lm_block_arg);

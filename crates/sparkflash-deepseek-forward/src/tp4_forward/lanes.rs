@@ -116,7 +116,17 @@ struct Offsets {
     /// `None` at every other block, and `None` inside the array for regions a mode or shared
     /// indexer does not carry (E4M3 scales in f32 mode; indexer caches on shared-indexer layers).
     absorbed: Vec<Option<[Option<usize>; ABSORBED_REGIONS]>>,
+    /// Per layer, a relative-attention block's regions ([RELATIVE_REGIONS]): its BF16 key and
+    /// value caches, position-addressed, then its four convolution histories (the keys', the
+    /// values' and the two sublayer outputs'), touched whole; `None` at every other block. The
+    /// histories ride the recurrent regions after the PLE layers': the checkpoint and a rewind
+    /// keep them.
+    relative: Vec<Option<[usize; RELATIVE_REGIONS]>>,
 }
+
+/// A relative-attention block's lane regions: the key and value caches, then the key, value,
+/// attention-output and FFN-output convolution histories.
+pub(super) const RELATIVE_REGIONS: usize = 6;
 
 /// A stated absorbed MLA block's lane regions, in the bodies' order: the latent cache and its
 /// block scales ([sparkflash_ops::roles::AbsorbedMla]), then the pooled indexer's keys, gates and
@@ -138,6 +148,7 @@ pub(super) struct LanePointers {
     pub(super) recurrent: Vec<Option<(u64, u64)>>,
     pub(super) ple: Vec<Option<u64>>,
     pub(super) absorbed: Vec<Option<[u64; ABSORBED_REGIONS]>>,
+    pub(super) relative: Vec<Option<[u64; RELATIVE_REGIONS]>>,
 }
 
 /// The host counters of a lane's device state, swapped in and out with its pointers.
@@ -229,12 +240,18 @@ impl Lanes<'_> {
                 .iter()
                 .map(|part| part.map(|regions| regions.map(|offset| offset.map_or(0, at))))
                 .collect(),
+            relative: o
+                .relative
+                .iter()
+                .map(|part| part.map(|regions| regions.map(at)))
+                .collect(),
         }
     }
 
     /// Lane `lane`'s recurrent regions in the checkpoint's order: each recurrent block's conv
     /// history and state, in block order, then each PLE layer's convolution history
-    /// ([super::rows::recurrent_sizes]).
+    /// ([super::rows::recurrent_sizes]), then each relative block's four convolution histories
+    /// ([super::stated_block::relative_history_sizes]).
     fn recurrent_live(&self, lane: usize) -> Vec<Deviceptr> {
         let pointers = self.pointers(lane);
         pointers
@@ -243,6 +260,14 @@ impl Lanes<'_> {
             .flatten()
             .flat_map(|(history, state)| [Deviceptr(history), Deviceptr(state)])
             .chain(pointers.ple.into_iter().flatten().map(Deviceptr))
+            .chain(
+                pointers
+                    .relative
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|regions| regions[2..].to_vec())
+                    .map(Deviceptr),
+            )
             .collect()
     }
 
@@ -536,6 +561,32 @@ impl<'a> DeviceLayer<'a> {
                     .ok_or_else(|| format!("lanes: PLE layer {layer} of {layers} layers"))?;
                 *slot = Some(layout.state(recurrent_sizes[2 * blocks.len() + place]));
             }
+        }
+        // A relative-attention block's BF16 key and value caches, one row of the rank's key/value
+        // heads a position, backed as far as the lane's positions reach (a windowed layer's too:
+        // its slide is a speed lever, doc 09 S), then its convolution histories after the PLE
+        // layers' in the checkpoint's order.
+        let mut relative = vec![None; layers];
+        if let Some((rank, _)) = super::stated_block::relative_rank()? {
+            let row_bytes = rank.kv_width() * 2;
+            let histories = super::stated_block::relative_history_sizes()?;
+            let relative_layers = &crate::plan::description().values().relative_layers;
+            for (place, &layer) in relative_layers.iter().enumerate() {
+                let slot = relative
+                    .get_mut(layer)
+                    .ok_or_else(|| format!("lanes: relative block {layer} of {layers} layers"))?;
+                let bytes = self.max_positions * row_bytes;
+                let mut regions = [0usize; RELATIVE_REGIONS];
+                regions[0] = layout.part(bytes, row_bytes, 0);
+                regions[1] = layout.part(bytes, row_bytes, 0);
+                for (at, &size) in histories[4 * place..4 * place + 4].iter().enumerate() {
+                    regions[2 + at] = layout.state(size);
+                }
+                *slot = Some(regions);
+            }
+            recurrent_sizes.extend(histories);
+        }
+        if !recurrent_sizes.is_empty() {
             checkpoint = Some(layout.state(Checkpoint::arena_bytes(&recurrent_sizes)));
         }
         let shape = layout.finish(granularity, ROW_QUANTUM);
@@ -553,6 +604,7 @@ impl<'a> DeviceLayer<'a> {
             recurrent,
             ple,
             absorbed,
+            relative,
         };
 
         // The single sequence's state goes before the lanes take memory.

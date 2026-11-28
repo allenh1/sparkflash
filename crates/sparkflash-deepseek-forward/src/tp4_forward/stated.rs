@@ -106,6 +106,8 @@ impl LowRankMix {
 enum SublayerMix {
     Manifold(Mix),
     LowRank(LowRankMix),
+    /// The block residual's entry (doc 09 R, Inkling's).
+    Block(super::stated_block::BlockEntry),
 }
 
 /// The residual a stated stack's blocks are joined by (doc 09 H).
@@ -122,6 +124,10 @@ pub(super) enum StatedResidual {
         mixer: LowRankMixer,
         head: LowRankMix,
     },
+    /// The block-attention residual (`block_residual`, doc 09 R): each sublayer reads its mix
+    /// over the block summaries and the partial stream, and the head its own entry under the
+    /// final norm ([super::stated_block]).
+    Block(super::stated_block::BlockStack),
 }
 
 impl StatedResidual {
@@ -134,6 +140,10 @@ impl StatedResidual {
             Self::Manifold(mixer) => Ok(mixer),
             Self::LowRank { .. } => Err(format!(
                 "{what}: the stack's residual is the low-rank gated one, and this path folds \
+                 through the manifold mix"
+            )),
+            Self::Block(_) => Err(format!(
+                "{what}: the stack's residual is the block-attention one, and this path folds \
                  through the manifold mix"
             )),
         }
@@ -214,6 +224,7 @@ enum MixerTensors {
     Gdn(GdnTensors),
     Gqa(GqaTensors),
     Absorbed(AbsorbedTensors),
+    Relative(super::stated_block::RelativeTensors),
 }
 
 /// One gated MLP: gate, up and down.
@@ -257,6 +268,13 @@ pub(super) enum StatedRoute {
         /// stage's 128-tile FP8 run (2/1/1/1 tiles of 640 rows at TP 4) is not the language
         /// layers' NVFP4 share.
         inter: usize,
+    },
+    /// The noaux choice over the selection bias, each expert in its release's scaled form
+    /// (NVFP4 under the outer factor, or MXFP8 on 32-column rows) on the scaled bodies, its
+    /// interleaved gate/up read as stored (Inkling's, doc 09 M).
+    Scaled {
+        bias: Deviceptr,
+        layer: sparkflash_ops::roles::ScaledLayer,
     },
 }
 
@@ -398,6 +416,11 @@ pub(super) struct StatedDevice {
     pub(super) e4m3_latent: bool,
     /// The PLE branch's device half, on a stack whose layout names PLE layers.
     pub(super) ple: Option<StatedPle>,
+    /// The scaled experts' bodies, opened when a layer routes in a scaled form.
+    pub(super) scaled: Option<sparkflash_ops::roles::ScaledExperts>,
+    /// The logits' softcap (`logit_softcap`) and its epilogue, which also masks the padded ids
+    /// past the unpadded vocabulary: the head then always scores every id.
+    pub(super) head_cap: Option<(Bound, f32)>,
     allocations: Vec<Deviceptr>,
 }
 
@@ -561,14 +584,14 @@ fn sublayer_norm(sub: &str) -> String {
 }
 
 /// A layer's claimed tensor name by its tail, refused by name when the block claims none.
-fn claim(layer: usize, tail: &str) -> Result<&'static str, String> {
+pub(super) fn claim(layer: usize, tail: &str) -> Result<&'static str, String> {
     crate::plan::layer_claim_if(layer, tail)
         .ok_or_else(|| format!("stated: layer {layer} claims no tensor ending .{tail}"))
 }
 
 /// A global tensor's plan name (the head's `hc_head_*`), refused by name when the plan claims
 /// none.
-fn named(name: &str) -> Result<&'static str, String> {
+pub(super) fn named(name: &str) -> Result<&'static str, String> {
     crate::plan::description()
         .named_tensor(name)
         .map_err(|error| format!("stated: {error}"))
@@ -920,6 +943,9 @@ impl DeviceLayer<'_> {
         // f32 stream (the description refuses it beside the manifold fold or stream). The plain
         // residual is its one-stream case: each sublayer reads the stream through its own norm.
         let low_rank = wiring.low_rank_mixer();
+        // The block-attention residual (Inkling's) keeps its own f32 stream and folds through
+        // its own entry; its attach refuses what it does not run ([Self::attach_block_stack]).
+        let block_stack = values.block_residual.is_some();
         if low_rank && !wiring.zero_centred {
             return Err(
                 "stated: the low-rank mixer norms with zero-centred gains (`1 + w`), and this \
@@ -941,7 +967,7 @@ impl DeviceLayer<'_> {
                 "the stream holds BF16 values (bf16_stream)",
             ),
         ] {
-            if !on {
+            if !on && !block_stack {
                 return Err(format!(
                     "stated: the device walk runs a stack where {what}, and this layout states otherwise"
                 ));
@@ -1006,7 +1032,7 @@ impl DeviceLayer<'_> {
         let world = self.routed_geometry.world;
         let dim = self.dim;
         let hc = values.hc_mult;
-        let manifold = if low_rank {
+        let manifold = if low_rank || block_stack {
             None
         } else {
             Some(ManifoldMixer::open(
@@ -1090,6 +1116,9 @@ impl DeviceLayer<'_> {
         let mut allocations = Vec::new();
         let residual = match manifold {
             Some(mixer) => StatedResidual::Manifold(mixer),
+            None if block_stack => {
+                StatedResidual::Block(self.attach_block_stack(arena, &mut allocations)?)
+            }
             None => {
                 let head =
                     self.stated_low_rank(arena, (None, "hc_head"), (hc, dim), &mut allocations)?;
@@ -1195,14 +1224,27 @@ impl DeviceLayer<'_> {
                     };
                     [low("hc_attn")?, low("hc_ffn")?]
                 }
+                StatedResidual::Block(_) => {
+                    let full = matches!(block.mixer, StatedMixer::Relative { windowed: false });
+                    let [attention, ffn] = self
+                        .attach_block_entries(arena, layer, full, &mut allocations)
+                        .map_err(what)?;
+                    [SublayerMix::Block(attention), SublayerMix::Block(ffn)]
+                }
             };
             let mixer = match block.mixer {
                 StatedMixer::Relative { windowed } => {
-                    return Err(format!(
-                        "stated layer {layer}: the device walk has no relative-attention arm yet \
-                         ({} layer, doc 09 A); the host reference runs it",
-                        if windowed { "windowed" } else { "full" }
-                    ));
+                    if !matches!(residual, StatedResidual::Block(_)) {
+                        return Err(format!(
+                            "stated layer {layer}: the device walk runs relative attention on the \
+                             block-attention residual, and this stack states another"
+                        ));
+                    }
+                    let relative = self
+                        .attach_relative(arena, layer, windowed, &mut allocations)
+                        .map_err(what)?;
+                    columns = columns.max(relative.o.columns);
+                    MixerTensors::Relative(relative)
                 }
                 StatedMixer::Kda => {
                     let geometry = kda.ok_or_else(|| {
@@ -1496,6 +1538,15 @@ impl DeviceLayer<'_> {
                             &mut allocations,
                         )
                         .map_err(what)?
+                    } else if super::stated_block::routes_scaled(layer).map_err(what)? {
+                        if shared_inter != 0 {
+                            return Err(what(
+                                "the scaled route sums no shared expert, and this layer states one"
+                                    .to_owned(),
+                            ));
+                        }
+                        self.attach_scaled_route(arena, bind, (layer, experts), &mut allocations)
+                            .map_err(what)?
                     } else {
                         let mut tables = [Deviceptr(0); 3];
                         for (index, table) in tables.iter_mut().enumerate() {
@@ -1705,6 +1756,8 @@ impl DeviceLayer<'_> {
             }
             None => None,
         };
+        let scaled = super::stated_block::open_scaled(cuda, layers.iter().map(|layer| &layer.ffn))?;
+        let head_cap = super::stated_block::open_head_cap(cuda)?;
         self.stated = Some(StatedDevice {
             residual,
             tiled,
@@ -1729,6 +1782,8 @@ impl DeviceLayer<'_> {
             quantise,
             e4m3_latent: latent_cache_fp8(),
             ple,
+            scaled,
+            head_cap,
             allocations,
         });
         Ok(())
@@ -1766,6 +1821,8 @@ pub(super) struct StatedRows {
     pub(super) whole: bool,
     /// The PLE branch's codes and scratch, on a PLE stack.
     pub(super) ple: Option<StatedPleRows>,
+    /// The block residual's rows, on a block-attention stack.
+    pub(super) block: Option<super::stated_block::BlockRows>,
 }
 
 /// A stated walk's mix rows: the manifold mix's projection sums and coefficients, or the
@@ -1774,6 +1831,8 @@ pub(super) struct StatedRows {
 enum RowsMix {
     Manifold(ManifoldRows),
     LowRank(LowRankRows),
+    /// The block residual's rows are [StatedRows::block].
+    Block,
 }
 
 /// A bulk chunk's routed-expert plan: the slots in expert order, the items (one expert's up to
@@ -1805,6 +1864,18 @@ impl StatedRows {
         let dim = device.dim;
         let chunk = d.min(CHUNK);
         let whole = if bulk { d } else { chunk };
+        let block = match &stated.residual {
+            StatedResidual::Block(stack) => Some(super::stated_block::carve_block_rows(
+                stack,
+                stated
+                    .scaled
+                    .as_ref()
+                    .map(|_| (widths.experts, widths.top_k, widths.routed_inter)),
+                (d, dim),
+                alloc,
+            )?),
+            _ => None,
+        };
         let mut f32s = |count: usize| alloc(count * 4).map(Deviceptr);
         let (partials, counters) = TiledScratch::gemv_bytes();
         let values = d * widths.columns;
@@ -1836,6 +1907,7 @@ impl StatedRows {
                     injection: f32s(d * streams)?,
                 })
             }
+            StatedResidual::Block(_) => RowsMix::Block,
         };
         let absorbed = match stated.absorbed {
             Some(body) => {
@@ -1949,6 +2021,7 @@ impl StatedRows {
             bulk: plan,
             whole: bulk,
             ple,
+            block,
         })
     }
 }
@@ -2046,6 +2119,21 @@ impl DeviceLayer<'_> {
         let state = rows.stated.as_ref().ok_or("rows head: no stated rows")?;
         let b = rows.b;
         let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None);
+        if let StatedResidual::Block(stack) = &stated.residual {
+            if exit.is_some() {
+                return Err(
+                    "rows head: a draft stage's exit on the block-attention residual (doc 09 D)"
+                        .to_owned(),
+                );
+            }
+            self.block_head(rows, (stack, state), n)?;
+            return cx
+                .call(
+                    stated.token[3],
+                    calls::narrow(b.lm_normed, state.head.0, n * self.dim),
+                )
+                .map_err(|error| format!("rows head: {error}"));
+        }
         match (&stated.residual, state.mix) {
             (StatedResidual::Manifold(_), _) if exit.is_some() => {
                 return Err(
@@ -2093,8 +2181,11 @@ impl DeviceLayer<'_> {
                     (Deviceptr(stream), state.head),
                 )
             }
-            (StatedResidual::LowRank { .. }, RowsMix::Manifold(_)) => {
-                return Err("rows head: a low-rank stack's rows carved the manifold mix".to_owned());
+            (StatedResidual::LowRank { .. }, _) => {
+                return Err("rows head: a low-rank stack's rows carved another mix".to_owned());
+            }
+            (StatedResidual::Block(_), _) => {
+                return Err("rows head: the block residual folds through its own entry".to_owned());
             }
         }
         .map_err(|error| format!("rows head: {error}"))?;
@@ -2142,6 +2233,26 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: the walk was asked for {block:?} and attached {:?}",
                 tensors.block
             ));
+        }
+        if let StatedResidual::Block(stack) = &stated.residual {
+            let [SublayerMix::Block(attention), SublayerMix::Block(ffn)] = tensors.mixes else {
+                return Err(format!(
+                    "rows layer {layer}: the block-attention residual's layer attached another mix"
+                ));
+            };
+            let relative = match tensors.mixer {
+                MixerTensors::Relative(relative) => Some(relative),
+                _ => None,
+            };
+            return self.run_block_relative(
+                rows,
+                (stated, state, stack),
+                ([attention, ffn], relative, &tensors.ffn),
+                layer,
+                segs,
+                (stream, mixer_only),
+                n,
+            );
         }
         let what =
             |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
@@ -2921,6 +3032,27 @@ impl DeviceLayer<'_> {
                 }
                 let (bias, tables) = match *route {
                     StatedRoute::Noaux { bias, tables } => (bias, tables),
+                    StatedRoute::Scaled {
+                        bias,
+                        layer: scaled,
+                    } => {
+                        if shared.is_some() {
+                            return Err(format!(
+                                "rows layer {layer}: the scaled route sums no shared expert, and \
+                                 this layer has one"
+                            ));
+                        }
+                        self.scaled_ffn(
+                            (stated, state),
+                            (bias, &scaled),
+                            normed,
+                            layer,
+                            (n, share, draft),
+                        )?;
+                        return RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share)
+                            .call(narrow, calls::narrow(b.attn_out, state.branch.0, n * dim))
+                            .map_err(what);
+                    }
                     StatedRoute::Softmax {
                         table,
                         form,

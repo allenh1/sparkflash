@@ -1,0 +1,1161 @@
+// Copyright (c) 2026 Hunter L. Allen
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The block-attention residual's stack on the stated walk (doc 09 A, C, M and R, Inkling's):
+//! every sublayer reads its input as the block residual's mix over the position's block summaries
+//! and its partial stream ([BlockResidualMixer::enter]), under its own norms; the token mixer is
+//! relative attention over its short-convolved keys and values ([RelativeAttention],
+//! [ChunkConv]); the FFN is the routed experts in their release's scaled forms
+//! ([ScaledExperts]) under the shared noaux router; each sublayer's sum arrives on the base's
+//! BF16 wire, passes its static output convolution and leaves through the block residual
+//! ([BlockResidualMixer::leave]). The head reads its own entry and the final norm, and its
+//! logits are softcapped and cut at the unpadded vocabulary on the device.
+//!
+//! The host reference (`sparkflash-model-deepseek-v41` `forward::relative` and the block
+//! residual of `forward::stated`) walks the same order. Its arithmetic is held by device equals
+//! host on the `inkling` synthetic variant at worlds 1, 2 and 4 (doc 09); the walk's one bit
+//! change is version 3's.
+
+use super::rows::{RowsCx, RowsState, TiledLinear, span};
+use super::stated::{FfnTensors, StatedDevice, StatedRoute, StatedRows, claim, matrix, named};
+use super::*;
+use sparkflash_kernels::images::Image;
+use sparkflash_ops::calls;
+use sparkflash_ops::gdn::{ChunkConv, ConvRows};
+use sparkflash_ops::plan::Precision;
+use sparkflash_ops::roles::{
+    BlockResidualMixer, BlockResidualRows, Bound, KernelTable, Launcher, Norm, RelativeAttention,
+    RelativeCache, RelativeLayer, RelativeRows, ScaledExperts, ScaledForm, ScaledLayer,
+    ScaledMatrix, ScaledRows, ScaledShape,
+};
+use sparkflash_ops::tiled::TiledMatrix;
+
+/// The rows one scaled-expert pass carves its slot scratch for; a longer pass walks them this
+/// many rows at a time (each slot's band, activation and down row are its own, so the walk is the
+/// same arithmetic in pieces).
+const SCALED_CHUNK: usize = 512;
+
+/// One sublayer's entry through the block residual: its bank of queries (`[nq][dim]` f32; `None`
+/// at layer 0's attention, which reads the stream itself), the inputs it reads, each input's norm
+/// gains (BF16; the attention's query input under `attn_norm`, a full layer's key and value
+/// inputs under their own), and the sublayer's static output convolution (BF16 `[dim][kernel]`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BlockEntry {
+    pub(super) queries: Option<Deviceptr>,
+    pub(super) nq: usize,
+    pub(super) norms: [Deviceptr; 3],
+    pub(super) conv: Deviceptr,
+}
+
+/// The block residual's bodies: the mixer, the head's entry, the summary span, the output and
+/// key/value convolutions, the norms and the stack's epilogues.
+pub(super) struct BlockStack {
+    pub(super) mixer: BlockResidualMixer,
+    pub(super) head: BlockEntry,
+    pub(super) per_block: usize,
+    pub(super) conv: ChunkConv,
+    pub(super) dynamic: ChunkConv,
+    pub(super) kernel: usize,
+    pub(super) norm: Norm,
+    /// `epilogue_widen_f32` and `epilogue_position_taus`.
+    pub(super) epilogues: [Bound; 2],
+    pub(super) relative: Option<RelativeAttention>,
+    pub(super) geometry: Option<RelativeRank>,
+    /// The stated embedding norm's gains (BF16), applied to the looked-up rows at layer 0.
+    pub(super) embed_norm: Option<Deviceptr>,
+}
+
+/// The relative attention's rank geometry: the body's, the convolution taps, the window and the
+/// bank's distances, and the full layers' log scaling.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RelativeRank {
+    pub(super) body: calls::RelativeGeometry,
+    pub(super) window: usize,
+    pub(super) rel_extent: usize,
+    pub(super) log_scaling: Option<(f32, f32)>,
+}
+
+impl RelativeRank {
+    pub(super) fn query_width(&self) -> usize {
+        self.body.heads * self.body.head_dim
+    }
+
+    pub(super) fn kv_width(&self) -> usize {
+        self.body.kv_heads * self.body.head_dim
+    }
+}
+
+/// A relative layer's key and value convolutions: a windowed layer's static taps (BF16
+/// `[kv][kernel]`), or a full layer's tables (BF16 `[kernel][kv]`) and the projections of each
+/// row's own taps (`[kv_heads * kernel, dim]`).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RelativeConv {
+    Static([Deviceptr; 2]),
+    Dynamic {
+        tables: [Deviceptr; 2],
+        taps: [TiledMatrix; 2],
+    },
+}
+
+/// A relative-attention block's tensors on this rank.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RelativeTensors {
+    pub(super) q: TiledMatrix,
+    pub(super) k: TiledMatrix,
+    pub(super) v: TiledMatrix,
+    pub(super) rel: TiledMatrix,
+    pub(super) gate: TiledMatrix,
+    pub(super) sink: TiledMatrix,
+    pub(super) o: TiledMatrix,
+    pub(super) layer: RelativeLayer,
+    pub(super) conv: RelativeConv,
+    pub(super) windowed: bool,
+}
+
+/// A rows state's block-residual rows, `d` rows each.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BlockRows {
+    residual: BlockResidualRows,
+    /// `[d][3][dim]` f32, an entry's mixed inputs.
+    entry: Deviceptr,
+    /// The full layer's key and value inputs, normed, `[d][dim]` f32 each.
+    inputs: [Deviceptr; 2],
+    /// The sublayer's summed rows widened to f32, and their output convolution, `[d][dim]`.
+    wide: Deviceptr,
+    conv_out: Deviceptr,
+    relative: Option<RelativePassRows>,
+    scaled: Option<(ScaledRows, usize)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RelativePassRows {
+    pass: RelativeRows,
+    /// The raw key and value projections and their convolutions, `[d][kv]` f32.
+    raw: [Deviceptr; 2],
+    convolved: [Deviceptr; 2],
+    /// A full layer's per-row taps, `[d][kv_heads * kernel]` f32 each.
+    taps: [Deviceptr; 2],
+    /// A full layer's per-row temperatures, `[d]` f32.
+    taus: Deviceptr,
+}
+
+/// The relative attention's geometry on this rank, or `None` for a stack with no relative block.
+///
+/// # Errors
+/// Relative blocks and no geometry or short convolution, or heads that do not split over the
+/// world.
+pub(super) fn relative_rank() -> Result<Option<(RelativeRank, usize)>, String> {
+    let description = crate::plan::description();
+    let values = description.values();
+    if values.relative_layers.is_empty() {
+        return Ok(None);
+    }
+    let geometry = values
+        .relative
+        .ok_or("rows relative attention: the stack has relative blocks and no geometry")?;
+    let kernel = values
+        .short_conv
+        .ok_or("rows relative attention: the stack has relative blocks and no short convolution")?
+        .kernel;
+    let world = description.plan().tp().world();
+    if world == 0
+        || !geometry.heads.is_multiple_of(world)
+        || !geometry.kv_heads.is_multiple_of(world)
+    {
+        return Err(format!(
+            "rows relative attention: {} query heads and {} key/value heads do not split over \
+             {world} ranks",
+            geometry.heads, geometry.kv_heads
+        ));
+    }
+    Ok(Some((
+        RelativeRank {
+            body: calls::RelativeGeometry {
+                heads: geometry.heads / world,
+                kv_heads: geometry.kv_heads / world,
+                head_dim: geometry.head_dim,
+                d_rel: geometry.d_rel,
+                qk_clip: geometry.qk_clip as f32,
+                rel_clip: geometry.rel_clip as f32,
+                value_norm: geometry.value_norm,
+                eps: values.norm_eps as f32,
+            },
+            window: geometry.window,
+            rel_extent: geometry.rel_extent,
+            log_scaling: geometry
+                .log_scaling
+                .map(|(floor, alpha)| (floor as f32, alpha as f32)),
+        },
+        kernel,
+    )))
+}
+
+/// Each relative layer's four convolution histories' bytes, in layer order: the keys' and the
+/// values' (`kernel - 1` raw rows of this rank's key/value width) and the attention and FFN
+/// outputs' (`kernel - 1` rows of the stream). They ride a lane's recurrent regions after the
+/// recurrent blocks' and the PLE layers': its checkpoint and its rewind keep them.
+///
+/// # Errors
+/// As [relative_rank], or a stack that holds recurrent blocks beside relative ones (the verify
+/// slab is laid out for one kind).
+pub(super) fn relative_history_sizes() -> Result<Vec<usize>, String> {
+    let Some((rank, kernel)) = relative_rank()? else {
+        return Ok(Vec::new());
+    };
+    let values = crate::plan::description().values();
+    if !super::rows::recurrent_layers().is_empty() {
+        return Err(
+            "rows relative attention: the stack holds recurrent blocks beside relative ones; a \
+             lane's regions are laid out for one kind"
+                .to_owned(),
+        );
+    }
+    let keep = kernel.saturating_sub(1);
+    let (kv, dim) = (rank.kv_width() * keep * 4, values.dim * keep * 4);
+    Ok(values
+        .relative_layers
+        .iter()
+        .flat_map(|_| [kv, kv, dim, dim])
+        .collect())
+}
+
+impl DeviceLayer<'_> {
+    /// The block residual's bodies and the head's entry, from the arena.
+    ///
+    /// # Errors
+    /// A fact the device walk does not run, a tensor the arena does not hold, or a kernel that
+    /// does not load, each by name.
+    pub(super) fn attach_block_stack(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<BlockStack, String> {
+        let values = crate::plan::description().values();
+        let wiring = values.stated();
+        let block = values
+            .block_residual
+            .as_ref()
+            .ok_or("stated: the block-residual stack states no block residual")?;
+        for (holds, what) in [
+            (values.hc_mult == 1, "keeps one stream (hc_mult = 1)"),
+            (
+                !wiring.zero_centred,
+                "norms with plain gains (not zero-centred)",
+            ),
+            (!wiring.bf16_stream, "keeps its stream in f32"),
+            (
+                block.layers_per_block > 0,
+                "spans at least one layer a block",
+            ),
+        ] {
+            if !holds {
+                return Err(format!(
+                    "stated: the device's block residual runs a stack that {what}, and this \
+                     layout states otherwise"
+                ));
+            }
+        }
+        let cuda = self.cuda;
+        let dim = self.dim;
+        let kernel = values.short_conv.map_or(0, |conv| conv.kernel);
+        let [residual, dynamic, history] = KernelTable {
+            image: Image::BulkScan,
+            symbols: [
+                (ChunkConv::RESIDUAL_SYMBOLS[0], Precision::Bf16),
+                (ChunkConv::RESIDUAL_SYMBOLS[1], Precision::Bf16),
+                (ChunkConv::SYMBOLS[1], Precision::Bf16),
+            ],
+        }
+        .load(cuda)?;
+        let [contiguous, strided] = Norm::TABLE.load(cuda)?;
+        let epilogues = KernelTable {
+            image: Image::RelativeStack,
+            symbols: [
+                ("epilogue_widen_f32", Precision::F32),
+                ("epilogue_position_taus", Precision::F32),
+            ],
+        }
+        .load(cuda)?;
+        let rank = relative_rank()?;
+        let relative = match rank {
+            Some((rank, _)) => Some(RelativeAttention::open(cuda, rank.body)?),
+            None => None,
+        };
+        let head = BlockEntry {
+            queries: Some(self.stated_vector(
+                arena,
+                named("head_res_query")?,
+                (dim, true),
+                allocations,
+            )?),
+            nq: 1,
+            norms: [self.stated_vector(arena, named("norm.weight")?, (dim, false), allocations)?;
+                3],
+            conv: Deviceptr(0),
+        };
+        let embed_norm = if wiring.embedding_norm {
+            Some(self.stated_vector(
+                arena,
+                named("embed_norm.weight")?,
+                (dim, false),
+                allocations,
+            )?)
+        } else {
+            None
+        };
+        Ok(BlockStack {
+            mixer: BlockResidualMixer::open(cuda, dim, block.normalize, values.norm_eps as f32)?,
+            head,
+            per_block: block.layers_per_block,
+            conv: ChunkConv::new(residual, history)?,
+            dynamic: ChunkConv::new(dynamic, history)?,
+            kernel,
+            norm: Norm::new(contiguous, Some(strided))?,
+            epilogues,
+            relative,
+            geometry: rank.map(|(rank, _)| rank),
+            embed_norm,
+        })
+    }
+
+    /// Layer `layer`'s two entries through the block residual: the attention's (its bank, the
+    /// query input's `attn_norm` and a full layer's key and value input norms) and the FFN's
+    /// (`ffn_res_query` and `ffn_norm`), each with its output convolution.
+    pub(super) fn attach_block_entries(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        layer: usize,
+        full: bool,
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<[BlockEntry; 2], String> {
+        let values = crate::plan::description().values();
+        let dim = self.dim;
+        let names = sparkflash_engine::tensor::RELATIVE_TENSORS;
+        let block = values
+            .block_residual
+            .as_ref()
+            .ok_or("stated: a block entry in a stack with no block residual")?;
+        let mut vector = |tail: &str, (count, wide): (usize, bool)| {
+            self.stated_vector(arena, claim(layer, tail)?, (count, wide), allocations)
+        };
+        let attention_queries = block.attention_queries.get(layer).copied().unwrap_or(0);
+        let nq = if full { 3 } else { 1 };
+        if attention_queries != 0 && attention_queries != nq {
+            return Err(format!(
+                "stated layer {layer}: the attention's bank holds {attention_queries} queries, \
+                 and a {} layer reads {nq} inputs",
+                if full { "full" } else { "windowed" }
+            ));
+        }
+        let queries = if attention_queries == 0 {
+            None
+        } else {
+            Some(vector("attn_res_query", (nq * dim, true))?)
+        };
+        let attn_norm = vector("attn_norm.weight", (dim, false))?;
+        let norms = if full {
+            [
+                attn_norm,
+                vector(names.input_norms[0], (dim, false))?,
+                vector(names.input_norms[1], (dim, false))?,
+            ]
+        } else {
+            [attn_norm; 3]
+        };
+        let attention = BlockEntry {
+            queries,
+            nq,
+            norms,
+            conv: vector(
+                names.out_conv[0],
+                (dim * values.short_conv.map_or(0, |c| c.kernel), false),
+            )?,
+        };
+        let ffn_norm = vector("ffn_norm.weight", (dim, false))?;
+        let ffn = BlockEntry {
+            queries: Some(vector("ffn_res_query", (dim, true))?),
+            nq: 1,
+            norms: [ffn_norm; 3],
+            conv: vector(
+                names.out_conv[1],
+                (dim * values.short_conv.map_or(0, |c| c.kernel), false),
+            )?,
+        };
+        Ok([attention, ffn])
+    }
+
+    /// A relative-attention block's tensors on this rank.
+    pub(super) fn attach_relative(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        layer: usize,
+        windowed: bool,
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<RelativeTensors, String> {
+        let (rank, kernel) = relative_rank()?.ok_or_else(|| {
+            format!("stated layer {layer}: a relative block in a stack with no relative geometry")
+        })?;
+        let dim = self.dim;
+        let names = sparkflash_engine::tensor::RELATIVE_TENSORS;
+        let (query, kv) = (rank.query_width(), rank.kv_width());
+        let calls::RelativeGeometry {
+            heads,
+            kv_heads,
+            d_rel,
+            ..
+        } = rank.body;
+        let m = |tail: &str, shape: (usize, usize)| matrix(arena, claim(layer, tail)?, shape);
+        let mut vector = |tail: &str, shape: (usize, bool)| {
+            self.stated_vector(arena, claim(layer, tail)?, shape, allocations)
+        };
+        let conv = if windowed {
+            RelativeConv::Static([
+                vector(names.conv[0], (kv * kernel, false))?,
+                vector(names.conv[1], (kv * kernel, false))?,
+            ])
+        } else {
+            RelativeConv::Dynamic {
+                tables: [
+                    vector(names.conv_taps[0], (kernel * kv, false))?,
+                    vector(names.conv_taps[1], (kernel * kv, false))?,
+                ],
+                taps: [
+                    m(names.conv_proj[0], (kv_heads * kernel, dim))?,
+                    m(names.conv_proj[1], (kv_heads * kernel, dim))?,
+                ],
+            }
+        };
+        let rel_extent = if windowed {
+            rank.window
+        } else {
+            rank.rel_extent
+        };
+        if rel_extent > rank.rel_extent || rel_extent == 0 {
+            return Err(format!(
+                "stated layer {layer}: a window of {rel_extent} over a bank of {} distances",
+                rank.rel_extent
+            ));
+        }
+        Ok(RelativeTensors {
+            q: m(names.q, (query, dim))?,
+            k: m(names.k, (kv, dim))?,
+            v: m(names.v, (kv, dim))?,
+            rel: m(names.rel, (heads * d_rel, dim))?,
+            gate: m(names.gate, (query, dim))?,
+            sink: m(names.sink, (heads, dim))?,
+            o: m(names.o, (dim, query))?,
+            layer: RelativeLayer {
+                // The bank is read whole: every rank scores every distance.
+                bank: vector(names.rel_bank, (d_rel * rank.rel_extent, true))?,
+                rel_extent,
+                q_scale: vector(names.q_clip, (query, true))?,
+                rel_scale: vector(names.rel_clip, (heads * d_rel, true))?,
+            },
+            conv,
+            windowed,
+        })
+    }
+
+    /// A scaled routed layer's route: the selection bias and the layer's experts as the scaled
+    /// bodies read them, each matrix's experts a uniform stride apart in the arena, with an NVFP4
+    /// layer's per-expert output factors.
+    pub(super) fn attach_scaled_route(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        bind: &crate::tp4_resident::DeviceBind,
+        (layer, experts): (usize, &[[crate::resident_weights::MatrixBind; 3]]),
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<StatedRoute, String> {
+        use crate::resident_weights::Matrix;
+        use sparkflash_model::format::{NvFp4Wide, StoredFormat};
+        let format = super::routed_expert_format(layer)?;
+        let nvfp4 = format.same_arithmetic(StoredFormat::NVFP4_OUTER_16)
+            && format.tensor_wide() == NvFp4Wide::Outer;
+        if !nvfp4 && !format.same_arithmetic(StoredFormat::MXFP8_ROW_32) {
+            return Err(format!(
+                "the scaled route's experts run NVFP4 under the outer factor or MXFP8 on 32-column \
+                 rows, and this layer stores {}",
+                format.describe()
+            ));
+        }
+        let first = experts
+            .first()
+            .ok_or("the scaled route's layer binds no experts")?;
+        // The bind keeps the interleaved gate/up in the first place and the down in the last.
+        let stride = |place: usize, scales: bool| -> Result<u64, String> {
+            let at = |expert: usize| {
+                let bound = experts[expert][place];
+                if scales {
+                    bound.scales.0
+                } else {
+                    bound.weight.0
+                }
+            };
+            if experts.len() < 2 {
+                return Ok(0);
+            }
+            let step = at(1).wrapping_sub(at(0));
+            if (1..experts.len()).any(|expert| at(expert).wrapping_sub(at(expert - 1)) != step) {
+                return Err(format!(
+                    "the scaled route's {} {} are not a uniform stride apart in the arena",
+                    if place == 0 { "gate/up" } else { "down" },
+                    if scales { "scales" } else { "codes" }
+                ));
+            }
+            Ok(step)
+        };
+        let scaled = |place: usize| -> Result<ScaledMatrix, String> {
+            Ok(ScaledMatrix {
+                codes: first[place].weight,
+                scales: first[place].scales,
+                code_stride: stride(place, false)?,
+                scale_stride: stride(place, true)?,
+            })
+        };
+        let form = if nvfp4 {
+            let mut factors = |matrix: Matrix| -> Result<Deviceptr, String> {
+                let mut bytes = Vec::with_capacity(experts.len() * 4);
+                for expert in 0..experts.len() {
+                    let factor = super::routed_wide_factor(
+                        self.cuda,
+                        &bind.moe,
+                        (layer, expert, matrix),
+                        format.tensor_wide(),
+                    )?
+                    .ok_or("the outer convention stores its tensor-wide factor")?;
+                    bytes.extend(factor.to_le_bytes());
+                }
+                self.stated_upload(&bytes, allocations)
+            };
+            ScaledForm::Nvfp4 {
+                gate_up: factors(Matrix::GateUp)?,
+                down: factors(Matrix::Down)?,
+            }
+        } else {
+            ScaledForm::Mxfp8
+        };
+        let experts_count = experts.len();
+        Ok(StatedRoute::Scaled {
+            bias: self.stated_vector(
+                arena,
+                claim(layer, "ffn.gate.bias")?,
+                (experts_count, true),
+                allocations,
+            )?,
+            layer: ScaledLayer {
+                form,
+                gate_up: scaled(0)?,
+                down: scaled(2)?,
+            },
+        })
+    }
+
+    /// Lane `lane`'s relative regions at layer `layer`: the key and value caches, the key and
+    /// value histories and the two output convolutions' histories.
+    fn relative_regions(&self, layer: usize, lane: usize) -> Result<[Deviceptr; 6], String> {
+        let lanes = self.lanes.as_ref().ok_or_else(|| {
+            format!(
+                "rows layer {layer}: a relative block keeps its caches in the lanes, and none \
+                 are attached"
+            )
+        })?;
+        let lane = if lane == super::lanes::NO_LANE {
+            lanes.selected
+        } else {
+            lane
+        };
+        lanes
+            .pointers(lane)
+            .relative
+            .get(layer)
+            .copied()
+            .flatten()
+            .map(|regions| regions.map(Deviceptr))
+            .ok_or_else(|| format!("rows layer {layer}: lane {lane} holds no relative caches"))
+    }
+
+    /// Refuses a verify pass on the block-residual stack: its convolution histories keep no
+    /// per-row snapshots yet, so a rejected draft could not be rewound row by row.
+    fn refuse_relative_verify(&self, layer: usize) -> Result<(), String> {
+        if self.keep_recurrent {
+            return Err(format!(
+                "rows layer {layer}: a verify pass on the block-residual stack; its convolution \
+                 histories keep no per-row snapshots yet (doc 09 D), so drafting is refused \
+                 rather than rewound wrongly"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The block-residual stack's block `layer` over rows p0..p0+n: the attention sublayer, then
+    /// the FFN's, each between the residual's entry and leave, with the base's reduce on the
+    /// BF16 wire and the sublayer's output convolution between.
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_block_relative(
+        &self,
+        rows: &RowsState,
+        (stated, state, stack): (&StatedDevice, &StatedRows, &BlockStack),
+        (entries, relative, ffn): ([BlockEntry; 2], Option<RelativeTensors>, &FfnTensors),
+        layer: usize,
+        segs: &[super::lanes::Seg],
+        (stream, mixer_only): (u64, bool),
+        n: usize,
+    ) -> Result<(), String> {
+        let what =
+            |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
+        if mixer_only {
+            return Err(format!(
+                "rows layer {layer}: a draft stage's seed on the block-residual stack (doc 09 D)"
+            ));
+        }
+        self.refuse_relative_verify(layer)?;
+        let block_rows = state
+            .block
+            .as_ref()
+            .ok_or_else(|| format!("rows layer {layer}: the rows state carved no block rows"))?;
+        let share = self.stated_share()?;
+        let b = rows.b;
+        let dim = self.dim;
+        let eps = crate::plan::description().values().norm_eps as f32;
+        let n_layers = crate::plan::description().values().n_layers;
+        if layer >= n_layers {
+            return Err(format!(
+                "rows layer {layer}: the block-residual stack runs no draft stage past its {n_layers} \
+                 blocks (doc 09 D)"
+            ));
+        }
+        let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share);
+        let stream = Deviceptr(stream);
+        let [widen, _] = stack.epilogues;
+        if layer == 0
+            && let Some(gains) = stack.embed_norm
+        {
+            stack
+                .norm
+                .run(
+                    &cx,
+                    calls::RmsNorm::new(stream.0, gains.0, block_rows.wide.0, dim, eps),
+                    n,
+                )
+                .map_err(what)?;
+            self.cuda
+                .copy_dtod_async(&stream, &block_rows.wide, n * dim * 4)?;
+        }
+        let [attention, ffn_entry] = entries;
+        let per_block = stack.per_block;
+        // The summaries a sublayer's entry reads: the attention's at layer l are ceil(l / span)
+        // (the block start's push comes at its leave), the FFN's floor(l / span) + 1.
+        let entries = [
+            (layer.div_ceil(per_block), attention),
+            (layer / per_block + 1, ffn_entry),
+        ];
+        for (sublayer, (blocks, entry)) in entries.into_iter().enumerate() {
+            stack
+                .mixer
+                .enter(
+                    &cx,
+                    block_rows.residual,
+                    (stream, entry.queries, block_rows.entry),
+                    (blocks, entry.nq, n),
+                )
+                .map_err(what)?;
+            // Each input under its own norm: the first into the normed rows, a full layer's key
+            // and value inputs into their own.
+            let outputs = [
+                Deviceptr(b.normed),
+                block_rows.inputs[0],
+                block_rows.inputs[1],
+            ];
+            for slot in 0..entry.nq {
+                stack
+                    .norm
+                    .strided(
+                        &cx,
+                        calls::RmsNorm::new(
+                            block_rows.entry.0 + (slot * dim * 4) as u64,
+                            entry.norms[slot].0,
+                            outputs[slot].0,
+                            dim,
+                            eps,
+                        ),
+                        n,
+                        (entry.nq * dim, dim),
+                    )
+                    .map_err(what)?;
+            }
+            if sublayer == 0 {
+                let relative = relative.ok_or_else(|| {
+                    format!(
+                        "rows layer {layer}: the block-attention residual runs relative attention, \
+                         and this layer attached another mixer"
+                    )
+                })?;
+                self.relative_mixer(
+                    (stated, state, block_rows),
+                    (stack, &relative),
+                    (layer, Deviceptr(b.normed)),
+                    segs,
+                    n,
+                )?;
+                cx.call(
+                    stated.token[3],
+                    calls::narrow(b.attn_out, state.branch.0, n * dim),
+                )
+                .map_err(what)?;
+            } else {
+                self.stated_ffn((stated, state), ffn, b, layer, n, share, false)?;
+            }
+            self.reduce_layer_rows(
+                rows,
+                "all_reduce",
+                span(b.attn_out, n * dim * 2),
+                span(b.reduced, n * dim * 2),
+                n,
+            )?;
+            cx.call(
+                widen,
+                calls::widen_f32(b.reduced, block_rows.wide.0, n * dim),
+            )
+            .map_err(what)?;
+            // The sublayer's output convolution over each sequence's rows, from its lane's
+            // history.
+            for seg in segs {
+                let regions = self.relative_regions(layer, seg.lane)?;
+                let at = (seg.row0 * dim * 4) as u64;
+                stack
+                    .conv
+                    .run(
+                        &cx,
+                        &ConvRows {
+                            raw: Deviceptr(block_rows.wide.0 + at),
+                            history: regions[4 + sublayer],
+                            weight: entry.conv,
+                            out: Deviceptr(block_rows.conv_out.0 + at),
+                        },
+                        (dim, stack.kernel),
+                        seg.n,
+                        (0, 0, 0),
+                    )
+                    .map_err(what)?;
+            }
+            stack
+                .mixer
+                .leave(
+                    &cx,
+                    block_rows.residual,
+                    (stream, block_rows.conv_out),
+                    (blocks, sublayer == 0 && layer.is_multiple_of(per_block), n),
+                )
+                .map_err(what)?;
+        }
+        Ok(())
+    }
+
+    /// The relative attention over the normed rows into the f32 branch: the projections, each
+    /// sequence's key and value convolutions from its lane's history, the cache store and the
+    /// attention, then the output projection.
+    #[allow(clippy::too_many_lines)]
+    fn relative_mixer(
+        &self,
+        (stated, state, block_rows): (&StatedDevice, &StatedRows, &BlockRows),
+        (stack, tensors): (&BlockStack, &RelativeTensors),
+        (layer, normed): (usize, Deviceptr),
+        segs: &[super::lanes::Seg],
+        n: usize,
+    ) -> Result<(), String> {
+        use sparkflash_ops::roles::DeviceCx;
+        let what =
+            |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
+        let (body, rank) = match (stack.relative.as_ref(), stack.geometry) {
+            (Some(body), Some(rank)) => (body, rank),
+            _ => {
+                return Err(format!(
+                    "rows layer {layer}: a relative block on a stack that opened no relative body"
+                ));
+            }
+        };
+        let pass = block_rows
+            .relative
+            .ok_or_else(|| format!("rows layer {layer}: the rows state carved no relative rows"))?;
+        let share = self.stated_share()?;
+        let bulk = self.stated_bulk(state, n);
+        // The block-residual stack's projections keep their f32 outputs (version 3 holds them).
+        let linear = |matrix: TiledMatrix| TiledLinear {
+            body: &stated.tiled,
+            scratch: &state.scratch,
+            matrix,
+            exact: !bulk,
+            held: false,
+            stage: None,
+        };
+        let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share);
+        let (query, kv) = (rank.query_width(), rank.kv_width());
+        let heads = rank.body.heads;
+        let (k_in, v_in) = if tensors.windowed {
+            (normed, normed)
+        } else {
+            (block_rows.inputs[0], block_rows.inputs[1])
+        };
+        let projections = [
+            (tensors.q, normed, pass.pass.q),
+            (tensors.k, k_in, pass.raw[0]),
+            (tensors.v, v_in, pass.raw[1]),
+            (tensors.rel, normed, pass.pass.rel),
+            (tensors.gate, normed, pass.pass.gate),
+            (tensors.sink, normed, pass.pass.sink),
+        ];
+        for (matrix, input, output) in projections {
+            cx.project(&linear(matrix), input, output, n)
+                .map_err(what)?;
+        }
+        if let RelativeConv::Dynamic { taps, .. } = tensors.conv {
+            cx.project(&linear(taps[0]), k_in, pass.taps[0], n)
+                .map_err(what)?;
+            cx.project(&linear(taps[1]), v_in, pass.taps[1], n)
+                .map_err(what)?;
+        }
+        let [_, taus_kernel] = stack.epilogues;
+        let kernel = stack.kernel;
+        for seg in segs {
+            let regions = self.relative_regions(layer, seg.lane)?;
+            let row =
+                |base: Deviceptr, width: usize| Deviceptr(base.0 + (seg.row0 * width * 4) as u64);
+            for side in 0..2 {
+                let conv = ConvRows {
+                    raw: row(pass.raw[side], kv),
+                    history: regions[2 + side],
+                    weight: match tensors.conv {
+                        RelativeConv::Static(taps) => taps[side],
+                        RelativeConv::Dynamic { tables, .. } => tables[side],
+                    },
+                    out: row(pass.convolved[side], kv),
+                };
+                match tensors.conv {
+                    RelativeConv::Static(_) => {
+                        stack
+                            .conv
+                            .run(&cx, &conv, (kv, kernel), seg.n, (0, 0, 0))
+                            .map_err(what)?;
+                    }
+                    RelativeConv::Dynamic { .. } => {
+                        stack
+                            .dynamic
+                            .run_dynamic(
+                                &cx,
+                                &conv,
+                                (
+                                    row(pass.taps[side], rank.body.kv_heads * kernel),
+                                    rank.body.head_dim,
+                                ),
+                                (kv, kernel),
+                                seg.n,
+                                (0, 0, 0),
+                            )
+                            .map_err(what)?;
+                    }
+                }
+            }
+            let cache = RelativeCache {
+                keys: regions[0],
+                values: regions[1],
+                cache_rows: 0,
+            };
+            body.store(
+                &cx,
+                cache,
+                (row(pass.convolved[0], kv), row(pass.convolved[1], kv)),
+                (seg.n, seg.p0),
+            )
+            .map_err(what)?;
+            let taus = match (tensors.windowed, rank.log_scaling) {
+                (false, Some((floor, alpha))) => {
+                    let at = row(pass.taus, 1);
+                    cx.call(
+                        taus_kernel,
+                        calls::position_taus(at.0, (seg.n, seg.p0), (floor, alpha)),
+                    )
+                    .map_err(what)?;
+                    Some(at)
+                }
+                _ => None,
+            };
+            body.attend(
+                &cx,
+                (tensors.layer, cache),
+                RelativeRows {
+                    q: row(pass.pass.q, query),
+                    gate: row(pass.pass.gate, query),
+                    rel: row(pass.pass.rel, heads * rank.body.d_rel),
+                    sink: row(pass.pass.sink, heads),
+                    // The attended rows are BF16: half a float each.
+                    attended: Deviceptr(pass.pass.attended.0 + (seg.row0 * query * 2) as u64),
+                    out: row(pass.pass.out, query),
+                },
+                (
+                    seg.n,
+                    seg.p0,
+                    if tensors.windowed { rank.window } else { 0 },
+                ),
+                (1.0, taus),
+            )
+            .map_err(what)?;
+        }
+        cx.project(&linear(tensors.o), pass.pass.out, state.branch, n)
+            .map_err(what)
+    }
+}
+
+/// The rows a block-residual rows state carves, `d` rows of a stack at this rank's widths.
+///
+/// # Errors
+/// An allocation failure.
+pub(super) fn carve_block_rows(
+    stack: &BlockStack,
+    scaled: Option<(usize, usize, usize)>,
+    (d, dim): (usize, usize),
+    alloc: &mut impl FnMut(usize) -> Result<u64, String>,
+) -> Result<BlockRows, String> {
+    let mut f32s = |count: usize| alloc(count.max(1) * 4).map(Deviceptr);
+    let residual = BlockResidualRows {
+        summaries: f32s(BlockResidualRows::summary_bytes(d, dim) / 4)?,
+        stats: f32s(BlockResidualRows::stats_bytes(d, 3) / 4)?,
+    };
+    let entry = f32s(d * 3 * dim)?;
+    let inputs = [f32s(d * dim)?, f32s(d * dim)?];
+    let wide = f32s(d * dim)?;
+    let conv_out = f32s(d * dim)?;
+    let relative = match stack.geometry {
+        Some(rank) => {
+            let (query, kv) = (rank.query_width(), rank.kv_width());
+            let heads = rank.body.heads;
+            let taps = rank.body.kv_heads * stack.kernel;
+            Some(RelativePassRows {
+                pass: RelativeRows {
+                    q: f32s(d * query)?,
+                    gate: f32s(d * query)?,
+                    rel: f32s(d * heads * rank.body.d_rel)?,
+                    sink: f32s(d * heads)?,
+                    attended: f32s((d * query).div_ceil(2))?,
+                    out: f32s(d * query)?,
+                },
+                raw: [f32s(d * kv)?, f32s(d * kv)?],
+                convolved: [f32s(d * kv)?, f32s(d * kv)?],
+                taps: [f32s(d * taps)?, f32s(d * taps)?],
+                taus: f32s(d)?,
+            })
+        }
+        None => None,
+    };
+    let scaled = match scaled {
+        Some((experts, top_k, inter)) => {
+            let rows = d.min(SCALED_CHUNK);
+            let slots = rows * top_k;
+            Some((
+                ScaledRows {
+                    input: Deviceptr(0),
+                    indices: Deviceptr(0),
+                    shares: Deviceptr(0),
+                    mix_shares: f32s(slots)?,
+                    local: f32s(slots)?,
+                    sorted: f32s(slots)?,
+                    items: f32s(4 * experts.min(slots))?,
+                    item_count: f32s(1)?,
+                    band: f32s(slots * 2 * inter)?,
+                    activated: f32s(slots * inter)?,
+                    down: f32s(slots * dim)?,
+                    mix: Deviceptr(0),
+                },
+                rows,
+            ))
+        }
+        None => None,
+    };
+    Ok(BlockRows {
+        residual,
+        entry,
+        inputs,
+        wide,
+        conv_out,
+        relative,
+        scaled,
+    })
+}
+
+impl DeviceLayer<'_> {
+    /// The block-residual stack's head entry: the mix of every summary and the stream under
+    /// `head_res_query`, then the final norm, into the head's f32 rows.
+    pub(super) fn block_head(
+        &self,
+        rows: &RowsState,
+        (stack, state): (&BlockStack, &StatedRows),
+        n: usize,
+    ) -> Result<(), String> {
+        let what = |error: sparkflash_model::backend::BackendError| format!("rows head: {error}");
+        let block_rows = state
+            .block
+            .as_ref()
+            .ok_or("rows head: the rows state carved no block rows")?;
+        let values = crate::plan::description().values();
+        let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None);
+        let head = stack.head;
+        stack
+            .mixer
+            .enter(
+                &cx,
+                block_rows.residual,
+                (Deviceptr(rows.b.stream), head.queries, block_rows.entry),
+                (values.n_layers.div_ceil(stack.per_block), 1, n),
+            )
+            .map_err(what)?;
+        stack
+            .norm
+            .run(
+                &cx,
+                calls::RmsNorm::new(
+                    block_rows.entry.0,
+                    head.norms[0].0,
+                    state.head.0,
+                    self.dim,
+                    values.norm_eps as f32,
+                ),
+                n,
+            )
+            .map_err(what)
+    }
+
+    /// The scaled routed experts over the normed rows into the f32 branch: the noaux choice over
+    /// the selection bias (the router's logits are already in `state.router.logits`), then the
+    /// scaled bodies a [SCALED_CHUNK] of rows at a time; the branch is this rank's partial.
+    pub(super) fn scaled_ffn(
+        &self,
+        (stated, state): (&StatedDevice, &StatedRows),
+        (bias, layer_experts): (Deviceptr, &ScaledLayer),
+        normed: Deviceptr,
+        layer: usize,
+        (n, share, draft): (usize, Option<sparkflash_model::TpPlan>, bool),
+    ) -> Result<(), String> {
+        let what =
+            |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
+        let values = crate::plan::description().values();
+        let widths = stated.widths;
+        let (experts, top_k, inter) = (widths.experts, widths.top_k, widths.routed_inter);
+        let body = stated
+            .scaled
+            .as_ref()
+            .ok_or_else(|| format!("rows layer {layer}: a scaled route opened no scaled bodies"))?;
+        let (scratch, chunk) = state
+            .block
+            .as_ref()
+            .and_then(|rows| rows.scaled)
+            .ok_or_else(|| format!("rows layer {layer}: the rows state carved no scaled rows"))?;
+        let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share);
+        stated
+            .router
+            .run(
+                &cx,
+                sparkflash_ops::roles::RouterRule::NoauxAscending {
+                    bias,
+                    renormalise: values.norm_topk_prob,
+                    scaling: values.route_scale as f32,
+                },
+                &state.router,
+                (experts, top_k),
+                n,
+            )
+            .map_err(what)?;
+        if !draft {
+            self.record_routing(state.router.indices.0, layer, n, top_k);
+        }
+        let caps = values
+            .softcaps
+            .map_or((0.0, 0.0), |caps| (caps.gate as f32, caps.up as f32));
+        let dim = self.dim;
+        for first in (0..n).step_by(chunk) {
+            let count = chunk.min(n - first);
+            let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, count, share);
+            body.run(
+                &cx,
+                layer_experts,
+                &ScaledRows {
+                    input: Deviceptr(normed.0 + (first * dim * 4) as u64),
+                    indices: Deviceptr(state.router.indices.0 + (first * top_k * 4) as u64),
+                    shares: Deviceptr(state.router.weights.0 + (first * top_k * 4) as u64),
+                    mix: Deviceptr(state.branch.0 + (first * dim * 4) as u64),
+                    ..scratch
+                },
+                ScaledShape {
+                    experts,
+                    top_k,
+                    hidden: dim,
+                    intermediate: inter,
+                    caps,
+                },
+                count,
+            )
+            .map_err(what)?;
+        }
+        Ok(())
+    }
+}
+
+/// The scaled experts' bodies, opened when a layer routes in a scaled form.
+pub(super) fn open_scaled<'f>(
+    cuda: &Cuda,
+    mut layers: impl Iterator<Item = &'f FfnTensors>,
+) -> Result<Option<ScaledExperts>, String> {
+    if layers.any(|ffn| {
+        matches!(
+            ffn,
+            FfnTensors::Moe {
+                route: StatedRoute::Scaled { .. },
+                ..
+            }
+        )
+    }) {
+        Ok(Some(ScaledExperts::open(cuda)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Whether layer `layer`'s routed experts take the scaled bodies: a release's NVFP4 under the
+/// outer factor or MXFP8 on 32-column rows.
+///
+/// # Errors
+/// The plan states no expert format for the layer.
+pub(super) fn routes_scaled(layer: usize) -> Result<bool, String> {
+    use sparkflash_model::format::StoredFormat;
+    let format = super::routed_expert_format(layer)?;
+    Ok(format.same_arithmetic(StoredFormat::NVFP4_OUTER_16)
+        || format.same_arithmetic(StoredFormat::MXFP8_ROW_32))
+}
+
+/// The head's softcap and padding cut (`logit_softcap`, `unpadded_vocab`): the epilogue and its
+/// cap (0 for a cut alone), or `None` for a head that scores every id it computes raw.
+///
+/// # Errors
+/// The epilogue does not load.
+pub(super) fn open_head_cap(cuda: &Cuda) -> Result<Option<(Bound, f32)>, String> {
+    let values = crate::plan::description().values();
+    if values.logit_softcap.is_none() && values.unpadded_vocab == 0 {
+        return Ok(None);
+    }
+    let [kernel] = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [("epilogue_logit_softcap_scores", Precision::F32)],
+    }
+    .load(cuda)?;
+    Ok(Some((kernel, values.logit_softcap.unwrap_or(0.0) as f32)))
+}
