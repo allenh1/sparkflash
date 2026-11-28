@@ -129,8 +129,11 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// coefficients are the one bit change's (N3) and stay refused until then. A zero-centred norm
 /// gain, multiplied in f32 on an f32 stream. The f32 softmax router (the value table's
 /// `score_func`) and the shared expert's sigmoid gate on an f32 stream (doc 09 M1-M2). The
-/// block-attention residual's gain-free entry norm, on the shared host body (doc 09 R).
-pub const HOST_RUNS: [(&str, &str); 40] = [
+/// block-attention residual's gain-free entry norm, on the shared host body (doc 09 R). Relative
+/// attention's log scaling on its full layers, and the short convolutions: static on every
+/// sublayer's output and a windowed layer's keys and values, dynamic on a full layer's (doc 09
+/// A, C).
+pub const HOST_RUNS: [(&str, &str); 44] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -174,6 +177,10 @@ pub const HOST_RUNS: [(&str, &str); 40] = [
     ("language.sparse_indexer.score", "relu_sum"),
     ("language.sparse_indexer.selection", "blocks_and_tail"),
     ("language.block_attention_residual.normalize", "true"),
+    ("language.relative_attention.log_scaling_layers", "full"),
+    ("language.short_conv.branch_outputs", "static"),
+    ("language.short_conv.full_kv", "dynamic"),
+    ("language.short_conv.sliding_kv", "static"),
 ];
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
@@ -322,6 +329,21 @@ pub fn from_facts(
     let n_mtp_layers = opt_int(facts, "n_mtp_layers").unwrap_or(0);
     let block_residual = block_residual_stack(architecture)?;
     let one_row = block_residual.is_some();
+    let (relative_layers, relative_windowed, relative) = relative_stack(architecture)?;
+    let short_conv = match architecture.inkling.as_ref() {
+        Some(inkling) if !relative_layers.is_empty() => {
+            if inkling.short_conv < 2 {
+                return Err(format!(
+                    "the short convolutions read {} taps; the base's read the current row and at least one before it",
+                    inkling.short_conv
+                ));
+            }
+            Some(crate::config::ShortConvStack {
+                kernel: inkling.short_conv,
+            })
+        }
+        _ => None,
+    };
     if block_residual.is_some() && (widened || wiring.bf16_stream || n_mtp_layers > 0) {
         return Err(format!(
             "the stack states a block-attention residual beside {}; the base runs it on an f32 stream of one row a position with no draft stage",
@@ -411,6 +433,10 @@ pub fn from_facts(
         },
         ple: ple_stack(architecture)?,
         block_residual,
+        relative_layers,
+        relative_windowed,
+        relative,
+        short_conv,
         absorbed_latent,
         index_key_norm_eps: opt_float(facts, "language.sparse_indexer.key_norm_eps").unwrap_or(0.0),
         wiring: (!wiring.is_release()).then_some(wiring),
@@ -765,8 +791,8 @@ fn stated_wiring(
 /// the FFN and head entries read one query each, and a layer's attention entry reads the full
 /// count on a layer without a window and the sliding count on one with it; layer 0's entry is
 /// the stream itself. An entry of more than one query feeds a mixer three inputs (query, key and
-/// value), which none of the base's mixers takes, so it is refused by name until relative
-/// attention (doc 09 A) is built.
+/// value), which only a relative layer without a window takes (doc 09 A); any other layer reading
+/// more than one is refused by name.
 fn block_residual_stack(
     architecture: &Architecture,
 ) -> Result<Option<crate::config::BlockResidualStack>, ConfigError> {
@@ -810,9 +836,13 @@ fn block_residual_stack(
         } else {
             schedule.full_queries
         };
-        if layer.index > 0 && count != 1 {
+        let relative_full = matches!(
+            layer.attention.kind,
+            sparkflash_model::architecture::AttentionKind::Inkling { .. }
+        ) && layer.attention.window.is_none();
+        if layer.index > 0 && count != 1 && !(relative_full && count == 3) {
             return Err(format!(
-                "layer {} reads {count} block-residual queries (its query, key and value inputs); the base's mixers read one input, and relative attention (doc 09 A) is not built",
+                "layer {} reads {count} block-residual queries; a relative layer without a window reads three (its query, key and value inputs) and every other mixer one",
                 layer.index
             ));
         }
@@ -823,6 +853,107 @@ fn block_residual_stack(
         normalize: schedule.normalize,
         attention_queries,
     }))
+}
+
+/// The relative-attention layers (doc 09 A), the windowed ones among them, and their one
+/// geometry. Every relative layer states the same heads and widths, and every windowed one the
+/// same window; a rotary on a relative layer, a stack without the relative facts, or a part the
+/// shared body always runs (the bias, the sink, the gate) stated off is refused by name.
+#[allow(clippy::type_complexity)]
+fn relative_stack(
+    architecture: &Architecture,
+) -> Result<
+    (
+        Vec<usize>,
+        Vec<usize>,
+        Option<crate::config::RelativeGeometry>,
+    ),
+    ConfigError,
+> {
+    use sparkflash_model::architecture::AttentionKind;
+    let mut layers = Vec::new();
+    let mut windowed = Vec::new();
+    let mut geometry: Option<crate::config::RelativeGeometry> = None;
+    for layer in &architecture.layers {
+        let AttentionKind::Inkling { kv_heads } = layer.attention.kind else {
+            continue;
+        };
+        let index = layer.index;
+        let inkling = architecture.inkling.as_ref().ok_or_else(|| {
+            format!("layer {index} is relative attention and the description states no relative geometry (d_rel, rel_extent)")
+        })?;
+        if !(inkling.relative_bias && inkling.attention_sink && inkling.output_gate) {
+            return Err(format!(
+                "layer {index}'s relative attention states its bias {}, sink {} and gate {}; the base's body runs all three",
+                inkling.relative_bias, inkling.attention_sink, inkling.output_gate
+            ));
+        }
+        let attention = &layer.attention;
+        if attention.rope.rotated_dims > 0 {
+            return Err(format!(
+                "layer {index} is relative attention and turns {} floats by a rotary; the base's relative body has none",
+                attention.rope.rotated_dims
+            ));
+        }
+        if kv_heads == 0
+            || attention.heads == 0
+            || !attention.heads.is_multiple_of(kv_heads)
+            || attention.head_dim == 0
+            || inkling.d_rel == 0
+            || inkling.rel_extent == 0
+        {
+            return Err(format!(
+                "layer {index}'s relative attention has {} heads over {kv_heads} key/value heads of {}, d_rel {} and rel_extent {}",
+                attention.heads, attention.head_dim, inkling.d_rel, inkling.rel_extent
+            ));
+        }
+        let window = attention.window.unwrap_or(0);
+        let this = crate::config::RelativeGeometry {
+            heads: attention.heads,
+            kv_heads,
+            head_dim: attention.head_dim,
+            d_rel: inkling.d_rel,
+            rel_extent: inkling.rel_extent,
+            window,
+            qk_clip: inkling.qk_l2_clip,
+            rel_clip: inkling.rel_l2_clip,
+            log_scaling: inkling
+                .log_scaling
+                .filter(|scaling| scaling.n_floor > 0)
+                .map(|scaling| (scaling.n_floor, scaling.alpha)),
+            value_norm: inkling.value_norm,
+        };
+        match geometry.as_mut() {
+            None => geometry = Some(this),
+            Some(first) => {
+                let unwindowed =
+                    |geometry: &crate::config::RelativeGeometry| crate::config::RelativeGeometry {
+                        window: 0,
+                        ..*geometry
+                    };
+                if unwindowed(first) != unwindowed(&this) {
+                    return Err(format!(
+                        "layer {index}'s relative geometry {this:?} is not the first relative layer's {first:?}; the base runs one geometry a stack"
+                    ));
+                }
+                if window > 0 {
+                    if first.window == 0 {
+                        first.window = window;
+                    } else if first.window != window {
+                        return Err(format!(
+                            "layer {index} reads a window of {window} and an earlier relative layer one of {}; the base runs one window a stack",
+                            first.window
+                        ));
+                    }
+                }
+            }
+        }
+        layers.push(index);
+        if window > 0 {
+            windowed.push(index);
+        }
+    }
+    Ok((layers, windowed, geometry))
 }
 
 /// The per-layer n-gram embedding from the layers that carry a `Side::Ple`: every one must state

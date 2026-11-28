@@ -128,6 +128,65 @@ pub const GQA_TENSORS: GqaTensors = GqaTensors {
     index_k_norm: "attn.indexer.k_norm.weight",
 };
 
+/// A relative-attention layer's tensors (doc 09 A, C), named below its `layers.N.` prefix: the six
+/// projections in the dense class (`wr` the relative state, `gate` the output gate, `sink` one
+/// logit a head), the relative bank `[d_rel, rel_extent]`, the clips' per-head gains, the key and
+/// value convolutions (a windowed layer's static taps `[width, 1, kernel]`, a full layer's static
+/// table `[kernel, width]` and its tap projection), a full layer's key and value input norms, and
+/// every layer's sublayer-output convolutions, all BF16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelativeTensors {
+    /// The query projection, `heads * head_dim` rows.
+    pub q: &'static str,
+    /// The key projection, `kv_heads * head_dim` rows.
+    pub k: &'static str,
+    /// The value projection, `kv_heads * head_dim` rows.
+    pub v: &'static str,
+    /// The output projection, `dim` rows over the query width.
+    pub o: &'static str,
+    /// The relative-state projection, `heads * d_rel` rows.
+    pub rel: &'static str,
+    /// The output gate's projection, `heads * head_dim` rows.
+    pub gate: &'static str,
+    /// The sink logits' projection, `heads` rows.
+    pub sink: &'static str,
+    /// The learned relative bank, `[d_rel, rel_extent]`.
+    pub rel_bank: &'static str,
+    /// The query clip's gains, `[heads, head_dim]`.
+    pub q_clip: &'static str,
+    /// The relative clip's gains, `[heads, d_rel]`.
+    pub rel_clip: &'static str,
+    /// A windowed layer's static key and value taps.
+    pub conv: [&'static str; 2],
+    /// A full layer's static key and value tables.
+    pub conv_taps: [&'static str; 2],
+    /// A full layer's key and value tap projections, `kv_heads * kernel` rows.
+    pub conv_proj: [&'static str; 2],
+    /// A full layer's key and value input norms (its query input takes `attn_norm`).
+    pub input_norms: [&'static str; 2],
+    /// The attention and FFN outputs' static convolutions.
+    pub out_conv: [&'static str; 2],
+}
+
+/// The relative-attention layer's tensor names.
+pub const RELATIVE_TENSORS: RelativeTensors = RelativeTensors {
+    q: "attn.wq.weight",
+    k: "attn.wk.weight",
+    v: "attn.wv.weight",
+    o: "attn.wo.weight",
+    rel: "attn.wr.weight",
+    gate: "attn.gate.weight",
+    sink: "attn.sink.weight",
+    rel_bank: "attn.rel_bank",
+    q_clip: "attn.q_clip_gain",
+    rel_clip: "attn.rel_clip_gain",
+    conv: ["attn.k_conv.weight", "attn.v_conv.weight"],
+    conv_taps: ["attn.k_conv_taps", "attn.v_conv_taps"],
+    conv_proj: ["attn.k_conv_proj.weight", "attn.v_conv_proj.weight"],
+    input_norms: ["attn_key_input_norm.weight", "attn_value_input_norm.weight"],
+    out_conv: ["attn_out_conv.weight", "ffn_out_conv.weight"],
+};
+
 /// A PLE layer's tensors, named below its `layers.N.` prefix: the branch's projections, norms and
 /// convolution (BF16), the stored hash constants (I64), and the FP8 table with its per-tensor
 /// scale, `shard_{s}` filling `{s}`.
@@ -698,6 +757,47 @@ impl TensorPlan {
             );
             bf16(self, names.norm, vec![kda.head_dim]);
             bf16(self, names.out, vec![dim, width]);
+        } else if let Mixer::Relative { geometry, windowed } = mixer {
+            // A relative-attention block: its six projections in the dense class and the rest
+            // BF16, and none of MLA's tensors.
+            let names = RELATIVE_TENSORS;
+            let query = geometry.heads * geometry.head_dim;
+            let kv = geometry.kv_heads * geometry.head_dim;
+            for (name, out, r#in) in [
+                (names.q, query, dim),
+                (names.k, kv, dim),
+                (names.v, kv, dim),
+                (names.o, dim, query),
+                (names.rel, geometry.heads * geometry.d_rel, dim),
+                (names.gate, query, dim),
+                (names.sink, geometry.heads, dim),
+            ] {
+                self.dense(&format!("{prefix}.{}", matrix(name)), out, r#in);
+            }
+            let bf16 = |plan: &mut Self, name: &str, shape: Vec<usize>| {
+                plan.plain(&format!("{prefix}.{name}"), DType::BF16, shape);
+            };
+            bf16(
+                self,
+                names.rel_bank,
+                vec![geometry.d_rel, geometry.rel_extent],
+            );
+            bf16(self, names.q_clip, vec![geometry.heads, geometry.head_dim]);
+            bf16(self, names.rel_clip, vec![geometry.heads, geometry.d_rel]);
+            let kernel = config.short_conv.map_or(0, |conv| conv.kernel);
+            if windowed {
+                for name in names.conv {
+                    bf16(self, name, vec![kv, 1, kernel]);
+                }
+            } else {
+                for (taps, proj) in names.conv_taps.into_iter().zip(names.conv_proj) {
+                    bf16(self, taps, vec![kernel, kv]);
+                    bf16(self, proj, vec![geometry.kv_heads * kernel, dim]);
+                }
+                for norm in names.input_norms {
+                    bf16(self, norm, vec![dim]);
+                }
+            }
         } else {
             self.dense(&format!("{prefix}.attn.wq_a"), config.q_lora_rank, dim);
             self.dense(&format!("{prefix}.attn.wq_b"), heads, config.q_lora_rank);
@@ -734,6 +834,15 @@ impl TensorPlan {
             vec![dim],
         );
         self.plain(&format!("{prefix}.ffn_norm.weight"), DType::BF16, vec![dim]);
+        if let (false, Some(conv)) = (mtp, config.short_conv) {
+            for name in RELATIVE_TENSORS.out_conv {
+                self.plain(
+                    &format!("{prefix}.{name}"),
+                    DType::BF16,
+                    vec![dim, 1, conv.kernel],
+                );
+            }
+        }
 
         // The block residual: the attention entry's bank (none at layer 0, whose entry is the
         // stream itself) and the FFN entry's query, in place of the hyper mixers.

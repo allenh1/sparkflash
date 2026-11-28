@@ -820,6 +820,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp_norm.weight"
+slot = "layers.{layer}.ffn_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -831,6 +832,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn_sconv.weight"
+slot = "layers.{layer}.attn_out_conv.weight"
 part = "short_conv"
 role = "attention"
 dtype = "bf16"
@@ -840,6 +842,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp_sconv.weight"
+slot = "layers.{layer}.ffn_out_conv.weight"
 part = "short_conv"
 role = "attention"
 dtype = "bf16"
@@ -851,6 +854,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.wq_du.weight"
+slot = "layers.{layer}.attn.wq.weight"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -862,6 +866,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.wk_dv.weight"
+slot = "layers.{layer}.attn.wk.weight"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -871,6 +876,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.wv_dv.weight"
+slot = "layers.{layer}.attn.wv.weight"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -882,6 +888,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.wo_ud.weight"
+slot = "layers.{layer}.attn.wo.weight"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -893,6 +900,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.wr_du.weight"
+slot = "layers.{layer}.attn.wr.weight"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -902,6 +910,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.gate_attn.weight"
+slot = "layers.{layer}.attn.gate.weight"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -911,6 +920,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.attn_sink_proj.weight"
+slot = "layers.{layer}.attn.sink.weight"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -922,6 +932,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.rel_logits_proj.proj"
+slot = "layers.{layer}.attn.rel_bank"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -931,6 +942,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.q_l2_clip.scale"
+slot = "layers.{layer}.attn.q_clip_gain"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -940,6 +952,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.rel_l2_clip.scale"
+slot = "layers.{layer}.attn.rel_clip_gain"
 part = "relative_attention"
 role = "attention"
 dtype = "bf16"
@@ -973,6 +986,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn_norm.weight"
+slot = "layers.{layer}.attn_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -983,6 +997,7 @@ when = { layers = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20
 
 [[tensor]]
 name = "model.llm.layers.{layer}.q_input_norm.weight"
+slot = "layers.{layer}.attn_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -993,6 +1008,7 @@ when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.k_input_norm.weight"
+slot = "layers.{layer}.attn_key_input_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -1003,6 +1019,7 @@ when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.v_input_norm.weight"
+slot = "layers.{layer}.attn_value_input_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -1015,6 +1032,7 @@ when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.k_sconv.weight"
+slot = "layers.{layer}.attn.k_conv.weight"
 part = "short_conv"
 role = "attention"
 dtype = "bf16"
@@ -1025,6 +1043,7 @@ when = { layers = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.v_sconv.weight"
+slot = "layers.{layer}.attn.v_conv.weight"
 part = "short_conv"
 role = "attention"
 dtype = "bf16"
@@ -1037,6 +1056,7 @@ when = { layers = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.k_sconv.static_w"
+slot = "layers.{layer}.attn.k_conv_taps"
 part = "short_conv"
 role = "attention"
 dtype = "bf16"
@@ -1047,6 +1067,7 @@ when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.v_sconv.static_w"
+slot = "layers.{layer}.attn.v_conv_taps"
 part = "short_conv"
 role = "attention"
 dtype = "bf16"
@@ -1057,6 +1078,7 @@ when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.k_sconv.weight_proj"
+slot = "layers.{layer}.attn.k_conv_proj.weight"
 part = "short_conv"
 role = "attention"
 dtype = "bf16"
@@ -1067,6 +1089,7 @@ when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.attn.v_sconv.weight_proj"
+slot = "layers.{layer}.attn.v_conv_proj.weight"
 part = "short_conv"
 role = "attention"
 dtype = "bf16"

@@ -683,6 +683,113 @@ mod tests {
         }
     }
 
+    /// The tiny stack as Inkling's (doc 09 A, C): both layers relative attention on the block
+    /// residual, layer 0 windowed (three positions, its bank the window) and layer 1 full with
+    /// its three inputs and log scaling, every sublayer output convolved.
+    fn relative_tiny() -> ModelConfig {
+        let geometry = crate::config::RelativeGeometry {
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 16,
+            d_rel: 4,
+            rel_extent: 4,
+            window: 3,
+            qk_clip: 2.5,
+            rel_clip: 1.5,
+            log_scaling: Some((2, 0.3)),
+            value_norm: true,
+        };
+        ModelConfig {
+            gqa_layers: Vec::new(),
+            gqa: None,
+            index_source_layers: Vec::new(),
+            relative_layers: vec![0, 1],
+            relative_windowed: vec![0],
+            relative: Some(geometry),
+            short_conv: Some(crate::config::ShortConvStack { kernel: 4 }),
+            block_residual: Some(crate::config::BlockResidualStack {
+                layers_per_block: 1,
+                normalize: true,
+                attention_queries: vec![0, 3],
+            }),
+            ..block_tiny(1, true)
+        }
+    }
+
+    /// A relative stack's caches, windows and convolution histories carry across chunks: a
+    /// prompt prefilled in chunks (one inside the window and the convolutions' reach, one past
+    /// both) has the bits of one whole pass and the decode step after it. The plan holds the
+    /// windowed layer's static key/value taps, the full layer's tables, tap projections and
+    /// input norms, every layer's output convolutions, and none of MLA's tensors.
+    #[test]
+    fn a_relative_stack_prefills_in_any_chunks() {
+        use crate::forward::{InferenceEngine, SequenceState};
+        let config = relative_tiny();
+        let plan = TensorPlan::language_model(&config);
+        for name in [
+            "layers.0.attn.k_conv.weight",
+            "layers.0.attn.v_conv.weight",
+            "layers.1.attn.k_conv_taps",
+            "layers.1.attn.v_conv_proj.weight",
+            "layers.1.attn_key_input_norm.weight",
+            "layers.1.attn_value_input_norm.weight",
+            "layers.0.attn_out_conv.weight",
+            "layers.1.ffn_out_conv.weight",
+            "layers.1.attn.rel_bank",
+            "layers.0.attn.sink.weight",
+            "layers.1.attn_res_query",
+        ] {
+            assert!(plan.contains(name), "{name}");
+        }
+        for name in [
+            "layers.0.attn.wq_a.weight",
+            "layers.1.attn.attn_sink",
+            "layers.0.attn.k_conv_taps",
+            "layers.1.attn.k_conv.weight",
+            "layers.0.attn_key_input_norm.weight",
+        ] {
+            assert!(!plan.contains(name), "{name}");
+        }
+        let bits = |values: &[f32]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let engine = || {
+            let source = SyntheticWeights::from_plan(&plan, 11);
+            InferenceEngine::new(config.clone(), Box::new(source), 1 << 22).unwrap()
+        };
+        let prompt = [3u32, 17, 42, 5, 99, 1, 64];
+        let whole_engine = engine();
+        let mut whole = SequenceState::new(&config);
+        let one = whole_engine.prefill(&mut whole, &prompt).unwrap();
+        assert!(one.logits.iter().all(|value| value.is_finite()));
+        let next = whole_engine.decode(&mut whole, 7).unwrap();
+        for cut in [1, 2, 5] {
+            let split_engine = engine();
+            let mut split = SequenceState::new(&config);
+            split_engine.prefill(&mut split, &prompt[..cut]).unwrap();
+            let two = split_engine.prefill(&mut split, &prompt[cut..]).unwrap();
+            assert_eq!(bits(&one.logits), bits(&two.logits), "cut {cut}");
+            let next_split = split_engine.decode(&mut split, 7).unwrap();
+            assert_eq!(bits(&next.logits), bits(&next_split.logits), "cut {cut}");
+        }
+        // The window is read: a stack whose windowed layer sees every position scores
+        // otherwise once the prompt is longer than the window.
+        let mut wide = config.clone();
+        if let Some(geometry) = wide.relative.as_mut() {
+            geometry.window = 4;
+        }
+        let wide_engine = {
+            let source = SyntheticWeights::from_plan(&plan, 11);
+            InferenceEngine::new(wide.clone(), Box::new(source), 1 << 22).unwrap()
+        };
+        let mut state = SequenceState::new(&wide);
+        let other = wide_engine.prefill(&mut state, &prompt).unwrap();
+        assert_ne!(bits(&one.logits), bits(&other.logits));
+    }
+
     fn gated_tiny() -> ModelConfig {
         let mut config = grouped_tiny();
         let geometry = config.gqa.as_mut().unwrap();

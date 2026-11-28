@@ -271,6 +271,49 @@ pub struct GdnGeometry {
     pub conv: usize,
 }
 
+/// Relative attention (doc 09 A): learned relative-position logits in place of a rotary, a
+/// per-head sink logit projected from the query input, L2 clips on the queries, keys and
+/// relative state at learned per-head gains, log scaling on the full layers, per-head value
+/// RMS norms and a sigmoid output gate; the arithmetic is
+/// [sparkflash_weights::relative_attention]. A windowed layer reads the last `window` cached
+/// positions; the relative bank covers `rel_extent` distances back.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RelativeGeometry {
+    /// Query heads.
+    pub heads: usize,
+    /// Key/value heads.
+    pub kv_heads: usize,
+    /// One head's width.
+    pub head_dim: usize,
+    /// One head's relative-state width.
+    pub d_rel: usize,
+    /// The distances back the relative bank scores.
+    pub rel_extent: usize,
+    /// The windowed layers' window; zero for a stack of full layers only.
+    pub window: usize,
+    /// The query and key L2 clip, zero for none.
+    pub qk_clip: f64,
+    /// The relative state's L2 clip, zero for none.
+    pub rel_clip: f64,
+    /// The full layers' log scaling `(n_floor, alpha)`: `tau = 1 + alpha ln(max(1, (p + 1) /
+    /// n_floor))`; `None` for a stack whose full layers scale by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_scaling: Option<(usize, f64)>,
+    /// Whether every head's values are RMS-normed (no gain) before the mix.
+    pub value_norm: bool,
+}
+
+/// Inkling's short convolutions (doc 09 C), each a residual depthwise causal convolution
+/// ([sparkflash_weights::short_conv]): every sublayer's output passes a static one
+/// (`layers.{l}.attn_out_conv`, `layers.{l}.ffn_out_conv`); a relative layer's keys and values
+/// pass a static one on a windowed layer and a dynamic one on a full layer, whose per-token taps
+/// are projected from the key or value input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortConvStack {
+    /// The taps a convolution reads, the current row's among them.
+    pub kernel: usize,
+}
+
 /// The block-attention residual (doc 09 R): the stream is one row a position, and each sublayer
 /// reads its input as a softmax mix over the position's block summaries and its partial stream;
 /// the arithmetic is [sparkflash_weights::block_residual].
@@ -473,6 +516,13 @@ pub enum Mixer {
     Gdn(GdnGeometry),
     /// Kimi Delta Attention, with the stack's geometry.
     Kda(KdaGeometry),
+    /// Relative attention, with the stack's geometry; `windowed` on a sliding layer.
+    Relative {
+        /// The stack's geometry.
+        geometry: RelativeGeometry,
+        /// Whether the layer reads the last `window` positions only.
+        windowed: bool,
+    },
 }
 
 /// The hyperparameters of one DeepSeek-V4.1-Flash-shaped model.
@@ -518,6 +568,18 @@ pub struct ModelConfig {
     /// The block-attention residual in place of the widened one; `None` without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_residual: Option<BlockResidualStack>,
+    /// The backbone blocks whose token mixer is relative attention, ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relative_layers: Vec<usize>,
+    /// The relative layers that read a window, ascending (a subset of `relative_layers`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relative_windowed: Vec<usize>,
+    /// The relative layers' geometry; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative: Option<RelativeGeometry>,
+    /// The short convolutions; `None` without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_conv: Option<ShortConvStack>,
     /// The absorbed MLA's latent, when the layout states that form; `None` for the released
     /// single-latent form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -786,6 +848,10 @@ impl ModelConfig {
             kda: None,
             ple: None,
             block_residual: None,
+            relative_layers: Vec::new(),
+            relative_windowed: Vec::new(),
+            relative: None,
+            short_conv: None,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,
@@ -1082,6 +1148,17 @@ impl ModelConfig {
     /// A block listed without its stack's geometry: the document parser refuses that, so only a
     /// configuration put together by hand reaches it.
     pub fn mixer(&self, layer: usize) -> Result<Mixer, String> {
+        if self.relative_layers.contains(&layer) {
+            return self
+                .relative
+                .map(|geometry| Mixer::Relative {
+                    geometry,
+                    windowed: self.relative_windowed.contains(&layer),
+                })
+                .ok_or_else(|| {
+                    format!("block {layer} is relative attention and the stack has no geometry")
+                });
+        }
         if self.gdn_layers.contains(&layer) {
             return self.gdn.map(Mixer::Gdn).ok_or_else(|| {
                 format!("block {layer} is a Gated DeltaNet and the stack has no geometry")
@@ -1828,6 +1905,10 @@ mod released {
             kda,
             ple: None,
             block_residual: None,
+            relative_layers: Vec::new(),
+            relative_windowed: Vec::new(),
+            relative: None,
+            short_conv: None,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,

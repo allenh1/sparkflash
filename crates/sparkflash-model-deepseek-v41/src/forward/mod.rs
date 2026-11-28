@@ -53,6 +53,7 @@ pub mod moe;
 pub mod mtp;
 pub mod ple;
 pub mod recurrent;
+pub mod relative;
 pub(crate) mod stated;
 mod weight_view;
 
@@ -82,6 +83,9 @@ pub struct SequenceState {
     absorbed: Vec<absorbed::AbsorbedCache>,
     /// Every backbone block's PLE convolution history; empty at a block without a PLE.
     ple: Vec<Vec<Vec<f32>>>,
+    /// Every backbone block's relative-attention cache and short-convolution histories; empty
+    /// at a block without them.
+    relative: Vec<relative::RelativeState>,
 }
 
 impl SequenceState {
@@ -97,6 +101,7 @@ impl SequenceState {
             recurrent: vec![recurrent::RecurrentState::default(); config.n_layers],
             absorbed: vec![absorbed::AbsorbedCache::default(); config.n_layers],
             ple: vec![Vec::new(); config.n_layers],
+            relative: vec![relative::RelativeState::default(); config.n_layers],
         }
     }
 
@@ -843,6 +848,8 @@ struct Scratch {
     /// The block residual's summaries, one chunk-wide entry a block start so far: each
     /// position's stack is its own rows, and the chunk's walk starts it empty.
     block_summaries: Vec<Vec<f32>>,
+    /// A relative layer's key and value inputs, beside its query input in `attn_in`.
+    relative_inputs: [Vec<f32>; 2],
 }
 
 impl Scratch {
@@ -859,6 +866,7 @@ impl Scratch {
             moe: moe::MoeScratch::for_config(config),
             selection: None,
             block_summaries: Vec::new(),
+            relative_inputs: [Vec::new(), Vec::new()],
         }
     }
 }
@@ -1636,15 +1644,25 @@ impl InferenceEngine {
             // this layer's bank, then the sublayer's own norm. Layer 0 has no bank.
             let bank = (block.attention_queries.get(layer).copied().unwrap_or(0) > 0)
                 .then(|| format!("{prefix}.attn_res_query"));
+            // A relative layer without a window reads three inputs (query, key and value), each
+            // under its own norm; every other layer one, under attn_norm.
+            let relative = config.mixer(layer).ok().and_then(|mixer| match mixer {
+                Mixer::Relative { windowed, .. } => Some(windowed),
+                _ => None,
+            });
+            let three = relative == Some(false);
+            let stream = hidden.len();
+            let mut inputs = vec![0.0f32; if three { 3 * stream } else { stream }];
             stated::block_enter(
                 config,
                 source,
                 bank.as_deref(),
                 &scratch.block_summaries,
                 hidden,
-                &mut scratch.attn_in,
+                &mut inputs,
                 self.limit,
             )?;
+            scratch.attn_in.copy_from_slice(&inputs[..stream]);
             let attn_norm =
                 linalg::decode_by_name(source, &format!("{prefix}.attn_norm.weight"), self.limit)?;
             stated::rms_norm(
@@ -1653,6 +1671,24 @@ impl InferenceEngine {
                 &attn_norm,
                 config.norm_eps as f32,
             )?;
+            if three {
+                for (side, norm) in crate::tensor::RELATIVE_TENSORS
+                    .input_norms
+                    .iter()
+                    .enumerate()
+                {
+                    let mut input = inputs[(side + 1) * stream..][..stream].to_vec();
+                    let gains =
+                        linalg::decode_by_name(source, &format!("{prefix}.{norm}"), self.limit)?;
+                    stated::rms_norm(config, &mut input, &gains, config.norm_eps as f32)?;
+                    scratch.relative_inputs[side] = input;
+                }
+            } else if relative.is_some() {
+                // A windowed relative layer's query, key and value read the one normed input.
+                for input in &mut scratch.relative_inputs {
+                    input.clone_from(&scratch.attn_in);
+                }
+            }
             record_stage(
                 &mut stages,
                 "mhc_entry",
@@ -1878,6 +1914,30 @@ impl InferenceEngine {
                 &mut scratch.attn_out,
                 self.limit,
             )?;
+        } else if matches!(mixer, Mixer::Relative { .. }) {
+            // A relative-attention block runs whole on the host, its three inputs from the
+            // block residual's entry.
+            if attention.is_some() || config.block_residual.is_none() {
+                return Err(EngineError::Shape {
+                    what: format!("layer {layer} attention"),
+                    detail: "a relative-attention block runs on the host through the block residual's entry; a device projection backend is MLA's and cannot run it".to_owned(),
+                });
+            }
+            relative::relative_attention_forward(
+                config,
+                layer,
+                &prefix,
+                [
+                    &scratch.attn_in,
+                    &scratch.relative_inputs[0],
+                    &scratch.relative_inputs[1],
+                ],
+                start_pos,
+                &mut state.relative[layer],
+                source,
+                &mut scratch.attn_out,
+                self.limit,
+            )?;
         } else if matches!(mixer, Mixer::Gqa(_)) {
             // A grouped-query block computes its attention whole on every rank: the host path
             // has no grouped-query shard, and a device projection backend is MLA's.
@@ -2020,6 +2080,18 @@ impl InferenceEngine {
                 },
             );
         } else if let Some(block) = config.block_residual.as_ref() {
+            if config.short_conv.is_some() {
+                let rows = hidden.len();
+                relative::branch_conv(
+                    config,
+                    &prefix,
+                    0,
+                    &mut scratch.attn_out[..rows],
+                    &mut state.relative[layer],
+                    source,
+                    self.limit,
+                )?;
+            }
             stated::block_leave(
                 &scratch.attn_out,
                 &mut scratch.block_summaries,
@@ -2352,6 +2424,18 @@ impl InferenceEngine {
                 "deferred into the next device MhcEntry step-1 (B/C/Y from this layer's device post); the host does not execute the FFN epilogue add here",
             );
         } else if config.block_residual.is_some() {
+            if config.short_conv.is_some() {
+                let rows = hidden.len();
+                relative::branch_conv(
+                    config,
+                    &prefix,
+                    1,
+                    &mut scratch.ffn_out[..rows],
+                    &mut state.relative[layer],
+                    source,
+                    self.limit,
+                )?;
+            }
             stated::block_leave(
                 &scratch.ffn_out,
                 &mut scratch.block_summaries,

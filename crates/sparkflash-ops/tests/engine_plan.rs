@@ -1896,6 +1896,71 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
 /// attention entry, three query rows on a layer without a window and one on a sliding layer;
 /// every layer's FFN entry reads one query; the head reads one before the final norm. Layer 0
 /// has no bank, since its entry is the stream itself.
+/// Doc 09 A, C: every tensor the base reads at a relative layer is a slot the Inkling layout
+/// gives, at the stored shape the base plans: the windowed layer 0's static key/value taps and
+/// the full layer 5's tables, tap projections and key/value input norms (its query input takes
+/// `attn_norm`), and both layers' output convolutions.
+#[test]
+fn the_inkling_relative_layers_take_the_base_slots() {
+    let architecture = Architecture::from_json(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+    ))
+    .expect("Inkling");
+    let layout = sparkflash_model::layout::matching(&architecture)
+        .expect("layouts")
+        .expect("the Inkling layout");
+    let tensors = layout.tensors(&architecture).expect("tensors");
+    let slot = |name: &str| {
+        tensors
+            .iter()
+            .find(|tensor| tensor.slot.as_deref() == Some(name))
+            .map(|tensor| tensor.shape.clone())
+    };
+    let names = sparkflash_model_deepseek_v41::tensor::RELATIVE_TENSORS;
+    let (hidden, heads, kv, kernel, d_rel, extent) = (4608, 48 * 128, 8 * 128, 4, 16, 1024);
+    let common = [
+        (names.q, vec![heads, hidden]),
+        (names.k, vec![kv, hidden]),
+        (names.v, vec![kv, hidden]),
+        (names.o, vec![hidden, heads]),
+        (names.rel, vec![48 * d_rel, hidden]),
+        (names.gate, vec![heads, hidden]),
+        (names.sink, vec![48, hidden]),
+        (names.rel_bank, vec![d_rel, extent]),
+        (names.q_clip, vec![48, 128]),
+        (names.rel_clip, vec![48, d_rel]),
+        (names.out_conv[0], vec![hidden, 1, kernel]),
+        (names.out_conv[1], vec![hidden, 1, kernel]),
+        ("attn_norm.weight", vec![hidden]),
+        ("ffn_norm.weight", vec![hidden]),
+    ];
+    for layer in [0usize, 5] {
+        for (name, shape) in &common {
+            assert_eq!(
+                slot(&format!("layers.{layer}.{name}")).as_ref(),
+                Some(shape),
+                "layer {layer} {name}"
+            );
+        }
+    }
+    for name in names.conv {
+        assert_eq!(slot(&format!("layers.0.{name}")), Some(vec![kv, 1, kernel]));
+        assert_eq!(slot(&format!("layers.5.{name}")), None);
+    }
+    for (taps, proj) in names.conv_taps.into_iter().zip(names.conv_proj) {
+        assert_eq!(slot(&format!("layers.5.{taps}")), Some(vec![kernel, kv]));
+        assert_eq!(
+            slot(&format!("layers.5.{proj}")),
+            Some(vec![8 * kernel, hidden])
+        );
+        assert_eq!(slot(&format!("layers.0.{taps}")), None);
+    }
+    for norm in names.input_norms {
+        assert_eq!(slot(&format!("layers.5.{norm}")), Some(vec![hidden]));
+        assert_eq!(slot(&format!("layers.0.{norm}")), None);
+    }
+}
+
 #[test]
 fn the_inkling_block_residual_takes_the_base_slots() {
     let architecture = Architecture::from_json(include_str!(

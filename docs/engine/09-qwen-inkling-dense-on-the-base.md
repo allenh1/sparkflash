@@ -511,6 +511,32 @@ world 4 only.
   decode share one order. The crate keeps its own bodies as the frozen twin, and twin tests in
   its reference hold them bit-equal over positions, extents, clips, splits and both value-norm
   settings, as R1 does for the residual.
+* **Status (2026-11-28, A2 and C2, the host walk).** The base's host walk runs relative
+  attention and the short convolutions from the description. A layer whose attention is
+  `Inkling` is a `Mixer::Relative` with the stack's one `RelativeGeometry` (heads, widths, d_rel,
+  rel_extent, the clips, the log scaling, the value norm) and, on a sliding layer, the stack's one
+  window; a stack with relative layers carries a `ShortConvStack` (the taps). The body
+  (`forward/relative.rs`) is the crate's arithmetic on the shared bodies: six projections from
+  the inputs, the key and value convolutions (static on a windowed layer, dynamic on a full one,
+  each history the last `kernel - 1` projected rows), an f32 cache trimmed to the window on a
+  windowed layer, tau on the full layers only, the windowed layer's bank as wide as its window
+  (the crate's `rel_extent` there), and `wo` in f32; nothing narrows to BF16. Every sublayer's
+  output passes its static convolution before the leave. A full relative layer's entry reads
+  three block-residual queries (R2's refusal now stands for every other layer), and its key and
+  value inputs take their own norms; the query input takes `attn_norm`. The facts the host now
+  runs: `relative_attention.log_scaling_layers = full`, `short_conv.branch_outputs = static`,
+  `short_conv.full_kv = dynamic`, `short_conv.sliding_kv = static`. Refused by name: a relative
+  layer with a rotary, relative layers of differing geometry or windows, the bias, sink or gate
+  stated off, fewer than two taps, a window reading past the bank, a relative layer outside the
+  block residual's entry or on a device backend. The Inkling layout gives every tensor a base
+  slot (`attn.wq`/`wk`/`wv`/`wo`/`wr`/`gate`/`sink`, `attn.rel_bank`, `attn.q_clip_gain`,
+  `attn.rel_clip_gain`, `attn.{k,v}_conv`, `attn.{k,v}_conv_taps`, `attn.{k,v}_conv_proj`,
+  `attn_key_input_norm`, `attn_value_input_norm`, `attn_out_conv`, `ffn_out_conv`, and
+  `attn_norm`/`ffn_norm` for the norms). Held by a tiny relative stack (windowed layer 0, full
+  layer 1 on three inputs): chunked prefills at three cuts and the decode after them equal one
+  whole pass, and the window is read; and by the layout's slots at Inkling's layers 0 and 5. The
+  whole-model proof against the crate is the seam gate once M puts the MoE and the head on the
+  walk.
 * **M. MoE, head and the sum.** The router on the shared `Router` (folded into an existing rule only
   if bit-equal); routed experts on the base's format axis with the softcapped SwiGLU as the
   activation argument, w13 de-interleaved in the converter, activations per D127; `embed_norm`, the

@@ -461,15 +461,17 @@ pub(crate) fn low_rank_fold(
     Ok(())
 }
 
-/// A sublayer's entry through the block-attention residual: each position's input is the
-/// softmax mix of its block summaries and its partial stream under the one query row `query`
+/// A sublayer's entry through the block-attention residual: each position's inputs are the
+/// softmax mixes of its block summaries and its partial stream under the query rows `query`
 /// names ([sparkflash_weights::block_residual::mix]), or the stream itself when `query` is
-/// `None` (layer 0's attention entry, which the producer gives no bank). The sublayer's own norm
-/// follows at the caller.
+/// `None` (layer 0's attention entry, which the producer gives no bank). `input` holds
+/// `count` inputs of the stream's length one after another (three for a relative layer's query,
+/// key and value inputs), and the bank `count` rows. The sublayer's own norms follow at the
+/// caller.
 ///
 /// # Errors
-/// The stack has no block residual, the query does not decode or is not one row of the stream width, or a summary, the stream and
-/// the input disagree on the positions.
+/// The stack has no block residual, the query does not decode or is not `count` rows of the
+/// stream width, or a summary, the stream and the input disagree on the positions.
 pub(crate) fn block_enter(
     config: &ModelConfig,
     source: &dyn WeightSource,
@@ -486,7 +488,11 @@ pub(crate) fn block_enter(
             detail: "the stack states no block-attention residual".to_owned(),
         });
     };
-    if hidden.len() != input.len() || summaries.iter().any(|entry| entry.len() != hidden.len()) {
+    let count = input.len().checked_div(hidden.len()).unwrap_or(0);
+    if count == 0
+        || count * hidden.len() != input.len()
+        || summaries.iter().any(|entry| entry.len() != hidden.len())
+    {
         return Err(EngineError::Shape {
             what: "the block-residual entry".to_owned(),
             detail: format!(
@@ -498,21 +504,20 @@ pub(crate) fn block_enter(
         });
     }
     let Some(query) = query else {
-        input.copy_from_slice(hidden);
+        for out in input.chunks_exact_mut(hidden.len()) {
+            out.copy_from_slice(hidden);
+        }
         return Ok(());
     };
     let row = linalg::decode_by_name(source, query, limit)?;
-    if row.len() != dim {
+    if row.len() != count * dim {
         return Err(EngineError::Shape {
             what: format!("the block-residual query {query}"),
-            detail: format!("{} values for one row of {dim}", row.len()),
+            detail: format!("{} values for {count} rows of {dim}", row.len()),
         });
     }
-    for (position, (partial, out)) in hidden
-        .chunks_exact(dim)
-        .zip(input.chunks_exact_mut(dim))
-        .enumerate()
-    {
+    let stream = hidden.len();
+    for (position, partial) in hidden.chunks_exact(dim).enumerate() {
         let stack: Vec<&[f32]> = summaries
             .iter()
             .map(|entry| &entry[position * dim..][..dim])
@@ -524,7 +529,9 @@ pub(crate) fn block_enter(
             block.normalize,
             config.norm_eps as f32,
         );
-        out.copy_from_slice(&mixed);
+        for (input_index, value) in mixed.chunks_exact(dim).enumerate() {
+            input[input_index * stream + position * dim..][..dim].copy_from_slice(value);
+        }
     }
     Ok(())
 }
