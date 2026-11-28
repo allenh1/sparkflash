@@ -609,6 +609,30 @@ world 4 only.
 * **W. Weights.** Ranks through `sparkflash_device::converted`; the shared writer gains an
   `inkling` variant with both expert formats, both layer kinds, a six-layer block and a tiny
   drafter.
+* **Status (2026-11-28, W's writer variant, `49caace4`).** `write_described_checkpoint` writes
+  Inkling from its description: every tensor the layout plans, in the release's stored names,
+  classes and files (a tensor whose slot states `file` lands in that file, outside the index:
+  the drafter's `mtp.safetensors`). The NVFP4 layers' packed nibbles and E4M3 block scales are
+  written with a per-expert amax and outer denominator whose product puts the decoded weights on
+  the writer's usual scale; the MXFP8 layers' UE8M0 row scales sit at `2^0` and `2^-1`.
+  Decided overnight, each a reading the release states:
+  * The layout states what a `u8` tensor's bytes are: `reads_as = "f4e2m1"` (two values a byte)
+    or `"f8e8m0"` (ModelOpt stores both as `U8`). The source serves such a tensor through a
+    `StoredView::Reads` view with the logical dtype, so an expert's packed weight is
+    `[rows, cols]` FP4, not `[rows, cols / 2]` bytes. Only `u8` expert slots may say it; any other
+    pairing is refused by name.
+  * The base's attention-geometry checks (`q_lora_rank`, `o_groups`, a grouped output's window)
+    apply only to a stack that runs MLA somewhere, and the Sinkhorn iteration count only to a
+    stack without a block residual: Inkling's relative stack states neither and is no longer
+    refused for values it does not use. A stack that runs MLA is checked as before.
+  * The tiny (`tests/fixtures/inkling-tiny`) keeps the release's 48 layers at small widths, so the
+    release's own `hf_quant_config.json` names every tensor the tiny stores: both expert formats,
+    both relative kinds and the six-layer block are the release's, not a tiny's guess.
+  Held by `described_inkling`: the classes, formats and files are the release's, and the base
+  opens the written checkpoint through the target's description alone and keeps one pass's bits
+  whole, token by token and in chunks across the window, with every scored logit inside the cap,
+  the padding negative infinity and the greedy ids pinned. The ranks through
+  `sparkflash_device::converted` come with the device arm.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling 79 to 0); identity and version 3 registered before the deletion.
