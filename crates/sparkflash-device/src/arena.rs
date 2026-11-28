@@ -1639,7 +1639,10 @@ mod tests {
         );
         // The release's kernels read these tiled-MXFP8 tensors in their stored rows.
         for (name, group) in [
-            ("layers.2.attn.indexer.wq_b.weight", ResidentGroup::AttentionAux),
+            (
+                "layers.2.attn.indexer.wq_b.weight",
+                ResidentGroup::AttentionAux,
+            ),
             ("layers.1.engram.wkv.weight", ResidentGroup::EngramOther),
             ("mtp.0.main_proj.weight", ResidentGroup::MtpHeads),
         ] {
