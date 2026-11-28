@@ -203,7 +203,8 @@ impl EngramReader {
         // plan's Engram parts claim, and the forward sizes its hash rows from the same facts.
         // The map is the host reference's: the same builder, checked against the same
         // configuration, hashed by the same function (engram_plan), at every shape.
-        let token_map = if config.engram_layer_ids.is_empty() {
+        let engram_layers = &config.engram_layer_ids;
+        let token_map = if engram_layers.is_empty() {
             Vec::new()
         } else {
             let tokenizer =
@@ -260,7 +261,7 @@ impl EngramReader {
             Ok((file, start))
         };
         let mut slots = Vec::new();
-        for layer in &config.engram_layer_ids {
+        for layer in engram_layers {
             let (codes, codes_at) =
                 region(crate::plan::layer_claim(*layer, "engram.embed.weight").to_owned())?;
             let (scales, scales_at) =
@@ -270,13 +271,11 @@ impl EngramReader {
         // A PLE layer's table: its hash and scale as the host walk reads them (the stored
         // constants checked against the derived hash), and its shards on the same path.
         let mut ple = Vec::new();
-        for &layer in config.ple.as_ref().map_or(&[][..], |stack| &stack.layers) {
-            let stack = config.ple.as_ref().ok_or("engram reader: no PLE stack")?;
-            let (hash, scale) =
-                sparkflash_engine::forward::ple::table_hash(config, layer, source, usize::MAX)
-                    .map_err(|error| format!("engram reader: layer {layer} PLE: {error}"))?
-                    .ok_or_else(|| format!("engram reader: layer {layer} carries no PLE"))?;
-            let shards = (0..stack.shards)
+        for table in sparkflash_engine::forward::ple::table_reads(config, source, usize::MAX)
+            .map_err(|error| format!("engram reader: PLE: {error}"))?
+        {
+            let layer = table.layer;
+            let shards = (0..table.shards)
                 .map(|shard| {
                     region(
                         crate::plan::layer_claim(
@@ -289,10 +288,10 @@ impl EngramReader {
                 .collect::<Result<Vec<_>, String>>()?;
             ple.push(PleTable {
                 layer,
-                hash,
-                scale,
-                head_dim: stack.head_dim(),
-                shard_rows: stack.shard_rows() as u64,
+                hash: table.hash,
+                scale: table.scale,
+                head_dim: table.head_dim,
+                shard_rows: table.shard_rows,
                 shards,
             });
         }

@@ -368,8 +368,8 @@ impl Description {
                 })
             })
             .unwrap_or_default();
-        let steps = language_steps_at(&plan, &values, crate_arithmetic)?;
-        let stage = stated_stage(&plan, &values, &steps, &claims);
+        let steps = language_steps(&plan, &values, crate_arithmetic)?;
+        let stage = stated_stage(&plan, values.stated().is_release(), &steps, &claims);
         Ok(Self {
             plan,
             values,
@@ -1732,11 +1732,11 @@ fn block_tail(name: &str) -> Option<&str> {
 /// keeps its own drafter), so nothing changes for them.
 fn stated_stage(
     plan: &EnginePlan,
-    values: &ModelConfig,
+    release: bool,
     steps: &[BlockSteps],
     claims: &BTreeMap<(usize, Part), Vec<String>>,
 ) -> Option<(usize, StatedBlock)> {
-    if values.stated().is_release() {
+    if release {
         return None;
     }
     let draft = plan
@@ -1855,18 +1855,6 @@ const fn absorbed(part: Part) -> bool {
     )
 }
 
-/// Each language block's steps, in block order.
-///
-/// # Errors
-/// A block carries a part the forward has no body for, or a block that is not fused carries a
-/// part that does not run on its own; the message names the block and the part.
-pub fn language_steps(
-    plan: &EnginePlan,
-    values: &ModelConfig,
-) -> Result<Vec<BlockSteps>, ConfigError> {
-    language_steps_at(plan, values, crate_arithmetic())
-}
-
 /// Whether the profile names the opt-out `diagnostics.crate_arithmetic`.
 fn crate_arithmetic() -> bool {
     sparkflash_model::active_profile()
@@ -1875,13 +1863,15 @@ fn crate_arithmetic() -> bool {
         .unwrap_or(false)
 }
 
-/// As [language_steps], with the opt-out `diagnostics.crate_arithmetic` given: a stated stack
-/// then also runs [sparkflash_engine::described::CRATE_ARITHMETIC] the crate's way. The released
-/// stack's runs do not change.
+/// Each language block's steps, in block order. With the opt-out `diagnostics.crate_arithmetic`
+/// ([crate_arithmetic]'s) a stated stack also runs
+/// [sparkflash_engine::described::CRATE_ARITHMETIC] the crate's way; the released stack's runs do
+/// not change.
 ///
 /// # Errors
-/// As [language_steps].
-pub fn language_steps_at(
+/// A block carries a part the forward has no body for, or a block that is not fused carries a
+/// part that does not run on its own; the message names the block and the part.
+pub fn language_steps(
     plan: &EnginePlan,
     values: &ModelConfig,
     crate_arithmetic: bool,
@@ -2019,7 +2009,7 @@ pub fn language_steps_at(
 /// # Errors
 /// As [language_steps].
 pub fn check_language_parts(description: &Description) -> Result<(), ConfigError> {
-    language_steps(description.plan(), description.values()).map(|_| ())
+    language_steps(description.plan(), description.values(), crate_arithmetic()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -2382,7 +2372,7 @@ mod tests {
                 assert_eq!(values.dense_ffn_layers, vec![0, 1, 2]);
                 // The stated stack opens on the stated walk: KDA blocks, the absorbed MLA with
                 // its own indexer or the selection before it, a dense prefix and the MoE.
-                let steps = language_steps(&plan, &values)
+                let steps = language_steps(&plan, &values, false)
                     .unwrap_or_else(|error| panic!("GLM TP{world}/{rank}: {error}"));
                 assert_eq!(steps.len(), 45);
                 for (block, step) in steps.iter().enumerate() {

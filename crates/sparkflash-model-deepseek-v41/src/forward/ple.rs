@@ -165,6 +165,57 @@ pub fn table_hash(
     Ok(Some((hash, table_scale(&prefix, source, limit)?)))
 }
 
+/// A paged reader's view of one PLE layer's table ([table_hash]'s, with the stack's geometry):
+/// its layer, hash and scale, a row's width and the rows each of its `shards` holds.
+#[derive(Debug, Clone)]
+pub struct TableRead {
+    /// The layer the table belongs to.
+    pub layer: usize,
+    /// The layer's hash.
+    pub hash: PleHash,
+    /// The table's one scale.
+    pub scale: f32,
+    /// A row's width.
+    pub head_dim: usize,
+    /// The rows each shard holds.
+    pub shard_rows: u64,
+    /// The table's shards.
+    pub shards: usize,
+}
+
+/// Every PLE layer's [TableRead], in the stack's order; none without a PLE stack.
+///
+/// # Errors
+/// As [table_hash], or a stated PLE layer whose table carries none.
+pub fn table_reads(
+    config: &ModelConfig,
+    source: &dyn WeightSource,
+    limit: usize,
+) -> Result<Vec<TableRead>, EngineError> {
+    let Some(stack) = config.ple.as_ref() else {
+        return Ok(Vec::new());
+    };
+    stack
+        .layers
+        .iter()
+        .map(|&layer| {
+            let (hash, scale) =
+                table_hash(config, layer, source, limit)?.ok_or_else(|| EngineError::Shape {
+                    what: format!("layers.{layer}"),
+                    detail: "the PLE stack states the layer, and it carries no PLE".to_owned(),
+                })?;
+            Ok(TableRead {
+                layer,
+                hash,
+                scale,
+                head_dim: stack.head_dim(),
+                shard_rows: stack.shard_rows() as u64,
+                shards: stack.shards,
+            })
+        })
+        .collect()
+}
+
 /// The table's one scale.
 fn table_scale(prefix: &str, source: &dyn WeightSource, limit: usize) -> Result<f32, EngineError> {
     let name = format!("{prefix}.{}", PLE_TENSORS.table_scale);
