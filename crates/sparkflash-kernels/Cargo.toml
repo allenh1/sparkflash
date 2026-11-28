@@ -28,6 +28,9 @@ sparkflash-trace = { workspace = true }
 # helper's quantiser is the engine's own. The edge is acyclic - the engine crate depends on no
 # other workspace crate.
 sparkflash-engine = { path = "../sparkflash-engine" }
+# The Inkling tower driver (src/inkling_tower.rs) plans its canvas with the shared image plan.
+# The vision crate depends on no other workspace crate, so the edge is acyclic.
+sparkflash-vision = { workspace = true }
 half = { workspace = true }
 bytemuck = { workspace = true }
 thiserror = { workspace = true }
