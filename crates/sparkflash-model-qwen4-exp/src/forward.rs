@@ -37,6 +37,7 @@ use sparkflash_model::numerics_monitors::{
     Probe as MonitorProbe, Recorder as MonitorRecorder, probe_eligible,
 };
 use sparkflash_weights::linear_attention::{self, Decay};
+use sparkflash_weights::lowrank_hyper::{self, sigmoid, silu};
 use sparkflash_weights::topk;
 
 use crate::config::{LayerKind, Qwen4ExpConfig};
@@ -303,14 +304,6 @@ fn narrow_to_bf16(row: &mut [f32]) {
     }
 }
 
-fn silu(value: f32) -> f32 {
-    value / (1.0 + (-value).exp())
-}
-
-fn sigmoid(value: f32) -> f32 {
-    1.0 / (1.0 + (-value).exp())
-}
-
 fn softplus(value: f32) -> f32 {
     if value > 20.0 {
         value
@@ -322,19 +315,7 @@ fn softplus(value: f32) -> f32 {
 /// The zero-centred grouped RMSNorm: the released weight is a delta from 1, and group_size
 /// splits the row into independent blocks (Qwen4ExpTextRMSNorm with group_size).
 fn rms_norm(input: &[f32], weight: &[f32], group_size: usize, eps: f32) -> Vec<f32> {
-    assert_eq!(input.len(), weight.len(), "norm width");
-    assert!(group_size > 0 && input.len().is_multiple_of(group_size));
-    let mut out = vec![0.0; input.len()];
-    for start in (0..input.len()).step_by(group_size) {
-        let block = &input[start..start + group_size];
-        let mean_square: f32 =
-            block.iter().map(|value| value * value).sum::<f32>() / group_size as f32;
-        let scale = 1.0 / (mean_square + eps).sqrt();
-        for offset in 0..group_size {
-            out[start + offset] = block[offset] * scale * (1.0 + weight[start + offset]);
-        }
-    }
-    out
+    lowrank_hyper::grouped_norm(input, weight, group_size, eps)
 }
 
 /// The output gate activation of Gated DeltaNet's gated RMSNorm
@@ -378,41 +359,21 @@ fn hyper_mix(
     config: &Qwen4ExpConfig,
     inject: bool,
 ) -> (Vec<f32>, Vec<f32>) {
-    let hc = config.hc_count;
-    let hidden = config.hidden_size;
-    let normed = rms_norm(hyper_input, &block.norm, hidden, config.rms_norm_eps as f32);
-    if config.plain_residual() {
-        // Qwen3.5/3.6: the branch reads the stream's pre-norm and its output is added back with
-        // weight one. The final "mixer" is the model's last norm.
-        return (normed, if inject { vec![1.0] } else { Vec::new() });
-    }
-    let down = block.down.matvec(&normed);
-    let down: Vec<f32> = down.iter().map(|value| silu(value / hc as f32)).collect();
-    let up = block.up.matvec(&down);
-    let mut mixed = vec![0.0f32; hidden];
-    for stream in 0..hc {
-        for column in 0..hidden {
-            mixed[column] +=
-                sigmoid(up[stream * hidden + column]) * normed[stream * hidden + column];
-        }
-    }
-    for value in &mut mixed {
-        *value /= hc as f32;
-    }
-    let injection = if inject {
-        let weights = block
-            .inject
-            .as_ref()
-            .expect("an injecting hyper-connection has a block_inject weight");
-        weights
-            .matvec(&normed)
-            .into_iter()
-            .map(|value| 2.0 * sigmoid(value / hc as f32))
-            .collect()
-    } else {
-        Vec::new()
+    // Qwen3.5/3.6's plain residual is the one-stream case: the branch reads the stream's
+    // pre-norm, its output is added back with weight one, and the final "mixer" is the model's
+    // last norm.
+    let weights = lowrank_hyper::LowRankWeights {
+        norm: &block.norm,
+        mix: (!config.plain_residual()).then_some((&block.down.data[..], &block.up.data[..])),
+        inject: block.inject.as_ref().map(|weights| &weights.data[..]),
     };
-    (mixed, injection)
+    lowrank_hyper::mix(
+        &weights,
+        hyper_input,
+        (config.hc_count, config.hidden_size),
+        config.rms_norm_eps as f32,
+        inject,
+    )
 }
 
 fn inject_branch(
@@ -421,13 +382,7 @@ fn inject_branch(
     injection: &[f32],
     hidden: usize,
 ) -> Vec<f32> {
-    let mut out = hyper_input.to_vec();
-    for (stream, weight) in injection.iter().enumerate() {
-        for column in 0..hidden {
-            out[stream * hidden + column] += branch[column] * weight;
-        }
-    }
-    out
+    lowrank_hyper::inject(hyper_input, branch, injection, hidden)
 }
 
 fn moe_forward(

@@ -37,6 +37,7 @@ pub mod home;
 pub mod hub;
 pub mod linalg;
 pub mod linear_attention;
+pub mod lowrank_hyper;
 pub mod mhc;
 pub mod nvfp4;
 pub mod parallel;

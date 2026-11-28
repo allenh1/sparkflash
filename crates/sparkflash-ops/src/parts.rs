@@ -2124,6 +2124,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                     Precision::F32,
                 ],
             ),
+            // The bottleneck's gates after a projection with no epilogue (the base's).
+            sym("token_hyper_gates", &[Precision::F32]),
             sym(
                 "token_hyper_inject",
                 &[

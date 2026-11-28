@@ -641,6 +641,7 @@ impl DeviceSequence {
                 slots,
                 rank,
                 world,
+                0,
             ],
         )
     }

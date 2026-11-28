@@ -2199,6 +2199,316 @@ impl ManifoldMixer {
     }
 }
 
+/// A low-rank hyper-connection's geometry: `streams` rows of `hidden` floats a residual row, a
+/// bottleneck `lowrank` wide (zero on a plain residual), and the stream norm's `norm_eps`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LowRankGeometry {
+    /// Residual streams.
+    pub streams: usize,
+    /// A stream's width.
+    pub hidden: usize,
+    /// The bottleneck's width; zero on a plain residual.
+    pub lowrank: usize,
+    /// The stream norm's epsilon.
+    pub norm_eps: f32,
+}
+
+/// A low-rank hyper-connection's weights: the zero-centred BF16 stream norm gains
+/// (`[streams * hidden]`), the bottleneck's `down` (`[lowrank, streams * hidden]`) and `up`
+/// (`[streams * hidden, lowrank]`) in the arm's projection format (absent on a plain residual),
+/// and the injection rows (`[streams, streams * hidden]`; absent at the head's fold and on a
+/// plain residual).
+#[derive(Debug, Clone, Copy)]
+pub struct LowRankWeights<'a, L: ?Sized> {
+    /// The stream norm's gains.
+    pub norm: Deviceptr,
+    /// The bottleneck's down and up projections.
+    pub mix: Option<(&'a L, &'a L)>,
+    /// The injection rows.
+    pub inject: Option<&'a L>,
+}
+
+/// A low-rank mix's rows, f32: the normed streams and the up projection's raw sums
+/// (`[rows][streams * hidden]` each), the bottleneck (`[rows][lowrank]`) and the injection
+/// weights (`[rows][streams]`), which the branch's [LowRankMixer::leave] reads.
+#[derive(Debug, Clone, Copy)]
+pub struct LowRankRows {
+    /// The normed streams.
+    pub normed: Deviceptr,
+    /// The up projection's raw sums.
+    pub raw: Deviceptr,
+    /// The bottleneck.
+    pub low: Deviceptr,
+    /// The injection weights.
+    pub injection: Deviceptr,
+}
+
+/// The low-rank hyper-connection around each branch of a widened residual, its streams f32
+/// `[rows][streams][hidden]`, held to `sparkflash_weights::lowrank_hyper`: before a branch the
+/// streams are normed a stream at a time (zero-centred gains) and mixed through the bottleneck,
+/// `mean_s sigmoid(up(silu(down(normed) / streams)))_s * normed_s`, with the injection weights
+/// `2 sigmoid(inject(normed) / streams)` beside them; after it the branch's rows go back into
+/// every stream scaled by its weight. The head's fold is the same mix with no injection. One
+/// stream with no bottleneck is the plain residual: the branch reads the stream's pre-norm and
+/// its output is added with weight one.
+///
+/// The values are f32 throughout, the arithmetic of the hyper arm's own kernels: the norm is
+/// `token_rmsnorm`, the bottleneck's gates `token_hyper_gates` (`token_hyper_down`'s expressions
+/// after the arm's projection), the mix `token_hyper_mix` and the write-back `token_inject`. A
+/// mixer is replicated: every rank mixes the same rows.
+#[derive(Debug, Clone, Copy)]
+pub struct LowRankMixer {
+    geometry: LowRankGeometry,
+    kernels: [Bound; 4],
+}
+
+impl LowRankMixer {
+    /// The mix's kernels: `token_rmsnorm`, `token_hyper_gates`, `token_hyper_mix` and
+    /// `token_inject`.
+    pub const TABLE: KernelTable<4> = KernelTable {
+        image: Image::Token,
+        symbols: [
+            ("token_rmsnorm", Precision::Bf16),
+            ("token_hyper_gates", Precision::F32),
+            ("token_hyper_mix", Precision::Bf16),
+            ("token_inject", Precision::F32),
+        ],
+    };
+
+    /// The geometry of `hyper` over a `hidden`-wide residual whose stream norm takes `norm_eps`;
+    /// `None` is the plain residual, one stream with no bottleneck.
+    ///
+    /// # Errors
+    /// The manifold mix, an iHC variant, a declared magnitude, a widened residual with no
+    /// bottleneck, or a zero width, each by name.
+    pub fn geometry(
+        hyper: Option<&HyperConnection>,
+        hidden: usize,
+        norm_eps: f32,
+    ) -> Result<LowRankGeometry, String> {
+        if hidden == 0 {
+            return Err("hidden_size = 0".to_owned());
+        }
+        let Some(hyper) = hyper else {
+            return Ok(LowRankGeometry {
+                streams: 1,
+                hidden,
+                lowrank: 0,
+                norm_eps,
+            });
+        };
+        let HyperConnection {
+            streams,
+            lowrank,
+            manifold,
+            sinkhorn_iters: _,
+            epsilon: _,
+            ihc,
+            magnitude,
+        } = *hyper;
+        if manifold {
+            return Err(
+                "the hyper-connection is the manifold mix (mhc), not the low-rank one".to_owned(),
+            );
+        }
+        for (on, switch) in [
+            (ihc, Switch::Ihc),
+            (magnitude.is_some(), Switch::HcMagnitude),
+        ] {
+            if on {
+                return Err(format!("{switch} is not the low-rank mix's arithmetic"));
+            }
+        }
+        let lowrank = lowrank.unwrap_or(0);
+        if streams > 1 && lowrank == 0 {
+            return Err(format!(
+                "{streams} streams with no hc_lowrank: the low-rank mix reads its streams through a bottleneck"
+            ));
+        }
+        if streams == 0 {
+            return Err("0 streams".to_owned());
+        }
+        Ok(LowRankGeometry {
+            streams,
+            hidden,
+            lowrank,
+            norm_eps,
+        })
+    }
+
+    /// Opens the mix over `geometry`.
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open(cuda: &Cuda, geometry: LowRankGeometry) -> Result<Self, String> {
+        Ok(Self {
+            geometry,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// The mix's geometry.
+    #[must_use]
+    pub const fn geometry_of(&self) -> LowRankGeometry {
+        self.geometry
+    }
+
+    /// Whether this is the plain residual (one stream, no bottleneck).
+    #[must_use]
+    pub const fn plain(&self) -> bool {
+        self.geometry.lowrank == 0
+    }
+
+    /// The norm of the pass's `streams` into `out` under the gains at `norm`, a stream at a time.
+    fn norm<C: DeviceCx>(
+        &self,
+        cx: &C,
+        (streams, norm, out): (Deviceptr, Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
+        let LowRankGeometry {
+            streams: count,
+            hidden,
+            norm_eps,
+            ..
+        } = self.geometry;
+        cx.launch(
+            self.kernels[0],
+            (((cx.rows() * count) as u32, 1, 1), (BLOCK, 1, 1)),
+            &[
+                streams.0,
+                norm.0,
+                out.0,
+                (count * hidden) as u64,
+                hidden as u64,
+                u64::from(norm_eps.to_bits()),
+                1,
+                0,
+            ],
+        )
+    }
+
+    /// Before a branch (and, with no injection, at the head): the pass's `streams` normed into
+    /// `rows.normed` and mixed into `out`, f32 `[rows][hidden]`, with each row's injection
+    /// weights in `rows.injection` when `weights.inject` is present. On a plain residual the
+    /// stream's norm is written straight to `out`.
+    ///
+    /// # Errors
+    /// An injection asked of a weightless mix, a bottleneck on a plain residual or its absence on
+    /// a widened one, a projection the arm does not run, or the driver's refusal.
+    pub fn enter<C: DeviceCx>(
+        &self,
+        cx: &C,
+        weights: &LowRankWeights<'_, C::Linear>,
+        rows: LowRankRows,
+        (streams, out): (Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
+        let LowRankGeometry {
+            streams: count,
+            hidden,
+            lowrank,
+            ..
+        } = self.geometry;
+        let n = cx.rows();
+        let Some((down, up)) = weights.mix else {
+            if !self.plain() {
+                return Err(BackendError::new(
+                    ROLE,
+                    format!("a {count}-stream low-rank mix was given no bottleneck"),
+                ));
+            }
+            return self.norm(cx, (streams, weights.norm, out));
+        };
+        if self.plain() {
+            return Err(BackendError::new(
+                ROLE,
+                "a plain residual was given a bottleneck",
+            ));
+        }
+        self.norm(cx, (streams, weights.norm, rows.normed))?;
+        cx.project(down, rows.normed, rows.low, n)?;
+        let injected = match weights.inject {
+            Some(inject) => {
+                cx.project(inject, rows.normed, rows.injection, n)?;
+                n * count
+            }
+            None => 0,
+        };
+        let gates = n * lowrank + injected;
+        cx.launch(
+            self.kernels[1],
+            ((gates.div_ceil(BLOCK as usize) as u32, 1, 1), (BLOCK, 1, 1)),
+            &[
+                rows.low.0,
+                (n * lowrank) as u64,
+                rows.injection.0,
+                injected as u64,
+                count as u64,
+            ],
+        )?;
+        cx.project(up, rows.low, rows.raw, n)?;
+        cx.launch(
+            self.kernels[2],
+            (
+                ((n * hidden).div_ceil(BLOCK as usize).max(1) as u32, 1, 1),
+                (BLOCK, 1, 1),
+            ),
+            &[
+                rows.raw.0,
+                rows.normed.0,
+                out.0,
+                hidden as u64,
+                count as u64,
+                n as u64,
+            ],
+        )
+    }
+
+    /// After a branch: each row's `branch` rows (whole, summed over the group; f32, or BF16 words
+    /// when `wire_bf16`) added into its `streams` in place, scaled by the weights [Self::enter]
+    /// left at `injection` (a plain residual's weight of one when it is `None`).
+    ///
+    /// # Errors
+    /// A widened residual with no injection weights, or the driver's refusal.
+    pub fn leave<C: DeviceCx>(
+        &self,
+        cx: &C,
+        (streams, branch, injection): (Deviceptr, Deviceptr, Option<Deviceptr>),
+        wire_bf16: bool,
+    ) -> Result<(), BackendError> {
+        let LowRankGeometry {
+            streams: count,
+            hidden,
+            ..
+        } = self.geometry;
+        if injection.is_none() && !self.plain() {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a {count}-stream low-rank mix's branch came back with no injection weights"
+                ),
+            ));
+        }
+        cx.launch(
+            self.kernels[3],
+            (
+                (hidden.div_ceil(BLOCK as usize) as u32, cx.rows() as u32, 1),
+                (BLOCK, 1, 1),
+            ),
+            &[
+                streams.0,
+                branch.0,
+                injection.map_or(0, |weights| weights.0),
+                count as u64,
+                hidden as u64,
+                0,
+                0,
+                1,
+                u64::from(wire_bf16),
+            ],
+        )
+    }
+}
+
 /// The refusal of a body whose passes have not moved in from its arm.
 fn not_moved(body: &str, from: &str) -> BackendError {
     BackendError::new(
@@ -3273,6 +3583,7 @@ mod tests {
             EngramSide::table(precision).check().expect("the lookup");
         }
         LayerNorm::TABLE.check().expect("the keys' norm");
+        LowRankMixer::TABLE.check().expect("the low-rank mix");
         for precision in [Precision::Bf16, Precision::Fp8E4M3] {
             AbsorbedMla::table(precision)
                 .check()

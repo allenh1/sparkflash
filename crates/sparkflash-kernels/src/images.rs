@@ -245,6 +245,7 @@ impl Image {
                 "token_gemv_tiled_e4m3_tile",
                 "token_hyper_down",
                 "token_hyper_down_tiled",
+                "token_hyper_gates",
                 "token_hyper_inject",
                 "token_hyper_mix",
                 "token_hyper_up",

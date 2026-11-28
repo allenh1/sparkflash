@@ -1721,6 +1721,26 @@ extern "C" __global__ void token_hyper_mix(const float* __restrict__ raw,
     }
 }
 
+// The bottleneck's gates after a projection that wrote their raw sums, in place: each of the
+// low_count floats at low becomes silu(raw / hc), and each of the injection_count floats at
+// injection becomes 2 * sigmoid(raw / hc) - token_hyper_down's expressions, for a host whose
+// projection takes no epilogue.
+extern "C" __global__ void token_hyper_gates(float* __restrict__ low, int low_count,
+                                           float* __restrict__ injection, int injection_count,
+                                           int hc) {
+    OPT_PDL_ENTRY();
+    const int total = low_count + injection_count;
+    for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < total;
+         index += blockDim.x * gridDim.x) {
+        if (index < low_count) {
+            low[index] = token_silu(low[index] / (float)hc);
+        } else {
+            float* at = injection + (index - low_count);
+            *at = 2.0f / (1.0f + __expf(-*at / (float)hc));
+        }
+    }
+}
+
 // Standalone hyper-connection injection gate, kept for ABI completeness.
 extern "C" __global__ void token_hyper_inject(const float* __restrict__ normed,
                                             const __nv_bfloat16* __restrict__ inject,
@@ -1746,9 +1766,13 @@ extern "C" __global__ void token_hyper_inject(const float* __restrict__ normed,
 // the mHC post mixer folds it: in ascending rank order from 0.0, this rank's own from branch and every
 // peer's from its slot of slots ([world][batch][hidden], this rank's slot unread), so every rank
 // injects the same bits.
+//
+// branch_bf16 reads the branch as BF16 words (a sum the group already took on its BF16 wire, at
+// world 1 here), widened exactly. A null injection is the plain residual's weight of one.
 extern "C" __global__ void token_inject(float* __restrict__ hyper, const float* __restrict__ branch,
                                       const float* __restrict__ injection, int hc, int hidden,
-                                      const float* __restrict__ slots, int rank, int world) {
+                                      const float* __restrict__ slots, int rank, int world,
+                                      int branch_bf16) {
     OPT_PDL_ENTRY();
     const int b = blockIdx.y;
     float* hyper_b = hyper + (unsigned long long)b * hc * hidden;
@@ -1757,7 +1781,9 @@ extern "C" __global__ void token_inject(float* __restrict__ hyper, const float* 
     for (int column = blockIdx.x * blockDim.x + threadIdx.x; column < hidden;
          column += blockDim.x * gridDim.x) {
         const unsigned long long at = (unsigned long long)b * hidden + column;
-        float y = branch[at];
+        float y = branch_bf16
+                      ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(branch)[at])
+                      : branch[at];
         if (world > 1) {
             float sum = 0.0f;
             for (int r = 0; r < world; ++r) {
@@ -1766,7 +1792,8 @@ extern "C" __global__ void token_inject(float* __restrict__ hyper, const float* 
             y = sum;
         }
         for (int stream = 0; stream < hc; ++stream) {
-            hyper_b[(unsigned long long)stream * hidden + column] += y * injection_b[stream];
+            hyper_b[(unsigned long long)stream * hidden + column] +=
+                injection != nullptr ? y * injection_b[stream] : y;
         }
     }
 }
