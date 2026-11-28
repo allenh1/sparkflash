@@ -193,6 +193,10 @@ Attribution:
   dilated depthwise causal convolution and EOS segment reset) follows the
   Qwen3.8-Flash-Next model release by the Qwen team and its reference
   implementation in vLLM.
+- The Per-Layer Embedding's bucket layout, hash multipliers, EOS-segment
+  rolling hash and gated, convolved branch shared by the base's host walk and
+  the crate's oracle (crates/sparkflash-weights/src/ple.rs) follow the same
+  release.
 - The Gated DeltaNet linear-attention recurrence (the host oracle in
   src/forward.rs with its convolution and state step in
   crates/sparkflash-weights/src/linear_attention.rs, the token_gdn_* decode
