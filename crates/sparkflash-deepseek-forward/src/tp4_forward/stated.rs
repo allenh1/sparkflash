@@ -159,6 +159,9 @@ struct GqaTensors {
     v: TiledMatrix,
     o: TiledMatrix,
     norms: (Option<Deviceptr>, Option<Deviceptr>),
+    /// A sparse block's mean-pooled indexer: its fused projection (the index heads' queries,
+    /// then the raw key) and its query and key gains, whole on every rank (doc 09 Q3).
+    index: Option<(TiledMatrix, (Deviceptr, Deviceptr))>,
 }
 
 /// A pooled indexer's tensors.
@@ -916,13 +919,6 @@ impl DeviceLayer<'_> {
                     })
                 }
                 StatedMixer::Gqa { indexed } => {
-                    if indexed {
-                        return Err(format!(
-                            "stated layer {layer}: the grouped-query block carries Qwen's sparse \
-                             indexer, and the stated walk's grouped-query mixer runs full \
-                             attention (QSA on the device is doc 09 Q3)"
-                        ));
-                    }
                     let shape = self.grouped_shape()?.ok_or_else(|| {
                         format!(
                             "stated layer {layer}: a grouped-query block in a stack with no grouped-query geometry"
@@ -951,12 +947,33 @@ impl DeviceLayer<'_> {
                         (None, None)
                     };
                     columns = columns.max(query);
+                    let index = if indexed {
+                        let index = super::rows::mean_pool_geometry()?.ok_or_else(|| {
+                            format!(
+                                "stated layer {layer}: a sparse grouped-query block and no indexer geometry"
+                            )
+                        })?;
+                        let mut gains = |tail: &str| {
+                            self.stated_vector(
+                                arena,
+                                claim(layer, tail)?,
+                                (index.head_dim, false),
+                                &mut allocations,
+                            )
+                            .map_err(what)
+                        };
+                        let gains = (gains(names.index_q_norm)?, gains(names.index_k_norm)?);
+                        Some((m(names.index_qk, (index.row_width(), dim))?, gains))
+                    } else {
+                        None
+                    };
                     MixerTensors::Gqa(GqaTensors {
                         q: m(names.q, (if shape.gated { 2 * query } else { query }, dim))?,
                         k: m(names.k, (kv, dim))?,
                         v: m(names.v, (kv, dim))?,
                         o: m(names.o, (dim, query))?,
                         norms,
+                        index,
                     })
                 }
                 StatedMixer::Absorbed { own_indexer } => {
@@ -1759,7 +1776,12 @@ impl DeviceLayer<'_> {
                 )
                 .map_err(what)
             }
-            (MixerTensors::Gqa(gqa), StatedMixer::Gqa { indexed: false }) => {
+            (MixerTensors::Gqa(gqa), StatedMixer::Gqa { indexed }) => {
+                if indexed != gqa.index.is_some() {
+                    return Err(format!(
+                        "rows layer {layer}: the block's indexer and its attached tensors disagree"
+                    ));
+                }
                 let grouped = rows.grouped.ok_or_else(|| {
                     format!("rows layer {layer}: the rows state carved no grouped-query rows")
                 })?;
@@ -1769,12 +1791,29 @@ impl DeviceLayer<'_> {
                     .gqa
                     .is_some_and(|geometry| geometry.zero_centred);
                 let (q, k, v, o) = (linear(gqa.q), linear(gqa.k), linear(gqa.v), linear(gqa.o));
+                let projection = gqa.index.map(|(projection, _)| linear(projection));
+                let index = match (gqa.index, &projection, grouped.index.as_ref()) {
+                    (None, _, _) => None,
+                    (Some((_, norms)), Some(projection), Some((indexer, scratch))) => {
+                        Some(sparkflash_ops::roles::GqaIndex {
+                            indexer,
+                            weights: sparkflash_ops::roles::MeanPoolWeights { projection, norms },
+                            rows: *scratch,
+                        })
+                    }
+                    _ => {
+                        return Err(format!(
+                            "rows layer {layer}: a sparse grouped-query block and the rows state carved no indexer"
+                        ));
+                    }
+                };
                 sparkflash_ops::roles::GqaLayer {
                     q: &q,
                     k: &k,
                     v: &v,
                     o: &o,
                     norms: gqa.norms,
+                    index,
                 }
                 .run(
                     &RowsCx::new(self.cuda, n, share).with_segments(&segments),

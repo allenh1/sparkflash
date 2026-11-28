@@ -330,6 +330,28 @@ quantizer and the layout's stated facts.
   * Decided overnight: the score stays Qwen's own and does not reuse GLM's DSA score. GLM weights
     each head and scales before the rectifier, which is a different calculus (D124). Only the pick
     is shared.
+* **Status (2026-11-28, Q3 on the device).** The stated walk runs a sparse grouped-query block.
+  * `GqaLayer` grows an optional `GqaIndex`: the shared `MeanPoolIndexer` (ops `roles`), its
+    weights and the pass's scratch. The index projection runs with q, k and v. After each
+    sequence's append, the indexer runs in place of the causal attention, using the crate's
+    kernels in the crate's order:
+    * the strided zero-centred norm and the rotary of the index queries;
+    * `token_cache_rows_bf16` of the raw key into the lane's index-key cache;
+    * `token_qsa_pool` over every whole pool the pass sees;
+    * then 128 rows at a time, `token_qsa_scores`, `token_qsa_pick` and `token_attn` (or the
+      grouped body `GqaBody::choose` names) over the pick, with the gate.
+  * The pick launch is one helper (`pick_pools`), shared with GLM's `PooledIndexer`. The
+    arguments are the same, so GLM's launches are unchanged.
+  * A lane carries one BF16 index-key region per sparse block (`grouped_index`), and a segment
+    hands it after the key and value caches. The projection and both gains are whole on every
+    rank, as planned, so every rank picks the same positions and attends its own heads.
+  * The dense format route refuses a sparse block by name. It attends every position.
+  * Open, recorded overnight: before a sequence's first whole pool, the crate's device pick
+    (`tail_alone` off, which the kernel says is Qwen's reference) attends no position. The
+    crate's host and the base's host attend the tail there. Positions 0 to pool-2 therefore
+    differ between the hosts and the device. The device keeps the crate's bits. Which one is the
+    producer's is N3's question, against the reference.
+  * Not yet run on the device. The gate is Qwen's stage seam with M3 and P2.
   * Held by `a_mean_pooled_indexed_block_is_the_oracle_s_arithmetic`. Its bar, written before the
     run, is Q1's 2e-3 relative L2 on each BF16 row. It uses ten rows over pools of two with a
     two-pool budget, so the pick drops positions, and a run split into chunks equals the whole run

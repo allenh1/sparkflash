@@ -568,13 +568,7 @@ impl TiledProjection {
                 ((warps * 32).div_ceil(BLOCK as usize) as u32, 1, 1),
                 (BLOCK, 1, 1),
             ),
-            &[
-                input.0,
-                codes.0,
-                scales.0,
-                rows as u64,
-                columns as u64,
-            ],
+            &[input.0, codes.0, scales.0, rows as u64, columns as u64],
         )
     }
 
