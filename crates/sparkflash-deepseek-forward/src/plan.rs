@@ -823,24 +823,6 @@ pub fn hidden() -> usize {
     std::sync::atomic::AtomicUsize::load(&DIM, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The per-layer routed-expert counts a coverage recorder is seeded with.
-///
-/// A block whose FFN is one dense MLP is listed with none, which is how the committed layout
-/// states it: the dump's layer rows then carry an empty hit vector rather than the stack's expert
-/// count, so an expert hit is never attributed to a layer that routes none.
-#[must_use]
-pub fn expert_counts(config: &ModelConfig) -> Vec<usize> {
-    (0..config.n_layers)
-        .map(|layer| {
-            if config.dense_ffn_layers.contains(&layer) {
-                0
-            } else {
-                config.n_routed_experts
-            }
-        })
-        .collect()
-}
-
 /// The vocabulary size, read at open from the plan.
 #[must_use]
 pub fn vocab() -> usize {
@@ -970,7 +952,7 @@ pub fn has_stated_mtp() -> bool {
             .plan()
             .tensors()
             .iter()
-            .any(|tensor| tensor.slot.as_deref() == Some("mtp.0.enorm.weight"))
+            .any(|tensor| tensor.slot.as_deref() == Some(sparkflash_engine::tensor::MTP_ENTRY_NORM))
 }
 
 /// The draft depth a stated stack runs: the description's stated block when it states one, the
@@ -1217,14 +1199,16 @@ pub fn layer_claim_if(block: usize, tail: &str) -> Option<&'static str> {
 /// The block claims no such weight, or the plan holds no scale beside it.
 #[must_use]
 pub fn layer_scale_claim(block: usize, weight_tail: &str) -> &'static str {
-    let stem = weight_tail
-        .strip_suffix(".weight")
-        .unwrap_or_else(|| panic!("forward open: .{weight_tail} is not a weight tail"));
+    let stem = sparkflash_engine::tensor::matrix(weight_tail);
+    assert!(
+        stem.len() < weight_tail.len(),
+        "forward open: .{weight_tail} is not a weight tail"
+    );
     if let Some(name) = layer_claim_any(block, &format!("{stem}.scale")) {
         return name;
     }
     let weight = layer_claim(block, weight_tail);
-    let scale = format!("{}.scale", weight.strip_suffix(".weight").unwrap_or(weight));
+    let scale = sparkflash_engine::tensor::scale_of(weight);
     description()
         .tensors
         .get_key_value(&scale)
@@ -1621,7 +1605,8 @@ const STATED_PARTS: [Part; 8] = [
 fn stated_block(
     index: usize,
     parts: &[Part],
-    values: &ModelConfig,
+    absorbed: bool,
+    own_indexer: bool,
     selection_before: bool,
 ) -> Result<StatedBlock, ConfigError> {
     if let Some(part) = parts.iter().find(|part| !STATED_PARTS.contains(part)) {
@@ -1633,12 +1618,11 @@ fn stated_block(
     let mixer = match (has(Part::KdaScan), has(Part::MlaAttention)) {
         (true, false) => StatedMixer::Kda,
         (false, true) => {
-            if values.absorbed_latent.is_none() {
+            if !absorbed {
                 return Err(format!(
                     "forward open: block {index}'s MLA states no absorbed latent; the stated walk runs the absorbed form only"
                 ));
             }
-            let own_indexer = values.index_source_layers.contains(&index);
             if !own_indexer && !selection_before {
                 return Err(format!(
                     "forward open: block {index} shares an indexer, and the block before it makes no selection"
@@ -1800,7 +1784,8 @@ pub fn language_steps(
                 steps.push(BlockSteps::Stated(stated_block(
                     block.index,
                     &parts,
-                    values,
+                    values.absorbed_latent.is_some(),
+                    values.index_source_layers.contains(&block.index),
                     selection_before,
                 )?));
                 continue;
@@ -2142,9 +2127,9 @@ mod tests {
     #[test]
     fn a_dense_layer_is_seeded_with_no_experts() {
         let mut config = tiny_values();
-        assert_eq!(expert_counts(&config), vec![4, 4]);
+        assert_eq!(config.routed_experts_by_layer(), vec![4, 4]);
         config.dense_ffn_layers = vec![0];
-        assert_eq!(expert_counts(&config), vec![0, 4]);
+        assert_eq!(config.routed_experts_by_layer(), vec![0, 4]);
     }
 
     /// GLM-5.3-Flash's description fills the value table by part at every world: the KDA

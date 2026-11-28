@@ -884,6 +884,24 @@ impl ModelConfig {
         self.vision_n_layers.is_some_and(|layers| layers > 0)
     }
 
+    /// The per-layer routed-expert counts a coverage recorder is seeded with.
+    ///
+    /// A block whose FFN is one dense MLP is listed with none, which is how the committed layout
+    /// states it: the dump's layer rows then carry an empty hit vector rather than the stack's
+    /// expert count, so an expert hit is never attributed to a layer that routes none.
+    #[must_use]
+    pub fn routed_experts_by_layer(&self) -> Vec<usize> {
+        (0..self.n_layers)
+            .map(|layer| {
+                if self.dense_ffn_layers.contains(&layer) {
+                    0
+                } else {
+                    self.n_routed_experts
+                }
+            })
+            .collect()
+    }
+
     /// The wiring the description states beside the release's (the release's own when none).
     #[must_use]
     pub fn stated(&self) -> StatedWiring {
