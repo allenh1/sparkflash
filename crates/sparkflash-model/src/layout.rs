@@ -173,9 +173,14 @@ pub struct TensorDecl {
     pub stack: Option<String>,
     /// When the tensor is stored but never loaded, why.
     pub unloaded: Option<String>,
+    /// The file the tensor is stored in, when it is a container of its own beside the index's
+    /// shards (a drafter's): its names are that file's, so they never clash with the index's.
+    pub file: Option<String>,
     /// The name template the base forward reads this tensor by, when the checkpoint names it
     /// otherwise: the base's operand in its own spelling, so one forward reads every layout's
-    /// tensors without a name of any model's in its code.
+    /// tensors without a name of any model's in its code. A tensor that stacks every routed
+    /// expert of a layer may name `{expert}` in its slot: the base then reads it as one tensor
+    /// an expert ([LayoutTensor::slot_experts]).
     pub slot: Option<String>,
 }
 
@@ -263,9 +268,31 @@ pub struct LayoutTensor {
     pub tile: Option<usize>,
     /// Why the tensor is stored but never loaded, when it is.
     pub unloaded: Option<String>,
+    /// The file of its own the tensor is stored in ([TensorDecl::file]), when it is not in the
+    /// index's shards.
+    pub file: Option<String>,
     /// The base forward's name for the tensor, when the checkpoint's differs
-    /// ([TensorDecl::slot], expanded).
+    /// ([TensorDecl::slot], expanded). A per-expert slot keeps `{expert}` in it
+    /// ([LayoutTensor::slot_experts]).
     pub slot: Option<String>,
+    /// How a stacked tensor's per-expert slot reads it, when the slot names `{expert}`.
+    pub slot_experts: Option<SlotExperts>,
+}
+
+/// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotExperts {
+    /// The tensor's first axis is the experts: each expert's slot reads its own run.
+    Stacked {
+        /// The routed experts the axis holds.
+        experts: usize,
+    },
+    /// The tensor is one value every expert shares (a `[1]` companion): each expert's slot
+    /// reads it whole.
+    Shared {
+        /// The routed experts that share it.
+        experts: usize,
+    },
 }
 
 /// The stored element class a layout declares.
@@ -514,6 +541,8 @@ struct RawTensor {
     stack: Option<String>,
     #[serde(default)]
     unloaded: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
     #[serde(default)]
     slot: Option<String>,
 }
@@ -866,6 +895,17 @@ impl Layout {
                     format!("tensor {:?}: unknown ffn selector {ffn:?}", tensor.name),
                 ));
             }
+            if let Some(file) = &tensor.file
+                && (file.contains('/') || !file.ends_with(".safetensors"))
+            {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "tensor {:?}: file {file:?} is not a safetensors file beside the shards",
+                        tensor.name
+                    ),
+                ));
+            }
             tensors.push(TensorDecl {
                 name: tensor.name,
                 part: tensor.part,
@@ -879,6 +919,7 @@ impl Layout {
                 when,
                 stack: tensor.stack,
                 unloaded: tensor.unloaded,
+                file: tensor.file,
                 slot: tensor.slot,
             });
         }
@@ -2100,11 +2141,23 @@ impl Layout {
             vars.insert("shard".to_owned(), shard as i64);
         }
         let name = expand_name(&declaration.name, &vars, &self.id)?;
-        let slot = declaration
-            .slot
-            .as_ref()
-            .map(|slot| expand_name(slot, &vars, &self.id))
-            .transpose()?;
+        // A slot that names `{expert}` on a tensor no expert placement expands is a stacked
+        // tensor's: the placeholder stays, and the opener reads one tensor an expert from it.
+        let per_expert = expert.is_none()
+            && declaration
+                .slot
+                .as_ref()
+                .is_some_and(|slot| slot.contains("{expert}"));
+        let slot = match &declaration.slot {
+            Some(slot) if per_expert => Some(
+                slot.split("{expert}")
+                    .map(|piece| expand_name(piece, &vars, &self.id))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join("{expert}"),
+            ),
+            Some(slot) => Some(expand_name(slot, &vars, &self.id)?),
+            None => None,
+        };
         let shape = declaration
             .shape
             .iter()
@@ -2151,6 +2204,26 @@ impl Layout {
                 ));
             }
         };
+        let slot_experts = if per_expert {
+            let experts = vars
+                .get("routed")
+                .and_then(|routed| usize::try_from(*routed).ok())
+                .unwrap_or(0);
+            if experts > 1 && shape.first() == Some(&experts) {
+                Some(SlotExperts::Stacked { experts })
+            } else if experts > 1 && shape == [1] {
+                Some(SlotExperts::Shared { experts })
+            } else {
+                return Err(LayoutError::refused(
+                    &self.id,
+                    format!(
+                        "tensor {name:?} names a slot an expert, but its shape {shape:?} neither stacks the {experts} routed experts on its first axis nor is one value they share"
+                    ),
+                ));
+            }
+        } else {
+            None
+        };
         out.push(LayoutTensor {
             name,
             part,
@@ -2162,7 +2235,9 @@ impl Layout {
             block,
             tile: declaration.tile,
             unloaded: declaration.unloaded.clone(),
+            file: declaration.file.clone(),
             slot,
+            slot_experts,
         });
         Ok(())
     }
@@ -3217,7 +3292,8 @@ pub const SCALE_COMPANIONS: [(&str, &str); 6] = [
 ];
 
 /// The names the base forward reads a checkpoint's tensors by, where the layout gives a slot:
-/// stored name -> slot. Empty for a layout whose names are already the base's (DeepSeek's).
+/// stored name -> slot. Empty for a layout whose names are already the base's (DeepSeek's). A
+/// stacked tensor's per-expert slots are views, not names ([checkpoint_views]).
 ///
 /// # Errors
 /// The layout does not expand, or two tensors take one slot, or a slot is another tensor's stored
@@ -3225,25 +3301,71 @@ pub const SCALE_COMPANIONS: [(&str, &str); 6] = [
 pub fn checkpoint_names(
     architecture: &Architecture,
 ) -> Result<BTreeMap<String, String>, LayoutError> {
+    checkpoint_reads(architecture).map(|(names, _)| names)
+}
+
+/// The per-expert names the base forward reads a stacked checkpoint tensor by: each expert's
+/// slot (the layout's `{expert}` slot, expanded) -> the stored tensor's run for that expert, or
+/// the whole tensor for a companion the experts share. Empty for a layout that stacks none.
+///
+/// # Errors
+/// As [checkpoint_names]; a per-expert name is checked against every slot and stored name too.
+pub fn checkpoint_views(
+    architecture: &Architecture,
+) -> Result<BTreeMap<String, sparkflash_weights::safetensors::StoredView>, LayoutError> {
+    checkpoint_reads(architecture).map(|(_, views)| views)
+}
+
+type CheckpointReads = (
+    BTreeMap<String, String>,
+    BTreeMap<String, sparkflash_weights::safetensors::StoredView>,
+);
+
+fn checkpoint_reads(architecture: &Architecture) -> Result<CheckpointReads, LayoutError> {
+    use sparkflash_weights::safetensors::StoredView;
     let Some(layout) = matching(architecture)? else {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), BTreeMap::new()));
     };
     let tensors = layout.tensors(architecture)?;
     let mut names = BTreeMap::new();
+    let mut views = BTreeMap::new();
     let mut slots = BTreeMap::new();
+    let mut take = |slot: String, tensor: &str| {
+        if let Some(other) = slots.insert(slot.clone(), tensor.to_owned()) {
+            return Err(LayoutError::invalid(
+                &layout.id,
+                format!("tensors {other} and {tensor} both take the slot {slot}"),
+            ));
+        }
+        Ok(())
+    };
     for tensor in &tensors {
         let Some(slot) = &tensor.slot else {
             continue;
         };
-        if let Some(other) = slots.insert(slot.clone(), tensor.name.clone()) {
-            return Err(LayoutError::invalid(
-                &layout.id,
-                format!(
-                    "tensors {other} and {} both take the slot {slot}",
-                    tensor.name
-                ),
-            ));
+        if let Some(experts) = tensor.slot_experts {
+            let count = match experts {
+                SlotExperts::Stacked { experts } | SlotExperts::Shared { experts } => experts,
+            };
+            for index in 0..count {
+                let name = slot.replace("{expert}", &index.to_string());
+                take(name.clone(), &tensor.name)?;
+                let stored = tensor.name.clone();
+                views.insert(
+                    name,
+                    match experts {
+                        SlotExperts::Stacked { experts } => StoredView::Slice {
+                            stored,
+                            index,
+                            count: experts,
+                        },
+                        SlotExperts::Shared { .. } => StoredView::Whole { stored },
+                    },
+                );
+            }
+            continue;
         }
+        take(slot.clone(), &tensor.name)?;
         names.insert(tensor.name.clone(), slot.clone());
         // A block-scaled weight's scale planes sit beside it under the checkpoint's own
         // spellings: the block scale as `weight_scale_inv` (FP8) or `weight_scale` (NVFP4), which
@@ -3261,16 +3383,16 @@ pub fn checkpoint_names(
             }
         }
     }
-    if let Some(tensor) = tensors
-        .iter()
-        .find(|tensor| tensor.slot.is_none() && slots.contains_key(&tensor.name))
-    {
+    // A tensor in a file of its own is named in that file, not the index the opener reads.
+    if let Some(tensor) = tensors.iter().find(|tensor| {
+        tensor.slot.is_none() && tensor.file.is_none() && slots.contains_key(&tensor.name)
+    }) {
         return Err(LayoutError::invalid(
             &layout.id,
             format!("the slot {} is also a stored tensor's name", tensor.name),
         ));
     }
-    Ok(names)
+    Ok((names, views))
 }
 
 /// Opens a checkpoint directory under the names the base forward reads it by: the layout's
@@ -3297,10 +3419,16 @@ pub fn open_checkpoint(
     };
     let architecture =
         Architecture::from_path(&config).map_err(|error| malformed(error.to_string()))?;
-    let mut names =
-        checkpoint_names(&architecture).map_err(|error| malformed(error.to_string()))?;
+    let (mut names, mut views) =
+        checkpoint_reads(&architecture).map_err(|error| malformed(error.to_string()))?;
     // An unloaded tensor, or the scale of a weight stored plain, need not be in the index.
     names.retain(|stored, _| source.index().weight_map.contains_key(stored));
+    views.retain(|_, view| source.index().weight_map.contains_key(view.stored()));
+    let source = if views.is_empty() {
+        source
+    } else {
+        source.with_views(views)?
+    };
     if names.is_empty() {
         return Ok(source);
     }

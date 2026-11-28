@@ -598,6 +598,72 @@ pub fn gathers_whole_tensor(
         && total_bytes <= whole_tensor_max_bytes
 }
 
+/// How a name a [SafeTensorsSource] answers to reads a stored tensor
+/// ([SafeTensorsSource::with_views]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredView {
+    /// The `index`th of `count` runs along the stored tensor's first axis, that axis dropped.
+    Slice {
+        /// The stored tensor's name.
+        stored: String,
+        /// Which run.
+        index: usize,
+        /// How many runs the first axis holds.
+        count: usize,
+    },
+    /// The stored tensor whole.
+    Whole {
+        /// The stored tensor's name.
+        stored: String,
+    },
+}
+
+impl StoredView {
+    /// The stored tensor's name.
+    #[must_use]
+    pub fn stored(&self) -> &str {
+        match self {
+            Self::Slice { stored, .. } | Self::Whole { stored } => stored,
+        }
+    }
+
+    /// The descriptor `name` answers with, over the stored tensor's.
+    fn descriptor(&self, name: &str, stored: &TensorHeader) -> Result<TensorHeader, WeightError> {
+        let Self::Slice { index, count, .. } = *self else {
+            return Ok(stored.clone());
+        };
+        let refuse = |detail: String| WeightError::Malformed {
+            name: name.to_string(),
+            detail,
+        };
+        if stored.shape.first() != Some(&count) || index >= count {
+            return Err(refuse(format!(
+                "slice {index} of {count} along the first axis of {}, whose shape is {:?}",
+                self.stored(),
+                stored.shape
+            )));
+        }
+        let bytes = stored.byte_len();
+        if !bytes.is_multiple_of(count as u64) {
+            return Err(refuse(format!(
+                "{} stores {bytes} bytes, which do not split into {count} equal runs",
+                self.stored()
+            )));
+        }
+        let run = bytes / count as u64;
+        let begin = stored.data_offsets[0] + run * index as u64;
+        let mut shape = stored.shape[1..].to_vec();
+        if shape.is_empty() {
+            shape.push(1);
+        }
+        Ok(TensorHeader {
+            dtype: stored.dtype.clone(),
+            shape,
+            data_offsets: [begin, begin + run],
+        })
+    }
+}
+
 /// A [WeightSource] over a directory of safetensors shards plus the checkpoint index.
 ///
 /// The index answers names() and which shard holds a name; the shard's header answers the dtype,
@@ -616,6 +682,9 @@ pub struct SafeTensorsSource {
     /// Stored name -> the name this source answers to, for a layout whose checkpoint spells a
     /// tensor otherwise than the forward reads it ([SafeTensorsSource::with_names]).
     names: BTreeMap<String, String>,
+    /// Names this source answers to that read part or all of a stored tensor
+    /// ([SafeTensorsSource::with_views]), by the name they answer to.
+    views: BTreeMap<String, StoredView>,
     headers: Mutex<BTreeMap<String, Arc<SafeTensorsHeader>>>,
     files: Mutex<BTreeMap<String, Arc<File>>>,
 }
@@ -629,6 +698,7 @@ impl SafeTensorsSource {
             limit: DEFAULT_LIMIT,
             refused: BTreeSet::new(),
             names: BTreeMap::new(),
+            views: BTreeMap::new(),
             headers: Mutex::new(BTreeMap::new()),
             files: Mutex::new(BTreeMap::new()),
         }
@@ -703,6 +773,50 @@ impl SafeTensorsSource {
         Ok(self)
     }
 
+    /// Answers to names that each read a stored tensor's slice or the whole of it: a checkpoint
+    /// that stacks every expert of a layer in one tensor (`[experts, ...]`) is read as one tensor
+    /// an expert, the forward's spelling, and a companion every expert shares (a one-value
+    /// denominator) answers to each expert's name too. A slice is the stored tensor's `index`th
+    /// run along its first axis, which must be `count` long, with that axis dropped (a run of
+    /// one value keeps the shape `[1]`); its dtype is the stored one. Only the descriptor
+    /// changes, so every read path (the whole read, ranges, the file region) serves the slice.
+    ///
+    /// The views name stored tensors by their stored spelling, so they are set before
+    /// [SafeTensorsSource::with_names].
+    ///
+    /// # Errors
+    /// [WeightError::Malformed] when a stored name is not in the index, a name is already a
+    /// stored tensor's, or names were already set; a slice whose stored tensor's first axis is
+    /// not `count` long, or whose bytes do not split evenly, is refused when its shard's header is
+    /// read.
+    pub fn with_views(mut self, views: BTreeMap<String, StoredView>) -> Result<Self, WeightError> {
+        if !self.names.is_empty() {
+            return Err(WeightError::Malformed {
+                name: views.keys().next().cloned().unwrap_or_default(),
+                detail: "views read stored names, so they are set before the source is renamed"
+                    .to_string(),
+            });
+        }
+        for (name, view) in &views {
+            let Some(shard) = self.index.weight_map.get(view.stored()).cloned() else {
+                return Err(WeightError::Malformed {
+                    name: name.clone(),
+                    detail: format!("the index names no tensor {} to view", view.stored()),
+                });
+            };
+            if self.index.weight_map.insert(name.clone(), shard).is_some() {
+                return Err(WeightError::Malformed {
+                    name: name.clone(),
+                    detail: "the view's name is already a stored tensor's or another view's"
+                        .to_string(),
+                });
+            }
+        }
+        self.views = views;
+        self.headers().clear();
+        Ok(self)
+    }
+
     /// The largest tensor this source will read.
     pub fn limit(&self) -> u128 {
         self.limit
@@ -765,6 +879,13 @@ impl SafeTensorsSource {
             });
         }
         let mut header = SafeTensorsHeader::read(&self.shard_path(shard))?;
+        for (name, view) in &self.views {
+            let Some(stored) = header.tensors.get(view.stored()) else {
+                continue;
+            };
+            let descriptor = view.descriptor(name, stored)?;
+            header.tensors.insert(name.clone(), descriptor);
+        }
         if !self.names.is_empty() {
             header.tensors = std::mem::take(&mut header.tensors)
                 .into_iter()

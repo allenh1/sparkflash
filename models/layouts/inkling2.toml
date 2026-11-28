@@ -340,6 +340,7 @@ value = { key = "text_config.unpadded_vocab_size" }
 
 [[tensor]]
 name = "model.llm.embed.weight"
+slot = "embed.weight"
 part = "embedding"
 role = "embedding"
 dtype = "bf16"
@@ -348,6 +349,7 @@ split = "rows"
 
 [[tensor]]
 name = "model.llm.embed_norm.weight"
+slot = "embed_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -356,6 +358,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.norm.weight"
+slot = "norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -364,6 +367,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.unembed.weight"
+slot = "head.weight"
 part = "lm_head"
 role = "lm_head"
 dtype = "bf16"
@@ -964,6 +968,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.gate.weight"
+slot = "layers.{layer}.ffn.gate.weight"
 part = "moe"
 role = "router"
 dtype = "bf16"
@@ -974,6 +979,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.gate.bias"
+slot = "layers.{layer}.ffn.gate.bias"
 part = "moe"
 role = "router"
 dtype = "f32"
@@ -1110,6 +1116,7 @@ when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w13.weight"
 part = "moe"
 role = "experts"
 dtype = "u8"
@@ -1123,6 +1130,7 @@ when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight_scale"
+slot = "layers.{layer}.ffn.experts.{expert}.w13.scale"
 part = "moe"
 role = "experts"
 dtype = "f8e4m3"
@@ -1134,6 +1142,7 @@ when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight_amax"
+slot = "layers.{layer}.ffn.experts.{expert}.w13.weight_amax"
 part = "moe"
 role = "experts"
 dtype = "f32"
@@ -1144,6 +1153,7 @@ when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight_outer_scale_denominator"
+slot = "layers.{layer}.ffn.experts.{expert}.w13.weight_outer_scale_denominator"
 part = "moe"
 role = "experts"
 dtype = "f32"
@@ -1154,6 +1164,7 @@ when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.weight"
 part = "moe"
 role = "experts"
 dtype = "u8"
@@ -1165,6 +1176,7 @@ when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_scale"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.scale"
 part = "moe"
 role = "experts"
 dtype = "f8e4m3"
@@ -1175,6 +1187,7 @@ when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_amax"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.weight_amax"
 part = "moe"
 role = "experts"
 dtype = "f32"
@@ -1185,6 +1198,7 @@ when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_outer_scale_denominator"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.weight_outer_scale_denominator"
 part = "moe"
 role = "experts"
 dtype = "f32"
@@ -1197,6 +1211,7 @@ when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w13.weight"
 part = "moe"
 role = "experts"
 dtype = "f8e4m3"
@@ -1208,6 +1223,7 @@ when = { ffn = "moe", expert_format = "mxfp8-row" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight_scale"
+slot = "layers.{layer}.ffn.experts.{expert}.w13.scale"
 part = "moe"
 role = "experts"
 dtype = "u8"
@@ -1219,6 +1235,7 @@ when = { ffn = "moe", expert_format = "mxfp8-row" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.weight"
 part = "moe"
 role = "experts"
 dtype = "f8e4m3"
@@ -1230,6 +1247,7 @@ when = { ffn = "moe", expert_format = "mxfp8-row" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_scale"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.scale"
 part = "moe"
 role = "experts"
 dtype = "u8"
@@ -1498,6 +1516,7 @@ split = "whole"
 [[tensor]]
 name = "fuse_weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["6", "8"]
@@ -1509,6 +1528,7 @@ split = "whole"
 [[tensor]]
 name = "layers.{stage}.dflare_norm.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden"]
@@ -1521,6 +1541,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.input_layernorm.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden"]
@@ -1533,6 +1554,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.post_attention_layernorm.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden"]
@@ -1545,6 +1567,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.mlp.down_proj.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden", "mtp_intermediate"]
@@ -1557,6 +1580,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.mlp.gate_proj.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_intermediate", "mtp_hidden"]
@@ -1569,6 +1593,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.mlp.up_proj.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_intermediate", "mtp_hidden"]
@@ -1581,6 +1606,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.self_attn.k_norm.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_head_dim"]
@@ -1593,6 +1619,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.self_attn.k_norm_ctx.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_head_dim"]
@@ -1605,6 +1632,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.self_attn.k_proj.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_kv_heads * mtp_head_dim", "mtp_hidden"]
@@ -1617,6 +1645,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.self_attn.k_proj_ctx.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_kv_heads * mtp_head_dim", "mtp_hidden"]
@@ -1626,6 +1655,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.self_attn.o_proj.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden", "mtp_heads * mtp_head_dim"]
@@ -1638,6 +1668,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.self_attn.q_norm.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_head_dim"]
@@ -1650,6 +1681,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.self_attn.q_proj.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_heads * mtp_head_dim", "mtp_hidden"]
@@ -1662,6 +1694,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.self_attn.v_proj.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_kv_heads * mtp_head_dim", "mtp_hidden"]
@@ -1674,6 +1707,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "layers.{stage}.self_attn.v_proj_ctx.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_kv_heads * mtp_head_dim", "mtp_hidden"]
@@ -1685,6 +1719,7 @@ repeat = "mtp_stages"
 [[tensor]]
 name = "markov_head.dflare_norm.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden"]
@@ -1695,6 +1730,7 @@ split = "whole"
 [[tensor]]
 name = "markov_head.hidden_out.bias"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden"]
@@ -1705,6 +1741,7 @@ split = "whole"
 [[tensor]]
 name = "markov_head.hidden_out.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden", "mtp_markov_rank"]
@@ -1715,6 +1752,7 @@ split = "whole"
 [[tensor]]
 name = "markov_head.markov_w1.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["vocab", "mtp_markov_rank"]
@@ -1725,6 +1763,7 @@ split = "whole"
 [[tensor]]
 name = "markov_head.rnn_proj.bias"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["3 * mtp_markov_rank"]
@@ -1735,6 +1774,7 @@ split = "whole"
 [[tensor]]
 name = "markov_head.rnn_proj.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["3 * mtp_markov_rank", "2 * mtp_hidden + 2 * mtp_markov_rank"]
@@ -1745,6 +1785,7 @@ split = "whole"
 [[tensor]]
 name = "mask_embed"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden"]
@@ -1755,6 +1796,7 @@ split = "whole"
 [[tensor]]
 name = "norm.weight"
 part = "mtp"
+file = "mtp.safetensors"
 role = "mtp"
 dtype = "bf16"
 shape = ["mtp_hidden"]
