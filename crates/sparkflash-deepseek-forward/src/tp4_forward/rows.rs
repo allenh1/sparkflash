@@ -35,6 +35,10 @@ use crate::layer_device::DeviceSpan;
 use sparkflash_kernels::cuda_driver::{Kernel, Module};
 use sparkflash_kernels::mxfp8_gemv_launch::{OptArgs, OptKind, launch_opt, launch_opt_split};
 
+/// A scored head's answer: each row's pick (id, value), then each scored row's whole vocabulary
+/// of raw logits in row order.
+pub(super) type HeadScored = (Vec<(u32, f32)>, Vec<Vec<f32>>);
+
 /// The widest verify step. The t8 GEMV takes the rows eight to a block, the router eight to a block
 /// row, the Engram wkv eight to a weight pass, the head four to a block ([HEAD_ROWS]) and the MoE
 /// dedup plan all their 384 routed rows; every row's arithmetic is the single-row kernel's. Several
@@ -5848,7 +5852,7 @@ impl DeviceLayer<'_> {
         samplers: &[(super::sample::Sampler, usize)],
         constraints: &[Option<&sparkflash_api::constrained::TokenConstraint>],
         scored: &[bool],
-    ) -> Result<(Vec<(u32, f32)>, Vec<Vec<f32>>), String> {
+    ) -> Result<HeadScored, String> {
         let n = samplers.len();
         let Some(&(sampler, index0)) = samplers.first() else {
             return Ok((Vec::new(), Vec::new()));

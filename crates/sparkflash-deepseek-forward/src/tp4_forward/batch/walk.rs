@@ -290,7 +290,7 @@ impl Batch<'_, '_, '_> {
         for (&index, &(_, token, sampler)) in group.iter().zip(rows) {
             self.walk_anchor(index, token, sampler);
         }
-        let (_, picks, _) = self.token_rows(&group, &mut |_, _| Ok(()))?;
+        let (_, (picks, _)) = self.token_rows(&group, &mut |_, _| Ok(()))?;
         for &index in &group {
             let seq = &mut self.seqs[index];
             seq.pos += 1;

@@ -2750,7 +2750,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         &mut self,
         group: &[usize],
         ahead: Ahead<'_>,
-    ) -> Result<(usize, Vec<(u32, f32)>, Vec<Vec<f32>>), String> {
+    ) -> Result<(usize, super::rows::HeadScored), String> {
         let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
         let exchange = self
             .exchange
@@ -2846,7 +2846,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         })();
         self.device.clear_segments();
         let (picks, scores) = result?;
-        Ok((n, picks, scores))
+        Ok((n, (picks, scores)))
     }
 
     /// One plain rows step over the sequences `group` (up to R_MAX, each its own lane): each
@@ -2857,7 +2857,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         out: &mut Vec<Emission>,
         ahead: Ahead<'_>,
     ) -> Result<usize, String> {
-        let (n, picks, scores) = self.token_rows(group, ahead)?;
+        let (n, (picks, scores)) = self.token_rows(group, ahead)?;
         // The scored rows come back in row order, one for each scored sequence of the group.
         let mut scores = scores.into_iter();
         for (row, &index) in group.iter().enumerate() {
