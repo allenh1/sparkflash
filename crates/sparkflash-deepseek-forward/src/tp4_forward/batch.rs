@@ -398,6 +398,37 @@ fn slid_past(floor: usize, start: usize) -> bool {
     floor > 0 && start < floor + 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW
 }
 
+/// The ledger line's name and declared rows for a serve of `family`: the base scheduler's rows
+/// (DeepSeek's declaration), with the kernel rows (tensor-core prompt and decode, stored
+/// arithmetic) taken from the arm `family` belongs to, since a stated stack runs that arm's
+/// bodies. A family no arm declares keeps the base's rows under its own name.
+fn declared_rows(
+    family: &str,
+) -> (
+    &str,
+    Vec<(sparkflash_model::Strategy, sparkflash_model::State)>,
+) {
+    use sparkflash_model::Strategy;
+    let base = sparkflash_model::ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared");
+    let arm = sparkflash_model::arm_for_family(family).map(|arm| arm.ledger());
+    let kernels = [
+        Strategy::TensorCorePrompt,
+        Strategy::TensorCoreDecode,
+        Strategy::StoredArithmetic,
+    ];
+    let rows = base
+        .rows
+        .iter()
+        .map(|&(strategy, state)| {
+            let own = arm
+                .filter(|_| kernels.contains(&strategy))
+                .and_then(|declared| declared.rows.iter().find(|(s, _)| *s == strategy));
+            own.copied().unwrap_or((strategy, state))
+        })
+        .collect();
+    (arm.map_or(family, |declared| declared.arm), rows)
+}
+
 /// A lane as the scheduler sees it.
 #[derive(Default)]
 struct Lane {
@@ -644,21 +675,18 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// ([sparkflash_runtime::Ledger]). DeepSeek keeps its own scheduler and kernels; the line
     /// reads the values the scheduler runs with and changes none of them.
     ///
-    /// The rows are this scheduler's (the base's declaration, then what it runs), and the line is
-    /// named for the weights it serves: the arm whose family is the installed description's, or
-    /// the description's own family when no arm declares it. A GLM serve used to print
-    /// "ledger DeepSeek".
+    /// The scheduler's rows are the base's declaration, then what it runs; the kernel rows are the
+    /// served arm's ([declared_rows]). The line is named for the weights it serves: the arm whose
+    /// family is the installed description's, or the description's own family when no arm
+    /// declares it. A GLM serve used to print "ledger DeepSeek", then DeepSeek's kernel rows.
     pub(super) fn ledger(&self) -> sparkflash_runtime::Ledger {
         use sparkflash_runtime::{Ledger, Mode, Strategy};
         let (_, budget) = self.device.lane_memory();
-        let base =
-            sparkflash_model::ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared");
         let family = crate::plan::description().identity();
-        let mut ledger = Ledger::new(
-            sparkflash_model::arm_for_family(family).map_or(family, |arm| arm.ledger().arm),
-        );
-        for (strategy, state) in base.rows {
-            ledger.set(*strategy, (*state).into());
+        let (name, rows) = declared_rows(family);
+        let mut ledger = Ledger::new(name);
+        for (strategy, state) in rows {
+            ledger.set(strategy, state.into());
         }
         ledger.set(
             Strategy::Lanes,
@@ -3310,6 +3338,42 @@ mod tests {
     use sparkflash_api::constrained::TokenConstraint;
     use sparkflash_api::vocab::TokenBytes;
     use sparkflash_runtime::tick::PREFIX_REUSE_MIN_ROWS;
+
+    /// A GLM serve's kernel rows are the GLM arm's (its row GEMV decode), not the base's
+    /// tensor-core decode; DeepSeek keeps its own; an undeclared family keeps the base's rows.
+    #[test]
+    fn the_ledgers_kernel_rows_are_the_served_arms() {
+        use sparkflash_model::{State, Strategy, ledger_for_arm};
+        let row = |rows: &[(Strategy, State)], strategy| {
+            rows.iter()
+                .find(|(s, _)| *s == strategy)
+                .map(|(_, state)| *state)
+        };
+        let glm = ledger_for_arm("GLM").expect("the GLM arm is declared");
+        let base = ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared");
+        let (name, rows) = super::declared_rows("glm5_next");
+        assert_eq!(name, "GLM");
+        for strategy in [
+            Strategy::TensorCorePrompt,
+            Strategy::TensorCoreDecode,
+            Strategy::StoredArithmetic,
+        ] {
+            assert_eq!(
+                row(&rows, strategy),
+                row(glm.rows, strategy),
+                "{strategy:?}"
+            );
+        }
+        assert!(matches!(
+            row(&rows, Strategy::TensorCoreDecode),
+            Some(State::Off(_))
+        ));
+        assert_eq!(row(&rows, Strategy::Group), row(base.rows, Strategy::Group));
+        let (name, rows) = super::declared_rows("deepseek_v41");
+        assert_eq!((name, rows.as_slice()), ("DeepSeek", base.rows));
+        let (name, rows) = super::declared_rows("no_such_family");
+        assert_eq!((name, rows.as_slice()), ("no_such_family", base.rows));
+    }
 
     #[test]
     fn a_constrained_pick_the_schema_cannot_take_ends_only_its_sequence() {
