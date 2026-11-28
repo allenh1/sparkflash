@@ -110,14 +110,14 @@ __device__ __forceinline__ uint2 block_raster() {
 
 
 // One 128-column block of a row, four columns a lane of a warp, as the release's dynamic
-// activation: its four codes (low byte first) and, in `scale`, amax / 448 (zero for an all-zero
-// block, whose codes are zero).
+// activation: its four codes (low byte first) and, in `scale`, amax times 1/448
+// (spark_e4m3_tile_scale; zero for an all-zero block, whose codes are zero).
 __device__ __forceinline__ uint32_t block_q8_codes(const float4 v, float &scale) {
     float largest = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
         largest = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFu, largest, offset));
-    scale = largest / 448.0f;
+    scale = spark_e4m3_tile_scale(largest);
     if (scale == 0.0f) return 0u;
     return (uint32_t)__nv_cvt_float_to_fp8(v.x / scale, __NV_SATFINITE, __NV_E4M3) |
            (uint32_t)__nv_cvt_float_to_fp8(v.y / scale, __NV_SATFINITE, __NV_E4M3) << 8 |

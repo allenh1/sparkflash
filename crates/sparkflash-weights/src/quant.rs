@@ -863,7 +863,8 @@ pub fn quantize_activation_fp8_narrowed(values: &[f32]) -> Result<QuantisedFp8, 
 /// `act_quant` of transformers' fine-grained FP8 integration and vLLM's per-token-group quantiser.
 /// It differs from [quantize_activation_fp8] in the scale, not the encoder. Per tile:
 ///
-/// 1. the scale is `amax / 448` in f32, with no floor and no rounding to a power of two;
+/// 1. the scale is `amax * (1/448)` in f32 (the producer's folded constant, not the IEEE
+///    quotient), with no floor and no rounding to a power of two;
 /// 2. each element is divided by it, clamped to +/-448 (the division can land a rounding step
 ///    past it), and rounded to the nearest E4M3 code, ties to the even mantissa.
 ///

@@ -90,7 +90,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_m
 
 // ---- FP8 x FP8: the checkpoint's own dynamic activation scheme ----
 //
-// GLM's FP8 release quantises each activation row per 128 columns (scale = amax / 448, codes
+// GLM's FP8 release quantises each activation row per 128 columns (scale = amax * (1/448), codes
 // e4m3(x / scale)), as the decode GEMV's q4e_tg_fp8_activation does. The prefill's FP8 projections
 // take those codes straight into an E4M3 MMA (om_mma_e4m3 at unit ue8m0 scales), and every
 // 128-column block's sum is folded into the f32 total times its activation and weight scales.

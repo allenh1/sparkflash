@@ -143,7 +143,7 @@ extern "C" __global__ void q4e_sparse_mla_cache(const float* __restrict__ latent
 }
 
 // One row's normed latent into the E4M3 cache: per 128-column block the release's quantisation,
-// the largest magnitude over 448 as the scale, each value over it rounded to the nearest code, and
+// the largest magnitude times 1/448 as the scale (spark_e4m3_tile_scale), each value over it rounded to the nearest code, and
 // the scale kept beside the codes. grid (rows), Q4E_FP8_BLOCK threads: a warp a block, four values
 // a lane.
 extern "C" __global__ void q4e_sparse_mla_cache_fp8(const float* __restrict__ latent,
@@ -169,7 +169,7 @@ extern "C" __global__ void q4e_sparse_mla_cache_fp8(const float* __restrict__ la
         for (int offset = 16; offset > 0; offset >>= 1) {
             largest = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFu, largest, offset));
         }
-        const float scale = largest / 448.0f;
+        const float scale = spark_e4m3_tile_scale(largest);
         if (lane == 0) {
             scl[start / Q4E_FP8_BLOCK] = scale;
         }
