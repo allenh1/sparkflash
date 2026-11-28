@@ -4066,15 +4066,26 @@ fn mma_pointers(
         ]);
     }
     // The tile copies 16 bytes of a row at a time and four bytes of its scales.
-    if pointers
-        .chunks(MMA_TABLE_ENTRIES)
-        .any(|row| row[0] % 16 != 0 || row[2] % 16 != 0 || row[4] % 16 != 0)
-        || pointers.iter().any(|pointer| pointer % 4 != 0)
-    {
-        return Err(format!(
-            "layer {}: an expert's codes are not 16-byte aligned for the MMA tile",
-            layer.index
-        ));
+    const ENTRIES: [&str; MMA_TABLE_ENTRIES] = [
+        "gate codes",
+        "gate scales",
+        "up codes",
+        "up scales",
+        "down codes",
+        "down scales",
+    ];
+    for (local, row) in pointers.chunks(MMA_TABLE_ENTRIES).enumerate() {
+        for (entry, (&pointer, what)) in row.iter().zip(ENTRIES).enumerate() {
+            let align = if entry % 2 == 0 { 16 } else { 4 };
+            if pointer % align != 0 {
+                return Err(format!(
+                    "layer {}: local expert {local}'s {what} start at {pointer:#x}, not on the \
+                     {align}-byte boundary the MMA tile copies from (rows {} codes and {} scale \
+                     bytes, experts {w13_bytes} and {w13_scale_bytes} bytes)",
+                    layer.index, code_row, scale_row
+                ));
+            }
+        }
     }
     Ok(pointers)
 }
