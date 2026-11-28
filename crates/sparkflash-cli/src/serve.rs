@@ -106,7 +106,7 @@
 //! in. Nothing here has been run against a real sharded checkpoint, so nothing here claims that it
 //! has.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 #[cfg(feature = "tp4-serve")]
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -118,7 +118,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sparkflash_serve::host::StopBuffer;
 use sparkflash_serve::logprobs::{LogprobDecoder, collapse_entries, token_logprob};
-pub(crate) use sparkflash_serve::logprobs::{competition_rank, log_softmax, top_k_indices};
+pub(crate) use sparkflash_serve::logprobs::log_softmax;
+#[cfg(test)]
+pub(crate) use sparkflash_serve::logprobs::{competition_rank, top_k_indices};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};

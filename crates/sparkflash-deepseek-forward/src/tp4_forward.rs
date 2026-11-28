@@ -12253,7 +12253,7 @@ impl<'a> DeviceLayer<'a> {
         if crate::plan::stated_stack() {
             let profile = sparkflash_model::active_profile();
             let model = profile.model.as_deref().unwrap_or("this stated stack");
-            sparkflash_model::profile::refuse_stated_unreached_images(model, &profile)
+            sparkflash_model::profile::refuse_stated_unreached_images(model, profile)
                 .map_err(|error| format!("layer device: {error}"))?;
         }
         // A single-rank device run opens no communicator: its collectives are the identity, so

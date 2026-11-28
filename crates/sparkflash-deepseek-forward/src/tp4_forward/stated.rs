@@ -93,6 +93,9 @@ enum SublayerMix {
 }
 
 /// The residual a stated stack's blocks are joined by (doc 09 H).
+///
+/// One value a stack, so the variants' sizes cost nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum StatedResidual {
     /// The manifold mix (mHC): each sublayer's Sinkhorn coefficients from its `fn` projection,
     /// and the head's fold by the streams' mean under the final norm.
@@ -2433,6 +2436,7 @@ mod tests {
         crate::plan::Description::new(plan).expect("the real GLM-5.3-Flash description builds")
     }
 
+    #[allow(clippy::type_complexity)]
     fn build_glm_lane_shape(
         description: &crate::plan::Description,
         max_positions: usize,
