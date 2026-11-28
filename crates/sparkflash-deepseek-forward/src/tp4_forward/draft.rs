@@ -1260,13 +1260,17 @@ impl DeviceLayer<'_> {
                 };
                 let mut res = s.draft_blocks(self, rows, tail, transport, &[block], k)?;
                 let (ids, probs) = res.pop().ok_or("stated draft: empty block result")?;
+                // The verify reads [anchor, drafts] from DraftState::ids whether its rows are
+                // queued here or begun by the step after the depth is chosen (an adaptive depth
+                // queues none), so the ids are written on every block: a DSpark block's chain
+                // writes its own on the device. Left unwritten, the verify ran its rows on stale
+                // ids and every step rejected its drafts.
+                let mut verify_ids = Vec::with_capacity(k + 1);
+                verify_ids.push(anchor);
+                verify_ids.extend_from_slice(&ids);
+                let bytes: Vec<u8> = verify_ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+                self.cuda.copy_htod(&Deviceptr(s.ids()), &bytes)?;
                 if let Some((embed, v_rows, exchange)) = verify_pair {
-                    let mut verify_ids = Vec::with_capacity(k + 1);
-                    verify_ids.push(anchor);
-                    verify_ids.extend_from_slice(&ids);
-                    let bytes: Vec<u8> =
-                        verify_ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-                    self.cuda.copy_htod(&Deviceptr(s.ids()), &bytes)?;
                     self.embed_rows_on_device(
                         rows,
                         embed,
