@@ -59,6 +59,19 @@ fn quantize_lm_head_e4m3(
     Ok(head)
 }
 
+/// The first `k` drafts of a block and their confidences from the selector's `2 * block_size`
+/// words: q4d_select writes the block's `block_size - 1` drafts from word 0 and their
+/// confidences from word `block_size`. The anchor is not among them.
+fn selected_drafts(raw: &[u8], block_size: usize, k: usize) -> Drafts {
+    let word =
+        |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
+    let ids = (0..k).map(word).collect();
+    let probs = (0..k)
+        .map(|i| f32::from_bits(word(block_size + i)))
+        .collect();
+    (ids, probs)
+}
+
 /// Resolves the full `[vocab, dim]` BF16 embedding table on device: either directly from the
 /// arena when the layout replicates `embed.weight` (`split = "whole"`), or from
 /// `device.embed_table` when replicated during open.
@@ -505,14 +518,7 @@ impl DFlash2Draft {
             device.cuda.synchronize()?;
             let mut raw = vec![0u8; 2 * block_size * 4];
             device.cuda.copy_dtoh(&mut raw, &scratch.drafts())?;
-            let word = |i: usize| {
-                u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]])
-            };
-            let ids: Vec<u32> = (1..=k).map(word).collect();
-            let probs: Vec<f32> = (1..=k)
-                .map(|i| f32::from_bits(word(block_size + i)))
-                .collect();
-            out.push((ids, probs));
+            out.push(selected_drafts(&raw, block_size, k));
         }
         Ok(out)
     }
@@ -1526,5 +1532,28 @@ impl StatedDraftState {
             StatedDraftKind::DFlash2(d) => d.release(cuda),
             StatedDraftKind::Mtp(m) => m.release(cuda),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selected_drafts;
+
+    /// A block of eight writes seven drafts from word 0 and their confidences from word 8: the
+    /// first draft is word 0's, never the word after it.
+    #[test]
+    fn drafts_are_read_from_the_selectors_first_word() {
+        let block_size = 8;
+        let mut words = vec![0u32; 2 * block_size];
+        for edge in 0..block_size - 1 {
+            words[edge] = 100 + edge as u32;
+            words[block_size + edge] = (0.5 + edge as f32 / 16.0).to_bits();
+        }
+        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (ids, probs) = selected_drafts(&raw, block_size, 3);
+        assert_eq!(ids, [100, 101, 102]);
+        assert_eq!(probs, [0.5, 0.5625, 0.625]);
+        let (ids, _) = selected_drafts(&raw, block_size, block_size - 1);
+        assert_eq!(ids, (100..107).collect::<Vec<_>>());
     }
 }
