@@ -50,9 +50,11 @@ They are recorded in `docs/DECISIONS.md`.
   and queries), each cited to the producer's line as doc 08 V1 did for GLM. The crate's f32 wire
   (`sparkflash_ops::tp::RowSums`, `Wire::F32`) retires with it; the rank sum takes the base's BF16
   wire and the RDMA exchange.
-* **D129. A sharded group drafts with the MTP stack held whole on every rank.** The crate refuses
-  MTP on a sharded rank ("a sharded rank has no MTP", `tp.rs`); the base already holds GLM's MTP
-  stack whole on every rank (doc 08 D1). Qwen's MTP runs the same way at TP 2 and 4. Which drafter
+* **D129. A sharded group drafts with the MTP stage run on every rank.** The crate refuses
+  MTP on a sharded rank ("a sharded rank has no MTP", `tp.rs`); the base already runs GLM's MTP
+  stage on every rank, its tensors split and reduced as a language layer's (doc 08 D1). Qwen's MTP
+  runs the same way at TP 2 and 4 (read overnight as "run on every rank, split as a layer", not
+  "held whole": see D1's shape below). Which drafter
   is the default at each world (MTP or DFlash 2) is measured, and the faster one wins.
 * **D130. Qwen3.6 moves in this milestone.** It is a config branch of the same crate (plain
   residual, full attention, no PLE, no QSA); the crate cannot be deleted while it needs it, and doc
@@ -182,8 +184,8 @@ quantizer and the layout's stated facts.
   * The MTP stage takes the base's `mtp.{stage}.*` slots, mirroring the language block's (the
     attention, its QSA indexer, the MoE, the low-rank hyper pair and its own `hc_head` mixer;
     `fc_embedding`/`fc_hidden` as `e_proj`/`h_proj`, the pre-norms as `enorm`/`hnorm`;
-    Qwen3.6's single `fc` as `eh_proj`). The MTP experts are stated whole, not `tile_rows`: D129
-    holds the stage whole on every rank, and the crate never ran it sharded.
+    Qwen3.6's single `fc` as `eh_proj`). W1 stated the MTP experts whole; D1's shape (below)
+    revised that to the FP8 run split a language layer's experts take (`f2c83c3e`).
   * Inside a block (`layers.N`, `mtp.N`) the layout's stated split governs the name's default.
     The embedding and head keep the base's vocabulary split, which computes each logit whole on
     one rank. On GLM the two agree everywhere but the embedding, so nothing of GLM's moves.
@@ -222,7 +224,7 @@ quantizer and the layout's stated facts.
   (`tp4-resident --upload`) were refused at the plan: the stage builds its own header entries from
   the open plan, and they carried neither the share tiles nor, for a tensor the plan does not
   claim, the layout's stated split. The MTP experts (the release keeps them FP8 at 128-blocks,
-  scales `[5, 20]`, stated whole by D129) fell to the expert name rule and split five blocks over
+  scales `[5, 20]`, then stated whole) fell to the expert name rule and split five blocks over
   four ranks, and the NVFP4 experts would have planned the even share the conversion did not
   write. The stage now takes the converter's description (`converted::described_shares`): the
   tiles always, the stated split where the plan claims none (`007db554`, `4215ce42`). The plan's
@@ -536,12 +538,16 @@ quantizer and the layout's stated facts.
   `fc_embedding`, widen) and an exit (its own head mixer, the shared head). The architecture's
   `replicated = false` for Qwen (the crate drafts with DFlash 2 at TP>1 and refuses MTP on a
   sharded rank) is a crate behaviour read from a config marker; the base route states the stage
-  on every rank, and the crate keeps its refusal until S1.
+  on every rank, and the crate keeps its refusal until S1. The base reads the stage's tensors from
+  the plan's tensor list, which plans it at every world (`ArchitectureTensorPlan::
+  served_and_stages`); the boot globals and the KV plan keep the crate's world gate until S1, and
+  the crate's own served set (`served_and_mtp`) is unchanged.
 
 ### D. Drafting
 
 * **D1.** Qwen's MTP as a stated draft stack on the GLM D1 machinery (fc_embedding, fc_hidden,
-  pre-norms, its own hyper, a QSA layer, FP8-tile MoE), whole on every rank (D129).
+  pre-norms, its own hyper, a QSA layer, FP8-tile MoE), run on every rank and split as a layer
+  (D129).
 * **D2.** DFlash 2 through `SPARKFLASH_DRAFTER` with its target taps, at worlds 1/2/4.
 * Done when drafted equals plain, the drafter is lossless, and acceptance matches the crate within
   noise (TP 1: MTP 28.3, DFlash 2 46.0 tok/s).

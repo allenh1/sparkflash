@@ -2151,3 +2151,53 @@ fn an_unstated_scale_plane_carries_no_split() {
         assert_eq!(split(&format!("{weight}.scale")), "", "{weight}'s scale plane");
     }
 }
+
+#[test]
+fn the_base_plans_a_non_replicated_stage_on_every_rank() {
+    // Qwen clears mtp.replicated (the crate drafts with DFlash at TP>1 and leaves the stage
+    // out), but the base runs the stage on every rank (doc 09 D129): its tensor list carries the
+    // stage at TP4, each tensor split as the language layer it mirrors, while the boot globals
+    // keep the crate's gate until S1.
+    let qwen = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 1).expect("Qwen TP4");
+    assert!(qwen.architecture().mtp.as_ref().is_some_and(|mtp| !mtp.replicated));
+    let tensor = |name: &str| {
+        qwen.tensors()
+            .iter()
+            .find(|tensor| tensor.base_name() == name)
+            .unwrap_or_else(|| panic!("the Qwen TP4 plan holds {name}"))
+    };
+    for tail in [
+        "attn.wq.weight",
+        "attn.wk.weight",
+        "attn.wv.weight",
+        "attn.wo.weight",
+    ] {
+        let stage = tensor(&format!("mtp.0.{tail}"));
+        let layer = tensor(&format!("layers.3.{tail}"));
+        assert_eq!(stage.split, layer.split, "{tail}");
+        assert_eq!(stage.rank_shape, layer.rank_shape, "{tail}");
+    }
+    for (name, split, rank_shape) in [
+        ("mtp.0.ffn.shared_experts.w1.weight", "rows", [160, 2560]),
+        ("mtp.0.ffn.shared_experts.w2.weight", "columns", [2560, 160]),
+        // Five 128-wide tiles over four ranks: rank 1 holds one.
+        ("mtp.0.ffn.experts.0.w1.weight", "tile_rows", [128, 2560]),
+        ("mtp.0.ffn.experts.0.w1.scale", "tile_rows", [1, 20]),
+        ("mtp.0.ffn.experts.0.w2.weight", "tiles", [2560, 128]),
+        ("mtp.0.ffn.experts.0.w2.scale", "tiles", [20, 1]),
+        ("mtp.0.h_proj.weight", "whole", [2560, 2560]),
+    ] {
+        let planned = tensor(name);
+        assert_eq!(planned.split, split, "{name}");
+        assert_eq!(planned.rank_shape, rank_shape, "{name}");
+    }
+    assert!(
+        qwen.globals()
+            .iter()
+            .all(|requirement| requirement.part != Part::Mtp),
+        "the boot globals keep the crate's gate"
+    );
+    let served = ArchitectureTensorPlan::served_and_mtp(qwen.architecture(), qwen.tp())
+        .expect("the crate's served plan");
+    assert_eq!(served.role_bytes(Role::Mtp), 0, "the crate's set is unchanged");
+}

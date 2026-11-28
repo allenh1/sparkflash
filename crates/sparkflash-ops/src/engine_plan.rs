@@ -911,10 +911,11 @@ fn device_bound(name: &str, part: Part) -> bool {
 }
 
 /// Every tensor the description claims at this rank, with the layout's split and the device
-/// placement the baseline names.
+/// placement the baseline names. The MTP stage is planned at every world: the base runs it on
+/// every rank, split as the layout states (doc 09 D129), and only the base reads this list.
 fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> Vec<PlanTensor> {
     use crate::tensor_plan::ArchitectureTensorPlan;
-    let Ok(plan) = ArchitectureTensorPlan::served_and_mtp(architecture, *tp) else {
+    let Ok(plan) = ArchitectureTensorPlan::served_and_stages(architecture, *tp) else {
         return Vec::new();
     };
     let mut claims = BTreeMap::new();
@@ -1231,10 +1232,12 @@ fn global_requirements(
                 .unwrap_or_else(|| format_of_precision(precision.dense)),
         },
     ];
-    // A non-replicated stage is not loaded by a multi-rank serve: the shared tensor plan's
-    // `served_and_mtp` omits it at TP>1, so the boot plan must not name a part the served set
-    // does not carry. Qwen4-Exp is the release that clears `replicated`; GLM and DeepSeek keep
-    // the stage on every rank.
+    // A non-replicated stage is not loaded by a crate's multi-rank serve: the shared tensor
+    // plan's `served_and_mtp` omits it at TP>1, so the boot plan must not name a part the crate's
+    // served set does not carry. Qwen4-Exp is the release that clears `replicated`; GLM and
+    // DeepSeek keep the stage on every rank. The base reads the stage's tensors from
+    // [EnginePlan::tensors], which plans them at every world, and needs no global for it; the
+    // gate goes when the crate does (S1).
     if let Some(mtp) = &architecture.mtp
         && (mtp.replicated || tp.world() == 1)
     {

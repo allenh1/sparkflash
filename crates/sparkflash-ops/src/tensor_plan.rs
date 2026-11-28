@@ -210,6 +210,16 @@ impl ArchitectureTensorPlan {
         Self::build(architecture, tp, true, false, false)
     }
 
+    /// Plan the served set plus the MTP stage at every world: the base runs a release's stage
+    /// on every rank of a group, split as the layout states, where a crate that serves only one
+    /// rank's stage leaves a non-replicated one out ([Self::served_and_mtp]; doc 09 D129).
+    ///
+    /// # Errors
+    /// As [Self::served].
+    pub fn served_and_stages(architecture: &Architecture, tp: TpPlan) -> Result<Self, PlanError> {
+        Self::build(architecture, tp, true, false, true)
+    }
+
     /// Plan the whole checkpoint, including the vision tower.
     ///
     /// # Errors
@@ -3305,16 +3315,24 @@ mod layout_equality {
                         "{label} TP{world}: {name} logical shape differs"
                     );
                     assert_eq!(
+                        expected.4, actual.4,
+                        "{label} TP{world}: {name} role differs"
+                    );
+                    // The MTP stage is where the layout departs from the crate's planner on
+                    // purpose: the base runs the stage on every rank, split as the language
+                    // layer it mirrors (doc 09 D1's shape), and the crate never ran it sharded.
+                    // Its rank split is pinned against that layer instead
+                    // (tests/engine_plan.rs the_base_plans_a_non_replicated_stage_on_every_rank).
+                    if expected.4 == format!("{:?}", Role::Mtp) {
+                        continue;
+                    }
+                    assert_eq!(
                         expected.2, actual.2,
                         "{label} TP{world}: {name} rank shape differs"
                     );
                     assert_eq!(
                         expected.3, actual.3,
                         "{label} TP{world}: {name} rank run differs"
-                    );
-                    assert_eq!(
-                        expected.4, actual.4,
-                        "{label} TP{world}: {name} role differs"
                     );
                 }
             }
