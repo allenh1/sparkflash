@@ -298,6 +298,16 @@ quantizer and the layout's stated facts.
   * The host is held to the crate's arithmetic, written out in
     `a_gated_normed_block_is_the_oracle_s_arithmetic` (bar written before the run: 2e-3
     relative L2 on the BF16 output).
+* **Status (2026-11-28, Q2).** `GqaAttention` joins `STATED_PARTS` as `StatedMixer::Gqa
+  { indexed }`. The stated walk attaches the layer's q (twice the query rows on a gated layer),
+  k, v and o at this rank's heads (the rows path's `grouped_shape`) and the head norms where
+  `qk_norm` is stated, and runs the shared `GqaLayer` on the rows state's grouped rows into the
+  walk's f32 branch, each projection held in BF16 as the walk's others are, with each sequence's
+  key/value cache from its lane (`grouped_segments`, now the rows path's helper too). A layer
+  that carries Qwen's sparse indexer is refused at attach by name until Q3's device half.
+  * GQA interleaves: `interleaves` no longer excludes `GqaAttention`. A grouped-query layer's
+    chunks write and read their lane's cache in layer order, as the MLA's do. A Gated DeltaNet
+    stack (Qwen3.8) still keeps one prefill way through `GdnScan`.
 * **Status (2026-11-28, Q3 on the host).** The host's grouped body runs QSA from the description.
   * `sparse_indexer.pool = mean` becomes `StatedWiring::index_mean_pool`, and the recipe's other
     facts must be the ones the host runs, each refused by name otherwise: `pool_accumulate = f32`,

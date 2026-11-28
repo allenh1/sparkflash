@@ -149,6 +149,18 @@ struct GdnTensors {
     norm: Deviceptr,
 }
 
+/// A grouped-query block's tensors, this rank's heads: the query projection (each query head
+/// followed by its gate head on a gated layer), the key and value projections, the output's
+/// columns, and the q/k head norms' gains where the layer norms its heads.
+#[derive(Debug, Clone, Copy)]
+struct GqaTensors {
+    q: TiledMatrix,
+    k: TiledMatrix,
+    v: TiledMatrix,
+    o: TiledMatrix,
+    norms: (Option<Deviceptr>, Option<Deviceptr>),
+}
+
 /// A pooled indexer's tensors.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct IndexerTensors {
@@ -178,6 +190,7 @@ pub(super) struct AbsorbedTensors {
 enum MixerTensors {
     Kda(KdaTensors),
     Gdn(GdnTensors),
+    Gqa(GqaTensors),
     Absorbed(AbsorbedTensors),
 }
 
@@ -900,6 +913,50 @@ impl DeviceLayer<'_> {
                             vector(names.dt_bias, (heads, false), &mut allocations)?,
                         ),
                         norm: vector(names.norm, (geometry.value_dim, false), &mut allocations)?,
+                    })
+                }
+                StatedMixer::Gqa { indexed } => {
+                    if indexed {
+                        return Err(format!(
+                            "stated layer {layer}: the grouped-query block carries Qwen's sparse \
+                             indexer, and the stated walk's grouped-query mixer runs full \
+                             attention (QSA on the device is doc 09 Q3)"
+                        ));
+                    }
+                    let shape = self.grouped_shape()?.ok_or_else(|| {
+                        format!(
+                            "stated layer {layer}: a grouped-query block in a stack with no grouped-query geometry"
+                        )
+                    })?;
+                    let geometry = values.gqa.ok_or_else(|| {
+                        format!("stated layer {layer}: a grouped-query block and no geometry")
+                    })?;
+                    let names = sparkflash_engine::tensor::GQA_TENSORS;
+                    let (query, kv) = (shape.query_width(), shape.kv_width());
+                    let m = |tail: &str, shape: (usize, usize)| {
+                        matrix(arena, claim(layer, tail)?, shape).map_err(what)
+                    };
+                    let norms = if geometry.qk_norm == Some(true) {
+                        let mut norm = |tail: &str| {
+                            self.stated_vector(
+                                arena,
+                                claim(layer, tail)?,
+                                (shape.head_dim, false),
+                                &mut allocations,
+                            )
+                            .map_err(what)
+                        };
+                        (Some(norm(names.q_norm)?), Some(norm(names.k_norm)?))
+                    } else {
+                        (None, None)
+                    };
+                    columns = columns.max(query);
+                    MixerTensors::Gqa(GqaTensors {
+                        q: m(names.q, (if shape.gated { 2 * query } else { query }, dim))?,
+                        k: m(names.k, (kv, dim))?,
+                        v: m(names.v, (kv, dim))?,
+                        o: m(names.o, (dim, query))?,
+                        norms,
                     })
                 }
                 StatedMixer::Absorbed { own_indexer } => {
@@ -1702,6 +1759,33 @@ impl DeviceLayer<'_> {
                 )
                 .map_err(what)
             }
+            (MixerTensors::Gqa(gqa), StatedMixer::Gqa { indexed: false }) => {
+                let grouped = rows.grouped.ok_or_else(|| {
+                    format!("rows layer {layer}: the rows state carved no grouped-query rows")
+                })?;
+                let segments = self.grouped_segments(layer, (p0, n))?;
+                let zero_centred = crate::plan::description()
+                    .values()
+                    .gqa
+                    .is_some_and(|geometry| geometry.zero_centred);
+                let (q, k, v, o) = (linear(gqa.q), linear(gqa.k), linear(gqa.v), linear(gqa.o));
+                sparkflash_ops::roles::GqaLayer {
+                    q: &q,
+                    k: &k,
+                    v: &v,
+                    o: &o,
+                    norms: gqa.norms,
+                }
+                .run(
+                    &RowsCx::new(self.cuda, n, share).with_segments(&segments),
+                    (&grouped.attention, &grouped.norm),
+                    grouped.shape,
+                    &grouped.rows,
+                    (normed, state.branch),
+                    (eps, zero_centred),
+                )
+                .map_err(what)
+            }
             (MixerTensors::Absorbed(absorbed), StatedMixer::Absorbed { own_indexer }) => {
                 if own_indexer != absorbed.indexer.is_some() {
                     return Err(format!(
@@ -2496,7 +2580,9 @@ mod tests {
     fn k4_kda_interleaves_prompt_chunks_while_gdn_stays_refused() {
         assert!(crate::plan::interleaves(sparkflash_model::Part::KdaScan));
         assert!(!crate::plan::interleaves(sparkflash_model::Part::GdnScan));
-        assert!(!crate::plan::interleaves(
+        // Q2: a grouped-query layer's chunks write and read its lane's cache in order at each
+        // layer, as the MLA's do.
+        assert!(crate::plan::interleaves(
             sparkflash_model::Part::GqaAttention
         ));
 

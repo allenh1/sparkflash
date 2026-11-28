@@ -1569,6 +1569,12 @@ pub enum StatedMixer {
     Kda,
     /// A Gated DeltaNet, split by heads (its fused q/k/v as three runs, doc 09 G2).
     Gdn,
+    /// Grouped-query attention, split by heads (doc 09 Q2); `indexed` when the layer carries
+    /// Qwen's sparse indexer and attends over the pools it picks (QSA, Q3).
+    Gqa {
+        /// The layer carries its sparse indexer.
+        indexed: bool,
+    },
     /// The absorbed MLA over the positions the pooled indexer picks: this block's own indexer
     /// (`own_indexer`), or the selection the block before it left.
     Absorbed {
@@ -1596,13 +1602,15 @@ pub struct StatedBlock {
 }
 
 /// The parts a [BlockSteps::Stated] block may carry: the manifold mix (its tensors and its
-/// stated facts) and its norms, one token mixer (KDA, or the MLA with its indexer) and one FFN.
-const STATED_PARTS: [Part; 9] = [
+/// stated facts) and its norms, one token mixer (KDA, GDN, grouped-query attention with its
+/// indexer, or the MLA with its indexer) and one FFN.
+const STATED_PARTS: [Part; 10] = [
     Part::RmsNorm,
     Part::HyperConnection,
     Part::ManifoldHyperConnection,
     Part::KdaScan,
     Part::GdnScan,
+    Part::GqaAttention,
     Part::MlaAttention,
     Part::SparseIndexer,
     Part::DenseMlp,
@@ -1631,11 +1639,15 @@ fn stated_block(
     let mixer = match (
         has(Part::KdaScan),
         has(Part::GdnScan),
+        has(Part::GqaAttention),
         has(Part::MlaAttention),
     ) {
-        (true, false, false) => StatedMixer::Kda,
-        (false, true, false) => StatedMixer::Gdn,
-        (false, false, true) => {
+        (true, false, false, false) => StatedMixer::Kda,
+        (false, true, false, false) => StatedMixer::Gdn,
+        (false, false, true, false) => StatedMixer::Gqa {
+            indexed: has(Part::SparseIndexer),
+        },
+        (false, false, false, true) => {
             if !absorbed {
                 return Err(format!(
                     "forward open: block {index}'s MLA states no absorbed latent; the stated walk runs the absorbed form only"
@@ -1650,7 +1662,7 @@ fn stated_block(
         }
         _ => {
             return Err(format!(
-                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan, GdnScan or MlaAttention)"
+                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan, GdnScan, GqaAttention or MlaAttention)"
             ));
         }
     };
@@ -1718,7 +1730,7 @@ pub const fn is_attention(part: Part) -> bool {
 /// until its body takes interleaved chunks, and the scan says so.
 #[must_use]
 pub const fn interleaves(part: Part) -> bool {
-    !matches!(part, Part::GqaAttention | Part::GdnScan)
+    !matches!(part, Part::GdnScan)
 }
 
 /// The first language block part with no body for interleaved prompt chunks ([interleaves]), and
@@ -1889,8 +1901,20 @@ mod tests {
             block(&[Part::KdaScan]).map(|block| block.mixer),
             Ok(StatedMixer::Kda)
         );
+        assert_eq!(
+            block(&[Part::GqaAttention]).map(|block| block.mixer),
+            Ok(StatedMixer::Gqa { indexed: false })
+        );
+        assert_eq!(
+            block(&[Part::GqaAttention, Part::SparseIndexer]).map(|block| block.mixer),
+            Ok(StatedMixer::Gqa { indexed: true })
+        );
         for (mixer, refusal) in [
             (&[Part::GdnScan, Part::KdaScan][..], "no one token mixer"),
+            (
+                &[Part::GqaAttention, Part::MlaAttention][..],
+                "no one token mixer",
+            ),
             (
                 &[Part::GdnScan, Part::MlaAttention][..],
                 "no one token mixer",

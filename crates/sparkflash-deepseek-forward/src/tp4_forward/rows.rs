@@ -2058,6 +2058,49 @@ impl DeviceLayer<'_> {
         }))
     }
 
+    /// The pass's segments over rows p0..p0+n, each with its sequence's grouped-query key/value
+    /// cache for `layer` in its lane.
+    ///
+    /// # Errors
+    /// No lanes are attached, or a lane holds no grouped-query cache for the layer.
+    pub(super) fn grouped_segments(
+        &self,
+        layer: usize,
+        (p0, n): (usize, usize),
+    ) -> Result<Vec<LaneSegment>, String> {
+        let lanes = self.lanes.as_ref().ok_or_else(|| {
+            format!(
+                "rows layer {layer}: a grouped-query block keeps its key/value cache in the lanes, and none are attached"
+            )
+        })?;
+        self.step_segs(p0, n)
+            .iter()
+            .map(|seg| {
+                let lane = if seg.lane == super::lanes::NO_LANE {
+                    lanes.selected
+                } else {
+                    seg.lane
+                };
+                let (keys, values) = lanes
+                    .pointers(lane)
+                    .grouped
+                    .get(layer)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| {
+                        format!("rows layer {layer}: lane {lane} holds no grouped-query cache")
+                    })?;
+                Ok(LaneSegment {
+                    first: seg.row0,
+                    rows: seg.n,
+                    position: seg.p0,
+                    regions: vec![Deviceptr(keys), Deviceptr(values)],
+                    snapshots: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
     /// A grouped-query block's attention: the previous layer's post and the entry seam
     /// ([Self::run_layer_attn_seam]), the shared grouped-query body
     /// ([sparkflash_ops::roles::GqaLayer]) over the seam's f32 rows with its four projections on
@@ -2085,38 +2128,7 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: the grouped-query block has no dense format route (attach_dense_format)"
             )
         })?;
-        let lanes = self.lanes.as_ref().ok_or_else(|| {
-            format!(
-                "rows layer {layer}: a grouped-query block keeps its key/value cache in the lanes, and none are attached"
-            )
-        })?;
-        let segments = self
-            .step_segs(p0, n)
-            .iter()
-            .map(|seg| {
-                let lane = if seg.lane == super::lanes::NO_LANE {
-                    lanes.selected
-                } else {
-                    seg.lane
-                };
-                let (keys, values) = lanes
-                    .pointers(lane)
-                    .grouped
-                    .get(layer)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| {
-                        format!("rows layer {layer}: lane {lane} holds no grouped-query cache")
-                    })?;
-                Ok(LaneSegment {
-                    first: seg.row0,
-                    rows: seg.n,
-                    position: seg.p0,
-                    regions: vec![Deviceptr(keys), Deviceptr(values)],
-                    snapshots: Vec::new(),
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let segments = self.grouped_segments(layer, (p0, n))?;
         let bind = self
             .attention
             .ok_or_else(|| format!("rows layer {layer}: no attention bind"))?;
