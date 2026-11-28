@@ -724,6 +724,12 @@ fn stored_formats(
             scale_shapes.insert(scale_name, tensor.shape.clone());
         }
     }
+    // The dtype each scale plane is stored in, by its own name: an E4M3 tile's scale is read in
+    // that dtype ([stored_scale]).
+    let scale_dtypes: BTreeMap<String, LayoutDtype> = tensors
+        .iter()
+        .map(|tensor| (tensor.name.clone(), tensor.dtype))
+        .collect();
     for tensor in tensors {
         let block = match tensor.stack {
             StackKind::Draft | StackKind::Vision | StackKind::Audio => None,
@@ -780,7 +786,9 @@ fn stored_formats(
                 }
             }
         } else {
-            layout_format(tensor.dtype, architecture).map(stored_arrangement)
+            layout_format(tensor.dtype, architecture)
+                .map(|format| stored_scale(format, &tensor.name, &scale_dtypes))
+                .map(stored_arrangement)
         };
         let elements = tensor
             .shape
@@ -1089,6 +1097,44 @@ fn layout_scale_name(name: &str) -> Option<String> {
     } else {
         name.strip_suffix("_weight")
             .map(|stem| format!("{stem}_weight_scale"))
+    }
+}
+
+/// An E4M3 tile `format` read with the scale dtype the weight's scale plane is stored in, where
+/// the layout states that plane F32 or BF16. A declaration that names the tile and no scale dtype
+/// (Qwen3.8 NVFP4's quantizer table for its FP8 MTP experts reads as F32) would otherwise read a
+/// BF16 plane as f32 words; any other format, or a plane in another dtype, is kept as declared.
+fn stored_scale(
+    format: WeightFormat,
+    name: &str,
+    scale_dtypes: &BTreeMap<String, LayoutDtype>,
+) -> WeightFormat {
+    let WeightFormat::Fp8Tile {
+        block_m,
+        block_n,
+        dynamic_activations,
+        ..
+    } = format
+    else {
+        return format;
+    };
+    // The plane beside the weight under the checkpoint's spellings: the inverse scale
+    // (`weight_scale_inv`), the scale (`weight_scale`), or the base's `.scale`.
+    let stored = name.strip_suffix(".weight").and_then(|stem| {
+        ["weight_scale_inv", "weight_scale", "scale"]
+            .iter()
+            .find_map(|leaf| scale_dtypes.get(&format!("{stem}.{leaf}")).copied())
+    });
+    let scale_dtype = match stored {
+        Some(LayoutDtype::Bf16) => ScaleDType::Bf16,
+        Some(LayoutDtype::F32) => ScaleDType::F32,
+        _ => return format,
+    };
+    WeightFormat::Fp8Tile {
+        block_m,
+        block_n,
+        scale_dtype,
+        dynamic_activations,
     }
 }
 
