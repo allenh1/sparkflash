@@ -367,6 +367,12 @@ pub struct Probes {
     pub merger_proj: Option<Deviceptr>,
     /// The merger's LayerNorm and GELU: `[groups][OUT_HIDDEN]` BF16, before the gated SwiGLU.
     pub merger_gelu: Option<Deviceptr>,
+    /// The reference's own stream at every stage boundary, `[LAYERS + 1][tokens][DIM]` BF16:
+    /// entry `k` replaces the stream entering block `k` (entry 0 is the patch embed's output) and
+    /// entry `LAYERS` the stream entering the post norm. Seeded, each block starts from the
+    /// reference's input, so `blocks` holds every block's own error rather than the stack's
+    /// accumulated one, and the tail (post norm, merge, downsample, merger) is measured alone.
+    pub seeds: Option<Deviceptr>,
 }
 
 /// What one encode produced: the token grid the tower saw.
@@ -501,7 +507,16 @@ impl GlmTower {
                     cuda.copy_dtod(&dst, &x, tokens * DIM * 2)?;
                 }
                 let eps = u64::from(EPS.to_bits());
+                let seed = |stage: usize| match probes.seeds {
+                    Some(seeds) => cuda.copy_dtod(
+                        &x,
+                        &seeds.offset(stage * tokens * DIM * 2),
+                        tokens * DIM * 2,
+                    ),
+                    None => Ok(()),
+                };
                 for layer in 0..LAYERS {
+                    seed(layer)?;
                     let at = |suffix: &str| format!("{BASE_PREFIX}blocks.{layer}.{suffix}");
                     let norm = |normed: Deviceptr, weight: &str| {
                         let weight = self.at(&at(weight))?;
@@ -624,6 +639,7 @@ impl GlmTower {
                         )?;
                     }
                 }
+                seed(LAYERS)?;
                 let post = self.at(&format!("{BASE_PREFIX}post_layernorm.weight"))?;
                 cuda.launch(
                     self.kernels.rmsnorm,

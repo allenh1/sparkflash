@@ -25,11 +25,20 @@
 //! largest and mean absolute difference, the relative L2 error and the cosine similarity; the
 //! patches are not exposed by the tower's encode, so the rows are the whole comparison.
 //!
+//! With `--local`, every block starts from the reference's own input (the directory's
+//! `<name>.patches.bin` and `<name>.blockNN.bin`), so each block's line is that block's error
+//! alone and the rows are the tail's (post norm, merge, downsample, merger) from the reference's
+//! last block. The stack amplifies a rounding-scale difference by orders of magnitude over its
+//! late blocks, a one-ULP change at its input included, so the end-to-end rows cannot tell an
+//! implementation defect from the stack's own conditioning; the local lines can. `--max-block-rel`
+//! and `--max-rows-rel` are the bars the local run is held to (the cosine bar is `--min-cos`).
+//!
 //! Usage (on a node with the checkpoint):
 //!
 //! ```text
 //! cargo run --release -p sparkflash-kernels --example glm_vision_golden -- \
-//!     --checkpoint DIR --cubins DIR --gold DIR [--min-cos 0.999] NAME...
+//!     --checkpoint DIR --cubins DIR --gold DIR [--min-cos 0.999] \
+//!     [--local --max-block-rel 0.005 --max-rows-rel 0.05] NAME...
 //! ```
 
 #![forbid(unsafe_code)]
@@ -45,6 +54,9 @@ struct Args {
     cubins: PathBuf,
     gold: PathBuf,
     min_cos: f64,
+    local: bool,
+    max_block_rel: f64,
+    max_rows_rel: f64,
     names: Vec<String>,
 }
 
@@ -59,6 +71,7 @@ fn parse() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
     let (mut checkpoint, mut cubins, mut gold) = (None, None, None);
     let mut min_cos = 0.0f64;
+    let (mut local, mut max_block_rel, mut max_rows_rel) = (false, f64::INFINITY, f64::INFINITY);
     let mut names = Vec::new();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -71,6 +84,17 @@ fn parse() -> Result<Args, String> {
                     .parse()
                     .map_err(|error| format!("--min-cos: {error}"))?
             }
+            "--local" => local = true,
+            "--max-block-rel" => {
+                max_block_rel = value()?
+                    .parse()
+                    .map_err(|error| format!("--max-block-rel: {error}"))?
+            }
+            "--max-rows-rel" => {
+                max_rows_rel = value()?
+                    .parse()
+                    .map_err(|error| format!("--max-rows-rel: {error}"))?
+            }
             _ if arg.starts_with("--") => return Err(format!("unknown flag {arg}")),
             _ => names.push(arg),
         }
@@ -81,6 +105,9 @@ fn parse() -> Result<Args, String> {
         cubins: need(cubins, "--cubins")?,
         gold: need(gold, "--gold")?,
         min_cos,
+        local,
+        max_block_rel,
+        max_rows_rel,
         names,
     })
 }
@@ -101,7 +128,11 @@ fn run() -> Result<(), String> {
         started.elapsed().as_secs_f64()
     );
 
+    if !args.local && (args.max_block_rel.is_finite() || args.max_rows_rel.is_finite()) {
+        return Err("--max-block-rel and --max-rows-rel hold a --local run only".into());
+    }
     let mut worst = f64::INFINITY;
+    let mut failures = Vec::new();
     for name in &args.names {
         let meta_text = std::fs::read_to_string(args.gold.join(format!("{name}.json")))
             .map_err(|error| format!("{name}.json: {error}"))?;
@@ -136,6 +167,30 @@ fn run() -> Result<(), String> {
         let merger_proj = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
         let merger_gelu = cuda.alloc(groups * OUT_HIDDEN * 2, &mut total)?;
         let blocks = cuda.alloc(LAYERS * tokens * 1024 * 2, &mut total)?;
+        let stage_bytes = tokens * 1024 * 2;
+        let seeds = if args.local {
+            let seeds = cuda.alloc((LAYERS + 1) * stage_bytes, &mut total)?;
+            for stage in 0..=LAYERS {
+                let path = if stage == 0 {
+                    args.gold.join(format!("{name}.patches.bin"))
+                } else {
+                    args.gold.join(format!("{name}.block{:02}.bin", stage - 1))
+                };
+                let bytes = read(&path)?;
+                if bytes.len() != stage_bytes {
+                    return Err(format!(
+                        "{}: {} bytes, a stage is {stage_bytes}",
+                        path.display(),
+                        bytes.len()
+                    ));
+                }
+                cuda.copy_htod(&seeds.offset(stage * stage_bytes), &bytes)?;
+            }
+            println!("  local: every block seeded from the reference's own input");
+            Some(seeds)
+        } else {
+            None
+        };
         let mut times = Vec::new();
         for _ in 0..3 {
             cuda.synchronize()?;
@@ -151,6 +206,7 @@ fn run() -> Result<(), String> {
             merger_proj: Some(merger_proj),
             merger_gelu: Some(merger_gelu),
             blocks: Some(blocks),
+            seeds,
         };
         tower.encode_probed(&cuda, &canvas, height, width, 10.0, out, &probes)?;
         cuda.synchronize()?;
@@ -202,6 +258,12 @@ fn run() -> Result<(), String> {
                 if rel_l2 > 5e-3 && first_over.is_none() {
                     first_over = Some((layer, rel_l2, cos));
                 }
+                if args.local && rel_l2 > args.max_block_rel {
+                    failures.push(format!(
+                        "{name} block{layer:02}: local rel L2 {rel_l2:.6} over {}",
+                        args.max_block_rel
+                    ));
+                }
             }
             if let Some((layer, rel_l2, cos)) = first_over {
                 println!(
@@ -210,6 +272,9 @@ fn run() -> Result<(), String> {
             }
         }
         let got = download(&cuda, out, groups * OUT_HIDDEN)?;
+        if let Some(seeds) = seeds {
+            cuda.free_buffers(&[&seeds]);
+        }
         cuda.free_buffers(&[
             &out,
             &patch_stage,
@@ -227,8 +292,14 @@ fn run() -> Result<(), String> {
                 groups * OUT_HIDDEN
             ));
         }
-        let cos = report("rows", &got, &want);
+        let (rel_l2, cos) = report_at("rows", &got, &want);
         worst = worst.min(cos);
+        if args.local && rel_l2 > args.max_rows_rel {
+            failures.push(format!(
+                "{name} rows: local rel L2 {rel_l2:.6} over {}",
+                args.max_rows_rel
+            ));
+        }
         println!(
             "  encode ms: {}",
             times
@@ -239,6 +310,9 @@ fn run() -> Result<(), String> {
         );
     }
     tower.free(&cuda);
+    if !failures.is_empty() {
+        return Err(format!("over the local bars: {}", failures.join("; ")));
+    }
     if worst < args.min_cos {
         return Err(format!(
             "the tower's rows are cos {worst:.8}, below the stated {:.8}",
