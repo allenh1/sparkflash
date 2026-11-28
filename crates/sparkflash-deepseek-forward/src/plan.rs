@@ -1557,6 +1557,10 @@ pub const fn forward_has_body(part: Part) -> bool {
             | Part::GqaAttention
             | Part::GdnScan
             | Part::KdaScan
+            | Part::RelativeAttention
+            | Part::ShortConv
+            | Part::BlockAttentionResidual
+            | Part::SoftcappedActivation
             | Part::Csa2Compression
             | Part::SparseIndexer
             | Part::Moe
@@ -1610,6 +1614,13 @@ pub enum StatedMixer {
         /// The block runs its own indexer.
         own_indexer: bool,
     },
+    /// Relative attention split by heads (doc 09 A), its keys and values through the short
+    /// convolutions; `windowed` on a sliding layer (one input, static convolutions, the last
+    /// `window` positions), otherwise a full layer (three inputs, dynamic convolutions, tau).
+    Relative {
+        /// The layer reads its last `window` positions only.
+        windowed: bool,
+    },
 }
 
 /// The FFN of a [BlockSteps::Stated] block.
@@ -1631,21 +1642,26 @@ pub struct StatedBlock {
 }
 
 /// The parts a [BlockSteps::Stated] block may carry: the manifold mix (its tensors and its
-/// stated facts) and its norms, the per-layer n-gram embedding (PLE, added to the widened rows
-/// entering the block, doc 09 P1), one token mixer (KDA, GDN, grouped-query attention with its
-/// indexer, or the MLA with its indexer) and one FFN.
-const STATED_PARTS: [Part; 11] = [
+/// stated facts) or the block-attention residual (doc 09 R), and its norms, the per-layer n-gram
+/// embedding (PLE, added to the widened rows entering the block, doc 09 P1), one token mixer (KDA,
+/// GDN, grouped-query attention with its indexer, the MLA with its indexer, or relative attention
+/// with its short convolutions) and one FFN, its activation softcapped where the stack states it.
+const STATED_PARTS: [Part; 15] = [
     Part::RmsNorm,
     Part::Ple,
     Part::HyperConnection,
     Part::ManifoldHyperConnection,
+    Part::BlockAttentionResidual,
     Part::KdaScan,
     Part::GdnScan,
     Part::GqaAttention,
     Part::MlaAttention,
+    Part::RelativeAttention,
+    Part::ShortConv,
     Part::SparseIndexer,
     Part::DenseMlp,
     Part::Moe,
+    Part::SoftcappedActivation,
 ];
 
 /// The stated walk's reading of block `index`'s parts.
@@ -1657,7 +1673,7 @@ const STATED_PARTS: [Part; 11] = [
 fn stated_block(
     index: usize,
     parts: &[Part],
-    absorbed: bool,
+    (absorbed, windowed): (bool, bool),
     own_indexer: bool,
     selection_before: bool,
 ) -> Result<StatedBlock, ConfigError> {
@@ -1672,13 +1688,29 @@ fn stated_block(
         has(Part::GdnScan),
         has(Part::GqaAttention),
         has(Part::MlaAttention),
+        has(Part::RelativeAttention),
     ) {
-        (true, false, false, false) => StatedMixer::Kda,
-        (false, true, false, false) => StatedMixer::Gdn,
-        (false, false, true, false) => StatedMixer::Gqa {
+        (true, false, false, false, false) => StatedMixer::Kda,
+        (false, true, false, false, false) => StatedMixer::Gdn,
+        (false, false, true, false, false) => StatedMixer::Gqa {
             indexed: has(Part::SparseIndexer),
         },
-        (false, false, false, true) => {
+        (false, false, false, false, true) => {
+            if !has(Part::ShortConv) || !has(Part::BlockAttentionResidual) {
+                return Err(format!(
+                    "forward open: block {index}'s relative attention runs on its short \
+                     convolutions inside the block-attention residual, and the block carries \
+                     {}",
+                    if has(Part::ShortConv) {
+                        "no block residual"
+                    } else {
+                        "no short convolution"
+                    }
+                ));
+            }
+            StatedMixer::Relative { windowed }
+        }
+        (false, false, false, true, false) => {
             if !absorbed {
                 return Err(format!(
                     "forward open: block {index}'s MLA states no absorbed latent; the stated walk runs the absorbed form only"
@@ -1693,11 +1725,22 @@ fn stated_block(
         }
         _ => {
             return Err(format!(
-                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan, GdnScan, GqaAttention or MlaAttention)"
+                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan, GdnScan, GqaAttention, MlaAttention or RelativeAttention)"
             ));
         }
     };
-    if has(Part::SparseIndexer) && matches!(mixer, StatedMixer::Kda | StatedMixer::Gdn) {
+    if has(Part::ShortConv) && !matches!(mixer, StatedMixer::Relative { .. }) {
+        return Err(format!(
+            "forward open: block {index}'s short convolutions belong to a relative attention the \
+             block does not carry"
+        ));
+    }
+    if has(Part::SparseIndexer)
+        && matches!(
+            mixer,
+            StatedMixer::Kda | StatedMixer::Gdn | StatedMixer::Relative { .. }
+        )
+    {
         return Err(format!(
             "forward open: block {index}'s indexer belongs to an MLA the block does not carry"
         ));
@@ -1939,10 +1982,14 @@ pub fn language_steps(
                         ..
                     }))
                 );
+                let windowed = matches!(
+                    values.mixer(block.index),
+                    Ok(sparkflash_engine::config::Mixer::Relative { windowed: true, .. })
+                );
                 steps.push(BlockSteps::Stated(stated_block(
                     block.index,
                     &parts,
-                    values.absorbed_latent.is_some(),
+                    (values.absorbed_latent.is_some(), windowed),
                     values.index_source_layers.contains(&block.index),
                     selection_before,
                 )?));
@@ -2022,7 +2069,7 @@ mod tests {
             let mut parts = vec![Part::RmsNorm, Part::ManifoldHyperConnection];
             parts.extend_from_slice(mixer);
             parts.push(Part::Moe);
-            stated_block(3, &parts, true, false, true)
+            stated_block(3, &parts, (true, false), false, true)
         };
         assert_eq!(
             block(&[Part::GdnScan]).map(|block| block.mixer),
@@ -2396,8 +2443,7 @@ mod tests {
     /// stack is not stated, so neither has one (doc 09 D1).
     #[test]
     fn only_a_grouped_query_copy_is_a_stated_stage() {
-        const QWEN: &str =
-            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+        const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
         const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
         const RELEASED: &str = include_str!(
             "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"

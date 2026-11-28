@@ -335,13 +335,36 @@ pub fn rank_attention_geometry(
                     .map_err(|error| format!("rank_attention_geometry: {error}"))?
             }
             Mixer::Mla => Vec::new(),
-            // Relative attention (doc 09 A) has no device body yet: refused by name rather
-            // than planned as DeepSeek's MLA.
-            Mixer::Relative { .. } => {
-                return Err(format!(
-                    "rank_attention_geometry: layer {layer} is a relative-attention block, which \
-                     the device walk does not run yet"
-                ));
+            // Relative attention (doc 09 A) split by heads, as its layout states: the query,
+            // relative-state, gate and sink projections take the rank's heads, the key and value
+            // projections (and a full layer's tap projections) its key/value heads, and wo its
+            // inner axis (a partial the base sums).
+            Mixer::Relative { geometry, windowed } => {
+                let heads = split(geometry.heads, "heads", "relative attention")?;
+                let kv_heads = split(geometry.kv_heads, "key/value heads", "relative attention")?;
+                let (query, kv) = (heads * geometry.head_dim, kv_heads * geometry.head_dim);
+                let names = tensor::RELATIVE_TENSORS;
+                let mut shapes = vec![
+                    (names.q, (query, dim)),
+                    (names.k, (kv, dim)),
+                    (names.v, (kv, dim)),
+                    (names.o, (dim, query)),
+                    (names.rel, (heads * geometry.d_rel, dim)),
+                    (names.gate, (query, dim)),
+                    (names.sink, (heads, dim)),
+                ];
+                if !windowed {
+                    let taps = config.short_conv.map(|conv| conv.kernel).ok_or_else(|| {
+                        format!(
+                            "rank_attention_geometry: layer {layer}'s relative attention \
+                                 reads a short convolution and the stack states none"
+                        )
+                    })?;
+                    for name in names.conv_proj {
+                        shapes.push((name, (kv_heads * taps, dim)));
+                    }
+                }
+                shapes
             }
         };
         if !stacked.is_empty() {

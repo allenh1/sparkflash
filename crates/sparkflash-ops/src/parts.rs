@@ -1534,6 +1534,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("epilogue_kv_store", &[Precision::Bf16]),
             sym("epilogue_summary_push", &[Precision::Bf16]),
             sym("epilogue_widen_f32", &[Precision::F32]),
+            // A full layer's log-scaled temperatures at the pass's positions.
+            sym("epilogue_position_taus", &[Precision::F32]),
         ],
         true,
     ),
@@ -1605,6 +1607,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::Bf16, Precision::F32],
             ),
             sym("epilogue_logit_softcap", &[Precision::Bf16, Precision::F32]),
+            // The rows head's finish: the cap, the unpadded cut and the chunk maxima in place.
+            sym("epilogue_logit_softcap_scores", &[Precision::F32]),
             sym("expert_band_shares", &[Precision::F32]),
         ],
         true,

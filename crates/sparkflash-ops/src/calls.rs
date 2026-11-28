@@ -782,6 +782,73 @@ pub fn relative_attention(
     }
 }
 
+/// `epilogue_position_taus`: the log-scaled temperature of each of `rows` rows at `position`
+/// onward, `1 + alpha * ln(max((position + row + 1) / floor, 1))`, into `taus` (`[rows]` f32).
+#[must_use]
+pub const fn position_taus(
+    taus: u64,
+    (rows, position): (usize, usize),
+    (floor, alpha): (f32, f32),
+) -> Call<5> {
+    Call {
+        grid: (flat_blocks(rows), 1, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            taus,
+            rows as u64,
+            position as u64,
+            floor.to_bits() as u64,
+            alpha.to_bits() as u64,
+        ],
+    }
+}
+
+/// The noise a rows head scores with: the uniform temperature's bits, seed and first position,
+/// the shard's first id and the per-row words (0 for none), as `opt_rows_lm_head` takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadNoise {
+    /// The uniform inverse temperature's f32 bits (0: greedy).
+    pub inv_t: u64,
+    /// The uniform seed.
+    pub seed: u64,
+    /// Row 0's position.
+    pub position: u64,
+    /// This shard's first vocabulary id.
+    pub id_base: u64,
+    /// `[rows][4]` u32 `{inv_t bits, position, seed low, seed high}`, or 0.
+    pub row_params: u64,
+}
+
+/// `epilogue_logit_softcap_scores`: `rows` rows of a shard's `vocab` f32 logits capped at `cap`
+/// (0: none) and cut at the unpadded vocabulary `scored` in place, with each `chunk_entries`
+/// chunk's best score and entry into `block_max` / `block_arg` (`[rows][chunks]`).
+#[must_use]
+pub const fn logit_softcap_scores(
+    (logits, block_max, block_arg): (u64, u64, u64),
+    (rows, vocab, chunk_entries): (usize, usize, usize),
+    (scored, cap): (usize, f32),
+    noise: HeadNoise,
+) -> Call<12> {
+    Call {
+        grid: (rows as u32, vocab.div_ceil(chunk_entries) as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            logits,
+            block_max,
+            block_arg,
+            vocab as u64,
+            chunk_entries as u64,
+            scored as u64,
+            cap.to_bits() as u64,
+            noise.inv_t,
+            noise.seed,
+            noise.position,
+            noise.id_base,
+            noise.row_params,
+        ],
+    }
+}
+
 /// `epilogue_widen_f32`: `count` BF16 values widened to f32, exactly.
 #[must_use]
 pub const fn widen_f32(src: u64, dst: u64, count: usize) -> Call<3> {

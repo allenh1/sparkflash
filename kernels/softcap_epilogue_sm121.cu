@@ -51,6 +51,16 @@
 //     logits   [rows][padded_vocab] f32
 //     out      [rows][unpadded_vocab] BF16
 //
+//   epilogue_logit_softcap_scores(logits, block_max, block_arg, vocab, chunk_entries, scored, cap,
+//                                 inv_t, seed, pos0, id_base, row_params)
+//     grid     (rows, chunks), block EPILOGUE_BLOCK
+//     logits   [rows][vocab] f32, this rank's shard, capped and cut in place
+//     block_max, block_arg  [rows][chunks], each chunk's best score and its shard entry
+//     scored   the unpadded vocabulary; ids id_base + entry at or past it are negative infinity
+//
+//   epilogue_position_taus(taus, rows, position, floor_positions, alpha)
+//     taus     [rows] f32, the log-scaled temperature at position + row
+//
 //   epilogue_nvfp4_quantize_4_6(x, packed, scales, rows, columns)
 //     x        [rows][columns] f32, columns a multiple of 16
 //     packed   [rows][columns / 2] uint8, two E2M1 codes a byte, low nibble first
@@ -108,6 +118,8 @@
 // softcap_tanh, softcap_sigmoid and the softcapped SwiGLU expression, shared with the grouped
 // MMA's gate_up epilogue (bulk_moe_gate_up_capped).
 #include "softcap_swiglu_sm121.cuh"
+// opt_sample_gumbel, the rows head's noise, shared so a capped head draws the same.
+#include "opt_sample_sm121.cuh"
 
 #define EPILOGUE_BLOCK 256
 
@@ -150,6 +162,116 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_logit_soft
         const float value = source[entry];
         target[entry] = __float2bfloat16_rn(cap > 0.0f ? cap * softcap_tanh(value / cap) : value);
     }
+}
+
+// The stated head's finish on the rows head's own buffers: every logit of a chunk capped in place
+// (tanh(v / c) * c, so the host paths that read the raw logits see the model's values), the ids at
+// or past the unpadded vocabulary set to negative infinity, and the chunk's best score recomputed
+// over the capped values. A block a (row, chunk): grid (rows, chunks), block EPILOGUE_BLOCK. The
+// score and its noise are the rows head's (opt_rows_lm_head): the logit for a greedy row, or
+// fmaf(logit, inv_t, G(seed, position, id_base + entry)) for a sampled one, ties to the lowest
+// entry; row_params, when given, holds each row's {inv_t bits, position, seed low, seed high}.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_logit_softcap_scores(
+    float* __restrict__ logits,
+    float* __restrict__ block_max,
+    uint32_t* __restrict__ block_arg,
+    uint32_t vocab,
+    uint32_t chunk_entries,
+    uint32_t scored,
+    float cap,
+    float inv_t,
+    uint64_t seed,
+    uint32_t pos0,
+    uint32_t id_base,
+    const uint32_t* __restrict__ row_params) {
+    OPT_PDL_ENTRY();
+    __shared__ float s_best[EPILOGUE_BLOCK / 32];
+    __shared__ uint32_t s_index[EPILOGUE_BLOCK / 32];
+    const uint32_t row = blockIdx.x;
+    const uint32_t chunk = blockIdx.y;
+    float row_inv_t = inv_t;
+    uint32_t position = pos0 + row;
+    uint64_t row_seed = seed;
+    if (row_params != nullptr) {
+        const uint32_t* p = row_params + 4u * row;
+        row_inv_t = __uint_as_float(p[0]);
+        position = p[1];
+        row_seed = (uint64_t)p[2] | ((uint64_t)p[3] << 32);
+    }
+    float* source = logits + (uint64_t)row * vocab;
+    const uint32_t begin = chunk * chunk_entries;
+    const uint32_t end = min(begin + chunk_entries, vocab);
+    float best = -3.402823466e38f;
+    uint32_t best_index = 0xffffffffu;
+    for (uint32_t entry = begin + threadIdx.x; entry < end; entry += EPILOGUE_BLOCK) {
+        const float raw = source[entry];
+        const float value = id_base + entry >= scored
+            ? -INFINITY
+            : (cap > 0.0f ? cap * softcap_tanh(raw / cap) : raw);
+        source[entry] = value;
+        const float score = row_inv_t == 0.0f
+            ? value
+            : fmaf(value, row_inv_t, opt_sample_gumbel(row_seed, position, id_base + entry));
+        // Entries rise along a thread, so the strict comparison keeps the lowest on a tie.
+        if (best_index == 0xffffffffu || score > best) {
+            best = score;
+            best_index = entry;
+        }
+    }
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, best, offset);
+        const uint32_t other_index = __shfl_xor_sync(0xffffffffu, best_index, offset);
+        if (other_index != 0xffffffffu &&
+            (best_index == 0xffffffffu || other > best ||
+             (other == best && other_index < best_index))) {
+            best = other;
+            best_index = other_index;
+        }
+    }
+    if (lane == 0u) {
+        s_best[warp] = best;
+        s_index[warp] = best_index;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        for (uint32_t k = 1; k < EPILOGUE_BLOCK / 32; ++k) {
+            const uint32_t other_index = s_index[k];
+            if (other_index != 0xffffffffu &&
+                (best_index == 0xffffffffu || s_best[k] > best ||
+                 (s_best[k] == best && other_index < best_index))) {
+                best = s_best[k];
+                best_index = other_index;
+            }
+        }
+        if (best_index == 0xffffffffu) {
+            // An empty chunk (past the shard's last entry) never wins the fold.
+            best = -INFINITY;
+            best_index = begin;
+        }
+        block_max[(uint64_t)row * gridDim.y + chunk] = best;
+        block_arg[(uint64_t)row * gridDim.y + chunk] = best_index;
+    }
+}
+
+// The log-scaled attention temperature of each of a pass's rows: row r sits at position + r and
+// takes tau = 1 + alpha * ln(max((position + r + 1) / floor, 1)), the host body's expression
+// (crate forward/relative.rs), so a full layer's taus follow the pass's own positions.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_position_taus(
+    float* __restrict__ taus,
+    int rows,
+    int position,
+    float floor_positions,
+    float alpha) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    const float ratio = fmaxf(__fdiv_rn((float)(position + row + 1), floor_positions), 1.0f);
+    taus[row] = __fadd_rn(1.0f, __fmul_rn(alpha, logf(ratio)));
 }
 
 // The mean absolute error of one E2M1 round trip at a candidate scale.
