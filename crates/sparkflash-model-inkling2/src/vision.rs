@@ -56,29 +56,32 @@ use sparkflash_weights::quant::bf16_round;
 
 use crate::config::InklingVisionConfig;
 
-/// The most image tokens one image may make.
-///
-/// The processor pads rather than resizes, so the count is the image's 40-pixel cells: 8,192 is a
-/// 12-megapixel photograph (4032 x 3024 makes 101 x 76 = 7,676). The tower's attention is
-/// quadratic in the image's 4 x 8,192 patches, which is what the cap bounds; an image over it is
-/// refused with the way to send it, never shrunk behind the client's back.
-pub const MAX_MERGED_TOKENS: usize = 8_192;
+pub use sparkflash_vision::plan::inkling::{
+    Cells, MAX_MERGED_TOKENS, PAD_SAMPLE, axis_taps, interpolate_positions, normalize_sample,
+    patch_position,
+};
 /// The rope base. The release's vision config names no rope parameters, so this is the library
-/// default the released code then uses.
+/// default the released code then uses (`VisionGeometry::rope_theta`'s default).
 pub const AXIAL_ROPE_THETA: f32 = 10_000.0;
-/// The sample the processor pads the right and bottom edges with, on the 0-255 scale.
-pub const PAD_SAMPLE: f32 = -1.0;
 /// The image placeholder (`<|unused_200054|>`, the config's `image_token_id`).
 pub const IMAGE_TOKEN_ID: u32 = 200_054;
+
+/// The release's patch and merge as the shared plan's [Cells].
+#[must_use]
+pub fn cells(config: &InklingVisionConfig) -> Cells {
+    Cells {
+        patch: config.patch_size,
+        merge: config.adapter_merge_size,
+    }
+}
 
 /// The pixels one language-model token covers along each side: the patch times the merge.
 #[must_use]
 pub fn cell_side(config: &InklingVisionConfig) -> usize {
-    config.patch_size * config.adapter_merge_size
+    cells(config).side()
 }
 
-/// The token grid an image of `height` by `width` pixels makes: `(rows, columns)` of cells, the
-/// last row and column padded out.
+/// The token grid an image of `height` by `width` pixels makes ([Cells::plan]).
 ///
 /// # Errors
 /// An empty image, or one over [MAX_MERGED_TOKENS].
@@ -87,23 +90,10 @@ pub fn plan_cells(
     width: usize,
     config: &InklingVisionConfig,
 ) -> Result<(usize, usize), String> {
-    if height == 0 || width == 0 {
-        return Err(format!("a {width}x{height} image has no pixels"));
-    }
-    let cell = cell_side(config);
-    let (rows, columns) = (height.div_ceil(cell), width.div_ceil(cell));
-    let tokens = rows * columns;
-    if tokens > MAX_MERGED_TOKENS {
-        return Err(format!(
-            "a {width}x{height} image makes {tokens} image tokens ({columns}x{rows} cells of \
-             {cell} pixels), over the {MAX_MERGED_TOKENS}-token limit for one image; send it \
-             smaller, or with \"detail\": \"low\""
-        ));
-    }
-    Ok((rows, columns))
+    cells(config).plan(height, width)
 }
 
-/// The patch grid an image makes, `(grid_h, grid_w)`: [plan_cells] times the merge.
+/// The patch grid an image makes ([Cells::grid]).
 ///
 /// # Errors
 /// As [plan_cells].
@@ -112,41 +102,17 @@ pub fn plan_grid(
     width: usize,
     config: &InklingVisionConfig,
 ) -> Result<(usize, usize), String> {
-    let (rows, columns) = plan_cells(height, width, config)?;
-    let merge = config.adapter_merge_size;
-    Ok((rows * merge, columns * merge))
+    cells(config).grid(height, width)
 }
 
 /// One patch's flattened samples: three channels of `patch_size` squared.
 #[must_use]
 pub fn patch_values(config: &InklingVisionConfig) -> usize {
-    3 * config.patch_size * config.patch_size
+    cells(config).patch_values()
 }
 
-/// Where patch `index` of a merge-block-ordered grid `grid_w` patches wide sits, as
-/// `(row, column)` of the patch grid.
-#[must_use]
-pub fn patch_position(index: usize, grid_w: usize, merge: usize) -> (usize, usize) {
-    let per_cell = merge * merge;
-    let cells_w = grid_w / merge;
-    let (cell, inner) = (index / per_cell, index % per_cell);
-    (
-        (cell / cells_w) * merge + inner / merge,
-        (cell % cells_w) * merge + inner % merge,
-    )
-}
-
-/// The processor's normalisation of one sample, in f32: rescale by 1/255, then mean and standard
-/// deviation 0.5, which the processor fuses into `(x - 127.5) / 127.5`.
-#[must_use]
-pub fn normalize_sample(sample: f32) -> f32 {
-    (sample - 127.5) / 127.5
-}
-
-/// The patches of an RGB canvas (`height * width * 3` bytes, rows top to bottom), as the
-/// processor and the embedding cut them: `[patches][3 p^2]` in merge-block order, each patch's
-/// samples in (row, column, channel) order, the padding [PAD_SAMPLE], and every value rounded to
-/// bf16 as the model's cast of `pixel_values` rounds it. Returns the patches and the grid.
+/// The shared plan's patches ([sparkflash_vision::plan::inkling::patchify]) with every value
+/// rounded to bf16, as the model's cast of `pixel_values` rounds it.
 ///
 /// # Errors
 /// A canvas of the wrong length, or one [plan_grid] refuses.
@@ -156,105 +122,18 @@ pub fn patchify(
     width: usize,
     config: &InklingVisionConfig,
 ) -> Result<(Vec<f32>, usize, usize), String> {
-    if rgb.len() != height * width * 3 {
-        return Err(format!(
-            "a {width}x{height} canvas is {} bytes, not {}",
-            rgb.len(),
-            height * width * 3
-        ));
-    }
-    let (grid_h, grid_w) = plan_grid(height, width, config)?;
-    let patch = config.patch_size;
-    let merge = config.adapter_merge_size;
-    let features = patch_values(config);
-    let pad = bf16_round(normalize_sample(PAD_SAMPLE));
-    let mut out = vec![0f32; grid_h * grid_w * features];
-    for (index, values) in out.chunks_exact_mut(features).enumerate() {
-        let (row, column) = patch_position(index, grid_w, merge);
-        for py in 0..patch {
-            for px in 0..patch {
-                let (y, x) = (row * patch + py, column * patch + px);
-                for channel in 0..3 {
-                    values[(py * patch + px) * 3 + channel] = if y < height && x < width {
-                        bf16_round(normalize_sample(f32::from(
-                            rgb[(y * width + x) * 3 + channel],
-                        )))
-                    } else {
-                        pad
-                    };
-                }
-            }
-        }
+    let (mut out, grid_h, grid_w) =
+        sparkflash_vision::plan::inkling::patchify(rgb, height, width, cells(config))?;
+    for value in &mut out {
+        *value = bf16_round(*value);
     }
     Ok((out, grid_h, grid_w))
 }
 
-/// The two bilinear taps of position `index` on an axis of `size` patches, into a `side`-long
-/// learned table: half-pixel centres, each tap clamped to the table, weighted `1 - distance`.
-/// Both taps are kept when the clamp folds them onto one entry, as the released gather does.
-fn axis_taps(index: usize, size: usize, side: usize) -> [(usize, f32); 2] {
-    let source = ((index as f32 + 0.5) * side as f32) / size as f32 - 0.5;
-    let floor = source.floor();
-    let mut taps = [(0usize, 0f32); 2];
-    for (offset, tap) in taps.iter_mut().enumerate() {
-        let raw = floor as i64 + offset as i64;
-        let clamped = raw.clamp(0, side as i64 - 1) as usize;
-        let distance = (source - floor - offset as f32).abs();
-        *tap = (clamped, (1.0 - distance).max(0.0));
-    }
-    taps
-}
-
-/// The learned `side` x `side` position grid (`table`, `[side * side][width]`) resampled to a
-/// `grid_h` x `grid_w` patch grid: `[patches][width]` in merge-block order, each row the f32 sum
-/// of its four taps in (row tap, column tap) order.
-#[must_use]
-pub fn interpolate_positions(
-    table: &[f32],
-    side: usize,
-    width: usize,
-    grid_h: usize,
-    grid_w: usize,
-    merge: usize,
-) -> Vec<f32> {
-    let mut out = vec![0f32; grid_h * grid_w * width];
-    for (index, slot) in out.chunks_exact_mut(width).enumerate() {
-        let (row, column) = patch_position(index, grid_w, merge);
-        let rows = axis_taps(row, grid_h, side);
-        let columns = axis_taps(column, grid_w, side);
-        for (grid_row, row_weight) in rows {
-            for (grid_column, column_weight) in columns {
-                let weight = row_weight * column_weight;
-                let base = (grid_row * side + grid_column) * width;
-                for (value, entry) in slot.iter_mut().zip(&table[base..base + width]) {
-                    *value += entry * weight;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The axial rope's angles along one axis: `cos` and `sin` of `position * f_j` for positions
-/// `0..positions` and `j < head_dim / 4`, `[positions][head_dim / 4]`, with
-/// `f_j = 1 / theta^(2j / (head_dim / 2))` computed in f32 as the released code computes it.
+/// The axial rope's tables at the tower's base ([AXIAL_ROPE_THETA]).
 #[must_use]
 pub fn axial_rope_tables(positions: usize, head_dim: usize) -> (Vec<f32>, Vec<f32>) {
-    let spatial = head_dim / 2;
-    let count = spatial / 2;
-    let inverse: Vec<f32> = (0..count)
-        .map(|j| 1.0 / AXIAL_ROPE_THETA.powf((2 * j) as f32 / spatial as f32))
-        .collect();
-    let mut cos = Vec::with_capacity(positions * count);
-    let mut sin = Vec::with_capacity(positions * count);
-    for position in 0..positions {
-        for frequency in &inverse {
-            let angle = position as f32 * frequency;
-            cos.push(angle.cos());
-            sin.push(angle.sin());
-        }
-    }
-    (cos, sin)
+    sparkflash_vision::plan::inkling::axial_rope_tables(positions, head_dim, AXIAL_ROPE_THETA)
 }
 
 /// A row-major matrix read from the checkpoint.
@@ -970,99 +849,6 @@ mod tests {
             layer_norm_eps: 1e-5,
             out_hidden_size: 4608,
         }
-    }
-
-    /// The processor pads rather than resizes: a 41 x 81 image is 2 x 3 cells.
-    #[test]
-    fn the_plan_pads_each_side_up_to_the_cell() {
-        let config = released();
-        assert_eq!(plan_cells(41, 81, &config), Ok((2, 3)));
-        assert_eq!(plan_cells(40, 40, &config), Ok((1, 1)));
-        assert_eq!(plan_cells(1, 1, &config), Ok((1, 1)));
-        assert_eq!(plan_grid(41, 81, &config), Ok((4, 6)));
-        assert!(plan_cells(0, 40, &config).is_err());
-        // 4032 x 3024 is 101 x 76 = 7,676 tokens; 4096 x 4096 is 103^2 = 10,609.
-        assert_eq!(plan_cells(3024, 4032, &config), Ok((76, 101)));
-        let refused = plan_cells(4096, 4096, &config).expect_err("over the cap");
-        assert!(refused.contains("detail"), "{refused}");
-    }
-
-    /// Merge-block order walks a cell's four patches before moving to the next cell.
-    #[test]
-    fn patches_are_in_merge_block_order() {
-        // A 4 x 6 patch grid is 2 x 3 cells.
-        let order: Vec<(usize, usize)> = (0..8).map(|index| patch_position(index, 6, 2)).collect();
-        assert_eq!(
-            order,
-            vec![
-                (0, 0),
-                (0, 1),
-                (1, 0),
-                (1, 1),
-                (0, 2),
-                (0, 3),
-                (1, 2),
-                (1, 3)
-            ]
-        );
-        assert_eq!(patch_position(12, 6, 2), (2, 0));
-    }
-
-    /// Each patch is (row, column, channel) samples, and the padding is the -1 sample.
-    #[test]
-    fn patchify_lays_samples_out_as_the_processor_does() {
-        let config = InklingVisionConfig {
-            patch_size: 2,
-            ..released()
-        };
-        // A 3 x 5 image (cell 4): one cell row, two cell columns, padded to 4 x 8.
-        let (height, width) = (3, 5);
-        let rgb: Vec<u8> = (0..height * width * 3).map(|index| index as u8).collect();
-        let (pixels, grid_h, grid_w) = patchify(&rgb, height, width, &config).expect("patchify");
-        assert_eq!((grid_h, grid_w), (2, 4));
-        let features = 12;
-        let sample = |y: usize, x: usize, c: usize| {
-            bf16_round(normalize_sample(f32::from(rgb[(y * width + x) * 3 + c])))
-        };
-        let pad = bf16_round(normalize_sample(PAD_SAMPLE));
-        // Patch 0 is rows 0-1, columns 0-1; its sample 5 is (row 0, column 1, channel 2).
-        assert_eq!(pixels[5], sample(0, 1, 2));
-        // Patch 2 is rows 2-3, columns 0-1: row 3 is padding.
-        let patch2 = &pixels[2 * features..3 * features];
-        assert_eq!(patch2[0], sample(2, 0, 0));
-        assert_eq!(patch2[6], pad);
-        // Patch 5 is rows 0-1, columns 6-7 - wholly right of the image.
-        assert!(
-            pixels[5 * features..6 * features]
-                .iter()
-                .all(|value| *value == pad)
-        );
-        assert_eq!(pad, bf16_round(-128.5 / 127.5));
-    }
-
-    /// At the table's own size the resampling is the identity; off it, the taps are clamped.
-    #[test]
-    fn the_position_grid_resamples_with_clamped_half_pixel_taps() {
-        assert_eq!(axis_taps(3, 32, 32), [(3, 1.0), (4, 0.0)]);
-        assert_eq!(axis_taps(31, 32, 32), [(31, 1.0), (31, 0.0)]);
-        // 64 patches on a 32 table: patch 0's centre is -0.25, which folds onto entry 0.
-        let [(low, low_weight), (high, high_weight)] = axis_taps(0, 64, 32);
-        assert_eq!((low, high), (0, 0));
-        assert!((low_weight + high_weight - 1.0).abs() < 1e-6);
-        // Patch 1's centre is 0.25: three quarters of entry 0, a quarter of entry 1.
-        assert_eq!(axis_taps(1, 64, 32), [(0, 0.75), (1, 0.25)]);
-    }
-
-    /// Position zero is the identity, and the first and last frequencies are 1 and theta^-15/16.
-    #[test]
-    fn the_rope_tables_start_at_the_identity() {
-        let (cos, sin) = axial_rope_tables(3, 64);
-        assert_eq!(cos.len(), 3 * 16);
-        assert!(cos[..16].iter().all(|value| *value == 1.0));
-        assert!(sin[..16].iter().all(|value| *value == 0.0));
-        assert!((sin[16] - 1f32.sin()).abs() < 1e-7);
-        let last = 1.0 / 10_000f32.powf(30.0 / 32.0);
-        assert!((sin[31] - last.sin()).abs() < 1e-7);
     }
 
     /// The span runs from `<|content_image|>` to `<|end_message|>` with one placeholder a cell.
