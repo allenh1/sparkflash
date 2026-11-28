@@ -73,33 +73,15 @@ fn assert_close(what: &str, host: &[f32], device: &[f32], tolerance: f32) {
     );
 }
 
-/// The release's dynamic activation of row-major `x` (rows of whole 128-column blocks): each
-/// block's amax / 448 and the E4M3 codes of x over it, as q4e_tg_fp8_activation quantises.
+/// The release's dynamic activation of row-major `x` (rows of whole 128-column blocks): the host's
+/// own quantiser, which every device quantiser of such a tile must equal bit for bit.
 fn quantised(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
-    let mut codes = Vec::with_capacity(x.len());
-    let mut scales = Vec::with_capacity(x.len() / 128);
-    for block in x.as_chunks::<128>().0 {
-        let scale = block.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 448.0;
-        scales.push(scale);
-        codes.extend(block.iter().map(|v| {
-            if scale == 0.0 {
-                0
-            } else {
-                quant::e4m3_encode(v / scale)
-            }
-        }));
-    }
-    (codes, scales)
+    quant::quantize_activation_fp8_tiles(x, 128).expect("whole 128-wide tiles")
 }
 
 /// [quantised]'s codes times their block's scale.
 fn dequantised(x: &[f32]) -> Vec<f32> {
-    let (codes, scales) = quantised(x);
-    codes
-        .iter()
-        .enumerate()
-        .map(|(i, code)| quant::f8e4m3_to_f32(*code) * scales[i / 128])
-        .collect()
+    quant::dequantized_activation_fp8_tiles(x, 128).expect("whole 128-wide tiles")
 }
 
 /// The E4M3 x E4M3 GEMMs' dynamic shared memory (BLOCK_Q8_SHARED).
