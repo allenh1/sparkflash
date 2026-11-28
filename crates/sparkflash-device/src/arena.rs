@@ -110,6 +110,8 @@ pub enum TensorLayout {
     /// Routed MoE down-projection (`w2`) padded to the 640-wide K layout (`320` packed weight
     /// bytes or `20` E8M0 scale bytes per output row).
     MoePadded640,
+    /// A tiled share's read rows with the zero fill past them ([crate::resident::ShareFill]).
+    PaddedShare,
 }
 
 impl TensorLayout {
@@ -120,6 +122,7 @@ impl TensorLayout {
             Self::Stored => "stored",
             Self::B12x => "b12x",
             Self::MoePadded640 => "moe-padded-640",
+            Self::PaddedShare => "padded-share",
         }
     }
 }
@@ -337,7 +340,10 @@ impl ResidentArena {
                 return Err(format!("arena tensor {} appears twice", tensor.name));
             }
             let payload = match (tensor.layout, tensor.b12x) {
-                (TensorLayout::Stored | TensorLayout::MoePadded640, None) => tensor.bytes.to_vec(),
+                (
+                    TensorLayout::Stored | TensorLayout::MoePadded640 | TensorLayout::PaddedShare,
+                    None,
+                ) => tensor.bytes.to_vec(),
                 (TensorLayout::B12x, Some((cols, inner))) => {
                     tile_b12x(tensor.bytes, cols, inner)
                         .map_err(|error| format!("arena tensor {}: {error}", tensor.name))?
@@ -348,7 +354,10 @@ impl ResidentArena {
                         tensor.name
                     ));
                 }
-                (TensorLayout::Stored | TensorLayout::MoePadded640, Some(_)) => {
+                (
+                    TensorLayout::Stored | TensorLayout::MoePadded640 | TensorLayout::PaddedShare,
+                    Some(_),
+                ) => {
                     return Err(format!(
                         "arena tensor {} is stored/moe-padded but has B12x geometry",
                         tensor.name
@@ -538,6 +547,7 @@ impl ResidentArena {
             stored: u64,
             layout: TensorLayout,
             b12x: Option<(usize, usize)>,
+            fill: Option<crate::resident::ShareFill>,
             payload: usize,
         }
         let planned_shards = plan.shards();
@@ -546,13 +556,21 @@ impl ResidentArena {
             if planned.placement != Placement::Resident {
                 continue;
             }
-            let (layout, b12x) = match b12x_layout(planned) {
-                Some((cols, inner, _block)) => (TensorLayout::B12x, Some((cols, inner))),
-                None => (TensorLayout::Stored, None),
+            let (layout, b12x) = match (b12x_layout(planned), planned.fill) {
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "{}: a padded share is held in its stored order, and the plan tiles it",
+                        planned.name
+                    ));
+                }
+                (Some((cols, inner, _block)), None) => (TensorLayout::B12x, Some((cols, inner))),
+                (None, Some(_)) => (TensorLayout::PaddedShare, None),
+                (None, None) => (TensorLayout::Stored, None),
             };
-            let payload = match b12x {
-                Some((cols, inner)) => b12x_buffer_bytes(cols, inner),
-                None => usize::try_from(planned.shard_bytes)
+            let payload = match (b12x, planned.fill) {
+                (Some((cols, inner)), _) => b12x_buffer_bytes(cols, inner),
+                (None, Some(fill)) => fill.bytes(),
+                (None, None) => usize::try_from(planned.shard_bytes)
                     .map_err(|_| format!("{}: shard bytes do not fit usize", planned.name))?,
             };
             slots.push(Slot {
@@ -562,6 +580,7 @@ impl ResidentArena {
                 stored: planned.shard_bytes,
                 layout,
                 b12x,
+                fill: planned.fill,
                 payload,
             });
         }
@@ -666,12 +685,16 @@ impl ResidentArena {
                     .map_err(|_| format!("{}: stored bytes do not fit usize", slot.name))?;
                 reader.read_shard_into(planned, &mut scratch[..stored_len])?;
                 let raw = &scratch[..stored_len];
-                let tiled_buf: Option<Vec<u8>> = match slot.b12x {
-                    Some((cols, inner)) => Some(
+                let tiled_buf: Option<Vec<u8>> = match (slot.b12x, slot.fill) {
+                    (Some((cols, inner)), _) => Some(
                         tile_b12x(raw, cols, inner)
                             .map_err(|error| format!("{}: {error}", slot.name))?,
                     ),
-                    None => None,
+                    (None, Some(fill)) => Some(
+                        fill.pad(raw)
+                            .map_err(|error| format!("{}: {error}", slot.name))?,
+                    ),
+                    (None, None) => None,
                 };
                 let payload: &[u8] = tiled_buf.as_deref().unwrap_or(raw);
                 if payload.len() != slot.payload {
@@ -1599,6 +1622,7 @@ mod tests {
                 shard_shape: shape.to_vec(),
                 ranges: 0,
                 sections: Vec::new(),
+                fill: None,
             };
         assert_eq!(
             b12x_layout(&planned(
