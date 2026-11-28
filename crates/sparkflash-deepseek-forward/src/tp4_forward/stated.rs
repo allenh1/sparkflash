@@ -2008,7 +2008,15 @@ impl DeviceLayer<'_> {
                                 &pooled_weights,
                                 &pooled_rows,
                                 scratch.q_latent.offset(first * q_lora * 4),
-                                (picker.score_stride(self.max_positions), usize::MAX, true),
+                                // A prompt chunk's run past the row GEMV's batch scores on the
+                                // run body, which keeps a tile of pooled keys while it walks
+                                // the rows and computes the token kernel's floats bit for bit
+                                // (the crate's rule; block_prefill_device pins the parity).
+                                (
+                                    picker.score_stride(self.max_positions),
+                                    sparkflash_ops::gemv::GEMV_MAX_BATCH,
+                                    true,
+                                ),
                             )
                             .map_err(what)?;
                     }

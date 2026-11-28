@@ -2829,7 +2829,7 @@ impl PooledIndexer {
     /// The picking half: the heads' queries projected from `query` (the normed query latent,
     /// f32 `[rows][q_lora]`), each row's scores over every whole pool it sees, and the picks it
     /// attends over into `rows.selected` and `rows.count`. A run longer than `token_rows` (the
-    /// host's token-path rows) takes the run body, which computes the tiled body's floats. The
+    /// host's token-path rows) takes the run body, which computes the token kernel's floats. The
     /// scores are `rows.scores`, `score_stride` floats a row ([Self::score_stride]).
     ///
     /// # Errors
