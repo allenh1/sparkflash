@@ -827,6 +827,57 @@ fn the_qwen_nvfp4_expert_share_rounds_to_the_layout_tile() {
     );
 }
 
+/// Inkling's layout states the served intermediate expert split (doc 09 D131): every rank holds
+/// every expert's even run of the 2,304 intermediate columns, w13 on its interleaved rows, w2 and
+/// its block scales on their last axis, the amax vectors whole.
+#[test]
+fn the_inkling_layout_states_the_intermediate_expert_split() {
+    let mut architecture = Architecture::from_json(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+    ))
+    .expect("Inkling");
+    let quant: serde_json::Value = serde_json::from_str(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+    ))
+    .expect("the quant document");
+    architecture
+        .apply_quant_config(&quant)
+        .expect("the per-layer formats");
+    let experts = "model.llm.layers.{layer}.mlp.experts";
+    for world in [1usize, 2, 4] {
+        for rank in 0..world {
+            let tp = sparkflash_model::TpPlan::new(world, rank).expect("a TP plan");
+            let plan = ArchitectureTensorPlan::checkpoint(&architecture, tp).expect("the plan");
+            let at = |layer: usize, leaf: &str| {
+                let name = format!("{}.{leaf}", experts.replace("{layer}", &layer.to_string()));
+                let spec = plan.rank_spec(&name).unwrap_or_else(|| panic!("{name}"));
+                (spec.shape.clone(), plan.rank_run(&name))
+            };
+            let columns = 2304 / world;
+            // NVFP4 layer 0: packed bytes, a byte holds two columns, a scale per 16.
+            let (shape, run) = at(0, "w13_weight");
+            assert_eq!(shape, vec![384, 2 * columns, 2304], "TP{world}/{rank} w13");
+            let run = run.expect("w13 runs");
+            assert_eq!(
+                (run.offset, run.count, run.total),
+                (rank * 2 * columns, 2 * columns, 4608),
+                "TP{world}/{rank} w13 run"
+            );
+            assert_eq!(at(0, "w13_weight_scale").0, vec![384, 2 * columns, 288]);
+            assert_eq!(at(0, "w2_weight").0, vec![384, 4608, columns / 2]);
+            assert_eq!(at(0, "w2_weight_scale").0, vec![384, 4608, columns / 16]);
+            assert_eq!(at(0, "w13_weight_amax"), (vec![384], None), "amax whole");
+            assert_eq!(at(0, "w2_weight_amax"), (vec![384], None), "amax whole");
+            // MXFP8 layer 40: a byte a column, a scale per 32.
+            assert_eq!(at(40, "w13_weight").0, vec![384, 2 * columns, 4608]);
+            assert_eq!(at(40, "w2_weight").0, vec![384, 4608, columns]);
+            assert_eq!(at(40, "w2_weight_scale").0, vec![384, 4608, columns / 32]);
+        }
+    }
+    // A share that would cut a scale block or a gate/up pair is refused by the plan, but no
+    // world the 48 heads divide over reaches it for the released widths.
+}
+
 #[test]
 fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
     let qwen = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 0).expect("Qwen");

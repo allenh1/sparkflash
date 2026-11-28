@@ -431,10 +431,18 @@ world 4 only.
   shares under `route_scale`), w13's interleaved gate/up rows, the softcapped SiLU's sigmoid
   over the uncapped gate, the embedding's RMSNorm and log scaling on full layers only. Each is
   cited to the crate's reference lines, the only published reference for this producer. The
-  released parse moved by the ten carried facts alone. Left for V: the per-range format list
-  and the intermediate expert split (D131) as layout statements; the layout still splits the
-  stacked experts on the expert axis, which is the crate's default plan that the layout
-  equality test compares against.
+  released parse moved by the ten carried facts alone.
+* **Status (2026-11-28, V's expert split).** The layout states the served intermediate split
+  (D131) with two new stacked split kinds, `stacked_rows` (axis 1) and `stacked_columns` (the
+  last axis): every rank holds every expert's even run of the 2,304 intermediate columns, w13 on
+  its interleaved gate/up rows in whole pairs (`tile = 2`), w2 and its block scales on their last
+  axis in whole contraction blocks (`tile = 8` packed NVFP4 bytes, `tile = 32` MXFP8 columns), the
+  amax vectors and outer scales whole. Decisions: a stacked split's tile is the block a run must
+  be whole multiples of, and a run that is not is refused by name rather than rounded (the
+  crate's config check, per tensor); no world the 48 heads divide over reaches that refusal for
+  the released widths. The crate's layout equality test now compares against the arm's
+  `ExpertSplit::Intermediate` plan (it ran against the expert-parallel default before); it builds
+  on the lead. Left for V: the per-range format list as a layout statement.
 * **R. Block-attention residual.** A residual axis on the stated steps {manifold, low rank, block
   attention}; the seam's entry is the softmax mix over the summaries and the partial, its leave the
   sum, the whole-width conv and the add or the reset-and-push at a block start. The per-row summary

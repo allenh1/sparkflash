@@ -669,6 +669,44 @@ impl Builder {
                 );
                 Ok(())
             }
+            TensorSplit::StackedRows | TensorSplit::StackedColumns => {
+                // Every rank holds every expert's even run of the intermediate axis: axis 1
+                // for the rows, the last axis for the columns (doc 09 V, D131).
+                let axis = if matches!(split, TensorSplit::StackedRows) {
+                    1
+                } else {
+                    shape.len().saturating_sub(1)
+                };
+                if shape.len() < 2 || axis == 0 {
+                    return Err(PlanError::Invalid(format!(
+                        "tensor {name} has a stacked split but shape {shape:?}, not [experts, ..]"
+                    )));
+                }
+                let split = self
+                    .tp
+                    .split(shape[axis], TpAxis::Intermediate, 1)
+                    .map_err(|error| PlanError::Invalid(error.to_string()))?;
+                if let Some(tile) = tile
+                    && !split.per_rank.is_multiple_of(tile)
+                {
+                    return Err(PlanError::Invalid(format!(
+                        "tensor {name}: a rank's {} of axis {axis} are not whole {tile}-wide \
+                         blocks, so a block would sit on two ranks",
+                        split.per_rank
+                    )));
+                }
+                let mut rank = shape.to_vec();
+                rank[axis] = split.padded;
+                self.push(
+                    name.to_owned(),
+                    dtype,
+                    shape.to_vec(),
+                    rank,
+                    Some(RankRun::even(split)),
+                    role,
+                );
+                Ok(())
+            }
             TensorSplit::ExpertRows | TensorSplit::ExpertColumns => Err(PlanError::Invalid(
                 format!("tensor {name} has an expert split but no expert dtype"),
             )),

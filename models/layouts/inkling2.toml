@@ -1017,6 +1017,14 @@ split = "rows"
 repeat = "layers"
 when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 
+# The served expert split is the intermediate one (doc 09 D131, the crate's ExpertSplit::Intermediate,
+# src/tensor.rs:776-800): every rank holds every expert's even run of the 2,304 intermediate
+# columns. w13's rows interleave gate and up (row 2c the gate of column c, 2c + 1 its up), so its
+# run is axis 1 in whole pairs (tile = 2); w2 and its block scales run on their last axis, the same
+# columns, and a rank's columns are whole contraction scale blocks (src/tensor.rs:174-195): 16
+# NVFP4 columns are 8 packed bytes (tile = 8), an MXFP8 block is 32 columns (tile = 32). The
+# per-expert amax vectors and the outer scale stay whole.
+
 # The NVFP4 layers 0-39 (hf_quant_config.json model.parameter_groups, nvfp4) store a stacked expert tensor: [experts, 2 * intermediate, hidden / 2] packed bytes (src/tensor.rs:402-458).
 
 [[tensor]]
@@ -1025,7 +1033,8 @@ part = "moe"
 role = "experts"
 dtype = "u8"
 shape = ["routed", "2 * intermediate", "hidden / 2"]
-split = "expert_axis"
+split = "stacked_rows"
+tile = 2
 repeat = "layers"
 when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
 
@@ -1037,7 +1046,8 @@ part = "moe"
 role = "experts"
 dtype = "f8e4m3"
 shape = ["routed", "2 * intermediate", "hidden / 16"]
-split = "expert_axis"
+split = "stacked_rows"
+tile = 2
 repeat = "layers"
 when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
 
@@ -1047,7 +1057,7 @@ part = "moe"
 role = "experts"
 dtype = "f32"
 shape = ["routed"]
-split = "expert_axis"
+split = "whole"
 repeat = "layers"
 when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
 
@@ -1067,7 +1077,8 @@ part = "moe"
 role = "experts"
 dtype = "u8"
 shape = ["routed", "hidden", "intermediate / 2"]
-split = "expert_axis"
+split = "stacked_columns"
+tile = 8
 repeat = "layers"
 when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
 
@@ -1077,7 +1088,7 @@ part = "moe"
 role = "experts"
 dtype = "f8e4m3"
 shape = ["routed", "hidden", "intermediate / 16"]
-split = "expert_axis"
+split = "stacked_columns"
 repeat = "layers"
 when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
 
@@ -1087,7 +1098,7 @@ part = "moe"
 role = "experts"
 dtype = "f32"
 shape = ["routed"]
-split = "expert_axis"
+split = "whole"
 repeat = "layers"
 when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
 
@@ -1109,7 +1120,8 @@ part = "moe"
 role = "experts"
 dtype = "f8e4m3"
 shape = ["routed", "2 * intermediate", "hidden"]
-split = "expert_axis"
+split = "stacked_rows"
+tile = 2
 repeat = "layers"
 when = { ffn = "moe", layers = [40, 41, 42, 43, 44, 45, 46, 47] }
 
@@ -1119,7 +1131,8 @@ part = "moe"
 role = "experts"
 dtype = "u8"
 shape = ["routed", "2 * intermediate", "hidden / 32"]
-split = "expert_axis"
+split = "stacked_rows"
+tile = 2
 repeat = "layers"
 when = { ffn = "moe", layers = [40, 41, 42, 43, 44, 45, 46, 47] }
 
@@ -1129,7 +1142,8 @@ part = "moe"
 role = "experts"
 dtype = "f8e4m3"
 shape = ["routed", "hidden", "intermediate"]
-split = "expert_axis"
+split = "stacked_columns"
+tile = 32
 repeat = "layers"
 when = { ffn = "moe", layers = [40, 41, 42, 43, 44, 45, 46, 47] }
 
@@ -1139,7 +1153,7 @@ part = "moe"
 role = "experts"
 dtype = "u8"
 shape = ["routed", "hidden", "intermediate / 32"]
-split = "expert_axis"
+split = "stacked_columns"
 repeat = "layers"
 when = { ffn = "moe", layers = [40, 41, 42, 43, 44, 45, 46, 47] }
 

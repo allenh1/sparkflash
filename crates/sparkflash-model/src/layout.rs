@@ -308,6 +308,14 @@ pub enum TensorSplit {
     ExpertColumns,
     /// A stacked expert tensor split on its expert axis (axis 0).
     ExpertAxis,
+    /// A stacked expert tensor `[experts, rows, ..]` split on its rows (axis 1): every rank
+    /// holds every expert's run of the intermediate axis. A `tile` makes the run whole
+    /// `tile`-row blocks (an interleaved gate/up pair), refused otherwise.
+    StackedRows,
+    /// A stacked expert tensor `[experts, .., columns]` split on its last axis, the same
+    /// intermediate run as [Self::StackedRows]. A `tile` makes the run whole `tile`-column
+    /// blocks (a contraction scale block), refused otherwise.
+    StackedColumns,
     /// Columns split into whole `tile`-wide blocks.
     Tiles,
     /// Rows split into whole `tile`-wide blocks.
@@ -664,6 +672,8 @@ impl Layout {
                 "expert_rows" => TensorSplit::ExpertRows,
                 "expert_columns" => TensorSplit::ExpertColumns,
                 "expert_axis" => TensorSplit::ExpertAxis,
+                "stacked_rows" => TensorSplit::StackedRows,
+                "stacked_columns" => TensorSplit::StackedColumns,
                 "tiles" => TensorSplit::Tiles,
                 "tile_rows" => TensorSplit::TileRows,
                 other => {
@@ -694,14 +704,26 @@ impl Layout {
                     format!("tensor {:?}: an expert split's tile is zero", tensor.name),
                 ));
             }
+            // On a stacked split the tile is the block a rank's run must be whole multiples of.
+            let stacked_split = matches!(
+                split,
+                TensorSplit::StackedRows | TensorSplit::StackedColumns
+            );
+            if stacked_split && tensor.tile == Some(0) {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!("tensor {:?}: a stacked split's tile is zero", tensor.name),
+                ));
+            }
             if !matches!(split, TensorSplit::Tiles | TensorSplit::TileRows)
                 && !expert_split
+                && !stacked_split
                 && tensor.tile.is_some()
             {
                 return Err(LayoutError::invalid(
                     origin,
                     format!(
-                        "tensor {:?}: tile is only meaningful on a tile or expert split",
+                        "tensor {:?}: tile is only meaningful on a tile, expert or stacked split",
                         tensor.name
                     ),
                 ));
@@ -2054,6 +2076,8 @@ impl Layout {
             "expert_rows" => TensorSplit::ExpertRows,
             "expert_columns" => TensorSplit::ExpertColumns,
             "expert_axis" => TensorSplit::ExpertAxis,
+            "stacked_rows" => TensorSplit::StackedRows,
+            "stacked_columns" => TensorSplit::StackedColumns,
             "tiles" => TensorSplit::Tiles,
             "tile_rows" => TensorSplit::TileRows,
             other => {
@@ -2491,6 +2515,8 @@ fn split_name(split: TensorSplit) -> &'static str {
         TensorSplit::ExpertRows => "expert_rows",
         TensorSplit::ExpertColumns => "expert_columns",
         TensorSplit::ExpertAxis => "expert_axis",
+        TensorSplit::StackedRows => "stacked_rows",
+        TensorSplit::StackedColumns => "stacked_columns",
         TensorSplit::Tiles => "tiles",
         TensorSplit::TileRows => "tile_rows",
     }
