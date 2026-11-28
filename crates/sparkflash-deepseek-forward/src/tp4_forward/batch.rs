@@ -827,12 +827,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         Ok(())
     }
 
-    /// The scored rows sequence `seq` emitted this tick, in token order (none unless it is
-    /// scored).
-    pub(super) fn take_scores(&mut self, seq: u64) -> Vec<Vec<f32>> {
+    /// The first `count` scored rows sequence `seq` emitted this tick, in token order (none
+    /// unless it is scored). One tick can emit a sequence twice - its prefill's first token, then
+    /// its decode step's - so each emission takes the rows of its own tokens only.
+    pub(super) fn take_scores(&mut self, seq: u64, count: usize) -> Vec<Vec<f32>> {
         let mut taken = Vec::new();
         self.scores.retain_mut(|(id, row)| {
-            if *id == seq {
+            if *id == seq && taken.len() < count {
                 taken.push(std::mem::take(row));
                 false
             } else {

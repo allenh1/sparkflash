@@ -649,7 +649,9 @@ impl Live {
     /// the tag inside its reasoning, quoted in inline code. The tag is held until the next token;
     /// a backtick on both sides means it was quoted, and any other neighbour makes it the
     /// channel boundary. The tag itself is recognized by token id, so a plain-text spelling never
-    /// matches; only the inline-code test reads the decoded neighbour.
+    /// matches; only the inline-code test reads the decoded neighbour. The serving loop calls
+    /// [`Self::emit_scored`]; this unscored form is the tests'.
+    #[cfg(test)]
     fn emit(
         &mut self,
         tokens: &[u32],
@@ -674,7 +676,8 @@ impl Live {
     ) -> bool {
         let wanted = self.pending.logprobs.wants_sample();
         if wanted != !scores.is_empty() || (wanted && scores.len() != tokens.len()) {
-            self.failed = Some(format!(
+            // The first mismatch names the fault; a later emission's would only echo it.
+            self.failed.get_or_insert(format!(
                 "the device loop returned {} scored row(s) for {} token(s) of a request that {} \
                  logprobs",
                 scores.len(),
