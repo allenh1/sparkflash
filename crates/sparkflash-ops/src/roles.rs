@@ -1807,6 +1807,237 @@ fn recurrent_regions(
     Ok((history, state, snapshots))
 }
 
+/// The per-layer n-gram embedding's geometry (PLE, doc 09 P1): the residual's `streams` copies of
+/// `dim`, the looked-up embedding's width and the convolution's taps and dilation (the n-gram
+/// size).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PleGeometry {
+    /// The widened residual's streams.
+    pub streams: usize,
+    /// One stream's width.
+    pub dim: usize,
+    /// The embedding a row looks up (every head's row, concatenated).
+    pub embed: usize,
+    /// The convolution's taps.
+    pub taps: usize,
+    /// The convolution's dilation.
+    pub dilation: usize,
+}
+
+impl PleGeometry {
+    /// A widened row's floats.
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.streams * self.dim
+    }
+
+    /// The convolution history's rows: `(taps - 1) * dilation` normed rows.
+    #[must_use]
+    pub const fn history_rows(&self) -> usize {
+        self.taps.saturating_sub(1) * self.dilation
+    }
+
+    /// The bytes of one sequence's convolution history, f32.
+    #[must_use]
+    pub const fn history_bytes(&self) -> usize {
+        self.history_rows() * self.width() * 4
+    }
+}
+
+/// The f32 rows a PLE branch works in, a row a token, none aliased (the gate and the
+/// convolution read their inputs through restricted pointers).
+#[derive(Clone, Copy, Debug)]
+pub struct PleRows {
+    /// The looked-up rows widened to f32, `[rows][embed]`.
+    pub embedding: Deviceptr,
+    /// The key projection, normed in place, `[rows][width]`.
+    pub key: Deviceptr,
+    /// The shared value projection, `[rows][dim]`.
+    pub value: Deviceptr,
+    /// The residual under the query norm, `[rows][width]`.
+    pub query: Deviceptr,
+    /// The gated rows, `[rows][width]`, which gain the convolution and then join the residual.
+    pub gated: Deviceptr,
+    /// The gated rows under the convolution's norm, `[rows][width]`.
+    pub normed: Deviceptr,
+    /// The convolution's output, `[rows][width]`.
+    pub out: Deviceptr,
+}
+
+/// The PLE branch's kernels: the table rows' widening (`token_decode_f8e4m3`), the gate
+/// (`token_ple_gate`), the convolution (`token_ple_conv`), the shared norm and `token_add`.
+#[derive(Clone, Copy, Debug)]
+pub struct PleKernels {
+    widen: Bound,
+    gate: Bound,
+    conv: Bound,
+    norm: Norm,
+    add: Bound,
+}
+
+impl PleKernels {
+    /// The widening, the gate, the convolution and the sum.
+    pub const TABLE: KernelTable<4> = KernelTable {
+        image: Image::Token,
+        symbols: [
+            ("token_decode_f8e4m3", Precision::F32),
+            ("token_ple_gate", Precision::F32),
+            ("token_ple_conv", Precision::F32),
+            ("token_add", Precision::F32),
+        ],
+    };
+
+    /// The loaded [Self::TABLE] and the norm.
+    ///
+    /// # Errors
+    /// Another kernel in a place, by name.
+    pub fn new([widen, gate, conv, add]: [Bound; 4], norm: Norm) -> Result<Self, String> {
+        let [
+            (widen_symbol, _),
+            (gate_symbol, _),
+            (conv_symbol, _),
+            (add_symbol, _),
+        ] = Self::TABLE.symbols;
+        for (bound, symbol, what) in [
+            (widen, widen_symbol, "the PLE table rows' widening"),
+            (gate, gate_symbol, "the PLE gate"),
+            (conv, conv_symbol, "the PLE convolution"),
+            (add, add_symbol, "the PLE sum"),
+        ] {
+            runs(bound, symbol, what).map_err(|error| error.to_string())?;
+        }
+        Ok(Self {
+            widen,
+            gate,
+            conv,
+            norm,
+            add,
+        })
+    }
+}
+
+/// One PLE layer's weights (doc 09 P1): the key projection (`[width, embed]`, one key a stream),
+/// the shared value's (`[dim, embed]`), the key, query and convolution norms' zero-centred BF16
+/// gains (`[width]` each) and the BF16 depthwise convolution (`[width][taps]`).
+///
+/// The host walk ([sparkflash_weights::ple::ple_branch]) and every device arm run this order: the
+/// branch is added to the widened residual entering the layer, before its first mix.
+#[derive(Debug, Clone, Copy)]
+pub struct PleLayer<'a, L: ?Sized> {
+    /// The key projection.
+    pub key: &'a L,
+    /// The value projection.
+    pub value: &'a L,
+    /// The key norm's gains.
+    pub norm_key: Deviceptr,
+    /// The query norm's gains.
+    pub norm_query: Deviceptr,
+    /// The convolution norm's gains.
+    pub norm_conv: Deviceptr,
+    /// The convolution's weights.
+    pub conv: Deviceptr,
+}
+
+impl<L: ?Sized> PleLayer<'_, L> {
+    /// The branch over the pass's rows on `cx`: `codes` (`[rows][embed]` E4M3, each row's
+    /// looked-up table rows, widened times the table's one `scale`) and the widened residual
+    /// `stream` (`[rows][width]` f32), which gains the branch in place. Each segment convolves its rows over its sequence's history, its one
+    /// region; a verify pass's one snapshot slab keeps the history after each row.
+    ///
+    /// # Errors
+    /// A segment that holds other than one region, or hands other than none or one snapshot
+    /// slab; a projection the arm does not run; or the driver's refusal.
+    pub fn run<C: DeviceCx<Linear = L>>(
+        &self,
+        cx: &C,
+        kernels: &PleKernels,
+        geometry: &PleGeometry,
+        rows: &PleRows,
+        (codes, scale, stream): (Deviceptr, f32, Deviceptr),
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        let count = cx.rows();
+        let PleGeometry {
+            streams,
+            dim,
+            embed,
+            taps,
+            dilation,
+        } = *geometry;
+        let width = geometry.width();
+        cx.call(
+            kernels.widen,
+            calls::decode_e4m3(codes.0, rows.embedding.0, count * embed, scale),
+        )?;
+        cx.project(self.key, rows.embedding, rows.key, count)?;
+        cx.project(self.value, rows.embedding, rows.value, count)?;
+        let norm = |input: Deviceptr, weight: Deviceptr, output: Deviceptr| {
+            calls::RmsNorm::new(input.0, weight.0, output.0, width, eps)
+                .zero_centred(true)
+                .groups(dim, false)
+        };
+        kernels
+            .norm
+            .run(cx, norm(rows.key, self.norm_key, rows.key), count)?;
+        kernels
+            .norm
+            .run(cx, norm(stream, self.norm_query, rows.query), count)?;
+        cx.call(
+            kernels.gate,
+            calls::ple_gate(
+                (rows.key.0, rows.value.0, rows.query.0),
+                self.norm_conv.0,
+                (rows.gated.0, rows.normed.0),
+                (streams, dim),
+                count,
+                eps,
+            ),
+        )?;
+        for segment in cx.segments() {
+            let &[history] = segment.regions else {
+                return Err(BackendError::new(
+                    ROLE,
+                    format!(
+                        "a PLE segment holds {} state regions, not its convolution history",
+                        segment.regions.len()
+                    ),
+                ));
+            };
+            let snapshot = match *segment.snapshots {
+                [] => (0, 0, 0),
+                [slab] => (slab.0, segment.rows, (geometry.history_bytes() / 4) as u64),
+                ref other => {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!(
+                            "a PLE segment hands {} snapshot slabs, not none or one for its history",
+                            other.len()
+                        ),
+                    ));
+                }
+            };
+            let at = (segment.first * width * 4) as u64;
+            cx.call(
+                kernels.conv,
+                calls::ple_conv(
+                    (rows.normed.0 + at, history.0, self.conv.0, rows.out.0 + at),
+                    (width, taps, dilation),
+                    segment.rows,
+                    snapshot,
+                ),
+            )?;
+        }
+        cx.call(
+            kernels.add,
+            calls::add(rows.gated.0, rows.out.0, count * width),
+        )?;
+        cx.call(
+            kernels.add,
+            calls::add(stream.0, rows.gated.0, count * width),
+        )
+    }
+}
+
 /// The f32 rows a Kimi Delta Attention layer works in, a row a token, at the rank's share of its
 /// heads (`width` = the share's heads times the head width).
 #[derive(Clone, Copy, Debug)]

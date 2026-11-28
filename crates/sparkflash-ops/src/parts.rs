@@ -2312,6 +2312,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                     Precision::F32,
                 ],
             ),
+            sym("token_decode_f8e4m3", &[Precision::F32]),
             sym("token_rope", &[Precision::Bf16]),
         ],
         true,

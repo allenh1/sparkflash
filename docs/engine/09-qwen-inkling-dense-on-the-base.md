@@ -472,6 +472,40 @@ quantizer and the layout's stated facts.
   prefill split anywhere (an EOS inside) equals the whole one and continues into decode. Both
   crates' tests run on the lead. P2 (the device's paged table on the Engram serving path) is next
   with the device stated walk.
+* **Status (2026-11-28, P2 on the device, decided overnight).** The branch is one ops body,
+  `roles::PleLayer` (`PleKernels`, `PleGeometry`, `PleRows`), run by the stated walk before the
+  block's first mix at each layer the layout names (`run_ple_stated`). The table pages on the
+  shared Engram reader: `EngramReader` holds the PLE tables beside the Engram slots (`PleTable`,
+  its hash and scale from `forward::ple::table_hash`, the host walk's function), and `ple_plan`
+  builds an ordinary `EngramGather`, so the reads, the dedupe, the direct windows and the cache are
+  Engram's own code. Decisions:
+  * The rows are read at the Engram sites of each pass (`ple_set_rows`, beside `engram_set_rows`
+    and each `engram_plan`), into a pinned staging, then copied on the run's stream into the rows
+    state's codes. The read blocks the launch thread before the pass's layers are queued, as the
+    crate reads them inside its step. Overlapping the read with the draft (as Engram's read-ahead
+    does) is a speed lever for later, not part of the move.
+  * The codes widen on the device: `token_decode_f8e4m3` grows its scale argument (E4M3 times the
+    table's one scale, unrounded, the host's `dequantize_fp8`), rather than a second kernel. At
+    scale 1 it is the crate test's seam, as before.
+  * The projections take the tiled projection's route at the pass's rows (the row GEMV to its
+    batch, the bulk GEMM past it), unheld f32, as the crate's `gemv` does.
+  * The convolution history rides the recurrent regions: one region per PLE layer after the
+    recurrent pairs, so the lane checkpoint, the verify snapshots and the commit carry it with no
+    new code. A PLE stack with no recurrent block is refused by name (its history would have no
+    rewind). A stack whose layout states plain norm gains is refused, as on the host.
+  * A pass whose rows were never staged is refused by name, never run over stale codes. The
+    interleaved bulk chunks refuse a PLE stack (they stage nothing yet; a Gated DeltaNet stack is
+    refused there already). A bulk pass longer than 256 rows runs the branch 256 rows at a time,
+    each piece resuming from the lane's history; a piece that keeps snapshots is refused.
+  * Only a PLE stack opens the reader for PLE: DeepSeek's reader, its sites and its bits are
+    unchanged (its stack names no PLE layer, so every PLE call returns before reading).
+
+  Gates: `examples/ple-gate.rs` (ops) is the seeded stage gate, with its bar written before the
+  run: widened rows bit-equal, the gain and the history (each verify snapshot too) within 1e-4
+  relative L2 a row of the shared host body, the streams within 1e-5, and a pass in pieces within
+  the stream bar (its bit-equality with the whole pass reported). The real-checkpoint half is the
+  whole-model Qwen seam, which opens at N3. DeepSeek's Engram reads are held by the window's
+  production A/B (c1 and c8).
 
 ### M. MoE, head and the sum
 

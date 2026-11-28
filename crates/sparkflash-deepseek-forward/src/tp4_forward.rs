@@ -18681,18 +18681,43 @@ fn run_forward_loop(
     let mut position_taps: Vec<f32> = Vec::new();
     // The runtime Engram gather of a generated position (its entry is a function of tokens the
     // fixture does not hold): concurrent reads of the paged tables.
-    let engram_reader = match engram_read_source {
+    // A PLE stack's table pages on the same reader as Engram's (doc 09 P2): its shards are the
+    // checkpoint's, read a pass's rows at a time.
+    let ple_source: Option<&dyn sparkflash_engine::weights::WeightSource> = match (
+        &config.ple,
+        request.weights,
+    ) {
+        (None, _) => None,
+        (Some(_), Some(source)) => Some(source as &dyn sparkflash_engine::weights::WeightSource),
+        (Some(stack), None) => {
+            return Err(format!(
+                "forward loop: the model carries a PLE at layers {:?} but the loop was built without a checkpoint source; its table is paged, not bound into the arena",
+                stack.layers
+            ));
+        }
+    };
+    let engram_reader = match engram_read_source.or(ple_source) {
         Some(source) if generate || epoch => {
-            let tokenizer = match (request.engram_tokenizer, request.checkpoint_dir) {
-                (Some(path), _) => path.to_path_buf(),
-                (None, Some(dir)) => dir.join("tokenizer.json"),
-                (None, None) => {
-                    return Err(
-                        "engram reader: no tokenizer.json for the compressed token map".to_owned(),
-                    );
-                }
+            // Only Engram's hash reads the compressed token map.
+            let tokenizer = if config.engram_layer_ids.is_empty() {
+                None
+            } else {
+                Some(match (request.engram_tokenizer, request.checkpoint_dir) {
+                    (Some(path), _) => path.to_path_buf(),
+                    (None, Some(dir)) => dir.join("tokenizer.json"),
+                    (None, None) => {
+                        return Err(
+                            "engram reader: no tokenizer.json for the compressed token map"
+                                .to_owned(),
+                        );
+                    }
+                })
             };
-            Some(spec::EngramReader::open(config, source, &tokenizer)?)
+            Some(spec::EngramReader::open(
+                config,
+                source,
+                tokenizer.as_deref(),
+            )?)
         }
         _ => None,
     };

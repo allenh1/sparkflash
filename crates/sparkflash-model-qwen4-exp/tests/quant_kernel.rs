@@ -44,7 +44,12 @@ fn every_e4m3_code_decodes_the_way_the_host_decodes_it() {
         kernel,
         (1, 1, 1),
         (256, 1, 1),
-        &[device_codes.0, device_out.0, codes.len() as u64],
+        &[
+            device_codes.0,
+            device_out.0,
+            codes.len() as u64,
+            u64::from(1.0f32.to_bits()),
+        ],
     )
     .expect("decode launch");
     let mut bytes = vec![0_u8; codes.len() * 4];

@@ -1821,12 +1821,14 @@ extern "C" __global__ void token_swiglu_clamped(const float* __restrict__ gate,
 }
 
 
-// Test seam exposing E4M3 decode across all 256 codes.
-extern "C" __global__ void token_decode_f8e4m3(const unsigned char* codes, float* out, int count) {
+// E4M3 codes widened to f32 times one scale, unrounded: a PLE table row's decode (the host's
+// f8e4m3_to_f32(code) * scale), and at scale 1 the test seam over all 256 codes.
+extern "C" __global__ void token_decode_f8e4m3(const unsigned char* codes, float* out, int count,
+                                               float scale) {
     OPT_PDL_ENTRY();
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
          index += blockDim.x * gridDim.x) {
-        out[index] = token_e4m3(codes[index]);
+        out[index] = token_e4m3(codes[index]) * scale;
     }
 }
 

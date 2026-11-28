@@ -1562,6 +1562,7 @@ pub const fn forward_has_body(part: Part) -> bool {
             | Part::Moe
             | Part::DenseMlp
             | Part::Engram
+            | Part::Ple
             | Part::Mtp
             | Part::Embedding
             | Part::LmHead
@@ -1630,10 +1631,12 @@ pub struct StatedBlock {
 }
 
 /// The parts a [BlockSteps::Stated] block may carry: the manifold mix (its tensors and its
-/// stated facts) and its norms, one token mixer (KDA, GDN, grouped-query attention with its
+/// stated facts) and its norms, the per-layer n-gram embedding (PLE, added to the widened rows
+/// entering the block, doc 09 P1), one token mixer (KDA, GDN, grouped-query attention with its
 /// indexer, or the MLA with its indexer) and one FFN.
-const STATED_PARTS: [Part; 10] = [
+const STATED_PARTS: [Part; 11] = [
     Part::RmsNorm,
+    Part::Ple,
     Part::HyperConnection,
     Part::ManifoldHyperConnection,
     Part::KdaScan,
@@ -1988,6 +1991,9 @@ pub fn language_steps_at(
                 }
                 if !runs_alone(instance.part) {
                     let why = match instance.part {
+                        Part::Ple => {
+                            "the PLE branch runs on the stated walk only (a stack that states its producer's types)"
+                        }
                         Part::Csa2Compression | Part::SparseIndexer if !has(Part::MlaAttention) => {
                             "the sublayer belongs to an MlaAttention part the block does not carry"
                         }
@@ -2411,25 +2417,15 @@ mod tests {
                 EnginePlan::from_json(json, Target::Sm121, world, 0).expect("the plan")
             };
             let open = |json: &str| Description::new(plan(json)).expect("the description");
-            // Qwen opens on the device only at its crate's arithmetic before N3, and only once
-            // its PLE has a device body (doc 09 P): until then the open names the part.
-            let qwen = match Description::at_crate_arithmetic(plan(QWEN)) {
-                Ok(qwen) => qwen,
-                Err(refusal) => {
-                    assert!(
-                        refusal.contains("the part Ple, which this forward has no body for"),
-                        "Qwen TP{world}: {refusal}"
-                    );
-                    assert!(
-                        Description::new(plan(QWEN))
-                            .is_err_and(|refusal| refusal.contains("SPARKFLASH_CRATE_ARITHMETIC")),
-                        "Qwen TP{world}: the stated refusal names the opt-out"
-                    );
-                    assert_eq!(open(GLM).stage_block(), None, "GLM TP{world}");
-                    assert_eq!(open(RELEASED).stage_block(), None, "released TP{world}");
-                    continue;
-                }
-            };
+            // Qwen opens on the device only at its crate's arithmetic before N3; the stated open
+            // names the opt-out.
+            let qwen = Description::at_crate_arithmetic(plan(QWEN))
+                .unwrap_or_else(|refusal| panic!("Qwen TP{world}: {refusal}"));
+            assert!(
+                Description::new(plan(QWEN))
+                    .is_err_and(|refusal| refusal.contains("SPARKFLASH_CRATE_ARITHMETIC")),
+                "Qwen TP{world}: the stated refusal names the opt-out"
+            );
             assert_eq!(
                 qwen.stage_block(),
                 Some((

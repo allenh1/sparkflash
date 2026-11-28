@@ -77,6 +77,13 @@ pub const fn swiglu_clamped(gate: u64, up: u64, out: u64, count: usize, limit: f
     flat(count, [gate, up, out, count as u64, limit.to_bits() as u64])
 }
 
+/// `token_decode_f8e4m3`: `count` E4M3 codes widened to f32 times `scale`, unrounded (a PLE
+/// table row's decode, the host's `f8e4m3_to_f32(code) * scale`).
+#[must_use]
+pub const fn decode_e4m3(codes: u64, out: u64, count: usize, scale: f32) -> Call<4> {
+    flat(count, [codes, out, count as u64, scale.to_bits() as u64])
+}
+
 /// `token_copy_flat`: `count` floats from `src` to `dst`.
 #[must_use]
 pub const fn copy(dst: u64, src: u64, count: usize) -> Call<3> {
@@ -411,6 +418,70 @@ pub const fn deinterleave(
         grid: (flat_blocks(heads * head_dim), rows as u32, 1),
         block: (BLOCK, 1, 1),
         args: [interleaved, query, gate, heads as u64, head_dim as u64],
+    }
+}
+
+/// `token_ple_gate`: the PLE branch's gate and its post-gate norm over `rows` rows of `streams`
+/// groups of `dim` (doc 09 P1). Per group, the gate is the normed key's dot with the normed query
+/// over `sqrt(dim)`, the signed square root of its magnitude floored at 1e-6, then a sigmoid;
+/// `gated` is the gate times the shared value, and `normed` is `gated` under a zero-centred RMSNorm
+/// with the BF16 `conv_norm` gains. A block a group, `blockIdx.y` a row. `key`, `query`, `gated`
+/// and `normed` are `[rows][streams * dim]`, `value` `[rows][dim]`, all f32 and none aliased.
+#[must_use]
+pub const fn ple_gate(
+    (key, value, query): (u64, u64, u64),
+    conv_norm: u64,
+    (gated, normed): (u64, u64),
+    (streams, dim): (usize, usize),
+    rows: usize,
+    eps: f32,
+) -> Call<9> {
+    Call {
+        grid: (streams as u32, rows as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            key,
+            value,
+            query,
+            conv_norm,
+            gated,
+            normed,
+            streams as u64,
+            dim as u64,
+            eps.to_bits() as u64,
+        ],
+    }
+}
+
+/// `token_ple_conv`: the PLE branch's dilated depthwise convolution with SiLU over `rows`
+/// consecutive rows of one sequence, `width` channels a row. `history` holds the sequence's last
+/// `(taps - 1) * dilation` normed rows (oldest first, f32) and is left holding the pass's last
+/// ones; `weight` is BF16 `[width][taps]`. With a snapshot `(slab, rows, stride)` the history as it
+/// stood after row t is copied to `slab + t * stride` floats for t below `rows`; `(0, 0, 0)` keeps
+/// none. `normed` and `out` are `[rows][width]` f32, not aliased.
+#[must_use]
+pub const fn ple_conv(
+    (normed, history, weight, out): (u64, u64, u64, u64),
+    (width, taps, dilation): (usize, usize, usize),
+    rows: usize,
+    (slab, kept, stride): (u64, usize, u64),
+) -> Call<11> {
+    Call {
+        grid: (flat_blocks(width), 1, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            normed,
+            history,
+            weight,
+            out,
+            width as u64,
+            taps as u64,
+            dilation as u64,
+            rows as u64,
+            slab,
+            kept as u64,
+            stride,
+        ],
     }
 }
 

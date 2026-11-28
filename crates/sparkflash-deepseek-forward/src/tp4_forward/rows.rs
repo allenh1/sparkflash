@@ -707,13 +707,67 @@ pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeom
 }
 
 /// Each recurrent block's two regions' bytes in block order, its conv history and then its
-/// delta-rule state: the order a lane lays them out, its checkpoint copies them and a verify pass
-/// snapshots them.
-pub(super) fn recurrent_sizes(geometry: &sparkflash_ops::gdn::GdnGeometry) -> Vec<usize> {
+/// delta-rule state, then each PLE layer's convolution history in layer order: the order a lane
+/// lays them out, its checkpoint copies them and a verify pass snapshots them.
+///
+/// # Errors
+/// As [ple_geometry].
+pub(super) fn recurrent_sizes(
+    geometry: &sparkflash_ops::gdn::GdnGeometry,
+) -> Result<Vec<usize>, String> {
     let blocks = recurrent_layers().len();
-    (0..blocks)
+    let ple = ple_geometry()?.map_or(0, |ple| ple.history_bytes());
+    Ok((0..blocks)
         .flat_map(|_| [geometry.conv_bytes(), geometry.state_bytes()])
-        .collect()
+        .chain(ple_layers().iter().map(|_| ple))
+        .collect())
+}
+
+/// The stack's PLE layers (doc 09 P), ascending; empty for a stack with none.
+pub(super) fn ple_layers() -> &'static [usize] {
+    crate::plan::description()
+        .values()
+        .ple
+        .as_ref()
+        .map_or(&[], |ple| ple.layers.as_slice())
+}
+
+/// The PLE branch's geometry over this stack's widened residual, or `None` for a stack with no
+/// PLE layer. Its convolution history rides the recurrent regions (a lane's checkpoint, a verify's
+/// snapshots), so a PLE stack must hold a recurrent block.
+///
+/// # Errors
+/// A PLE stack with no recurrent block: its history would have no checkpoint to rewind with.
+pub(super) fn ple_geometry() -> Result<Option<sparkflash_ops::roles::PleGeometry>, String> {
+    let values = crate::plan::description().values();
+    let Some(ple) = values.ple.as_ref() else {
+        return Ok(None);
+    };
+    if recurrent_layers().is_empty() {
+        return Err(format!(
+            "rows PLE: layers {:?} carry a PLE and the stack holds no recurrent block; the branch's convolution history rides the recurrent regions (checkpoint, verify snapshots), and a stack without them is refused rather than run without a rewind",
+            ple.layers
+        ));
+    }
+    Ok(Some(sparkflash_ops::roles::PleGeometry {
+        streams: values.hc_mult,
+        dim: values.dim,
+        embed: ple.embed_dim,
+        taps: ple.conv_kernel,
+        dilation: ple.ngram_size,
+    }))
+}
+
+/// Layer `layer`'s place among the stack's PLE layers: its history's region after the recurrent
+/// blocks' pairs in [recurrent_sizes].
+///
+/// # Errors
+/// A layer that carries no PLE.
+pub(super) fn ple_place(layer: usize) -> Result<usize, String> {
+    ple_layers()
+        .iter()
+        .position(|&candidate| candidate == layer)
+        .ok_or_else(|| format!("rows layer {layer}: the layer carries no PLE"))
 }
 
 /// Block `layer`'s place among the stack's recurrent blocks: its regions' pair in
@@ -834,7 +888,7 @@ impl RecurrentRows {
             }
         };
         let snapshots = if verify {
-            let sizes = recurrent_sizes(&geometry);
+            let sizes = recurrent_sizes(&geometry).map_err(what)?;
             let bytes = sparkflash_kernels::checkpoint::VerifySnapshots::slab_bytes(&sizes, R_MAX);
             let slab = Deviceptr(alloc(bytes)?);
             Some(sparkflash_kernels::checkpoint::VerifySnapshots::new(
@@ -2448,6 +2502,71 @@ impl DeviceLayer<'_> {
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok((recurrent, segments))
+    }
+
+    /// The pass's segments for PLE layer `layer` over rows p0..p0+n: each sequence's convolution
+    /// history in its lane, and on a verify pass its snapshot slot (the history's region after the
+    /// recurrent blocks' pairs, [recurrent_sizes]).
+    pub(super) fn ple_segments(
+        &self,
+        rows: &RowsState,
+        layer: usize,
+        (p0, n): (usize, usize),
+    ) -> Result<Vec<LaneSegment>, String> {
+        let place = ple_place(layer)?;
+        let region = 2 * recurrent_layers().len() + place;
+        let snapshots = match (
+            self.keep_recurrent,
+            rows.recurrent
+                .as_ref()
+                .and_then(|recurrent| recurrent.snapshots.as_ref()),
+        ) {
+            (false, _) => None,
+            (true, Some(snapshots)) => Some(snapshots),
+            (true, None) => {
+                return Err(format!(
+                    "rows layer {layer}: a verify pass ran on a rows state with no snapshot slab"
+                ));
+            }
+        };
+        let lanes = self.lanes.as_ref().ok_or_else(|| {
+            format!(
+                "rows layer {layer}: a PLE layer keeps its convolution history in the lanes, and none are attached"
+            )
+        })?;
+        self.step_segs(p0, n)
+            .iter()
+            .map(|seg| {
+                let lane = if seg.lane == super::lanes::NO_LANE {
+                    lanes.selected
+                } else {
+                    seg.lane
+                };
+                let history = lanes
+                    .pointers(lane)
+                    .ple
+                    .get(layer)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| {
+                        format!("rows layer {layer}: lane {lane} holds no PLE history")
+                    })?;
+                let snapshots = match snapshots {
+                    Some(slab) => vec![
+                        slab.slot(region, seg.row0)
+                            .map_err(|error| format!("rows layer {layer}: {error}"))?,
+                    ],
+                    None => Vec::new(),
+                };
+                Ok(LaneSegment {
+                    first: seg.row0,
+                    rows: seg.n,
+                    position: seg.p0,
+                    regions: vec![Deviceptr(history)],
+                    snapshots,
+                })
+            })
+            .collect()
     }
 
     /// A Gated DeltaNet block: the previous layer's post and the entry seam

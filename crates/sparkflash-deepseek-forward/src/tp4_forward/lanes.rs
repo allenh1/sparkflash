@@ -108,6 +108,10 @@ struct Offsets {
     /// Per layer, a Gated DeltaNet block's (conv history, state), each touched whole; `None` at
     /// every other block.
     recurrent: Vec<Option<(usize, usize)>>,
+    /// Per layer, a PLE layer's convolution history (doc 09 P), touched whole; `None` at every
+    /// other layer. It rides the recurrent regions: the checkpoint, a verify's snapshots and a
+    /// rewind keep it with the blocks' state.
+    ple: Vec<Option<usize>>,
     /// Per layer, a stated absorbed MLA block's regions ([ABSORBED_REGIONS]), position-addressed;
     /// `None` at every other block, and `None` inside the array for regions a mode or shared
     /// indexer does not carry (E4M3 scales in f32 mode; indexer caches on shared-indexer layers).
@@ -132,6 +136,7 @@ pub(super) struct LanePointers {
     pub(super) grouped: Vec<Option<(u64, u64)>>,
     pub(super) grouped_index: Vec<Option<u64>>,
     pub(super) recurrent: Vec<Option<(u64, u64)>>,
+    pub(super) ple: Vec<Option<u64>>,
     pub(super) absorbed: Vec<Option<[u64; ABSORBED_REGIONS]>>,
 }
 
@@ -218,6 +223,7 @@ impl Lanes<'_> {
                 .iter()
                 .map(|part| part.map(|(history, state)| (at(history), at(state))))
                 .collect(),
+            ple: o.ple.iter().map(|part| part.map(at)).collect(),
             absorbed: o
                 .absorbed
                 .iter()
@@ -227,13 +233,16 @@ impl Lanes<'_> {
     }
 
     /// Lane `lane`'s recurrent regions in the checkpoint's order: each recurrent block's conv
-    /// history and state, in block order ([super::rows::recurrent_sizes]).
+    /// history and state, in block order, then each PLE layer's convolution history
+    /// ([super::rows::recurrent_sizes]).
     fn recurrent_live(&self, lane: usize) -> Vec<Deviceptr> {
-        self.pointers(lane)
+        let pointers = self.pointers(lane);
+        pointers
             .recurrent
             .into_iter()
             .flatten()
             .flat_map(|(history, state)| [Deviceptr(history), Deviceptr(state)])
+            .chain(pointers.ple.into_iter().flatten().map(Deviceptr))
             .collect()
     }
 
@@ -472,14 +481,17 @@ impl<'a> DeviceLayer<'a> {
             })?;
             *slot = Some(plan_absorbed_regions(&mut layout, self.max_positions, plan));
         }
-        // A Gated DeltaNet block's conv history and state, each a sequence's whole, then one
-        // checkpoint arena for them all: nothing at all for a stack with no recurrent block.
+        // A Gated DeltaNet block's conv history and state, each a sequence's whole, then each
+        // PLE layer's convolution history, then one checkpoint arena for them all: nothing at all
+        // for a stack with no recurrent block (which runs no PLE, [super::rows::ple_geometry]).
         let mut recurrent = vec![None; layers];
+        let mut ple = vec![None; layers];
         let mut checkpoint = None;
         let mut recurrent_sizes = Vec::new();
         if let Some(geometry) = super::rows::recurrent_geometry()? {
-            recurrent_sizes = super::rows::recurrent_sizes(&geometry);
-            for (block, &layer) in super::rows::recurrent_layers().iter().enumerate() {
+            recurrent_sizes = super::rows::recurrent_sizes(&geometry)?;
+            let blocks = super::rows::recurrent_layers();
+            for (block, &layer) in blocks.iter().enumerate() {
                 let slot = recurrent
                     .get_mut(layer)
                     .ok_or_else(|| format!("lanes: recurrent block {layer} of {layers} layers"))?;
@@ -487,6 +499,12 @@ impl<'a> DeviceLayer<'a> {
                     layout.state(recurrent_sizes[2 * block]),
                     layout.state(recurrent_sizes[2 * block + 1]),
                 ));
+            }
+            for (place, &layer) in super::rows::ple_layers().iter().enumerate() {
+                let slot = ple
+                    .get_mut(layer)
+                    .ok_or_else(|| format!("lanes: PLE layer {layer} of {layers} layers"))?;
+                *slot = Some(layout.state(recurrent_sizes[2 * blocks.len() + place]));
             }
             checkpoint = Some(layout.state(Checkpoint::arena_bytes(&recurrent_sizes)));
         }
@@ -503,6 +521,7 @@ impl<'a> DeviceLayer<'a> {
             grouped,
             grouped_index,
             recurrent,
+            ple,
             absorbed,
         };
 

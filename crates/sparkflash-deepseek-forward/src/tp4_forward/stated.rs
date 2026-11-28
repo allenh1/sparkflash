@@ -28,6 +28,7 @@
 use super::rows::{LaneSegment, RecurrentBody, RowsCx, RowsState, TiledLinear, span};
 use super::*;
 use crate::plan::{StatedBlock, StatedFfn, StatedMixer};
+use sparkflash_kernels::cuda_driver::{HostMapped, StreamEvent};
 use sparkflash_kernels::images::Image;
 use sparkflash_ops::calls;
 use sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
@@ -36,17 +37,23 @@ use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{
     AbsorbedGeometry, AbsorbedMla, AbsorbedRows, AbsorbedWeights, Bound, Combine, ExpertRows,
     ExpertShape, Injection, KdaLayer, KernelTable, Launcher, LowRankGeometry, LowRankMixer,
-    LowRankRows, LowRankWeights, ManifoldMixer, ManifoldRows, ManifoldWeights, PooledGeometry,
-    PooledIndexer, PooledRows, PooledWeights, Router, RouterRows, RouterRule, TokenExperts,
+    LowRankRows, LowRankWeights, ManifoldMixer, ManifoldRows, ManifoldWeights, Norm, PleGeometry,
+    PleKernels, PleLayer, PleRows, PooledGeometry, PooledIndexer, PooledRows, PooledWeights,
+    Router, RouterRows, RouterRule, TokenExperts,
 };
 use sparkflash_ops::tiled::{
     GroupedExperts, ITEM_ROWS, TiledMatrix, TiledProjection, TiledScratch, grouped_items,
 };
+use std::cell::RefCell;
 
 /// The rows one pass of the absorbed attention and the FFN's expert bodies takes at once: their
 /// per-row scratch (the logits over every selectable position, the experts' rows) is carved for
 /// this many rows, and a longer pass walks them a chunk at a time.
 const CHUNK: usize = 64;
+
+/// The rows one PLE branch pass carves its f32 scratch for; a longer pass (a bulk prompt chunk)
+/// walks them a chunk at a time, each piece's convolution resuming from the lane's history.
+const PLE_CHUNK: usize = 256;
 
 /// The tiles an FP8 linear's input is quantised on: the tiled body's E4M3 block.
 pub(super) const ACTIVATION_TILE: usize = 128;
@@ -290,6 +297,54 @@ struct StatedLayer {
     mixes: [SublayerMix; 2],
     mixer: MixerTensors,
     ffn: FfnTensors,
+    /// The layer's PLE branch (doc 09 P2), when the layout names one at it.
+    ple: Option<PleTensors>,
+}
+
+/// A PLE layer's tensors in the arena (doc 09 P2): the key (`[width, embed]`) and value
+/// (`[dim, embed]`) projections, the key, query and convolution norms' BF16 gains (`[width]`)
+/// and the BF16 depthwise convolution (`[width][taps]`). Every rank holds them whole: the branch
+/// adds to the widened residual each rank keeps, so no rank sums another's.
+#[derive(Debug, Clone, Copy)]
+struct PleTensors {
+    key: TiledMatrix,
+    value: TiledMatrix,
+    norm_key: Deviceptr,
+    norm_query: Deviceptr,
+    norm_conv: Deviceptr,
+    conv: Deviceptr,
+}
+
+/// A PLE stack's device half (doc 09 P2): the branch's kernels and geometry, each PLE layer's
+/// one table scale, and the pinned staging a pass's looked-up rows land in before the run's
+/// stream copies them into a rows state's codes ([DeviceLayer::ple_set_rows]).
+pub(super) struct StatedPle {
+    kernels: PleKernels,
+    pub(super) geometry: PleGeometry,
+    /// Each PLE layer's table scale, in [super::rows::ple_layers] order, from the arena.
+    pub(super) scales: Vec<f32>,
+    /// `[layers][staging_rows][embed]` E4M3 codes, indexed by step row.
+    pub(super) staging: HostMapped,
+    pub(super) staging_rows: usize,
+    /// Recorded on the run's stream after each copy out of the staging: a later write into rows
+    /// a queued copy still reads waits for it.
+    pub(super) fence: StreamEvent,
+    /// The staging rows the copies queued since the last fence wait read.
+    pub(super) dirty: RefCell<Vec<(usize, usize)>>,
+    /// The rows each rows state's codes hold for the pass about to run, `(codes, row0, rows)`:
+    /// a pass whose rows were not staged is refused by name, never run over stale codes.
+    pub(super) staged: RefCell<Vec<(u64, usize, usize)>>,
+}
+
+/// A rows state's PLE rows: every PLE layer's looked-up codes for the state's rows, and a
+/// [PLE_CHUNK]'s branch scratch.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StatedPleRows {
+    /// `[layers][rows][embed]` E4M3.
+    pub(super) codes: Deviceptr,
+    pub(super) rows: usize,
+    chunk: usize,
+    scratch: PleRows,
 }
 
 /// The widths the rows a stated walk carves are sized by, on this rank.
@@ -330,6 +385,8 @@ pub(super) struct StatedDevice {
     /// Whether the absorbed MLA latent cache stores E4M3 codes with 128-wide f32 block scales
     /// (the serving default; `attention.latent_cache = "f32"` selects f32).
     pub(super) e4m3_latent: bool,
+    /// The PLE branch's device half, on a stack whose layout names PLE layers.
+    pub(super) ple: Option<StatedPle>,
     allocations: Vec<Deviceptr>,
 }
 
@@ -349,6 +406,10 @@ impl StatedDevice {
     pub(super) fn release(self, cuda: &Cuda) {
         let refs: Vec<&Deviceptr> = self.allocations.iter().collect();
         cuda.free_buffers(&refs);
+        if let Some(ple) = self.ple {
+            cuda.free_host_mapped(&ple.staging);
+            cuda.destroy_event(&ple.fence);
+        }
     }
 }
 
@@ -1378,11 +1439,35 @@ impl DeviceLayer<'_> {
                     }
                 }
             };
+            let ple = match values.ple.as_ref() {
+                Some(stack) if stack.layers.contains(&layer) => {
+                    let names = sparkflash_engine::tensor::PLE_TENSORS;
+                    let (width, embed) = (hc * dim, stack.embed_dim);
+                    let m = |tail: &str, shape: (usize, usize)| {
+                        matrix(arena, claim(layer, tail)?, shape).map_err(what)
+                    };
+                    let gains = |tail: &str, count: usize, allocations: &mut Vec<Deviceptr>| {
+                        self.stated_vector(arena, claim(layer, tail)?, (count, false), allocations)
+                            .map_err(what)
+                    };
+                    columns = columns.max(embed);
+                    Some(PleTensors {
+                        key: m(names.key_proj, (width, embed))?,
+                        value: m(names.value_proj, (dim, embed))?,
+                        norm_key: gains(names.norm_key, width, &mut allocations)?,
+                        norm_query: gains(names.norm_query, width, &mut allocations)?,
+                        norm_conv: gains(names.norm_conv, width, &mut allocations)?,
+                        conv: gains(names.conv, width * stack.conv_kernel, &mut allocations)?,
+                    })
+                }
+                _ => None,
+            };
             layers.push(StatedLayer {
                 block,
                 mixes,
                 mixer,
                 ffn,
+                ple,
             });
         }
         let absorbed = match absorbed_geometry.filter(|_| any_absorbed) {
@@ -1472,6 +1557,59 @@ impl DeviceLayer<'_> {
         } else {
             None
         };
+        let ple = match super::rows::ple_geometry()? {
+            Some(ple_geometry) => {
+                if !wiring.zero_centred {
+                    return Err(
+                        "stated: the PLE norms with zero-centred gains (`1 + w`), and this layout \
+                         states plain ones"
+                            .to_owned(),
+                    );
+                }
+                let [contiguous, strided] = Norm::TABLE.load(cuda)?;
+                let kernels = PleKernels::new(
+                    PleKernels::TABLE.load(cuda)?,
+                    Norm::new(contiguous, Some(strided))?,
+                )?;
+                let scale_name = sparkflash_engine::tensor::PLE_TENSORS.table_scale;
+                let scales = super::rows::ple_layers()
+                    .iter()
+                    .map(|&layer| {
+                        let tensor = slice(arena, claim(layer, scale_name)?)?;
+                        let mut bits = vec![0u8; tensor.bytes];
+                        cuda.copy_dtoh(&mut bits, &tensor.ptr)?;
+                        match *bits.as_slice() {
+                            [a, b] => Ok(sparkflash_weights::quant::bf16_to_f32(
+                                u16::from_le_bytes([a, b]),
+                            )),
+                            [a, b, c, d] => Ok(f32::from_le_bytes([a, b, c, d])),
+                            _ => Err(format!(
+                                "stated layer {layer}: {scale_name} holds {} bytes, not one BF16 or f32 scale",
+                                tensor.bytes
+                            )),
+                        }
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let staging_rows = bulk_rows
+                    .max(super::rows::R_MAX)
+                    .max(super::draft::draft_rows());
+                let staging = cuda.alloc_host_mapped(
+                    (scales.len() * staging_rows * ple_geometry.embed).max(1),
+                    &mut 0,
+                )?;
+                Some(StatedPle {
+                    kernels,
+                    geometry: ple_geometry,
+                    scales,
+                    staging,
+                    staging_rows,
+                    fence: cuda.stream_event()?,
+                    dirty: RefCell::default(),
+                    staged: RefCell::default(),
+                })
+            }
+            None => None,
+        };
         self.stated = Some(StatedDevice {
             residual,
             tiled,
@@ -1495,6 +1633,7 @@ impl DeviceLayer<'_> {
             },
             quantise,
             e4m3_latent: latent_cache_fp8(),
+            ple,
             allocations,
         });
         Ok(())
@@ -1530,6 +1669,8 @@ pub(super) struct StatedRows {
     pub(super) bulk: Option<BulkPlan>,
     /// The rows were carved for a whole prompt chunk at once ([StatedRows::open]'s `bulk`).
     pub(super) whole: bool,
+    /// The PLE branch's codes and scratch, on a PLE stack.
+    pub(super) ple: Option<StatedPleRows>,
 }
 
 /// A stated walk's mix rows: the manifold mix's projection sums and coefficients, or the
@@ -1663,6 +1804,27 @@ impl StatedRows {
         } else {
             None
         };
+        let ple = match &stated.ple {
+            Some(ple) => {
+                let (embed, width) = (ple.geometry.embed, ple.geometry.width());
+                let chunk = d.min(PLE_CHUNK);
+                Some(StatedPleRows {
+                    codes: f32s((ple.scales.len() * d * embed).div_ceil(4))?,
+                    rows: d,
+                    chunk,
+                    scratch: PleRows {
+                        embedding: f32s(chunk * embed)?,
+                        key: f32s(chunk * width)?,
+                        value: f32s(chunk * ple.geometry.dim)?,
+                        query: f32s(chunk * width)?,
+                        gated: f32s(chunk * width)?,
+                        normed: f32s(chunk * width)?,
+                        out: f32s(chunk * width)?,
+                    },
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             mix,
             scratch,
@@ -1691,6 +1853,7 @@ impl StatedRows {
             head: f32s(d * dim)?,
             bulk: plan,
             whole: bulk,
+            ple,
         })
     }
 }
@@ -1862,6 +2025,9 @@ impl DeviceLayer<'_> {
         }
         let what =
             |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
+        if let Some(ple) = tensors.ple {
+            self.run_ple_stated(rows, (stated, state), &ple, layer, (p0, n))?;
+        }
         let share = self.stated_share()?;
         let b = rows.b;
         let dim = self.dim;
@@ -1989,6 +2155,111 @@ impl DeviceLayer<'_> {
                     slot as u64,
                 ],
             )?;
+        }
+        Ok(())
+    }
+
+    /// Layer `layer`'s PLE branch over the pass's rows (doc 09 P2), added to the widened residual
+    /// before the block's first mix, as the host walk and the crate add it. The rows' looked-up
+    /// codes were staged by [Self::ple_set_rows]; a pass whose rows were not is refused by name.
+    /// The projections take the tiled projection's route at the pass's rows (the row GEMV to its
+    /// batch, the bulk GEMM past it), as the crate's `gemv` does, and keep their f32 output
+    /// unheld (the producer's f32 branch). A pass longer than [PLE_CHUNK] walks it a chunk at a
+    /// time, each piece's convolution resuming from the lane's history (a verify pass, which
+    /// keeps snapshots, is never that long).
+    fn run_ple_stated(
+        &self,
+        rows: &RowsState,
+        (stated, state): (&StatedDevice, &StatedRows),
+        tensors: &PleTensors,
+        layer: usize,
+        (p0, n): (usize, usize),
+    ) -> Result<(), String> {
+        let what = |error: sparkflash_model::backend::BackendError| {
+            format!("rows layer {layer} PLE: {error}")
+        };
+        let (ple, ple_rows) = match (stated.ple.as_ref(), state.ple.as_ref()) {
+            (Some(ple), Some(ple_rows)) => (ple, ple_rows),
+            _ => {
+                return Err(format!(
+                    "rows layer {layer}: a PLE layer on a device or rows state that carved no PLE"
+                ));
+            }
+        };
+        let place = super::rows::ple_place(layer)?;
+        {
+            let staged = ple.staged.borrow();
+            let mut covered = vec![false; n];
+            for &(_, row0, count) in staged.iter().filter(|entry| entry.0 == ple_rows.codes.0) {
+                for row in row0..(row0 + count).min(n) {
+                    covered[row] = true;
+                }
+            }
+            if let Some(row) = covered.iter().position(|&on| !on) {
+                return Err(format!(
+                    "rows layer {layer}: PLE row {row} of a {n}-row pass at position {p0} was never \
+                     staged (ple_set_rows); the branch is refused rather than run over stale codes"
+                ));
+            }
+        }
+        // The pass's last PLE layer spends its rows: the next pass stages its own.
+        if place + 1 == ple.scales.len() {
+            ple.staged
+                .borrow_mut()
+                .retain(|entry| entry.0 != ple_rows.codes.0);
+        }
+        let segments = self.ple_segments(rows, layer, (p0, n))?;
+        let share = self.stated_share()?;
+        let eps = crate::plan::description().values().norm_eps as f32;
+        let linear = |matrix: TiledMatrix| TiledLinear {
+            body: &stated.tiled,
+            scratch: &state.scratch,
+            matrix,
+            exact: false,
+            held: false,
+            stage: None,
+        };
+        let (key, value) = (linear(tensors.key), linear(tensors.value));
+        let body = PleLayer {
+            key: &key,
+            value: &value,
+            norm_key: tensors.norm_key,
+            norm_query: tensors.norm_query,
+            norm_conv: tensors.norm_conv,
+            conv: tensors.conv,
+        };
+        let (embed, width) = (ple.geometry.embed, ple.geometry.width());
+        let mut first = 0;
+        while first < n {
+            let count = (n - first).min(ple_rows.chunk);
+            let pieces;
+            let segments = if count == n {
+                &segments
+            } else {
+                if segments.iter().any(|segment| !segment.snapshots.is_empty()) {
+                    return Err(format!(
+                        "rows layer {layer}: a {n}-row PLE pass keeps snapshots and is longer than \
+                         the branch's {} scratch rows",
+                        ple_rows.chunk
+                    ));
+                }
+                pieces = chunk_segments(&segments, first, count);
+                &pieces
+            };
+            body.run(
+                &RowsCx::new(self.cuda, count, share).with_segments(segments),
+                &ple.kernels,
+                &ple.geometry,
+                &ple_rows.scratch,
+                (
+                    Deviceptr(ple_rows.codes.0 + ((place * ple_rows.rows + first) * embed) as u64),
+                    ple.scales[place],
+                    Deviceptr(rows.b.stream + (first * width * 4) as u64),
+                ),
+                eps,
+            )
+            .map_err(what)?;
+            first += count;
         }
         Ok(())
     }

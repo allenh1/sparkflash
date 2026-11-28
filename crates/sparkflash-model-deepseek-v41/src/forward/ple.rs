@@ -143,6 +143,41 @@ pub fn ple_forward(
     Ok(true)
 }
 
+/// What a paged reader of PLE layer `layer`'s table needs: the layer's hash, its stored constants
+/// checked against the derived ones, and the table's one scale. None when the layer carries no
+/// PLE. The device's reader (the shared Engram serving path) hashes and decodes with these, so a
+/// device row reads and widens the bytes the host walk's does.
+///
+/// # Errors
+/// The stored constants differ from the derived ones, or the scale is missing or not one value.
+pub fn table_hash(
+    config: &ModelConfig,
+    layer: usize,
+    source: &dyn WeightSource,
+    limit: usize,
+) -> Result<Option<(PleHash, f32)>, EngineError> {
+    let Some((ple, place)) = ple_layer(config, layer) else {
+        return Ok(None);
+    };
+    let prefix = format!("layers.{layer}");
+    let hash = layer_hash(config, ple, place);
+    check_constants(&prefix, &hash, source)?;
+    Ok(Some((hash, table_scale(&prefix, source, limit)?)))
+}
+
+/// The table's one scale.
+fn table_scale(prefix: &str, source: &dyn WeightSource, limit: usize) -> Result<f32, EngineError> {
+    let name = format!("{prefix}.{}", PLE_TENSORS.table_scale);
+    let scale = linalg::decode_by_name(source, &name, limit)?;
+    let [scale] = scale[..] else {
+        return Err(EngineError::Shape {
+            what: name,
+            detail: format!("the table's scale is one value, got {}", scale.len()),
+        });
+    };
+    Ok(scale)
+}
+
 /// Refuses a checkpoint whose stored multipliers or bucket layout differ from the derived hash.
 fn check_constants(
     prefix: &str,
@@ -204,13 +239,7 @@ fn lookup(
     limit: usize,
 ) -> Result<Vec<f32>, EngineError> {
     let names = PLE_TENSORS;
-    let scale = linalg::decode_by_name(source, &format!("{prefix}.{}", names.table_scale), limit)?;
-    let [scale] = scale[..] else {
-        return Err(EngineError::Shape {
-            what: format!("{prefix}.{}", names.table_scale),
-            detail: format!("the table's scale is one value, got {}", scale.len()),
-        });
-    };
+    let scale = table_scale(prefix, source, limit)?;
     let head_dim = ple.head_dim();
     let shard_rows = ple.shard_rows() as u64;
     let mut wanted: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
