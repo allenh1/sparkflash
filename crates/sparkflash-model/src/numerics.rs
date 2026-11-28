@@ -115,6 +115,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "diagnostics.tolerance_arm",
     "diagnostics.router_twin",
     "diagnostics.head_host_assembly",
+    "diagnostics.crate_arithmetic",
     "diagnostics.resident_attention",
     "drafter.logits",
     "drafter.head_tiled",

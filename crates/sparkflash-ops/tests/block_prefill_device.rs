@@ -925,7 +925,13 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
             let held = |values: &[f32]| -> Vec<f32> {
                 values
                     .iter()
-                    .map(|&value| if stated == 1 { bf16_round(value) } else { value })
+                    .map(|&value| {
+                        if stated == 1 {
+                            bf16_round(value)
+                        } else {
+                            value
+                        }
+                    })
                     .collect()
             };
             let row_query = held(&query[row * heads * dim..(row + 1) * heads * dim]);

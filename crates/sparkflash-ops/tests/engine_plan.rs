@@ -2148,7 +2148,11 @@ fn an_unstated_scale_plane_carries_no_split() {
         ("layers.10.ffn.shared_experts.w2", "columns"),
     ] {
         assert_eq!(split(&format!("{weight}.weight")), stated, "{weight}");
-        assert_eq!(split(&format!("{weight}.scale")), "", "{weight}'s scale plane");
+        assert_eq!(
+            split(&format!("{weight}.scale")),
+            "",
+            "{weight}'s scale plane"
+        );
     }
 }
 
@@ -2159,7 +2163,12 @@ fn the_base_plans_a_non_replicated_stage_on_every_rank() {
     // stage at TP4, each tensor split as the language layer it mirrors, while the boot globals
     // keep the crate's gate until S1.
     let qwen = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 1).expect("Qwen TP4");
-    assert!(qwen.architecture().mtp.as_ref().is_some_and(|mtp| !mtp.replicated));
+    assert!(
+        qwen.architecture()
+            .mtp
+            .as_ref()
+            .is_some_and(|mtp| !mtp.replicated)
+    );
     let tensor = |name: &str| {
         qwen.tensors()
             .iter()
@@ -2199,5 +2208,9 @@ fn the_base_plans_a_non_replicated_stage_on_every_rank() {
     );
     let served = ArchitectureTensorPlan::served_and_mtp(qwen.architecture(), qwen.tp())
         .expect("the crate's served plan");
-    assert_eq!(served.role_bytes(Role::Mtp), 0, "the crate's set is unchanged");
+    assert_eq!(
+        served.role_bytes(Role::Mtp),
+        0,
+        "the crate's set is unchanged"
+    );
 }

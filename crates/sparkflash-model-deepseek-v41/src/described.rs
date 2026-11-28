@@ -195,6 +195,30 @@ pub const HOST_RUNS: [(&str, &str); 50] = [
     ("language.embedding.norm", "rms"),
 ];
 
+/// The stated facts a stack's crate ran at its own arithmetic, which the device's stated walk
+/// runs the crate's way until the one bit change (doc 09 N3): the gated delta scan's input-typed
+/// beta, f32 decay, recurrence and state, its output norm's plain gain multiplied in the input
+/// type behind an f32 gate, its L2 q/k norm; the grouped-query body's query-typed rotation and
+/// probabilities; the low-rank residual's BF16 coefficients; the router's logit weights; and the
+/// static NVFP4 activations. They are accepted only under the named opt-out
+/// `diagnostics.crate_arithmetic` (`SPARKFLASH_CRATE_ARITHMETIC=1`), which measures the base
+/// against its crate before N3; no default accepts them.
+pub const CRATE_ARITHMETIC: [(&str, &str); 13] = [
+    ("language.gdn_scan.beta", "input"),
+    ("language.gdn_scan.decay", "f32"),
+    ("language.gdn_scan.output_norm_gate", "f32"),
+    ("language.gdn_scan.output_norm_weight", "plain"),
+    ("language.gdn_scan.output_norm_weight_multiply", "input"),
+    ("language.gdn_scan.qk_norm", "l2"),
+    ("language.gdn_scan.recurrence", "f32"),
+    ("language.gdn_scan.state", "f32"),
+    ("language.gqa_attention.probabilities", "query"),
+    ("language.gqa_attention.rotation", "query"),
+    ("language.hyper_connection.coefficients", "bfloat16"),
+    ("language.moe.router_weights", "logits"),
+    ("language.quantize.activations", "nvfp4_static"),
+];
+
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
 /// `language.<part>.<name>` fact, and the pooled indexer's and the shared draft selection's flags
 /// when they are on. An arm passes what it computes; a fact it has not built is named, with the

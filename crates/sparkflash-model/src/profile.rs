@@ -566,6 +566,10 @@ pub struct DiagnosticsProfile {
     pub router_twin: Option<bool>,
     /// Force the host head assembly.
     pub head_host_assembly: Option<bool>,
+    /// Open a model whose description states arithmetic the device does not run yet at the
+    /// arithmetic its crate ran (`described::CRATE_ARITHMETIC`). A named opt-out for
+    /// measuring the base against the crate before the bit change; never a default.
+    pub crate_arithmetic: Option<bool>,
 }
 
 /// One model's typed runtime profile.
@@ -815,6 +819,10 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
         "diagnostics.head_host_assembly",
     ),
     (
+        "SPARKFLASH_CRATE_ARITHMETIC",
+        "diagnostics.crate_arithmetic",
+    ),
+    (
         "SPARKFLASH_FORWARD_EVIDENCE",
         "diagnostics.forward_evidence",
     ),
@@ -1028,6 +1036,9 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     }),
     ("diagnostics.head_host_assembly", |p| {
         &mut p.diagnostics.head_host_assembly
+    }),
+    ("diagnostics.crate_arithmetic", |p| {
+        &mut p.diagnostics.crate_arithmetic
     }),
     ("runtime.arena_mmap", |p| &mut p.runtime.arena_mmap),
     ("runtime.arena_hostmapped", |p| {

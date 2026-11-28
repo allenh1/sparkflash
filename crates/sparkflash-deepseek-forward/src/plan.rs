@@ -251,6 +251,9 @@ pub struct Description {
     tap_layers: Box<[usize]>,
     /// Each language block's steps, decided once at open from its parts ([language_steps]).
     steps: Vec<BlockSteps>,
+    /// The draft stack's stage, where it is a copy of a grouped-query language block
+    /// ([stated_stage]): its block index and the stated block it runs as.
+    stage: Option<(usize, StatedBlock)>,
 }
 
 impl std::fmt::Debug for Description {
@@ -269,6 +272,20 @@ impl Description {
     /// # Errors
     /// A plan whose facts do not fill the value object.
     pub fn new(plan: EnginePlan) -> Result<Self, ConfigError> {
+        Self::opened(plan, crate_arithmetic())
+    }
+
+    /// Index a plan as [Description::new] does under the named opt-out
+    /// `diagnostics.crate_arithmetic`, whatever the profile says: the stated facts its crate ran
+    /// its own way run the crate's way ([sparkflash_engine::described::CRATE_ARITHMETIC]).
+    ///
+    /// # Errors
+    /// As [Description::new].
+    pub fn at_crate_arithmetic(plan: EnginePlan) -> Result<Self, ConfigError> {
+        Self::opened(plan, true)
+    }
+
+    fn opened(plan: EnginePlan, crate_arithmetic: bool) -> Result<Self, ConfigError> {
         std::sync::atomic::AtomicUsize::store(
             &WORLD_VALUE,
             plan.tp().world(),
@@ -351,7 +368,8 @@ impl Description {
                 })
             })
             .unwrap_or_default();
-        let steps = language_steps(&plan, &values)?;
+        let steps = language_steps_at(&plan, &values, crate_arithmetic)?;
+        let stage = stated_stage(&plan, &values, &steps, &claims);
         Ok(Self {
             plan,
             values,
@@ -361,7 +379,17 @@ impl Description {
             operands,
             tap_layers,
             steps,
+            stage,
         })
+    }
+
+    /// The draft stack's stage when it is a stated copy of a grouped-query language block: its
+    /// block index (past the language blocks) and the block it runs as ([stated_stage]). `None`
+    /// for a released stack, a stack with no draft stage, and a stage that copies no
+    /// grouped-query block (GLM's MTP, which keeps its own drafter).
+    #[must_use]
+    pub fn stage_block(&self) -> Option<(usize, StatedBlock)> {
+        self.stage
     }
 
     /// How the rows path runs language block `block`: the fused halves, or its parts one at a
@@ -1683,6 +1711,63 @@ fn stated_block(
     Ok(StatedBlock { mixer, ffn })
 }
 
+/// The block prefix of a claimed name: its first two dot-separated segments (`layers.3.`,
+/// `mtp.0.`), the layout's base naming of a block's tensors.
+fn block_tail(name: &str) -> Option<&str> {
+    let (_, rest) = name.split_once('.')?;
+    let (_, tail) = rest.split_once('.')?;
+    Some(tail)
+}
+
+/// The draft stack's stage, read as a stated block: a single-stage draft stack whose claims
+/// carry every tensor tail of a stated grouped-query language block (the stage's own entry and
+/// head tensors beside them) runs as that block's copy, at the stage's own block index (doc 09
+/// D1). The first such language block decides the stage's parts.
+///
+/// Any other draft stack has no stated stage: a released stack's, one with several stages, and
+/// one whose stage copies no grouped-query block (GLM's MTP copies an absorbed MLA block and
+/// keeps its own drafter), so nothing changes for them.
+fn stated_stage(
+    plan: &EnginePlan,
+    values: &ModelConfig,
+    steps: &[BlockSteps],
+    claims: &BTreeMap<(usize, Part), Vec<String>>,
+) -> Option<(usize, StatedBlock)> {
+    if values.stated().is_release() {
+        return None;
+    }
+    let draft = plan
+        .stacks()
+        .iter()
+        .find(|stack| stack.kind == sparkflash_model::StackKind::Draft)?;
+    let [stage] = draft.blocks.as_slice() else {
+        return None;
+    };
+    let tails = |block: usize| -> std::collections::BTreeSet<&str> {
+        claims
+            .iter()
+            .filter(|((index, _), _)| *index == block)
+            .flat_map(|(_, names)| names.iter().filter_map(|name| block_tail(name)))
+            .collect()
+    };
+    let stage_tails = tails(stage.index);
+    steps
+        .iter()
+        .enumerate()
+        .find_map(|(index, steps)| match steps {
+            BlockSteps::Stated(
+                block @ StatedBlock {
+                    mixer: StatedMixer::Gqa { .. },
+                    ..
+                },
+            ) => {
+                let own = tails(index);
+                (!own.is_empty() && own.is_subset(&stage_tails)).then_some((stage.index, *block))
+            }
+            _ => None,
+        })
+}
+
 /// The parts the fused halves cover. A block of only these, carrying both the attention and the
 /// MoE part, runs [BlockSteps::Fused].
 const FUSED_PARTS: [Part; 8] = [
@@ -1776,18 +1861,68 @@ pub fn language_steps(
     plan: &EnginePlan,
     values: &ModelConfig,
 ) -> Result<Vec<BlockSteps>, ConfigError> {
+    language_steps_at(plan, values, crate_arithmetic())
+}
+
+/// Whether the profile names the opt-out `diagnostics.crate_arithmetic`.
+fn crate_arithmetic() -> bool {
+    sparkflash_model::active_profile()
+        .diagnostics
+        .crate_arithmetic
+        .unwrap_or(false)
+}
+
+/// As [language_steps], with the opt-out `diagnostics.crate_arithmetic` given: a stated stack
+/// then also runs [sparkflash_engine::described::CRATE_ARITHMETIC] the crate's way. The released
+/// stack's runs do not change.
+///
+/// # Errors
+/// As [language_steps].
+pub fn language_steps_at(
+    plan: &EnginePlan,
+    values: &ModelConfig,
+    crate_arithmetic: bool,
+) -> Result<Vec<BlockSteps>, ConfigError> {
+    use sparkflash_engine::described::{BASE_RUNS, CRATE_ARITHMETIC, HOST_RUNS};
     // A stack that states its producer's types runs the stated walk, whose forms are the
     // host's; any other runs the base's own.
     let stated = !values.stated().is_release();
+    let runs: Vec<(&str, &str)> = if !stated {
+        BASE_RUNS.to_vec()
+    } else if crate_arithmetic {
+        HOST_RUNS.iter().chain(&CRATE_ARITHMETIC).copied().collect()
+    } else {
+        HOST_RUNS.to_vec()
+    };
     sparkflash_engine::described::refuse_unrun_wiring(
         plan.model_facts(),
         "forward open: the device forward",
-        if stated {
-            &sparkflash_engine::described::HOST_RUNS
+        &runs,
+    )
+    .map_err(|refusal| {
+        if stated && !crate_arithmetic {
+            format!(
+                "{refusal} (SPARKFLASH_CRATE_ARITHMETIC=1, diagnostics.crate_arithmetic, runs \
+                 the facts a crate ran its own way the crate's way until doc 09 N3)"
+            )
         } else {
-            &sparkflash_engine::described::BASE_RUNS
-        },
-    )?;
+            refusal
+        }
+    })?;
+    if stated && crate_arithmetic {
+        let facts = plan.model_facts();
+        let crate_run: Vec<&str> = CRATE_ARITHMETIC
+            .iter()
+            .filter(|(fact, _)| facts.contains_key(*fact))
+            .map(|(fact, _)| *fact)
+            .collect();
+        if !crate_run.is_empty() {
+            eprintln!(
+                "forward open: diagnostics.crate_arithmetic: the crate's arithmetic for {}",
+                crate_run.join(", ")
+            );
+        }
+    }
     let mut steps = Vec::new();
     for stack in plan.stacks() {
         if stack.kind != sparkflash_model::StackKind::Language {
@@ -2257,6 +2392,57 @@ mod tests {
                     assert_eq!(stated.ffn == StatedFfn::Dense, dense, "block {block}");
                 }
             }
+        }
+    }
+
+    /// Qwen3.8's MTP stage copies a sparse grouped-query block with routed experts and runs as
+    /// it at the stage's own index; GLM's stage copies an absorbed MLA block and the released
+    /// stack is not stated, so neither has one (doc 09 D1).
+    #[test]
+    fn only_a_grouped_query_copy_is_a_stated_stage() {
+        const QWEN: &str =
+            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+        const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        const RELEASED: &str = include_str!(
+            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+        );
+        for world in [1, 4] {
+            let plan = |json: &str| {
+                EnginePlan::from_json(json, Target::Sm121, world, 0).expect("the plan")
+            };
+            let open = |json: &str| Description::new(plan(json)).expect("the description");
+            // Qwen opens on the device only at its crate's arithmetic before N3, and only once
+            // its PLE has a device body (doc 09 P): until then the open names the part.
+            let qwen = match Description::at_crate_arithmetic(plan(QWEN)) {
+                Ok(qwen) => qwen,
+                Err(refusal) => {
+                    assert!(
+                        refusal.contains("the part Ple, which this forward has no body for"),
+                        "Qwen TP{world}: {refusal}"
+                    );
+                    assert!(
+                        Description::new(plan(QWEN))
+                            .is_err_and(|refusal| refusal.contains("SPARKFLASH_CRATE_ARITHMETIC")),
+                        "Qwen TP{world}: the stated refusal names the opt-out"
+                    );
+                    assert_eq!(open(GLM).stage_block(), None, "GLM TP{world}");
+                    assert_eq!(open(RELEASED).stage_block(), None, "released TP{world}");
+                    continue;
+                }
+            };
+            assert_eq!(
+                qwen.stage_block(),
+                Some((
+                    qwen.values().n_layers,
+                    StatedBlock {
+                        mixer: StatedMixer::Gqa { indexed: true },
+                        ffn: StatedFfn::Moe,
+                    }
+                )),
+                "Qwen TP{world}"
+            );
+            assert_eq!(open(GLM).stage_block(), None, "GLM TP{world}");
+            assert_eq!(open(RELEASED).stage_block(), None, "released TP{world}");
         }
     }
 

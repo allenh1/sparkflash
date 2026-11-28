@@ -210,6 +210,9 @@ pub(super) struct Mlp {
     pub(super) down: TiledMatrix,
 }
 
+// A layer's tensors are copied out of the attach once a block; the routed variant's pointers
+// are the point, so it is not boxed.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy)]
 pub(super) enum FfnTensors {
     Dense(Mlp),
