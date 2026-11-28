@@ -860,17 +860,10 @@ impl ResidentPlan {
                     ShardRule::Row => ResidentGroup::AttentionRow,
                 };
             }
-            // Inside a block the layout's stated split governs the name's default: a stage the
-            // producer runs whole at every world (Qwen's MTP block) is planned whole, never cut
-            // by the language block's rule. The embedding and head keep the base's vocabulary
-            // split, which computes each logit whole on one rank.
-            if !classification.stated
-                && tp.world() > 1
-                && (entry.name.starts_with("layers.") || entry.name.starts_with("mtp."))
-                && let (Some(_), Some(rule)) = (classification.rule, entry.split)
-            {
-                classification.rule = Some(rule);
-            }
+            // A slot the name classifies keeps the name's split: a layout's stated split there
+            // is description, and the consumers bind the name rule's shares (DeepSeek's
+            // attention sinks and scale planes state "whole" and are cut by heads). Qwen's MTP
+            // stage splits as a language layer does (doc 09 D1), so its layout states the same.
             let stored_bytes = entry.byte_len()?;
             // Stated runs cut a column split one at a time; one rank holds every run whole.
             let sections = match classification.rule {
@@ -1620,8 +1613,11 @@ mod tests {
             1,
             4,
             [
-                entry("mtp.0.attn.wq.weight", "BF16", &[64, 32]).with_split(whole),
-                entry("mtp.0.ffn.experts.0.w1.weight", "F8_E4M3", &[640, 32]).with_split(whole),
+                entry("mtp.0.attn.wq.weight", "BF16", &[64, 32])
+                    .with_split(Some(ShardRule::Column)),
+                entry("mtp.0.ffn.experts.0.w1.weight", "F8_E4M3", &[512, 32])
+                    .with_split(Some(ShardRule::Column)),
+                entry("layers.0.attn.attn_sink", "F32", &[64]).with_split(whole),
                 entry("layers.0.attn.wq.weight", "BF16", &[64, 32])
                     .with_split(Some(ShardRule::Column)),
                 entry("layers.0.attn.q_head_norm.weight", "BF16", &[16]).with_split(whole),
@@ -1640,11 +1636,13 @@ mod tests {
                 .find(|shard| shard.name == name)
                 .unwrap_or_else(|| panic!("{name} planned"))
         };
-        assert_eq!(shard("mtp.0.attn.wq.weight").shard_shape, vec![64, 32]);
+        assert_eq!(shard("mtp.0.attn.wq.weight").shard_shape, vec![16, 32]);
         assert_eq!(
             shard("mtp.0.ffn.experts.0.w1.weight").shard_shape,
-            vec![640, 32]
+            vec![128, 32]
         );
+        // A stated "whole" on a slot the name splits is description: the sinks are cut by heads.
+        assert_eq!(shard("layers.0.attn.attn_sink").shard_shape, vec![16]);
         assert_eq!(shard("layers.0.attn.wq.weight").shard_shape, vec![16, 32]);
         assert_eq!(
             shard("layers.0.ffn.experts.0.w1.input_scale").shard_bytes,
