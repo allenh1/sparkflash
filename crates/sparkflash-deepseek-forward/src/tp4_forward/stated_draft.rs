@@ -23,7 +23,7 @@ use sparkflash_ops::gemv::{
     GemvDevice, GpuMat, GpuMatE4m3, TILED_GEMV_BLOCKS, TILED_GEMV_PARTIALS, gemv_e4m3,
 };
 use sparkflash_ops::plan::Precision;
-use sparkflash_ops::roles::{AbsorbedGeometry, KernelTable, Launcher};
+use sparkflash_ops::roles::{AbsorbedGeometry, Bound, KernelTable, Launcher};
 use sparkflash_ops::tiled::TiledMatrix;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -578,6 +578,23 @@ pub(super) struct MtpDraft {
     lane_allocs: RefCell<Vec<Deviceptr>>,
     gather_seq: Cell<u64>,
     allocations: Vec<Deviceptr>,
+    /// `token_rmsnorm_rows`: the seed's norms over a pass's rows into strided halves.
+    rows_norm: Bound,
+    /// `token_embed`, bound: the seed's embeddings over a pass's rows.
+    embed: Bound,
+    /// The seed's rows, grown to the widest pass it has seeded.
+    seed_rows: RefCell<SeedRows>,
+}
+
+/// The MTP seed's per-pass rows, f32: each row's embedding, the hidden it follows, the two
+/// normed halves eh_proj reads (`[rows][2 * dim]`) and its output.
+#[derive(Clone, Copy, Default)]
+struct SeedRows {
+    cap: usize,
+    embed: Deviceptr,
+    hidden: Deviceptr,
+    eh_in: Deviceptr,
+    mtp_x: Deviceptr,
 }
 
 impl MtpDraft {
@@ -754,6 +771,11 @@ impl MtpDraft {
             ],
         }
         .load(cuda)?;
+        let [rows_norm] = KernelTable {
+            image: Image::Token,
+            symbols: [("token_rmsnorm_rows", Precision::Bf16)],
+        }
+        .load(cuda)?;
         let quantize_e4m3 = q_b.kernel();
         let gemv_e4m3_kernel = g_b.kernel();
         let embed_kernel = e_b.kernel();
@@ -822,7 +844,36 @@ impl MtpDraft {
             lane_allocs: RefCell::new(Vec::new()),
             gather_seq: Cell::new(0x6000_0000),
             allocations,
+            rows_norm,
+            embed: e_b,
+            seed_rows: RefCell::new(SeedRows::default()),
         })
+    }
+
+    /// The seed's rows for a pass of `rows` rows. A wider pass allocates wider rows; the narrower
+    /// ones stay with the lanes' allocations until the drafter is released, as work queued on
+    /// them may still be running.
+    fn seed_rows(&self, device: &DeviceLayer<'_>, rows: usize) -> Result<SeedRows, String> {
+        let mut seed = self.seed_rows.borrow_mut();
+        if seed.cap >= rows {
+            return Ok(*seed);
+        }
+        let cap = rows.max(super::rows::R_MAX);
+        let dim = device.dim;
+        let mut extra = self.lane_allocs.borrow_mut();
+        let mut alloc = |floats: usize| -> Result<Deviceptr, String> {
+            let ptr = device.cuda.alloc(floats * 4, &mut 0)?;
+            extra.push(ptr);
+            Ok(ptr)
+        };
+        *seed = SeedRows {
+            cap,
+            embed: alloc(cap * dim)?,
+            hidden: alloc(cap * dim)?,
+            eh_in: alloc(cap * 2 * dim)?,
+            mtp_x: alloc(cap * dim)?,
+        };
+        Ok(*seed)
     }
 
     fn ensure_lane(&self, device: &DeviceLayer<'_>, lane: usize) -> Result<MtpLane, String> {
@@ -1043,17 +1094,9 @@ impl MtpDraft {
                 (eps, true),
             )
             .map_err(|error| format!("stated mtp seed head: {error}"))?;
-        // Read back the pass's token IDs so MTP can populate its own KV cache for positions < last.
-        let mut tok_bytes = vec![0u8; n * 4];
-        device
-            .cuda
-            .copy_dtoh(&mut tok_bytes, &Deviceptr(rows.b.row_ids))?;
-        let toks: Vec<u32> = tok_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
+        // Every position after the first caches its MTP latents: its token's embedding and the
+        // hidden it follows, through eh_proj and the attention's caching half, the whole pass at
+        // once (a prompt chunk on the chunk bodies, a step's rows on the row GEMV's bits).
         for seg in device.step_segs(p0, n) {
             let lane_id = if seg.lane == super::lanes::NO_LANE {
                 device.lanes.as_ref().map_or(0, |l| l.selected)
@@ -1061,23 +1104,82 @@ impl MtpDraft {
                 seg.lane
             };
             let lane = self.ensure_lane(device, lane_id)?;
-            for t in 0..seg.n {
-                let abs_pos = seg.p0 + t;
-                if abs_pos == 0 {
-                    continue;
+            let first = usize::from(seg.p0 == 0);
+            let rows_n = seg.n - first;
+            if rows_n > 0 {
+                let seed = self.seed_rows(device, rows_n)?;
+                let cuda = device.cuda;
+                // Row t follows the hidden at the position before its own: the lane's last one for
+                // the segment's first row, else the pass's previous row.
+                let mut placed = 0;
+                if first == 0 {
+                    cuda.copy_dtod_async(&seed.hidden, &lane.last_hidden, dim * 4)?;
+                    placed = 1;
                 }
-                let prev_h = if t == 0 {
-                    lane.last_hidden
-                } else {
-                    state.head.offset((seg.row0 + t - 1) * dim * 4)
+                if rows_n > placed {
+                    let from = seg.row0 + first + placed - 1;
+                    cuda.copy_dtod_async(
+                        &seed.hidden.offset(placed * dim * 4),
+                        &state.head.offset(from * dim * 4),
+                        (rows_n - placed) * dim * 4,
+                    )?;
+                }
+                let cx = RowsCx::<TiledLinear<'_>>::new(cuda, rows_n, None);
+                let tokens = rows.b.row_ids + ((seg.row0 + first) * 4) as u64;
+                cx.call(
+                    self.embed,
+                    calls::embed_rows(self.embed_table.0, seed.embed.0, tokens, (dim, dim), rows_n),
+                )
+                .map_err(|error| format!("stated mtp seed embed: {error}"))?;
+                let norm = |(x, w, out): (Deviceptr, Deviceptr, Deviceptr), stride: usize| {
+                    cx.call(
+                        self.rows_norm,
+                        calls::RmsNorm::new(x.0, w.0, out.0, dim, eps)
+                            .rows_call(rows_n, dim, stride),
+                    )
+                    .map_err(|error| format!("stated mtp seed norm: {error}"))
                 };
-                self.run_eh_and_attn(
-                    device,
-                    rows,
-                    lane,
-                    toks[seg.row0 + t],
-                    prev_h,
-                    abs_pos - 1,
+                norm((seed.embed, self.enorm, seed.eh_in), 2 * dim)?;
+                norm(
+                    (seed.hidden, self.hnorm, seed.eh_in.offset(dim * 4)),
+                    2 * dim,
+                )?;
+                let bulk = device.stated_bulk(state, rows_n);
+                stated
+                    .tiled
+                    .project(
+                        &cx,
+                        &state.scratch,
+                        &self.eh_proj,
+                        (seed.eh_in, seed.mtp_x),
+                        rows_n,
+                        (!bulk, true),
+                    )
+                    .map_err(|error| format!("stated mtp seed eh_proj: {error}"))?;
+                let normed = Deviceptr(rows.b.normed);
+                norm((seed.mtp_x, self.attn_norm, normed), dim)?;
+                let position = seg.p0 + first - 1;
+                let attn_seg = vec![LaneSegment {
+                    first: 0,
+                    rows: rows_n,
+                    position,
+                    regions: vec![lane.latent, lane.latent_scales],
+                    snapshots: Vec::new(),
+                }];
+                let idx_seg = vec![LaneSegment {
+                    first: 0,
+                    rows: rows_n,
+                    position,
+                    regions: vec![lane.idx_keys, lane.idx_gates, lane.idx_pooled],
+                    snapshots: Vec::new(),
+                }];
+                device.stated_absorbed_exec(
+                    (stated, state),
+                    &self.absorbed,
+                    (&attn_seg, &idx_seg),
+                    normed,
+                    rows_n,
+                    "stated mtp seed",
                     false,
                 )?;
             }
