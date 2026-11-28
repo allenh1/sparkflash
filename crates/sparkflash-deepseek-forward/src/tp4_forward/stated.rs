@@ -94,6 +94,13 @@ pub(super) struct LowRankMix {
     lowrank: usize,
 }
 
+impl LowRankMix {
+    /// The bottleneck's width; zero on a plain residual.
+    pub(super) fn lowrank(&self) -> usize {
+        self.lowrank
+    }
+}
+
 /// A sublayer's mix: the manifold one's or the low-rank one's.
 #[derive(Debug, Clone, Copy)]
 enum SublayerMix {
@@ -246,6 +253,10 @@ pub(super) enum StatedRoute {
         table: Deviceptr,
         form: ExpertForm,
         shared_gate: TiledMatrix,
+        /// The experts' rows on this rank as the passes read them: the layer's own, since a
+        /// stage's 128-tile FP8 run (2/1/1/1 tiles of 640 rows at TP 4) is not the language
+        /// layers' NVFP4 share.
+        inter: usize,
     },
 }
 
@@ -567,7 +578,7 @@ impl DeviceLayer<'_> {
     /// The low-rank connection `stem` names (`hc_attn` and `hc_ffn` of `layer`, or the head's
     /// `hc_head` when `layer` is `None`) over `hc` streams of `dim`: the gains, the bottleneck,
     /// whose width `down`'s rows state, and the injection rows a sublayer's connection holds.
-    fn stated_low_rank(
+    pub(super) fn stated_low_rank(
         &self,
         arena: &sparkflash_device::arena::ResidentArena,
         (layer, stem): (Option<usize>, &str),
@@ -620,9 +631,11 @@ impl DeviceLayer<'_> {
                 matrix(arena, down_name, (lowrank, width))?,
                 matrix(arena, name("up")?, (width, lowrank))?,
             )),
+            // A sublayer's connection injects its branch; the head's (the stack's, or a draft
+            // stage's exit fold) folds alone.
             inject: match layer {
-                Some(_) => Some(matrix(arena, name("inject")?, (hc, width))?),
-                None => None,
+                Some(_) if stem != "hc_head" => Some(matrix(arena, name("inject")?, (hc, width))?),
+                _ => None,
             },
             lowrank,
         })
@@ -680,7 +693,7 @@ impl DeviceLayer<'_> {
         &self,
         arena: &sparkflash_device::arena::ResidentArena,
         bind: &crate::tp4_resident::DeviceBind,
-        (layer, experts): (usize, &[[crate::resident_weights::MatrixBind; 3]]),
+        (layer, experts, inter): (usize, &[[crate::resident_weights::MatrixBind; 3]], usize),
         shared_inter: usize,
         allocations: &mut Vec<Deviceptr>,
     ) -> Result<StatedRoute, String> {
@@ -738,7 +751,49 @@ impl DeviceLayer<'_> {
                 claim(layer, "ffn.shared_gate.weight")?,
                 (1, self.dim),
             )?,
+            inter,
         })
+    }
+
+    /// The draft stage's routed experts on this rank, bound from the arena by the stage's own
+    /// claims, and the rows each holds (its run of whole tiles, which the slice states).
+    fn stage_experts(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        stage: usize,
+        count: usize,
+    ) -> Result<(Vec<[crate::resident_weights::MatrixBind; 3]>, usize), String> {
+        let dim = self.dim;
+        let mut inter = None;
+        let mut experts = Vec::with_capacity(count);
+        for expert in 0..count {
+            let mut pair = [crate::resident_weights::MatrixBind {
+                weight: Deviceptr(0),
+                scales: Deviceptr(0),
+            }; 3];
+            for (bound, leaf) in pair.iter_mut().zip(["w1", "w3", "w2"]) {
+                let tail = format!("ffn.experts.{expert}.{leaf}.weight");
+                let weight = slice(arena, claim(stage, &tail)?)?;
+                let scale = slice(arena, crate::plan::layer_scale_claim(stage, &tail))?;
+                // One E4M3 byte an element: the gate and up hold [rows, dim], the down [dim, rows].
+                let rows = weight.bytes / dim.max(1);
+                if rows == 0 || rows * dim != weight.bytes || *inter.get_or_insert(rows) != rows {
+                    return Err(format!(
+                        "the draft stage's expert {expert} {leaf} holds {} bytes, not one E4M3 \
+                         share of {dim} by the stage's {} rows",
+                        weight.bytes,
+                        inter.unwrap_or(rows)
+                    ));
+                }
+                *bound = crate::resident_weights::MatrixBind {
+                    weight: weight.ptr,
+                    scales: scale.ptr,
+                };
+            }
+            experts.push(pair);
+        }
+        let inter = inter.ok_or("the draft stage holds no routed experts")?;
+        Ok((experts, inter))
     }
 
     pub(super) fn stated_upload(
@@ -1057,15 +1112,30 @@ impl DeviceLayer<'_> {
         let mut any_indexer = false;
         let mut columns = (hc * dim).max(dim);
         let mut routed_inter = geometry.local_inter;
-        for layer in 0..values.n_layers {
+        // A stated draft stage (Qwen's MTP, doc 09 D1) attaches as one more layer past the
+        // language blocks, claimed under its own index and run as the block it copies.
+        let stage = super::stated_draft::grouped_draft_stage();
+        if let Some((at, _)) = stage
+            && at != values.n_layers
+        {
+            return Err(format!(
+                "stated: the draft stage is block {at}, and the walk holds it right after the \
+                 {} language blocks",
+                values.n_layers
+            ));
+        }
+        for layer in 0..values.n_layers + usize::from(stage.is_some()) {
             let what = |error: String| format!("stated layer {layer}: {error}");
-            let block = match description.block_steps(layer).map_err(what)? {
-                crate::plan::BlockSteps::Stated(block) => *block,
-                other => {
-                    return Err(format!(
-                        "stated layer {layer}: a stated stack's block runs {other:?}"
-                    ));
-                }
+            let block = match stage.filter(|_| layer == values.n_layers) {
+                Some((_, block)) => block,
+                None => match description.block_steps(layer).map_err(what)? {
+                    crate::plan::BlockSteps::Stated(block) => *block,
+                    other => {
+                        return Err(format!(
+                            "stated layer {layer}: a stated stack's block runs {other:?}"
+                        ));
+                    }
+                },
             };
             let mixes = (2 + hc) * hc;
             let mix = |sub: &str, norm: &str, allocations: &mut Vec<Deviceptr>| {
@@ -1384,21 +1454,37 @@ impl DeviceLayer<'_> {
                     FfnTensors::Dense(mlp("ffn", dense_inter)?)
                 }
                 StatedFfn::Moe => {
-                    let inter = super::routed_launch_inter(&geometry, layer).map_err(what)?;
+                    // The stage's experts are its own claims: the routed attach binds the
+                    // language blocks' alone.
+                    let staged = if layer == values.n_layers {
+                        Some(
+                            self.stage_experts(arena, layer, geometry.experts)
+                                .map_err(what)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let inter = match &staged {
+                        Some((_, inter)) => *inter,
+                        None => super::routed_launch_inter(&geometry, layer).map_err(what)?,
+                    };
                     routed_inter = routed_inter.max(inter);
                     columns = columns.max(shared_inter).max(inter);
-                    let experts = self
-                        .routed
-                        .as_ref()
-                        .and_then(|routed| routed.get(layer))
-                        .ok_or_else(|| {
-                            format!("stated layer {layer}: no routed experts were attached")
-                        })?;
+                    let experts = match &staged {
+                        Some((experts, _)) => experts.as_slice(),
+                        None => self
+                            .routed
+                            .as_ref()
+                            .and_then(|routed| routed.get(layer))
+                            .ok_or_else(|| {
+                                format!("stated layer {layer}: no routed experts were attached")
+                            })?,
+                    };
                     let route = if softmax {
                         self.stated_softmax_route(
                             arena,
                             bind,
-                            (layer, experts),
+                            (layer, experts, inter),
                             shared_inter,
                             &mut allocations,
                         )
@@ -1513,7 +1599,15 @@ impl DeviceLayer<'_> {
                     )
                 })
             };
-            let passes = |(gate_up, down): (&'static str, &'static str), precision: Precision| {
+            // The forms' bodies are the token experts' own table (NVFP4's, then FP8's).
+            let [nvfp4_form, fp8_form, _] = TokenExperts::FORMS;
+            let passes = |(gate_up, _, down, _): (
+                &'static str,
+                Option<&'static str>,
+                &'static str,
+                bool,
+            ),
+                          precision: Precision| {
                 TokenExperts::new(
                     plan,
                     staged(gate_up, precision)?,
@@ -1523,18 +1617,12 @@ impl DeviceLayer<'_> {
             };
             Some(StatedExperts {
                 nvfp4: if stores(true) {
-                    Some(passes(
-                        ("token_expert_gate_up", "token_expert_down"),
-                        Precision::NvFp4,
-                    )?)
+                    Some(passes(nvfp4_form, Precision::NvFp4)?)
                 } else {
                     None
                 },
                 fp8: if stores(false) {
-                    Some(passes(
-                        ("token_expert_gate_up_fp8", "token_expert_down_fp8"),
-                        Precision::Fp8E4M3,
-                    )?)
+                    Some(passes(fp8_form, Precision::Fp8E4M3)?)
                 } else {
                     None
                 },
@@ -1894,19 +1982,19 @@ impl DeviceLayer<'_> {
             .map_err(|error| error.to_string())
     }
 
-    /// The absorbed block's lane regions for every segment of rows p0..p0+n: the attention's
-    /// (latent cache, scales) and the indexer's (keys, gates, pooled keys).
+    /// The absorbed block's lane regions for every segment of `segs`: the attention's (latent
+    /// cache, scales) and the indexer's (keys, gates, pooled keys).
     fn absorbed_segments(
         &self,
         layer: usize,
-        (p0, n): (usize, usize),
+        segs: &[super::lanes::Seg],
     ) -> Result<(Vec<LaneSegment>, Vec<LaneSegment>), String> {
         let lanes = self.lanes.as_ref().ok_or_else(|| {
             format!("rows layer {layer}: an absorbed block keeps its caches in the lanes, and none are attached")
         })?;
         let mut attention = Vec::new();
         let mut indexer = Vec::new();
-        for seg in self.step_segs(p0, n) {
+        for seg in segs {
             let lane = if seg.lane == super::lanes::NO_LANE {
                 lanes.selected
             } else {
@@ -1936,19 +2024,28 @@ impl DeviceLayer<'_> {
     /// The head's input in a stated stack: the first `n` rows' streams folded by their mean and
     /// normed with the producer's two rounds ([ManifoldMixer::head]), or folded through the
     /// low-rank stack's `hc_head` connection (its own norm; `norm_weight` is not read), narrowed
-    /// to the BF16 rows the LM head reads (exact: the norm's output is held).
+    /// to the BF16 rows the LM head reads (exact: the norm's output is held). `exit` folds a draft
+    /// stage's own streams through its own connection instead (doc 09 D1): the stage's exit
+    /// mixer and the rows it reads.
     pub(super) fn stated_head(
         &self,
         rows: &RowsState,
         norm_weight: Option<Deviceptr>,
         eps: f32,
         n: usize,
+        exit: Option<(&LowRankMix, u64)>,
     ) -> Result<(), String> {
         let stated = self.stated.as_ref().ok_or("rows head: no stated device")?;
         let state = rows.stated.as_ref().ok_or("rows head: no stated rows")?;
         let b = rows.b;
         let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None);
         match (&stated.residual, state.mix) {
+            (StatedResidual::Manifold(_), _) if exit.is_some() => {
+                return Err(
+                    "rows head: a draft stage's exit folds a low-rank residual, and this stack's is the manifold one"
+                        .to_owned(),
+                );
+            }
             (StatedResidual::Manifold(mixer), _) => {
                 let norm = norm_weight.ok_or(
                     "rows head: the manifold fold norms under the final norm, and the stack states none",
@@ -1966,6 +2063,17 @@ impl DeviceLayer<'_> {
                     held: false,
                     stage: None,
                 };
+                let (head, stream) = match exit {
+                    Some((own, _)) if own.lowrank != head.lowrank => {
+                        return Err(format!(
+                            "rows head: the draft stage's exit mixes through {} rows, and the rows \
+                             carved the stack's {}",
+                            own.lowrank, head.lowrank
+                        ));
+                    }
+                    Some((own, stream)) => (own, stream),
+                    None => (head, b.stream),
+                };
                 let bottleneck = head.mix.map(|(down, up)| (linear(down), linear(up)));
                 mixer.enter(
                     &cx,
@@ -1975,7 +2083,7 @@ impl DeviceLayer<'_> {
                         inject: None,
                     },
                     mix,
-                    (Deviceptr(b.stream), state.head),
+                    (Deviceptr(stream), state.head),
                 )
             }
             (StatedResidual::LowRank { .. }, RowsMix::Manifold(_)) => {
@@ -1990,15 +2098,20 @@ impl DeviceLayer<'_> {
         .map_err(|error| format!("rows head: {error}"))
     }
 
-    /// Layer `layer`'s stated block over rows p0..p0+n: the attention sublayer, then the FFN's,
-    /// each between its mix's entry and leave with the base's reduce between.
+    /// Layer `layer`'s stated block over rows p0..p0+n, the pass's segments `segs`: the attention
+    /// sublayer, then the FFN's, each between its mix's entry and leave with the base's reduce
+    /// between. A drafter's pass states its own segments (one row a sequence at its draft
+    /// position) where the walk states the step's. `stream` holds the rows' widened stream: the
+    /// walk's own (`rows.b.stream`), or a draft stage's, which must not overwrite the walk's
+    /// before its head reads it. `mixer_only` stops after the attention sublayer: a draft
+    /// stage's seed caches its keys and values and reads no FFN.
     pub(super) fn run_block_stated(
-        &mut self,
+        &self,
         rows: &RowsState,
-        layer: usize,
-        block: StatedBlock,
-        p0: usize,
-        n: usize,
+        (layer, block): (usize, StatedBlock),
+        segs: &[super::lanes::Seg],
+        (stream, mixer_only): (u64, bool),
+        (p0, n): (usize, usize),
     ) -> Result<(), String> {
         if self.sp_rows(rows, n).is_some() {
             return Err(format!(
@@ -2029,7 +2142,8 @@ impl DeviceLayer<'_> {
             self.run_ple_stated(rows, (stated, state), &ple, layer, (p0, n))?;
         }
         let share = self.stated_share()?;
-        let b = rows.b;
+        let mut b = rows.b;
+        b.stream = stream;
         let dim = self.dim;
         let eps = crate::plan::description().values().norm_eps as f32;
         // The low-rank mix's projections keep the row GEMV's bits in a chunk. The manifold
@@ -2049,7 +2163,8 @@ impl DeviceLayer<'_> {
             held: false,
             ..linear(matrix)
         };
-        for (sublayer, mix) in tensors.mixes.iter().enumerate() {
+        let sublayers = if mixer_only { 1 } else { tensors.mixes.len() };
+        for (sublayer, mix) in tensors.mixes.iter().enumerate().take(sublayers) {
             match (&stated.residual, *mix, state.mix) {
                 (
                     StatedResidual::Manifold(mixer),
@@ -2097,14 +2212,22 @@ impl DeviceLayer<'_> {
             }
             .map_err(what)?;
             if sublayer == 0 {
-                self.stated_mixer(rows, (stated, state), &tensors, layer, (p0, n))?;
+                self.stated_mixer(rows, (stated, state), &tensors, layer, segs, n)?;
                 cx.call(
                     stated.token[3],
                     calls::narrow(b.attn_out, state.branch.0, n * dim),
                 )
                 .map_err(what)?;
             } else {
-                self.stated_ffn((stated, state), &tensors.ffn, b, layer, n, share, false)?;
+                self.stated_ffn(
+                    (stated, state),
+                    &tensors.ffn,
+                    b,
+                    layer,
+                    n,
+                    share,
+                    layer >= crate::plan::description().values().n_layers,
+                )?;
             }
             self.reduce_layer_rows(
                 rows,
@@ -2271,7 +2394,8 @@ impl DeviceLayer<'_> {
         (stated, state): (&StatedDevice, &StatedRows),
         tensors: &StatedLayer,
         layer: usize,
-        (p0, n): (usize, usize),
+        segs: &[super::lanes::Seg],
+        n: usize,
     ) -> Result<(), String> {
         let what =
             |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
@@ -2294,7 +2418,7 @@ impl DeviceLayer<'_> {
         match (&tensors.mixer, tensors.block.mixer) {
             (MixerTensors::Kda(kda), StatedMixer::Kda) => {
                 let (recurrent, segments) =
-                    self.recurrent_segments(rows, layer, (p0, n), "Kimi Delta Attention")?;
+                    self.recurrent_segments(rows, layer, segs, "Kimi Delta Attention")?;
                 let RecurrentBody::Kda {
                     chunk,
                     rows: scratch,
@@ -2348,7 +2472,7 @@ impl DeviceLayer<'_> {
             }
             (MixerTensors::Gdn(gdn), StatedMixer::Gdn) => {
                 let (recurrent, segments) =
-                    self.recurrent_segments(rows, layer, (p0, n), "Gated DeltaNet")?;
+                    self.recurrent_segments(rows, layer, segs, "Gated DeltaNet")?;
                 let RecurrentBody::Gdn {
                     chunk,
                     rows: scratch,
@@ -2400,7 +2524,7 @@ impl DeviceLayer<'_> {
                 let grouped = rows.grouped.ok_or_else(|| {
                     format!("rows layer {layer}: the rows state carved no grouped-query rows")
                 })?;
-                let segments = self.grouped_segments(layer, (p0, n))?;
+                let segments = self.grouped_segments(layer, segs)?;
                 let zero_centred = crate::plan::description()
                     .values()
                     .gqa
@@ -2449,7 +2573,7 @@ impl DeviceLayer<'_> {
                         "rows layer {layer}: the block's indexer and its attached tensors disagree"
                     ));
                 }
-                let (attention, index) = self.absorbed_segments(layer, (p0, n))?;
+                let (attention, index) = self.absorbed_segments(layer, segs)?;
                 self.stated_absorbed_exec(
                     (stated, state),
                     absorbed,
@@ -2794,6 +2918,7 @@ impl DeviceLayer<'_> {
                         table,
                         form,
                         shared_gate,
+                        inter,
                     } => {
                         // The crate's order (doc 09 M3, before N3's bit change): the softmax top-k
                         // over every expert in f32, its renormalised weights over the first slots

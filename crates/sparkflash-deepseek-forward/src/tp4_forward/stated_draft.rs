@@ -10,7 +10,8 @@
 use super::draft::{DraftBlock, Drafts};
 use super::rows::{LaneSegment, RowsCx, RowsState, TiledLinear, span};
 use super::stated::{
-    ACTIVATION_TILE, AbsorbedTensors, FfnTensors, IndexerTensors, Mlp, StatedRoute, matrix, slice,
+    ACTIVATION_TILE, AbsorbedTensors, FfnTensors, IndexerTensors, LowRankMix, Mlp, StatedRoute,
+    matrix, slice,
 };
 use super::*;
 use sparkflash_kernels::cuda_driver::Kernel;
@@ -23,7 +24,10 @@ use sparkflash_ops::gemv::{
     GemvDevice, GpuMat, GpuMatE4m3, TILED_GEMV_BLOCKS, TILED_GEMV_PARTIALS, gemv_e4m3,
 };
 use sparkflash_ops::plan::Precision;
-use sparkflash_ops::roles::{AbsorbedGeometry, Bound, KernelTable, Launcher};
+use sparkflash_ops::roles::{
+    AbsorbedGeometry, Bound, KernelTable, Launcher, LowRankGeometry, StreamEntry, StreamEntryRows,
+    StreamEntryWeights,
+};
 use sparkflash_ops::tiled::TiledMatrix;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -1444,9 +1448,412 @@ impl MtpDraft {
     }
 }
 
-/// Active stated-stack drafter: either DFlash 2 (D2) when configured or GLM's MTP layer (D1).
+/// A lane's ring for a draft stage (doc 09 D1): the widened streams of the trailing rows of the
+/// lane's last seeded pass, f32 `[R_MAX][streams * dim]`, at positions `p0..p0 + n`. The stage's
+/// row at position `q` reads the main row at `q - 1`, so a pass's first row reads the ring.
+#[derive(Clone, Copy)]
+struct StageRing {
+    rows: Deviceptr,
+    p0: usize,
+    n: usize,
+}
+
+impl StageRing {
+    /// The ring's row at `position`, if it holds one.
+    fn row(&self, position: usize, width: usize) -> Option<Deviceptr> {
+        (position >= self.p0 && position < self.p0 + self.n)
+            .then(|| self.rows.offset((position - self.p0) * width * 4))
+    }
+}
+
+/// A draft stage's pass rows, f32, grown to the widest pass it has run: the hidden rows it reads
+/// and its own stream (`[cap][streams * dim]` each), the entry's normed hidden rows (the same
+/// width), and its folded, embedded and mixed rows (`[cap][dim]` each).
+#[derive(Clone, Copy)]
+struct StageRows {
+    cap: usize,
+    hidden: Deviceptr,
+    stream: Deviceptr,
+    normed: Deviceptr,
+    folded: Deviceptr,
+    embed: Deviceptr,
+    mixed: Deviceptr,
+}
+
+/// D1 for a stack whose MTP is a copy of one of its grouped-query blocks (doc 09 D1, Qwen's): the
+/// stage enters through [StreamEntry] (the main row's streams normed and folded, the next token's
+/// embedding normed, `e_proj` and `h_proj` summed and widened), runs as the block it copies at
+/// its own index past the language blocks ([DeviceLayer::run_block_stated], split as a layer on
+/// every rank), and folds through its own `hc_head` connection to the rows the LM head reads.
+/// A seed caches the stage's keys and values over the pass's rows (its attention sublayer
+/// alone); a draft chains the stage over its own stream, one row a sequence a step.
+pub(super) struct StageDraft {
+    stage: (usize, crate::plan::StatedBlock),
+    entry: StreamEntry,
+    hidden_norm: Deviceptr,
+    embed_norm: Deviceptr,
+    embedding: TiledMatrix,
+    hidden: TiledMatrix,
+    exit: LowRankMix,
+    table: Deviceptr,
+    width: usize,
+    /// `[R_MAX]` u32: a draft step's tokens.
+    tokens: Deviceptr,
+    /// `None` until the first pass grows them.
+    rows: RefCell<Option<StageRows>>,
+    rings: RefCell<BTreeMap<usize, StageRing>>,
+    grown: RefCell<Vec<Deviceptr>>,
+    allocations: Vec<Deviceptr>,
+}
+
+impl StageDraft {
+    fn open(
+        device: &DeviceLayer<'_>,
+        arena: &sparkflash_device::arena::ResidentArena,
+        stage: (usize, crate::plan::StatedBlock),
+    ) -> Result<Self, String> {
+        let values = crate::plan::description().values();
+        let wiring = values.stated();
+        if wiring.plain_residual {
+            return Err(
+                "stated draft stage: the stage enters a widened residual through its fold, and \
+                 this stack's residual is plain (a plain stage's entry is not built)"
+                    .to_owned(),
+            );
+        }
+        let (at, _) = stage;
+        let (hc, dim) = (values.hc_mult, device.dim);
+        let width = hc * dim;
+        let mut allocations = Vec::new();
+        let tail = |leaf: &str| -> Result<&'static str, String> {
+            crate::plan::layer_claim_if(at, &format!("{leaf}.weight")).ok_or_else(|| {
+                format!("stated draft stage: block {at} claims no tensor ending .{leaf}.weight")
+            })
+        };
+        let hidden_norm =
+            device.stated_vector(arena, tail("hnorm")?, (width, false), &mut allocations)?;
+        let embed_norm =
+            device.stated_vector(arena, tail("enorm")?, (dim, false), &mut allocations)?;
+        let embedding = matrix(arena, tail("e_proj")?, (dim, dim))?;
+        let hidden = matrix(arena, tail("h_proj")?, (dim, dim))?;
+        let exit =
+            device.stated_low_rank(arena, (Some(at), "hc_head"), (hc, dim), &mut allocations)?;
+        // The fold the stage's entry reads: the layout's (`draft_fold`, the mean unless it states
+        // the sum), or the profile's `speculation.mtp_fold_scale` over it.
+        let fold = sparkflash_model::active_profile()
+            .speculation
+            .mtp_fold_scale
+            .unwrap_or(if wiring.draft_sum_fold {
+                1.0
+            } else {
+                1.0 / hc as f32
+            });
+        let entry = StreamEntry::open(
+            device.cuda,
+            LowRankGeometry {
+                streams: hc,
+                hidden: dim,
+                lowrank: exit.lowrank(),
+                norm_eps: values.norm_eps as f32,
+            },
+            fold,
+        )?;
+        let table = resolve_embed_table(device, arena)?;
+        let tokens = device.cuda.alloc(super::rows::R_MAX * 4, &mut 0)?;
+        allocations.push(tokens);
+        Ok(Self {
+            stage,
+            entry,
+            hidden_norm,
+            embed_norm,
+            embedding,
+            hidden,
+            exit,
+            table,
+            width,
+            tokens,
+            rows: RefCell::new(None),
+            rings: RefCell::new(BTreeMap::new()),
+            grown: RefCell::new(Vec::new()),
+            allocations,
+        })
+    }
+
+    /// The stage's rows for a pass of `n` rows. A wider pass allocates wider rows; the narrower
+    /// ones stay allocated until the drafter is released, as work queued on them may still run.
+    fn pass_rows(&self, device: &DeviceLayer<'_>, n: usize) -> Result<StageRows, String> {
+        let mut rows = self.rows.borrow_mut();
+        if let Some(held) = *rows
+            && held.cap >= n
+        {
+            return Ok(held);
+        }
+        let cap = n.max(super::rows::R_MAX);
+        let (dim, width) = (device.dim, self.width);
+        let mut grown = self.grown.borrow_mut();
+        let mut alloc = |floats: usize| -> Result<Deviceptr, String> {
+            let ptr = device.cuda.alloc(floats * 4, &mut 0)?;
+            grown.push(ptr);
+            Ok(ptr)
+        };
+        let grown_rows = StageRows {
+            cap,
+            hidden: alloc(cap * width)?,
+            stream: alloc(cap * width)?,
+            normed: alloc(cap * width)?,
+            folded: alloc(cap * dim)?,
+            embed: alloc(cap * dim)?,
+            mixed: alloc(cap * dim)?,
+        };
+        *rows = Some(grown_rows);
+        Ok(grown_rows)
+    }
+
+    /// Lane `lane`'s ring, allocated on its first use.
+    fn ring(&self, device: &DeviceLayer<'_>, lane: usize) -> Result<StageRing, String> {
+        if let Some(&ring) = self.rings.borrow().get(&lane) {
+            return Ok(ring);
+        }
+        let rows = device
+            .cuda
+            .alloc(super::rows::R_MAX * self.width * 4, &mut 0)?;
+        self.grown.borrow_mut().push(rows);
+        let ring = StageRing { rows, p0: 0, n: 0 };
+        self.rings.borrow_mut().insert(lane, ring);
+        Ok(ring)
+    }
+
+    /// The lane a segment's rows belong to: its own, or the selected one of a single sequence.
+    fn lane_of(device: &DeviceLayer<'_>, lane: usize) -> usize {
+        if lane == super::lanes::NO_LANE {
+            device.lanes.as_ref().map_or(0, |lanes| lanes.selected)
+        } else {
+            lane
+        }
+    }
+
+    /// Enters `n` rows of `pass.hidden` with the ids at `tokens` into `pass.stream`.
+    fn enter(
+        &self,
+        device: &DeviceLayer<'_>,
+        state: &super::stated::StatedRows,
+        pass: StageRows,
+        (hidden, tokens): (Deviceptr, Deviceptr),
+        n: usize,
+    ) -> Result<(), String> {
+        let stated = device
+            .stated
+            .as_ref()
+            .ok_or("stated draft stage: no stated device")?;
+        // The entry is replicated: every rank projects the whole rows, on the bulk tiles in a
+        // prompt chunk and the row GEMV's bits in a step, as the walk's projections are.
+        let bulk = device.stated_bulk(state, n);
+        let linear = |matrix: TiledMatrix| TiledLinear {
+            body: &stated.tiled,
+            scratch: &state.scratch,
+            matrix,
+            exact: !bulk,
+            held: true,
+            stage: None,
+        };
+        let (embedding, projected) = (linear(self.embedding), linear(self.hidden));
+        self.entry
+            .enter(
+                &RowsCx::<TiledLinear<'_>>::new(device.cuda, n, None),
+                &StreamEntryWeights {
+                    hidden_norm: self.hidden_norm,
+                    embed_norm: self.embed_norm,
+                    embedding: &embedding,
+                    hidden: &projected,
+                    table: self.table,
+                },
+                StreamEntryRows {
+                    normed: pass.normed,
+                    folded: pass.folded,
+                    embed: pass.embed,
+                    mixed: pass.mixed,
+                },
+                (hidden, tokens, pass.stream),
+            )
+            .map_err(|error| format!("stated draft stage entry: {error}"))
+    }
+
+    /// Caches the stage's keys and values over the pass's rows p0..p0+n: row `q` enters with the
+    /// main row at `q - 1` (the lane's ring for a segment's first row, zero at position 0) and
+    /// its own token, and runs the stage's attention sublayer. The lanes' rings then take the
+    /// pass's trailing main rows.
+    fn seed(
+        &self,
+        device: &DeviceLayer<'_>,
+        rows: &RowsState,
+        p0: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        if n == 0 {
+            return Ok(());
+        }
+        let state = rows
+            .stated
+            .as_ref()
+            .ok_or("stated draft stage: no stated rows")?;
+        let cuda = device.cuda;
+        let width = self.width;
+        let row = width * 4;
+        let pass = self.pass_rows(device, n)?;
+        let segs = device.step_segs(p0, n);
+        let main = Deviceptr(rows.b.stream);
+        for seg in &segs {
+            let ring = self.ring(device, Self::lane_of(device, seg.lane))?;
+            let first = pass.hidden.offset(seg.row0 * row);
+            // A segment past position 0 whose previous row the ring no longer holds (a prefix
+            // reused or rewound to) enters on zero, as at position 0: the stage's one cached row
+            // there is a draft's guess, never the model's output.
+            match seg.p0.checked_sub(1).and_then(|q| ring.row(q, width)) {
+                Some(previous) => cuda.copy_dtod_async(&first, &previous, row)?,
+                None => cuda.memset_d8_async(first, 0, row)?,
+            }
+            if seg.n > 1 {
+                cuda.copy_dtod_async(
+                    &first.offset(row),
+                    &main.offset(seg.row0 * row),
+                    (seg.n - 1) * row,
+                )?;
+            }
+        }
+        self.enter(
+            device,
+            state,
+            pass,
+            (pass.hidden, Deviceptr(rows.b.row_ids)),
+            n,
+        )?;
+        device.run_block_stated(rows, self.stage, &segs, (pass.stream.0, true), (p0, n))?;
+        for seg in &segs {
+            let lane = Self::lane_of(device, seg.lane);
+            let ring = self.ring(device, lane)?;
+            let keep = seg.n.min(super::rows::R_MAX);
+            let skip = seg.n - keep;
+            cuda.copy_dtod_async(
+                &ring.rows,
+                &main.offset((seg.row0 + skip) * row),
+                keep * row,
+            )?;
+            self.rings.borrow_mut().insert(
+                lane,
+                StageRing {
+                    p0: seg.p0 + skip,
+                    n: keep,
+                    ..ring
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// `k` greedy drafts for each block: step `j` runs the stage over one row a block at position
+    /// `d + j`, entering with the main row at `d - 1` and the anchor at `j = 0`, and with its own
+    /// stream and its previous pick after; its exit fold feeds the LM head.
+    fn draft_blocks(
+        &self,
+        device: &DeviceLayer<'_>,
+        rows: &RowsState,
+        tail: &crate::tp4_tail::TailStage,
+        transport: &dyn sparkflash_comm::transport::Transport,
+        blocks: &[DraftBlock],
+        k: usize,
+    ) -> Result<Vec<Drafts>, String> {
+        let count = blocks.len();
+        if count == 0 || k == 0 {
+            return Ok(vec![(Vec::new(), Vec::new()); count]);
+        }
+        if count > super::rows::R_MAX {
+            return Err(format!(
+                "stated draft stage: {count} blocks in one pass, past the {} rows a step holds",
+                super::rows::R_MAX
+            ));
+        }
+        let state = rows
+            .stated
+            .as_ref()
+            .ok_or("stated draft stage: no stated rows")?;
+        let cuda = device.cuda;
+        let width = self.width;
+        let row = width * 4;
+        let eps = crate::plan::description().values().norm_eps as f32;
+        let pass = self.pass_rows(device, count)?;
+        for (i, block) in blocks.iter().enumerate() {
+            let lane = Self::lane_of(device, block.lane);
+            let ring = self.ring(device, lane)?;
+            let previous = block
+                .d
+                .checked_sub(1)
+                .and_then(|q| ring.row(q, width))
+                .ok_or_else(|| {
+                    format!(
+                        "stated draft stage: lane {lane}'s ring holds positions {}..{}, and its \
+                         block drafts after {}",
+                        ring.p0,
+                        ring.p0 + ring.n,
+                        block.d
+                    )
+                })?;
+            cuda.copy_dtod_async(&pass.hidden.offset(i * row), &previous, row)?;
+        }
+        let mut picks: Vec<u32> = blocks.iter().map(|block| block.anchor).collect();
+        let mut out = vec![(Vec::with_capacity(k), Vec::with_capacity(k)); count];
+        for step in 0..k {
+            let words: Vec<u8> = picks.iter().flat_map(|id| id.to_le_bytes()).collect();
+            cuda.copy_htod(&self.tokens, &words)?;
+            let hidden = if step == 0 { pass.hidden } else { pass.stream };
+            self.enter(device, state, pass, (hidden, self.tokens), count)?;
+            let segs: Vec<super::lanes::Seg> = blocks
+                .iter()
+                .enumerate()
+                .map(|(i, block)| super::lanes::Seg {
+                    lane: block.lane,
+                    p0: block.d + step,
+                    n: 1,
+                    row0: i,
+                })
+                .collect();
+            device.run_block_stated(
+                rows,
+                self.stage,
+                &segs,
+                (pass.stream.0, false),
+                (blocks[0].d + step, count),
+            )?;
+            device.stated_head(rows, None, eps, count, Some((&self.exit, pass.stream.0)))?;
+            let scored = device.head_rows_folded(rows, tail, transport, count)?;
+            for ((pick, (ids, probs)), (id, _)) in picks.iter_mut().zip(&mut out).zip(scored) {
+                // The chain is greedy, as the crate's: a draft carries no confidence of its own.
+                ids.push(id);
+                probs.push(1.0);
+                *pick = id;
+            }
+        }
+        Ok(out)
+    }
+
+    fn release(self, cuda: &Cuda) {
+        let grown = self.grown.into_inner();
+        cuda.free_buffers(&grown.iter().collect::<Vec<_>>());
+        cuda.free_buffers(&self.allocations.iter().collect::<Vec<_>>());
+    }
+}
+
+/// The draft stage a stated stack runs as a copy of one of its grouped-query blocks (doc 09 D1,
+/// Qwen's MTP): its block index past the language blocks and the block it runs as. `None` for a
+/// released stack, a stack with no draft stage, and GLM's MTP, which keeps its own drafter.
+pub(super) fn grouped_draft_stage() -> Option<(usize, crate::plan::StatedBlock)> {
+    crate::plan::description().stage_block()
+}
+
+/// Active stated-stack drafter: DFlash 2 (D2) when configured, else the stack's draft stage
+/// (doc 09 D1) or GLM's MTP layer (D1).
 pub(super) enum StatedDraftKind {
     Mtp(Box<MtpDraft>),
+    Stage(Box<StageDraft>),
     DFlash2(Box<DFlash2Draft>),
 }
 
@@ -1472,6 +1879,16 @@ impl StatedDraftState {
             let dflash = DFlash2Draft::open(device, arena, Path::new(&dir), max_rows)?;
             let block = dflash.block_size().clamp(1, super::rows::R_MAX - 1);
             (StatedDraftKind::DFlash2(Box::new(dflash)), block)
+        } else if let Some(stage) = grouped_draft_stage() {
+            let draft = StageDraft::open(device, arena, stage)?;
+            // The chain's depth: the profile's, else two (the crate's chain, one stage stepped
+            // twice over its own stream).
+            let block = sparkflash_model::active_profile()
+                .speculation
+                .depth
+                .unwrap_or(2)
+                .clamp(1, super::rows::R_MAX - 1);
+            (StatedDraftKind::Stage(Box::new(draft)), block)
         } else {
             let mtp = MtpDraft::open(device, arena)?;
             // MTP runs 1-step (or up to stated k <= 4) autoregressively; default block = 1.
@@ -1502,7 +1919,7 @@ impl StatedDraftState {
     pub(super) fn dflash_tap(&self) -> Option<(Kernel, Deviceptr, Vec<usize>, usize)> {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => Some(d.tap_info()),
-            StatedDraftKind::Mtp(_) => None,
+            StatedDraftKind::Mtp(_) | StatedDraftKind::Stage(_) => None,
         }
     }
 
@@ -1516,6 +1933,7 @@ impl StatedDraftState {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => d.seed(device, rows, p0, n),
             StatedDraftKind::Mtp(m) => m.seed(device, rows, p0, n),
+            StatedDraftKind::Stage(stage) => stage.seed(device, rows, p0, n),
         }
     }
 
@@ -1531,6 +1949,9 @@ impl StatedDraftState {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => d.draft_blocks(device, rows, transport, blocks, k),
             StatedDraftKind::Mtp(m) => m.draft_blocks(device, rows, tail, transport, blocks, k),
+            StatedDraftKind::Stage(stage) => {
+                stage.draft_blocks(device, rows, tail, transport, blocks, k)
+            }
         }
     }
 
@@ -1539,6 +1960,7 @@ impl StatedDraftState {
         match self.kind {
             StatedDraftKind::DFlash2(d) => d.release(cuda),
             StatedDraftKind::Mtp(m) => m.release(cuda),
+            StatedDraftKind::Stage(stage) => stage.release(cuda),
         }
     }
 }

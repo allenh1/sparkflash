@@ -2784,6 +2784,164 @@ impl LowRankMixer {
     }
 }
 
+/// A draft stage's entry weights: the zero-centred BF16 norm gains of the hidden row it reads
+/// (`[streams * hidden]`) and of the token's embedding (`[hidden]`), the two `[hidden, hidden]`
+/// projections that mix them in the arm's projection format, and the embedding table (BF16
+/// `[vocab, hidden]`).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEntryWeights<'a, L: ?Sized> {
+    /// The hidden row's norm gains.
+    pub hidden_norm: Deviceptr,
+    /// The embedding's norm gains.
+    pub embed_norm: Deviceptr,
+    /// The projection of the normed embedding.
+    pub embedding: &'a L,
+    /// The projection of the folded hidden row.
+    pub hidden: &'a L,
+    /// The embedding table.
+    pub table: Deviceptr,
+}
+
+/// A draft stage's entry rows, f32: the normed hidden rows (`[rows][streams * hidden]`), and the
+/// folded row, the embedding and the mix (`[rows][hidden]` each).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEntryRows {
+    /// The normed hidden rows.
+    pub normed: Deviceptr,
+    /// The folded rows.
+    pub folded: Deviceptr,
+    /// The token's embedding, normed in place and then the folded row's projection.
+    pub embed: Deviceptr,
+    /// The mix, before it is widened.
+    pub mixed: Deviceptr,
+}
+
+/// The entry of a draft stage over a widened residual: the hidden row the stage reads (a main
+/// row's streams, f32 `[streams][hidden]`) normed over its whole width under zero-centred gains
+/// and folded to one stream (`scale * sum_s normed_s`), the next token's embedding normed under
+/// its own zero-centred gains, the two projected and summed
+/// (`embedding(norm(embed)) + hidden(fold)`), and the sum widened back onto every stream as the
+/// stage's residual. The arithmetic is the hyper arm's own kernels: `token_rmsnorm`,
+/// `token_fold_streams`, `token_embed`, `token_add` and `token_widen_streams`, f32 throughout.
+/// An entry is replicated: every rank enters the same rows.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEntry {
+    geometry: LowRankGeometry,
+    fold_scale: f32,
+    kernels: [Bound; 5],
+}
+
+impl StreamEntry {
+    /// The entry's kernels: `token_rmsnorm`, `token_fold_streams`, `token_embed`, `token_add`
+    /// and `token_widen_streams`.
+    pub const TABLE: KernelTable<5> = KernelTable {
+        image: Image::Token,
+        symbols: [
+            ("token_rmsnorm", Precision::Bf16),
+            ("token_fold_streams", Precision::F32),
+            ("token_embed", Precision::Bf16),
+            ("token_add", Precision::F32),
+            ("token_widen_streams", Precision::F32),
+        ],
+    };
+
+    /// Opens the entry over a residual of `geometry` (its `norm_eps` the entry norms'), folding
+    /// by `fold_scale`.
+    ///
+    /// # Errors
+    /// A plain residual (a stage over one stream enters through its own projection, not a
+    /// fold), a non-finite or zero fold scale, each by name; or as [KernelTable::load].
+    pub fn open(cuda: &Cuda, geometry: LowRankGeometry, fold_scale: f32) -> Result<Self, String> {
+        if geometry.streams < 2 {
+            return Err(format!(
+                "a draft stage's stream entry folds a widened residual, and this one has {} stream",
+                geometry.streams
+            ));
+        }
+        if !fold_scale.is_finite() || fold_scale == 0.0 {
+            return Err(format!("the stream entry's fold scale {fold_scale}"));
+        }
+        Ok(Self {
+            geometry,
+            fold_scale,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// Enters the pass's rows: `hidden_rows` (f32 `[rows][streams * hidden]`) and the ids at
+    /// `tokens` (`[rows]` u32 on the device) into `out`, f32 `[rows][streams * hidden]`.
+    ///
+    /// # Errors
+    /// A projection the arm does not run, or the driver's refusal.
+    pub fn enter<C: DeviceCx>(
+        &self,
+        cx: &C,
+        weights: &StreamEntryWeights<'_, C::Linear>,
+        rows: StreamEntryRows,
+        (hidden_rows, tokens, out): (Deviceptr, Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
+        let LowRankGeometry {
+            streams,
+            hidden,
+            norm_eps,
+            ..
+        } = self.geometry;
+        let n = cx.rows();
+        let width = streams * hidden;
+        cx.call(
+            self.kernels[0],
+            calls::RmsNorm::new(
+                hidden_rows.0,
+                weights.hidden_norm.0,
+                rows.normed.0,
+                width,
+                norm_eps,
+            )
+            .zero_centred(true)
+            .call(n),
+        )?;
+        cx.launch(
+            self.kernels[1],
+            ((calls::flat_blocks(n * hidden), 1, 1), (BLOCK, 1, 1)),
+            &[
+                rows.normed.0,
+                rows.folded.0,
+                hidden as u64,
+                streams as u64,
+                n as u64,
+                u64::from(self.fold_scale.to_bits()),
+            ],
+        )?;
+        cx.call(
+            self.kernels[2],
+            calls::embed_rows(weights.table.0, rows.embed.0, tokens.0, (hidden, hidden), n),
+        )?;
+        cx.call(
+            self.kernels[0],
+            calls::RmsNorm::new(
+                rows.embed.0,
+                weights.embed_norm.0,
+                rows.embed.0,
+                hidden,
+                norm_eps,
+            )
+            .zero_centred(true)
+            .call(n),
+        )?;
+        cx.project(weights.embedding, rows.embed, rows.mixed, n)?;
+        cx.project(weights.hidden, rows.folded, rows.embed, n)?;
+        cx.call(
+            self.kernels[3],
+            calls::add(rows.mixed.0, rows.embed.0, n * hidden),
+        )?;
+        cx.launch(
+            self.kernels[4],
+            ((calls::flat_blocks(width), n as u32, 1), (BLOCK, 1, 1)),
+            &[rows.mixed.0, out.0, hidden as u64, streams as u64],
+        )
+    }
+}
+
 /// The refusal of a body whose passes have not moved in from its arm.
 fn not_moved(body: &str, from: &str) -> BackendError {
     BackendError::new(
@@ -4238,6 +4396,7 @@ mod tests {
         }
         LayerNorm::TABLE.check().expect("the keys' norm");
         LowRankMixer::TABLE.check().expect("the low-rank mix");
+        StreamEntry::TABLE.check().expect("the stream entry");
         for precision in [Precision::Bf16, Precision::Fp8E4M3] {
             AbsorbedMla::table(precision)
                 .check()

@@ -507,6 +507,10 @@ pub struct StatedWiring {
     /// first block (`embedding.norm = rms`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub embedding_norm: bool,
+    /// A draft stage's entry folds the streams of the row it reads by their sum
+    /// (`hyper_connection.draft_fold = sum`), not their mean.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub draft_sum_fold: bool,
 }
 
 fn is_false(value: &bool) -> bool {

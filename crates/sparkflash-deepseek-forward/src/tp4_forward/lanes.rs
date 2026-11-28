@@ -469,6 +469,36 @@ impl<'a> DeviceLayer<'a> {
                 *slot = Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
             }
         }
+        // A stated draft stage runs as a grouped-query block past the language blocks (doc 09
+        // D1): its cache is the copied block's, at the stage's own index.
+        if let Some((at, block)) = super::stated_draft::grouped_draft_stage() {
+            let shape = self.grouped_shape()?.ok_or_else(|| {
+                format!(
+                    "lanes: the draft stage copies a grouped-query block, and the stack has none"
+                )
+            })?;
+            let row_bytes = shape.kv_width() * 2;
+            let bytes = self.max_positions * row_bytes;
+            if grouped.len() <= at {
+                grouped.resize(at + 1, None);
+            }
+            grouped[at] = Some((
+                layout.part(bytes, row_bytes, 0),
+                layout.part(bytes, row_bytes, 0),
+            ));
+            if grouped_index.len() <= at {
+                grouped_index.resize(at + 1, None);
+            }
+            if matches!(block.mixer, crate::plan::StatedMixer::Gqa { indexed: true }) {
+                let geometry = super::rows::mean_pool_geometry()?.ok_or_else(|| {
+                    format!(
+                        "lanes: the draft stage {at} runs an indexer and the stack states no pool"
+                    )
+                })?;
+                let row_bytes = geometry.head_dim * 2;
+                grouped_index[at] = Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
+            }
+        }
         // A stated absorbed MLA block's latent cache (E4M3 codes + f32 block scales by default, or
         // f32 latent when attention.latent_cache = "f32"), plus the pooled indexer's caches on
         // layers that own an indexer. The raw indexer keys and gates are only read while pooling

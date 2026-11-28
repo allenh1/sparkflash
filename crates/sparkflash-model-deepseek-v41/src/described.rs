@@ -135,8 +135,9 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// A, C). The sigmoid router with a learned selection-only bias and the selected scores' shares
 /// (the value table's `score_func`, `norm_topk_prob` and `route_scale`, each checked against the
 /// fact), interleaved gate and up rows, the softcapped SwiGLU's sigmoid over the uncapped gate,
-/// and the embedding's RMSNorm (doc 09 M).
-pub const HOST_RUNS: [(&str, &str); 50] = [
+/// and the embedding's RMSNorm (doc 09 M). A draft stage's mean stream fold at its entry (doc 09
+/// D1): the host drafts nothing through a stage, and the device's stage drafter runs it.
+pub const HOST_RUNS: [(&str, &str); 51] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -169,6 +170,7 @@ pub const HOST_RUNS: [(&str, &str); 50] = [
     ("language.hyper_connection.collapse", "own_mix"),
     ("language.hyper_connection.inject", "two_sigmoid"),
     ("language.hyper_connection.head_fold", "mixer"),
+    ("language.hyper_connection.draft_fold", "mean"),
     ("language.rms_norm.weight", "zero_centred"),
     ("language.rms_norm.weight_multiply", "f32"),
     ("language.moe.router", "softmax"),
@@ -812,6 +814,15 @@ fn stated_wiring(
                 .to_owned(),
         );
     }
+    // A draft stage entering the low-rank residual folds the streams it reads by their mean or
+    // their sum (doc 09 D1).
+    let draft_sum_fold = choose("language.hyper_connection.draft_fold", "mean", "sum")?;
+    if draft_sum_fold && !low_rank {
+        return Err(
+            "the layout states a draft stage's stream fold on a stack with no low-rank residual"
+                .to_owned(),
+        );
+    }
     let zero_centred = choose("language.rms_norm.weight", "plain", "zero_centred")?;
     // A stack of plain residuals with zero-centred gains is the low-rank mixer's one-stream case
     // (doc 09 H2, Qwen3.6): the mixer's norm is the `1 + w` one. A plain stack with plain gains
@@ -962,6 +973,7 @@ fn stated_wiring(
         index_mean_pool,
         interleaved_gate_up,
         embedding_norm,
+        draft_sum_fold,
     })
 }
 

@@ -2095,9 +2095,13 @@ impl DeviceLayer<'_> {
             crate::plan::BlockSteps::Parts(parts) => {
                 self.run_block_parts(rows, layer, parts, p0, n)
             }
-            crate::plan::BlockSteps::Stated(block) => {
-                self.run_block_stated(rows, layer, *block, p0, n)
-            }
+            crate::plan::BlockSteps::Stated(block) => self.run_block_stated(
+                rows,
+                (layer, *block),
+                &self.step_segs(p0, n),
+                (rows.b.stream, false),
+                (p0, n),
+            ),
         }
     }
 
@@ -2241,23 +2245,22 @@ impl DeviceLayer<'_> {
         }))
     }
 
-    /// The pass's segments over rows p0..p0+n, each with its sequence's grouped-query key/value
-    /// cache for `layer` in its lane.
+    /// The pass's segments `segs`, each with its sequence's grouped-query key/value cache for
+    /// `layer` in its lane.
     ///
     /// # Errors
     /// No lanes are attached, or a lane holds no grouped-query cache for the layer.
     pub(super) fn grouped_segments(
         &self,
         layer: usize,
-        (p0, n): (usize, usize),
+        segs: &[super::lanes::Seg],
     ) -> Result<Vec<LaneSegment>, String> {
         let lanes = self.lanes.as_ref().ok_or_else(|| {
             format!(
                 "rows layer {layer}: a grouped-query block keeps its key/value cache in the lanes, and none are attached"
             )
         })?;
-        self.step_segs(p0, n)
-            .iter()
+        segs.iter()
             .map(|seg| {
                 let lane = if seg.lane == super::lanes::NO_LANE {
                     lanes.selected
@@ -2323,7 +2326,7 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: the grouped-query block has no dense format route (attach_dense_format)"
             )
         })?;
-        let segments = self.grouped_segments(layer, (p0, n))?;
+        let segments = self.grouped_segments(layer, &self.step_segs(p0, n))?;
         let bind = self
             .attention
             .ok_or_else(|| format!("rows layer {layer}: no attention bind"))?;
@@ -2432,18 +2435,19 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: the {name} block has no dense format route (attach_dense_format)"
             )
         })?;
-        let (recurrent, segments) = self.recurrent_segments(rows, layer, (p0, n), name)?;
+        let (recurrent, segments) =
+            self.recurrent_segments(rows, layer, &self.step_segs(p0, n), name)?;
         Ok((recurrent, route, segments))
     }
 
-    /// The recurrent rows of `rows` and the pass's segments for layer `layer`'s recurrent block
-    /// over rows p0..p0+n: each sequence's conv history and state in its lane, and its snapshot
-    /// slots on a verify pass.
+    /// The recurrent rows of `rows` and the pass's segments `segs` for layer `layer`'s recurrent
+    /// block: each sequence's conv history and state in its lane, and its snapshot slots on a
+    /// verify pass.
     pub(super) fn recurrent_segments<'r>(
         &self,
         rows: &'r RowsState,
         layer: usize,
-        (p0, n): (usize, usize),
+        segs: &[super::lanes::Seg],
         name: &str,
     ) -> Result<(&'r RecurrentRows, Vec<LaneSegment>), String> {
         let recurrent = rows
@@ -2465,8 +2469,7 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: a {name} block keeps its state in the lanes, and none are attached"
             )
         })?;
-        let segments = self
-            .step_segs(p0, n)
+        let segments = segs
             .iter()
             .map(|seg| {
                 let lane = if seg.lane == super::lanes::NO_LANE {
@@ -6213,6 +6216,45 @@ impl DeviceLayer<'_> {
         constraints: &[Option<&sparkflash_api::constrained::TokenConstraint>],
         scored: &[bool],
     ) -> Result<HeadScored, String> {
+        self.head_rows_from(
+            rows,
+            tail,
+            transport,
+            samplers,
+            (constraints, scored),
+            false,
+        )
+    }
+
+    /// The greedy head over rows a draft stage already folded into the BF16 rows the LM head
+    /// reads (`lm_normed`, its exit mixer's: doc 09 D1): (token, value) per row.
+    pub(super) fn head_rows_folded(
+        &self,
+        rows: &RowsState,
+        tail: &crate::tp4_tail::TailStage,
+        transport: &dyn sparkflash_comm::transport::Transport,
+        n: usize,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        let samplers: Vec<_> = (0..n)
+            .map(|row| (super::sample::Sampler::GREEDY, row))
+            .collect();
+        self.head_rows_from(rows, tail, transport, &samplers, (&[], &[]), true)
+            .map(|(picks, _)| picks)
+    }
+
+    /// [`Self::head_rows_scored`] over rows whose fold into `lm_normed` is done when `folded`.
+    fn head_rows_from(
+        &self,
+        rows: &RowsState,
+        tail: &crate::tp4_tail::TailStage,
+        transport: &dyn sparkflash_comm::transport::Transport,
+        samplers: &[(super::sample::Sampler, usize)],
+        (constraints, scored): (
+            &[Option<&sparkflash_api::constrained::TokenConstraint>],
+            &[bool],
+        ),
+        folded: bool,
+    ) -> Result<HeadScored, String> {
         let n = samplers.len();
         let Some(&(sampler, index0)) = samplers.first() else {
             return Ok((Vec::new(), Vec::new()));
@@ -6242,9 +6284,11 @@ impl DeviceLayer<'_> {
             || samplers.iter().all(|(other, _)| other.is_greedy());
         let b = rows.b;
         let dim = self.dim;
-        if rows.stated.is_some() {
+        if folded {
+            // The draft stage's exit folded the rows already.
+        } else if rows.stated.is_some() {
             // A stated stack folds its streams and norms them in its producer's types.
-            self.stated_head(rows, tail.norm_weight, tail.eps, n)?;
+            self.stated_head(rows, tail.norm_weight, tail.eps, n, None)?;
         } else {
             rows.hc_collapse(
                 self.cuda,

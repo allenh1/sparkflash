@@ -387,6 +387,12 @@ value = "two_sigmoid"
 [[stacks.language.parts.facts]]
 name = "head_fold"
 value = "mixer"
+# The MTP stage's entry folds the normed streams of the row it reads to one by their mean
+# before fc_hidden (the crate's fold, `speculation.mtp_fold_scale` unset; the N1 capture checks
+# it against the producer).
+[[stacks.language.parts.facts]]
+name = "draft_fold"
+value = "mean"
 [[stacks.language.parts.facts]]
 name = "coefficients"
 value = { key = "text_config.dtype" }
