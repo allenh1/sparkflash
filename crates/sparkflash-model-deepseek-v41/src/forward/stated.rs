@@ -254,3 +254,200 @@ pub(crate) fn head_fold(
     hold(config, out);
     Ok(())
 }
+
+/// One low-rank connection's weights, decoded to f32: its per-stream norm gains, its bottleneck
+/// (`down`, `up`) and, on a sublayer's connection, its per-stream injection rows.
+struct LowRank {
+    norm: Vec<f32>,
+    down: Vec<f32>,
+    up: Vec<f32>,
+    inject: Option<Vec<f32>>,
+}
+
+impl LowRank {
+    /// The connection `stem` (`layers.{layer}.hc_attn`, `layers.{layer}.hc_ffn` or `hc_head`).
+    fn decode(
+        source: &dyn WeightSource,
+        stem: &str,
+        inject: bool,
+        limit: usize,
+    ) -> Result<Self, EngineError> {
+        let read =
+            |tail: &str| linalg::decode_by_name(source, &format!("{stem}_{tail}.weight"), limit);
+        Ok(Self {
+            norm: read("norm")?,
+            down: read("down")?,
+            up: read("up")?,
+            inject: if inject { Some(read("inject")?) } else { None },
+        })
+    }
+
+    fn weights(&self) -> sparkflash_weights::lowrank_hyper::LowRankWeights<'_> {
+        sparkflash_weights::lowrank_hyper::LowRankWeights {
+            norm: &self.norm,
+            mix: Some((&self.down, &self.up)),
+            inject: self.inject.as_deref(),
+        }
+    }
+}
+
+/// The shapes a low-rank connection's tensors must have for `hc` streams of `dim`: the norm one
+/// gain a stream value, the bottleneck `[low, hc dim]` and `[hc dim, low]`, the injection one
+/// row a stream.
+fn low_rank_shape(
+    connection: &LowRank,
+    (hc, dim): (usize, usize),
+    stem: &str,
+) -> Result<(), EngineError> {
+    let width = hc * dim;
+    let low = connection.down.len() / width.max(1);
+    let fits = connection.norm.len() == width
+        && low > 0
+        && connection.down.len() == low * width
+        && connection.up.len() == width * low
+        && connection
+            .inject
+            .as_ref()
+            .is_none_or(|rows| rows.len() == hc * width);
+    if fits {
+        Ok(())
+    } else {
+        Err(EngineError::Shape {
+            what: format!("the low-rank connection {stem}"),
+            detail: format!(
+                "norm {}, down {}, up {}, inject {:?} values do not make {hc} streams of {dim}",
+                connection.norm.len(),
+                connection.down.len(),
+                connection.up.len(),
+                connection.inject.as_ref().map(Vec::len)
+            ),
+        })
+    }
+}
+
+/// A sublayer's entry through its low-rank connection `stem`: each position's `hc` streams of
+/// `streams` normed and mixed into the sublayer's input row of `input`, with the position's
+/// `hc` injection weights returned for [low_rank_leave] (the shared host body,
+/// [sparkflash_weights::lowrank_hyper::mix]).
+///
+/// # Errors
+/// The connection's tensors do not decode, or their shapes or the rows disagree.
+pub(crate) fn low_rank_enter(
+    config: &ModelConfig,
+    source: &dyn WeightSource,
+    stem: &str,
+    streams: &[f32],
+    input: &mut [f32],
+    limit: usize,
+) -> Result<Vec<f32>, EngineError> {
+    let (hc, dim) = (config.hc_mult, config.dim);
+    let connection = LowRank::decode(source, stem, true, limit)?;
+    low_rank_shape(&connection, (hc, dim), stem)?;
+    if streams.len() != input.len() * hc {
+        return Err(EngineError::Shape {
+            what: format!("the low-rank entry {stem}"),
+            detail: format!(
+                "{} stream values do not feed {} input values over {hc} streams",
+                streams.len(),
+                input.len()
+            ),
+        });
+    }
+    let weights = connection.weights();
+    let mut injection = Vec::with_capacity(input.len() / dim.max(1) * hc);
+    for (row, out) in streams
+        .chunks_exact(hc * dim)
+        .zip(input.chunks_exact_mut(dim))
+    {
+        let (mixed, weights) = sparkflash_weights::lowrank_hyper::mix(
+            &weights,
+            row,
+            (hc, dim),
+            config.norm_eps as f32,
+            true,
+        );
+        out.copy_from_slice(&mixed);
+        injection.extend_from_slice(&weights);
+    }
+    Ok(injection)
+}
+
+/// A sublayer's leave through its low-rank connection: the sublayer's output row added into each
+/// of the position's streams under that stream's injection weight
+/// ([sparkflash_weights::lowrank_hyper::inject]).
+///
+/// # Errors
+/// The rows, the output and the injection weights disagree.
+pub(crate) fn low_rank_leave(
+    config: &ModelConfig,
+    output: &[f32],
+    injection: &[f32],
+    streams: &mut [f32],
+) -> Result<(), EngineError> {
+    let (hc, dim) = (config.hc_mult, config.dim);
+    let positions = output.len() / dim.max(1);
+    if streams.len() != positions * hc * dim || injection.len() != positions * hc {
+        return Err(EngineError::Shape {
+            what: "the low-rank leave".to_owned(),
+            detail: format!(
+                "{} stream values, {} output values and {} injection weights over {hc} streams of {dim}",
+                streams.len(),
+                output.len(),
+                injection.len()
+            ),
+        });
+    }
+    for position in 0..positions {
+        let row = &mut streams[position * hc * dim..][..hc * dim];
+        let added = sparkflash_weights::lowrank_hyper::inject(
+            row,
+            &output[position * dim..][..dim],
+            &injection[position * hc..][..hc],
+            dim,
+        );
+        row.copy_from_slice(&added);
+    }
+    Ok(())
+}
+
+/// The head's fold through the stack's low-rank mixer (`hc_head`): each position's streams
+/// normed and mixed into one row, with no injection; the stack has no final norm after it.
+///
+/// # Errors
+/// The mixer's tensors do not decode, or their shapes or the rows disagree.
+pub(crate) fn low_rank_fold(
+    config: &ModelConfig,
+    source: &dyn WeightSource,
+    streams: &[f32],
+    out: &mut [f32],
+    limit: usize,
+) -> Result<(), EngineError> {
+    let (hc, dim) = (config.hc_mult, config.dim);
+    let connection = LowRank::decode(source, "hc_head", false, limit)?;
+    low_rank_shape(&connection, (hc, dim), "hc_head")?;
+    if streams.len() != out.len() * hc {
+        return Err(EngineError::Shape {
+            what: "the low-rank head fold".to_owned(),
+            detail: format!(
+                "{} stream values do not fold {hc} streams into {}",
+                streams.len(),
+                out.len()
+            ),
+        });
+    }
+    let weights = connection.weights();
+    for (row, folded) in streams
+        .chunks_exact(hc * dim)
+        .zip(out.chunks_exact_mut(dim))
+    {
+        let (mixed, _) = sparkflash_weights::lowrank_hyper::mix(
+            &weights,
+            row,
+            (hc, dim),
+            config.norm_eps as f32,
+            false,
+        );
+        folded.copy_from_slice(&mixed);
+    }
+    Ok(())
+}

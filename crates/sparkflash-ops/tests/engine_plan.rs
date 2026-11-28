@@ -1661,5 +1661,14 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
             gqa.rotary > 0 && gqa.rotary < gqa.head_dim,
             "{name}: a partial rotary"
         );
+        // Qwen3.8's low-rank gated residual collapses each sublayer with its own mix; the BF16
+        // checkpoint matches no layout and states no wiring.
+        let wiring = config.stated();
+        let stated = name != "Qwen BF16" && streams > 0;
+        assert_eq!(wiring.low_rank, stated, "{name}: the low-rank residual");
+        assert_eq!(wiring.own_mix, stated, "{name}: its own mix");
+        assert!(!wiring.bf16_stream && !wiring.mean_fold, "{name}");
     }
+    let glm = described::from_config(GLM).expect("GLM opens");
+    assert!(!glm.stated().low_rank, "GLM's residual is the manifold one");
 }

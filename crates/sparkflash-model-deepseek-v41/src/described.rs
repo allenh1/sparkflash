@@ -125,7 +125,9 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// scores and pool softmax. `draft.indexer_shared` is the draft's selection; the host drafts
 /// only through DSpark target layers, and a stack without them drafts nothing here. The
 /// grouped-query body's sigmoid output gate, per-head RMS q/k norm and f32 softmax (doc 09 Q1).
-pub const HOST_RUNS: [(&str, &str); 24] = [
+/// The low-rank gated residual at the shared host body's f32 (doc 09 H); its stream-typed
+/// coefficients are the one bit change's (N3) and stay refused until then.
+pub const HOST_RUNS: [(&str, &str); 29] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -153,6 +155,11 @@ pub const HOST_RUNS: [(&str, &str); 24] = [
     ("language.gqa_attention.gate_activation", "sigmoid"),
     ("language.gqa_attention.qk_norm", "rms"),
     ("language.gqa_attention.softmax", "f32"),
+    ("language.hyper_connection.form", "low_rank"),
+    ("language.hyper_connection.widen", "repeat"),
+    ("language.hyper_connection.collapse", "own_mix"),
+    ("language.hyper_connection.inject", "two_sigmoid"),
+    ("language.hyper_connection.head_fold", "mixer"),
 ];
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
@@ -549,13 +556,31 @@ fn stated_wiring(
         }
         (false, _) => (0, false),
     };
+    // The low-rank gated residual (doc 09 H): each sublayer reads the streams through its own
+    // connection, so it always collapses with its own mix.
+    let low_rank = match fact("language.hyper_connection.form") {
+        None => false,
+        Some("low_rank") => true,
+        Some(other) => {
+            return Err(format!(
+                "the layout states language.hyper_connection.form = {other}; the base knows low_rank"
+            ));
+        }
+    };
+    if low_rank && (bf16_stream || mean_fold) {
+        return Err(
+            "the layout states a low-rank hyper residual beside the manifold one's stream or fold"
+                .to_owned(),
+        );
+    }
     Ok(crate::config::StatedWiring {
-        own_mix,
+        own_mix: own_mix || low_rank,
         mean_fold,
         bf16_stream,
         activation_tile,
         index_pool,
         index_tail,
+        low_rank,
     })
 }
 

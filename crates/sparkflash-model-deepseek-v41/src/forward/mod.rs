@@ -1407,8 +1407,14 @@ impl InferenceEngine {
         // Collapse the copies with the LAST block's FFN coefficient, then the final norm and the LM
         // head (model.py:1268-1269).
         let mut collapsed = vec![0.0f32; seqlen * dim];
-        stated::head_fold(config, &pre_mix, &hidden, &mut collapsed)?;
-        let norm = linalg::decode_by_name(source, "norm.weight", self.limit)?;
+        // A low-rank residual folds through the stack's mixer and has no final norm.
+        let norm = if config.stated().low_rank {
+            stated::low_rank_fold(config, source, &hidden, &mut collapsed, self.limit)?;
+            None
+        } else {
+            stated::head_fold(config, &pre_mix, &hidden, &mut collapsed)?;
+            Some(linalg::decode_by_name(source, "norm.weight", self.limit)?)
+        };
         // The selected positions read the same collapse, final norm and head that produce the
         // tail below: the per-layer pass is shared and no prefix is re-forwarded.
         let selected_rows = match positions {
@@ -1420,8 +1426,10 @@ impl InferenceEngine {
                     debug_assert!(position < seqlen);
                     selected.extend_from_slice(&collapsed[position * dim..][..dim]);
                 }
-                for row in selected.chunks_mut(dim) {
-                    stated::rms_norm(config, row, &norm, config.norm_eps as f32)?;
+                if let Some(norm) = &norm {
+                    for row in selected.chunks_mut(dim) {
+                        stated::rms_norm(config, row, norm, config.norm_eps as f32)?;
+                    }
                 }
                 let selected_logits = self.head_logits(source, &selected, positions.len())?;
                 selected_logits
@@ -1431,7 +1439,9 @@ impl InferenceEngine {
             }
         };
         let mut tail = collapsed[(seqlen - 1) * dim..].to_vec();
-        stated::rms_norm(config, &mut tail, &norm, config.norm_eps as f32)?;
+        if let Some(norm) = &norm {
+            stated::rms_norm(config, &mut tail, norm, config.norm_eps as f32)?;
+        }
         let head_input = tail.clone();
         let logits = self.head_logits(source, &tail, 1)?;
 
@@ -1588,6 +1598,27 @@ impl InferenceEngine {
                 "attn_norm is part of the device MhcEntry capture; no separate host normalisation",
             );
             scratch.attn_in.copy_from_slice(&entry.pre_attention_hidden);
+            mixes
+        } else if config.stated().low_rank {
+            // The low-rank gated residual: the connection's own norm is the sublayer's, and
+            // its per-stream injection weights ride in the post mix to the leave.
+            let injection = stated::low_rank_enter(
+                config,
+                source,
+                &format!("{prefix}.hc_attn"),
+                hidden,
+                &mut scratch.attn_in,
+                self.limit,
+            )?;
+            record_stage(
+                &mut stages,
+                "mhc_entry",
+                u64_bytes(hidden.len()),
+                u64_bytes(scratch.attn_in.len() + injection.len()),
+                "the low-rank connection's norm, bottleneck mix and injection weights",
+            );
+            let mut mixes = scratch.attn_mixes.clone();
+            mixes.post = injection;
             mixes
         } else {
             let fn_w = linalg::decode_by_name(source, &format!("{prefix}.hc_attn_fn"), self.limit)?;
@@ -1926,6 +1957,16 @@ impl InferenceEngine {
                     }
                 },
             );
+        } else if config.stated().low_rank {
+            // The attention buffer is the wider of its two widths; its output is the first
+            // `positions * dim` values.
+            let rows = hidden.len() / config.hc_width() * config.dim;
+            stated::low_rank_leave(
+                config,
+                &scratch.attn_out[..rows],
+                &scratch.attn_mixes.post,
+                hidden,
+            )?;
         } else {
             scratch.residual.copy_from_slice(hidden);
             stated::hc_post(
@@ -1954,7 +1995,16 @@ impl InferenceEngine {
         }
 
         // The FFN sublayer (model.py:982-994), whose input mix is the attention sublayer's.
-        if post.is_none() {
+        if post.is_none() && config.stated().low_rank {
+            scratch.ffn_mixes.post = stated::low_rank_enter(
+                config,
+                source,
+                &format!("{prefix}.hc_ffn"),
+                hidden,
+                &mut scratch.ffn_in,
+                self.limit,
+            )?;
+        } else if post.is_none() {
             let fn_w = linalg::decode_by_name(source, &format!("{prefix}.hc_ffn_fn"), self.limit)?;
             let scale =
                 linalg::decode_by_name(source, &format!("{prefix}.hc_ffn_scale"), self.limit)?;
@@ -2214,6 +2264,17 @@ impl InferenceEngine {
                 0,
                 "deferred into the next device MhcEntry step-1 (B/C/Y from this layer's device post); the host does not execute the FFN epilogue add here",
             );
+        } else if config.stated().low_rank {
+            let rows = hidden.len() / config.hc_width() * config.dim;
+            stated::low_rank_leave(
+                config,
+                &scratch.ffn_out[..rows],
+                &scratch.ffn_mixes.post,
+                hidden,
+            )?;
+            if let Some(row) = boundary {
+                row.push_stream(config, boundary::RESIDUAL_OUT, hidden.to_vec())?;
+            }
         } else {
             scratch.residual.copy_from_slice(hidden);
             stated::hc_post(

@@ -330,6 +330,17 @@ pub struct StatedWiring {
     /// The selection appends the incomplete pool's visible positions
     /// (`index_kpool_always_select_tail`).
     pub index_tail: bool,
+    /// The widened residual is the low-rank gated one (`hyper_connection.form = low_rank`):
+    /// each sublayer reads the streams through its connection's bottleneck mix and adds its
+    /// output back to each stream under that stream's injection weight, and the head folds the
+    /// streams through the stack's mixer with no injection and no final norm
+    /// ([sparkflash_weights::lowrank_hyper]). Every sublayer collapses with its own mix.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub low_rank: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl StatedWiring {
