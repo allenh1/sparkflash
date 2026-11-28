@@ -1197,6 +1197,13 @@ impl DeviceLayer<'_> {
                 }
             };
             let mixer = match block.mixer {
+                StatedMixer::Relative { windowed } => {
+                    return Err(format!(
+                        "stated layer {layer}: the device walk has no relative-attention arm yet \
+                         ({} layer, doc 09 A); the host reference runs it",
+                        if windowed { "windowed" } else { "full" }
+                    ));
+                }
                 StatedMixer::Kda => {
                     let geometry = kda.ok_or_else(|| {
                         format!("stated layer {layer}: a KDA block in a stack with no KDA geometry")
