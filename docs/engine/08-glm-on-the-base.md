@@ -1354,7 +1354,7 @@ capture has not yet been run with it, so A.3 remains owed.
   and the merger — without a launch error. Ten `opt_vision` symbols were exported by
   `glm_vision_sm121.cubin` (298,760 bytes), including the merge body whose guard had been spelled
   wrong. The same run's coverage sweep reached **100.00% of routed slots over 560 inputs** (see
-  [v4-coverage.md](../numerics/v4-coverage.md)).
+  [v4-coverage.md](../numerics/glm53/v4-coverage.md)).
 
   Three defects fell to this campaign and only the device found them: the tower loaded the released
   tower's cubin (`cuModuleGetFunction ... 500`), `GlmTower` dropped its modules at load (which would

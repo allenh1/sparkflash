@@ -16,13 +16,10 @@ limitations under the License.
 
 # GLM-5.3-Flash, version 4: the coverage dump
 
-**This is version 4's coverage member, not the version itself.** Version 3 is the registered
-state (`v3-gemv.md`, on the reference version 1 declared). Version 4 is the move onto the base
-engine: its report owes the one declared bit change (the moved sums and the producer's types), a
-monitor pair and this coverage dump. The bit change is described in
-[08-glm-on-the-base.md](../../engine/08-glm-on-the-base.md); the monitor pair is open, because the
-base's routed body fuses a layer's experts into one pass and has no per-slot row for the monitor
-format to compare. What is here is the coverage evidence, captured on the base at four ranks.
+**This is version 4's coverage member, not the version itself.** Version 4 is registered
+(2026-11-28, D126); its report is [v4-producer-types.md](v4-producer-types.md), which records the
+declared bit change (the moved sums and the producer's types), the drift bar it misses and why
+no version-3-to-version-4 monitor pair is committed. What is here is the coverage evidence, captured on the base at four ranks.
 
 ## What was measured
 
