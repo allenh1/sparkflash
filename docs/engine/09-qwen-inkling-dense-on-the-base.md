@@ -517,6 +517,26 @@ quantizer and the layout's stated facts.
   quantised expert input and a SwiGLU clamp; the noaux route refuses a gated shared expert. The
   softmax route is held at the crate's arithmetic by the stage seam; no numerics probe is
   registered for it until N2 registers Qwen's configurations.
+* **Status (2026-11-28, M4 on the device).** The softmax route carries its experts' form
+  (`ExpertForm`): NVFP4 with the folded globals (M3), or E4M3 with the BF16 128 x 128
+  inverse-scale grid, which is every expert of the FP8 release and the MTP stage of the NVFP4 one.
+  The FP8 table is the crate's (six pointers an expert, codes then the scale grid, no globals), and
+  the walk opens the token passes of each form its layers store once, on the shared
+  `TokenExperts` role (`token_expert_{gate_up,down}_fp8`, the crate's own bodies), so the
+  arithmetic is the crate's. A 128-tile FP8 share past one rank is its run of whole tiles, which
+  the plan states (`split_tiles`), and the launch now reads that width rather than the even one;
+  GLM's experts are sixteen tiles, whole at every world, so its width does not move. The dense
+  FP8 projections already run on the tiled path (GLM's). The load and the run wait for an FP8
+  release on the cluster; the MTP stage (D1) is the first FP8 expert the cluster can run.
+* **D1's shape (decided overnight).** D129 is read as GLM runs it: every rank runs the stage, and
+  its tensors split as a language layer's do (GLM's MTP heads and experts are split and reduced;
+  doc 08 D1). So the MTP experts take the FP8 run split (`tile_rows`/`tiles`, 128), not `whole`
+  as W1 stated, and the stage runs on the stated block body as one more stated layer with its own
+  lane regions, between an entry (fold the streams, the two pre-norms, `fc_hidden` plus
+  `fc_embedding`, widen) and an exit (its own head mixer, the shared head). The architecture's
+  `replicated = false` for Qwen (the crate drafts with DFlash 2 at TP>1 and refuses MTP on a
+  sharded rank) is a crate behaviour read from a config marker; the base route states the stage
+  on every rank, and the crate keeps its refusal until S1.
 
 ### D. Drafting
 
