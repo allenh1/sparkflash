@@ -848,6 +848,22 @@ pub fn routed_forward_sharded(
     routed_forward_impl(cfg, prefix, x, src, limit, scratch, out, Some(local_inter))
 }
 
+/// The router's selection bias: the stored `ffn.gate.bias`, or zeros where the architecture
+/// states none ([crate::config::StatedWiring::unbiased_router]), so the noaux selection is the
+/// plain top-k of the scores and no tensor the checkpoint lacks is read.
+fn selection_bias(
+    cfg: &ModelConfig,
+    src: &dyn WeightSource,
+    name: &str,
+    n_routed: usize,
+    limit: usize,
+) -> Result<Vec<f32>, EngineError> {
+    if cfg.stated().unbiased_router {
+        return Ok(vec![0.0; n_routed]);
+    }
+    linalg::decode_by_name(src, name, limit)
+}
+
 #[allow(clippy::too_many_arguments)] // the routed body's inputs plus the local width; bundling them would hide which one is the shard
 fn routed_forward_impl(
     cfg: &ModelConfig,
@@ -910,7 +926,7 @@ fn routed_forward_impl(
     let gate = WeightView::read_plain(src, &scratch.name, n_routed, dim, limit)?;
     scratch.name.clear();
     write!(scratch.name, "{prefix}.ffn.gate.bias").expect("a String cannot fail to be written to");
-    let bias = linalg::decode_by_name(src, &scratch.name, limit)?;
+    let bias = selection_bias(cfg, src, &scratch.name, n_routed, limit)?;
     if bias.len() != n_routed {
         return Err(shape_error(
             &scratch.name,
@@ -1057,7 +1073,35 @@ pub fn moe_forward(
         return stated_ffn_forward(cfg, prefix, x, src, limit, scratch, out, ExpertBody::Shared);
     }
     routed_forward(cfg, prefix, x, src, limit, scratch, out)?;
-    add_shared_expert(cfg, prefix, x, src, limit, scratch, out)
+    if !cfg.stated().shared_gate {
+        return add_shared_expert(cfg, prefix, x, src, limit, scratch, out);
+    }
+    // A gated shared expert: its output scaled per token by sigmoid(gate . x), the dot summed
+    // in column order from zero, then added to the routed sum (Qwen's `moe_forward`).
+    let dim = cfg.dim;
+    let mut shared = vec![0.0f32; out.len()];
+    add_shared_expert(cfg, prefix, x, src, limit, scratch, &mut shared)?;
+    let name = format!("{prefix}.ffn.shared_gate.weight");
+    let gate = linalg::decode_by_name(src, &name, limit)?;
+    if gate.len() != dim {
+        return Err(shape_error(
+            &name,
+            format!("a [1, {dim}] gate row, got {} values", gate.len()),
+        ));
+    }
+    for ((row, input), expert) in out
+        .chunks_exact_mut(dim)
+        .zip(x.chunks_exact(dim))
+        .zip(shared.chunks_exact(dim))
+    {
+        let scale = sparkflash_weights::lowrank_hyper::sigmoid(
+            sparkflash_weights::lowrank_hyper::matvec(&gate, input)[0],
+        );
+        for (value, add) in row.iter_mut().zip(expert) {
+            *value += scale * add;
+        }
+    }
+    Ok(())
 }
 
 /// A dense-FFN block ([ModelConfig::dense_ffn_layers]): `out = w2(silu(w1 x) * w3 x)` per
@@ -1239,7 +1283,7 @@ fn stated_ffn_forward(
     let gate = WeightView::read_plain(src, &scratch.name, n_routed, dim, limit)?;
     scratch.name.clear();
     write!(scratch.name, "{prefix}.ffn.gate.bias").expect("a String cannot fail to be written to");
-    let bias = linalg::decode_by_name(src, &scratch.name, limit)?;
+    let bias = selection_bias(cfg, src, &scratch.name, n_routed, limit)?;
     if bias.len() != n_routed || scratch.scores.len() < n_routed {
         return Err(shape_error(
             &scratch.name,

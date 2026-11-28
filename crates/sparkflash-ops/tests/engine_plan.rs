@@ -1673,8 +1673,18 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
             name != "Qwen BF16",
             "{name}: the stated zero-centred gains"
         );
+        // Every Qwen router is a plain softmax top-k over no selection bias (the architecture's),
+        // and the stated layouts gate the shared expert by a sigmoid.
+        assert!(wiring.unbiased_router, "{name}: no selection bias");
+        assert_eq!(
+            wiring.shared_gate,
+            name != "Qwen BF16",
+            "{name}: the stated shared-expert gate"
+        );
     }
     let glm = described::from_config(GLM).expect("GLM opens");
+    assert!(!glm.stated().unbiased_router, "GLM routes with its noaux bias");
+    assert!(!glm.stated().shared_gate, "GLM's shared expert is ungated");
     assert!(!glm.stated().low_rank, "GLM's residual is the manifold one");
     assert!(!glm.stated().zero_centred, "GLM's gains are plain");
 }

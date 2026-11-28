@@ -341,6 +341,15 @@ pub struct StatedWiring {
     /// norm multiplies by `1 + w`, widened to f32 (`rms_norm.weight_multiply = f32`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub zero_centred: bool,
+    /// The shared expert's output is scaled per token by `sigmoid(shared_gate . x)` before the
+    /// sum (`moe.shared_gate = sigmoid`), the gate one `[1, dim]` row (`ffn.shared_gate`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared_gate: bool,
+    /// The router selects on its scores alone: the architecture states no selection bias, so
+    /// the checkpoint holds no `ffn.gate.bias` and the noaux selection runs over a zero bias,
+    /// which is the plain top-k of the scores.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unbiased_router: bool,
 }
 
 fn is_false(value: &bool) -> bool {

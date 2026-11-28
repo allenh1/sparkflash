@@ -703,11 +703,15 @@ impl TensorPlan {
             DType::BF16,
             vec![n_routed, dim],
         );
-        self.plain(
-            &format!("{prefix}.ffn.gate.bias"),
-            DType::F32,
-            vec![n_routed],
-        );
+        // The selection bias exists where the architecture routes with one (noaux_tc); a router
+        // that selects on its scores alone has none in the checkpoint.
+        if !config.stated().unbiased_router {
+            self.plain(
+                &format!("{prefix}.ffn.gate.bias"),
+                DType::F32,
+                vec![n_routed],
+            );
+        }
         // The image-span routing bias exists only where there is a vision tower: model.py:807 creates
         // it inside the `vision_enabled` branch. A config without vision has no such tensor in the
         // checkpoint, so planning one unconditionally would make the plan demand a tensor that cannot
@@ -726,6 +730,14 @@ impl TensorPlan {
         self.dense(&format!("{prefix}.ffn.shared_experts.w1"), inter, dim);
         self.dense(&format!("{prefix}.ffn.shared_experts.w2"), dim, inter);
         self.dense(&format!("{prefix}.ffn.shared_experts.w3"), inter, dim);
+        // A gated shared expert's gate is one unquantised row (`moe.shared_gate = sigmoid`).
+        if config.stated().shared_gate {
+            self.plain(
+                &format!("{prefix}.ffn.shared_gate.weight"),
+                DType::BF16,
+                vec![1, dim],
+            );
+        }
 
         for expert in 0..n_routed {
             self.expert(

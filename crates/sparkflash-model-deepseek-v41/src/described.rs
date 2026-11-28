@@ -127,8 +127,9 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// grouped-query body's sigmoid output gate, per-head RMS q/k norm and f32 softmax (doc 09 Q1).
 /// The low-rank gated residual at the shared host body's f32 (doc 09 H); its stream-typed
 /// coefficients are the one bit change's (N3) and stay refused until then. A zero-centred norm
-/// gain, multiplied in f32 on an f32 stream.
-pub const HOST_RUNS: [(&str, &str); 31] = [
+/// gain, multiplied in f32 on an f32 stream. The f32 softmax router (the value table's
+/// `score_func`) and the shared expert's sigmoid gate on an f32 stream (doc 09 M1-M2).
+pub const HOST_RUNS: [(&str, &str); 34] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -163,6 +164,9 @@ pub const HOST_RUNS: [(&str, &str); 31] = [
     ("language.hyper_connection.head_fold", "mixer"),
     ("language.rms_norm.weight", "zero_centred"),
     ("language.rms_norm.weight_multiply", "f32"),
+    ("language.moe.router", "softmax"),
+    ("language.moe.router_softmax", "f32"),
+    ("language.moe.shared_gate", "sigmoid"),
 ];
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
@@ -587,6 +591,44 @@ fn stated_wiring(
             ));
         }
     }
+    let shared_gate = match fact("language.moe.shared_gate") {
+        None => false,
+        Some("sigmoid") => true,
+        Some(other) => {
+            return Err(format!(
+                "the layout states language.moe.shared_gate = {other}; the base gates the shared expert by a sigmoid"
+            ));
+        }
+    };
+    if shared_gate && bf16_stream {
+        return Err(
+            "the layout states a gated shared expert on a BF16 stream, whose gate types the base has not built"
+                .to_owned(),
+        );
+    }
+    // The selection bias is the architecture's (noaux_tc routing states one, a plain top-k
+    // none); a stack that biases some routers and not others is one the base has not built.
+    let biases: Vec<bool> = architecture
+        .layers
+        .iter()
+        .filter_map(|layer| match &layer.ffn {
+            sparkflash_model::architecture::Ffn::Moe(moe) => Some(moe.selection_bias),
+            _ => None,
+        })
+        .collect();
+    if biases.iter().any(|biased| *biased) && biases.iter().any(|biased| !biased) {
+        return Err(
+            "the architecture biases some routers' selection and not others; the base routes a stack one way"
+                .to_owned(),
+        );
+    }
+    let unbiased_router = biases.first() == Some(&false);
+    if unbiased_router && bf16_stream {
+        return Err(
+            "the architecture states an unbiased router on a BF16 stream, whose selection the device walk has not built"
+                .to_owned(),
+        );
+    }
     Ok(crate::config::StatedWiring {
         own_mix: own_mix || low_rank,
         mean_fold,
@@ -596,6 +638,8 @@ fn stated_wiring(
         index_tail,
         low_rank,
         zero_centred,
+        shared_gate,
+        unbiased_router,
     })
 }
 
