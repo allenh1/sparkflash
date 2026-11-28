@@ -604,3 +604,164 @@ pub fn cache_bf16(values: &[f32]) -> Vec<f32> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod twin_tests {
+    use super::{AttentionParams, attention, short_conv_decode, short_conv_dynamic_decode};
+
+    /// The base's host walk runs the shared short convolutions over rows (doc 09 C); this
+    /// oracle's decode steps, one token at a time from a zero history, are the twins they are
+    /// held to bit for bit at f32, for both forms and a chunk taken after a carried history.
+    #[test]
+    fn the_short_convolutions_are_the_shared_host_bodies() {
+        let values = |count: usize, seed: usize| -> Vec<f32> {
+            (0..count)
+                .map(|index| ((index * 7919 + seed * 104_729) % 4093) as f32 / 1024.0 - 2.0)
+                .collect()
+        };
+        let bits = |rows: &[Vec<f32>]| {
+            rows.iter()
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let (width, kernel, head_dim, positions) = (32usize, 4usize, 8usize, 9usize);
+        let heads = width / head_dim;
+        let rows: Vec<Vec<f32>> = (0..positions).map(|row| values(width, row)).collect();
+        let taps = values(width * kernel, 50);
+        let static_taps = values(kernel * width, 51);
+        let dynamic: Vec<Vec<f32>> = (0..positions)
+            .map(|row| values(heads * kernel, 60 + row))
+            .collect();
+        let mut state = vec![0.0f32; width * (kernel - 1)];
+        let mut dynamic_state = vec![0.0f32; width * (kernel - 1)];
+        let mut twin = Vec::new();
+        let mut twin_dynamic = Vec::new();
+        for (row, taps_row) in rows.iter().zip(&dynamic) {
+            twin.push(short_conv_decode(row, &taps, &mut state, width, kernel));
+            twin_dynamic.push(short_conv_dynamic_decode(
+                row,
+                &static_taps,
+                taps_row,
+                &mut dynamic_state,
+                width,
+                kernel,
+                head_dim,
+            ));
+        }
+        for split in [0usize, 1, 4] {
+            let history = rows[..split].to_vec();
+            let shared = sparkflash_weights::short_conv::static_conv(
+                &rows[split..],
+                &history,
+                &taps,
+                width,
+                kernel,
+            );
+            assert_eq!(bits(&shared), bits(&twin[split..]), "static, split {split}");
+            let shared = sparkflash_weights::short_conv::dynamic_conv(
+                &rows[split..],
+                &history,
+                &static_taps,
+                &dynamic[split..],
+                width,
+                kernel,
+                head_dim,
+            );
+            assert_eq!(
+                bits(&shared),
+                bits(&twin_dynamic[split..]),
+                "dynamic, split {split}"
+            );
+        }
+    }
+
+    /// The base's host walk runs the shared relative attention (doc 09 A); this oracle is the
+    /// twin it is held to, bit for bit at f32: caches from one to nine positions, a bank shorter
+    /// and longer than the cache, clips on and off, the log-scaling factor, value norms on and
+    /// off, and with and without a key gain.
+    #[test]
+    fn the_relative_attention_is_the_shared_host_body() {
+        let values = |count: usize, seed: usize| -> Vec<f32> {
+            (0..count)
+                .map(|index| ((index * 7919 + seed * 104_729) % 4093) as f32 / 1024.0 - 2.0)
+                .collect()
+        };
+        let (heads, kv_heads, head_dim, d_rel) = (8usize, 2usize, 16usize, 8usize);
+        let bits = |rows: &[f32]| rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for positions in 1..=9usize {
+            let keys: Vec<Vec<f32>> = (0..positions)
+                .map(|row| values(kv_heads * head_dim, 10 + row))
+                .collect();
+            let cached: Vec<Vec<f32>> = (0..positions)
+                .map(|row| values(kv_heads * head_dim, 40 + row))
+                .collect();
+            for rel_extent in [3usize, 12] {
+                for (qk_clip, rel_clip, tau) in [(0.0f32, 0.0f32, 1.0f32), (2.5, 1.5, 1.3)] {
+                    for value_norm in [false, true] {
+                        for key_gain in [false, true] {
+                            let params = AttentionParams {
+                                heads,
+                                kv_heads,
+                                head_dim,
+                                d_rel,
+                                rel_extent,
+                                qk_clip,
+                                rel_clip,
+                                tau,
+                                value_norm,
+                                eps: 1e-6,
+                            };
+                            let shared_params =
+                                sparkflash_weights::relative_attention::AttentionParams {
+                                    heads,
+                                    kv_heads,
+                                    head_dim,
+                                    d_rel,
+                                    rel_extent,
+                                    qk_clip,
+                                    rel_clip,
+                                    tau,
+                                    value_norm,
+                                    eps: 1e-6,
+                                };
+                            let q = values(heads * head_dim, 1 + positions);
+                            let gate = values(heads * head_dim, 2);
+                            let rel = values(heads * d_rel, 3);
+                            let bank = values(d_rel * rel_extent, 4);
+                            let sink = values(heads, 5);
+                            let q_scale = values(heads * head_dim, 6);
+                            let k_scale = values(kv_heads * head_dim, 7);
+                            let rel_scale = values(heads * d_rel, 8);
+                            let k_scale = key_gain.then_some(k_scale.as_slice());
+                            let twin = attention(
+                                &q, &gate, &keys, &cached, &rel, &bank, &sink, &q_scale, k_scale,
+                                &rel_scale, &params,
+                            )
+                            .expect("the crate's attention");
+                            let shared = sparkflash_weights::relative_attention::attention(
+                                &q,
+                                &gate,
+                                &keys,
+                                &cached,
+                                &rel,
+                                &bank,
+                                &sink,
+                                &q_scale,
+                                k_scale,
+                                &rel_scale,
+                                &shared_params,
+                            )
+                            .expect("the shared attention");
+                            assert_eq!(
+                                bits(&twin),
+                                bits(&shared),
+                                "{positions} positions, extent {rel_extent}, clip {qk_clip}, norm {value_norm}, gain {key_gain}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

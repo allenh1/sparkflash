@@ -501,6 +501,16 @@ world 4 only.
 * **C. Short convolutions.** Static and dynamic as one depthwise-causal template with the epilogue
   and tap source as arguments; histories in the recurrent region with the rewind point at prompt
   ends. GDN's and KDA's bit records unchanged.
+* **Status (2026-11-28, A1 and C1, the shared host bodies).** The relative attention's host
+  arithmetic is one body, `sparkflash_weights::relative_attention::attention` (the clips, tau, the
+  relative bank, the sink, the value norm and the gate), moved from the crate's reference as it
+  stood. The short convolutions are `sparkflash_weights::short_conv`: the static one runs on the
+  linear-attention causal convolution, which grows an epilogue argument (`causal_conv_with`; the
+  GDN and KDA calls pass their own epilogue and keep their bits), and the dynamic one sums in the
+  crate's decode order (the past lags newest first, then the current row), so the prompt and the
+  decode share one order. The crate keeps its own bodies as the frozen twin, and twin tests in
+  its reference hold them bit-equal over positions, extents, clips, splits and both value-norm
+  settings, as R1 does for the residual.
 * **M. MoE, head and the sum.** The router on the shared `Router` (folded into an existing rule only
   if bit-equal); routed experts on the base's format axis with the softcapped SwiGLU as the
   activation argument, w13 de-interleaved in the converter, activations per D127; `embed_norm`, the
