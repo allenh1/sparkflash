@@ -585,6 +585,27 @@ quantizer and the layout's stated facts.
 * **D2.** DFlash 2 through `SPARKFLASH_DRAFTER` with its target taps, at worlds 1/2/4.
 * Done when drafted equals plain, the drafter is lossless, and acceptance matches the crate within
   noise (TP 1: MTP 28.3, DFlash 2 46.0 tok/s).
+* **Status (2026-11-28, D1 built, `02da9c55`; not yet run on the device).** The stage is a copy
+  of the language stack's sparse grouped-query block at its own index past the language blocks
+  (`StageDraft` on `StatedDraftState`, chosen when no DFlash 2 directory is set). Its entry is one
+  ops body, `StreamEntry` (the main row's streams normed over the whole width under the
+  zero-centred `hnorm`, folded, the token's embedding normed under `enorm`, `e_proj + h_proj`,
+  widened), replicated on every rank; the block runs split as a layer through the walk's own
+  `run_block_stated`, which now takes the pass's segments and the stream it runs on; the exit
+  folds through the stage's own `hc_head` into the greedy LM head. Decisions taken overnight:
+  1. The fold is a layout fact, `draft_fold = "mean"` (the crate's default `1 / hc`; `"sum"` is
+     the opt-out, and `speculation.mtp_fold_scale` still overrides). It is unverified against the
+     producer: N1's capture checks it.
+  2. A verify seeds the stage over the pass's rows, where the crate seeded only prompt chunks. The
+     positions a chain drafted then hold the model's rows rather than the stage's own guesses
+     (the crate leaves the second draft's position uncached), which can only change acceptance,
+     never the output; the acceptance row against the crate decides whether it stays.
+  3. A segment whose previous row the lane's ring no longer holds (a reused or rewound prefix)
+     enters on a zero row, as position 0 does.
+  4. The chain's depth is `speculation.depth`, else two (the crate's chain). Drafts carry no
+     confidence (1.0): the chain is greedy, as the crate's.
+  Left for D1: the device gate (drafted equals plain, lossless, acceptance against the crate),
+  which needs S1's base route for Qwen.
 
 ### N. Numerics
 
