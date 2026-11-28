@@ -12243,6 +12243,14 @@ impl<'a> DeviceLayer<'a> {
         // variable at all, and a typo would leave a run measuring the arm it meant to replace.
         #[cfg(all(feature = "cuda", feature = "rdma"))]
         crate::rdma_exchange::validate()?;
+        // A stated stack runs the stated bodies in every block, and none of the release walk's
+        // optional images: asking for one is refused by name here, not accepted and ignored.
+        if crate::plan::stated_stack() {
+            let profile = sparkflash_model::active_profile();
+            let model = profile.model.as_deref().unwrap_or("this stated stack");
+            sparkflash_model::profile::refuse_stated_unreached_images(model, &profile)
+                .map_err(|error| format!("layer device: {error}"))?;
+        }
         // A single-rank device run opens no communicator: its collectives are the identity, so
         // the layer opens like any other world.
         let dim = crate::plan::hidden();

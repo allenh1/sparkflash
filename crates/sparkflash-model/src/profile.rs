@@ -1182,6 +1182,66 @@ pub fn refuse_tensor_core_decode(
     ))
 }
 
+/// The optional images a stated walk never launches: each one's switch, its image, and its field.
+///
+/// A stated stack's description states its producer's wiring, so every block runs the stated
+/// bodies. It decodes, verifies, prefills and drafts on the shared `sparkflash_ops` bodies, and
+/// none of these images is launched there; each serves the release's own walk. The one-shot
+/// collective (`diagnostics.oneshot`) and its two-shot split are reached through the stated
+/// reduce, so they are not listed.
+pub const STATED_UNREACHED_IMAGES: &[(&str, &str, fn(&ModelProfile) -> Option<bool>)] = &[
+    ("SPARKFLASH_OPT_MOE", "the opt MoE image", |p| {
+        p.diagnostics.opt_moe
+    }),
+    ("SPARKFLASH_OPT_GEMV", "the opt GEMV image", |p| {
+        p.diagnostics.opt_gemv
+    }),
+    ("SPARKFLASH_OPT_MISC", "the opt misc image", |p| {
+        p.diagnostics.opt_misc
+    }),
+    ("SPARKFLASH_OPT_HEAD", "the opt head image", |p| {
+        p.diagnostics.opt_head
+    }),
+    ("SPARKFLASH_OPT_ROUTER", "the opt router image", |p| {
+        p.diagnostics.opt_router
+    }),
+    ("SPARKFLASH_OPT_SEAMS", "the opt seam image", |p| {
+        p.diagnostics.opt_seams
+    }),
+    ("SPARKFLASH_OPT_ATTN", "the opt attention image", |p| {
+        p.diagnostics.opt_attn
+    }),
+    ("SPARKFLASH_OPT_SELECT", "the opt select image", |p| {
+        p.diagnostics.opt_select
+    }),
+];
+
+/// The one refusal for a stated stack asked to run an image its walk never launches.
+///
+/// Asking for one of [STATED_UNREACHED_IMAGES] (`= 1`) on a stated stack would be accepted and
+/// ignored, so it is refused by name. Turning one off (`= 0`) asks for what the stated walk
+/// already does, and is accepted, as `SPARKFLASH_DECODE_MMA=off` is on a row-GEMV arm.
+///
+/// # Errors
+/// One of those fields is `Some(true)`.
+pub fn refuse_stated_unreached_images(model: &str, profile: &ModelProfile) -> Result<(), String> {
+    let asked: Vec<(&str, &str)> = STATED_UNREACHED_IMAGES
+        .iter()
+        .filter(|(_, _, field)| field(profile) == Some(true))
+        .map(|(name, image, _)| (*name, *image))
+        .collect();
+    let Some(&(name, image)) = asked.first() else {
+        return Ok(());
+    };
+    let names: Vec<&str> = asked.iter().map(|(name, _)| *name).collect();
+    Err(format!(
+        "{name}=1 asks for {image}, which {model} never runs: its description states its \
+         producer's wiring, so every block runs the stated bodies (asked for: {}). Unset each, or \
+         set it to 0, to run what the stated walk runs",
+        names.join(", ")
+    ))
+}
+
 /// The fields whose override value names one of a closed set of variants.
 #[cfg(test)]
 const ENUM_FIELDS: &[&str] = &[
@@ -1564,6 +1624,58 @@ probe = "hash"
         let summary = profile.boot_summary();
         assert!(summary.contains("prefill.chunk = 4096"), "{summary}");
         assert!(summary.contains("diagnostics.probe = Hash"), "{summary}");
+    }
+
+    #[test]
+    fn a_stated_stack_refuses_the_images_it_never_runs_by_name() {
+        let with = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            let mut profile = ModelProfile::from_toml(PROFILE).expect("the profile parses");
+            profile
+                .apply_env(|name| {
+                    pairs
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.clone())
+                })
+                .expect("the overrides apply");
+            profile
+        };
+        // Unset, and every image turned off, run what the stated walk runs.
+        refuse_stated_unreached_images("m", &with(&[])).expect("nothing asked for");
+        let off: Vec<(&str, &str)> = STATED_UNREACHED_IMAGES
+            .iter()
+            .map(|(name, _, _)| (*name, "0"))
+            .collect();
+        refuse_stated_unreached_images("m", &with(&off)).expect("off is what runs");
+        // Each one asked for is refused, naming its switch and the opt-out.
+        for (name, image, _) in STATED_UNREACHED_IMAGES {
+            let error = refuse_stated_unreached_images("m", &with(&[(name, "1")])).expect_err(name);
+            assert!(
+                error.starts_with(&format!("{name}=1 asks for {image}")),
+                "{error}"
+            );
+            assert!(error.contains("set it to 0"), "{error}");
+        }
+        // Several asked for are all named; the one-shot collective is reached and stays accepted.
+        let error = refuse_stated_unreached_images(
+            "m",
+            &with(&[
+                ("SPARKFLASH_OPT_MOE", "1"),
+                ("SPARKFLASH_OPT_SELECT", "1"),
+                ("SPARKFLASH_ONESHOT", "1"),
+            ]),
+        )
+        .expect_err("two asked for");
+        assert!(
+            error.contains("asked for: SPARKFLASH_OPT_MOE, SPARKFLASH_OPT_SELECT)"),
+            "{error}"
+        );
+        refuse_stated_unreached_images("m", &with(&[("SPARKFLASH_ONESHOT", "1")]))
+            .expect("the one-shot collective is reached");
     }
 
     /// `scripts/numerics.py ci` asks each arm profile's `model` whose references a changed setting

@@ -73,6 +73,10 @@ reference suite's eight prompts at 128 tokens each (997 scored positions).
 * **Nothing switchable causes it** (run `v4f-20261128T042254Z`). `SPARKFLASH_DECODE_MMA=off` and
   `SPARKFLASH_OPT_{ROUTER,SEAMS,SELECT,HEAD,MOE,MISC}=0`, one boot each, are bit-identical to the
   default. GLM's stated walk decodes on its own tiled row GEMV and its own FP8 expert body.
+  Those six and `SPARKFLASH_OPT_{GEMV,ATTN}` name images the stated walk never launches (only the
+  one-shot collective is reached, through the stated reduce), so asking for one (`=1`) on a
+  stated stack is now refused at open by name; `=0` stays accepted
+  (`refuse_stated_unreached_images`).
 * **The floor** (the card's `floor`): the forced comparison above, the reference's own mean NLL
   0.1276 a token, and three known answers (France: " Paris", gold: " Au", 2 + 2: " 4").
 * **Coherent output.** Chat on the served defaults answers "Paris" to the one-word capital
