@@ -760,7 +760,7 @@ impl RowsState {
             );
         }
         let cuda = device.cuda;
-        let rows_cubin_path = crate::rows_family::path(kernel_dir, "opt_rows_sm121");
+        let rows_cubin_path = crate::rows_family::path(kernel_dir, crate::rows_family::ROWS);
         if std::env::var_os("SPARKFLASH_SETUP_TRACE").is_some() {
             eprintln!("rows: loading {}", rows_cubin_path.display());
         }
@@ -845,7 +845,7 @@ impl RowsState {
         let prologue = load("opt_rows_prologue_bf16")?;
         let swiglu = load("opt_rows_shared_swiglu")?;
         let hc_collapse = load("opt_rows_hc_pre_collapse")?;
-        let (misc, _sha) = cached_cubin(&crate::rows_family::path(kernel_dir, "opt_misc_sm121"))
+        let (misc, _sha) = cached_cubin(&crate::rows_family::path(kernel_dir, crate::rows_family::MISC))
             .map_err(|error| format!("rows: {error}"))?;
         let mut load_misc = |name: &'static str| -> Result<Kernel, String> {
             let (module, kernel) = cuda.load_named(&misc, name)?;

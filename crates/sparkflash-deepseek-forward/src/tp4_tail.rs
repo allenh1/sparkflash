@@ -343,7 +343,7 @@ mod device {
         ) -> Result<Self, String> {
             let (cubin, _sha) = crate::tp4_forward::cached_cubin(&crate::rows_family::path(
                 kernel_dir,
-                "opt_rows_sm121",
+                crate::rows_family::ROWS,
             ))
             .map_err(|error| format!("head screen: {error}"))?;
             let mut modules = Vec::new();
@@ -918,17 +918,14 @@ mod device {
             let (head_module, head) = cert_lm_head_launch::load(cuda, &head_bytes)?;
             let diagnostics = &sparkflash_model::active_profile().diagnostics;
             let check = diagnostics.head_screen_check.unwrap_or(false);
-            let screen_supported = crate::plan::hidden() == head_screen_ref::HIDDEN;
-            let want_screen = match diagnostics.head_screen {
-                Some(true) if !screen_supported => {
-                    return Err(format!(
-                        "head screen: SPARKFLASH_HEAD_SCREEN=1 requires hidden {}, this model has {}",
-                        head_screen_ref::HIDDEN,
-                        crate::plan::hidden()
-                    ));
+            let screen_width = head_screen_ref::screens(crate::plan::hidden());
+            let screen_supported = screen_width.is_ok();
+            let want_screen = match (diagnostics.head_screen, screen_width) {
+                (Some(true), Err(error)) => {
+                    return Err(format!("head screen: SPARKFLASH_HEAD_SCREEN=1: {error}"));
                 }
-                Some(flag) => flag,
-                None => HEAD_SCREEN_DEFAULT && screen_supported,
+                (Some(flag), _) => flag,
+                (None, _) => HEAD_SCREEN_DEFAULT && screen_supported,
             };
             let head_screen = if want_screen {
                 Some(HeadScreen::open(

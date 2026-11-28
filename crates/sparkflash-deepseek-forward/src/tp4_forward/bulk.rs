@@ -571,16 +571,16 @@ impl BulkState {
     ) -> Result<Self, String> {
         let cuda = device.cuda;
         let mut modules = Vec::new();
-        let (mma, _) = cached_cubin(&crate::rows_family::path(kernel_dir, "opt_mma_sm121"))
+        let (mma, _) = cached_cubin(&crate::rows_family::path(kernel_dir, crate::rows_family::MMA))
             .map_err(|error| format!("bulk: {error}"))?;
         modules.push(sparkflash_kernels::mxfp8_gemv_launch::install_mma(
             cuda, &mma,
         )?);
         let (select, _) = cached_cubin(&kernel_dir.join("opt_select_sm121.cubin"))
             .map_err(|error| format!("bulk: {error}"))?;
-        let (misc, _) = cached_cubin(&crate::rows_family::path(kernel_dir, "opt_misc_sm121"))
+        let (misc, _) = cached_cubin(&crate::rows_family::path(kernel_dir, crate::rows_family::MISC))
             .map_err(|error| format!("bulk: {error}"))?;
-        let (rows_cubin, _) = cached_cubin(&crate::rows_family::path(kernel_dir, "opt_rows_sm121"))
+        let (rows_cubin, _) = cached_cubin(&crate::rows_family::path(kernel_dir, crate::rows_family::ROWS))
             .map_err(|error| format!("bulk: {error}"))?;
         let mut load = |cubin: &[u8], name: &'static str| -> Result<Kernel, String> {
             let (module, kernel) = cuda.load_named(cubin, name)?;

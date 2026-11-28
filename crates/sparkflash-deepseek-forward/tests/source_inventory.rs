@@ -271,6 +271,43 @@ const BUDGET: &[(&str, Counts)] = &[
             kernel_symbols: 1,
         },
     ),
+    // Milestone 4's stated walk (GLM-5.3-Flash on the base). Its blocks, draft stack and tower
+    // bind the converted arena by the base's canonical part-tensor names, the spelling the
+    // released walk binds by under its own ceiling above; the draft reads the DFlash 2 config the
+    // drafter was trained with. The narrow is the walk's one table symbol.
+    (
+        "src/tp4_forward/stated.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 0,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 15,
+            kernel_symbols: 1,
+        },
+    ),
+    (
+        "src/tp4_forward/stated_draft.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 8,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 30,
+            kernel_symbols: 0,
+        },
+    ),
+    (
+        "src/tp4_forward/vision.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 0,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 2,
+            kernel_symbols: 0,
+        },
+    ),
     (
         "src/tp4_tail.rs",
         Counts {
