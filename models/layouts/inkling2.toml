@@ -295,6 +295,13 @@ value = "selected_share"
 [[stacks.language.parts.facts]]
 name = "gate_up"
 value = "interleaved"
+# The routed experts' stored format a layer range, in the shared joint spelling: hf_quant_config.json
+# model.parameter_groups stores layers 0-39 NVFP4 (weight_scale_format amax_denominator: a per-expert
+# amax over an outer denominator) and 40-47 row-scaled MXFP8 (block 32). The parse checks the
+# release's groups against this statement and refuses a disagreement (doc 09 V).
+[[stacks.language.parts.facts]]
+name = "expert_formats"
+value = "nvfp4-inkling@0..=39, mxfp8-row@40..=47"
 
 [[stacks.language.parts]]
 part = "softcapped_activation"
@@ -1025,7 +1032,7 @@ when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 # NVFP4 columns are 8 packed bytes (tile = 8), an MXFP8 block is 32 columns (tile = 32). The
 # per-expert amax vectors and the outer scale stay whole.
 
-# The NVFP4 layers 0-39 (hf_quant_config.json model.parameter_groups, nvfp4) store a stacked expert tensor: [experts, 2 * intermediate, hidden / 2] packed bytes (src/tensor.rs:402-458).
+# The NVFP4 layers (the moe part's expert_formats, 0-39) store a stacked expert tensor: [experts, 2 * intermediate, hidden / 2] packed bytes (src/tensor.rs:402-458).
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight"
@@ -1036,7 +1043,7 @@ shape = ["routed", "2 * intermediate", "hidden / 2"]
 split = "stacked_rows"
 tile = 2
 repeat = "layers"
-when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
+when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 # The per-16-column NVFP4 block scale, a byte a block (src/tensor.rs:424-434).
 
@@ -1049,7 +1056,7 @@ shape = ["routed", "2 * intermediate", "hidden / 16"]
 split = "stacked_rows"
 tile = 2
 repeat = "layers"
-when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
+when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight_amax"
@@ -1059,7 +1066,7 @@ dtype = "f32"
 shape = ["routed"]
 split = "whole"
 repeat = "layers"
-when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
+when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight_outer_scale_denominator"
@@ -1069,7 +1076,7 @@ dtype = "f32"
 shape = ["1"]
 split = "whole"
 repeat = "layers"
-when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
+when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight"
@@ -1080,7 +1087,7 @@ shape = ["routed", "hidden", "intermediate / 2"]
 split = "stacked_columns"
 tile = 8
 repeat = "layers"
-when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
+when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_scale"
@@ -1090,7 +1097,7 @@ dtype = "f8e4m3"
 shape = ["routed", "hidden", "intermediate / 16"]
 split = "stacked_columns"
 repeat = "layers"
-when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
+when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_amax"
@@ -1100,7 +1107,7 @@ dtype = "f32"
 shape = ["routed"]
 split = "whole"
 repeat = "layers"
-when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
+when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_outer_scale_denominator"
@@ -1110,9 +1117,9 @@ dtype = "f32"
 shape = ["1"]
 split = "whole"
 repeat = "layers"
-when = { ffn = "moe", layers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
+when = { ffn = "moe", expert_format = "nvfp4-inkling" }
 
-# The MXFP8 layers 40-47 store a byte a column and a ue8m0 scale every 32 (src/tensor.rs:460-491).
+# The MXFP8 layers (expert_formats, 40-47) store a byte a column and a ue8m0 scale every 32 (src/tensor.rs:460-491).
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight"
@@ -1123,7 +1130,7 @@ shape = ["routed", "2 * intermediate", "hidden"]
 split = "stacked_rows"
 tile = 2
 repeat = "layers"
-when = { ffn = "moe", layers = [40, 41, 42, 43, 44, 45, 46, 47] }
+when = { ffn = "moe", expert_format = "mxfp8-row" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight_scale"
@@ -1134,7 +1141,7 @@ shape = ["routed", "2 * intermediate", "hidden / 32"]
 split = "stacked_rows"
 tile = 2
 repeat = "layers"
-when = { ffn = "moe", layers = [40, 41, 42, 43, 44, 45, 46, 47] }
+when = { ffn = "moe", expert_format = "mxfp8-row" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight"
@@ -1145,7 +1152,7 @@ shape = ["routed", "hidden", "intermediate"]
 split = "stacked_columns"
 tile = 32
 repeat = "layers"
-when = { ffn = "moe", layers = [40, 41, 42, 43, 44, 45, 46, 47] }
+when = { ffn = "moe", expert_format = "mxfp8-row" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_scale"
@@ -1155,7 +1162,7 @@ dtype = "u8"
 shape = ["routed", "hidden", "intermediate / 32"]
 split = "stacked_columns"
 repeat = "layers"
-when = { ffn = "moe", layers = [40, 41, 42, 43, 44, 45, 46, 47] }
+when = { ffn = "moe", expert_format = "mxfp8-row" }
 
 # src/vision.rs:390-396: the temporal axis is folded, so the stored width is three channels times the square patch.
 

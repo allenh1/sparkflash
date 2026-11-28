@@ -456,14 +456,19 @@ fn an_inkling_row_uses_the_format_and_shape_its_claimed_tensors_state() {
             .find(|row| row.part == Part::Moe && row.block == Some(block))
             .unwrap_or_else(|| panic!("no moe row for layer {block}\n{report}"))
     };
+    // The layout states the experts' format a range (doc 09 V): NVFP4 with the per-expert amax
+    // convention in layers 0-39 and row-scaled MXFP8 above, the release's own groups. The
+    // config-only scan read folded NVFP4 and the MXFP8 grid before the statement.
     assert_eq!(
         moe(0).format,
-        Some(sparkflash_model::format::StoredFormat::NVFP4_16)
+        Some(sparkflash_model::format::StoredFormat::NVFP4_INKLING_16)
     );
     assert_eq!(
         moe(40).format,
-        Some(sparkflash_model::format::StoredFormat::MXFP8_32)
+        Some(sparkflash_model::format::StoredFormat::MXFP8_ROW_32)
     );
+    assert!(matches!(moe(0).status, ScanStatus::Resolved));
+    assert!(matches!(moe(40).status, ScanStatus::Resolved));
 
     let mtp = report
         .rows

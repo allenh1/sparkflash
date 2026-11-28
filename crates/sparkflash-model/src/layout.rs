@@ -233,6 +233,10 @@ pub struct When {
     pub array: Option<String>,
     /// The threshold the array entry must exceed.
     pub gt: Option<i64>,
+    /// The stored format of the layer's routed experts, by [crate::format::StoredFormat]'s
+    /// name: the range of `quantization.expert_formats` that covers the layer, or the
+    /// architecture's expert format when no range is stated.
+    pub expert_format: Option<String>,
 }
 
 /// A resolved tensor of one checkpoint.
@@ -537,6 +541,8 @@ struct RawWhen {
     #[serde(default)]
     side: Option<String>,
     #[serde(default)]
+    expert_format: Option<String>,
+    #[serde(default)]
     array: Option<String>,
     #[serde(default)]
     gt: Option<i64>,
@@ -784,7 +790,19 @@ impl Layout {
                 side: when.side,
                 array: when.array,
                 gt: when.gt,
+                expert_format: when.expert_format,
             });
+            if let Some(format) = &when.expert_format
+                && crate::format::StoredFormat::from_name(format).is_none()
+            {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "tensor {:?}: unknown expert format selector {format:?}",
+                        tensor.name
+                    ),
+                ));
+            }
             if let Some(attention) = &when.attention
                 && !matches!(
                     attention.as_str(),
@@ -1449,6 +1467,71 @@ impl Layout {
                     let inkling = Self::inkling_mut(architecture, &self.id, name)?;
                     inkling.unpadded_vocab_size = unpadded;
                 }
+                // The routed experts' stored format a block range, in the shared joint spelling
+                // (`format@first..=last`, comma separated) that a DeepSeek joint declaration uses:
+                // the plan reads it as the authority above the dtype container (doc 09 V).
+                "language.moe.expert_formats" => {
+                    let text = Self::fact_string(value, &self.id, name)?;
+                    let layers = architecture.layers.len();
+                    let mut ranges = Vec::new();
+                    let mut formats = vec![None; layers];
+                    for part in text.split(',').map(str::trim) {
+                        let range =
+                            crate::format::BlockPartFormat::from_name(part).ok_or_else(|| {
+                                LayoutError::refused(
+                                    &self.id,
+                                    format!("{name}: {part:?} is not a format@first..=last range"),
+                                )
+                            })?;
+                        // The per-layer list holds the arithmetic, so the range's name must read
+                        // back as the same stored format, not a nearby one.
+                        let spelled = part.rsplit_once('@').map_or(part, |(format, _)| format);
+                        let format = WeightFormat::from_name(Some(spelled), None, None);
+                        if crate::format::StoredFormat::of(format) != range.format {
+                            return Err(LayoutError::refused(
+                                &self.id,
+                                format!(
+                                    "{name}: {spelled:?} names no weight format that stores as {}",
+                                    range.format.name()
+                                ),
+                            ));
+                        }
+                        if range.first > range.last || range.last >= layers {
+                            return Err(LayoutError::refused(
+                                &self.id,
+                                format!(
+                                    "{name}: range {} is outside the {layers} layers",
+                                    range.name()
+                                ),
+                            ));
+                        }
+                        for slot in &mut formats[range.first..=range.last] {
+                            if slot.replace(format).is_some() {
+                                return Err(LayoutError::refused(
+                                    &self.id,
+                                    format!("{name}: range {} overlaps another", range.name()),
+                                ));
+                            }
+                        }
+                        ranges.push(range);
+                    }
+                    let formats = formats
+                        .into_iter()
+                        .enumerate()
+                        .map(|(layer, format)| {
+                            format.ok_or_else(|| {
+                                LayoutError::refused(
+                                    &self.id,
+                                    format!("{name} states no format for layer {layer}"),
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.layer_expert_formats = formats.clone();
+                    architecture.quantization.expert_format = formats[0];
+                    architecture.quantization.expert_formats = ranges;
+                }
                 "language.short_conv.kernel" => {
                     let inkling = Self::inkling_mut(architecture, &self.id, name)?;
                     inkling.short_conv = Self::fact_usize(value, &self.id, name)?;
@@ -1597,8 +1680,7 @@ impl Layout {
                 }
                 Repeat::Layers => {
                     for (index, layer) in architecture.layers.iter().enumerate() {
-                        if !when_matches(&declaration.when, layer, index, &architecture.layout_vars)
-                        {
+                        if !when_matches(&declaration.when, layer, index, architecture) {
                             continue;
                         }
                         let vars = self.layer_vars(architecture, layer, index);
@@ -1674,8 +1756,7 @@ impl Layout {
                                 ),
                             )
                         })?;
-                        if !when_matches(&declaration.when, layer, index, &architecture.layout_vars)
-                        {
+                        if !when_matches(&declaration.when, layer, index, architecture) {
                             continue;
                         }
                         let mut vars = self.layer_vars(architecture, layer, index);
@@ -1697,8 +1778,7 @@ impl Layout {
                 }
                 Repeat::Experts => {
                     for (index, layer) in architecture.layers.iter().enumerate() {
-                        if !when_matches(&declaration.when, layer, index, &architecture.layout_vars)
-                        {
+                        if !when_matches(&declaration.when, layer, index, architecture) {
                             continue;
                         }
                         let Ffn::Moe(moe) = &layer.ffn else {
@@ -1741,12 +1821,7 @@ impl Layout {
                         .iter()
                         .enumerate()
                         .find(|(index, layer)| {
-                            when_matches(
-                                &declaration.when,
-                                layer,
-                                *index,
-                                &architecture.layout_vars,
-                            )
+                            when_matches(&declaration.when, layer, *index, architecture)
                         })
                         .ok_or_else(|| {
                             LayoutError::refused(
@@ -1804,12 +1879,7 @@ impl Layout {
                         .iter()
                         .enumerate()
                         .find(|(index, layer)| {
-                            when_matches(
-                                &declaration.when,
-                                layer,
-                                *index,
-                                &architecture.layout_vars,
-                            )
+                            when_matches(&declaration.when, layer, *index, architecture)
                         })
                         .ok_or_else(|| {
                             LayoutError::refused(
@@ -1849,12 +1919,7 @@ impl Layout {
                         .iter()
                         .enumerate()
                         .find(|(index, layer)| {
-                            when_matches(
-                                &declaration.when,
-                                layer,
-                                *index,
-                                &architecture.layout_vars,
-                            )
+                            when_matches(&declaration.when, layer, *index, architecture)
                         })
                         .ok_or_else(|| {
                             LayoutError::refused(
@@ -1902,7 +1967,7 @@ impl Layout {
                         .layers
                         .iter()
                         .enumerate()
-                        .find(|(index, layer)| when_matches(&declaration.when, layer, *index, &architecture.layout_vars))
+                        .find(|(index, layer)| when_matches(&declaration.when, layer, *index, architecture,))
                         .ok_or_else(|| {
                             LayoutError::refused(
                                 &self.id,
@@ -1954,8 +2019,7 @@ impl Layout {
                 }
                 Repeat::PleShards => {
                     for (index, layer) in architecture.layers.iter().enumerate() {
-                        if !when_matches(&declaration.when, layer, index, &architecture.layout_vars)
-                        {
+                        if !when_matches(&declaration.when, layer, index, architecture) {
                             continue;
                         }
                         for side in &layer.sides {
@@ -2705,7 +2769,22 @@ fn read_path<'a>(
     Ok(Some(value))
 }
 
-fn when_matches(when: &When, layer: &Layer, index: usize, vars: &BTreeMap<String, i64>) -> bool {
+fn when_matches(when: &When, layer: &Layer, index: usize, architecture: &Architecture) -> bool {
+    let vars = &architecture.layout_vars;
+    if let Some(format) = &when.expert_format {
+        let quantization = &architecture.quantization;
+        let have = quantization
+            .expert_formats
+            .iter()
+            .find(|range| range.covers(index))
+            .map_or_else(
+                || quantization.expert_format.stored_format(),
+                |range| range.format,
+            );
+        if crate::format::StoredFormat::from_name(format) != Some(have) {
+            return false;
+        }
+    }
     if let Some(array) = &when.array {
         let Some(value) = vars.get(&format!("{array}[{index}]")) else {
             return false;

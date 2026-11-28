@@ -1542,8 +1542,12 @@ impl Architecture {
     /// place that per-layer split is written, so the parser records one format per layer
     /// instead of collapsing the mixed precision to the first declaration.
     ///
+    /// A group's tensor is a layer's routed experts when the checkpoint's layout describes that
+    /// name as the language stack's `experts` role.
+    ///
     /// # Errors
-    /// A malformed document, or a group whose arithmetic has no [WeightFormat].
+    /// A malformed document, a group whose arithmetic has no [WeightFormat], or a layer whose
+    /// group disagrees with the format range its layout states.
     pub fn apply_quant_config(&mut self, root: &Value) -> Result<(), ConfigError> {
         let model = object(root, "model").unwrap_or(root);
         let Some(groups) = read_key(model, "parameter_groups").and_then(Value::as_array) else {
@@ -1552,6 +1556,20 @@ impl Architecture {
             ));
         };
         let mut formats = vec![self.quantization.expert_format; self.layers.len()];
+        // A group's tensor names a layer's routed experts when the layout describes that name as
+        // the language stack's `experts` role: the layout's own templates, not a name prefix.
+        let expert_layers: std::collections::BTreeMap<String, usize> =
+            crate::layout::described_tensors(self)
+                .map_err(|error| invalid(error.to_string()))?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|tensor| {
+                    tensor.part == crate::parts::Part::Moe
+                        && tensor.role == "experts"
+                        && tensor.stack == crate::stack::StackKind::Language
+                })
+                .filter_map(|tensor| tensor.block.map(|block| (tensor.name, block)))
+                .collect();
         let mut dense = self.quantization.dense_format;
         let mut saw_expert = false;
         for group in groups {
@@ -1569,14 +1587,16 @@ impl Architecture {
                         optional_usize(activation, "block_size").ok().flatten()
                     })
                 });
+            // The group states its tensor-wide convention: an `amax_denominator` scale format is
+            // the per-expert amax over an outer denominator, any other the folded globals.
+            let wide = match optional_string(group, "weight_scale_format").as_deref() {
+                Some("amax_denominator") => crate::format::NvFp4Wide::Inkling,
+                _ => crate::format::NvFp4Wide::Folded,
+            };
             let format = match (compute.as_str(), output.as_str()) {
                 ("nvfp4", _) => WeightFormat::NvFp4 {
                     group_size: block.unwrap_or(16),
-                    wide: if self.inkling.is_some() {
-                        crate::format::NvFp4Wide::Inkling
-                    } else {
-                        crate::format::NvFp4Wide::Folded
-                    },
+                    wide,
                 },
                 ("mxfp8", _) => WeightFormat::MxFp8Row {
                     block: block.unwrap_or(32),
@@ -1584,11 +1604,7 @@ impl Architecture {
                 (_, "uint8") if read_key(group, "weight_scale_format").is_some() => {
                     WeightFormat::NvFp4 {
                         group_size: block.unwrap_or(16),
-                        wide: if self.inkling.is_some() {
-                            crate::format::NvFp4Wide::Inkling
-                        } else {
-                            crate::format::NvFp4Wide::Folded
-                        },
+                        wide,
                     }
                 }
                 (_, "float8_e4m3fn")
@@ -1604,13 +1620,24 @@ impl Architecture {
             };
             let tensors = string_list(read_key(group, "tensors"))?;
             for name in tensors {
-                if let Some(layer) = name
-                    .strip_prefix("model.llm.layers.")
-                    .and_then(|rest| rest.split('.').next())
-                    .and_then(|index| index.parse::<usize>().ok())
-                {
+                if let Some(&layer) = expert_layers.get(&name) {
                     if let Some(slot) = formats.get_mut(layer) {
                         *slot = format;
+                    }
+                    // A layout that states the per-range formats (doc 09 V) is checked against
+                    // the release's own groups: a disagreement is refused, not resolved.
+                    if let Some(stated) = self
+                        .quantization
+                        .expert_formats
+                        .iter()
+                        .find(|range| range.covers(layer))
+                        && crate::format::StoredFormat::of(format) != stated.format
+                    {
+                        return Err(invalid(format!(
+                            "hf_quant_config.json stores {name} as {}, but the layout states {}",
+                            crate::format::StoredFormat::of(format).name(),
+                            stated.name()
+                        )));
                     }
                     if format != WeightFormat::Bf16 {
                         saw_expert = true;
@@ -5075,6 +5102,104 @@ mod tests {
         );
     }
 
+    /// The layout states the routed experts' format a layer range (doc 09 V); the release's
+    /// parameter groups must agree with it, and a malformed statement is refused by name.
+    #[test]
+    fn the_inkling_layout_states_its_expert_format_ranges() {
+        let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        let quant_text =
+            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json");
+        let architecture = Architecture::from_json(text).expect("the released Inkling config");
+        let nvfp4 = WeightFormat::NvFp4 {
+            group_size: 16,
+            wide: crate::format::NvFp4Wide::Inkling,
+        };
+        let mxfp8 = WeightFormat::MxFp8Row { block: 32 };
+        assert_eq!(architecture.quantization.expert_format, nvfp4);
+        let ranges: Vec<String> = architecture
+            .quantization
+            .expert_formats
+            .iter()
+            .map(crate::format::BlockPartFormat::name)
+            .collect();
+        assert_eq!(ranges, ["NVFP4-INKLING@0..=39", "MXFP8-ROW@40..=47"]);
+        let stated = architecture
+            .inkling
+            .as_ref()
+            .expect("an Inkling stack")
+            .layer_expert_formats
+            .clone();
+        assert_eq!((stated[39], stated[40]), (nvfp4, mxfp8));
+
+        // The release's own groups agree with the statement.
+        let quant: Value = serde_json::from_str(quant_text).expect("the quant document");
+        let mut released = architecture.clone();
+        released
+            .apply_quant_config(&quant)
+            .expect("the groups agree with the layout");
+        assert_eq!(
+            released
+                .inkling
+                .as_ref()
+                .map(|inkling| &inkling.layer_expert_formats),
+            Some(&stated)
+        );
+        // A release whose groups put layer 39 in the MXFP8 group is refused, not followed.
+        let moved = quant_text.replacen(
+            "\"model.llm.layers.39.mlp.experts.w13_weight\"",
+            "\"model.llm.layers.39.mlp.experts.w13_weight_moved\"",
+            1,
+        );
+        let mut moved: Value = serde_json::from_str(&moved).expect("JSON");
+        let groups = moved["model"]["parameter_groups"]
+            .as_array_mut()
+            .expect("parameter groups");
+        let mxfp8_group = groups
+            .iter_mut()
+            .find(|group| group["compute_dtype"] == "mxfp8")
+            .expect("the MXFP8 group");
+        mxfp8_group["tensors"]
+            .as_array_mut()
+            .expect("tensors")
+            .push(serde_json::json!(
+                "model.llm.layers.39.mlp.experts.w13_weight"
+            ));
+        let refusal = architecture
+            .clone()
+            .apply_quant_config(&moved)
+            .expect_err("a group that disagrees with the layout");
+        assert!(
+            format!("{refusal}").contains("the layout states"),
+            "{refusal}"
+        );
+
+        // A gap, an overlap and a range past the stack are refused by name.
+        let source = include_str!("../../../models/layouts/inkling2.toml");
+        let root: Value = serde_json::from_str(text).expect("JSON");
+        for (statement, why) in [
+            ("nvfp4-inkling@0..=39", "no format for layer 40"),
+            ("nvfp4-inkling@0..=39, mxfp8-row@39..=47", "overlaps"),
+            ("nvfp4-inkling@0..=39, mxfp8-row@40..=48", "outside"),
+            ("nvfp4-inkling@0..=39, fp8-wide@40..=47", "not a format"),
+        ] {
+            let edited = source.replace(
+                "value = \"nvfp4-inkling@0..=39, mxfp8-row@40..=47\"",
+                &format!("value = \"{statement}\""),
+            );
+            assert_ne!(edited, source, "the statement is in the layout");
+            let layout = crate::layout::Layout::parse("inkling2.toml", &edited).expect("a layout");
+            let mut parsed = Architecture::from_json(text).expect("the released Inkling config");
+            let refusal = layout
+                .apply(
+                    &mut parsed,
+                    &root,
+                    &mut crate::coverage::ConfigCoverage::default(),
+                )
+                .expect_err(statement);
+            assert!(format!("{refusal}").contains(why), "{statement}: {refusal}");
+        }
+    }
+
     /// FNV-1a over `bytes`: a digest that does not move with the toolchain.
     fn fnv1a(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -5121,8 +5246,11 @@ mod tests {
             // 0x0230_7327_38d2_ec24 by ten carried wiring facts (the conv kinds, the router rule,
             // the w13 interleave, the SiLU's input, the embedding norm, the log-scaled layers)
             // and nothing else: the applied value norm, log scaling, softcap and unpadded cut
-            // equal the typed parse's.
-            0x961a_0d95_c10f_9be7,
+            // equal the typed parse's. It moved again (2026-11-28, doc 09 V) from
+            // 0x961a_0d95_c10f_9be7 by the stated expert-format ranges alone: with the expert
+            // format at NVFP4 Folded, the range list empty and every layer Folded again (the
+            // config-only reading before the statement) the {:#?} text hashes to that pin.
+            0x952e_7ef4_2e24_a1b7,
             // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
             // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
             // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
