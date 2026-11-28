@@ -460,3 +460,100 @@ pub(crate) fn low_rank_fold(
     }
     Ok(())
 }
+
+/// A sublayer's entry through the block-attention residual: each position's input is the
+/// softmax mix of its block summaries and its partial stream under the one query row `query`
+/// names ([sparkflash_weights::block_residual::mix]), or the stream itself when `query` is
+/// `None` (layer 0's attention entry, which the producer gives no bank). The sublayer's own norm
+/// follows at the caller.
+///
+/// # Errors
+/// The stack has no block residual, the query does not decode or is not one row of the stream width, or a summary, the stream and
+/// the input disagree on the positions.
+pub(crate) fn block_enter(
+    config: &ModelConfig,
+    source: &dyn WeightSource,
+    query: Option<&str>,
+    summaries: &[Vec<f32>],
+    hidden: &[f32],
+    input: &mut [f32],
+    limit: usize,
+) -> Result<(), EngineError> {
+    let dim = config.dim;
+    let Some(block) = config.block_residual.as_ref() else {
+        return Err(EngineError::Shape {
+            what: "the block-residual entry".to_owned(),
+            detail: "the stack states no block-attention residual".to_owned(),
+        });
+    };
+    if hidden.len() != input.len() || summaries.iter().any(|entry| entry.len() != hidden.len()) {
+        return Err(EngineError::Shape {
+            what: "the block-residual entry".to_owned(),
+            detail: format!(
+                "a stream of {} values, an input of {} and summaries of {:?}",
+                hidden.len(),
+                input.len(),
+                summaries.iter().map(Vec::len).collect::<Vec<_>>()
+            ),
+        });
+    }
+    let Some(query) = query else {
+        input.copy_from_slice(hidden);
+        return Ok(());
+    };
+    let row = linalg::decode_by_name(source, query, limit)?;
+    if row.len() != dim {
+        return Err(EngineError::Shape {
+            what: format!("the block-residual query {query}"),
+            detail: format!("{} values for one row of {dim}", row.len()),
+        });
+    }
+    for (position, (partial, out)) in hidden
+        .chunks_exact(dim)
+        .zip(input.chunks_exact_mut(dim))
+        .enumerate()
+    {
+        let stack: Vec<&[f32]> = summaries
+            .iter()
+            .map(|entry| &entry[position * dim..][..dim])
+            .collect();
+        let mixed = sparkflash_weights::block_residual::mix(
+            partial,
+            &stack,
+            &row,
+            block.normalize,
+            config.norm_eps as f32,
+        );
+        out.copy_from_slice(&mixed);
+    }
+    Ok(())
+}
+
+/// A sublayer's leave through the block-attention residual
+/// ([sparkflash_weights::block_residual::leave], elementwise over the chunk's positions): at a
+/// block start the stream is pushed onto the summaries and the output becomes the stream;
+/// otherwise the output is added in.
+///
+/// # Errors
+/// The output is narrower than the stream.
+pub(crate) fn block_leave(
+    output: &[f32],
+    summaries: &mut Vec<Vec<f32>>,
+    hidden: &mut [f32],
+    block_start: bool,
+) -> Result<(), EngineError> {
+    let Some(output) = output.get(..hidden.len()) else {
+        return Err(EngineError::Shape {
+            what: "the block-residual leave".to_owned(),
+            detail: format!(
+                "{} output values for a stream of {}",
+                output.len(),
+                hidden.len()
+            ),
+        });
+    };
+    let mut partial = hidden.to_vec();
+    sparkflash_weights::block_residual::leave(&mut partial, summaries, output, block_start);
+    hidden.copy_from_slice(&partial);
+    Ok(())
+}

@@ -371,9 +371,12 @@ shape = ["vocab", "hidden"]
 split = "rows"
 
 # src/tensor.rs:228-263: one output query; bank b belongs to layer b+1, three queries for a full layer and one for a sliding layer.
+# The base reads bank b as layer b+1's attention entry (`layers.{b+1}.attn_res_query`); layer 0's entry is
+# the stream itself.
 
 [[tensor]]
 name = "model.llm.attn_res.output_query"
+slot = "head_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -382,6 +385,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.0"
+slot = "layers.1.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -390,6 +394,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.1"
+slot = "layers.2.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -398,6 +403,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.2"
+slot = "layers.3.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -406,6 +412,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.3"
+slot = "layers.4.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -414,6 +421,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.4"
+slot = "layers.5.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -422,6 +430,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.5"
+slot = "layers.6.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -430,6 +439,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.6"
+slot = "layers.7.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -438,6 +448,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.7"
+slot = "layers.8.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -446,6 +457,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.8"
+slot = "layers.9.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -454,6 +466,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.9"
+slot = "layers.10.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -462,6 +475,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.10"
+slot = "layers.11.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -470,6 +484,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.11"
+slot = "layers.12.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -478,6 +493,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.12"
+slot = "layers.13.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -486,6 +502,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.13"
+slot = "layers.14.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -494,6 +511,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.14"
+slot = "layers.15.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -502,6 +520,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.15"
+slot = "layers.16.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -510,6 +529,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.16"
+slot = "layers.17.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -518,6 +538,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.17"
+slot = "layers.18.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -526,6 +547,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.18"
+slot = "layers.19.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -534,6 +556,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.19"
+slot = "layers.20.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -542,6 +565,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.20"
+slot = "layers.21.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -550,6 +574,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.21"
+slot = "layers.22.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -558,6 +583,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.22"
+slot = "layers.23.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -566,6 +592,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.23"
+slot = "layers.24.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -574,6 +601,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.24"
+slot = "layers.25.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -582,6 +610,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.25"
+slot = "layers.26.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -590,6 +619,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.26"
+slot = "layers.27.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -598,6 +628,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.27"
+slot = "layers.28.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -606,6 +637,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.28"
+slot = "layers.29.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -614,6 +646,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.29"
+slot = "layers.30.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -622,6 +655,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.30"
+slot = "layers.31.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -630,6 +664,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.31"
+slot = "layers.32.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -638,6 +673,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.32"
+slot = "layers.33.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -646,6 +682,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.33"
+slot = "layers.34.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -654,6 +691,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.34"
+slot = "layers.35.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -662,6 +700,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.35"
+slot = "layers.36.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -670,6 +709,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.36"
+slot = "layers.37.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -678,6 +718,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.37"
+slot = "layers.38.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -686,6 +727,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.38"
+slot = "layers.39.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -694,6 +736,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.39"
+slot = "layers.40.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -702,6 +745,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.40"
+slot = "layers.41.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -710,6 +754,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.41"
+slot = "layers.42.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -718,6 +763,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.42"
+slot = "layers.43.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -726,6 +772,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.43"
+slot = "layers.44.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -734,6 +781,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.44"
+slot = "layers.45.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -742,6 +790,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.45"
+slot = "layers.46.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -750,6 +799,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.attn_queries.46"
+slot = "layers.47.attn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"
@@ -760,6 +810,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.llm.attn_res.mlp_queries.{layer}"
+slot = "layers.{layer}.ffn_res_query"
 part = "block_attention_residual"
 role = "attention"
 dtype = "f32"

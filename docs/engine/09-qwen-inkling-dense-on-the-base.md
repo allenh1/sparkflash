@@ -472,6 +472,27 @@ world 4 only.
   normalize settings. Two readings the walk must keep: layer 0's attention input is the raw stream
   (there is no bank `-1`, and a mix over a lone entry would be its normed copy, not the stream),
   and the stack is one token's, cleared before each token's walk. R2 is the base host walk's axis.
+* **Status (2026-11-28, R2, the host walk).** The base's host walk runs the block residual from
+  the description. `ModelConfig::block_residual` (`BlockResidualStack`: layers a block, normalize,
+  each layer's attention query count) comes from the layers' `Residual::BlockAttention` and the
+  part's schedule; the stream is one row a position (`hc_mult = 1`). Each attention entry mixes
+  under `layers.{l}.attn_res_query` (none at layer 0, which reads the stream), then
+  `attn_norm`; the FFN entry under `layers.{l}.ffn_res_query`, then `ffn_norm`; the head under
+  `head_res_query`, then the final norm. The attention leave pushes and restarts at a block start
+  and adds otherwise; the FFN leave adds. The summaries live in the chunk's scratch, chunk-wide
+  entries whose rows are each position's own. `HOST_RUNS` gains `normalize = true`. Inkling's
+  layout gives the three slots (bank `b` takes `layers.{b+1}.attn_res_query`).
+
+  Decided overnight, each refused by name: a block residual beside a widened residual, a BF16
+  stream or a draft stage; one carried by some layers only; FFN or head entries of more than one
+  query; and an attention entry of more than one query (a full Inkling layer's three, the query,
+  key and value inputs), since no base mixer takes three inputs until relative attention (A). The
+  sharded and device seams refuse it as they refuse stated wiring, and the device refuses the
+  part (no body). Held by a tiny grouped stack on the residual: chunked prefill and the decode
+  after it equal one whole pass at blocks of one and two layers, normalize moves the logits, and
+  the plan holds the banks in place of the hyper mixers; Inkling's slots by name, shape and bank
+  offset. The whole-model proof against the crate is the seam gate once A, C and M put an Inkling
+  block on the walk.
 * **A. Relative attention** as a part kind on the rows path: fused projections, the clips, tau, the
   bias bank, the sink, the value norm, the gate, `wo` into the base reduce. Prompt on the shared
   MMA attention body; decode measured against the base's decode attention at 1, 4, 8 rows and

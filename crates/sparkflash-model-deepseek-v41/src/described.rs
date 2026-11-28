@@ -128,8 +128,9 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// The low-rank gated residual at the shared host body's f32 (doc 09 H); its stream-typed
 /// coefficients are the one bit change's (N3) and stay refused until then. A zero-centred norm
 /// gain, multiplied in f32 on an f32 stream. The f32 softmax router (the value table's
-/// `score_func`) and the shared expert's sigmoid gate on an f32 stream (doc 09 M1-M2).
-pub const HOST_RUNS: [(&str, &str); 39] = [
+/// `score_func`) and the shared expert's sigmoid gate on an f32 stream (doc 09 M1-M2). The
+/// block-attention residual's gain-free entry norm, on the shared host body (doc 09 R).
+pub const HOST_RUNS: [(&str, &str); 40] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -172,6 +173,7 @@ pub const HOST_RUNS: [(&str, &str); 39] = [
     ("language.sparse_indexer.pool_rotation", "block_start"),
     ("language.sparse_indexer.score", "relu_sum"),
     ("language.sparse_indexer.selection", "blocks_and_tail"),
+    ("language.block_attention_residual.normalize", "true"),
 ];
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
@@ -318,6 +320,20 @@ pub fn from_facts(
     let wiring = stated_wiring(facts, architecture)?;
     let n_layers = int(facts, "n_layers")?;
     let n_mtp_layers = opt_int(facts, "n_mtp_layers").unwrap_or(0);
+    let block_residual = block_residual_stack(architecture)?;
+    let one_row = block_residual.is_some();
+    if block_residual.is_some() && (widened || wiring.bf16_stream || n_mtp_layers > 0) {
+        return Err(format!(
+            "the stack states a block-attention residual beside {}; the base runs it on an f32 stream of one row a position with no draft stage",
+            if widened {
+                "a widened (hyper) residual".to_owned()
+            } else if wiring.bf16_stream {
+                "a BF16 stream".to_owned()
+            } else {
+                format!("{n_mtp_layers} draft stages")
+            }
+        ));
+    }
     if compress_ratios.len() != n_layers + n_mtp_layers {
         return Err(format!(
             "the plan's compress ratios have {} entries for {n_layers}+{n_mtp_layers} layers",
@@ -394,6 +410,7 @@ pub fn from_facts(
             None => None,
         },
         ple: ple_stack(architecture)?,
+        block_residual,
         absorbed_latent,
         index_key_norm_eps: opt_float(facts, "language.sparse_indexer.key_norm_eps").unwrap_or(0.0),
         wiring: (!wiring.is_release()).then_some(wiring),
@@ -448,7 +465,12 @@ pub fn from_facts(
         candidate_source_layer: int(facts, "candidate_source_layer")?,
         candidate_topk_blocks: int(facts, "candidate_topk_blocks")?,
         candidate_block_size: int(facts, "candidate_block_size")?,
-        hc_mult: by_part_int(widened, "hc_mult")?,
+        // The block residual keeps one row a position: the stream is not widened.
+        hc_mult: if one_row {
+            1
+        } else {
+            by_part_int(widened, "hc_mult")?
+        },
         hc_sinkhorn_iters: by_part_int(manifold, "hc_sinkhorn_iters")?,
         hc_eps: by_part_float(manifold, "hc_eps")?,
         engram_layer_ids: integers(facts, "engram_layer_ids")?,
@@ -737,6 +759,70 @@ fn stated_wiring(
         gdn_sigmoid_gate,
         index_mean_pool,
     })
+}
+
+/// The block-attention residual from the description (doc 09 R): every layer must carry it,
+/// the FFN and head entries read one query each, and a layer's attention entry reads the full
+/// count on a layer without a window and the sliding count on one with it; layer 0's entry is
+/// the stream itself. An entry of more than one query feeds a mixer three inputs (query, key and
+/// value), which none of the base's mixers takes, so it is refused by name until relative
+/// attention (doc 09 A) is built.
+fn block_residual_stack(
+    architecture: &Architecture,
+) -> Result<Option<crate::config::BlockResidualStack>, ConfigError> {
+    use sparkflash_model::architecture::Residual;
+    let carried = architecture
+        .layers
+        .iter()
+        .filter(|layer| matches!(layer.residual, Residual::BlockAttention))
+        .count();
+    if carried == 0 {
+        return Ok(None);
+    }
+    if carried != architecture.layers.len() {
+        return Err(format!(
+            "{carried} of {} layers state a block-attention residual; the base runs it on every layer or none",
+            architecture.layers.len()
+        ));
+    }
+    let schedule = architecture
+        .inkling
+        .as_ref()
+        .and_then(|extras| extras.block_residual)
+        .ok_or_else(|| {
+            "the layers state a block-attention residual and the description no schedule (block_attention_residual.layers_per_block)".to_owned()
+        })?;
+    if schedule.layers_per_block == 0 {
+        return Err("the block-attention residual spans zero layers a block".to_owned());
+    }
+    if schedule.mlp_queries != 1 {
+        return Err(format!(
+            "the block-attention residual's FFN and head entries read {} queries; the base reads one",
+            schedule.mlp_queries
+        ));
+    }
+    let mut attention_queries = Vec::with_capacity(architecture.layers.len());
+    for layer in &architecture.layers {
+        let count = if layer.index == 0 {
+            0
+        } else if layer.attention.window.is_some() {
+            schedule.sliding_queries
+        } else {
+            schedule.full_queries
+        };
+        if layer.index > 0 && count != 1 {
+            return Err(format!(
+                "layer {} reads {count} block-residual queries (its query, key and value inputs); the base's mixers read one input, and relative attention (doc 09 A) is not built",
+                layer.index
+            ));
+        }
+        attention_queries.push(count);
+    }
+    Ok(Some(crate::config::BlockResidualStack {
+        layers_per_block: schedule.layers_per_block,
+        normalize: schedule.normalize,
+        attention_queries,
+    }))
 }
 
 /// The per-layer n-gram embedding from the layers that carry a `Side::Ple`: every one must state

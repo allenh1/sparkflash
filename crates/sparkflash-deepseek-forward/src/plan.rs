@@ -157,6 +157,7 @@ pub fn tiny_values() -> ModelConfig {
         kda_layers: Vec::new(),
         kda: None,
         ple: None,
+        block_residual: None,
         absorbed_latent: None,
         index_key_norm_eps: 0.0,
         wiring: None,

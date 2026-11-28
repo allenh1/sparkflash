@@ -271,6 +271,25 @@ pub struct GdnGeometry {
     pub conv: usize,
 }
 
+/// The block-attention residual (doc 09 R): the stream is one row a position, and each sublayer
+/// reads its input as a softmax mix over the position's block summaries and its partial stream;
+/// the arithmetic is [sparkflash_weights::block_residual].
+///
+/// Layer `l`'s attention entry reads the bank `layers.{l}.attn_res_query`, its FFN entry
+/// `layers.{l}.ffn_res_query`, and the head `head_res_query` before the final norm. Layer 0's
+/// attention entry reads the stream itself (the producer holds no bank for it). The attention
+/// sublayer at a block start (`layer % layers_per_block == 0`) pushes the partial onto the
+/// summaries and its output becomes the new partial; every other leave adds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockResidualStack {
+    /// Decoder layers a summary block spans.
+    pub layers_per_block: usize,
+    /// Whether every stacked entry is RMS-normed (no gain) before the queries score it.
+    pub normalize: bool,
+    /// The query rows each layer's attention entry reads, one input a row; zero at layer 0.
+    pub attention_queries: Vec<usize>,
+}
+
 /// The per-layer n-gram embedding (PLE) a stack's listed layers add to the widened residual
 /// before their token mixer (Qwen3.8's `ple_layer_ids`); the arithmetic is
 /// [sparkflash_weights::ple].
@@ -496,6 +515,9 @@ pub struct ModelConfig {
     /// The per-layer n-gram embedding; `None` without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ple: Option<PleStack>,
+    /// The block-attention residual in place of the widened one; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_residual: Option<BlockResidualStack>,
     /// The absorbed MLA's latent, when the layout states that form; `None` for the released
     /// single-latent form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -763,6 +785,7 @@ impl ModelConfig {
             kda_layers: Vec::new(),
             kda: None,
             ple: None,
+            block_residual: None,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,
@@ -1804,6 +1827,7 @@ mod released {
             kda_layers,
             kda,
             ple: None,
+            block_residual: None,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,

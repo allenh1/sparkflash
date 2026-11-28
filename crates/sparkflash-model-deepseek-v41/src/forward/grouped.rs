@@ -612,6 +612,77 @@ mod tests {
         assert_eq!(bits(&next.logits), bits(&next_split.logits));
     }
 
+    /// The tiny grouped stack on the block-attention residual (doc 09 R): one row a position,
+    /// a bank at layer 1, blocks `per_block` layers wide.
+    fn block_tiny(per_block: usize, normalize: bool) -> ModelConfig {
+        ModelConfig {
+            hc_mult: 1,
+            n_mtp_layers: 0,
+            block_residual: Some(crate::config::BlockResidualStack {
+                layers_per_block: per_block,
+                normalize,
+                attention_queries: vec![0, 1],
+            }),
+            ..grouped_tiny()
+        }
+    }
+
+    /// The block residual's summaries are each position's own: a prompt prefilled in chunks
+    /// has the bits of one whole pass and the decode step after it, at blocks of one layer (both
+    /// layers push) and of two (layer 1 adds). The plan holds the banks in place of the hyper
+    /// mixers, and the residual is read: normalising the entries moves the logits.
+    #[test]
+    fn a_block_residual_stack_prefills_in_any_chunks() {
+        use crate::forward::{InferenceEngine, SequenceState};
+        let plan = TensorPlan::language_model(&block_tiny(2, true));
+        assert!(
+            !plan.contains("layers.0.attn_res_query"),
+            "layer 0 reads the stream"
+        );
+        for name in [
+            "layers.1.attn_res_query",
+            "layers.0.ffn_res_query",
+            "layers.1.ffn_res_query",
+            "head_res_query",
+        ] {
+            assert!(plan.contains(name), "{name}");
+        }
+        assert!(!plan.contains("layers.0.hc_attn_fn"));
+        let bits = |values: &[f32]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let prompt = [3u32, 17, 42, 5, 99, 1];
+        let mut last = Vec::new();
+        for (per_block, normalize) in [(1, true), (2, true), (2, false)] {
+            let config = block_tiny(per_block, normalize);
+            let engine = || {
+                let source = SyntheticWeights::from_plan(&TensorPlan::language_model(&config), 9);
+                InferenceEngine::new(config.clone(), Box::new(source), 1 << 22).unwrap()
+            };
+            let whole_engine = engine();
+            let mut whole = SequenceState::new(&config);
+            let one = whole_engine.prefill(&mut whole, &prompt).unwrap();
+            let split_engine = engine();
+            let mut split = SequenceState::new(&config);
+            split_engine.prefill(&mut split, &prompt[..2]).unwrap();
+            let two = split_engine.prefill(&mut split, &prompt[2..]).unwrap();
+            assert_eq!(
+                bits(&one.logits),
+                bits(&two.logits),
+                "{per_block} {normalize}"
+            );
+            assert!(one.logits.iter().all(|value| value.is_finite()));
+            let next = whole_engine.decode(&mut whole, 7).unwrap();
+            let next_split = split_engine.decode(&mut split, 7).unwrap();
+            assert_eq!(bits(&next.logits), bits(&next_split.logits));
+            assert_ne!(bits(&one.logits), last, "{per_block} {normalize}");
+            last = bits(&one.logits);
+        }
+    }
+
     fn gated_tiny() -> ModelConfig {
         let mut config = grouped_tiny();
         let geometry = config.gqa.as_mut().unwrap();

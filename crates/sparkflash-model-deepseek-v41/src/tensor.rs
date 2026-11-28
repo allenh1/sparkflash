@@ -586,6 +586,10 @@ impl TensorPlan {
             vec![config.vocab_size, config.dim],
         );
         self.plain("norm.weight", DType::BF16, vec![config.dim]);
+        // The block residual's head entry reads one query row before the final norm.
+        if config.block_residual.is_some() {
+            self.plain("head_res_query", DType::F32, vec![config.dim]);
+        }
     }
 
     fn push_block(&mut self, prefix: &str, config: &ModelConfig, mtp: bool, layer: usize) {
@@ -731,6 +735,27 @@ impl TensorPlan {
         );
         self.plain(&format!("{prefix}.ffn_norm.weight"), DType::BF16, vec![dim]);
 
+        // The block residual: the attention entry's bank (none at layer 0, whose entry is the
+        // stream itself) and the FFN entry's query, in place of the hyper mixers.
+        if let (false, Some(block)) = (mtp, config.block_residual.as_ref()) {
+            let count = block.attention_queries.get(layer).copied().unwrap_or(0);
+            if count > 0 {
+                let shape = if count == 1 {
+                    vec![dim]
+                } else {
+                    vec![count, dim]
+                };
+                self.plain(&format!("{prefix}.attn_res_query"), DType::F32, shape);
+            }
+            self.plain(&format!("{prefix}.ffn_res_query"), DType::F32, vec![dim]);
+        } else {
+            self.push_hyper(prefix, config);
+        }
+        self.push_ffn(prefix, config, mtp, layer, n_routed);
+    }
+
+    fn push_hyper(&mut self, prefix: &str, config: &ModelConfig) {
+        let dim = config.dim;
         // mHC: mix_hc = (2 + n) * n coefficients, over a stream of n * d values, plus one bias
         // per coefficient and three scalars (pre, post, comb). docs/architecture/02-mhc.md.
         let n = config.hc_mult;
@@ -749,7 +774,17 @@ impl TensorPlan {
             );
             self.plain(&format!("{prefix}.hc_{twin}_scale"), DType::F32, vec![3]);
         }
+    }
 
+    fn push_ffn(
+        &mut self,
+        prefix: &str,
+        config: &ModelConfig,
+        mtp: bool,
+        layer: usize,
+        n_routed: usize,
+    ) {
+        let dim = config.dim;
         // A dense-FFN block carries one gated MLP in the dense class and no router or experts.
         if !mtp && config.dense_ffn_layers.contains(&layer) {
             let inter = config.dense_inter_dim;

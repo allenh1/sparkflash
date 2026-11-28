@@ -1891,3 +1891,58 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
     assert!(!glm.stated().low_rank, "GLM's residual is the manifold one");
     assert!(!glm.stated().zero_centred, "GLM's gains are plain");
 }
+
+/// Inkling's block residual takes the base's names (doc 09 R): bank `b` is layer `b + 1`'s
+/// attention entry, three query rows on a layer without a window and one on a sliding layer;
+/// every layer's FFN entry reads one query; the head reads one before the final norm. Layer 0
+/// has no bank, since its entry is the stream itself.
+#[test]
+fn the_inkling_block_residual_takes_the_base_slots() {
+    let architecture = Architecture::from_json(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+    ))
+    .expect("Inkling");
+    let layout = sparkflash_model::layout::matching(&architecture)
+        .expect("layouts")
+        .expect("the Inkling layout");
+    let tensors: Vec<_> = layout
+        .tensors(&architecture)
+        .expect("tensors")
+        .into_iter()
+        .filter(|tensor| tensor.part == Part::BlockAttentionResidual)
+        .collect();
+    let layers = architecture.layers.len();
+    assert_eq!(tensors.len(), 1 + (layers - 1) + layers);
+    let slot = |name: &str| {
+        tensors
+            .iter()
+            .find(|tensor| tensor.slot.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no tensor takes the slot {name}"))
+    };
+    assert!(
+        tensors
+            .iter()
+            .all(|tensor| tensor.slot.as_deref() != Some("layers.0.attn_res_query"))
+    );
+    // The released stream is 4608 wide (the NVFP4 experts' 2304 is packed bytes).
+    let hidden = 4608;
+    assert_eq!(slot("head_res_query").shape, vec![hidden]);
+    for layer in &architecture.layers {
+        let ffn = slot(&format!("layers.{}.ffn_res_query", layer.index));
+        assert_eq!(ffn.shape, vec![hidden], "layer {}", layer.index);
+        if layer.index == 0 {
+            continue;
+        }
+        let bank = slot(&format!("layers.{}.attn_res_query", layer.index));
+        assert_eq!(
+            bank.name,
+            format!("model.llm.attn_res.attn_queries.{}", layer.index - 1)
+        );
+        let expected = if layer.attention.window.is_some() {
+            vec![hidden]
+        } else {
+            vec![3, hidden]
+        };
+        assert_eq!(bank.shape, expected, "layer {}", layer.index);
+    }
+}
