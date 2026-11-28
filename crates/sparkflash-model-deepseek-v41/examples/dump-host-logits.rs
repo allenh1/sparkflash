@@ -19,6 +19,10 @@
 //! when no tokens are given, and writes every position's f32 logit row and its argmax. With
 //! `--boundaries DIR` it also writes every layer's boundary tensors (`L<n>-<name>.f32` and
 //! `shapes.json`) so a miss against the producer can be localised to a layer and sublayer.
+//!
+//! Two parity modes measure the types' share alone (doc 08 rule 2): `--types wide` keeps every
+//! value the producer narrows to BF16 in f32 (the deleted GLM crate's type map), and
+//! `--activations none` reads every FP8 linear's input unquantised. Neither is a serving mode.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,6 +42,8 @@ fn main() -> Result<(), String> {
     // D125's parity mode: `expanded` runs the producer's own order in the host reference, so the
     // absorbed form's distance from it is measured on the same inputs. A rank serves `absorbed`.
     let mut mla_form: Option<bool> = None;
+    let mut wide_types = false;
+    let mut quantised_activations = true;
     while let Some(flag) = args.peek() {
         if flag == "--boundaries" {
             args.next();
@@ -55,16 +61,39 @@ fn main() -> Result<(), String> {
                     ));
                 }
             });
+        } else if flag == "--types" {
+            args.next();
+            let types = args.next().ok_or("--types needs producer or wide")?;
+            wide_types = match types.as_str() {
+                "producer" => false,
+                "wide" => true,
+                other => {
+                    return Err(format!(
+                        "--types {other}: the host reference knows producer and wide"
+                    ));
+                }
+            };
+        } else if flag == "--activations" {
+            args.next();
+            let scheme = args.next().ok_or("--activations needs stated or none")?;
+            quantised_activations = match scheme.as_str() {
+                "stated" => true,
+                "none" => false,
+                other => {
+                    return Err(format!(
+                        "--activations {other}: the host reference knows stated and none"
+                    ));
+                }
+            };
         } else {
             break;
         }
     }
-    let checkpoint = args
-        .next()
-        .ok_or("usage: dump-host-logits [--boundaries DIR] [--mla-form absorbed|expanded] CHECKPOINT_DIR OUT.json [TOKEN ...]")?;
-    let out = args
-        .next()
-        .ok_or("usage: dump-host-logits [--boundaries DIR] [--mla-form absorbed|expanded] CHECKPOINT_DIR OUT.json [TOKEN ...]")?;
+    const USAGE: &str = "usage: dump-host-logits [--boundaries DIR] [--mla-form absorbed|expanded] \
+                         [--types producer|wide] [--activations stated|none] CHECKPOINT_DIR \
+                         OUT.json [TOKEN ...]";
+    let checkpoint = args.next().ok_or(USAGE)?;
+    let out = args.next().ok_or(USAGE)?;
     let tokens: Vec<u32> = args
         .map(|token| {
             token
@@ -87,6 +116,19 @@ fn main() -> Result<(), String> {
         })?;
         latent.expanded = expanded;
     }
+    if wide_types || !quantised_activations {
+        let wiring = config
+            .wiring
+            .as_mut()
+            .filter(|wiring| wiring.bf16_stream)
+            .ok_or(
+                "--types and --activations: the description states no BF16 type map to depart from",
+            )?;
+        if !quantised_activations {
+            wiring.activation_tile = 0;
+        }
+    }
+    sparkflash_model_deepseek_v41::quant::set_wide_types(wide_types);
     let source = sparkflash_model::layout::open_checkpoint(
         directory,
         &directory.join("model.safetensors.index.json"),
