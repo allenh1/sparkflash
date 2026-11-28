@@ -58,7 +58,7 @@ pub const MTP_LAYERS: usize = 3;
 #[must_use]
 pub fn dtype_bytes(dtype: &str) -> Option<usize> {
     match dtype {
-        "F64" => Some(8),
+        "F64" | "I64" | "U64" => Some(8),
         "F32" | "I32" | "U32" => Some(4),
         "F16" | "BF16" | "I16" | "U16" => Some(2),
         "F8_E4M3" | "F8_E5M2" | "F8_E8M0" | "I8" | "U8" | "BOOL" => Some(1),
@@ -316,6 +316,10 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
         "norm.weight" | "image_start" | "image_end" | "image_newline" => {
             return classified(Group::SpecialTokens, ShardRule::Replicated);
         }
+        // A low-rank hyper residual's closing mixer (`hc_head_*`), whole on every rank.
+        "hc_head_norm.weight" | "hc_head_down.weight" | "hc_head_up.weight" => {
+            return classified(Group::Mhc, ShardRule::Replicated);
+        }
         _ => {}
     }
 
@@ -346,6 +350,10 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
                 classified(Group::AttentionColumn, ShardRule::Column)
             }
             "wo.weight" | "wo.scale" => classified(Group::AttentionRow, ShardRule::Row),
+            // A grouped-query block's per-head query and key norm gains, one head's width.
+            "q_head_norm.weight" | "k_head_norm.weight" => {
+                classified(Group::AttentionReplicated, ShardRule::Replicated)
+            }
             // A recurrent block's tensors split as its layout states: a Gated DeltaNet's
             // (`linear_attention`) whole on every rank, Kimi Delta Attention's (`kda_scan`) by
             // heads with its low-rank `f_a`/`g_a` and output norm whole.
@@ -376,7 +384,7 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
             ShardRule::Replicated,
         );
     }
-    if tail.starts_with("hc_attn_") || tail.starts_with("hc_ffn_") {
+    if tail.starts_with("hc_attn_") || tail.starts_with("hc_ffn_") || tail.starts_with("hc_head_") {
         return classified(Group::Mhc, ShardRule::Replicated);
     }
     if let Some(rest) = tail.strip_prefix("engram.") {
@@ -430,6 +438,23 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
             _ => {}
         }
     }
+    // A per-layer n-gram embedding (PLE): its sharded table stays on NVMe and is paged like
+    // the Engram table; its projections, norms, convolution, hash constants and scale are whole.
+    if let Some(rest) = tail.strip_prefix("ple.") {
+        if rest.starts_with("table.shard_") && rest.ends_with(".weight") {
+            return Ok(Some(Classification::disk(Group::EngramTable)));
+        }
+        return match rest {
+            "table.scale" | "key_proj.weight" | "value_proj.weight" | "conv1d.weight"
+            | "norm_conv.weight" | "norm_key.weight" | "norm_query.weight" | "head_offsets"
+            | "head_sizes" | "multipliers" => classified(Group::EngramOther, ShardRule::Replicated),
+            _ => Err(unknown()),
+        };
+    }
+    // The shared expert's sigmoid gate, one row.
+    if tail == "ffn.shared_gate.weight" {
+        return classified(Group::Router, ShardRule::Replicated);
+    }
     if let Some(rest) = tail.strip_prefix("ffn.gate.") {
         return match rest {
             "weight" | "bias" | "bias_vl" => classified(Group::Router, ShardRule::Replicated),
@@ -446,6 +471,10 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
         // A next-token module's input pair (`eh_proj` over the two normed halves).
         | "eh_proj.weight"
         | "eh_proj.scale"
+        // A next-token module whose input pair is two projections (`e_proj` over the normed
+        // embedding, `h_proj` over the normed hidden) rather than one over the concatenation.
+        | "e_proj.weight"
+        | "h_proj.weight"
         | "enorm.weight"
         | "hnorm.weight" => classified(Group::MtpHeads, ShardRule::Replicated),
         _ => Err(unknown()),
@@ -737,6 +766,17 @@ impl ResidentPlan {
                     ShardRule::Row => ResidentGroup::AttentionRow,
                 };
             }
+            // Inside a block the layout's stated split governs the name's default: a stage the
+            // producer runs whole at every world (Qwen's MTP block) is planned whole, never cut
+            // by the language block's rule. The embedding and head keep the base's vocabulary
+            // split, which computes each logit whole on one rank.
+            if !classification.stated
+                && tp.world() > 1
+                && (entry.name.starts_with("layers.") || entry.name.starts_with("mtp."))
+                && let (Some(_), Some(rule)) = (classification.rule, entry.split)
+            {
+                classification.rule = Some(rule);
+            }
             let stored_bytes = entry.byte_len()?;
             // Stated runs cut a column split one at a time; one rank holds every run whole.
             let sections = match classification.rule {
@@ -977,6 +1017,16 @@ pub struct ReadEvidence {
     pub hash: u64,
 }
 
+/// The rows a stored shape holds: its first dimension, and one for a rank-0 tensor (a scalar is
+/// one row of one element, as an NVFP4 convention's tensor-wide factors are stored).
+pub(crate) fn scalar_rows(stored_shape: &[usize]) -> u64 {
+    if stored_shape.is_empty() {
+        1
+    } else {
+        stored_shape[0] as u64
+    }
+}
+
 /// Shape and byte arithmetic for one slice, mirroring [\`ShardPlan\`](crate::shard::ShardPlan).
 ///
 /// Kept here because the header-only plan must compute the same numbers without a
@@ -991,7 +1041,7 @@ fn slice_geometry(
     stored_bytes: u64,
 ) -> Result<(u64, usize, Vec<usize>), ShardError> {
     let world = tp.world();
-    let rows = stored_shape.first().copied().unwrap_or(0) as u64;
+    let rows = scalar_rows(stored_shape);
     if rows == 0 || !stored_bytes.is_multiple_of(rows) {
         return Err(ShardError::Plan(format!(
             "{name}: {stored_bytes} stored bytes do not divide into {rows} rows"
@@ -1057,6 +1107,47 @@ mod tests {
 
     fn entry(name: &str, dtype: &str, shape: &[usize]) -> HeaderEntry {
         HeaderEntry::new(name, dtype, shape.to_vec())
+    }
+
+    /// Qwen3.8's base slots (doc 09 W1): a block's stated split governs its name's default (the
+    /// MTP stage is whole at every world, D129), a scalar factor is one row, the PLE table pages
+    /// from disk beside whole projections, and the embedding stays vocabulary-split.
+    #[test]
+    fn the_qwen_slots_plan_as_their_layout_states() {
+        let whole = Some(ShardRule::Replicated);
+        let plan = ResidentPlan::plan(
+            1,
+            4,
+            [
+                entry("mtp.0.attn.wq.weight", "BF16", &[64, 32]).with_split(whole),
+                entry("mtp.0.ffn.experts.0.w1.weight", "F8_E4M3", &[640, 32]).with_split(whole),
+                entry("layers.0.attn.wq.weight", "BF16", &[64, 32])
+                    .with_split(Some(ShardRule::Column)),
+                entry("layers.0.attn.q_head_norm.weight", "BF16", &[16]).with_split(whole),
+                entry("layers.0.ffn.experts.0.w1.input_scale", "F32", &[]),
+                entry("layers.0.ffn.shared_gate.weight", "BF16", &[1, 32]).with_split(whole),
+                entry("layers.1.ple.table.shard_0.weight", "F8_E4M3", &[8, 16]).with_split(whole),
+                entry("layers.1.ple.multipliers", "I64", &[3]).with_split(whole),
+                entry("hc_head_down.weight", "BF16", &[8, 32]).with_split(whole),
+                entry("embed.weight", "BF16", &[64, 32]).with_split(whole),
+            ],
+        )
+        .expect("the Qwen slots plan");
+        let shard = |name: &str| {
+            plan.shards()
+                .iter()
+                .find(|shard| shard.name == name)
+                .unwrap_or_else(|| panic!("{name} planned"))
+        };
+        assert_eq!(shard("mtp.0.attn.wq.weight").shard_shape, vec![64, 32]);
+        assert_eq!(shard("mtp.0.ffn.experts.0.w1.weight").shard_shape, vec![640, 32]);
+        assert_eq!(shard("layers.0.attn.wq.weight").shard_shape, vec![16, 32]);
+        assert_eq!(shard("layers.0.ffn.experts.0.w1.input_scale").shard_bytes, 4);
+        assert_eq!(shard("layers.1.ple.table.shard_0.weight").placement, Placement::Disk);
+        assert_eq!(shard("layers.1.ple.multipliers").shard_bytes, 24);
+        assert_eq!(shard("hc_head_down.weight").group, ResidentGroup::Mhc);
+        assert_eq!(shard("embed.weight").shard_shape, vec![16, 32]);
+        plan.shard_plan().expect("the shard plan agrees");
     }
 
     #[test]

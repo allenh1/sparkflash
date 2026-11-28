@@ -645,7 +645,7 @@ impl ShardPlan {
         stored_shape: &[usize],
         stored_bytes: u64,
     ) -> Result<u64, ShardError> {
-        let rows = stored_shape.first().copied().unwrap_or(0) as u64;
+        let rows = crate::resident::scalar_rows(stored_shape);
         if rows == 0 || !stored_bytes.is_multiple_of(rows) {
             return Err(ShardError::Plan(format!(
                 "{name}: {stored_bytes} stored bytes do not divide into {} rows",

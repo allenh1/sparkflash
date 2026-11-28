@@ -906,6 +906,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.fc.weight"
+slot = "mtp.{stage}.eh_proj.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -915,6 +916,7 @@ repeat = "mtp"
 
 [[tensor]]
 name = "mtp.pre_fc_norm_embedding.weight"
+slot = "mtp.{stage}.enorm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -924,6 +926,7 @@ repeat = "mtp"
 
 [[tensor]]
 name = "mtp.pre_fc_norm_hidden.weight"
+slot = "mtp.{stage}.hnorm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -933,6 +936,7 @@ repeat = "mtp"
 
 [[tensor]]
 name = "mtp.layers.{stage}.input_layernorm.weight"
+slot = "mtp.{stage}.attn_norm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -942,6 +946,7 @@ repeat = "mtp"
 
 [[tensor]]
 name = "mtp.layers.{stage}.post_attention_layernorm.weight"
+slot = "mtp.{stage}.ffn_norm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -951,6 +956,7 @@ repeat = "mtp"
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.q_proj.weight"
+slot = "mtp.{stage}.attn.wq.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
@@ -961,6 +967,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.q_proj.weight_scale_inv"
+slot = "mtp.{stage}.attn.wq.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -971,6 +978,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.k_proj.weight"
+slot = "mtp.{stage}.attn.wk.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
@@ -981,6 +989,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.k_proj.weight_scale_inv"
+slot = "mtp.{stage}.attn.wk.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -991,6 +1000,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.v_proj.weight"
+slot = "mtp.{stage}.attn.wv.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
@@ -1001,6 +1011,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.v_proj.weight_scale_inv"
+slot = "mtp.{stage}.attn.wv.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1011,6 +1022,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.o_proj.weight"
+slot = "mtp.{stage}.attn.wo.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
@@ -1021,6 +1033,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.o_proj.weight_scale_inv"
+slot = "mtp.{stage}.attn.wo.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1031,6 +1044,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.q_norm.weight"
+slot = "mtp.{stage}.attn.q_head_norm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1041,6 +1055,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.self_attn.k_norm.weight"
+slot = "mtp.{stage}.attn.k_head_norm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1051,6 +1066,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.gate.weight"
+slot = "mtp.{stage}.ffn.gate.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1061,6 +1077,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.shared_expert.gate_proj.weight"
+slot = "mtp.{stage}.ffn.shared_experts.w1.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
@@ -1071,6 +1088,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.shared_expert.gate_proj.weight_scale_inv"
+slot = "mtp.{stage}.ffn.shared_experts.w1.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1081,6 +1099,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.shared_expert.up_proj.weight"
+slot = "mtp.{stage}.ffn.shared_experts.w3.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
@@ -1091,6 +1110,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.shared_expert.up_proj.weight_scale_inv"
+slot = "mtp.{stage}.ffn.shared_experts.w3.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1101,6 +1121,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.shared_expert.down_proj.weight"
+slot = "mtp.{stage}.ffn.shared_experts.w2.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
@@ -1111,6 +1132,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.shared_expert.down_proj.weight_scale_inv"
+slot = "mtp.{stage}.ffn.shared_experts.w2.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1121,6 +1143,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.shared_expert_gate.weight"
+slot = "mtp.{stage}.ffn.shared_gate.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1131,66 +1154,73 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.experts.{expert}.gate_proj.weight"
+slot = "mtp.{stage}.ffn.experts.{expert}.w1.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
-split = "rows"
+split = "whole"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.experts.{expert}.gate_proj.weight_scale_inv"
+slot = "mtp.{stage}.ffn.experts.{expert}.w1.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["(moe_intermediate + 127) / 128", "(hidden + 127) / 128"]
-split = "rows"
+split = "whole"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.experts.{expert}.up_proj.weight"
+slot = "mtp.{stage}.ffn.experts.{expert}.w3.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
-split = "rows"
+split = "whole"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.experts.{expert}.up_proj.weight_scale_inv"
+slot = "mtp.{stage}.ffn.experts.{expert}.w3.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["(moe_intermediate + 127) / 128", "(hidden + 127) / 128"]
-split = "rows"
+split = "whole"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.experts.{expert}.down_proj.weight"
+slot = "mtp.{stage}.ffn.experts.{expert}.w2.weight"
 part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
 shape = ["hidden", "moe_intermediate"]
-split = "columns"
+split = "whole"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.experts.{expert}.down_proj.weight_scale_inv"
+slot = "mtp.{stage}.ffn.experts.{expert}.w2.scale"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["(hidden + 127) / 128", "(moe_intermediate + 127) / 128"]
-split = "columns"
+split = "whole"
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
 [[tensor]]
 name = "mtp.norm.weight"
+slot = "mtp.{stage}.norm.weight"
 part = "mtp"
 role = "mtp"
 dtype = "bf16"
@@ -1200,6 +1230,7 @@ repeat = "mtp"
 
 [[tensor]]
 name = "model.visual.patch_embed.proj.weight"
+slot = "vision.patch_embed.proj.weight"
 part = "vision_patch_embed"
 role = "vision"
 dtype = "bf16"
@@ -1208,6 +1239,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.patch_embed.proj.bias"
+slot = "vision.patch_embed.proj.bias"
 part = "vision_patch_embed"
 role = "vision"
 dtype = "bf16"
@@ -1216,6 +1248,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.pos_embed.weight"
+slot = "vision.pos_embed.weight"
 part = "vision_position"
 role = "vision"
 dtype = "bf16"
@@ -1224,6 +1257,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.norm1.weight"
+slot = "vision.blocks.{block}.norm1.weight"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1233,6 +1267,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.norm1.bias"
+slot = "vision.blocks.{block}.norm1.bias"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1242,6 +1277,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.norm2.weight"
+slot = "vision.blocks.{block}.norm2.weight"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1251,6 +1287,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.norm2.bias"
+slot = "vision.blocks.{block}.norm2.bias"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1260,6 +1297,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.qkv.weight"
+slot = "vision.blocks.{block}.attn.qkv.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1269,6 +1307,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.qkv.bias"
+slot = "vision.blocks.{block}.attn.qkv.bias"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1278,6 +1317,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.proj.weight"
+slot = "vision.blocks.{block}.attn.proj.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1287,6 +1327,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.attn.proj.bias"
+slot = "vision.blocks.{block}.attn.proj.bias"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1296,6 +1337,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.linear_fc1.weight"
+slot = "vision.blocks.{block}.mlp.linear_fc1.weight"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1305,6 +1347,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.linear_fc1.bias"
+slot = "vision.blocks.{block}.mlp.linear_fc1.bias"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1314,6 +1357,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.linear_fc2.weight"
+slot = "vision.blocks.{block}.mlp.linear_fc2.weight"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1323,6 +1367,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.blocks.{block}.mlp.linear_fc2.bias"
+slot = "vision.blocks.{block}.mlp.linear_fc2.bias"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1332,6 +1377,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.merger.linear_fc1.weight"
+slot = "vision.merger.linear_fc1.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1340,6 +1386,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.linear_fc1.bias"
+slot = "vision.merger.linear_fc1.bias"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1348,6 +1395,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.linear_fc2.weight"
+slot = "vision.merger.linear_fc2.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1356,6 +1404,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.linear_fc2.bias"
+slot = "vision.merger.linear_fc2.bias"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1364,6 +1413,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.norm.weight"
+slot = "vision.merger.norm.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1372,6 +1422,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.merger.norm.bias"
+slot = "vision.merger.norm.bias"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"

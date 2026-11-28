@@ -174,6 +174,27 @@ quantizer and the layout's stated facts.
   slot, the checkpoint opener keeps only the pairs the index holds, and `plan_tensors` reads the
   scale slot through the same table. `the_qwen_nvfp4_scale_planes_take_the_base_names` holds it
   on the first MoE layer's expert. Still open in W: the converter and the load.
+* **Status (2026-11-28, W1 plan).** The base's resident plan now plans the whole Qwen3.8 NVFP4
+  checkpoint (299,545 header entries, the real release's headers) at worlds 1, 2 and 4, and
+  GLM-5.3's plan is byte-for-byte unchanged at all three. What it took:
+  * The tower takes `vision.*` slots, as GLM's does, so the plan leaves the unserved tower out
+    the same way (S2: the device keeps refusing images).
+  * The MTP stage takes the base's `mtp.{stage}.*` slots, mirroring the language block's (the
+    attention, its QSA indexer, the MoE, the low-rank hyper pair and its own `hc_head` mixer;
+    `fc_embedding`/`fc_hidden` as `e_proj`/`h_proj`, the pre-norms as `enorm`/`hnorm`;
+    Qwen3.6's single `fc` as `eh_proj`). The MTP experts are stated whole, not `tile_rows`: D129
+    holds the stage whole on every rank, and the crate never ran it sharded.
+  * Inside a block (`layers.N`, `mtp.N`) the layout's stated split governs the name's default.
+    The embedding and head keep the base's vocabulary split, which computes each logit whole on
+    one rank. On GLM the two agree everywhere but the embedding, so nothing of GLM's moves.
+  * New base tails: `hc_head_{norm,down,up}` (the low-rank head mixer), the per-head
+    `attn.{q,k}_head_norm`, `ffn.shared_gate`, `e_proj`/`h_proj`, and `ple.*`. The PLE table
+    shards page from disk on the Engram table's placement (P2's one reader), and its projections,
+    norms, convolution, scale and hash constants are whole.
+  * A rank-0 tensor (the NVFP4 `input_scale`) is one row of one element, and I64/U64 have a width.
+  * Left for the FP8 release: its language experts are `tile_rows`/`tiles` on 128-row tiles of a
+    640-wide intermediate (5 tiles, uneven over 2 or 4 ranks), which needs the shared plan's
+    padded tile split (`TpPlan::split_tiles`) in the resident plan and the converter.
 
 ### H. The low-rank hyper-connection
 
