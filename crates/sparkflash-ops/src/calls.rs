@@ -584,6 +584,97 @@ impl FullAttention {
     }
 }
 
+/// BLOCK_RESIDUAL_MAX_BLOCKS: the most summaries a block-attention residual stack holds
+/// (`kernels/short_conv_sm121.cu`), and the stride of its statistics.
+pub const BLOCK_RESIDUAL_MAX_BLOCKS: usize = 16;
+
+/// `block_residual_stats` (the relative stack's image): each stack row's RMS inverse and its
+/// normalised dot with each of `nq` query rows over `sqrt(hidden)`, a block a stack row, query and
+/// sequence row. The stack is a sequence row's `blocks` summaries (`[blocks][hidden]` f32 at
+/// `summaries + row * summary_stride` floats) and then its `partial` row (`[rows][hidden]` f32);
+/// `queries` is `[nq][hidden]` f32, and `stats` takes
+/// `[rows][nq][BLOCK_RESIDUAL_MAX_BLOCKS + 1][2]` f32.
+#[must_use]
+pub const fn block_residual_stats(
+    (summaries, partial, queries, stats): (u64, u64, u64, u64),
+    (blocks, hidden, nq): (usize, usize, usize),
+    (summary_stride, rows): (usize, usize),
+    eps: f32,
+) -> Call<9> {
+    Call {
+        grid: ((blocks + 1) as u32, nq as u32, rows as u32),
+        block: (BLOCK, 1, 1),
+        args: [
+            summaries,
+            partial,
+            queries,
+            stats,
+            blocks as u64,
+            hidden as u64,
+            nq as u64,
+            eps.to_bits() as u64,
+            summary_stride as u64,
+        ],
+    }
+}
+
+/// `block_residual_mix`: the softmax over [block_residual_stats]' scores (the summaries' then
+/// the partial's) and each query's mix of the normalised stack rows, into `out`
+/// (`[rows][nq][hidden]` f32). Every block softmaxes the scores itself, so the grid's column
+/// blocks hold the same probabilities.
+#[must_use]
+pub const fn block_residual_mix(
+    (summaries, partial, stats, out): (u64, u64, u64, u64),
+    (blocks, hidden, nq): (usize, usize, usize),
+    (summary_stride, rows): (usize, usize),
+) -> Call<8> {
+    Call {
+        grid: (flat_blocks(hidden), nq as u32, rows as u32),
+        block: (BLOCK, 1, 1),
+        args: [
+            summaries,
+            partial,
+            stats,
+            out,
+            blocks as u64,
+            hidden as u64,
+            nq as u64,
+            summary_stride as u64,
+        ],
+    }
+}
+
+/// `epilogue_summary_push`: each of `rows` rows of `x` (`[rows][hidden]` f32) copied to entry
+/// `slot` of that row's run at `summaries + row * stride` floats. With `stride = hidden` and slot
+/// 0 it is a stream-ordered row copy.
+#[must_use]
+pub const fn summary_push(
+    (x, summaries): (u64, u64),
+    (hidden, slot, stride): (usize, usize, usize),
+    rows: usize,
+) -> Call<5> {
+    Call {
+        grid: (flat_blocks(hidden), rows as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [x, summaries, hidden as u64, slot as u64, stride as u64],
+    }
+}
+
+/// `epilogue_residual_add`: `out = residual + delta` over `rows` rows of `width` f32, rounded once
+/// (`out` may alias either input).
+#[must_use]
+pub const fn residual_add(
+    (residual, delta, out): (u64, u64, u64),
+    width: usize,
+    rows: usize,
+) -> Call<5> {
+    Call {
+        grid: (flat_blocks(width), rows as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [residual, delta, out, rows as u64, width as u64],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

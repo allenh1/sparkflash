@@ -4290,6 +4290,186 @@ impl EngramSide {
     }
 }
 
+/// The block-attention residual's rows, f32, a sequence row's own stack each (doc 09 R): the
+/// summaries `[rows][calls::BLOCK_RESIDUAL_MAX_BLOCKS][hidden]` and the statistics
+/// `[rows][queries][calls::BLOCK_RESIDUAL_MAX_BLOCKS + 1][2]` for the most queries an entry
+/// takes.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockResidualRows {
+    /// Each row's summary stack.
+    pub summaries: Deviceptr,
+    /// Each row's RMS inverses and scores of its stack under the entry's queries.
+    pub stats: Deviceptr,
+}
+
+impl BlockResidualRows {
+    /// The bytes of `rows` rows' summary stacks `hidden` wide.
+    #[must_use]
+    pub const fn summary_bytes(rows: usize, hidden: usize) -> usize {
+        rows * calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden * 4
+    }
+
+    /// The bytes of `rows` rows' statistics for entries of at most `queries` queries.
+    #[must_use]
+    pub const fn stats_bytes(rows: usize, queries: usize) -> usize {
+        rows * queries * (calls::BLOCK_RESIDUAL_MAX_BLOCKS + 1) * 2 * 4
+    }
+}
+
+/// The block-attention residual (Inkling's), its stream f32 `[rows][hidden]`, held to
+/// `sparkflash_weights::block_residual`: a sublayer's entry is, for each of its learned query
+/// rows, the softmax mix of the row's summaries and its partial stream, each RMS-normalised
+/// without gains, scored by its dot with the query over `sqrt(hidden)`; the leave adds the
+/// sublayer's output to the stream, or at a block start pushes the stream onto the summaries and
+/// restarts it from the output.
+///
+/// The values are f32 throughout, the crate's own kernels: the statistics
+/// `block_residual_stats`, the mix `block_residual_mix`, the push `epilogue_summary_push` and the
+/// add `epilogue_residual_add`. The dots and norms sum in the kernels' thread-strided order, so
+/// the device equals the host within its summation order, not bit for bit. A mixer is
+/// replicated: every rank mixes the same rows.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockResidualMixer {
+    hidden: usize,
+    eps: f32,
+    kernels: [Bound; 4],
+}
+
+impl BlockResidualMixer {
+    /// The residual's kernels.
+    pub const TABLE: KernelTable<4> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("block_residual_stats", Precision::F32),
+            ("block_residual_mix", Precision::F32),
+            ("epilogue_summary_push", Precision::F32),
+            ("epilogue_residual_add", Precision::F32),
+        ],
+    };
+
+    /// Opens the residual over a `hidden`-wide stream whose entries normalise at `eps`.
+    ///
+    /// # Errors
+    /// A stack that does not normalise its entries (the kernels always do), a zero width, or as
+    /// [KernelTable::load].
+    pub fn open(cuda: &Cuda, hidden: usize, normalize: bool, eps: f32) -> Result<Self, String> {
+        if !normalize {
+            return Err(
+                "a block residual whose entries are not RMS-normalised: the device's mix \
+                 normalises every entry (block_residual_stats), and no body mixes them raw"
+                    .to_owned(),
+            );
+        }
+        if hidden == 0 {
+            return Err("a block residual over a zero-wide stream".to_owned());
+        }
+        Ok(Self {
+            hidden,
+            eps,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// A sublayer's entry over the pass's rows: each row's `nq` inputs into `out`
+    /// (`[rows][nq][hidden]` f32), the mixes of its first `blocks` summaries and its `stream` row
+    /// under the query rows at `queries` (`[nq][hidden]` f32). With no queries (layer 0's
+    /// attention entry, which the producer gives no bank) every input is the stream row itself.
+    ///
+    /// # Errors
+    /// More summaries than the stack holds, no inputs, or the driver's refusal.
+    pub fn enter<C: Launcher>(
+        &self,
+        cx: &C,
+        rows: BlockResidualRows,
+        (stream, queries, out): (Deviceptr, Option<Deviceptr>, Deviceptr),
+        (blocks, nq, count): (usize, usize, usize),
+    ) -> Result<(), BackendError> {
+        let hidden = self.hidden;
+        if blocks > calls::BLOCK_RESIDUAL_MAX_BLOCKS || nq == 0 {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a block-residual entry over {blocks} summaries and {nq} queries: the stack \
+                     holds at most {} and an entry takes at least one",
+                    calls::BLOCK_RESIDUAL_MAX_BLOCKS
+                ),
+            ));
+        }
+        let [stats, mix, push, _] = self.kernels;
+        let Some(queries) = queries else {
+            for slot in 0..nq {
+                cx.call(
+                    push,
+                    calls::summary_push((stream.0, out.0), (hidden, slot, nq * hidden), count),
+                )?;
+            }
+            return Ok(());
+        };
+        let stride = calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden;
+        cx.call(
+            stats,
+            calls::block_residual_stats(
+                (rows.summaries.0, stream.0, queries.0, rows.stats.0),
+                (blocks, hidden, nq),
+                (stride, count),
+                self.eps,
+            ),
+        )?;
+        cx.call(
+            mix,
+            calls::block_residual_mix(
+                (rows.summaries.0, stream.0, rows.stats.0, out.0),
+                (blocks, hidden, nq),
+                (stride, count),
+            ),
+        )
+    }
+
+    /// A sublayer's leave over the pass's rows: `output` (`[rows][hidden]` f32) added into
+    /// `stream`, or at a block start the stream pushed as each row's summary `blocks` and then
+    /// restarted from `output`.
+    ///
+    /// # Errors
+    /// A push past the stack's last summary, or the driver's refusal.
+    pub fn leave<C: Launcher>(
+        &self,
+        cx: &C,
+        rows: BlockResidualRows,
+        (stream, output): (Deviceptr, Deviceptr),
+        (blocks, block_start, count): (usize, bool, usize),
+    ) -> Result<(), BackendError> {
+        let hidden = self.hidden;
+        let [_, _, push, add] = self.kernels;
+        if !block_start {
+            return cx.call(
+                add,
+                calls::residual_add((stream.0, output.0, stream.0), hidden, count),
+            );
+        }
+        if blocks >= calls::BLOCK_RESIDUAL_MAX_BLOCKS {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a block start pushes summary {blocks}, past the stack's {}",
+                    calls::BLOCK_RESIDUAL_MAX_BLOCKS
+                ),
+            ));
+        }
+        cx.call(
+            push,
+            calls::summary_push(
+                (stream.0, rows.summaries.0),
+                (hidden, blocks, calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden),
+                count,
+            ),
+        )?;
+        cx.call(
+            push,
+            calls::summary_push((output.0, stream.0), (hidden, 0, hidden), count),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
