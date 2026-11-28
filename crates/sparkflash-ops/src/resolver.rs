@@ -802,6 +802,9 @@ mod tests {
                 positions: 4096,
                 world: 1,
                 rank: 0,
+                // GLM's plan names its family: at 4,096 the second shape's dense format route
+                // fits the widths too, and a family-less requirement is answered by shape.
+                model: Some(crate::plan::ModelFamily::Glm),
                 ..PartGeometry::new()
             },
             Precision::Fp8E4M3,

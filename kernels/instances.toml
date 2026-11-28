@@ -9808,6 +9808,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_f32a_f32o_fp8_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "fp8"
 hidden = 4096
 
@@ -9816,6 +9819,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_f32a_f32o_fp8_bf16_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "fp8-bf16"
 hidden = 4096
 
@@ -9824,6 +9830,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_f32a_f32o_bf16_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "bf16"
 hidden = 4096
 
@@ -9832,6 +9841,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_f32a_bf16o_fp8_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "fp8"
 hidden = 4096
 
@@ -9840,6 +9852,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_f32a_bf16o_fp8_bf16_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "fp8-bf16"
 hidden = 4096
 
@@ -9848,6 +9863,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_f32a_bf16o_bf16_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "bf16"
 hidden = 4096
 
@@ -9856,6 +9874,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_bf16a_f32o_fp8_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "fp8"
 hidden = 4096
 
@@ -9864,6 +9885,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_bf16a_f32o_fp8_bf16_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "fp8-bf16"
 hidden = 4096
 
@@ -9872,6 +9896,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_bf16a_f32o_bf16_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "bf16"
 hidden = 4096
 
@@ -9880,6 +9907,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_bf16a_bf16o_fp8_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "fp8"
 hidden = 4096
 
@@ -9888,6 +9918,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_bf16a_bf16o_fp8_bf16_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "fp8-bf16"
 hidden = 4096
 
@@ -9896,6 +9929,9 @@ source = "dense_format_sm121.cu"
 entry = "dense_format_bf16a_bf16o_bf16_sm121"
 cubin = "dense_format_sm121_s2"
 family = "seams"
+catalogue = "deepseek-rows-mlp"
+catalogue_dims = ["hidden", "intermediate"]
+intermediate_multiple = 16
 format = "bf16"
 hidden = 4096
 
