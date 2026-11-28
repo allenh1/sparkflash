@@ -11979,6 +11979,11 @@ struct DeviceLayer<'a> {
     /// A verify pass is running: the rows step's recurrent blocks leave each row's state in the
     /// snapshot slab, for the kept row's commit (`commit_recurrent`). False outside a verify.
     keep_recurrent: bool,
+    /// A prefill pass is running: its rows are one prompt's positions, so a body may take its
+    /// chunk form (GLM's bulk attention). A decode or verify step leaves it false, and its rows
+    /// take the token bodies whatever their count, so a row's bits do not depend on how many
+    /// lanes share the step.
+    prompt_rows: bool,
 }
 
 /// One position's attention window metadata, produced by `reference_seam` and `ref_select`.
@@ -13209,6 +13214,7 @@ impl<'a> DeviceLayer<'a> {
             #[cfg(feature = "cuda")]
             segs: Vec::new(),
             keep_recurrent: false,
+            prompt_rows: false,
         })
     }
 
@@ -18801,7 +18807,21 @@ fn run_forward_loop(
         // A part with no body for interleaved chunks (a grouped-query block) takes them one at a
         // time; a profile that asks for more ways is refused rather than quietly narrowed.
         let prefill = &sparkflash_model::active_profile().prefill;
+        // A stated stack's absorbed attention walks one chunk at a time (its chunk runs every row
+        // at once on its own rows state): the paired walk is the part walk's.
+        let stated_alone = device
+            .stated
+            .as_ref()
+            .is_some_and(|stated| stated.absorbed.is_some());
         let ways: usize = match (crate::plan::first_non_interleaving(), prefill.pair) {
+            _ if stated_alone => match prefill.ways {
+                Some(asked) if asked > 1 && prefill.pair != Some(0) => {
+                    return Err(format!(
+                        "prefill: the profile asks for {asked} interleaved prompt chunks and the stated stack's absorbed attention has no body for them; set prefill ways to 1"
+                    ));
+                }
+                _ => 1,
+            },
             (Some((block, part)), _) => match prefill.ways {
                 Some(asked) if asked > 1 && prefill.pair != Some(0) => {
                     return Err(format!(

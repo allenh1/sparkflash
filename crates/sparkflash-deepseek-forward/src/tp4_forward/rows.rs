@@ -1062,7 +1062,11 @@ impl RowsState {
             None => None,
         };
         let stated = if stated {
-            Some(super::stated::StatedRows::open(device, d, &mut alloc)?)
+            Some(super::stated::StatedRows::open(
+                device,
+                (d, r > R_MAX),
+                &mut alloc,
+            )?)
         } else {
             None
         };
@@ -1101,7 +1105,9 @@ impl RowsState {
                 None
             },
             cap: r,
-            bulk: if r > R_MAX {
+            // A stated stack's chunk runs its own bodies over the stated rows: DeepSeek's chunk
+            // state (its routed rows, compressor and Engram staging) would be carved unread.
+            bulk: if r > R_MAX && !stated {
                 Some(super::bulk::BulkState::open(
                     device,
                     kernel_dir,

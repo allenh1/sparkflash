@@ -3149,10 +3149,31 @@ impl AbsorbedMla {
         Ok(())
     }
 
+    /// Whether [Self::attend] takes the bulk body over `rows` rows (A4): a multi-row E4M3 prompt
+    /// chunk on the 512-wide latent uses `sparse_mla_attend` (and `sparse_mla_heads_bf16_mma`
+    /// when BF16 `kv_b` is present), unless SPARKFLASH_ABSORBED_BULK=0 turns it off for A/B
+    /// timing. The bulk body needs no logits, so a caller may hand it more rows than the token
+    /// body's logits hold.
+    #[must_use]
+    pub fn bulk_attends(&self, quantise: bool, prompt: bool, rows: usize) -> bool {
+        quantise
+            && prompt
+            && rows > 1
+            && self.bulk.is_some()
+            && !matches!(
+                std::env::var("SPARKFLASH_ABSORBED_BULK").as_deref(),
+                Ok("0")
+            )
+    }
+
     /// The attending half: the heads' queries from `rows.q_latent`, each row's attention over
     /// the positions at `selection` (`selected`, [MAX_SELECTED_TOKENS] i32 a row, and `count`,
     /// one a row), and the head outputs through `o_proj` into `output` (the rank's partial).
     /// Every position a row reads is in its cache by then ([Self::cache]).
+    ///
+    /// `prompt` says the rows are one prompt chunk's positions: only then does a chunk of more
+    /// than one row take the bulk body (A4). A decode or verify step's rows take the token
+    /// kernels at any count, so a row's bits do not depend on how many lanes share its step.
     ///
     /// # Errors
     /// A segment with fewer than two regions, a projection the arm does not run, or the
@@ -3164,7 +3185,7 @@ impl AbsorbedMla {
         rows: &AbsorbedRows,
         (selected, count): (Deviceptr, Deviceptr),
         output: Deviceptr,
-        (quantise, stated): (bool, bool),
+        (quantise, stated, prompt): (bool, bool, bool),
     ) -> Result<(), BackendError> {
         let AbsorbedGeometry {
             heads,
@@ -3175,16 +3196,10 @@ impl AbsorbedMla {
         } = self.geometry;
         let total_rows = cx.rows();
         cx.project(weights.q_b, rows.q_latent, rows.query, total_rows)?;
-        // A4: multi-row E4M3 prefill on the 512-wide latent uses sparse_mla_attend (and
-        // sparse_mla_heads_bf16_mma when BF16 kv_b is present), unless disabled for A/B timing.
-        let use_bulk = quantise
-            && total_rows > 1
-            && self.bulk.is_some()
-            && !matches!(
-                std::env::var("SPARKFLASH_ABSORBED_BULK").as_deref(),
-                Ok("0")
-            );
-        if let Some(bulk) = self.bulk.filter(|_| use_bulk) {
+        if let Some(bulk) = self
+            .bulk
+            .filter(|_| self.bulk_attends(quantise, prompt, total_rows))
+        {
             let row_tiles = total_rows.div_ceil(128) as u32;
             match weights.kv_b_bf16 {
                 Some((_, key_t)) => cx.launch(

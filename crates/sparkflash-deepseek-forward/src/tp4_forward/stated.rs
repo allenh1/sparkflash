@@ -36,7 +36,10 @@ use sparkflash_ops::roles::{
     Launcher, ManifoldMixer, ManifoldRows, ManifoldWeights, PooledGeometry, PooledIndexer,
     PooledRows, PooledWeights, Router, RouterRows, RouterRule,
 };
-use sparkflash_ops::tiled::{TiledMatrix, TiledProjection, TiledScratch};
+use sparkflash_ops::moe::MoePlanCall;
+use sparkflash_ops::tiled::{
+    GroupedExperts, ITEM_ROWS, TiledMatrix, TiledProjection, TiledScratch, grouped_items,
+};
 
 /// The rows one pass of the absorbed attention and the FFN's expert bodies takes at once: their
 /// per-row scratch (the logits over every selectable position, the experts' rows) is carved for
@@ -165,6 +168,9 @@ pub(super) struct StatedDevice {
     pub(super) expert: Bound,
     /// `token_copy_rows`, `token_swiglu_held`, `token_combine_held` and `token_narrow_bf16`.
     pub(super) token: [Bound; 4],
+    /// The bulk prefill's routed experts, opened when a stack with routed experts quantises its
+    /// activations and the profile's chunk takes bulk rows.
+    pub(super) grouped: Option<GroupedBulk>,
     layers: Vec<StatedLayer>,
     pub(super) widths: Widths,
     pub(super) quantise: bool,
@@ -172,6 +178,17 @@ pub(super) struct StatedDevice {
     /// (the serving default; `attention.latent_cache = "f32"` selects f32).
     pub(super) e4m3_latent: bool,
     allocations: Vec<Deviceptr>,
+}
+
+/// A bulk chunk's routed experts (doc 08 §1.3, GLM's prefill lever): the grouped plan and E4M3
+/// MMA over each expert's slots, and `ones`, the unit route the down projection writes each
+/// slot's own row with. The BF16 hold then rounds the expert's output before the combine
+/// multiplies it by the router's weight, the producer's order, as the token path does.
+pub(super) struct GroupedBulk {
+    pub(super) body: GroupedExperts,
+    ones: Deviceptr,
+    /// The slots `ones` covers: the profile's chunk times the top-k.
+    slots: usize,
 }
 
 impl StatedDevice {
@@ -838,6 +855,23 @@ impl DeviceLayer<'_> {
         } else {
             None
         };
+        let any_moe = layers
+            .iter()
+            .any(|layer| matches!(layer.ffn, FfnTensors::Moe { .. }));
+        let bulk_rows = prefill_chunk();
+        let grouped = if quantise && any_moe && bulk_rows > super::rows::R_MAX {
+            let slots = bulk_rows.max(super::draft::draft_rows()) * geometry.top_k;
+            let ones: Vec<u8> = std::iter::repeat_n(1.0f32.to_le_bytes(), slots)
+                .flatten()
+                .collect();
+            Some(GroupedBulk {
+                body: GroupedExperts::open(cuda)?,
+                ones: self.stated_upload(&ones, &mut allocations)?,
+                slots,
+            })
+        } else {
+            None
+        };
         self.stated = Some(StatedDevice {
             mixer,
             tiled,
@@ -846,6 +880,7 @@ impl DeviceLayer<'_> {
             router: Router::new(router)?,
             expert,
             token,
+            grouped,
             layers,
             widths: Widths {
                 columns,
@@ -887,16 +922,31 @@ pub(super) struct StatedRows {
     pub(super) stage: Deviceptr,
     /// The head's folded and normed rows, f32.
     pub(super) head: Deviceptr,
+    /// A bulk rows state's routed-expert plan, carved when the device opened the grouped experts.
+    pub(super) bulk: Option<BulkPlan>,
+    /// The rows were carved for a whole prompt chunk at once ([StatedRows::open]'s `bulk`).
+    pub(super) whole: bool,
+}
+
+/// A bulk chunk's routed-expert plan: the slots in expert order, the items (one expert's up to
+/// [ITEM_ROWS] slots each) and how many were written.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BulkPlan {
+    sorted: Deviceptr,
+    items: Deviceptr,
+    item_count: Deviceptr,
 }
 
 impl StatedRows {
-    /// The rows of a `d`-row state.
+    /// The rows of a `d`-row state. A `bulk` state (a prompt chunk's) carves the attention's
+    /// projections, the indexer's keys and the FFN's rows for every row, so a chunk projects
+    /// them at once; the logits and the pool scores stay a [CHUNK]'s.
     ///
     /// # Errors
     /// No stated device was attached, or an allocation failed.
     pub(super) fn open(
         device: &DeviceLayer<'_>,
-        d: usize,
+        (d, bulk): (usize, bool),
         alloc: &mut impl FnMut(usize) -> Result<u64, String>,
     ) -> Result<Self, String> {
         let stated = device
@@ -906,6 +956,7 @@ impl StatedRows {
         let widths = stated.widths;
         let dim = device.dim;
         let chunk = d.min(CHUNK);
+        let whole = if bulk { d } else { chunk };
         let mut f32s = |count: usize| alloc(count * 4).map(Deviceptr);
         let (partials, counters) = TiledScratch::gemv_bytes();
         let values = d * widths.columns;
@@ -932,14 +983,14 @@ impl StatedRows {
                     q_lora,
                 } = body.geometry_of();
                 Some(AbsorbedRows {
-                    q_latent: f32s(chunk * q_lora)?,
-                    latent: f32s(chunk * latent)?,
-                    query: f32s(chunk * heads * nope)?,
-                    absorbed: f32s(chunk * heads * latent)?,
+                    q_latent: f32s(whole * q_lora)?,
+                    latent: f32s(whole * latent)?,
+                    query: f32s(whole * heads * nope)?,
+                    absorbed: f32s(whole * heads * latent)?,
                     logits: f32s(chunk * heads * MAX_SELECTED_TOKENS)?,
                     total: f32s(chunk * heads)?,
                     mixed: f32s(chunk * heads * latent)?,
-                    heads: f32s(chunk * heads * value)?,
+                    heads: f32s(whole * heads * value)?,
                 })
             }
             None => None,
@@ -950,9 +1001,9 @@ impl StatedRows {
                     heads, head_dim, ..
                 } = body.geometry_of();
                 Some(PooledRows {
-                    keys: f32s(chunk * head_dim)?,
-                    gates: f32s(chunk * head_dim)?,
-                    head_weights: f32s(chunk * heads)?,
+                    keys: f32s(whole * head_dim)?,
+                    gates: f32s(whole * head_dim)?,
+                    head_weights: f32s(whole * heads)?,
                     queries: f32s(chunk * heads * head_dim)?,
                     scores: f32s(chunk * body.score_stride(device.max_positions))?,
                     // The selection outlives the chunk: the next block without an indexer reads
@@ -963,7 +1014,27 @@ impl StatedRows {
             }
             None => None,
         };
-        let body = chunk * (widths.top_k * widths.routed_inter).max(widths.mlp);
+        let grouped = bulk && widths.experts > 0 && stated.grouped.is_some();
+        let item_rows = if grouped {
+            grouped_items(d * widths.top_k, widths.experts) * ITEM_ROWS
+        } else {
+            0
+        };
+        let body = (chunk * widths.top_k * widths.routed_inter)
+            .max(whole * widths.mlp)
+            .max(item_rows * widths.routed_inter);
+        let plan = if grouped {
+            let slots = d * widths.top_k;
+            let max_items = grouped_items(slots, widths.experts);
+            Some(BulkPlan {
+                sorted: f32s(slots)?,
+                // An item is an int4.
+                items: f32s(max_items * 4)?,
+                item_count: f32s(1)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             mix,
             scratch,
@@ -978,10 +1049,12 @@ impl StatedRows {
             gate: f32s(body)?,
             up: f32s(body)?,
             act: f32s(body)?,
-            expert_out: f32s(chunk * widths.top_k.max(1) * dim)?,
-            shared: f32s(chunk * dim)?,
+            expert_out: f32s(whole * widths.top_k.max(1) * dim)?,
+            shared: f32s(whole * dim)?,
             stage: f32s(d * widths.kda_part.max(1))?,
             head: f32s(d * dim)?,
+            bulk: plan,
+            whole: bulk,
         })
     }
 }
@@ -1005,6 +1078,15 @@ fn chunk_segments(segments: &[LaneSegment], first: usize, rows: usize) -> Vec<La
 }
 
 impl DeviceLayer<'_> {
+    /// Whether an `n`-row pass over `state` takes the chunk bodies: a prompt chunk of more than a
+    /// rows step on rows carved whole. Its projections take the bulk tiles, its routed experts the
+    /// grouped MMA, and its attention one pass over every row; the router's and the indexer's
+    /// projections keep the row GEMV's bits, so a chunk routes and selects as its tokens would
+    /// (the crate's `prefill.exact`). A decode or verify step never does, at any lane count.
+    pub(super) fn stated_bulk(&self, state: &StatedRows, n: usize) -> bool {
+        self.prompt_rows && state.whole && n > super::rows::R_MAX
+    }
+
     pub(super) fn stated_share(&self) -> Result<Option<sparkflash_model::TpPlan>, String> {
         let world = self.routed_geometry.world;
         (world > 1)
@@ -1120,6 +1202,8 @@ impl DeviceLayer<'_> {
         let b = rows.b;
         let dim = self.dim;
         let eps = crate::plan::description().values().norm_eps as f32;
+        // The manifold mix's projection keeps the row GEMV's bits in a chunk too: its few
+        // outputs are the Sinkhorn's coefficients, and the crate had no bulk form of it.
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
@@ -1312,11 +1396,14 @@ impl DeviceLayer<'_> {
         let share = self.stated_share()?;
         let dim = self.dim;
         let eps = crate::plan::description().values().norm_eps as f32;
-        let linear = |matrix: TiledMatrix| TiledLinear {
+        let bulk = self.stated_bulk(state, n);
+        // The indexer's projections keep the row GEMV's bits in a chunk: they choose what a row
+        // attends over.
+        let linear = |matrix: TiledMatrix, exact: bool| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
-            exact: true,
+            exact,
             held: true,
             stage: None,
         };
@@ -1330,10 +1417,10 @@ impl DeviceLayer<'_> {
             format!("{label}: an absorbed block with no indexer rows to select by")
         })?;
         let (q_a, kv_a, q_b, out) = (
-            linear(absorbed.q_a),
-            linear(absorbed.kv_a),
-            linear(absorbed.q_b),
-            linear(absorbed.out),
+            linear(absorbed.q_a, !bulk),
+            linear(absorbed.kv_a, !bulk),
+            linear(absorbed.q_b, !bulk),
+            linear(absorbed.out, !bulk),
         );
         let weights = AbsorbedWeights {
             q_a: &q_a,
@@ -1346,14 +1433,110 @@ impl DeviceLayer<'_> {
         };
         let indexer = absorbed.indexer.map(|tensors| {
             (
-                linear(tensors.keys),
-                linear(tensors.gates),
-                linear(tensors.head_weights),
-                linear(tensors.queries),
+                linear(tensors.keys, true),
+                linear(tensors.gates, true),
+                linear(tensors.head_weights, true),
+                linear(tensors.queries, true),
                 tensors,
             )
         });
         let key_eps = crate::plan::description().values().index_key_norm_eps as f32;
+        if bulk {
+            // A prompt chunk: every row's latents and indexer keys are cached at once (a row reads
+            // only positions at or before its own, all cached by then), the pool scores a CHUNK
+            // at a time (their rows span the window), and the attention in one pass when its bulk
+            // body takes the rows, else a CHUNK at a time on the token body's logits.
+            let cx = RowsCx::new(self.cuda, n, share).with_segments(attention);
+            body.cache(
+                &cx,
+                &weights,
+                &scratch,
+                normed,
+                (eps, stated.e4m3_latent, true),
+            )
+            .map_err(what)?;
+            let q_lora = body.geometry_of().q_lora;
+            if let Some((keys, gates, head_weights, queries, tensors)) = indexer.as_ref() {
+                let picker = stated
+                    .indexer
+                    .ok_or_else(|| format!("{label}: no pooled indexer was opened"))?;
+                let pooled_weights = PooledWeights {
+                    keys,
+                    gates,
+                    head_weights,
+                    queries,
+                    key_norm: tensors.key_norm,
+                    ape: tensors.ape,
+                };
+                picker
+                    .cache(
+                        &RowsCx::new(self.cuda, n, share).with_segments(index),
+                        &pooled_weights,
+                        &selection,
+                        normed,
+                        (key_eps, true),
+                    )
+                    .map_err(what)?;
+                if attend {
+                    let heads = picker.geometry_of().heads;
+                    for first in (0..n).step_by(CHUNK) {
+                        let count = CHUNK.min(n - first);
+                        let index = chunk_segments(index, first, count);
+                        let pooled_rows = PooledRows {
+                            head_weights: selection.head_weights.offset(first * heads * 4),
+                            selected: selection.selected.offset(first * MAX_SELECTED_TOKENS * 4),
+                            count: selection.count.offset(first * 4),
+                            ..selection
+                        };
+                        picker
+                            .pick(
+                                &RowsCx::new(self.cuda, count, share).with_segments(&index),
+                                &pooled_weights,
+                                &pooled_rows,
+                                scratch.q_latent.offset(first * q_lora * 4),
+                                (picker.score_stride(self.max_positions), usize::MAX, true),
+                            )
+                            .map_err(what)?;
+                    }
+                }
+            }
+            if !attend {
+                return Ok(());
+            }
+            if body.bulk_attends(stated.e4m3_latent, true, n) {
+                return body
+                    .attend(
+                        &cx,
+                        &weights,
+                        &scratch,
+                        (selection.selected, selection.count),
+                        state.branch,
+                        (stated.e4m3_latent, true, true),
+                    )
+                    .map_err(what);
+            }
+            for first in (0..n).step_by(CHUNK) {
+                let count = CHUNK.min(n - first);
+                let attention = chunk_segments(attention, first, count);
+                let rows = AbsorbedRows {
+                    q_latent: scratch.q_latent.offset(first * q_lora * 4),
+                    ..scratch
+                };
+                body.attend(
+                    &RowsCx::new(self.cuda, count, share).with_segments(&attention),
+                    &weights,
+                    &rows,
+                    (
+                        selection.selected.offset(first * MAX_SELECTED_TOKENS * 4),
+                        selection.count.offset(first * 4),
+                    ),
+                    state.branch.offset(first * dim * 4),
+                    (stated.e4m3_latent, true, true),
+                )
+                .map_err(what)?;
+            }
+            return Ok(());
+        }
         for first in (0..n).step_by(CHUNK) {
             let count = CHUNK.min(n - first);
             let input = normed.offset(first * dim * 4);
@@ -1410,7 +1593,7 @@ impl DeviceLayer<'_> {
                     &scratch,
                     (selected, picked),
                     state.branch.offset(first * dim * 4),
-                    (stated.e4m3_latent, true),
+                    (stated.e4m3_latent, true, self.prompt_rows),
                 )
                 .map_err(what)?;
             }
@@ -1435,14 +1618,17 @@ impl DeviceLayer<'_> {
         let dim = self.dim;
         let limit = crate::plan::description().values().swiglu_limit as f32;
         let [_, swiglu, combine, narrow] = stated.token;
+        let bulk = self.stated_bulk(state, n);
         let linear = |matrix: TiledMatrix, held: bool| TiledLinear::<'s> {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
-            exact: true,
+            exact: !bulk,
             held,
             stage: None,
         };
+        // A chunk's rows run the bodies at once; a step's a CHUNK at a time.
+        let step = if bulk { n.max(1) } else { CHUNK };
         // One gated MLP over `count` rows from `input` into `output` (f32, held).
         let mlp = |cx: &RowsCx<'_, TiledLinear<'s>>,
                    body: &Mlp,
@@ -1472,8 +1658,8 @@ impl DeviceLayer<'_> {
         let normed = Deviceptr(b.normed);
         match ffn {
             FfnTensors::Dense(body) => {
-                for first in (0..n).step_by(CHUNK) {
-                    let count = CHUNK.min(n - first);
+                for first in (0..n).step_by(step) {
+                    let count = step.min(n - first);
                     let cx = RowsCx::new(self.cuda, count, share);
                     mlp(
                         &cx,
@@ -1500,7 +1686,12 @@ impl DeviceLayer<'_> {
                 let cx = RowsCx::new(self.cuda, n, share);
                 {
                     use sparkflash_ops::roles::DeviceCx;
-                    cx.project(&linear(*router, false), normed, state.router.logits, n)
+                    // The router keeps the row GEMV's bits in a chunk: it chooses the experts.
+                    let router = TiledLinear {
+                        exact: true,
+                        ..linear(*router, false)
+                    };
+                    cx.project(&router, normed, state.router.logits, n)
                         .map_err(what)?;
                 }
                 stated
@@ -1527,6 +1718,101 @@ impl DeviceLayer<'_> {
                     self.record_routing(state.router.indices.0, layer, n, top_k);
                 }
                 let rounding = stated.tiled.rounding();
+                if let (true, Some(plan), Some(grouped)) =
+                    (bulk, state.bulk, stated.grouped.as_ref())
+                {
+                    let slots = n * top_k;
+                    if slots > grouped.slots {
+                        return Err(format!(
+                            "rows layer {layer}: a chunk of {n} rows routes {slots} slots, past the {} the grouped experts' unit route holds",
+                            grouped.slots
+                        ));
+                    }
+                    let max_items = grouped_items(slots, experts);
+                    let item_values = max_items * ITEM_ROWS * inter;
+                    let scratch = &state.scratch;
+                    let codes = (scratch.codes, scratch.code_scales, scratch.code_capacity);
+                    let run = || -> Result<(), sparkflash_model::backend::BackendError> {
+                        // A slot no expert owns is dropped from the plan and its row zeroed: the
+                        // down projection writes only the planned slots' rows.
+                        grouped.body.plan(
+                            &cx,
+                            &MoePlanCall::items(
+                                state.router.indices.0,
+                                plan.sorted.0,
+                                (plan.items.0, plan.item_count.0),
+                                (slots, experts, top_k),
+                                ITEM_ROWS,
+                                max_items,
+                            )
+                            .zeroing(state.expert_out.0, dim),
+                        )?;
+                        let items = (plan.items, plan.sorted, max_items);
+                        // gate and up over the chunk's rows quantised once, each output held, as
+                        // the producer's FP8 experts return BF16.
+                        stated
+                            .tiled
+                            .quantise_into(&cx, normed, codes, n, dim)?;
+                        for (table, out) in [(tables[0], state.gate), (tables[1], state.up)] {
+                            grouped.body.project(
+                                &cx,
+                                table,
+                                items,
+                                (codes.0, codes.1),
+                                out,
+                                (inter, dim, top_k),
+                                None,
+                            )?;
+                            sparkflash_ops::roles::round_bf16(&cx, rounding, out, item_values)?;
+                        }
+                        cx.call(
+                            swiglu,
+                            calls::swiglu_held(
+                                state.gate.0,
+                                state.up.0,
+                                state.act.0,
+                                item_values,
+                                limit,
+                            ),
+                        )?;
+                        // down over the item rows' activations into each slot's own row, at a
+                        // unit route, then held; the combine applies the router's weight.
+                        stated
+                            .tiled
+                            .quantise_into(&cx, state.act, codes, max_items * ITEM_ROWS, inter)?;
+                        grouped.body.project(
+                            &cx,
+                            tables[2],
+                            items,
+                            (codes.0, codes.1),
+                            state.expert_out,
+                            (dim, inter, top_k),
+                            Some(grouped.ones),
+                        )?;
+                        sparkflash_ops::roles::round_bf16(
+                            &cx,
+                            rounding,
+                            state.expert_out,
+                            slots * dim,
+                        )?;
+                        if let Some(body) = shared {
+                            mlp(&cx, body, normed, state.shared, n)?;
+                        }
+                        cx.call(
+                            combine,
+                            calls::combine_held(
+                                (
+                                    state.expert_out.0,
+                                    state.router.weights.0,
+                                    state.shared.0,
+                                ),
+                                b.attn_out,
+                                (n, top_k, dim),
+                            ),
+                        )
+                    };
+                    return run().map_err(what);
+                }
                 let quantise = u64::from(stated.quantise);
                 for first in (0..n).step_by(CHUNK) {
                     let count = CHUNK.min(n - first);
