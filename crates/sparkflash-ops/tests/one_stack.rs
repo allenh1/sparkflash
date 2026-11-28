@@ -565,8 +565,11 @@ fn the_ops_crate_is_a_workspace_member() {
 /// measured 34,719 after the crate was deleted, so the gate is one above that. It rose by 25 with
 /// the stop token: the device path now takes the tokenizer's own stop token when the engine's name
 /// is absent, and the refusal that used to be a list of candidates became the choice between them.
-/// The tree measured 34,725 then, so the gate is one above that.
-const CLI_SOURCE_LINE_LIMIT: usize = 34_726;
+/// The tree measured 34,725 then, so the gate is one above that. The device path's logprobs,
+/// identity and teacher forcing then took it to 35,003, over the gate; the vLLM logprob
+/// arithmetic those paths share moved to `sparkflash_serve::logprobs` (doc 09), where the generic
+/// host driver reads the same functions, and the tree measured 34,547, so the gate is one above.
+const CLI_SOURCE_LINE_LIMIT: usize = 34_548;
 
 #[test]
 fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
