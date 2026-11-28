@@ -771,6 +771,14 @@ fn the_bulk_swiglu_reads_gate_and_up_halves() {
     assert_close("bulk swiglu", &want, &got, 1e-5);
 }
 
+/// `value` rounded to the nearest BF16 (ties to even) and widened back, as `__float2bfloat16_rn`
+/// rounds a finite value.
+fn bf16_round(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1)) & 0xFFFF_0000;
+    f32::from_bits(rounded)
+}
+
 /// The decode step's index score of one row against one pool, as token_sparse_index_scores computes
 /// it: lane l's fmaf chain over channels l, l + 32, l + 64, l + 96 from 0.0, token_warp_sum's
 /// shuffle-down fold (lane 0's value), and the head-ordered sum of w_h max(dot * score_scale, 0).
@@ -911,11 +919,21 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
                     );
                 }
             }
-            // And the decode kernel's own order, on a sample of the row's pools.
+            // And the decode kernel's own order, on a sample of the row's pools. A stated stack's
+            // query and head weights are the BF16 values its projections return, which both
+            // kernels round to before they score.
+            let held = |values: &[f32]| -> Vec<f32> {
+                values
+                    .iter()
+                    .map(|&value| if stated == 1 { bf16_round(value) } else { value })
+                    .collect()
+            };
+            let row_query = held(&query[row * heads * dim..(row + 1) * heads * dim]);
+            let row_weights = held(&weights[row * heads..(row + 1) * heads]);
             for p in (row % 7..own).step_by(53) {
                 let host = decode_index_score(
-                    &query[row * heads * dim..(row + 1) * heads * dim],
-                    &weights[row * heads..(row + 1) * heads],
+                    &row_query,
+                    &row_weights,
                     &keys[p * dim..(p + 1) * dim],
                     score_scale,
                     head_scale,
@@ -923,7 +941,7 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
                 assert_eq!(
                     got[row * score_stride + p].to_bits(),
                     host.to_bits(),
-                    "position {position}: row {row} pool {p} is not the decode order"
+                    "position {position} stated {stated}: row {row} pool {p} is not the decode order"
                 );
             }
         }
