@@ -1145,6 +1145,9 @@ pub enum Matrix {
     Up,
     /// Down projection (w2).
     Down,
+    /// The gate and up projections in one matrix, their rows interleaved (w13: row `2c` the
+    /// gate of column `c`, `2c + 1` its up; `moe.gate_up = interleaved`).
+    GateUp,
 }
 
 impl Matrix {
@@ -1155,6 +1158,7 @@ impl Matrix {
             Self::Gate => "w1",
             Self::Up => "w3",
             Self::Down => "w2",
+            Self::GateUp => "w13",
         }
     }
 }
@@ -1220,6 +1224,15 @@ impl MoeBind {
         Some([
             *self.routed.get(&(layer, expert, Matrix::Gate))?,
             *self.routed.get(&(layer, expert, Matrix::Up))?,
+            *self.routed.get(&(layer, expert, Matrix::Down))?,
+        ])
+    }
+
+    /// One routed expert's interleaved gate/up (`w13`) and down, if both bound.
+    #[must_use]
+    pub fn expert_interleaved(&self, layer: usize, expert: usize) -> Option<[MatrixBind; 2]> {
+        Some([
+            *self.routed.get(&(layer, expert, Matrix::GateUp))?,
             *self.routed.get(&(layer, expert, Matrix::Down))?,
         ])
     }
@@ -1357,6 +1370,7 @@ fn matrix_and_scale(name: &str) -> Option<(Matrix, bool)> {
         "w1" => Matrix::Gate,
         "w3" => Matrix::Up,
         "w2" => Matrix::Down,
+        "w13" => Matrix::GateUp,
         _ => return None,
     };
     Some((matrix, scale))
@@ -1522,6 +1536,20 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
     let mut down: BTreeSet<String> = BTreeSet::new();
     let mut shared: BTreeSet<String> = BTreeSet::new();
     let mut router: BTreeSet<String> = BTreeSet::new();
+    // The description states how the routed gate and up rows are stored (a stack that
+    // interleaves them stores the one `w13`) and whether a shared expert stands beside them
+    // (Inkling's stack has none, and claims none).
+    let values = crate::plan::description().values();
+    let gate_up_matrices: &[Matrix] = if values.stated().interleaved_gate_up {
+        &[Matrix::GateUp]
+    } else {
+        &[Matrix::Gate, Matrix::Up]
+    };
+    let shared_matrices: &[Matrix] = if values.n_shared_experts == 0 {
+        &[]
+    } else {
+        &[Matrix::Gate, Matrix::Up, Matrix::Down]
+    };
     for layer in 0..config.n_layers {
         // A dense-FFN block carries no MoE class: its gated MLP is staged with the shared experts'
         // gather ([crate::plan::layer_mlp]).
@@ -1536,7 +1564,7 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
                 format.tensor_wide()
             });
         for expert in 0..config.n_routed_experts {
-            for matrix in [Matrix::Gate, Matrix::Up] {
+            for &matrix in gate_up_matrices {
                 let base = crate::plan::layer_claim(
                     layer,
                     &format!("ffn.experts.{expert}.{}.weight", matrix.as_str()),
@@ -1552,7 +1580,7 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
             down.insert(scale_of(&base));
             down.extend(wide_leaf_names(&base, wide));
         }
-        for matrix in [Matrix::Gate, Matrix::Up, Matrix::Down] {
+        for &matrix in shared_matrices {
             let base = crate::plan::layer_claim(
                 layer,
                 &format!("ffn.shared_experts.{}.weight", matrix.as_str()),
@@ -1654,7 +1682,7 @@ pub fn bind_rank_moe(
                         Some(slice.ptr);
                     match matrix {
                         Matrix::Down => &mut routed_down,
-                        Matrix::Gate | Matrix::Up => &mut routed_gate_up,
+                        Matrix::Gate | Matrix::Up | Matrix::GateUp => &mut routed_gate_up,
                     }
                     .insert(shard.name.clone());
                     continue;
@@ -1670,7 +1698,7 @@ pub fn bind_rank_moe(
                 let scale = scale_of(&shard.name);
                 let set = match matrix {
                     Matrix::Down => &mut routed_down,
-                    Matrix::Gate | Matrix::Up => &mut routed_gate_up,
+                    Matrix::Gate | Matrix::Up | Matrix::GateUp => &mut routed_gate_up,
                 };
                 set.insert(shard.name.clone());
                 set.insert(scale);

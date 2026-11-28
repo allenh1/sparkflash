@@ -893,13 +893,19 @@ impl Combine {
     }
 }
 
-/// A scaled expert matrix: its codes and block scales, `[experts][rows][...]` each.
+/// A scaled expert matrix: its codes and block scales, `[experts][rows][...]` each, expert `e`
+/// `e * stride` bytes past the first (a stride of zero is the dense stack's, one expert's bytes;
+/// an arena holds each expert as its own aligned tensor, a uniform stride apart).
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledMatrix {
     /// Packed E2M1 nibbles (NVFP4) or E4M3 bytes (MXFP8).
     pub codes: Deviceptr,
     /// E4M3 multipliers a 16 columns (NVFP4) or ue8m0 codes a 32 (MXFP8).
     pub scales: Deviceptr,
+    /// The bytes from one expert's codes to the next's; zero for the dense stack.
+    pub code_stride: u64,
+    /// The bytes from one expert's scales to the next's; zero for the dense stack.
+    pub scale_stride: u64,
 }
 
 /// A layer's routed experts in one of the scaled forms: NVFP4 with each expert's tensor-wide
@@ -1134,6 +1140,8 @@ impl ScaledExperts {
                         buffers.items.0,
                         buffers.item_count.0,
                         row_slots as u64,
+                        matrix.code_stride,
+                        matrix.scale_stride,
                     ],
                 )
             } else {
@@ -1152,6 +1160,8 @@ impl ScaledExperts {
                         0,
                         experts as u64,
                         row_slots as u64,
+                        matrix.code_stride,
+                        matrix.scale_stride,
                     ],
                 )
             }

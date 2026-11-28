@@ -279,6 +279,13 @@ __device__ __forceinline__ float expert_group_row_sum(float (&v)[EXPERT_GROUP]) 
     return w[0];
 }
 
+// An expert's first byte in a codes or scales plane: `stride` bytes apart when the caller states
+// one (each expert its own aligned tensor, as an arena holds them), else `dense` bytes apart (one
+// stacked [experts][rows][...] tensor, stride 0).
+__device__ __forceinline__ uint64_t expert_base(int local, uint64_t stride, uint64_t dense) {
+    return (uint64_t)local * (stride != 0 ? stride : dense);
+}
+
 // A decode band's NVFP4 projection with the router's choice read on the device, so no host ever
 // waits for it: blockIdx.x is a group of EXPERT_GROUP_ROWS rows and blockIdx.y the band slot.
 // indices[slot] is the global expert; this rank holds the contiguous run [first, first + owned)
@@ -299,7 +306,9 @@ extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_nvfp4_band(
     const int* __restrict__ indices,
     int first,
     int owned,
-    int row_slots) {
+    int row_slots,
+    uint64_t code_stride,
+    uint64_t scale_stride) {
     OPT_PDL_ENTRY();
     const int slot = blockIdx.y;
     const int local = indices[slot] - first;
@@ -317,9 +326,10 @@ extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_nvfp4_band(
     const int scale_columns = (columns + 15) / 16;
     const int live = row < rows ? row : rows - 1;
     const unsigned char* __restrict__ row_codes =
-        codes + ((uint64_t)local * rows + live) * packed;
+        codes + expert_base(local, code_stride, (uint64_t)rows * packed) + (uint64_t)live * packed;
     const unsigned char* __restrict__ row_scales =
-        scales + ((uint64_t)local * rows + live) * scale_columns;
+        scales + expert_base(local, scale_stride, (uint64_t)rows * scale_columns) +
+        (uint64_t)live * scale_columns;
     x += (uint64_t)(slot / (row_slots > 0 ? row_slots : 1)) * columns;
     float v[EXPERT_GROUP];
 #pragma unroll
@@ -405,7 +415,9 @@ extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_mxfp8_band(
     const int* __restrict__ indices,
     int first,
     int owned,
-    int row_slots) {
+    int row_slots,
+    uint64_t code_stride,
+    uint64_t scale_stride) {
     OPT_PDL_ENTRY();
     const int slot = blockIdx.y;
     const int local = indices[slot] - first;
@@ -417,9 +429,10 @@ extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_mxfp8_band(
     const int scale_columns = (columns + block - 1) / block;
     const int live = row < rows ? row : rows - 1;
     const unsigned char* __restrict__ row_codes =
-        codes + ((uint64_t)local * rows + live) * columns;
+        codes + expert_base(local, code_stride, (uint64_t)rows * columns) + (uint64_t)live * columns;
     const unsigned char* __restrict__ row_scales =
-        scales + ((uint64_t)local * rows + live) * scale_columns;
+        scales + expert_base(local, scale_stride, (uint64_t)rows * scale_columns) +
+        (uint64_t)live * scale_columns;
     x += (uint64_t)(slot / (row_slots > 0 ? row_slots : 1)) * columns;
     float v[EXPERT_GROUP];
 #pragma unroll
@@ -699,7 +712,9 @@ extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_nvfp4_items(
     const int* __restrict__ sorted,
     const int* __restrict__ items,
     const int* __restrict__ item_count,
-    int row_slots) {
+    int row_slots,
+    uint64_t code_stride,
+    uint64_t scale_stride) {
     OPT_PDL_ENTRY();
     const int n = blockIdx.y;
     if (columns <= 0 || row_slots <= 0 || n >= *item_count) {
@@ -719,7 +734,8 @@ extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_nvfp4_items(
     const uint64_t packed = (uint64_t)(columns + 1) / 2;
     const uint64_t scale_columns = (uint64_t)(columns + 15) / 16;
     expert_pairs<true, true, EXPERT_ITEM_PAIRS>(
-        codes + (uint64_t)local * rows * packed, scales + (uint64_t)local * rows * scale_columns, x,
+        codes + expert_base(local, code_stride, (uint64_t)rows * packed),
+        scales + expert_base(local, scale_stride, (uint64_t)rows * scale_columns), x,
         out, rows, columns, 16, scale_2[local], sorted + first, count, e4m3, row_slots);
 }
 
@@ -735,7 +751,9 @@ extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_mxfp8_items(
     const int* __restrict__ sorted,
     const int* __restrict__ items,
     const int* __restrict__ item_count,
-    int row_slots) {
+    int row_slots,
+    uint64_t code_stride,
+    uint64_t scale_stride) {
     OPT_PDL_ENTRY();
     const int n = blockIdx.y;
     if (columns <= 0 || block <= 0 || row_slots <= 0 || n >= *item_count) {
@@ -749,7 +767,8 @@ extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_mxfp8_items(
     }
     const uint64_t scale_columns = (uint64_t)(columns + block - 1) / block;
     expert_pairs<false, true, EXPERT_ITEM_PAIRS>(
-        codes + (uint64_t)local * rows * columns, scales + (uint64_t)local * rows * scale_columns, x,
+        codes + expert_base(local, code_stride, (uint64_t)rows * columns),
+        scales + expert_base(local, scale_stride, (uint64_t)rows * scale_columns), x,
         out, rows, columns, block, 1.0f, sorted + first, count, nullptr, row_slots);
 }
 

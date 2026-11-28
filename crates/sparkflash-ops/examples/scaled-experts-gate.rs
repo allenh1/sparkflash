@@ -19,7 +19,8 @@
 //!
 //! Each case routes a few rows to experts chosen with repeats across the rows (so the item walk
 //! groups slots), through interleaved gate/up rows, at a small shape and a rank's share of the
-//! release's (4608 wide, 576 intermediate columns: 2304 over four ranks).
+//! release's (4608 wide, 576 intermediate columns: 2304 over four ranks). Every expert is its own
+//! 256-byte-aligned run, a stride apart, as the base's arena holds them.
 //!
 //! The bar, written before the run: every slot's gate/up rows and down row within a relative L2
 //! distance of 1e-5 of the host's, every activation and every row's mix within 1e-4 (the
@@ -85,6 +86,18 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect()
+}
+
+/// `bytes` (`experts` equal runs) laid out as an arena holds per-expert tensors: each run padded
+/// to the arena's 256-byte alignment, and the stride between runs.
+fn arena_stacked(bytes: &[u8], experts: usize) -> (Vec<u8>, u64) {
+    let run = bytes.len() / experts;
+    let stride = run.next_multiple_of(256);
+    let mut laid = vec![0u8; stride * experts];
+    for (expert, chunk) in bytes.chunks(run).enumerate() {
+        laid[expert * stride..][..run].copy_from_slice(chunk);
+    }
+    (laid, stride as u64)
 }
 
 fn i32_bytes(values: &[i32]) -> Vec<u8> {
@@ -269,16 +282,22 @@ fn gate(cuda: &Cuda, body: &ScaledExperts, case: Case) -> Result<usize, String> 
             down: device.upload(&f32_bytes(down_factor))?,
         }
     };
+    // Each expert its own aligned run, as the base's arena holds them (the crate's dense stack is
+    // the stride-zero case of the same address).
+    let matrix = |stored: &Stored| -> Result<ScaledMatrix, String> {
+        let (codes, code_stride) = arena_stacked(&stored.codes, experts);
+        let (scales, scale_stride) = arena_stacked(&stored.scales, experts);
+        Ok(ScaledMatrix {
+            codes: device.upload(&codes)?,
+            scales: device.upload(&scales)?,
+            code_stride,
+            scale_stride,
+        })
+    };
     let layer = ScaledLayer {
         form,
-        gate_up: ScaledMatrix {
-            codes: device.upload(&gate_up.codes)?,
-            scales: device.upload(&gate_up.scales)?,
-        },
-        down: ScaledMatrix {
-            codes: device.upload(&down.codes)?,
-            scales: device.upload(&down.scales)?,
-        },
+        gate_up: matrix(&gate_up)?,
+        down: matrix(&down)?,
     };
     let slots = MAX_ROWS * top_k;
     let buffers = ScaledRows {

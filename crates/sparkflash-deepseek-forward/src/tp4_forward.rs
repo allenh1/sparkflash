@@ -15374,24 +15374,42 @@ impl<'a> DeviceLayer<'a> {
                     weight: Deviceptr(0),
                     scales: Deviceptr(0),
                 }; 3];
-                let wanted = [
-                    (
-                        crate::resident_weights::Matrix::Gate,
-                        "w1",
-                        [rows, geometry.dim],
-                    ),
-                    (
-                        crate::resident_weights::Matrix::Up,
-                        "w3",
-                        [rows, geometry.dim],
-                    ),
-                    (
-                        crate::resident_weights::Matrix::Down,
-                        "w2",
-                        [geometry.dim, inner],
-                    ),
-                ];
-                for (index, (matrix, leaf, shape)) in wanted.into_iter().enumerate() {
+                // A stack that interleaves its gate and up rows binds the one `w13` in the gate's
+                // slot and leaves the up's empty; its bodies read the pair from the one matrix.
+                let interleaved = crate::plan::description()
+                    .values()
+                    .stated()
+                    .interleaved_gate_up;
+                let gate_up: &[_] = if interleaved {
+                    &[(
+                        0,
+                        crate::resident_weights::Matrix::GateUp,
+                        "w13",
+                        [2 * rows, geometry.dim],
+                    )]
+                } else {
+                    &[
+                        (
+                            0,
+                            crate::resident_weights::Matrix::Gate,
+                            "w1",
+                            [rows, geometry.dim],
+                        ),
+                        (
+                            1,
+                            crate::resident_weights::Matrix::Up,
+                            "w3",
+                            [rows, geometry.dim],
+                        ),
+                    ]
+                };
+                let down = (
+                    2,
+                    crate::resident_weights::Matrix::Down,
+                    "w2",
+                    [geometry.dim, inner],
+                );
+                for &(index, matrix, leaf, shape) in gate_up.iter().chain([&down]) {
                     let (weight, scales) = routed_slice_base(
                         &bind.moe,
                         &bind.plan_index,

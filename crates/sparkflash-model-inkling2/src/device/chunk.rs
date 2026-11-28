@@ -500,6 +500,9 @@ pub(super) fn run_steered_band(
                         scratch.items.0,
                         scratch.item_count.0,
                         row_slots as u64,
+                        // The crate's experts are one stacked tensor: the dense stride.
+                        0,
+                        0,
                     ],
                 )
                 .map_err(device_error);
@@ -525,6 +528,8 @@ pub(super) fn run_steered_band(
                     first as u64,
                     owned as u64,
                     row_slots as u64,
+                    0,
+                    0,
                 ],
             )
             .map_err(device_error)
