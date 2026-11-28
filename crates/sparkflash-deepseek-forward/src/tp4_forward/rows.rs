@@ -417,9 +417,19 @@ impl GroupedRows {
             norm,
             shape,
             rows: GqaRows {
-                interleaved: Deviceptr(0),
+                // A gated layer projects each query head with its gate head, which the heads'
+                // deinterleave splits into the queries and the gates.
+                interleaved: if shape.gated {
+                    carve(rows * 2 * query)?
+                } else {
+                    Deviceptr(0)
+                },
                 query: carve(rows * query)?,
-                gate: Deviceptr(0),
+                gate: if shape.gated {
+                    carve(rows * query)?
+                } else {
+                    Deviceptr(0)
+                },
                 key: carve(rows * kv)?,
                 value: carve(rows * kv)?,
                 partials: carve(partials)?,
@@ -845,8 +855,11 @@ impl RowsState {
         let prologue = load("opt_rows_prologue_bf16")?;
         let swiglu = load("opt_rows_shared_swiglu")?;
         let hc_collapse = load("opt_rows_hc_pre_collapse")?;
-        let (misc, _sha) = cached_cubin(&crate::rows_family::path(kernel_dir, crate::rows_family::MISC))
-            .map_err(|error| format!("rows: {error}"))?;
+        let (misc, _sha) = cached_cubin(&crate::rows_family::path(
+            kernel_dir,
+            crate::rows_family::MISC,
+        ))
+        .map_err(|error| format!("rows: {error}"))?;
         let mut load_misc = |name: &'static str| -> Result<Kernel, String> {
             let (module, kernel) = cuda.load_named(&misc, name)?;
             modules.push(module);
@@ -1968,7 +1981,9 @@ impl DeviceLayer<'_> {
         let geometry = values.gqa.ok_or(
             "rows grouped-query attention: the stack has grouped-query blocks and no geometry",
         )?;
-        geometry.refuse_unbuilt("rows grouped-query attention")?;
+        // An epoch that serves images refuses the multimodal rotary at its vision open; one that
+        // does not feeds text positions alone.
+        geometry.refuse_unbuilt("rows grouped-query attention", !self.has_vision())?;
         let world = self.routed_geometry.world;
         // The shard plan splits the key and value projections' rows evenly (ShardRule::Column),
         // so a rank holds whole heads only where the world divides them.
@@ -1989,7 +2004,7 @@ impl DeviceLayer<'_> {
             heads: split(geometry.heads, sparkflash_model::TpAxis::Heads)?,
             kv_heads: split(geometry.kv_heads, sparkflash_model::TpAxis::KvHeads)?,
             head_dim: geometry.head_dim,
-            gated: false,
+            gated: geometry.gated,
             rotary: geometry.rotary,
             theta: geometry.theta as f32,
         }))
@@ -2080,7 +2095,15 @@ impl DeviceLayer<'_> {
             })
         };
         let names = sparkflash_engine::tensor::GQA_TENSORS;
-        let q = linear(names.q, (query, dim), RowForm::F32)?;
+        let geometry = crate::plan::description()
+            .values()
+            .gqa
+            .ok_or_else(|| format!("rows layer {layer}: a grouped-query block and no geometry"))?;
+        let q = linear(
+            names.q,
+            (if shape.gated { 2 * query } else { query }, dim),
+            RowForm::F32,
+        )?;
         let k = linear(names.k, (kv, dim), RowForm::F32)?;
         let v = linear(names.v, (kv, dim), RowForm::F32)?;
         let o = linear(names.o, (dim, query), RowForm::Bf16)?;
@@ -2091,12 +2114,18 @@ impl DeviceLayer<'_> {
             .then(|| sparkflash_model::TpPlan::new(world, self.tp_rank))
             .transpose()
             .map_err(|error| error.to_string())?;
+        let norms = if geometry.qk_norm == Some(true) {
+            let vector = |tail: &str| lookup(tail).map(|(weight, _)| weight);
+            (Some(vector(names.q_norm)?), Some(vector(names.k_norm)?))
+        } else {
+            (None, None)
+        };
         sparkflash_ops::roles::GqaLayer {
             q: &q,
             k: &k,
             v: &v,
             o: &o,
-            norms: (None, None),
+            norms,
         }
         .run(
             &RowsCx::new(self.cuda, n, share).with_segments(&segments),
@@ -2104,7 +2133,10 @@ impl DeviceLayer<'_> {
             shape,
             &grouped.rows,
             (Deviceptr(b.normed), Deviceptr(b.attn_out)),
-            (crate::plan::description().values().norm_eps as f32, false),
+            (
+                crate::plan::description().values().norm_eps as f32,
+                geometry.zero_centred,
+            ),
         )
         .map_err(|error| format!("rows layer {layer}: {error}"))?;
         self.reduce_layer_rows(

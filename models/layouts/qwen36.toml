@@ -383,6 +383,11 @@ value = "f32"
 [[stacks.language.parts.facts]]
 name = "probabilities"
 value = "query"
+# 783-786 and 805-806: the query and key heads each take an RMSNorm over head_dim (the stack's
+# rms_norm form) after the projection and before the rotary.
+[[stacks.language.parts.facts]]
+name = "qk_norm"
+value = "rms"
 
 # 631: beta = sigmoid(b) in the stream dtype; 633: the decay g = -exp(A_log) *
 # softplus(a + dt_bias) in f32; 345-348 and 470-473: the chunked and recurrent rules widen q,

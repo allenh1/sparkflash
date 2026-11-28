@@ -123,8 +123,9 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// update in BF16, f32 where the producer casts), f32 mix inputs and coefficients, the absorbed
 /// MLA with its f32 softmax and query-typed probabilities, and the pooled indexer with f32
 /// scores and pool softmax. `draft.indexer_shared` is the draft's selection; the host drafts
-/// only through DSpark target layers, and a stack without them drafts nothing here.
-pub const HOST_RUNS: [(&str, &str); 21] = [
+/// only through DSpark target layers, and a stack without them drafts nothing here. The
+/// grouped-query body's sigmoid output gate, per-head RMS q/k norm and f32 softmax (doc 09 Q1).
+pub const HOST_RUNS: [(&str, &str); 24] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -149,6 +150,9 @@ pub const HOST_RUNS: [(&str, &str); 21] = [
     ("language.sparse_indexer.pool_softmax", "f32"),
     ("language.indexer.pool_compress", "true"),
     ("language.draft.indexer_shared", "true"),
+    ("language.gqa_attention.gate_activation", "sigmoid"),
+    ("language.gqa_attention.qk_norm", "rms"),
+    ("language.gqa_attention.softmax", "f32"),
 ];
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
@@ -322,10 +326,13 @@ pub fn from_facts(
                 rotary: int(facts, "gqa_rotary")?,
                 theta: float(facts, "gqa_rope_theta")?,
                 gated: boolean(facts, "gqa_output_gate", false),
-                zero_centred: facts
-                    .get("language.rms_norm.weight")
-                    .and_then(FactValue::as_text)
-                    == Some("zero_centred"),
+                // The typed accessor holds the family rule for the checkpoints no layout matches
+                // yet (doc 09 N1); a layout that states the fact agrees with it.
+                zero_centred: architecture.zero_centered_norms()
+                    || facts
+                        .get("language.rms_norm.weight")
+                        .and_then(FactValue::as_text)
+                        == Some("zero_centred"),
                 mrope_section: match facts.get("gqa_mrope_section") {
                     Some(_) => {
                         let section = integers(facts, "gqa_mrope_section")?;
@@ -337,6 +344,19 @@ pub fn from_facts(
                         })?)
                     }
                     None => None,
+                },
+                qk_norm: match facts
+                    .get("language.gqa_attention.qk_norm")
+                    .and_then(FactValue::as_text)
+                {
+                    Some("rms") => Some(true),
+                    Some("none") => Some(false),
+                    None => None,
+                    Some(other) => {
+                        return Err(format!(
+                            "the layout states the grouped-query q/k norm `{other}`; the base knows `rms` (an RMSNorm over each head) and `none`"
+                        ));
+                    }
                 },
             }),
             None => None,

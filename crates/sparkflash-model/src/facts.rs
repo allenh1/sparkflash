@@ -50,11 +50,22 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
     let mut facts = BTreeMap::new();
     use crate::architecture::AttentionKind;
     // A grouped-query layer inside an MLA stack carries its own geometry (the `gqa_*` facts
-    // below); the stack-wide attention facts are the MLA layers'. No other stack mixes the two.
+    // below); the stack-wide attention facts are the MLA layers'. A stack that mixes kinds with
+    // no MLA (grouped-query beside Gated DeltaNet) gives each kind its own geometry the same way,
+    // and its stack-wide attention facts stay its first layer's, as they were.
     let mla_stack = architecture
         .layers
         .iter()
         .any(|layer| matches!(layer.attention.kind, AttentionKind::Mla { .. }));
+    let kind_of =
+        |layer: &crate::architecture::Layer| std::mem::discriminant(&layer.attention.kind);
+    let mixed_stack = architecture.layers.first().is_some_and(|head| {
+        architecture
+            .layers
+            .iter()
+            .any(|layer| kind_of(layer) != kind_of(head))
+    });
+    let mla_stack = mla_stack || mixed_stack;
     let foreign_gqa = |layer: &crate::architecture::Layer| {
         mla_stack && matches!(layer.attention.kind, AttentionKind::Gqa { .. })
     };
@@ -71,7 +82,8 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
     let first = architecture
         .layers
         .iter()
-        .find(|layer| !foreign_gqa(layer) && !foreign_gdn(layer) && !foreign_kda(layer));
+        .find(|layer| !foreign_gqa(layer) && !foreign_gdn(layer) && !foreign_kda(layer))
+        .or_else(|| architecture.layers.first());
     let first_moe = architecture.first_moe();
     let first_hyper = architecture
         .layers

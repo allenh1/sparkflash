@@ -260,18 +260,25 @@ pub fn rank_attention_geometry(
             .mixer(layer)
             .map_err(|error| format!("rank_attention_geometry: {error}"))?;
         let stacked: Vec<(&str, (usize, usize))> = match mixer {
-            // A grouped-query block: wq/wk/wv split their output rows (the rank's heads), wo
-            // its inner axis, as the resident plan shards them.
+            // A grouped-query block: wq/wk/wv split their output rows (the rank's heads; a
+            // gated wq's rows pair each query head with its gate head, so a rank's share is whole
+            // pairs), wo its inner axis, as the resident plan shards them; the q/k norms' gains
+            // whole where the layout states them.
             Mixer::Gqa(gqa) => {
                 let query = split(gqa.heads * gqa.head_dim, "cols", "wq")?;
                 let kv = split(gqa.kv_heads * gqa.head_dim, "cols", "wk/wv")?;
                 let names = tensor::GQA_TENSORS;
-                vec![
-                    (names.q, (query, dim)),
+                let mut shapes = vec![
+                    (names.q, (if gqa.gated { 2 * query } else { query }, dim)),
                     (names.k, (kv, dim)),
                     (names.v, (kv, dim)),
                     (names.o, (dim, query)),
-                ]
+                ];
+                if gqa.qk_norm == Some(true) {
+                    shapes.push((names.q_norm, (gqa.head_dim, 1)));
+                    shapes.push((names.k_norm, (gqa.head_dim, 1)));
+                }
+                shapes
             }
             // A Gated DeltaNet block: every projection whole on every rank, as the resident plan
             // keeps it, and the conv, decay vectors and gated norm its body reads beside them (BF16,

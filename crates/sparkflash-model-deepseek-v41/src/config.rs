@@ -219,24 +219,30 @@ pub struct GqaGeometry {
     /// The multimodal rotary's sections over the rotated half-width (`mrope_section`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mrope_section: Option<[usize; 3]>,
+    /// Whether the query and key heads each take an RMSNorm over `head_dim` before the rotary
+    /// (the layout's `gqa_attention.qk_norm`); `None` where the layout states nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qk_norm: Option<bool>,
 }
 
 impl GqaGeometry {
-    /// Refuse, by name, each stated form the base's grouped body does not run yet: the output
-    /// gate, zero-centred q/k norms and the multimodal rotary (doc 09 Q1 builds them).
+    /// Refuse, by name, a stated form the base's grouped body cannot run faithfully: a gated
+    /// attention whose layout states no q/k norm (the producer's gated attention normalises both,
+    /// and running without would drop it silently), and the multimodal rotary over positions that
+    /// are not a text token's. A text token's three positions are equal, so its sections turn as
+    /// the plain rotary does; `text_only` says the caller feeds text positions alone.
     ///
     /// # Errors
-    /// The unbuilt forms, joined into one refusal that names `site`.
-    pub fn refuse_unbuilt(&self, site: &str) -> Result<(), String> {
+    /// The unrunnable forms, joined into one refusal that names `site`.
+    pub fn refuse_unbuilt(&self, site: &str, text_only: bool) -> Result<(), String> {
         let mut unbuilt = Vec::new();
-        if self.gated {
-            unbuilt.push("an output-gated attention (gqa_output_gate)");
+        if self.gated && self.qk_norm.is_none() {
+            unbuilt.push(
+                "an output-gated attention whose layout states no q/k norm (gqa_attention.qk_norm)",
+            );
         }
-        if self.zero_centred {
-            unbuilt.push("zero-centred q/k norms (rms_norm.weight = zero_centred)");
-        }
-        if self.mrope_section.is_some() {
-            unbuilt.push("the multimodal rotary (gqa_mrope_section)");
+        if self.mrope_section.is_some() && !text_only {
+            unbuilt.push("the multimodal rotary over image positions (gqa_mrope_section)");
         }
         if unbuilt.is_empty() {
             Ok(())
@@ -1533,6 +1539,7 @@ mod released {
                 gated: false,
                 zero_centred: false,
                 mrope_section: None,
+                qk_norm: None,
             }),
             (None, false) => {
                 return Err(ConfigError::Invalid {

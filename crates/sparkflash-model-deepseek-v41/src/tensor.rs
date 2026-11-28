@@ -93,7 +93,8 @@ pub struct TensorPlan {
 /// load shards them and the rows path binds them by these names alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GqaTensors {
-    /// The query projection, `heads * head_dim` rows.
+    /// The query projection, `heads * head_dim` rows (twice that on a gated layer, each query
+    /// head followed by its gate head).
     pub q: &'static str,
     /// The key projection, `kv_heads * head_dim` rows.
     pub k: &'static str,
@@ -101,6 +102,10 @@ pub struct GqaTensors {
     pub v: &'static str,
     /// The output projection, `dim` rows over the query width.
     pub o: &'static str,
+    /// The query heads' RMSNorm gains, `head_dim` BF16, where the layout states the q/k norm.
+    pub q_norm: &'static str,
+    /// The key heads' RMSNorm gains, `head_dim` BF16, beside the query's.
+    pub k_norm: &'static str,
 }
 
 /// The grouped-query block's tensor names.
@@ -109,6 +114,8 @@ pub const GQA_TENSORS: GqaTensors = GqaTensors {
     k: "attn.wk.weight",
     v: "attn.wv.weight",
     o: "attn.wo.weight",
+    q_norm: "attn.q_head_norm.weight",
+    k_norm: "attn.k_head_norm.weight",
 };
 
 /// A Gated DeltaNet block's tensors, named below its `layers.N.` prefix: five projections in the
@@ -540,18 +547,25 @@ impl TensorPlan {
             config.mixer(layer).unwrap_or(Mixer::Mla)
         };
         if let Mixer::Gqa(gqa) = mixer {
-            // A grouped-query block: its four projections in the dense class, and none of MLA's
-            // low-rank query, latent, grouped output, sink or norms.
+            // A grouped-query block: its four projections in the dense class (the query's
+            // interleaving a gate head after each query head on a gated layer), the q/k norms'
+            // gains BF16 where the layout states them, and none of MLA's low-rank query, latent,
+            // grouped output, sink or norms.
             let query = gqa.heads * gqa.head_dim;
             let kv = gqa.kv_heads * gqa.head_dim;
             let names = GQA_TENSORS;
             for (name, out, r#in) in [
-                (names.q, query, dim),
+                (names.q, if gqa.gated { 2 * query } else { query }, dim),
                 (names.k, kv, dim),
                 (names.v, kv, dim),
                 (names.o, dim, query),
             ] {
                 self.dense(&format!("{prefix}.{}", matrix(name)), out, r#in);
+            }
+            if gqa.qk_norm == Some(true) {
+                for norm in [names.q_norm, names.k_norm] {
+                    self.plain(&format!("{prefix}.{norm}"), DType::BF16, vec![gqa.head_dim]);
+                }
             }
         } else if let Mixer::Gdn(gdn) = mixer {
             // A Gated DeltaNet block: its five projections in the dense class, the conv, the

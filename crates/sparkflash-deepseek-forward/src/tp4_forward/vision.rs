@@ -188,6 +188,11 @@ impl DeviceLayer<'_> {
         source: Option<&sparkflash_engine::safetensors::SafeTensorsSource>,
         cap: usize,
     ) -> Result<(), String> {
+        // The base's grouped-query bodies turn the multimodal rotary as a text token's (its three
+        // positions equal); an image's positions differ by axis, which the base does not carry.
+        if let Some(geometry) = crate::plan::description().values().gqa {
+            geometry.refuse_unbuilt("vision", false)?;
+        }
         // Which tower this epoch binds is the checkpoint's to say, not the plan's: the released
         // tower stores its patch kernel as a matrix ([width, 3 * patch * patch]) and GLM's as a 3-D
         // convolution ([width, 3, 2, 14, 14]), and a plan flattens the convolution to two

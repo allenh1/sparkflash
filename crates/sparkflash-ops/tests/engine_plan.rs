@@ -1604,5 +1604,31 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
             "{name}: a plain rotation"
         );
         assert!(config.rope_theta > 0.0, "{name}: the stated rotary base");
+        // A grouped-query beside Gated DeltaNet stack with no MLA: each kind carries its own
+        // geometry, and the two cover every language layer.
+        let gqa = config
+            .gqa
+            .unwrap_or_else(|| panic!("{name}: the grouped-query geometry"));
+        assert!(config.gdn.is_some(), "{name}: the Gated DeltaNet geometry");
+        let mut layers: Vec<usize> = config
+            .gqa_layers
+            .iter()
+            .chain(&config.gdn_layers)
+            .copied()
+            .collect();
+        layers.sort_unstable();
+        assert_eq!(
+            layers,
+            (0..config.n_layers).collect::<Vec<_>>(),
+            "{name}: every layer once"
+        );
+        assert!(
+            gqa.gated && gqa.zero_centred,
+            "{name}: gated, zero-centred q/k norms"
+        );
+        assert!(
+            gqa.rotary > 0 && gqa.rotary < gqa.head_dim,
+            "{name}: a partial rotary"
+        );
     }
 }

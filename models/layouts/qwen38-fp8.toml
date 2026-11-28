@@ -409,6 +409,11 @@ value = "f32"
 [[stacks.language.parts.facts]]
 name = "probabilities"
 value = "query"
+# 855-856 and 886-887: the query and key heads each take an RMSNorm over head_dim (the stack's
+# rms_norm form) after the projection and before the rotary.
+[[stacks.language.parts.facts]]
+name = "qk_norm"
+value = "rms"
 
 # 688-790, the QSA indexer: 759: compress_ratio raw keys are averaged in f32 and cast back;
 # 760: the pooled key is normed (k_layernorm, 706); 761-765: it is rotated at its block's

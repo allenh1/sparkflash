@@ -17,8 +17,14 @@
 //! The block's mHC entry, norms and FFN are the stack's; only its token mixer differs: the
 //! `gqa_attn_config` heads project the normalised rows through `attn.wq`/`wk`/`wv`, turn query
 //! and key by the stack's unscaled `rope_theta` over every float of a head, attend causally over
-//! the block's own BF16 key/value cache and project back through `attn.wo` into BF16 rows. No
-//! output gate and no query/key norms: the grouped-query geometry states neither.
+//! the block's own BF16 key/value cache and project back through `attn.wo` into BF16 rows.
+//!
+//! A gated geometry's query projection interleaves a gate head after each query head, and the
+//! attended heads are multiplied by the sigmoid of their gates before `attn.wo`. Where the layout
+//! states the q/k norm, each query and key head takes an RMSNorm over `head_dim` (zero-centred
+//! gains when the stack's norms are) after its projection and before the rotary, which turns the
+//! geometry's leading `rotary` floats of a head. A multimodal rotary turns a text position as the
+//! plain one does (its three positions are equal); the host feeds text positions alone.
 
 use super::weight_view::WeightView;
 use crate::config::{GqaGeometry, ModelConfig};
@@ -86,7 +92,7 @@ pub(crate) fn grouped_attention_forward(
         )
     })?;
     geometry
-        .refuse_unbuilt(&what)
+        .refuse_unbuilt(&what, true)
         .map_err(|detail| shape(&what, detail))?;
     let dim = config.dim;
     if dim == 0 || !x.len().is_multiple_of(dim) {
@@ -132,9 +138,50 @@ pub(crate) fn grouped_attention_forward(
         view.matmul(&mut projected, input, outputs, inputs, count)?;
         Ok::<_, EngineError>(projected)
     };
-    let mut queries = project("wq", query_width, dim, x)?;
-    let mut keys = project("wk", kv_width, dim, x)?;
-    let values = project("wv", kv_width, dim, x)?;
+    let names = crate::tensor::GQA_TENSORS;
+    let short = |name: &'static str| {
+        name.strip_prefix("attn.")
+            .and_then(|name| name.strip_suffix(".weight"))
+            .unwrap_or(name)
+    };
+    let (mut queries, gates) = if geometry.gated {
+        // Each head's query floats, then its gate's.
+        let interleaved = project(short(names.q), 2 * query_width, dim, x)?;
+        let mut queries = vec![0.0f32; rows * query_width];
+        let mut gates = vec![0.0f32; rows * query_width];
+        for (index, pair) in interleaved.chunks_exact(2 * head_dim).enumerate() {
+            let at = index * head_dim;
+            queries[at..at + head_dim].copy_from_slice(&pair[..head_dim]);
+            gates[at..at + head_dim].copy_from_slice(&pair[head_dim..]);
+        }
+        (queries, Some(gates))
+    } else {
+        (project(short(names.q), query_width, dim, x)?, None)
+    };
+    let mut keys = project(short(names.k), kv_width, dim, x)?;
+    let values = project(short(names.v), kv_width, dim, x)?;
+    if geometry.qk_norm == Some(true) {
+        let eps = config.norm_eps as f32;
+        for (name, heads_of) in [(names.q_norm, &mut queries), (names.k_norm, &mut keys)] {
+            let gains = crate::linalg::decode_by_name(source, &format!("{prefix}.{name}"), limit)?;
+            if gains.len() != head_dim {
+                return Err(shape(
+                    &what,
+                    format!(
+                        "{name} holds {} gains for a {head_dim}-wide head",
+                        gains.len()
+                    ),
+                ));
+            }
+            if geometry.zero_centred {
+                let wide: Vec<f32> = gains.iter().copied().cycle().take(heads_of.len()).collect();
+                *heads_of =
+                    sparkflash_weights::lowrank_hyper::grouped_norm(heads_of, &wide, head_dim, eps);
+            } else {
+                crate::linalg::rms_norm(heads_of, &gains, head_dim, eps)?;
+            }
+        }
+    }
     let theta = geometry.theta.max(1.0) as f32;
     let mut attended = vec![0.0f32; rows * query_width];
     for row in 0..rows {
@@ -172,7 +219,12 @@ pub(crate) fn grouped_attention_forward(
         );
         attended[row * query_width..(row + 1) * query_width].copy_from_slice(&heads_out);
     }
-    let projected = project("wo", dim, query_width, &attended)?;
+    if let Some(gates) = gates {
+        for (value, gate) in attended.iter_mut().zip(&gates) {
+            *value *= sparkflash_weights::lowrank_hyper::sigmoid(*gate);
+        }
+    }
+    let projected = project(short(names.o), dim, query_width, &attended)?;
     // The output narrows to BF16 once, as the device's output projection writes it for the
     // attention all-reduce's BF16 wire.
     out.clear();
@@ -198,6 +250,7 @@ mod tests {
                 gated: false,
                 zero_centred: false,
                 mrope_section: None,
+                qk_norm: None,
             }),
             ..ModelConfig::tiny()
         }
@@ -335,6 +388,186 @@ mod tests {
         let next = whole_engine.decode(&mut whole, 7).unwrap();
         let next_split = split_engine.decode(&mut split, 7).unwrap();
         assert_eq!(bits(&next.logits), bits(&next_split.logits));
+    }
+
+    fn gated_tiny() -> ModelConfig {
+        let mut config = grouped_tiny();
+        let geometry = config.gqa.as_mut().unwrap();
+        geometry.rotary = 4;
+        geometry.gated = true;
+        geometry.zero_centred = true;
+        geometry.qk_norm = Some(true);
+        config
+    }
+
+    /// Doc 09 Q1: a gated, q/k-normed, partially rotated block equals the Qwen crate's oracle
+    /// arithmetic (`sparse_attention` over every position, `gated_attention`), written out here:
+    /// each head's query then gate from the interleaved projection, the zero-centred head norms
+    /// before the leading `rotary` floats turn, BF16 keys and values, the f32 softmax, the sigmoid
+    /// gate and the output projection narrowed to BF16.
+    #[test]
+    fn a_gated_normed_block_is_the_oracle_s_arithmetic() {
+        let config = gated_tiny();
+        let geometry = config.gqa.unwrap();
+        let plan = TensorPlan::language_model(&config);
+        for name in ["q_head_norm.weight", "k_head_norm.weight"] {
+            assert!(plan.contains(&format!("layers.1.attn.{name}")), "{name}");
+        }
+        let source = SyntheticWeights::from_plan(&plan, 5);
+        let limit = 1 << 22;
+        let x = rows(&config, 6);
+        let mut cache = GroupedCache::default();
+        let mut got = Vec::new();
+        grouped_attention_forward(
+            &config, 1, "layers.1", &x, 0, &mut cache, &source, &mut got, limit,
+        )
+        .unwrap();
+
+        let (heads, kv_heads, head_dim, dim) = (
+            geometry.heads,
+            geometry.kv_heads,
+            geometry.head_dim,
+            config.dim,
+        );
+        let (query_width, kv_width) = (heads * head_dim, kv_heads * head_dim);
+        let grid = config.dense_grid().unwrap_or(ScaleGrid::Block32);
+        let matrix = |name: &str, outputs: usize, inputs: usize| {
+            WeightView::read_optional_scale(
+                &source,
+                &format!("layers.1.attn.{name}"),
+                outputs,
+                inputs,
+                grid,
+                limit,
+            )
+            .unwrap()
+            .to_f32(outputs, inputs)
+            .unwrap()
+        };
+        let matvec = |weights: &[f32], input: &[f32]| -> Vec<f32> {
+            sparkflash_weights::lowrank_hyper::matvec(weights, input)
+        };
+        let (wq, wk, wv, wo) = (
+            matrix("wq", 2 * query_width, dim),
+            matrix("wk", kv_width, dim),
+            matrix("wv", kv_width, dim),
+            matrix("wo", dim, query_width),
+        );
+        let gains = |name: &str| {
+            crate::linalg::decode_by_name(&source, &format!("layers.1.attn.{name}.weight"), limit)
+                .unwrap()
+        };
+        let (q_gain, k_gain) = (gains("q_head_norm"), gains("k_head_norm"));
+        let eps = config.norm_eps as f32;
+        let norm = |values: &mut Vec<f32>, gain: &[f32]| {
+            let wide: Vec<f32> = gain.iter().copied().cycle().take(values.len()).collect();
+            *values = sparkflash_weights::lowrank_hyper::grouped_norm(values, &wide, head_dim, eps);
+        };
+        let (mut keys, mut values) = (Vec::<Vec<f32>>::new(), Vec::<Vec<f32>>::new());
+        let mut want = Vec::new();
+        for (position, row) in x.chunks_exact(dim).enumerate() {
+            let qg = matvec(&wq, row);
+            let mut query = vec![0.0f32; query_width];
+            let mut gate = vec![0.0f32; query_width];
+            for head in 0..heads {
+                for at in 0..head_dim {
+                    query[head * head_dim + at] = qg[head * head_dim * 2 + at];
+                    gate[head * head_dim + at] = qg[head * head_dim * 2 + head_dim + at];
+                }
+            }
+            norm(&mut query, &q_gain);
+            let theta = geometry.theta as f32;
+            sparkflash_weights::gqa::rotate_half(
+                &mut query,
+                (heads, head_dim),
+                4,
+                (theta, 1.0),
+                position,
+            );
+            let mut key = matvec(&wk, row);
+            norm(&mut key, &k_gain);
+            sparkflash_weights::gqa::rotate_half(
+                &mut key,
+                (kv_heads, head_dim),
+                4,
+                (theta, 1.0),
+                position,
+            );
+            keys.push(key.iter().map(|value| quant::bf16_round(*value)).collect());
+            values.push(
+                matvec(&wv, row)
+                    .iter()
+                    .map(|value| quant::bf16_round(*value))
+                    .collect(),
+            );
+            let mut attended = vec![0.0f32; query_width];
+            for head in 0..heads {
+                let kv_head = head / (heads / kv_heads);
+                let logits: Vec<f32> = keys
+                    .iter()
+                    .map(|key| {
+                        let mut dot = 0.0f32;
+                        for at in 0..head_dim {
+                            dot += query[head * head_dim + at] * key[kv_head * head_dim + at];
+                        }
+                        dot / (head_dim as f32).sqrt()
+                    })
+                    .collect();
+                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let weights: Vec<f32> = logits.iter().map(|value| (value - max).exp()).collect();
+                let total: f32 = weights.iter().sum();
+                for (weight, value) in weights.iter().zip(&values) {
+                    for at in 0..head_dim {
+                        attended[head * head_dim + at] +=
+                            weight / total * value[kv_head * head_dim + at];
+                    }
+                }
+                for at in 0..head_dim {
+                    let index = head * head_dim + at;
+                    attended[index] *= sparkflash_weights::lowrank_hyper::sigmoid(gate[index]);
+                }
+            }
+            want.extend(
+                matvec(&wo, &attended)
+                    .iter()
+                    .map(|value| quant::bf16_round(*value)),
+            );
+        }
+        assert_eq!(got.len(), want.len());
+        // The two sum the softmax in different orders; BF16 output narrowing bounds the rest.
+        let (mut error, mut scale) = (0.0f64, 0.0f64);
+        for (got, want) in got.iter().zip(&want) {
+            error += f64::from(got - want).powi(2);
+            scale += f64::from(*want).powi(2);
+        }
+        let relative = (error / scale.max(1e-30)).sqrt();
+        assert!(relative < 2e-3, "relative L2 {relative}");
+        assert!(want.iter().any(|value| *value != 0.0));
+    }
+
+    /// A gated geometry whose layout states no q/k norm is refused by name, not run without.
+    #[test]
+    fn a_gated_block_with_no_stated_norm_is_refused() {
+        let mut config = gated_tiny();
+        config.gqa.as_mut().unwrap().qk_norm = None;
+        let source = SyntheticWeights::from_plan(&TensorPlan::language_model(&gated_tiny()), 3);
+        let mut out = Vec::new();
+        let error = grouped_attention_forward(
+            &config,
+            1,
+            "layers.1",
+            &rows(&config, 1),
+            0,
+            &mut GroupedCache::default(),
+            &source,
+            &mut out,
+            1 << 22,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("gqa_attention.qk_norm"),
+            "{error}"
+        );
     }
 
     /// A chunk that does not start where the cache ends is refused by name.
