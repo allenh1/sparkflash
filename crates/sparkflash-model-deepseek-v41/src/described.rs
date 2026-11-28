@@ -1290,3 +1290,23 @@ pub fn host_config(text: &str) -> Result<ModelConfig, ConfigError> {
     refuse_unrun_wiring(&architecture.model_facts(), "the host forward", &HOST_RUNS)?;
     from_config(text)
 }
+
+/// [host_config] over a checkpoint directory: its `config.json` with the documents beside it
+/// applied ([Architecture::from_checkpoint_dir]), so a release that writes its per-layer split
+/// only in its quantization groups (Inkling's `hf_quant_config.json`) opens the classes it
+/// stores. A directory holding `config.json` alone reads as [host_config] does.
+///
+/// # Errors
+/// As [host_config].
+pub fn host_config_dir(dir: &std::path::Path) -> Result<ModelConfig, ConfigError> {
+    let architecture = Architecture::from_checkpoint_dir(dir).map_err(|error| error.to_string())?;
+    let facts = architecture.model_facts();
+    refuse_unrun_wiring(&facts, "the host forward", &HOST_RUNS)?;
+    from_facts(
+        &facts,
+        &architecture,
+        architecture
+            .stored_format(sparkflash_model::Part::DenseMlp)
+            .map(sparkflash_model::architecture::WeightFormat::stored_format),
+    )
+}

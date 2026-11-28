@@ -97,6 +97,15 @@ FIXTURE = ROOT / "crates/sparkflash-deepseek-forward/tests/fixtures/second-shape
 # blocks split by heads, absorbed NoPE MLA with the pooled indexer, a dense prefix, the
 # noaux_tc router, FP8 128 x 128 tiles with f32 scales on dynamic activations, and the MTP layer.
 GLM_FIXTURE = ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json"
+# Inkling-2-Small's architecture at small widths (the base host's described-Inkling fixture): the
+# block attention residual, relative attention (windowed and global) with its short convolutions,
+# the softcapped scaled experts on the release's NVFP4/MXFP8 split, and the capped head. The split
+# and the BF16 dense class are written only in the release's quantization groups, which sit beside
+# the config as `hf_quant_config.json`.
+INKLING_FIXTURE = (
+    ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
+)
+INKLING_QUANT = ROOT / "crates/sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 # The end-of-sequence id the configuration names; the host reference stops after writing it.
 # The alternatives a reference capture records at each position (the served token included).
@@ -239,6 +248,8 @@ STORED_FORMATS = {
     # none`): nothing between the device and the host is discontinuous, so it holds the wiring to
     # the reference where the release's dynamic scheme can only report its drift (REPORTED).
     "glm-wiring": {"fixture": "glm", "host": "whole", "activation_scheme": "none"},
+    # Inkling-2-Small's own fixture with the release's quantization groups (INKLING_FIXTURE).
+    "inkling": {"fixture": "inkling", "host": "whole"},
     "gdn-decoder": {
         "quant_method": "bf16",
         "scale_fmt": "ue8m0",
@@ -331,9 +342,10 @@ def read_plan(path: Path) -> str | None:
     return plan if isinstance(plan, str) else None
 
 
-def checkpoint_reusable(checkpoint: Path, sidecar: Path, config: bytes) -> bool:
-    """True when the stamp matches and the kept checkpoint carries the config bytes it covers."""
-    if not checkpoint.is_dir() or read_plan(sidecar) != checkpoint_plan(config):
+def checkpoint_reusable(checkpoint: Path, sidecar: Path, config: bytes, stamped: bytes) -> bool:
+    """True when the stamp matches `stamped` (the config's bytes and any quantization groups
+    beside it) and the kept checkpoint carries the config bytes it covers."""
+    if not checkpoint.is_dir() or read_plan(sidecar) != checkpoint_plan(stamped):
         return False
     try:
         return (checkpoint / "config.json").read_bytes() == config
@@ -362,6 +374,60 @@ def summarise(outcomes: list[tuple[int, bool, str]]) -> int:
     for line in world_summary(outcomes):
         print(line)
     return 0 if all(passed for _world, passed, _reason in outcomes) else 1
+
+
+def word_level_tokenizer(out: Path, name: str, specials: dict[str, int], vocab_size: int) -> Path:
+    """Write a word-level tokenizer spelling `specials` at their ids inside `vocab_size`."""
+    if len(set(specials.values())) != len(specials) or max(specials.values()) >= vocab_size:
+        fail(f"the {name} fixture's special ids {specials} collide or pass its vocabulary {vocab_size}")
+    vocab = {"<unk>": 0, **specials}
+    added = [
+        {
+            "id": token_id,
+            "content": spelling,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+        for spelling, token_id in specials.items()
+    ]
+    document = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added,
+        "normalizer": None,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": None,
+        "decoder": None,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"},
+    }
+    path = out / f"tokenizer-{name}-fixture.json"
+    path.write_text(json.dumps(document, indent=1) + "\n")
+    return path
+
+
+def inkling_fixture_tokenizer(out: Path, config: dict) -> Path:
+    """Write a word-level tokenizer that spells Inkling's message markers inside the fixture's
+    unpadded vocabulary: the Inkling codec refuses a tokenizer without its user and end-of-message
+    markers, and the released one holds 201,024 ids, past the fixture's."""
+    text = config.get("text_config", config)
+    markers = [
+        "<|message_user|>",
+        "<|message_model|>",
+        "<|message_system|>",
+        "<|message_tool|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|content_image|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    ]
+    specials = {spelling: 2 + index for index, spelling in enumerate(markers)}
+    return word_level_tokenizer(out, "inkling", specials, int(text["unpadded_vocab_size"]))
 
 
 def glm_fixture_tokenizer(out: Path, config: dict) -> Path:
@@ -394,40 +460,42 @@ def glm_fixture_tokenizer(out: Path, config: dict) -> Path:
     ):
         if key in config:
             specials[spelling] = int(config[key])
-    if len(set(specials.values())) != len(specials) or max(specials.values()) >= vocab_size:
-        fail(f"the GLM fixture's special ids {specials} collide or pass its vocabulary {vocab_size}")
-    vocab = {"<unk>": 0, **specials}
-    added = [
-        {
-            "id": token_id,
-            "content": spelling,
-            "single_word": False,
-            "lstrip": False,
-            "rstrip": False,
-            "normalized": False,
-            "special": True,
-        }
-        for spelling, token_id in specials.items()
-    ]
-    document = {
-        "version": "1.0",
-        "truncation": None,
-        "padding": None,
-        "added_tokens": added,
-        "normalizer": None,
-        "pre_tokenizer": {"type": "Whitespace"},
-        "post_processor": None,
-        "decoder": None,
-        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"},
-    }
-    path = out / "tokenizer-glm-fixture.json"
-    path.write_text(json.dumps(document, indent=1) + "\n")
-    return path
+    return word_level_tokenizer(out, "glm", specials, vocab_size)
 
 
 def variant_config(name: str, out: Path) -> Path:
     """Write the fixture's configuration with the variant's stored format, and return its path."""
     declared = STORED_FORMATS[name]
+    if declared is not None and declared.get("fixture") == "inkling":
+        # As the GLM fixture: the second shape's width and vocabulary (the base's own embedding,
+        # head and sampler kernels are compiled at those two), the fixture's other widths moved
+        # only where a split or a kernel needs it. The directory holds config.json and the
+        # release's groups, so the writer and the reference read it as one checkpoint.
+        document = json.loads(INKLING_FIXTURE.read_text())
+        shape = json.loads(FIXTURE.read_text())["text_config"]
+        text = document["text_config"]
+        for key in ("hidden_size", "vocab_size"):
+            text[key] = shape[key]
+        # The capped head scores the unpadded ids; the padding past them stays the fixture's.
+        text["unpadded_vocab_size"] = shape["vocab_size"] - 768
+        # The release's head width and group ratio (six query heads a key head), on four key
+        # heads so every rank holds one at world 4; both attentions alike.
+        for prefix in ("", "swa_"):
+            text[f"{prefix}num_attention_heads"] = 24
+            text[f"{prefix}num_key_value_heads"] = 4
+            text[f"{prefix}head_dim"] = 128
+        text["d_rel"] = 16
+        # The second shape's expert intermediate: 128 a rank at world 4.
+        text["intermediate_size"] = shape["moe_intermediate_size"]
+        # The drafter is a DFlare block in its own file that the base does not attach yet (doc 09
+        # D); the target stack is held alone.
+        document.pop("mtp_config", None)
+        directory = out / f"config-{name}"
+        directory.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(INKLING_QUANT, directory / "hf_quant_config.json")
+        path = directory / "config.json"
+        path.write_text(json.dumps(document, indent=2) + "\n")
+        return path
     if declared is not None and declared.get("fixture") == "glm":
         # The base's own kernels a stated stack still runs (the rows embedding, the head, the
         # sampler) are compiled at the second shape's width and vocabulary, so the GLM stack is
@@ -1362,8 +1430,12 @@ def run_test(args: argparse.Namespace) -> int:
     # checkpoint whose own config.json is those bytes keep it; anything else rewrites it.
     config = variant_config(args.stored_format, out)
     config_bytes = config.read_bytes()
+    # The quantization groups beside the config (a release that writes its split only there)
+    # determine the checkpoint too, so the stamp covers their bytes after the config's.
+    quant = config.with_name("hf_quant_config.json")
+    stamp_bytes = config_bytes + (quant.read_bytes() if quant.is_file() else b"")
     checkpoint_stamp = out / "checkpoint.plan"
-    if checkpoint_reusable(checkpoint, checkpoint_stamp, config_bytes):
+    if checkpoint_reusable(checkpoint, checkpoint_stamp, config_bytes, stamp_bytes):
         print(
             f"second-shape: reusing {checkpoint.name}; "
             "the plan covers the same variant config"
@@ -1379,7 +1451,7 @@ def run_test(args: argparse.Namespace) -> int:
         written = checkpoint / "config.json"
         if not written.is_file() or written.read_bytes() != config_bytes:
             fail(f"{written} is not the variant config the plan covers")
-        write_plan(checkpoint_stamp, checkpoint_plan(config_bytes))
+        write_plan(checkpoint_stamp, checkpoint_plan(stamp_bytes))
     if args.build_cubins:
         result = run(
             [str(ROOT / "scripts/build-cubins.sh")],
@@ -1400,6 +1472,8 @@ def run_test(args: argparse.Namespace) -> int:
     declared_format = STORED_FORMATS[args.stored_format]
     if args.tokenizer is None and declared_format and declared_format.get("fixture") == "glm":
         tokenizer = str(glm_fixture_tokenizer(out, json.loads(config_bytes)))
+    if args.tokenizer is None and declared_format and declared_format.get("fixture") == "inkling":
+        tokenizer = str(inkling_fixture_tokenizer(out, json.loads(config_bytes)))
     # A multimodal config nests the language stack's keys under `text_config`.
     stated = json.loads(config_bytes)
     engram = bool(

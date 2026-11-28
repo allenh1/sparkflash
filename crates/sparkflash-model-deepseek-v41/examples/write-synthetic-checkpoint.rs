@@ -45,8 +45,26 @@ fn main() -> Result<(), String> {
     let config_path = Path::new(&config).to_path_buf();
     let text =
         std::fs::read_to_string(&config_path).map_err(|error| format!("{config}: {error}"))?;
-    let architecture = sparkflash_model::Architecture::from_json(&text)
-        .map_err(|error| format!("config: {error}"))?;
+    // A release that writes its per-layer split only in its quantization groups keeps them in
+    // `hf_quant_config.json` beside `config.json`; the architecture is then read from the
+    // directory, as the loader reads it, and the groups are copied beside the weights.
+    let quant = config_path.with_file_name("hf_quant_config.json");
+    let architecture = if quant.is_file() {
+        if config_path
+            .file_name()
+            .is_none_or(|name| name != "config.json")
+        {
+            return Err(format!(
+                "{config}: hf_quant_config.json sits beside it, so the config must be named \
+                 config.json for the directory to read as one checkpoint"
+            ));
+        }
+        let parent = config_path.parent().unwrap_or(Path::new("."));
+        sparkflash_model::Architecture::from_checkpoint_dir(parent)
+    } else {
+        sparkflash_model::Architecture::from_json(&text)
+    }
+    .map_err(|error| format!("config: {error}"))?;
     let own_spelling = sparkflash_model::layout::described_tensors(&architecture)
         .map_err(|error| format!("layout: {error}"))?
         .is_some_and(|tensors| {
@@ -62,6 +80,10 @@ fn main() -> Result<(), String> {
     // weights so the loader reads the same document the tensors were planned from.
     std::fs::copy(&config_path, Path::new(&out).join("config.json"))
         .map_err(|error| format!("config.json: {error}"))?;
+    if quant.is_file() {
+        std::fs::copy(&quant, Path::new(&out).join("hf_quant_config.json"))
+            .map_err(|error| format!("hf_quant_config.json: {error}"))?;
+    }
     if own_spelling {
         write_described_checkpoint(Path::new(&out), &architecture, seed, shards)?;
     } else {
