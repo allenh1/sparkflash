@@ -877,6 +877,11 @@ def env_for_world(
         # The certified head screen is built for the released 5,120-value rows (160 blocks of
         # 32); this shape serves its full 4,096-value rows (128 blocks) through that head.
         "SPARKFLASH_HEAD_SCREEN": "0",
+        # The synthetic checkpoint carries no tower; its config's vision block and image id are
+        # the fixture's, so the tower rank (the image id's vocabulary shard) would bind weights
+        # the checkpoint does not hold. The variants serve text, as the released cubin set they
+        # stage would otherwise make them open images.
+        "SPARKFLASH_VISION": "0",
         # Every variant is the base's: GLM is served by the base from its description, which is
         # what the variant proves.
         "SPARKFLASH_ON_BASE": "1",
