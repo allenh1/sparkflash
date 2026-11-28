@@ -345,6 +345,8 @@ impl Image {
                 "bulk_kda_scan",
                 "bulk_kda_scan_128_256",
                 "bulk_kda_scan_64_64",
+                "bulk_residual_conv",
+                "bulk_residual_conv_dynamic",
             ],
             Self::Dflash2 => &[
                 "q4d_attn",

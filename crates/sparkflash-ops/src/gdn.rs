@@ -238,6 +238,33 @@ pub const fn conv_rows(
     }
 }
 
+/// `bulk_residual_conv_dynamic`: the dynamic residual convolution over `rows` raw rows of
+/// `width` floats, each row's taps the static `[taps][width]` BF16 ones (lag 0 the current row)
+/// plus its own projected `dynamic` taps (`[rows][width / head_dim][taps]` f32), the rows before
+/// them read from `history`, into `out`. Grid (width / 256, rows). The static residual form,
+/// `bulk_residual_conv`, takes [conv_rows]' arguments.
+#[must_use]
+pub const fn dynamic_conv_rows(
+    (raw, history, weight, dynamic, out): (u64, u64, u64, u64, u64),
+    (width, taps, head_dim): (usize, usize, usize),
+    rows: usize,
+) -> Call<8> {
+    Call {
+        grid: (flat_blocks(width), rows as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            raw,
+            history,
+            weight,
+            dynamic,
+            out,
+            width as u64,
+            taps as u64,
+            head_dim as u64,
+        ],
+    }
+}
+
 /// `bulk_gdn_conv_state`: `history` advanced past `rows` raw rows of `width` floats. A verify's
 /// `snapshot` is (windows, rows, region stride): region r receives the history after row r, for
 /// the first `rows` rows; (0, 0, 0) keeps none.
@@ -302,13 +329,16 @@ pub struct ConvRows {
     pub history: Deviceptr,
     /// The depthwise weights, `[width][taps]`.
     pub weight: Deviceptr,
-    /// The convolved rows (SiLU applied), `[rows][width]` f32.
+    /// The convolved rows (the form's epilogue applied), `[rows][width]` f32.
     pub out: Deviceptr,
 }
 
-/// The chunk path's causal conv: `bulk_gdn_conv` over the rows from the history ([conv_rows]),
-/// then `bulk_gdn_conv_state` advancing it past them ([conv_history]). Gated DeltaNet's (dense,
-/// Qwen) and Kimi Delta Attention's (GLM) chunks take it.
+/// The chunk path's causal conv: one depthwise-causal body over the rows from the history
+/// ([conv_rows]), then `bulk_gdn_conv_state` advancing it past them ([conv_history]). The body's
+/// form is the kernel it is opened on: `bulk_gdn_conv` (SiLU, Gated DeltaNet's and Kimi Delta
+/// Attention's chunks: dense, Qwen, GLM), `bulk_residual_conv` (the static residual convolution)
+/// or `bulk_residual_conv_dynamic` (the dynamic one, [Self::run_dynamic]). Every form keeps the
+/// raw rows' history in the same row form, so a verify's snapshots and a rewind are one path.
 #[derive(Clone, Copy, Debug)]
 pub struct ChunkConv {
     rows: Bound,
@@ -319,22 +349,32 @@ impl ChunkConv {
     /// The kernels in the order [Self::new] takes them.
     pub const SYMBOLS: [&'static str; 2] = ["bulk_gdn_conv", "bulk_gdn_conv_state"];
 
-    /// The loaded [Self::SYMBOLS].
+    /// The residual forms' bodies, either of which [Self::new] takes in `SYMBOLS[0]`'s place.
+    pub const RESIDUAL_SYMBOLS: [&'static str; 2] =
+        ["bulk_residual_conv", "bulk_residual_conv_dynamic"];
+
+    /// The loaded body (any of the three forms) and `SYMBOLS[1]`.
     ///
     /// # Errors
     /// Another kernel in a place, by name.
     pub fn new(rows: Bound, history: Bound) -> Result<Self, String> {
-        for (kernel, symbol) in [rows, history].into_iter().zip(Self::SYMBOLS) {
-            runs(kernel, symbol, "the chunk conv").map_err(|error| error.to_string())?;
+        let name = rows.kernel().name();
+        if name != Self::SYMBOLS[0] && !Self::RESIDUAL_SYMBOLS.contains(&name) {
+            runs(rows, Self::SYMBOLS[0], "the chunk conv").map_err(|error| error.to_string())?;
         }
+        runs(history, Self::SYMBOLS[1], "the chunk conv").map_err(|error| error.to_string())?;
         Ok(Self { rows, history })
+    }
+
+    fn dynamic(&self) -> bool {
+        self.rows.kernel().name() == Self::RESIDUAL_SYMBOLS[1]
     }
 
     /// `rows` rows `(width, taps)` wide, then the history past them, a verify's `snapshot` kept
     /// as [conv_history] keeps it.
     ///
     /// # Errors
-    /// The driver's refusal.
+    /// A dynamic conv (it takes its rows' taps: [Self::run_dynamic]), or the driver's refusal.
     pub fn run<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -343,6 +383,12 @@ impl ChunkConv {
         rows: usize,
         snapshot: (u64, usize, u64),
     ) -> Result<(), BackendError> {
+        if self.dynamic() {
+            return Err(BackendError::new(
+                "chunk conv",
+                "the dynamic residual convolution takes its rows' own taps (run_dynamic)",
+            ));
+        }
         let ConvRows {
             raw,
             history,
@@ -356,6 +402,56 @@ impl ChunkConv {
         cx.call(
             self.history,
             conv_history(raw.0, history.0, shape, rows, snapshot),
+        )
+    }
+
+    /// The dynamic residual convolution: [Self::run] with each row's projected taps at `dynamic`
+    /// (`[rows][width / head_dim][taps]` f32).
+    ///
+    /// # Errors
+    /// A conv opened on another form, a head width that does not divide the rows, or the
+    /// driver's refusal.
+    pub fn run_dynamic<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        conv: &ConvRows,
+        (dynamic, head_dim): (Deviceptr, usize),
+        (width, taps): (usize, usize),
+        rows: usize,
+        snapshot: (u64, usize, u64),
+    ) -> Result<(), BackendError> {
+        if !self.dynamic() {
+            return Err(BackendError::new(
+                "chunk conv",
+                format!(
+                    "{} is not the dynamic residual convolution",
+                    self.rows.kernel().name()
+                ),
+            ));
+        }
+        if head_dim == 0 || !width.is_multiple_of(head_dim) {
+            return Err(BackendError::new(
+                "chunk conv",
+                format!("dynamic taps a head of {head_dim} over {width} channels"),
+            ));
+        }
+        let ConvRows {
+            raw,
+            history,
+            weight,
+            out,
+        } = *conv;
+        cx.call(
+            self.rows,
+            dynamic_conv_rows(
+                (raw.0, history.0, weight.0, dynamic.0, out.0),
+                (width, taps, head_dim),
+                rows,
+            ),
+        )?;
+        cx.call(
+            self.history,
+            conv_history(raw.0, history.0, (width, taps), rows, snapshot),
         )
     }
 }

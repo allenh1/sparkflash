@@ -4340,10 +4340,10 @@ impl BlockResidualMixer {
     pub const TABLE: KernelTable<4> = KernelTable {
         image: Image::RelativeStack,
         symbols: [
-            ("block_residual_stats", Precision::F32),
-            ("block_residual_mix", Precision::F32),
-            ("epilogue_summary_push", Precision::F32),
-            ("epilogue_residual_add", Precision::F32),
+            ("block_residual_stats", Precision::Bf16),
+            ("block_residual_mix", Precision::Bf16),
+            ("epilogue_summary_push", Precision::Bf16),
+            ("epilogue_residual_add", Precision::Bf16),
         ],
     };
 
@@ -4577,6 +4577,9 @@ mod tests {
         LayerNorm::TABLE.check().expect("the keys' norm");
         LowRankMixer::TABLE.check().expect("the low-rank mix");
         StreamEntry::TABLE.check().expect("the stream entry");
+        BlockResidualMixer::TABLE
+            .check()
+            .expect("the block residual");
         for precision in [Precision::Bf16, Precision::Fp8E4M3] {
             AbsorbedMla::table(precision)
                 .check()

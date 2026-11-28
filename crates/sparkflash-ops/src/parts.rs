@@ -414,6 +414,11 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::ShortConv, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_HIDDEN)
             .window_between(1, SHORT_CONV_MAX_KERNEL),
+        // The chunk conv's residual forms: any width (a rank's key or value heads, or the whole
+        // stream), the history `bulk_gdn_conv_state` carries.
+        (Part::ShortConv, Image::BulkScan) => {
+            ShapeConstraint::ANY.window_between(1, SHORT_CONV_MAX_KERNEL)
+        }
         (Part::BlockAttentionResidual, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_HIDDEN)
             .streams_between(1, 16),
@@ -1548,6 +1553,22 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("short_conv_history_restore", &[Precision::F32]),
         ],
         true,
+    ),
+    // The residual convolutions on the linear-attention mixers' chunk conv: one depthwise-causal
+    // body (`kernels/bulk_scan_sm121.cu`) whose tap source and epilogue are its template
+    // argument, the history the row form `bulk_gdn_conv_state` advances.
+    sm121(
+        Part::ShortConv,
+        Image::BulkScan,
+        &[
+            pre("bulk_residual_conv", &[Precision::Bf16, Precision::F32]),
+            pre(
+                "bulk_residual_conv_dynamic",
+                &[Precision::Bf16, Precision::F32],
+            ),
+        ],
+        // The relative stack's entry above stays canonical until the base serves the part.
+        false,
     ),
     sm121(
         Part::BlockAttentionResidual,
@@ -4192,8 +4213,7 @@ mod tests {
     const DEEPSEEK: &str =
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-    const QWEN: &str =
-        include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+    const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
     fn architectures() -> [(&'static str, Architecture); 3] {
         [
