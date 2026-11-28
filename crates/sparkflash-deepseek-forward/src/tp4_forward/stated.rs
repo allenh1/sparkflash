@@ -1788,8 +1788,10 @@ impl DeviceLayer<'_> {
         let b = rows.b;
         let dim = self.dim;
         let eps = crate::plan::description().values().norm_eps as f32;
-        // The manifold mix's projection keeps the row GEMV's bits in a chunk too: its few
-        // outputs are the Sinkhorn's coefficients, and the crate had no bulk form of it.
+        // The low-rank mix's projections keep the row GEMV's bits in a chunk. The manifold
+        // mix's takes the bulk route past the row GEMV's batch, as the crate's mixer did
+        // (`gemv`, which is the bulk GEMM past eight rows): the skinny kernel over its few
+        // outputs.
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
@@ -1812,7 +1814,10 @@ impl DeviceLayer<'_> {
                 ) => mixer.enter(
                     &cx,
                     &ManifoldWeights {
-                        projection: &raw(mix.projection),
+                        projection: &TiledLinear {
+                            exact: false,
+                            ..raw(mix.projection)
+                        },
                         scale: mix.scale,
                         base: mix.base,
                     },
