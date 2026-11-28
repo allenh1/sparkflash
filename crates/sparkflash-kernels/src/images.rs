@@ -53,6 +53,12 @@ pub enum Image {
     /// SwiGLU and 2 x 2 merge,
     /// with the shared gemm, rope, attention and norm bodies exported from the same image.
     TemporalVision,
+    /// The axial-rope vision tower (Inkling-2's ViT): its zero-padded patchify, biased LayerNorm,
+    /// axial rotary and layer-scaled residual add, with the shared gemm and attention bodies and
+    /// the span-row copy at its language model's width exported from the same image. Built
+    /// beside `opt_vision_sm121` and loaded from the run-time cubin directory, as
+    /// [`Image::TemporalVision`] is.
+    AxialVision,
     /// The routed-expert plan every arm shares.
     MoePlan,
     /// The Inkling-2 relative attention, short convolution and softcapped epilogues.
@@ -391,6 +397,15 @@ impl Image {
                 "opt_vision_rmsnorm_eps",
                 "opt_vision_rope",
                 "opt_vision_swiglu_clamped",
+            ],
+            Self::AxialVision => &[
+                "opt_vision_attn",
+                "opt_vision_gemm",
+                "opt_vision_layer_scale_add",
+                "opt_vision_layernorm_bias",
+                "opt_vision_patchify_padded",
+                "opt_vision_rope_axial",
+                "opt_vision_span_rows",
             ],
             Self::Decode => &[
                 "decode_fp8b128_rows",
@@ -788,9 +803,10 @@ impl Image {
             Self::Inkling => inkling_cubin(),
             Self::Dory => dory_cubin(),
             // DeepSeek loads its kernels through the shared driver from the PTX set; the GLM
-            // vision tower's image is built beside it by scripts/build-cubins.sh and loaded from
-            // the same run-time directory; the RoCEnante path compiles its own image at run time.
-            Self::Deepseek | Self::TemporalVision | Self::Rocenante => &[],
+            // and axial vision towers' images are built beside it by scripts/build-cubins.sh and
+            // loaded from the same run-time directory; the RoCEnante path compiles its own image
+            // at run time.
+            Self::Deepseek | Self::TemporalVision | Self::AxialVision | Self::Rocenante => &[],
         }
     }
 
@@ -815,6 +831,7 @@ impl Image {
             Self::BlockRoutedExperts => "block_routed_experts_sm121",
             Self::Decode => "decode_sm121",
             Self::TemporalVision => "temporal_vision_sm121",
+            Self::AxialVision => "axial_vision_sm121",
             Self::MoePlan => "moe_plan_sm121",
             Self::Inkling => "inkling_sm121",
             Self::Dory => "dory_sm121",
@@ -845,6 +862,8 @@ mod tests {
             Image::Dory,
             Image::Inkling,
             Image::Rocenante,
+            Image::TemporalVision,
+            Image::AxialVision,
         ] {
             assert!(!image.name().is_empty());
             assert_eq!(image.available(), !image.bytes().is_empty());

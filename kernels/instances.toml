@@ -928,6 +928,113 @@ out_hidden = 4096
 experts = 384
 top_k = 6
 
+# The axial-rope tower (Inkling-2's ViT, docs/engine/09-qwen-inkling-dense-on-the-base.md I) as
+# the base loads it: one run-time image beside opt_vision_sm121, built and staged the way
+# temporal_vision_sm121 is. Its four own stages - the zero-padded 20-pixel patchify, the biased
+# two-pass LayerNorm, the axial rotary over (row, column) halves and the layer-scaled residual add
+# - with the shared GEMM and attention the tower also runs, and the span-row copy at the language
+# model's 4,608-wide row. The same rows the crate's image states with #defines
+# (kernels/inkling_sm121.cu), so both arms compile the tower from one body at one shape. No
+# catalogue key: the crate's image still answers the catalogue until the base serves the model.
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_patchify_padded"
+cubin = "axial_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 20
+intermediate = 4096
+out_hidden = 4608
+experts = 384
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_layernorm_bias"
+cubin = "axial_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 20
+intermediate = 4096
+out_hidden = 4608
+experts = 384
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_rope_axial"
+cubin = "axial_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 20
+intermediate = 4096
+out_hidden = 4608
+experts = 384
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_layer_scale_add"
+cubin = "axial_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 20
+intermediate = 4096
+out_hidden = 4608
+experts = 384
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_gemm"
+cubin = "axial_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 20
+intermediate = 4096
+out_hidden = 4608
+experts = 384
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_attn"
+cubin = "axial_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 20
+intermediate = 4096
+out_hidden = 4608
+experts = 384
+top_k = 8
+
+[[instance]]
+source = "opt_vision_sm121.cu"
+entry = "opt_vision_span_rows"
+cubin = "axial_vision_sm121"
+family = "vision"
+format = "bf16"
+hidden = 1024
+heads = 16
+patch = 20
+intermediate = 4096
+out_hidden = 4608
+experts = 384
+top_k = 8
+
 # The same norm with the epsilon as a launch argument and the producer's pre-weight bf16
 # boundary (Glm5NextRMSNorm). DeepSeek's tower keeps the single-round entry above (1e-6 in
 # the body), so DeepSeek's bits do not change.

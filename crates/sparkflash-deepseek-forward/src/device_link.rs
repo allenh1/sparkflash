@@ -46,6 +46,11 @@ pub const VISION_CUBIN: &str = "opt_vision_sm121.cubin";
 /// in the released tower's cubin.
 pub const TEMPORAL_VISION_CUBIN: &str = "temporal_vision_sm121.cubin";
 
+/// The axial-rope tower's image (Inkling-2's ViT): its zero-padded patchify, biased LayerNorm,
+/// axial rotary and layer-scaled residual add, with the shared GEMM and attention and the span-row
+/// copy at its language model's width.
+pub const AXIAL_VISION_CUBIN: &str = "axial_vision_sm121.cubin";
+
 /// Whether the device path serves images with the cubins in `cubins`: every rank asks the same
 /// question of the same staged directory, so every rank gives the same answer.
 #[must_use]

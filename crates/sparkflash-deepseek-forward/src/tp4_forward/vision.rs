@@ -34,18 +34,66 @@ use crate::device_link::tower_rank;
 use sparkflash_api::VisionImage;
 use sparkflash_kernels::cuda_driver::{Kernel, Module};
 use sparkflash_kernels::glm_tower::GlmTower;
+use sparkflash_kernels::inkling_tower::{InklingTower, TowerGeometry};
 use sparkflash_kernels::vision_tower::{Delimiter, ROW, VisionTower};
 
-/// The tower this epoch binds: the released ten-tensor one, or GLM's stack.
+/// The tower this epoch binds: the released ten-tensor one, GLM's stack, or the axial-rope ViT.
 ///
 /// Which one is the checkpoint's to say, not the plan's: the released tower stores its patch
-/// kernel as a matrix and GLM's as a 3-D convolution, and a plan flattens the convolution to two
-/// dimensions.
+/// kernel as a matrix, GLM's as a 3-D convolution (which a plan flattens to two dimensions), and
+/// the axial tower under its own backbone's name.
 pub(super) enum Tower {
     /// The released ten-tensor tower, with its learned delimiter rows.
     Deepseek(VisionTower),
     /// GLM's stack: 24 blocks of q/k norm and clamped SwiGLU, a 2 x 2 merge and a merger.
     Glm(GlmTower),
+    /// Inkling-2's ViT: pre-LayerNorm blocks with layer scale and an axial rotary, a resampled
+    /// learned position grid, a 2 x 2 merge and a two-layer adapter.
+    Axial(InklingTower),
+}
+
+/// Which tower a checkpoint stores.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TowerKind {
+    Deepseek,
+    Glm,
+    Axial,
+}
+
+/// The axial tower's patch projection, which only that tower stores.
+const AXIAL_PATCH: &str = "model.visual.backbone.embeddings.patch_embedding.weight";
+
+/// The axial tower's geometry from the description's vision summary, every value the checkpoint's
+/// own: a fact the description does not state is refused by name, not defaulted.
+fn axial_geometry() -> Result<TowerGeometry, String> {
+    let vision = crate::plan::description()
+        .plan()
+        .architecture()
+        .vision
+        .as_ref()
+        .ok_or("vision: the checkpoint stores an axial tower and its description states none")?;
+    let entries = vision.num_position_embeddings;
+    let side = entries.isqrt();
+    if side == 0 || side * side != entries {
+        return Err(format!(
+            "vision: the axial tower's {entries} learned positions are not a square grid"
+        ));
+    }
+    let epsilon = vision
+        .norm_epsilon
+        .ok_or("vision: the axial tower's description states no LayerNorm epsilon")?;
+    Ok(TowerGeometry {
+        depth: vision.depth,
+        hidden: vision.hidden_size,
+        heads: vision.heads,
+        patch: vision.patch_size,
+        merge: vision.spatial_merge,
+        projection_hidden_dim: vision.projection_intermediate,
+        posemb_grid_size: side,
+        // The kernel reads the epsilon as an f32, the producer's own type for it.
+        layer_norm_eps: epsilon as f32,
+        out_hidden: vision.out_hidden_size,
+    })
 }
 
 impl Tower {
@@ -70,6 +118,11 @@ impl Tower {
                 let rows = grid.tokens / (merge * merge);
                 Ok((rows / grid.cells_w.max(1), grid.cells_w))
             }
+            Self::Axial(tower) => {
+                let cells = sparkflash_kernels::inkling_tower::CELLS.plan(height, width)?;
+                tower.encode(cuda, pixels, height, width, out)?;
+                Ok(cells)
+            }
         }
     }
 
@@ -80,9 +133,9 @@ impl Tower {
     fn delimiter(&self, which: Delimiter) -> Result<Deviceptr, String> {
         match self {
             Self::Deepseek(tower) => Ok(tower.delimiter(which)),
-            Self::Glm(_) => Err(
-                "vision: GLM's image delimiters are the language model's own rows, so nothing is \
-                 spliced at one"
+            Self::Glm(_) | Self::Axial(_) => Err(
+                "vision: this tower's image delimiters are the language model's own rows, so \
+                 nothing is spliced at one"
                     .to_owned(),
             ),
         }
@@ -103,6 +156,7 @@ impl Tower {
         match self {
             Self::Deepseek(tower) => tower.copy_rows(cuda, table, slot, count),
             Self::Glm(tower) => tower.copy_rows(cuda, table, slot, count),
+            Self::Axial(tower) => tower.copy_rows(cuda, table, slot, count),
         }
     }
 
@@ -112,6 +166,7 @@ impl Tower {
         match self {
             Self::Deepseek(_) => ROW,
             Self::Glm(_) => sparkflash_kernels::glm_tower::OUT_HIDDEN,
+            Self::Axial(tower) => tower.geometry().out_hidden,
         }
     }
 
@@ -128,6 +183,8 @@ impl Tower {
                 sparkflash_vision::plan::glm::MAX_TOKENS
                     / (sparkflash_kernels::glm_tower::MERGE * sparkflash_kernels::glm_tower::MERGE)
             }
+            // The axial tower's rows are its merge cells, at most the processor's limit an image.
+            Self::Axial(_) => sparkflash_vision::plan::inkling::MAX_MERGED_TOKENS,
         }
     }
 
@@ -136,6 +193,7 @@ impl Tower {
         match self {
             Self::Deepseek(tower) => tower.device_bytes(),
             Self::Glm(tower) => tower.arena_bytes,
+            Self::Axial(tower) => tower.device_bytes(),
         }
     }
 }
@@ -197,19 +255,26 @@ impl DeviceLayer<'_> {
         // tower stores its patch kernel as a matrix ([width, 3 * patch * patch]) and GLM's as a 3-D
         // convolution ([width, 3, 2, 14, 14]), and a plan flattens the convolution to two
         // dimensions, so a plan-level check cannot tell them apart. The checkpoint's own index can.
-        let glm_tower = self.tp_rank == tower_rank()
-            && source
-                .and_then(|source| {
-                    [
-                        "vision.patch_embed.proj.weight",
-                        "model.visual.patch_embed.proj.weight",
-                    ]
-                    .iter()
-                    .find_map(|name| {
-                        sparkflash_weights::weights::WeightSource::spec(source, name).ok()
-                    })
-                })
-                .is_some_and(|spec| spec.shape.len() != 2);
+        // The axial tower stores its patch projection under its backbone's own name.
+        let spec = |name: &str| {
+            source.and_then(|source| sparkflash_weights::weights::WeightSource::spec(source, name).ok())
+        };
+        let kind = if self.tp_rank != tower_rank() {
+            TowerKind::Deepseek
+        } else if spec(AXIAL_PATCH).is_some() {
+            TowerKind::Axial
+        } else if [
+            "vision.patch_embed.proj.weight",
+            "model.visual.patch_embed.proj.weight",
+        ]
+        .iter()
+        .find_map(|name| spec(name))
+        .is_some_and(|spec| spec.shape.len() != 2)
+        {
+            TowerKind::Glm
+        } else {
+            TowerKind::Deepseek
+        };
         let cuda = self.cuda;
         // The routing kernel is the released image's, whichever tower this epoch binds.
         let route_path = dir.join(crate::device_link::VISION_CUBIN);
@@ -219,16 +284,24 @@ impl DeviceLayer<'_> {
         // The tower's own bodies follow the tower: GLM's are their own cubin, and looking them up in
         // the released tower's image fails at the first kernel (`cuModuleGetFunction ... 500`),
         // which is how the first window that bound the tower found this.
-        let path = dir.join(if glm_tower {
-            crate::device_link::TEMPORAL_VISION_CUBIN
-        } else {
-            crate::device_link::VISION_CUBIN
+        let path = dir.join(match kind {
+            TowerKind::Glm => crate::device_link::TEMPORAL_VISION_CUBIN,
+            TowerKind::Axial => crate::device_link::AXIAL_VISION_CUBIN,
+            TowerKind::Deepseek => crate::device_link::VISION_CUBIN,
         });
         let (cubin, _) = cached_cubin(&path).map_err(|error| format!("vision: {error}"))?;
         let tower = if self.tp_rank == tower_rank() {
             let source = source.ok_or("vision: the tower rank has no checkpoint source")?;
             let started = std::time::Instant::now();
-            let (mut tower, height, width) = if glm_tower {
+            let (mut tower, height, width) = if kind == TowerKind::Axial {
+                // One merge cell's canvas: the scratch grows to a canvas when one comes, so the
+                // warm-up only has to fail a launch at open.
+                let cell = sparkflash_kernels::inkling_tower::PATCH
+                    * sparkflash_kernels::inkling_tower::MERGE;
+                let mut tower = InklingTower::load(cuda, &axial_geometry()?, &cubin, source)?;
+                tower.bind_span_rows(cuda, &cubin)?;
+                (Tower::Axial(tower), cell, cell)
+            } else if kind == TowerKind::Glm {
                 // GLM allocates its scratch a canvas, so its warm-up is one small canvas rather
                 // than the widest one: the point is to fail a launch at open, not to size anything.
                 let cell =
@@ -531,6 +604,7 @@ impl DeviceLayer<'_> {
                     Tower::Deepseek(tower) => tower.free(cuda),
                     // The tower's modules unload with it; its arena is the only buffer it holds.
                     Tower::Glm(tower) => tower.free(cuda),
+                    Tower::Axial(mut tower) => tower.free(cuda),
                 }
             }
         }

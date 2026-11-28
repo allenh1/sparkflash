@@ -277,6 +277,9 @@ pub struct InklingTower {
     /// The learned position grid, `[side * side][1024]` f32, resampled per canvas.
     position: Vec<f32>,
     scratch: Option<(Deviceptr, usize)>,
+    /// The span-row copy at the language model's row width, bound only where a splice copies
+    /// the tower's rows into an embedding slot ([`Self::bind_span_rows`]).
+    span_rows: Option<Kernel>,
 }
 
 // SAFETY: the kernel handles and device pointers are driver handles. Every launch and copy goes
@@ -459,6 +462,7 @@ impl InklingTower {
             geometry: *config,
             _modules: modules,
             kernels,
+            span_rows: None,
             arena,
             arena_bytes: at,
             patch: pointer(patch),
@@ -723,6 +727,46 @@ impl InklingTower {
             0,
         )?;
         Ok(tokens)
+    }
+
+    /// Binds the span-row copy from `cubin`, whose `opt_vision_span_rows` is compiled at this
+    /// tower's `out_hidden` (the axial image's instance, kernels/instances.toml). A caller that
+    /// writes the tower's rows into its own buffer, as the crate's arm does, never binds it.
+    ///
+    /// # Errors
+    /// The symbol is missing, or the driver's failure.
+    pub fn bind_span_rows(&mut self, cuda: &Cuda, cubin: &[u8]) -> Result<(), String> {
+        // The geometry's check already holds the rows to whole 16-byte words, which the copy moves.
+        let (module, kernel) = cuda.load_named(cubin, "opt_vision_span_rows")?;
+        self._modules.push(module);
+        self.span_rows = Some(kernel);
+        Ok(())
+    }
+
+    /// Copies `count` of a chunk's span rows into `slot`: `table` pairs (chunk offset, source
+    /// row), each row `out_hidden` bf16 values.
+    ///
+    /// # Errors
+    /// The copy was never bound ([`Self::bind_span_rows`]), or the driver's failure.
+    pub fn copy_rows(
+        &self,
+        cuda: &Cuda,
+        table: Deviceptr,
+        slot: Deviceptr,
+        count: usize,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let span_rows = self.span_rows.ok_or(
+            "the Inkling tower's span-row copy was never bound, so it has no rows to splice",
+        )?;
+        cuda.launch(
+            span_rows,
+            (count as u32, 1, 1),
+            (256, 1, 1),
+            &[table.0, slot.0],
+        )
     }
 
     /// Frees the weights and the scratch. The modules unload when the tower itself drops.
