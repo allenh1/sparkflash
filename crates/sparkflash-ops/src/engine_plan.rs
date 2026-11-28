@@ -1510,6 +1510,8 @@ fn geometry_for(
                     tp,
                     moe.intermediate,
                     architecture.quantization.expert_format,
+                    sparkflash_model::layout::expert_tile(architecture)
+                        .map_err(|error| PlanError::Invalid(error.to_string()))?,
                 )?;
                 geometry.experts = moe.routed_experts;
                 geometry.top_k = moe.active_experts;
@@ -1676,12 +1678,22 @@ fn grouped_policy(quantization: &Quantization) -> (usize, Option<GroupedFp8Body>
 /// arms), so the plan splits the expert into whole tiles: five 128-wide tiles over four ranks
 /// are 2/1/1/1 columns, the widths the Qwen host's `rank_config` uploads. Splitting an FP8
 /// width to 16 columns and rounding up would claim 160 columns for every rank, which is not a
-/// run of whole tiles and does not match the weights the rank holds. Every other format keeps
-/// the even split rounded to 16 columns.
-fn split_expert(tp: &TpPlan, total: usize, format: WeightFormat) -> Result<usize, PlanError> {
-    match format {
-        WeightFormat::Fp8Tile { block_n, .. } if block_n > 1 => {
+/// run of whole tiles and does not match the weights the rank holds. An expert whose layout
+/// states a split `tile` (an FP4 expert's MMA tile, doc 09 M5) launches on its share rounded up
+/// to that tile past one rank, the width the tensor plan gives the rank's weights. Every other
+/// format keeps the even split rounded to 16 columns.
+fn split_expert(
+    tp: &TpPlan,
+    total: usize,
+    format: WeightFormat,
+    tile: Option<usize>,
+) -> Result<usize, PlanError> {
+    match (format, tile) {
+        (WeightFormat::Fp8Tile { block_n, .. }, _) if block_n > 1 => {
             Ok(tp.split_tiles(total, block_n, TpAxis::Intermediate)?.padded)
+        }
+        (_, Some(tile)) if tp.world() > 1 => {
+            Ok(tp.split(total, TpAxis::Intermediate, tile)?.padded)
         }
         _ => Ok(tp.split(total, TpAxis::Intermediate, 16)?.padded),
     }

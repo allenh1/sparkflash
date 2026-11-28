@@ -781,6 +781,52 @@ fn the_qwen_fp8_expert_plan_splits_whole_128_tiles() {
     assert_eq!(moe.geometry.intermediate, 640, "TP1 holds the whole expert");
 }
 
+/// Doc 09 M5: a Qwen NVFP4 expert's share past one rank is the layout's split tile, not a Rust
+/// constant: `tile = 64` on the `expert` tensors rounds 640 columns over four ranks to 160 real
+/// and 32 zero each, the crate's `Shard::expert_width`. The launch width and the rank's stored
+/// width are that one fact; two ranks need no fill and one rank holds the whole expert.
+#[test]
+fn the_qwen_nvfp4_expert_share_rounds_to_the_layout_tile() {
+    let document = document("Qwen NVFP4");
+    let architecture = Architecture::from_json(QWEN_NVFP4).expect("Qwen NVFP4");
+    assert_eq!(
+        sparkflash_model::layout::expert_tile(&architecture).expect("layouts"),
+        Some(64),
+        "the layout states the tile"
+    );
+    for (world, width) in [(1, 640), (2, 320), (4, 192)] {
+        for rank in 0..world {
+            let plan = plan_for_rank(&document, world, rank);
+            let moe = plan
+                .requirements()
+                .find(|requirement| requirement.part == Part::Moe)
+                .expect("a Qwen NVFP4 MoE requirement");
+            assert_eq!(moe.geometry.intermediate, width, "TP{world}/{rank} launch");
+            let tensors = ArchitectureTensorPlan::served(plan.architecture(), plan.tp())
+                .expect("the tensor plan");
+            let prefix = "model.language_model.layers.0.mlp.experts.0";
+            let gate = tensors
+                .rank_spec(&format!("{prefix}.gate_proj.weight"))
+                .expect("the gate weight");
+            let down = tensors
+                .rank_spec(&format!("{prefix}.down_proj.weight"))
+                .expect("the down weight");
+            assert_eq!(gate.shape, vec![width, 2560], "TP{world}/{rank} gate rows");
+            assert_eq!(
+                down.shape,
+                vec![2560, width],
+                "TP{world}/{rank} down columns"
+            );
+        }
+    }
+    // The FP8 release's experts split on their 128-wide scale tiles and state no pad.
+    let fp8 = Architecture::from_json(QWEN_FP8).expect("Qwen FP8");
+    assert_eq!(
+        sparkflash_model::layout::expert_tile(&fp8).expect("layouts"),
+        None
+    );
+}
+
 #[test]
 fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
     let qwen = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 0).expect("Qwen");

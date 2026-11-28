@@ -902,7 +902,9 @@ repeat = "layers"
 when = { ffn = "moe" }
 
 # Routed experts: the NVFP4 release stores an E2M1 weight with a per-16 block scale and two
-# per-tensor f32 scales; dtype = expert is the checkpoint's expert format (tensor.rs).
+# per-tensor f32 scales; dtype = expert is the checkpoint's expert format (tensor.rs). Past one
+# rank each share rounds up to the FP4 expert body's 64-column MMA tile, zero filled (tile = 64,
+# doc 09 M5): 640 columns over four ranks are 160 real and 32 zero each.
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight"
 slot = "layers.{layer}.ffn.experts.{expert}.w1.weight"
@@ -911,6 +913,7 @@ role = "experts"
 dtype = "expert"
 shape = ["moe_intermediate", "hidden"]
 split = "expert_rows"
+tile = 64
 repeat = "experts"
 when = { ffn = "moe" }
 
@@ -922,6 +925,7 @@ role = "experts"
 dtype = "expert"
 shape = ["moe_intermediate", "hidden"]
 split = "expert_rows"
+tile = 64
 repeat = "experts"
 when = { ffn = "moe" }
 
@@ -933,6 +937,7 @@ role = "experts"
 dtype = "expert"
 shape = ["hidden", "moe_intermediate"]
 split = "expert_columns"
+tile = 64
 repeat = "experts"
 when = { ffn = "moe" }
 

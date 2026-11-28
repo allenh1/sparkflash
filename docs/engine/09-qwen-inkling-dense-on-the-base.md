@@ -349,6 +349,20 @@ quantizer and the layout's stated facts.
   the sum. Both are refused on a BF16 stream, where only the device walk runs.
   `moe.router_weights = logits` (the top-k weights cast to the logits' type) is N3's and stays
   refused.
+* **Status (2026-11-28, M5's split facts).** The FP8 uneven-tile rule was already the layouts'
+  fact (`qwen38-fp8` states `tile_rows`/`tiles` with `tile = 128`; GLM's `expert` dtype takes the
+  quantizer's block). The NVFP4 pad was a Rust literal (`next_multiple_of(64)` in the tensor
+  plan) and the engine plan launched the even 160-column share at TP 4, which is not the 192
+  columns the rank holds. The `expert` tensors' split now takes a `tile` (`qwen38.toml` states
+  `tile = 64`, the FP4 expert body's MMA tile): past one rank the share rounds up to it, zero
+  filled, in both the tensor plan's rank shape and the MoE launch width
+  (`layout::expert_tile`), so 640 columns are 192 a rank at TP 4, 320 at TP 2 and 640 at TP 1,
+  the crate's `Shard::expert_width`. Decisions: an FP4 expert split over ranks whose layout
+  states no tile is refused by name; a tile on an FP8 or BF16 expert is refused (they split on
+  their own blocks); expert tensors that state different tiles are refused. The rank run of a
+  padded share is still reported as none (W's loader decides how the fill is written). No other
+  layout states the tile, so DeepSeek, GLM and Inkling plan as before. The BF16-wire sum (D128)
+  is device work and moves with M3.
 
 ### D. Drafting
 
@@ -406,6 +420,21 @@ world 4 only.
   w13 interleave), none of which is in `models/layouts/inkling2.toml` today: they are parsed in Rust
   (`sparkflash-model/src/architecture.rs`, the crate's `config.rs`). The per-range format list
   (`nvfp4@0..=39`, `mxfp8-row@40..=47`) and the expert split become layout statements.
+* **Status (2026-11-28, V's values).** The layout already applied the block residual's query
+  counts and normalisation, the relative attention's bias, sink, gate, width, extent and clips,
+  the conv kernel and the softcaps. It now also applies the value norm
+  (`use_value_norm_no_gamma`), the log scaling (`log_scaling_n_floor` with
+  `log_scaling_alpha`, refused as a slope without a floor), the head's softcap
+  (`final_logit_softcapping`) and the unpadded cut (refused outside the vocabulary), and carries
+  as wiring: the conv kinds (sliding keys and values static, full ones dynamic, the branch
+  outputs static), the router (`sigmoid`, a learned selection-only bias, the selected scores'
+  shares under `route_scale`), w13's interleaved gate/up rows, the softcapped SiLU's sigmoid
+  over the uncapped gate, the embedding's RMSNorm and log scaling on full layers only. Each is
+  cited to the crate's reference lines, the only published reference for this producer. The
+  released parse moved by the ten carried facts alone. Left for V: the per-range format list
+  and the intermediate expert split (D131) as layout statements; the layout still splits the
+  stacked experts on the expert axis, which is the crate's default plan that the layout
+  equality test compares against.
 * **R. Block-attention residual.** A residual axis on the stated steps {manifold, low rank, block
   attention}; the seam's entry is the softmax mix over the summaries and the partial, its leave the
   sum, the whole-width conv and the add or the reset-and-push at a block start. The per-row summary

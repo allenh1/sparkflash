@@ -160,7 +160,8 @@ pub struct TensorDecl {
     pub shape: Vec<String>,
     /// The rank split: whole, rows, columns, kv_rows, vector, conv, expert_rows or expert_columns.
     pub split: String,
-    /// The tile width a `tiles` split cuts on.
+    /// The tile width a `tiles` split cuts on, or the width an expert split's rank share
+    /// rounds up to past one rank.
     pub tile: Option<usize>,
     /// How many instances the template describes.
     pub repeat: Repeat,
@@ -253,7 +254,8 @@ pub struct LayoutTensor {
     pub stack: StackKind,
     /// The block index, when the tensor belongs to one block.
     pub block: Option<usize>,
-    /// The tile width a `tiles` split cuts on.
+    /// The tile width a `tiles` split cuts on, or the width an expert split's rank share
+    /// rounds up to past one rank.
     pub tile: Option<usize>,
     /// Why the tensor is stored but never loaded, when it is.
     pub unloaded: Option<String>,
@@ -682,12 +684,24 @@ impl Layout {
                     ),
                 ));
             }
-            if !matches!(split, TensorSplit::Tiles | TensorSplit::TileRows) && tensor.tile.is_some()
+            // On an expert split the tile is the width a rank's share rounds up to past one rank,
+            // zero filled: the FP4 expert body's MMA tile (doc 09 M5).
+            let expert_split =
+                matches!(split, TensorSplit::ExpertRows | TensorSplit::ExpertColumns);
+            if expert_split && tensor.tile == Some(0) {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!("tensor {:?}: an expert split's tile is zero", tensor.name),
+                ));
+            }
+            if !matches!(split, TensorSplit::Tiles | TensorSplit::TileRows)
+                && !expert_split
+                && tensor.tile.is_some()
             {
                 return Err(LayoutError::invalid(
                     origin,
                     format!(
-                        "tensor {:?}: tile is only meaningful on a tile split",
+                        "tensor {:?}: tile is only meaningful on a tile or expert split",
                         tensor.name
                     ),
                 ));
@@ -1361,6 +1375,58 @@ impl Layout {
                     let inkling = Self::inkling_mut(architecture, &self.id, name)?;
                     inkling.rel_l2_clip = Self::fact_float(value, &self.id, name)?;
                 }
+                "language.relative_attention.value_norm" => {
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.value_norm = Self::fact_bool(value, &self.id, name)?;
+                }
+                // The floor and the slope are one rule: the floor's arm reads both, and a slope
+                // stated without its floor is refused rather than dropped.
+                "language.relative_attention.log_scaling_n_floor" => {
+                    let n_floor = Self::fact_usize(value, &self.id, name)?;
+                    let alpha_name = "language.relative_attention.log_scaling_alpha";
+                    let alpha = facts
+                        .get(alpha_name)
+                        .map(|alpha| Self::fact_float(alpha, &self.id, alpha_name))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.log_scaling =
+                        (n_floor > 0).then_some(crate::architecture::LogScaling { n_floor, alpha });
+                    if n_floor == 0 && alpha != 0.0 {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!(
+                                "{alpha_name} is {alpha} but the log scaling has no floor; \
+                                 the slope scales nothing without one"
+                            ),
+                        ));
+                    }
+                }
+                "language.relative_attention.log_scaling_alpha" => {
+                    if !facts.contains_key("language.relative_attention.log_scaling_n_floor") {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!("{name} is stated without log_scaling_n_floor"),
+                        ));
+                    }
+                }
+                "language.lm_head.softcap" => {
+                    let cap = Self::fact_float(value, &self.id, name)?;
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.final_logit_softcap = (cap > 0.0).then_some(cap);
+                }
+                "language.lm_head.unpadded_vocab" => {
+                    let unpadded = Self::fact_usize(value, &self.id, name)?;
+                    let vocab = architecture.vocab_size;
+                    if unpadded == 0 || unpadded > vocab {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!("{name} is {unpadded}, outside the {vocab}-row vocabulary"),
+                        ));
+                    }
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.unpadded_vocab_size = unpadded;
+                }
                 "language.short_conv.kernel" => {
                     let inkling = Self::inkling_mut(architecture, &self.id, name)?;
                     inkling.short_conv = Self::fact_usize(value, &self.id, name)?;
@@ -1418,6 +1484,36 @@ impl Layout {
     /// # Errors
     /// [LayoutError::Refused] for an unknown fact in a shape, an arithmetic overflow, or a
     /// selector that names a part kind this tree does not have.
+    /// The tile the `expert` tensors' split rounds a rank's share up to, as [expert_tile].
+    ///
+    /// # Errors
+    /// Expert tensors that state different tiles, or a tile on some and not others.
+    pub fn expert_tile(&self) -> Result<Option<usize>, LayoutError> {
+        let mut tiles = self
+            .tensors
+            .iter()
+            .filter(|tensor| {
+                tensor.dtype == "expert"
+                    && matches!(tensor.split.as_str(), "expert_rows" | "expert_columns")
+            })
+            .map(|tensor| (tensor.name.as_str(), tensor.tile));
+        let Some((first, tile)) = tiles.next() else {
+            return Ok(None);
+        };
+        for (name, other) in tiles {
+            if other != tile {
+                return Err(LayoutError::invalid(
+                    &self.origin,
+                    format!(
+                        "expert tensors {first:?} and {name:?} state different split tiles \
+                         ({tile:?} and {other:?}); one routed-expert body splits them all"
+                    ),
+                ));
+            }
+        }
+        Ok(tile)
+    }
+
     pub fn tensors(&self, architecture: &Architecture) -> Result<Vec<LayoutTensor>, LayoutError> {
         let mut tensors = Vec::new();
         for declaration in &self.tensors {
@@ -2970,6 +3066,20 @@ impl LayoutSet {
 pub fn matching(architecture: &Architecture) -> Result<Option<Layout>, LayoutError> {
     let set = LayoutSet::load()?;
     Ok(set.select(architecture)?.cloned())
+}
+
+/// The tile a described checkpoint's routed-expert share rounds up to past one rank, when its
+/// layout states one on the `expert` tensors' split (doc 09 M5); `None` when no layout describes
+/// it or the layout states none.
+///
+/// # Errors
+/// As [matching], and a layout whose expert tensors state different tiles, or a tile on some and
+/// not others.
+pub fn expert_tile(architecture: &Architecture) -> Result<Option<usize>, LayoutError> {
+    let Some(layout) = matching(architecture)? else {
+        return Ok(None);
+    };
+    layout.expert_tile()
 }
 
 /// Every tensor a described checkpoint stores, as its layout plans them for `architecture`;

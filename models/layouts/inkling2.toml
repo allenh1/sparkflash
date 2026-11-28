@@ -236,13 +236,45 @@ value = { key = "text_config.qk_l2_clip_threshold" }
 [[stacks.language.parts.facts]]
 name = "rel_l2_clip"
 value = { key = "text_config.rel_l2_clip_threshold" }
+# The arm crate's src/forward.rs:610-660 and src/reference.rs attention: the values pass an
+# unweighted RMSNorm (use_value_norm_no_gamma); full layers scale the queries and relative states
+# by tau = 1 + alpha * ln(max(1, (position + 1) / n_floor)), sliding layers by one.
+[[stacks.language.parts.facts]]
+name = "value_norm"
+value = { key = "text_config.use_value_norm_no_gamma" }
+[[stacks.language.parts.facts]]
+name = "log_scaling_n_floor"
+value = { key = "text_config.log_scaling_n_floor", default = 0 }
+[[stacks.language.parts.facts]]
+name = "log_scaling_alpha"
+value = { key = "text_config.log_scaling_alpha", default = 0.0 }
+[[stacks.language.parts.facts]]
+name = "log_scaling_layers"
+value = "full"
 
+# src/forward.rs:596-603 and 520-552: four depthwise causal convolutions a layer. A sliding
+# layer's keys and values take static taps; a full layer's take the static taps plus taps
+# projected from the layer's key/value input (weight_proj); the attention and MLP outputs take
+# static taps. The histories start at zero.
 [[stacks.language.parts]]
 part = "short_conv"
 [[stacks.language.parts.facts]]
 name = "kernel"
 value = { key = "text_config.sconv_kernel_size" }
+[[stacks.language.parts.facts]]
+name = "sliding_kv"
+value = "static"
+[[stacks.language.parts.facts]]
+name = "full_kv"
+value = "dynamic"
+[[stacks.language.parts.facts]]
+name = "branch_outputs"
+value = "static"
 
+# src/reference.rs router_topk: a sigmoid a expert; the learned gate.bias (use_gate_bias) is
+# added for the selection only; the selected scores are divided by their sum (+1e-20) and
+# multiplied by route_scale. src/reference.rs softcapped_swiglu: w13 stores the gate and up rows
+# interleaved (row 2c gate, 2c + 1 up; the released loader's Interleave(dim=1)).
 [[stacks.language.parts]]
 part = "moe"
 [[stacks.language.parts.facts]]
@@ -251,6 +283,18 @@ value = { key = "text_config.n_routed_experts" }
 [[stacks.language.parts.facts]]
 name = "active"
 value = { key = "text_config.num_experts_per_tok" }
+[[stacks.language.parts.facts]]
+name = "router"
+value = "sigmoid"
+[[stacks.language.parts.facts]]
+name = "selection_bias"
+value = "learned"
+[[stacks.language.parts.facts]]
+name = "router_weights"
+value = "selected_share"
+[[stacks.language.parts.facts]]
+name = "gate_up"
+value = "interleaved"
 
 [[stacks.language.parts]]
 part = "softcapped_activation"
@@ -260,6 +304,30 @@ value = { key = "text_config.mlp_gate_softcap" }
 [[stacks.language.parts.facts]]
 name = "up_softcap"
 value = { key = "text_config.mlp_up_softcap" }
+# The SiLU's sigmoid reads the uncapped gate: out = cap_g(gate) * sigmoid(gate) * cap_u(up),
+# cap(x) = c * tanh(x / c) (src/reference.rs softcapped_swiglu).
+[[stacks.language.parts.facts]]
+name = "sigmoid_input"
+value = "uncapped_gate"
+
+# src/forward.rs:347-349: the embedding row passes an RMSNorm with the stored
+# model.llm.embed_norm.weight gain before the first layer.
+[[stacks.language.parts]]
+part = "embedding"
+[[stacks.language.parts.facts]]
+name = "norm"
+value = "rms"
+
+# src/forward.rs:416-428 and src/reference.rs logit_softcap: the head's logits are capped by
+# c * tanh(x / c) (final_logit_softcapping) and cut to the first unpadded_vocab_size ids.
+[[stacks.language.parts]]
+part = "lm_head"
+[[stacks.language.parts.facts]]
+name = "softcap"
+value = { key = "text_config.final_logit_softcapping" }
+[[stacks.language.parts.facts]]
+name = "unpadded_vocab"
+value = { key = "text_config.unpadded_vocab_size" }
 
 # src/tensor.rs:204-227: embedding, norms and untied head; the vocabulary axis is a rows split.
 

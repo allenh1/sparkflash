@@ -5019,6 +5019,62 @@ mod tests {
         ),
     ];
 
+    /// Doc 09 Inkling V: the layout states the value norm, the log scaling, the head's softcap
+    /// and unpadded cut (applied to the typed stack), and the conv kinds, router rule, w13
+    /// interleave, softcapped SiLU input and embedding norm (carried as wiring).
+    #[test]
+    fn the_inkling_layout_states_its_values_and_wiring() {
+        let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        let architecture = Architecture::from_json(text).expect("the released Inkling config");
+        let inkling = architecture.inkling.as_ref().expect("an Inkling stack");
+        assert!(inkling.value_norm);
+        assert_eq!(
+            inkling.log_scaling,
+            Some(LogScaling {
+                n_floor: 128_000,
+                alpha: 0.1
+            })
+        );
+        assert_eq!(inkling.final_logit_softcap, Some(30.0));
+        assert_eq!(inkling.unpadded_vocab_size, 200_058);
+        for (fact, value) in [
+            ("language.short_conv.sliding_kv", "static"),
+            ("language.short_conv.full_kv", "dynamic"),
+            ("language.short_conv.branch_outputs", "static"),
+            ("language.moe.router", "sigmoid"),
+            ("language.moe.selection_bias", "learned"),
+            ("language.moe.router_weights", "selected_share"),
+            ("language.moe.gate_up", "interleaved"),
+            (
+                "language.softcapped_activation.sigmoid_input",
+                "uncapped_gate",
+            ),
+            ("language.embedding.norm", "rms"),
+            ("language.relative_attention.log_scaling_layers", "full"),
+        ] {
+            assert_eq!(
+                architecture.layout_facts.get(fact).map(ToString::to_string),
+                Some(value.to_owned()),
+                "{fact}"
+            );
+        }
+        // The applied facts are not carried twice.
+        assert!(
+            !architecture
+                .layout_facts
+                .contains_key("language.lm_head.softcap")
+        );
+        // A slope with no floor scales nothing, so it is refused rather than dropped.
+        let mut document: Value = serde_json::from_str(text).expect("JSON");
+        document["text_config"]["log_scaling_n_floor"] = serde_json::json!(0);
+        let refusal = Architecture::from_json(&document.to_string())
+            .expect_err("a log slope without a floor");
+        assert!(
+            format!("{refusal}").contains("log_scaling_alpha"),
+            "{refusal}"
+        );
+    }
+
     /// FNV-1a over `bytes`: a digest that does not move with the toolchain.
     fn fnv1a(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -5061,16 +5117,23 @@ mod tests {
             0xb288_89c1_f3b4_1a15,
             // Inkling's layout learns the tower's rotary-plus-grid position, LayerNorm and
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
-            // and convolution shape facts.
-            0x0230_7327_38d2_ec24,
+            // and convolution shape facts. It moved (2026-11-28, doc 09 Inkling V) from
+            // 0x0230_7327_38d2_ec24 by ten carried wiring facts (the conv kinds, the router rule,
+            // the w13 interleave, the SiLU's input, the embedding norm, the log-scaled layers)
+            // and nothing else: the applied value norm, log scaling, softcap and unpadded cut
+            // equal the typed parse's.
+            0x961a_0d95_c10f_9be7,
             // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
             // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
             // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
             // {:#?} text hashes to its earlier pin (0xe125_71f7_d485_a808,
             // 0x810f_439c_45e8_588c, 0x02a0_d25e_6728_6f26).
-            0x5826_58fc_ba2a_5c62,
-            0xe4ed_e1f8_79b0_3956,
-            0x28d7_0fb8_9996_ff0c,
+            // They moved again (2026-11-28, fffe8510, doc 09 Q1) by the one carried fact
+            // `gqa_attention.qk_norm = rms` and nothing else (from 0x5826_58fc_ba2a_5c62,
+            // 0xe4ed_e1f8_79b0_3956, 0x28d7_0fb8_9996_ff0c).
+            0x40e3_f930_9220_43c5,
+            0x4621_cd7b_1133_ed53,
+            0x38f5_f9b3_a06b_dbe1,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
