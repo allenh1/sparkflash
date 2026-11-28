@@ -17940,7 +17940,13 @@ fn run_forward_loop(
         .speculation
         .enabled
         .unwrap_or(false);
-    let lanes_planned = dspark && planned_lanes(crate::device_link::serving())? > 0;
+    // A served epoch (a link or a walk installed) runs whether or not it drafts: with
+    // `speculation.enabled = false` it opens no drafter and every decode step is plain. Before,
+    // drafting off left a serve on the teacher-forced loop, which gathered an embedding for each
+    // of the 1M placeholder positions and never bound.
+    let serving = crate::device_link::serving();
+    let epoch = dspark || serving;
+    let lanes_planned = epoch && planned_lanes(serving)? > 0;
     let gathered_positions = if lanes_planned {
         prompt_len.clamp(1, full_positions)
     } else {
@@ -18540,7 +18546,7 @@ fn run_forward_loop(
     // the run ends inside spec::run_spec.
     let mut rows_state = match (
         rows_n,
-        dspark,
+        epoch,
         layer_device.as_ref(),
         request.kernel_cubin_dir,
     ) {
@@ -18599,7 +18605,7 @@ fn run_forward_loop(
     // The runtime Engram gather of a generated position (its entry is a function of tokens the
     // fixture does not hold): concurrent reads of the paged tables.
     let engram_reader = match engram_read_source {
-        Some(source) if generate || dspark => {
+        Some(source) if generate || epoch => {
             let tokenizer = match (request.engram_tokenizer, request.checkpoint_dir) {
                 (Some(path), _) => path.to_path_buf(),
                 (None, Some(dir)) => dir.join("tokenizer.json"),
@@ -18646,7 +18652,7 @@ fn run_forward_loop(
         )
     };
     setup_trace("setup done");
-    if dspark {
+    if epoch {
         let (Some(device), Some(rows), Some(dir)) = (
             layer_device.as_mut(),
             rows_state.as_mut(),
@@ -18662,14 +18668,15 @@ fn run_forward_loop(
         // every decode step is plain, and a profile that asks for a draft depth is refused.
         let chunk = prefill_chunk();
         let stated_k = sparkflash_model::active_profile().speculation.dspark_k;
-        let stated_drafter = crate::plan::stated_stack()
+        let stated_drafter = dspark
+            && crate::plan::stated_stack()
             && stated_k != Some(0)
             && (sparkflash_model::active_profile()
                 .speculation
                 .drafter
                 .is_some()
                 || (crate::plan::has_stated_mtp() && arena.slice("mtp.0.enorm.weight").is_some()));
-        let dspark_drafter = crate::plan::dspark_block_size() > 0;
+        let dspark_drafter = dspark && crate::plan::dspark_block_size() > 0;
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)
             .map(|layer| seam_wq_b.as_ref().and_then(|seam| seam.staged_for(layer)))
             .collect();
@@ -18706,6 +18713,12 @@ fn run_forward_loop(
         let k = match (drafter.is_some(), stated_k) {
             (true, _) => crate::plan::draft_depth(stated_k)?,
             (false, None | Some(0)) => 0,
+            (false, Some(asked)) if !dspark => {
+                return Err(format!(
+                    "SPARKFLASH_DSPARK_K={asked}: drafting is off (speculation.enabled = false); \
+                     leave the depth unset or turn drafting on"
+                ));
+            }
             (false, Some(asked)) => {
                 return Err(format!(
                     "SPARKFLASH_DSPARK_K={asked}: this release declares no drafter"
