@@ -1688,8 +1688,18 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
             streams > 0,
             "{name}: the Gated DeltaNet's output gate"
         );
+        // Qwen3.8's grouped-query layers run the QSA indexer over pools of four with the tail
+        // (doc 09 Q3); Qwen3.6 attends every position, and the BF16 checkpoint states no pool.
+        let pooled = name != "Qwen BF16" && streams > 0;
+        assert_eq!(wiring.index_mean_pool, pooled, "{name}: the mean pool");
+        if pooled {
+            assert_eq!((wiring.index_pool, wiring.index_tail), (4, true), "{name}");
+            assert_eq!(config.index_source_layers, config.gqa_layers, "{name}");
+            assert_eq!(config.index_topk / wiring.index_pool, 512, "{name}: the block budget");
+        }
     }
     let glm = described::from_config(GLM).expect("GLM opens");
+    assert!(!glm.stated().index_mean_pool, "GLM's pool is the compressed one");
     assert!(
         !glm.stated().unbiased_router,
         "GLM routes with its noaux bias"

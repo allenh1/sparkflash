@@ -61,16 +61,51 @@ pub fn attend(
     (keys, values): (&[f32], &[f32]),
     (heads, kv_heads, head_dim): (usize, usize, usize),
 ) -> Vec<f32> {
+    let positions = keys.len().checked_div(kv_heads * head_dim).unwrap_or(0);
+    attend_positions(
+        queries,
+        (keys, values),
+        (heads, kv_heads, head_dim),
+        0..positions,
+    )
+}
+
+/// [attend] over the cached positions in `selected` alone, in its order (a sparse indexer's
+/// pick); the arithmetic is [attend]'s.
+///
+/// # Panics
+///
+/// When a selected position is past the cache.
+#[must_use]
+pub fn attend_selected(
+    queries: &[f32],
+    (keys, values): (&[f32], &[f32]),
+    (heads, kv_heads, head_dim): (usize, usize, usize),
+    selected: &[usize],
+) -> Vec<f32> {
+    attend_positions(
+        queries,
+        (keys, values),
+        (heads, kv_heads, head_dim),
+        selected.iter().copied(),
+    )
+}
+
+fn attend_positions(
+    queries: &[f32],
+    (keys, values): (&[f32], &[f32]),
+    (heads, kv_heads, head_dim): (usize, usize, usize),
+    positions: impl Iterator<Item = usize> + Clone,
+) -> Vec<f32> {
     let kv_width = kv_heads * head_dim;
-    let positions = keys.len().checked_div(kv_width).unwrap_or(0);
     let groups = heads / kv_heads.max(1);
     let scale = (head_dim as f32).sqrt().recip();
     let mut out = vec![0.0f32; heads * head_dim];
     for head in 0..heads {
         let kv_head = head / groups;
         let query = &queries[head * head_dim..(head + 1) * head_dim];
-        let mut scores = Vec::with_capacity(positions);
-        for position in 0..positions {
+        let mut scores = Vec::new();
+        for position in positions.clone() {
             let key = &keys[position * kv_width + kv_head * head_dim
                 ..position * kv_width + (kv_head + 1) * head_dim];
             scores.push(
@@ -84,7 +119,7 @@ pub fn attend(
         }
         softmax(&mut scores);
         let target = &mut out[head * head_dim..(head + 1) * head_dim];
-        for (position, probability) in scores.iter().enumerate() {
+        for (position, probability) in positions.clone().zip(&scores) {
             let value = &values[position * kv_width + kv_head * head_dim
                 ..position * kv_width + (kv_head + 1) * head_dim];
             for (slot, value) in target.iter_mut().zip(value) {

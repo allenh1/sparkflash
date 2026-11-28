@@ -38,6 +38,10 @@ use crate::weights::WeightSource;
 pub struct GroupedCache {
     keys: Vec<f32>,
     values: Vec<f32>,
+    /// A mean-pooled indexer's raw keys, BF16, `[positions][index_head_dim]`.
+    index_keys: Vec<f32>,
+    /// Its complete pools, normed and turned at their block starts, `[blocks][index_head_dim]`.
+    index_pools: Vec<f32>,
 }
 
 impl GroupedCache {
@@ -183,6 +187,8 @@ pub(crate) fn grouped_attention_forward(
         }
     }
     let theta = geometry.theta.max(1.0) as f32;
+    let indexer = MeanPoolIndexer::open(config, layer, prefix, x, start_pos, cache, source, limit)?;
+    let mut selected = Vec::new();
     let mut attended = vec![0.0f32; rows * query_width];
     for row in 0..rows {
         let position = start_pos + row;
@@ -212,11 +218,22 @@ pub(crate) fn grouped_attention_forward(
                 .iter()
                 .map(|value| quant::bf16_round(*value)),
         );
-        let heads_out = sparkflash_weights::gqa::attend(
-            query,
-            (&cache.keys, &cache.values),
-            (heads, kv_heads, head_dim),
-        );
+        let heads_out = match indexer.as_ref() {
+            Some(indexer) => {
+                indexer.select(row, position, cache, &mut selected);
+                sparkflash_weights::gqa::attend_selected(
+                    query,
+                    (&cache.keys, &cache.values),
+                    (heads, kv_heads, head_dim),
+                    &selected,
+                )
+            }
+            None => sparkflash_weights::gqa::attend(
+                query,
+                (&cache.keys, &cache.values),
+                (heads, kv_heads, head_dim),
+            ),
+        };
         attended[row * query_width..(row + 1) * query_width].copy_from_slice(&heads_out);
     }
     if let Some(gates) = gates {
@@ -230,6 +247,209 @@ pub(crate) fn grouped_attention_forward(
     out.clear();
     out.extend(projected.iter().map(|value| quant::bf16_round(*value)));
     Ok(())
+}
+
+/// A grouped-query layer's mean-pooled indexer over one chunk (doc 09 Q3, Qwen's QSA): the
+/// projected index queries, normed and turned at their positions, and the raw keys, which it
+/// pools into the cache as each block completes.
+struct MeanPoolIndexer {
+    heads: usize,
+    width: usize,
+    pool: usize,
+    budget: usize,
+    tail: bool,
+    rotary: usize,
+    theta: f32,
+    eps: f32,
+    zero_centred: bool,
+    /// The chunk's index queries then raw key, `[rows][(heads + 1) * width]`.
+    projected: Vec<f32>,
+    query_gains: Vec<f32>,
+    key_gains: Vec<f32>,
+}
+
+impl MeanPoolIndexer {
+    /// The layer's indexer over `x`, or `None` for a layer that runs none.
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        config: &ModelConfig,
+        layer: usize,
+        prefix: &str,
+        x: &[f32],
+        start_pos: usize,
+        cache: &GroupedCache,
+        source: &dyn WeightSource,
+        limit: usize,
+    ) -> Result<Option<Self>, EngineError> {
+        if !config.index_source_layers.contains(&layer) {
+            return Ok(None);
+        }
+        let what = format!("layer {layer} grouped-query indexer");
+        let wiring = config.stated();
+        if !wiring.index_mean_pool {
+            return Err(shape(
+                &what,
+                "the layer runs an indexer and the layout states no pool arithmetic (sparse_indexer.pool)"
+                    .to_owned(),
+            ));
+        }
+        let geometry = config
+            .gqa
+            .as_ref()
+            .ok_or_else(|| shape(&what, "the stack states no gqa_attn_config".to_owned()))?;
+        let (heads, width, pool) = (
+            config.index_n_heads,
+            config.index_head_dim,
+            wiring.index_pool,
+        );
+        let budget = config.index_topk.checked_div(pool).unwrap_or(0);
+        if heads == 0 || width == 0 || budget == 0 || !width.is_multiple_of(2) {
+            return Err(shape(
+                &what,
+                format!(
+                    "{heads} index heads of {width} floats keep {} keys in pools of {pool}",
+                    config.index_topk
+                ),
+            ));
+        }
+        if cache.index_keys.len() != start_pos * width
+            || cache.index_pools.len() != (start_pos / pool) * width
+        {
+            return Err(shape(
+                &what,
+                format!(
+                    "the index cache holds {} keys and {} pools and the chunk starts at {start_pos}",
+                    cache.index_keys.len() / width,
+                    cache.index_pools.len() / width
+                ),
+            ));
+        }
+        let names = crate::tensor::GQA_TENSORS;
+        let dim = config.dim;
+        let outputs = (heads + 1) * width;
+        let view = WeightView::read_optional_scale(
+            source,
+            &format!("{prefix}.{}", names.index_qk),
+            outputs,
+            dim,
+            config.dense_grid().unwrap_or(ScaleGrid::Block32),
+            limit,
+        )?;
+        let rows = x.len() / dim;
+        let mut projected = vec![0.0f32; rows * outputs];
+        view.matmul(&mut projected, x, outputs, dim, rows)?;
+        let gains = |name: &str| -> Result<Vec<f32>, EngineError> {
+            let gains = crate::linalg::decode_by_name(source, &format!("{prefix}.{name}"), limit)?;
+            if gains.len() != width {
+                return Err(shape(
+                    &what,
+                    format!("{name} holds {} gains for a {width}-wide head", gains.len()),
+                ));
+            }
+            Ok(gains)
+        };
+        Ok(Some(Self {
+            heads,
+            width,
+            pool,
+            budget,
+            tail: wiring.index_tail,
+            rotary: geometry.rotary.min(width),
+            theta: geometry.theta.max(1.0) as f32,
+            eps: config.norm_eps as f32,
+            zero_centred: geometry.zero_centred,
+            query_gains: gains(names.index_q_norm)?,
+            key_gains: gains(names.index_k_norm)?,
+            projected,
+        }))
+    }
+
+    /// The norm the stack's q/k heads take, over `width`-wide heads.
+    fn norm(&self, values: &mut Vec<f32>, gains: &[f32]) {
+        if self.zero_centred {
+            let wide: Vec<f32> = gains.iter().copied().cycle().take(values.len()).collect();
+            *values = sparkflash_weights::lowrank_hyper::grouped_norm(
+                values, &wide, self.width, self.eps,
+            );
+        } else {
+            crate::linalg::rms_norm(values, gains, self.width, self.eps)
+                .expect("the gains are one head wide");
+        }
+    }
+
+    /// Row `row`'s pick at `position` into `selected`: its raw key joins the cache, a block it
+    /// completes is pooled (the f32 mean of its raw keys in position order, normed, turned at
+    /// its first position), every complete pool scores the sum over heads of `relu(q . k)` over
+    /// `sqrt(width)`, and [topk::top_pools](sparkflash_weights::topk::top_pools) keeps the best.
+    fn select(
+        &self,
+        row: usize,
+        position: usize,
+        cache: &mut GroupedCache,
+        selected: &mut Vec<usize>,
+    ) {
+        let (heads, width, pool) = (self.heads, self.width, self.pool);
+        let at = row * (heads + 1) * width;
+        let mut queries = self.projected[at..at + heads * width].to_vec();
+        cache.index_keys.extend(
+            self.projected[at + heads * width..at + (heads + 1) * width]
+                .iter()
+                .map(|value| quant::bf16_round(*value)),
+        );
+        self.norm(&mut queries, &self.query_gains);
+        sparkflash_weights::gqa::rotate_half(
+            &mut queries,
+            (heads, width),
+            self.rotary,
+            (self.theta, 1.0),
+            position,
+        );
+        if (position + 1).is_multiple_of(pool) {
+            let start = position + 1 - pool;
+            let mut mean = vec![0.0f32; width];
+            for key in cache.index_keys[start * width..(start + pool) * width].chunks_exact(width) {
+                for (slot, value) in mean.iter_mut().zip(key) {
+                    *slot += value;
+                }
+            }
+            for value in &mut mean {
+                *value /= pool as f32;
+            }
+            self.norm(&mut mean, &self.key_gains);
+            sparkflash_weights::gqa::rotate_half(
+                &mut mean,
+                (1, width),
+                self.rotary,
+                (self.theta, 1.0),
+                start,
+            );
+            cache.index_pools.extend(mean);
+        }
+        let root = (width as f32).sqrt();
+        let scores: Vec<f32> = cache
+            .index_pools
+            .chunks_exact(width)
+            .map(|key| {
+                let mut score = 0.0f32;
+                for query in queries.chunks_exact(width) {
+                    let mut dot = 0.0f32;
+                    for (query, key) in query.iter().zip(key) {
+                        dot += query * key;
+                    }
+                    score += dot.max(0.0);
+                }
+                score / root
+            })
+            .collect();
+        sparkflash_weights::topk::top_pools(
+            &scores,
+            pool,
+            self.budget,
+            position,
+            self.tail,
+            selected,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -252,6 +472,8 @@ mod tests {
                 mrope_section: None,
                 qk_norm: None,
             }),
+            // The tiny stack's MLA layer keeps its indexer; the grouped block runs none.
+            index_source_layers: vec![0],
             ..ModelConfig::tiny()
         }
     }
@@ -543,6 +765,259 @@ mod tests {
         let relative = (error / scale.max(1e-30)).sqrt();
         assert!(relative < 2e-3, "relative L2 {relative}");
         assert!(want.iter().any(|value| *value != 0.0));
+    }
+
+    fn indexed_tiny() -> ModelConfig {
+        let mut config = gated_tiny();
+        config.index_source_layers = vec![0, 1];
+        // Two heads of eight floats score pools of two keys and keep two pools and the tail.
+        (
+            config.index_n_heads,
+            config.index_head_dim,
+            config.index_topk,
+        ) = (2, 8, 4);
+        config.wiring = Some(crate::config::StatedWiring {
+            index_mean_pool: true,
+            index_pool: 2,
+            index_tail: true,
+            ..Default::default()
+        });
+        config
+    }
+
+    /// Doc 09 Q3: a mean-pooled indexed block equals the Qwen crate's oracle arithmetic
+    /// (`sparse_attention`'s indexer, `topk::top_pools`, `gated_attention`), written out here: the
+    /// index queries normed per head and turned at their position, the raw keys narrowed to BF16,
+    /// each complete pool the f32 mean of its keys, normed and turned at its block start, the
+    /// relu-sum scores over `sqrt(index_dim)`, the best pools and the tail, then the gated
+    /// attention over those positions alone. Ten rows over pools of two keep two of up to five
+    /// pools, so the pick drops positions; a chunked run matches the whole one bit for bit.
+    #[test]
+    fn a_mean_pooled_indexed_block_is_the_oracle_s_arithmetic() {
+        let config = indexed_tiny();
+        let geometry = config.gqa.unwrap();
+        let plan = TensorPlan::language_model(&config);
+        let names = crate::tensor::GQA_TENSORS;
+        for name in [names.index_qk, names.index_q_norm, names.index_k_norm] {
+            assert!(plan.contains(&format!("layers.1.{name}")), "{name}");
+        }
+        assert!(!plan.contains("layers.1.attn.indexer.wq_b.weight"));
+        let source = SyntheticWeights::from_plan(&plan, 7);
+        let limit = 1 << 22;
+        let count = 10;
+        let x = rows(&config, count);
+        let mut cache = GroupedCache::default();
+        let mut got = Vec::new();
+        grouped_attention_forward(
+            &config, 1, "layers.1", &x, 0, &mut cache, &source, &mut got, limit,
+        )
+        .unwrap();
+        let dim = config.dim;
+        let (mut split_cache, mut split, mut part) =
+            (GroupedCache::default(), Vec::new(), Vec::new());
+        for (start, end) in [(0, 3), (3, 4), (4, 9), (9, 10)] {
+            grouped_attention_forward(
+                &config,
+                1,
+                "layers.1",
+                &x[start * dim..end * dim],
+                start,
+                &mut split_cache,
+                &source,
+                &mut part,
+                limit,
+            )
+            .unwrap();
+            split.extend_from_slice(&part);
+        }
+        let bits = |values: &[f32]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&got), bits(&split), "chunks split anywhere");
+
+        let (heads, kv_heads, head_dim) = (geometry.heads, geometry.kv_heads, geometry.head_dim);
+        let (query_width, kv_width) = (heads * head_dim, kv_heads * head_dim);
+        let (index_heads, index_dim, ratio) = (2, 8, 2);
+        let grid = config.dense_grid().unwrap_or(ScaleGrid::Block32);
+        let matrix = |name: &str, outputs: usize, inputs: usize| {
+            WeightView::read_optional_scale(
+                &source,
+                &format!("layers.1.{name}"),
+                outputs,
+                inputs,
+                grid,
+                limit,
+            )
+            .unwrap()
+            .to_f32(outputs, inputs)
+            .unwrap()
+        };
+        let matvec = |weights: &[f32], input: &[f32]| -> Vec<f32> {
+            sparkflash_weights::lowrank_hyper::matvec(weights, input)
+        };
+        let (wq, wk, wv, wo, wqk) = (
+            matrix("attn.wq.weight", 2 * query_width, dim),
+            matrix("attn.wk.weight", kv_width, dim),
+            matrix("attn.wv.weight", kv_width, dim),
+            matrix("attn.wo.weight", dim, query_width),
+            matrix(names.index_qk, (index_heads + 1) * index_dim, dim),
+        );
+        let gains = |name: &str| {
+            crate::linalg::decode_by_name(&source, &format!("layers.1.{name}"), limit).unwrap()
+        };
+        let (q_gain, k_gain) = (gains(names.q_norm), gains(names.k_norm));
+        let (iq_gain, ik_gain) = (gains(names.index_q_norm), gains(names.index_k_norm));
+        let eps = config.norm_eps as f32;
+        let norm = |values: &mut Vec<f32>, gain: &[f32], width: usize| {
+            let wide: Vec<f32> = gain.iter().copied().cycle().take(values.len()).collect();
+            *values = sparkflash_weights::lowrank_hyper::grouped_norm(values, &wide, width, eps);
+        };
+        let theta = geometry.theta as f32;
+        let rope = |values: &mut Vec<f32>, heads: usize, width: usize, position: usize| {
+            sparkflash_weights::gqa::rotate_half(values, (heads, width), 4, (theta, 1.0), position);
+        };
+        let (mut keys, mut values, mut index_keys) = (
+            Vec::<Vec<f32>>::new(),
+            Vec::<Vec<f32>>::new(),
+            Vec::<Vec<f32>>::new(),
+        );
+        let mut want = Vec::new();
+        let mut dropped = false;
+        for (position, row) in x.chunks_exact(dim).enumerate() {
+            let qg = matvec(&wq, row);
+            let mut query = vec![0.0f32; query_width];
+            let mut gate = vec![0.0f32; query_width];
+            for head in 0..heads {
+                for at in 0..head_dim {
+                    query[head * head_dim + at] = qg[head * head_dim * 2 + at];
+                    gate[head * head_dim + at] = qg[head * head_dim * 2 + head_dim + at];
+                }
+            }
+            norm(&mut query, &q_gain, head_dim);
+            rope(&mut query, heads, head_dim, position);
+            let mut key = matvec(&wk, row);
+            norm(&mut key, &k_gain, head_dim);
+            rope(&mut key, kv_heads, head_dim, position);
+            keys.push(key.iter().map(|value| quant::bf16_round(*value)).collect());
+            values.push(
+                matvec(&wv, row)
+                    .iter()
+                    .map(|value| quant::bf16_round(*value))
+                    .collect(),
+            );
+
+            let index = matvec(&wqk, row);
+            let mut index_queries = index[..index_heads * index_dim].to_vec();
+            index_keys.push(
+                index[index_heads * index_dim..]
+                    .iter()
+                    .map(|value| quant::bf16_round(*value))
+                    .collect(),
+            );
+            norm(&mut index_queries, &iq_gain, index_dim);
+            rope(&mut index_queries, index_heads, index_dim, position);
+            let blocks = (position + 1) / ratio;
+            let mut scores = vec![0.0f32; blocks];
+            for (block, score) in scores.iter_mut().enumerate() {
+                let start = block * ratio;
+                let mut mean = vec![0.0f32; index_dim];
+                for key in &index_keys[start..start + ratio] {
+                    for at in 0..index_dim {
+                        mean[at] += key[at];
+                    }
+                }
+                for value in &mut mean {
+                    *value /= ratio as f32;
+                }
+                norm(&mut mean, &ik_gain, index_dim);
+                rope(&mut mean, 1, index_dim, start);
+                for head in 0..index_heads {
+                    let mut dot = 0.0f32;
+                    for at in 0..index_dim {
+                        dot += index_queries[head * index_dim + at] * mean[at];
+                    }
+                    *score += dot.max(0.0);
+                }
+                *score /= (index_dim as f32).sqrt();
+            }
+            let mut selected = Vec::new();
+            sparkflash_weights::topk::top_pools(&scores, ratio, 2, position, true, &mut selected);
+            dropped |= selected.len() < position + 1;
+            let mut attended = vec![0.0f32; query_width];
+            for head in 0..heads {
+                let kv_head = head / (heads / kv_heads);
+                let logits: Vec<f32> = selected
+                    .iter()
+                    .map(|token| {
+                        let mut dot = 0.0f32;
+                        for at in 0..head_dim {
+                            dot +=
+                                query[head * head_dim + at] * keys[*token][kv_head * head_dim + at];
+                        }
+                        dot / (head_dim as f32).sqrt()
+                    })
+                    .collect();
+                let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let weights: Vec<f32> = logits.iter().map(|value| (value - max).exp()).collect();
+                let total: f32 = weights.iter().sum();
+                for (weight, token) in weights.iter().zip(&selected) {
+                    for at in 0..head_dim {
+                        attended[head * head_dim + at] +=
+                            weight / total * values[*token][kv_head * head_dim + at];
+                    }
+                }
+                for at in 0..head_dim {
+                    let index = head * head_dim + at;
+                    attended[index] *= sparkflash_weights::lowrank_hyper::sigmoid(gate[index]);
+                }
+            }
+            want.extend(
+                matvec(&wo, &attended)
+                    .iter()
+                    .map(|value| quant::bf16_round(*value)),
+            );
+        }
+        assert!(dropped, "the pick never dropped a position");
+        assert_eq!(got.len(), want.len());
+        // Q1's bar: the softmax sums in another order and the output narrows to BF16; a pick
+        // that kept other positions would move whole rows past it.
+        for (row, (got, want)) in got
+            .chunks_exact(dim)
+            .zip(want.chunks_exact(dim))
+            .enumerate()
+        {
+            let (mut error, mut scale) = (0.0f64, 0.0f64);
+            for (got, want) in got.iter().zip(want) {
+                error += f64::from(got - want).powi(2);
+                scale += f64::from(*want).powi(2);
+            }
+            let relative = (error / scale.max(1e-30)).sqrt();
+            assert!(relative < 2e-3, "row {row}: relative L2 {relative}");
+        }
+    }
+
+    /// An indexed grouped block whose layout states no pool arithmetic is refused by name.
+    #[test]
+    fn an_indexed_block_with_no_stated_pool_is_refused() {
+        let mut config = indexed_tiny();
+        let source = SyntheticWeights::from_plan(&TensorPlan::language_model(&config), 3);
+        config.wiring = None;
+        let error = grouped_attention_forward(
+            &config,
+            1,
+            "layers.1",
+            &rows(&config, 1),
+            0,
+            &mut GroupedCache::default(),
+            &source,
+            &mut Vec::new(),
+            1 << 22,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("sparse_indexer.pool"), "{error}");
     }
 
     /// A gated geometry whose layout states no q/k norm is refused by name, not run without.

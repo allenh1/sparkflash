@@ -129,7 +129,7 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// coefficients are the one bit change's (N3) and stay refused until then. A zero-centred norm
 /// gain, multiplied in f32 on an f32 stream. The f32 softmax router (the value table's
 /// `score_func`) and the shared expert's sigmoid gate on an f32 stream (doc 09 M1-M2).
-pub const HOST_RUNS: [(&str, &str); 34] = [
+pub const HOST_RUNS: [(&str, &str); 39] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -167,6 +167,11 @@ pub const HOST_RUNS: [(&str, &str); 34] = [
     ("language.moe.router", "softmax"),
     ("language.moe.router_softmax", "f32"),
     ("language.moe.shared_gate", "sigmoid"),
+    ("language.sparse_indexer.pool", "mean"),
+    ("language.sparse_indexer.pool_accumulate", "f32"),
+    ("language.sparse_indexer.pool_rotation", "block_start"),
+    ("language.sparse_indexer.score", "relu_sum"),
+    ("language.sparse_indexer.selection", "blocks_and_tail"),
 ];
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
@@ -563,6 +568,68 @@ fn stated_wiring(
         }
         (false, _) => (0, false),
     };
+    // Qwen's QSA (doc 09 Q3): the grouped-query layers' indexer pools its raw keys by their f32
+    // mean, turns each pool at its block start, scores relu sums and keeps the best pools and the
+    // tail. Each fact of the recipe is the one the host runs, or the layout is refused by name.
+    let index_mean_pool = match fact("language.sparse_indexer.pool") {
+        None => false,
+        Some("mean") => true,
+        Some(other) => {
+            return Err(format!(
+                "the layout states language.sparse_indexer.pool = {other}; the base pools by the mean"
+            ));
+        }
+    };
+    let (index_pool, index_tail) = if index_mean_pool {
+        for (name, value) in [
+            ("pool_accumulate", "f32"),
+            ("pool_rotation", "block_start"),
+            ("score", "relu_sum"),
+            ("scores", "f32"),
+            ("selection", "blocks_and_tail"),
+        ] {
+            let key = format!("language.sparse_indexer.{name}");
+            if fact(&key) != Some(value) {
+                return Err(format!(
+                    "the layout states language.sparse_indexer.pool = mean and {key} = {}; the base's mean pool runs {value}",
+                    fact(&key).unwrap_or("nothing")
+                ));
+            }
+        }
+        if pooled || bf16_stream {
+            return Err(
+                "the layout states a mean-pooled indexer beside the compressed pool or a BF16 stream"
+                    .to_owned(),
+            );
+        }
+        let mut indexers = architecture
+            .layers
+            .iter()
+            .filter_map(|layer| layer.attention.indexer.as_ref());
+        let first = indexers.next().ok_or_else(|| {
+            "the layout states a mean-pooled indexer and no layer runs an indexer".to_owned()
+        })?;
+        // The tail is the stated selection's (`blocks_and_tail`), not GLM's
+        // `index_kpool_always_select_tail`, which Qwen's config does not carry.
+        let shape =
+            |indexer: &sparkflash_model::architecture::Indexer| (indexer.pool, indexer.kv_heads);
+        if let Some(other) = indexers.find(|other| shape(other) != shape(first)) {
+            return Err(format!(
+                "the mean-pooled indexers disagree: (pool, key heads) {:?} and {:?}",
+                shape(first),
+                shape(other)
+            ));
+        }
+        if first.pool < 2 || first.kv_heads != 1 {
+            return Err(format!(
+                "the mean-pooled indexer pools {} keys over {} key heads; the base pools two or more keys of one head",
+                first.pool, first.kv_heads
+            ));
+        }
+        (first.pool, true)
+    } else {
+        (index_pool, index_tail)
+    };
     // The low-rank gated residual (doc 09 H): each sublayer reads the streams through its own
     // connection, so it always collapses with its own mix.
     let low_rank = match fact("language.hyper_connection.form") {
@@ -667,6 +734,7 @@ fn stated_wiring(
         shared_gate,
         unbiased_router,
         gdn_sigmoid_gate,
+        index_mean_pool,
     })
 }
 

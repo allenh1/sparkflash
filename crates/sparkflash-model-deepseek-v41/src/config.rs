@@ -354,6 +354,13 @@ pub struct StatedWiring {
     /// sigmoid`, the architecture's), not the SiLU the Qwen3-Next form takes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub gdn_sigmoid_gate: bool,
+    /// The grouped-query layers' indexer pools its raw keys by their mean (`sparse_indexer.pool
+    /// = mean`, Qwen's QSA): each complete `index_pool`-key block's f32 mean is RMS-normed by the
+    /// indexer's key norm and turned at the block's first position, each pool scores the sum over
+    /// index heads of `relu(q . k)` over `sqrt(index_head_dim)`, and the attention reads the best
+    /// `index_topk / index_pool` pools and the incomplete pool's positions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub index_mean_pool: bool,
 }
 
 fn is_false(value: &bool) -> bool {

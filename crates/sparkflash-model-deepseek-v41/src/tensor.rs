@@ -106,6 +106,13 @@ pub struct GqaTensors {
     pub q_norm: &'static str,
     /// The key heads' RMSNorm gains, `head_dim` BF16, beside the query's.
     pub k_norm: &'static str,
+    /// A mean-pooled indexer's projection, BF16: `index_n_heads` query heads then one raw key
+    /// head, `index_head_dim` rows each.
+    pub index_qk: &'static str,
+    /// The indexer's query-head RMSNorm gains, `index_head_dim` BF16.
+    pub index_q_norm: &'static str,
+    /// The indexer's pooled-key RMSNorm gains, `index_head_dim` BF16.
+    pub index_k_norm: &'static str,
 }
 
 /// The grouped-query block's tensor names.
@@ -116,6 +123,9 @@ pub const GQA_TENSORS: GqaTensors = GqaTensors {
     o: "attn.wo.weight",
     q_norm: "attn.q_head_norm.weight",
     k_norm: "attn.k_head_norm.weight",
+    index_qk: "attn.indexer.wqk.weight",
+    index_q_norm: "attn.indexer.q_norm.weight",
+    index_k_norm: "attn.indexer.k_norm.weight",
 };
 
 /// A Gated DeltaNet block's tensors, named below its `layers.N.` prefix: five projections in the
@@ -792,6 +802,23 @@ impl TensorPlan {
 
     fn push_indexer(&mut self, prefix: &str, config: &ModelConfig, layer: usize) {
         if !config.index_source_layers.contains(&layer) {
+            return;
+        }
+        if config.gqa_layers.contains(&layer) {
+            // A grouped-query layer's indexer is the mean-pooled one (doc 09 Q3); one whose
+            // layout states no pool arithmetic plans nothing and its forward refuses it.
+            if config.stated().index_mean_pool {
+                let names = GQA_TENSORS;
+                let width = config.index_head_dim;
+                self.plain(
+                    &format!("{prefix}.{}", names.index_qk),
+                    DType::BF16,
+                    vec![(config.index_n_heads + 1) * width, config.dim],
+                );
+                for norm in [names.index_q_norm, names.index_k_norm] {
+                    self.plain(&format!("{prefix}.{norm}"), DType::BF16, vec![width]);
+                }
+            }
             return;
         }
         self.dense(

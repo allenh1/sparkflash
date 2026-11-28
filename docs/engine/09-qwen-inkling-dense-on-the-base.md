@@ -167,8 +167,13 @@ quantizer and the layout's stated facts.
   and GQA blocks on `GDN_TENSORS` and `GQA_TENSORS` (with per-head norms
   `attn.{q,k}_head_norm`), the QSA indexer as `attn.indexer.{wqk,q_norm,k_norm}`, and the MoE on
   DeepSeek's names with `ffn.shared_gate`. PLE, MTP and the tower keep their stored names until
-  P, D and the tower's move. Still open in W: the NVFP4 release's scale planes (`weight_scale`,
-  `weight_scale_2`, `input_scale`) have no slot rule yet, the converter, and the load.
+  P, D and the tower's move. The NVFP4 release's scale planes now take the base's names beside
+  their slot (`88ab4f3b`): `sparkflash_model::layout::SCALE_COMPANIONS` maps each stored suffix
+  (`weight_scale_inv` and `weight_scale` to `.scale`; `weight_scale_2`, `input_scale`,
+  `weight_amax` and `weight_outer_scale_denominator` to themselves) for every dense or expert
+  slot, the checkpoint opener keeps only the pairs the index holds, and `plan_tensors` reads the
+  scale slot through the same table. `the_qwen_nvfp4_scale_planes_take_the_base_names` holds it
+  on the first MoE layer's expert. Still open in W: the converter and the load.
 
 ### H. The low-rank hyper-connection
 
@@ -195,6 +200,16 @@ quantizer and the layout's stated facts.
     relative L2, streams 1e-5), at rows 1, 3, 8, 9, 40 and 128 and the plain case. The
     whole-model Qwen seam gate at worlds 1/2/4 comes once G, Q and M put a Qwen block on the
     stated walk.
+* **Status (2026-11-28, the host walk).** The host forward runs the low-rank residual from the
+  description (`914dc930`): `StatedWiring::low_rank` (from `hyper_connection.form`) enters each
+  sublayer through its connection's mix on `sparkflash_weights::lowrank_hyper`, leaves it through
+  the per-stream injection, and folds the streams at the head through `hc_head` with no final
+  norm. `HOST_RUNS` gains the form, `widen = repeat`, `collapse = own_mix`, `inject =
+  two_sigmoid` and `head_fold = mixer`. The stream-typed coefficients
+  (`hyper_connection.coefficients = bfloat16`) are N3's and stay refused. A low-rank residual on a
+  BF16 stream is refused by name, so the device keeps refusing it until its stated walk has the
+  mixer. Zero-centred norm gains are a stated fact as well (`11829361`, `rms_norm.weight =
+  zero_centred` multiplying by `1 + w` in f32 on an f32 stream).
 
 ### G. GDN split by heads
 
@@ -207,6 +222,15 @@ quantizer and the layout's stated facts.
   checkpoint and rewind (runtime step 9).
 * Done when the m3 `gdn-*` variants keep their bits, Qwen's GDN stages match the crate per stage at
   1/2/4, and a continued turn equals cold prefill.
+* **Status (2026-11-28).** One gap closed on the host (`c307f601`): the described path built the
+  GDN geometry from the facts alone and would have gated Qwen3.8's output norm by SiLU, where its
+  `output_gate_type` says sigmoid (the released config path already refused a non-SiLU gate). The
+  gate is now the architecture's, `StatedWiring::gdn_sigmoid_gate`; a stack whose blocks
+  disagree, or that names another activation, is refused. Stating it leaves the release's
+  wiring, so the device takes its stated walk, which refuses the stack until G1. The
+  `gdn_scan.*` facts stay refused on the host: `beta` and `output_norm_weight_multiply` are
+  stream-typed (`input`), which is N3's move, and the rest are held there with them so the part's
+  facts open together.
 
 ### Q. Gated GQA and QSA
 
@@ -240,6 +264,32 @@ quantizer and the layout's stated facts.
   * The host is held to the crate's arithmetic, written out in
     `a_gated_normed_block_is_the_oracle_s_arithmetic` (bar written before the run: 2e-3
     relative L2 on the BF16 output).
+* **Status (2026-11-28, Q3 on the host).** The host's grouped body runs QSA from the description.
+  * `sparse_indexer.pool = mean` becomes `StatedWiring::index_mean_pool`, and the recipe's other
+    facts must be the ones the host runs, each refused by name otherwise: `pool_accumulate = f32`,
+    `pool_rotation = block_start`, `score = relu_sum`, `scores = f32` and
+    `selection = blocks_and_tail`. All five join `HOST_RUNS`.
+  * The pool width and the key-head count are the architecture's. The indexers must agree, pool
+    two or more keys and read one key head. The tail comes from the stated selection, not from
+    GLM's `index_kpool_always_select_tail`, which Qwen's config does not carry.
+  * A mean pool beside GLM's compressed pool, or on a BF16 stream, is refused.
+  * The plan reads `attn.indexer.{wqk,q_norm,k_norm}` BF16 on an indexed grouped layer. A grouped
+    layer used to inherit MLA's indexer tensors here; it now plans none when no pool is stated,
+    and its forward refuses the layer by name.
+  * The arithmetic, in the crate's order: each index query head is normed and turned at its
+    position. The raw key narrows to BF16 into the cache. Each completed block becomes the f32
+    mean of its keys, normed and turned at its first position, cached once. Each pool scores the
+    sum over heads of `relu(q . k)`, divided by `sqrt(index_dim)`.
+  * The pick is the shared `topk::top_pools` (budget `index_topk / pool`, 512 for 3.8) plus the
+    tail. Attention runs over those positions through `gqa::attend_selected`, which is the same
+    body as `attend` given a list of positions (the full-attention bits are unchanged).
+  * Decided overnight: the score stays Qwen's own and does not reuse GLM's DSA score. GLM weights
+    each head and scales before the rectifier, which is a different calculus (D124). Only the pick
+    is shared.
+  * Held by `a_mean_pooled_indexed_block_is_the_oracle_s_arithmetic`. Its bar, written before the
+    run, is Q1's 2e-3 relative L2 on each BF16 row. It uses ten rows over pools of two with a
+    two-pool budget, so the pick drops positions, and a run split into chunks equals the whole run
+    bit for bit. The device's mixer is Q2.
 
 ### P. PLE
 
@@ -262,6 +312,15 @@ quantizer and the layout's stated facts.
   on the BF16 wire (D128).
 * Done when MoE stages match the crate per stage (before the bit change) and the `nvfp4-qwen@0-3`
   variants and GLM's stated FFN keep their bits.
+* **Status (2026-11-28, M1-M2 on the host, `a0342c12`).** `moe.router = softmax`,
+  `router_softmax = f32` and `shared_gate = sigmoid` join `HOST_RUNS`. The architecture's
+  `selection_bias` becomes `StatedWiring::unbiased_router`: no `ffn.gate.bias` is planned or read,
+  and the noaux selection runs over a zero bias, which is the plain top-k and the crate's own
+  arithmetic. A stack that biases some routers and not others is refused. `shared_gate` plans and
+  reads `ffn.shared_gate.weight` and scales the shared expert's row by `sigmoid(gate . x)` before
+  the sum. Both are refused on a BF16 stream, where only the device walk runs.
+  `moe.router_weights = logits` (the top-k weights cast to the logits' type) is N3's and stays
+  refused.
 
 ### D. Drafting
 
