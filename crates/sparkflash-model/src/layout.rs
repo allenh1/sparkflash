@@ -2986,6 +2986,21 @@ pub fn described_tensors(
     layout.tensors(architecture).map(Some)
 }
 
+/// A scaled weight's stored companions and the base's names for them: the block scale
+/// (`weight_scale_inv` in FP8 releases, `weight_scale` in NVFP4 ones) and NVFP4's per-tensor
+/// f32s, the folded convention's and Inkling's.
+pub const SCALE_COMPANIONS: [(&str, &str); 6] = [
+    ("weight_scale_inv", "scale"),
+    ("weight_scale", "scale"),
+    ("weight_scale_2", "weight_scale_2"),
+    ("input_scale", "input_scale"),
+    ("weight_amax", "weight_amax"),
+    (
+        "weight_outer_scale_denominator",
+        "weight_outer_scale_denominator",
+    ),
+];
+
 /// The names the base forward reads a checkpoint's tensors by, where the layout gives a slot:
 /// stored name -> slot. Empty for a layout whose names are already the base's (DeepSeek's).
 ///
@@ -3015,19 +3030,20 @@ pub fn checkpoint_names(
             ));
         }
         names.insert(tensor.name.clone(), slot.clone());
-        // A block-scaled weight's inverse scale sits beside it under the checkpoint's own
-        // spelling (`weight_scale_inv`); the base reads the same multiplier as `.scale`. A BF16
-        // store has none, and the opener keeps only the pairs the index holds.
+        // A block-scaled weight's scale planes sit beside it under the checkpoint's own
+        // spellings: the block scale as `weight_scale_inv` (FP8) or `weight_scale` (NVFP4), which
+        // the base reads as `.scale`, and NVFP4's per-tensor companions, which the base reads
+        // under their stored suffixes (tensor.rs). A BF16 store has none, and the opener keeps
+        // only the pairs the index holds.
         if matches!(tensor.dtype, LayoutDtype::Dense | LayoutDtype::Expert)
             && let (Some(stored), Some(base)) = (
                 tensor.name.strip_suffix(".weight"),
                 slot.strip_suffix(".weight"),
             )
         {
-            names.insert(
-                format!("{stored}.weight_scale_inv"),
-                format!("{base}.scale"),
-            );
+            for (suffix, read) in SCALE_COMPANIONS {
+                names.insert(format!("{stored}.{suffix}"), format!("{base}.{read}"));
+            }
         }
     }
     if let Some(tensor) = tensors

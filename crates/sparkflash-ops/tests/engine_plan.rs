@@ -1371,7 +1371,10 @@ fn the_glm_layout_names_every_tensor_by_a_base_slot() {
             )
         })
         .count();
-    assert_eq!(names.len(), tensors.len() + dense);
+    assert_eq!(
+        names.len(),
+        tensors.len() + dense * sparkflash_model::layout::SCALE_COMPANIONS.len()
+    );
     assert_eq!(
         names.get("model.language_model.layers.3.self_attn.q_a_proj.weight_scale_inv"),
         Some(&"layers.3.attn.wq_a.scale".to_owned())
@@ -1423,6 +1426,34 @@ fn the_glm_layout_names_every_tensor_by_a_base_slot() {
             .expect("the DeepSeek names")
             .is_empty()
     );
+}
+
+/// The Qwen NVFP4 release stores each routed expert's block scale as `weight_scale` and its two
+/// per-tensor f32s as `weight_scale_2` and `input_scale`; the base reads them beside the slot as
+/// `.scale` and under the stored suffixes, the names its tensor plan gives an NVFP4 weight.
+#[test]
+fn the_qwen_nvfp4_scale_planes_take_the_base_names() {
+    let qwen = Architecture::from_json(QWEN_NVFP4).expect("Qwen NVFP4");
+    let names = sparkflash_model::layout::checkpoint_names(&qwen).expect("the Qwen names");
+    let layer = qwen
+        .layers
+        .iter()
+        .position(|layer| matches!(layer.ffn, sparkflash_model::architecture::Ffn::Moe(_)))
+        .expect("a Qwen MoE layer");
+    let stored = format!("model.language_model.layers.{layer}.mlp.experts.5.up_proj");
+    let base = format!("layers.{layer}.ffn.experts.5.w3");
+    for (suffix, read) in [
+        ("weight", "weight"),
+        ("weight_scale", "scale"),
+        ("weight_scale_2", "weight_scale_2"),
+        ("input_scale", "input_scale"),
+    ] {
+        assert_eq!(
+            names.get(&format!("{stored}.{suffix}")),
+            Some(&format!("{base}.{read}")),
+            "{stored}.{suffix}"
+        );
+    }
 }
 
 /// The host reference and the device forward fill one value table from one description: the
