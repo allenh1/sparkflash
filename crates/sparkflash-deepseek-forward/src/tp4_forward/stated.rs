@@ -446,6 +446,12 @@ pub(super) fn matrix(
     }
 }
 
+/// The norm tail a sublayer (`attn` or `ffn`) reads its input through, one spelling for every
+/// residual.
+fn sublayer_norm(sub: &str) -> String {
+    format!("{sub}_norm.weight")
+}
+
 /// A layer's claimed tensor name by its tail, refused by name when the block claims none.
 fn claim(layer: usize, tail: &str) -> Result<&'static str, String> {
     crate::plan::layer_claim_if(layer, tail)
@@ -474,8 +480,8 @@ impl DeviceLayer<'_> {
         let width = hc * dim;
         if crate::plan::description().values().stated().plain_residual {
             let norm = match (layer, stem) {
-                (Some(layer), "hc_attn") => claim(layer, "attn_norm.weight")?,
-                (Some(layer), "hc_ffn") => claim(layer, "ffn_norm.weight")?,
+                (Some(layer), "hc_attn") => claim(layer, &sublayer_norm("attn"))?,
+                (Some(layer), "hc_ffn") => claim(layer, &sublayer_norm("ffn"))?,
                 (None, "hc_head") => named("norm.weight")?,
                 _ => {
                     return Err(format!(
@@ -983,10 +989,10 @@ impl DeviceLayer<'_> {
             let mixes = match &residual {
                 StatedResidual::Manifold(_) => [
                     SublayerMix::Manifold(
-                        mix("attn", "attn_norm.weight", &mut allocations).map_err(what)?,
+                        mix("attn", &sublayer_norm("attn"), &mut allocations).map_err(what)?,
                     ),
                     SublayerMix::Manifold(
-                        mix("ffn", "ffn_norm.weight", &mut allocations).map_err(what)?,
+                        mix("ffn", &sublayer_norm("ffn"), &mut allocations).map_err(what)?,
                     ),
                 ],
                 StatedResidual::LowRank { head, .. } => {

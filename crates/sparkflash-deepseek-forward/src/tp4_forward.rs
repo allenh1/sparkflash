@@ -5207,7 +5207,8 @@ fn routed_expert_format(layer: usize) -> Result<sparkflash_model::format::Stored
 /// stack reads the even share, as before.
 #[cfg(feature = "cuda")]
 fn routed_launch_inter(geometry: &RoutedGeometry, layer: usize) -> Result<usize, String> {
-    if geometry.world == 1 || !crate::plan::stated_stack() {
+    // One rank's share is the whole width, which the plan states unpadded.
+    if !crate::plan::stated_stack() {
         return Ok(geometry.local_inter);
     }
     let plan = crate::plan::description().plan();
