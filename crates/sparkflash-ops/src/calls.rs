@@ -675,6 +675,123 @@ pub const fn residual_add(
     }
 }
 
+/// The relative attention's head geometry and its per-layer constants, as `relative_attn_prefill`
+/// takes them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RelativeGeometry {
+    /// Query heads this rank holds.
+    pub heads: usize,
+    /// Key/value heads this rank holds.
+    pub kv_heads: usize,
+    /// One head's width.
+    pub head_dim: usize,
+    /// Relative dimensions a head.
+    pub d_rel: usize,
+    /// The L2 clip on queries and keys, 0 for none.
+    pub qk_clip: f32,
+    /// The L2 clip on the relative state, 0 for none.
+    pub rel_clip: f32,
+    /// Whether each value row is RMS-normalised before the mix.
+    pub value_norm: bool,
+    /// The value norm's epsilon.
+    pub eps: f32,
+}
+
+/// `epilogue_kv_store` (the relative stack's image): `rows` f32 key and value rows, `width`
+/// floats each, rounded into the BF16 caches at slot `position + row` (modulo `cache_rows` on a
+/// ring, absolute when it is 0).
+#[must_use]
+pub const fn kv_store(
+    (key, value, key_cache, value_cache): (u64, u64, u64, u64),
+    (rows, position): (usize, usize),
+    (width, cache_rows): (usize, usize),
+) -> Call<8> {
+    Call {
+        grid: (flat_blocks(width), rows as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            key,
+            value,
+            key_cache,
+            value_cache,
+            rows as u64,
+            position as u64,
+            width as u64,
+            cache_rows as u64,
+        ],
+    }
+}
+
+/// `relative_attn_prefill`: a warp a (query head, row), the exact walk. `q` and `gate` are
+/// `[rows][heads][head_dim]` f32, `rel` `[rows][heads][d_rel]` f32, `sink` `[rows][heads]` f32,
+/// the caches `[slots][kv_heads][head_dim]` BF16, `bank` the layer's `[d_rel][rel_extent]` BF16,
+/// `q_scale` `[heads][head_dim]` and `rel_scale` `[heads][d_rel]` f32 (no key scale: the release
+/// has none), into `out` `[rows][heads][head_dim]` BF16. Row `r` sits at `first_position + r`
+/// and reads back `window` positions (0: all of them) through a ring of `cache_rows` (0: linear);
+/// `taus` is `[rows]` f32 or 0 for `tau` on every row.
+#[must_use]
+pub fn relative_attention(
+    (q, gate, keys, values): (u64, u64, u64, u64),
+    (rel, bank, sink, q_scale, rel_scale, out): (u64, u64, u64, u64, u64, u64),
+    geometry: RelativeGeometry,
+    (rows, first_position, window, cache_rows, rel_extent): (usize, usize, usize, usize, usize),
+    (tau, taus): (f32, u64),
+) -> Call<27> {
+    let RelativeGeometry {
+        heads,
+        kv_heads,
+        head_dim,
+        d_rel,
+        qk_clip,
+        rel_clip,
+        value_norm,
+        eps,
+    } = geometry;
+    Call {
+        grid: (heads as u32, rows as u32, 1),
+        block: (32, 1, 1),
+        args: [
+            q,
+            gate,
+            keys,
+            values,
+            rel,
+            bank,
+            sink,
+            q_scale,
+            0,
+            rel_scale,
+            out,
+            heads as u64,
+            kv_heads as u64,
+            head_dim as u64,
+            (heads / kv_heads.max(1)) as u64,
+            rows as u64,
+            first_position as u64,
+            window as u64,
+            cache_rows as u64,
+            rel_extent as u64,
+            d_rel as u64,
+            u64::from(qk_clip.to_bits()),
+            u64::from(rel_clip.to_bits()),
+            u64::from(tau.to_bits()),
+            u64::from(value_norm),
+            u64::from(eps.to_bits()),
+            taus,
+        ],
+    }
+}
+
+/// `epilogue_widen_f32`: `count` BF16 values widened to f32, exactly.
+#[must_use]
+pub const fn widen_f32(src: u64, dst: u64, count: usize) -> Call<3> {
+    Call {
+        grid: (flat_blocks(count), 1, 1),
+        block: (BLOCK, 1, 1),
+        args: [src, dst, count as u64],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

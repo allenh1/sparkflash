@@ -4470,6 +4470,194 @@ impl BlockResidualMixer {
     }
 }
 
+/// One relative-attention layer's device tensors: the learned relative bank
+/// (`[d_rel][rel_extent]` BF16) and the clips' per-head gains (`[heads][head_dim]` and
+/// `[heads][d_rel]` f32, this rank's heads).
+#[derive(Debug, Clone, Copy)]
+pub struct RelativeLayer {
+    /// The relative bank.
+    pub bank: Deviceptr,
+    /// Distances the bank covers.
+    pub rel_extent: usize,
+    /// The query clip's gains.
+    pub q_scale: Deviceptr,
+    /// The relative clip's gains.
+    pub rel_scale: Deviceptr,
+}
+
+/// A relative-attention layer's BF16 key and value caches (`[slots][kv_heads][head_dim]`): a ring
+/// of `cache_rows` slots on a sliding layer, linear (0) on a full one.
+#[derive(Debug, Clone, Copy)]
+pub struct RelativeCache {
+    /// The key cache.
+    pub keys: Deviceptr,
+    /// The value cache.
+    pub values: Deviceptr,
+    /// The ring's slots, or 0 for an absolute cache.
+    pub cache_rows: usize,
+}
+
+/// A pass's relative-attention rows: the projected queries, gates, relative states and sinks
+/// (f32), the attention's BF16 output and its exact f32 widening.
+#[derive(Debug, Clone, Copy)]
+pub struct RelativeRows {
+    /// `[rows][heads][head_dim]` f32.
+    pub q: Deviceptr,
+    /// `[rows][heads][head_dim]` f32, before the sigmoid.
+    pub gate: Deviceptr,
+    /// `[rows][heads][d_rel]` f32.
+    pub rel: Deviceptr,
+    /// `[rows][heads]` f32.
+    pub sink: Deviceptr,
+    /// `[rows][heads][head_dim]` BF16, the body's output.
+    pub attended: Deviceptr,
+    /// `[rows][heads][head_dim]` f32, its widening (the output projection's input).
+    pub out: Deviceptr,
+}
+
+/// Relative attention (Inkling's) on the device, held to `sparkflash_weights::relative_attention`:
+/// the f32 key and value rows rounded into BF16 caches (`epilogue_kv_store`), the exact walk a
+/// warp a (head, row) (`relative_attn_prefill`, the crate's body: the clips, tau, the relative
+/// bias, the sink, the value norm and the sigmoid gate, an online softmax in the host's position
+/// order) and its BF16 output widened to f32 (`epilogue_widen_f32`). The BF16 cache and output
+/// are the release's own types; the device equals the host fed the same BF16 caches within the
+/// body's warp-reduction order and the output's rounding.
+#[derive(Debug, Clone, Copy)]
+pub struct RelativeAttention {
+    geometry: calls::RelativeGeometry,
+    kernels: [Bound; 3],
+}
+
+impl RelativeAttention {
+    /// The attention's kernels.
+    pub const TABLE: KernelTable<3> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("epilogue_kv_store", Precision::Bf16),
+            ("relative_attn_prefill", Precision::Bf16),
+            ("epilogue_widen_f32", Precision::F32),
+        ],
+    };
+
+    /// The body's widest head and relative state (`RELATIVE_MAX_HEAD_DIM`, `RELATIVE_MAX_D_REL`).
+    pub const MAX_HEAD_DIM: usize = 128;
+    /// See [Self::MAX_HEAD_DIM].
+    pub const MAX_D_REL: usize = 32;
+
+    /// Opens the attention over `geometry` (this rank's heads).
+    ///
+    /// # Errors
+    /// A head wider than the body's, a relative state wider than a warp's, query heads that are
+    /// not whole groups of the key/value heads, or as [KernelTable::load].
+    pub fn open(cuda: &Cuda, geometry: calls::RelativeGeometry) -> Result<Self, String> {
+        let calls::RelativeGeometry {
+            heads,
+            kv_heads,
+            head_dim,
+            d_rel,
+            ..
+        } = geometry;
+        if head_dim == 0 || head_dim > Self::MAX_HEAD_DIM || d_rel > Self::MAX_D_REL {
+            return Err(format!(
+                "relative attention of heads {head_dim} wide and {d_rel} relative dimensions: the \
+                 body holds at most {} and {}",
+                Self::MAX_HEAD_DIM,
+                Self::MAX_D_REL
+            ));
+        }
+        if kv_heads == 0 || heads == 0 || !heads.is_multiple_of(kv_heads) {
+            return Err(format!(
+                "relative attention of {heads} query heads over {kv_heads} key/value heads: the \
+                 query heads must be whole groups"
+            ));
+        }
+        Ok(Self {
+            geometry,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// The pass's `rows` key and value rows (`[rows][kv_heads][head_dim]` f32) into the caches
+    /// at `position` onward. A pass stores every row before any attends, so a ring must hold the
+    /// window plus the widest pass less one.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn store<C: Launcher>(
+        &self,
+        cx: &C,
+        cache: RelativeCache,
+        (key, value): (Deviceptr, Deviceptr),
+        (rows, position): (usize, usize),
+    ) -> Result<(), BackendError> {
+        let width = self.geometry.kv_heads * self.geometry.head_dim;
+        cx.call(
+            self.kernels[0],
+            calls::kv_store(
+                (key.0, value.0, cache.keys.0, cache.values.0),
+                (rows, position),
+                (width, cache.cache_rows),
+            ),
+        )
+    }
+
+    /// The pass's attention: row `r` at `first_position + r`, reading back `window` positions
+    /// (0: every one), at `tau` or each row's own `taus` (`[rows]` f32), into `rows.out`.
+    ///
+    /// # Errors
+    /// A window wider than a ring holds, or the driver's refusal.
+    pub fn attend<C: Launcher>(
+        &self,
+        cx: &C,
+        (layer, cache): (RelativeLayer, RelativeCache),
+        pass: RelativeRows,
+        (rows, first_position, window): (usize, usize, usize),
+        (tau, taus): (f32, Option<Deviceptr>),
+    ) -> Result<(), BackendError> {
+        if cache.cache_rows > 0 && (window == 0 || window + rows - 1 > cache.cache_rows) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a ring of {} slots under a window of {window} for a pass of {rows} rows",
+                    cache.cache_rows
+                ),
+            ));
+        }
+        let geometry = self.geometry;
+        cx.call(
+            self.kernels[1],
+            calls::relative_attention(
+                (pass.q.0, pass.gate.0, cache.keys.0, cache.values.0),
+                (
+                    pass.rel.0,
+                    layer.bank.0,
+                    pass.sink.0,
+                    layer.q_scale.0,
+                    layer.rel_scale.0,
+                    pass.attended.0,
+                ),
+                geometry,
+                (
+                    rows,
+                    first_position,
+                    window,
+                    cache.cache_rows,
+                    layer.rel_extent,
+                ),
+                (tau, taus.map_or(0, |taus| taus.0)),
+            ),
+        )?;
+        cx.call(
+            self.kernels[2],
+            calls::widen_f32(
+                pass.attended.0,
+                pass.out.0,
+                rows * geometry.heads * geometry.head_dim,
+            ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4580,6 +4768,9 @@ mod tests {
         BlockResidualMixer::TABLE
             .check()
             .expect("the block residual");
+        RelativeAttention::TABLE
+            .check()
+            .expect("the relative attention");
         for precision in [Precision::Bf16, Precision::Fp8E4M3] {
             AbsorbedMla::table(precision)
                 .check()
