@@ -927,7 +927,7 @@ fn a_shared_checkpoint_is_not_replaced_by_a_loadable_cross_image() {
         error
             .reasons
             .iter()
-            .any(|reason| reason.contains("qwen4_moe")),
+            .any(|reason| reason.contains("token_experts")),
         "{error}"
     );
 }
@@ -1573,4 +1573,36 @@ fn the_qwen_layouts_state_the_producers_wiring() {
         facts.get("language.quantize.activation_dynamic"),
         Some(&sparkflash_model::stack::FactValue::Bool(false))
     );
+}
+
+/// Milestone 5: Qwen's layouts open on the base's value table. A fact only a part Qwen does not
+/// plan reads (the query's low rank, the Sinkhorn schedule, YaRN's bounds) carries zero, and its
+/// stated null SwiGLU limit is the reference's unclamped zero.
+#[test]
+fn the_qwen_layouts_open_on_the_base_value_table() {
+    use sparkflash_model_deepseek_v41::described;
+    for (name, streams) in [
+        ("Qwen BF16", 4),
+        ("Qwen NVFP4", 4),
+        ("Qwen FP8", 4),
+        ("Qwen3.6 FP8", 0),
+    ] {
+        let document = document(name);
+        let config = described::from_config(&document.text)
+            .unwrap_or_else(|error| panic!("{name} opens on the value table: {error}"));
+        assert_eq!(config.q_lora_rank, 0, "{name}: no MLA, no query rank");
+        assert_eq!(config.hc_mult, streams, "{name}: the stated stream count");
+        assert_eq!(
+            (config.hc_sinkhorn_iters, config.hc_eps),
+            (0, 0.0),
+            "{name}"
+        );
+        assert_eq!(config.swiglu_limit, 0.0, "{name}: no clamp");
+        assert_eq!(
+            (config.original_seq_len, config.rope_factor),
+            (0, 0.0),
+            "{name}: a plain rotation"
+        );
+        assert!(config.rope_theta > 0.0, "{name}: the stated rotary base");
+    }
 }

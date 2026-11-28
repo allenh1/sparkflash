@@ -211,8 +211,10 @@ pub fn from_facts(
     architecture: &Architecture,
     dense: Option<StoredFormat>,
 ) -> Result<ModelConfig, ConfigError> {
-    // A fact is required only when a part that reads it is planned: the rotary base and its
-    // YaRN bounds for a rotated attention, the grouped output's widths for an MLA with groups,
+    // A fact is required only when a part that reads it is planned: the query's low rank for an
+    // MLA, the stream count for a hyper-connected residual and the Sinkhorn schedule for a
+    // manifold one, the rotary base for a rotated attention and its YaRN bounds for a
+    // YaRN-scaled one, the grouped output's widths for an MLA with groups,
     // the compressor's base for a compressed layer, the indexer's for an indexed one. A stack
     // without the part carries zero, as the open manifest records an absent width.
     let rotated = int(facts, "rope_head_dim")? > 0;
@@ -224,6 +226,29 @@ pub fn from_facts(
                 ..
             }
         )
+    });
+    let latent = architecture.layers.iter().any(|layer| {
+        matches!(
+            layer.attention.kind,
+            sparkflash_model::architecture::AttentionKind::Mla { .. }
+        )
+    });
+    let hyper = |manifold_only: bool| {
+        architecture.layers.iter().any(|layer| {
+            matches!(&layer.residual, sparkflash_model::architecture::Residual::Hyper(hyper)
+                if hyper.manifold || !manifold_only)
+        })
+    };
+    let (widened, manifold) = (hyper(false), hyper(true));
+    // YaRN's bounds are read only where a layer's rotation is scaled by it; a plain rotation
+    // carries zero, which the base reads as no correction.
+    let yarn = architecture.layers.iter().any(|layer| {
+        layer
+            .attention
+            .rope
+            .scaling
+            .as_ref()
+            .is_some_and(|scaling| scaling.kind == "yarn")
     });
     let indexed = !integers(facts, "index_source_layers")?.is_empty();
     let compress_ratios = integers(facts, "compress_ratios")?;
@@ -241,6 +266,13 @@ pub fn from_facts(
         } else {
             Ok(opt_float(facts, name).unwrap_or(0.0))
         }
+    };
+    // The SwiGLU clamp sits inside the reference's `if swiglu_limit > 0`: a description that
+    // states no limit (a null) clamps nothing, which the base spells as zero. A missing fact is
+    // still refused.
+    let swiglu_limit = match facts.get("swiglu_limit") {
+        Some(FactValue::Null) => 0.0,
+        _ => float(facts, "swiglu_limit")?,
     };
     let absorbed_latent = match facts
         .get("language.mla_attention.form")
@@ -355,8 +387,8 @@ pub fn from_facts(
         n_activated_experts: int(facts, "n_activated_experts")?,
         score_func: text(facts, "score_func")?,
         route_scale: float(facts, "route_scale")?,
-        swiglu_limit: float(facts, "swiglu_limit")?,
-        q_lora_rank: int(facts, "q_lora_rank")?,
+        swiglu_limit,
+        q_lora_rank: by_part_int(latent, "q_lora_rank")?,
         head_dim: int(facts, "head_dim")?,
         rope_head_dim: int(facts, "rope_head_dim")?,
         norm_eps: float(facts, "norm_eps")?,
@@ -365,20 +397,20 @@ pub fn from_facts(
         window_size: opt_int(facts, "window_size").unwrap_or(0),
         kv_source_layers: integers(facts, "kv_source_layers")?,
         index_source_layers: integers(facts, "index_source_layers")?,
-        original_seq_len: by_part_int(rotated, "original_seq_len")?,
+        original_seq_len: by_part_int(rotated && yarn, "original_seq_len")?,
         rope_theta: by_part_float(rotated, "rope_theta")?,
-        rope_factor: by_part_float(rotated, "rope_factor")?,
-        beta_fast: by_part_float(rotated, "beta_fast")?,
-        beta_slow: by_part_float(rotated, "beta_slow")?,
+        rope_factor: by_part_float(rotated && yarn, "rope_factor")?,
+        beta_fast: by_part_float(rotated && yarn, "beta_fast")?,
+        beta_slow: by_part_float(rotated && yarn, "beta_slow")?,
         index_n_heads: by_part_int(indexed, "index_n_heads")?,
         index_head_dim: by_part_int(indexed, "index_head_dim")?,
         index_topk: by_part_int(indexed, "index_topk")?,
         candidate_source_layer: int(facts, "candidate_source_layer")?,
         candidate_topk_blocks: int(facts, "candidate_topk_blocks")?,
         candidate_block_size: int(facts, "candidate_block_size")?,
-        hc_mult: int(facts, "hc_mult")?,
-        hc_sinkhorn_iters: int(facts, "hc_sinkhorn_iters")?,
-        hc_eps: float(facts, "hc_eps")?,
+        hc_mult: by_part_int(widened, "hc_mult")?,
+        hc_sinkhorn_iters: by_part_int(manifold, "hc_sinkhorn_iters")?,
+        hc_eps: by_part_float(manifold, "hc_eps")?,
         engram_layer_ids: integers(facts, "engram_layer_ids")?,
         engram_vocab_size: opt_int(facts, "engram_vocab_size").unwrap_or(0),
         engram_num_embeddings: integers(facts, "engram_num_embeddings").unwrap_or_default(),
