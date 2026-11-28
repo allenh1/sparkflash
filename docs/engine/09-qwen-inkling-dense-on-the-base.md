@@ -29,7 +29,7 @@ Inkling's move reuses (section 4); dense moves last, because by then it has noth
 
 ## 1. Decisions taken for this milestone (D127-D131)
 
-These go into `docs/DECISIONS.md` with the first commit that depends on each.
+They are recorded in `docs/DECISIONS.md`.
 
 * **D127. NVFP4 and FP8 activations follow the release's recipe.** Qwen3.8-Flash-Next NVFP4 is a
   ModelOpt W4A4 export: its activations are FP4 under the static global `input_scale`, and its
