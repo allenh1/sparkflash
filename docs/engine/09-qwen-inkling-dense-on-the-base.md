@@ -195,6 +195,28 @@ quantizer and the layout's stated facts.
   * Left for the FP8 release: its language experts are `tile_rows`/`tiles` on 128-row tiles of a
     640-wide intermediate (5 tiles, uneven over 2 or 4 ranks), which needs the shared plan's
     padded tile split (`TpPlan::split_tiles`) in the resident plan and the converter.
+* **Status (2026-11-28, W1 converter).** `sparkflash convert --base` sends a Qwen checkpoint
+  through the base's converter (`353d6ee9`); without it the crate's pack converts, which the crate
+  still serves from until S1. DeepSeek and GLM already convert through the base; Inkling, a novel
+  architecture and `--inspect` refuse the flag by name. The expert share is now held the way the
+  launch reads it (`8b1302dd`): the description gives each tiled expert weight and its block
+  scale the layout's tile over the split axis's logical length (`SplitTile`), and past one rank
+  the resident plan holds the even share rounded up to the tile in the tensor's own units —
+  w1/w3 `[192, 1280]` with scales `[192, 160]`, w2 `[2560, 96]` with its scale `[2560, 12]` at
+  TP 4 — reading the even 160 columns and zero filling the rest (`ShareFill`,
+  `TensorLayout::PaddedShare`), the crate's `Shard::expert_width` placement. The converter and
+  the streaming load pad through the one `ShareFill::pad`. An unpadded plan hashes as before, so
+  GLM's plan is byte-identical at worlds 1, 2 and 4 and DeepSeek's converted files are
+  untouched. Decision (overnight): the fill is a property of the planned share, not a converter
+  layout chosen by name. The FP8 release's experts take the other kind beside it, a run of whole
+  tiles (`ShareKind::Run`): `tile_rows` and `tiles` give each tensor its own tile (128 for the
+  weights, one block for the `weight_scale_inv` planes), `TpPlan::split_tiles` cuts the five
+  128-row blocks of a 640-wide intermediate 2/1/1/1 at TP 4 (3/2 at TP 2), the crate's
+  `expert_tiles`, nothing padded, and `ShardPlan` reads the run by the same geometry
+  (`insert_run`). The layout's stated axis travels with the tile, so a plan that splits the other
+  axis is refused by name. Proved on a patterned container at every rank, the header-only plan
+  and the verified read byte for byte; no FP8 release is on the cluster, so its load proof waits
+  for a download.
 
 ### H. The low-rank hyper-connection
 

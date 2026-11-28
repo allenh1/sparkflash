@@ -289,9 +289,10 @@ struct DescribedHeader {
         sparkflash_model::format::StoredFormat,
         sparkflash_model::format::StoredFormat,
     )>,
-    /// The tile each tiled expert share rounds up to, by base name: an expert split that states
+    /// The tile each tiled expert share is stated in, by base name: an expert split that states
     /// a `tile` gives it to its weight and the weight's block scale (`.scale`), over the split
-    /// axis's logical length. The scalars beside them are whole.
+    /// axis's logical length; a tile run (`tiles`, `tile_rows`) gives it to its own tensor. The
+    /// scalars beside them are whole.
     tiles: BTreeMap<String, crate::resident::SplitTile>,
 }
 
@@ -327,12 +328,15 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
     {
         for tensor in tensors {
             let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
+            use crate::resident::ShareKind;
             let axis = match tensor.split {
-                TensorSplit::ExpertRows => Some(0),
-                TensorSplit::ExpertColumns => Some(1),
+                TensorSplit::ExpertRows => Some((0, ShareKind::Padded)),
+                TensorSplit::ExpertColumns => Some((1, ShareKind::Padded)),
+                TensorSplit::TileRows => Some((0, ShareKind::Run)),
+                TensorSplit::Tiles => Some((1, ShareKind::Run)),
                 _ => None,
             };
-            if let (Some(axis), Some(tile)) = (axis, tensor.tile) {
+            if let (Some((axis, kind)), Some(tile)) = (axis, tensor.tile) {
                 let extent = *tensor.shape.get(axis).ok_or_else(|| {
                     format!(
                         "layout {}: {} splits axis {axis} and its shape is {:?}",
@@ -341,9 +345,18 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
                         tensor.shape
                     )
                 })?;
-                let tile = crate::resident::SplitTile { extent, tile };
+                let tile = crate::resident::SplitTile {
+                    axis,
+                    extent,
+                    tile,
+                    kind,
+                };
                 described.tiles.insert(base_name.to_owned(), tile);
-                if let Some(stem) = base_name.strip_suffix(".weight") {
+                // A padded share's block scale shares its weight's tile; a run's scale states
+                // its own (a tile of one block).
+                if kind == ShareKind::Padded
+                    && let Some(stem) = base_name.strip_suffix(".weight")
+                {
                     described.tiles.insert(format!("{stem}.scale"), tile);
                 }
             }

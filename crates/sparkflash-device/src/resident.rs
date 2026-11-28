@@ -223,18 +223,34 @@ pub struct HeaderEntry {
     pub tile: Option<SplitTile>,
 }
 
-/// The tile a tensor's split share rounds up to past one rank (an expert split's `tile`).
+/// The tile a tensor's split share is stated in (an expert split's `tile`).
 ///
 /// `extent` is the split axis's length in the units the tile is stated in (an FP4 expert's
 /// intermediate columns, not its packed bytes or its block scales), so one rule serves the weight
-/// and its scale plane. Past one rank a share of `extent / world` rounds up to a whole tile and
-/// the rest is zero filled ([ShareFill]); at one rank the share is the whole axis.
+/// and its scale plane. At one rank the share is the whole axis; past one, [ShareKind] says how
+/// the tile shapes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplitTile {
+    /// The axis the layout splits (0 for rows, 1 for columns).
+    pub axis: usize,
     /// The split axis's length in the tile's units.
     pub extent: usize,
-    /// The width a share rounds up to.
+    /// The tile's width.
     pub tile: usize,
+    /// How the tile shapes a share.
+    pub kind: ShareKind,
+}
+
+/// How a [SplitTile] shapes a rank's share past one rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareKind {
+    /// The even share of `extent / world` rounds up to a whole tile and the rest is zero filled
+    /// ([ShareFill]): an NVFP4 expert's 160 columns held as 192.
+    Padded,
+    /// The axis's whole tiles split as runs, the first `tiles % world` ranks one tile more
+    /// ([sparkflash_model::TpPlan::split_tiles]): an FP8 expert's five 128-row blocks as
+    /// 2/1/1/1 over four ranks, nothing padded.
+    Run,
 }
 
 /// A rank's share padded to its tile: the rows and row bytes read from the checkpoint, and the
@@ -580,6 +596,9 @@ pub struct ResidentShard {
     /// The zero fill a tiled share holds past the rows it reads ([SplitTile]); `None` when the
     /// rank holds what it reads. `shard_shape` is the held shape, `shard_bytes` the read bytes.
     pub fill: Option<ShareFill>,
+    /// The run of whole tiles a [ShareKind::Run] share reads, as `(first, count)` rows (a column
+    /// split) or columns (a row split); `None` for the even share.
+    pub run: Option<(usize, usize)>,
 }
 
 /// The device operand layout a planned weight offers a computed kernel.
@@ -865,9 +884,41 @@ impl ResidentPlan {
                     )));
                 }
             };
-            let (shard_bytes, mut shard_shape, ranges) = match classification.rule {
-                None => (0, Vec::new(), 0),
-                Some(rule) => {
+            // A tiled share past one rank: a run of whole tiles is its own geometry (the even
+            // split would refuse five tiles over four ranks); a padded one widens the even share.
+            let tiled = match (entry.tile, classification.rule) {
+                (Some(tile), Some(rule @ (ShardRule::Column | ShardRule::Row)))
+                    if tp.world() > 1 && classification.placement == Placement::Resident =>
+                {
+                    Some((tile, rule))
+                }
+                _ => None,
+            };
+            let run = match tiled {
+                Some((tile, rule)) if tile.kind == ShareKind::Run => {
+                    if !sections.is_empty() {
+                        return Err(ShardError::Plan(format!(
+                            "{}: the layout states both a tile run and row runs {sections:?}",
+                            entry.name
+                        )));
+                    }
+                    Some(tile_run(tp, &entry.name, (rule, tile), &entry.shape)?)
+                }
+                _ => None,
+            };
+            let (shard_bytes, mut shard_shape, ranges) = match (classification.rule, run) {
+                (None, _) => (0, Vec::new(), 0),
+                (Some(rule), Some(run)) => {
+                    let mut plan = crate::shard::ShardPlan::from_tp_plan(tp)?;
+                    plan.insert(entry.name.clone(), rule);
+                    plan.insert_run(entry.name.clone(), Some(run));
+                    let (bytes, ranges) =
+                        plan.share_geometry(&entry.name, rule, &entry.shape, stored_bytes)?;
+                    let mut shape = entry.shape.clone();
+                    shape[usize::from(rule == ShardRule::Row)] = run.1;
+                    (bytes, shape, ranges)
+                }
+                (Some(rule), None) => {
                     let (bytes, ranges, shape) = slice_geometry(
                         tp,
                         &entry.name,
@@ -878,18 +929,14 @@ impl ResidentPlan {
                     (bytes, shape, ranges)
                 }
             };
-            let fill = match (entry.tile, classification.rule) {
-                (Some(tile), Some(rule @ (ShardRule::Column | ShardRule::Row)))
-                    if tp.world() > 1 && classification.placement == Placement::Resident =>
-                {
-                    share_fill(
-                        tp.world(),
-                        &entry.name,
-                        (rule, tile),
-                        &entry.shape,
-                        (shard_bytes, &mut shard_shape),
-                    )?
-                }
+            let fill = match tiled {
+                Some((tile, rule)) if tile.kind == ShareKind::Padded => share_fill(
+                    tp.world(),
+                    &entry.name,
+                    (rule, tile),
+                    &entry.shape,
+                    (shard_bytes, &mut shard_shape),
+                )?,
                 _ => None,
             };
             shards.push(ResidentShard {
@@ -906,6 +953,7 @@ impl ResidentPlan {
                 ranges,
                 sections,
                 fill,
+                run,
             });
         }
         shards.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1054,6 +1102,13 @@ impl ResidentPlan {
                     hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
                 }
             }
+            // So does a tile run.
+            if let Some((first, count)) = shard.run {
+                for word in [first, count] {
+                    hash ^= word as u64;
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
         }
         hash
     }
@@ -1073,6 +1128,7 @@ impl ResidentPlan {
             })?;
             plan.insert(shard.name.clone(), rule);
             plan.insert_sections(shard.name.clone(), shard.sections.clone());
+            plan.insert_run(shard.name.clone(), shard.run);
         }
         Ok(plan)
     }
@@ -1125,12 +1181,51 @@ pub(crate) fn scalar_rows(stored_shape: &[usize]) -> u64 {
     }
 }
 
-/// Shape and byte arithmetic for one slice, mirroring [\`ShardPlan\`](crate::shard::ShardPlan).
-///
-/// Kept here because the header-only plan must compute the same numbers without a
-/// [\`SafeTensorsSource\`](sparkflash_engine::safetensors::SafeTensorsSource); the cross-check test
-/// compares this arithmetic against \`ShardPlan::verify\` on the same synthetic container so the two
-/// cannot drift.
+/// The run of whole tiles a [ShareKind::Run] share reads, as `(first, count)` in the tensor's own
+/// units along its split axis: [sparkflash_model::TpPlan::split_tiles] over the stated extent,
+/// scaled to the stored axis (a block scale's tile of one covers one of its own rows).
+fn tile_run(
+    tp: sparkflash_model::TpPlan,
+    name: &str,
+    (rule, tile): (ShardRule, SplitTile),
+    stored_shape: &[usize],
+) -> Result<(usize, usize), ShardError> {
+    let axis = usize::from(rule == ShardRule::Row);
+    let refuse = |why: String| ShardError::Plan(format!("{name}: {why}"));
+    if axis != tile.axis {
+        return Err(refuse(format!(
+            "the layout runs its tiles along axis {} and the plan splits it {rule:?}",
+            tile.axis
+        )));
+    }
+    let Some(&length) = stored_shape.get(axis) else {
+        return Err(refuse(format!(
+            "a tile run splits axis {axis}, and the tensor is stored {stored_shape:?}"
+        )));
+    };
+    if length == 0 || !tile.extent.is_multiple_of(length) {
+        return Err(refuse(format!(
+            "its {length}-long split axis does not stand for the {} the tile {} is stated over",
+            tile.extent, tile.tile
+        )));
+    }
+    let per = tile.extent / length;
+    let split = tp
+        .split_tiles(
+            tile.extent,
+            tile.tile,
+            sparkflash_model::TpAxis::Intermediate,
+        )
+        .map_err(|error| refuse(format!("its tile run: {error}")))?;
+    if !split.offset.is_multiple_of(per) || !split.per_rank.is_multiple_of(per) {
+        return Err(refuse(format!(
+            "a run of {} units from {} is not whole {per}-unit elements",
+            split.per_rank, split.offset
+        )));
+    }
+    Ok((split.offset / per, split.per_rank / per))
+}
+
 /// The zero fill a tiled share holds: the even share of `extent / world` tile units rounds up to
 /// a whole tile, and the split axis's held length is that many units in the tensor's own (a packed
 /// byte holds two FP4 values, a block scale covers sixteen). `shard_shape` becomes the held
@@ -1144,6 +1239,12 @@ fn share_fill(
 ) -> Result<Option<ShareFill>, ShardError> {
     let axis = usize::from(rule == ShardRule::Row);
     let refuse = |why: String| ShardError::Plan(format!("{name}: {why}"));
+    if axis != tile.axis {
+        return Err(refuse(format!(
+            "the layout tiles its axis {} and the plan splits it {rule:?}",
+            tile.axis
+        )));
+    }
     let (Some(&length), Some(&share)) = (stored_shape.get(axis), shard_shape.get(axis)) else {
         return Err(refuse(format!(
             "a tiled share splits axis {axis}, and the tensor is stored {stored_shape:?}"
@@ -1205,6 +1306,12 @@ fn share_fill(
     Ok(Some(fill))
 }
 
+/// Shape and byte arithmetic for one slice, mirroring [\`ShardPlan\`](crate::shard::ShardPlan).
+///
+/// Kept here because the header-only plan must compute the same numbers without a
+/// [\`SafeTensorsSource\`](sparkflash_engine::safetensors::SafeTensorsSource); the cross-check test
+/// compares this arithmetic against \`ShardPlan::verify\` on the same synthetic container so the two
+/// cannot drift.
 fn slice_geometry(
     tp: sparkflash_model::TpPlan,
     name: &str,
@@ -1286,19 +1393,34 @@ mod tests {
     /// and 192 held (the crate's `expert_width`), over two 320 and over one the whole.
     #[test]
     fn a_tiled_expert_share_rounds_up_to_its_tile_zero_filled() {
-        let tile = Some(SplitTile {
-            extent: 640,
-            tile: 64,
-        });
+        let padded = |axis: usize| {
+            Some(SplitTile {
+                axis,
+                extent: 640,
+                tile: 64,
+                kind: ShareKind::Padded,
+            })
+        };
+        let tile = padded(0);
         let entries = || {
             [
-                ("layers.0.ffn.experts.0.w1.weight", "U8", vec![640, 1280]),
-                ("layers.0.ffn.experts.0.w1.scale", "F8_E4M3", vec![640, 160]),
-                ("layers.0.ffn.experts.0.w2.weight", "U8", vec![2560, 320]),
-                ("layers.0.ffn.experts.0.w2.scale", "F8_E4M3", vec![2560, 40]),
+                ("layers.0.ffn.experts.0.w1.weight", "U8", vec![640, 1280], 0),
+                (
+                    "layers.0.ffn.experts.0.w1.scale",
+                    "F8_E4M3",
+                    vec![640, 160],
+                    0,
+                ),
+                ("layers.0.ffn.experts.0.w2.weight", "U8", vec![2560, 320], 1),
+                (
+                    "layers.0.ffn.experts.0.w2.scale",
+                    "F8_E4M3",
+                    vec![2560, 40],
+                    1,
+                ),
             ]
             .into_iter()
-            .map(|(name, dtype, shape)| entry(name, dtype, &shape).with_tile(tile))
+            .map(|(name, dtype, shape, axis)| entry(name, dtype, &shape).with_tile(padded(axis)))
             .collect::<Vec<_>>()
         };
         let plan = |world: usize, rank: usize| {
@@ -1376,6 +1498,100 @@ mod tests {
         )
         .expect_err("600 rows do not stand for 640 columns");
         assert!(error.to_string().contains("does not stand for"), "{error}");
+    }
+
+    /// An FP8 expert's share is a run of whole 128-wide tiles, the first `tiles % world` ranks a
+    /// tile more (the crate's `expert_tiles`): 640 intermediate rows are five tiles, 2/1/1/1 over
+    /// four ranks, in the weight and in its block scale (one row a tile), nothing padded. The
+    /// header-only plan and the verified read agree on every rank, byte for byte.
+    #[test]
+    fn an_fp8_expert_share_is_a_run_of_whole_tiles() {
+        let run = |axis: usize, extent: usize, tile: usize| {
+            Some(SplitTile {
+                axis,
+                extent,
+                tile,
+                kind: ShareKind::Run,
+            })
+        };
+        let entries = || {
+            vec![
+                entry("layers.0.ffn.experts.0.w1.weight", "F8_E4M3", &[640, 256])
+                    .with_tile(run(0, 640, 128)),
+                entry("layers.0.ffn.experts.0.w1.scale", "BF16", &[5, 2]).with_tile(run(0, 5, 1)),
+                entry("layers.0.ffn.experts.0.w2.weight", "F8_E4M3", &[256, 640])
+                    .with_tile(run(1, 640, 128)),
+                entry("layers.0.ffn.experts.0.w2.scale", "BF16", &[2, 5]).with_tile(run(1, 5, 1)),
+            ]
+        };
+        let (_dir, source) = patterned_source(&entries(), |tensor, at| {
+            ((at * 31 + tensor * 7) % 251) as u8
+        });
+        let whole = |tensor: usize, len: usize| {
+            (0..len)
+                .map(|at| ((at * 31 + tensor * 7) % 251) as u8)
+                .collect::<Vec<u8>>()
+        };
+        for (rank, first, count) in [(0, 0, 2), (1, 2, 1), (2, 3, 1), (3, 4, 1)] {
+            let tp = sparkflash_model::TpPlan::new(4, rank).expect("a rank");
+            let plan = ResidentPlan::plan_with_tp(tp, entries()).expect("the runs plan");
+            let shard_plan = plan.shard_plan().expect("the read plan");
+            // (name, tensor index, rows, columns, element bytes, tile, split axis)
+            for (name, tensor, rows, columns, element, tile, axis) in [
+                ("layers.0.ffn.experts.0.w1.weight", 0, 640, 256, 1, 128, 0),
+                ("layers.0.ffn.experts.0.w1.scale", 1, 5, 2, 2, 1, 0),
+                ("layers.0.ffn.experts.0.w2.weight", 2, 256, 640, 1, 128, 1),
+                ("layers.0.ffn.experts.0.w2.scale", 3, 2, 5, 2, 1, 1),
+            ] {
+                let shard = shard_named(&plan, name);
+                let (start, length) = (first * tile, count * tile);
+                assert_eq!(shard.run, Some((start, length)), "{name} rank {rank}");
+                assert_eq!(shard.fill, None, "{name}");
+                let held = if axis == 0 {
+                    vec![length, columns]
+                } else {
+                    vec![rows, length]
+                };
+                assert_eq!(shard.shard_shape, held, "{name} rank {rank}");
+                let all = whole(tensor, rows * columns * element);
+                let expected: Vec<u8> = if axis == 0 {
+                    all[start * columns * element..(start + length) * columns * element].to_vec()
+                } else {
+                    (0..rows)
+                        .flat_map(|row| {
+                            let at = (row * columns + start) * element;
+                            all[at..at + length * element].to_vec()
+                        })
+                        .collect()
+                };
+                assert_eq!(
+                    shard.shard_bytes,
+                    expected.len() as u64,
+                    "{name} rank {rank}"
+                );
+                let read = shard_plan.read(&source, name).expect("the run reads");
+                assert_eq!(read.shard_shape, held, "{name} rank {rank}");
+                assert_eq!(read.bytes, expected, "{name} rank {rank}");
+            }
+        }
+        // One rank holds the whole axis, with no run.
+        let tp = sparkflash_model::TpPlan::new(1, 0).expect("a rank");
+        let one = ResidentPlan::plan_with_tp(tp, entries()).expect("one rank plans");
+        assert!(one.shards().iter().all(|shard| shard.run.is_none()));
+        // A run along the axis the plan does not split is refused by name.
+        let tp = sparkflash_model::TpPlan::new(4, 0).expect("a rank");
+        let error = ResidentPlan::plan_with_tp(
+            tp,
+            [
+                entry("layers.0.ffn.experts.0.w1.weight", "F8_E4M3", &[640, 256])
+                    .with_tile(run(1, 256, 128)),
+            ],
+        )
+        .expect_err("a column run on a row split");
+        assert!(
+            error.to_string().contains("runs its tiles along axis 1"),
+            "{error}"
+        );
     }
 
     /// A padded share holds each read row at the head of its held row, and zero past the rows read.
@@ -1872,13 +2088,24 @@ mod tests {
     /// Writes a one-shard safetensors container for the entries and opens it, so the header-only
     /// plan can be compared with the verified ShardPlan on identical inputs.
     fn synthetic_source(entries: &[HeaderEntry]) -> (tempfile::TempDir, SafeTensorsSource) {
+        patterned_source(entries, |_, _| 0)
+    }
+
+    /// [synthetic_source] with each tensor's bytes from `pattern(tensor index, byte index)`, so a
+    /// read's offsets show in its bytes.
+    fn patterned_source(
+        entries: &[HeaderEntry],
+        pattern: fn(usize, usize) -> u8,
+    ) -> (tempfile::TempDir, SafeTensorsSource) {
         let dir = tempfile::tempdir().expect("tempdir");
         let shard_name = "model-00001-of-00001.safetensors";
         let mut header = String::from("{");
         let mut offset = 0u64;
         let mut data = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
-            let bytes = vec![0u8; entry.byte_len().expect("byte length") as usize];
+            let bytes = (0..entry.byte_len().expect("byte length") as usize)
+                .map(|at| pattern(index, at))
+                .collect::<Vec<_>>();
             if index > 0 {
                 header.push(',');
             }

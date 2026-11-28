@@ -1623,6 +1623,7 @@ mod tests {
                 ranges: 0,
                 sections: Vec::new(),
                 fill: None,
+                run: None,
             };
         assert_eq!(
             b12x_layout(&planned(

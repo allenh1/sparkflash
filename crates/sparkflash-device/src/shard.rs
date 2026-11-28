@@ -130,6 +130,9 @@ pub struct ShardPlan {
     /// The runs a column-parallel tensor's rows stack, when its layout states several
     /// ([Self::insert_sections]): a rank reads its share of each run, in order.
     sections: BTreeMap<String, Vec<usize>>,
+    /// The run of whole tiles a tensor's split axis gives this rank, as `(first, count)` in the
+    /// tensor's own units, when its share is not the even one ([Self::insert_run]).
+    runs: BTreeMap<String, (usize, usize)>,
 }
 
 /// A packed BF16 weight as its logical rows: the stored `[rows, row_bytes]` U8 tensor and the
@@ -350,6 +353,7 @@ impl ShardPlan {
             tp_world,
             rules: BTreeMap::new(),
             sections: BTreeMap::new(),
+            runs: BTreeMap::new(),
         })
     }
 
@@ -416,6 +420,22 @@ impl ShardPlan {
     /// The runs a tensor's rows stack, empty when it splits as one run.
     pub fn sections(&self, name: &str) -> &[usize] {
         self.sections.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// States that this rank's share of a split tensor is `count` rows (a column split) or
+    /// columns (a row split) from `first`, a run of whole tiles rather than the even share (an
+    /// FP8 expert's 128-wide scale tiles, 2/1/1/1 over four ranks).
+    pub fn insert_run(&mut self, name: impl Into<String>, run: Option<(usize, usize)>) {
+        let name = name.into();
+        match run {
+            Some(run) => self.runs.insert(name, run),
+            None => self.runs.remove(&name),
+        };
+    }
+
+    /// The run of whole tiles a tensor's share is, when it is not the even share.
+    pub fn run(&self, name: &str) -> Option<(usize, usize)> {
+        self.runs.get(name).copied()
     }
 
     /// The number of tensors the plan describes.
@@ -527,10 +547,12 @@ impl ShardPlan {
             None => source.read_ranges_into(name, &ranges, dst)?,
         }
         let mut shard_shape = shape.clone();
-        match rule {
-            ShardRule::Replicated => {}
-            ShardRule::Column => shard_shape[0] /= self.tp_world,
-            ShardRule::Row => shard_shape[1] /= self.tp_world,
+        match (rule, self.run(name)) {
+            (ShardRule::Replicated, _) => {}
+            (ShardRule::Column, Some((_, count))) => shard_shape[0] = count,
+            (ShardRule::Row, Some((_, count))) => shard_shape[1] = count,
+            (ShardRule::Column, None) => shard_shape[0] /= self.tp_world,
+            (ShardRule::Row, None) => shard_shape[1] /= self.tp_world,
         }
         Ok(VerifiedTensor {
             name: name.to_owned(),
@@ -574,6 +596,22 @@ impl ShardPlan {
         })
     }
 
+    /// The bytes one slice read takes and the ranges it issues, from the stored shape and byte
+    /// length: the header-only plan's numbers for a share it states ([Self::insert_run]).
+    ///
+    /// # Errors
+    /// [ShardError::Plan] when the shape cannot be split as planned.
+    pub(crate) fn share_geometry(
+        &self,
+        name: &str,
+        rule: ShardRule,
+        stored_shape: &[usize],
+        stored_bytes: u64,
+    ) -> Result<(u64, usize), ShardError> {
+        let geometry = self.geometry(name, rule, stored_shape, stored_bytes)?;
+        Ok((geometry.shard_bytes, geometry.ranges))
+    }
+
     /// The shape and byte arithmetic for one slice, from the stored shape and byte length.
     fn geometry(
         &self,
@@ -584,6 +622,16 @@ impl ShardPlan {
     ) -> Result<SliceGeometry, ShardError> {
         let tp = self.tp_world as u64;
         let row_bytes = self.row_bytes(name, stored_shape, stored_bytes)?;
+        if let Some((first, count)) = self.run(name) {
+            let (shard_bytes, ranges) =
+                run_geometry(name, rule, stored_shape, row_bytes, (first, count))?;
+            return Ok(SliceGeometry {
+                shard_bytes,
+                stored_bytes,
+                row_bytes,
+                ranges,
+            });
+        }
         let (shard_bytes, ranges) = match rule {
             ShardRule::Replicated => (stored_bytes, 1),
             ShardRule::Column => {
@@ -600,7 +648,9 @@ impl ShardPlan {
                             "{name}: sections {sections:?} do not add up to {rows} stored rows"
                         )));
                     }
-                    if let Some(run) = sections.iter().find(|run| !(**run as u64).is_multiple_of(tp))
+                    if let Some(run) = sections
+                        .iter()
+                        .find(|run| !(**run as u64).is_multiple_of(tp))
                     {
                         return Err(ShardError::Plan(format!(
                             "{name}: a section of {run} rows does not divide into {tp} ranks"
@@ -664,6 +714,25 @@ impl ShardPlan {
         geometry: SliceGeometry,
     ) -> Vec<(u64, usize)> {
         let rank = self.tp_rank as u64;
+        if let Some((first, count)) = self.run(name) {
+            return match rule {
+                ShardRule::Row => {
+                    let column = geometry.row_bytes / stored_shape[1] as u64;
+                    (0..stored_shape[0])
+                        .map(|row| {
+                            (
+                                row as u64 * geometry.row_bytes + first as u64 * column,
+                                (count as u64 * column) as usize,
+                            )
+                        })
+                        .collect()
+                }
+                _ => vec![(
+                    first as u64 * geometry.row_bytes,
+                    (count as u64 * geometry.row_bytes) as usize,
+                )],
+            };
+        }
         match rule {
             ShardRule::Replicated => vec![(0, geometry.stored_bytes as usize)],
             ShardRule::Column if !self.sections(name).is_empty() => {
@@ -673,7 +742,10 @@ impl ShardPlan {
                     .iter()
                     .map(|&run| {
                         let share = run as u64 / self.tp_world as u64;
-                        let range = ((first + rank * share) * geometry.row_bytes, (share * geometry.row_bytes) as usize);
+                        let range = (
+                            (first + rank * share) * geometry.row_bytes,
+                            (share * geometry.row_bytes) as usize,
+                        );
                         first += run as u64;
                         range
                     })
@@ -690,6 +762,49 @@ impl ShardPlan {
                     .map(|row| (row as u64 * geometry.row_bytes + at, per_rank as usize))
                     .collect()
             }
+        }
+    }
+}
+
+/// A tile run's read: `count` rows from `first` (a column split, one range) or `count` columns
+/// from `first` of every row (a row split, one range a row), in the tensor's own units.
+fn run_geometry(
+    name: &str,
+    rule: ShardRule,
+    stored_shape: &[usize],
+    row_bytes: u64,
+    (first, count): (usize, usize),
+) -> Result<(u64, usize), ShardError> {
+    let refuse = |why: String| Err(ShardError::Plan(format!("{name}: {why}")));
+    match rule {
+        ShardRule::Replicated => refuse("a whole tensor has no run of tiles".to_owned()),
+        ShardRule::Column => {
+            let rows = stored_shape.first().copied().unwrap_or(0);
+            if count == 0 || first + count > rows {
+                return refuse(format!(
+                    "rows {first}..{} are not inside {rows}",
+                    first + count
+                ));
+            }
+            Ok((row_bytes * count as u64, 1))
+        }
+        ShardRule::Row => {
+            let [rows, columns] = stored_shape else {
+                return refuse(format!(
+                    "a row-parallel tensor must be stored two-dimensional, stored shape {stored_shape:?}"
+                ));
+            };
+            if count == 0 || first + count > *columns || !row_bytes.is_multiple_of(*columns as u64)
+            {
+                return refuse(format!(
+                    "columns {first}..{} are not inside {columns} of {row_bytes}-byte rows",
+                    first + count
+                ));
+            }
+            Ok((
+                row_bytes / *columns as u64 * count as u64 * *rows as u64,
+                *rows,
+            ))
         }
     }
 }
