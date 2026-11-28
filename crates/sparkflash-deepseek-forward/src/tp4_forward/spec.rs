@@ -2265,8 +2265,9 @@ fn serve_ticks(
             }
         };
         for Emission { seq, tokens, done } in emissions {
+            let scores = batch.take_scores(seq);
             if !tokens.is_empty() {
-                link.emit(seq, &tokens, done.is_some());
+                link.emit(seq, &tokens, &scores, done.is_some());
             }
             match done {
                 Some(Ok(outcome)) => link.finish(seq, Ok(&outcome.device()))?,

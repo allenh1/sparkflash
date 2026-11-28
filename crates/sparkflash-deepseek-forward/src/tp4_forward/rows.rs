@@ -476,6 +476,16 @@ pub(super) fn recurrent_layers() -> &'static [usize] {
     }
 }
 
+/// The name of the stack's recurrent mixer, as [recurrent_layers] reads it: "Gated DeltaNet" or
+/// "Kimi Delta Attention". A boot line that names a block names its kind, not one of the two.
+pub(super) fn recurrent_kind() -> &'static str {
+    if crate::plan::description().values().gdn_layers.is_empty() {
+        "Kimi Delta Attention"
+    } else {
+        "Gated DeltaNet"
+    }
+}
+
 /// The stack's recurrent geometry as the chunk kernels take it, or `None` for a stack with no
 /// recurrent block: a Gated DeltaNet's whole (every rank runs every head), Kimi Delta
 /// Attention's at this rank's heads (its layout splits it by heads).
@@ -5815,10 +5825,38 @@ impl DeviceLayer<'_> {
         samplers: &[(super::sample::Sampler, usize)],
         constraints: &[Option<&sparkflash_api::constrained::TokenConstraint>],
     ) -> Result<Vec<(u32, f32)>, String> {
+        self.head_rows_scored(rows, tail, transport, samplers, constraints, &[])
+            .map(|(picks, _)| picks)
+    }
+
+    /// [`Self::head_rows_multi_c`] that also answers, for every row `scored` marks, that row's
+    /// whole vocabulary of raw logits in id order, in row order: what a logprob or a
+    /// teacher-forced request is scored from.
+    ///
+    /// The head writes its raw logits whenever a row is scored (the screen, which computes only
+    /// the entries a bound cannot rule out, is skipped for that step), each scored row's slice is
+    /// read back, and the slices are all-gathered bit for bit (`tp4_tail::gather_logits`). Every
+    /// rank must pass the same `scored`, which it does: the flag is the admitted request's. A step
+    /// with no scored row runs exactly as before. The picks are the head's own; a scored row
+    /// changes no pick.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn head_rows_scored(
+        &self,
+        rows: &RowsState,
+        tail: &crate::tp4_tail::TailStage,
+        transport: &dyn sparkflash_comm::transport::Transport,
+        samplers: &[(super::sample::Sampler, usize)],
+        constraints: &[Option<&sparkflash_api::constrained::TokenConstraint>],
+        scored: &[bool],
+    ) -> Result<(Vec<(u32, f32)>, Vec<Vec<f32>>), String> {
         let n = samplers.len();
         let Some(&(sampler, index0)) = samplers.first() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
+        let scored_rows: Vec<usize> = (0..n)
+            .filter(|&row| scored.get(row).copied().unwrap_or(false))
+            .collect();
+        let any_scored = !scored_rows.is_empty();
         if n > R_MAX {
             return Err(format!("rows head: {n} rows are more than {R_MAX}"));
         }
@@ -5916,7 +5954,7 @@ impl DeviceLayer<'_> {
                     b.lm_block_arg,
                     vocab as u64,
                     n as u64,
-                    if any_truncated || any_constrained {
+                    if any_truncated || any_constrained || any_scored {
                         b.logits
                     } else {
                         0
@@ -5937,7 +5975,7 @@ impl DeviceLayer<'_> {
         match tail
             .head_screen
             .as_ref()
-            .filter(|_| !any_truncated && !any_constrained)
+            .filter(|_| !any_truncated && !any_constrained && !any_scored)
         {
             Some(screen) => {
                 let maxima = (b.lm_block_max, b.lm_block_arg);
@@ -6054,6 +6092,65 @@ impl DeviceLayer<'_> {
                     .copy_htod(&Deviceptr(b.lm_block_arg), &all_indices)?;
             }
         }
+        // The scored rows' whole vocabularies, gathered before the picks so every rank runs the
+        // same collectives in the same order whatever its rows' samplers are.
+        let mut scores = Vec::with_capacity(scored_rows.len());
+        for &row in &scored_rows {
+            let mut bytes = vec![0u8; vocab * 4];
+            self.cuda
+                .copy_dtoh(&mut bytes, &Deviceptr(b.logits + (row * vocab * 4) as u64))?;
+            let local: Vec<f32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word))
+                .collect();
+            let call = rows.gathers.get();
+            rows.gathers.set(call.wrapping_add(1));
+            let gathered = crate::tp4_tail::gather_logits(
+                transport,
+                &local,
+                ROWS_GATHER_SEQ.wrapping_sub(call % 0x1_0000),
+            )
+            .map_err(|error| format!("rows head: scoring row {row} of {n}: {error}"))?;
+            scores.push(gathered.full);
+        }
+        let picks = self.head_picks(
+            rows,
+            transport,
+            samplers,
+            sampler,
+            uniform,
+            params,
+            id_base,
+            &truncated,
+            any_truncated,
+            sampled,
+            n,
+        )?;
+        Ok((picks, scores))
+    }
+
+    /// The picks of a head whose logits and block maxima are written: the truncated rows' host
+    /// cuts, then the device argmax (or the group gather's) for the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn head_picks(
+        &self,
+        rows: &RowsState,
+        transport: &dyn sparkflash_comm::transport::Transport,
+        samplers: &[(super::sample::Sampler, usize)],
+        sampler: super::sample::Sampler,
+        uniform: bool,
+        params: u64,
+        id_base: usize,
+        truncated: &[bool],
+        any_truncated: bool,
+        sampled: bool,
+        n: usize,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        let b = rows.b;
+        let chunks = crate::tp4_tail::chunks_per_rank();
+        let vocab = crate::plan::vocab_per_rank();
         let mut picked: Vec<Option<u32>> = vec![None; n];
         if any_truncated {
             let Some((world, rank)) = self.device_exchange() else {

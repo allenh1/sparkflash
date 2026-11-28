@@ -251,6 +251,8 @@ impl DeviceServeOptions {
 /// One admitted request, from the driver to rank 0's link.
 struct Pending {
     job: DeviceJob,
+    /// The sample logprobs the request asked for; each emitted token's scored row answers them.
+    logprobs: sparkflash_api::LogprobsRequest,
     /// Whether the template opened a reasoning block: the output starts in the reasoning channel.
     reasoning: bool,
     skip_special_tokens: bool,
@@ -289,9 +291,11 @@ impl DeviceDriver {
 
 /// The first request field the device path cannot honour, if any.
 fn unsupported(request: &EngineRequest) -> Option<&'static str> {
-    if !request.logprobs.is_empty() {
+    // Sample logprobs are served: a scored request's head gathers each emitted row whole. A
+    // prompt's rows are prefill rows, whose head reads only the last one.
+    if request.logprobs.wants_prompt() {
         return Some(
-            "logprobs are not served on the TP=4 device path yet: the verify head exchanges each rank's maximum (or its top-128 for a top-p/top-k request), not a log-softmax",
+            "prompt logprobs are not served on the TP=4 device path: its prefill heads only the prompt's last row",
         );
     }
     if request.repetition_penalty != 1.0
@@ -439,6 +443,9 @@ impl ApiInferenceEngine for DeviceDriver {
         let reasoning = request.thinking
             && self.think_start.is_some()
             && request.prompt_tokens.last().copied() == self.think_start;
+        // A teacher-forced request generates exactly its forced tokens, so no stop id cuts it
+        // short; the router has already checked that it is greedy and asks for logprobs.
+        let forced = !request.forced_tokens.is_empty();
         let job = DeviceJob {
             max_tokens: request.max_tokens.min(self.max_tokens).max(1),
             temperature: if greedy { 0.0 } else { request.temperature },
@@ -453,14 +460,21 @@ impl ApiInferenceEngine for DeviceDriver {
                 u32::try_from(request.top_k).unwrap_or(0)
             },
             seed,
-            stop_ids: self.stop_ids.clone(),
+            stop_ids: if forced {
+                Vec::new()
+            } else {
+                self.stop_ids.clone()
+            },
             prompt: request.prompt_tokens,
             images: request.vision,
             constraint,
+            forced_tokens: request.forced_tokens,
+            scored: request.logprobs.wants_sample(),
         };
         let (events, answers) = tokio::sync::mpsc::unbounded_channel();
         let pending = Pending {
             job,
+            logprobs: request.logprobs,
             reasoning,
             skip_special_tokens: request.skip_special_tokens,
             stop: request.stop,
@@ -532,6 +546,9 @@ impl ApiInferenceEngine for DeviceDriver {
                     .runtime
                     .constrained
                     .unwrap_or(true),
+            // Teacher forcing: every rank feeds the forced ids in place of its pick and gathers
+            // each row whole for its logprobs (DeviceJob::forced_tokens, DeviceJob::scored).
+            forced_decoding: true,
             ..Capabilities::ALL
         }
     }
@@ -569,6 +586,9 @@ struct Live {
     completion_tokens: usize,
     /// The ids streamed so far, for the terminal [EngineEvent::TokenIds].
     ids: Vec<u32>,
+    /// The ids before the next scored token, at most four: a logprob token is decoded against them
+    /// the way vLLM decodes one ([super::LogprobDecoder]).
+    logprob_context: Vec<u32>,
     decode: DecodeState,
     stop: StopBuffer,
     /// The client stopped reading: the rest of the request is not sent.
@@ -590,6 +610,7 @@ impl Live {
             reasoning_tokens: 0,
             completion_tokens: 0,
             ids: Vec::new(),
+            logprob_context: Vec::new(),
             decode: DecodeState::default(),
             stop,
             closed: false,
@@ -636,74 +657,169 @@ impl Live {
         think_end: Option<u32>,
         metrics: &Metrics,
     ) -> bool {
-        for &token in tokens {
+        self.emit_scored(tokens, &[], tokenizer, think_end, metrics)
+    }
+
+    /// [`Self::emit`] with each token's scored row (`scores`, one a token, or none for a request
+    /// that asked for no sample logprobs): the token's [EngineEvent::TokenLogprobs] follows its
+    /// own delta. A request that asked for logprobs and got no row for a token ends with an error
+    /// rather than an answer without them.
+    fn emit_scored(
+        &mut self,
+        tokens: &[u32],
+        scores: &[Vec<f32>],
+        tokenizer: &HfTokenizerEncoder,
+        think_end: Option<u32>,
+        metrics: &Metrics,
+    ) -> bool {
+        let wanted = self.pending.logprobs.wants_sample();
+        if wanted != !scores.is_empty() || (wanted && scores.len() != tokens.len()) {
+            self.failed = Some(format!(
+                "the device loop returned {} scored row(s) for {} token(s) of a request that {} \
+                 logprobs",
+                scores.len(),
+                tokens.len(),
+                if wanted {
+                    "asked for"
+                } else {
+                    "did not ask for"
+                }
+            ));
+            return false;
+        }
+        for (index, &token) in tokens.iter().enumerate() {
             // A tick sent ahead runs one more step after the stream ends: its tokens go nowhere.
             if self.stop.matched() || self.failed.is_some() {
                 break;
             }
-            self.completion_tokens += 1;
-            self.ids.push(token);
-            metrics.record_generation_tokens(1);
-            if self.ttft.is_none() {
-                metrics
-                    .observe_time_to_first_token(self.pending.enqueued_at.elapsed().as_secs_f64());
-                self.ttft = Some(self.started.elapsed());
-            }
-            if self.reasoning && Some(token) == think_end {
-                self.reasoning_tokens += 1;
-                if self.pending_end {
-                    // Two delimiters with no token between them: the first was quoted, so it is
-                    // reasoning text, not the channel boundary.
-                    self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                    self.reasoning_tail = Some('>');
-                }
-                self.pending_end = true;
-                continue;
-            }
-            let mut piece = match self.decode_token(token, tokenizer) {
-                Ok(piece) => piece,
-                Err(message) => {
-                    self.failed = Some(message);
-                    return false;
-                }
+            // Scored before the token joins the context it is decoded against.
+            let entry = match scores.get(index) {
+                Some(row) => match self.token_logprob(token, row, tokenizer) {
+                    Ok(entry) => Some(entry),
+                    Err(message) => {
+                        self.failed = Some(message);
+                        return false;
+                    }
+                },
+                None => None,
             };
-            if self.pending_end {
-                // A delimiter closes the channel only when it is not a quoted tag in inline code:
-                // the model writes `</think>` there, with a backtick on either side.
-                self.pending_end = false;
-                let quoted = self.reasoning_tail == Some('`')
-                    && piece.as_deref().is_some_and(|text| text.starts_with('`'));
-                if quoted {
-                    self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                    self.reasoning_tail = Some('>');
-                } else {
-                    // The content channel starts after the delimiter, with its own decoder.
-                    self.reasoning = false;
-                    self.decode = DecodeState::default();
-                    piece = match self.decode_token(token, tokenizer) {
-                        Ok(piece) => piece,
-                        Err(message) => {
-                            self.failed = Some(message);
-                            return false;
-                        }
-                    };
-                }
+            if !self.emit_token(token, tokenizer, think_end, metrics) {
+                return false;
             }
-            if self.reasoning {
-                self.reasoning_tokens += 1;
-                if let Some(piece) = piece {
-                    self.reasoning_tail = piece.chars().last();
-                    self.send(EngineEvent::ReasoningDelta(piece));
-                }
-            } else {
-                // The stop matcher owns the content: it returns what is safe to send now.
-                let text = self.stop.push(piece.as_deref());
-                if !text.is_empty() {
-                    self.send(EngineEvent::ContentDelta(text));
+            if let Some(entry) = entry {
+                self.send(EngineEvent::TokenLogprobs(Box::new(entry)));
+                self.logprob_context.push(token);
+                if self.logprob_context.len() > 4 {
+                    self.logprob_context.remove(0);
                 }
             }
         }
         !(self.stop.matched() || self.closed || self.failed.is_some())
+    }
+
+    /// One position's [sparkflash_api::TokenLogprob] from its whole row of raw logits: the
+    /// host's own log-softmax and selection ([super::token_logprob]), so a device answer and a
+    /// host answer are built by one function.
+    fn token_logprob(
+        &self,
+        token: u32,
+        row: &[f32],
+        tokenizer: &HfTokenizerEncoder,
+    ) -> Result<sparkflash_api::TokenLogprob, String> {
+        let decode_ids = |ids: &[u32]| -> Result<String, String> {
+            tokenizer.tokenizer().decode(ids, false).map_err(|error| {
+                format!(
+                    "the tokenizer could not decode {} token id(s): {error}",
+                    ids.len()
+                )
+            })
+        };
+        let mut decoder = super::LogprobDecoder::new(&decode_ids);
+        for &id in &self.logprob_context {
+            decoder.push(id);
+        }
+        let logprobs = super::log_softmax(row);
+        let token_string = decoder.decode(token)?;
+        super::token_logprob(
+            &logprobs,
+            token,
+            token_string,
+            self.pending.logprobs.sample,
+            &self.pending.logprobs.token_ids,
+            &mut decoder,
+        )
+    }
+
+    /// Streams one token; false when the request must end here (the text could not be decoded,
+    /// or a stop string matched or the client left, which the caller reads).
+    fn emit_token(
+        &mut self,
+        token: u32,
+        tokenizer: &HfTokenizerEncoder,
+        think_end: Option<u32>,
+        metrics: &Metrics,
+    ) -> bool {
+        self.completion_tokens += 1;
+        self.ids.push(token);
+        metrics.record_generation_tokens(1);
+        if self.ttft.is_none() {
+            metrics.observe_time_to_first_token(self.pending.enqueued_at.elapsed().as_secs_f64());
+            self.ttft = Some(self.started.elapsed());
+        }
+        if self.reasoning && Some(token) == think_end {
+            self.reasoning_tokens += 1;
+            if self.pending_end {
+                // Two delimiters with no token between them: the first was quoted, so it is
+                // reasoning text, not the channel boundary.
+                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
+                self.reasoning_tail = Some('>');
+            }
+            self.pending_end = true;
+            return true;
+        }
+        let mut piece = match self.decode_token(token, tokenizer) {
+            Ok(piece) => piece,
+            Err(message) => {
+                self.failed = Some(message);
+                return false;
+            }
+        };
+        if self.pending_end {
+            // A delimiter closes the channel only when it is not a quoted tag in inline code:
+            // the model writes `</think>` there, with a backtick on either side.
+            self.pending_end = false;
+            let quoted = self.reasoning_tail == Some('`')
+                && piece.as_deref().is_some_and(|text| text.starts_with('`'));
+            if quoted {
+                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
+                self.reasoning_tail = Some('>');
+            } else {
+                // The content channel starts after the delimiter, with its own decoder.
+                self.reasoning = false;
+                self.decode = DecodeState::default();
+                piece = match self.decode_token(token, tokenizer) {
+                    Ok(piece) => piece,
+                    Err(message) => {
+                        self.failed = Some(message);
+                        return false;
+                    }
+                };
+            }
+        }
+        if self.reasoning {
+            self.reasoning_tokens += 1;
+            if let Some(piece) = piece {
+                self.reasoning_tail = piece.chars().last();
+                self.send(EngineEvent::ReasoningDelta(piece));
+            }
+        } else {
+            // The stop matcher owns the content: it returns what is safe to send now.
+            let text = self.stop.push(piece.as_deref());
+            if !text.is_empty() {
+                self.send(EngineEvent::ContentDelta(text));
+            }
+        }
+        true
     }
 
     /// The request is over: the held-back text, then the terminal event.
@@ -815,6 +931,8 @@ fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
             })
             .collect(),
         constraint: job.constraint.as_ref().map(|spec| spec.schema.to_string()),
+        forced_tokens: job.forced_tokens.clone(),
+        scored: job.scored,
     }
 }
 
@@ -887,6 +1005,8 @@ fn admitted_job(
             seed: admit.seed,
             stop_ids: admit.stop_ids,
             images,
+            forced_tokens: admit.forced_tokens,
+            scored: admit.scored,
         },
     ))
 }
@@ -1089,12 +1209,17 @@ impl DeviceLink for HubLink {
         Ok(())
     }
 
-    fn emit(&mut self, seq: u64, tokens: &[u32], last: bool) {
+    fn emit(&mut self, seq: u64, tokens: &[u32], scores: &[Vec<f32>], last: bool) {
         let Some(live) = self.live.get_mut(&seq) else {
             return;
         };
-        if !live.emit(tokens, &self.tokenizer, self.think_end, &self.metrics)
-            && !last
+        if !live.emit_scored(
+            tokens,
+            scores,
+            &self.tokenizer,
+            self.think_end,
+            &self.metrics,
+        ) && !last
             && !self.ending.contains(&seq)
         {
             self.ending.push(seq);
@@ -1200,7 +1325,7 @@ impl DeviceLink for WorkerLink {
         }
     }
 
-    fn emit(&mut self, _seq: u64, _tokens: &[u32], _last: bool) {}
+    fn emit(&mut self, _seq: u64, _tokens: &[u32], _scores: &[Vec<f32>], _last: bool) {}
 
     fn finish(&mut self, _seq: u64, _outcome: Result<&DeviceOutcome, &str>) -> Result<(), String> {
         Ok(())
@@ -1434,10 +1559,15 @@ fn start_leader(
     device: &DeviceServeOptions,
     control: SocketAddr,
 ) -> Result<(), String> {
-    // DeepSeek's TP=4 device path serves no logprobs or token ids, so its reference fingerprints
-    // greedy texts only (docs/NUMERICS.md, evidence "text").
+    // The served weights' id, not the released default: the numerics key and the model card name
+    // the same checkpoint. A GLM serve here used to announce DeepSeek's registered arithmetic
+    // (`deepseek-ai/DeepSeek-V4.1-Flash world=4 ... status=registered`) while answering as GLM.
+    let descriptor = Arc::new(crate::serve::served_descriptor(
+        options.model.as_deref(),
+        options.checkpoint.as_deref(),
+    ));
     let numerics = crate::serve::announce_numerics(ConfigKey::tp(
-        sparkflash_model::DEFAULT_MODEL_ID,
+        descriptor.id.clone(),
         tp4.world_size,
         options.numerics,
         sparkflash_kernels::images::CUDA_ARCH,
@@ -1561,10 +1691,7 @@ fn start_leader(
         // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
         // coverage sweep refuses to record a dump whose model disagrees with the card — which is
         // what three windows measured before this line existed.
-        .with_model_descriptor(Arc::new(crate::serve::served_descriptor(
-            options.model.as_deref(),
-            options.checkpoint.as_deref(),
-        )))
+        .with_model_descriptor(descriptor)
         .with_max_logprobs(options.max_logprobs)
         // The checkpoint's own codec: its template, its vision front end and its tokenizer.
         .with_tokenizer(codec.0)
@@ -1713,6 +1840,9 @@ mod tests {
             stop_ids: vec![1],
             images: Vec::new(),
             constraint: None,
+            // Every rank feeds the forced ids and joins the scored row's gather, so both travel.
+            forced_tokens: vec![11, 12],
+            scored: true,
         };
         let frame = Tp4ControlFrame::DeviceTick {
             admit: vec![admit_frame(9, &job)],
@@ -1792,6 +1922,8 @@ mod tests {
             stop_ids: vec![1],
             images: vec![image(2)],
             constraint: None,
+            forced_tokens: Vec::new(),
+            scored: false,
         };
         assert_eq!(bad_spans(&job.prompt, &job.images, PLACEHOLDER), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
@@ -1893,9 +2025,12 @@ mod tests {
             stop_ids: vec![1],
             images: Vec::new(),
             constraint: None,
+            forced_tokens: Vec::new(),
+            scored: false,
         };
         let pending = Pending {
             job,
+            logprobs: sparkflash_api::LogprobsRequest::default(),
             reasoning: true,
             skip_special_tokens: true,
             stop: Vec::new(),

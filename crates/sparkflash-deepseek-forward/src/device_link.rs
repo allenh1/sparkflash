@@ -148,6 +148,14 @@ pub struct DeviceJob {
     /// sampled greedily over the ids the schema admits; a drafted row is masked by the automaton
     /// state at its own position.
     pub constraint: Option<Arc<ConstraintSpec>>,
+    /// Teacher forcing: the token ids fed instead of the head's picks, one per emitted token, so
+    /// `max_tokens` is their count. Empty for an ordinary request; a forced request is greedy,
+    /// unconstrained and [`Self::scored`].
+    pub forced_tokens: Vec<u32>,
+    /// Whether every emitted token's row is scored: the head gathers that row's whole vocabulary
+    /// of raw logits and the link's [`DeviceLink::emit`] carries it (logprobs). A scored request
+    /// decodes on the plain step.
+    pub scored: bool,
 }
 
 /// Why a device request ended.
@@ -226,7 +234,10 @@ pub trait DeviceLink: Send {
     /// Sequence `seq`'s tokens from this tick (its first carries the prefill's token). `last` is
     /// true when the sequence ends with them. When rank 0's stream must end before that (a stop
     /// string, the client left), its next tick cancels the sequence.
-    fn emit(&mut self, seq: u64, tokens: &[u32], last: bool);
+    ///
+    /// `scores` is empty unless the request is [scored](DeviceJob::scored); then it holds one row
+    /// a token, in order: that position's whole vocabulary of raw logits, in id order.
+    fn emit(&mut self, seq: u64, tokens: &[u32], scores: &[Vec<f32>], last: bool);
 
     /// Sequence `seq` ended: its outcome, or the error that ended it. A step's error is fatal to
     /// the group (the ranks may have desynchronised): the loop ends every sequence with it and

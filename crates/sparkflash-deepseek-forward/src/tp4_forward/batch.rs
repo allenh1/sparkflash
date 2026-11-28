@@ -253,6 +253,12 @@ struct Seq {
     /// Why the constraint could not go on (see [`Seq::constrain`]): the step ends the sequence
     /// with this error instead of emitting the token.
     refused: Option<String>,
+    /// Teacher forcing: the tokens fed instead of the head's picks, one per emitted token
+    /// ([`DeviceJob::forced_tokens`]). Empty for an ordinary request.
+    forced: Vec<u32>,
+    /// Whether each emitted token's row is scored: its whole vocabulary of raw logits is gathered
+    /// ([`DeviceJob::scored`]). A scored sequence decodes on the plain step.
+    scored: bool,
     stop_ids: Vec<u32>,
     exact: bool,
     lane: Option<usize>,
@@ -300,6 +306,8 @@ impl Seq {
             sampler,
             constraint,
             refused: None,
+            forced: Vec::new(),
+            scored: false,
             stop_ids: stop_ids.to_vec(),
             exact,
             lane: None,
@@ -323,6 +331,12 @@ impl Seq {
 
     fn emitted(&self) -> usize {
         self.tokens.len() - self.prompt_len
+    }
+
+    /// The token this sequence emits next for the head's `pick`: the forced one when the request
+    /// is teacher-forced, else the pick.
+    fn next_token(&self, pick: u32) -> u32 {
+        self.forced.get(self.emitted()).copied().unwrap_or(pick)
     }
 
     /// The positions a placement prefills to: the prompt (its last row samples the first token),
@@ -467,6 +481,9 @@ pub(super) struct Batch<'b, 'a, 'r> {
     attached: bool,
     /// Admission order: the oldest first.
     seqs: Vec<Seq>,
+    /// The scored rows of this tick's emitted tokens, by sequence, in emission order: the loop
+    /// takes them with [`Self::take_scores`] before it streams the tokens.
+    scores: Vec<(u64, Vec<f32>)>,
     /// The anchor row's Engram reads for a sequence's next speculative step: (sequence, anchor
     /// position, reads), started at the end of its last step to run under the draft.
     ahead: Option<(u64, usize, Arc<GatherTask<'r>>)>,
@@ -548,6 +565,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             lanes: (0..count).map(|_| Lane::default()).collect(),
             attached,
             seqs: Vec::new(),
+            scores: Vec::new(),
             ahead: None,
             prefill_next: None,
             prefill_more: Vec::new(),
@@ -625,12 +643,23 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// What this scheduler does with each run-time strategy, as every arm states it at boot
     /// ([sparkflash_runtime::Ledger]). DeepSeek keeps its own scheduler and kernels; the line
     /// reads the values the scheduler runs with and changes none of them.
+    ///
+    /// The rows are this scheduler's (the base's declaration, then what it runs), and the line is
+    /// named for the weights it serves: the arm whose family is the installed description's, or
+    /// the description's own family when no arm declares it. A GLM serve used to print
+    /// "ledger DeepSeek".
     pub(super) fn ledger(&self) -> sparkflash_runtime::Ledger {
         use sparkflash_runtime::{Ledger, Mode, Strategy};
         let (_, budget) = self.device.lane_memory();
-        let mut ledger = Ledger::from_declaration(
-            sparkflash_model::ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared"),
+        let base =
+            sparkflash_model::ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared");
+        let family = crate::plan::description().identity();
+        let mut ledger = Ledger::new(
+            sparkflash_model::arm_for_family(family).map_or(family, |arm| arm.ledger().arm),
         );
+        for (strategy, state) in base.rows {
+            ledger.set(*strategy, (*state).into());
+        }
         ledger.set(
             Strategy::Lanes,
             if self.exchange.is_some() {
@@ -660,8 +689,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         };
         if let Some(layer) = recurrent_decoder_block() {
             parts.push_str(&format!(
-                "; every prompt row runs the decoder layers (Gated DeltaNet block {layer} sits \
-                 among them, so the decoder skip is off)"
+                "; every prompt row runs the decoder layers ({} block {layer} sits among them, \
+                 so the decoder skip is off)",
+                super::rows::recurrent_kind()
             ));
         }
         if self.device.has_recurrent() {
@@ -748,6 +778,36 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             top_k: job.top_k,
             seed: job.seed,
         };
+        if job.scored && self.exchange.is_none() {
+            return Err(
+                "logprobs need the device exchange (SPARKFLASH_DEVICE_GATHER=0 turns it off): a \
+                 scored request decodes on the plain rows step, which runs on it"
+                    .to_owned(),
+            );
+        }
+        if !job.forced_tokens.is_empty() {
+            if !job.scored {
+                return Err(
+                    "forced_tokens are scored: a teacher-forced request must ask for its rows"
+                        .to_owned(),
+                );
+            }
+            if !sampler.is_greedy() || job.constraint.is_some() {
+                return Err(
+                    "forced_tokens are greedy teacher forcing, with no sampler and no constraint"
+                        .to_owned(),
+                );
+            }
+            if job.forced_tokens.len() != job.max_tokens.max(1) {
+                return Err(format!(
+                    "{} forced tokens for a budget of {}: a forced request generates exactly its \
+                     forced tokens",
+                    job.forced_tokens.len(),
+                    job.max_tokens
+                ));
+            }
+            in_vocabulary(&job.forced_tokens)?;
+        }
         self.admit_seq(
             id,
             &job.prompt,
@@ -757,7 +817,29 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             &job.stop_ids,
             true,
             job.constraint.as_deref(),
-        )
+        )?;
+        let seq = self
+            .seqs
+            .last_mut()
+            .ok_or("admit: the sequence was not queued")?;
+        seq.forced.clone_from(&job.forced_tokens);
+        seq.scored = job.scored;
+        Ok(())
+    }
+
+    /// The scored rows sequence `seq` emitted this tick, in token order (none unless it is
+    /// scored).
+    pub(super) fn take_scores(&mut self, seq: u64) -> Vec<Vec<f32>> {
+        let mut taken = Vec::new();
+        self.scores.retain_mut(|(id, row)| {
+            if *id == seq {
+                taken.push(std::mem::take(row));
+                false
+            } else {
+                true
+            }
+        });
+        taken
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1790,17 +1872,25 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 if let Some(constraint) = seq.constraint.as_ref() {
                     constraints[last] = Some(constraint);
                 }
-                let picks = self.device.head_rows_sampled_c(
+                // A scored sequence scores that row only: the rows before it are prompt
+                // positions.
+                let mut scored = vec![false; n];
+                scored[last] = seq.scored;
+                let samplers: Vec<_> = (0..n).map(|row| (seq.sampler, p + 1 + row)).collect();
+                let (picks, mut scores) = self.device.head_rows_scored(
                     rows,
                     inputs.tail,
                     inputs.transport,
-                    n,
-                    &seq.sampler,
-                    p + 1,
+                    &samplers,
                     &constraints,
+                    &scored,
                 )?;
                 self.seqs[index].constrain(picks[last]);
-                first = Some(picks[last].0);
+                let seq = &self.seqs[index];
+                first = Some(seq.next_token(picks[last].0));
+                if let Some(row) = scores.pop() {
+                    self.scores.push((seq.id, row));
+                }
             }
             self.device.finish_numerics();
             self.seqs[index].pos = p + n;
@@ -2305,17 +2395,20 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         )?;
         let sampler = self.seqs[index].sampler;
         let constraints = [self.seqs[index].constraint.as_ref()];
-        let picks = self.device.head_rows_sampled_c(
+        let (picks, mut scores) = self.device.head_rows_scored(
             rows,
             inputs.tail,
             inputs.transport,
-            1,
-            &sampler,
-            target,
+            &[(sampler, target)],
             &constraints,
+            &[self.seqs[index].scored],
         )?;
         self.seqs[index].constrain(picks[0]);
-        Ok(picks[0].0)
+        let seq = &self.seqs[index];
+        if let Some(row) = scores.pop() {
+            self.scores.push((seq.id, row));
+        }
+        Ok(seq.next_token(picks[0].0))
     }
 
     /// One decode step over every decoding sequence; returns the rows it ran.
@@ -2344,6 +2437,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let constrained = decoding
             .iter()
             .any(|&index| self.seqs[index].constraint.is_some());
+        // A scored sequence (logprobs, or teacher forcing) takes the plain step, and so does the
+        // group it decodes with: its rows are the head's at each of its own positions, which a
+        // verify that may reject them does not give one at a time.
+        let scored = decoding.iter().any(|&index| self.seqs[index].scored);
         let seqs = decoding.len();
         let (rows, plan) = match decode_plan(
             seqs,
@@ -2354,7 +2451,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         ) {
             DecodePlan::None => return Ok(0),
             // A release without a drafter decodes every sequence on the plain step.
-            DecodePlan::Spec | DecodePlan::Shared if self.draft.is_none() => {
+            DecodePlan::Spec | DecodePlan::Shared if self.draft.is_none() || scored => {
                 let mut rows = 0;
                 for group in decoding.chunks(R_MAX) {
                     rows += self.plain_step(group, out, &mut *ahead)?;
@@ -2652,7 +2749,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         &mut self,
         group: &[usize],
         ahead: Ahead<'_>,
-    ) -> Result<(usize, Vec<(u32, f32)>), String> {
+    ) -> Result<(usize, Vec<(u32, f32)>, Vec<Vec<f32>>), String> {
         let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
         let exchange = self
             .exchange
@@ -2731,21 +2828,24 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .iter()
                 .map(|&index| self.seqs[index].constraint.as_ref())
                 .collect();
-            let picks = self.device.head_rows_multi_c(
+            let scored: Vec<bool> = group.iter().map(|&index| self.seqs[index].scored).collect();
+            let picked = self.device.head_rows_scored(
                 rows,
                 inputs.tail,
                 inputs.transport,
                 &samplers,
                 &constraints,
+                &scored,
             )?;
             // The step's dump is written once its logits are out and before the draft pass: the
             // draft is this step's speculation, not a second forward's layers.
             self.device.finish_numerics();
             self.device.draft_seed(rows, draft, 0, n)?;
-            Ok::<_, String>(picks)
+            Ok::<_, String>(picked)
         })();
         self.device.clear_segments();
-        Ok((n, result?))
+        let (picks, scores) = result?;
+        Ok((n, picks, scores))
     }
 
     /// One plain rows step over the sequences `group` (up to R_MAX, each its own lane): each
@@ -2756,12 +2856,19 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         out: &mut Vec<Emission>,
         ahead: Ahead<'_>,
     ) -> Result<usize, String> {
-        let (n, picks) = self.token_rows(group, ahead)?;
+        let (n, picks, scores) = self.token_rows(group, ahead)?;
+        // The scored rows come back in row order, one for each scored sequence of the group.
+        let mut scores = scores.into_iter();
         for (row, &index) in group.iter().enumerate() {
+            let score = if self.seqs[index].scored {
+                scores.next()
+            } else {
+                None
+            };
             let seq = &mut self.seqs[index];
             let pos = seq.pos;
             seq.steps += 1;
-            let mut step = vec![picks[row].0];
+            let mut step = vec![seq.next_token(picks[row].0)];
             let finish = cut_step(
                 &mut step,
                 seq.emitted(),
@@ -2777,6 +2884,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 continue;
             }
             seq.tokens.extend_from_slice(&step);
+            if let (Some(row), false) = (score, step.is_empty()) {
+                self.scores.push((seq.id, row));
+            }
             let complete = seq.constraint.as_ref().is_some_and(|c| c.is_complete());
             let finish = if complete {
                 Some(DeviceFinish::Stop)
