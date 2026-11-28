@@ -442,12 +442,36 @@ world 4 only.
   crate's config check, per tensor); no world the 48 heads divide over reaches that refusal for
   the released widths. The crate's layout equality test now compares against the arm's
   `ExpertSplit::Intermediate` plan (it ran against the expert-parallel default before); it builds
-  on the lead. Left for V: the per-range format list as a layout statement.
+  on the lead.
+* **Status (2026-11-28, V's format ranges).** The moe part states
+  `expert_formats = "nvfp4-inkling@0..=39, mxfp8-row@40..=47"` in the joint spelling DeepSeek's
+  joint declaration already uses (`quantization.expert_formats`, the plan's authority above the
+  dtype container), and the stacked expert tensors select by `when.expert_format` instead of
+  literal layer lists. Decisions: the statement fills the per-layer list, the expert format and
+  the range list at parse, so a config-only parse no longer reads every layer as folded NVFP4;
+  a gap, an overlap, a range past the stack or a name that does not read back as the same stored
+  format is refused by name; `hf_quant_config.json`'s groups are checked against the statement
+  and a disagreement is refused, not followed; and the NVFP4 tensor-wide convention is read from
+  the group's own `weight_scale_format` (`amax_denominator`), not from whether the stack is
+  Inkling's. The released parse moved by those fields alone (with them reset to the config-only
+  reading it hashes to the previous pin). A group's tensor is a layer's routed experts when the
+  layout describes that name as the language stack's `experts` role, which retires the
+  `model.llm.layers.` prefix `apply_quant_config` held, and the attention tensors in the BF16 group
+  no longer touch the per-layer list. V is complete.
 * **R. Block-attention residual.** A residual axis on the stated steps {manifold, low rank, block
   attention}; the seam's entry is the softmax mix over the summaries and the partial, its leave the
   sum, the whole-width conv and the add or the reset-and-push at a block start. The per-row summary
   workspace lives in rows scratch. Inkling's forms join the host runs, so the base has a host
   reference; the crate's forward checks the twin bit-equal at f32.
+* **Status (2026-11-28, R1).** The mix and the leave are one host body,
+  `sparkflash_weights::block_residual::{mix, leave}`: f32, each dot product in index order from
+  zero over `sqrt(hidden)`, the softmax over the stack in the summaries' order then the partial's,
+  the optional gain-free RMS on every entry first. The crate's `block_residual` stays as the frozen
+  twin (it is the reference the base is held to, so it is not rewritten onto the shared body), and
+  a crate test holds the two bit-equal over depths 0-8, banks of one and three rows, and both
+  normalize settings. Two readings the walk must keep: layer 0's attention input is the raw stream
+  (there is no bank `-1`, and a mix over a lone entry would be its normed copy, not the stream),
+  and the stack is one token's, cleared before each token's walk. R2 is the base host walk's axis.
 * **A. Relative attention** as a part kind on the rows path: fused projections, the clips, tau, the
   bias bank, the sink, the value norm, the gate, `wo` into the base reduce. Prompt on the shared
   MMA attention body; decode measured against the base's decode attention at 1, 4, 8 rows and

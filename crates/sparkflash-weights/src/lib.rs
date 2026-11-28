@@ -30,6 +30,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod block_residual;
 pub mod config;
 pub mod dtype;
 pub mod gqa;

@@ -1014,7 +1014,54 @@ pub fn decode_fp4(code: u8) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{matvec, matvec_parallel};
+    use super::{block_residual, matvec, matvec_parallel};
+
+    /// The base's host walk runs the shared block-attention residual (doc 09 R); this forward is
+    /// the twin it is held to, bit for bit at f32, at one and three queries, normed or not, over
+    /// stacks from empty to a full model's eight summaries.
+    #[test]
+    fn the_block_residual_is_the_shared_host_body() {
+        let hidden = 96;
+        let values = |count: usize, seed: usize| -> Vec<f32> {
+            (0..count)
+                .map(|index| ((index * 7919 + seed * 104_729) % 4093) as f32 / 1024.0 - 2.0)
+                .collect()
+        };
+        let epsilon = 1e-6f64;
+        for depth in 0..=8 {
+            let summaries: Vec<Vec<f32>> = (0..depth).map(|entry| values(hidden, entry)).collect();
+            let views: Vec<&[f32]> = summaries.iter().map(Vec::as_slice).collect();
+            let partial = values(hidden, 100 + depth);
+            for count in [1usize, 3] {
+                let bank = values(count * hidden, 200 + depth * 3 + count);
+                for normalize in [false, true] {
+                    let twin = block_residual(
+                        &partial,
+                        &summaries,
+                        count,
+                        Some(&bank),
+                        normalize,
+                        epsilon,
+                    )
+                    .expect("the crate's mix")
+                    .concat();
+                    let shared = sparkflash_weights::block_residual::mix(
+                        &partial,
+                        &views,
+                        &bank,
+                        normalize,
+                        epsilon as f32,
+                    );
+                    let bits = |rows: &[f32]| rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(
+                        bits(&twin),
+                        bits(&shared),
+                        "depth {depth}, {count} queries, normalize {normalize}"
+                    );
+                }
+            }
+        }
+    }
 
     /// The parallel product exists only to move the wall clock, so it must agree with the
     /// sequential one bit for bit: same rows, same accumulation order, same f32 result.
