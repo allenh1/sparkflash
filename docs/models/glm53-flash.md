@@ -1,10 +1,11 @@
 # GLM-5.3-Flash (FP8, TP=4)
 
 zai-org/GLM-5.3-Flash is a 321B-parameter (18B active) hybrid-attention MoE. It has no model
-crate: the family serves on the base's engine from its own `config.json`, and
-`docs/engine/08-glm-on-the-base.md` is the record of that move. This page covers the serving
-frontend that turns the rank into an OpenAI-shaped endpoint. **The crate this page names below
-was deleted on 2026-11-26**; those paragraphs describe the pack as it was.
+crate: the family serves on the base's engine, built at load from its own `config.json`, and
+[08-glm-on-the-base.md](../engine/08-glm-on-the-base.md) is the record of that move. The first
+two sections below describe today's serving. **Everything from "The crate, as it was" on
+describes the GLM crate, deleted on 2026-11-26**: its numbers, switch names and file paths are
+history, kept for the measurements.
 
 ## The model
 
@@ -18,19 +19,60 @@ was deleted on 2026-11-26**; those paragraphs describe the pack as it was.
 | Vocabulary / context | 154,880 / 1,048,576 positions |
 | Release | BF16 642.6 GB; FP8 328.3 GB (82 GB a rank over four 128 GB nodes) |
 
-The architecture, tensor plan, host reference and device rank are documented in the crate root
-(the crate that carried it is deleted); the device arm runs the Qwen4-Exp pack's
-cubin.
+The architecture is read from the checkpoint's `config.json`; the base's description of it is
+in [08-glm-on-the-base.md](../engine/08-glm-on-the-base.md).
 
-## The serving frontend
+## Serving on the base
+
+The base serves GLM as it serves the released DeepSeek: a four-rank `--tp4-rank` group whose
+kernels are the external cubin directory (`scripts/build-cubins.sh`), on each value's producer
+type (D124; numerics version 4, [v4-producer-types.md](../numerics/glm53/v4-producer-types.md)).
+`scripts/serve-four-node.sh` launches it:
+
+```bash
+SPARKFLASH_MODEL=zai-org/GLM-5.3-Flash SPARKFLASH_CHECKPOINT="$CKPT" \
+SPARKFLASH_CUBINS="$CUBINS" SPARKFLASH_CONVERTED_DIR="$CONV" SPARKFLASH_LANES=4 \
+    scripts/serve-four-node.sh "$TAG"
+```
+
+`SPARKFLASH_CUBINS` adds `--tp4-device` to every rank, with the NCCL reduce and the lean head.
+`SPARKFLASH_CONVERTED_DIR` boots from the `sparkflash convert` rank files (one a node); without it
+a rank lays the checkpoint out at load. The web console starts the same group when **Model** is
+`zai-org/GLM-5.3-Flash`: it requires the cubin directory and sets `SPARKFLASH_LANES` from its
+concurrency field.
+
+The switches are the base's shared ones, one name for every family:
+
+| switch | what it does |
+| :-- | :-- |
+| `SPARKFLASH_LANES` | concurrent sequence slots on the group (four by default when it opens lanes) |
+| `SPARKFLASH_DRAFTER` | the DFlash 2 block drafter's directory; without it the MTP layer drafts |
+| `SPARKFLASH_DRAFT` | `off` decodes a token a step |
+| `SPARKFLASH_LATENT_CACHE` | `f32` keeps the attention window's latent in f32 instead of E4M3 (wants a smaller `--context`) |
+| `SPARKFLASH_LANE_MEMORY_MB` | the lanes' shared memory budget |
+
+`--context` sets the window (1,048,576 by default). The base refuses, by name, what it does not
+do rather than ignore it: `--fuse-batch` and `--concurrency` (the packed models' knobs; the group
+reads `SPARKFLASH_LANES`), and any of the eight `SPARKFLASH_OPT_*` image switches set to `1`,
+since GLM's stated walk never launches those images (`=0` is accepted). The crate's
+`SPARKFLASH_GLM_*` names are gone.
+
+The proofs are doc 08 section 3's: the described-model tests
+(`crates/sparkflash-model-deepseek-v41/tests/described_glm.rs`), the `glm-wiring` seam gate at
+worlds 1, 2 and 4, the registered card (`numerics/references/glm53-tp4-sm121a-v4.json`) and the
+served gate.
+
+## The crate, as it was (historical)
+
+### The crate's serving frontend
 
 `sparkflash serve --model zai-org/GLM-5.3-Flash` dispatches to the pack's arm. The arm is the
 TP=1 device backend behind the generic `sparkflash-serve` host driver:
 
-The web console configures the four-rank release by selecting **Model** `zai-org/GLM-5.3-Flash`
-under Advanced settings. It then downloads the checkpoint, converts one rank per Spark, and starts
-`scripts/serve-four-node.sh` with `--model glm5.3-flash-fp8`; GLM needs no external cubin
-directory because its kernels are compiled into the binary.
+The web console configured the four-rank release by selecting **Model** `zai-org/GLM-5.3-Flash`
+under Advanced settings. It then downloaded the checkpoint, converted one rank per Spark, and started
+`scripts/serve-four-node.sh` with `--model glm5.3-flash-fp8`; the crate needed no external cubin
+directory because its kernels were compiled into the binary.
 
 * `Glm5NextDeviceBackend` (`src/serve.rs`) owns the device rank behind a mutex and opens one
   `DeviceSequence` a request. A rank's forward takes `&mut self` because a step writes the rank's
@@ -473,7 +515,7 @@ weights is refused at startup. Allocating the window for every request had cost 
 from 2.0 s to 0.42 s and the slowest from 2.1 s to 0.84 s, with the same texts. The first request
 after a start still ran its 40-token prompt in 0.81 s, against 0.34-0.42 s for the ones after it.
 
-## Limits
+## The crate's limits (historical)
 
 * The four-rank control protocol carries temperature and seed only; top-k, top-p and the
   penalties are the session defaults on that path (the TP=1 path carries all of them).
@@ -497,7 +539,7 @@ after a start still ran its 40-token prompt in 0.81 s, against 0.34-0.42 s for t
   refused at TP=1, and a group refuses those two and `--concurrency` above 1, rather than ignore
   them.
 
-## Evidence
+## The crate's evidence (historical)
 
 * Prompt encoding: `codec::tests` compares the rendered text with the released template's output
   for user, system, effort, `clear_thinking`, tool-catalogue and tool-call cases, and asserts the
