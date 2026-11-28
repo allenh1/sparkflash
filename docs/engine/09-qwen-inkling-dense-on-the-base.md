@@ -217,6 +217,17 @@ quantizer and the layout's stated facts.
   axis is refused by name. Proved on a patterned container at every rank, the header-only plan
   and the verified read byte for byte; no FP8 release is on the cluster, so its load proof waits
   for a download.
+* **Status (2026-11-28, W2 on the lead).** `convert --base` writes the real Qwen3.8 NVFP4
+  release at TP 4 (381 s, 100 GB) and TP 2 (326 s, 80 GB). The first resident loads of those files
+  (`tp4-resident --upload`) were refused at the plan: the stage builds its own header entries from
+  the open plan, and they carried neither the share tiles nor, for a tensor the plan does not
+  claim, the layout's stated split. The MTP experts (the release keeps them FP8 at 128-blocks,
+  scales `[5, 20]`, stated whole by D129) fell to the expert name rule and split five blocks over
+  four ranks, and the NVFP4 experts would have planned the even share the conversion did not
+  write. The stage now takes the converter's description (`converted::described_shares`): the
+  tiles always, the stated split where the plan claims none (`007db554`, `4215ce42`). The plan's
+  own splits are unchanged, and the window diffs the released DeepSeek's resident plan against
+  the build before. The loads at both worlds rerun in that window.
 
 ### H. The low-rank hyper-connection
 
@@ -494,6 +505,18 @@ quantizer and the layout's stated facts.
   padded share is still reported as none (W's loader decides how the fill is written). No other
   layout states the tile, so DeepSeek, GLM and Inkling plan as before. The BF16-wire sum (D128)
   is device work and moves with M3.
+* **Status (2026-11-28, M3 on the device, `89164c54`).** A routed layer picks its route from the
+  description's score. The softmax top-k (Qwen's) runs the shared token router, the NVFP4 token
+  expert passes from one `[experts][6]` pointer table with `[experts][3]` folded weight globals,
+  the BF16 shared expert under its sigmoid gate and the f32 MoE combine, at the crate's arithmetic
+  (W4A16 until N3). Any other score keeps the noaux choice and the block-scaled expert GEMV, so
+  GLM's route is unchanged. Past one rank a padded expert share launches at the plan's padded width
+  (`layout::expert_tile`), and the factor read for the folded global is one helper shared with the
+  routed-format attach. Decided overnight, each refused by name on the softmax route: a selection
+  bias, no top-k renormalisation, a route scale other than one, an ungated shared expert,
+  quantised expert input and a SwiGLU clamp; the noaux route refuses a gated shared expert. The
+  softmax route is held at the crate's arithmetic by the stage seam; no numerics probe is
+  registered for it until N2 registers Qwen's configurations.
 
 ### D. Drafting
 
@@ -774,6 +797,11 @@ world 4 only.
   * The tiny (`tests/fixtures/inkling-tiny`) keeps the release's 48 layers at small widths, so the
     release's own `hf_quant_config.json` names every tensor the tiny stores: both expert formats,
     both relative kinds and the six-layer block are the release's, not a tiny's guess.
+  * The tinies (`InklingConfig::tiny`, `tiny_world`) are 64 wide in the hidden and intermediate
+    axes, the MMA tiles' smallest (`a47961ae`): a row of NVFP4 block scales is a whole four-byte
+    word and an MXFP8 row whole 64-column stages, which the crate's device table requires. The
+    fixture writes the NVFP4 block scales as E4M3 codes, the release's dtype, where it had written
+    BF16 ones; the host reads the raw scale bytes, so both arms read the same values.
   Held by `described_inkling`: the classes, formats and files are the release's, and the base
   opens the written checkpoint through the target's description alone and keeps one pass's bits
   whole, token by token and in chunks across the window, with every scored logit inside the cap,
