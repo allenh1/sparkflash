@@ -848,6 +848,14 @@ world 4 only.
   * The router facts' consistency checks cover only the values M adds (`selection_bias = learned`,
     `router_weights = selected_share`, and `router` against the score function); Qwen's
     `router_weights = logits` stays its own wiring.
+* **Status (2026-11-28, M's whole-model seam gate on the release).** `inkling_seam` (9d819ef3)
+  ran the base's host walk against the crate's f32 host forward on the released checkpoint
+  (window m5t4c, lead): two prompts, eight greedy steps each, the bar written first (the
+  reference's id, or one of its eight best within the 0.2-nat tie band). PASS: 18 of 18 positions
+  exact, no ties, relative L2 of the scored logits 8.5e-7 to 1.6e-6, every padding id negative
+  infinity. The base's host walk took 74-78 s against the crate's 167-171 s for 13-15 tokens. R,
+  A, C and M are proved on the host; the device arm (each part's body on the stated walk, held by
+  device equals host on the `inkling` tiny at worlds 1, 2 and 4) is next.
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6
