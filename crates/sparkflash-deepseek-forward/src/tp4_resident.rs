@@ -1407,10 +1407,11 @@ pub fn tensor_format(
 /// The rank split the layout states for each tensor the plan claims, by the name the base reads
 /// it by ([sparkflash_ops::engine_plan::PlanTensor::base_name]). A split no single shard rule
 /// states (a tiled or expert run, shared key/value rows) is left out: those tensors keep the rule
-/// of their name.
+/// of their name. A `rows` or `conv` split carries the runs its first axis stacks (the layout's
+/// `sections`), a rank reading its share of each.
 pub fn tensor_splits(
     plan: &sparkflash_ops::engine_plan::EnginePlan,
-) -> BTreeMap<String, sparkflash_device::shard::ShardRule> {
+) -> BTreeMap<String, (sparkflash_device::shard::ShardRule, Vec<usize>)> {
     use sparkflash_device::shard::ShardRule;
     plan.tensors()
         .iter()
@@ -1421,7 +1422,10 @@ pub fn tensor_splits(
                 "columns" => ShardRule::Row,
                 _ => return None,
             };
-            Some((tensor.base_name().to_owned(), rule))
+            Some((
+                tensor.base_name().to_owned(),
+                (rule, tensor.sections.clone()),
+            ))
         })
         .collect()
 }
@@ -1482,10 +1486,16 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                     .tensor(name)
                     .map_err(|error| format!("{name}: {error}"))?;
                 let format = tensor_format(&plan, name, &tensor.dtype);
+                let (split, sections) = splits
+                    .get(name)
+                    .map_or((None, Vec::new()), |(rule, sections)| {
+                        (Some(*rule), sections.clone())
+                    });
                 entries.push(
                     HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
                         .with_format(format)
-                        .with_split(splits.get(name).copied()),
+                        .with_split(split)
+                        .with_sections(sections),
                 );
             }
             let seen = entries.len();
@@ -1532,10 +1542,15 @@ pub fn entries_from_tensor_index(path: &Path) -> Result<Vec<HeaderEntry>, String
         .map(|(name, tensor)| {
             let format = installed
                 .and_then(|description| tensor_format(description.plan(), &name, &tensor.dtype));
-            let split = splits.get(&name).copied();
+            let (split, sections) = splits
+                .get(&name)
+                .map_or((None, Vec::new()), |(rule, sections)| {
+                    (Some(*rule), sections.clone())
+                });
             HeaderEntry::new(name, tensor.dtype, tensor.shape)
                 .with_format(format)
                 .with_split(split)
+                .with_sections(sections)
         })
         .collect())
 }

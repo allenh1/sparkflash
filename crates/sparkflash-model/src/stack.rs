@@ -105,6 +105,9 @@ pub struct TensorClaim {
     /// The base forward's name for the tensor, when the checkpoint spells it otherwise (the
     /// layout's `slot`).
     pub slot: Option<String>,
+    /// The runs a `rows` or `conv` split's first axis stacks, a rank taking its share of each
+    /// (the layout's `sections`); empty for one run.
+    pub sections: Vec<usize>,
 }
 
 impl TensorClaim {

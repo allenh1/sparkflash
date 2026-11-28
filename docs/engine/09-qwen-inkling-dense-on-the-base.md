@@ -231,6 +231,23 @@ quantizer and the layout's stated facts.
   `gdn_scan.*` facts stay refused on the host: `beta` and `output_norm_weight_multiply` are
   stream-typed (`input`), which is N3's move, and the rest are held there with them so the part's
   facts open together.
+* **Status (2026-11-28, G1 and G2 on the device).** The fused `in_proj_qkv` stacks three runs (q,
+  k, v), and a contiguous `rows` split would hand rank 0 all of q and half of k. The layout now
+  states them: `sections = ["gdn_key_width", "gdn_key_width", "gdn_value_width"]` on the fused
+  projection and its conv (Qwen3.6's block scale states them in 128-row blocks). Decision: a
+  stated `sections` fact, not a stored view. A rank's slice is its share of each run, in order, so
+  its rows keep the fused layout the shared `GdnLayer` body reads, and its shape is the even
+  split's; only the read ranges differ. The fact travels layout → claim → plan tensor → the
+  resident header → the shard plan, which reads one range a run (`ShardPlan::insert_sections`);
+  the plan refuses runs that do not add up to the axis or that the world does not split, and a
+  sectioned tensor states no single rank run. `GdnScan` joins `STATED_PARTS` as
+  `StatedMixer::Gdn`: the shared body at this rank's heads (`gdn_split`, a fused projection split
+  as one run refused by name), its gate the stack's (`gdn_sigmoid_gate`), its partial summed by
+  the walk's reduce. A GDN stated whole at a world above one is refused on the stated walk (its
+  reduce would sum the copies); the rows path sums a split GDN and copies a whole one, so the
+  base's own `gdn-*` variants (stated whole) keep their bits. Proved so far by unit tests (the
+  sectioned read on two ranks, the layout's refusals, the mixer choice); the device gate is
+  Qwen's stage seam once H puts its blocks on the stated walk.
 
 ### Q. Gated GQA and QSA
 

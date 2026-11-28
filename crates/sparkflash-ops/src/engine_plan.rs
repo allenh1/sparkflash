@@ -236,6 +236,9 @@ pub struct PlanTensor {
     /// The base forward's name for it, when the checkpoint spells it otherwise (the layout's
     /// `slot`); the forward reads every tensor by [PlanTensor::base_name].
     pub slot: Option<String>,
+    /// The runs a `rows` or `conv` split's first axis stacks, a rank holding its share of each
+    /// in order (the layout's `sections`); empty for one run.
+    pub sections: Vec<usize>,
 }
 
 impl PlanTensor {
@@ -924,6 +927,7 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
                             Some(block.index),
                             claim.split.clone(),
                             claim.slot.clone(),
+                            claim.sections.clone(),
                         ),
                     );
                 }
@@ -956,9 +960,16 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
             "norm.weight" => Some(Part::RmsNorm),
             _ => None,
         };
-        let (part, block, split) = claims.get(&spec.name).map_or_else(
-            || (global.unwrap_or(Part::Collective), None, "whole".to_owned()),
-            |claim| (claim.0, claim.1, claim.2.clone()),
+        let (part, block, split, sections) = claims.get(&spec.name).map_or_else(
+            || {
+                (
+                    global.unwrap_or(Part::Collective),
+                    None,
+                    "whole".to_owned(),
+                    Vec::new(),
+                )
+            },
+            |claim| (claim.0, claim.1, claim.2.clone(), claim.4.clone()),
         );
         let elements = rank
             .shape
@@ -999,6 +1010,7 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
                 "host".to_owned()
             },
             slot,
+            sections,
         });
     }
     out

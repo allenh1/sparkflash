@@ -650,6 +650,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["2 * gdn_key_width + gdn_value_width", "hidden"]
 split = "rows"
+sections = ["gdn_key_width", "gdn_key_width", "gdn_value_width"]
 repeat = "layers"
 when = { attention = "gdn" }
 
@@ -705,6 +706,7 @@ role = "attention"
 dtype = "bf16"
 shape = ["2 * gdn_key_width + gdn_value_width", 1, "gdn_conv"]
 split = "conv"
+sections = ["gdn_key_width", "gdn_key_width", "gdn_value_width"]
 repeat = "layers"
 when = { attention = "gdn" }
 

@@ -494,9 +494,39 @@ pub(super) fn recurrent_kind() -> &'static str {
     }
 }
 
+/// Whether the plan splits the stack's Gated DeltaNet blocks by heads: its layout states the fused
+/// q/k/v projection `rows` with its three runs, a rank taking its share of each (doc 09 G2), and
+/// its other tensors split with it. `false` for a stack that states them whole (every rank runs
+/// every head) or holds no Gated DeltaNet block.
+///
+/// # Errors
+/// A fused projection split as one run (a rank's rows would cut across q, k and v) or by any rule
+/// other than whole or sectioned rows.
+pub(super) fn gdn_split() -> Result<bool, String> {
+    let description = crate::plan::description();
+    let Some(&layer) = description.values().gdn_layers.first() else {
+        return Ok(false);
+    };
+    let name = crate::plan::layer_claim(layer, sparkflash_engine::tensor::GDN_TENSORS.qkv);
+    let tensor = description
+        .plan()
+        .tensors()
+        .iter()
+        .find(|tensor| tensor.base_name() == name)
+        .ok_or_else(|| format!("rows Gated DeltaNet: the plan holds no {name}"))?;
+    match (tensor.split.as_str(), tensor.sections.len()) {
+        ("whole", _) => Ok(false),
+        ("rows", 3) => Ok(true),
+        (split, sections) => Err(format!(
+            "rows Gated DeltaNet: {name} is split {split:?} in {sections} runs; the base runs the fused q/k/v whole or as its three runs split by heads"
+        )),
+    }
+}
+
 /// The stack's recurrent geometry as the chunk kernels take it, or `None` for a stack with no
-/// recurrent block: a Gated DeltaNet's whole (every rank runs every head), Kimi Delta
-/// Attention's at this rank's heads (its layout splits it by heads).
+/// recurrent block: a Gated DeltaNet's at this rank's heads where the plan splits it ([gdn_split]),
+/// else whole (every rank runs every head); Kimi Delta Attention's at this rank's heads (its
+/// layout splits it by heads).
 ///
 /// # Errors
 /// Recurrent blocks and no geometry, both kinds in one stack, or heads that do not divide by the
@@ -532,9 +562,21 @@ pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeom
     let gdn = values
         .gdn
         .ok_or("rows Gated DeltaNet: the stack has recurrent blocks and no geometry")?;
+    let world = if gdn_split()? {
+        crate::plan::description().plan().tp().world()
+    } else {
+        1
+    };
+    if world == 0 || !gdn.key_heads.is_multiple_of(world) || !gdn.value_heads.is_multiple_of(world)
+    {
+        return Err(format!(
+            "rows Gated DeltaNet: {} key heads and {} value heads do not split over {world} ranks",
+            gdn.key_heads, gdn.value_heads
+        ));
+    }
     Ok(Some(sparkflash_ops::gdn::GdnGeometry {
-        key_heads: gdn.key_heads,
-        heads: gdn.value_heads,
+        key_heads: gdn.key_heads / world,
+        heads: gdn.value_heads / world,
         key_dim: gdn.key_dim,
         value_dim: gdn.value_dim,
         taps: gdn.conv,
@@ -2258,8 +2300,9 @@ impl DeviceLayer<'_> {
     /// ([Self::run_layer_attn_seam]), the shared recurrent body ([sparkflash_ops::roles::GdnLayer])
     /// over the seam's f32 rows with its five projections on the dense format route and each
     /// sequence's conv history and state in its lane, then the block's BF16 rows as the attention's
-    /// sum: the projections are whole on every rank, so every rank runs every head and one rank's
-    /// rows are the sum, copied into the reduced rows at every world. A verify pass (`keep_recurrent`) leaves each region's state after
+    /// sum: stated whole, every rank runs every head and one rank's rows are the sum, copied into
+    /// the reduced rows at every world; split by heads ([gdn_split]), the base's reduce sums the
+    /// ranks' partials. A verify pass (`keep_recurrent`) leaves each region's state after
     /// each row in the snapshot slab, for the kept row's commit ([Self::commit_recurrent]). A
     /// split chunk is refused: the body projects whole rows.
     fn run_layer_gdn(
@@ -2338,6 +2381,17 @@ impl DeviceLayer<'_> {
             (crate::plan::description().values().norm_eps as f32, false),
         )
         .map_err(|error| format!("rows layer {layer}: {error}"))?;
+        // Split by heads, each rank's rows are a partial and the base's reduce sums them; whole,
+        // one rank's rows are the sum.
+        if gdn_split()? {
+            return self.reduce_layer_rows(
+                rows,
+                "all_reduce",
+                span(b.attn_out, n * dim * 2),
+                span(b.reduced, n * dim * 2),
+                n,
+            );
+        }
         self.cuda
             .copy_dtod_async(&Deviceptr(b.reduced), &Deviceptr(b.attn_out), n * dim * 2)
     }

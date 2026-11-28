@@ -277,10 +277,11 @@ pub struct ConvertedLoadReport {
     pub weights_verified: bool,
 }
 
-/// A description's stated rank splits, and its stored formats for the projections that state one
-/// (the attention path and the FFN), when it states them.
+/// A description's stated rank splits (each with the runs a column split's rows stack, when it
+/// states several), and its stored formats for the projections that state one (the attention
+/// path and the FFN), when it states them.
 type DescribedHeader = (
-    BTreeMap<String, crate::shard::ShardRule>,
+    BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
     Option<(
         sparkflash_model::format::StoredFormat,
         sparkflash_model::format::StoredFormat,
@@ -324,7 +325,7 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
                 _ => continue,
             };
             let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
-            splits.insert(base_name.to_owned(), rule);
+            splits.insert(base_name.to_owned(), (rule, tensor.sections.clone()));
         }
     }
     Ok((splits, Some((dense_format, expert_format))))
@@ -370,7 +371,8 @@ pub fn load_checkpoint_headers_once(
         entries.push(
             HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
                 .with_format(format)
-                .with_split(splits.get(name).copied()),
+                .with_split(splits.get(name).map(|(rule, _)| *rule))
+                .with_sections(splits.get(name).map(|(_, runs)| runs.clone()).unwrap_or_default()),
         );
     }
     Ok((source, entries))

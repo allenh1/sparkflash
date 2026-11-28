@@ -82,6 +82,21 @@ struct KdaTensors {
     norm: Deviceptr,
 }
 
+/// A Gated DeltaNet block's tensors, this rank's heads: the fused q/k/v (its share of each run),
+/// the output gate, beta and decay projections, `out_proj`'s columns, the conv over the fused
+/// rows, the decay vectors and the gated norm's gains (a head's width, whole).
+#[derive(Debug, Clone, Copy)]
+struct GdnTensors {
+    qkv: TiledMatrix,
+    z: TiledMatrix,
+    b: TiledMatrix,
+    a: TiledMatrix,
+    out: TiledMatrix,
+    conv: Deviceptr,
+    decay: (Deviceptr, Deviceptr),
+    norm: Deviceptr,
+}
+
 /// A pooled indexer's tensors.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct IndexerTensors {
@@ -110,6 +125,7 @@ pub(super) struct AbsorbedTensors {
 #[derive(Debug, Clone, Copy)]
 enum MixerTensors {
     Kda(KdaTensors),
+    Gdn(GdnTensors),
     Absorbed(AbsorbedTensors),
 }
 
@@ -688,6 +704,48 @@ impl DeviceLayer<'_> {
                         decay: (
                             vector(names.a_log, (heads, true), &mut allocations)?,
                             vector(names.dt_bias, (width, true), &mut allocations)?,
+                        ),
+                        norm: vector(names.norm, (geometry.value_dim, false), &mut allocations)?,
+                    })
+                }
+                StatedMixer::Gdn => {
+                    // The stated walk sums every mixer's rows over the ranks, so a Gated DeltaNet
+                    // stated whole (every rank every head) would be summed world times.
+                    if world > 1 && !super::rows::gdn_split()? {
+                        return Err(format!(
+                            "stated layer {layer}: the Gated DeltaNet is stated whole at {world} ranks; the stated walk sums its rows, so it runs split by heads"
+                        ));
+                    }
+                    let geometry = kda.ok_or_else(|| {
+                        format!(
+                            "stated layer {layer}: a Gated DeltaNet block in a stack with no recurrent geometry"
+                        )
+                    })?;
+                    let names = sparkflash_engine::tensor::GDN_TENSORS;
+                    let (conv, value, heads) = (
+                        geometry.conv_width(),
+                        geometry.value_width(),
+                        geometry.heads,
+                    );
+                    let m = |tail: &str, shape: (usize, usize)| {
+                        matrix(arena, claim(layer, tail)?, shape).map_err(what)
+                    };
+                    let vector =
+                        |tail: &str, shape: (usize, bool), allocations: &mut Vec<Deviceptr>| {
+                            self.stated_vector(arena, claim(layer, tail)?, shape, allocations)
+                                .map_err(what)
+                        };
+                    columns = columns.max(value);
+                    MixerTensors::Gdn(GdnTensors {
+                        qkv: m(names.qkv, (conv, dim))?,
+                        z: m(names.z, (value, dim))?,
+                        b: m(names.b, (heads, dim))?,
+                        a: m(names.a, (heads, dim))?,
+                        out: m(names.out, (dim, value))?,
+                        conv: vector(names.conv, (conv * geometry.taps, false), &mut allocations)?,
+                        decay: (
+                            vector(names.a_log, (heads, false), &mut allocations)?,
+                            vector(names.dt_bias, (heads, false), &mut allocations)?,
                         ),
                         norm: vector(names.norm, (geometry.value_dim, false), &mut allocations)?,
                     })
@@ -1353,6 +1411,45 @@ impl DeviceLayer<'_> {
                     scratch,
                     (normed, state.branch),
                     (eps, *lower_bound),
+                )
+                .map_err(what)
+            }
+            (MixerTensors::Gdn(gdn), StatedMixer::Gdn) => {
+                let (recurrent, segments) =
+                    self.recurrent_segments(rows, layer, (p0, n), "Gated DeltaNet")?;
+                let RecurrentBody::Gdn {
+                    chunk,
+                    rows: scratch,
+                } = &recurrent.body
+                else {
+                    return Err(format!(
+                        "rows layer {layer}: a Gated DeltaNet block in a stack whose recurrent rows are Kimi Delta Attention's"
+                    ));
+                };
+                let (qkv, z, beta, decay, out) = (
+                    linear(gdn.qkv),
+                    linear(gdn.z),
+                    linear(gdn.b),
+                    linear(gdn.a),
+                    linear(gdn.out),
+                );
+                sparkflash_ops::roles::GdnLayer {
+                    qkv: &qkv,
+                    z: &z,
+                    b: &beta,
+                    a: &decay,
+                    out: &out,
+                    conv: gdn.conv,
+                    decay: gdn.decay,
+                    norm: gdn.norm,
+                }
+                .run(
+                    &RowsCx::new(self.cuda, n, share).with_segments(&segments),
+                    (chunk, recurrent.scan),
+                    &recurrent.geometry,
+                    scratch,
+                    (normed, state.branch),
+                    (eps, crate::plan::description().values().stated().gdn_sigmoid_gate),
                 )
                 .map_err(what)
             }

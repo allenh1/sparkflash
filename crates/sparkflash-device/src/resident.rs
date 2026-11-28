@@ -215,6 +215,9 @@ pub struct HeaderEntry {
     /// A recurrent block's tensors take it ([Classification::stated]); every other tensor keeps
     /// the rule of its name.
     pub split: Option<ShardRule>,
+    /// The runs a column split's rows stack, when the layout states several
+    /// ([crate::shard::ShardPlan::insert_sections]); empty for one run.
+    pub sections: Vec<usize>,
 }
 
 impl HeaderEntry {
@@ -227,6 +230,7 @@ impl HeaderEntry {
             shape,
             format: None,
             split: None,
+            sections: Vec::new(),
         }
     }
 
@@ -234,6 +238,13 @@ impl HeaderEntry {
     #[must_use]
     pub fn with_split(mut self, split: Option<ShardRule>) -> Self {
         self.split = split;
+        self
+    }
+
+    /// The same entry with the runs its column split's rows stack.
+    #[must_use]
+    pub fn with_sections(mut self, sections: Vec<usize>) -> Self {
+        self.sections = sections;
         self
     }
 
@@ -466,6 +477,8 @@ pub struct ResidentShard {
     pub shard_shape: Vec<usize>,
     /// The number of byte ranges the read issues, or 0 for disk.
     pub ranges: usize,
+    /// The runs a column split's rows stack, a rank reading its share of each; empty for one.
+    pub sections: Vec<usize>,
 }
 
 /// The device operand layout a planned weight offers a computed kernel.
@@ -725,11 +738,28 @@ impl ResidentPlan {
                 };
             }
             let stored_bytes = entry.byte_len()?;
+            // Stated runs cut a column split one at a time; one rank holds every run whole.
+            let sections = match classification.rule {
+                Some(ShardRule::Column) if tp.world() > 1 => entry.sections.clone(),
+                _ if entry.sections.is_empty() || tp.world() == 1 => Vec::new(),
+                other => {
+                    return Err(ShardError::Plan(format!(
+                        "{}: the layout cuts its rows into runs {:?}, which only a column split \
+                         takes, and the plan splits it {other:?}",
+                        entry.name, entry.sections
+                    )));
+                }
+            };
             let (shard_bytes, shard_shape, ranges) = match classification.rule {
                 None => (0, Vec::new(), 0),
                 Some(rule) => {
-                    let (bytes, ranges, shape) =
-                        slice_geometry(tp, &entry.name, rule, &entry.shape, stored_bytes)?;
+                    let (bytes, ranges, shape) = slice_geometry(
+                        tp,
+                        &entry.name,
+                        (rule, &sections),
+                        &entry.shape,
+                        stored_bytes,
+                    )?;
                     (bytes, shape, ranges)
                 }
             };
@@ -745,6 +775,7 @@ impl ResidentPlan {
                 shard_bytes,
                 shard_shape,
                 ranges,
+                sections,
             });
         }
         shards.sort_by(|left, right| left.name.cmp(&right.name));
@@ -881,6 +912,10 @@ impl ResidentPlan {
                 ShardRule::Row => 3,
             });
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            for run in &shard.sections {
+                hash ^= *run as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
         }
         hash
     }
@@ -899,6 +934,7 @@ impl ResidentPlan {
                 ShardError::Plan(format!("{}: resident tensor without a rule", shard.name))
             })?;
             plan.insert(shard.name.clone(), rule);
+            plan.insert_sections(shard.name.clone(), shard.sections.clone());
         }
         Ok(plan)
     }
@@ -950,7 +986,7 @@ pub struct ReadEvidence {
 fn slice_geometry(
     tp: sparkflash_model::TpPlan,
     name: &str,
-    rule: ShardRule,
+    (rule, sections): (ShardRule, &[usize]),
     stored_shape: &[usize],
     stored_bytes: u64,
 ) -> Result<(u64, usize, Vec<usize>), ShardError> {
@@ -973,8 +1009,23 @@ fn slice_geometry(
                     1,
                 )
                 .map_err(|error| ShardError::Plan(format!("{name}: {error}")))?;
+            if !sections.is_empty() {
+                if sections.iter().sum::<usize>() as u64 != rows {
+                    return Err(ShardError::Plan(format!(
+                        "{name}: sections {sections:?} do not add up to {rows} stored rows"
+                    )));
+                }
+                for run in sections {
+                    tp.split(*run, sparkflash_model::TpAxis::Tensor, 1)
+                        .map_err(|error| ShardError::Plan(format!("{name}: a section: {error}")))?;
+                }
+            }
             shard_shape[0] = split.per_rank;
-            Ok((row_bytes * split.per_rank as u64, 1, shard_shape))
+            Ok((
+                row_bytes * split.per_rank as u64,
+                sections.len().max(1),
+                shard_shape,
+            ))
         }
         ShardRule::Row => {
             if stored_shape.len() != 2 {

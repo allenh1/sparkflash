@@ -127,6 +127,9 @@ pub struct ShardPlan {
     tp_rank: usize,
     tp_world: usize,
     rules: BTreeMap<String, ShardRule>,
+    /// The runs a column-parallel tensor's rows stack, when its layout states several
+    /// ([Self::insert_sections]): a rank reads its share of each run, in order.
+    sections: BTreeMap<String, Vec<usize>>,
 }
 
 /// A packed BF16 weight as its logical rows: the stored `[rows, row_bytes]` U8 tensor and the
@@ -346,6 +349,7 @@ impl ShardPlan {
             tp_rank,
             tp_world,
             rules: BTreeMap::new(),
+            sections: BTreeMap::new(),
         })
     }
 
@@ -394,6 +398,24 @@ impl ShardPlan {
     /// The rule for a tensor, if the plan names it.
     pub fn rule(&self, name: &str) -> Option<ShardRule> {
         self.rules.get(name).copied()
+    }
+
+    /// States that a column-parallel tensor's rows stack `sections` runs (a fused projection's
+    /// query, key and value rows), each split evenly over the ranks: a rank's slice is its share
+    /// of each run, in order, so its shape is the even split's and only the rows it reads differ.
+    /// No sections, or one, is the plain column split.
+    pub fn insert_sections(&mut self, name: impl Into<String>, sections: Vec<usize>) {
+        let name = name.into();
+        if sections.len() > 1 {
+            self.sections.insert(name, sections);
+        } else {
+            self.sections.remove(&name);
+        }
+    }
+
+    /// The runs a tensor's rows stack, empty when it splits as one run.
+    pub fn sections(&self, name: &str) -> &[usize] {
+        self.sections.get(name).map_or(&[], Vec::as_slice)
     }
 
     /// The number of tensors the plan describes.
@@ -489,7 +511,7 @@ impl ShardPlan {
                 geometry.shard_bytes
             )));
         }
-        let ranges = self.byte_ranges(rule, &shape, geometry);
+        let ranges = self.byte_ranges(name, rule, &shape, geometry);
         match packed {
             // The slice is cut from the unpacked rows by the same ranges a stored BF16 tensor
             // of the logical shape is read by.
@@ -571,8 +593,22 @@ impl ShardPlan {
                         "{name}: {rows} stored rows do not divide into {tp} ranks"
                     )));
                 }
+                let sections = self.sections(name);
+                if !sections.is_empty() {
+                    if sections.iter().sum::<usize>() != rows {
+                        return Err(ShardError::Plan(format!(
+                            "{name}: sections {sections:?} do not add up to {rows} stored rows"
+                        )));
+                    }
+                    if let Some(run) = sections.iter().find(|run| !(**run as u64).is_multiple_of(tp))
+                    {
+                        return Err(ShardError::Plan(format!(
+                            "{name}: a section of {run} rows does not divide into {tp} ranks"
+                        )));
+                    }
+                }
                 let per_rank = rows / self.tp_world;
-                (row_bytes * per_rank as u64, 1)
+                (row_bytes * per_rank as u64, sections.len().max(1))
             }
             ShardRule::Row => {
                 if stored_shape.len() != 2 {
@@ -622,6 +658,7 @@ impl ShardPlan {
     /// The byte ranges one slice read issues, in slice order.
     fn byte_ranges(
         &self,
+        name: &str,
         rule: ShardRule,
         stored_shape: &[usize],
         geometry: SliceGeometry,
@@ -629,6 +666,19 @@ impl ShardPlan {
         let rank = self.tp_rank as u64;
         match rule {
             ShardRule::Replicated => vec![(0, geometry.stored_bytes as usize)],
+            ShardRule::Column if !self.sections(name).is_empty() => {
+                // Each run's share, in order: the run's first row plus this rank's offset in it.
+                let mut first = 0u64;
+                self.sections(name)
+                    .iter()
+                    .map(|&run| {
+                        let share = run as u64 / self.tp_world as u64;
+                        let range = ((first + rank * share) * geometry.row_bytes, (share * geometry.row_bytes) as usize);
+                        first += run as u64;
+                        range
+                    })
+                    .collect()
+            }
             ShardRule::Column => {
                 let at = rank * geometry.shard_bytes;
                 vec![(at, geometry.shard_bytes as usize)]
@@ -896,6 +946,32 @@ mod tests {
             text.contains("3 stored rows") || text.contains("3 stored columns"),
             "unexpected refusal: {text}"
         );
+    }
+
+    #[test]
+    fn a_sectioned_column_reads_each_rank_s_share_of_every_run() {
+        // Rows q q k k v v v v (one byte each, the run's letter and its row): two ranks take
+        // one q, one k and two v rows each, in order, never the first half of the stack.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bytes = vec![0x10, 0x11, 0x20, 0x21, 0x30, 0x31, 0x32, 0x33];
+        let source = source(dir.path(), &[("qkv", "U8", vec![8, 1], bytes)]);
+        for (rank, want) in [(0, [0x10, 0x20, 0x30, 0x31]), (1, [0x11, 0x21, 0x32, 0x33])] {
+            let mut plan = ShardPlan::new(rank, 2).expect("plan");
+            plan.insert("qkv", ShardRule::Column);
+            plan.insert_sections("qkv", vec![2, 2, 4]);
+            let verified = plan.verify(&source).expect("verify");
+            assert_eq!(verified[0].shard_shape, vec![4, 1]);
+            assert_eq!(verified[0].ranges, 3);
+            let slices = plan.read_all(&source).expect("read");
+            assert_eq!(slices[0].bytes, want, "rank {rank}");
+        }
+        // A run the ranks cannot split, or runs that are not the stack, are refused.
+        for sections in [vec![1, 3, 4], vec![2, 2, 2]] {
+            let mut plan = ShardPlan::new(0, 2).expect("plan");
+            plan.insert("qkv", ShardRule::Column);
+            plan.insert_sections("qkv", sections.clone());
+            assert!(plan.verify(&source).is_err(), "{sections:?}");
+        }
     }
 
     #[test]

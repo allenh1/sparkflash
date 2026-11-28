@@ -1598,6 +1598,7 @@ mod tests {
                 shard_bytes: 0,
                 shard_shape: shape.to_vec(),
                 ranges: 0,
+                sections: Vec::new(),
             };
         assert_eq!(
             b12x_layout(&planned(

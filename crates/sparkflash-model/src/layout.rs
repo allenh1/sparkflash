@@ -186,6 +186,10 @@ pub struct TensorDecl {
     /// (ModelOpt's packed NVFP4 pairs, MXFP8's E8M0 exponents): `f4e2m1` or `f8e8m0`. The
     /// stored class stays `u8`; the base reads the bytes as this class.
     pub reads_as: Option<String>,
+    /// The runs a `rows` or `conv` split cuts one at a time, as expressions, when the first axis
+    /// stacks several (a fused projection's query, key and value rows): each run splits evenly
+    /// over the ranks, and a rank holds its share of each, in order.
+    pub sections: Option<Vec<String>>,
 }
 
 /// Where one expanded tensor sits in the description.
@@ -283,6 +287,9 @@ pub struct LayoutTensor {
     pub slot_experts: Option<SlotExperts>,
     /// The class the base reads a `u8` tensor's bytes as ([TensorDecl::reads_as]).
     pub reads_as: Option<String>,
+    /// The first axis's runs a rank takes its share of one at a time ([TensorDecl::sections]),
+    /// evaluated; empty when the axis splits as one run.
+    pub sections: Vec<usize>,
 }
 
 /// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
@@ -553,6 +560,8 @@ struct RawTensor {
     slot: Option<String>,
     #[serde(default)]
     reads_as: Option<String>,
+    #[serde(default)]
+    sections: Option<Vec<RawDim>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -804,14 +813,30 @@ impl Layout {
                     format!("tensor {:?}: unknown dtype {:?}", tensor.name, tensor.dtype),
                 ));
             }
-            let shape: Vec<String> = tensor
-                .shape
-                .into_iter()
-                .map(|dim| match dim {
-                    RawDim::Integer(value) => value.to_string(),
-                    RawDim::Expression(expression) => expression,
-                })
-                .collect();
+            let dim_text = |dim: RawDim| match dim {
+                RawDim::Integer(value) => value.to_string(),
+                RawDim::Expression(expression) => expression,
+            };
+            let shape: Vec<String> = tensor.shape.into_iter().map(dim_text).collect();
+            let sections: Option<Vec<String>> = tensor
+                .sections
+                .map(|sections| sections.into_iter().map(dim_text).collect());
+            if let Some(sections) = &sections
+                && (!matches!(tensor.split.as_str(), "rows" | "conv")
+                    || sections.len() < 2
+                    || sections.iter().any(|dim| dim.trim().is_empty()))
+            {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "tensor {:?}: sections cut a rows or conv split into two or more runs, \
+                         and this is a {:?} split with {} sections",
+                        tensor.name,
+                        tensor.split,
+                        sections.len()
+                    ),
+                ));
+            }
             if shape.is_empty() || shape.iter().any(|dim| dim.trim().is_empty()) {
                 return Err(LayoutError::invalid(
                     origin,
@@ -957,6 +982,7 @@ impl Layout {
                 file: tensor.file,
                 slot: tensor.slot,
                 reads_as: tensor.reads_as,
+                sections,
             });
         }
         let vars = raw
@@ -2240,6 +2266,29 @@ impl Layout {
                 ));
             }
         };
+        let sections = match &declaration.sections {
+            None => Vec::new(),
+            Some(sections) => {
+                let sections = sections
+                    .iter()
+                    .map(|expression| evaluate(expression, &vars))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|detail| {
+                        LayoutError::refused(&self.id, format!("tensor {name:?} sections: {detail}"))
+                    })?;
+                if sections.iter().sum::<usize>() != shape.first().copied().unwrap_or(0) {
+                    return Err(LayoutError::refused(
+                        &self.id,
+                        format!(
+                            "tensor {name:?}: sections {sections:?} do not add up to its first \
+                             axis of {:?}",
+                            shape.first()
+                        ),
+                    ));
+                }
+                sections
+            }
+        };
         let slot_experts = if per_expert {
             let experts = vars
                 .get("routed")
@@ -2275,6 +2324,7 @@ impl Layout {
             slot,
             slot_experts,
             reads_as: declaration.reads_as.clone(),
+            sections,
         });
         Ok(())
     }
@@ -2729,6 +2779,7 @@ fn attach_tensors(block: &mut Block, tensors: &[LayoutTensor], stack: StackKind)
                 split: split_name(tensor.split).to_owned(),
                 tile: tensor.tile,
                 slot: tensor.slot.clone(),
+                sections: tensor.sections.clone(),
             })
             .collect();
     }
@@ -3641,6 +3692,49 @@ tile = 8
         .expect("an expert-axis layout");
         let tensors = expert.tensors(&architecture).expect("a description");
         assert_eq!(tensors[0].split, TensorSplit::ExpertAxis);
+    }
+
+    #[test]
+    fn a_sectioned_split_states_the_runs_its_first_axis_stacks() {
+        let source = r#"
+schema = 1
+id = "sections"
+[match]
+model_types = ["synthetic"]
+
+[[tensor]]
+name = "model.qkv.weight"
+part = "embedding"
+role = "embedding"
+dtype = "bf16"
+shape = ["2 * hidden + vocab", "hidden"]
+split = "rows"
+sections = ["hidden", "hidden", "vocab"]
+"#;
+        let architecture = Architecture::from_json(
+            r#"{"model_type":"synthetic","hidden_size":8,"vocab_size":16,"num_hidden_layers":0,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":8}"#,
+        )
+        .expect("a config");
+        let layout = Layout::parse("sections.toml", source).expect("a layout");
+        let tensors = layout.tensors(&architecture).expect("a description");
+        assert_eq!(tensors[0].sections, vec![8, 8, 16]);
+
+        // Runs that are not the stack, one run, or a split that is not rows or conv are refused.
+        let short = Layout::parse(
+            "sections.toml",
+            &source.replace(r#""hidden", "hidden", "vocab""#, r#""hidden", "vocab""#),
+        )
+        .expect("a layout");
+        let error = short.tensors(&architecture).expect_err("runs short of the stack");
+        assert!(error.to_string().contains("do not add up"), "{error}");
+        for (from, to) in [
+            (r#""hidden", "hidden", "vocab""#, r#""2 * hidden + vocab""#),
+            (r#"split = "rows""#, r#"split = "columns""#),
+        ] {
+            let error = Layout::parse("sections.toml", &source.replace(from, to))
+                .expect_err("not a sectioned rows split");
+            assert!(error.to_string().contains("two or more runs"), "{error}");
+        }
     }
 
     #[test]

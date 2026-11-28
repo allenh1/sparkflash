@@ -1567,6 +1567,8 @@ pub enum BlockSteps {
 pub enum StatedMixer {
     /// Kimi Delta Attention, split by heads.
     Kda,
+    /// A Gated DeltaNet, split by heads (its fused q/k/v as three runs, doc 09 G2).
+    Gdn,
     /// The absorbed MLA over the positions the pooled indexer picks: this block's own indexer
     /// (`own_indexer`), or the selection the block before it left.
     Absorbed {
@@ -1595,11 +1597,12 @@ pub struct StatedBlock {
 
 /// The parts a [BlockSteps::Stated] block may carry: the manifold mix (its tensors and its
 /// stated facts) and its norms, one token mixer (KDA, or the MLA with its indexer) and one FFN.
-const STATED_PARTS: [Part; 8] = [
+const STATED_PARTS: [Part; 9] = [
     Part::RmsNorm,
     Part::HyperConnection,
     Part::ManifoldHyperConnection,
     Part::KdaScan,
+    Part::GdnScan,
     Part::MlaAttention,
     Part::SparseIndexer,
     Part::DenseMlp,
@@ -1625,9 +1628,14 @@ fn stated_block(
         ));
     }
     let has = |part| parts.contains(&part);
-    let mixer = match (has(Part::KdaScan), has(Part::MlaAttention)) {
-        (true, false) => StatedMixer::Kda,
-        (false, true) => {
+    let mixer = match (
+        has(Part::KdaScan),
+        has(Part::GdnScan),
+        has(Part::MlaAttention),
+    ) {
+        (true, false, false) => StatedMixer::Kda,
+        (false, true, false) => StatedMixer::Gdn,
+        (false, false, true) => {
             if !absorbed {
                 return Err(format!(
                     "forward open: block {index}'s MLA states no absorbed latent; the stated walk runs the absorbed form only"
@@ -1642,11 +1650,11 @@ fn stated_block(
         }
         _ => {
             return Err(format!(
-                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan or MlaAttention)"
+                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan, GdnScan or MlaAttention)"
             ));
         }
     };
-    if has(Part::SparseIndexer) && mixer == StatedMixer::Kda {
+    if has(Part::SparseIndexer) && matches!(mixer, StatedMixer::Kda | StatedMixer::Gdn) {
         return Err(format!(
             "forward open: block {index}'s indexer belongs to an MLA the block does not carry"
         ));
@@ -1864,6 +1872,32 @@ pub fn check_language_parts(description: &Description) -> Result<(), ConfigError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stated_block_runs_one_recurrent_or_attention_mixer() {
+        let block = |mixer: &[Part]| {
+            let mut parts = vec![Part::RmsNorm, Part::ManifoldHyperConnection];
+            parts.extend_from_slice(mixer);
+            parts.push(Part::Moe);
+            stated_block(3, &parts, true, false, true)
+        };
+        assert_eq!(
+            block(&[Part::GdnScan]).map(|block| block.mixer),
+            Ok(StatedMixer::Gdn)
+        );
+        assert_eq!(
+            block(&[Part::KdaScan]).map(|block| block.mixer),
+            Ok(StatedMixer::Kda)
+        );
+        for (mixer, refusal) in [
+            (&[Part::GdnScan, Part::KdaScan][..], "no one token mixer"),
+            (&[Part::GdnScan, Part::MlaAttention][..], "no one token mixer"),
+            (&[Part::GdnScan, Part::SparseIndexer][..], "belongs to an MLA"),
+        ] {
+            let error = block(mixer).expect_err("refused");
+            assert!(error.contains(refusal), "{mixer:?}: {error}");
+        }
+    }
 
     fn released() -> Option<&'static Description> {
         if let Some(description) = installed() {
