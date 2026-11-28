@@ -376,6 +376,19 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
     Ok(described)
 }
 
+/// The tile each tiled share is stated in, by layout slot, from a checkpoint's description: what
+/// the converter plans a padded expert share or a tile run with, so a loader that builds its own
+/// header entries plans the same shares the conversion wrote. Empty without `config.json` or
+/// when the layout states no tile.
+///
+/// # Errors
+/// The description does not open, or a tiled tensor's split axis is past its shape.
+pub fn described_share_tiles(
+    checkpoint_dir: &Path,
+) -> Result<BTreeMap<String, crate::resident::SplitTile>, String> {
+    Ok(described_header_metadata(checkpoint_dir)?.tiles)
+}
+
 /// Loads all safetensors headers once from `checkpoint_dir` and returns `(SafeTensorsSource, Vec<HeaderEntry>)`.
 pub fn load_checkpoint_headers_once(
     checkpoint_dir: &Path,

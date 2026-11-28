@@ -1483,6 +1483,10 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
             // The source's index, not the file's: it answers to the layout's slots.
             let index = source.index();
             let splits = tensor_splits(&plan);
+            // The shares the converter wrote: a padded expert share and a tile run are their own
+            // geometry, and the even split would plan another share (or refuse five FP8 tiles
+            // over four ranks).
+            let tiles = sparkflash_device::converted::described_share_tiles(path)?;
             let mut entries = Vec::with_capacity(index.weight_map.len());
             for name in index.names() {
                 let header = source
@@ -1501,7 +1505,8 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                     HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
                         .with_format(format)
                         .with_split(split)
-                        .with_sections(sections),
+                        .with_sections(sections)
+                        .with_tile(tiles.get(name).copied()),
                 );
             }
             let seen = entries.len();
