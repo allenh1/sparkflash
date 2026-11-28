@@ -61,6 +61,11 @@ impl GroupedCache {
     }
 }
 
+/// A matrix's stem, the name a [WeightView] reads `.weight` (and its scale) below.
+fn stem(name: &str) -> &str {
+    name.strip_suffix(".weight").unwrap_or(name)
+}
+
 fn shape(what: &str, detail: String) -> EngineError {
     EngineError::Shape {
         what: what.to_owned(),
@@ -329,7 +334,8 @@ impl MeanPoolIndexer {
         let outputs = (heads + 1) * width;
         let view = WeightView::read_optional_scale(
             source,
-            &format!("{prefix}.{}", names.index_qk),
+            // The view reads `{name}.weight` (and its scale) from the matrix's stem.
+            &format!("{prefix}.{}", stem(names.index_qk)),
             outputs,
             dim,
             config.dense_grid().unwrap_or(ScaleGrid::Block32),
@@ -615,15 +621,19 @@ mod tests {
     /// The tiny grouped stack on the block-attention residual (doc 09 R): one row a position,
     /// a bank at layer 1, blocks `per_block` layers wide.
     fn block_tiny(per_block: usize, normalize: bool) -> ModelConfig {
+        let base = grouped_tiny();
         ModelConfig {
             hc_mult: 1,
+            // No MTP stage, so no MTP ratio: one compress ratio per backbone layer.
             n_mtp_layers: 0,
+            compress_ratios: base.compress_ratios[..base.n_layers].to_vec(),
+            dspark_target_layer_ids: Vec::new(),
             block_residual: Some(crate::config::BlockResidualStack {
                 layers_per_block: per_block,
                 normalize,
                 attention_queries: vec![0, 1],
             }),
-            ..grouped_tiny()
+            ..base
         }
     }
 
@@ -659,7 +669,10 @@ mod tests {
         for (per_block, normalize) in [(1, true), (2, true), (2, false)] {
             let config = block_tiny(per_block, normalize);
             let engine = || {
-                let source = SyntheticWeights::from_plan(&TensorPlan::language_model(&config), 9);
+                let source = crate::sequence_fixture::FiniteFp32Weights::from_plan(
+                    &TensorPlan::language_model(&config),
+                    9,
+                );
                 InferenceEngine::new(config.clone(), Box::new(source), 1 << 22).unwrap()
             };
             let whole_engine = engine();
@@ -757,7 +770,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let engine = || {
-            let source = SyntheticWeights::from_plan(&plan, 11);
+            let source = crate::sequence_fixture::FiniteFp32Weights::from_plan(&plan, 11);
             InferenceEngine::new(config.clone(), Box::new(source), 1 << 22).unwrap()
         };
         let prompt = [3u32, 17, 42, 5, 99, 1, 64];
@@ -782,7 +795,7 @@ mod tests {
             geometry.window = 4;
         }
         let wide_engine = {
-            let source = SyntheticWeights::from_plan(&plan, 11);
+            let source = crate::sequence_fixture::FiniteFp32Weights::from_plan(&plan, 11);
             InferenceEngine::new(wide.clone(), Box::new(source), 1 << 22).unwrap()
         };
         let mut state = SequenceState::new(&wide);
@@ -841,7 +854,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let run = |config: &ModelConfig, prompt: &[u32], cut: usize| {
-            let source = SyntheticWeights::from_plan(&plan, 13);
+            let source = crate::sequence_fixture::FiniteFp32Weights::from_plan(&plan, 13);
             let engine = InferenceEngine::new(config.clone(), Box::new(source), 1 << 22).unwrap();
             let mut state = SequenceState::new(config);
             if cut > 0 {
@@ -866,7 +879,8 @@ mod tests {
             assert_eq!(bits(&one), bits(&two), "cut {cut}");
             assert_eq!(bits(&next), bits(&next_split), "cut {cut}");
         }
-        let (other, _) = run(&inkling_tiny((1.0, 2.0), 120), &prompt, 0);
+        // The finite source's activations are small, so caps that bind them are small too.
+        let (other, _) = run(&inkling_tiny((1e-3, 1e-3), 120), &prompt, 0);
         assert_ne!(bits(&one), bits(&other));
         let (uncapped, _) = run(&inkling_tiny((f64::INFINITY, 25.0), 128), &prompt, 0);
         assert!(uncapped.iter().all(|value| value.is_finite()));
@@ -895,7 +909,7 @@ mod tests {
         for name in ["q_head_norm.weight", "k_head_norm.weight"] {
             assert!(plan.contains(&format!("layers.1.attn.{name}")), "{name}");
         }
-        let source = SyntheticWeights::from_plan(&plan, 5);
+        let source = crate::sequence_fixture::FiniteFp32Weights::from_plan(&plan, 5);
         let limit = 1 << 22;
         let x = rows(&config, 6);
         let mut cache = GroupedCache::default();
@@ -1062,7 +1076,7 @@ mod tests {
             assert!(plan.contains(&format!("layers.1.{name}")), "{name}");
         }
         assert!(!plan.contains("layers.1.attn.indexer.wq_b.weight"));
-        let source = SyntheticWeights::from_plan(&plan, 7);
+        let source = crate::sequence_fixture::FiniteFp32Weights::from_plan(&plan, 7);
         let limit = 1 << 22;
         let count = 10;
         let x = rows(&config, count);
@@ -1105,7 +1119,7 @@ mod tests {
         let matrix = |name: &str, outputs: usize, inputs: usize| {
             WeightView::read_optional_scale(
                 &source,
-                &format!("layers.1.{name}"),
+                &format!("layers.1.{}", stem(name)),
                 outputs,
                 inputs,
                 grid,
