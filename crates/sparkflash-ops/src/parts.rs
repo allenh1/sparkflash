@@ -3185,8 +3185,7 @@ pub const CUBIN_DIR_ENV: &str = "SPARKFLASH_CUBINS";
 /// * [Image::Deepseek] is the shared PTX/cubin set loaded at run time, so it is loadable only
 ///   when the cubin directory is configured;
 /// * [Image::TemporalVision] is built as its own cubin by the same run-time directory
-/// (`temporal_vision_sm121`
-///   is staged beside `opt_vision_sm121`), so it follows the same rule;
+///   (`temporal_vision_sm121` is staged beside `opt_vision_sm121`), so it follows the same rule;
 /// * [Image::Rocenante] compiles its own image at run time, so it is loadable whenever the
 ///   collective is built.
 #[must_use]
