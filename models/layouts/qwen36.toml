@@ -455,6 +455,7 @@ value = 128
 
 [[tensor]]
 name = "model.language_model.embed_tokens.weight"
+slot = "embed.weight"
 part = "embedding"
 role = "embedding"
 dtype = "bf16"
@@ -463,6 +464,7 @@ split = "whole"
 
 [[tensor]]
 name = "lm_head.weight"
+slot = "head.weight"
 part = "lm_head"
 role = "lm_head"
 dtype = "bf16"
@@ -471,6 +473,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.language_model.norm.weight"
+slot = "norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -479,6 +482,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.input_layernorm.weight"
+slot = "layers.{layer}.attn_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -488,6 +492,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.post_attention_layernorm.weight"
+slot = "layers.{layer}.ffn_norm.weight"
 part = "rms_norm"
 role = "norm"
 dtype = "bf16"
@@ -497,6 +502,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.gate.weight"
+slot = "layers.{layer}.ffn.gate.weight"
 part = "moe"
 role = "router"
 dtype = "bf16"
@@ -507,6 +513,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert.gate_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w1.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "f8e4m3"
@@ -517,6 +524,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert.gate_proj.weight_scale_inv"
+slot = "layers.{layer}.ffn.shared_experts.w1.scale"
 part = "moe"
 role = "shared_expert"
 dtype = "bf16"
@@ -527,6 +535,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert.up_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w3.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "f8e4m3"
@@ -537,6 +546,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert.up_proj.weight_scale_inv"
+slot = "layers.{layer}.ffn.shared_experts.w3.scale"
 part = "moe"
 role = "shared_expert"
 dtype = "bf16"
@@ -547,6 +557,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert.down_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w2.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "f8e4m3"
@@ -557,6 +568,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert.down_proj.weight_scale_inv"
+slot = "layers.{layer}.ffn.shared_experts.w2.scale"
 part = "moe"
 role = "shared_expert"
 dtype = "bf16"
@@ -567,6 +579,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert_gate.weight"
+slot = "layers.{layer}.ffn.shared_gate.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "bf16"
@@ -577,6 +590,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w1.weight"
 part = "moe"
 role = "experts"
 dtype = "f8e4m3"
@@ -587,6 +601,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight_scale_inv"
+slot = "layers.{layer}.ffn.experts.{expert}.w1.scale"
 part = "moe"
 role = "experts"
 dtype = "bf16"
@@ -597,6 +612,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.up_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w3.weight"
 part = "moe"
 role = "experts"
 dtype = "f8e4m3"
@@ -607,6 +623,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.up_proj.weight_scale_inv"
+slot = "layers.{layer}.ffn.experts.{expert}.w3.scale"
 part = "moe"
 role = "experts"
 dtype = "bf16"
@@ -617,6 +634,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.weight"
 part = "moe"
 role = "experts"
 dtype = "f8e4m3"
@@ -627,6 +645,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.down_proj.weight_scale_inv"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.scale"
 part = "moe"
 role = "experts"
 dtype = "bf16"
@@ -637,6 +656,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_qkv.weight"
+slot = "layers.{layer}.attn.in_proj_qkv.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "f8e4m3"
@@ -647,6 +667,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_qkv.weight_scale_inv"
+slot = "layers.{layer}.attn.in_proj_qkv.scale"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -657,6 +678,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_z.weight"
+slot = "layers.{layer}.attn.in_proj_z.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "f8e4m3"
@@ -667,6 +689,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_z.weight_scale_inv"
+slot = "layers.{layer}.attn.in_proj_z.scale"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -677,6 +700,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_a.weight"
+slot = "layers.{layer}.attn.in_proj_a.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -687,6 +711,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_b.weight"
+slot = "layers.{layer}.attn.in_proj_b.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -697,6 +722,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.out_proj.weight"
+slot = "layers.{layer}.attn.out_proj.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "f8e4m3"
@@ -707,6 +733,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.out_proj.weight_scale_inv"
+slot = "layers.{layer}.attn.out_proj.scale"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -717,6 +744,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.conv1d.weight"
+slot = "layers.{layer}.attn.conv1d.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -727,6 +755,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.A_log"
+slot = "layers.{layer}.attn.A_log"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -737,6 +766,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.dt_bias"
+slot = "layers.{layer}.attn.dt_bias"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -747,6 +777,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.norm.weight"
+slot = "layers.{layer}.attn.norm.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -757,6 +788,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_proj.weight"
+slot = "layers.{layer}.attn.wq.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "f8e4m3"
@@ -767,6 +799,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_proj.weight_scale_inv"
+slot = "layers.{layer}.attn.wq.scale"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -777,6 +810,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.k_proj.weight"
+slot = "layers.{layer}.attn.wk.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "f8e4m3"
@@ -787,6 +821,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.k_proj.weight_scale_inv"
+slot = "layers.{layer}.attn.wk.scale"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -797,6 +832,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.v_proj.weight"
+slot = "layers.{layer}.attn.wv.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "f8e4m3"
@@ -807,6 +843,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.v_proj.weight_scale_inv"
+slot = "layers.{layer}.attn.wv.scale"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -817,6 +854,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.o_proj.weight"
+slot = "layers.{layer}.attn.wo.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "f8e4m3"
@@ -827,6 +865,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.o_proj.weight_scale_inv"
+slot = "layers.{layer}.attn.wo.scale"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -837,6 +876,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_norm.weight"
+slot = "layers.{layer}.attn.q_head_norm.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -847,6 +887,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.k_norm.weight"
+slot = "layers.{layer}.attn.k_head_norm.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"

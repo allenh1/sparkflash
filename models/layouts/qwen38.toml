@@ -507,6 +507,7 @@ value = { key = "quantization_config.config_groups.group_0.input_activations.gro
 # The language backbone.
 [[tensor]]
 name = "model.language_model.embed_tokens.weight"
+slot = "embed.weight"
 part = "embedding"
 role = "embedding"
 dtype = "bf16"
@@ -515,6 +516,7 @@ split = "whole"
 
 [[tensor]]
 name = "lm_head.weight"
+slot = "head.weight"
 part = "lm_head"
 role = "lm_head"
 dtype = "bf16"
@@ -525,6 +527,7 @@ split = "whole"
 # embedding feeds one global mixer (tensor_plan.rs qwen_hyper, also src/forward.rs).
 [[tensor]]
 name = "model.language_model.hyper_connection_mixer.hc_norm.weight"
+slot = "hc_head_norm.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -533,6 +536,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"
+slot = "hc_head_down.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -541,6 +545,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"
+slot = "hc_head_up.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -550,6 +555,7 @@ split = "whole"
 # One mixer pair a branch, plus the branch's injection row per stream (hc_count = 4).
 [[tensor]]
 name = "model.language_model.layers.{layer}.attn_hyper_connection.hc_norm.weight"
+slot = "layers.{layer}.hc_attn_norm.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -559,6 +565,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.attn_hyper_connection.input_mix_weight_down.weight"
+slot = "layers.{layer}.hc_attn_down.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -568,6 +575,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.attn_hyper_connection.input_mix_weight_up.weight"
+slot = "layers.{layer}.hc_attn_up.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -577,6 +585,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.attn_hyper_connection.block_inject_weight.weight"
+slot = "layers.{layer}.hc_attn_inject.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -586,6 +595,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp_hyper_connection.hc_norm.weight"
+slot = "layers.{layer}.hc_ffn_norm.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -595,6 +605,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp_hyper_connection.input_mix_weight_down.weight"
+slot = "layers.{layer}.hc_ffn_down.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -604,6 +615,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp_hyper_connection.input_mix_weight_up.weight"
+slot = "layers.{layer}.hc_ffn_up.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -613,6 +625,7 @@ repeat = "layers"
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp_hyper_connection.block_inject_weight.weight"
+slot = "layers.{layer}.hc_ffn_inject.weight"
 part = "hyper_connection"
 role = "hyper"
 dtype = "bf16"
@@ -626,6 +639,7 @@ repeat = "layers"
 # v_head, but not the key-head pair, so the key width is the config's literal.
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_qkv.weight"
+slot = "layers.{layer}.attn.in_proj_qkv.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -636,6 +650,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_z.weight"
+slot = "layers.{layer}.attn.in_proj_z.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -646,6 +661,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_a.weight"
+slot = "layers.{layer}.attn.in_proj_a.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -656,6 +672,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.in_proj_b.weight"
+slot = "layers.{layer}.attn.in_proj_b.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -666,6 +683,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.out_proj.weight"
+slot = "layers.{layer}.attn.out_proj.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -676,6 +694,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.conv1d.weight"
+slot = "layers.{layer}.attn.conv1d.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -686,6 +705,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.A_log"
+slot = "layers.{layer}.attn.A_log"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -696,6 +716,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.dt_bias"
+slot = "layers.{layer}.attn.dt_bias"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -706,6 +727,7 @@ when = { attention = "gdn" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.linear_attn.norm.weight"
+slot = "layers.{layer}.attn.norm.weight"
 part = "gdn_scan"
 role = "attention"
 dtype = "bf16"
@@ -718,6 +740,7 @@ when = { attention = "gdn" }
 # is twice the attention width (tensor_plan.rs qwen_gqa and src/forward.rs).
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_proj.weight"
+slot = "layers.{layer}.attn.wq.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -728,6 +751,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.k_proj.weight"
+slot = "layers.{layer}.attn.wk.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -738,6 +762,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.v_proj.weight"
+slot = "layers.{layer}.attn.wv.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -748,6 +773,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.o_proj.weight"
+slot = "layers.{layer}.attn.wo.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -758,6 +784,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.q_norm.weight"
+slot = "layers.{layer}.attn.q_head_norm.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -768,6 +795,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.k_norm.weight"
+slot = "layers.{layer}.attn.k_head_norm.weight"
 part = "gqa_attention"
 role = "attention"
 dtype = "bf16"
@@ -781,6 +809,7 @@ when = { attention = "gqa" }
 # exposes index_heads and index_dim but not the indexer's own KV-head count.
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.index_qk_proj.weight"
+slot = "layers.{layer}.attn.indexer.wqk.weight"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -791,6 +820,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.q_layernorm.weight"
+slot = "layers.{layer}.attn.indexer.q_norm.weight"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -801,6 +831,7 @@ when = { attention = "gqa" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.self_attn.indexer.k_layernorm.weight"
+slot = "layers.{layer}.attn.indexer.k_norm.weight"
 part = "sparse_indexer"
 role = "indexer"
 dtype = "bf16"
@@ -812,6 +843,7 @@ when = { attention = "gqa" }
 # Every layer is a MoE layer. The router has no selection bias in this release.
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.gate.weight"
+slot = "layers.{layer}.ffn.gate.weight"
 part = "moe"
 role = "router"
 dtype = "bf16"
@@ -822,6 +854,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert.gate_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w1.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "bf16"
@@ -832,6 +865,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert.up_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w3.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "bf16"
@@ -842,6 +876,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert.down_proj.weight"
+slot = "layers.{layer}.ffn.shared_experts.w2.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "bf16"
@@ -852,6 +887,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.shared_expert_gate.weight"
+slot = "layers.{layer}.ffn.shared_gate.weight"
 part = "moe"
 role = "shared_expert"
 dtype = "bf16"
@@ -864,6 +900,7 @@ when = { ffn = "moe" }
 # per-tensor f32 scales; dtype = expert is the checkpoint's expert format (tensor.rs).
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.gate_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w1.weight"
 part = "moe"
 role = "experts"
 dtype = "expert"
@@ -874,6 +911,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.up_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w3.weight"
 part = "moe"
 role = "experts"
 dtype = "expert"
@@ -884,6 +922,7 @@ when = { ffn = "moe" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.mlp.experts.{expert}.down_proj.weight"
+slot = "layers.{layer}.ffn.experts.{expert}.w2.weight"
 part = "moe"
 role = "experts"
 dtype = "expert"
