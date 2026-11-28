@@ -379,7 +379,8 @@ impl Inkling2Config {
         Ok(())
     }
 
-    /// A two-layer synthetic release for parity tests.
+    /// A synthetic release at the release's 48 layers and the MMA tiles' smallest widths (hidden and
+    /// intermediate 64: a row of NVFP4 block scales is a four-byte word, an MXFP8 row whole stages).
     ///
     /// # Panics
     /// Only if the carried JSON stops parsing, which is a crate bug.
@@ -388,7 +389,7 @@ impl Inkling2Config {
         const TINY: &str = r#"{
           "model_type":"inkling2",
           "text_config":{
-            "hidden_size":32,"num_hidden_layers":48,"vocab_size":256,"max_position_embeddings":64,
+            "hidden_size":64,"num_hidden_layers":48,"vocab_size":256,"max_position_embeddings":64,
             "num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,
             "d_rel":4,"rel_extent":8,"qk_l2_clip_threshold":22.627416997969522,
             "rel_l2_clip_threshold":8.0,"log_scaling_n_floor":16,"log_scaling_alpha":0.1,
@@ -397,7 +398,7 @@ impl Inkling2Config {
             "final_logit_softcapping":30.0,"sliding_window_size":8,
             "n_layers_per_attn_res_block":1,"attn_res_normalize_values":true,
             "n_routed_experts":2,"num_experts_per_tok":1,"n_shared_experts":0,
-            "intermediate_size":32,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,
+            "intermediate_size":64,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,
             "route_scale":8.0,"use_gate_bias":true
           }
         }"#;
@@ -417,7 +418,7 @@ impl Inkling2Config {
         const TINY: &str = r#"{
           "model_type":"inkling2",
           "text_config":{
-            "hidden_size":32,"num_hidden_layers":48,"vocab_size":256,"max_position_embeddings":64,
+            "hidden_size":64,"num_hidden_layers":48,"vocab_size":256,"max_position_embeddings":64,
             "num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,
             "d_rel":4,"rel_extent":8,"qk_l2_clip_threshold":22.627416997969522,
             "rel_l2_clip_threshold":8.0,"log_scaling_n_floor":16,"log_scaling_alpha":0.1,
@@ -426,7 +427,7 @@ impl Inkling2Config {
             "final_logit_softcapping":30.0,"sliding_window_size":8,
             "n_layers_per_attn_res_block":1,"attn_res_normalize_values":true,
             "n_routed_experts":4,"num_experts_per_tok":2,"n_shared_experts":0,
-            "intermediate_size":32,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,
+            "intermediate_size":64,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,
             "route_scale":8.0,"use_gate_bias":true
           }
         }"#;

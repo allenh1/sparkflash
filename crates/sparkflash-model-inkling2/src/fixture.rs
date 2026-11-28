@@ -73,6 +73,12 @@ impl TinySource {
         assert_eq!(values.len(), elements, "{name}");
         self.put(name, DType::U8, shape, values.to_vec());
     }
+
+    fn f8e4m3(&mut self, name: &str, shape: Vec<usize>, codes: &[u8]) {
+        let elements: usize = shape.iter().product();
+        assert_eq!(codes.len(), elements, "{name}");
+        self.put(name, DType::F8E4M3, shape, codes.to_vec());
+    }
 }
 
 impl WeightSource for TinySource {
@@ -366,15 +372,16 @@ pub fn write_experts(source: &mut TinySource, config: &Inkling2Config, layer: us
             );
             let w13_scales = hidden.div_ceil(group_size);
             let w2_scales = intermediate.div_ceil(group_size);
-            source.bf16(
+            // The release stores the block scales as E4M3; 0x38 is 1.0.
+            source.f8e4m3(
                 &format!("{prefix}.w13_weight_scale"),
                 vec![experts, w13_rows, w13_scales],
-                &vec![1.0; experts * w13_rows * w13_scales],
+                &vec![0x38; experts * w13_rows * w13_scales],
             );
-            source.bf16(
+            source.f8e4m3(
                 &format!("{prefix}.w2_weight_scale"),
                 vec![experts, hidden, w2_scales],
-                &vec![1.0; experts * hidden * w2_scales],
+                &vec![0x38; experts * hidden * w2_scales],
             );
             source.f32(
                 &format!("{prefix}.w13_weight_amax"),
