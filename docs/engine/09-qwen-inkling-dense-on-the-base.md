@@ -107,6 +107,29 @@ quantizer and the layout's stated facts.
 * **V3.** The quantizer keys are read as values (D127).
 * Done when the base's plan for the three releases builds from the layouts alone, the stated facts
   round-trip in an `engine_plan` test, and DeepSeek's and GLM's plans are unchanged.
+* **Status (2026-11-28).** V1 and V3 are in the layouts. Each fact is cited to the producer's
+  lines (`transformers` `qwen4_exp` for 3.8, `qwen3_5_moe` for 3.6): the norms, the low-rank
+  hyper (3.8), gated GQA, the QSA pool (3.8), the GDN types, the router with its shared gate, and
+  `quantize` per release. The NVFP4 release's activation recipe is read from
+  `config_groups.group_0.input_activations` as values, and a document without it is refused by
+  key. The FP8 releases read `activation_scheme`. V2 gives `GqaGeometry` `gated`, `zero_centred`
+  and `mrope_section` (absent from serialization when off, so DeepSeek's and GLM's plans are
+  untouched; neither release has a GQA layer). The base's grouped bodies refuse all three by
+  name until Q1 builds them. The device walk refuses every stated Qwen form it does not run, by
+  fact name. Only the three Qwen parse digests moved; with the new facts removed, each hashes to
+  its earlier pin. Five readings were made along the way:
+  * The rotary stays a count of rotated floats (64 of 256 for both releases), not a fraction:
+    the parser already resolves `partial_rotary_factor` into it.
+  * Qwen3.8's GDN output norm gates through `output_gate_type`, sigmoid (`modeling_qwen4_exp.py`
+    517-518), not `hidden_act`. The parser reads it; Qwen3.6 has no such key and gates through
+    silu.
+  * The MTP experts are `FP8_PB_WO`, weight-only, so the draft's expert inputs stay BF16 (D127
+    does not reach them).
+  * The family rule in `Architecture::zero_centered_norms` stays until the BF16 checkpoints have
+    layouts (N1). Today they match none, so reading only the fact would silently go plain.
+  * Qwen's GQA layers do not yet count as the "foreign" GQA of `facts.rs`, whose `gqa_*` facts
+    describe GQA blocks inside an MLA stack. Where a GQA-plus-GDN hybrid keeps its geometry is
+    Q1's to decide, together with the stack-wide facts that read the same layers.
 
 ### R. Renames (first, pure)
 

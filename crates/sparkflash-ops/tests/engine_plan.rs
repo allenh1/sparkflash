@@ -1485,3 +1485,92 @@ fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
         "{refusal}"
     );
 }
+
+/// Qwen's layouts state the producer's wiring (milestone 5 V1) and the plan carries it: the
+/// zero-centred norm, the low-rank hyper form, the gated GQA, the QSA pool, the GDN types, the
+/// softmax router with its shared gate, and each release's activation recipe (D127). The base
+/// walk runs none of it yet, so it refuses each by name, and the family's zero-centred norm
+/// agrees with the stated one.
+#[test]
+fn the_qwen_layouts_state_the_producers_wiring() {
+    use sparkflash_model_deepseek_v41::described;
+    for (name, activations, hyper) in [
+        ("Qwen NVFP4", "nvfp4_static", true),
+        ("Qwen FP8", "dynamic", true),
+        ("Qwen3.6 FP8", "dynamic", false),
+    ] {
+        let document = document(name);
+        let plan = plan_for(&document, 1);
+        let facts = plan.model_facts();
+        let text = |key: &str| facts.get(key).and_then(|value| value.as_text());
+        assert_eq!(
+            text("language.rms_norm.weight"),
+            Some("zero_centred"),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.rms_norm.weight_multiply"),
+            Some("f32"),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.gqa_attention.gate_activation"),
+            Some("sigmoid"),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.gqa_attention.softmax"),
+            Some("f32"),
+            "{name}"
+        );
+        assert_eq!(text("language.gdn_scan.state"), Some("f32"), "{name}");
+        assert_eq!(
+            text("language.gdn_scan.output_norm_gate"),
+            Some("f32"),
+            "{name}"
+        );
+        assert_eq!(text("language.moe.router"), Some("softmax"), "{name}");
+        assert_eq!(text("language.moe.shared_gate"), Some("sigmoid"), "{name}");
+        assert_eq!(
+            text("language.quantize.activations"),
+            Some(activations),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.hyper_connection.form"),
+            hyper.then_some("low_rank"),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.sparse_indexer.pool"),
+            hyper.then_some("mean"),
+            "{name}"
+        );
+        let architecture = Architecture::from_json(&document.text).expect("the release parses");
+        assert!(architecture.zero_centered_norms(), "{name}");
+        let refusal = described::refuse_unrun_wiring(facts, "the device", &described::BASE_RUNS)
+            .expect_err("Qwen's stated wiring on the base walk");
+        for unrun in [
+            "language.rms_norm.weight = zero_centred",
+            "language.gqa_attention.gate_activation = sigmoid",
+            "language.moe.shared_gate = sigmoid",
+        ] {
+            assert!(refusal.contains(unrun), "{name}: {unrun}: {refusal}");
+        }
+        assert!(
+            refusal.contains(&format!("language.quantize.activations = {activations}")),
+            "{name}: {refusal}"
+        );
+    }
+    // The NVFP4 recipe's numbers are the release's: static, four bits, groups of 16.
+    let plan = plan_for(&document("Qwen NVFP4"), 1);
+    let facts = plan.model_facts();
+    assert_eq!(
+        facts.get("language.quantize.activation_group"),
+        Some(&sparkflash_model::stack::FactValue::Integer(16))
+    );
+    assert_eq!(
+        facts.get("language.quantize.activation_dynamic"),
+        Some(&sparkflash_model::stack::FactValue::Bool(false))
+    );
+}

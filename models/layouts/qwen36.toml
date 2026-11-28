@@ -56,7 +56,7 @@ ignore = "the layer_types list is the attention schedule the parser reads; this 
 [[keys]]
 # config.json text_config.mamba_ssm_dtype: the GDN recurrent state's precision.
 path = "text_config.mamba_ssm_dtype"
-ignore = "the GDN recurrence runs in f32 in the arm's device step and the tensor plan has no state dtype; this hint changes no planned tensor"
+ignore = "the producer's rule keeps the recurrent state in f32 whatever this hint says; the layout states it as gdn_scan.state from the producer's lines"
 
 [[keys]]
 # config.json text_config.number_of_conv_states: restates the layer schedule's conv states.
@@ -343,6 +343,115 @@ value = "gelu_erf"
 [[stacks.vision.parts.facts]]
 name = "merger_final_norm"
 value = false
+
+# The language stack's wiring that no config key states, each from the producer reference
+# (transformers models/qwen3_5_moe/modeling_qwen3_5_moe.py). The stream and every module
+# output take the config's dtype; the producer casts to f32 only where a fact below says so.
+# The residual is plain (966-967 and 981: a pre-norm a sublayer, 1394: model.norm before the
+# head); no hyper-connection, PLE or indexer fact applies.
+#
+# 945-950: every RMSNorm (the pre-norms, model.norm and q_norm/k_norm at 783) takes its mean
+# square in f32, multiplies by (1 + weight) widened to f32, a zero-centred weight, and casts
+# the product back to the input dtype.
+[[stacks.language.parts]]
+part = "rms_norm"
+[[stacks.language.parts.facts]]
+name = "accumulate"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "weight"
+value = "zero_centred"
+[[stacks.language.parts.facts]]
+name = "weight_multiply"
+value = "f32"
+
+# 800-802: q_proj yields the query and an output gate per head; 831: the attention output is
+# multiplied by sigmoid(gate) before o_proj; 205 and 684-712: cos and sin are cast to the
+# query dtype and rotate the leading rotary_dim (partial_rotary_factor) of each head; 751: the
+# softmax runs in f32 and its probabilities are cast back to the query's dtype.
+[[stacks.language.parts]]
+part = "gqa_attention"
+[[stacks.language.parts.facts]]
+name = "gate_activation"
+value = "sigmoid"
+[[stacks.language.parts.facts]]
+name = "rotation"
+value = "query"
+[[stacks.language.parts.facts]]
+name = "softmax"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "probabilities"
+value = "query"
+
+# 631: beta = sigmoid(b) in the stream dtype; 633: the decay g = -exp(A_log) *
+# softplus(a + dt_bias) in f32; 345-348 and 470-473: the chunked and recurrent rules widen q,
+# k, v, beta and g to f32, run in f32 and cast the output back (441, 509); the state they
+# return stays f32; 350-353 and 475-478 (644 and 657 turn it on): q and k are L2-normed in
+# f32 inside the rule at eps 1e-6, which no config key states. 221-237 and 669: the gated
+# output norm takes its mean square in f32, multiplies the plain (ones-initialised) weight by
+# the normed value cast back to the input dtype, and multiplies by silu(gate) in f32 (226).
+[[stacks.language.parts]]
+part = "gdn_scan"
+[[stacks.language.parts.facts]]
+name = "decay"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "recurrence"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "state"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "beta"
+value = "input"
+[[stacks.language.parts.facts]]
+name = "qk_norm"
+value = "l2"
+[[stacks.language.parts.facts]]
+name = "qk_norm_eps"
+value = 1e-6
+[[stacks.language.parts.facts]]
+name = "output_norm_weight"
+value = "plain"
+[[stacks.language.parts.facts]]
+name = "output_norm_weight_multiply"
+value = "input"
+[[stacks.language.parts.facts]]
+name = "output_norm_gate"
+value = "f32"
+
+# 905: the router's softmax runs in f32 over every expert; 906-907: the top-k weights are
+# always renormalised (the config states no norm_topk_prob; the parser's default agrees);
+# 908: they are cast to the router logits' dtype; the router has no bias (900). 928: the
+# shared expert is scaled by sigmoid(shared_expert_gate(x)) before the sum.
+[[stacks.language.parts]]
+part = "moe"
+[[stacks.language.parts.facts]]
+name = "router"
+value = "softmax"
+[[stacks.language.parts.facts]]
+name = "router_softmax"
+value = "f32"
+[[stacks.language.parts.facts]]
+name = "router_weights"
+value = "logits"
+[[stacks.language.parts.facts]]
+name = "shared_gate"
+value = "sigmoid"
+
+# The activation recipe (D127). config.json quantization_config.activation_scheme is dynamic:
+# the producer (transformers integrations/finegrained_fp8.py:208-253, fp8_linear with no
+# activation_scale) quantizes each token's activations to E4M3 per group of weight_block_size[1]
+# (128) at every FP8 linear.
+[[stacks.language.parts]]
+part = "quantize"
+[[stacks.language.parts.facts]]
+name = "activations"
+value = { key = "quantization_config.activation_scheme" }
+[[stacks.language.parts.facts]]
+name = "activation_group"
+value = 128
 
 [[tensor]]
 name = "model.language_model.embed_tokens.weight"

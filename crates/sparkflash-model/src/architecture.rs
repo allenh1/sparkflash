@@ -1881,6 +1881,9 @@ impl Architecture {
     ///
     /// This is a family fact the released document does not spell out: the Transformers config
     /// classes hard-code `Qwen3_5MoeRMSNorm`/`Qwen4ExpRMSNorm` with a zero-initialised weight.
+    /// The released layouts state it as `rms_norm.weight = zero_centred` (milestone 5 V1); the
+    /// family rule stays until the BF16 checkpoints, which match no layout yet, have theirs
+    /// (doc 09 N1), and a layout that states the fact must agree with it.
     #[must_use]
     pub fn zero_centered_norms(&self) -> bool {
         matches!(
@@ -4414,13 +4417,33 @@ mod tests {
             serde_json::json!({"quant_algo": "FP8_PB_WO", "group_size": 128}),
         );
         document["quantization_config"]["quantized_layers"] = Value::Object(layers);
-        document["quantization_config"]
-            .as_object_mut()
-            .expect("an object")
-            .remove("config_groups");
+        // The group table goes, but its activation recipe stays: the layout reads it as the
+        // quantize part's values (D127), and refuses a release that drops it.
+        let activations =
+            document["quantization_config"]["config_groups"]["group_0"]["input_activations"]
+                .clone();
+        document["quantization_config"]["config_groups"] =
+            serde_json::json!({"group_0": {"input_activations": activations}});
         let architecture =
             Architecture::from_json(&document.to_string()).expect("the released Qwen config");
         assert_eq!(architecture.quantization.expert, None);
+    }
+
+    #[test]
+    fn a_modelopt_release_without_its_activation_recipe_is_refused_by_name() {
+        // D127: the NVFP4 release's activations are static FP4 in groups of 16; a document
+        // that does not state the recipe is not that release, and the layout names the key.
+        let mut document: Value = serde_json::from_str(QWEN).expect("the carried Qwen config");
+        document["quantization_config"]["config_groups"]["group_0"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("input_activations");
+        let refusal = Architecture::from_json(&document.to_string())
+            .expect_err("a release without its activation recipe");
+        assert!(
+            format!("{refusal:?}").contains("config_groups.group_0.input_activations.dynamic"),
+            "{refusal:?}"
+        );
     }
 
     #[test]
@@ -4431,6 +4454,7 @@ mod tests {
             "quant_method": "modelopt",
             "quant_algo": "MIXED_PRECISION",
             "config_groups": {"group_0": {
+                "input_activations": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
                 "weights": {"num_bits": 4, "type": "float", "group_size": 32},
                 "targets": [
                     "model.language_model.layers.0.mlp.experts",
@@ -5039,9 +5063,14 @@ mod tests {
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
             // and convolution shape facts.
             0x0230_7327_38d2_ec24,
-            0xe125_71f7_d485_a808,
-            0x810f_439c_45e8_588c,
-            0x02a0_d25e_6728_6f26,
+            // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
+            // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
+            // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
+            // {:#?} text hashes to its earlier pin (0xe125_71f7_d485_a808,
+            // 0x810f_439c_45e8_588c, 0x02a0_d25e_6728_6f26).
+            0x5826_58fc_ba2a_5c62,
+            0xe4ed_e1f8_79b0_3956,
+            0x28d7_0fb8_9996_ff0c,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {

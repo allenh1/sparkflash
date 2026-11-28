@@ -217,6 +217,20 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
             FactValue::Integer(gqa.attention.rope.rotated_dims as i64),
         );
         put("gqa_rope_theta", FactValue::Float(gqa.attention.rope.theta));
+        // Stated only when on, so a stack without the gate or the multimodal rotary carries
+        // the facts it carried before.
+        if let AttentionKind::Gqa {
+            output_gate: true, ..
+        } = gqa.attention.kind
+        {
+            put("gqa_output_gate", FactValue::Bool(true));
+        }
+        if let Some(section) = gqa.attention.rope.mrope_section {
+            put(
+                "gqa_mrope_section",
+                FactValue::Integers(section.iter().map(|width| *width as i64).collect()),
+            );
+        }
     }
     let gdn_layers: Vec<&crate::architecture::Layer> = architecture
         .layers

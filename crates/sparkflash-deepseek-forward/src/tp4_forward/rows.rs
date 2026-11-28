@@ -1968,6 +1968,7 @@ impl DeviceLayer<'_> {
         let geometry = values.gqa.ok_or(
             "rows grouped-query attention: the stack has grouped-query blocks and no geometry",
         )?;
+        geometry.refuse_unbuilt("rows grouped-query attention")?;
         let world = self.routed_geometry.world;
         // The shard plan splits the key and value projections' rows evenly (ShardRule::Column),
         // so a rank holds whole heads only where the world divides them.

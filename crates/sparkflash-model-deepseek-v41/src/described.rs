@@ -289,6 +289,23 @@ pub fn from_facts(
                 head_dim: int(facts, "gqa_head_dim")?,
                 rotary: int(facts, "gqa_rotary")?,
                 theta: float(facts, "gqa_rope_theta")?,
+                gated: boolean(facts, "gqa_output_gate", false),
+                zero_centred: facts
+                    .get("language.rms_norm.weight")
+                    .and_then(FactValue::as_text)
+                    == Some("zero_centred"),
+                mrope_section: match facts.get("gqa_mrope_section") {
+                    Some(_) => {
+                        let section = integers(facts, "gqa_mrope_section")?;
+                        Some(<[usize; 3]>::try_from(section.as_slice()).map_err(|_| {
+                            format!(
+                                "the fact `gqa_mrope_section` carries {} sections; the multimodal rotary has three",
+                                section.len()
+                            )
+                        })?)
+                    }
+                    None => None,
+                },
             }),
             None => None,
         },

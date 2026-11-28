@@ -208,6 +208,45 @@ pub struct GqaGeometry {
     pub rotary: usize,
     /// The rotary base: the stack's `rope_theta`, unscaled (the stack's YaRN is MLA's).
     pub theta: f64,
+    /// The attention output is multiplied by an activation of the query projection's gate half
+    /// (`attn_output_gate`; the activation is the layout's `gqa_attention.gate_activation`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gated: bool,
+    /// The q/k norm weights are zero-centred, `norm(x) * (1 + weight)` (the layout's
+    /// `rms_norm.weight = zero_centred`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_centred: bool,
+    /// The multimodal rotary's sections over the rotated half-width (`mrope_section`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrope_section: Option<[usize; 3]>,
+}
+
+impl GqaGeometry {
+    /// Refuse, by name, each stated form the base's grouped body does not run yet: the output
+    /// gate, zero-centred q/k norms and the multimodal rotary (doc 09 Q1 builds them).
+    ///
+    /// # Errors
+    /// The unbuilt forms, joined into one refusal that names `site`.
+    pub fn refuse_unbuilt(&self, site: &str) -> Result<(), String> {
+        let mut unbuilt = Vec::new();
+        if self.gated {
+            unbuilt.push("an output-gated attention (gqa_output_gate)");
+        }
+        if self.zero_centred {
+            unbuilt.push("zero-centred q/k norms (rms_norm.weight = zero_centred)");
+        }
+        if self.mrope_section.is_some() {
+            unbuilt.push("the multimodal rotary (gqa_mrope_section)");
+        }
+        if unbuilt.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{site}: the base's grouped-query body does not run {}",
+                unbuilt.join(", ")
+            ))
+        }
+    }
 }
 
 /// A Gated DeltaNet layer's geometry in a DeepSeek-shaped stack (`text_config.linear_*`, the
@@ -1491,6 +1530,9 @@ mod released {
                 head_dim: nested.head_dim,
                 rotary: nested.head_dim,
                 theta: text.rope_theta,
+                gated: false,
+                zero_centred: false,
+                mrope_section: None,
             }),
             (None, false) => {
                 return Err(ConfigError::Invalid {

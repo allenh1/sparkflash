@@ -85,6 +85,9 @@ pub(crate) fn grouped_attention_forward(
             "the block is gqa_attention and the stack states no gqa_attn_config".to_owned(),
         )
     })?;
+    geometry
+        .refuse_unbuilt(&what)
+        .map_err(|detail| shape(&what, detail))?;
     let dim = config.dim;
     if dim == 0 || !x.len().is_multiple_of(dim) {
         return Err(shape(
@@ -192,6 +195,9 @@ mod tests {
                 head_dim: 16,
                 rotary: 16,
                 theta: 10_000.0,
+                gated: false,
+                zero_centred: false,
+                mrope_section: None,
             }),
             ..ModelConfig::tiny()
         }
