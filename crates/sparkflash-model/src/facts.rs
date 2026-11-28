@@ -135,13 +135,29 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
     );
     // A release that states one quantisation method and no expert format of its own (GLM's
     // `quant_method: fp8`) stores its experts in that method, as it stores its dense linears.
+    // A layout that states the per-range formats (Inkling's `expert_formats`, doc 09 V) and no
+    // range list of the release's own spells its ranges, so the value table reads each layer's
+    // format rather than the producer's one method word.
+    let stated_ranges = (!architecture.quantization.expert_formats.is_empty()
+        && architecture
+            .quantization
+            .expert
+            .as_deref()
+            .is_none_or(|expert| !expert.contains('@')))
+    .then(|| {
+        architecture
+            .quantization
+            .expert_formats
+            .iter()
+            .map(crate::format::BlockPartFormat::name)
+            .collect::<Vec<_>>()
+            .join(",")
+    });
     put(
         "expert_dtype",
         FactValue::Text(
-            architecture
-                .quantization
-                .expert
-                .clone()
+            stated_ranges
+                .or_else(|| architecture.quantization.expert.clone())
                 .or_else(|| architecture.quantization.method.clone())
                 .unwrap_or_else(|| "bf16".to_owned()),
         ),

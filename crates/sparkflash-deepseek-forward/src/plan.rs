@@ -165,6 +165,7 @@ pub fn tiny_values() -> ModelConfig {
         softcaps: None,
         logit_softcap: None,
         unpadded_vocab: 0,
+        no_image_routing_bias: false,
         absorbed_latent: None,
         index_key_norm_eps: 0.0,
         wiring: None,

@@ -2011,3 +2011,109 @@ fn the_inkling_block_residual_takes_the_base_slots() {
         assert_eq!(bank.shape, expected, "layer {}", layer.index);
     }
 }
+
+/// Doc 09 M: Inkling's target stack opens on the base's value table through the target-only
+/// description (its DFlare drafter is D's, refused by name beside the block residual otherwise),
+/// with every wiring fact one the host runs: the sigmoid router's shares, no shared expert, the
+/// softcaps, the head's cap and cut, the interleaved rows and the embedding norm. Every tensor the
+/// base plans for it is a slot or an expert view the layout gives.
+#[test]
+fn the_inkling_target_opens_on_the_base_value_table() {
+    use sparkflash_model_deepseek_v41::described;
+    let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+    let refusal = described::from_config(text).expect_err("the drafter beside the block residual");
+    assert!(refusal.contains("target_from_config"), "{refusal}");
+    let mut architecture = Architecture::from_json(text).expect("Inkling");
+    let quant: serde_json::Value = serde_json::from_str(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+    ))
+    .expect("the quant document");
+    architecture
+        .apply_quant_config(&quant)
+        .expect("the release's groups");
+    described::refuse_unrun_wiring(
+        &architecture.model_facts(),
+        "the host forward",
+        &described::HOST_RUNS,
+    )
+    .expect("the host runs every stated fact");
+    // The config alone reads the producer's one method word for the dense class; the release's
+    // groups put every dense weight in BF16.
+    let config =
+        described::target_from_architecture(architecture.clone()).expect("the target stack");
+    assert_eq!(
+        config.dense_format(),
+        sparkflash_model::format::StoredFormat::BF16
+    );
+    assert_eq!(
+        config
+            .expert_format_at(39)
+            .map(|format| format.tensor_wide()),
+        Some(sparkflash_model::format::NvFp4Wide::Inkling)
+    );
+    assert_eq!(
+        config.expert_format_at(40),
+        Some(sparkflash_model::format::StoredFormat::of(
+            sparkflash_model::architecture::WeightFormat::MxFp8Row { block: 32 }
+        ))
+    );
+    assert!(config.vision_enabled() && !config.image_routing_bias());
+    assert_eq!(config.n_mtp_layers, 0);
+    assert_eq!(config.n_shared_experts, 0);
+    assert_eq!(config.score_func, "sigmoid");
+    assert!(config.norm_topk_prob);
+    assert_eq!(config.swiglu_limit, 0.0);
+    assert_eq!(
+        config.softcaps,
+        Some(sparkflash_model_deepseek_v41::config::ActivationSoftcaps {
+            gate: 4.0,
+            up: 25.0
+        })
+    );
+    assert_eq!(config.logit_softcap, Some(30.0));
+    assert_eq!(
+        (config.vocab_size, config.unpadded_vocab),
+        (201_024, 200_058)
+    );
+    let wiring = config.stated();
+    assert!(wiring.interleaved_gate_up && wiring.embedding_norm && !wiring.bf16_stream);
+    assert_eq!(config.hc_mult, 1);
+    assert!(config.block_residual.is_some() && config.relative.is_some());
+
+    let names = sparkflash_model::layout::checkpoint_names(&architecture).expect("names");
+    let views = sparkflash_model::layout::checkpoint_views(&architecture).expect("views");
+    let slots: std::collections::BTreeSet<&str> = names
+        .values()
+        .map(String::as_str)
+        .chain(views.keys().map(String::as_str))
+        .collect();
+    let plan = sparkflash_model_deepseek_v41::tensor::TensorPlan::language_model(&config);
+    let missing: Vec<&str> = plan.names().filter(|name| !slots.contains(name)).collect();
+    let pattern = |name: &str| {
+        name.split('.')
+            .map(|piece| {
+                if piece.parse::<usize>().is_ok() {
+                    "N"
+                } else {
+                    piece
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    let missing_kinds: std::collections::BTreeSet<String> =
+        missing.iter().map(|name| pattern(name)).collect();
+    let planned: std::collections::BTreeSet<&str> = plan.names().collect();
+    let unplanned: std::collections::BTreeSet<String> = slots
+        .iter()
+        .filter(|slot| !planned.contains(*slot))
+        .map(|slot| pattern(slot))
+        .collect();
+    assert!(
+        missing.is_empty() && unplanned.is_empty(),
+        "{} planned tensors without a slot: {:?}; slots not planned: {:?}",
+        missing.len(),
+        missing_kinds,
+        unplanned
+    );
+}

@@ -609,6 +609,11 @@ pub struct ModelConfig {
     /// head computes is a token.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unpadded_vocab: usize,
+    /// The router holds no image-span bias (`ffn.gate.bias_vl`) beside a vision tower: a
+    /// described stack whose layout declares none (Inkling's, GLM's). The release's own tower
+    /// makes the bias exist (model.py:807), so false keeps that reading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_image_routing_bias: bool,
     /// The absorbed MLA's latent, when the layout states that form; `None` for the released
     /// single-latent form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -884,6 +889,7 @@ impl ModelConfig {
             softcaps: None,
             logit_softcap: None,
             unpadded_vocab: 0,
+            no_image_routing_bias: false,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,
@@ -1146,6 +1152,12 @@ impl ModelConfig {
     /// vision-disabled checkpoint cannot contain.
     pub fn vision_enabled(&self) -> bool {
         self.vision_n_layers.is_some_and(|layers| layers > 0)
+    }
+
+    /// Whether the router holds the image-span bias `ffn.gate.bias_vl`: a vision tower's,
+    /// unless the description states the router has none ([Self::no_image_routing_bias]).
+    pub fn image_routing_bias(&self) -> bool {
+        self.vision_enabled() && !self.no_image_routing_bias
     }
 
     /// The per-layer routed-expert counts a coverage recorder is seeded with.
@@ -1945,6 +1957,7 @@ mod released {
             softcaps: None,
             logit_softcap: None,
             unpadded_vocab: 0,
+            no_image_routing_bias: false,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,

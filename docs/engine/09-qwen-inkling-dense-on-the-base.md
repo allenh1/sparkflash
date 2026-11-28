@@ -576,6 +576,28 @@ world 4 only.
   Decided overnight: the routing weight multiplies before w2 as the base's body does (the crate
   after it), a reorder the seam's tie band holds. The whole-model proof against the crate is the
   seam gate.
+* **Status (2026-11-28, M's whole-stack open).** Inkling's target stack opens on the base's value
+  table and every tensor the base plans for it is a slot or an expert view the layout gives, and
+  every slot is planned (an `engine_plan` test over the released config and its
+  `hf_quant_config.json`). Decided overnight, each a reading the release states:
+  * The drafter is D's. Its five layers are a DFlare block in `mtp.safetensors`, not stages the
+    base walks, so `from_config` still refuses the block residual beside them and now names the
+    way out: `described::target_from_config` / `target_from_architecture` describe the target
+    alone, for a caller that states it serves without drafting (the seam gate, a plain host walk).
+  * The value table reads the stated expert ranges: a layout's `expert_formats` with no range
+    list of the release's own spells `expert_dtype` as its ranges
+    (`NVFP4-INKLING@0..=39,MXFP8-ROW@40..=47`), so each layer reads its own format and the NVFP4
+    layers plan `weight_amax` and `weight_outer_scale_denominator`, not ModelOpt's folded globals.
+    A release that spells its own list (DeepSeek's joint declaration) is unchanged.
+  * A release whose quantization groups name every dense weight in a BF16 group stores its dense
+    class BF16 (Inkling's attention), whatever the producer's one method word (`NVFP4`) says; the
+    value table then reads `dtype` as BF16. A release with any quantized dense group is unchanged.
+  * The router's image-span bias (`ffn.gate.bias_vl`) is planned where the layout declares it
+    (DeepSeek's), not wherever a tower exists: Inkling and GLM declare none.
+    `ModelConfig::no_image_routing_bias` carries it, false (the released reading) by default.
+  * The router facts' consistency checks cover only the values M adds (`selection_bias = learned`,
+    `router_weights = selected_share`, and `router` against the score function); Qwen's
+    `router_weights = logits` stays its own wiring.
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6

@@ -408,6 +408,21 @@ pub fn from_facts(
                 .to_owned(),
         );
     }
+    // The image-span routing bias is a tensor the layout declares (DeepSeek's), not a
+    // consequence of a tower: a described stack whose layout declares none routes images on its
+    // one bias.
+    let no_image_routing_bias = match sparkflash_model::layout::described_tensors(architecture)
+        .map_err(|error| error.to_string())?
+    {
+        Some(tensors) => !tensors.iter().any(|tensor| {
+            tensor
+                .slot
+                .as_deref()
+                .unwrap_or(&tensor.name)
+                .ends_with("ffn.gate.bias_vl")
+        }),
+        None => false,
+    };
     if block_residual.is_some() && (widened || wiring.bf16_stream || n_mtp_layers > 0) {
         return Err(format!(
             "the stack states a block-attention residual beside {}; the base runs it on an f32 stream of one row a position with no draft stage",
@@ -416,7 +431,9 @@ pub fn from_facts(
             } else if wiring.bf16_stream {
                 "a BF16 stream".to_owned()
             } else {
-                format!("{n_mtp_layers} draft stages")
+                format!(
+                    "{n_mtp_layers} draft stages (a target-only caller describes the stack through target_from_config)"
+                )
             }
         ));
     }
@@ -504,6 +521,7 @@ pub fn from_facts(
         softcaps,
         logit_softcap,
         unpadded_vocab,
+        no_image_routing_bias,
         absorbed_latent,
         index_key_norm_eps: opt_float(facts, "language.sparse_indexer.key_norm_eps").unwrap_or(0.0),
         wiring: (!wiring.is_release()).then_some(wiring),
@@ -575,7 +593,13 @@ pub fn from_facts(
         engram_compressed_vocab_size: opt_int(facts, "engram_compressed_vocab_size").unwrap_or(0),
         engram_n_heads: opt_int(facts, "engram_n_heads").unwrap_or(0),
         engram_head_dim: opt_int(facts, "engram_head_dim").unwrap_or(0),
-        dtype: text(facts, "dtype")?,
+        // The producer's one method word names the experts' arithmetic too; a dense class the
+        // release's groups store BF16 (Inkling's attention) is read as BF16, not as that word.
+        dtype: if dense == Some(StoredFormat::BF16) {
+            "bf16".to_owned()
+        } else {
+            text(facts, "dtype")?
+        },
         expert_dtype: text(facts, "expert_dtype")?,
         // The block and the scale values are the plan's own statement of its linear format, not
         // facts the released manifest records: read them from the resolved format.
@@ -855,29 +879,22 @@ fn stated_wiring(
             ));
         }
     }
-    if let Some(bias) = fact("language.moe.selection_bias")
-        && !(bias == "learned" && moe.is_some_and(|moe| moe.selection_bias))
+    // The other values of these facts are their own wiring, which HOST_RUNS answers.
+    if fact("language.moe.selection_bias") == Some("learned")
+        && !moe.is_some_and(|moe| moe.selection_bias)
     {
-        return Err(format!(
-            "the layout states language.moe.selection_bias = {bias}, but the architecture's router {} a selection bias",
-            if moe.is_some_and(|moe| moe.selection_bias) {
-                "learns"
-            } else {
-                "states no"
-            }
-        ));
+        return Err(
+            "the layout states language.moe.selection_bias = learned, but the architecture's router states no selection bias"
+                .to_owned(),
+        );
     }
-    if let Some(weights) = fact("language.moe.router_weights")
-        && !(weights == "selected_share" && moe.is_some_and(|moe| moe.norm_topk))
+    if fact("language.moe.router_weights") == Some("selected_share")
+        && !moe.is_some_and(|moe| moe.norm_topk)
     {
-        return Err(format!(
-            "the layout states language.moe.router_weights = {weights}, but the architecture {} the selected scores",
-            if moe.is_some_and(|moe| moe.norm_topk) {
-                "normalises"
-            } else {
-                "does not normalise"
-            }
-        ));
+        return Err(
+            "the layout states language.moe.router_weights = selected_share, but the architecture does not normalise the selected scores"
+                .to_owned(),
+        );
     }
     let interleaved_gate_up = choose("language.moe.gate_up", "split", "interleaved")?;
     let embedding_norm = choose("language.embedding.norm", "none", "rms")?;
@@ -1148,6 +1165,37 @@ fn ple_stack(architecture: &Architecture) -> Result<Option<crate::config::PleSta
 /// The config does not parse, or a fact the value table needs is missing.
 pub fn from_config(text: &str) -> Result<ModelConfig, ConfigError> {
     let architecture = Architecture::from_json(text).map_err(|error| error.to_string())?;
+    let facts = architecture.model_facts();
+    from_facts(
+        &facts,
+        &architecture,
+        architecture
+            .stored_format(sparkflash_model::Part::DenseMlp)
+            .map(sparkflash_model::architecture::WeightFormat::stored_format),
+    )
+}
+
+/// The target stack of a described checkpoint without its draft stages: [from_config] over the
+/// architecture with its MTP stage left out, for a caller that states it runs the target alone.
+/// Inkling's drafter is a DFlare block in its own file, not stages the base walks, and the base
+/// attaches no such drafter yet (doc 09 D), so [from_config] refuses the block residual beside
+/// it by name and a target-only caller (the seam gate, a plain host walk) asks here instead.
+///
+/// # Errors
+/// As [from_config].
+pub fn target_from_config(text: &str) -> Result<ModelConfig, ConfigError> {
+    target_from_architecture(Architecture::from_json(text).map_err(|error| error.to_string())?)
+}
+
+/// [target_from_config] over a parsed architecture, for a caller that has applied the release's
+/// own quantization groups ([Architecture::from_checkpoint_dir]).
+///
+/// # Errors
+/// As [from_config].
+pub fn target_from_architecture(
+    mut architecture: Architecture,
+) -> Result<ModelConfig, ConfigError> {
+    architecture.mtp = None;
     let facts = architecture.model_facts();
     from_facts(
         &facts,

@@ -1572,6 +1572,10 @@ impl Architecture {
                 .collect();
         let mut dense = self.quantization.dense_format;
         let mut saw_expert = false;
+        // Whether a group names a dense projection's weight, quantized or BF16: a release whose
+        // every named dense weight sits in a BF16 group stores its dense class BF16 (Inkling's
+        // attention), whatever the producer's one method word says.
+        let (mut quantized_dense, mut bf16_dense) = (false, false);
         for group in groups {
             let compute = optional_string(group, "compute_dtype")
                 .unwrap_or_default()
@@ -1646,6 +1650,12 @@ impl Architecture {
                     saw_expert = true;
                 } else if format != WeightFormat::Bf16 && name.contains("weight") {
                     dense = format;
+                    quantized_dense = true;
+                } else if format == WeightFormat::Bf16
+                    && name.contains("weight")
+                    && !name.contains("experts")
+                {
+                    bf16_dense = true;
                 }
             }
         }
@@ -1656,7 +1666,11 @@ impl Architecture {
                 .find(|format| *format != WeightFormat::Bf16)
                 .unwrap_or(self.quantization.expert_format);
         }
-        self.quantization.dense_format = dense;
+        self.quantization.dense_format = if bf16_dense && !quantized_dense {
+            WeightFormat::Bf16
+        } else {
+            dense
+        };
         self.quantization
             .method
             .get_or_insert_with(|| "mixed".to_owned());

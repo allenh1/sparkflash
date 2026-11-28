@@ -937,7 +937,7 @@ impl TensorPlan {
         // checkpoint, so planning one unconditionally would make the plan demand a tensor that cannot
         // exist. The released configuration has vision; the test configuration deliberately does not,
         // which is what exercises this condition.
-        if config.vision_enabled() {
+        if config.image_routing_bias() {
             self.plain(
                 &format!("{prefix}.ffn.gate.bias_vl"),
                 DType::F32,
