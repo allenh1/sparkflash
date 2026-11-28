@@ -364,6 +364,67 @@ def summarise(outcomes: list[tuple[int, bool, str]]) -> int:
     return 0 if all(passed for _world, passed, _reason in outcomes) else 1
 
 
+def glm_fixture_tokenizer(out: Path, config: dict) -> Path:
+    """Write a word-level tokenizer that spells GLM's specials inside the GLM fixture's vocabulary.
+
+    The prompts are token ids, so the served path only needs a tokenizer its GLM codec accepts:
+    one that spells the released specials, ends at the configuration's end-of-text id, and holds
+    no id past the fixture's vocabulary. The released tokenizer holds 154,856 ids, past the
+    fixture's, and the DeepSeek one spells none of GLM's markers, which serve refuses by name.
+    """
+    text = config.get("text_config", config)
+    vocab_size = int(text["vocab_size"])
+    eos = text["eos_token_id"]
+    endoftext = int(eos[0] if isinstance(eos, list) else eos)
+    specials = {
+        "<|endoftext|>": endoftext,
+        "[gMASK]": 10,
+        "<sop>": 11,
+        "<|system|>": 12,
+        "<|user|>": 13,
+        "<|assistant|>": 14,
+        "<|observation|>": 15,
+        "<think>": 16,
+        "</think>": 17,
+    }
+    for spelling, key in (
+        ("<|begin_of_image|>", "image_start_token_id"),
+        ("<|image|>", "image_token_id"),
+        ("<|end_of_image|>", "image_end_token_id"),
+    ):
+        if key in config:
+            specials[spelling] = int(config[key])
+    if len(set(specials.values())) != len(specials) or max(specials.values()) >= vocab_size:
+        fail(f"the GLM fixture's special ids {specials} collide or pass its vocabulary {vocab_size}")
+    vocab = {"<unk>": 0, **specials}
+    added = [
+        {
+            "id": token_id,
+            "content": spelling,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+        for spelling, token_id in specials.items()
+    ]
+    document = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added,
+        "normalizer": None,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": None,
+        "decoder": None,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"},
+    }
+    path = out / "tokenizer-glm-fixture.json"
+    path.write_text(json.dumps(document, indent=1) + "\n")
+    return path
+
+
 def variant_config(name: str, out: Path) -> Path:
     """Write the fixture's configuration with the variant's stored format, and return its path."""
     declared = STORED_FORMATS[name]
@@ -1336,6 +1397,9 @@ def run_test(args: argparse.Namespace) -> int:
     # The reference hashes Engram n-grams over the tokenizer's compressed map, as the device does;
     # a stack with no Engram layer reads no map, so the reference is given none.
     tokenizer = args.tokenizer or str(Path(args.released) / "tokenizer.json")
+    declared_format = STORED_FORMATS[args.stored_format]
+    if args.tokenizer is None and declared_format and declared_format.get("fixture") == "glm":
+        tokenizer = str(glm_fixture_tokenizer(out, json.loads(config_bytes)))
     # A multimodal config nests the language stack's keys under `text_config`.
     stated = json.loads(config_bytes)
     engram = bool(
