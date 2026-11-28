@@ -382,6 +382,9 @@ def variant_config(name: str, out: Path) -> Path:
         document["text_config"]["num_attention_heads"] = 8
         document["text_config"]["num_key_value_heads"] = 8
         document["text_config"]["linear_attn_config"]["num_heads"] = 8
+        # The KDA scan is built at the release's head pair (128, 128) and no other, so the
+        # fixture's KDA heads take the release's width; the device refuses a 64-wide pair by name.
+        document["text_config"]["linear_attn_config"]["head_dim"] = 128
         document["text_config"]["moe_intermediate_size"] = shape["moe_intermediate_size"]
         if "activation_scheme" in declared:
             document["quantization_config"]["activation_scheme"] = declared["activation_scheme"]
