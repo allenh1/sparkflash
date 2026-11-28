@@ -15,7 +15,7 @@
 // clang-probe stand-in for CUDA's <cooperative_groups.h>.
 
 // Used only by the -fsyntax-only clang probe. The values carry no semantics: only the cluster
-// group the thread-block-cluster kernels name (inkling_attn_window) is declared.
+// group the thread-block-cluster kernels name (relative_attn_window) is declared.
 #pragma once
 
 #include "cuda_stub.h"

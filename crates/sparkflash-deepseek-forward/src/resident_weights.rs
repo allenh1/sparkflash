@@ -1571,7 +1571,7 @@ fn wide_leaf_names(base: &str, wide: sparkflash_model::format::NvFp4Wide) -> Vec
 fn wide_leaf(name: &str) -> Option<(Matrix, usize)> {
     use sparkflash_model::format::NvFp4Wide;
     let (matrix_name, leaf) = name.rsplit_once('.')?;
-    let index = [NvFp4Wide::Folded, NvFp4Wide::Inkling]
+    let index = [NvFp4Wide::Folded, NvFp4Wide::Outer]
         .into_iter()
         .find_map(|wide| wide.leaves()?.iter().position(|known| *known == leaf))?;
     let (matrix, _) = matrix_and_scale(&format!("{matrix_name}.weight"))?;

@@ -24,7 +24,7 @@
 //! packs hold their kernels to. It skips - loudly - without an embedded cubin or a CUDA driver.
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
-use sparkflash_kernels::images::inkling_cubin;
+use sparkflash_kernels::images::relative_stack_cubin;
 use sparkflash_kernels::test_io::{self, download, upload};
 use sparkflash_model_inkling2::reference::{
     self, AttentionParams, cache_bf16, logit_softcap, residual_add, short_conv, short_conv_decode,
@@ -56,7 +56,7 @@ fn f(value: f32) -> u64 {
 }
 
 fn open() -> Option<Cuda> {
-    test_io::cuda_or_skip((inkling_cubin().is_empty()).then_some("Inkling cubin"))
+    test_io::cuda_or_skip((relative_stack_cubin().is_empty()).then_some("Inkling cubin"))
 }
 
 /// A deterministic generator, so a failure is reproducible.
@@ -144,7 +144,7 @@ fn kernel(
     sparkflash_kernels::cuda_driver::Module,
     sparkflash_kernels::cuda_driver::Kernel,
 ) {
-    cuda.load_named(inkling_cubin(), name)
+    cuda.load_named(relative_stack_cubin(), name)
         .unwrap_or_else(|error| panic!("load {name}: {error}"))
 }
 
@@ -159,7 +159,7 @@ fn the_static_short_convolution_matches_the_host() {
     let mut rng = Lcg::new(0x1c0d);
     let x = rng.values(rows * channels);
     let taps = rng.values(channels * kernel_width);
-    let (_, kernel) = kernel(&cuda, "inkling_short_conv");
+    let (_, kernel) = kernel(&cuda, "short_conv");
     let x_device = upload::<f32>(&cuda, &x);
     let taps_device = upload_bf16(&cuda, &taps);
     let out = upload_zeros(&cuda, rows * channels);
@@ -225,7 +225,7 @@ fn the_static_short_convolution_decode_matches_the_prefill() {
         ));
     }
 
-    let (_, kernel) = kernel(&cuda, "inkling_short_conv_decode");
+    let (_, kernel) = kernel(&cuda, "short_conv_decode");
     let taps_device = upload_bf16(&cuda, &taps);
     let state_device = upload_zeros(&cuda, channels * history);
     let out = upload_zeros(&cuda, channels);
@@ -282,7 +282,7 @@ fn the_dynamic_short_convolution_matches_the_host() {
         HEAD_DIM,
     );
 
-    let (_, kernel) = kernel(&cuda, "inkling_short_conv_dynamic");
+    let (_, kernel) = kernel(&cuda, "short_conv_dynamic");
     let x_device = upload::<f32>(&cuda, &x);
     let static_device = upload_bf16(&cuda, &static_taps);
     let dynamic_device = upload::<f32>(&cuda, &dynamic);
@@ -345,7 +345,7 @@ fn the_dynamic_short_convolution_decode_matches_the_host() {
         ));
     }
 
-    let (_, kernel) = kernel(&cuda, "inkling_short_conv_dynamic_decode");
+    let (_, kernel) = kernel(&cuda, "short_conv_dynamic_decode");
     let static_device = upload_bf16(&cuda, &static_taps);
     let state_device = upload_zeros(&cuda, channels * history);
     let out = upload_zeros(&cuda, channels);
@@ -395,7 +395,7 @@ fn the_softcapped_swiglu_matches_the_host() {
             up_cap,
         ));
     }
-    let (_, kernel) = kernel(&cuda, "inkling_softcapped_swiglu");
+    let (_, kernel) = kernel(&cuda, "epilogue_softcapped_swiglu");
     let source = upload::<f32>(&cuda, &gate_up);
     let out = upload_zeros(&cuda, rows * width);
     let blocks = width.div_ceil(256) as u32;
@@ -421,7 +421,7 @@ fn the_logit_softcap_matches_the_host() {
     let mut rng = Lcg::new(0x10917);
     let logits = rng.values(padded);
     let host = logit_softcap(&logits, 1, padded, unpadded, cap);
-    let (_, kernel) = kernel(&cuda, "inkling_logit_softcap");
+    let (_, kernel) = kernel(&cuda, "epilogue_logit_softcap");
     let source = upload::<f32>(&cuda, &logits);
     let out = upload_bf16(&cuda, &vec![0f32; unpadded]);
     cuda.launch(
@@ -505,7 +505,7 @@ fn the_relative_attention_decode_matches_the_host() {
     )
     .expect("the host attention");
 
-    let (_, kernel) = kernel(&cuda, "inkling_attn_decode");
+    let (_, kernel) = kernel(&cuda, "relative_attn_decode");
     let q_device = upload::<f32>(&cuda, &q);
     let gate_device = upload::<f32>(&cuda, &gate);
     let keys_device = upload_bf16(&cuda, &keys.concat());
@@ -588,7 +588,7 @@ fn the_nvfp4_expert_matvec_matches_the_host() {
     let host = reference::nvfp4_matvec(&codes, &scales, scale_2, &x, rows, columns)
         .expect("the host product");
 
-    let (_, kernel) = kernel(&cuda, "inkling_nvfp4_expert_matvec");
+    let (_, kernel) = kernel(&cuda, "expert_nvfp4_matvec");
     let codes_device = upload::<u8>(&cuda, &codes);
     let scales_device = upload::<u8>(&cuda, &scales);
     let x_device = upload::<f32>(&cuda, &x);
@@ -634,7 +634,7 @@ fn the_mxfp8_expert_matvec_matches_the_host() {
     let host = reference::mxfp8_matvec(&codes, &scales, &x, rows, columns, block)
         .expect("the host product");
 
-    let (_, kernel) = kernel(&cuda, "inkling_mxfp8_expert_matvec");
+    let (_, kernel) = kernel(&cuda, "expert_mxfp8_matvec");
     let codes_device = upload::<u8>(&cuda, &codes);
     let scales_device = upload::<u8>(&cuda, &scales);
     let x_device = upload::<f32>(&cuda, &x);
@@ -672,7 +672,7 @@ fn the_sigmoid_router_matches_the_host() {
     let (host_indices, host_weights) =
         reference::router_topk(&logits, &bias, experts, top_k, route_scale);
 
-    let (_, kernel) = kernel(&cuda, "inkling_router_topk");
+    let (_, kernel) = kernel(&cuda, "expert_router_topk");
     let logits_device = upload::<f32>(&cuda, &logits);
     let bias_device = upload::<f32>(&cuda, &bias);
     let indices_device = upload::<u8>(&cuda, &vec![0u8; top_k * 4]);
@@ -722,7 +722,7 @@ fn the_residual_add_matches_the_host_exactly() {
     let delta = rng.values(rows * columns);
     let host = residual_add(&residual, &delta, rows, columns);
 
-    let (_, kernel) = kernel(&cuda, "inkling_residual_add");
+    let (_, kernel) = kernel(&cuda, "epilogue_residual_add");
     let residual_device = upload::<f32>(&cuda, &residual);
     let delta_device = upload::<f32>(&cuda, &delta);
     // In place: the stream is updated by writing over the residual.
@@ -764,7 +764,7 @@ fn the_kv_store_matches_the_host_rounding() {
     let key_cache_seed = rng.values(capacity * width);
     let value_cache_seed = rng.values(capacity * width);
 
-    let (_, kernel) = kernel(&cuda, "inkling_kv_store");
+    let (_, kernel) = kernel(&cuda, "epilogue_kv_store");
     let key_device = upload::<f32>(&cuda, &key);
     let value_device = upload::<f32>(&cuda, &value);
     let key_cache = upload_bf16(&cuda, &key_cache_seed);
@@ -834,7 +834,7 @@ fn a_ring_cache_reads_the_same_rows_as_a_linear_one() {
     let rel_scale = rng.values(HEADS * D_REL);
     let keys: Vec<Vec<f32>> = (0..positions).map(|_| rng.values(kv_width)).collect();
     let values: Vec<Vec<f32>> = (0..positions).map(|_| rng.values(kv_width)).collect();
-    let (_, kernel) = kernel(&cuda, "inkling_attn_decode");
+    let (_, kernel) = kernel(&cuda, "relative_attn_decode");
     let q_device = upload::<f32>(&cuda, &q);
     let gate_device = upload::<f32>(&cuda, &gate);
     let rel_device = upload::<f32>(&cuda, &rel);
@@ -914,7 +914,7 @@ fn the_expert_mix_matches_the_host_exactly() {
     let scales = rng.values(slots);
     let host = reference::expert_mix(&partials, &scales, slots, width);
 
-    let (_, kernel) = kernel(&cuda, "inkling_expert_mix");
+    let (_, kernel) = kernel(&cuda, "epilogue_expert_mix");
     let partials_device = upload::<f32>(&cuda, &partials);
     let scales_device = upload::<f32>(&cuda, &scales);
     let out = upload_zeros(&cuda, width);
@@ -981,7 +981,7 @@ fn the_grouped_expert_mix_is_the_expert_parallel_mix_and_sum() {
         }
     }
 
-    let (_, kernel) = kernel(&cuda, "inkling_expert_mix");
+    let (_, kernel) = kernel(&cuda, "epilogue_expert_mix");
     let partials_device = upload::<f32>(&cuda, &partials);
     let scales_device = upload::<f32>(&cuda, &scales);
     let picks_bytes: Vec<u8> = picks.iter().flat_map(|pick| pick.to_le_bytes()).collect();
@@ -1025,7 +1025,7 @@ fn the_join_lays_the_ranks_runs_side_by_side() {
     let (rows, words, world) = (5usize, 3usize, 4usize);
     // 16-byte words of four f32 each; every value names its rank, row and position.
     let source: Vec<f32> = (0..world * rows * words * 4).map(|at| at as f32).collect();
-    let (_, kernel) = kernel(&cuda, "inkling_join_pieces");
+    let (_, kernel) = kernel(&cuda, "epilogue_join_pieces");
     let source_device = upload::<f32>(&cuda, &source);
     let out = upload_zeros(&cuda, source.len());
     cuda.launch(

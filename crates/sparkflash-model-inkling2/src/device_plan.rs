@@ -915,8 +915,8 @@ impl InklingDevicePlan {
         Step {
             op: Op::ResidualAdd,
             part: None,
-            image: Some(Image::Inkling),
-            entry: Some("inkling_residual_add"),
+            image: Some(Image::RelativeStack),
+            entry: Some("epilogue_residual_add"),
             weights: Vec::new(),
             rows,
             columns,
@@ -1027,8 +1027,8 @@ impl InklingDevicePlan {
             self.step(
                 Op::BlockResidual,
                 Some(Part::BlockAttentionResidual),
-                Some(Image::Inkling),
-                Some("inkling_block_residual"),
+                Some(Image::RelativeStack),
+                Some("block_residual"),
                 &["model.llm.attn_res.output_query"],
                 1,
                 hidden,
@@ -1075,8 +1075,8 @@ impl InklingDevicePlan {
         steps.push(self.step(
             Op::LogitSoftcap,
             Some(Part::SoftcappedActivation),
-            Some(Image::Inkling),
-            Some("inkling_logit_softcap"),
+            Some(Image::RelativeStack),
+            Some("epilogue_logit_softcap"),
             &[],
             1,
             config.unpadded_vocab_size,
@@ -1109,8 +1109,8 @@ impl InklingDevicePlan {
                 self.step(
                     Op::BlockResidual,
                     Some(Part::BlockAttentionResidual),
-                    Some(Image::Inkling),
-                    Some("inkling_block_residual"),
+                    Some(Image::RelativeStack),
+                    Some("block_residual"),
                     &[&bank],
                     if full { 3 } else { 1 },
                     hidden,
@@ -1198,11 +1198,8 @@ impl InklingDevicePlan {
                     self.step(
                         Op::ShortConvDynamic,
                         Some(Part::ShortConv),
-                        Some(Image::Inkling),
-                        Some(self.entry_for(
-                            "inkling_short_conv_dynamic_decode",
-                            "inkling_short_conv_dynamic",
-                        )),
+                        Some(Image::RelativeStack),
+                        Some(self.entry_for("short_conv_dynamic_decode", "short_conv_dynamic")),
                         &[
                             &format!("{attn}.{name}.static_w"),
                             &format!("{attn}.{name}.weight_proj"),
@@ -1217,8 +1214,8 @@ impl InklingDevicePlan {
                     self.step(
                         Op::ShortConv,
                         Some(Part::ShortConv),
-                        Some(Image::Inkling),
-                        Some(self.entry_for("inkling_short_conv_decode", "inkling_short_conv")),
+                        Some(Image::RelativeStack),
+                        Some(self.entry_for("short_conv_decode", "short_conv")),
                         &[&format!("{attn}.{name}.weight")],
                         kv_width,
                         config.sconv_kernel_size,
@@ -1232,8 +1229,8 @@ impl InklingDevicePlan {
         steps.push(self.step(
             Op::KvStore,
             None,
-            Some(Image::Inkling),
-            Some("inkling_kv_store"),
+            Some(Image::RelativeStack),
+            Some("epilogue_kv_store"),
             &[],
             rows,
             kv_width,
@@ -1242,8 +1239,8 @@ impl InklingDevicePlan {
         steps.push(self.step(
             Op::Attention,
             Some(Part::RelativeAttention),
-            Some(Image::Inkling),
-            Some(self.entry_for("inkling_attn_decode", "inkling_attn_prefill")),
+            Some(Image::RelativeStack),
+            Some(self.entry_for("relative_attn_decode", "relative_attn_prefill")),
             &[
                 &format!("{attn}.rel_logits_proj.proj"),
                 &format!("{attn}.q_l2_clip.scale"),
@@ -1257,8 +1254,8 @@ impl InklingDevicePlan {
         steps.push(Self::shared(
             Op::Widen,
             None,
-            Image::Inkling,
-            "inkling_widen_f32",
+            Image::RelativeStack,
+            "epilogue_widen_f32",
             rows,
             heads * head_dim,
         ));
@@ -1287,8 +1284,8 @@ impl InklingDevicePlan {
             self.step(
                 Op::ShortConv,
                 Some(Part::ShortConv),
-                Some(Image::Inkling),
-                Some(self.entry_for("inkling_short_conv_decode", "inkling_short_conv")),
+                Some(Image::RelativeStack),
+                Some(self.entry_for("short_conv_decode", "short_conv")),
                 &[&format!("{prefix}.attn_sconv.weight")],
                 hidden,
                 config.sconv_kernel_size,
@@ -1313,8 +1310,8 @@ impl InklingDevicePlan {
             self.step(
                 Op::BlockResidual,
                 Some(Part::BlockAttentionResidual),
-                Some(Image::Inkling),
-                Some("inkling_block_residual"),
+                Some(Image::RelativeStack),
+                Some("block_residual"),
                 &[&format!("model.llm.attn_res.mlp_queries.{layer}")],
                 1,
                 hidden,
@@ -1350,8 +1347,8 @@ impl InklingDevicePlan {
         steps.push(self.step(
             Op::Router,
             Some(Part::Moe),
-            Some(Image::Inkling),
-            Some("inkling_router_topk"),
+            Some(Image::RelativeStack),
+            Some("expert_router_topk"),
             &[&format!("{prefix}.mlp.gate.bias")],
             1,
             config.num_experts_per_tok,
@@ -1385,9 +1382,9 @@ impl InklingDevicePlan {
         };
         let (entry, part, image, gate_up_weights, down_weights) = match body {
             ExpertBody::NvFp4 => (
-                "inkling_nvfp4_expert_matvec",
+                "expert_nvfp4_matvec",
                 Part::Moe,
-                Image::Inkling,
+                Image::RelativeStack,
                 vec![
                     format!("{prefix}.mlp.experts.w13_weight"),
                     format!("{prefix}.mlp.experts.w13_weight_scale"),
@@ -1402,9 +1399,9 @@ impl InklingDevicePlan {
                 ],
             ),
             ExpertBody::MxFp8 => (
-                "inkling_mxfp8_expert_matvec",
+                "expert_mxfp8_matvec",
                 Part::Moe,
-                Image::Inkling,
+                Image::RelativeStack,
                 vec![
                     format!("{prefix}.mlp.experts.w13_weight"),
                     format!("{prefix}.mlp.experts.w13_weight_scale"),
@@ -1443,8 +1440,8 @@ impl InklingDevicePlan {
             self.step(
                 Op::ExpertActivation,
                 Some(Part::SoftcappedActivation),
-                Some(Image::Inkling),
-                Some("inkling_softcapped_swiglu"),
+                Some(Image::RelativeStack),
+                Some("epilogue_softcapped_swiglu"),
                 &[],
                 intermediate,
                 2 * intermediate,
@@ -1471,8 +1468,8 @@ impl InklingDevicePlan {
             Self::shared(
                 Op::ExpertMix,
                 Some(Part::MoeCombine),
-                Image::Inkling,
-                "inkling_expert_mix",
+                Image::RelativeStack,
+                "epilogue_expert_mix",
                 rows,
                 hidden,
             )
@@ -1490,8 +1487,8 @@ impl InklingDevicePlan {
             self.step(
                 Op::ShortConv,
                 Some(Part::ShortConv),
-                Some(Image::Inkling),
-                Some(self.entry_for("inkling_short_conv_decode", "inkling_short_conv")),
+                Some(Image::RelativeStack),
+                Some(self.entry_for("short_conv_decode", "short_conv")),
                 &[&format!("{prefix}.mlp_sconv.weight")],
                 hidden,
                 config.sconv_kernel_size,

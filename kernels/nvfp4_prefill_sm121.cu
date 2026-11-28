@@ -57,7 +57,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_folded_do
         1u, nullptr, 0u, wide);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_inkling_gate_up_sm121(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_outer_gate_up_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -66,7 +66,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_inkling_g
         1u, nullptr, 0u, wide);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_inkling_down_sm121(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void nvfp4_prefill_outer_down_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -91,7 +91,7 @@ extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_folded_down_sm121(
     shared_prefill_mma_rows_body<false>(stage, a, out, cols, inner, tokens);
 }
 
-extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_inkling_gate_up_sm121(
+extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_outer_gate_up_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
@@ -99,7 +99,7 @@ extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_inkling_gate_up_sm1
     shared_prefill_mma_rows_body<false>(stage, a, out, cols, inner, tokens, wide);
 }
 
-extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_inkling_down_sm121(
+extern "C" __global__ __launch_bounds__(128) void nvfp4_rows_outer_down_sm121(
     const uint8_t *__restrict__ w, const uint8_t *__restrict__ ws, float wide,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {

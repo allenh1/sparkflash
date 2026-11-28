@@ -620,7 +620,7 @@ impl TensorPlan {
                     self.plain(&format!("{name}.weight_scale_2"), DType::F32, vec![1]);
                     self.plain(&format!("{name}.input_scale"), DType::F32, vec![1]);
                 }
-                sparkflash_model::format::NvFp4Wide::Inkling => {
+                sparkflash_model::format::NvFp4Wide::Outer => {
                     self.plain(&format!("{name}.weight_amax"), DType::F32, vec![1]);
                     self.plain(
                         &format!("{name}.weight_outer_scale_denominator"),
@@ -1277,6 +1277,23 @@ mod tests {
     use super::*;
     use crate::config::ModelConfig;
     use crate::dtype::DType;
+
+    #[test]
+    fn a_retired_expert_format_name_is_refused_by_name() {
+        for declared in ["nvfp4-inkling", "nvfp4-inkling@0-3,mx-fp8-row@4-7"] {
+            let mut config = ModelConfig::tiny();
+            config.n_layers = 8;
+            config.n_mtp_layers = 0;
+            config.dspark_target_layer_ids.clear();
+            config.compress_ratios = vec![0; 8];
+            config.expert_dtype = declared.to_owned();
+            let error = config.validate().expect_err("a retired name");
+            assert!(
+                error.to_string().contains("nvfp4-outer"),
+                "{declared}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn a_joint_declaration_states_one_expert_format_a_block_range() {

@@ -934,7 +934,7 @@ top_k = 6
 # two-pass LayerNorm, the axial rotary over (row, column) halves and the layer-scaled residual add
 # - with the shared GEMM and attention the tower also runs, and the span-row copy at the language
 # model's 4,608-wide row. The same rows the crate's image states with #defines
-# (kernels/inkling_sm121.cu), so both arms compile the tower from one body at one shape. No
+# (kernels/relative_stack_sm121.cu), so both arms compile the tower from one body at one shape. No
 # catalogue key: the crate's image still answers the catalogue until the base serves the model.
 
 [[instance]]
@@ -5741,10 +5741,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_gate_up_sm121"
+entry = "nvfp4_prefill_outer_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i512"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 512
 experts = 64
@@ -5752,10 +5752,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_down_sm121"
+entry = "nvfp4_prefill_outer_down_sm121"
 cubin = "nvfp4_prefill_sm121_i512"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 512
 experts = 64
@@ -5785,10 +5785,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_gate_up_sm121"
+entry = "nvfp4_rows_outer_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i512"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 512
 experts = 64
@@ -5796,10 +5796,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_down_sm121"
+entry = "nvfp4_rows_outer_down_sm121"
 cubin = "nvfp4_prefill_sm121_i512"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 512
 experts = 64
@@ -5830,10 +5830,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_gate_up_sm121"
+entry = "nvfp4_prefill_outer_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i256"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 256
 experts = 64
@@ -5841,10 +5841,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_down_sm121"
+entry = "nvfp4_prefill_outer_down_sm121"
 cubin = "nvfp4_prefill_sm121_i256"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 256
 experts = 64
@@ -5874,10 +5874,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_gate_up_sm121"
+entry = "nvfp4_rows_outer_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i256"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 256
 experts = 64
@@ -5885,10 +5885,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_down_sm121"
+entry = "nvfp4_rows_outer_down_sm121"
 cubin = "nvfp4_prefill_sm121_i256"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 256
 experts = 64
@@ -5918,10 +5918,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_gate_up_sm121"
+entry = "nvfp4_prefill_outer_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i128"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 128
 experts = 64
@@ -5929,10 +5929,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_down_sm121"
+entry = "nvfp4_prefill_outer_down_sm121"
 cubin = "nvfp4_prefill_sm121_i128"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 128
 experts = 64
@@ -5962,10 +5962,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_gate_up_sm121"
+entry = "nvfp4_rows_outer_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i128"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 128
 experts = 64
@@ -5973,10 +5973,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_down_sm121"
+entry = "nvfp4_rows_outer_down_sm121"
 cubin = "nvfp4_prefill_sm121_i128"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4096
 intermediate = 128
 experts = 64
@@ -6007,10 +6007,10 @@ top_k = 10
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_gate_up_sm121"
+entry = "nvfp4_prefill_outer_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 2560
 intermediate = 640
 experts = 512
@@ -6018,10 +6018,10 @@ top_k = 10
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_down_sm121"
+entry = "nvfp4_prefill_outer_down_sm121"
 cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 2560
 intermediate = 640
 experts = 512
@@ -6051,10 +6051,10 @@ top_k = 10
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_gate_up_sm121"
+entry = "nvfp4_rows_outer_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 2560
 intermediate = 640
 experts = 512
@@ -6062,10 +6062,10 @@ top_k = 10
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_down_sm121"
+entry = "nvfp4_rows_outer_down_sm121"
 cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 2560
 intermediate = 640
 experts = 512
@@ -9290,7 +9290,7 @@ ranks = 2
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
 entry = "nvfp4_prefill_folded_gate_up_sm121"
-cubin = "nvfp4_prefill_sm121_inkling"
+cubin = "nvfp4_prefill_sm121_h4608"
 family = "rows"
 format = "nvfp4-folded"
 hidden = 4608
@@ -9301,7 +9301,7 @@ top_k = 8
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
 entry = "nvfp4_prefill_folded_down_sm121"
-cubin = "nvfp4_prefill_sm121_inkling"
+cubin = "nvfp4_prefill_sm121_h4608"
 family = "rows"
 format = "nvfp4-folded"
 hidden = 4608
@@ -9311,10 +9311,10 @@ top_k = 8
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_gate_up_sm121"
-cubin = "nvfp4_prefill_sm121_inkling"
+entry = "nvfp4_prefill_outer_gate_up_sm121"
+cubin = "nvfp4_prefill_sm121_h4608"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4608
 intermediate = 2304
 experts = 384
@@ -9322,10 +9322,10 @@ top_k = 8
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_inkling_down_sm121"
-cubin = "nvfp4_prefill_sm121_inkling"
+entry = "nvfp4_prefill_outer_down_sm121"
+cubin = "nvfp4_prefill_sm121_h4608"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4608
 intermediate = 2304
 experts = 384
@@ -9334,7 +9334,7 @@ top_k = 8
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
 entry = "nvfp4_rows_folded_gate_up_sm121"
-cubin = "nvfp4_prefill_sm121_inkling"
+cubin = "nvfp4_prefill_sm121_h4608"
 family = "rows"
 format = "nvfp4-folded"
 hidden = 4608
@@ -9345,7 +9345,7 @@ top_k = 8
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
 entry = "nvfp4_rows_folded_down_sm121"
-cubin = "nvfp4_prefill_sm121_inkling"
+cubin = "nvfp4_prefill_sm121_h4608"
 family = "rows"
 format = "nvfp4-folded"
 hidden = 4608
@@ -9355,10 +9355,10 @@ top_k = 8
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_gate_up_sm121"
-cubin = "nvfp4_prefill_sm121_inkling"
+entry = "nvfp4_rows_outer_gate_up_sm121"
+cubin = "nvfp4_prefill_sm121_h4608"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4608
 intermediate = 2304
 experts = 384
@@ -9366,10 +9366,10 @@ top_k = 8
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_inkling_down_sm121"
-cubin = "nvfp4_prefill_sm121_inkling"
+entry = "nvfp4_rows_outer_down_sm121"
+cubin = "nvfp4_prefill_sm121_h4608"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 hidden = 4608
 intermediate = 2304
 experts = 384
@@ -9587,10 +9587,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_gate_up_nvfp4_inkling_sm121"
+entry = "routed_format_gate_up_nvfp4_outer_sm121"
 cubin = "routed_format_sm121_s2"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 128
@@ -9599,10 +9599,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_down_nvfp4_inkling_sm121"
+entry = "routed_format_down_nvfp4_outer_sm121"
 cubin = "routed_format_sm121_s2"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 128
@@ -9718,10 +9718,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_gate_up_nvfp4_inkling_sm121"
+entry = "routed_format_gate_up_nvfp4_outer_sm121"
 cubin = "routed_format_sm121_s2w1"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 512
@@ -9730,10 +9730,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_down_nvfp4_inkling_sm121"
+entry = "routed_format_down_nvfp4_outer_sm121"
 cubin = "routed_format_sm121_s2w1"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 512
@@ -9849,10 +9849,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_gate_up_nvfp4_inkling_sm121"
+entry = "routed_format_gate_up_nvfp4_outer_sm121"
 cubin = "routed_format_sm121_s2w2"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 256
@@ -9861,10 +9861,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_down_nvfp4_inkling_sm121"
+entry = "routed_format_down_nvfp4_outer_sm121"
 cubin = "routed_format_sm121_s2w2"
 family = "rows"
-format = "nvfp4-inkling"
+format = "nvfp4-outer"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 256

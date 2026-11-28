@@ -16,7 +16,7 @@
 
 pub use sparkflash_kernels::images::{
     Image, block_prefill_cubin, block_routed_experts_cubin, bulk_prefill_cubin, bulk_scan_cubin,
-    decode_cubin, dflash2_cubin, inkling_cubin, sparse_mla_cubin, token_attention_cubin,
+    decode_cubin, dflash2_cubin, relative_stack_cubin, sparse_mla_cubin, token_attention_cubin,
     token_cubin, token_experts_cubin,
 };
 
@@ -80,8 +80,8 @@ pub fn decode_available() -> bool {
     Image::Decode.available()
 }
 
-/// Whether this build carries the Inkling-2 attention, convolution and epilogue image.
+/// Whether this build carries the relative-attention stack's image (first served by Inkling-2).
 #[must_use]
-pub fn inkling_available() -> bool {
-    Image::Inkling.available()
+pub fn relative_stack_available() -> bool {
+    Image::RelativeStack.available()
 }

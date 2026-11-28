@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// kernels/inkling_conv_sm121.cu
+// kernels/short_conv_sm121.cu
 //
 // Inkling-2-Small's four causal short convolutions a layer and its block-attention residual.
 //
@@ -34,7 +34,7 @@
 //
 // ABI:
 //
-//   inkling_short_conv(x, taps, out, rows, channels, kernel, lead)
+//   short_conv(x, taps, out, rows, channels, kernel, lead)
 //     x, out   [rows][channels] f32 (a row-major matrix)
 //     taps     [channels][kernel] BF16, channel-major
 //     lead     rows of history physically in front of x, so `x - lead * channels` is the
@@ -42,41 +42,41 @@
 //              rows of history this way and needs no branch on the chunk's first rows; a cold
 //              start passes that many zero rows, which is the release's "no such sample".
 //
-//   inkling_short_conv_decode(x, taps, state, out, channels, kernel)
+//   short_conv_decode(x, taps, state, out, channels, kernel)
 //     x, out   [channels] f32
 //     state    [channels][kernel - 1] f32, oldest first; updated in place
 //
-//   inkling_short_conv_dynamic(x, static_taps, dynamic_taps, out, rows, channels, kernel,
+//   short_conv_dynamic(x, static_taps, dynamic_taps, out, rows, channels, kernel,
 //                               head_dim, lead)
 //     x, out          [rows][channels] f32
 //     static_taps     [channels][kernel] BF16
 //     dynamic_taps    [rows][channels / head_dim][kernel] f32, one row of taps a row of x:
 //                      the dynamic half is a projection of the row's own input, never of the
 //                      history, so a lead needs no taps of its own.
-//     lead             as in inkling_short_conv
+//     lead             as in short_conv
 //
-//   inkling_short_conv_dynamic_decode(x, static_taps, dynamic_taps, state, out, channels,
+//   short_conv_dynamic_decode(x, static_taps, dynamic_taps, state, out, channels,
 //                                      kernel, head_dim)
 //     x, out          [channels] f32
 //     dynamic_taps    [channels / head_dim][kernel] f32
 //     state            [channels][kernel - 1] f32, updated in place
 //
-//   inkling_conv_history_copy(source, destination, channels, kernel, to_pad)
+//   short_conv_history_copy(source, destination, channels, kernel, to_pad)
 //     The two layouts of a convolution's history: the decode form keeps a channel's taps
 //     together ([channels][kernel - 1], oldest first) and the row form keeps a row's channels
 //     together ([kernel - 1][channels], farthest first). `to_pad` reads the first and writes
 //     the second; zero does the reverse. A chunk reads its history in the row form and writes
 //     the next decode step's back in the channel form.
 //
-//   inkling_conv_history_restore(table, entries, kernel, row)
+//   short_conv_history_restore(table, entries, kernel, row)
 //     table    [entries][3] u64: a row-form history's base ([rows][channels] f32), the
 //              channel-form history it restores, and its channels
 //     row      the base row each restored history starts at
 //     Every entry's channel-form history from its row-form rows row .. row + kernel - 2, entry
-//     y on the grid's y: what inkling_conv_history_copy with to_pad zero does for one entry, for
+//     y on the grid's y: what short_conv_history_copy with to_pad zero does for one entry, for
 //     all of a verify's histories in one launch.
 //
-//   inkling_block_residual(summaries, partial, queries, out, blocks, hidden, nq, eps,
+//   block_residual(summaries, partial, queries, out, blocks, hidden, nq, eps,
 //                          summary_stride)
 //     summaries  [rows][summary_stride] f32, of which row r's stack is the first
 //                `blocks * hidden` floats; a single-row walk passes stride 0
@@ -84,7 +84,7 @@
 //     queries    [nq][hidden] f32 learned, shared by every row
 //     out        [rows][nq][hidden] f32
 //
-// The kernel width is 4 in the released checkpoint; the entries accept 1..INKLING_MAX_KERNEL
+// The kernel width is 4 in the released checkpoint; the entries accept 1..SHORT_CONV_MAX_KERNEL
 // so the same body can be brought up against a different release.
 
 #include <cstdint>
@@ -94,11 +94,11 @@
 
 #include "opt_pdl_sm121.cuh"
 
-#define INKLING_MAX_KERNEL 8
-#define INKLING_MAX_BLOCKS 16
-#define INKLING_BLOCK 256
+#define SHORT_CONV_MAX_KERNEL 8
+#define BLOCK_RESIDUAL_MAX_BLOCKS 16
+#define SHORT_CONV_BLOCK 256
 
-__device__ __forceinline__ float inkling_conv_block_sum(float value, float* scratch) {
+__device__ __forceinline__ float short_conv_block_sum(float value, float* scratch) {
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int warp = threadIdx.x >> 5;
 #pragma unroll
@@ -111,14 +111,14 @@ __device__ __forceinline__ float inkling_conv_block_sum(float value, float* scra
     __syncthreads();
     float total = scratch[0];
 #pragma unroll
-    for (int index = 1; index < (int)(INKLING_BLOCK / 32); ++index) {
+    for (int index = 1; index < (int)(SHORT_CONV_BLOCK / 32); ++index) {
         total += scratch[index];
     }
     return total;
 }
 
 // The static multi-row convolution: out = (conv(x) + x) / sqrt(kernel + 1).
-extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv(
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) short_conv(
     const float* __restrict__ x,
     const __nv_bfloat16* __restrict__ taps,
     float* __restrict__ out,
@@ -131,15 +131,15 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv(
     if (row >= rows) {
         return;
     }
-    if (kernel < 1 || kernel > INKLING_MAX_KERNEL) {
+    if (kernel < 1 || kernel > SHORT_CONV_MAX_KERNEL) {
         return;
     }
     const float scale = 1.0f / sqrtf((float)(kernel + 1));
     // `lead` history rows sit in front of the first row of x, so a chunk's first rows read the
     // rows the previous launch ended on instead of a zero that would drop a tap.
     const int current_row = row + lead;
-    for (int channel = blockIdx.x * INKLING_BLOCK + threadIdx.x; channel < channels;
-         channel += gridDim.x * INKLING_BLOCK) {
+    for (int channel = blockIdx.x * SHORT_CONV_BLOCK + threadIdx.x; channel < channels;
+         channel += gridDim.x * SHORT_CONV_BLOCK) {
         float convolution = 0.0f;
         // The taps are accumulated in the decode entry's order - oldest sample first, the current
         // sample last - and not merely over the same terms: f32 addition is not associative, and
@@ -161,7 +161,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv(
 }
 
 // One decode step of the static form, with the history update.
-extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv_decode(
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) short_conv_decode(
     const float* __restrict__ x,
     const __nv_bfloat16* __restrict__ taps,
     float* __restrict__ state,
@@ -169,13 +169,13 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv_d
     int channels,
     int kernel) {
     OPT_PDL_ENTRY();
-    if (kernel < 1 || kernel > INKLING_MAX_KERNEL) {
+    if (kernel < 1 || kernel > SHORT_CONV_MAX_KERNEL) {
         return;
     }
     const float scale = 1.0f / sqrtf((float)(kernel + 1));
     const int history = kernel - 1;
-    for (int channel = blockIdx.x * INKLING_BLOCK + threadIdx.x; channel < channels;
-         channel += gridDim.x * INKLING_BLOCK) {
+    for (int channel = blockIdx.x * SHORT_CONV_BLOCK + threadIdx.x; channel < channels;
+         channel += gridDim.x * SHORT_CONV_BLOCK) {
         const float current = x[channel];
         float convolution = 0.0f;
         for (int tap = 0; tap < history; ++tap) {
@@ -201,7 +201,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv_d
 // The dynamic multi-row convolution: the effective tap is static[t][c] + dynamic[r][head][t],
 // head = c / head_dim, t is the distance back (index 0 weights the current token), and
 // out = (conv + x) / sqrt(2 * kernel + 1) - a residual convolution, like the static one.
-extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv_dynamic(
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) short_conv_dynamic(
     const float* __restrict__ x,
     const __nv_bfloat16* __restrict__ static_taps,
     const float* __restrict__ dynamic_taps,
@@ -216,14 +216,14 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv_d
     if (row >= rows || head_dim <= 0) {
         return;
     }
-    if (kernel < 1 || kernel > INKLING_MAX_KERNEL) {
+    if (kernel < 1 || kernel > SHORT_CONV_MAX_KERNEL) {
         return;
     }
     const float scale = 1.0f / sqrtf((float)(2 * kernel + 1));
     const int heads = channels / head_dim;
     const int current_row = row + lead;
-    for (int channel = blockIdx.x * INKLING_BLOCK + threadIdx.x; channel < channels;
-         channel += gridDim.x * INKLING_BLOCK) {
+    for (int channel = blockIdx.x * SHORT_CONV_BLOCK + threadIdx.x; channel < channels;
+         channel += gridDim.x * SHORT_CONV_BLOCK) {
         const int head = channel / head_dim;
         if (head >= heads) {
             continue;
@@ -262,7 +262,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv_d
 }
 
 // One decode step of the dynamic form, with the history update.
-extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv_dynamic_decode(
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) short_conv_dynamic_decode(
     const float* __restrict__ x,
     const __nv_bfloat16* __restrict__ static_taps,
     const float* __restrict__ dynamic_taps,
@@ -272,14 +272,14 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv_d
     int kernel,
     int head_dim) {
     OPT_PDL_ENTRY();
-    if (kernel < 1 || kernel > INKLING_MAX_KERNEL || head_dim <= 0) {
+    if (kernel < 1 || kernel > SHORT_CONV_MAX_KERNEL || head_dim <= 0) {
         return;
     }
     const float scale = 1.0f / sqrtf((float)(2 * kernel + 1));
     const int history = kernel - 1;
     const int heads = channels / head_dim;
-    for (int channel = blockIdx.x * INKLING_BLOCK + threadIdx.x; channel < channels;
-         channel += gridDim.x * INKLING_BLOCK) {
+    for (int channel = blockIdx.x * SHORT_CONV_BLOCK + threadIdx.x; channel < channels;
+         channel += gridDim.x * SHORT_CONV_BLOCK) {
         const int head = channel / head_dim;
         if (head >= heads) {
             continue;
@@ -317,7 +317,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_short_conv_d
 // parameter.
 // One row of the stack: its RMS inverse and its normalised dot against `query`, scaled by
 // 1 / sqrt(hidden). Every thread of the block takes part; the results are thread 0's to keep.
-__device__ __forceinline__ void inkling_residual_row(const float* __restrict__ source,
+__device__ __forceinline__ void block_residual_row(const float* __restrict__ source,
                                                      const float* __restrict__ query,
                                                      int hidden,
                                                      float eps,
@@ -325,24 +325,24 @@ __device__ __forceinline__ void inkling_residual_row(const float* __restrict__ s
                                                      float* inverse_out,
                                                      float* score_out) {
     float squares = 0.0f;
-    for (int index = threadIdx.x; index < hidden; index += INKLING_BLOCK) {
+    for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
         const float value = source[index];
         squares = __fadd_rn(squares, __fmul_rn(value, value));
     }
-    const float total = inkling_conv_block_sum(squares, scratch);
+    const float total = short_conv_block_sum(squares, scratch);
     const float mean = __fdiv_rn(total, (float)hidden);
     const float inverse = __fdiv_rn(1.0f, sqrtf(__fadd_rn(mean, eps)));
     float dot = 0.0f;
-    for (int index = threadIdx.x; index < hidden; index += INKLING_BLOCK) {
+    for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
         dot = __fadd_rn(dot, __fmul_rn(query[index], __fmul_rn(source[index], inverse)));
     }
-    const float reduced = inkling_conv_block_sum(dot, scratch);
+    const float reduced = short_conv_block_sum(dot, scratch);
     *inverse_out = inverse;
     *score_out = __fmul_rn(reduced, 1.0f / sqrtf((float)hidden));
 }
 
 // The rows' scores softmaxed into `probabilities`, on one thread.
-__device__ __forceinline__ void inkling_residual_softmax(const float* scores,
+__device__ __forceinline__ void block_residual_softmax(const float* scores,
                                                          float* probabilities,
                                                          int rows) {
     float maximum = -INFINITY;
@@ -362,7 +362,7 @@ __device__ __forceinline__ void inkling_residual_softmax(const float* scores,
 
 // Element `index` of the query's mix: the normalised rows weighted in stack order, the partial
 // row last.
-__device__ __forceinline__ float inkling_residual_mix(const float* __restrict__ summaries,
+__device__ __forceinline__ float block_residual_mix_value(const float* __restrict__ summaries,
                                                       const float* __restrict__ partial,
                                                       const float* probabilities,
                                                       const float* inv_norm,
@@ -382,7 +382,7 @@ __device__ __forceinline__ float inkling_residual_mix(const float* __restrict__ 
     return mixed;
 }
 
-extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residual(
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual(
     const float* __restrict__ summaries,
     const float* __restrict__ partial,
     const float* __restrict__ queries,
@@ -395,7 +395,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residu
     OPT_PDL_ENTRY();
     const int query_index = blockIdx.x;
     const int sequence_row = blockIdx.z;
-    if (query_index >= nq || blocks < 0 || blocks > INKLING_MAX_BLOCKS || hidden <= 0) {
+    if (query_index >= nq || blocks < 0 || blocks > BLOCK_RESIDUAL_MAX_BLOCKS || hidden <= 0) {
         return;
     }
     // A chunk's rows each carry their own stack; a single-row walk passes stride 0 and row 0, so
@@ -409,17 +409,17 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residu
     if (rows <= 0) {
         return;
     }
-    __shared__ float inv_norm[INKLING_MAX_BLOCKS + 1];
-    __shared__ float scores[INKLING_MAX_BLOCKS + 1];
-    __shared__ float scratch[INKLING_BLOCK];
-    __shared__ float probabilities[INKLING_MAX_BLOCKS + 1];
+    __shared__ float inv_norm[BLOCK_RESIDUAL_MAX_BLOCKS + 1];
+    __shared__ float scores[BLOCK_RESIDUAL_MAX_BLOCKS + 1];
+    __shared__ float scratch[SHORT_CONV_BLOCK];
+    __shared__ float probabilities[BLOCK_RESIDUAL_MAX_BLOCKS + 1];
 
     // The RMS of every row, and the normalised dot of every row against the query.
     for (int row = 0; row < rows; ++row) {
         const float* source = row < blocks ? summaries + (uint64_t)row * hidden : partial;
         float inverse;
         float score;
-        inkling_residual_row(source, queries + (uint64_t)query_index * hidden, hidden, eps,
+        block_residual_row(source, queries + (uint64_t)query_index * hidden, hidden, eps,
                              scratch, &inverse, &score);
         if (threadIdx.x == 0) {
             inv_norm[row] = inverse;
@@ -429,30 +429,30 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residu
     }
 
     if (threadIdx.x == 0) {
-        inkling_residual_softmax(scores, probabilities, rows);
+        block_residual_softmax(scores, probabilities, rows);
     }
     __syncthreads();
 
-    for (int index = threadIdx.x; index < hidden; index += INKLING_BLOCK) {
-        out[(uint64_t)query_index * hidden + index] = inkling_residual_mix(
+    for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
+        out[(uint64_t)query_index * hidden + index] = block_residual_mix_value(
             summaries, partial, probabilities, inv_norm, blocks, hidden, index);
     }
 }
 
-// inkling_block_residual in two launches, its rows side by side. The one-block form walks the
+// block_residual in two launches, its rows side by side. The one-block form walks the
 // stack's rows one after another, two block reductions each, which is most of a decode step's
 // residual time; here a block takes one row's statistics, and the mix reads them back. Every
 // number is the one-block form's: the same row body, softmax and mix, in the same orders.
 //
 // Statistics: grid (rows, nq, sequence rows), where rows is the stack plus the partial row.
-// stats is [sequence rows][nq][INKLING_MAX_BLOCKS + 1][2]: each row's RMS inverse and score.
+// stats is [sequence rows][nq][BLOCK_RESIDUAL_MAX_BLOCKS + 1][2]: each row's RMS inverse and score.
 //
 // The query is a weight, so a thread loads its share of it before the previous grid ends; the
 // thread then holds its share of the row too, so the dot pass reads nothing again. The sums are
-// inkling_residual_row's, the same additions in the same order. A row wider than
-// INKLING_RESIDUAL_HELD a thread takes inkling_residual_row itself.
-#define INKLING_RESIDUAL_HELD 32
-extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residual_stats(
+// block_residual_row's, the same additions in the same order. A row wider than
+// BLOCK_RESIDUAL_HELD a thread takes block_residual_row itself.
+#define BLOCK_RESIDUAL_HELD 32
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual_stats(
     const float* __restrict__ summaries,
     const float* __restrict__ partial,
     const float* __restrict__ queries,
@@ -466,7 +466,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residu
     const int row = blockIdx.x;
     const int query_index = blockIdx.y;
     const int sequence_row = blockIdx.z;
-    if (query_index >= nq || blocks < 0 || blocks > INKLING_MAX_BLOCKS || hidden <= 0) {
+    if (query_index >= nq || blocks < 0 || blocks > BLOCK_RESIDUAL_MAX_BLOCKS || hidden <= 0) {
         return;
     }
     const int rows = blocks + (partial != nullptr ? 1 : 0);
@@ -477,37 +477,37 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residu
     if (partial != nullptr) {
         partial += (uint64_t)sequence_row * hidden;
     }
-    __shared__ float scratch[INKLING_BLOCK];
+    __shared__ float scratch[SHORT_CONV_BLOCK];
     const float* source = row < blocks ? summaries + (uint64_t)row * hidden : partial;
     const float* query = queries + (uint64_t)query_index * hidden;
     float inverse;
     float score;
-    if (hidden > INKLING_RESIDUAL_HELD * INKLING_BLOCK) {
+    if (hidden > BLOCK_RESIDUAL_HELD * SHORT_CONV_BLOCK) {
         OPT_PDL_WAIT();
-        inkling_residual_row(source, query, hidden, eps, scratch, &inverse, &score);
+        block_residual_row(source, query, hidden, eps, scratch, &inverse, &score);
     } else {
         // Predicated, not a break: every load of a pass is in flight at once.
-        float held_query[INKLING_RESIDUAL_HELD];
+        float held_query[BLOCK_RESIDUAL_HELD];
 #pragma unroll
-        for (int k = 0; k < INKLING_RESIDUAL_HELD; ++k) {
-            const int index = threadIdx.x + k * INKLING_BLOCK;
+        for (int k = 0; k < BLOCK_RESIDUAL_HELD; ++k) {
+            const int index = threadIdx.x + k * SHORT_CONV_BLOCK;
             held_query[k] = index < hidden ? query[index] : 0.0f;
         }
         OPT_PDL_WAIT();
-        float held[INKLING_RESIDUAL_HELD];
+        float held[BLOCK_RESIDUAL_HELD];
 #pragma unroll
-        for (int k = 0; k < INKLING_RESIDUAL_HELD; ++k) {
-            const int index = threadIdx.x + k * INKLING_BLOCK;
+        for (int k = 0; k < BLOCK_RESIDUAL_HELD; ++k) {
+            const int index = threadIdx.x + k * SHORT_CONV_BLOCK;
             held[k] = index < hidden ? source[index] : 0.0f;
         }
         float squares = 0.0f;
 #pragma unroll
-        for (int k = 0; k < INKLING_RESIDUAL_HELD; ++k) {
-            if (threadIdx.x + k * INKLING_BLOCK < hidden) {
+        for (int k = 0; k < BLOCK_RESIDUAL_HELD; ++k) {
+            if (threadIdx.x + k * SHORT_CONV_BLOCK < hidden) {
                 squares = __fadd_rn(squares, __fmul_rn(held[k], held[k]));
             }
         }
-        const float total = inkling_conv_block_sum(squares, scratch);
+        const float total = short_conv_block_sum(squares, scratch);
         // Every warp has read the first sum before any writes the second into the same scratch:
         // the dot pass no longer waits on loads that kept the two apart.
         __syncthreads();
@@ -515,25 +515,25 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residu
         inverse = __fdiv_rn(1.0f, sqrtf(__fadd_rn(mean, eps)));
         float dot = 0.0f;
 #pragma unroll
-        for (int k = 0; k < INKLING_RESIDUAL_HELD; ++k) {
-            if (threadIdx.x + k * INKLING_BLOCK < hidden) {
+        for (int k = 0; k < BLOCK_RESIDUAL_HELD; ++k) {
+            if (threadIdx.x + k * SHORT_CONV_BLOCK < hidden) {
                 dot = __fadd_rn(dot, __fmul_rn(held_query[k], __fmul_rn(held[k], inverse)));
             }
         }
-        const float reduced = inkling_conv_block_sum(dot, scratch);
+        const float reduced = short_conv_block_sum(dot, scratch);
         score = __fmul_rn(reduced, 1.0f / sqrtf((float)hidden));
     }
     if (threadIdx.x == 0) {
         float* cell =
-            stats + (((uint64_t)sequence_row * nq + query_index) * (INKLING_MAX_BLOCKS + 1) + row) * 2;
+            stats + (((uint64_t)sequence_row * nq + query_index) * (BLOCK_RESIDUAL_MAX_BLOCKS + 1) + row) * 2;
         cell[0] = inverse;
         cell[1] = score;
     }
 }
 
-// Mix: grid (ceil(hidden / INKLING_BLOCK), nq, sequence rows). Each block softmaxes the scores
+// Mix: grid (ceil(hidden / SHORT_CONV_BLOCK), nq, sequence rows). Each block softmaxes the scores
 // itself, so every block holds the same probabilities.
-extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residual_mix(
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual_mix(
     const float* __restrict__ summaries,
     const float* __restrict__ partial,
     const float* __restrict__ stats,
@@ -545,7 +545,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residu
     OPT_PDL_ENTRY();
     const int query_index = blockIdx.y;
     const int sequence_row = blockIdx.z;
-    if (query_index >= nq || blocks < 0 || blocks > INKLING_MAX_BLOCKS || hidden <= 0) {
+    if (query_index >= nq || blocks < 0 || blocks > BLOCK_RESIDUAL_MAX_BLOCKS || hidden <= 0) {
         return;
     }
     summaries += (uint64_t)sequence_row * summary_stride;
@@ -557,24 +557,24 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residu
     if (rows <= 0) {
         return;
     }
-    __shared__ float inv_norm[INKLING_MAX_BLOCKS + 1];
-    __shared__ float scores[INKLING_MAX_BLOCKS + 1];
-    __shared__ float probabilities[INKLING_MAX_BLOCKS + 1];
+    __shared__ float inv_norm[BLOCK_RESIDUAL_MAX_BLOCKS + 1];
+    __shared__ float scores[BLOCK_RESIDUAL_MAX_BLOCKS + 1];
+    __shared__ float probabilities[BLOCK_RESIDUAL_MAX_BLOCKS + 1];
     if ((int)threadIdx.x < rows) {
         const float* cell =
-            stats + (((uint64_t)sequence_row * nq + query_index) * (INKLING_MAX_BLOCKS + 1) +
+            stats + (((uint64_t)sequence_row * nq + query_index) * (BLOCK_RESIDUAL_MAX_BLOCKS + 1) +
                      threadIdx.x) * 2;
         inv_norm[threadIdx.x] = cell[0];
         scores[threadIdx.x] = cell[1];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        inkling_residual_softmax(scores, probabilities, rows);
+        block_residual_softmax(scores, probabilities, rows);
     }
     __syncthreads();
-    for (int index = blockIdx.x * INKLING_BLOCK + threadIdx.x; index < hidden;
-         index += gridDim.x * INKLING_BLOCK) {
-        out[(uint64_t)query_index * hidden + index] = inkling_residual_mix(
+    for (int index = blockIdx.x * SHORT_CONV_BLOCK + threadIdx.x; index < hidden;
+         index += gridDim.x * SHORT_CONV_BLOCK) {
+        out[(uint64_t)query_index * hidden + index] = block_residual_mix_value(
             summaries, partial, probabilities, inv_norm, blocks, hidden, index);
     }
 }
@@ -590,26 +590,26 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_block_residu
 // partial row, and a row pushed since) before it reads its stack once for the mix.
 //
 // Every number is the one-block form's: a row's squares and dots are summed per thread over
-// index = threadIdx.x + k * INKLING_BLOCK in ascending k, a warp's sum by the same xor shuffle and
-// the warps' in warp order as inkling_conv_block_sum, each score scaled as inkling_residual_row
+// index = threadIdx.x + k * SHORT_CONV_BLOCK in ascending k, a warp's sum by the same xor shuffle and
+// the warps' in warp order as short_conv_block_sum, each score scaled as block_residual_row
 // scales it, and the softmax and the mix are the same arithmetic in the same orders.
 //
 //   carry          [sequence rows][carry_stride] f32: the RMS inverse of stack rows
-//                  0..INKLING_MAX_BLOCKS, then INKLING_CHAIN_QUERIES runs of as many scores.
+//                  0..BLOCK_RESIDUAL_MAX_BLOCKS, then BLOCK_RESIDUAL_CHAIN_QUERIES runs of as many scores.
 //                  Rows 0..carried-1 are read as this call's queries' (the caller's promise that
 //                  the previous call scored them); with NEXT > 0, summary rows 0..blocks-1 are
 //                  written against next_queries after the block's own reads.
 //   next_queries   [NEXT][hidden] f32, the next call's learned queries; null with NEXT 0.
 //
-// Grid (sequence rows), INKLING_BLOCK threads. A call's query count NQ and the next call's NEXT are
-// compile-time, one entry a pair (inkling_block_residual_chain_q<NQ>_n<NEXT>), and the stack holds
-// at most INKLING_CHAIN_SUMMARIES summary rows: a thread keeps NEXT dots a summary row across its
+// Grid (sequence rows), SHORT_CONV_BLOCK threads. A call's query count NQ and the next call's NEXT are
+// compile-time, one entry a pair (block_residual_chain_q<NQ>_n<NEXT>), and the stack holds
+// at most BLOCK_RESIDUAL_CHAIN_SUMMARIES summary rows: a thread keeps NEXT dots a summary row across its
 // whole pass, so the bound is what keeps those in registers and several blocks on an SM.
-#define INKLING_CHAIN_QUERIES 3
-#define INKLING_CHAIN_SUMMARIES 8
-#define INKLING_CHAIN_WARPS (INKLING_BLOCK / 32)
+#define BLOCK_RESIDUAL_CHAIN_QUERIES 3
+#define BLOCK_RESIDUAL_CHAIN_SUMMARIES 8
+#define BLOCK_RESIDUAL_CHAIN_WARPS (SHORT_CONV_BLOCK / 32)
 
-__device__ __forceinline__ float inkling_chain_warp_sum(float value) {
+__device__ __forceinline__ float block_residual_chain_warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         value += __shfl_xor_sync(0xffffffffu, value, offset);
@@ -617,18 +617,18 @@ __device__ __forceinline__ float inkling_chain_warp_sum(float value) {
     return value;
 }
 
-// The warps' sums of one value in warp order, as inkling_conv_block_sum adds them.
-__device__ __forceinline__ float inkling_chain_warps_total(const float* slots) {
+// The warps' sums of one value in warp order, as short_conv_block_sum adds them.
+__device__ __forceinline__ float block_residual_chain_warps_total(const float* slots) {
     float total = slots[0];
 #pragma unroll
-    for (int warp = 1; warp < INKLING_CHAIN_WARPS; ++warp) {
+    for (int warp = 1; warp < BLOCK_RESIDUAL_CHAIN_WARPS; ++warp) {
         total += slots[warp];
     }
     return total;
 }
 
 template <int NQ, int NEXT>
-__device__ __forceinline__ void inkling_block_residual_chain_body(
+__device__ __forceinline__ void block_residual_chain_body(
     const float* __restrict__ summaries,
     const float* __restrict__ partial,
     const float* __restrict__ queries,
@@ -641,13 +641,13 @@ __device__ __forceinline__ void inkling_block_residual_chain_body(
     int summary_stride,
     int carried,
     int carry_stride) {
-    static_assert(NQ >= 1 && NQ <= INKLING_CHAIN_QUERIES && NEXT >= 0 &&
-                      NEXT <= INKLING_CHAIN_QUERIES,
+    static_assert(NQ >= 1 && NQ <= BLOCK_RESIDUAL_CHAIN_QUERIES && NEXT >= 0 &&
+                      NEXT <= BLOCK_RESIDUAL_CHAIN_QUERIES,
                   "a call scores one to three queries and the next zero to three");
     const int sequence_row = blockIdx.x;
-    if (blocks < 0 || blocks > INKLING_CHAIN_SUMMARIES || hidden <= 0 || carried < 0 ||
+    if (blocks < 0 || blocks > BLOCK_RESIDUAL_CHAIN_SUMMARIES || hidden <= 0 || carried < 0 ||
         carried > blocks ||
-        carry_stride < (INKLING_MAX_BLOCKS + 1) * (1 + INKLING_CHAIN_QUERIES)) {
+        carry_stride < (BLOCK_RESIDUAL_MAX_BLOCKS + 1) * (1 + BLOCK_RESIDUAL_CHAIN_QUERIES)) {
         return;
     }
     summaries += (uint64_t)sequence_row * summary_stride;
@@ -662,45 +662,45 @@ __device__ __forceinline__ void inkling_block_residual_chain_body(
     }
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int warp = threadIdx.x >> 5;
-    __shared__ float inv_norm[INKLING_CHAIN_SUMMARIES + 1];
-    __shared__ float scores[NQ][INKLING_CHAIN_SUMMARIES + 1];
-    __shared__ float probabilities[NQ][INKLING_CHAIN_SUMMARIES + 1];
-    __shared__ float square_slots[INKLING_CHAIN_WARPS];
-    __shared__ float dot_slots[NQ][INKLING_CHAIN_WARPS];
-    __shared__ float next_slots[(NEXT > 0 ? NEXT : 1) * INKLING_CHAIN_SUMMARIES][INKLING_CHAIN_WARPS];
+    __shared__ float inv_norm[BLOCK_RESIDUAL_CHAIN_SUMMARIES + 1];
+    __shared__ float scores[NQ][BLOCK_RESIDUAL_CHAIN_SUMMARIES + 1];
+    __shared__ float probabilities[NQ][BLOCK_RESIDUAL_CHAIN_SUMMARIES + 1];
+    __shared__ float square_slots[BLOCK_RESIDUAL_CHAIN_WARPS];
+    __shared__ float dot_slots[NQ][BLOCK_RESIDUAL_CHAIN_WARPS];
+    __shared__ float next_slots[(NEXT > 0 ? NEXT : 1) * BLOCK_RESIDUAL_CHAIN_SUMMARIES][BLOCK_RESIDUAL_CHAIN_WARPS];
 
     if ((int)threadIdx.x < carried) {
         inv_norm[threadIdx.x] = carry[threadIdx.x];
 #pragma unroll
         for (int query = 0; query < NQ; ++query) {
             scores[query][threadIdx.x] =
-                carry[(INKLING_MAX_BLOCKS + 1) * (1 + query) + threadIdx.x];
+                carry[(BLOCK_RESIDUAL_MAX_BLOCKS + 1) * (1 + query) + threadIdx.x];
         }
     }
     const float scale = 1.0f / sqrtf((float)hidden);
 
-    // The statistics of the rows not handed over, as inkling_residual_row forms them, every
+    // The statistics of the rows not handed over, as block_residual_row forms them, every
     // query's dot reduced at once.
     for (int row = carried; row < rows; ++row) {
         const float* source = row < blocks ? summaries + (uint64_t)row * hidden : partial;
         float squares = 0.0f;
-        for (int index = threadIdx.x; index < hidden; index += INKLING_BLOCK) {
+        for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
             const float value = source[index];
             squares = __fadd_rn(squares, __fmul_rn(value, value));
         }
-        squares = inkling_chain_warp_sum(squares);
+        squares = block_residual_chain_warp_sum(squares);
         if (lane == 0u) {
             square_slots[warp] = squares;
         }
         __syncthreads();
-        const float mean = __fdiv_rn(inkling_chain_warps_total(square_slots), (float)hidden);
+        const float mean = __fdiv_rn(block_residual_chain_warps_total(square_slots), (float)hidden);
         const float inverse = __fdiv_rn(1.0f, sqrtf(__fadd_rn(mean, eps)));
         float dots[NQ];
 #pragma unroll
         for (int query = 0; query < NQ; ++query) {
             dots[query] = 0.0f;
         }
-        for (int index = threadIdx.x; index < hidden; index += INKLING_BLOCK) {
+        for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
             const float value = source[index];
 #pragma unroll
             for (int query = 0; query < NQ; ++query) {
@@ -711,7 +711,7 @@ __device__ __forceinline__ void inkling_block_residual_chain_body(
         }
 #pragma unroll
         for (int query = 0; query < NQ; ++query) {
-            const float sum = inkling_chain_warp_sum(dots[query]);
+            const float sum = block_residual_chain_warp_sum(dots[query]);
             if (lane == 0u) {
                 dot_slots[query][warp] = sum;
             }
@@ -721,27 +721,27 @@ __device__ __forceinline__ void inkling_block_residual_chain_body(
             inv_norm[row] = inverse;
 #pragma unroll
             for (int query = 0; query < NQ; ++query) {
-                scores[query][row] = __fmul_rn(inkling_chain_warps_total(dot_slots[query]), scale);
+                scores[query][row] = __fmul_rn(block_residual_chain_warps_total(dot_slots[query]), scale);
             }
         }
     }
     __syncthreads();
     if ((int)threadIdx.x < NQ) {
-        inkling_residual_softmax(scores[threadIdx.x], probabilities[threadIdx.x], rows);
+        block_residual_softmax(scores[threadIdx.x], probabilities[threadIdx.x], rows);
     }
     __syncthreads();
 
     // The mix, every query's from one read of each element, and the next call's dots over the
     // summary rows from the same reads.
-    float next_dots[NEXT > 0 ? NEXT : 1][INKLING_CHAIN_SUMMARIES];
+    float next_dots[NEXT > 0 ? NEXT : 1][BLOCK_RESIDUAL_CHAIN_SUMMARIES];
 #pragma unroll
     for (int query = 0; query < NEXT; ++query) {
 #pragma unroll
-        for (int row = 0; row < INKLING_CHAIN_SUMMARIES; ++row) {
+        for (int row = 0; row < BLOCK_RESIDUAL_CHAIN_SUMMARIES; ++row) {
             next_dots[query][row] = 0.0f;
         }
     }
-    for (int index = threadIdx.x; index < hidden; index += INKLING_BLOCK) {
+    for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
         float mixed[NQ];
         float next_query[NEXT > 0 ? NEXT : 1];
 #pragma unroll
@@ -753,7 +753,7 @@ __device__ __forceinline__ void inkling_block_residual_chain_body(
             next_query[query] = next_queries[(uint64_t)query * hidden + index];
         }
 #pragma unroll
-        for (int row = 0; row < INKLING_CHAIN_SUMMARIES; ++row) {
+        for (int row = 0; row < BLOCK_RESIDUAL_CHAIN_SUMMARIES; ++row) {
             if (row < blocks) {
                 const float value =
                     __fmul_rn(summaries[(uint64_t)row * hidden + index], inv_norm[row]);
@@ -786,11 +786,11 @@ __device__ __forceinline__ void inkling_block_residual_chain_body(
 #pragma unroll
         for (int query = 0; query < NEXT; ++query) {
 #pragma unroll
-            for (int row = 0; row < INKLING_CHAIN_SUMMARIES; ++row) {
+            for (int row = 0; row < BLOCK_RESIDUAL_CHAIN_SUMMARIES; ++row) {
                 if (row < blocks) {
-                    const float sum = inkling_chain_warp_sum(next_dots[query][row]);
+                    const float sum = block_residual_chain_warp_sum(next_dots[query][row]);
                     if (lane == 0u) {
-                        next_slots[query * INKLING_CHAIN_SUMMARIES + row][warp] = sum;
+                        next_slots[query * BLOCK_RESIDUAL_CHAIN_SUMMARIES + row][warp] = sum;
                     }
                 }
             }
@@ -800,41 +800,41 @@ __device__ __forceinline__ void inkling_block_residual_chain_body(
         if ((int)threadIdx.x < blocks) {
             carry[threadIdx.x] = inv_norm[threadIdx.x];
         }
-        for (int cell = threadIdx.x; cell < NEXT * blocks; cell += INKLING_BLOCK) {
+        for (int cell = threadIdx.x; cell < NEXT * blocks; cell += SHORT_CONV_BLOCK) {
             const int query = cell / blocks;
             const int row = cell - query * blocks;
-            carry[(INKLING_MAX_BLOCKS + 1) * (1 + query) + row] = __fmul_rn(
-                inkling_chain_warps_total(next_slots[query * INKLING_CHAIN_SUMMARIES + row]),
+            carry[(BLOCK_RESIDUAL_MAX_BLOCKS + 1) * (1 + query) + row] = __fmul_rn(
+                block_residual_chain_warps_total(next_slots[query * BLOCK_RESIDUAL_CHAIN_SUMMARIES + row]),
                 scale);
         }
     }
 }
 
-#define INKLING_CHAIN_ENTRY(NQ, NEXT)                                                             \
-    extern "C" __global__ void __launch_bounds__(INKLING_BLOCK)                                   \
-        inkling_block_residual_chain_q##NQ##_n##NEXT(                                             \
+#define BLOCK_RESIDUAL_CHAIN_ENTRY(NQ, NEXT)                                                      \
+    extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK)                                \
+        block_residual_chain_q##NQ##_n##NEXT(                                                     \
             const float* __restrict__ summaries, const float* __restrict__ partial,               \
             const float* __restrict__ queries, float* __restrict__ out,                           \
             float* __restrict__ carry, const float* __restrict__ next_queries, int blocks,        \
             int hidden, float eps, int summary_stride, int carried, int carry_stride) {           \
         OPT_PDL_ENTRY();                                                                          \
-        inkling_block_residual_chain_body<NQ, NEXT>(summaries, partial, queries, out, carry,      \
-                                                    next_queries, blocks, hidden, eps,            \
-                                                    summary_stride, carried, carry_stride);       \
+        block_residual_chain_body<NQ, NEXT>(summaries, partial, queries, out, carry,              \
+                                            next_queries, blocks, hidden, eps,                    \
+                                            summary_stride, carried, carry_stride);               \
     }
 
 // The pairs Inkling-2-Small's walk makes: a sliding layer's attention (one query) and a full
 // layer's (three), each layer's MLP (one), the output (one), and the next call's of each.
-INKLING_CHAIN_ENTRY(1, 0)
-INKLING_CHAIN_ENTRY(1, 1)
-INKLING_CHAIN_ENTRY(1, 3)
-INKLING_CHAIN_ENTRY(3, 0)
-INKLING_CHAIN_ENTRY(3, 1)
-INKLING_CHAIN_ENTRY(3, 3)
+BLOCK_RESIDUAL_CHAIN_ENTRY(1, 0)
+BLOCK_RESIDUAL_CHAIN_ENTRY(1, 1)
+BLOCK_RESIDUAL_CHAIN_ENTRY(1, 3)
+BLOCK_RESIDUAL_CHAIN_ENTRY(3, 0)
+BLOCK_RESIDUAL_CHAIN_ENTRY(3, 1)
+BLOCK_RESIDUAL_CHAIN_ENTRY(3, 3)
 
-// One history's conversion between the two layouts (inkling_conv_history_copy), this thread's
+// One history's conversion between the two layouts (short_conv_history_copy), this thread's
 // elements first, first + step, ... of its channels * history.
-__device__ __forceinline__ void inkling_conv_history_move(const float* __restrict__ source,
+__device__ __forceinline__ void short_conv_history_move(const float* __restrict__ source,
                                                           float* __restrict__ destination,
                                                           int channels, int history, int to_pad,
                                                           int first, int step) {
@@ -857,27 +857,27 @@ __device__ __forceinline__ void inkling_conv_history_move(const float* __restric
 // channel independently; a chunk reads its history as rows, because its first rows need the
 // samples the previous launch ended on. Both numbers are the same history, and this is the
 // conversion between them: no arithmetic, so nothing can round.
-extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_conv_history_copy(
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) short_conv_history_copy(
     const float* __restrict__ source,
     float* __restrict__ destination,
     int channels,
     int kernel,
     int to_pad) {
     OPT_PDL_ENTRY();
-    if (kernel < 1 || kernel > INKLING_MAX_KERNEL || channels <= 0) {
+    if (kernel < 1 || kernel > SHORT_CONV_MAX_KERNEL || channels <= 0) {
         return;
     }
-    inkling_conv_history_move(source, destination, channels, kernel - 1, to_pad,
-                              blockIdx.x * INKLING_BLOCK + threadIdx.x, gridDim.x * INKLING_BLOCK);
+    short_conv_history_move(source, destination, channels, kernel - 1, to_pad,
+                              blockIdx.x * SHORT_CONV_BLOCK + threadIdx.x, gridDim.x * SHORT_CONV_BLOCK);
 }
 
-extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_conv_history_restore(
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) short_conv_history_restore(
     const unsigned long long* __restrict__ table,
     int entries,
     int kernel,
     int row) {
     OPT_PDL_ENTRY();
-    if (kernel < 1 || kernel > INKLING_MAX_KERNEL || (int)blockIdx.y >= entries || row < 0) {
+    if (kernel < 1 || kernel > SHORT_CONV_MAX_KERNEL || (int)blockIdx.y >= entries || row < 0) {
         return;
     }
     const unsigned long long* entry = table + 3ull * blockIdx.y;
@@ -885,7 +885,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_BLOCK) inkling_conv_history
     if (channels <= 0) {
         return;
     }
-    inkling_conv_history_move(reinterpret_cast<const float*>(entry[0]) + (uint64_t)row * channels,
+    short_conv_history_move(reinterpret_cast<const float*>(entry[0]) + (uint64_t)row * channels,
                               reinterpret_cast<float*>(entry[1]), channels, kernel - 1, 0,
-                              blockIdx.x * INKLING_BLOCK + threadIdx.x, gridDim.x * INKLING_BLOCK);
+                              blockIdx.x * SHORT_CONV_BLOCK + threadIdx.x, gridDim.x * SHORT_CONV_BLOCK);
 }

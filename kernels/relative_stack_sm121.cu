@@ -12,28 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// kernels/inkling_sm121.cu
+// kernels/relative_stack_sm121.cu
 //
-// The Image::Inkling cubin: Inkling-2-Small's relative attention, short convolution and
+// The Image::RelativeStack cubin: Inkling-2-Small's relative attention, short convolution and
 // block-attention residual, and its softcapped epilogues in one translation unit. The three
 // bodies stay in their own sources (they are also probed on their own), so this file is only
 // the image's composition. Every symbol is loaded by name; a missing one is a load error.
 //
 // The shared token, GEMV, RMSNorm and routed-MoE plan kernels stay in their own images and are
 // reused unchanged; the expert's own weight format and the sigmoid router are this pack's and
-// live in inkling_moe_sm121.cu. The direct-RDMA exchange's stage and collect kernels are the
+// live in scaled_experts_sm121.cu. The direct-RDMA exchange's stage and collect kernels are the
 // DeepSeek arm's own (kernels/opt_exchange_sm121.cuh, which opt_misc_sm121.cu also includes), so
 // the Inkling collectives ring the same doorbell with the same code. The vision tower's stages
 // are the shared tower source's (opt_vision_sm121.cu, below), which rank 0 runs on an image
 // before its prompt. The DSpark drafter's
-// own stages (inkling_draft_sm121.cu) run beside DFlash 2's block attention, which stays in its
+// own stages (draft_round_sm121.cu) run beside DFlash 2's block attention, which stays in its
 // image.
 
-#include "inkling_attn_sm121.cu"
-#include "inkling_conv_sm121.cu"
-#include "inkling_draft_sm121.cu"
-#include "inkling_epilogue_sm121.cu"
-#include "inkling_moe_sm121.cu"
+#include "relative_attention_sm121.cu"
+#include "short_conv_sm121.cu"
+#include "draft_round_sm121.cu"
+#include "softcap_epilogue_sm121.cu"
+#include "scaled_experts_sm121.cu"
 // The vision tower's bodies are the shared tower source's (kernels/opt_vision_sm121.cu): the
 // 1024-wide, 16-head GEMM and attention DeepSeek's tower runs, and the four stages Inkling-2's ViT
 // adds (the padded 20-pixel patch cut, the LayerNorm with a bias, the interleaved axial rope and

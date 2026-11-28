@@ -532,7 +532,7 @@ fn parse_quant(
                 match compute.as_str() {
                     "nvfp4" => Some(WeightFormat::NvFp4 {
                         group_size: nvfp4_group,
-                        wide: sparkflash_model::format::NvFp4Wide::Inkling,
+                        wide: sparkflash_model::format::NvFp4Wide::Outer,
                     }),
                     "mxfp8" => Some(WeightFormat::MxFp8Row { block: mxfp8_block }),
                     _ => None,

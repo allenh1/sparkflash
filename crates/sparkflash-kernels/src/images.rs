@@ -61,8 +61,10 @@ pub enum Image {
     AxialVision,
     /// The routed-expert plan every arm shares.
     MoePlan,
-    /// The Inkling-2 relative attention, short convolution and softcapped epilogues.
-    Inkling,
+    /// The relative-attention stack (first served by Inkling-2): relative attention, short
+    /// convolution, block-attention residual, softcapped epilogues, per-expert-scaled routed
+    /// experts and the block drafter's own stages.
+    RelativeStack,
     /// The Dory1.0-4B nGPT token kernels.
     Dory,
     /// The DeepSeek kernels loaded from the shared PTX set.
@@ -127,9 +129,9 @@ const MOE_PLAN: &[u8] = include_bytes!(env!("SPARKFLASH_MOE_PLAN_CUBIN"));
 const MOE_PLAN: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
-const INKLING: &[u8] = include_bytes!(env!("SPARKFLASH_INKLING_CUBIN"));
+const RELATIVE_STACK: &[u8] = include_bytes!(env!("SPARKFLASH_RELATIVE_STACK_CUBIN"));
 #[cfg(not(sparkflash_model_cubin))]
-const INKLING: &[u8] = &[];
+const RELATIVE_STACK: &[u8] = &[];
 
 #[cfg(sparkflash_model_cubin)]
 const DORY: &[u8] = include_bytes!(env!("SPARKFLASH_DORY_CUBIN"));
@@ -202,11 +204,10 @@ pub fn moe_plan_cubin() -> &'static [u8] {
     MOE_PLAN
 }
 
-/// The Inkling-2 relative-attention, short-convolution and epilogue image, empty on a CPU-only
-/// build.
+/// The relative-attention, short-convolution and epilogue image, empty on a CPU-only build.
 #[must_use]
-pub fn inkling_cubin() -> &'static [u8] {
-    INKLING
+pub fn relative_stack_cubin() -> &'static [u8] {
+    RELATIVE_STACK
 }
 
 /// The Dory1.0-4B token image, empty on a CPU-only build.
@@ -433,68 +434,73 @@ impl Image {
                 "token_swiglu_limited",
             ],
             Self::MoePlan => &["moe_plan"],
-            Self::Inkling => &[
-                "inkling_attn_decode",
-                "inkling_attn_key_scales",
-                "inkling_attn_merge",
-                "inkling_attn_mix",
-                "inkling_attn_mma",
-                "inkling_attn_part",
-                "inkling_attn_prefill",
-                "inkling_attn_prepare",
-                "inkling_attn_scored_part",
-                "inkling_attn_scores",
-                "inkling_attn_window",
-                "inkling_band_shares",
-                "inkling_block_residual",
-                "inkling_block_residual_chain_q1_n0",
-                "inkling_block_residual_chain_q1_n1",
-                "inkling_block_residual_chain_q1_n3",
-                "inkling_block_residual_chain_q3_n0",
-                "inkling_block_residual_chain_q3_n1",
-                "inkling_block_residual_chain_q3_n3",
-                "inkling_block_residual_mix",
-                "inkling_block_residual_stats",
-                "inkling_conv_history_copy",
-                "inkling_conv_history_restore",
-                "inkling_expert_mix",
-                "inkling_join_pieces",
-                "inkling_kv_store",
-                "inkling_logit_softcap",
-                "inkling_nvfp4_quantize_4_6",
-                "inkling_residual_add",
-                "inkling_short_conv",
-                "inkling_short_conv_decode",
-                "inkling_short_conv_dynamic",
-                "inkling_short_conv_dynamic_decode",
-                "inkling_mxfp8_expert_band",
-                "inkling_mxfp8_expert_items",
-                "inkling_mxfp8_expert_matvec",
-                "inkling_mxfp8_expert_pairs",
-                "inkling_nvfp4_expert_band",
-                "inkling_nvfp4_expert_items",
-                "inkling_nvfp4_expert_matvec",
-                "inkling_nvfp4_expert_pairs",
-                "inkling_router_topk",
-                "inkling_softcapped_swiglu",
-                "inkling_sum_slots",
-                "inkling_summary_push",
-                "inkling_widen_f32",
-                // kernels/inkling_draft_sm121.cu: the DSpark drafter's own stages.
-                "inkling_draft_add_round",
-                "inkling_draft_capture",
-                "inkling_draft_context",
-                "inkling_draft_markov_gates",
-                "inkling_draft_markov_input",
-                "inkling_draft_markov_last",
-                "inkling_draft_markov_local",
-                "inkling_draft_markov_logits",
-                "inkling_draft_masks",
-                "inkling_draft_mix_norm",
-                "inkling_draft_norm",
-                "inkling_draft_rope",
-                "inkling_draft_round",
-                "inkling_draft_swiglu",
+            Self::RelativeStack => &[
+                // kernels/relative_attention_sm121.cu: the relative attention.
+                "relative_attn_decode",
+                "relative_attn_key_scales",
+                "relative_attn_merge",
+                "relative_attn_mix",
+                "relative_attn_mma",
+                "relative_attn_part",
+                "relative_attn_prefill",
+                "relative_attn_prepare",
+                "relative_attn_scored_part",
+                "relative_attn_scores",
+                "relative_attn_window",
+                // kernels/short_conv_sm121.cu: the short convolutions and the block-attention
+                // residual.
+                "block_residual",
+                "block_residual_chain_q1_n0",
+                "block_residual_chain_q1_n1",
+                "block_residual_chain_q1_n3",
+                "block_residual_chain_q3_n0",
+                "block_residual_chain_q3_n1",
+                "block_residual_chain_q3_n3",
+                "block_residual_mix",
+                "block_residual_stats",
+                "short_conv",
+                "short_conv_decode",
+                "short_conv_dynamic",
+                "short_conv_dynamic_decode",
+                "short_conv_history_copy",
+                "short_conv_history_restore",
+                // kernels/softcap_epilogue_sm121.cu: the softcapped epilogues and the seam kernels.
+                "epilogue_expert_mix",
+                "epilogue_join_pieces",
+                "epilogue_kv_store",
+                "epilogue_logit_softcap",
+                "epilogue_nvfp4_quantize_4_6",
+                "epilogue_residual_add",
+                "epilogue_softcapped_swiglu",
+                "epilogue_summary_push",
+                "epilogue_widen_f32",
+                // kernels/scaled_experts_sm121.cu: the routed experts' own formats and the sigmoid
+                // router.
+                "expert_band_shares",
+                "expert_mxfp8_band",
+                "expert_mxfp8_items",
+                "expert_mxfp8_matvec",
+                "expert_mxfp8_pairs",
+                "expert_nvfp4_band",
+                "expert_nvfp4_items",
+                "expert_nvfp4_matvec",
+                "expert_nvfp4_pairs",
+                "expert_router_topk",
+                // kernels/draft_round_sm121.cu: the DSpark drafter's own stages.
+                "draft_add_round",
+                "draft_capture",
+                "draft_context",
+                "draft_markov_gates",
+                "draft_markov_input",
+                "draft_markov_last",
+                "draft_markov_local",
+                "draft_markov_logits",
+                "draft_masks",
+                "draft_mix_norm",
+                "draft_norm",
+                "draft_rope",
+                "draft_round",
+                "draft_swiglu",
                 // kernels/opt_exchange_sm121.cuh: the direct-RDMA exchange's device side.
                 "opt_exchange_collect",
                 "opt_exchange_stage_bf16",
@@ -771,12 +777,12 @@ impl Image {
                 "routed_format_down_fp8_bf16_sm121",
                 "routed_format_down_fp8_sm121",
                 "routed_format_down_mxfp8_row_sm121",
-                "routed_format_down_nvfp4_inkling_sm121",
+                "routed_format_down_nvfp4_outer_sm121",
                 "routed_format_down_nvfp4_folded_sm121",
                 "routed_format_gate_up_fp8_bf16_sm121",
                 "routed_format_gate_up_fp8_sm121",
                 "routed_format_gate_up_mxfp8_row_sm121",
-                "routed_format_gate_up_nvfp4_inkling_sm121",
+                "routed_format_gate_up_nvfp4_outer_sm121",
                 "routed_format_gate_up_nvfp4_folded_sm121",
                 "routed_format_widen_sm121",
             ],
@@ -800,7 +806,7 @@ impl Image {
             Self::BlockRoutedExperts => block_routed_experts_cubin(),
             Self::Decode => decode_cubin(),
             Self::MoePlan => moe_plan_cubin(),
-            Self::Inkling => inkling_cubin(),
+            Self::RelativeStack => relative_stack_cubin(),
             Self::Dory => dory_cubin(),
             // DeepSeek loads its kernels through the shared driver from the PTX set; the GLM
             // and axial vision towers' images are built beside it by scripts/build-cubins.sh and
@@ -833,7 +839,7 @@ impl Image {
             Self::TemporalVision => "temporal_vision_sm121",
             Self::AxialVision => "axial_vision_sm121",
             Self::MoePlan => "moe_plan_sm121",
-            Self::Inkling => "inkling_sm121",
+            Self::RelativeStack => "relative_stack_sm121",
             Self::Dory => "dory_sm121",
             Self::Deepseek => "deepseek_ptx",
             Self::Rocenante => "rocenante_oneshot_sm121",
@@ -860,7 +866,7 @@ mod tests {
             Image::Decode,
             Image::Deepseek,
             Image::Dory,
-            Image::Inkling,
+            Image::RelativeStack,
             Image::Rocenante,
             Image::TemporalVision,
             Image::AxialVision,

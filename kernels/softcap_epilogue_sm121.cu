@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// kernels/inkling_epilogue_sm121.cu
+// kernels/softcap_epilogue_sm121.cu
 //
 // The two Inkling-2-Small epilogues the shared stack does not have, and the NVFP4
 // four-over-six activation quantiser that sits beside the shared MX quantisers.
@@ -41,17 +41,17 @@
 //
 // ABI:
 //
-//   inkling_softcapped_swiglu(gate_up, out, width, gate_cap, up_cap)
+//   epilogue_softcapped_swiglu(gate_up, out, width, gate_cap, up_cap)
 //     gate_up  [rows][2 * width] f32 in the checkpoint's w13 order: gate and up interleaved,
 //              element 2c the gate of column c and 2c + 1 its up
 //     out      [rows][width] f32
 //
-//   inkling_logit_softcap(logits, out, rows, padded_vocab, unpadded_vocab, cap)
-//     grid     (any number of column blocks, rows), block INKLING_EPI_BLOCK
+//   epilogue_logit_softcap(logits, out, rows, padded_vocab, unpadded_vocab, cap)
+//     grid     (any number of column blocks, rows), block EPILOGUE_BLOCK
 //     logits   [rows][padded_vocab] f32
 //     out      [rows][unpadded_vocab] BF16
 //
-//   inkling_nvfp4_quantize_4_6(x, packed, scales, rows, columns)
+//   epilogue_nvfp4_quantize_4_6(x, packed, scales, rows, columns)
 //     x        [rows][columns] f32, columns a multiple of 16
 //     packed   [rows][columns / 2] uint8, two E2M1 codes a byte, low nibble first
 //     scales   [rows][columns / 16] uint8, E4M3 block scales
@@ -60,25 +60,25 @@
 // round-to-nearest-wide conversion and an addition, so their parity is a bit comparison rather
 // than a tolerance.
 //
-//   inkling_kv_store(key, value, key_cache, value_cache, rows, position, width)
+//   epilogue_kv_store(key, value, key_cache, value_cache, rows, position, width)
 //     key, value        [rows][width] f32, the projected rows
 //     key_cache, value_cache  [positions][width] BF16, written at position + row
 //     The attention body reads BF16 cache rows because that is what the released model stores;
 //     the projection that feeds it is f32, so the narrowing is its own launch and not a silent
 //     argument to the attention kernel.
 //
-//   inkling_residual_add(residual, delta, out, rows, width)
+//   epilogue_residual_add(residual, delta, out, rows, width)
 //     residual, delta, out  [rows][width] f32; out may alias either input
 //     The two residual topologies the block-attention stream needs: the additive residual and,
 //     at a block boundary, the same expression with the summary stack as the first term.
 //
-//   inkling_widen_f32(src, dst, count)
+//   epilogue_widen_f32(src, dst, count)
 //     src  BF16, dst f32; the widening is a bit insertion, so it rounds nothing
 //     The attention body writes BF16 (the released cache and output precision) and the output
 //     projection that follows reads f32, so this is the one conversion between them. It is the
-//     inverse of what inkling_kv_store does on the key/value path.
+//     inverse of what epilogue_kv_store does on the key/value path.
 //
-//   inkling_expert_mix(out, partials, scales, rows, slots, width, indices, owner_experts, owners)
+//   epilogue_expert_mix(out, partials, scales, rows, slots, width, indices, owner_experts, owners)
 //     partials  [rows][slots][width] f32, one selected expert's projection a slot
 //     scales    [rows][slots] f32, the expert's share of the mix
 //     out       [rows][width] f32
@@ -92,7 +92,7 @@
 //     owner_experts names it - is that sum, and they are folded in ascending rank order from 0.0:
 //     an expert-parallel rank's local mix and its exchange's sum, term for term.
 //
-//   inkling_join_pieces(dst, src, rows, piece, world)
+//   epilogue_join_pieces(dst, src, rows, piece, world)
 //     src  [world][rows][piece] 16-byte words, dst [rows][world * piece]
 //     The ranks' gathered runs of a row side by side, so a row each rank computed a run of
 //     reads as one row. A copy: it rounds nothing.
@@ -105,13 +105,13 @@
 #include "opt_pdl_sm121.cuh"
 
 #include "m4_common_sm121.cuh"
-// inkling_tanh, inkling_sigmoid and the softcapped SwiGLU expression, shared with the grouped
+// softcap_tanh, softcap_sigmoid and the softcapped SwiGLU expression, shared with the grouped
 // MMA's gate_up epilogue (bulk_moe_gate_up_capped).
-#include "inkling_softcap_sm121.cuh"
+#include "softcap_swiglu_sm121.cuh"
 
-#define INKLING_EPI_BLOCK 256
+#define EPILOGUE_BLOCK 256
 
-extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_softcapped_swiglu(
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_softcapped_swiglu(
     const float* __restrict__ gate_up,
     float* __restrict__ out,
     int width,
@@ -119,19 +119,19 @@ extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_softcapp
     float up_cap) {
     OPT_PDL_ENTRY();
     const int row = blockIdx.y;
-    const int column = blockIdx.x * INKLING_EPI_BLOCK + threadIdx.x;
+    const int column = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x;
     if (column >= width) {
         return;
     }
     const float* source = gate_up + (uint64_t)row * 2 * width;
     out[(uint64_t)row * width + column] =
-        inkling_softcapped_swiglu_value(source[2 * column], source[2 * column + 1], gate_cap, up_cap);
+        softcapped_swiglu_value(source[2 * column], source[2 * column + 1], gate_cap, up_cap);
 }
 
 // The final softcap and the unpadded slice in one pass: grid (column blocks, rows), a block
 // striding over its row's entries gridDim.x blocks apart. Each entry is its own value, so the
 // grid changes only which thread writes it.
-extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_logit_softcap(
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_logit_softcap(
     const float* __restrict__ logits,
     __nv_bfloat16* __restrict__ out,
     int rows,
@@ -145,15 +145,15 @@ extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_logit_so
     }
     const float* source = logits + (uint64_t)row * padded_vocab;
     __nv_bfloat16* target = out + (uint64_t)row * unpadded_vocab;
-    for (int entry = blockIdx.x * INKLING_EPI_BLOCK + threadIdx.x; entry < unpadded_vocab;
-         entry += gridDim.x * INKLING_EPI_BLOCK) {
+    for (int entry = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; entry < unpadded_vocab;
+         entry += gridDim.x * EPILOGUE_BLOCK) {
         const float value = source[entry];
-        target[entry] = __float2bfloat16_rn(cap > 0.0f ? cap * inkling_tanh(value / cap) : value);
+        target[entry] = __float2bfloat16_rn(cap > 0.0f ? cap * softcap_tanh(value / cap) : value);
     }
 }
 
 // The mean absolute error of one E2M1 round trip at a candidate scale.
-__device__ __forceinline__ float inkling_four_over_six_error(float value, float scale,
+__device__ __forceinline__ float epilogue_four_over_six_error(float value, float scale,
                                                              unsigned int lane) {
     if (lane >= 16u) {
         return 0.0f;
@@ -163,7 +163,7 @@ __device__ __forceinline__ float inkling_four_over_six_error(float value, float 
 }
 
 // The f32 projections become the BF16 cache rows the attention body reads.
-extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_kv_store(
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_kv_store(
     const float* __restrict__ key,
     const float* __restrict__ value,
     __nv_bfloat16* __restrict__ key_cache,
@@ -182,15 +182,15 @@ extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_kv_store
     const int slot = cache_rows > 0 ? (position + row) % cache_rows : position + row;
     const uint64_t destination = (uint64_t)slot * width;
     const uint64_t source = (uint64_t)row * width;
-    for (int column = blockIdx.x * INKLING_EPI_BLOCK + threadIdx.x; column < width;
-         column += gridDim.x * INKLING_EPI_BLOCK) {
+    for (int column = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; column < width;
+         column += gridDim.x * EPILOGUE_BLOCK) {
         key_cache[destination + column] = __float2bfloat16_rn(key[source + column]);
         value_cache[destination + column] = __float2bfloat16_rn(value[source + column]);
     }
 }
 
 // out = residual + delta, elementwise. out may alias residual (the stream is updated in place).
-extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_residual_add(
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_residual_add(
     const float* __restrict__ residual,
     const float* __restrict__ delta,
     float* __restrict__ out,
@@ -202,8 +202,8 @@ extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_residual
         return;
     }
     const uint64_t offset = (uint64_t)row * width;
-    for (int column = blockIdx.x * INKLING_EPI_BLOCK + threadIdx.x; column < width;
-         column += gridDim.x * INKLING_EPI_BLOCK) {
+    for (int column = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; column < width;
+         column += gridDim.x * EPILOGUE_BLOCK) {
         out[offset + column] =
             __fadd_rn(residual[offset + column], delta[offset + column]);
     }
@@ -211,7 +211,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_residual
 
 // Append every row's stream to that row's block-summary stack: a chunk's rows each own a stack,
 // and the boundary layer's pre-attention stream is the new entry of it.
-extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_summary_push(
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_summary_push(
     const float* __restrict__ x,
     float* __restrict__ summaries,
     int hidden,
@@ -224,26 +224,26 @@ extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_summary_
     }
     float* target = summaries + (uint64_t)row * block_stride + (uint64_t)blocks * hidden;
     const float* source = x + (uint64_t)row * hidden;
-    for (int index = blockIdx.x * INKLING_EPI_BLOCK + threadIdx.x; index < hidden;
-         index += gridDim.x * INKLING_EPI_BLOCK) {
+    for (int index = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; index < hidden;
+         index += gridDim.x * EPILOGUE_BLOCK) {
         target[index] = source[index];
     }
 }
 
 // BF16 -> f32: exact, a bit insertion.
-extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_widen_f32(
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_widen_f32(
     const __nv_bfloat16* __restrict__ src,
     float* __restrict__ dst,
     int count) {
     OPT_PDL_ENTRY();
-    for (int index = blockIdx.x * INKLING_EPI_BLOCK + threadIdx.x; index < count;
-         index += gridDim.x * INKLING_EPI_BLOCK) {
+    for (int index = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; index < count;
+         index += gridDim.x * EPILOGUE_BLOCK) {
         dst[index] = __bfloat162float(src[index]);
     }
 }
 
 // The routed experts' mix: out = sum over the selected slots of scales[slot] * partials[slot].
-extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_expert_mix(
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix(
     float* __restrict__ out,
     const float* __restrict__ partials,
     const float* __restrict__ scales,
@@ -263,8 +263,8 @@ extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_expert_m
     const int* picks = indices != nullptr ? indices + (uint64_t)row * slots : nullptr;
     const bool grouped = owners > 0 && owner_experts > 0 && picks != nullptr;
     float* target = out + (uint64_t)row * width;
-    for (int column = blockIdx.x * INKLING_EPI_BLOCK + threadIdx.x; column < width;
-         column += gridDim.x * INKLING_EPI_BLOCK) {
+    for (int column = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; column < width;
+         column += gridDim.x * EPILOGUE_BLOCK) {
         float total = 0.0f;
         for (int owner = 0; owner < (grouped ? owners : 1); ++owner) {
             float value = 0.0f;
@@ -285,7 +285,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_expert_m
     }
 }
 
-extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_join_pieces(
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_pieces(
     uint4* __restrict__ dst,
     const uint4* __restrict__ src,
     long long rows,
@@ -303,7 +303,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_EPI_BLOCK) inkling_join_pie
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) inkling_nvfp4_quantize_4_6(
+extern "C" __global__ void __launch_bounds__(128) epilogue_nvfp4_quantize_4_6(
     const float* __restrict__ x,
     uint8_t* __restrict__ packed,
     uint8_t* __restrict__ scales,
@@ -333,8 +333,8 @@ extern "C" __global__ void __launch_bounds__(128) inkling_nvfp4_quantize_4_6(
         const uint8_t code6 = spark_fp8_e4m3_encode(base / 6.0f);
         const float scale4 = spark_fp8_e4m3_decode(code4);
         const float scale6 = spark_fp8_e4m3_decode(code6);
-        float error4 = inkling_four_over_six_error(value, scale4, lane);
-        float error6 = inkling_four_over_six_error(value, scale6, lane);
+        float error4 = epilogue_four_over_six_error(value, scale4, lane);
+        float error6 = epilogue_four_over_six_error(value, scale6, lane);
 #pragma unroll
         for (int offset = 8; offset > 0; offset >>= 1) {
             error4 += __shfl_xor_sync(0xffffffffu, error4, offset);

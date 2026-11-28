@@ -181,7 +181,7 @@ __device__ __forceinline__ __half2 __hmul2(__half2 a, __half2 b) {
 
 // CUDA's launch-bounds annotation is an attribute on the kernel; the syntax probe does not need it.
 #define __launch_bounds__(...)
-// Nor the thread-block-cluster shape (inkling_attn_window).
+// Nor the thread-block-cluster shape (relative_attn_window).
 #define __cluster_dims__(...)
 
 // vector_functions.h: make_uint4 is a device function, not a type, so the probe needs it declared
@@ -556,7 +556,7 @@ __device__ __forceinline__ float sinf(float value) {
     return 0.0f;
 }
 
-// The drafter's accurate rotary and its tanh gates (kernels/inkling_draft_sm121.cu); like the
+// The drafter's accurate rotary and its tanh gates (kernels/draft_round_sm121.cu); like the
 // rest of this stub they only let the probe type-check, and nvcc uses its own definitions.
 __device__ __forceinline__ void sincosf(float value, float *sine, float *cosine) {
     (void)value;

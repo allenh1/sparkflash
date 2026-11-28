@@ -768,8 +768,8 @@ pub enum WeightFormat {
     NvFp4 {
         /// Elements a scale covers.
         group_size: usize,
-        /// Which tensor-wide convention the release stores: Qwen's two globals or Inkling's
-        /// per-expert amax and outer denominator.
+        /// Which tensor-wide convention the release stores: the folded weight and activation
+        /// globals, or the outer convention's per-expert amax and outer denominator.
         wide: crate::format::NvFp4Wide,
     },
     /// E4M3 codes with one power-of-two `ue8m0` scale a block.
@@ -823,8 +823,8 @@ impl WeightFormat {
         if name.contains("nvfp4") {
             return Self::NvFp4 {
                 group_size: block.unwrap_or(16),
-                wide: if name.contains("inkling") {
-                    crate::format::NvFp4Wide::Inkling
+                wide: if name.contains("outer") {
+                    crate::format::NvFp4Wide::Outer
                 } else {
                     crate::format::NvFp4Wide::Folded
                 },
@@ -1594,7 +1594,7 @@ impl Architecture {
             // The group states its tensor-wide convention: an `amax_denominator` scale format is
             // the per-expert amax over an outer denominator, any other the folded globals.
             let wide = match optional_string(group, "weight_scale_format").as_deref() {
-                Some("amax_denominator") => crate::format::NvFp4Wide::Inkling,
+                Some("amax_denominator") => crate::format::NvFp4Wide::Outer,
                 _ => crate::format::NvFp4Wide::Folded,
             };
             let format = match (compute.as_str(), output.as_str()) {
@@ -1968,7 +1968,7 @@ impl Architecture {
                     parts.insert(Part::GqaAttention);
                 }
                 AttentionKind::Inkling { .. } => {
-                    // One attention part: the arm launches inkling_attn_* for the GQA arithmetic
+                    // One attention part: the arm launches relative_attn_* for the GQA arithmetic
                     // and its relative bias together.
                     parts.insert(Part::RelativeAttention);
                     parts.insert(Part::ShortConv);
@@ -3361,6 +3361,22 @@ fn quantization(root: &Value) -> Result<Quantization, ConfigError> {
         .map(DeclaredFormat::named)
         .or_else(|| modelopt_mtp_expert(config));
     let scale = optional_string(config, "scale_fmt").or(optional_string(config, "fmt"));
+    // A retired convention spelling is refused by name: from_name would read any `nvfp4` name
+    // as the folded convention.
+    let declared_names = [
+        method.as_deref(),
+        expert_text.as_deref(),
+        expert.as_ref().map(|declared| declared.name.as_str()),
+        mtp_expert.as_ref().map(|declared| declared.name.as_str()),
+    ];
+    for declared in declared_names.into_iter().flatten() {
+        if let Some((retired, current)) = crate::format::retired_format_name(declared) {
+            return Err(invalid(format!(
+                "quantization_config declares {declared:?}: the format name {retired:?} is \
+                 retired, the convention is now spelled {current:?}"
+            )));
+        }
+    }
     let dense_format = WeightFormat::from_name(method.as_deref(), block, scale.as_deref());
     // A release that names no separate expert format stores the experts in the dense format.
     // GLM-5.3-Flash is one: its single `fp8` / `e4m3` declaration governs the dense and the
@@ -5126,7 +5142,7 @@ mod tests {
         let architecture = Architecture::from_json(text).expect("the released Inkling config");
         let nvfp4 = WeightFormat::NvFp4 {
             group_size: 16,
-            wide: crate::format::NvFp4Wide::Inkling,
+            wide: crate::format::NvFp4Wide::Outer,
         };
         let mxfp8 = WeightFormat::MxFp8Row { block: 32 };
         assert_eq!(architecture.quantization.expert_format, nvfp4);
@@ -5136,7 +5152,7 @@ mod tests {
             .iter()
             .map(crate::format::BlockPartFormat::name)
             .collect();
-        assert_eq!(ranges, ["NVFP4-INKLING@0..=39", "MXFP8-ROW@40..=47"]);
+        assert_eq!(ranges, ["NVFP4-OUTER@0..=39", "MXFP8-ROW@40..=47"]);
         let stated = architecture
             .inkling
             .as_ref()
@@ -5191,13 +5207,13 @@ mod tests {
         let source = include_str!("../../../models/layouts/inkling2.toml");
         let root: Value = serde_json::from_str(text).expect("JSON");
         for (statement, why) in [
-            ("nvfp4-inkling@0..=39", "no format for layer 40"),
-            ("nvfp4-inkling@0..=39, mxfp8-row@39..=47", "overlaps"),
-            ("nvfp4-inkling@0..=39, mxfp8-row@40..=48", "outside"),
-            ("nvfp4-inkling@0..=39, fp8-wide@40..=47", "not a format"),
+            ("nvfp4-outer@0..=39", "no format for layer 40"),
+            ("nvfp4-outer@0..=39, mxfp8-row@39..=47", "overlaps"),
+            ("nvfp4-outer@0..=39, mxfp8-row@40..=48", "outside"),
+            ("nvfp4-outer@0..=39, fp8-wide@40..=47", "not a format"),
         ] {
             let edited = source.replace(
-                "value = \"nvfp4-inkling@0..=39, mxfp8-row@40..=47\"",
+                "value = \"nvfp4-outer@0..=39, mxfp8-row@40..=47\"",
                 &format!("value = \"{statement}\""),
             );
             assert_ne!(edited, source, "the statement is in the layout");
@@ -5264,7 +5280,11 @@ mod tests {
             // 0x961a_0d95_c10f_9be7 by the stated expert-format ranges alone: with the expert
             // format at NVFP4 Folded, the range list empty and every layer Folded again (the
             // config-only reading before the statement) the {:#?} text hashes to that pin.
-            0x952e_7ef4_2e24_a1b7,
+            // It moved again (2026-11-28) with the outer convention's rename alone
+            // (`NvFp4Wide::Inkling` -> `Outer`, `nvfp4-inkling` -> `nvfp4-outer`): with
+            // `wide: Outer`, `nvfp4-outer` and `NVFP4-OUTER` spelled by their old names again the
+            // {:#?} text hashes to 0x952e_7ef4_2e24_a1b7.
+            0xc47d_4406_53ba_3e51,
             // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
             // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
             // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
@@ -5586,7 +5606,7 @@ mod tests {
     fn an_nvfp4_expert_keeps_its_own_group_beside_a_32_block_dense_class() {
         for (name, wide) in [
             ("nvfp4-folded", crate::format::NvFp4Wide::Folded),
-            ("nvfp4-inkling", crate::format::NvFp4Wide::Inkling),
+            ("nvfp4-outer", crate::format::NvFp4Wide::Outer),
         ] {
             let text = format!(
                 r#"{{
@@ -5610,6 +5630,29 @@ mod tests {
                 },
                 "{name}"
             );
+        }
+    }
+
+    /// The outer convention's retired model-named spelling is refused by name, not read as the
+    /// folded convention every other `nvfp4` name reads as.
+    #[test]
+    fn a_retired_nvfp4_convention_name_is_refused() {
+        for name in ["nvfp4-inkling", "nvfp4-inkling@0..=0, mxfp8-row@1..=1"] {
+            let text = format!(
+                r#"{{
+                "model_type": "made_up_moe", "architectures": ["MadeUpForCausalLM"],
+                "hidden_size": 256, "vocab_size": 512, "num_hidden_layers": 2,
+                "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 64,
+                "intermediate_size": 512, "max_position_embeddings": 1024,
+                "quantization_config": {{
+                    "quant_method": "fp8", "activation_scheme": "dynamic",
+                    "weight_block_size": [32, 32], "scale_fmt": "ue8m0",
+                    "expert_dtype": "{name}"
+                }}
+            }}"#
+            );
+            let error = Architecture::from_json(&text).expect_err("a retired name");
+            assert!(error.to_string().contains("nvfp4-outer"), "{name}: {error}");
         }
     }
 

@@ -372,7 +372,7 @@ fn is_wide_leaf(leaf: &str) -> bool {
         return false;
     };
     matches!(matrix, "w1" | "w2" | "w3")
-        && [NvFp4Wide::Folded, NvFp4Wide::Inkling]
+        && [NvFp4Wide::Folded, NvFp4Wide::Outer]
             .into_iter()
             .filter_map(NvFp4Wide::leaves)
             .any(|leaves| leaves.contains(&factor))

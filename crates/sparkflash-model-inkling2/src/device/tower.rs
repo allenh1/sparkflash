@@ -18,15 +18,15 @@
 // copied; see NOTICE.
 
 //! Inkling-2-Small's vision tower on one device: the shared driver
-//! ([sparkflash_kernels::inkling_tower::InklingTower], which the base also runs) over the Inkling
-//! image's bodies, and the crate's own widening of its bf16 rows to the f32 rows the crate's
-//! image splice reads.
+//! ([sparkflash_kernels::inkling_tower::InklingTower], which the base also runs) over the
+//! relative-stack image's bodies, and the crate's own widening of its bf16 rows to the f32 rows
+//! the crate's image splice reads.
 //!
 //! The tower is held to the f32 host reference by a test rather than to bit equality: a bf16
 //! walk and an f32 one cannot agree to the last bit.
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
-use sparkflash_kernels::images::{Image, inkling_cubin};
+use sparkflash_kernels::images::{Image, relative_stack_cubin};
 use sparkflash_kernels::inkling_tower::{InklingTower, TowerGeometry};
 use sparkflash_ops::plan::Precision;
 use sparkflash_weights::WeightSource;
@@ -84,27 +84,27 @@ impl InklingVisionTower {
     /// Loads the kernels and uploads the tower's tensors from `source` (the checkpoint).
     ///
     /// # Errors
-    /// A geometry the kernels are not written for, a build without the Inkling image, a missing
-    /// symbol or tensor, a tensor whose dtype or shape is not the release's, or the driver's
-    /// failure.
+    /// A geometry the kernels are not written for, a build without the relative-stack image, a
+    /// missing symbol or tensor, a tensor whose dtype or shape is not the release's, or the
+    /// driver's failure.
     pub fn load(
         cuda: &Cuda,
         config: &InklingVisionConfig,
         source: &dyn WeightSource,
     ) -> Result<Self, String> {
-        let cubin = inkling_cubin();
+        let cubin = relative_stack_cubin();
         if cubin.is_empty() {
             return Err(
-                "this build has no Inkling cubin: the device tower's kernels are \
+                "this build has no relative-stack cubin: the device tower's kernels are \
                         kernels/opt_vision_sm121.cu"
                     .to_owned(),
             );
         }
         let widen = Bound::new(
             cuda,
-            Image::Inkling,
+            Image::RelativeStack,
             cubin,
-            "inkling_widen_f32",
+            "epilogue_widen_f32",
             Precision::F32,
         )?;
         let tower = InklingTower::load(cuda, &geometry(config), cubin, source)?;

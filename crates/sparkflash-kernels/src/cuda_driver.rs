@@ -107,10 +107,11 @@ fn pdl_enabled() -> bool {
 }
 
 /// Whether a kernel launches with programmatic stream serialization: the opt kernels, the
-/// shared token (`token_`) and tensor-core bulk (`bulk_`) kernels, Dory's dory kernels and
-/// Inkling-2's inkling kernels. Every one opens with griddepcontrol.launch_dependents +
-/// griddepcontrol.wait (OPT_PDL_ENTRY), or issues only constant weight loads between the two, so
-/// it reads and writes nothing before the previous grid has completed and stream order holds.
+/// shared token (`token_`) and tensor-core bulk (`bulk_`) kernels, Dory's dory kernels and the
+/// relative-attention stack's kernels (first served by Inkling-2). Every one opens with
+/// griddepcontrol.launch_dependents + griddepcontrol.wait (OPT_PDL_ENTRY), or issues only
+/// constant weight loads between the two, so it reads and writes nothing before the previous grid
+/// has completed and stream order holds.
 fn programmatic(kernel: &Kernel) -> bool {
     PROGRAMMATIC_PREFIXES
         .iter()
@@ -120,7 +121,24 @@ fn programmatic(kernel: &Kernel) -> bool {
 
 /// The kernel name prefixes [programmatic] launches with programmatic stream serialization;
 /// tests/pdl_entry.rs holds every such kernel in kernels/ to the dependency wait.
-pub const PROGRAMMATIC_PREFIXES: [&str; 5] = ["opt_", "token_", "bulk_", "dory_", "inkling_"];
+///
+/// The last six are the relative-attention stack's (relative attention, the short convolutions,
+/// the block-attention residual, the drafter's stages, the softcapped epilogues and the scaled
+/// experts). `short_conv` and `block_residual` carry no underscore because the stack's plain
+/// `short_conv` and `block_residual` kernels launch programmatically too; no other kernel starts
+/// with any of the six.
+pub const PROGRAMMATIC_PREFIXES: [&str; 10] = [
+    "opt_",
+    "token_",
+    "bulk_",
+    "dory_",
+    "relative_attn_",
+    "short_conv",
+    "block_residual",
+    "draft_",
+    "epilogue_",
+    "expert_",
+];
 
 /// The driver's CUresult names, so a report says OUT_OF_MEMORY rather than 2.
 fn name(code: CuResult) -> String {

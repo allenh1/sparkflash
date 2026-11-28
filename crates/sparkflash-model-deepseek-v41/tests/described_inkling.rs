@@ -105,7 +105,7 @@ fn the_inkling_variant_writes_the_release_s_classes_and_files() {
         config
             .expert_format_at(39)
             .map(|format| format.tensor_wide()),
-        Some(NvFp4Wide::Inkling)
+        Some(NvFp4Wide::Outer)
     );
     assert_eq!(
         config.expert_format_at(40),

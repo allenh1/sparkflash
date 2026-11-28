@@ -461,7 +461,7 @@ fn an_inkling_row_uses_the_format_and_shape_its_claimed_tensors_state() {
     // config-only scan read folded NVFP4 and the MXFP8 grid before the statement.
     assert_eq!(
         moe(0).format,
-        Some(sparkflash_model::format::StoredFormat::NVFP4_INKLING_16)
+        Some(sparkflash_model::format::StoredFormat::NVFP4_OUTER_16)
     );
     assert_eq!(
         moe(40).format,
@@ -510,14 +510,10 @@ fn the_scan_vocabulary_names_no_model_family_or_crate() {
         ),
         ("scan_report.rs", include_str!("../src/scan_report.rs")),
     ] {
-        // A stored-format name records a convention, not a model family: `nvfp4-inkling` says
-        // whose scale factors the words follow, and the scan must be able to name it. The family
-        // search therefore runs on the source with those spellings removed. (Qwen's convention is
-        // named by what it does, `nvfp4-folded`, and needs no exception.)
-        let lower = source
-            .to_lowercase()
-            .replace("nvfp4-inkling", "")
-            .replace("nvfp4wide::inkling", "");
+        // A stored-format name records a convention, not a model family: both NVFP4 conventions
+        // are named by what they do (`nvfp4-folded`, `nvfp4-outer`), so the family search runs on
+        // the source as written, with no exception.
+        let lower = source.to_lowercase();
         for family in &families {
             assert!(!lower.contains(family.as_str()), "{file} names {family}");
         }
@@ -694,11 +690,17 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
 /// bulk prefill, bulk scan), its `q4e_`/`q4p_` symbols became `token_`/`bulk_`, and its NVFP4
 /// convention was named by what it does (`nvfp4-folded`). A family's abbreviations count as its
 /// name ([FAMILY_ABBREVIATIONS]).
+///
+/// Inkling's reached zero when its image and sources took their operations (the relative stack:
+/// relative attention, short convolution, softcap epilogue, scaled experts, draft round), its
+/// `inkling_` symbols became `relative_attn_`, `short_conv`, `block_residual`, `draft_`,
+/// `epilogue_` and `expert_`, and its NVFP4 convention was named by what it does (`nvfp4-outer`,
+/// the per-expert amax over an outer denominator applied to the output).
 const MODEL_NAMED_KERNELS: &[(&str, usize)] = &[
     ("deepseek", 23),
     ("dory", 14),
     ("glm", 0),
-    ("inkling", 74),
+    ("inkling", 0),
     ("qwen", 0),
 ];
 

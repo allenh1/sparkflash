@@ -924,7 +924,7 @@ pub enum RouterRule {
         /// The routed scaling factor.
         scaling: f32,
     },
-    /// `inkling_router_topk` (Inkling): the sigmoid router, its shares times `scale`. A
+    /// `expert_router_topk` (Inkling): the sigmoid router, its shares times `scale`. A
     /// 128-thread block a row shares the walk over the experts and keeps the sequential scan's
     /// choice.
     InklingTopk {
@@ -943,7 +943,7 @@ impl RouterRule {
             Self::Route { .. } => "token_route",
             Self::Softmax => "token_router",
             Self::NoauxAscending { .. } => "token_noaux_router",
-            Self::InklingTopk { .. } => "inkling_router_topk",
+            Self::InklingTopk { .. } => "expert_router_topk",
         }
     }
 }
@@ -971,7 +971,7 @@ impl Router {
         "token_route",
         "token_router",
         "token_noaux_router",
-        "inkling_router_topk",
+        "expert_router_topk",
     ];
 
     /// `kernel`, one of [Self::SYMBOLS].

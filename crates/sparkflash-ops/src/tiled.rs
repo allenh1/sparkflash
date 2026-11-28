@@ -188,7 +188,7 @@ pub struct TiledProjection {
     skinny: [Bound; 4],
     /// `block_prefill_q8_mma`, `block_prefill_bf16_wide(_bf16a)`.
     shared: [Bound; 3],
-    /// `inkling_draft_round`: values rounded to BF16 in place.
+    /// `draft_round`: values rounded to BF16 in place.
     hold: Bound,
     /// Whether the release quantises its FP8 linears' input.
     quantise: bool,
@@ -224,8 +224,8 @@ impl TiledProjection {
 
     /// The rounding a held projection takes.
     pub const HOLD: KernelTable<1> = KernelTable {
-        image: Image::Inkling,
-        symbols: [("inkling_draft_round", Precision::F32)],
+        image: Image::RelativeStack,
+        symbols: [("draft_round", Precision::F32)],
     };
 
     /// The bodies loaded with a shared-memory reservation: symbol, arithmetic, bytes.

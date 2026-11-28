@@ -695,7 +695,7 @@ fn open_doorbell(
         replaces: DOORBELL_REPLACES,
     };
     shared(cuda, world, rank, opening, || {
-        let image = sparkflash_kernels::images::inkling_cubin();
+        let image = sparkflash_kernels::images::relative_stack_cubin();
         if image.is_empty() {
             return Err(
                 "this build carries no Inkling cubin, whose image holds the exchange's \

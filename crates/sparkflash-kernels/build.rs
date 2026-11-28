@@ -723,16 +723,17 @@ const PROBED_KERNELS: [(&str, &str); 51] = [
     // image; probing it here is what type-checks it on every build rather than only where nvcc
     // happens to compile the images.
     ("moe_plan_sm121.cu", "moe_plan_sm121"),
-    // Inkling-2-Small's sources. They are also composed into the Inkling image by
-    // kernels/inkling_sm121.cu; probing them on their own is what type-checks each body.
-    ("inkling_attn_sm121.cu", "inkling_attn_sm121"),
-    ("inkling_conv_sm121.cu", "inkling_conv_sm121"),
-    ("inkling_epilogue_sm121.cu", "inkling_epilogue_sm121"),
-    ("inkling_moe_sm121.cu", "inkling_moe_sm121"),
-    ("inkling_draft_sm121.cu", "inkling_draft_sm121"),
+    // The relative-attention stack's sources (first served by Inkling-2-Small). They are also
+    // composed into the relative-stack image by kernels/relative_stack_sm121.cu; probing them on
+    // their own is what type-checks each body.
+    ("relative_attention_sm121.cu", "relative_attention_sm121"),
+    ("short_conv_sm121.cu", "short_conv_sm121"),
+    ("softcap_epilogue_sm121.cu", "softcap_epilogue_sm121"),
+    ("scaled_experts_sm121.cu", "scaled_experts_sm121"),
+    ("draft_round_sm121.cu", "draft_round_sm121"),
     // NVFP4 routed-expert wrappers over the shared prefill tile. The source has no stem-cubin
     // instance: its cubins are the released expert geometries and the synthetic per-world
-    // shapes (`nvfp4_prefill_sm121_folded`, `_inkling`, `_i512`, `_i256`, `_i128`), and the
+    // shapes (`nvfp4_prefill_sm121_folded`, `_h4608`, `_i512`, `_i256`, `_i128`), and the
     // wrappers take their geometry as launch words. The combined translation unit therefore
     // skips it; each of its instance groups is still probed on its own below.
     ("nvfp4_prefill_sm121.cu", "nvfp4_prefill_sm121"),
@@ -815,9 +816,9 @@ const MODEL_IMAGES: &[(&str, &str, &str)] = &[
     ),
     ("dory_sm121.cu", "dory_sm121.cubin", "SPARKFLASH_DORY_CUBIN"),
     (
-        "inkling_sm121.cu",
-        "inkling_sm121.cubin",
-        "SPARKFLASH_INKLING_CUBIN",
+        "relative_stack_sm121.cu",
+        "relative_stack_sm121.cubin",
+        "SPARKFLASH_RELATIVE_STACK_CUBIN",
     ),
 ];
 

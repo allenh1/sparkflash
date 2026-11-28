@@ -88,7 +88,7 @@ impl ModelConfig {
     /// The routed experts' stored format, as the checkpoint declares it.
     ///
     /// A 4-bit release names its own convention: `nvfp4-folded` is one E4M3 scale a 16-value
-    /// group with a weight global and an activation global, `nvfp4-inkling` is the same group
+    /// group with a weight global and an activation global, `nvfp4-outer` is the same group
     /// scale with a per-expert amax and outer denominator, and `fp4` is the released row-scaled
     /// MXFP4.
     #[must_use]
@@ -1058,6 +1058,20 @@ impl ModelConfig {
                 format!(
                     "expected one ratio per backbone layer and MTP stage ({expected}), found {}",
                     self.compress_ratios.len()
+                ),
+            );
+        }
+        // A retired convention spelling is refused by name: the lenient reader would take any
+        // `nvfp4` name as the folded convention.
+        if let Some((retired, current)) =
+            sparkflash_model::format::retired_format_name(&self.expert_dtype)
+        {
+            return bad(
+                "quantization_config.expert_dtype",
+                format!(
+                    "{:?}: the format name {retired:?} is retired, the convention is now spelled \
+                     {current:?}",
+                    self.expert_dtype
                 ),
             );
         }

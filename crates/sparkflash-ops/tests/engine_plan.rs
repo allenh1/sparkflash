@@ -2058,7 +2058,7 @@ fn the_inkling_target_opens_on_the_base_value_table() {
         config
             .expert_format_at(39)
             .map(|format| format.tensor_wide()),
-        Some(sparkflash_model::format::NvFp4Wide::Inkling)
+        Some(sparkflash_model::format::NvFp4Wide::Outer)
     );
     assert_eq!(
         config.expert_format_at(40),

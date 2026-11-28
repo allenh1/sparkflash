@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use sparkflash_kernels::cuda_driver::Cuda;
-use sparkflash_kernels::images::inkling_cubin;
+use sparkflash_kernels::images::relative_stack_cubin;
 use sparkflash_model::vision::{ImageGrid, ImageSpan, VisionImage};
 use sparkflash_model_inkling2::InklingVisionTower;
 use sparkflash_model_inkling2::config::InklingVisionConfig;
@@ -363,7 +363,7 @@ const RELATIVE_TOLERANCE: f64 = 2e-2;
 /// right cells are partly the processor's pad.
 #[test]
 fn the_device_tower_matches_the_host_reference() {
-    if inkling_cubin().is_empty() {
+    if relative_stack_cubin().is_empty() {
         eprintln!("skipped: this build embeds no Inkling cubin");
         return;
     }

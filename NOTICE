@@ -386,7 +386,7 @@ Attribution:
   reuse this repository's DeepSeek vision GEMM and attention kernels
   (kernels/opt_vision_sm121.cu).
 - The DSpark drafter in crates/sparkflash-model-inkling2/src/device/draft.rs and
-  kernels/inkling_draft_sm121.cu (the checkpoint's mtp.safetensors: the eight
+  kernels/draft_round_sm121.cu (the checkpoint's mtp.safetensors: the eight
   target taps, the softmax fusion rows, the per-layer fused context keys and
   values, five bidirectional block layers over a 1,024-position window and the
   whole context, and the rnn_hidden Markov head folded through the target head)

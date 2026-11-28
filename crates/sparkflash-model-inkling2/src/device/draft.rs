@@ -10,7 +10,7 @@
 //! of eight rows through five bidirectional layers over the target's fused taps, then the
 //! `rnn_hidden` Markov head that turns the block's rows into up to seven drafts. The forward is
 //! written up in docs/models/inkling2-small-drafter.md; the kernels are
-//! kernels/inkling_draft_sm121.cu and DFlash 2's block attention.
+//! kernels/draft_round_sm121.cu and DFlash 2's block attention.
 //!
 //! # Taps and context
 //!
@@ -124,7 +124,7 @@ unsafe impl Sync for DraftKernels {}
 
 impl DraftKernels {
     fn load(cuda: &Cuda) -> Result<Self, String> {
-        let inkling = inkling_cubin();
+        let inkling = relative_stack_cubin();
         let dflash = dflash2_cubin();
         if dflash.is_empty() {
             return Err(
@@ -142,87 +142,72 @@ impl DraftKernels {
         };
         Ok(Self {
             capture: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_capture",
+                "draft_capture",
                 Precision::F32,
             )?,
             mix_norm: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_mix_norm",
+                "draft_mix_norm",
                 Precision::Bf16,
             )?,
             masks: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_masks",
+                "draft_masks",
                 Precision::Bf16,
             )?,
-            round: load(
-                Image::Inkling,
-                inkling,
-                "inkling_draft_round",
-                Precision::F32,
-            )?,
-            norm: load(
-                Image::Inkling,
-                inkling,
-                "inkling_draft_norm",
-                Precision::F32,
-            )?,
+            round: load(Image::RelativeStack, inkling, "draft_round", Precision::F32)?,
+            norm: load(Image::RelativeStack, inkling, "draft_norm", Precision::F32)?,
             add_round: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_add_round",
+                "draft_add_round",
                 Precision::F32,
             )?,
             swiglu: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_swiglu",
+                "draft_swiglu",
                 Precision::F32,
             )?,
-            rope: load(
-                Image::Inkling,
-                inkling,
-                "inkling_draft_rope",
-                Precision::F32,
-            )?,
+            rope: load(Image::RelativeStack, inkling, "draft_rope", Precision::F32)?,
             context: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_context",
+                "draft_context",
                 Precision::F32,
             )?,
             markov_input: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_markov_input",
+                "draft_markov_input",
                 Precision::F32,
             )?,
             markov_gates: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_markov_gates",
+                "draft_markov_gates",
                 Precision::F32,
             )?,
             markov_logits: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_markov_logits",
+                "draft_markov_logits",
                 Precision::F32,
             )?,
             markov_local: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_markov_local",
+                "draft_markov_local",
                 Precision::F32,
             )?,
             markov_last: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_draft_markov_last",
+                "draft_markov_last",
                 Precision::F32,
             )?,
             attention_part: load(

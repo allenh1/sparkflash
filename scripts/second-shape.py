@@ -145,7 +145,7 @@ STORED_FORMATS = {
     # The two NVFP4 expert conventions: the dense class stays the fixture's released 32 x 32
     # power-of-two grid, and only the routed experts change format.
     "nvfp4-folded": {"expert_dtype": "nvfp4-folded"},
-    "nvfp4-inkling": {"expert_dtype": "nvfp4-inkling"},
+    "nvfp4-outer": {"expert_dtype": "nvfp4-outer"},
     # The dense class unquantized: BF16 rows as stored, and the same rows in the packed word
     # form (the escape list travels beside them). The routed experts keep their released fp4
     # arithmetic, which is the format the expert bodies in the tree read.

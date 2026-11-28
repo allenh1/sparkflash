@@ -135,7 +135,7 @@ FORMATS = {
     "mx-fp8-row",
     "nvfp4",
     "nvfp4-folded",
-    "nvfp4-inkling",
+    "nvfp4-outer",
     "mx-fp4",
     "mx-fp4-row",
     "mx-fp4-grid",
