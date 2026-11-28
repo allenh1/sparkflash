@@ -277,7 +277,7 @@ fn an_unresolvable_served_part_fails_the_boot_gate_in_both_passes() {
 }
 
 const QWEN38_NVFP4: &str =
-    include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+    include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
 /// A source that reports each planned tensor as a container stores it, by name.
 struct Stored(std::collections::HashMap<String, TensorSpec>);

@@ -1080,11 +1080,11 @@ block past the indexer budget. The kept set is a min-heap now, so each later blo
 
 What the served arm does **not** claim yet: images. `GET /v1/models` reports `tools: true`,
 `thinking: true`, `multimodal: false`, because the device prefill does not consume the vision
-rows. The pack now carries a Qwen-style preparation (`smart_resize` to a multiple of 32,
-normalise with mean/std 0.5, patchify in 2x2-merge-block order), the packed image span, and a
-host f32 reference tower with axial 2-D RoPE and bilinear learned-position resampling
-(`crates/sparkflash-model-qwen4-exp/src/vision.rs`). It is not yet the released processor bit for
-bit: alpha is dropped as Pillow does, but resampling is the shared OpenCV-style bicubic rather
+rows. The request surface carries a Qwen-style preparation (`smart_resize` to a multiple of 32)
+and the packed image span (`crates/sparkflash-api/src/qwen_vision.rs`); the pack carries the
+patchify (mean/std 0.5, 2x2-merge-block order) and a host f32 reference tower with axial 2-D RoPE
+and bilinear learned-position resampling (`crates/sparkflash-model-qwen4-exp/src/vision.rs`). It is not yet the released processor
+bit for bit: alpha is dropped as Pillow does, but resampling is the shared OpenCV-style bicubic rather
 than torchvision's PIL bicubic. The reference tower also caps an image at 576 merged tokens (the
 48 x 48 learned-position grid) because its score matrix is `patches x patches`; the released
 16-Mi-pixel ceiling would need a 17 GiB matrix. Its unit tests pin the resize plan, the endpoint

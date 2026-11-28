@@ -3251,7 +3251,7 @@ mod layout_equality {
             (
                 "nvfp4",
                 include_str!(
-                    "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"
+                    "../../../models/configs/qwen38_flash_next_nvfp4.hf.json"
                 ),
                 false,
                 false,
@@ -3259,7 +3259,7 @@ mod layout_equality {
             (
                 "fp8",
                 include_str!(
-                    "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"
+                    "../../../models/configs/qwen38_flash_next_fp8.hf.json"
                 ),
                 true,
                 false,

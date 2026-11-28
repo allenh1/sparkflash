@@ -279,8 +279,8 @@ pub struct Qwen4ExpConfig {
     pub vision_rope_theta: Option<f64>,
 }
 
-const CARRIED_CONFIG: &str = include_str!("../config/qwen38_flash_next_nvfp4.hf.json");
-const CARRIED_FP8_CONFIG: &str = include_str!("../config/qwen38_flash_next_fp8.hf.json");
+const CARRIED_CONFIG: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+const CARRIED_FP8_CONFIG: &str = include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json");
 
 impl Qwen4ExpConfig {
     /// The released `nvidia/Qwen3.8-Flash-Next-NVFP4` configuration carried in this crate.
@@ -1801,7 +1801,7 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("a temporary directory");
         std::fs::write(
             directory.path().join("config.json"),
-            include_str!("../config/qwen38_flash_next_fp8.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
         )
         .expect("config.json");
         std::fs::write(
@@ -1927,7 +1927,7 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("a temp directory");
         std::fs::write(
             directory.join("config.json"),
-            include_str!("../config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         )
         .expect("config.json");
         std::fs::write(
@@ -1960,7 +1960,7 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("a temp directory");
         std::fs::write(
             directory.join("config.json"),
-            include_str!("../config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         )
         .expect("config.json");
         std::fs::write(
@@ -1984,7 +1984,7 @@ mod tests {
         // 10,000,000 base. Before the aligned default, the typed parser invented 10,000,000 while
         // the shared architecture invented 10,000, and the cross-check refused the document.
         let mut document: serde_json::Value =
-            serde_json::from_str(include_str!("../config/qwen38_flash_next_nvfp4.hf.json"))
+            serde_json::from_str(include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"))
                 .expect("the carried document");
         document
             .get_mut("text_config")

@@ -275,7 +275,7 @@ impl PackArm for QwenArm {
 
     fn codec(tokenizer: &Path, config: &Self::Config) -> Result<Arc<dyn PromptCodec>, String> {
         Ok(Arc::new(
-            sparkflash_model_qwen4_exp::QwenCodec::from_path_with_architecture(
+            sparkflash_api::qwen_codec::QwenCodec::from_path_with_architecture(
                 tokenizer,
                 &config.architecture,
             )?,
@@ -1325,7 +1325,7 @@ mod tests {
 
     const GLM_CONFIG: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
     const QWEN_CONFIG: &str =
-        include_str!("../../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+        include_str!("../../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
     const DEEPSEEK_CONFIG: &str = include_str!(
         "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
     );
@@ -1746,7 +1746,7 @@ mod tests {
     #[test]
     fn the_released_qwen_fp8_pack_boots_at_tp1_and_tp4() {
         const QWEN_FP8: &str = include_str!(
-            "../../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"
+            "../../../../models/configs/qwen38_flash_next_fp8.hf.json"
         );
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), QWEN_FP8)

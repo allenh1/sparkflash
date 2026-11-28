@@ -619,8 +619,23 @@ quantizer and the layout's stated facts.
 * **S1.** The three arms take `Route::Base`; the `SPARKFLASH_QWEN4_*` aliases map onto the base's
   fields; `QWEN4_PREFILL_PARTS` becomes a profile field or goes with the crate's prefill; the stale
   `QWEN4_FUSE_SPEC` leaves `bench_serving.py`.
+  * Status (2026-11-28, overnight): `QWEN4_FUSE_SPEC` is gone from `bench_serving.py` and the
+    model doc (a733b30c). The aliases already map onto the base's fields (`ENV_OVERRIDES` in
+    `profile.rs`: `PREFILL_CHUNK`, `PREFILL_MMA`, `MTP_FOLD`, `DFLASH2`, `PROF`, `PROBE`).
+    Decision: `QWEN4_PREFILL_PARTS` goes with the crate's prefill at S5; the base's prefill has no
+    parts switch to map it onto. The route flip waits for the device gate (D1): flipping the
+    three arms empties `TYPED_PACKS`, which retires the crate's serving, so it lands once the base
+    serves Qwen coherently. Until then the base serves Qwen through `SPARKFLASH_ON_BASE=1`.
 * **S2.** The codec and the dynamic arm's codec move to model-neutral homes; the device keeps
   refusing images (Qwen's tower was never served).
+  * Status (2026-11-28, overnight): done. The ChatML codec is `sparkflash_api::qwen_codec` and its
+    image front end `sparkflash_api::qwen_vision`, beside GLM's; both take the checkpoint's
+    `Architecture` from the caller, so the two constructors that read the crate's carried
+    configuration went. The dynamic arm (Qwen and Dory's ChatML) and the pack build the codec from
+    there. The image key keeps its prefix and the plan its budget (65,536 pixels to 576 cells), so
+    a canvas plans and keys as before. The crate keeps only the host tower and its patchify. The
+    two released descriptions moved to `models/configs/` with GLM's, so no outside test names the
+    crate's directory for them.
 * **S3.** Lanes, fusion, rewind, prefix reuse and `served-gate.py` on the base.
 * **S4.** Identity (the serve's numerics line and ledger name Qwen), the numerics registration and
   the monitors, before S5 (doc 08's lesson).

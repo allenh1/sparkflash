@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The prompt codec the serving surface tokenizes with.
+//! The ChatML prompt codec the serving surface tokenizes with.
 //!
-//! Qwen3.8-Flash-Next uses the ChatML template its `tokenizer_config.json` carries. The codec
+//! It lives with the request surface rather than any engine, as [crate::glm_codec] does: it takes
+//! the checkpoint's [sparkflash_model::Architecture] from the caller. Qwen3.8-Flash-Next uses the ChatML template its `tokenizer_config.json` carries. The codec
 //! renders the text/function-call surface of that template: the tool catalogue and its
 //! `<tool_call>` XML instructions, assistant turns carrying `reasoning_content` and `tool_calls`,
 //! the merged `<tool_response>` turn, and the thinking-mode generation prompt
@@ -30,9 +31,7 @@ use serde_json::Value;
 use sparkflash_model::prompt::message_role;
 use sparkflash_model::{PromptCodec, PromptError};
 
-#[cfg(test)]
-use crate::config::{ENDOFTEXT_TOKEN, IM_END_TOKEN};
-use crate::vision::QwenVisionCodec;
+use crate::qwen_vision::QwenVisionCodec;
 
 /// The system turn the template inserts when a request has none.
 pub const DEFAULT_SYSTEM: &str = "You are a helpful assistant.";
@@ -73,17 +72,6 @@ impl std::fmt::Debug for QwenCodec {
 }
 
 impl QwenCodec {
-    /// Load a `tokenizer.json` from disk.
-    ///
-    /// # Errors
-    /// When the file is missing, is not a tokenizer, or does not carry the ChatML special tokens
-    /// at the ids the checkpoint's configuration expects.
-    pub fn from_path(path: &Path) -> Result<Self, String> {
-        let architecture = crate::architecture_from_carried()
-            .map_err(|error| format!("cannot read the carried configuration: {error}"))?;
-        Self::from_path_with_architecture(path, &architecture)
-    }
-
     /// Load a `tokenizer.json` and validate it against a checkpoint's parsed architecture.
     ///
     /// # Errors
@@ -95,16 +83,6 @@ impl QwenCodec {
         let tokenizer = tokenizers::Tokenizer::from_file(path)
             .map_err(|error| format!("cannot load tokenizer {}: {error}", path.display()))?;
         Self::new_with_architecture(tokenizer, architecture)
-    }
-
-    /// Wrap an already loaded tokenizer with the released configuration carried in this crate.
-    ///
-    /// # Errors
-    /// As [Self::new_with_architecture].
-    pub fn new(tokenizer: tokenizers::Tokenizer) -> Result<Self, String> {
-        let architecture = crate::architecture_from_carried()
-            .map_err(|error| format!("cannot read the carried configuration: {error}"))?;
-        Self::new_with_architecture(tokenizer, &architecture)
     }
 
     /// Wrap an already loaded tokenizer and validate it against `architecture`.
@@ -697,6 +675,26 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The released checkpoint's `<|endoftext|>` and `<|im_end|>`.
+    const ENDOFTEXT_TOKEN: u32 = 248_044;
+    const IM_END_TOKEN: u32 = 248_046;
+
+    /// The released Qwen3.8-Flash-Next description, with the end set its generation config adds.
+    ///
+    /// The description names only `<|endoftext|>`; the checkpoint's `generation_config.json` adds
+    /// `<|im_end|>`, which the scan unions in (see `Architecture::from_checkpoint_dir`).
+    fn architecture() -> sparkflash_model::Architecture {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../models/configs/qwen38_flash_next_nvfp4.hf.json"
+        );
+        let text = std::fs::read_to_string(path).expect("the released description is in the tree");
+        let mut architecture =
+            sparkflash_model::Architecture::from_json(&text).expect("the description parses");
+        architecture.tokens.eos_token_ids.push(IM_END_TOKEN);
+        architecture
+    }
+
     /// A tiny word-level tokenizer carrying the ChatML specials at the checkpoint's ids.
     ///
     /// The ids are the released checkpoint's, because that is exactly what the codec validates:
@@ -856,8 +854,8 @@ mod tests {
 
     #[test]
     fn the_template_renders_the_released_chatml_shape() {
-        let codec =
-            QwenCodec::new(tiny_tokenizer()).expect("the toy tokenizer carries the specials");
+        let codec = QwenCodec::new_with_architecture(tiny_tokenizer(), &architecture())
+            .expect("the toy tokenizer carries the specials");
         let request = json!({
             "messages": [{"role": "user", "content": "hello"}],
         });
@@ -879,8 +877,8 @@ mod tests {
 
     #[test]
     fn a_system_turn_carries_the_instructions_and_the_generation_prompt_can_be_dropped() {
-        let codec =
-            QwenCodec::new(tiny_tokenizer()).expect("the toy tokenizer carries the specials");
+        let codec = QwenCodec::new_with_architecture(tiny_tokenizer(), &architecture())
+            .expect("the toy tokenizer carries the specials");
         let request = json!({
             "messages": [
                 {"role": "system", "content": "be brief"},
@@ -901,8 +899,8 @@ mod tests {
 
     #[test]
     fn non_thinking_requests_close_the_think_block() {
-        let codec =
-            QwenCodec::new(tiny_tokenizer()).expect("the toy tokenizer carries the specials");
+        let codec = QwenCodec::new_with_architecture(tiny_tokenizer(), &architecture())
+            .expect("the toy tokenizer carries the specials");
         let request = json!({
             "messages": [{"role": "user", "content": "hello"}],
             "chat_template_kwargs": {"enable_thinking": false},
@@ -916,8 +914,8 @@ mod tests {
 
     #[test]
     fn tools_render_the_catalogue_and_the_xml_call_format() {
-        let codec =
-            QwenCodec::new(tiny_tokenizer()).expect("the toy tokenizer carries the specials");
+        let codec = QwenCodec::new_with_architecture(tiny_tokenizer(), &architecture())
+            .expect("the toy tokenizer carries the specials");
         let request = json!({
             "messages": [
                 {"role": "system", "content": "be brief"},
@@ -951,8 +949,8 @@ mod tests {
 
     #[test]
     fn an_assistant_tool_turn_and_a_tool_response_continue_the_conversation() {
-        let codec =
-            QwenCodec::new(tiny_tokenizer()).expect("the toy tokenizer carries the specials");
+        let codec = QwenCodec::new_with_architecture(tiny_tokenizer(), &architecture())
+            .expect("the toy tokenizer carries the specials");
         let request = json!({
             "messages": [
                 {"role": "user", "content": "weather?"},
@@ -985,8 +983,8 @@ mod tests {
 
     #[test]
     fn an_image_part_becomes_the_template_placeholder() {
-        let codec =
-            QwenCodec::new(tiny_tokenizer()).expect("the toy tokenizer carries the specials");
+        let codec = QwenCodec::new_with_architecture(tiny_tokenizer(), &architecture())
+            .expect("the toy tokenizer carries the specials");
         let image = json!({
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": "look:"},
@@ -1024,7 +1022,8 @@ mod tests {
         });
         let tokenizer = tokenizers::Tokenizer::from_bytes(document.to_string().as_bytes())
             .expect("the document parses");
-        let error = QwenCodec::new(tokenizer).expect_err("no ChatML specials");
+        let error = QwenCodec::new_with_architecture(tokenizer, &architecture())
+            .expect_err("no ChatML specials");
         assert!(error.contains("im_start"), "{error}");
     }
 }

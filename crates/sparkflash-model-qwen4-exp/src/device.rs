@@ -7267,7 +7267,7 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("a temp directory");
         std::fs::write(
             directory.join("config.json"),
-            include_str!("../config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         )
         .expect("config.json");
         std::fs::write(

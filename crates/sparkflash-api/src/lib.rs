@@ -34,6 +34,8 @@ pub mod metrics;
 pub mod multimodal;
 pub mod prompt;
 pub mod qwen;
+pub mod qwen_codec;
+pub mod qwen_vision;
 pub mod reasoning;
 pub mod schema;
 pub mod server;

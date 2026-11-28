@@ -492,7 +492,7 @@ mod tests {
         ),
         (
             "Qwen3.8-Flash-Next-NVFP4",
-            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         ),
         (
             "Inkling-2-Small",

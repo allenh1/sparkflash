@@ -3887,7 +3887,7 @@ mod tests {
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
     const QWEN: &str =
-        include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+        include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
     #[test]
     fn weight_only_fp8_clears_only_the_activation_scheme() {
@@ -5025,7 +5025,7 @@ mod tests {
     #[test]
     fn the_released_documents_declare_nothing_unmodelled() {
         for text in [
-            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
             include_str!("../../../models/configs/glm53_flash.hf.json"),
             include_str!(
                 "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
@@ -5068,11 +5068,11 @@ mod tests {
         ),
         (
             "qwen38 fp8",
-            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
         ),
         (
             "qwen38 nvfp4",
-            include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
         ),
     ];
 
