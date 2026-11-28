@@ -819,6 +819,13 @@ pub fn b12x_layout(planned: &ResidentShard) -> Option<(usize, usize, usize)> {
     if !planned.name.ends_with(".weight") {
         return None;
     }
+    // Only the groups whose device kernels walk B12x are tiled, whatever the format says: the
+    // indexer wq_b (AttentionAux), the Engram wkv (EngramOther) and the MTP main_proj (MtpHeads)
+    // carry the same tiled-MXFP8 format, but their kernels read the stored rows. Tiling them
+    // scrambled the drafter and the indexer of the released DeepSeek (2026-11-28).
+    if !b12x_group(planned.group) {
+        return None;
+    }
     // The plan's format decides the arrangement. A tensor the plan states no format for (a
     // fixture's header dump, a name outside its claims) is judged by its file declaration alone,
     // which is the arrangement the released arm has always bound.
@@ -849,15 +856,21 @@ pub fn b12x_layout(planned: &ResidentShard) -> Option<(usize, usize, usize)> {
 /// carrying path above cannot fall back to it by accident.
 #[must_use]
 pub fn released_tiled_operand(dtype: &str, group: ResidentGroup) -> bool {
-    dtype == "F8_E4M3"
-        && matches!(
-            group,
-            ResidentGroup::AttentionReplicated
-                | ResidentGroup::AttentionColumn
-                | ResidentGroup::AttentionRow
-                | ResidentGroup::SharedColumn
-                | ResidentGroup::SharedRow
-        )
+    dtype == "F8_E4M3" && b12x_group(group)
+}
+
+/// The resident groups whose device kernels walk B12x tiles: the attention projections and the
+/// shared expert. Every other group keeps its stored rows, whatever its format.
+#[must_use]
+pub fn b12x_group(group: ResidentGroup) -> bool {
+    matches!(
+        group,
+        ResidentGroup::AttentionReplicated
+            | ResidentGroup::AttentionColumn
+            | ResidentGroup::AttentionRow
+            | ResidentGroup::SharedColumn
+            | ResidentGroup::SharedRow
+    )
 }
 
 /// Whether a stored format is read as the 32 x 32 B12x tiling: E4M3 codes with one power-of-two
@@ -1624,5 +1637,17 @@ mod tests {
             None,
             "the routed experts are FP4, not B12x"
         );
+        // The release's kernels read these tiled-MXFP8 tensors in their stored rows.
+        for (name, group) in [
+            ("layers.2.attn.indexer.wq_b.weight", ResidentGroup::AttentionAux),
+            ("layers.1.engram.wkv.weight", ResidentGroup::EngramOther),
+            ("mtp.0.main_proj.weight", ResidentGroup::MtpHeads),
+        ] {
+            assert_eq!(
+                b12x_layout(&planned(name, "F8_E4M3", group, &[64, 32])),
+                None,
+                "{name} carries the tiled-MXFP8 format but its kernel reads stored rows"
+            );
+        }
     }
 }
