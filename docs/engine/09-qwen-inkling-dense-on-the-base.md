@@ -606,6 +606,21 @@ world 4 only.
   temporal fold, learned grid and axial RoPE, layer scale, qkv bias, erf-GELU, the concat merger);
   rank-0 tower and the summed-rows hand-off. Held by D118's bar on the base and the nine image
   probes.
+* **Status (2026-11-28, I1 `bfa299e9`, I2a).** I1: the image plan (cells, the merge-block patch
+  order, the normalized samples, the half-pixel resampling taps and the axial RoPE tables) is
+  `sparkflash_vision::plan::inkling`, beside GLM's; the crate re-exports it, and its one cast,
+  every patch value rounded to bf16, stays the tower's (the shared plan answers f32), so the
+  crate's bits are unchanged. I2a: the four stages Inkling's ViT does not share with DeepSeek's
+  are bodies of the shared vision source named by operation - `opt_vision_patchify_padded` (the
+  patch side an instance key, each patch padded to the GEMM's K step), `opt_vision_layernorm_bias`
+  (two-pass, kept rather than merged into the one-pass LayerNorm GLM's merger runs, so the bits
+  stay), `opt_vision_rope_axial` (heads an instance key) and `opt_vision_layer_scale_add` - and
+  `kernels/inkling_vision_sm121.cu` is gone; `kernels/inkling_sm121.cu` states their instances
+  (patch 20, width 1024, 16 heads) beside the DeepSeek ones it already composed. The bodies are the
+  old ones verbatim, so the composed image's code is unchanged (`one_stack` inkling 79 to 74).
+  Decided overnight: the base's splice (the tower's rank writes the rows, the group's exchange
+  carries them) replaces the crate's summed-rows hand-off when the device arm lands, as it did for
+  GLM; the plan's "summed-rows" is the crate's mechanism, not a fact of the model.
 * **W. Weights.** Ranks through `sparkflash_device::converted`; the shared writer gains an
   `inkling` variant with both expert formats, both layer kinds, a six-layer block and a tiny
   drafter.

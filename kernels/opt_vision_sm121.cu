@@ -59,7 +59,24 @@
 //   holds the scores (the rows router's). One warp per listed row, grid ceil(count / 8), 256
 //   threads.
 
-#pragma once  // kernels/inkling_vision_sm121.cu includes this file for Inkling's tower
+// opt_vision_patchify_padded: a single-frame canvas (u8 RGB) to patches in 2 x 2 merge-block
+//   order, bf16 [patches][KP]: patch p is cell p / 4 of a cells_w-wide raster, then row and column
+//   in the cell; feature f < 3 * patch^2 at (py, px, c) = (f / (3 patch), f / 3 % patch, f % 3)
+//   is (x - 127.5) / 127.5 in f32 rounded once, a sample past the right or bottom edge the -1 pad;
+//   features past it zero (K padded to a multiple of 32). One thread an element. (Inkling-2's
+//   processor: it pads rather than resizes.)
+// opt_vision_layernorm_bias: LayerNorm with a weight and a bias over rows of the instance width,
+//   the statistics in f32 in two passes (mean, then the squared deviations); out may be x. One warp
+//   a row, grid ceil(m / 8), 256 threads.
+// opt_vision_rope_axial: the axial rope on the q and k thirds of rows 1..m, in place; row 0 (a class
+//   token at (0, 0)) is left alone. Interleaved pair (2i, 2i + 1) of a head turns by the patch's
+//   column (counted from one) for i < head_dim / 4 and by its row after, through the host's f32
+//   tables cos / sin [position][head_dim / 4]: (x0 c - x1 s, x1 c + x0 s) in f32, rounded once.
+//   One thread a pair, 256 threads.
+// opt_vision_layer_scale_add: the layer scale's residual over rows of the instance width,
+//   x = bf16(x + bf16(gamma * h)). One thread two values, 256 threads.
+
+#pragma once  // kernels/inkling_sm121.cu includes this file with its tower's instances
 
 #include "opt_pdl_sm121.cuh"
 #include "opt_common_sm121.cuh"
@@ -99,7 +116,11 @@
     !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_OUT_HIDDEN) && \
-    !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE)
+    !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_PADDED_PATCH) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_BIAS_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HEADS) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_LAYER_SCALE_ADD_HIDDEN)
 #error "opt_vision_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
 #endif
 
@@ -1003,4 +1024,165 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_route(
 }
 #undef OV_TOPK
 #undef OV_EXPERTS
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_PADDED_PATCH) || \
+    defined(SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HEADS)
+// The 2 x 2 merge-block order: where patch `patch` of a grid of cells_w cells across sits. Only an
+// image that builds one of its two readers compiles it, so the released cubin's bytes are unchanged.
+__device__ __forceinline__ void ov_patch_position_2x2(const uint32_t patch, const uint32_t cells_w,
+                                                      uint32_t &row, uint32_t &col) {
+    const uint32_t cell = patch >> 2;
+    const uint32_t inner = patch & 3u;
+    row = (cell / cells_w) * 2u + (inner >> 1);
+    col = (cell % cells_w) * 2u + (inner & 1u);
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_PADDED_PATCH)
+#define OV_PATCH SPARK_INSTANCE_OPT_VISION_PATCHIFY_PADDED_PATCH
+#define OV_K (3u * OV_PATCH * OV_PATCH)
+#define OV_KP ((OV_K + 31u) / 32u * 32u)
+extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_padded(
+    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
+    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t patch = t / OV_KP;
+    const uint32_t f = (uint32_t)(t % OV_KP);
+    if (patch >= patches) return;
+    float v = 0.0f;
+    if (f < OV_K) {
+        uint32_t row, col;
+        ov_patch_position_2x2((uint32_t)patch, cells_w, row, col);
+        const uint64_t y = (uint64_t)row * OV_PATCH + f / (3u * OV_PATCH);
+        const uint64_t x = (uint64_t)col * OV_PATCH + (f / 3u) % OV_PATCH;
+        const float sample = y < height && x < width ? (float)canvas[(y * width + x) * 3u + f % 3u] : -1.0f;
+        v = __fdiv_rn(__fsub_rn(sample, 127.5f), 127.5f);
+    }
+    out[t] = __float2bfloat16_rn(v);
+}
+#undef OV_KP
+#undef OV_K
+#undef OV_PATCH
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_BIAS_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_LAYERNORM_BIAS_HIDDEN
+static_assert(OV_DIM % 256u == 0u, "a lane's share of the row is whole uint4 words");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_bias(
+    const __nv_bfloat16 *x, const __nv_bfloat16 *__restrict__ weight,
+    const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *out, const uint32_t m, const float eps) {
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= m) return;
+    const uint4 *src = reinterpret_cast<const uint4 *>(x + (uint64_t)row * OV_DIM);
+    float v[OV_DIM / 32u];
+    float sum = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < OV_DIM / 256u; ++i) {
+        const uint4 u = src[lane + 32u * i];
+        const uint32_t words[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&words[j]));
+            v[8u * i + 2u * j] = f.x;
+            v[8u * i + 2u * j + 1u] = f.y;
+            sum += f.x + f.y;
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    const float mean = sum / (float)OV_DIM;
+    float squares = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < OV_DIM / 32u; ++i) {
+        const float d = v[i] - mean;
+        squares += d * d;
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) squares += __shfl_xor_sync(0xffffffffu, squares, offset);
+    const float r = rsqrtf(squares / (float)OV_DIM + eps);
+    const uint4 *wsrc = reinterpret_cast<const uint4 *>(weight);
+    const uint4 *bsrc = reinterpret_cast<const uint4 *>(bias);
+    uint4 *dst = reinterpret_cast<uint4 *>(out + (uint64_t)row * OV_DIM);
+#pragma unroll
+    for (uint32_t i = 0; i < OV_DIM / 256u; ++i) {
+        const uint4 wu = wsrc[lane + 32u * i];
+        const uint4 bu = bsrc[lane + 32u * i];
+        const uint32_t wwords[4] = {wu.x, wu.y, wu.z, wu.w};
+        const uint32_t bwords[4] = {bu.x, bu.y, bu.z, bu.w};
+        uint32_t packed[4];
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&wwords[j]));
+            const float2 bf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&bwords[j]));
+            packed[j] = ov_pack((v[8u * i + 2u * j] - mean) * r * wf.x + bf.x,
+                                (v[8u * i + 2u * j + 1u] - mean) * r * wf.y + bf.y);
+        }
+        dst[lane + 32u * i] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    }
+}
+#undef OV_DIM
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HEADS)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HIDDEN
+#define OV_HEADS SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HEADS
+#define OV_QKV (3u * OV_DIM)
+#define OV_HEAD_DIM (OV_DIM / OV_HEADS)
+#define OV_PAIRS (OV_HEAD_DIM / 2u)
+#define OV_QUARTER (OV_HEAD_DIM / 4u)
+static_assert(OV_DIM % OV_HEADS == 0u && OV_HEAD_DIM % 4u == 0u, "whole heads of whole pairs");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_rope_axial(
+    __nv_bfloat16 *__restrict__ qkv, const float *__restrict__ cos_table,
+    const float *__restrict__ sin_table, const uint32_t m, const uint32_t cells_w) {
+    OPT_PDL_ENTRY();
+    // Thread t is pair i of head slot s of row r: t = (r * 2 heads + s) * pairs + i; slots below
+    // the head count are the q heads and the rest the k heads, so slot s starts at column
+    // s * head_dim.
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t row = t / (2u * OV_HEADS * OV_PAIRS);
+    if (row >= m || row == 0u) return;
+    const uint32_t slot = (uint32_t)(t / OV_PAIRS) % (2u * OV_HEADS);
+    const uint32_t i = (uint32_t)(t % OV_PAIRS);
+    uint32_t grid_row, grid_col;
+    ov_patch_position_2x2((uint32_t)(row - 1u), cells_w, grid_row, grid_col);
+    const uint32_t position = i < OV_QUARTER ? grid_col + 1u : grid_row + 1u;
+    const uint32_t at = position * OV_QUARTER + (i % OV_QUARTER);
+    const float c = cos_table[at];
+    const float s = sin_table[at];
+    __nv_bfloat16 *pair = qkv + row * OV_QKV + slot * OV_HEAD_DIM + 2u * i;
+    const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(pair));
+    *reinterpret_cast<__nv_bfloat162 *>(pair) =
+        __floats2bfloat162_rn(__fadd_rn(__fmul_rn(x.x, c), __fmul_rn(-x.y, s)),
+                              __fadd_rn(__fmul_rn(x.y, c), __fmul_rn(x.x, s)));
+}
+#undef OV_QUARTER
+#undef OV_PAIRS
+#undef OV_HEAD_DIM
+#undef OV_QKV
+#undef OV_HEADS
+#undef OV_DIM
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_LAYER_SCALE_ADD_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_LAYER_SCALE_ADD_HIDDEN
+extern "C" __global__ void __launch_bounds__(256) opt_vision_layer_scale_add(
+    __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ gamma,
+    const __nv_bfloat16 *__restrict__ h, const uint32_t m) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t row = t / (OV_DIM / 2u);
+    if (row >= m) return;
+    const uint32_t j = (uint32_t)(t % (OV_DIM / 2u)) * 2u;
+    const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(gamma + j));
+    const float2 hv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(h + row * OV_DIM + j));
+    __nv_bfloat162 *dst = reinterpret_cast<__nv_bfloat162 *>(x + row * OV_DIM + j);
+    const float2 xv = __bfloat1622float2(*dst);
+    const float2 scaled = __bfloat1622float2(__floats2bfloat162_rn(__fmul_rn(g.x, hv.x), __fmul_rn(g.y, hv.y)));
+    *dst = __floats2bfloat162_rn(__fadd_rn(xv.x, scaled.x), __fadd_rn(xv.y, scaled.y));
+}
+#undef OV_DIM
 #endif

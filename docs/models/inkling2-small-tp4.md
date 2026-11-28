@@ -220,7 +220,7 @@ single `LayerPlan` step.
 | `inkling_conv` | causal depthwise conv 4, static and dynamic taps, residual + `1/sqrt(k+1)` scale, decode state | none; GDN conv is recurrent, not depthwise |
 | `inkling_block_res` | normalized 8-way block mix, 1/3 queries, block append | none |
 | `inkling_moe` | 384 x top-8, NVFP4 four-over-six, MXFP8 ue8m0, softcapped SwiGLU | `moe_plan`, grouped MMA and combine |
-| `inkling_vision` | patch 20, 23-layer ViT, LayerNorm, GELU, layer scale, axial 2-D RoPE, 2x2 merger | `opt_vision` is patch 14 and no axial RoPE |
+| Inkling's tower (`opt_vision` padded/axial entries) | patch 20, 23-layer ViT, LayerNorm, GELU, layer scale, axial 2-D RoPE, 2x2 merger | `opt_vision` is patch 14 and no axial RoPE |
 | `inkling_dspark` | 5-layer drafter, block 8, 7 tokens, RNN Markov head | scheduler's confidence-capped verify; no model |
 | LM head | final `tanh(logits/30)*30`, slice to 200,058 | existing head reduce |
 
@@ -1104,8 +1104,9 @@ small-pool reclaim).
 Rank 0 holds the vision tower on its device (653,318,144 bytes, BF16) and encodes every image of a
 request before the prompt runs. The ViT is DeepSeek's geometry (1024 wide, 16 heads of 64), so its
 GEMMs (with their bias, GELU and residual epilogues) and attention are DeepSeek's `opt_vision_sm121`
-kernels, which `kernels/inkling_vision_sm121.cu` includes. That file adds Inkling's four: the
-patch-20 patchify (each patch padded from 1,200 to 1,216 values), the LayerNorm, the interleaved
+kernels. The same source holds Inkling's four, named by operation (`opt_vision_patchify_padded`,
+`opt_vision_layernorm_bias`, `opt_vision_rope_axial`, `opt_vision_layer_scale_add`, instanced
+from `kernels/inkling_sm121.cu`): the patch-20 patchify (each patch padded from 1,200 to 1,216 values), the LayerNorm, the interleaved
 axial RoPE and the layer-scaled residual. The class row, the half-pixel resampling of the 32x32
 position grid and the RoPE tables are made on the host by the reference's own functions and copied
 in. The release folds the temporal axis into the stored patch projection (`[1024, 1200]`), so a

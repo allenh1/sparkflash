@@ -378,7 +378,9 @@ Attribution:
   src/transformers/vision_utils.py), which was read for the arithmetic; no
   Transformers source is copied. The checkerboard policy lives in the shared
   decoder (crates/sparkflash-vision/src/decode.rs, AlphaPolicy::Checkerboard).
-- The device tower and its kernels (kernels/inkling_vision_sm121.cu and
+- The device tower and its kernels (the opt_vision_patchify_padded,
+  opt_vision_layernorm_bias, opt_vision_rope_axial and opt_vision_layer_scale_add
+  entries of kernels/opt_vision_sm121.cu, and
   crates/sparkflash-model-inkling2/src/device/tower.rs) are an independent
   implementation of that arithmetic, held to the host reference above; they
   reuse this repository's DeepSeek vision GEMM and attention kernels

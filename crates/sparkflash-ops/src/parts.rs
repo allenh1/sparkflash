@@ -2482,7 +2482,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         Image::Inkling,
         &[
             sym(
-                "inkling_vision_patchify",
+                "opt_vision_patchify_padded",
                 &[Precision::Bf16, Precision::F32],
             ),
             sym("opt_vision_gemm", &[Precision::Bf16]),
@@ -2493,7 +2493,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::VisionPosition,
         Image::Inkling,
         &[sym(
-            "inkling_vision_rope",
+            "opt_vision_rope_axial",
             &[Precision::Bf16, Precision::F32],
         )],
         false,
@@ -2502,7 +2502,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::VisionNorm,
         Image::Inkling,
         &[sym(
-            "inkling_vision_layernorm",
+            "opt_vision_layernorm_bias",
             &[Precision::Bf16, Precision::F32],
         )],
         false,
@@ -2513,7 +2513,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             sym("opt_vision_attn", &[Precision::Bf16]),
             sym(
-                "inkling_vision_scale_add",
+                "opt_vision_layer_scale_add",
                 &[Precision::Bf16, Precision::F32],
             ),
         ],
@@ -2525,7 +2525,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             sym("opt_vision_gemm", &[Precision::Bf16]),
             sym(
-                "inkling_vision_scale_add",
+                "opt_vision_layer_scale_add",
                 &[Precision::Bf16, Precision::F32],
             ),
         ],

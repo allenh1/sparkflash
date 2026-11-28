@@ -661,7 +661,7 @@ __global__ void sparkflash_roce_abi_probe(RoceOneShotSlot *slot, uint64_t *sink)
 /// baseline/kernel_baseline.txt records their cubins. Every one of the fifty-two is probed on every
 /// build: a kernel that is only ever compiled by hand on a GPU host is a kernel nobody has
 /// type-checked, and the CI cuda-tests job runs exactly this probe.
-const PROBED_KERNELS: [(&str, &str); 52] = [
+const PROBED_KERNELS: [(&str, &str); 51] = [
     ("mega_mhc_sm121.cu", "mega_mhc_sm121"),
     ("b12x_mxfp8_dense_sm121.cu", "b12x_mxfp8_dense_sm121"),
     ("b12x_mxfp8_dense_m1_sm121.cu", "b12x_mxfp8_dense_m1_sm121"),
@@ -729,7 +729,6 @@ const PROBED_KERNELS: [(&str, &str); 52] = [
     ("inkling_conv_sm121.cu", "inkling_conv_sm121"),
     ("inkling_epilogue_sm121.cu", "inkling_epilogue_sm121"),
     ("inkling_moe_sm121.cu", "inkling_moe_sm121"),
-    ("inkling_vision_sm121.cu", "inkling_vision_sm121"),
     ("inkling_draft_sm121.cu", "inkling_draft_sm121"),
     // NVFP4 routed-expert wrappers over the shared prefill tile. The source has no stem-cubin
     // instance: its cubins are the released expert geometries and the synthetic per-world

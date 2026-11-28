@@ -24,7 +24,8 @@
 //! one [sparkflash_kernels::vision_tower::VisionTower] lays out: every tensor at an aligned offset
 //! of one allocation, a row zero-padded where the GEMM's K step needs it. The four stages
 //! Inkling's ViT does not share - the patch cut, the LayerNorm with a bias, the interleaved axial
-//! rope and the layer scale - are kernels/inkling_vision_sm121.cu.
+//! rope and the layer scale - are that source's `opt_vision_patchify_padded`,
+//! `opt_vision_layernorm_bias`, `opt_vision_rope_axial` and `opt_vision_layer_scale_add`.
 //!
 //! One canvas runs as:
 //!
@@ -57,13 +58,14 @@ use crate::vision::{
 
 /// The tower width the kernels are written for (OV_DIM).
 const WIDTH: usize = 1024;
-/// The heads and head width opt_vision_attn and inkling_vision_rope assume.
+/// The heads and head width opt_vision_attn and opt_vision_rope_axial assume.
 const HEADS: usize = 16;
 const HEAD_DIM: usize = 64;
-/// The patch side inkling_vision_patchify cuts (IV_PATCH) and the merge its order assumes.
+/// The patch side the Inkling image compiles opt_vision_patchify_padded for and the merge its
+/// order assumes.
 const PATCH: usize = 20;
 const MERGE: usize = 2;
-/// A patch's features padded to the GEMM's K step (IV_KP).
+/// A patch's features padded to the GEMM's K step (the body's OV_KP).
 const PATCH_STRIDE: usize = 1216;
 const QKV: usize = 3 * WIDTH;
 const BF16: usize = 2;
@@ -277,7 +279,7 @@ impl InklingVisionTower {
         if cubin.is_empty() {
             return Err(
                 "this build has no Inkling cubin: the device tower's kernels are \
-                        kernels/inkling_vision_sm121.cu"
+                        kernels/opt_vision_sm121.cu"
                     .to_owned(),
             );
         }
@@ -285,10 +287,10 @@ impl InklingVisionTower {
             Bound::new(cuda, Image::Inkling, cubin, name, precision)
         };
         let kernels = Kernels {
-            patchify: kernel("inkling_vision_patchify", Precision::F32)?,
-            layernorm: kernel("inkling_vision_layernorm", Precision::F32)?,
-            rope: kernel("inkling_vision_rope", Precision::F32)?,
-            scale_add: kernel("inkling_vision_scale_add", Precision::F32)?,
+            patchify: kernel("opt_vision_patchify_padded", Precision::F32)?,
+            layernorm: kernel("opt_vision_layernorm_bias", Precision::F32)?,
+            rope: kernel("opt_vision_rope_axial", Precision::F32)?,
+            scale_add: kernel("opt_vision_layer_scale_add", Precision::F32)?,
             gemm: kernel("opt_vision_gemm", Precision::Bf16)?,
             attention: kernel("opt_vision_attn", Precision::Bf16)?,
             widen: kernel("inkling_widen_f32", Precision::F32)?,

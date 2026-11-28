@@ -465,11 +465,6 @@ impl Image {
                 "inkling_sum_slots",
                 "inkling_summary_push",
                 "inkling_widen_f32",
-                // kernels/inkling_vision_sm121.cu: the vision tower's own stages.
-                "inkling_vision_layernorm",
-                "inkling_vision_patchify",
-                "inkling_vision_rope",
-                "inkling_vision_scale_add",
                 // kernels/inkling_draft_sm121.cu: the DSpark drafter's own stages.
                 "inkling_draft_add_round",
                 "inkling_draft_capture",
@@ -488,10 +483,14 @@ impl Image {
                 // kernels/opt_exchange_sm121.cuh: the direct-RDMA exchange's device side.
                 "opt_exchange_collect",
                 "opt_exchange_stage_bf16",
-                // kernels/opt_vision_sm121.cu, which the vision stages bring: DeepSeek's vision
-                // GEMM and attention, reused unchanged by the Inkling tower.
+                // kernels/opt_vision_sm121.cu: the vision tower's bodies, the GEMM and attention
+                // DeepSeek's tower runs and the four stages Inkling-2's ViT adds.
                 "opt_vision_attn",
                 "opt_vision_gemm",
+                "opt_vision_layer_scale_add",
+                "opt_vision_layernorm_bias",
+                "opt_vision_patchify_padded",
+                "opt_vision_rope_axial",
             ],
             Self::Dory => &[
                 "dory_attn_combine",

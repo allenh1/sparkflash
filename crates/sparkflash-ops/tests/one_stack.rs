@@ -698,7 +698,7 @@ const MODEL_NAMED_KERNELS: &[(&str, usize)] = &[
     ("deepseek", 23),
     ("dory", 14),
     ("glm", 0),
-    ("inkling", 79),
+    ("inkling", 74),
     ("qwen", 0),
 ];
 
