@@ -174,6 +174,10 @@ pub struct ModelProfile {
     /// Whether the family's four-rank group steps concurrent requests as fused lanes on every
     /// rank, with the drafting and lane-memory knobs of [RuntimeConfig].
     pub lane_group: bool,
+    /// Whether the family serves on the base's engine from its own description
+    /// ([sparkflash_model::Route::Base]): its group is the V4.1 `--tp4-rank` group, which reads
+    /// its lane count from `SPARKFLASH_LANES`, not a pack's `--concurrency`.
+    pub base: bool,
 }
 
 /// The deployment fields for the weights selector: the row its arm's registration states
@@ -207,6 +211,8 @@ pub static MODEL_PROFILES: LazyLock<Vec<ModelProfile>> = LazyLock::new(|| {
                 requires_conversion: deployment.requires_conversion,
                 requires_cubins: deployment.requires_cubins,
                 lane_group: deployment.lane_group,
+                base: sparkflash_model::arm_for_weights(&model.weights_id)
+                    .is_some_and(|arm| arm.source().route == sparkflash_model::Route::Base),
             }
         })
         .collect()
@@ -1272,6 +1278,14 @@ impl SparkConfig {
             && profile_for_weights(&self.model.weights).is_some_and(|profile| profile.lane_group)
     }
 
+    /// Whether the selected family serves on the base's engine from its own description
+    /// ([ModelProfile::base]).
+    #[must_use]
+    pub fn is_base(&self) -> bool {
+        !self.is_dynamic()
+            && profile_for_weights(&self.model.weights).is_some_and(|profile| profile.base)
+    }
+
     /// The model selector a packed four-rank launcher passes as its --model argument.
     ///
     /// The V4.1 engine is the launcher's default and takes no --model; a packed model names its
@@ -1605,9 +1619,9 @@ impl SparkConfig {
             "SPARK_MAX_SEQ_LEN".to_owned(),
             self.runtime.max_context_tokens.to_string(),
         );
-        // A lane group steps its fused lanes from --concurrency; SPARKFLASH_LANES is the V4.1
-        // scheduler's, and the packs do not read it.
-        if self.is_lane_group() {
+        // A pack's lane group steps its fused lanes from --concurrency; SPARKFLASH_LANES is the
+        // V4.1 scheduler's, which a family on the base reads too (its group is that engine's).
+        if self.is_lane_group() && !self.is_base() {
             env.insert(
                 "SPARKFLASH_CONCURRENCY".to_owned(),
                 self.runtime.max_concurrency.to_string(),
@@ -2031,25 +2045,37 @@ mod tests {
         config.model.weights = GLM_WEIGHTS_ID.to_owned();
         config.model.id = GLM_MODEL_ID.to_owned();
         config.model.checkpoint = "/data/GLM-5.3-Flash".to_owned();
-        config.model.cubins.clear();
         config.engine.kind = GLM_ENGINE_ID.to_owned();
         config.runtime.max_context_tokens = GLM_CONTEXT_TOKENS;
         config
             .validate()
             .expect("the GLM four-Spark plan validates");
         assert!(config.is_glm());
+        assert!(config.is_base());
+        assert!(config.is_lane_group());
         assert!(!config.is_qwen());
         assert!(!config.is_solo());
         assert_eq!(config.world_size(), WORLD_SIZE);
         assert!(config.requires_conversion());
-        assert!(!config.requires_cubins());
+        // The base's kernels are the external cubin directory.
+        assert!(config.requires_cubins());
         assert!(!config.requires_conversion_manifest());
         assert_eq!(config.max_context_tokens(), GLM_CONTEXT_TOKENS);
         let env = config.launch_env();
         assert_eq!(env["SPARKFLASH_MODEL"], GLM_WEIGHTS_ID);
         assert_eq!(env["SPARKFLASH_CONTEXT"], GLM_CONTEXT_TOKENS.to_string());
         assert_eq!(env["SPARK_MAX_SEQ_LEN"], GLM_CONTEXT_TOKENS.to_string());
-        assert!(!env.contains_key("SPARKFLASH_CUBINS"));
+        assert_eq!(
+            env["SPARKFLASH_CUBINS"],
+            config.cubins_path().display().to_string()
+        );
+        // The base's group reads the V4.1 lane count; --concurrency with --fuse-batch is a
+        // pack's, which the base refuses.
+        assert_eq!(
+            env["SPARKFLASH_LANES"],
+            config.runtime.max_concurrency.to_string()
+        );
+        assert!(!env.contains_key("SPARKFLASH_CONCURRENCY"));
     }
 
     fn inkling_plan() -> SparkConfig {

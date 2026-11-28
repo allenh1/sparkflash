@@ -600,11 +600,11 @@ impl Arm for Glm {
             engine: engine::GLM,
             search: "GLM-5.3-Flash",
             world_size: 4,
-            // The pack's single-node arm (which refuses the released 328 GB on memory, not on
-            // capability) and its TP=2/TP=4 group.
+            // Served by the base's four-rank group from the checkpoint's own description: the
+            // base's kernels are the external cubin directory, as the released DeepSeek's are.
             org: "zai-org",
             requires_conversion: true,
-            requires_cubins: false,
+            requires_cubins: true,
             lane_group: true,
         })
     }
