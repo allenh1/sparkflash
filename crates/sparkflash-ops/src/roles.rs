@@ -893,6 +893,324 @@ impl Combine {
     }
 }
 
+/// A scaled expert matrix: its codes and block scales, `[experts][rows][...]` each.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledMatrix {
+    /// Packed E2M1 nibbles (NVFP4) or E4M3 bytes (MXFP8).
+    pub codes: Deviceptr,
+    /// E4M3 multipliers a 16 columns (NVFP4) or ue8m0 codes a 32 (MXFP8).
+    pub scales: Deviceptr,
+}
+
+/// A layer's routed experts in one of the scaled forms: NVFP4 with each expert's tensor-wide
+/// factor (`amax / outer denominator`, [sparkflash_model::format::NvFp4Wide::Outer]) applied to
+/// its output, a `[experts]` f32 vector a matrix; or MXFP8 with no per-expert factor. The gate/up
+/// matrix keeps the checkpoint's interleaved rows (row `2c` the gate of column `c`, `2c + 1` its
+/// up), `[experts][2 * intermediate][hidden]`; the down is `[experts][hidden][intermediate]`.
+#[derive(Clone, Copy, Debug)]
+pub enum ScaledForm {
+    /// NVFP4 under the outer convention.
+    Nvfp4 {
+        /// The gate/up matrices' factors.
+        gate_up: Deviceptr,
+        /// The down matrices' factors.
+        down: Deviceptr,
+    },
+    /// MXFP8 with 32-column ue8m0 blocks.
+    Mxfp8,
+}
+
+/// One layer's scaled experts on this rank.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledLayer {
+    /// The form and its factors.
+    pub form: ScaledForm,
+    /// The interleaved gate/up matrices.
+    pub gate_up: ScaledMatrix,
+    /// The down matrices.
+    pub down: ScaledMatrix,
+}
+
+/// The rows a scaled expert pass reads and writes. `slots` is `rows * top_k`.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledRows {
+    /// `[rows][hidden]` f32, the normed stream.
+    pub input: Deviceptr,
+    /// `[slots]` i32, the router's choice.
+    pub indices: Deviceptr,
+    /// `[slots]` f32, the router's shares.
+    pub shares: Deviceptr,
+    /// `[slots]` f32, each slot's share in the mix.
+    pub mix_shares: Deviceptr,
+    /// `[slots]` i32, each slot's expert as the plan sorts it.
+    pub local: Deviceptr,
+    /// `[slots]` i32, the plan's slot order.
+    pub sorted: Deviceptr,
+    /// `[4 * min(experts, slots)]` i32, the plan's items.
+    pub items: Deviceptr,
+    /// One i32, the plan's item count.
+    pub item_count: Deviceptr,
+    /// `[slots][2 * intermediate]` f32, the interleaved gate/up rows.
+    pub band: Deviceptr,
+    /// `[slots][intermediate]` f32, the softcapped SwiGLU.
+    pub activated: Deviceptr,
+    /// `[slots][hidden]` f32, each slot's down row.
+    pub down: Deviceptr,
+    /// `[rows][hidden]` f32, the shared mix of the slots' rows.
+    pub mix: Deviceptr,
+}
+
+/// The scaled experts' shape on this rank.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledShape {
+    /// The experts this rank holds a run of (every expert, under the intermediate split).
+    pub experts: usize,
+    /// The slots a row routes to.
+    pub top_k: usize,
+    /// A row's floats.
+    pub hidden: usize,
+    /// An expert's intermediate columns on this rank.
+    pub intermediate: usize,
+    /// The SwiGLU's gate and up softcaps, 0 for an uncapped side.
+    pub caps: (f32, f32),
+}
+
+/// The routed experts in their release's scaled forms (`kernels/scaled_experts_sm121.cu`), over
+/// the router's choice left on the device: each slot's gate/up and down, `scale_2 * (W x)` with
+/// the factor on the output, the softcapped SwiGLU between them (`epilogue_softcapped_swiglu`,
+/// the sigmoid over the uncapped gate), and the mix of a row's slots by their shares in slot
+/// order (`epilogue_expert_mix`). Below [Self::PLANNED_ROWS] rows each slot reads its expert on
+/// its own (the band walk); from there the shared plan groups the slots by expert and each
+/// expert is read once for all of its slots (the item walk). The two walks' rows are the same
+/// arithmetic in the same order. Under the intermediate split every rank holds every expert's
+/// run of columns, so the mix is this rank's partial and the group's sum completes it.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledExperts {
+    kernels: [Bound; 7],
+    plan: Bound,
+}
+
+impl ScaledExperts {
+    /// The bodies.
+    pub const TABLE: KernelTable<7> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("expert_nvfp4_band", Precision::NvFp4),
+            ("expert_nvfp4_items", Precision::NvFp4),
+            ("expert_mxfp8_band", Precision::MxFp8),
+            ("expert_mxfp8_items", Precision::MxFp8),
+            ("expert_band_shares", Precision::F32),
+            ("epilogue_softcapped_swiglu", Precision::F32),
+            ("epilogue_expert_mix", Precision::F32),
+        ],
+    };
+    /// The shared plan the item walk reads.
+    pub const PLAN: KernelTable<1> = KernelTable {
+        image: Image::MoePlan,
+        symbols: [("moe_plan", Precision::Bf16)],
+    };
+    /// The rows from which the item walk runs.
+    pub const PLANNED_ROWS: usize = 5;
+    /// The rows one block of a projection computes (`EXPERT_GROUP_ROWS`, `PAIR_ROWS`).
+    const GROUP_ROWS: usize = 16;
+    /// The columns a thread reads a step (`EXPERT_GROUP`): a row and an MXFP8 block are whole
+    /// runs of it.
+    const RUN: usize = 16;
+    /// The MXFP8 block.
+    const MXFP8_BLOCK: usize = 32;
+    /// `expert_band_shares`' block.
+    const SHARES_BLOCK: u32 = 64;
+
+    /// Opens the bodies.
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open(cuda: &Cuda) -> Result<Self, String> {
+        let [plan] = Self::PLAN.load(cuda)?;
+        Ok(Self {
+            kernels: Self::TABLE.load(cuda)?,
+            plan,
+        })
+    }
+
+    /// The routed experts over `rows` rows: `rows.mix` gets each row's mix of its slots.
+    ///
+    /// # Errors
+    /// A width that is not whole runs of a thread's columns, or the driver's refusal.
+    pub fn run<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        layer: &ScaledLayer,
+        buffers: &ScaledRows,
+        shape: ScaledShape,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let ScaledShape {
+            experts,
+            top_k,
+            hidden,
+            intermediate,
+            caps,
+        } = shape;
+        if !hidden.is_multiple_of(Self::RUN) || !intermediate.is_multiple_of(Self::RUN) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "scaled experts of {hidden} by {intermediate}: a row is whole runs of the {} \
+                     columns a thread reads",
+                    Self::RUN
+                ),
+            ));
+        }
+        let slots = rows * top_k;
+        let planned = rows >= Self::PLANNED_ROWS;
+        let max_items = experts.min(slots);
+        let [
+            nvfp4_band,
+            nvfp4_items,
+            mxfp8_band,
+            mxfp8_items,
+            shares,
+            swiglu,
+            mix,
+        ] = self.kernels;
+        let shares_call = |local: u64, grid: u32| {
+            cx.launch(
+                shares,
+                ((grid, 1, 1), (Self::SHARES_BLOCK, 1, 1)),
+                &[
+                    buffers.indices.0,
+                    buffers.shares.0,
+                    buffers.mix_shares.0,
+                    slots as u64,
+                    0,
+                    experts as u64,
+                    local,
+                ],
+            )
+        };
+        if planned {
+            shares_call(
+                buffers.local.0,
+                u32::try_from(slots.div_ceil(Self::SHARES_BLOCK as usize)).unwrap_or(u32::MAX),
+            )?;
+            let plan = crate::moe::MoePlanCall::items(
+                buffers.local.0,
+                buffers.sorted.0,
+                (buffers.items.0, buffers.item_count.0),
+                (slots, experts, top_k),
+                0,
+                max_items,
+            );
+            cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
+        }
+        let projection = |matrix: ScaledMatrix,
+                          (input, out): (Deviceptr, Deviceptr),
+                          (outputs, columns, row_slots): (usize, usize, usize),
+                          factors: u64|
+         -> Result<(), BackendError> {
+            let (band, items, tail) = match layer.form {
+                ScaledForm::Nvfp4 { .. } => (nvfp4_band, nvfp4_items, factors),
+                ScaledForm::Mxfp8 => (mxfp8_band, mxfp8_items, Self::MXFP8_BLOCK as u64),
+            };
+            let blocks = u32::try_from(outputs.div_ceil(Self::GROUP_ROWS)).unwrap_or(u32::MAX);
+            let block = (BLOCK, 1, 1);
+            if planned {
+                cx.launch(
+                    items,
+                    (
+                        (blocks, u32::try_from(max_items).unwrap_or(u32::MAX), 1),
+                        block,
+                    ),
+                    &[
+                        matrix.codes.0,
+                        matrix.scales.0,
+                        input.0,
+                        out.0,
+                        outputs as u64,
+                        columns as u64,
+                        tail,
+                        buffers.sorted.0,
+                        buffers.items.0,
+                        buffers.item_count.0,
+                        row_slots as u64,
+                    ],
+                )
+            } else {
+                cx.launch(
+                    band,
+                    ((blocks, u32::try_from(slots).unwrap_or(u32::MAX), 1), block),
+                    &[
+                        matrix.codes.0,
+                        matrix.scales.0,
+                        input.0,
+                        out.0,
+                        outputs as u64,
+                        columns as u64,
+                        tail,
+                        buffers.indices.0,
+                        0,
+                        experts as u64,
+                        row_slots as u64,
+                    ],
+                )
+            }
+        };
+        let (gate_up_factors, down_factors) = match layer.form {
+            ScaledForm::Nvfp4 { gate_up, down } => (gate_up.0, down.0),
+            ScaledForm::Mxfp8 => (0, 0),
+        };
+        projection(
+            layer.gate_up,
+            (buffers.input, buffers.band),
+            (2 * intermediate, hidden, top_k),
+            gate_up_factors,
+        )?;
+        cx.launch(
+            swiglu,
+            (
+                (
+                    calls::flat_blocks(intermediate),
+                    u32::try_from(slots).unwrap_or(u32::MAX),
+                    1,
+                ),
+                (BLOCK, 1, 1),
+            ),
+            &[
+                buffers.band.0,
+                buffers.activated.0,
+                intermediate as u64,
+                u64::from(caps.0.to_bits()),
+                u64::from(caps.1.to_bits()),
+            ],
+        )?;
+        projection(
+            layer.down,
+            (buffers.activated, buffers.down),
+            (hidden, intermediate, 1),
+            down_factors,
+        )?;
+        if !planned {
+            shares_call(0, 1)?;
+        }
+        cx.launch(
+            mix,
+            ((calls::flat_blocks(hidden), rows as u32, 1), (BLOCK, 1, 1)),
+            &[
+                buffers.mix.0,
+                buffers.down.0,
+                buffers.mix_shares.0,
+                rows as u64,
+                top_k as u64,
+                hidden as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
 /// A router's rule: the kernel it names and the arguments that kernel takes. Each router keeps
 /// its own scoring, its own pick order and its own weights; a rule runs only on its own kernel, so
 /// no arm's routing takes another's arithmetic.
@@ -4771,6 +5089,10 @@ mod tests {
         RelativeAttention::TABLE
             .check()
             .expect("the relative attention");
+        ScaledExperts::TABLE.check().expect("the scaled experts");
+        ScaledExperts::PLAN
+            .check()
+            .expect("the scaled experts' plan");
         for precision in [Precision::Bf16, Precision::Fp8E4M3] {
             AbsorbedMla::table(precision)
                 .check()
