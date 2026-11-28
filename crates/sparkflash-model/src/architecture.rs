@@ -171,6 +171,24 @@ pub struct Tokens {
     pub vision_end_token_id: Option<u32>,
 }
 
+impl Tokens {
+    /// The ids a served turn stops on: `first` (the serving path's end-of-sequence id, which a
+    /// constraint ends on and a worker reads as `stop_ids[0]`), then every `eos_token_id` the
+    /// checkpoint names that is not already there. A release whose list is that one id stops
+    /// exactly as before; GLM's ends an answer on `<|user|>` or `<|observation|>` as well as on
+    /// `<|endoftext|>`, and a path that stopped on one id ran on into a turn written for the user.
+    #[must_use]
+    pub fn turn_ends(&self, first: u32) -> Vec<u32> {
+        let mut ids = vec![first];
+        for id in &self.eos_token_ids {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+}
+
 /// A looped schedule: the stored blocks are split into an input prefix, a shared recurrent
 /// block applied many times, and an output suffix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3924,6 +3942,8 @@ mod tests {
                 .all(|layer| layer.attention.indexer.is_none())
         );
         assert_eq!(architecture.tokens.eos_token_ids, [2, 3]);
+        assert_eq!(architecture.tokens.turn_ends(3), [3, 2]);
+        assert_eq!(architecture.tokens.turn_ends(9), [9, 2, 3]);
         assert_eq!(architecture.tokens.bos_token_id, Some(1));
         assert_eq!(architecture.tokens.pad_token_id, Some(0));
     }

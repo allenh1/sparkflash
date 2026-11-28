@@ -267,6 +267,8 @@ pub struct DeviceDriver {
     vocab_size: usize,
     think_start: Option<u32>,
     end_of_sequence: u32,
+    /// The end-of-sequence id, then the checkpoint's other turn ends (`Tokens::turn_ends`).
+    stop_ids: Vec<u32>,
     cluster: ClusterStatsSnapshot,
     metrics: Arc<Metrics>,
     seeds: RandomState,
@@ -451,7 +453,7 @@ impl ApiInferenceEngine for DeviceDriver {
                 u32::try_from(request.top_k).unwrap_or(0)
             },
             seed,
-            stop_ids: vec![self.end_of_sequence],
+            stop_ids: self.stop_ids.clone(),
             prompt: request.prompt_tokens,
             images: request.vision,
             constraint,
@@ -1545,6 +1547,7 @@ fn start_leader(
         vocab_size: ModelConfig::v41_flash_cached().vocab_size,
         think_start,
         end_of_sequence,
+        stop_ids: architecture.tokens.turn_ends(end_of_sequence),
         cluster,
         metrics: Arc::clone(&metrics),
         seeds: RandomState::new(),
