@@ -55,7 +55,6 @@ use sparkflash_api::engine::{
 };
 use sparkflash_api::telemetry_types::DSparkStepStats;
 use sparkflash_api::{AppState, Metrics};
-use sparkflash_engine::config::ModelConfig;
 use sparkflash_model::numerics::ConfigKey;
 use sparkflash_model_deepseek_v41::encoding::{HfTokenizerEncoder, TokenizerSeam};
 
@@ -1677,7 +1676,8 @@ fn start_leader(
             .max_tokens
             .unwrap_or(sparkflash_api::engine::MODEL_MAX_OUTPUT_TOKENS),
         max_model_len: device.max_model_len,
-        vocab_size: ModelConfig::v41_flash_cached().vocab_size,
+        // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
+        vocab_size: architecture.vocab_size,
         think_start,
         end_of_sequence,
         stop_ids: architecture.tokens.turn_ends(end_of_sequence),

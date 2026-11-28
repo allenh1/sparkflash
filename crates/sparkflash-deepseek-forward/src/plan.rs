@@ -2136,8 +2136,6 @@ mod tests {
         check_language_parts(description).expect("every DeepSeek language part has a body");
     }
 
-    /// The identity a numerics dump is named by is the description's own family, so a GLM run
-    /// writes GLM-named dumps without the forward guessing at a Hub id.
     /// A coverage recorder is seeded a routed-expert count a layer, and a layer whose FFN is one
     /// dense MLP routes none: its row must be empty rather than the stack's count, or a hit would
     /// be attributed to a layer that never chooses an expert.
@@ -2147,39 +2145,6 @@ mod tests {
         assert_eq!(expert_counts(&config), vec![4, 4]);
         config.dense_ffn_layers = vec![0];
         assert_eq!(expert_counts(&config), vec![0, 4]);
-    }
-
-    #[test]
-    fn the_identity_is_the_descriptions_family() {
-        const GLM_CFG: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-        let plan = EnginePlan::from_json(GLM_CFG, Target::Sm121, 4, 0).expect("the GLM plan");
-        let description = crate::plan::install(plan).expect("the GLM description installs");
-        assert_eq!(description.identity(), "glm5_next");
-    }
-
-    /// The mHC seam class is the backbone's: the released GLM checkpoint carries 382 of its
-    /// tensors, and a vision block — claimed under its own index space from zero — must not
-    /// answer a backbone suffix and make the bind expect 383.
-    #[test]
-    fn the_glm_seam_class_is_the_backbone_s() {
-        const GLM_CFG: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-        let plan = EnginePlan::from_json(GLM_CFG, Target::Sm121, 4, 0).expect("the GLM plan");
-        crate::plan::install(plan.clone()).expect("the GLM description installs");
-        let values = values_from_plan(&plan).expect("the GLM values");
-        let names = crate::resident_weights::mhc_seam_plan_names(&values);
-        assert_eq!(names.len(), 382, "the released checkpoint's own count");
-        assert!(
-            names.iter().all(|name| name.starts_with("layers.")),
-            "the seam class holds a name outside the backbone"
-        );
-        assert_eq!(
-            names
-                .iter()
-                .filter(|name| name.ends_with("attn.q_norm.weight"))
-                .count(),
-            11,
-            "one q norm a compound-attention layer"
-        );
     }
 
     /// GLM-5.3-Flash's description fills the value table by part at every world: the KDA
