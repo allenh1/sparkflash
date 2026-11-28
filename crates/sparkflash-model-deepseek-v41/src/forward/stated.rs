@@ -143,6 +143,15 @@ pub(crate) fn rms_norm(
     eps: f32,
 ) -> Result<(), EngineError> {
     let dim = weight.len();
+    // A zero-centred gain is `1 + w`, widened to f32 before the multiply (Qwen's
+    // `modeling_qwen*.py` RMSNorm; the crate's `lowrank_hyper::grouped_norm` order).
+    let shifted: Vec<f32>;
+    let weight = if config.stated().zero_centred {
+        shifted = weight.iter().map(|gain| 1.0 + gain).collect();
+        &shifted
+    } else {
+        weight
+    };
     if !config.stated().bf16_stream {
         return linalg::rms_norm(rows, weight, dim, eps);
     }

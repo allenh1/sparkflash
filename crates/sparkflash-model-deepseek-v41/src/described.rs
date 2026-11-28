@@ -126,8 +126,9 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// only through DSpark target layers, and a stack without them drafts nothing here. The
 /// grouped-query body's sigmoid output gate, per-head RMS q/k norm and f32 softmax (doc 09 Q1).
 /// The low-rank gated residual at the shared host body's f32 (doc 09 H); its stream-typed
-/// coefficients are the one bit change's (N3) and stay refused until then.
-pub const HOST_RUNS: [(&str, &str); 29] = [
+/// coefficients are the one bit change's (N3) and stay refused until then. A zero-centred norm
+/// gain, multiplied in f32 on an f32 stream.
+pub const HOST_RUNS: [(&str, &str); 31] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -160,6 +161,8 @@ pub const HOST_RUNS: [(&str, &str); 29] = [
     ("language.hyper_connection.collapse", "own_mix"),
     ("language.hyper_connection.inject", "two_sigmoid"),
     ("language.hyper_connection.head_fold", "mixer"),
+    ("language.rms_norm.weight", "zero_centred"),
+    ("language.rms_norm.weight_multiply", "f32"),
 ];
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
@@ -573,6 +576,17 @@ fn stated_wiring(
                 .to_owned(),
         );
     }
+    let zero_centred = choose("language.rms_norm.weight", "plain", "zero_centred")?;
+    match fact("language.rms_norm.weight_multiply") {
+        None => {}
+        Some("f32") if !bf16_stream => {}
+        Some(other) => {
+            return Err(format!(
+                "the layout states language.rms_norm.weight_multiply = {other}{}; the base multiplies an f32 stream's gains in f32",
+                if bf16_stream { " on a BF16 stream" } else { "" }
+            ));
+        }
+    }
     Ok(crate::config::StatedWiring {
         own_mix: own_mix || low_rank,
         mean_fold,
@@ -581,6 +595,7 @@ fn stated_wiring(
         index_pool,
         index_tail,
         low_rank,
+        zero_centred,
     })
 }
 

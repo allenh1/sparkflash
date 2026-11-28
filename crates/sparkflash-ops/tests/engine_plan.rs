@@ -1668,7 +1668,13 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
         assert_eq!(wiring.low_rank, stated, "{name}: the low-rank residual");
         assert_eq!(wiring.own_mix, stated, "{name}: its own mix");
         assert!(!wiring.bf16_stream && !wiring.mean_fold, "{name}");
+        assert_eq!(
+            wiring.zero_centred,
+            name != "Qwen BF16",
+            "{name}: the stated zero-centred gains"
+        );
     }
     let glm = described::from_config(GLM).expect("GLM opens");
     assert!(!glm.stated().low_rank, "GLM's residual is the manifold one");
+    assert!(!glm.stated().zero_centred, "GLM's gains are plain");
 }

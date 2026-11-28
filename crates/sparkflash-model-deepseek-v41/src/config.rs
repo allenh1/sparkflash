@@ -337,6 +337,10 @@ pub struct StatedWiring {
     /// ([sparkflash_weights::lowrank_hyper]). Every sublayer collapses with its own mix.
     #[serde(default, skip_serializing_if = "is_false")]
     pub low_rank: bool,
+    /// Every RMSNorm's stored gain is zero-centred (`rms_norm.weight = zero_centred`): the
+    /// norm multiplies by `1 + w`, widened to f32 (`rms_norm.weight_multiply = f32`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zero_centred: bool,
 }
 
 fn is_false(value: &bool) -> bool {
