@@ -182,6 +182,10 @@ pub struct TensorDecl {
     /// expert of a layer may name `{expert}` in its slot: the base then reads it as one tensor
     /// an expert ([LayoutTensor::slot_experts]).
     pub slot: Option<String>,
+    /// What a `u8` tensor's bytes are, when the release stores another class as raw bytes
+    /// (ModelOpt's packed NVFP4 pairs, MXFP8's E8M0 exponents): `f4e2m1` or `f8e8m0`. The
+    /// stored class stays `u8`; the base reads the bytes as this class.
+    pub reads_as: Option<String>,
 }
 
 /// Where one expanded tensor sits in the description.
@@ -277,6 +281,8 @@ pub struct LayoutTensor {
     pub slot: Option<String>,
     /// How a stacked tensor's per-expert slot reads it, when the slot names `{expert}`.
     pub slot_experts: Option<SlotExperts>,
+    /// The class the base reads a `u8` tensor's bytes as ([TensorDecl::reads_as]).
+    pub reads_as: Option<String>,
 }
 
 /// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
@@ -545,6 +551,8 @@ struct RawTensor {
     file: Option<String>,
     #[serde(default)]
     slot: Option<String>,
+    #[serde(default)]
+    reads_as: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -906,6 +914,33 @@ impl Layout {
                     ),
                 ));
             }
+            if let Some(reads_as) = &tensor.reads_as
+                && (tensor.dtype != "u8"
+                    || !matches!(reads_as.as_str(), "f4e2m1" | "f8e8m0")
+                    || !tensor
+                        .slot
+                        .as_deref()
+                        .is_some_and(|slot| slot.contains("{expert}")))
+            {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "tensor {:?}: reads_as {reads_as:?} reads a stacked expert tensor's u8 \
+                         bytes as f4e2m1 or f8e8m0, and this is a {} tensor{}",
+                        tensor.name,
+                        tensor.dtype,
+                        if tensor
+                            .slot
+                            .as_deref()
+                            .is_some_and(|slot| slot.contains("{expert}"))
+                        {
+                            ""
+                        } else {
+                            " with no per-expert slot"
+                        }
+                    ),
+                ));
+            }
             tensors.push(TensorDecl {
                 name: tensor.name,
                 part: tensor.part,
@@ -921,6 +956,7 @@ impl Layout {
                 unloaded: tensor.unloaded,
                 file: tensor.file,
                 slot: tensor.slot,
+                reads_as: tensor.reads_as,
             });
         }
         let vars = raw
@@ -2238,6 +2274,7 @@ impl Layout {
             file: declaration.file.clone(),
             slot,
             slot_experts,
+            reads_as: declaration.reads_as.clone(),
         });
         Ok(())
     }
@@ -3351,17 +3388,24 @@ fn checkpoint_reads(architecture: &Architecture) -> Result<CheckpointReads, Layo
                 let name = slot.replace("{expert}", &index.to_string());
                 take(name.clone(), &tensor.name)?;
                 let stored = tensor.name.clone();
-                views.insert(
-                    name,
-                    match experts {
-                        SlotExperts::Stacked { experts } => StoredView::Slice {
-                            stored,
-                            index,
-                            count: experts,
-                        },
-                        SlotExperts::Shared { .. } => StoredView::Whole { stored },
+                let view = match experts {
+                    SlotExperts::Stacked { experts } => StoredView::Slice {
+                        stored,
+                        index,
+                        count: experts,
                     },
-                );
+                    SlotExperts::Shared { .. } => StoredView::Whole { stored },
+                };
+                // The header word a stated class answers with: packed FP4 pairs are the
+                // container's I8 (twice the last axis as F4E2M1), exponents its F8_E8M0.
+                let view = match tensor.reads_as.as_deref() {
+                    Some(class) => StoredView::Reads {
+                        view: Box::new(view),
+                        dtype: if class == "f4e2m1" { "I8" } else { "F8_E8M0" }.to_owned(),
+                    },
+                    None => view,
+                };
+                views.insert(name, view);
             }
             continue;
         }

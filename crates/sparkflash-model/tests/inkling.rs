@@ -113,7 +113,9 @@ fn the_part_set_names_every_new_inkling_mechanism() {
 
 /// The stacked experts answer to the base's per-expert names: each expert's slot reads its own
 /// run of the stacked tensor, the one-value denominators answer whole to every expert, and the
-/// NVFP4 and MXFP8 layers stack under the same slots (doc 09 M).
+/// NVFP4 and MXFP8 layers stack under the same slots (doc 09 M). The u8 tensors are read as the
+/// class their bytes are (`reads_as`): the NVFP4 weights as packed E2M1 pairs, the MXFP8 row
+/// scales as E8M0 exponents.
 #[test]
 fn the_stacked_experts_read_as_one_tensor_an_expert() {
     use sparkflash_weights::safetensors::StoredView;
@@ -126,9 +128,18 @@ fn the_stacked_experts_read_as_one_tensor_an_expert() {
         index,
         count: 384,
     };
+    let reads = |view: StoredView, dtype: &str| StoredView::Reads {
+        view: Box::new(view),
+        dtype: dtype.to_owned(),
+    };
     assert_eq!(
         views["layers.0.ffn.experts.5.w13.weight"],
-        slice("model.llm.layers.0.mlp.experts.w13_weight", 5)
+        reads(slice("model.llm.layers.0.mlp.experts.w13_weight", 5), "I8")
+    );
+    assert_eq!(
+        views["layers.40.ffn.experts.5.w13.weight"],
+        slice("model.llm.layers.40.mlp.experts.w13_weight", 5),
+        "an MXFP8 weight is stored as its own class"
     );
     assert_eq!(
         views["layers.39.ffn.experts.383.w2.weight_amax"],
@@ -142,7 +153,15 @@ fn the_stacked_experts_read_as_one_tensor_an_expert() {
     );
     assert_eq!(
         views["layers.45.ffn.experts.3.w2.scale"],
-        slice("model.llm.layers.45.mlp.experts.w2_weight_scale", 3)
+        reads(
+            slice("model.llm.layers.45.mlp.experts.w2_weight_scale", 3),
+            "F8_E8M0"
+        )
+    );
+    assert_eq!(
+        views["layers.39.ffn.experts.3.w2.scale"],
+        slice("model.llm.layers.39.mlp.experts.w2_weight_scale", 3),
+        "an NVFP4 block scale is stored as E4M3"
     );
     assert!(!views.contains_key("layers.45.ffn.experts.3.w2.weight_amax"));
     let names = sparkflash_model::layout::checkpoint_names(&architecture).expect("the names");

@@ -1113,6 +1113,8 @@ when = { layers = [5, 11, 17, 23, 29, 35, 41, 47] }
 # per-expert amax vectors and the outer scale stay whole.
 
 # The NVFP4 layers (the moe part's expert_formats, 0-39) store a stacked expert tensor: [experts, 2 * intermediate, hidden / 2] packed bytes (src/tensor.rs:402-458).
+# ModelOpt stores the E2M1 pairs as U8, so the bytes are read as f4e2m1 (low nibble first); the MXFP8 row scales'
+# U8 bytes are E8M0 exponents (reads_as = "f8e8m0").
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight"
@@ -1120,6 +1122,7 @@ slot = "layers.{layer}.ffn.experts.{expert}.w13.weight"
 part = "moe"
 role = "experts"
 dtype = "u8"
+reads_as = "f4e2m1"
 shape = ["routed", "2 * intermediate", "hidden / 2"]
 split = "stacked_rows"
 tile = 2
@@ -1168,6 +1171,7 @@ slot = "layers.{layer}.ffn.experts.{expert}.w2.weight"
 part = "moe"
 role = "experts"
 dtype = "u8"
+reads_as = "f4e2m1"
 shape = ["routed", "hidden", "intermediate / 2"]
 split = "stacked_columns"
 tile = 8
@@ -1227,6 +1231,7 @@ slot = "layers.{layer}.ffn.experts.{expert}.w13.scale"
 part = "moe"
 role = "experts"
 dtype = "u8"
+reads_as = "f8e8m0"
 shape = ["routed", "2 * intermediate", "hidden / 32"]
 split = "stacked_rows"
 tile = 2
@@ -1251,6 +1256,7 @@ slot = "layers.{layer}.ffn.experts.{expert}.w2.scale"
 part = "moe"
 role = "experts"
 dtype = "u8"
+reads_as = "f8e8m0"
 shape = ["routed", "hidden", "intermediate / 32"]
 split = "stacked_columns"
 repeat = "layers"

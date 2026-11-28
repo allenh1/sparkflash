@@ -616,6 +616,16 @@ pub enum StoredView {
         /// The stored tensor's name.
         stored: String,
     },
+    /// Another view of a `U8` tensor whose bytes a layout states are another class: `dtype` is
+    /// the header word the view answers with (`I8` for packed FP4 pairs, which a spec reads as
+    /// F4E2M1 at twice the last axis; `F8_E8M0` for power-of-two exponents). The bytes are the
+    /// stored ones; only the class they are read as changes.
+    Reads {
+        /// The view whose bytes are read.
+        view: Box<StoredView>,
+        /// The header dtype the view answers with.
+        dtype: String,
+    },
 }
 
 impl StoredView {
@@ -624,17 +634,32 @@ impl StoredView {
     pub fn stored(&self) -> &str {
         match self {
             Self::Slice { stored, .. } | Self::Whole { stored } => stored,
+            Self::Reads { view, .. } => view.stored(),
         }
     }
 
     /// The descriptor `name` answers with, over the stored tensor's.
     fn descriptor(&self, name: &str, stored: &TensorHeader) -> Result<TensorHeader, WeightError> {
-        let Self::Slice { index, count, .. } = *self else {
-            return Ok(stored.clone());
-        };
         let refuse = |detail: String| WeightError::Malformed {
             name: name.to_string(),
             detail,
+        };
+        let (index, count) = match self {
+            Self::Slice { index, count, .. } => (*index, *count),
+            Self::Whole { .. } => return Ok(stored.clone()),
+            Self::Reads { view, dtype } => {
+                if stored.dtype != "U8" || !matches!(dtype.as_str(), "I8" | "F8_E8M0") {
+                    return Err(refuse(format!(
+                        "{} stores {}, and only U8 bytes are read as I8-packed FP4 or F8_E8M0 \
+                         (asked for {dtype})",
+                        self.stored(),
+                        stored.dtype
+                    )));
+                }
+                let mut descriptor = view.descriptor(name, stored)?;
+                descriptor.dtype.clone_from(dtype);
+                return Ok(descriptor);
+            }
         };
         if stored.shape.first() != Some(&count) || index >= count {
             return Err(refuse(format!(
@@ -1495,58 +1520,16 @@ pub fn write_checkpoint(
         } else {
             format!("model-{shard:05}.safetensors")
         };
-        let mut header = serde_json::Map::new();
-        let mut data: Vec<u8> = Vec::new();
-        for (spec, bytes) in tensors.iter().skip(shard).step_by(shards) {
-            if bytes.len() as u128 != spec.storage_bytes() {
-                return Err(WeightError::Malformed {
-                    name: spec.name.clone(),
-                    detail: format!(
-                        "{} bytes for a tensor whose spec stores {}",
-                        bytes.len(),
-                        spec.storage_bytes()
-                    ),
-                });
-            }
-            // The format requires each tensor's offsets to start exactly where the previous one
-            // ended (safetensors' own validate: an offset that is not the running start is
-            // InvalidOffset). Padding a tensor to an alignment writes a hole no reader accepts,
-            // so the data is contiguous: the producer's loader opens what this writer wrote.
-            let mut shape = spec.shape.clone();
-            let dtype = match spec.dtype {
-                DType::F4E2M1 => {
-                    if let Some(last) = shape.last_mut() {
-                        *last = last.div_ceil(2);
-                    }
-                    "I8"
-                }
-                other => other.name(),
-            };
-            let begin = data.len();
-            data.extend_from_slice(bytes);
+        let dealt: Vec<&(TensorSpec, Vec<u8>)> =
+            tensors.iter().skip(shard).step_by(shards).collect();
+        let file = render_safetensors(&dealt)?;
+        for (spec, bytes) in dealt {
             total_size += bytes.len() as u128;
-            header.insert(
-                spec.name.clone(),
-                serde_json::json!({
-                    "dtype": dtype,
-                    "shape": shape,
-                    "data_offsets": [begin, data.len()],
-                }),
-            );
             weight_map.insert(
                 spec.name.clone(),
                 serde_json::Value::String(file_name.clone()),
             );
         }
-        let mut block = serde_json::to_vec(&serde_json::Value::Object(header))
-            .map_err(|error| io("render a header".to_owned(), std::io::Error::other(error)))?;
-        while !block.len().is_multiple_of(8) {
-            block.push(b' ');
-        }
-        let mut file = Vec::with_capacity(8 + block.len() + data.len());
-        file.extend_from_slice(&(block.len() as u64).to_le_bytes());
-        file.extend_from_slice(&block);
-        file.extend_from_slice(&data);
         std::fs::write(directory.join(&file_name), &file)
             .map_err(|error| io(format!("write {file_name}"), error))?;
     }
@@ -1558,4 +1541,84 @@ pub fn write_checkpoint(
         .map_err(|error| io("render the index".to_owned(), std::io::Error::other(error)))?;
     std::fs::write(directory.join(INDEX_NAME), rendered)
         .map_err(|error| io(format!("write {INDEX_NAME}"), error))
+}
+
+/// Writes `tensors` as one safetensors file `file_name` in `directory`, outside any index: a
+/// release's file of its own (a drafter's `mtp.safetensors`), laid out as [write_checkpoint]
+/// lays out each shard.
+///
+/// # Errors
+///
+/// As [write_checkpoint].
+pub fn write_safetensors_file(
+    directory: &Path,
+    file_name: &str,
+    tensors: &[(TensorSpec, Vec<u8>)],
+) -> Result<(), WeightError> {
+    std::fs::create_dir_all(directory).map_err(|error| WeightError::Io {
+        name: file_label(directory),
+        detail: format!("create {}: {error}", directory.display()),
+    })?;
+    let file = render_safetensors(&tensors.iter().collect::<Vec<_>>())?;
+    std::fs::write(directory.join(file_name), &file).map_err(|error| WeightError::Io {
+        name: file_label(directory),
+        detail: format!("write {file_name}: {error}"),
+    })
+}
+
+/// One safetensors file's bytes: the header (padded with spaces to eight bytes) and the
+/// contiguous data, in the order given.
+fn render_safetensors(tensors: &[&(TensorSpec, Vec<u8>)]) -> Result<Vec<u8>, WeightError> {
+    let mut header = serde_json::Map::new();
+    let mut data: Vec<u8> = Vec::new();
+    for (spec, bytes) in tensors.iter().copied() {
+        if bytes.len() as u128 != spec.storage_bytes() {
+            return Err(WeightError::Malformed {
+                name: spec.name.clone(),
+                detail: format!(
+                    "{} bytes for a tensor whose spec stores {}",
+                    bytes.len(),
+                    spec.storage_bytes()
+                ),
+            });
+        }
+        // The format requires each tensor's offsets to start exactly where the previous one
+        // ended (safetensors' own validate: an offset that is not the running start is
+        // InvalidOffset). Padding a tensor to an alignment writes a hole no reader accepts,
+        // so the data is contiguous: the producer's loader opens what this writer wrote.
+        let mut shape = spec.shape.clone();
+        let dtype = match spec.dtype {
+            DType::F4E2M1 => {
+                if let Some(last) = shape.last_mut() {
+                    *last = last.div_ceil(2);
+                }
+                "I8"
+            }
+            other => other.name(),
+        };
+        let begin = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(
+            spec.name.clone(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [begin, data.len()],
+            }),
+        );
+    }
+    let mut block = serde_json::to_vec(&serde_json::Value::Object(header)).map_err(|error| {
+        WeightError::Malformed {
+            name: "header".to_owned(),
+            detail: format!("render a header: {error}"),
+        }
+    })?;
+    while !block.len().is_multiple_of(8) {
+        block.push(b' ');
+    }
+    let mut file = Vec::with_capacity(8 + block.len() + data.len());
+    file.extend_from_slice(&(block.len() as u64).to_le_bytes());
+    file.extend_from_slice(&block);
+    file.extend_from_slice(&data);
+    Ok(file)
 }

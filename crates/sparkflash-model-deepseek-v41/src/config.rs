@@ -990,10 +990,15 @@ impl ModelConfig {
                 "RoPE rotates pairs, so this must be even".into(),
             );
         }
-        // The absorbed form leaves through `wo` whole; only the grouped output has groups.
+        // The absorbed form leaves through `wo` whole; only the grouped output has groups. The
+        // latent's projections are the MLA's: a stack with no MLA block (Inkling's relative
+        // layers) states none.
         let grouped_output = self.absorbed_latent.is_none();
-        if (grouped_output && (self.o_groups == 0 || self.o_lora_rank == 0))
-            || self.q_lora_rank == 0
+        let runs_mla = (0..self.n_layers + self.n_mtp_layers)
+            .any(|layer| matches!(self.mixer(layer), Ok(Mixer::Mla)));
+        if runs_mla
+            && ((grouped_output && (self.o_groups == 0 || self.o_lora_rank == 0))
+                || self.q_lora_rank == 0)
         {
             return bad(
                 "o_groups",
@@ -1127,10 +1132,12 @@ impl ModelConfig {
                 );
             }
         }
-        // The window is the single-latent MLA's ring; the absorbed form keeps every position.
-        if (grouped_output && self.window_size == 0)
+        // The window is the single-latent MLA's ring; the absorbed form keeps every position. A
+        // block residual mixes the stream in place of the manifold, so it states no Sinkhorn
+        // passes.
+        if (runs_mla && grouped_output && self.window_size == 0)
             || self.hc_mult == 0
-            || self.hc_sinkhorn_iters == 0
+            || (self.hc_sinkhorn_iters == 0 && self.block_residual.is_none())
         {
             return bad(
                 "window_size",

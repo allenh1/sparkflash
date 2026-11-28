@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use sparkflash_weights::rng::TensorRng;
-use sparkflash_weights::safetensors::write_checkpoint;
+use sparkflash_weights::safetensors::{write_checkpoint, write_safetensors_file};
 use sparkflash_weights::{DType, TensorSpec, quant};
 
 use crate::config::ModelConfig;
@@ -382,8 +382,23 @@ pub fn write_described_checkpoint(
         .map_err(|error| error.to_string())?
         .ok_or("no layout describes this architecture")?;
     let quantization = &architecture.quantization;
+    let slots: std::collections::BTreeSet<&str> = planned
+        .iter()
+        .filter_map(|tensor| tensor.slot.as_deref())
+        .collect();
     let mut tensors: Vec<(TensorSpec, Vec<u8>)> = Vec::with_capacity(planned.len());
+    // A tensor the layout stores in a file of its own (a drafter's `mtp.safetensors`) is written
+    // there, outside the index, as the release stores it.
+    let mut own_files: BTreeMap<String, Vec<(TensorSpec, Vec<u8>)>> = BTreeMap::new();
     for tensor in &planned {
+        let tensors = match &tensor.file {
+            Some(file) => own_files.entry(file.clone()).or_default(),
+            None => &mut tensors,
+        };
+        if let Some(written) = explicit_bytes(tensor, &slots, seed)? {
+            tensors.push(written);
+            continue;
+        }
         let format = match tensor.dtype {
             LayoutDtype::Bf16 => WeightFormat::Bf16,
             LayoutDtype::F32 => WeightFormat::F32,
@@ -494,7 +509,91 @@ pub fn write_described_checkpoint(
             }
         }
     }
-    write_checkpoint(directory, &tensors, shards).map_err(|error| error.to_string())
+    write_checkpoint(directory, &tensors, shards).map_err(|error| error.to_string())?;
+    for (file, tensors) in &own_files {
+        write_safetensors_file(directory, file, tensors).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// A tensor the layout stores in an explicit low-precision class (`f8e4m3`, `f8e8m0`, `f4e2m1`
+/// or `u8`), written by its role, read from its slot's last leaf: `None` for a tensor in a class
+/// the format axis decides (BF16, F32, the dense and expert classes).
+///
+/// * `u8` weights are packed FP4 codes, two a byte over E2M1's whole range; `u8` scales are E8M0
+///   exponents, a power of two a block that alternates block to block (MXFP8's row scales).
+/// * An `f8e4m3` block scale beside an outer scale denominator (Inkling's NVFP4) is sized so a
+///   decoded weight is about `1 / sqrt(columns)`: E2M1 codes average about 2.9 in magnitude, the
+///   per-tensor factor is `amax / 2688` with the recipe's amax near 1.75, so the block scale is
+///   about `700 / sqrt(columns)`. Any other `f8e4m3` or `f8e8m0` tensor takes
+///   [write_synthetic_checkpoint]'s recipe for its class.
+///
+/// # Errors
+/// A `u8` tensor that is neither a weight nor a scale (named).
+fn explicit_bytes(
+    tensor: &sparkflash_model::layout::LayoutTensor,
+    slots: &std::collections::BTreeSet<&str>,
+    seed: u64,
+) -> Result<Option<(TensorSpec, Vec<u8>)>, String> {
+    use sparkflash_model::layout::LayoutDtype;
+    let dtype = match tensor.dtype {
+        LayoutDtype::F8E4M3 => DType::F8E4M3,
+        LayoutDtype::F8E8M0 => DType::F8E8M0,
+        LayoutDtype::F4E2M1 => DType::F4E2M1,
+        LayoutDtype::U8 => DType::U8,
+        _ => return Ok(None),
+    };
+    let base = tensor.slot.clone().unwrap_or_else(|| tensor.name.clone());
+    let spec = TensorSpec {
+        name: tensor.name.clone(),
+        dtype,
+        shape: tensor.shape.clone(),
+    };
+    let elements = usize::try_from(spec.elements())
+        .map_err(|_| format!("{} is too large for this machine", spec.name))?;
+    let last = tensor.shape.last().copied().unwrap_or(1);
+    let mut rng = TensorRng::new(seed, &base);
+    let bytes = match (dtype, base.rsplit('.').next().unwrap_or_default()) {
+        (DType::U8, "weight") => (0..elements)
+            .map(|_| {
+                let low = (rng.unit() * 16.0) as u8 & 0x0f;
+                let high = (rng.unit() * 16.0) as u8 & 0x0f;
+                low | (high << 4)
+            })
+            .collect(),
+        (DType::U8, "scale") => (0..elements)
+            .map(|index| {
+                let (row, col) = (index / last.max(1), index % last.max(1));
+                127 - ((row * 13 + col * 7) % 2) as u8
+            })
+            .collect(),
+        (DType::U8, _) => {
+            return Err(format!(
+                "{}: the described writer has no recipe for a u8 tensor that is neither a weight \
+                 nor a scale",
+                tensor.name
+            ));
+        }
+        (DType::F8E4M3, "scale")
+            if base.strip_suffix(".scale").is_some_and(|stem| {
+                slots.contains(format!("{stem}.weight_outer_scale_denominator").as_str())
+            }) =>
+        {
+            let width = matrix_width(last * 16);
+            (0..elements)
+                .map(|index| quant::e4m3_encode(700.0 * width * scale_at(index, &tensor.shape)))
+                .collect()
+        }
+        _ => synthetic_bytes(
+            &TensorSpec {
+                name: base,
+                ..spec.clone()
+            },
+            seed,
+            true,
+        )?,
+    };
+    Ok(Some((spec, bytes)))
 }
 
 /// The summary of one written twin fixture.
