@@ -216,7 +216,7 @@ single `LayerPlan` step.
 
 | kernel family | arithmetic it must add | reusable base |
 | :-- | :-- | :-- |
-| `inkling_attn` | no-RoPE GQA, relative-bias gather (`r @ proj` over 1,024 distances), sink logit, sigmoid output gate, q/k/rel L2 clip, tau log-scaling on full layers, 1,024 window | q4e attention body for MMA/GQA layout only |
+| `inkling_attn` | no-RoPE GQA, relative-bias gather (`r @ proj` over 1,024 distances), sink logit, sigmoid output gate, q/k/rel L2 clip, tau log-scaling on full layers, 1,024 window | token attention body for MMA/GQA layout only |
 | `inkling_conv` | causal depthwise conv 4, static and dynamic taps, residual + `1/sqrt(k+1)` scale, decode state | none; GDN conv is recurrent, not depthwise |
 | `inkling_block_res` | normalized 8-way block mix, 1/3 queries, block append | none |
 | `inkling_moe` | 384 x top-8, NVFP4 four-over-six, MXFP8 ue8m0, softcapped SwiGLU | `moe_plan`, grouped MMA and combine |
@@ -460,9 +460,9 @@ twelve parity cases pass on a GB10 (12/12: the ten previous ones plus the two ne
   in f32 before use, so the BF16-store variant is a different vector. It is now a `DenseGemm`
   symbol; the catalogue's omission would have surfaced as a resolver refusal, not a wrong number.
 * The released vocabulary is 201,024 rows, which is `64 * 3,141`: a multiple of 64 and not of
-  128. The shared `(Embedding, Qwen4Exp)` and `(LmHead, Qwen4Exp)` shape rules require 128, so an
+  128. The shared `(Embedding, Token)` and `(LmHead, Token)` shape rules require 128, so an
   `Architecture`-driven resolve refuses this checkpoint's embedding and head even though
-  `q4e_embed` is a plain row gather with no alignment requirement. The device arm loads by symbol
+  `token_embed` is a plain row gather with no alignment requirement. The device arm loads by symbol
   and is unaffected; the resolver path needs either a 64 rule with that argument recorded, or an
   Inkling entry. This is the next catalogue item, and it is why the schedule names the pair
   explicitly rather than pretending the entry resolves.
@@ -783,7 +783,7 @@ per launch, and each is why the chunked pass is a schedule of its own instead of
 decode schedule with five entries swapped for row forms: `inkling_attn_decode` →
 `inkling_attn_prefill` (one block a (row, head)), `inkling_short_conv_decode` →
 `inkling_short_conv` (a `lead` of stored history rows), `inkling_short_conv_dynamic_decode` →
-`inkling_short_conv_dynamic`, `q4e_rmsnorm` → `q4e_rmsnorm_rows`, and `inkling_kv_store`
+`inkling_short_conv_dynamic`, `token_rmsnorm` → `token_rmsnorm_rows`, and `inkling_kv_store`
 writes the chunk's positions and lets the sliding layers' ring wrap each of them.
 `SPARKFLASH_INKLING_PREFILL` selects the walk: `tensor` (the default since D117, §15), `chunk`
 (the walk this section describes, with the decode step's bits), `rows` (the token-at-a-time one)
@@ -809,7 +809,7 @@ Four defects stood between the first chunk and that trace, and each is a test no
    decode walk accumulates oldest-first. The terms were the same and the bits were not: the traces
    parted at layer four and the greedy token flipped. Both convolution entries now mirror the
    decode entry's order.
-4. **A tensor-core projection cannot keep the walk's bits.** The tiled `q4e_gemm_bf16` sums a
+4. **A tensor-core projection cannot keep the walk's bits.** The tiled `token_gemm_bf16` sums a
    row's inner dimension in its own order, and any true tensor-core product would round the
    activation to TF32's ten bits or BF16's eight before multiplying. The residual stream carries
    that rounding: with every projection on the tiled kernel the chunk still picks the walk's own
@@ -817,7 +817,7 @@ Four defects stood between the first chunk and that trace, and each is a test no
    `[149879, 149876, 151451, ...]`; leaving only the dynamic convolution's tap projection on it
    moved the prefill's own token as well, which is how that projection was found. The chunk
    therefore takes
-   `q4e_gemv_bf16`'s **batched** walk (up to eight rows a launch), which the kernel documents and
+   `token_gemv_bf16`'s **batched** walk (up to eight rows a launch), which the kernel documents and
    `crates/sparkflash-model-inkling2/tests/prefill.rs` asserts to be bit-identical to its
    one-row launches. `gemm` is kept for the comparison below and is not a served path.
 
@@ -929,10 +929,10 @@ an Inkling form:
 * **Dense projections** take the shared wide tile, `block_prefill_bf16_wide` - the body GLM's and
   Dory's prompt projections take - whenever the projection's width and inner width are whole
   32-column tiles (`wide_fits`); the rest stay on the batched GEMV.
-* **NVFP4 experts (layers 0-39)** take Qwen's grouped W4A16 MMA as Qwen runs it: `q4p_split_bf16`,
-  the shared `moe_plan`, `q4p_moe_gate_up_capped` (the same kernel with Inkling's softcapped
+* **NVFP4 experts (layers 0-39)** take Qwen's grouped W4A16 MMA as Qwen runs it: `bulk_split_bf16`,
+  the shared `moe_plan`, `bulk_moe_gate_up_capped` (the same kernel with Inkling's softcapped
   SwiGLU as its epilogue, `inkling_softcap_sm121.cuh`, shared with the decode band) and
-  `q4p_moe_down`, writing the `[slot][hidden]` partials the pair walk writes. The router's choice
+  `bulk_moe_down`, writing the `[slot][hidden]` partials the pair walk writes. The router's choice
   never leaves the device: `inkling_band_shares` writes the shares and the plan's local ids.
 * **MXFP8 experts (layers 40-47)** first stayed on the pair walk, since no grouped MXFP8 MMA
   existed in the workspace to reuse. They now take the same grouped MMA over E4M3 bytes (D120,
@@ -1370,9 +1370,9 @@ finishes in a few microseconds leaves the device idle for about as long between 
 changes take launches and serial work out of the step without moving a bit:
 
 * **Same-input projections in one launch.** A decode row's consecutive projections that read the
-  same input at the same width run as one `q4e_gemv4_bf16` launch of up to four matrices: a
+  same input at the same width run as one `token_gemv4_bf16` launch of up to four matrices: a
   sliding layer's q, k, v and relative-state projections, then its gate and sink. That kernel
-  computes each output row with the same `q4e_row_dot_bf16` and `q4e_warp_sum` as the
+  computes each output row with the same `token_row_dot_bf16` and `token_warp_sum` as the
   one-matrix GEMV, so every output is the same number. A sliding layer goes from six projection
   launches to two, a full layer to four.
 * **The block residual's rows side by side.** `inkling_block_residual` runs one block a query
@@ -1396,8 +1396,8 @@ on all twelve D117 cuts, and the greedy ids of both prompts below equal.
 
 ### Programmatic dependent launch for the Inkling kernels
 
-The `inkling_` kernels launch with programmatic stream serialization, as the `opt_`, `q4e_`,
-`q4p_` and `dory_` kernels already did. Each one opens with `OPT_PDL_ENTRY`
+The `inkling_` kernels launch with programmatic stream serialization, as the `opt_`, `token_`,
+`bulk_` and `dory_` kernels already did. Each one opens with `OPT_PDL_ENTRY`
 (`griddepcontrol.launch_dependents`, then `griddepcontrol.wait`). A kernel's launch and block
 setup then overlap the tail of the grid before it, but the kernel reads and writes nothing until
 that grid has completed. `tests/pdl_entry.rs` holds every prefixed kernel to the wait.
@@ -1461,7 +1461,7 @@ row read twice costs its latency twice. Four kernels now load their weights befo
 share work across the block. Each one runs the same operations on the same operands in the same
 order, so no output word moves:
 
-* **`q4e_rmsnorm`** (shared with GLM, Qwen and the DFlash drafter) loads its gains before the
+* **`token_rmsnorm`** (shared with GLM, Qwen and the DFlash drafter) loads its gains before the
   wait and holds its row between the sum of squares and the scaled write, up to 32 values a
   thread; a wider group keeps the two-loop walk.
 * **`inkling_logit_softcap`** ran one block over the gathered row's 200,058 entries. It now takes
@@ -1482,7 +1482,7 @@ order, so no output word moves:
 
 | micro-bench, behind a 20 µs kernel under PDL unless noted | before | after |
 |---|---|---|
-| `q4e_rmsnorm`, one 4,608-wide row | 12.45 µs | 2.2 µs |
+| `token_rmsnorm`, one 4,608-wide row | 12.45 µs | 2.2 µs |
 | `inkling_router_topk`, 384 experts, top 8 | 11.9 µs | 5.7 µs |
 | `inkling_attn_merge`, 93K keys, 12 heads (alone, min of seven) | 47.4 µs | 13.6 µs |
 | `inkling_attn_merge`, 1M keys | 763.1 µs | 190.4 µs |
@@ -1630,7 +1630,7 @@ projections, the router, the dynamic short convolution's tap projection and the 
 2,989 MB, the head alone 462 MB. A BF16 word spends 8 bits on its exponent, but the weights one
 lane reads together sit within a few binades of each other.
 
-The packed form (`kernels/bf16_packed_sm121.cuh`) follows `q4e_row_dot_bf16`'s walk: lane `l`
+The packed form (`kernels/bf16_packed_sm121.cuh`) follows `token_row_dot_bf16`'s walk: lane `l`
 reads 16-byte chunks `l`, `l + 32`, ... in steps of four chunks, then perhaps two, then one. For
 each step and lane it keeps three planes:
 
@@ -1643,12 +1643,12 @@ is an escape: its offset reads 15, and its whole word sits in the matrix's escap
 and column. A row's columns must be a multiple of 256, so every lane walks the same steps; every
 dense projection here qualifies.
 
-`q4e_gemv_packed` and `q4e_gemv4_packed` rebuild each lane's words in registers, patch in its
-escapes, and hand them to `q4e_dot_chunk` in the grouping `q4e_gemv_bf16` and `q4e_gemv4_bf16`
+`token_gemv_packed` and `token_gemv4_packed` rebuild each lane's words in registers, patch in its
+escapes, and hand them to `token_dot_chunk` in the grouping `token_gemv_bf16` and `token_gemv4_bf16`
 use. A packed projection is therefore the BF16 projection's bits, from 77% of the bytes.
 
 The arm packs at load, in place, a group of rows at a time through one scratch buffer the size
-of the widest matrix but the head. Before a group overwrites its BF16 rows, `q4e_unpack_bf16`
+of the widest matrix but the head. Before a group overwrites its BF16 rows, `token_unpack_bf16`
 rebuilds the group and counts the words that differ from those rows. A single differing word
 refuses the rank. A prompt's tensor-core tiles read BF16, so `wide` and `gemm` unpack a
 projection into the scratch first; at an 8,192-row chunk that costs nothing measurable.
@@ -1819,9 +1819,9 @@ prompt: 41.9 s of 132 s. An MXFP8 layer cost about 915 ms of expert time an 8,19
 NVFP4 layer on the grouped MMA 34 ms. The pair walk is one launch an expert over the rows that
 chose it, after the router's picks are read back to the host.
 
-The MXFP8 layers now take the NVFP4 layers' grouped MMA (`q4p_moe_body` in
-`kernels/qwen4_prefill_sm121.cu`) in an `MX8` weight form, `q4p_moe_gate_up_capped_mx8` and
-`q4p_moe_down_mx8`. A stage holds 128 weight rows of 64 E4M3 bytes and the rows' ue8m0 codes,
+The MXFP8 layers now take the NVFP4 layers' grouped MMA (`bulk_moe_body` in
+`kernels/bulk_prefill_sm121.cu`) in an `MX8` weight form, `bulk_moe_gate_up_capped_mx8` and
+`bulk_moe_down_mx8`. A stage holds 128 weight rows of 64 E4M3 bytes and the rows' ue8m0 codes,
 two stages instead of three so the shared memory stays where it was. Each weight is formed as the
 pair walk forms it, the E4M3 value times `2^(code - 127)` in f32, and then rounded to BF16. That
 rounding is exact except under codes 1 and 2, where the smallest E4M3 step times the power of two
@@ -1876,7 +1876,7 @@ Only where the runs wait changes: the activation runs are half-major in `partial
 rows wait in `activation`, which the down pass over the runs leaves unread.
 
 Two smaller changes come with it, also bit for bit. The down pass reads the gathered runs where
-they land (`q4p_moe_down_runs` and its `_mx8` form), so the join that copied the whole activation
+they land (`bulk_moe_down_runs` and its `_mx8` form), so the join that copied the whole activation
 first is gone. The row split's `partials` holds the larger of the gathered runs and the mix rows,
 not a hidden-wide row a slot, which is half the bytes.
 
@@ -1989,8 +1989,8 @@ remainder, both multiplied through the same weight fragments into one f32 accumu
 the SwiGLU rows cross the wire as both planes.
 
 `SPARKFLASH_INKLING_PLANES=head` runs the head-only forms of the six expert passes
-(`q4p_moe_gate_up_capped_head`, `q4p_moe_down_head`, and the `_mx8` and `_runs` forms of each):
-`q4p_moe_body` with `PLANES` 1 stages the head plane alone, gate_up writes only the head of its
+(`bulk_moe_gate_up_capped_head`, `bulk_moe_down_head`, and the `_mx8` and `_runs` forms of each):
+`bulk_moe_body` with `PLANES` 1 stages the head plane alone, gate_up writes only the head of its
 SwiGLU rows, and the row split gathers half the bytes. The MXFP8 form's head-only stage is
 12.5 KB, so it keeps three stages, not two. Unset or `both` keeps both planes and every bit of the
 build before: the teacher-forced logits are identical and the 93K prompt's digest is
@@ -2141,9 +2141,9 @@ built.
 
 ### The packed dense GEMVs' verify rows, split in token halves (neutral end to end)
 
-A batched `q4e_gemv_packed` / `q4e_gemv4_packed` warp took two rows against every token, so half
-the grid's warps sat idle and a lane held sixteen sums (`q4e_gemv4_packed` at 167 registers, one
-block an SM). A work item is now a pair of rows and one half of the tokens (`q4e_batch_half`):
+A batched `token_gemv_packed` / `token_gemv4_packed` warp took two rows against every token, so half
+the grid's warps sat idle and a lane held sixteen sums (`token_gemv4_packed` at 167 registers, one
+block an SM). A work item is now a pair of rows and one half of the tokens (`token_batch_half`):
 every warp works and a lane holds eight sums (127 registers). A (row, token) sum is the same walk,
 so no output word moves. Only Inkling launches these kernels.
 

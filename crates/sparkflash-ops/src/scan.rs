@@ -35,16 +35,16 @@ pub use crate::scan_report::{
 /// The GDN scan symbols for one key/value head template, most specific first.
 ///
 /// The scan image instantiates the shared body at the three pairs in the catalogue's
-/// `SCAN_HEAD_PAIRS`; the host launches `q4p_gdn_scan_64_64` and `q4p_gdn_scan_128_256` for the
+/// `SCAN_HEAD_PAIRS`; the host launches `bulk_gdn_scan_64_64` and `bulk_gdn_scan_128_256` for the
 /// two that are not the released 128/128 body (D98). Selecting the symbol from the launch's own
 /// head widths is what keeps the plan from always naming the 128/128 template on a 64/64 launch.
-/// Every list keeps `q4p_gdn_scan` and `q4e_gdn_recur` behind the template so an uninstantiated
+/// Every list keeps `bulk_gdn_scan` and `token_gdn_recur` behind the template so an uninstantiated
 /// pair still has the catalogue's reason (it will be refused by the entry's head-pair rule).
 fn gdn_symbols(key_dim: usize, value_dim: usize) -> &'static [&'static str] {
     match (key_dim, value_dim) {
-        (64, 64) => &["q4p_gdn_scan_64_64", "q4p_gdn_scan", "q4e_gdn_recur"],
-        (128, 256) => &["q4p_gdn_scan_128_256", "q4p_gdn_scan", "q4e_gdn_recur"],
-        _ => &["q4p_gdn_scan", "q4e_gdn_recur"],
+        (64, 64) => &["bulk_gdn_scan_64_64", "bulk_gdn_scan", "token_gdn_recur"],
+        (128, 256) => &["bulk_gdn_scan_128_256", "bulk_gdn_scan", "token_gdn_recur"],
+        _ => &["bulk_gdn_scan", "token_gdn_recur"],
     }
 }
 
@@ -53,9 +53,9 @@ fn gdn_symbols(key_dim: usize, value_dim: usize) -> &'static [&'static str] {
 /// no template serves is refused here, by name.
 fn kda_symbols(key_dim: usize, value_dim: usize) -> Result<&'static [&'static str], OpError> {
     match (key_dim, value_dim) {
-        (128, 128) => Ok(&["q4p_kda_scan", "q4e_kda_decay"]),
-        (64, 64) => Ok(&["q4p_kda_scan_64_64", "q4e_kda_decay"]),
-        (128, 256) => Ok(&["q4p_kda_scan_128_256", "q4e_kda_decay"]),
+        (128, 128) => Ok(&["bulk_kda_scan", "token_kda_decay"]),
+        (64, 64) => Ok(&["bulk_kda_scan_64_64", "token_kda_decay"]),
+        (128, 256) => Ok(&["bulk_kda_scan_128_256", "token_kda_decay"]),
         _ => Err(OpError::shape(
             "linear-attention scan",
             format!(
@@ -372,9 +372,9 @@ mod tests {
 
     #[test]
     fn a_kda_scan_takes_the_template_of_its_head_widths_and_refuses_the_rest() {
-        assert_eq!(kda_symbols(128, 128).unwrap()[0], "q4p_kda_scan");
-        assert_eq!(kda_symbols(64, 64).unwrap()[0], "q4p_kda_scan_64_64");
-        assert_eq!(kda_symbols(128, 256).unwrap()[0], "q4p_kda_scan_128_256");
+        assert_eq!(kda_symbols(128, 128).unwrap()[0], "bulk_kda_scan");
+        assert_eq!(kda_symbols(64, 64).unwrap()[0], "bulk_kda_scan_64_64");
+        assert_eq!(kda_symbols(128, 256).unwrap()[0], "bulk_kda_scan_128_256");
         let refused = kda_symbols(96, 96).unwrap_err().to_string();
         assert!(refused.contains("96-wide keys"), "{refused}");
     }

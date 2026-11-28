@@ -87,7 +87,7 @@ impl ModelConfig {
 
     /// The routed experts' stored format, as the checkpoint declares it.
     ///
-    /// A 4-bit release names its own convention: `nvfp4-qwen` is one E4M3 scale a 16-value
+    /// A 4-bit release names its own convention: `nvfp4-folded` is one E4M3 scale a 16-value
     /// group with a weight global and an activation global, `nvfp4-inkling` is the same group
     /// scale with a per-expert amax and outer denominator, and `fp4` is the released row-scaled
     /// MXFP4.
@@ -105,7 +105,7 @@ impl ModelConfig {
 
     /// The per-layer expert formats a joint declaration states, when it states ranges.
     ///
-    /// `expert_dtype: "nvfp4-qwen@0-3,mx-fp8-row@4-7"` is one format a range; a plain
+    /// `expert_dtype: "nvfp4-folded@0-3,mx-fp8-row@4-7"` is one format a range; a plain
     /// `expert_dtype` is no list and every layer takes [Self::expert_format].
     #[must_use]
     pub fn expert_formats(&self) -> Option<Vec<sparkflash_model::format::BlockPartFormat>> {

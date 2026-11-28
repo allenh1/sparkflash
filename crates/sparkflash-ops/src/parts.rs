@@ -42,8 +42,8 @@
 //!
 //! Every entry names an existing [Image] variant. [Image::Deepseek] covers the shared PTX set
 //! that the DeepSeek arm loads at run time; it is a real kernel set but reports no embedded
-//! bytes ([Image::available] is false), unlike [Image::Qwen4Exp], [Image::Qwen4Attn],
-//! [Image::Qwen4Moe], [Image::Qwen4Prefill], [Image::Qwen4Scan], [Image::Dflash2],
+//! bytes ([Image::available] is false), unlike [Image::Token], [Image::TokenAttention],
+//! [Image::TokenExperts], [Image::BulkPrefill], [Image::BulkScan], [Image::Dflash2],
 //! [Image::BlockPrefill], [Image::SparseMla], [Image::BlockRoutedExperts] and [Image::Decode],
 //! which
 //! this build embeds when nvcc is present.
@@ -131,23 +131,23 @@ pub struct PartKernel {
 
 /// The (key, value) head-width templates the shared GDN scan is compiled for.
 ///
-/// `qwen4_scan_sm121` instantiates the templated body at exactly these three pairs, and the Qwen
-/// device selects `q4p_gdn_scan_64_64` / `q4p_gdn_scan_128_256` for the two that are not the
-/// released 128/128 body (D98). The token `q4e_gdn_recur` body bounds the same geometries (value
+/// `bulk_scan_sm121` instantiates the templated body at exactly these three pairs, and the Qwen
+/// device selects `bulk_gdn_scan_64_64` / `bulk_gdn_scan_128_256` for the two that are not the
+/// released 128/128 body (D98). The token `token_gdn_recur` body bounds the same geometries (value
 /// head to 1024, key head to 256), so it carries the same list.
 const SCAN_HEAD_PAIRS: &[(usize, usize)] = &[(64, 64), (128, 128), (128, 256)];
 
 /// The one head-width template the released KDA host launches.
 ///
-/// `qwen4_scan_sm121.cu` exports `q4p_kda_scan_64_64` and `q4p_kda_scan_128_256` beside
-/// `q4p_kda_scan`, but the only KDA arms in the tree (GLM-5.3-Flash, and the DeepSeek layout's
-/// KDA blocks) state a 128-wide key and value head, so `q4p_kda_scan` is the template a plan
+/// `bulk_scan_sm121.cu` exports `bulk_kda_scan_64_64` and `bulk_kda_scan_128_256` beside
+/// `bulk_kda_scan`, but the only KDA arms in the tree (GLM-5.3-Flash, and the DeepSeek layout's
+/// KDA blocks) state a 128-wide key and value head, so `bulk_kda_scan` is the template a plan
 /// actually selects. The catalogue claims only that template: a 64/64 or 128/256 request is
 /// refused by name rather than launched on a body no host asks for.
 const KDA_SCAN_HEAD_PAIRS: &[(usize, usize)] = &[(128, 128)];
 
 /// The widest hidden row the GLM decode image's bodies address: the manifold mixer holds
-/// `Q4E_MHC_COLUMNS` (16) 256-wide column groups a stream (`kernels/decode_sm121.cu:715`).
+/// `TOKEN_MHC_COLUMNS` (16) 256-wide column groups a stream (`kernels/decode_sm121.cu:715`).
 /// The GLM bodies otherwise take their widths at run time, in whole 128-value FP8 tiles.
 const GLM_MAX_HIDDEN: usize = 16 * 256;
 
@@ -161,7 +161,7 @@ const GLM_MAX_HIDDEN: usize = 16 * 256;
 const GLM_HIDDEN: usize = 4096;
 
 /// The GLM indexer's score bodies stage at most 32 heads of at most 128 values
-/// (`Q4E_SPARSE_MAX_INDEX_HEADS`, `Q4E_SPARSE_MAX_INDEX_DIM`).
+/// (`TOKEN_SPARSE_MAX_INDEX_HEADS`, `TOKEN_SPARSE_MAX_INDEX_DIM`).
 const GLM_MAX_INDEX_HEADS: usize = 32;
 const GLM_MAX_INDEX_DIM: usize = 128;
 
@@ -193,8 +193,8 @@ const VISION_EPSILON_BITS: u64 = 1e-6f64.to_bits();
 
 /// The routed-expert `(hidden, experts, top-k)` shapes the Qwen MoE images are published at.
 ///
-/// The token and grouped expert bodies are runtime-shaped (up to Q4E_MAX_TOPK = 64 active of
-/// Q4P_MAX_EXPERTS = 512, on 128-column E4M3 tiles or 16-column NVFP4 groups), but the resolver
+/// The token and grouped expert bodies are runtime-shaped (up to TOKEN_MAX_TOPK = 64 active of
+/// BULK_MAX_EXPERTS = 512, on 128-column E4M3 tiles or 16-column NVFP4 groups), but the resolver
 /// picks an image by shape alone. An open rule would claim GLM-5.3's 4096-wide FP8 experts here,
 /// ahead of the GLM images that are their proven body, so the list is the releases the Qwen arm
 /// serves: Qwen3.8 (2560, 512, 10) and Qwen3.5/3.6-35B-A3B (2048, 256, 8).
@@ -202,7 +202,7 @@ const QWEN_ROUTED_SHAPES: &[(usize, usize, usize)] = &[(2560, 512, 10), (2048, 2
 
 /// The grouped-query attention group sizes this tree has a proven body for.
 ///
-/// q4e_attn is generic, and q4e_attn_group / q4e_attn_group6 specialise four and six. The
+/// token_attn is generic, and token_attn_group / token_attn_group6 specialise four and six. The
 /// published list is the set the released arms resolve at.
 const GQA_GROUPS: &[usize] = &[1, 2, 3, 4, 6, 8, 12];
 
@@ -243,16 +243,16 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // 129,280 rows is four 32,320-row shards over 5,120 hidden values. The vocab_multiple(128)
         // rule admitted widths and vocabularies no head body was compiled for.
         (Part::Embedding, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD,
-        // q4e_embed reads the table row at the runtime hidden width and copies it to f32
-        // (`kernels/qwen4_exp_sm121.cu:318-331`); it has no vocabulary alignment. Inkling's
+        // token_embed reads the table row at the runtime hidden width and copies it to f32
+        // (`kernels/token_sm121.cu:318-331`); it has no vocabulary alignment. Inkling's
         // 201,024-row table is not a multiple of the Qwen release's 128, and the same body
         // embeds it.
-        (Part::Embedding, Image::Qwen4Exp) => ShapeConstraint::ANY,
+        (Part::Embedding, Image::Token) => ShapeConstraint::ANY,
         // DeepSeek's RMSNorm bodies are the rows family's opt_misc entries and the seams'
         // standalone rmsnorm_sm121; the generated key claims the hidden width they were built
         // for, and the source's even-width bound stays beside it.
         (Part::RmsNorm, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_NORM.hidden_multiple(2),
-        (Part::RmsNorm, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_multiple(2),
+        (Part::RmsNorm, Image::Token) => ShapeConstraint::ANY.hidden_multiple(2),
         // The certified head and its device reduction are compiled at the instance's hidden
         // width and vocabulary shard, so the generated rule names the pairs the instance list
         // builds: 5,120 for the released head, 4,096 for the second shape's `_s2w1` staging and
@@ -262,10 +262,10 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // from the family's own build at the plan's width, which is what a 5,120-strided body
         // resolved for a 4,096-wide plan used to get wrong (CUDA 700).
         (Part::LmHead, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD,
-        // q4e_argmax_slices and q4e_argmax_prob_slices take the rank-local vocabulary width
-        // as a runtime argument (`kernels/qwen4_exp_sm121.cu:336-397`); neither rounds it to
+        // token_argmax_slices and token_argmax_prob_slices take the rank-local vocabulary width
+        // as a runtime argument (`kernels/token_sm121.cu:336-397`); neither rounds it to
         // 128. The head screen is not the matrix projection, which is Part::DenseGemm.
-        (Part::LmHead, Image::Qwen4Exp) => ShapeConstraint::ANY,
+        (Part::LmHead, Image::Token) => ShapeConstraint::ANY,
         // CSA2 / grouped-output LoRA MLA. The rule is the generated one: exactly the 5120-wide,
         // 512-head-dimension MLA the instance list builds, inside the 2^21-position bound the
         // selection bodies state. A width or head dimension no instance was built for is refused
@@ -289,7 +289,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // The DeepSeek indexer's compiled geometry: the 128-wide, 32-head score bodies and the
         // 512-id candidate list the select bodies are built for. Generated from the instances.
         (Part::SparseIndexer, Image::Deepseek) => CATALOGUE_DEEPSEEK_INDEXER,
-        (Part::SparseIndexer, Image::Qwen4Attn) => ShapeConstraint::ANY
+        (Part::SparseIndexer, Image::TokenAttention) => ShapeConstraint::ANY
             .hidden_equals(2560)
             .head_dim_equals(128)
             .max_heads(8),
@@ -298,15 +298,15 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .max_hidden(GLM_MAX_HIDDEN)
             .max_head_dim(GLM_MAX_INDEX_DIM)
             .max_heads(GLM_MAX_INDEX_HEADS),
-        (Part::GqaAttention, Image::Qwen4Attn) => ShapeConstraint::ANY
+        (Part::GqaAttention, Image::TokenAttention) => ShapeConstraint::ANY
             .head_dim_multiple(16)
             .gqa_groups(GQA_GROUPS),
         // GDN instantiates the templated scan at all three pairs; KDA's released host selects
         // only the 128/128 template, so its rule names only that pair.
-        (Part::GdnScan, Image::Qwen4Scan | Image::Qwen4Exp) => ShapeConstraint::ANY
+        (Part::GdnScan, Image::BulkScan | Image::Token) => ShapeConstraint::ANY
             .head_pairs(SCAN_HEAD_PAIRS)
             .window_between(2, 9),
-        (Part::KdaScan, Image::Qwen4Scan | Image::Qwen4Exp) => ShapeConstraint::ANY
+        (Part::KdaScan, Image::BulkScan | Image::Token) => ShapeConstraint::ANY
             .head_pairs(KDA_SCAN_HEAD_PAIRS)
             .window_between(2, 9),
         (Part::DenseMlp, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_MLP,
@@ -316,7 +316,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::DenseMlp, Image::BlockPrefill) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .intermediate_multiple(16),
-        (Part::DenseMlp, Image::Qwen4Exp) => ShapeConstraint::ANY
+        (Part::DenseMlp, Image::Token) => ShapeConstraint::ANY
             .hidden_equals(2560)
             .intermediate_multiple(16),
         // Dory is a 2,560-wide normalized-GPT: its custom kernels are compiled for that hidden
@@ -330,7 +330,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::DenseMlp, Image::Dory) => ShapeConstraint::ANY
             .hidden_equals(2560)
             .intermediate_equals(7168),
-        (Part::DenseMlp, Image::Qwen4Prefill) => ShapeConstraint::ANY
+        (Part::DenseMlp, Image::BulkPrefill) => ShapeConstraint::ANY
             .hidden_equals(2560)
             .intermediate_multiple(16),
         (Part::DenseMlp, Image::Decode) => ShapeConstraint::ANY
@@ -342,7 +342,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // launch width; the generated rule is exactly that set, so TP1 and TP2 are refused
         // rather than launched on padded-wrong arithmetic.
         (Part::Moe, Image::Deepseek) => CATALOGUE_DEEPSEEK_MOE.positions(0, 1 << 21),
-        (Part::Moe, Image::Qwen4Moe | Image::Qwen4Prefill) => ShapeConstraint::ANY
+        (Part::Moe, Image::TokenExperts | Image::BulkPrefill) => ShapeConstraint::ANY
             .routed_shapes(QWEN_ROUTED_SHAPES)
             .intermediate_multiple(16)
             .max_experts(512)
@@ -367,20 +367,20 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .intermediate_multiple(16)
             .max_experts(4096)
             .max_top_k(64),
-        // The shared dense projection. The b12x and q4p bodies are generic over the hidden and
+        // The shared dense projection. The b12x and bulk bodies are generic over the hidden and
         // intermediate widths, so this entry is not pinned to one model's 5120.
         // The b12x MXFP8 GEMV is generic over a runtime hidden width in whole 128-value
         // vectors (the dense-GEMM plan passes the width, not a compiled constant); the
         // 2,560-wide Qwen bulk body is the same arithmetic at a width its instances do not
         // name. The plan's family keeps this canonical body from answering another arm.
         (Part::DenseGemm, Image::Deepseek) => ShapeConstraint::ANY.hidden_multiple(128),
-        (Part::DenseGemm, Image::Qwen4Prefill) => ShapeConstraint::ANY.hidden_equals(2560),
+        (Part::DenseGemm, Image::BulkPrefill) => ShapeConstraint::ANY.hidden_equals(2560),
         (Part::DenseGemm, Image::BlockPrefill) => ShapeConstraint::ANY.hidden_multiple(128),
-        // q4e_gemv_bf16 / q4e_gemm_bf16 take rows and columns as runtime arguments: the GEMV
-        // walks `row < rows` over a runtime `columns` (`kernels/qwen4_exp_sm121.cu:407-456`)
+        // token_gemv_bf16 / token_gemm_bf16 take rows and columns as runtime arguments: the GEMV
+        // walks `row < rows` over a runtime `columns` (`kernels/token_sm121.cu:407-456`)
         // and the GEMM guards only `columns <= 0` and `batch > QG_TOKENS`
         // (`:1220-1229`). Inkling runs this entry at hidden 4,608, not Qwen's 2,560.
-        (Part::DenseGemm, Image::Qwen4Exp) => ShapeConstraint::ANY,
+        (Part::DenseGemm, Image::Token) => ShapeConstraint::ANY,
         // Dory's prompt projections are dory_mma_wide / dory_mma_wide4: the body takes cols,
         // inner and tokens at run time (`kernels/dory_sm121.cu:62-67`), and the four-matrix
         // form requires each output width to be a multiple of 32 (`:69-81`), a fact the
@@ -388,8 +388,8 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::DenseGemm, Image::Dory) => ShapeConstraint::ANY,
         (Part::DenseGemm, Image::Decode) => ShapeConstraint::ANY.hidden_multiple(128),
         (Part::Activation, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_ACTIVATION,
-        (Part::Activation, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_equals(2560),
-        (Part::Activation, Image::Qwen4Prefill) => ShapeConstraint::ANY.hidden_equals(2560),
+        (Part::Activation, Image::Token) => ShapeConstraint::ANY.hidden_equals(2560),
+        (Part::Activation, Image::BulkPrefill) => ShapeConstraint::ANY.hidden_equals(2560),
         // GLM's fused-activation bodies take their width at run time, but the only release that
         // names them is GLM's 4,096-hidden stack. The rule states that width, as Qwen's rows do,
         // so a family-free 2,560-wide request falls through to Qwen's own body instead of
@@ -399,7 +399,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             ShapeConstraint::ANY.hidden_equals(GLM_HIDDEN)
         }
         (Part::Rope, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROPE,
-        (Part::Rope, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_equals(2560),
+        (Part::Rope, Image::Token) => ShapeConstraint::ANY.hidden_equals(2560),
         // Inkling's four new arithmetic families. The relative-attention entry serves both the
         // 1,024-token sliding layers and the eight full layers, so the window is a documented
         // per-layer fact rather than an equality the full layers would fail.
@@ -434,7 +434,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // experts top-6 and the MTP 128 top-3. The old rule admitted any count up to 512, which
         // no built body serves.
         (Part::MoeRouter, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROUTER,
-        (Part::MoeRouter, Image::Qwen4Moe) => ShapeConstraint::ANY
+        (Part::MoeRouter, Image::TokenExperts) => ShapeConstraint::ANY
             .hidden_equals(2560)
             .max_experts(512)
             .max_top_k(64),
@@ -444,13 +444,13 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .max_top_k(64),
         (Part::MoeCombine, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_COMBINE,
         // The shared token combine is architecture-independent: it sums a runtime top-k over any
-        // hidden width the token image serves. This is the entry the duplicate (Moe, Qwen4Moe)
+        // hidden width the token image serves. This is the entry the duplicate (Moe, TokenExperts)
         // pair was trying to provide.
-        (Part::MoeCombine, Image::Qwen4Moe) => {
+        (Part::MoeCombine, Image::TokenExperts) => {
             ShapeConstraint::ANY.hidden_multiple(128).max_top_k(64)
         }
         (Part::GroupedMoeGemm, Image::Deepseek) => CATALOGUE_DEEPSEEK_MOE,
-        (Part::GroupedMoeGemm, Image::Qwen4Moe | Image::Qwen4Prefill) => ShapeConstraint::ANY
+        (Part::GroupedMoeGemm, Image::TokenExperts | Image::BulkPrefill) => ShapeConstraint::ANY
             .routed_shapes(QWEN_ROUTED_SHAPES)
             .intermediate_multiple(16)
             .max_experts(512)
@@ -464,9 +464,9 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::MoePlan, Image::MoePlan) => ShapeConstraint::ANY,
         // The one-shot collective is the TP4 kernel the slot ABI pins.
         (Part::Collective, Image::Rocenante) => ShapeConstraint::ANY.world_equals(4),
-        (Part::Collective, Image::Qwen4Exp) => ShapeConstraint::ANY.world_min(2),
+        (Part::Collective, Image::Token) => ShapeConstraint::ANY.world_min(2),
         (Part::HyperConnection, Image::Deepseek) => CATALOGUE_DEEPSEEK_HYPERCONNECTION,
-        (Part::HyperConnection, Image::Qwen4Exp) => ShapeConstraint::ANY
+        (Part::HyperConnection, Image::Token) => ShapeConstraint::ANY
             .hidden_multiple(256)
             .streams_between(2, 5),
         (Part::ManifoldHyperConnection, Image::Decode) => ShapeConstraint::ANY
@@ -479,7 +479,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::Engram, Image::Deepseek) => ShapeConstraint::ANY
             .hidden_multiple(32)
             .head_dim_equals(256),
-        (Part::Ple, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_multiple(128),
+        (Part::Ple, Image::Token) => ShapeConstraint::ANY.hidden_multiple(128),
         (Part::Mtp, Image::Deepseek) => CATALOGUE_DEEPSEEK_MTP,
         (Part::Mtp, Image::Dflash2) => ShapeConstraint::ANY.hidden_multiple(256),
         // The shared vision tower's components. DeepSeek's shape terms are generated from
@@ -786,8 +786,8 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Embedding,
-        Image::Qwen4Exp,
-        &[sym("q4e_embed", &[Precision::Bf16, Precision::Fp8E4M3])],
+        Image::Token,
+        &[sym("token_embed", &[Precision::Bf16, Precision::Fp8E4M3])],
         false,
     ),
     sm121(
@@ -803,19 +803,19 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::RmsNorm,
-        Image::Qwen4Exp,
+        Image::Token,
         &[
-            sym("q4e_rmsnorm", &[Precision::Bf16, Precision::F32]),
-            sym("q4e_rmsnorm_rows", &[Precision::Bf16, Precision::F32]),
+            sym("token_rmsnorm", &[Precision::Bf16, Precision::F32]),
+            sym("token_rmsnorm_rows", &[Precision::Bf16, Precision::F32]),
         ],
         false,
     ),
-    // q4e_layer_norm is launched over a prefill chunk's rows as well as a token's, so it serves
+    // token_layer_norm is launched over a prefill chunk's rows as well as a token's, so it serves
     // both passes even though its image is the decode/token cubin.
     sm121(
         Part::LayerNorm,
         Image::Decode,
-        &[sym("q4e_layer_norm", &[Precision::Bf16, Precision::F32])],
+        &[sym("token_layer_norm", &[Precision::Bf16, Precision::F32])],
         true,
     ),
     // The head's bodies index a row with OR_LM_HIDDEN, which the instance list compiles at 5,120:
@@ -847,11 +847,14 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::LmHead,
-        Image::Qwen4Exp,
+        Image::Token,
         &[
-            row("q4e_argmax_slices", &[Precision::Bf16, Precision::Fp8E4M3]),
             row(
-                "q4e_argmax_prob_slices",
+                "token_argmax_slices",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            row(
+                "token_argmax_prob_slices",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
         ],
@@ -927,29 +930,32 @@ pub const CATALOGUE: &[PartKernel] = &[
         Image::Decode,
         &[
             dec(
-                "q4e_sparse_mla_cache",
+                "token_sparse_mla_cache",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
-            dec("q4e_sparse_mla_cache_fp8", &[Precision::Fp8E4M3]),
+            dec("token_sparse_mla_cache_fp8", &[Precision::Fp8E4M3]),
             dec(
-                "q4e_sparse_mla_absorb",
-                &[Precision::Bf16, Precision::Fp8E4M3],
-            ),
-            dec(
-                "q4e_sparse_mla_attend",
+                "token_sparse_mla_absorb",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
             dec(
-                "q4e_sparse_mla_scores",
+                "token_sparse_mla_attend",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
             dec(
-                "q4e_sparse_mla_softmax",
+                "token_sparse_mla_scores",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
-            dec("q4e_sparse_mla_mix", &[Precision::Bf16, Precision::Fp8E4M3]),
             dec(
-                "q4e_sparse_mla_project",
+                "token_sparse_mla_softmax",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            dec(
+                "token_sparse_mla_mix",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            dec(
+                "token_sparse_mla_project",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
         ],
@@ -1015,11 +1021,11 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::SparseIndexer,
-        Image::ATTENTION,
+        Image::TokenAttention,
         &[
-            sym("q4e_qsa_pool", &[Precision::Bf16, Precision::Fp8E4M3]),
-            sym("q4e_qsa_scores", &[Precision::Bf16, Precision::Fp8E4M3]),
-            sym("q4e_qsa_pick", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_qsa_pool", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_qsa_scores", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_qsa_pick", &[Precision::Bf16, Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -1029,68 +1035,68 @@ pub const CATALOGUE: &[PartKernel] = &[
         // The GLM device launches all three bodies over a prefill chunk's rows as well as a
         // token's; a decode-only index_scores made the resolver refuse a launch the arm makes.
         &[
-            sym("q4e_sparse_pool", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_sparse_pool", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym(
-                "q4e_sparse_index_scores",
+                "token_sparse_index_scores",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
-            sym("q4e_sparse_pick", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_sparse_pick", &[Precision::Bf16, Precision::Fp8E4M3]),
         ],
         false,
     ),
     sm121(
         Part::GqaAttention,
-        Image::ATTENTION,
+        Image::TokenAttention,
         &[
-            sym("q4e_attn", &[Precision::Bf16, Precision::Fp8E4M3]),
-            sym("q4e_attn_group", &[Precision::Bf16, Precision::Fp8E4M3]),
-            sym("q4e_attn_group6", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_attn", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_attn_group", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_attn_group6", &[Precision::Bf16, Precision::Fp8E4M3]),
             // Every causal position, split over the context: a layer with no sparse indexer.
-            sym("q4e_attn_full", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_attn_full", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym(
-                "q4e_attn_full_combine",
+                "token_attn_full_combine",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
             // The BF16 cache a boundary row appends to its lane, and the row-at-a-time form
             // the sparse indexer writes its keys through.
-            sym("q4e_cache_bf16", &[Precision::Bf16]),
-            sym("q4e_cache_rows_bf16", &[Precision::Bf16]),
+            sym("token_cache_bf16", &[Precision::Bf16]),
+            sym("token_cache_rows_bf16", &[Precision::Bf16]),
         ],
         true,
     ),
     sm121(
         Part::GdnScan,
-        Image::SCAN,
+        Image::BulkScan,
         &[
             pre(
-                "q4p_gdn_conv",
+                "bulk_gdn_conv",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             pre(
-                "q4p_gdn_conv_state",
+                "bulk_gdn_conv_state",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             pre(
-                "q4p_gdn_prep",
+                "bulk_gdn_prep",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             pre(
-                "q4p_gdn_scan",
+                "bulk_gdn_scan",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             // The two non-128/128 bodies are the same template instantiated at the other
             // key/value head pairs in [SCAN_HEAD_PAIRS]. Naming them is what lets ScanPlan
             // resolve the symbol the launch actually runs instead of always naming 128/128.
             pre(
-                "q4p_gdn_scan_64_64",
+                "bulk_gdn_scan_64_64",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             pre(
-                "q4p_gdn_scan_128_256",
+                "bulk_gdn_scan_128_256",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             pre(
-                "q4p_gdn_gate",
+                "bulk_gdn_gate",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
         ],
@@ -1098,44 +1104,44 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::GdnScan,
-        Image::TOKEN,
+        Image::Token,
         &[
             dec(
-                "q4e_gdn_conv",
+                "token_gdn_conv",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             dec(
-                "q4e_gdn_recur",
+                "token_gdn_recur",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             // The same recurrence split over a head's value columns, for a KDA head whose
             // whole state does not fit one block.
-            dec("q4e_gdn_recur_columns", &[Precision::Bf16]),
+            dec("token_gdn_recur_columns", &[Precision::Bf16]),
         ],
         false,
     ),
     sm121(
         Part::KdaScan,
-        Image::SCAN,
+        Image::BulkScan,
         &[
             pre(
-                "q4p_kda_prep",
+                "bulk_kda_prep",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             pre(
-                "q4p_kda_scan",
+                "bulk_kda_scan",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             pre(
-                "q4p_kda_scan_64_64",
+                "bulk_kda_scan_64_64",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             pre(
-                "q4p_kda_scan_128_256",
+                "bulk_kda_scan_128_256",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
             pre(
-                "q4p_gdn_gate",
+                "bulk_gdn_gate",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
         ],
@@ -1143,9 +1149,9 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::KdaScan,
-        Image::TOKEN,
+        Image::Token,
         &[dec(
-            "q4e_kda_decay",
+            "token_kda_decay",
             &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
         )],
         false,
@@ -1182,32 +1188,32 @@ pub const CATALOGUE: &[PartKernel] = &[
         false,
     ),
     // The bulk-prefill MLP body precedes the token image's few-row GEMM: a prefill request
-    // should pick q4p_dense_mma, while a decode request still falls through to the token entry
-    // because every q4p symbol is prefill-only.
+    // should pick bulk_dense_mma, while a decode request still falls through to the token entry
+    // because every bulk symbol is prefill-only.
     sm121(
         Part::DenseMlp,
-        Image::PREFILL,
+        Image::BulkPrefill,
         &[
-            tc_chunk("q4p_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
-            tc_chunk("q4p_dense_fp8", &[Precision::Fp8E4M3]),
-            pre("q4p_epilogue", &[Precision::Bf16]),
+            tc_chunk("bulk_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
+            tc_chunk("bulk_dense_fp8", &[Precision::Fp8E4M3]),
+            pre("bulk_epilogue", &[Precision::Bf16]),
         ],
         false,
     ),
     sm121(
         Part::DenseMlp,
-        Image::TOKEN,
+        Image::Token,
         &[
-            row_all("q4e_gemm_bf16", &[Precision::Bf16, Precision::F32]),
-            row("q4e_shared_gate_up", &[Precision::Bf16, Precision::F32]),
+            row_all("token_gemm_bf16", &[Precision::Bf16, Precision::F32]),
+            row("token_shared_gate_up", &[Precision::Bf16, Precision::F32]),
             // The same body is the Activation part's; it runs over the projected chunk in
             // prefill and over a token's row in decode, so both entries describe one phase.
-            sym("q4e_swiglu", &[Precision::Bf16, Precision::F32]),
-            dec("q4e_quantize_e4m3_rows", &[Precision::Bf16]),
-            row_dec("q4e_gemv_tiled_bf16", &[Precision::Bf16]),
-            row_dec("q4e_gemv_tiled_e4m3", &[Precision::Fp8E4M3]),
+            sym("token_swiglu", &[Precision::Bf16, Precision::F32]),
+            dec("token_quantize_e4m3_rows", &[Precision::Bf16]),
+            row_dec("token_gemv_tiled_bf16", &[Precision::Bf16]),
+            row_dec("token_gemv_tiled_e4m3", &[Precision::Fp8E4M3]),
             // The Qwen3.5/3.6 FP8 release's block-scaled dense projections (BF16 tile scales).
-            row_dec("q4e_gemv_tiled_e4m3_tile", &[Precision::Fp8E4M3]),
+            row_dec("token_gemv_tiled_e4m3_tile", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -1219,15 +1225,15 @@ pub const CATALOGUE: &[PartKernel] = &[
             // rows, a row the tile's bits.
             tc_token("decode_fp8b128_rows", &[Precision::Fp8E4M3]),
             row_dec(
-                "q4e_gemv_tiled_bf16_parts",
+                "token_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
             ),
             // The same GEMV over the packed form's planes (sparkflash_ops::packed).
             row_dec(
-                "q4e_gemv_tiled_packed_parts",
+                "token_gemv_tiled_packed_parts",
                 &[Precision::Bf16, Precision::F32],
             ),
-            row_dec("q4e_gemv_tiled_e4m3_block", &[Precision::Fp8E4M3]),
+            row_dec("token_gemv_tiled_e4m3_block", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -1287,19 +1293,19 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::DenseGemm,
-        Image::PREFILL,
+        Image::BulkPrefill,
         &[
-            tc_chunk("q4p_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
-            tc_chunk("q4p_dense_fp8", &[Precision::Fp8E4M3]),
+            tc_chunk("bulk_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
+            tc_chunk("bulk_dense_fp8", &[Precision::Fp8E4M3]),
             // The E4M3 token body (Qwen's bf16 block scales) and the packed BF16 token body,
             // both on the tile's chain: one to eight rows, a row the tile's bits.
-            tc_token("q4p_dense_fp8_rows", &[Precision::Fp8E4M3]),
-            tc_token("q4p_dense_packed_rows", &[Precision::Bf16]),
-            tc_rows("q4p_dense_rows", &[Precision::Bf16]),
-            row_rows("q4p_gemm_rows", &[Precision::Bf16]),
+            tc_token("bulk_dense_fp8_rows", &[Precision::Fp8E4M3]),
+            tc_token("bulk_dense_packed_rows", &[Precision::Bf16]),
+            tc_rows("bulk_dense_rows", &[Precision::Bf16]),
+            row_rows("bulk_gemm_rows", &[Precision::Bf16]),
             // The hyper connection's up projection and stream mix for a few rows.
-            row_rows("q4p_hyper_up_rows", &[Precision::Bf16]),
-            pre("q4p_split_bf16", &[Precision::Bf16]),
+            row_rows("bulk_hyper_up_rows", &[Precision::Bf16]),
+            pre("bulk_split_bf16", &[Precision::Bf16]),
         ],
         false,
     ),
@@ -1351,24 +1357,24 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::DenseGemm,
-        Image::TOKEN,
+        Image::Token,
         &[
-            row_all("q4e_gemm_bf16", &[Precision::Bf16, Precision::F32]),
-            row_dec("q4e_gemv_bf16", &[Precision::Bf16]),
-            row_dec("q4e_gemv4_bf16", &[Precision::Bf16]),
-            row_dec("q4e_gemv_tiled_bf16", &[Precision::Bf16]),
-            row_dec("q4e_gemv_tiled_e4m3", &[Precision::Fp8E4M3]),
+            row_all("token_gemm_bf16", &[Precision::Bf16, Precision::F32]),
+            row_dec("token_gemv_bf16", &[Precision::Bf16]),
+            row_dec("token_gemv4_bf16", &[Precision::Bf16]),
+            row_dec("token_gemv_tiled_bf16", &[Precision::Bf16]),
+            row_dec("token_gemv_tiled_e4m3", &[Precision::Fp8E4M3]),
             // The Qwen3.5/3.6 FP8 release's block-scaled dense projections (BF16 tile scales).
-            row_dec("q4e_gemv_tiled_e4m3_tile", &[Precision::Fp8E4M3]),
+            row_dec("token_gemv_tiled_e4m3_tile", &[Precision::Fp8E4M3]),
             // The packed BF16 form's row walk and its load-time pack/unpack pair
             // (sparkflash_ops::packed): the dense arm reads the same bits from fewer bytes.
-            row_dec("q4e_gemv_packed", &[Precision::Bf16]),
-            row_dec("q4e_gemv4_packed", &[Precision::Bf16]),
-            sym("q4e_pack_bf16", &[Precision::Bf16]),
-            sym("q4e_unpack_bf16", &[Precision::Bf16]),
+            row_dec("token_gemv_packed", &[Precision::Bf16]),
+            row_dec("token_gemv4_packed", &[Precision::Bf16]),
+            sym("token_pack_bf16", &[Precision::Bf16]),
+            sym("token_unpack_bf16", &[Precision::Bf16]),
             // The K-split fold of the token GEMM: an elementwise reduction of f32 partials to
-            // the BF16 epilogue, launched beside q4e_gemm_bf16.
-            sym("q4e_gemm_reduce", &[Precision::Bf16, Precision::F32]),
+            // the BF16 epilogue, launched beside token_gemm_bf16.
+            sym("token_gemm_reduce", &[Precision::Bf16, Precision::F32]),
         ],
         false,
     ),
@@ -1393,18 +1399,18 @@ pub const CATALOGUE: &[PartKernel] = &[
             // rows, a row the tile's bits.
             tc_token("decode_fp8b128_rows", &[Precision::Fp8E4M3]),
             row_dec(
-                "q4e_gemv_tiled_bf16_parts",
+                "token_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
             ),
             // The same GEMV over the packed form's planes (sparkflash_ops::packed).
             row_dec(
-                "q4e_gemv_tiled_packed_parts",
+                "token_gemv_tiled_packed_parts",
                 &[Precision::Bf16, Precision::F32],
             ),
-            row_dec("q4e_gemv_tiled_e4m3_block", &[Precision::Fp8E4M3]),
+            row_dec("token_gemv_tiled_e4m3_block", &[Precision::Fp8E4M3]),
             // SLM's L2 prefetch hint over the next kernels' weights: no arithmetic, and it
             // reads the same spans the projections do.
-            dec("q4e_prefetch_l2", &[Precision::F32]),
+            dec("token_prefetch_l2", &[Precision::F32]),
         ],
         false,
     ),
@@ -1430,36 +1436,36 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Activation,
-        Image::TOKEN,
+        Image::Token,
         &[
-            sym("q4e_swiglu", &[Precision::Bf16, Precision::F32]),
-            sym("q4e_swiglu_clamped", &[Precision::Bf16, Precision::F32]),
+            sym("token_swiglu", &[Precision::Bf16, Precision::F32]),
+            sym("token_swiglu_clamped", &[Precision::Bf16, Precision::F32]),
             // The residual add, the chunk's layout fan-out and the state zero the dense arm
             // launches beside its projections.
-            sym("q4e_add", &[Precision::Bf16, Precision::F32]),
-            sym("q4e_deinterleave", &[Precision::Bf16, Precision::F32]),
-            sym("q4e_zero", &[Precision::Bf16, Precision::F32]),
+            sym("token_add", &[Precision::Bf16, Precision::F32]),
+            sym("token_deinterleave", &[Precision::Bf16, Precision::F32]),
+            sym("token_zero", &[Precision::Bf16, Precision::F32]),
             // A flat copy of an f32 state or widened-stream region.
-            sym("q4e_copy_flat", &[Precision::F32]),
-            sym("q4e_narrow_bf16", &[Precision::Bf16]),
+            sym("token_copy_flat", &[Precision::F32]),
+            sym("token_narrow_bf16", &[Precision::Bf16]),
             // A stated block's row placement, and its gated activation and expert combine in
             // the producer's BF16 types.
-            sym("q4e_copy_rows", &[Precision::F32]),
-            sym("q4e_swiglu_held", &[Precision::Bf16]),
-            sym("q4e_combine_held", &[Precision::Bf16]),
+            sym("token_copy_rows", &[Precision::F32]),
+            sym("token_swiglu_held", &[Precision::Bf16]),
+            sym("token_combine_held", &[Precision::Bf16]),
         ],
         false,
     ),
     sm121(
         Part::Activation,
-        Image::PREFILL,
+        Image::BulkPrefill,
         &[
-            pre("q4p_epilogue", &[Precision::Bf16]),
+            pre("bulk_epilogue", &[Precision::Bf16]),
             // A Qwen FP8 chunk's MoE SwiGLU is the grouped path's activation, not a BF16
-            // epilogue. Its inputs are the gate/up tile's f32 rows (q4p_moe_swiglu_fp8 takes
+            // epilogue. Its inputs are the gate/up tile's f32 rows (bulk_moe_swiglu_fp8 takes
             // `const float*`), so the body's operand class is F32 even though the plan that
             // launches it is FP8: both precisions name the same kernel.
-            pre("q4p_moe_swiglu_fp8", &[Precision::Fp8E4M3, Precision::F32]),
+            pre("bulk_moe_swiglu_fp8", &[Precision::Fp8E4M3, Precision::F32]),
         ],
         false,
     ),
@@ -1480,7 +1486,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::Activation,
         Image::Decode,
-        &[sym("q4e_swiglu_limited", &[Precision::Bf16])],
+        &[sym("token_swiglu_limited", &[Precision::Bf16])],
         false,
     ),
     sm121(
@@ -1498,8 +1504,8 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Rope,
-        Image::TOKEN,
-        &[sym("q4e_rope", &[Precision::Bf16])],
+        Image::Token,
+        &[sym("token_rope", &[Precision::Bf16])],
         false,
     ),
     // Inkling-2-Small. The relative-attention pair is one body with a one-row (decode) and a
@@ -1556,7 +1562,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("inkling_block_residual", &[Precision::Bf16, Precision::F32]),
             // The chained form: one template instantiated at each (query, next) pair the chunk
             // walk launches, one symbol a pair the way the GDN scan entry names its
-            // q4p_gdn_scan_64_64 / _128_256 instantiations. The catalogue had a hole here for
+            // bulk_gdn_scan_64_64 / _128_256 instantiations. The catalogue had a hole here for
             // the whole released arm: the walk loaded these six by name and the entry named
             // only the one- and two-launch bodies, so the typed lookup refused the boot.
             chain("inkling_block_residual_chain_q1_n0"),
@@ -1638,8 +1644,8 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Quantize,
-        Image::TOKEN,
-        &[dec("q4e_quantize_e4m3_rows", &[Precision::Bf16])],
+        Image::Token,
+        &[dec("token_quantize_e4m3_rows", &[Precision::Bf16])],
         false,
     ),
     sm121(
@@ -1684,10 +1690,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             deepseek_sym("routed_format_down_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
             deepseek_sym(
-                "routed_format_gate_up_nvfp4_qwen_sm121",
+                "routed_format_gate_up_nvfp4_folded_sm121",
                 &[Precision::NvFp4],
             ),
-            deepseek_sym("routed_format_down_nvfp4_qwen_sm121", &[Precision::NvFp4]),
+            deepseek_sym("routed_format_down_nvfp4_folded_sm121", &[Precision::NvFp4]),
             deepseek_sym(
                 "routed_format_gate_up_nvfp4_inkling_sm121",
                 &[Precision::NvFp4],
@@ -1753,54 +1759,54 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Moe,
-        Image::ROUTED_EXPERTS,
+        Image::TokenExperts,
         &[
             // These bodies decode packed E2M1 codes, so their operand class is NVFP4 alone.
             // A BF16 or F32 document has no routed-expert body here.
-            row_dec("q4e_expert_gate_up", &[Precision::NvFp4]),
-            row_dec("q4e_expert_down", &[Precision::NvFp4]),
+            row_dec("token_expert_gate_up", &[Precision::NvFp4]),
+            row_dec("token_expert_down", &[Precision::NvFp4]),
             // The token FP8 experts are the short-batch path (a decode step and a chunk below
             // GEMM_MIN_BATCH); the grouped FP8 tile in the PREFILL entry below is the chunk path.
-            row("q4e_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
-            row("q4e_expert_down_fp8", &[Precision::Fp8E4M3]),
+            row("token_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
+            row("token_expert_down_fp8", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
-    // The genuine FP8 grouped prefill bodies. `q4p_moe_gate_up` and `q4p_moe_down` are the NVFP4
-    // grouped bodies, and `q4p_moe_rows_*` are their panel form: those read packed E2M1 codes and
+    // The genuine FP8 grouped prefill bodies. `bulk_moe_gate_up` and `bulk_moe_down` are the NVFP4
+    // grouped bodies, and `bulk_moe_rows_*` are their panel form: those read packed E2M1 codes and
     // claim `NvFp4` only; the body's MXFP8 form is its own `_mx8` symbols. A Qwen FP8
     // chunk resolves the `_fp8` symbols in this image.
     sm121(
         Part::Moe,
-        Image::PREFILL,
+        Image::BulkPrefill,
         &[
-            tc_tile("q4p_moe_gate_up", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_down", &[Precision::NvFp4]),
-            tc_rows("q4p_moe_rows_gate_up", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down", &[Precision::NvFp4]),
+            tc_rows("bulk_moe_rows_gate_up", &[Precision::NvFp4]),
             // Inkling's interleaved w13 and softcapped SwiGLU, the same body's arguments.
-            tc_rows("q4p_moe_rows_gate_up_capped", &[Precision::NvFp4]),
-            tc_rows("q4p_moe_rows_down", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
-            pre("q4p_moe_swiglu_fp8", &[Precision::Fp8E4M3]),
-            tc_tile("q4p_moe_down_fp8", &[Precision::Fp8E4M3]),
+            tc_rows("bulk_moe_rows_gate_up_capped", &[Precision::NvFp4]),
+            tc_rows("bulk_moe_rows_down", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
+            pre("bulk_moe_swiglu_fp8", &[Precision::Fp8E4M3]),
+            tc_tile("bulk_moe_down_fp8", &[Precision::Fp8E4M3]),
             // Inkling-2-Small's gate_up pass: the same body over an interleaved w13 with the
-            // softcapped SwiGLU; its down pass is q4p_moe_down.
-            tc_tile("q4p_moe_gate_up_capped", &[Precision::NvFp4]),
+            // softcapped SwiGLU; its down pass is bulk_moe_down.
+            tc_tile("bulk_moe_gate_up_capped", &[Precision::NvFp4]),
             // The same two passes over Inkling's MXFP8 layers (E4M3 bytes, a ue8m0 code a 32).
             // The MXFP8 grouped tile is also the decode rows' body (Inkling's one-to-eight-row
             // band takes it as it stands; the catalogue has no MXFP8 few-row form).
-            tc("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
-            tc("q4p_moe_down_mx8", &[Precision::MxFp8]),
+            tc("bulk_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
+            tc("bulk_moe_down_mx8", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
-            tc_tile("q4p_moe_down_runs", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_down_runs_mx8", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),
             // The six passes' head-only forms (SPARKFLASH_INKLING_PLANES=head).
-            tc_tile("q4p_moe_gate_up_capped_head", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
-            tc_tile("q4p_moe_down_head", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_down_mx8_head", &[Precision::MxFp8]),
-            tc_tile("q4p_moe_down_runs_head", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_down_runs_mx8_head", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_gate_up_capped_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_down_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_mx8_head", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_down_runs_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_runs_mx8_head", &[Precision::MxFp8]),
         ],
         false,
     ),
@@ -1820,7 +1826,10 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::Moe,
         Image::Decode,
-        &[row_dec("q4e_expert_gemv_e4m3_block", &[Precision::Fp8E4M3])],
+        &[row_dec(
+            "token_expert_gemv_e4m3_block",
+            &[Precision::Fp8E4M3],
+        )],
         false,
     ),
     // Router, combine and grouped GEMM are their own catalogue identities. Sharing Part::Moe
@@ -1844,18 +1853,21 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::MoeRouter,
-        Image::ROUTED_EXPERTS,
+        Image::TokenExperts,
         &[
-            sym("q4e_router", &[Precision::Bf16, Precision::F32]),
+            sym("token_router", &[Precision::Bf16, Precision::F32]),
             // The shared score/top-k/renormalise body the dense arm launches.
-            sym("q4e_route", &[Precision::Bf16, Precision::F32]),
+            sym("token_route", &[Precision::Bf16, Precision::F32]),
         ],
         false,
     ),
     sm121(
         Part::MoeRouter,
         Image::Decode,
-        &[sym("q4e_noaux_router", &[Precision::Bf16, Precision::F32])],
+        &[sym(
+            "token_noaux_router",
+            &[Precision::Bf16, Precision::F32],
+        )],
         false,
     ),
     sm121(
@@ -1877,8 +1889,8 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::MoeCombine,
-        Image::ROUTED_EXPERTS,
-        &[sym("q4e_moe_combine", &[Precision::Bf16, Precision::F32])],
+        Image::TokenExperts,
+        &[sym("token_moe_combine", &[Precision::Bf16, Precision::F32])],
         false,
     ),
     // The routed experts' mix. The shared combine sums its slots unweighted and adds a shared
@@ -1909,16 +1921,16 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::GroupedMoeGemm,
-        Image::ROUTED_EXPERTS,
+        Image::TokenExperts,
         &[
             // These bodies decode packed E2M1 codes, so their operand class is NVFP4 alone.
             // A BF16 or F32 document has no routed-expert body here.
-            row_dec("q4e_expert_gate_up", &[Precision::NvFp4]),
-            row_dec("q4e_expert_down", &[Precision::NvFp4]),
+            row_dec("token_expert_gate_up", &[Precision::NvFp4]),
+            row_dec("token_expert_down", &[Precision::NvFp4]),
             // The token FP8 bodies serve a decode step and a short prefill chunk; a real chunk
-            // resolves the grouped `q4p_moe_*_fp8` symbols below.
-            row("q4e_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
-            row("q4e_expert_down_fp8", &[Precision::Fp8E4M3]),
+            // resolves the grouped `bulk_moe_*_fp8` symbols below.
+            row("token_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
+            row("token_expert_down_fp8", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -1927,46 +1939,46 @@ pub const CATALOGUE: &[PartKernel] = &[
     // claim a tensor-core grouped body it has none of.
     sm121(
         Part::DenseGemm,
-        Image::ROUTED_EXPERTS,
+        Image::TokenExperts,
         &[
-            row_dec("q4e_expert_gate_up_bf16", &[Precision::Bf16]),
-            row_dec("q4e_expert_gate_up_bf16_clamped", &[Precision::Bf16]),
-            row_dec("q4e_expert_down_bf16", &[Precision::Bf16]),
-            row_dec("q4e_expert_gate_up_fp8_clamped", &[Precision::Fp8E4M3]),
+            row_dec("token_expert_gate_up_bf16", &[Precision::Bf16]),
+            row_dec("token_expert_gate_up_bf16_clamped", &[Precision::Bf16]),
+            row_dec("token_expert_down_bf16", &[Precision::Bf16]),
+            row_dec("token_expert_gate_up_fp8_clamped", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
     sm121(
         Part::GroupedMoeGemm,
-        Image::PREFILL,
+        Image::BulkPrefill,
         &[
-            tc_tile("q4p_moe_gate_up", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_down", &[Precision::NvFp4]),
-            tc_rows("q4p_moe_rows_gate_up", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down", &[Precision::NvFp4]),
+            tc_rows("bulk_moe_rows_gate_up", &[Precision::NvFp4]),
             // Inkling's interleaved w13 and softcapped SwiGLU, the same body's arguments.
-            tc_rows("q4p_moe_rows_gate_up_capped", &[Precision::NvFp4]),
-            tc_rows("q4p_moe_rows_down", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
-            pre("q4p_moe_swiglu_fp8", &[Precision::Fp8E4M3]),
-            tc_tile("q4p_moe_down_fp8", &[Precision::Fp8E4M3]),
+            tc_rows("bulk_moe_rows_gate_up_capped", &[Precision::NvFp4]),
+            tc_rows("bulk_moe_rows_down", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
+            pre("bulk_moe_swiglu_fp8", &[Precision::Fp8E4M3]),
+            tc_tile("bulk_moe_down_fp8", &[Precision::Fp8E4M3]),
             // Inkling-2-Small's gate_up pass: the same body over an interleaved w13 with the
-            // softcapped SwiGLU; its down pass is q4p_moe_down.
-            tc_tile("q4p_moe_gate_up_capped", &[Precision::NvFp4]),
+            // softcapped SwiGLU; its down pass is bulk_moe_down.
+            tc_tile("bulk_moe_gate_up_capped", &[Precision::NvFp4]),
             // The same two passes over Inkling's MXFP8 layers (E4M3 bytes, a ue8m0 code a 32).
             // The MXFP8 grouped tile is also the decode rows' body (Inkling's one-to-eight-row
             // band takes it as it stands; the catalogue has no MXFP8 few-row form).
-            tc("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
-            tc("q4p_moe_down_mx8", &[Precision::MxFp8]),
+            tc("bulk_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
+            tc("bulk_moe_down_mx8", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
-            tc_tile("q4p_moe_down_runs", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_down_runs_mx8", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),
             // The six passes' head-only forms (SPARKFLASH_INKLING_PLANES=head).
-            tc_tile("q4p_moe_gate_up_capped_head", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
-            tc_tile("q4p_moe_down_head", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_down_mx8_head", &[Precision::MxFp8]),
-            tc_tile("q4p_moe_down_runs_head", &[Precision::NvFp4]),
-            tc_tile("q4p_moe_down_runs_mx8_head", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_gate_up_capped_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_down_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_mx8_head", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_down_runs_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_runs_mx8_head", &[Precision::MxFp8]),
         ],
         false,
     ),
@@ -1986,7 +1998,10 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::GroupedMoeGemm,
         Image::Decode,
-        &[row_dec("q4e_expert_gemv_e4m3_block", &[Precision::Fp8E4M3])],
+        &[row_dec(
+            "token_expert_gemv_e4m3_block",
+            &[Precision::Fp8E4M3],
+        )],
         false,
     ),
     // The draft's own plan builder (opt_moe_plan_sm121) sits beside the shared one; DeepSeek's
@@ -2034,8 +2049,8 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Collective,
-        Image::TOKEN,
-        &[sym("q4e_sum_slots", &[Precision::Bf16, Precision::F32])],
+        Image::Token,
+        &[sym("token_sum_slots", &[Precision::Bf16, Precision::F32])],
         false,
     ),
     sm121(
@@ -2080,10 +2095,10 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::HyperConnection,
-        Image::TOKEN,
+        Image::Token,
         &[
             sym(
-                "q4e_hyper_down",
+                "token_hyper_down",
                 &[
                     Precision::Bf16,
                     Precision::Fp8E4M3,
@@ -2092,7 +2107,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                 ],
             ),
             sym(
-                "q4e_hyper_up",
+                "token_hyper_up",
                 &[
                     Precision::Bf16,
                     Precision::Fp8E4M3,
@@ -2101,7 +2116,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                 ],
             ),
             sym(
-                "q4e_hyper_mix",
+                "token_hyper_mix",
                 &[
                     Precision::Bf16,
                     Precision::Fp8E4M3,
@@ -2110,7 +2125,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                 ],
             ),
             sym(
-                "q4e_hyper_inject",
+                "token_hyper_inject",
                 &[
                     Precision::Bf16,
                     Precision::Fp8E4M3,
@@ -2119,7 +2134,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                 ],
             ),
             sym(
-                "q4e_hyper_down_tiled",
+                "token_hyper_down_tiled",
                 &[
                     Precision::Bf16,
                     Precision::Fp8E4M3,
@@ -2128,7 +2143,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                 ],
             ),
             sym(
-                "q4e_hyper_up_tiled",
+                "token_hyper_up_tiled",
                 &[
                     Precision::Bf16,
                     Precision::Fp8E4M3,
@@ -2138,9 +2153,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             // The widened streams themselves are f32: the fold to the branch's width, the
             // widen back out, and the injection the residual takes.
-            sym("q4e_fold_streams", &[Precision::F32]),
-            sym("q4e_widen_streams", &[Precision::F32]),
-            sym("q4e_inject", &[Precision::F32]),
+            sym("token_fold_streams", &[Precision::F32]),
+            sym("token_widen_streams", &[Precision::F32]),
+            sym("token_inject", &[Precision::F32]),
         ],
         false,
     ),
@@ -2148,10 +2163,10 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::ManifoldHyperConnection,
         Image::Decode,
         &[
-            sym("q4e_mhc_in", &[Precision::Bf16, Precision::Fp8E4M3]),
-            sym("q4e_mhc_post", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_mhc_in", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_mhc_post", &[Precision::Bf16, Precision::Fp8E4M3]),
             // The head's fold, and the stated RMSNorm of one stream (an MLA latent's norm).
-            sym("q4e_mhc_head", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("token_mhc_head", &[Precision::Bf16, Precision::Fp8E4M3]),
         ],
         true,
     ),
@@ -2275,10 +2290,10 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Ple,
-        Image::TOKEN,
+        Image::Token,
         &[
             sym(
-                "q4e_ple_gate",
+                "token_ple_gate",
                 &[
                     Precision::Bf16,
                     Precision::Fp8E4M3,
@@ -2287,7 +2302,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                 ],
             ),
             sym(
-                "q4e_ple_conv",
+                "token_ple_conv",
                 &[
                     Precision::Bf16,
                     Precision::Fp8E4M3,
@@ -2295,7 +2310,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                     Precision::F32,
                 ],
             ),
-            sym("q4e_rope", &[Precision::Bf16]),
+            sym("token_rope", &[Precision::Bf16]),
         ],
         true,
     ),
@@ -2347,10 +2362,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             deepseek_sym("routed_format_down_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
             deepseek_sym(
-                "routed_format_gate_up_nvfp4_qwen_sm121",
+                "routed_format_gate_up_nvfp4_folded_sm121",
                 &[Precision::NvFp4],
             ),
-            deepseek_sym("routed_format_down_nvfp4_qwen_sm121", &[Precision::NvFp4]),
+            deepseek_sym("routed_format_down_nvfp4_folded_sm121", &[Precision::NvFp4]),
             deepseek_sym(
                 "routed_format_gate_up_nvfp4_inkling_sm121",
                 &[Precision::NvFp4],
@@ -2661,7 +2676,7 @@ pub const WAIVERS: &[Waiver] = &[
         phase: KernelPhase::Both,
         rows: RowBand::ALL,
         measurement: "heads are row GEMVs in every catalogue entry (cert_lm_head_sm121, \
-                      opt_lm_head, opt_rows_lm_head, q4e_argmax_*); no tensor-core head body and \
+                      opt_lm_head, opt_rows_lm_head, token_argmax_*); no tensor-core head body and \
                       no measurement recorded",
     },
     Waiver {
@@ -2669,13 +2684,13 @@ pub const WAIVERS: &[Waiver] = &[
         precision: Some(Precision::Fp8E4M3),
         phase: KernelPhase::Both,
         rows: RowBand::ALL,
-        measurement: "Qwen's FP8 head is the row body q4e_argmax_prob_slices; no tensor-core \
+        measurement: "Qwen's FP8 head is the row body token_argmax_prob_slices; no tensor-core \
                       head body and no measurement recorded",
     },
     // The BF16 decode rows now split three ways. GLM's BF16 parts keep their row GEMV (its
     // FP8 rows take decode_fp8b128_rows), and Inkling's non-head dense projections keep
     // BATCH_ROWS (8) row GEMV rows before its tile. Dory's projections and Inkling's head take
-    // the wide tile's few-row body (q4p_dense_rows), whose row is dory_mma_wide's and
+    // the wide tile's few-row body (bulk_dense_rows), whose row is dory_mma_wide's and
     // block_prefill_bf16_wide's; the numbers are the row-count thresholds, not a speed
     // measurement, and none is recorded.
     Waiver {
@@ -2686,7 +2701,7 @@ pub const WAIVERS: &[Waiver] = &[
         measurement: "GLM's BF16 parts keep MAX_ROWS (8) row GEMV rows before \
                       glm_prefill_bf16_*, and Inkling's non-head dense projections keep \
                       BATCH_ROWS (8); Dory's projections and Inkling's head take the wide \
-                      tile's few-row body (q4p_dense_rows). Row band from the released \
+                      tile's few-row body (bulk_dense_rows). Row band from the released \
                       constants; no one-row measurement recorded",
     },
     Waiver {
@@ -2695,7 +2710,7 @@ pub const WAIVERS: &[Waiver] = &[
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
         measurement: "Inkling's MLP rows keep BATCH_ROWS (8) row GEMV rows; Dory's take the \
-                      wide tile's few-row body (q4p_dense_rows, whose row is dory_mma_wide's), \
+                      wide tile's few-row body (bulk_dense_rows, whose row is dory_mma_wide's), \
                       and GLM's MLP rows are FP8 and take the tile's few-row body \
                       (decode_fp8b128_rows). No one-row measurement recorded",
     },
@@ -2726,13 +2741,13 @@ pub const WAIVERS: &[Waiver] = &[
         precision: Some(Precision::Fp8E4M3),
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "Qwen's q4e_expert_*_fp8 token experts are row bodies below \
+        measurement: "Qwen's token_expert_*_fp8 token experts are row bodies below \
                       GEMM_MIN_BATCH = 64; the grouped FP8 tile is prefill-only \
                       (crates/sparkflash-ops/src/parts.rs:1035-1038). No one-row measurement \
                       recorded",
     },
     // Inkling's one-to-eight-row MXFP8 experts take the grouped tile itself
-    // (q4p_moe_gate_up_capped_mx8 / q4p_moe_down_mx8, now catalogued on both passes); the
+    // (bulk_moe_gate_up_capped_mx8 / bulk_moe_down_mx8, now catalogued on both passes); the
     // steered band above that, up to its 64-row limit, still walks the row matvecs.
     Waiver {
         part: Some(Part::GroupedMoeGemm),
@@ -2742,15 +2757,15 @@ pub const WAIVERS: &[Waiver] = &[
         rows: RowBand::new(crate::gemv::GEMV_MAX_BATCH + 1, 64),
         measurement: "Inkling's nine-to-64-row steered band keeps the row matvecs \
                       (inkling_mxfp8_expert_band / _items); its one-to-eight-row band takes \
-                      the grouped MXFP8 tile body (q4p_moe_gate_up_capped_mx8 / \
-                      q4p_moe_down_mx8). No one-row measurement recorded",
+                      the grouped MXFP8 tile body (bulk_moe_gate_up_capped_mx8 / \
+                      bulk_moe_down_mx8). No one-row measurement recorded",
     },
     Waiver {
         part: Some(Part::Moe),
         precision: Some(Precision::Fp8E4M3),
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "Qwen's q4e_expert_*_fp8 token experts are row bodies below \
+        measurement: "Qwen's token_expert_*_fp8 token experts are row bodies below \
                       GEMM_MIN_BATCH = 64; GLM's grouped FP8 tile is prefill-only. No one-row \
                       measurement recorded",
     },
@@ -2761,8 +2776,8 @@ pub const WAIVERS: &[Waiver] = &[
         rows: RowBand::new(crate::gemv::GEMV_MAX_BATCH + 1, 64),
         measurement: "Inkling's nine-to-64-row steered band keeps the row matvecs \
                       (inkling_mxfp8_expert_band / _items); its one-to-eight-row band takes \
-                      the grouped MXFP8 tile body (q4p_moe_gate_up_capped_mx8 / \
-                      q4p_moe_down_mx8). No one-row measurement recorded",
+                      the grouped MXFP8 tile body (bulk_moe_gate_up_capped_mx8 / \
+                      bulk_moe_down_mx8). No one-row measurement recorded",
     },
     // DeepSeek's three bit dependences: documented properties of its paths, not missing bodies.
     Waiver {
@@ -3288,7 +3303,7 @@ const DORY_SYMBOLS: &[&str] = &[
 ];
 
 /// The shared Qwen token kernels Dory's projections and embedding load.
-const DORY_QWEN_SYMBOLS: &[&str] = &["q4e_embed", "q4e_gemv4_bf16", "q4e_gemv_bf16"];
+const DORY_QWEN_SYMBOLS: &[&str] = &["token_embed", "token_gemv4_bf16", "token_gemv_bf16"];
 
 /// The device arm that serves a checkpoint of a family registered on the dynamic engine.
 ///
@@ -3320,7 +3335,7 @@ pub fn dynamic_device_arm_hosting(
         // The released BF16 checkpoint has a Dory device arm: its custom kernels live in the
         // Dory image and its token projections reuse the Qwen token image. Without both images
         // this build's executor is the CPU host reference, so the arm is not advertised.
-        if !Image::Dory.available() || !Image::Qwen4Exp.available() {
+        if !Image::Dory.available() || !Image::Token.available() {
             return Err(
                 "this build has no Dory/Qwen cubin, so the Dory checkpoint stays on the CPU \
                  host reference"
@@ -3340,7 +3355,7 @@ pub fn dynamic_device_arm_hosting(
         let missing: Vec<&str> = DORY_QWEN_SYMBOLS
             .iter()
             .copied()
-            .filter(|symbol| !Image::Qwen4Exp.exported_symbols().contains(symbol))
+            .filter(|symbol| !Image::Token.exported_symbols().contains(symbol))
             .collect();
         if !missing.is_empty() {
             return Err(format!(
@@ -3398,65 +3413,68 @@ pub const DENSE_DEVICE_ARM: &str = "the shared dense device arm";
 
 /// The token-image kernels the shared dense arm launches.
 pub const DENSE_TOKEN_SYMBOLS: &[&str] = &[
-    "q4e_add",
-    "q4e_deinterleave",
-    "q4e_embed",
-    "q4e_gemv_bf16",
-    "q4e_gemv_tiled_e4m3_tile",
-    "q4e_rmsnorm",
-    "q4e_rope",
-    "q4e_sum_slots",
-    "q4e_swiglu",
-    "q4e_swiglu_clamped",
-    "q4e_zero",
+    "token_add",
+    "token_deinterleave",
+    "token_embed",
+    "token_gemv_bf16",
+    "token_gemv_tiled_e4m3_tile",
+    "token_rmsnorm",
+    "token_rope",
+    "token_sum_slots",
+    "token_swiglu",
+    "token_swiglu_clamped",
+    "token_zero",
 ];
 
 /// The scan-image kernels the shared dense arm's Gated DeltaNet layers launch
 /// ([crate::gdn]): the conv and its history, the prep, the gated norm, and the scan at each head
 /// pair [crate::scan::ScanPlan] may resolve.
 pub const DENSE_GDN_SYMBOLS: &[&str] = &[
-    "q4p_gdn_conv",
-    "q4p_gdn_conv_state",
-    "q4p_gdn_gate",
-    "q4p_gdn_prep",
-    "q4p_gdn_scan",
-    "q4p_gdn_scan_128_256",
-    "q4p_gdn_scan_64_64",
+    "bulk_gdn_conv",
+    "bulk_gdn_conv_state",
+    "bulk_gdn_gate",
+    "bulk_gdn_prep",
+    "bulk_gdn_scan",
+    "bulk_gdn_scan_128_256",
+    "bulk_gdn_scan_64_64",
 ];
 
 /// The prefill-image kernel the shared dense arm's block-scaled FP8 prompt projections launch
 /// ([crate::projection::Fp8Tile]).
-pub const DENSE_FP8_TILE_SYMBOL: &str = "q4p_dense_fp8";
+pub const DENSE_FP8_TILE_SYMBOL: &str = "bulk_dense_fp8";
 
 /// The attention-image kernels the shared dense arm launches.
-pub const DENSE_ATTENTION_SYMBOLS: &[&str] =
-    &["q4e_attn_full", "q4e_attn_full_combine", "q4e_cache_bf16"];
+pub const DENSE_ATTENTION_SYMBOLS: &[&str] = &[
+    "token_attn_full",
+    "token_attn_full_combine",
+    "token_cache_bf16",
+];
 
 /// The routed-expert kernels the shared dense arm launches for an MoE layer: the router, the
 /// token path's BF16 and block-scaled FP8 expert passes (and their clamped forms) and the combine.
 pub const DENSE_MOE_SYMBOLS: &[&str] = &[
-    "q4e_expert_down_bf16",
-    "q4e_expert_down_fp8",
-    "q4e_expert_gate_up_bf16",
-    "q4e_expert_gate_up_bf16_clamped",
-    "q4e_expert_gate_up_fp8",
-    "q4e_expert_gate_up_fp8_clamped",
-    "q4e_moe_combine",
-    "q4e_route",
+    "token_expert_down_bf16",
+    "token_expert_down_fp8",
+    "token_expert_gate_up_bf16",
+    "token_expert_gate_up_bf16_clamped",
+    "token_expert_gate_up_fp8",
+    "token_expert_gate_up_fp8_clamped",
+    "token_moe_combine",
+    "token_route",
 ];
 
-/// The most experts the shared arm's router and plan hold (`Q4E_MAX_EXPERTS`,
+/// The most experts the shared arm's router and plan hold (`TOKEN_MAX_EXPERTS`,
 /// `MOE_PLAN_MAX_EXPERTS`).
 pub const DENSE_MAX_EXPERTS: usize = crate::moe::MAX_EXPERTS;
 
-/// The most experts a token of the shared arm activates (`Q4E_MAX_TOPK`).
+/// The most experts a token of the shared arm activates (`TOKEN_MAX_TOPK`).
 pub const DENSE_MAX_TOP_K: usize = 64;
 
 /// The image entry of the shared wide tile the dense arm's prompt projections launch
 /// ([crate::projection::WideTile]); the Dory image carries it.
 pub const DENSE_WIDE_SYMBOL: &str = "dory_mma_wide";
 
-/// The largest head the split full attention takes (`Q4E_BLOCK`).
+/// The largest head the split full attention takes (`TOKEN_BLOCK`).
 pub const DENSE_MAX_HEAD_DIM: usize = 256;
 
 /// Whether this build's images carry every kernel the shared dense arm launches.
@@ -3465,12 +3483,12 @@ pub const DENSE_MAX_HEAD_DIM: usize = 256;
 /// The image or the symbols this build is missing.
 pub fn dense_device_images() -> Result<(), String> {
     for (image, symbols) in [
-        (Image::Qwen4Exp, DENSE_TOKEN_SYMBOLS),
-        (Image::Qwen4Attn, DENSE_ATTENTION_SYMBOLS),
+        (Image::Token, DENSE_TOKEN_SYMBOLS),
+        (Image::TokenAttention, DENSE_ATTENTION_SYMBOLS),
         (Image::Dory, &[DENSE_WIDE_SYMBOL][..]),
-        (Image::Qwen4Prefill, &[DENSE_FP8_TILE_SYMBOL][..]),
-        (Image::Qwen4Moe, DENSE_MOE_SYMBOLS),
-        (Image::Qwen4Scan, DENSE_GDN_SYMBOLS),
+        (Image::BulkPrefill, &[DENSE_FP8_TILE_SYMBOL][..]),
+        (Image::TokenExperts, DENSE_MOE_SYMBOLS),
+        (Image::BulkScan, DENSE_GDN_SYMBOLS),
         (Image::MoePlan, &["moe_plan"][..]),
     ] {
         if !image.available() {
@@ -4306,11 +4324,11 @@ mod tests {
     #[test]
     fn every_catalogued_image_is_a_known_image_variant() {
         let known = [
-            Image::Qwen4Exp,
-            Image::Qwen4Attn,
-            Image::Qwen4Moe,
-            Image::Qwen4Prefill,
-            Image::Qwen4Scan,
+            Image::Token,
+            Image::TokenAttention,
+            Image::TokenExperts,
+            Image::BulkPrefill,
+            Image::BulkScan,
             Image::Dflash2,
             Image::BlockPrefill,
             Image::SparseMla,
@@ -4523,21 +4541,21 @@ mod tests {
             ..PartGeometry::new()
         };
         let embedding = kernels(Part::Embedding, Target::Sm121)
-            .find(|entry| entry.image == Image::Qwen4Exp)
+            .find(|entry| entry.image == Image::Token)
             .expect("the token embedding entry");
         assert!(
             embedding.shape.accepts(&geometry).is_ok(),
-            "q4e_embed is runtime-shaped: {geometry:?}"
+            "token_embed is runtime-shaped: {geometry:?}"
         );
         let head = kernels(Part::LmHead, Target::Sm121)
-            .find(|entry| entry.image == Image::Qwen4Exp)
+            .find(|entry| entry.image == Image::Token)
             .expect("the token head entry");
         assert!(
             head.shape.accepts(&geometry).is_ok(),
-            "q4e_argmax_slices is runtime-shaped: {geometry:?}"
+            "token_argmax_slices is runtime-shaped: {geometry:?}"
         );
         let dense = kernels(Part::DenseGemm, Target::Sm121)
-            .find(|entry| entry.image == Image::Qwen4Exp)
+            .find(|entry| entry.image == Image::Token)
             .expect("the token dense entry");
         for hidden in [2560, 4608] {
             assert!(
@@ -4548,7 +4566,7 @@ mod tests {
                         ..PartGeometry::new()
                     })
                     .is_ok(),
-                "q4e_gemv_bf16 / q4e_gemm_bf16 are runtime-shaped at {hidden}"
+                "token_gemv_bf16 / token_gemm_bf16 are runtime-shaped at {hidden}"
             );
         }
     }
@@ -4665,14 +4683,14 @@ mod tests {
             ..PartGeometry::new()
         };
         for (part, images) in [
-            (Part::Embedding, &[Image::Qwen4Exp][..]),
+            (Part::Embedding, &[Image::Token][..]),
             (Part::RmsNorm, &[Image::Dory][..]),
             (Part::LmHead, &[Image::Dory][..]),
             (Part::GqaAttention, &[Image::Dory][..]),
             (Part::DenseMlp, &[Image::Dory][..]),
             (
                 Part::DenseGemm,
-                &[Image::Qwen4Exp, Image::Qwen4Prefill, Image::Dory][..],
+                &[Image::Token, Image::BulkPrefill, Image::Dory][..],
             ),
         ] {
             for image in images {
@@ -4729,11 +4747,11 @@ mod tests {
     #[test]
     fn the_resolver_and_the_catalogue_share_one_loadability_predicate() {
         for image in [
-            Image::Qwen4Exp,
-            Image::Qwen4Attn,
-            Image::Qwen4Moe,
-            Image::Qwen4Prefill,
-            Image::Qwen4Scan,
+            Image::Token,
+            Image::TokenAttention,
+            Image::TokenExperts,
+            Image::BulkPrefill,
+            Image::BulkScan,
             Image::Dflash2,
             Image::BlockPrefill,
             Image::SparseMla,
@@ -4788,7 +4806,7 @@ mod tests {
         );
         let architecture = Architecture::from_json(DORY).expect("Dory config");
         let arm = dynamic_device_arm(&architecture);
-        if Image::Dory.available() && Image::Qwen4Exp.available() {
+        if Image::Dory.available() && Image::Token.available() {
             assert_eq!(arm, Ok("the Dory device arm"));
         } else {
             let error = arm.expect_err("a build without both images stays on the host");
@@ -5516,9 +5534,9 @@ mod tests {
         assert!(has(Part::DenseGemm, KernelPhase::Decode));
         assert!(has(Part::DenseMlp, KernelPhase::Decode));
         assert!(has(Part::Moe, KernelPhase::Decode));
-        // Dory's decode rows take q4p_dense_rows, the wide tile's few-row body.
+        // Dory's decode rows take bulk_dense_rows, the wide tile's few-row body.
         assert!(WAIVERS.iter().any(|waiver| {
-            waiver.part == Some(Part::DenseGemm) && waiver.measurement.contains("q4p_dense_rows")
+            waiver.part == Some(Part::DenseGemm) && waiver.measurement.contains("bulk_dense_rows")
         }));
         // The heads on row GEMVs.
         assert!(has(Part::LmHead, KernelPhase::Both));

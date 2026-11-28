@@ -16,7 +16,7 @@
 // its tensor-parallel world.
 //
 // The drafter is a five-layer bf16 transformer: its projections, norms, rotary and SwiGLU are the
-// token image's q4e_* kernels, launched on the drafter's own weights. This image holds only what
+// token image's token_* kernels, launched on the drafter's own weights. This image holds only what
 // DFlash 2 adds on top of them:
 //
 //   - q4d_capture: one target layer's completed rows, averaged over the hyper-connection
@@ -46,10 +46,10 @@
 
 #include <cuda_bf16.h>
 
-#include "q4e_common_sm121.cuh"
+#include "token_common_sm121.cuh"
 
 // The shared xor butterfly, under the name the drafter used.
-#define q4d_warp_sum q4e_warp_sum_all
+#define q4d_warp_sum token_warp_sum_all
 #include <math_constants.h>
 
 // The drafter's head width; q4d_attn holds one query head in a warp, four floats a lane.

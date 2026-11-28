@@ -311,14 +311,14 @@ fn the_qwen_moe_prefill_and_decode_bodies_differ() {
             .resolve_for(moe, KernelPhase::Prefill)
             .expect("prefill MoE")
             .image,
-        Image::Qwen4Prefill
+        Image::BulkPrefill
     );
     assert_eq!(
         resolver
             .resolve_for(moe, KernelPhase::Decode)
             .expect("decode MoE")
             .image,
-        Image::Qwen4Moe
+        Image::TokenExperts
     );
 }
 
@@ -326,7 +326,7 @@ fn the_qwen_moe_prefill_and_decode_bodies_differ() {
 fn expected_image(name: &str, part: Part, phase: KernelPhase) -> Option<Image> {
     match (name, part) {
         ("DeepSeek", Part::LmHead | Part::DenseMlp) => Some(Image::Deepseek),
-        (_, Part::LmHead) => Some(Image::Qwen4Exp),
+        (_, Part::LmHead) => Some(Image::Token),
         ("GLM FP8" | "GLM BF16", Part::DenseMlp) => Some(match phase {
             KernelPhase::Decode => Image::Decode,
             KernelPhase::Prefill | KernelPhase::Both => Image::BlockPrefill,
@@ -402,13 +402,13 @@ fn both_qwen_arms_resolve_their_own_dense_prefill_body() {
         let prefill = resolver
             .resolve_for(&requirement, KernelPhase::Prefill)
             .unwrap_or_else(|error| panic!("{name} dense prefill: {error}"));
-        assert_eq!(prefill.image, Image::Qwen4Prefill, "{name}");
-        assert_eq!(prefill.symbol_name(), "q4p_dense_mma", "{name}");
+        assert_eq!(prefill.image, Image::BulkPrefill, "{name}");
+        assert_eq!(prefill.symbol_name(), "bulk_dense_mma", "{name}");
         assert_ne!(prefill.image, Image::BlockPrefill, "{name}");
         let decode = resolver
             .resolve_for(&requirement, KernelPhase::Decode)
             .unwrap_or_else(|error| panic!("{name} dense decode: {error}"));
-        assert_eq!(decode.image, Image::Qwen4Exp, "{name}");
+        assert_eq!(decode.image, Image::Token, "{name}");
     }
 }
 
@@ -491,13 +491,17 @@ fn the_qwen_fp8_arm_boot_checks_both_passes_at_tp4() {
         let prefill = resolver
             .resolve_for(&dense, KernelPhase::Prefill)
             .unwrap_or_else(|error| panic!("Qwen FP8 TP{world} dense prefill: {error}"));
-        assert_eq!(prefill.image, Image::Qwen4Prefill, "Qwen FP8 TP{world}");
-        assert_eq!(prefill.symbol_name(), "q4p_dense_mma", "Qwen FP8 TP{world}");
+        assert_eq!(prefill.image, Image::BulkPrefill, "Qwen FP8 TP{world}");
+        assert_eq!(
+            prefill.symbol_name(),
+            "bulk_dense_mma",
+            "Qwen FP8 TP{world}"
+        );
     }
 }
 
 /// D1: a Qwen FP8 chunk resolves the genuine grouped FP8 prefill bodies, not the NVFP4 grouped
-/// GEMM that `q4p_moe_gate_up`/`q4p_moe_down` implement, and a token step resolves the FP8 token
+/// GEMM that `bulk_moe_gate_up`/`bulk_moe_down` implement, and a token step resolves the FP8 token
 /// experts. The token FP8 bodies serve both passes because the device launches them over short
 /// prefill batches as well as decode steps.
 #[test]
@@ -532,7 +536,7 @@ fn the_qwen_fp8_arm_resolves_the_grouped_fp8_symbols_at_tp4() {
         .unwrap_or_else(|error| panic!("Qwen FP8 TP4 grouped prefill: {error}"));
     assert_eq!(
         chunk.kernel(),
-        KernelId::new(Target::Sm121, Image::Qwen4Prefill, "q4p_moe_gate_up_fp8"),
+        KernelId::new(Target::Sm121, Image::BulkPrefill, "bulk_moe_gate_up_fp8"),
         "Qwen FP8 TP4 grouped prefill"
     );
     // A token step falls through the prefill-only grouped bodies to the token FP8 experts.
@@ -540,7 +544,11 @@ fn the_qwen_fp8_arm_resolves_the_grouped_fp8_symbols_at_tp4() {
         .unwrap_or_else(|error| panic!("Qwen FP8 TP4 token grouped experts: {error}"));
     assert_eq!(
         token.kernel(),
-        KernelId::new(Target::Sm121, Image::Qwen4Moe, "q4e_expert_gate_up_fp8"),
+        KernelId::new(
+            Target::Sm121,
+            Image::TokenExperts,
+            "token_expert_gate_up_fp8"
+        ),
         "Qwen FP8 TP4 token grouped experts"
     );
     // Both passes of the plan's MoE requirement resolve an FP8 body, and the prefill pass is not
@@ -550,11 +558,11 @@ fn the_qwen_fp8_arm_resolves_the_grouped_fp8_symbols_at_tp4() {
             .resolve(
                 &requirement,
                 phase,
-                &["q4p_moe_gate_up_fp8", "q4e_expert_gate_up_fp8"],
+                &["bulk_moe_gate_up_fp8", "token_expert_gate_up_fp8"],
             )
             .unwrap_or_else(|error| panic!("Qwen FP8 TP4 {phase:?}: {error}"));
         assert_eq!(resolved.precision(), Precision::Fp8E4M3, "{phase:?}");
-        assert_ne!(resolved.symbol_name(), "q4p_moe_gate_up", "{phase:?}");
+        assert_ne!(resolved.symbol_name(), "bulk_moe_gate_up", "{phase:?}");
     }
 }
 
@@ -591,7 +599,7 @@ fn the_glm_fp8_arm_inherits_its_grouped_policy_from_the_plan() {
             .unwrap_or_else(|error| panic!("GLM FP8 TP4 {tokens}-token step: {error}"));
         assert_eq!(
             token.kernel(),
-            KernelId::new(Target::Sm121, Image::Decode, "q4e_expert_gemv_e4m3_block"),
+            KernelId::new(Target::Sm121, Image::Decode, "token_expert_gemv_e4m3_block"),
             "{tokens} tokens is GLM's decode GEMV"
         );
     }
@@ -781,20 +789,20 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         .requirements()
         .find(|requirement| requirement.part == Part::Moe)
         .expect("a Qwen MoE requirement");
-    assert_eq!(resolver.resolve(moe).expect("MoE").image, Image::Qwen4Moe);
+    assert_eq!(
+        resolver.resolve(moe).expect("MoE").image,
+        Image::TokenExperts
+    );
     let head = qwen
         .requirements()
         .find(|requirement| requirement.part == Part::LmHead)
         .expect("a Qwen head requirement");
-    assert_eq!(resolver.resolve(head).expect("head").image, Image::Qwen4Exp);
+    assert_eq!(resolver.resolve(head).expect("head").image, Image::Token);
     let scan = qwen
         .requirements()
         .find(|requirement| requirement.part == Part::GdnScan)
         .expect("a Qwen GDN layer");
-    assert_eq!(
-        resolver.resolve(scan).expect("scan").image,
-        Image::Qwen4Scan
-    );
+    assert_eq!(resolver.resolve(scan).expect("scan").image, Image::BulkScan);
     assert!(
         qwen.requirements()
             .filter(|requirement| !is_vision(requirement.part))
@@ -833,7 +841,7 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         .expect("a GLM head requirement");
     assert_eq!(
         resolver.resolve(head).expect("head").image,
-        Image::Qwen4Exp,
+        Image::Token,
         "GLM's token/head kernels are the shared token image"
     );
 
@@ -856,7 +864,7 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
     for phase in [KernelPhase::Prefill, KernelPhase::Decode] {
         assert_eq!(
             resolver.resolve_for(moe, phase).expect("Qwen3.6 MoE").image,
-            Image::Qwen4Moe,
+            Image::TokenExperts,
             "{phase:?}: the token FP8 experts serve both passes, as on Qwen3.8 FP8"
         );
     }
@@ -875,7 +883,7 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         .unwrap_or_else(|error| panic!("Qwen3.6 grouped prefill: {error}"));
     assert_eq!(
         chunk.kernel(),
-        KernelId::new(Target::Sm121, Image::Qwen4Prefill, "q4p_moe_gate_up_fp8"),
+        KernelId::new(Target::Sm121, Image::BulkPrefill, "bulk_moe_gate_up_fp8"),
         "a Qwen3.6 chunk is the grouped FP8 tile"
     );
     // A routed shape neither release has is refused by the Qwen images, not claimed.
@@ -903,7 +911,7 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
 
 #[test]
 fn a_shared_checkpoint_is_not_replaced_by_a_loadable_cross_image() {
-    if Image::Qwen4Moe.available() {
+    if Image::TokenExperts.available() {
         return;
     }
     let plan = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 0).expect("Qwen plan");
@@ -926,7 +934,7 @@ fn a_shared_checkpoint_is_not_replaced_by_a_loadable_cross_image() {
 
 #[test]
 fn an_embedded_resolver_refuses_a_build_without_the_images() {
-    if Image::Qwen4Exp.available() {
+    if Image::Token.available() {
         return;
     }
     let plan = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 1, 0).expect("Qwen plan");
@@ -1071,7 +1079,7 @@ fn an_unsupported_scan_head_is_refused_by_part_image_and_constraint() {
         .unwrap_or_else(|| panic!("no GDN failure: {failures:?}"));
     let message = failure.to_string();
     assert!(message.contains("gdn_scan"), "{message}");
-    assert!(message.contains("qwen4_scan_sm121"), "{message}");
+    assert!(message.contains("bulk_scan_sm121"), "{message}");
     assert!(message.contains("head pair"), "{message}");
 }
 

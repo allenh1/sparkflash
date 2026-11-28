@@ -54,8 +54,8 @@ quantiser, and the decode image exports a decode body beside a prefill projectio
 * `phase` - `Both`, `Prefill` or `Decode`.
 
 The resolver selects a symbol only when that symbol's own mask contains the requested precision
-and its own phase serves the requested pass. `q4e_gemm_bf16` cannot satisfy an NVFP4 request
-just because `q4e_quantize_e4m3_rows` lives in the same image, and a prefill projection cannot
+and its own phase serves the requested pass. `token_gemm_bf16` cannot satisfy an NVFP4 request
+just because `token_quantize_e4m3_rows` lives in the same image, and a prefill projection cannot
 satisfy a decode request. The catalogue's tests require every symbol to declare a non-empty,
 non-universal precision mask and to appear in its image's exported-name registry.
 
@@ -103,11 +103,11 @@ Every entry uses one of the existing `sparkflash_kernels::images::Image` variant
 
 | image | contents | embedded? |
 | :-- | :-- | :-- |
-| `Qwen4Exp` | Qwen3.8 token, norm, dense and hyper kernels, and the shared tiled decode GEMV body | yes, when nvcc built the cubin |
-| `Qwen4Attn` | Qwen3.8 attention, sparse indexer and KV-cache token kernels | yes, when nvcc built the cubin |
-| `Qwen4Moe` | Qwen3.8 decode/token routed-expert (MoE) kernels | yes, when nvcc built the cubin |
-| `Qwen4Prefill` | Qwen3.8 tensor-core bulk prefill | yes, when nvcc built the cubin |
-| `Qwen4Scan` | Qwen3.8 Gated DeltaNet and Kimi Delta Attention scan | yes, when nvcc built the cubin |
+| `Token` | Qwen3.8 token, norm, dense and hyper kernels, and the shared tiled decode GEMV body | yes, when nvcc built the cubin |
+| `TokenAttention` | Qwen3.8 attention, sparse indexer and KV-cache token kernels | yes, when nvcc built the cubin |
+| `TokenExperts` | Qwen3.8 decode/token routed-expert (MoE) kernels | yes, when nvcc built the cubin |
+| `BulkPrefill` | Qwen3.8 tensor-core bulk prefill | yes, when nvcc built the cubin |
+| `BulkScan` | Qwen3.8 Gated DeltaNet and Kimi Delta Attention scan | yes, when nvcc built the cubin |
 | `Dflash2` | DFlash 2 block drafter | yes, when nvcc built the cubin |
 | `BlockPrefill` | GLM-5.3 block-scaled dense prefill and skinny projections | yes, when nvcc built the cubin |
 | `BlockRoutedExperts` | GLM-5.3 bulk routed-expert (MoE) plan, MMA, SwiGLU and q8 kernels | yes, when nvcc built the cubin |
@@ -124,9 +124,9 @@ false for a part that `carried` reports, which is why the two functions are sepa
 
 The image enum keeps its historical variant names for symbol loading. The catalogue and the
 shared plans name the shared variants by their functional domain through associated constants:
-`Image::TOKEN` (`Qwen4Exp`), `Image::ATTENTION` (`Qwen4Attn`),
-`Image::ROUTED_EXPERTS` (`Qwen4Moe`), `Image::PREFILL` (`Qwen4Prefill`),
-`Image::SCAN` (`Qwen4Scan`) and `Image::DRAFTER` (`Dflash2`). Each alias is the same value as
+`Image::Token` (`Token`), `Image::TokenAttention` (`TokenAttention`),
+`Image::TokenExperts` (`TokenExperts`), `Image::BulkPrefill` (`BulkPrefill`),
+`Image::BulkScan` (`BulkScan`) and `Image::DRAFTER` (`Dflash2`). Each alias is the same value as
 its variant, so the driver still loads the same cubin. The block-scaled and sparse-MLA images need
 no alias: their variants are already named by operation (`Image::BlockPrefill`,
 `Image::SparseMla`, `Image::BlockRoutedExperts`, `Image::Decode`, `Image::TemporalVision`), and no
@@ -146,7 +146,7 @@ name:
   `Part::Moe` and `Part::GroupedMoeGemm` declare `intermediate_equals(576)`; TP1
   and TP2 are an explicit refusal, not a resolution at 2304 or 1152.
 * The shared GDN scan is compiled for the `(64, 64)`, `(128, 128)` and `(128, 256)` key/value
-  templates; the Qwen device selects `q4p_gdn_scan_64_64`/`q4p_gdn_scan_128_256` for the two
+  templates; the Qwen device selects `bulk_gdn_scan_64_64`/`bulk_gdn_scan_128_256` for the two
   that are not the released body, so the catalogue accepts exactly those pairs. KDA is
   instantiated at all three but the GLM host selects only the released `(128, 128)` body, so
   `Part::KdaScan` claims only that pair. Anything else is a refusal, not a launch.
@@ -154,11 +154,11 @@ name:
   `opt_vision_patchify_16`, but the Qwen tower's orchestration and weight loading are still
   its own arm's (D84), so the catalogue does not claim a 16-patch tower and the Qwen3.8
   document that asks for one is an explicit refusal.
-* The genuine Qwen FP8 grouped prefill bodies (`q4p_moe_gate_up_fp8`, `q4p_moe_swiglu_fp8`,
-  `q4p_moe_down_fp8`) are per-symbol FP8 and prefill-only. `q4p_moe_swiglu_fp8` reads the
-  gate/up tile's `float` rows, so its Activation entry also claims `F32`. `q4p_moe_gate_up`/
-  `q4p_moe_down` are the NVFP4 grouped bodies and claim `NvFp4` only. The token FP8 experts
-  (`q4e_expert_*_fp8`) serve both passes, because a short batch takes them too.
+* The genuine Qwen FP8 grouped prefill bodies (`bulk_moe_gate_up_fp8`, `bulk_moe_swiglu_fp8`,
+  `bulk_moe_down_fp8`) are per-symbol FP8 and prefill-only. `bulk_moe_swiglu_fp8` reads the
+  gate/up tile's `float` rows, so its Activation entry also claims `F32`. `bulk_moe_gate_up`/
+  `bulk_moe_down` are the NVFP4 grouped bodies and claim `NvFp4` only. The token FP8 experts
+  (`token_expert_*_fp8`) serve both passes, because a short batch takes them too.
 * The DeepSeek dense projection's b12x MXFP8 body is generic over the hidden width, so the
   `DenseGemm` entry is not pinned to 5120; 2560 resolves the same body.
 

@@ -478,7 +478,7 @@ impl TensorPlan {
             // block: one f32 each, read once beside the matrix they scale.
             match format.tensor_wide() {
                 sparkflash_model::format::NvFp4Wide::None => {}
-                sparkflash_model::format::NvFp4Wide::Qwen => {
+                sparkflash_model::format::NvFp4Wide::Folded => {
                     self.plain(&format!("{name}.weight_scale_2"), DType::F32, vec![1]);
                     self.plain(&format!("{name}.input_scale"), DType::F32, vec![1]);
                 }
@@ -948,11 +948,11 @@ mod tests {
         config.n_mtp_layers = 0;
         config.dspark_target_layer_ids.clear();
         config.compress_ratios = vec![0; 8];
-        config.expert_dtype = "nvfp4-qwen@0-3,mx-fp8-row@4-7".to_owned();
+        config.expert_dtype = "nvfp4-folded@0-3,mx-fp8-row@4-7".to_owned();
         config.validate().expect("the joint declaration validates");
         assert_eq!(
             config.expert_format_at(0),
-            Some(sparkflash_model::format::StoredFormat::NVFP4_QWEN_16)
+            Some(sparkflash_model::format::StoredFormat::NVFP4_FOLDED_16)
         );
         assert_eq!(
             config.expert_format_at(4),

@@ -46,16 +46,16 @@ use crate::plan::Precision;
 /// The error code of a role body's refusals.
 const ROLE: &str = "role";
 
-/// Q4E_MHC_MAX_HC: the most streams `q4e_mhc_in` and `q4e_mhc_post` hold.
+/// TOKEN_MHC_MAX_HC: the most streams `token_mhc_in` and `token_mhc_post` hold.
 pub const MAX_STREAMS: usize = 5;
-/// Q4E_MHC_COLUMNS: the columns of every stream copy a thread of `q4e_mhc_in` holds, so the hidden
+/// TOKEN_MHC_COLUMNS: the columns of every stream copy a thread of `token_mhc_in` holds, so the hidden
 /// width is a multiple of [BLOCK] of at most this many.
 pub const MIX_COLUMNS: usize = 16;
-/// Q4E_SPARSE_MAX_POOL: the most keys `q4e_sparse_pool` pools into one.
+/// TOKEN_SPARSE_MAX_POOL: the most keys `token_sparse_pool` pools into one.
 pub const MAX_POOL: usize = 16;
-/// Q4E_SPARSE_MAX_INDEX_HEADS: the most indexer heads `q4e_sparse_index_scores` scores.
+/// TOKEN_SPARSE_MAX_INDEX_HEADS: the most indexer heads `token_sparse_index_scores` scores.
 pub const MAX_INDEX_HEADS: usize = 32;
-/// Q4E_SPARSE_MAX_INDEX_DIM: the widest indexer head `q4e_sparse_index_scores` reads.
+/// TOKEN_SPARSE_MAX_INDEX_DIM: the widest indexer head `token_sparse_index_scores` reads.
 pub const MAX_INDEX_DIM: usize = 128;
 
 /// One loaded kernel and the catalogue entry it was resolved from: the image's symbol list and
@@ -317,7 +317,7 @@ pub trait DeviceCx: Launcher {
     fn upload(&self, to: Deviceptr, bytes: &[u8]) -> Result<(), BackendError>;
 }
 
-/// The token embedding: `q4e_embed` widening a token's BF16 row of the table to f32, `streams`
+/// The token embedding: `token_embed` widening a token's BF16 row of the table to f32, `streams`
 /// copies of it a row (the residual's hyper-connection streams, one for a plain residual).
 ///
 /// Which rows a rank holds (a vocabulary share), where the ids are staged and what a row the
@@ -333,11 +333,11 @@ pub struct Embed {
 impl Embed {
     /// The embedding's kernel.
     pub const TABLE: KernelTable<1> = KernelTable {
-        image: Image::Qwen4Exp,
-        symbols: [("q4e_embed", Precision::Bf16)],
+        image: Image::Token,
+        symbols: [("token_embed", Precision::Bf16)],
     };
 
-    /// `kernel` (the loaded `q4e_embed`) over `table`'s `hidden`-wide rows, `streams` copies a
+    /// `kernel` (the loaded `token_embed`) over `table`'s `hidden`-wide rows, `streams` copies a
     /// row.
     ///
     /// # Errors
@@ -439,7 +439,7 @@ pub(crate) fn runs(kernel: Bound, symbol: &str, role: &str) -> Result<(), Backen
     }
 }
 
-/// RMSNorm: `q4e_rmsnorm` over contiguous rows, a block a group, and `q4e_rmsnorm_rows` over
+/// RMSNorm: `token_rmsnorm` over contiguous rows, a block a group, and `token_rmsnorm_rows` over
 /// rows a stride apart, a block a row's group. The plan ([calls::RmsNorm]) carries the buffers,
 /// the epsilon and the flags: zero-centred gains, and per-head groups each taking the same gains.
 #[derive(Clone, Copy, Debug)]
@@ -451,15 +451,15 @@ pub struct Norm {
 impl Norm {
     /// The contiguous norm and the strided one.
     pub const TABLE: KernelTable<2> = KernelTable {
-        image: Image::Qwen4Exp,
+        image: Image::Token,
         symbols: [
-            ("q4e_rmsnorm", Precision::Bf16),
-            ("q4e_rmsnorm_rows", Precision::Bf16),
+            ("token_rmsnorm", Precision::Bf16),
+            ("token_rmsnorm_rows", Precision::Bf16),
         ],
     };
 
-    /// `contiguous` (the loaded `q4e_rmsnorm`) and, when the arm loads it, `strided`
-    /// (`q4e_rmsnorm_rows`).
+    /// `contiguous` (the loaded `token_rmsnorm`) and, when the arm loads it, `strided`
+    /// (`token_rmsnorm_rows`).
     ///
     /// # Errors
     /// Another kernel in either place, by name.
@@ -509,14 +509,14 @@ impl Norm {
         let Some(strided) = self.strided else {
             return Err(BackendError::new(
                 ROLE,
-                "this arm loaded no q4e_rmsnorm_rows for a strided norm",
+                "this arm loaded no token_rmsnorm_rows for a strided norm",
             ));
         };
         cx.call(strided, plan.rows_call(rows, src_stride, dst_stride))
     }
 }
 
-/// LayerNorm with gains and biases (`q4e_layer_norm`): a block a row, `width` floats a row.
+/// LayerNorm with gains and biases (`token_layer_norm`): a block a row, `width` floats a row.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerNorm {
     kernel: Bound,
@@ -526,10 +526,10 @@ impl LayerNorm {
     /// The layer norm's kernel.
     pub const TABLE: KernelTable<1> = KernelTable {
         image: Image::Decode,
-        symbols: [("q4e_layer_norm", Precision::Bf16)],
+        symbols: [("token_layer_norm", Precision::Bf16)],
     };
 
-    /// `kernel`, the loaded `q4e_layer_norm`.
+    /// `kernel`, the loaded `token_layer_norm`.
     ///
     /// # Errors
     /// Another kernel, by name.
@@ -665,17 +665,17 @@ impl TokenExperts {
     /// The formats: gate/up, its clamped form under a `swiglu_limit`, down, and whether the
     /// bodies read the NVFP4 scale table.
     pub const FORMS: [(&'static str, Option<&'static str>, &'static str, bool); 3] = [
-        ("q4e_expert_gate_up", None, "q4e_expert_down", true),
+        ("token_expert_gate_up", None, "token_expert_down", true),
         (
-            "q4e_expert_gate_up_fp8",
-            Some("q4e_expert_gate_up_fp8_clamped"),
-            "q4e_expert_down_fp8",
+            "token_expert_gate_up_fp8",
+            Some("token_expert_gate_up_fp8_clamped"),
+            "token_expert_down_fp8",
             false,
         ),
         (
-            "q4e_expert_gate_up_bf16",
-            Some("q4e_expert_gate_up_bf16_clamped"),
-            "q4e_expert_down_bf16",
+            "token_expert_gate_up_bf16",
+            Some("token_expert_gate_up_bf16_clamped"),
+            "token_expert_down_bf16",
             false,
         ),
     ];
@@ -833,7 +833,7 @@ impl Injection {
     };
 }
 
-/// The MoE combine (`q4e_moe_combine`): a row's weighted expert partials plus its shared expert's
+/// The MoE combine (`token_moe_combine`): a row's weighted expert partials plus its shared expert's
 /// row, the latter under its sigmoid gate when the layer has one.
 #[derive(Clone, Copy, Debug)]
 pub struct Combine {
@@ -843,11 +843,11 @@ pub struct Combine {
 impl Combine {
     /// The combine's kernel.
     pub const TABLE: KernelTable<1> = KernelTable {
-        image: Image::Qwen4Moe,
-        symbols: [("q4e_moe_combine", Precision::Bf16)],
+        image: Image::TokenExperts,
+        symbols: [("token_moe_combine", Precision::Bf16)],
     };
 
-    /// `kernel`, the loaded `q4e_moe_combine`.
+    /// `kernel`, the loaded `token_moe_combine`.
     ///
     /// # Errors
     /// Another kernel, by name.
@@ -896,7 +896,7 @@ impl Combine {
 /// no arm's routing takes another's arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RouterRule {
-    /// `q4e_route` (the dense arm): the score [crate::moe::router_score] names, the bias where the
+    /// `token_route` (the dense arm): the score [crate::moe::router_score] names, the bias where the
     /// layer has one, the picked weights renormalised when `renormalise` and times `scaling`;
     /// `top_k` weights a row. A 256-thread block a row.
     Route {
@@ -909,10 +909,10 @@ pub enum RouterRule {
         /// The routed scaling factor.
         scaling: f32,
     },
-    /// `q4e_router` (Qwen): a row's probabilities over every expert into the weights (which may
+    /// `token_router` (Qwen): a row's probabilities over every expert into the weights (which may
     /// be the logits), and its top-k indices. A 256-thread block a row.
     Softmax,
-    /// `q4e_noaux_router` (GLM): the biased choice, its weights renormalised when `renormalise`
+    /// `token_noaux_router` (GLM): the biased choice, its weights renormalised when `renormalise`
     /// and times `scaling`. A warp a row.
     NoauxAscending {
         /// The selection bias.
@@ -938,9 +938,9 @@ impl RouterRule {
     #[must_use]
     pub const fn symbol(&self) -> &'static str {
         match self {
-            Self::Route { .. } => "q4e_route",
-            Self::Softmax => "q4e_router",
-            Self::NoauxAscending { .. } => "q4e_noaux_router",
+            Self::Route { .. } => "token_route",
+            Self::Softmax => "token_router",
+            Self::NoauxAscending { .. } => "token_noaux_router",
             Self::InklingTopk { .. } => "inkling_router_topk",
         }
     }
@@ -966,9 +966,9 @@ pub struct Router {
 impl Router {
     /// The routers a rule names.
     pub const SYMBOLS: [&'static str; 4] = [
-        "q4e_route",
-        "q4e_router",
-        "q4e_noaux_router",
+        "token_route",
+        "token_router",
+        "token_noaux_router",
         "inkling_router_topk",
     ];
 
@@ -1075,8 +1075,8 @@ impl Router {
     }
 }
 
-/// SwiGLU over split gate and up rows: `q4e_swiglu`, and under a release's `swiglu_limit`
-/// `q4e_swiglu_clamped` ([calls::swiglu_clamped]) where the arm loads it. A limit on an arm
+/// SwiGLU over split gate and up rows: `token_swiglu`, and under a release's `swiglu_limit`
+/// `token_swiglu_clamped` ([calls::swiglu_clamped]) where the arm loads it. A limit on an arm
 /// without the clamped body is refused by name.
 #[derive(Clone, Copy, Debug)]
 pub struct SplitSwiGlu {
@@ -1086,7 +1086,7 @@ pub struct SplitSwiGlu {
 
 impl SplitSwiGlu {
     /// The plain body and the clamped one.
-    pub const SYMBOLS: [&'static str; 2] = ["q4e_swiglu", "q4e_swiglu_clamped"];
+    pub const SYMBOLS: [&'static str; 2] = ["token_swiglu", "token_swiglu_clamped"];
 
     /// The loaded [Self::SYMBOLS], the clamped one where the arm takes a limit.
     ///
@@ -1122,7 +1122,7 @@ impl SplitSwiGlu {
             ),
             (Some(_), None) => Err(BackendError::new(
                 ROLE,
-                "a swiglu_limit needs q4e_swiglu_clamped, which this arm does not load",
+                "a swiglu_limit needs token_swiglu_clamped, which this arm does not load",
             )),
         }
     }
@@ -1212,7 +1212,7 @@ impl<L: ?Sized> GatedMlp<'_, L> {
     }
 }
 
-/// SwiGLU over fused gate-up rows under a limit, `q4e_swiglu_limited` (GLM's MLPs and experts):
+/// SwiGLU over fused gate-up rows under a limit, `token_swiglu_limited` (GLM's MLPs and experts):
 /// each `[2 * width]` row's halves into a `[width]` row, a block a 256-float slice of a row.
 #[derive(Clone, Copy, Debug)]
 pub struct FusedSwiGlu {
@@ -1221,7 +1221,7 @@ pub struct FusedSwiGlu {
 
 impl FusedSwiGlu {
     /// The kernel.
-    pub const SYMBOL: &'static str = "q4e_swiglu_limited";
+    pub const SYMBOL: &'static str = "token_swiglu_limited";
 
     /// The loaded [Self::SYMBOL].
     ///
@@ -1307,7 +1307,7 @@ pub struct GqaRows {
 /// Grouped-query attention after its projections: the gate deinterleave and the per-head q/k
 /// RMSNorms over every row ([Self::heads]); then a sequence at a time the rotary and the BF16
 /// cache append ([Self::append]), and the causal attention over the cache with its combine
-/// (`q4e_attn_full`, `q4e_attn_full_combine`, [Self::attend]).
+/// (`token_attn_full`, `token_attn_full_combine`, [Self::attend]).
 ///
 /// The attention takes a sequence's rows in one launch, or, configured with a chunk, `chunk` rows
 /// a launch: a launch's split count follows its own last row, so the two differ in bits, and
@@ -1325,11 +1325,11 @@ pub struct GqaAttention {
 impl GqaAttention {
     /// The kernels in the order [Self::new] takes them.
     pub const SYMBOLS: [&'static str; 5] = [
-        "q4e_deinterleave",
-        "q4e_rope",
-        "q4e_cache_bf16",
-        "q4e_attn_full",
-        "q4e_attn_full_combine",
+        "token_deinterleave",
+        "token_rope",
+        "token_cache_bf16",
+        "token_attn_full",
+        "token_attn_full_combine",
     ];
 
     /// The loaded [Self::SYMBOLS], the attention taking `chunk` rows a launch when given.
@@ -1977,9 +1977,9 @@ pub struct ManifoldRows {
 }
 
 /// The manifold-constrained mix (mHC) around each branch of a widened residual, its streams f32
-/// `[rows][hc][hidden]`: `q4e_mhc_in` before a branch (the coefficients from the streams, and the
-/// branch's normed input collapsed through the mix's own pre coefficients), `q4e_mhc_post` after
-/// it (the branch's rows mixed back into the streams), and `q4e_mhc_head` at the head (the mean of
+/// `[rows][hc][hidden]`: `token_mhc_in` before a branch (the coefficients from the streams, and the
+/// branch's normed input collapsed through the mix's own pre coefficients), `token_mhc_post` after
+/// it (the branch's rows mixed back into the streams), and `token_mhc_head` at the head (the mean of
 /// the streams, normed). A mixer is replicated: every rank mixes the same rows.
 ///
 /// With `stated` each body takes its producer's BF16 types (GLM-5.3-Flash's
@@ -1998,9 +1998,9 @@ impl ManifoldMixer {
         KernelTable {
             image: Image::Decode,
             symbols: [
-                ("q4e_mhc_in", precision),
-                ("q4e_mhc_post", precision),
-                ("q4e_mhc_head", precision),
+                ("token_mhc_in", precision),
+                ("token_mhc_post", precision),
+                ("token_mhc_head", precision),
             ],
         }
     }
@@ -2079,7 +2079,7 @@ impl ManifoldMixer {
         self.geometry
     }
 
-    /// The loaded `q4e_mhc_in`, `q4e_mhc_post` and `q4e_mhc_head`.
+    /// The loaded `token_mhc_in`, `token_mhc_post` and `token_mhc_head`.
     #[must_use]
     pub const fn kernels(&self) -> [Bound; 3] {
         self.kernels
@@ -2213,8 +2213,8 @@ fn not_moved(body: &str, from: &str) -> BackendError {
 pub struct PooledIndexer {
     geometry: PooledGeometry,
     kernels: [Bound; 3],
-    /// `q4e_layer_norm` (the keys' norm), `sparse_mla_index_scores` (a long run's scores) and
-    /// `q4e_copy_flat` (the gates into their cache).
+    /// `token_layer_norm` (the keys' norm), `sparse_mla_index_scores` (a long run's scores) and
+    /// `token_copy_flat` (the gates into their cache).
     helpers: [Bound; 3],
 }
 
@@ -2276,9 +2276,9 @@ impl PooledIndexer {
         KernelTable {
             image: Image::Decode,
             symbols: [
-                ("q4e_sparse_pool", precision),
-                ("q4e_sparse_index_scores", precision),
-                ("q4e_sparse_pick", precision),
+                ("token_sparse_pool", precision),
+                ("token_sparse_index_scores", precision),
+                ("token_sparse_pick", precision),
             ],
         }
     }
@@ -2307,7 +2307,7 @@ impl PooledIndexer {
         if !indexer.always_select_tail {
             return Err(
                 "an indexer that drops the incomplete pool is not the pooled indexer's: \
-                 q4e_sparse_pick always keeps it"
+                 token_sparse_pick always keeps it"
                     .to_owned(),
             );
         }
@@ -2376,8 +2376,8 @@ impl PooledIndexer {
 
     /// The copy of a pass's gates into each sequence's cache.
     pub const COPY: KernelTable<1> = KernelTable {
-        image: Image::Qwen4Exp,
-        symbols: [("q4e_copy_flat", Precision::F32)],
+        image: Image::Token,
+        symbols: [("token_copy_flat", Precision::F32)],
     };
 
     /// The floats a row's pool scores take at a window of `positions`: one a pool.
@@ -2392,7 +2392,7 @@ impl PooledIndexer {
         self.geometry
     }
 
-    /// The loaded `q4e_sparse_pool`, `q4e_sparse_index_scores` and `q4e_sparse_pick`.
+    /// The loaded `token_sparse_pool`, `token_sparse_index_scores` and `token_sparse_pick`.
     #[must_use]
     pub const fn kernels(&self) -> [Bound; 3] {
         self.kernels
@@ -2578,17 +2578,17 @@ fn pooled_regions(count: usize) -> BackendError {
     )
 }
 
-/// Q4E_SPARSE_MAX_LATENT: the widest latent the absorbed attention's kernels read.
+/// TOKEN_SPARSE_MAX_LATENT: the widest latent the absorbed attention's kernels read.
 pub const MAX_LATENT: usize = 512;
-/// Q4E_SPARSE_MLA_HEADS: the heads one block of `q4e_sparse_mla_scores` stages.
+/// TOKEN_SPARSE_MLA_HEADS: the heads one block of `token_sparse_mla_scores` stages.
 const MLA_HEADS: usize = 16;
-/// Q4E_SPARSE_MLA_SCORE_SLOTS: the selected positions a `q4e_sparse_mla_scores` block scores.
+/// TOKEN_SPARSE_MLA_SCORE_SLOTS: the selected positions a `token_sparse_mla_scores` block scores.
 const MLA_SCORE_SLOTS: usize = 64;
-/// Q4E_SPARSE_MLA_MIX_HEADS: the heads (a warp each) of a `q4e_sparse_mla_mix` block.
+/// TOKEN_SPARSE_MLA_MIX_HEADS: the heads (a warp each) of a `token_sparse_mla_mix` block.
 const MLA_MIX_HEADS: usize = 8;
-/// The threads of a `q4e_sparse_mla_project` block: a value column each.
+/// The threads of a `token_sparse_mla_project` block: a value column each.
 const MLA_PROJECT_THREADS: u32 = 64;
-/// Q4E_FP8_BLOCK: the columns one E4M3 latent scale covers.
+/// TOKEN_FP8_BLOCK: the columns one E4M3 latent scale covers.
 const LATENT_BLOCK: usize = 128;
 
 /// The absorbed (V3-form) MLA a token mixer runs over its cached latents: one normed key/value
@@ -2597,7 +2597,7 @@ const LATENT_BLOCK: usize = 128;
 /// value rows. The expanded keys and values are never built (DeepSeek-V2's absorption,
 /// arXiv:2405.04434, in the NoPE form GLM-5.3-Flash releases).
 ///
-/// The bodies are GLM's own (`q4e_sparse_mla_*`). With `stated` they take the producer's types:
+/// The bodies are GLM's own (`token_sparse_mla_*`). With `stated` they take the producer's types:
 /// the projections and norms BF16, the absorbed query, the logits, the softmax and the mixed
 /// latent f32, the probabilities and the head outputs BF16.
 /// GMA_HEADS / GMA_LATENT: `sparse_mla_attend`'s head tile and required latent width.
@@ -2685,14 +2685,14 @@ impl AbsorbedMla {
         KernelTable {
             image: Image::Decode,
             symbols: [
-                ("q4e_sparse_mla_cache", precision),
-                ("q4e_sparse_mla_cache_fp8", Precision::Fp8E4M3),
-                ("q4e_sparse_mla_absorb", precision),
-                ("q4e_sparse_mla_scores", precision),
-                ("q4e_sparse_mla_softmax", precision),
-                ("q4e_sparse_mla_mix", precision),
-                ("q4e_sparse_mla_project", precision),
-                ("q4e_mhc_head", precision),
+                ("token_sparse_mla_cache", precision),
+                ("token_sparse_mla_cache_fp8", Precision::Fp8E4M3),
+                ("token_sparse_mla_absorb", precision),
+                ("token_sparse_mla_scores", precision),
+                ("token_sparse_mla_softmax", precision),
+                ("token_sparse_mla_mix", precision),
+                ("token_sparse_mla_project", precision),
+                ("token_mhc_head", precision),
             ],
         }
     }
@@ -3108,7 +3108,7 @@ impl AbsorbedMla {
     }
 }
 
-/// The threads `q4e_mhc_head` normalises a `width`-wide row with: whole warps, each thread at
+/// The threads `token_mhc_head` normalises a `width`-wide row with: whole warps, each thread at
 /// most [MIX_COLUMNS] columns, `None` for a width it does not take.
 fn norm_threads(width: usize) -> Option<u32> {
     (1..=MIX_COLUMNS).find_map(|columns| {
@@ -3286,11 +3286,11 @@ mod tests {
         let error = PooledIndexer::table(Precision::NvFp4)
             .check()
             .expect_err("no NVFP4 indexer");
-        assert!(error.contains("q4e_sparse_pool"), "{error}");
+        assert!(error.contains("token_sparse_pool"), "{error}");
         let error = ManifoldMixer::table(Precision::F32)
             .check()
             .expect_err("no f32 mix");
-        assert!(error.contains("q4e_mhc_in"), "{error}");
+        assert!(error.contains("token_mhc_in"), "{error}");
     }
 
     #[test]

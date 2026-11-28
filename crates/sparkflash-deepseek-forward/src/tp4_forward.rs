@@ -18685,7 +18685,10 @@ fn run_forward_loop(
                 .speculation
                 .drafter
                 .is_some()
-                || (crate::plan::has_stated_mtp() && arena.slice(sparkflash_engine::tensor::MTP_ENTRY_NORM).is_some()));
+                || (crate::plan::has_stated_mtp()
+                    && arena
+                        .slice(sparkflash_engine::tensor::MTP_ENTRY_NORM)
+                        .is_some()));
         let dspark_drafter = dspark && crate::plan::dspark_block_size() > 0;
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)
             .map(|layer| seam_wq_b.as_ref().and_then(|seam| seam.staged_for(layer)))

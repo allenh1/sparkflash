@@ -114,7 +114,7 @@ fn the_arithmetic_of_a_format_is_derived_not_folded() {
     assert_eq!(
         precision_of(WeightFormat::NvFp4 {
             group_size: 16,
-            wide: sparkflash_model::format::NvFp4Wide::Qwen
+            wide: sparkflash_model::format::NvFp4Wide::Folded
         }),
         Precision::NvFp4
     );

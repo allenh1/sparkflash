@@ -134,7 +134,7 @@ FORMATS = {
     "mx-fp8-tiled",
     "mx-fp8-row",
     "nvfp4",
-    "nvfp4-qwen",
+    "nvfp4-folded",
     "nvfp4-inkling",
     "mx-fp4",
     "mx-fp4-row",

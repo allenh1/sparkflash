@@ -792,7 +792,7 @@ fn stored_format(dtype: &str, architecture: &Architecture) -> Option<StoredForma
             format @ (WeightFormat::NvFp4 { .. } | WeightFormat::MxFp4 { .. }) => Some(format),
             _ => Some(WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: sparkflash_model::format::NvFp4Wide::Qwen,
+                wide: sparkflash_model::format::NvFp4Wide::Folded,
             }),
         },
         _ => None,

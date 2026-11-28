@@ -144,7 +144,7 @@ STORED_FORMATS = {
     "released": None,
     # The two NVFP4 expert conventions: the dense class stays the fixture's released 32 x 32
     # power-of-two grid, and only the routed experts change format.
-    "nvfp4-qwen": {"expert_dtype": "nvfp4-qwen"},
+    "nvfp4-folded": {"expert_dtype": "nvfp4-folded"},
     "nvfp4-inkling": {"expert_dtype": "nvfp4-inkling"},
     # The dense class unquantized: BF16 rows as stored, and the same rows in the packed word
     # form (the escape list travels beside them). The routed experts keep their released fp4
@@ -164,7 +164,7 @@ STORED_FORMATS = {
     # four backbone layers and row-scaled MXFP8 on the last four. The dense class stays the
     # fixture's released grid; only the routed experts move.
     "joint-nvfp4-mxfp8-row": {
-        "expert_dtype": "nvfp4-qwen@0-3,mx-fp8-row@4-7",
+        "expert_dtype": "nvfp4-folded@0-3,mx-fp8-row@4-7",
     },
     # A block with no experts: the first layer a dense-FFN block (one gated MLP 1024 wide in
     # the MoE's place, no router), the stack after it the fixture's. The dense class is BF16, so

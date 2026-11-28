@@ -29,7 +29,7 @@
 //! loader unpacks it back to the BF16 rows the body reads. The two are inverses, which the tests
 //! pin on every bf16 bit pattern they generate.
 
-/// The offset that marks an escape (kernels/bf16_packed_sm121.cuh:Q4E_PACKED_ESCAPE).
+/// The offset that marks an escape (kernels/bf16_packed_sm121.cuh:TOKEN_PACKED_ESCAPE).
 pub const ESCAPE: u8 = 15;
 /// A packed row's columns are whole rounds of 32 lanes' 16-byte chunks.
 const PACKED_MULTIPLE: usize = 256;

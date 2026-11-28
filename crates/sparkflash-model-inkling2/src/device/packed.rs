@@ -110,7 +110,7 @@ impl Shared {
         self.launch_at(kernel, Precision::Bf16, call.grid, call.block, &call.args)
     }
 
-    /// A packed matrix's projection of `groups` groups of `batch` rows: q4e_gemv_bf16's walk and
+    /// A packed matrix's projection of `groups` groups of `batch` rows: token_gemv_bf16's walk and
     /// bits ([Shared::gemv_batch]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn gemv_packed(
@@ -127,7 +127,7 @@ impl Shared {
         self.launch_call(self.kernels.packed.gemv, &call)
     }
 
-    /// Up to four packed matrices over `batch` rows, as one launch: q4e_gemv4_bf16's walk and
+    /// Up to four packed matrices over `batch` rows, as one launch: token_gemv4_bf16's walk and
     /// bits. `parts` holds (matrix, output, rows).
     pub(super) fn gemv4_packed(
         &self,

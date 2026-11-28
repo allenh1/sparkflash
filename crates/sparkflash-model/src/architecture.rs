@@ -826,7 +826,7 @@ impl WeightFormat {
                 wide: if name.contains("inkling") {
                     crate::format::NvFp4Wide::Inkling
                 } else {
-                    crate::format::NvFp4Wide::Qwen
+                    crate::format::NvFp4Wide::Folded
                 },
             };
         }
@@ -865,7 +865,7 @@ impl WeightFormat {
             } else {
                 Self::NvFp4 {
                     group_size: block.unwrap_or(16),
-                    wide: crate::format::NvFp4Wide::Qwen,
+                    wide: crate::format::NvFp4Wide::Folded,
                 }
             };
         }
@@ -1575,7 +1575,7 @@ impl Architecture {
                     wide: if self.inkling.is_some() {
                         crate::format::NvFp4Wide::Inkling
                     } else {
-                        crate::format::NvFp4Wide::Qwen
+                        crate::format::NvFp4Wide::Folded
                     },
                 },
                 ("mxfp8", _) => WeightFormat::MxFp8Row {
@@ -1587,7 +1587,7 @@ impl Architecture {
                         wide: if self.inkling.is_some() {
                             crate::format::NvFp4Wide::Inkling
                         } else {
-                            crate::format::NvFp4Wide::Qwen
+                            crate::format::NvFp4Wide::Folded
                         },
                     }
                 }
@@ -4445,7 +4445,7 @@ mod tests {
             architecture.quantization.expert_format,
             WeightFormat::NvFp4 {
                 group_size: 32,
-                wide: crate::format::NvFp4Wide::Qwen
+                wide: crate::format::NvFp4Wide::Folded
             },
             "the group's own group_size, not weight_block_size or a default 16"
         );
@@ -5017,6 +5017,9 @@ mod tests {
         // DeepSeek's and GLM's moved again (2026-11-25) by their layouts' stated collapse
         // (`manifold_hyper_connection.collapse`, previous_mix and own_mix) and GLM's index key
         // norm epsilon (`sparse_indexer.key_norm_eps`): new carried facts, nothing else.
+        // Inkling's and Qwen3.8 NVFP4's moved (2026-11-28) with the NVFP4 convention's rename
+        // (`NvFp4Wide::Qwen` -> `Folded`): with `wide: Folded` spelled `wide: Qwen` again their
+        // {:#?} texts hash to 0x58a5_5123_bdf0_554c and 0xb762_2ecd_8b42_6c89.
         let pinned = [
             // DeepSeek's layout resolves the Engram, compressor, indexer, target, scale-grid,
             // draft-noise and vision-token arrays into layout_vars, so its parse carries those
@@ -5035,10 +5038,10 @@ mod tests {
             // Inkling's layout learns the tower's rotary-plus-grid position, LayerNorm and
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
             // and convolution shape facts.
-            0x58a5_5123_bdf0_554c,
+            0x0230_7327_38d2_ec24,
             0xe125_71f7_d485_a808,
             0x810f_439c_45e8_588c,
-            0xb762_2ecd_8b42_6c89,
+            0x02a0_d25e_6728_6f26,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
@@ -5267,7 +5270,7 @@ mod tests {
             qwen.quantization.expert_format,
             WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: crate::format::NvFp4Wide::Qwen
+                wide: crate::format::NvFp4Wide::Folded
             }
         ));
         assert!(matches!(
@@ -5290,7 +5293,7 @@ mod tests {
             WeightFormat::from_name(Some("fp4"), None, None),
             WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: crate::format::NvFp4Wide::Qwen
+                wide: crate::format::NvFp4Wide::Folded
             }
         ));
         assert!(matches!(
@@ -5348,7 +5351,7 @@ mod tests {
     #[test]
     fn an_nvfp4_expert_keeps_its_own_group_beside_a_32_block_dense_class() {
         for (name, wide) in [
-            ("nvfp4-qwen", crate::format::NvFp4Wide::Qwen),
+            ("nvfp4-folded", crate::format::NvFp4Wide::Folded),
             ("nvfp4-inkling", crate::format::NvFp4Wide::Inkling),
         ] {
             let text = format!(

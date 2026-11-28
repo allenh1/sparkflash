@@ -984,8 +984,8 @@ impl InklingDevicePlan {
     /// answer, so the arm takes the generic row-dot body and leaves the B12x one to DeepSeek.
     fn gemv_launch(&self) -> (Image, &'static str) {
         match self.pass {
-            Pass::Decode => (Image::TOKEN, "q4e_gemv_bf16"),
-            Pass::Prefill => (Image::TOKEN, "q4e_gemm_bf16"),
+            Pass::Decode => (Image::Token, "token_gemv_bf16"),
+            Pass::Prefill => (Image::Token, "token_gemm_bf16"),
         }
     }
 
@@ -997,8 +997,8 @@ impl InklingDevicePlan {
         steps.push(self.step(
             Op::Embed,
             Some(Part::Embedding),
-            Some(Image::TOKEN),
-            Some("q4e_embed"),
+            Some(Image::Token),
+            Some("token_embed"),
             &["model.llm.embed.weight"],
             rows,
             hidden,
@@ -1013,8 +1013,8 @@ impl InklingDevicePlan {
             self.step(
                 Op::RmsNorm,
                 Some(Part::RmsNorm),
-                Some(Image::TOKEN),
-                Some(self.entry_for("q4e_rmsnorm", "q4e_rmsnorm_rows")),
+                Some(Image::Token),
+                Some(self.entry_for("token_rmsnorm", "token_rmsnorm_rows")),
                 &["model.llm.embed_norm.weight"],
                 rows,
                 hidden,
@@ -1039,8 +1039,8 @@ impl InklingDevicePlan {
             self.step(
                 Op::RmsNorm,
                 Some(Part::RmsNorm),
-                Some(Image::TOKEN),
-                Some(self.entry_for("q4e_rmsnorm", "q4e_rmsnorm_rows")),
+                Some(Image::Token),
+                Some(self.entry_for("token_rmsnorm", "token_rmsnorm_rows")),
                 &["model.llm.norm.weight"],
                 rows,
                 hidden,
@@ -1131,8 +1131,8 @@ impl InklingDevicePlan {
                 self.step(
                     Op::RmsNorm,
                     Some(Part::RmsNorm),
-                    Some(Image::TOKEN),
-                    Some(self.entry_for("q4e_rmsnorm", "q4e_rmsnorm_rows")),
+                    Some(Image::Token),
+                    Some(self.entry_for("token_rmsnorm", "token_rmsnorm_rows")),
                     &[&format!("{prefix}.attn_norm.weight")],
                     rows,
                     hidden,
@@ -1156,8 +1156,8 @@ impl InklingDevicePlan {
                     self.step(
                         Op::RmsNorm,
                         Some(Part::RmsNorm),
-                        Some(Image::TOKEN),
-                        Some(self.entry_for("q4e_rmsnorm", "q4e_rmsnorm_rows")),
+                        Some(Image::Token),
+                        Some(self.entry_for("token_rmsnorm", "token_rmsnorm_rows")),
                         &[&format!("{prefix}.{name}.weight")],
                         rows,
                         hidden,
@@ -1325,8 +1325,8 @@ impl InklingDevicePlan {
             self.step(
                 Op::RmsNorm,
                 Some(Part::RmsNorm),
-                Some(Image::TOKEN),
-                Some(self.entry_for("q4e_rmsnorm", "q4e_rmsnorm_rows")),
+                Some(Image::Token),
+                Some(self.entry_for("token_rmsnorm", "token_rmsnorm_rows")),
                 &[&format!("{prefix}.mlp_norm.weight")],
                 rows,
                 hidden,
@@ -1418,9 +1418,9 @@ impl InklingDevicePlan {
             // shared dense GEMV pointed at one expert's rows: the same body the layer's other
             // projections use, at an offset.
             ExpertBody::Bf16 => (
-                "q4e_gemv_bf16",
+                "token_gemv_bf16",
                 Part::DenseGemm,
-                Image::TOKEN,
+                Image::Token,
                 vec![format!("{prefix}.mlp.experts.w13_weight")],
                 vec![format!("{prefix}.mlp.experts.w2_weight")],
             ),

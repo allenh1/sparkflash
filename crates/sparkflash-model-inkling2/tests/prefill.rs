@@ -101,7 +101,7 @@ fn kernel(cuda: &Cuda, name: &'static str) -> sparkflash_kernels::cuda_driver::K
 
 /// The same, from the token image: the dense projections are its entries, not the arm's.
 fn token_kernel(cuda: &Cuda, name: &'static str) -> sparkflash_kernels::cuda_driver::Kernel {
-    cuda.load_named(sparkflash_kernels::images::qwen4_exp_cubin(), name)
+    cuda.load_named(sparkflash_kernels::images::token_cubin(), name)
         .unwrap_or_else(|error| panic!("load {name}: {error}"))
         .1
 }
@@ -281,7 +281,7 @@ fn the_chunk_gemm_is_the_decode_gemv_a_row_at_a_time() {
     let input_device = upload::<f32>(&cuda, &input);
     let gemv_out = upload::<f32>(&cuda, &vec![0f32; rows]);
     cuda.launch(
-        token_kernel(&cuda, "q4e_gemv_bf16"),
+        token_kernel(&cuda, "token_gemv_bf16"),
         (24, 1, 1),
         (256, 1, 1),
         &[
@@ -296,7 +296,7 @@ fn the_chunk_gemm_is_the_decode_gemv_a_row_at_a_time() {
     .expect("gemv launch");
     let gemm_out = upload::<f32>(&cuda, &vec![0f32; rows]);
     cuda.launch(
-        token_kernel(&cuda, "q4e_gemm_bf16"),
+        token_kernel(&cuda, "token_gemm_bf16"),
         (2, 1, 1),
         (128, 1, 1),
         &[
@@ -516,7 +516,7 @@ fn the_batched_projection_is_the_one_row_projection_a_row_at_a_time() {
     let x: Vec<f32> = rng.values(batch * columns);
     let weight_device = upload_bf16(&cuda, &weight);
     let x_device = upload::<f32>(&cuda, &x);
-    let gemv = token_kernel(&cuda, "q4e_gemv_bf16");
+    let gemv = token_kernel(&cuda, "token_gemv_bf16");
     let grid = rows.div_ceil(8) as u32;
 
     let batched = upload::<f32>(&cuda, &vec![0f32; batch * rows]);
@@ -577,7 +577,7 @@ fn a_grouped_projection_is_each_group_launched_alone() {
     let x: Vec<f32> = rng.values(tokens * columns);
     let weight_device = upload_bf16(&cuda, &weight);
     let x_device = upload::<f32>(&cuda, &x);
-    let gemv = token_kernel(&cuda, "q4e_gemv_bf16");
+    let gemv = token_kernel(&cuda, "token_gemv_bf16");
     let grid = rows.div_ceil(8) as u32;
 
     let grouped = upload::<f32>(&cuda, &vec![0f32; tokens * rows]);

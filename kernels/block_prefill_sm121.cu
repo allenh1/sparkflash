@@ -37,7 +37,7 @@
 #include "opt_mma_common_sm121.cuh"
 #include "opt_mma_bf16_sm121.cuh"
 #include "block_tile_sm121.cuh"
-#include "q4e_gemv_sm121.cuh"
+#include "token_gemv_sm121.cuh"
 
 
 extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_mma(
@@ -91,7 +91,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_m
 // ---- FP8 x FP8: the checkpoint's own dynamic activation scheme ----
 //
 // GLM's FP8 release quantises each activation row per 128 columns (scale = amax * (1/448), codes
-// e4m3(x / scale)), as the decode GEMV's q4e_tg_fp8_activation does. The prefill's FP8 projections
+// e4m3(x / scale)), as the decode GEMV's token_tg_fp8_activation does. The prefill's FP8 projections
 // take those codes straight into an E4M3 MMA (om_mma_e4m3 at unit ue8m0 scales), and every
 // 128-column block's sum is folded into the f32 total times its activation and weight scales.
 
@@ -229,7 +229,7 @@ BLOCK_SKINNY_ENTRY(4)
 // ---- Exact projections ----
 
 // out = W x for a BF16 W ([outs][columns], columns a multiple of 256) over `rows` f32 rows, as the
-// tiled GEMV (q4e_gemv_tiled_bf16_parts) computes it when its split count is the matrix's round
+// tiled GEMV (token_gemv_tiled_bf16_parts) computes it when its split count is the matrix's round
 // count, one 256-column round a split: GLM's router and the indexer's parts, whose decode-step
 // floats a verified row is defined by. There a token's sum is
 //
@@ -332,7 +332,7 @@ extern "C" __global__ __launch_bounds__(GPE_THREADS) void block_prefill_exact_bf
                 for (uint32_t i = 0; i < kOuts; ++i) {
 #pragma unroll
                     for (uint32_t k = 0; k < kRows; ++k) {
-                        float v = q4e_tg_fma8(wv[i], xv[k][0], xv[k][1], 0.0f);
+                        float v = token_tg_fma8(wv[i], xv[k][0], xv[k][1], 0.0f);
                         uint32_t level = 0;
 #pragma unroll
                         for (; level < 5u; ++level) {

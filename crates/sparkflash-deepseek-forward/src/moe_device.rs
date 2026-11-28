@@ -434,7 +434,7 @@ impl MoeDeviceBackendImpl {
                 "the checkpoint stores NVFP4 experts, but no NVFP4 cubin is staged".to_owned(),
             ));
         };
-        let qwen = format.tensor_wide() == NvFp4Wide::Qwen;
+        let qwen = format.tensor_wide() == NvFp4Wide::Folded;
         let mut allocated = 0usize;
         let mut ptrs = Vec::new();
         let started = std::time::Instant::now();

@@ -16,7 +16,7 @@
 //! combine.
 //!
 //! Every arm with routed experts sorts its slots by expert with one shared kernel,
-//! `kernels/moe_plan_sm121.cu`, and the Qwen image's grouped W4A16 MMA (`q4p_moe_*`) is the body
+//! `kernels/moe_plan_sm121.cu`, and the Qwen image's grouped W4A16 MMA (`bulk_moe_*`) is the body
 //! Qwen and Inkling run a chunk's experts through. Their argument layout, tile constants, item
 //! counts and grids are one rule, here. Which body a pass runs (the token kernels, the rows form
 //! or the grouped tile) stays each arm's: the bodies round differently, so moving that choice
@@ -26,7 +26,7 @@
 pub type Launch = ((u32, u32, u32), (u32, u32, u32));
 
 /// The most experts the plan's counting pass and the grouped MMA's tables hold
-/// (`MOE_PLAN_MAX_EXPERTS`, `Q4P_MAX_EXPERTS`).
+/// (`MOE_PLAN_MAX_EXPERTS`, `BULK_MAX_EXPERTS`).
 pub const MAX_EXPERTS: usize = 512;
 
 /// What the plan does with an id outside `[0, experts)` (`MOE_PLAN_INVALID_FIRST`,
@@ -181,22 +181,22 @@ impl MoePlanCall {
     }
 }
 
-/// The grouped W4A16 MMA's tile (`q4p_moe_gate_up`/`q4p_moe_down` and their MX8, FP8 and capped
+/// The grouped W4A16 MMA's tile (`bulk_moe_gate_up`/`bulk_moe_down` and their MX8, FP8 and capped
 /// forms, which Qwen and Inkling launch): an item's slots, a stage's K and a CTA's columns.
 pub mod grouped {
     use super::{Launch, MAX_EXPERTS};
 
-    /// The (token, slot) rows one item holds (`Q4P_MOE_ROWS`).
+    /// The (token, slot) rows one item holds (`BULK_MOE_ROWS`).
     pub const ITEM_ROWS: usize = 32;
-    /// The K a pipeline stage reads (`Q4P_BK`): four 16-column E4M3 scale groups.
+    /// The K a pipeline stage reads (`BULK_BK`): four 16-column E4M3 scale groups.
     pub const K_STAGE: usize = 64;
     /// The intermediate columns a gate_up CTA covers: 64 gate rows and the matching 64 up rows.
     pub const GATE_UP_COLUMNS: usize = 64;
-    /// The output columns a down CTA covers (`Q4P_BN`).
+    /// The output columns a down CTA covers (`BULK_BN`).
     pub const DOWN_COLUMNS: usize = 128;
     /// The threads of a grouped CTA.
     pub const THREADS: u32 = 256;
-    /// The rows form's (`q4p_moe_rows_*`) gate_up and down columns a CTA: four warps of 8 and 16.
+    /// The rows form's (`bulk_moe_rows_*`) gate_up and down columns a CTA: four warps of 8 and 16.
     pub const ROWS_GATE_UP_COLUMNS: usize = 32;
     /// See [ROWS_GATE_UP_COLUMNS].
     pub const ROWS_DOWN_COLUMNS: usize = 64;
@@ -258,7 +258,7 @@ pub mod grouped {
     }
 }
 
-/// The token path's expert bodies (`q4e_expert_gate_up`/`q4e_expert_down` and their FP8 and BF16
+/// The token path's expert bodies (`token_expert_gate_up`/`token_expert_down` and their FP8 and BF16
 /// forms, which Qwen and the shared dense arm launch): one block a run of an expert's slots,
 /// eight warps of two gate/up rows or four down rows each, and the activation staging they
 /// reserve.
@@ -267,13 +267,13 @@ pub mod token {
 
     /// The warps a block runs.
     pub const WARPS: usize = 8;
-    /// The gate/up rows a warp dots (`Q4E_ROWS_PER_WARP`).
+    /// The gate/up rows a warp dots (`TOKEN_ROWS_PER_WARP`).
     pub const ROWS: usize = 2;
-    /// The down rows a warp dots (`Q4E_DOWN_ROWS_PER_WARP`), for every format.
+    /// The down rows a warp dots (`TOKEN_DOWN_ROWS_PER_WARP`), for every format.
     pub const DOWN_ROWS: usize = 4;
-    /// The staged members a pass holds at once (`Q4E_MEMBER_GROUP`).
+    /// The staged members a pass holds at once (`TOKEN_MEMBER_GROUP`).
     pub const MEMBER_GROUP: usize = 2;
-    /// The staging's padded stride, a float every 32 columns (`Q4E_SMEM_STRIDE`).
+    /// The staging's padded stride, a float every 32 columns (`TOKEN_SMEM_STRIDE`).
     pub const STAGE_STRIDE: usize = 33;
 
     /// The dynamic shared memory a launch reserves: the deeper of its gate/up (`hidden` wide)
@@ -318,8 +318,8 @@ pub mod token {
     }
 }
 
-/// The score a router applies (`Q4E_ROUTER_SOFTMAX`, `_SIGMOID`, `_SQRT_SOFTPLUS`), as
-/// `q4e_route` takes it.
+/// The score a router applies (`TOKEN_ROUTER_SOFTMAX`, `_SIGMOID`, `_SQRT_SOFTPLUS`), as
+/// `token_route` takes it.
 #[must_use]
 pub const fn router_score(score: sparkflash_model::architecture::Score) -> u64 {
     use sparkflash_model::architecture::Score;
@@ -330,7 +330,7 @@ pub const fn router_score(score: sparkflash_model::architecture::Score) -> u64 {
     }
 }
 
-/// The combine (`q4e_moe_combine`, which GLM and Qwen launch): a 256-thread block a 256-column
+/// The combine (`token_moe_combine`, which GLM and Qwen launch): a 256-thread block a 256-column
 /// slice of a row.
 #[must_use]
 pub const fn combine_grid(hidden: usize, rows: usize) -> Launch {

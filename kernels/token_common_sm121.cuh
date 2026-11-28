@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// kernels/q4e_common_sm121.cuh
+// kernels/token_common_sm121.cuh
 //
 // The warp and block reductions every Qwen4-Exp image uses, and the decode image with them:
 // a row dot summed across a warp, a block maximum or sum over shared scratch, and the coalesced
@@ -30,12 +30,12 @@
 // stand in for the CUDA ones.
 #ifdef SPARKFLASH_CUDA_SYNTAX_STUB
 template <typename T>
-__device__ __forceinline__ T q4e_ldg(const T* ptr) {
+__device__ __forceinline__ T token_ldg(const T* ptr) {
     return *ptr;
 }
 #else
 template <typename T>
-__device__ __forceinline__ T q4e_ldg(const T* ptr) {
+__device__ __forceinline__ T token_ldg(const T* ptr) {
     return __ldg(ptr);
 }
 #endif
@@ -43,7 +43,7 @@ __device__ __forceinline__ T q4e_ldg(const T* ptr) {
 // sparkflash_weights::linalg::sigmoid, which GLM-5.3-Flash's host twin uses everywhere: 1 / (1 +
 // e^-x) at x >= 0 and e^x / (1 + e^x) below, with the accurate exponential. It lives here because
 // the shared SwiGLU epilogue and the token image both need it.
-__device__ __forceinline__ float q4e_sigmoid_ref(float x) {
+__device__ __forceinline__ float token_sigmoid_ref(float x) {
     if (x >= 0.0f) {
         return 1.0f / (1.0f + expf(-x));
     }
@@ -53,10 +53,10 @@ __device__ __forceinline__ float q4e_sigmoid_ref(float x) {
 
 // One rotary pair of a head at absolute position `position`: elements index and index + half of
 // `src`, rotated by the frequency theta^(-2 index / rotary) (the accurate power) through the fast
-// cosine and sine, into the same elements of `dst` (which may be `src`). q4e_rope and Dory's
-// dory_rope_norm both rotate through it, so they cannot answer a position differently; q4e_rope's
+// cosine and sine, into the same elements of `dst` (which may be `src`). token_rope and Dory's
+// dory_rope_norm both rotate through it, so they cannot answer a position differently; token_rope's
 // SASS is byte for byte what its inline rotation compiled to.
-__device__ __forceinline__ void q4e_rope_pair(const float* src, float* dst, int index, int half,
+__device__ __forceinline__ void token_rope_pair(const float* src, float* dst, int index, int half,
                                               int rotary, float position, float theta) {
     const float frequency = powf(theta, -2.0f * (float)index / (float)rotary);
     const float angle = position * frequency;
@@ -69,7 +69,7 @@ __device__ __forceinline__ void q4e_rope_pair(const float* src, float* dst, int 
 }
 
 // One row per warp, one lane per 32 columns: the packed weights are read coalesced.
-__device__ __forceinline__ float q4e_warp_sum(float value) {
+__device__ __forceinline__ float token_warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         value += __shfl_down_sync(0xFFFFFFFFu, value, offset);
@@ -79,7 +79,7 @@ __device__ __forceinline__ float q4e_warp_sum(float value) {
 
 // A warp's xor butterfly sum: every lane holds the total (the lane-0 form above leaves only
 // lane 0 valid). Used where a whole warp needs the result, as the tiled GEMV and the drafter do.
-__device__ __forceinline__ float q4e_warp_sum_all(float value) {
+__device__ __forceinline__ float token_warp_sum_all(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         value += __shfl_xor_sync(0xFFFFFFFFu, value, offset);
@@ -93,10 +93,10 @@ __device__ __forceinline__ float q4e_warp_sum_all(float value) {
 //
 // Every thread has read the result before any returns, so a caller may reduce into the same
 // scratch again straight away. Without the closing barrier a fast thread 0 would store its next
-// value over scratch[0] while a slower warp had yet to read this one: q4e_attn's max then sum
+// value over scratch[0] while a slower warp had yet to read this one: token_attn's max then sum
 // handed some warps a partial sum as the maximum, which skewed their keys' softmax weights by a
 // timing-dependent factor, and greedy output differed from run to run.
-__device__ float q4e_block_sum(float value, float* scratch) {
+__device__ float token_block_sum(float value, float* scratch) {
     int thread = threadIdx.x;
     scratch[thread] = value;
     __syncthreads();
@@ -114,8 +114,8 @@ __device__ float q4e_block_sum(float value, float* scratch) {
 
 
 // Block maximum over shared memory; scratch must hold blockDim.x floats. Reusable back to back,
-// as q4e_block_sum.
-__device__ float q4e_block_max(float value, float* scratch) {
+// as token_block_sum.
+__device__ float token_block_max(float value, float* scratch) {
     int thread = threadIdx.x;
     scratch[thread] = value;
     __syncthreads();
@@ -133,7 +133,7 @@ __device__ float q4e_block_max(float value, float* scratch) {
 
 
 // Keep the higher value, breaking ties toward the lower expert index.
-__device__ __forceinline__ void q4e_take_better(float other_value, int other_index, float* value,
+__device__ __forceinline__ void token_take_better(float other_value, int other_index, float* value,
                                                 int* index) {
     if (other_value > *value || (other_value == *value && other_index < *index)) {
         *value = other_value;
@@ -143,21 +143,21 @@ __device__ __forceinline__ void q4e_take_better(float other_value, int other_ind
 
 // The reference SwiGLU gate: x / (1 + e^-x) with the fast exponential. One expression serves every
 // token and prefill image so a gate computes the same value wherever it runs.
-__device__ __forceinline__ float q4e_silu(float value) {
+__device__ __forceinline__ float token_silu(float value) {
     return value / (1.0f + __expf(-value));
 }
 
 // Block argmax over (value, index) pairs, with the same tie-break as the host sort: the higher
 // value wins and an equal value prefers the lower index. shared_value and shared_index hold
 // blockDim.x / 32 entries each.
-__device__ __forceinline__ void q4e_block_best(float* value, int* index, float* shared_value,
+__device__ __forceinline__ void token_block_best(float* value, int* index, float* shared_value,
                                                int* shared_index) {
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
     int warps = (blockDim.x + 31) >> 5;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        q4e_take_better(__shfl_down_sync(0xFFFFFFFFu, *value, offset),
+        token_take_better(__shfl_down_sync(0xFFFFFFFFu, *value, offset),
                         (int)__shfl_down_sync(0xFFFFFFFFu, (unsigned int)*index, offset), value,
                         index);
     }
@@ -171,7 +171,7 @@ __device__ __forceinline__ void q4e_block_best(float* value, int* index, float* 
         int best_index = lane < warps ? shared_index[lane] : 0x7FFFFFFF;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            q4e_take_better(
+            token_take_better(
                 __shfl_down_sync(0xFFFFFFFFu, best_value, offset),
                 (int)__shfl_down_sync(0xFFFFFFFFu, (unsigned int)best_index, offset), &best_value,
                 &best_index);

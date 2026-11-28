@@ -19,8 +19,8 @@
 //! quantises each input row per 128 columns at `amax / 448` before an FP8 linear multiplies it.
 //! The bodies here read that activation, so they are the ones such a linear can run on:
 //!
-//! * up to [GEMV_GROUP_ROWS] rows, the tiled row GEMV (`q4e_gemv_tiled_e4m3_block`, which
-//!   quantises a row as it reads it, and `q4e_gemv_tiled_bf16_parts`): the decode path, whose
+//! * up to [GEMV_GROUP_ROWS] rows, the tiled row GEMV (`token_gemv_tiled_e4m3_block`, which
+//!   quantises a row as it reads it, and `token_gemv_tiled_bf16_parts`): the decode path, whose
 //!   bits a verified row is defined by, a group of [GEMV_MAX_BATCH] rows a z-block;
 //! * more rows, the bulk tiles: the rows quantised once (`block_quantise_rows`) into an E4M3 x
 //!   E4M3 MMA that folds each block's sum by its two scales (`block_prefill_q8_mma`), and a BF16
@@ -180,7 +180,7 @@ impl TiledScratch {
 /// The tiled projection's kernels, loaded at open.
 #[derive(Debug, Clone, Copy)]
 pub struct TiledProjection {
-    /// `q4e_gemv_tiled_bf16_parts`, `q4e_gemv_tiled_e4m3_block`, `q4e_gemv_tiled_packed_parts`.
+    /// `token_gemv_tiled_bf16_parts`, `token_gemv_tiled_e4m3_block`, `token_gemv_tiled_packed_parts`.
     gemv: [Bound; 3],
     /// `block_quantise_rows`, `block_prefill_fp8b128_mma(_bf16a)`, `block_prefill_exact_bf16`.
     prefill: [Bound; 4],
@@ -201,9 +201,9 @@ impl TiledProjection {
     pub const GEMV: KernelTable<3> = KernelTable {
         image: Image::Decode,
         symbols: [
-            ("q4e_gemv_tiled_bf16_parts", Precision::Bf16),
-            ("q4e_gemv_tiled_e4m3_block", Precision::Fp8E4M3),
-            ("q4e_gemv_tiled_packed_parts", Precision::Bf16),
+            ("token_gemv_tiled_bf16_parts", Precision::Bf16),
+            ("token_gemv_tiled_e4m3_block", Precision::Fp8E4M3),
+            ("token_gemv_tiled_packed_parts", Precision::Bf16),
         ],
     };
 

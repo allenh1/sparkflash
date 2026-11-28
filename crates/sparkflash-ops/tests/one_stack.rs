@@ -505,14 +505,14 @@ fn the_scan_vocabulary_names_no_model_family_or_crate() {
         ),
         ("scan_report.rs", include_str!("../src/scan_report.rs")),
     ] {
-        // A stored-format name records a convention, not a model family: `nvfp4-qwen` says whose
-        // scale factors the words follow, and the scan must be able to name it. The family search
-        // therefore runs on the source with those spellings removed.
+        // A stored-format name records a convention, not a model family: `nvfp4-inkling` says
+        // whose scale factors the words follow, and the scan must be able to name it. The family
+        // search therefore runs on the source with those spellings removed. (Qwen's convention is
+        // named by what it does, `nvfp4-folded`, and needs no exception.)
         let lower = source
             .to_lowercase()
-            .replace("nvfp4_qwen_16", "")
-            .replace("nvfp4-qwen", "")
-            .replace("nvfp4wide::qwen", "");
+            .replace("nvfp4-inkling", "")
+            .replace("nvfp4wide::inkling", "");
         for family in &families {
             assert!(!lower.contains(family.as_str()), "{file} names {family}");
         }
@@ -681,13 +681,22 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
 /// name that carries a family fails. GLM's reached zero when its images were renamed by operation
 /// (block prefill, sparse MLA, block routed experts, decode, the two-frame vision tower) and its
 /// 4,096-wide twins took their width as their suffix.
+///
+/// Qwen's reached zero when its images took their roles (token, token attention, token experts,
+/// bulk prefill, bulk scan), its `q4e_`/`q4p_` symbols became `token_`/`bulk_`, and its NVFP4
+/// convention was named by what it does (`nvfp4-folded`). A family's abbreviations count as its
+/// name ([FAMILY_ABBREVIATIONS]).
 const MODEL_NAMED_KERNELS: &[(&str, usize)] = &[
     ("deepseek", 23),
     ("dory", 14),
     ("glm", 0),
     ("inkling", 79),
-    ("qwen", 23),
+    ("qwen", 0),
 ];
+
+/// The abbreviations that stand for a family in a kernel name: Qwen's `q4e` (token) and `q4p`
+/// (prefill) prefixes.
+const FAMILY_ABBREVIATIONS: &[(&str, &[&str])] = &[("qwen", &["q4e", "q4p"])];
 
 /// The `__global__` entry names a kernel source defines.
 fn global_symbols(source: &str) -> Vec<String> {
@@ -758,7 +767,15 @@ fn kernel_files_symbols_and_images_name_no_more_model_families_than_before() {
     for (family, ceiling) in MODEL_NAMED_KERNELS {
         let named: Vec<&String> = names
             .iter()
-            .filter(|name| name.to_lowercase().contains(family))
+            .filter(|name| {
+                let lower = name.to_lowercase();
+                lower.contains(family)
+                    || FAMILY_ABBREVIATIONS
+                        .iter()
+                        .filter(|(owner, _)| owner == family)
+                        .flat_map(|(_, short)| short.iter())
+                        .any(|short| lower.contains(short))
+            })
             .collect();
         assert_eq!(
             named.len(),

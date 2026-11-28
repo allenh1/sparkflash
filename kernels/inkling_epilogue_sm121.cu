@@ -106,7 +106,7 @@
 
 #include "m4_common_sm121.cuh"
 // inkling_tanh, inkling_sigmoid and the softcapped SwiGLU expression, shared with the grouped
-// MMA's gate_up epilogue (q4p_moe_gate_up_capped).
+// MMA's gate_up epilogue (bulk_moe_gate_up_capped).
 #include "inkling_softcap_sm121.cuh"
 
 #define INKLING_EPI_BLOCK 256

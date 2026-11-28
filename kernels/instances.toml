@@ -5612,10 +5612,10 @@ top_k = 6
 # intermediate rows only pin the builds the device arm stages.
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_gate_up_sm121"
+entry = "nvfp4_prefill_folded_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i512"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 512
 experts = 64
@@ -5623,10 +5623,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_down_sm121"
+entry = "nvfp4_prefill_folded_down_sm121"
 cubin = "nvfp4_prefill_sm121_i512"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 512
 experts = 64
@@ -5656,10 +5656,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_gate_up_sm121"
+entry = "nvfp4_rows_folded_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i512"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 512
 experts = 64
@@ -5667,10 +5667,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_down_sm121"
+entry = "nvfp4_rows_folded_down_sm121"
 cubin = "nvfp4_prefill_sm121_i512"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 512
 experts = 64
@@ -5701,10 +5701,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_gate_up_sm121"
+entry = "nvfp4_prefill_folded_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i256"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 256
 experts = 64
@@ -5712,10 +5712,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_down_sm121"
+entry = "nvfp4_prefill_folded_down_sm121"
 cubin = "nvfp4_prefill_sm121_i256"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 256
 experts = 64
@@ -5745,10 +5745,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_gate_up_sm121"
+entry = "nvfp4_rows_folded_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i256"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 256
 experts = 64
@@ -5756,10 +5756,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_down_sm121"
+entry = "nvfp4_rows_folded_down_sm121"
 cubin = "nvfp4_prefill_sm121_i256"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 256
 experts = 64
@@ -5789,10 +5789,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_gate_up_sm121"
+entry = "nvfp4_prefill_folded_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i128"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 128
 experts = 64
@@ -5800,10 +5800,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_down_sm121"
+entry = "nvfp4_prefill_folded_down_sm121"
 cubin = "nvfp4_prefill_sm121_i128"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 128
 experts = 64
@@ -5833,10 +5833,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_gate_up_sm121"
+entry = "nvfp4_rows_folded_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_i128"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 128
 experts = 64
@@ -5844,10 +5844,10 @@ top_k = 4
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_down_sm121"
+entry = "nvfp4_rows_folded_down_sm121"
 cubin = "nvfp4_prefill_sm121_i128"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4096
 intermediate = 128
 experts = 64
@@ -5878,10 +5878,10 @@ top_k = 4
 # Qwen3.8-Flash-Next's released routed-expert geometry (models/layouts/qwen38.toml).
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_gate_up_sm121"
-cubin = "nvfp4_prefill_sm121_qwen"
+entry = "nvfp4_prefill_folded_gate_up_sm121"
+cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 2560
 intermediate = 640
 experts = 512
@@ -5889,10 +5889,10 @@ top_k = 10
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_down_sm121"
-cubin = "nvfp4_prefill_sm121_qwen"
+entry = "nvfp4_prefill_folded_down_sm121"
+cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 2560
 intermediate = 640
 experts = 512
@@ -5901,7 +5901,7 @@ top_k = 10
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
 entry = "nvfp4_prefill_inkling_gate_up_sm121"
-cubin = "nvfp4_prefill_sm121_qwen"
+cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
 format = "nvfp4-inkling"
 hidden = 2560
@@ -5912,7 +5912,7 @@ top_k = 10
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
 entry = "nvfp4_prefill_inkling_down_sm121"
-cubin = "nvfp4_prefill_sm121_qwen"
+cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
 format = "nvfp4-inkling"
 hidden = 2560
@@ -5922,10 +5922,10 @@ top_k = 10
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_gate_up_sm121"
-cubin = "nvfp4_prefill_sm121_qwen"
+entry = "nvfp4_rows_folded_gate_up_sm121"
+cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 2560
 intermediate = 640
 experts = 512
@@ -5933,10 +5933,10 @@ top_k = 10
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_down_sm121"
-cubin = "nvfp4_prefill_sm121_qwen"
+entry = "nvfp4_rows_folded_down_sm121"
+cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 2560
 intermediate = 640
 experts = 512
@@ -5945,7 +5945,7 @@ top_k = 10
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
 entry = "nvfp4_rows_inkling_gate_up_sm121"
-cubin = "nvfp4_prefill_sm121_qwen"
+cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
 format = "nvfp4-inkling"
 hidden = 2560
@@ -5956,7 +5956,7 @@ top_k = 10
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
 entry = "nvfp4_rows_inkling_down_sm121"
-cubin = "nvfp4_prefill_sm121_qwen"
+cubin = "nvfp4_prefill_sm121_folded"
 family = "rows"
 format = "nvfp4-inkling"
 hidden = 2560
@@ -9182,10 +9182,10 @@ ranks = 2
 # Inkling-2-Small's released NVFP4 expert geometry (models/layouts/inkling2.toml).
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_gate_up_sm121"
+entry = "nvfp4_prefill_folded_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_inkling"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4608
 intermediate = 2304
 experts = 384
@@ -9193,10 +9193,10 @@ top_k = 8
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_prefill_qwen_down_sm121"
+entry = "nvfp4_prefill_folded_down_sm121"
 cubin = "nvfp4_prefill_sm121_inkling"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4608
 intermediate = 2304
 experts = 384
@@ -9226,10 +9226,10 @@ top_k = 8
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_gate_up_sm121"
+entry = "nvfp4_rows_folded_gate_up_sm121"
 cubin = "nvfp4_prefill_sm121_inkling"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4608
 intermediate = 2304
 experts = 384
@@ -9237,10 +9237,10 @@ top_k = 8
 
 [[instance]]
 source = "nvfp4_prefill_sm121.cu"
-entry = "nvfp4_rows_qwen_down_sm121"
+entry = "nvfp4_rows_folded_down_sm121"
 cubin = "nvfp4_prefill_sm121_inkling"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 hidden = 4608
 intermediate = 2304
 experts = 384
@@ -9456,10 +9456,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_gate_up_nvfp4_qwen_sm121"
+entry = "routed_format_gate_up_nvfp4_folded_sm121"
 cubin = "routed_format_sm121_s2"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 128
@@ -9468,10 +9468,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_down_nvfp4_qwen_sm121"
+entry = "routed_format_down_nvfp4_folded_sm121"
 cubin = "routed_format_sm121_s2"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 128
@@ -9587,10 +9587,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_gate_up_nvfp4_qwen_sm121"
+entry = "routed_format_gate_up_nvfp4_folded_sm121"
 cubin = "routed_format_sm121_s2w1"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 512
@@ -9599,10 +9599,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_down_nvfp4_qwen_sm121"
+entry = "routed_format_down_nvfp4_folded_sm121"
 cubin = "routed_format_sm121_s2w1"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 512
@@ -9718,10 +9718,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_gate_up_nvfp4_qwen_sm121"
+entry = "routed_format_gate_up_nvfp4_folded_sm121"
 cubin = "routed_format_sm121_s2w2"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 256
@@ -9730,10 +9730,10 @@ top_k = 4
 
 [[instance]]
 source = "routed_format_sm121.cu"
-entry = "routed_format_down_nvfp4_qwen_sm121"
+entry = "routed_format_down_nvfp4_folded_sm121"
 cubin = "routed_format_sm121_s2w2"
 family = "rows"
-format = "nvfp4-qwen"
+format = "nvfp4-folded"
 catalogue = "deepseek-moe"
 hidden = 4096
 intermediate = 256

@@ -216,7 +216,7 @@ fn a_hybrid_architecture_plans_every_part_it_names() {
         .expect("the KDA layer has a scan launcher");
     assert_eq!((scan.key_heads, scan.heads), (128, 128));
     // The scan body itself, not the image's first KDA symbol (its prep pass).
-    assert_eq!(scan.kernel.symbol, "q4p_kda_scan");
+    assert_eq!(scan.kernel.symbol, "bulk_kda_scan");
     assert_eq!(
         (scan.launch.grid, scan.launch.block.0),
         sparkflash_ops::gdn::gdn_scan_shape(128)
@@ -445,7 +445,7 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
         .collect();
     assert_eq!(
         names,
-        vec!["q4e_qsa_pool", "q4e_qsa_scores", "q4e_qsa_pick"],
+        vec!["token_qsa_pool", "token_qsa_scores", "token_qsa_pick"],
         "the three bodies are recorded in launch order"
     );
     // The last row (position 4096, 4 rows, pool 4) sees 1025 pools. The three bodies have
@@ -510,9 +510,9 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
     assert_eq!(
         names,
         vec![
-            "q4e_sparse_pool",
-            "q4e_sparse_index_scores",
-            "q4e_sparse_pick"
+            "token_sparse_pool",
+            "token_sparse_index_scores",
+            "token_sparse_pick"
         ],
         "the GLM bodies are recorded in launch order"
     );

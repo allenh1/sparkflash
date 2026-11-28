@@ -47,13 +47,13 @@ const CHUNK: usize = 64;
 pub(super) const ACTIVATION_TILE: usize = 128;
 
 /// The expert GEMV's tokens a launch: a token picks an expert once, so a launch of this many
-/// tokens gives no expert more pairs than the body batches (`Q4E_MAX_BATCH`).
+/// tokens gives no expert more pairs than the body batches (`TOKEN_MAX_BATCH`).
 const EXPERT_TOKENS: usize = 8;
 
-/// The expert GEMV's threads a block (`Q4E_TG_THREADS`).
+/// The expert GEMV's threads a block (`TOKEN_TG_THREADS`).
 const EXPERT_THREADS: u32 = 256;
 
-/// The rows a tile of the expert GEMV's outputs covers (`Q4E_TG_TILE`).
+/// The rows a tile of the expert GEMV's outputs covers (`TOKEN_TG_TILE`).
 const EXPERT_TILE: usize = 32;
 
 /// One sublayer's manifold mix: the `fn` projection, its f32 scale and base, and the sublayer
@@ -161,9 +161,9 @@ pub(super) struct StatedDevice {
     pub(super) absorbed: Option<AbsorbedMla>,
     pub(super) indexer: Option<PooledIndexer>,
     pub(super) router: Router,
-    /// `q4e_expert_gemv_e4m3_block`.
+    /// `token_expert_gemv_e4m3_block`.
     pub(super) expert: Bound,
-    /// `q4e_copy_rows`, `q4e_swiglu_held`, `q4e_combine_held` and `q4e_narrow_bf16`.
+    /// `token_copy_rows`, `token_swiglu_held`, `token_combine_held` and `token_narrow_bf16`.
     pub(super) token: [Bound; 4],
     layers: Vec<StatedLayer>,
     pub(super) widths: Widths,
@@ -553,21 +553,21 @@ impl DeviceLayer<'_> {
         };
         let [router] = KernelTable {
             image: Image::Decode,
-            symbols: [("q4e_noaux_router", Precision::F32)],
+            symbols: [("token_noaux_router", Precision::F32)],
         }
         .load(cuda)?;
         let [expert] = KernelTable {
             image: Image::Decode,
-            symbols: [("q4e_expert_gemv_e4m3_block", Precision::Fp8E4M3)],
+            symbols: [("token_expert_gemv_e4m3_block", Precision::Fp8E4M3)],
         }
         .load(cuda)?;
         let token = KernelTable {
-            image: Image::TOKEN,
+            image: Image::Token,
             symbols: [
-                ("q4e_copy_rows", Precision::F32),
-                ("q4e_swiglu_held", Precision::Bf16),
-                ("q4e_combine_held", Precision::Bf16),
-                ("q4e_narrow_bf16", Precision::Bf16),
+                ("token_copy_rows", Precision::F32),
+                ("token_swiglu_held", Precision::Bf16),
+                ("token_combine_held", Precision::Bf16),
+                ("token_narrow_bf16", Precision::Bf16),
             ],
         }
         .load(cuda)?;

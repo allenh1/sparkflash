@@ -29,7 +29,7 @@ pub enum SumLeg {
     Host,
     /// The two-shot device all-reduce ([reduce_two_shot]), half the one-shot's bytes.
     TwoShot,
-    /// One device exchange of every rank's partials into the slots, then `q4e_sum_slots`.
+    /// One device exchange of every rank's partials into the slots, then `token_sum_slots`.
     OneShot,
 }
 
@@ -210,7 +210,7 @@ impl RowSums {
 
     /// Sums `rows` rows of partials at `partial` over the world, in place, on `stream` (`None`:
     /// the context's null stream, which the host leg's copies wait on). `launch` queues the
-    /// `q4e_sum_slots` call it is handed on the same stream.
+    /// `token_sum_slots` call it is handed on the same stream.
     ///
     /// # Errors
     /// As [Self::leg], a collective or copy failure, or whatever `launch` reports.

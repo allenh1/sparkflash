@@ -24,7 +24,7 @@
 //   * E4M3 weights with one block scale a 128 x 128 tile, where the scale is f32 (GLM) or
 //     __nv_bfloat16 (Qwen's FP8 release) - typed, never indexed by byte (D88).
 //
-// Qwen's NVFP4 experts keep their own q4p_moe_body: this body has no E2M1 weight form, because
+// Qwen's NVFP4 experts keep their own bulk_moe_body: this body has no E2M1 weight form, because
 // that body applies the per-tensor scale to a bf16 weight where the scalar decoder applies it in
 // f32 after accumulation, and an unused branch is not parity.
 //
@@ -542,7 +542,7 @@ __device__ __forceinline__ void shared_prefill_mma_rows_chain(
     const float *a_low = a + (unsigned long long)g * inner + 2u * q;
     const float *a_high = a_low + 8ull * inner;
     // ldmatrix's row addresses: lane l points its matrix l / 8 - the 16-byte part (l / 8) of a
-    // row - at staged row l % 8, the layout q4p_rows_tile fills.
+    // row - at staged row l % 8, the layout bulk_rows_tile fills.
     const uint32_t parts = om_smem(tile + (lane & 7u) * SPM_ROWS_STRIDE + 16u * (lane >> 3));
     float part[4];
 #pragma unroll

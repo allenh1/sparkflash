@@ -38,8 +38,8 @@ fn every_e4m3_code_decodes_the_way_the_host_decodes_it() {
     cuda.copy_htod(&device_codes, &codes).expect("upload codes");
     let device_out = cuda.alloc(codes.len() * 4, &mut total).expect("decoded");
     let (_, kernel) = cuda
-        .load_named(embedded_cubin(), "q4e_decode_f8e4m3")
-        .expect("the cubin carries q4e_decode_f8e4m3");
+        .load_named(embedded_cubin(), "token_decode_f8e4m3")
+        .expect("the cubin carries token_decode_f8e4m3");
     cuda.launch(
         kernel,
         (1, 1, 1),

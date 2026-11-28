@@ -50,8 +50,8 @@ Attribution:
   kernels/opt_mma_sm121.cu, kernels/opt_mma_common_sm121.cuh and
   kernels/opt_mma_bf16_sm121.cuh draws on prior art from b12x's SM120/SM121
   block-scaled GEMM kernels.
-- In crates/sparkflash-model-qwen4-exp (kernels/qwen4_exp_sm121.cu,
-  kernels/qwen4_prefill_sm121.cu, src/ple.rs, src/checkpoint.rs, src/device.rs,
+- In crates/sparkflash-model-qwen4-exp (kernels/token_sm121.cu,
+  kernels/bulk_prefill_sm121.cu, src/ple.rs, src/checkpoint.rs, src/device.rs,
   src/device/prefill.rs, src/device/blocks.rs) and kernels/quant_decode_sm121.cuh,
   the SM120/SM121 NVFP4/FP8 decode kernels, asynchronous CUDA driver dispatch,
   and out-of-core safetensors Per-Layer Embedding (PLE) shard paging with
@@ -195,12 +195,12 @@ Attribution:
   implementation in vLLM.
 - The Gated DeltaNet linear-attention recurrence (the host oracle in
   src/forward.rs with its convolution and state step in
-  crates/sparkflash-weights/src/linear_attention.rs, the q4e_gdn_* decode
-  kernels in kernels/qwen4_exp_sm121.cu and the q4p_gdn_* prefill kernels in
-  kernels/qwen4_prefill_sm121.cu) is the gated delta rule of Yang, Kautz and
+  crates/sparkflash-weights/src/linear_attention.rs, the token_gdn_* decode
+  kernels in kernels/token_sm121.cu and the bulk_gdn_* prefill kernels in
+  kernels/bulk_prefill_sm121.cu) is the gated delta rule of Yang, Kautz and
   Hatamizadeh as the Qwen release uses it. The shared state step, the
-  q4e_gdn_recur decode kernel (with q4e_kda_decay's factors) and the
-  q4p_kda_prep / q4p_kda_scan prefill kernels also take Kimi Delta Attention's
+  token_gdn_recur decode kernel (with token_kda_decay's factors) and the
+  bulk_kda_prep / bulk_kda_scan prefill kernels also take Kimi Delta Attention's
   per-channel decay (section 9).
 - The NVFP4 W4A4 routed-expert quantization layout (packed E2M1 nibbles,
   per-16-column FP8 E4M3 block scales, FP32 weight_scale_2, and 128-shard FP8
@@ -321,7 +321,7 @@ Attribution:
   reads; its planner (TensorPlan::push_fp8_block) and scale grid
   (linalg::ScaleGrid::Tile) in crates/sparkflash-weights are an independent
   implementation, shared with the Qwen3.8 pack's MTP experts, as is the decode
-  GEMV that multiplies it (q4e_gemv_tiled_e4m3_block, in the Qwen3.8 pack's
+  GEMV that multiplies it (token_gemv_tiled_e4m3_block, in the Qwen3.8 pack's
   tiled GEMV, with the activations quantised per 128 columns as the host's
   quant::quantize_activation_fp8_tiles does, which takes vLLM's
   per-token-group quantiser's answer for an all-zero tile: zero codes and a
@@ -333,7 +333,7 @@ Attribution:
   crates/sparkflash-model-glm5-next/src/device.rs, deleted 2026-11-26) decodes
   through the decode cubin (kernels/decode_sm121.cu, once the GLM-5.3-Flash
   section of the Qwen3.8 pack's token cubin) beside the shared token cubin
-  (kernels/qwen4_exp_sm121.cu). Its kernels (the mHC mixers, the clamped
+  (kernels/token_sm121.cu). Its kernels (the mHC mixers, the clamped
   SwiGLU, the noaux router, the k-pool indexer's key norm, pooling, scores and
   pick, and the routed experts' FP8 GEMV) are an independent implementation of
   the arithmetic of the host reference above; no Transformers or FLA source is

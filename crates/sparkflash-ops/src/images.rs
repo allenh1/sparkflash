@@ -15,39 +15,39 @@
 //! The images the shared kernel stack builds, re-exported for every arm.
 
 pub use sparkflash_kernels::images::{
-    Image, block_prefill_cubin, block_routed_experts_cubin, decode_cubin, dflash2_cubin,
-    inkling_cubin, qwen4_attn_cubin, qwen4_exp_cubin, qwen4_moe_cubin, qwen4_prefill_cubin,
-    qwen4_scan_cubin, sparse_mla_cubin,
+    Image, block_prefill_cubin, block_routed_experts_cubin, bulk_prefill_cubin, bulk_scan_cubin,
+    decode_cubin, dflash2_cubin, inkling_cubin, sparse_mla_cubin, token_attention_cubin,
+    token_cubin, token_experts_cubin,
 };
 
 /// Whether this build carries the Qwen3.8 attention image.
 #[must_use]
 pub fn qwen4_attn_available() -> bool {
-    Image::Qwen4Attn.available()
+    Image::TokenAttention.available()
 }
 
 /// Whether this build carries the Qwen3.8 token image.
 #[must_use]
 pub fn qwen4_available() -> bool {
-    Image::Qwen4Exp.available()
+    Image::Token.available()
 }
 
 /// Whether this build carries the Qwen3.8 tensor-core prefill image.
 #[must_use]
 pub fn qwen4_prefill_available() -> bool {
-    Image::Qwen4Prefill.available()
+    Image::BulkPrefill.available()
 }
 
 /// Whether this build carries the Qwen3.8 decode/token routed-expert image.
 #[must_use]
 pub fn qwen4_moe_available() -> bool {
-    Image::Qwen4Moe.available()
+    Image::TokenExperts.available()
 }
 
 /// Whether this build carries the Qwen3.8 linear-attention scan image.
 #[must_use]
 pub fn qwen4_scan_available() -> bool {
-    Image::Qwen4Scan.available()
+    Image::BulkScan.available()
 }
 
 /// Whether this build carries the DFlash 2 drafter image.

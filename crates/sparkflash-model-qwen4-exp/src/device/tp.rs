@@ -40,7 +40,7 @@ use super::{
 };
 use crate::config::Qwen4ExpConfig;
 
-/// The prefill MMA's expert tile (Q4P_BK and half of Q4P_BN): a rank's expert width is padded to
+/// The prefill MMA's expert tile (BULK_BK and half of BULK_BN): a rank's expert width is padded to
 /// whole tiles with zero rows and columns, which add nothing to any sum.
 const EXPERT_TILE: usize = 64;
 
@@ -562,7 +562,7 @@ impl DeviceSequence {
     /// Add `rows` rows of `self.branch` into the widened residual `hyper` through `injection`.
     ///
     /// On a sharded arm the rows are this rank's partials and are summed over the world first:
-    /// gathered into the slots for q4e_inject to fold in rank order (one shot), summed in place by
+    /// gathered into the slots for token_inject to fold in rank order (one shot), summed in place by
     /// the two-shot all-reduce from [sparkflash_weights::tp::two_shot_rows] rows on, or summed on
     /// the host seam when the collective has no device leg ([RowSums::leg]). All three add the same bits. Under sequence
     /// parallelism ([Self::own_rows]) only the reduce-scatter runs and only this rank's rows are
@@ -645,7 +645,7 @@ impl DeviceSequence {
         )
     }
 
-    /// q4e_sum_slots: this rank's `chunk` floats at `mine` summed with its peers' chunks in the
+    /// token_sum_slots: this rank's `chunk` floats at `mine` summed with its peers' chunks in the
     /// slots, in ascending rank order from 0.0.
     fn sum_slots(
         &self,

@@ -1,6 +1,6 @@
 //! Microbenchmark for Milestone 4 measurements on GLM-5.3-Flash TP4 geometry:
-//! - A1: single-launch `q4e_sparse_mla_attend` vs 4-launch
-//! `q4e_sparse_mla_scores+softmax+mix+project`
+//! - A1: single-launch `token_sparse_mla_attend` vs 4-launch
+//! `token_sparse_mla_scores+softmax+mix+project`
 //! - A4: bulk `sparse_mla_attend + sparse_mla_heads_bf16_mma` vs 4-launch at rows=32,64,128
 //! - K5: `KdaLayer::run` decode (1 row) and prefill (64 rows) scan + conv + decay time
 
@@ -106,7 +106,7 @@ fn main() -> Result<(), String> {
     let mla = AbsorbedMla::open(&cuda, geom, Precision::Bf16).map_err(|e| e.to_string())?;
     let [attend_1l] = KernelTable {
         image: Image::Decode,
-        symbols: [("q4e_sparse_mla_attend", Precision::Fp8E4M3)],
+        symbols: [("token_sparse_mla_attend", Precision::Fp8E4M3)],
     }
     .load(&cuda)?;
 
@@ -169,7 +169,7 @@ fn main() -> Result<(), String> {
     };
 
     println!(
-        "=== A1: Absorbed MLA decode (1-launch q4e_sparse_mla_attend vs 4-launch split, E4M3 cache, H=16, D=256, L=512) ==="
+        "=== A1: Absorbed MLA decode (1-launch token_sparse_mla_attend vs 4-launch split, E4M3 cache, H=16, D=256, L=512) ==="
     );
     // A7: the row counts and the positions the release serves - the smallest prompts, the
     // attention's written window (2k), a long prompt (13k), a 100k document and the 1M window.
@@ -307,18 +307,18 @@ fn main() -> Result<(), String> {
         taps: 4,
     };
     let [conv_rows, conv_hist, kda_prep, kda_scan, gated_norm] = KernelTable {
-        image: Image::SCAN,
+        image: Image::BulkScan,
         symbols: [
             (ChunkConv::SYMBOLS[0], Precision::Bf16),
             (ChunkConv::SYMBOLS[1], Precision::F32),
             (KdaChunk::PREP, Precision::F32),
-            ("q4p_kda_scan", Precision::F32),
-            ("q4p_gdn_gate", Precision::Bf16),
+            ("bulk_kda_scan", Precision::F32),
+            ("bulk_gdn_gate", Precision::Bf16),
         ],
     }
     .load(&cuda)?;
     let [kda_decay] = KernelTable {
-        image: Image::TOKEN,
+        image: Image::Token,
         symbols: [(KdaChunk::DECAY, Precision::Bf16)],
     }
     .load(&cuda)?;

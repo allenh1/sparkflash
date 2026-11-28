@@ -15,11 +15,11 @@
 // Dory1.0-4B token kernels, TP=1, sm_121a.
 //
 // A decode step's dense BF16 projections and the embedding are the shared Qwen token kernels
-// (q4e_gemv_bf16, q4e_embed); a prompt chunk's projections are dory_mma_wide, an entry on the
+// (token_gemv_bf16, token_embed); a prompt chunk's projections are dory_mma_wide, an entry on the
 // shared wide tensor-core GEMM body. This translation unit owns the arithmetic pieces that are
 // Dory's own:
 //
-//   - dory_rope_norm / dory_rope_norm_lanes: rope (the shared q4e_rope_pair), the nGPT per-head
+//   - dory_rope_norm / dory_rope_norm_lanes: rope (the shared token_rope_pair), the nGPT per-head
 //     L2 norm with the sqk scale squared on q, and the K/V cache append, for a prompt chunk's
 //     rows or a decode pass's lanes.
 //   - dory_attn_split / dory_attn_combine (decode) and dory_attn_mma (prefill): causal GQA with
@@ -33,7 +33,7 @@
 // The arithmetic mirrors sparkflash-model-dory/src/forward.rs, the host reference oracle.
 //
 // Every kernel here opens with OPT_PDL_ENTRY, and the host launches the dory_* symbols with
-// programmatic stream serialization like the q4e kernels between them: a launch overlaps the run
+// programmatic stream serialization like the token kernels between them: a launch overlaps the run
 // of the kernel before it rather than paying a gap after it, and each kernel still waits for the
 // whole previous grid before it reads or writes anything, so stream order holds.
 
@@ -44,7 +44,7 @@
 
 #include "opt_mma_bf16_sm121.cuh"
 #include "opt_pdl_sm121.cuh"
-#include "q4e_common_sm121.cuh"
+#include "token_common_sm121.cuh"
 #include "shared_attn_mma_sm121.cuh"
 #include "shared_prefill_mma_sm121.cuh"
 
@@ -163,10 +163,10 @@ __device__ __forceinline__ int dory_decode_splits(int position, int window, int 
 }
 
 // The rope, nGPT per-head L2 norm and cache append of a token's attention rows, one block a
-// head (DORY_BLOCK threads). The head is rotated through q4e_rope_pair, q4e_rope's arithmetic,
+// head (DORY_BLOCK threads). The head is rotated through token_rope_pair, token_rope's arithmetic,
 // then normalized; a query head also takes (sqk * qk_factor)^2, and a kv head writes its K and
 // its V into the BF16 cache row position % cache_rows, which wraps for a sliding block.
-// It stands for q4e_rope on q and on k, a per-head norm kernel and the two cache appends: every
+// It stands for token_rope on q and on k, a per-head norm kernel and the two cache appends: every
 // value and sum is theirs, in their order, so the bits are too. head_dim even and at most
 // DORY_HEAD_MAX; k, v and the cache planes are kv_stride floats a row.
 #define DORY_HEAD_MAX 256
@@ -183,7 +183,7 @@ __device__ __forceinline__ void dory_rope_norm_row(
     const float position_f = (float)position;
     const int half = head_dim / 2;
     for (int index = threadIdx.x; index < half; index += blockDim.x) {
-        q4e_rope_pair(base, rotated, index, half, head_dim, position_f, theta);
+        token_rope_pair(base, rotated, index, half, head_dim, position_f, theta);
     }
     __syncthreads();
     float sum = 0.0f;
