@@ -1328,7 +1328,11 @@ def run_test(args: argparse.Namespace) -> int:
     # The reference hashes Engram n-grams over the tokenizer's compressed map, as the device does;
     # a stack with no Engram layer reads no map, so the reference is given none.
     tokenizer = args.tokenizer or str(Path(args.released) / "tokenizer.json")
-    engram = bool(json.loads(config_bytes).get("engram_layer_ids"))
+    # A multimodal config nests the language stack's keys under `text_config`.
+    stated = json.loads(config_bytes)
+    engram = bool(
+        stated.get("engram_layer_ids") or (stated.get("text_config") or {}).get("engram_layer_ids")
+    )
     result = run(
         [
             args.reference,
