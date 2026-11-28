@@ -542,6 +542,40 @@ world 4 only.
   activation argument, w13 de-interleaved in the converter, activations per D127; `embed_norm`, the
   head's softcap and the unpadded cut; the BF16 wire and the RDMA exchange; decode on the base's
   projection body.
+* **Status (2026-11-28, M on the host walk).** The base's host walk runs Inkling's MoE and head
+  from the description. The stacked experts are read one tensor an expert: the safetensors source
+  serves stored views (a `Slice` is one expert's even run of a stacked tensor, a `Whole` the
+  stored tensor under another name), and a layout slot carrying `{expert}` expands a tensor whose
+  leading axis is the routed count into one slot an expert, a `[1]` tensor (the NVFP4 amax and
+  outer denominator) into a view each expert shares; any other shape is refused. The drafter's
+  tensors state `file = "mtp.safetensors"`, so its `norm.weight` no longer clashes with the base's
+  final norm (the clash check skips a tensor read from its own file; nothing is loosened). The
+  router is the base's: `score_func = sigmoid`, the stored `ffn.gate.bias` selecting only,
+  `norm_topk_prob` and `route_scale` (the crate's `router_topk` is that rule). The facts are
+  checked against the value table and a disagreement is refused by name (`moe.router` against
+  the score function, `moe.selection_bias = learned` against the router's bias,
+  `moe.router_weights = selected_share` against the normalisation). The routed expert reads the
+  interleaved `w13` (`moe.gate_up = interleaved`: row `2c` the gate, `2c + 1` the up) into the
+  gate-branch scratch and parts it in place, so the host body reads the checkpoint as stored; the
+  device converter de-interleaves later (W). The activation argument is the softcapped SwiGLU,
+  `tanh(g / c_g) c_g * sigmoid(g) * tanh(u / c_u) c_u` with the sigmoid over the uncapped gate
+  (`softcapped_activation.sigmoid_input = uncapped_gate`, required when softcaps are stated); an
+  uncapped side is the identity. Zero shared experts are allowed (Inkling has none; more than one
+  is refused), and every shared path returns the routed sum alone. `embedding.norm = rms` runs
+  the stack's RMSNorm over each looked-up row at the stack's epsilon (the crate's `embed_norm`).
+  The head applies `tanh(v / 30) 30` to the scored ids and scores the padding ids past
+  `unpadded_vocab_size` negative infinity, so rows stay vocab-long and the sampled distribution
+  is the crate's cut one. Refused by name: softcaps beside a clamped SwiGLU, softcaps without the
+  sigmoid's input, a cut that keeps nothing or more than the head computes, interleaved rows, an
+  embedding norm, softcaps or a cut on a BF16 stream, and the rank-local logit screen under a
+  softcap or a cut. Held by a tiny Inkling stack (the relative stack with a sigmoid router,
+  interleaved rows, softcaps, no shared expert, the embedding norm and a cut at 120 of 128 ids):
+  the plan holds w13 and `embed_norm` and no w1, w3 or shared expert; chunked prefill and the
+  decode after it keep one pass's bits; every scored logit is inside the cap and every padding id
+  is negative infinity; other caps move the logits and an uncapped gate stays finite (lead-run).
+  Decided overnight: the routing weight multiplies before w2 as the base's body does (the crate
+  after it), a reorder the seam's tie band holds. The whole-model proof against the crate is the
+  seam gate.
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6

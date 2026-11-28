@@ -790,6 +790,88 @@ mod tests {
         assert_ne!(bits(&one.logits), bits(&other.logits));
     }
 
+    /// The relative stack with Inkling's MoE and head (doc 09 M): a sigmoid router, interleaved
+    /// gate/up rows, the softcapped SwiGLU, no shared expert, the embedding's RMSNorm, the
+    /// head's softcap and the unpadded cut at `unpadded` of the 128 ids.
+    fn inkling_tiny(caps: (f64, f64), unpadded: usize) -> ModelConfig {
+        let base = relative_tiny();
+        ModelConfig {
+            score_func: "sigmoid".to_owned(),
+            n_shared_experts: 0,
+            swiglu_limit: 0.0,
+            softcaps: Some(crate::config::ActivationSoftcaps {
+                gate: caps.0,
+                up: caps.1,
+            }),
+            logit_softcap: Some(3.0),
+            unpadded_vocab: unpadded,
+            wiring: Some(crate::config::StatedWiring {
+                interleaved_gate_up: true,
+                embedding_norm: true,
+                ..base.stated()
+            }),
+            ..base
+        }
+    }
+
+    /// Inkling's MoE and head on the host walk: the plan holds w13 in place of w1/w3, the
+    /// embedding norm and no shared expert; chunked prefill and the decode after it keep one
+    /// pass's bits; every scored logit sits inside the softcap and every padding id scores
+    /// negative infinity; the softcaps are read (other caps move the logits) and an uncapped
+    /// side is the identity, not a NaN.
+    #[test]
+    fn inkling_s_moe_and_head_prefill_in_any_chunks() {
+        use crate::forward::{InferenceEngine, SequenceState};
+        let config = inkling_tiny((4.0, 25.0), 120);
+        let plan = TensorPlan::language_model(&config);
+        for name in ["layers.0.ffn.experts.0.w13.weight", "embed_norm.weight"] {
+            assert!(plan.contains(name), "{name}");
+        }
+        for name in [
+            "layers.0.ffn.experts.0.w1.weight",
+            "layers.0.ffn.experts.0.w3.weight",
+            "layers.0.ffn.shared_experts.w1.weight",
+        ] {
+            assert!(!plan.contains(name), "{name}");
+        }
+        let bits = |values: &[f32]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let run = |config: &ModelConfig, prompt: &[u32], cut: usize| {
+            let source = SyntheticWeights::from_plan(&plan, 13);
+            let engine = InferenceEngine::new(config.clone(), Box::new(source), 1 << 22).unwrap();
+            let mut state = SequenceState::new(config);
+            if cut > 0 {
+                engine.prefill(&mut state, &prompt[..cut]).unwrap();
+            }
+            let logits = engine.prefill(&mut state, &prompt[cut..]).unwrap().logits;
+            let next = engine.decode(&mut state, 7).unwrap().logits;
+            (logits, next)
+        };
+        let prompt = [3u32, 17, 42, 5, 99, 1, 64];
+        let (one, next) = run(&config, &prompt, 0);
+        assert_eq!(one.len(), config.vocab_size);
+        for (id, value) in one.iter().enumerate() {
+            if id < 120 {
+                assert!(value.is_finite() && value.abs() <= 3.0, "{id} {value}");
+            } else {
+                assert_eq!(*value, f32::NEG_INFINITY, "{id}");
+            }
+        }
+        for cut in [1, 4] {
+            let (two, next_split) = run(&config, &prompt, cut);
+            assert_eq!(bits(&one), bits(&two), "cut {cut}");
+            assert_eq!(bits(&next), bits(&next_split), "cut {cut}");
+        }
+        let (other, _) = run(&inkling_tiny((1.0, 2.0), 120), &prompt, 0);
+        assert_ne!(bits(&one), bits(&other));
+        let (uncapped, _) = run(&inkling_tiny((f64::INFINITY, 25.0), 128), &prompt, 0);
+        assert!(uncapped.iter().all(|value| value.is_finite()));
+    }
+
     fn gated_tiny() -> ModelConfig {
         let mut config = grouped_tiny();
         let geometry = config.gqa.as_mut().unwrap();

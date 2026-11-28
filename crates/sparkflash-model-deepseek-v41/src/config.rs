@@ -314,6 +314,17 @@ pub struct ShortConvStack {
     pub kernel: usize,
 }
 
+/// The routed experts' softcapped SwiGLU (doc 09 M): `cap_g(gate) * sigmoid(gate) * cap_u(up)`,
+/// `cap(x) = c * tanh(x / c)` (no cap where `c` is zero), the sigmoid over the uncapped gate
+/// (`softcapped_activation.sigmoid_input = uncapped_gate`), in f32.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ActivationSoftcaps {
+    /// The gate's cap.
+    pub gate: f64,
+    /// The up projection's cap.
+    pub up: f64,
+}
+
 /// The block-attention residual (doc 09 R): the stream is one row a position, and each sublayer
 /// reads its input as a softmax mix over the position's block summaries and its partial stream;
 /// the arithmetic is [sparkflash_weights::block_residual].
@@ -481,6 +492,14 @@ pub struct StatedWiring {
     /// `index_topk / index_pool` pools and the incomplete pool's positions.
     #[serde(default, skip_serializing_if = "is_false")]
     pub index_mean_pool: bool,
+    /// A routed expert stores its gate and up projections as one `w13`, `[2 * inter, dim]`, row
+    /// `2c` the gate of column `c` and `2c + 1` its up (`moe.gate_up = interleaved`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interleaved_gate_up: bool,
+    /// The embedding row passes an RMSNorm with the stored `embed_norm.weight` gain before the
+    /// first block (`embedding.norm = rms`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub embedding_norm: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -580,6 +599,16 @@ pub struct ModelConfig {
     /// The short convolutions; `None` without them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_conv: Option<ShortConvStack>,
+    /// The routed experts' softcapped SwiGLU; `None` for the plain (or clamped) one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub softcaps: Option<ActivationSoftcaps>,
+    /// The head's logit softcap `c * tanh(x / c)`; `None` for uncapped logits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logit_softcap: Option<f64>,
+    /// The ids past this one score nothing (the vocabulary's padding); zero when every id the
+    /// head computes is a token.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unpadded_vocab: usize,
     /// The absorbed MLA's latent, when the layout states that form; `None` for the released
     /// single-latent form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -852,6 +881,9 @@ impl ModelConfig {
             relative_windowed: Vec::new(),
             relative: None,
             short_conv: None,
+            softcaps: None,
+            logit_softcap: None,
+            unpadded_vocab: 0,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,
@@ -962,11 +994,12 @@ impl ModelConfig {
                 "the attention projections must be non-zero".into(),
             );
         }
-        if self.n_shared_experts != 1 {
+        // A stack states one shared expert (the reference asserts exactly one) or none.
+        if self.n_shared_experts > 1 {
             return bad(
                 "n_shared_experts",
                 format!(
-                    "the reference asserts exactly 1 shared expert, this config has {}",
+                    "the base runs one shared expert or none, this config has {}",
                     self.n_shared_experts
                 ),
             );
@@ -1909,6 +1942,9 @@ mod released {
             relative_windowed: Vec::new(),
             relative: None,
             short_conv: None,
+            softcaps: None,
+            logit_softcap: None,
+            unpadded_vocab: 0,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,

@@ -132,8 +132,11 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// block-attention residual's gain-free entry norm, on the shared host body (doc 09 R). Relative
 /// attention's log scaling on its full layers, and the short convolutions: static on every
 /// sublayer's output and a windowed layer's keys and values, dynamic on a full layer's (doc 09
-/// A, C).
-pub const HOST_RUNS: [(&str, &str); 44] = [
+/// A, C). The sigmoid router with a learned selection-only bias and the selected scores' shares
+/// (the value table's `score_func`, `norm_topk_prob` and `route_scale`, each checked against the
+/// fact), interleaved gate and up rows, the softcapped SwiGLU's sigmoid over the uncapped gate,
+/// and the embedding's RMSNorm (doc 09 M).
+pub const HOST_RUNS: [(&str, &str); 50] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -181,6 +184,15 @@ pub const HOST_RUNS: [(&str, &str); 44] = [
     ("language.short_conv.branch_outputs", "static"),
     ("language.short_conv.full_kv", "dynamic"),
     ("language.short_conv.sliding_kv", "static"),
+    ("language.moe.router", "sigmoid"),
+    ("language.moe.selection_bias", "learned"),
+    ("language.moe.router_weights", "selected_share"),
+    ("language.moe.gate_up", "interleaved"),
+    (
+        "language.softcapped_activation.sigmoid_input",
+        "uncapped_gate",
+    ),
+    ("language.embedding.norm", "rms"),
 ];
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
@@ -344,6 +356,58 @@ pub fn from_facts(
         }
         _ => None,
     };
+    // The softcapped SwiGLU, the head's softcap and the unpadded cut (doc 09 M). The softcapped
+    // form replaces the clamped one, so a stack stating both is refused, and the producer's-types
+    // FFN has neither.
+    let inkling = architecture.inkling.as_ref();
+    let softcaps = inkling
+        .map(|inkling| inkling.softcaps)
+        .filter(|caps| caps.gate.is_finite() || caps.up.is_finite())
+        .map(|caps| crate::config::ActivationSoftcaps {
+            gate: caps.gate,
+            up: caps.up,
+        });
+    if softcaps.is_some()
+        && facts
+            .get("swiglu_limit")
+            .and_then(FactValue::as_float)
+            .unwrap_or(0.0)
+            > 0.0
+    {
+        return Err(
+            "the stack states a softcapped SwiGLU and a clamped one; the base runs one activation"
+                .to_owned(),
+        );
+    }
+    if softcaps.is_some()
+        && facts
+            .get("language.softcapped_activation.sigmoid_input")
+            .and_then(FactValue::as_text)
+            != Some("uncapped_gate")
+    {
+        return Err(
+            "the stack states softcaps without where the SiLU's sigmoid reads; the base reads the uncapped gate (softcapped_activation.sigmoid_input = uncapped_gate)"
+                .to_owned(),
+        );
+    }
+    let logit_softcap = inkling.and_then(|inkling| inkling.final_logit_softcap);
+    let vocab = int(facts, "vocab_size")?;
+    let unpadded_vocab = match inkling.map(|inkling| inkling.unpadded_vocab_size) {
+        Some(unpadded) if unpadded == vocab => 0,
+        Some(unpadded) if unpadded > 0 && unpadded < vocab => unpadded,
+        Some(unpadded) => {
+            return Err(format!(
+                "the stack scores {unpadded} of a {vocab}-id vocabulary; the cut must keep some ids and drop no more than the head computes"
+            ));
+        }
+        None => 0,
+    };
+    if (softcaps.is_some() || logit_softcap.is_some() || unpadded_vocab > 0) && wiring.bf16_stream {
+        return Err(
+            "the stack states softcaps or an unpadded cut on a BF16 stream, whose types the base has not built"
+                .to_owned(),
+        );
+    }
     if block_residual.is_some() && (widened || wiring.bf16_stream || n_mtp_layers > 0) {
         return Err(format!(
             "the stack states a block-attention residual beside {}; the base runs it on an f32 stream of one row a position with no draft stage",
@@ -437,6 +501,9 @@ pub fn from_facts(
         relative_windowed,
         relative,
         short_conv,
+        softcaps,
+        logit_softcap,
+        unpadded_vocab,
         absorbed_latent,
         index_key_norm_eps: opt_float(facts, "language.sparse_indexer.key_norm_eps").unwrap_or(0.0),
         wiring: (!wiring.is_release()).then_some(wiring),
@@ -771,6 +838,55 @@ fn stated_wiring(
             ));
         }
     };
+    // The router's stated rule is the value table's: the score function the architecture
+    // routes with, a learned bias only where it selects with one, and the selected scores'
+    // shares only where it normalises them. A fact that disagrees is refused by name.
+    let moe = architecture.first_moe();
+    if let Some(router) = fact("language.moe.router") {
+        let routes = moe.map(|moe| match moe.score {
+            sparkflash_model::architecture::Score::Softmax => "softmax",
+            sparkflash_model::architecture::Score::Sigmoid => "sigmoid",
+            sparkflash_model::architecture::Score::SqrtSoftPlus => "sqrtsoftplus",
+        });
+        if routes != Some(router) {
+            return Err(format!(
+                "the layout states language.moe.router = {router}, but the architecture routes {}",
+                routes.unwrap_or("no experts")
+            ));
+        }
+    }
+    if let Some(bias) = fact("language.moe.selection_bias")
+        && !(bias == "learned" && moe.is_some_and(|moe| moe.selection_bias))
+    {
+        return Err(format!(
+            "the layout states language.moe.selection_bias = {bias}, but the architecture's router {} a selection bias",
+            if moe.is_some_and(|moe| moe.selection_bias) {
+                "learns"
+            } else {
+                "states no"
+            }
+        ));
+    }
+    if let Some(weights) = fact("language.moe.router_weights")
+        && !(weights == "selected_share" && moe.is_some_and(|moe| moe.norm_topk))
+    {
+        return Err(format!(
+            "the layout states language.moe.router_weights = {weights}, but the architecture {} the selected scores",
+            if moe.is_some_and(|moe| moe.norm_topk) {
+                "normalises"
+            } else {
+                "does not normalise"
+            }
+        ));
+    }
+    let interleaved_gate_up = choose("language.moe.gate_up", "split", "interleaved")?;
+    let embedding_norm = choose("language.embedding.norm", "none", "rms")?;
+    if (interleaved_gate_up || embedding_norm) && bf16_stream {
+        return Err(
+            "the layout states interleaved expert rows or an embedding norm on a BF16 stream, whose types the base has not built"
+                .to_owned(),
+        );
+    }
     Ok(crate::config::StatedWiring {
         own_mix: own_mix || low_rank,
         mean_fold,
@@ -784,6 +900,8 @@ fn stated_wiring(
         unbiased_router,
         gdn_sigmoid_gate,
         index_mean_pool,
+        interleaved_gate_up,
+        embedding_norm,
     })
 }
 

@@ -567,8 +567,53 @@ impl InferenceEngine {
             let head = WeightView::read_plain(source, "head.weight", vocab, dim, self.limit)?;
             let mut logits = vec![0.0f32; rows * vocab];
             head.matmul(&mut logits, tail, vocab, dim, rows)?;
+            self.finish_logits(&mut logits);
             return Ok(logits);
         }
+        let mut logits = self.gathered_head_logits(source, tail, rows, local_vocab)?;
+        self.finish_logits(&mut logits);
+        Ok(logits)
+    }
+
+    /// The stated head finish, in place over `[rows][vocab]` logits: the final softcap
+    /// `tanh(v / c) * c` on every id the model scores, and negative infinity on the padding ids
+    /// past the unpadded vocabulary, so rows stay vocab-long and the sampled distribution is the
+    /// cut one (Inkling's `logit_softcap`, doc 09 M). A stack stating neither is untouched.
+    fn finish_logits(&self, logits: &mut [f32]) {
+        let vocab = self.config.vocab_size;
+        let scored = match self.config.unpadded_vocab {
+            0 => vocab,
+            unpadded => unpadded,
+        };
+        let cap = self
+            .config
+            .logit_softcap
+            .filter(|cap| *cap > 0.0)
+            .map(|cap| cap as f32);
+        if cap.is_none() && scored == vocab {
+            return;
+        }
+        for row in logits.chunks_mut(vocab) {
+            let (kept, padding) = row.split_at_mut(scored);
+            if let Some(cap) = cap {
+                for value in kept {
+                    *value = (*value / cap).tanh() * cap;
+                }
+            }
+            padding.fill(f32::NEG_INFINITY);
+        }
+    }
+
+    /// The row-sharded head's logits, each rank's rows gathered in rank order.
+    fn gathered_head_logits(
+        &self,
+        source: &dyn WeightSource,
+        tail: &[f32],
+        rows: usize,
+        local_vocab: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        let dim = self.config.dim;
+        let vocab = self.config.vocab_size;
         let Some(gather) = self.gather.as_ref() else {
             return Err(EngineError::Shape {
                 what: "lm head".to_owned(),
@@ -624,6 +669,12 @@ impl InferenceEngine {
     ) -> Result<RankHeadLogits, EngineError> {
         let dim = self.config.dim;
         let vocab = self.config.vocab_size;
+        if self.config.logit_softcap.is_some() || self.config.unpadded_vocab > 0 {
+            return Err(EngineError::Shape {
+                what: "rank lm head".to_owned(),
+                detail: "the stack states a head softcap or an unpadded cut, which the rank-local screen has not built".to_owned(),
+            });
+        }
         if dim == 0 || tail.len() != rows.saturating_mul(dim) {
             return Err(EngineError::Shape {
                 what: "rank lm head".to_owned(),
@@ -1352,7 +1403,13 @@ impl InferenceEngine {
 
         // The embedding lookup, one row per token (model.py:1253-1255). The rows are widened from
         // the stored BF16 table on the release path, so a decode step touches only its own rows.
-        let embeddings = embedding_rows(source, tokens, dim, config.vocab_size, self.limit)?;
+        let mut embeddings = embedding_rows(source, tokens, dim, config.vocab_size, self.limit)?;
+        // A stated embedding norm: the stack's RMSNorm over each looked-up row, at the stack's
+        // epsilon (Inkling's `embed_norm`, doc 09 M).
+        if config.stated().embedding_norm {
+            let gain = linalg::decode_by_name(source, "embed_norm.weight", self.limit)?;
+            stated::rms_norm(config, &mut embeddings, &gain, config.norm_eps as f32)?;
+        }
 
         // The stream becomes [seqlen, hc, dim]: every copy starts as the same embedding, and the
         // first input mix selects copy 0 (model.py:1258-1260).

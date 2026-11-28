@@ -440,6 +440,9 @@ pub enum ExpertLeaf {
     Down,
     /// The up projection, `w3`.
     Up,
+    /// The gate and up projections interleaved in one matrix, `w13` (`moe.gate_up =
+    /// interleaved`): row `2c` is column `c`'s gate, `2c + 1` its up.
+    GateUp,
 }
 
 impl ExpertLeaf {
@@ -450,6 +453,7 @@ impl ExpertLeaf {
             Self::Gate => "w1",
             Self::Down => "w2",
             Self::Up => "w3",
+            Self::GateUp => "w13",
         }
     }
 }
@@ -479,10 +483,15 @@ pub fn routed_weight(name: &str) -> Option<RoutedWeight> {
     let (expert, leaf) = rest.strip_prefix("ffn.experts.")?.split_once('.')?;
     expert.parse::<usize>().ok()?;
     let leaf = leaf.strip_suffix(".weight")?;
-    [ExpertLeaf::Gate, ExpertLeaf::Down, ExpertLeaf::Up]
-        .iter()
-        .any(|candidate| candidate.name() == leaf)
-        .then_some(())?;
+    [
+        ExpertLeaf::Gate,
+        ExpertLeaf::Down,
+        ExpertLeaf::Up,
+        ExpertLeaf::GateUp,
+    ]
+    .iter()
+    .any(|candidate| candidate.name() == leaf)
+    .then_some(())?;
     match stack {
         "layers" => Some(RoutedWeight { block: Some(index) }),
         "mtp" => Some(RoutedWeight { block: None }),
@@ -645,6 +654,10 @@ impl TensorPlan {
             vec![config.vocab_size, config.dim],
         );
         self.plain("norm.weight", DType::BF16, vec![config.dim]);
+        // The embedding row's RMSNorm gain (`embedding.norm = rms`).
+        if config.stated().embedding_norm {
+            self.plain("embed_norm.weight", DType::BF16, vec![config.dim]);
+        }
         // The block residual's head entry reads one query row before the final norm.
         if config.block_residual.is_some() {
             self.plain("head_res_query", DType::F32, vec![config.dim]);
@@ -932,11 +945,14 @@ impl TensorPlan {
             );
         }
 
-        // The one shared expert is a dense FP8 Linear set, not an FP4 expert set.
+        // The one shared expert is a dense FP8 Linear set, not an FP4 expert set; a stack
+        // without one plans none.
         let inter = config.moe_inter_dim * config.n_shared_experts;
-        self.dense(&format!("{prefix}.ffn.shared_experts.w1"), inter, dim);
-        self.dense(&format!("{prefix}.ffn.shared_experts.w2"), dim, inter);
-        self.dense(&format!("{prefix}.ffn.shared_experts.w3"), inter, dim);
+        if inter > 0 {
+            self.dense(&format!("{prefix}.ffn.shared_experts.w1"), inter, dim);
+            self.dense(&format!("{prefix}.ffn.shared_experts.w2"), dim, inter);
+            self.dense(&format!("{prefix}.ffn.shared_experts.w3"), inter, dim);
+        }
         // A gated shared expert's gate is one unquantised row (`moe.shared_gate = sigmoid`).
         if config.stated().shared_gate {
             self.plain(
@@ -947,6 +963,23 @@ impl TensorPlan {
         }
 
         for expert in 0..n_routed {
+            if config.stated().interleaved_gate_up {
+                self.expert(
+                    &routed_matrix(prefix, expert, ExpertLeaf::GateUp),
+                    2 * inter_for_expert(config),
+                    dim,
+                    mtp,
+                    layer,
+                );
+                self.expert(
+                    &routed_matrix(prefix, expert, ExpertLeaf::Down),
+                    dim,
+                    inter_for_expert(config),
+                    mtp,
+                    layer,
+                );
+                continue;
+            }
             self.expert(
                 &routed_matrix(prefix, expert, ExpertLeaf::Gate),
                 inter_for_expert(config),
