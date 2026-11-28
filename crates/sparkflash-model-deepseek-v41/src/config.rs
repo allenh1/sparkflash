@@ -468,6 +468,13 @@ pub struct StatedWiring {
     /// ([sparkflash_weights::lowrank_hyper]). Every sublayer collapses with its own mix.
     #[serde(default, skip_serializing_if = "is_false")]
     pub low_rank: bool,
+    /// The residual is one plain stream (every layer's `Residual::Plain` on a stated stack,
+    /// Qwen3.6): the low-rank mixer's degenerate case ([sparkflash_weights::lowrank_hyper]), one
+    /// stream with no bottleneck. Each sublayer reads the stream through its own norm
+    /// (`attn_norm`, `ffn_norm`) and adds its output back with weight one, and the head is the
+    /// final norm (`norm.weight`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub plain_residual: bool,
     /// Every RMSNorm's stored gain is zero-centred (`rms_norm.weight = zero_centred`): the
     /// norm multiplies by `1 + w`, widened to f32 (`rms_norm.weight_multiply = f32`).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -511,6 +518,13 @@ impl StatedWiring {
     #[must_use]
     pub fn is_release(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether the residual runs on the low-rank mixer: the gated low-rank form, or its one-stream
+    /// plain case.
+    #[must_use]
+    pub const fn low_rank_mixer(&self) -> bool {
+        self.low_rank || self.plain_residual
     }
 }
 

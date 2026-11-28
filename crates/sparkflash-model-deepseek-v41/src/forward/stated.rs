@@ -275,12 +275,35 @@ struct LowRank {
 
 impl LowRank {
     /// The connection `stem` (`layers.{layer}.hc_attn`, `layers.{layer}.hc_ffn` or `hc_head`).
+    /// On a plain residual ([crate::config::StatedWiring::plain_residual]) the connection is the
+    /// sublayer's own norm (`layers.{layer}.attn_norm`, `layers.{layer}.ffn_norm`, or the final
+    /// `norm`), with no bottleneck and no injection rows.
     fn decode(
+        config: &ModelConfig,
         source: &dyn WeightSource,
         stem: &str,
         inject: bool,
         limit: usize,
     ) -> Result<Self, EngineError> {
+        if config.stated().plain_residual {
+            let norm = match stem.rsplit_once('.') {
+                Some((prefix, "hc_attn")) => format!("{prefix}.attn_norm.weight"),
+                Some((prefix, "hc_ffn")) => format!("{prefix}.ffn_norm.weight"),
+                None if stem == "hc_head" => "norm.weight".to_owned(),
+                _ => {
+                    return Err(EngineError::Shape {
+                        what: format!("the plain residual's connection {stem}"),
+                        detail: "is not a sublayer's or the head's".to_owned(),
+                    });
+                }
+            };
+            return Ok(Self {
+                norm: linalg::decode_by_name(source, &norm, limit)?,
+                down: Vec::new(),
+                up: Vec::new(),
+                inject: None,
+            });
+        }
         let read =
             |tail: &str| linalg::decode_by_name(source, &format!("{stem}_{tail}.weight"), limit);
         Ok(Self {
@@ -294,7 +317,7 @@ impl LowRank {
     fn weights(&self) -> sparkflash_weights::lowrank_hyper::LowRankWeights<'_> {
         sparkflash_weights::lowrank_hyper::LowRankWeights {
             norm: &self.norm,
-            mix: Some((&self.down, &self.up)),
+            mix: (!self.down.is_empty()).then_some((&self.down, &self.up)),
             inject: self.inject.as_deref(),
         }
     }
@@ -309,6 +332,20 @@ fn low_rank_shape(
     stem: &str,
 ) -> Result<(), EngineError> {
     let width = hc * dim;
+    // The plain residual: one stream, its norm's gains, no bottleneck.
+    if connection.down.is_empty() && connection.up.is_empty() && connection.inject.is_none() {
+        return if hc == 1 && connection.norm.len() == width {
+            Ok(())
+        } else {
+            Err(EngineError::Shape {
+                what: format!("the plain residual's connection {stem}"),
+                detail: format!(
+                    "norm {} values do not make one stream of {dim} ({hc} streams)",
+                    connection.norm.len()
+                ),
+            })
+        };
+    }
     let low = connection.down.len() / width.max(1);
     let fits = connection.norm.len() == width
         && low > 0
@@ -350,7 +387,7 @@ pub(crate) fn low_rank_enter(
     limit: usize,
 ) -> Result<Vec<f32>, EngineError> {
     let (hc, dim) = (config.hc_mult, config.dim);
-    let connection = LowRank::decode(source, stem, true, limit)?;
+    let connection = LowRank::decode(config, source, stem, true, limit)?;
     low_rank_shape(&connection, (hc, dim), stem)?;
     if streams.len() != input.len() * hc {
         return Err(EngineError::Shape {
@@ -432,7 +469,7 @@ pub(crate) fn low_rank_fold(
     limit: usize,
 ) -> Result<(), EngineError> {
     let (hc, dim) = (config.hc_mult, config.dim);
-    let connection = LowRank::decode(source, "hc_head", false, limit)?;
+    let connection = LowRank::decode(config, source, "hc_head", false, limit)?;
     low_rank_shape(&connection, (hc, dim), "hc_head")?;
     if streams.len() != out.len() * hc {
         return Err(EngineError::Shape {

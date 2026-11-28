@@ -1791,7 +1791,7 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
         ("Qwen BF16", 4),
         ("Qwen NVFP4", 4),
         ("Qwen FP8", 4),
-        ("Qwen3.6 FP8", 0),
+        ("Qwen3.6 FP8", 1),
     ] {
         let document = document(name);
         let config = described::from_config(&document.text)
@@ -1839,8 +1839,16 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
         // Qwen3.8's low-rank gated residual collapses each sublayer with its own mix; the BF16
         // checkpoint matches no layout and states no wiring.
         let wiring = config.stated();
-        let stated = name != "Qwen BF16" && streams > 0;
+        let stated = name != "Qwen BF16" && streams > 1;
         assert_eq!(wiring.low_rank, stated, "{name}: the low-rank residual");
+        // Qwen3.6 keeps one plain stream with zero-centred gains: the low-rank mixer's
+        // one-stream case (doc 09 H2).
+        assert_eq!(
+            wiring.plain_residual,
+            name == "Qwen3.6 FP8",
+            "{name}: the plain residual"
+        );
+        assert_eq!(wiring.low_rank_mixer(), name != "Qwen BF16", "{name}");
         assert_eq!(wiring.own_mix, stated, "{name}: its own mix");
         assert!(!wiring.bf16_stream && !wiring.mean_fold, "{name}");
         assert_eq!(
@@ -1860,12 +1868,12 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
         // Qwen3.6's takes the SiLU of the Qwen3-Next form.
         assert_eq!(
             wiring.gdn_sigmoid_gate,
-            streams > 0,
+            streams > 1,
             "{name}: the Gated DeltaNet's output gate"
         );
         // Qwen3.8's grouped-query layers run the QSA indexer over pools of four with the tail
         // (doc 09 Q3); Qwen3.6 attends every position, and the BF16 checkpoint states no pool.
-        let pooled = name != "Qwen BF16" && streams > 0;
+        let pooled = name != "Qwen BF16" && streams > 1;
         assert_eq!(wiring.index_mean_pool, pooled, "{name}: the mean pool");
         if pooled {
             assert_eq!((wiring.index_pool, wiring.index_tail), (4, true), "{name}");
@@ -1889,6 +1897,7 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
     assert!(!glm.stated().shared_gate, "GLM's shared expert is ungated");
     assert!(!glm.stated().gdn_sigmoid_gate, "GLM has no Gated DeltaNet");
     assert!(!glm.stated().low_rank, "GLM's residual is the manifold one");
+    assert!(!glm.stated().plain_residual, "GLM's residual is widened");
     assert!(!glm.stated().zero_centred, "GLM's gains are plain");
 }
 

@@ -74,14 +74,16 @@ struct Mix {
 /// One low-rank connection's tensors (`layers.{layer}.hc_attn`, `layers.{layer}.hc_ffn` or the
 /// head's `hc_head`): the stream norm's BF16 gains (`[hc * hidden]`), the bottleneck's down
 /// (`[lowrank, hc * hidden]`) and up (`[hc * hidden, lowrank]`), and a sublayer's injection rows
-/// (`[hc, hc * hidden]`; none at the head's fold).
+/// (`[hc, hc * hidden]`; none at the head's fold). On a plain residual (one stream, doc 09 H2)
+/// the connection is the sublayer's own norm (`attn_norm`, `ffn_norm`, or the final `norm` at the
+/// head), with no bottleneck and no injection rows.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LowRankMix {
     norm: Deviceptr,
-    down: TiledMatrix,
-    up: TiledMatrix,
+    /// The bottleneck's down and up; `None` on a plain residual.
+    mix: Option<(TiledMatrix, TiledMatrix)>,
     inject: Option<TiledMatrix>,
-    /// The bottleneck's width, read from `down`'s rows.
+    /// The bottleneck's width, read from `down`'s rows; zero on a plain residual.
     lowrank: usize,
 }
 
@@ -441,6 +443,30 @@ impl DeviceLayer<'_> {
         (hc, dim): (usize, usize),
         allocations: &mut Vec<Deviceptr>,
     ) -> Result<LowRankMix, String> {
+        let width = hc * dim;
+        if crate::plan::description().values().stated().plain_residual {
+            let norm = match (layer, stem) {
+                (Some(layer), "hc_attn") => claim(layer, "attn_norm.weight")?,
+                (Some(layer), "hc_ffn") => claim(layer, "ffn_norm.weight")?,
+                (None, "hc_head") => named("norm.weight")?,
+                _ => {
+                    return Err(format!(
+                        "stated: {stem} is not a plain residual's sublayer or head connection"
+                    ));
+                }
+            };
+            if hc != 1 {
+                return Err(format!(
+                    "stated: a plain residual keeps one stream, and the stack states {hc}"
+                ));
+            }
+            return Ok(LowRankMix {
+                norm: self.stated_vector(arena, norm, (width, false), allocations)?,
+                mix: None,
+                inject: None,
+                lowrank: 0,
+            });
+        }
         let name = |tail: &str| {
             let tail = format!("{stem}_{tail}.weight");
             match layer {
@@ -448,7 +474,6 @@ impl DeviceLayer<'_> {
                 None => named(&tail),
             }
         };
-        let width = hc * dim;
         let down_name = name("down")?;
         let down_bytes = slice(arena, down_name)?.bytes;
         let lowrank = down_bytes / (width * 2).max(1);
@@ -460,8 +485,10 @@ impl DeviceLayer<'_> {
         }
         Ok(LowRankMix {
             norm: self.stated_vector(arena, name("norm")?, (width, false), allocations)?,
-            down: matrix(arena, down_name, (lowrank, width))?,
-            up: matrix(arena, name("up")?, (width, lowrank))?,
+            mix: Some((
+                matrix(arena, down_name, (lowrank, width))?,
+                matrix(arena, name("up")?, (width, lowrank))?,
+            )),
             inject: match layer {
                 Some(_) => Some(matrix(arena, name("inject")?, (hc, width))?),
                 None => None,
@@ -630,11 +657,19 @@ impl DeviceLayer<'_> {
         let values = description.values();
         let wiring = values.stated();
         // The low-rank gated residual folds through its own connection and keeps the producer's
-        // f32 stream (the description refuses it beside the manifold fold or stream).
-        let low_rank = wiring.low_rank;
+        // f32 stream (the description refuses it beside the manifold fold or stream). The plain
+        // residual is its one-stream case: each sublayer reads the stream through its own norm.
+        let low_rank = wiring.low_rank_mixer();
+        if low_rank && !wiring.zero_centred {
+            return Err(
+                "stated: the low-rank mixer norms with zero-centred gains (`1 + w`), and this \
+                 layout states plain ones"
+                    .to_owned(),
+            );
+        }
         for (on, what) in [
             (
-                wiring.own_mix,
+                wiring.own_mix || wiring.plain_residual,
                 "each sublayer collapses with its own mix (own_mix)",
             ),
             (
@@ -1279,7 +1314,7 @@ impl StatedRows {
                 RowsMix::LowRank(LowRankRows {
                     normed: f32s(d * streams * hidden)?,
                     raw: f32s(d * streams * hidden)?,
-                    low: f32s(d * lowrank)?,
+                    low: f32s(d * lowrank.max(1))?,
                     injection: f32s(d * streams)?,
                 })
             }
@@ -1468,20 +1503,22 @@ impl DeviceLayer<'_> {
                 mixer.head(&cx, (Deviceptr(b.stream), norm, state.head), (eps, true))
             }
             (StatedResidual::LowRank { mixer, head }, RowsMix::LowRank(mix)) => {
-                // The fold through hc_head is the stack's last norm: no final norm follows it.
-                let [down, up] = [head.down, head.up].map(|matrix| TiledLinear {
+                // The fold through hc_head is the stack's last norm: no final norm follows it. On a
+                // plain residual the fold is the final norm itself.
+                let linear = |matrix| TiledLinear {
                     body: &stated.tiled,
                     scratch: &state.scratch,
                     matrix,
                     exact: true,
                     held: false,
                     stage: None,
-                });
+                };
+                let bottleneck = head.mix.map(|(down, up)| (linear(down), linear(up)));
                 mixer.enter(
                     &cx,
                     &LowRankWeights {
                         norm: head.norm,
-                        mix: Some((&down, &up)),
+                        mix: bottleneck.as_ref().map(|(down, up)| (down, up)),
                         inject: None,
                     },
                     mix,
@@ -1580,7 +1617,11 @@ impl DeviceLayer<'_> {
                     &cx,
                     &LowRankWeights {
                         norm: mix.norm,
-                        mix: Some((&raw(mix.down), &raw(mix.up))),
+                        mix: mix
+                            .mix
+                            .map(|(down, up)| (raw(down), raw(up)))
+                            .as_ref()
+                            .map(|(down, up)| (down, up)),
                         inject: mix.inject.map(raw).as_ref(),
                     },
                     rows_mix,
@@ -1624,7 +1665,8 @@ impl DeviceLayer<'_> {
                     (
                         Deviceptr(b.stream),
                         Deviceptr(b.reduced),
-                        Some(rows_mix.injection),
+                        // The plain residual adds its branch with weight one.
+                        (!mixer.plain()).then_some(rows_mix.injection),
                     ),
                     true,
                 ),

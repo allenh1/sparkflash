@@ -577,7 +577,8 @@ pub fn from_facts(
         candidate_topk_blocks: int(facts, "candidate_topk_blocks")?,
         candidate_block_size: int(facts, "candidate_block_size")?,
         // The block residual keeps one row a position: the stream is not widened.
-        hc_mult: if one_row {
+        // So does a plain residual: one stream, the low-rank mixer's degenerate case.
+        hc_mult: if one_row || wiring.plain_residual {
             1
         } else {
             by_part_int(widened, "hc_mult")?
@@ -788,6 +789,23 @@ fn stated_wiring(
         );
     }
     let zero_centred = choose("language.rms_norm.weight", "plain", "zero_centred")?;
+    // A stack of plain residuals with zero-centred gains is the low-rank mixer's one-stream case
+    // (doc 09 H2, Qwen3.6): the mixer's norm is the `1 + w` one. A plain stack with plain gains
+    // keeps its own path.
+    let plain_residual = zero_centred
+        && !architecture.layers.is_empty()
+        && architecture.layers.iter().all(|layer| {
+            matches!(
+                layer.residual,
+                sparkflash_model::architecture::Residual::Plain
+            )
+        });
+    if plain_residual && low_rank {
+        return Err(
+            "the layout states a low-rank hyper residual on a stack whose layers keep a plain one"
+                .to_owned(),
+        );
+    }
     match fact("language.rms_norm.weight_multiply") {
         None => {}
         Some("f32") if !bf16_stream => {}
@@ -912,6 +930,7 @@ fn stated_wiring(
         index_pool,
         index_tail,
         low_rank,
+        plain_residual,
         zero_centred,
         shared_gate,
         unbiased_router,

@@ -1505,7 +1505,7 @@ impl InferenceEngine {
                 self.limit,
             )?;
             Some(linalg::decode_by_name(source, "norm.weight", self.limit)?)
-        } else if config.stated().low_rank {
+        } else if config.stated().low_rank_mixer() {
             stated::low_rank_fold(config, source, &hidden, &mut collapsed, self.limit)?;
             None
         } else {
@@ -1754,7 +1754,7 @@ impl InferenceEngine {
                 "the block residual's mix over the summaries and the stream, and attn_norm",
             );
             scratch.attn_mixes.clone()
-        } else if config.stated().low_rank {
+        } else if config.stated().low_rank_mixer() {
             // The low-rank gated residual: the connection's own norm is the sublayer's, and
             // its per-stream injection weights ride in the post mix to the leave.
             let injection = stated::low_rank_enter(
@@ -2155,7 +2155,7 @@ impl InferenceEngine {
                 hidden,
                 layer.is_multiple_of(block.layers_per_block),
             )?;
-        } else if config.stated().low_rank {
+        } else if config.stated().low_rank_mixer() {
             // The attention buffer is the wider of its two widths; its output is the first
             // `positions * dim` values.
             let rows = hidden.len() / config.hc_width() * config.dim;
@@ -2211,7 +2211,7 @@ impl InferenceEngine {
                 &ffn_norm,
                 config.norm_eps as f32,
             )?;
-        } else if post.is_none() && config.stated().low_rank {
+        } else if post.is_none() && config.stated().low_rank_mixer() {
             scratch.ffn_mixes.post = stated::low_rank_enter(
                 config,
                 source,
@@ -2502,7 +2502,7 @@ impl InferenceEngine {
             if let Some(row) = boundary {
                 row.push_stream(config, boundary::RESIDUAL_OUT, hidden.to_vec())?;
             }
-        } else if config.stated().low_rank {
+        } else if config.stated().low_rank_mixer() {
             let rows = hidden.len() / config.hc_width() * config.dim;
             stated::low_rank_leave(
                 config,

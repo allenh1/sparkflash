@@ -270,6 +270,28 @@ quantizer and the layout's stated facts.
     for the crate's bits is not built; the seam gate's bars carry the wire's rounding.
   * Qwen3.6's plain residual (one stream, no hyper part) is not on the walk yet: its layout states
     no `hyper_connection`, so the attach still refuses it by name (`own_mix`).
+* **Status (2026-11-28, H2).** The plain residual is the mixer's one-stream case on both walks.
+  * The description sets `StatedWiring::plain_residual` when every layer keeps
+    `Residual::Plain` and the gains are zero-centred (Qwen3.6), and gives such a stack one
+    stream (`hc_mult = 1`, was 0). A plain stack with plain gains keeps its own path and states
+    no wiring, so no other model's manifest moves. A low-rank form stated on plain layers is
+    refused by name.
+  * `StatedWiring::low_rank_mixer` (low rank or plain) routes the host walk's entries, leaves and
+    head through the low-rank helpers. On a plain stack the connection is the sublayer's own norm
+    (`attn_norm`, `ffn_norm`, the final `norm` at the head) with no bottleneck, which the shared
+    body (`lowrank_hyper::mix`) already runs as the plain residual: the zero-centred norm, and the
+    branch added back with weight one. This is the crate's own arithmetic (its plain residual is
+    `lowrank_hyper` at one stream).
+  * The device's `LowRankMix` holds an optional bottleneck. A plain stack opens `LowRankMixer`
+    at one stream and no bottleneck, enters through the sublayer's norm, leaves with no
+    injection (weight one) and folds at the head through the final norm. The walk refuses a
+    low-rank mixer whose gains are plain, by name.
+  * Decision (overnight): the plain residual is not its own residual kind. It is the low-rank
+    kind's degenerate geometry, so the walk has one more branch of data, not a third mixer.
+  * Left for Qwen3.6 on the device: the rows image's embedding gather writes four streams
+    (`OR_S_HC`), and `RowsState` refuses any other count by name. That moves with Qwen3.6's
+    device instances (M4), since its shapes have no rows cubin yet and no FP8 Qwen release is on
+    the cluster.
 
 ### G. GDN split by heads
 
