@@ -5983,7 +5983,9 @@ impl DeviceLayer<'_> {
             )?;
             let norm = sparkflash_kernels::rmsnorm_launch::RmsNormLaunchParams {
                 x: Deviceptr(b.lm_hidden),
-                weight: tail.norm_weight,
+                weight: tail
+                    .norm_weight
+                    .ok_or("rows head: a stack with no final norm reached the manifold collapse")?,
                 out: Deviceptr(b.lm_normed),
                 rows: n as u32,
                 cols: dim as u32,

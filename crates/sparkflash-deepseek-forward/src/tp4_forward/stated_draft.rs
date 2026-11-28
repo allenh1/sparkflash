@@ -1087,7 +1087,8 @@ impl MtpDraft {
         let eps = crate::plan::description().values().norm_eps as f32;
         let cx = RowsCx::<TiledLinear<'_>>::new(device.cuda, n, None);
         stated
-            .mixer
+            .residual
+            .manifold("stated mtp seed head")?
             .head(
                 &cx,
                 (Deviceptr(rows.b.stream), norm_weight, state.head),

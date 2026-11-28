@@ -304,7 +304,13 @@ fn bind_evidence(
         .unwrap_or(0);
     let device_bound = attention_bound + moe_bound + tail_bound + mhc_seam_bound;
     let tail_pointers_nonzero = tail
-        .map(|(tail, _)| [tail.embed.0, tail.head.0, tail.norm.0])
+        .map(|(tail, _)| {
+            [
+                tail.embed.0,
+                tail.head.0,
+                tail.norm.map_or(u64::MAX, |norm| norm.0),
+            ]
+        })
         .is_some_and(|pointers| pointers.iter().all(|pointer| *pointer != 0));
     let complete = error.is_none()
         && attention.coverage.complete()

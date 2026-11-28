@@ -210,6 +210,23 @@ quantizer and the layout's stated facts.
   BF16 stream is refused by name, so the device keeps refusing it until its stated walk has the
   mixer. Zero-centred norm gains are a stated fact as well (`11829361`, `rms_norm.weight =
   zero_centred` multiplying by `1 + w` in f32 on an f32 stream).
+* **Status (2026-11-28, the device walk).** The stated walk's residual is now
+  `StatedResidual::{Manifold, LowRank}`. A low-rank stack attaches `LowRankMixer` with each
+  sublayer's `hc_attn`/`hc_ffn` connection (gains, down, up, inject; the bottleneck's width read
+  from `down`'s rows and held equal across the stack) and the head's `hc_head` (no injection).
+  Each sublayer enters through the connection (its own norm is the sublayer's, so no
+  `attn_norm`/`ffn_norm` is read), runs the mixer or FFN, reduces on the base's wire and leaves
+  through the per-stream injection; the head folds through `hc_head` into the rows the LM head
+  reads, with no final norm (the tail binds no `norm.weight` on a low-rank stack, and the paths
+  that norm under it refuse by name). The projections are the tiled body's, f32 out (`held =
+  false`), as the manifold mix's are. The MTP seed's manifold fold refuses a low-rank stack by
+  name until D.
+  * Decision (overnight, recorded for the owner): the low-rank leave reads the sum on the BF16
+    wire (D128's wire half) while the stream stays f32 (`bf16_stream` is refused beside
+    `low_rank`; the stream's type moves with N3). The walk has one reduce, so a second f32 wire
+    for the crate's bits is not built; the seam gate's bars carry the wire's rounding.
+  * Qwen3.6's plain residual (one stream, no hyper part) is not on the walk yet: its layout states
+    no `hyper_connection`, so the attach still refuses it by name (`own_mix`).
 
 ### G. GDN split by heads
 

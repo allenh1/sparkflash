@@ -257,7 +257,9 @@ impl DeviceLayer<'_> {
         // dimensions, so a plan-level check cannot tell them apart. The checkpoint's own index can.
         // The axial tower stores its patch projection under its backbone's own name.
         let spec = |name: &str| {
-            source.and_then(|source| sparkflash_weights::weights::WeightSource::spec(source, name).ok())
+            source.and_then(|source| {
+                sparkflash_weights::weights::WeightSource::spec(source, name).ok()
+            })
         };
         let kind = if self.tp_rank != tower_rank() {
             TowerKind::Deepseek

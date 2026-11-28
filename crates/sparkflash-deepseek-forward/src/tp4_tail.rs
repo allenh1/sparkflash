@@ -836,8 +836,8 @@ mod device {
         pub head_shard_sha256: String,
         /// The bytes the tail allocated (arena-independent).
         pub allocated: usize,
-        /// The bound arena's final-norm weight pointer.
-        pub norm_weight: Deviceptr,
+        /// The bound arena's final-norm weight pointer; none on a stack with no final norm.
+        pub norm_weight: Option<Deviceptr>,
         /// The bound arena's head shard pointer.
         pub head_weight: Deviceptr,
         /// The per-rank buffers.
@@ -854,6 +854,15 @@ mod device {
     // device half cannot bit-rot while the arena sequence is wired.
     #[allow(dead_code)]
     impl TailStage {
+        /// The final norm's gains, refused by name on a stack that states none.
+        fn final_norm(&self) -> Result<Deviceptr, String> {
+            self.norm_weight.ok_or_else(|| {
+                "tail: the stack states no final norm (its head folds through its own \
+                 connection), and this path norms the hidden row"
+                    .to_owned()
+            })
+        }
+
         /// Loads the tail kernels, allocates the buffers and derives w_block_max from the bound
         /// arena's head shard, once. Crate-visible: the bind type is crate-private, and only the
         /// four-rank loop (which owns the arena epoch) may open the tail.
@@ -1001,7 +1010,7 @@ mod device {
                 .map_err(|error| format!("tail certified-count reset: {error}"))?;
             let norm = rmsnorm_launch::RmsNormLaunchParams {
                 x: self.buffers.hidden,
-                weight: self.norm_weight,
+                weight: self.final_norm()?,
                 out: self.buffers.normed,
                 rows: 1,
                 cols: crate::plan::hidden() as u32,
@@ -1056,7 +1065,7 @@ mod device {
         ) -> Result<(u32, f32), String> {
             let norm = rmsnorm_launch::RmsNormLaunchParams {
                 x: self.buffers.hidden,
-                weight: self.norm_weight,
+                weight: self.final_norm()?,
                 out: self.buffers.normed,
                 rows: 1,
                 cols: crate::plan::hidden() as u32,
@@ -1139,7 +1148,7 @@ mod device {
         ) -> Result<Vec<f32>, String> {
             let norm = rmsnorm_launch::RmsNormLaunchParams {
                 x: self.buffers.hidden,
-                weight: self.norm_weight,
+                weight: self.final_norm()?,
                 out: self.buffers.normed,
                 rows: 1,
                 cols: crate::plan::hidden() as u32,

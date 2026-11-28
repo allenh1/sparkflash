@@ -1891,8 +1891,14 @@ mod tests {
         );
         for (mixer, refusal) in [
             (&[Part::GdnScan, Part::KdaScan][..], "no one token mixer"),
-            (&[Part::GdnScan, Part::MlaAttention][..], "no one token mixer"),
-            (&[Part::GdnScan, Part::SparseIndexer][..], "belongs to an MLA"),
+            (
+                &[Part::GdnScan, Part::MlaAttention][..],
+                "no one token mixer",
+            ),
+            (
+                &[Part::GdnScan, Part::SparseIndexer][..],
+                "belongs to an MLA",
+            ),
         ] {
             let error = block(mixer).expect_err("refused");
             assert!(error.contains(refusal), "{mixer:?}: {error}");

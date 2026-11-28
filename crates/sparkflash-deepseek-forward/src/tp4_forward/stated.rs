@@ -17,9 +17,10 @@
 //! producer's types, as the host's whole-model reference walks it
 //! (`sparkflash-model-deepseek-v41` `forward::stated`).
 //!
-//! Every sublayer is the manifold mix's entry with its own mix and the stated norm
-//! ([ManifoldMixer::enter]), the token mixer or the FFN, the base's reduce on the BF16 wire,
-//! and the mix's leave in the producer's expression ([ManifoldMixer::leave]). Every projection
+//! Every sublayer is the residual's entry with its own mix and the stated norm
+//! ([ManifoldMixer::enter], or the low-rank gated residual's [LowRankMixer::enter]), the token
+//! mixer or the FFN, the base's reduce on the BF16 wire, and the mix's leave in the producer's
+//! expression ([ManifoldMixer::leave], [LowRankMixer::leave]). Every projection
 //! is the tiled body's ([TiledProjection]) and is held in BF16, as the producer's modules return
 //! their outputs; an FP8 linear quantises its input on the stated 128-wide tiles. The router's
 //! logits stay f32, as the producer computes them.
@@ -30,13 +31,14 @@ use crate::plan::{StatedBlock, StatedFfn, StatedMixer};
 use sparkflash_kernels::images::Image;
 use sparkflash_ops::calls;
 use sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
+use sparkflash_ops::moe::MoePlanCall;
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{
     AbsorbedGeometry, AbsorbedMla, AbsorbedRows, AbsorbedWeights, Bound, KdaLayer, KernelTable,
-    Launcher, ManifoldMixer, ManifoldRows, ManifoldWeights, PooledGeometry, PooledIndexer,
-    PooledRows, PooledWeights, Router, RouterRows, RouterRule,
+    Launcher, LowRankGeometry, LowRankMixer, LowRankRows, LowRankWeights, ManifoldMixer,
+    ManifoldRows, ManifoldWeights, PooledGeometry, PooledIndexer, PooledRows, PooledWeights,
+    Router, RouterRows, RouterRule,
 };
-use sparkflash_ops::moe::MoePlanCall;
 use sparkflash_ops::tiled::{
     GroupedExperts, ITEM_ROWS, TiledMatrix, TiledProjection, TiledScratch, grouped_items,
 };
@@ -67,6 +69,56 @@ struct Mix {
     scale: Deviceptr,
     base: Deviceptr,
     norm: Deviceptr,
+}
+
+/// One low-rank connection's tensors (`layers.{layer}.hc_attn`, `layers.{layer}.hc_ffn` or the
+/// head's `hc_head`): the stream norm's BF16 gains (`[hc * hidden]`), the bottleneck's down
+/// (`[lowrank, hc * hidden]`) and up (`[hc * hidden, lowrank]`), and a sublayer's injection rows
+/// (`[hc, hc * hidden]`; none at the head's fold).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LowRankMix {
+    norm: Deviceptr,
+    down: TiledMatrix,
+    up: TiledMatrix,
+    inject: Option<TiledMatrix>,
+    /// The bottleneck's width, read from `down`'s rows.
+    lowrank: usize,
+}
+
+/// A sublayer's mix: the manifold one's or the low-rank one's.
+#[derive(Debug, Clone, Copy)]
+enum SublayerMix {
+    Manifold(Mix),
+    LowRank(LowRankMix),
+}
+
+/// The residual a stated stack's blocks are joined by (doc 09 H).
+pub(super) enum StatedResidual {
+    /// The manifold mix (mHC): each sublayer's Sinkhorn coefficients from its `fn` projection,
+    /// and the head's fold by the streams' mean under the final norm.
+    Manifold(ManifoldMixer),
+    /// The low-rank gated residual (`hyper_connection.form = low_rank`), and the head's fold
+    /// through the stack's own connection, `hc_head`, with no injection and no final norm.
+    LowRank {
+        mixer: LowRankMixer,
+        head: LowRankMix,
+    },
+}
+
+impl StatedResidual {
+    /// The manifold mix, refused by name for `what` on a low-rank stack.
+    ///
+    /// # Errors
+    /// The stack's residual is the low-rank one.
+    pub(super) fn manifold(&self, what: &str) -> Result<&ManifoldMixer, String> {
+        match self {
+            Self::Manifold(mixer) => Ok(mixer),
+            Self::LowRank { .. } => Err(format!(
+                "{what}: the stack's residual is the low-rank gated one, and this path folds \
+                 through the manifold mix"
+            )),
+        }
+    }
 }
 
 /// A Kimi Delta Attention block's tensors.
@@ -152,7 +204,7 @@ pub(super) enum FfnTensors {
 #[derive(Debug, Clone, Copy)]
 struct StatedLayer {
     block: StatedBlock,
-    mixes: [Mix; 2],
+    mixes: [SublayerMix; 2],
     mixer: MixerTensors,
     ffn: FfnTensors,
 }
@@ -175,7 +227,7 @@ pub(super) struct Widths {
 /// A stated stack's device state: the shared bodies, each block's tensors in the arena (with
 /// the few the bodies read in another type built here), and the widths its rows are carved by.
 pub(super) struct StatedDevice {
-    pub(super) mixer: ManifoldMixer,
+    pub(super) residual: StatedResidual,
     pub(super) tiled: TiledProjection,
     pub(super) absorbed: Option<AbsorbedMla>,
     pub(super) indexer: Option<PooledIndexer>,
@@ -351,7 +403,54 @@ fn claim(layer: usize, tail: &str) -> Result<&'static str, String> {
         .ok_or_else(|| format!("stated: layer {layer} claims no tensor ending .{tail}"))
 }
 
+/// A global tensor's plan name (the head's `hc_head_*`), refused by name when the plan claims
+/// none.
+fn named(name: &str) -> Result<&'static str, String> {
+    crate::plan::description()
+        .named_tensor(name)
+        .map_err(|error| format!("stated: {error}"))
+}
+
 impl DeviceLayer<'_> {
+    /// The low-rank connection `stem` names (`hc_attn` and `hc_ffn` of `layer`, or the head's
+    /// `hc_head` when `layer` is `None`) over `hc` streams of `dim`: the gains, the bottleneck,
+    /// whose width `down`'s rows state, and the injection rows a sublayer's connection holds.
+    fn stated_low_rank(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        (layer, stem): (Option<usize>, &str),
+        (hc, dim): (usize, usize),
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<LowRankMix, String> {
+        let name = |tail: &str| {
+            let tail = format!("{stem}_{tail}.weight");
+            match layer {
+                Some(layer) => claim(layer, &tail),
+                None => named(&tail),
+            }
+        };
+        let width = hc * dim;
+        let down_name = name("down")?;
+        let down_bytes = slice(arena, down_name)?.bytes;
+        let lowrank = down_bytes / (width * 2).max(1);
+        if lowrank == 0 || down_bytes != lowrank * width * 2 {
+            return Err(format!(
+                "stated: {down_name} holds {down_bytes} bytes, not a BF16 bottleneck over {hc} \
+                 streams of {dim}"
+            ));
+        }
+        Ok(LowRankMix {
+            norm: self.stated_vector(arena, name("norm")?, (width, false), allocations)?,
+            down: matrix(arena, down_name, (lowrank, width))?,
+            up: matrix(arena, name("up")?, (width, lowrank))?,
+            inject: match layer {
+                Some(_) => Some(matrix(arena, name("inject")?, (hc, width))?),
+                None => None,
+            },
+            lowrank,
+        })
+    }
+
     /// A vector of `count` values in the type its body reads: the arena's own slice when it
     /// holds that type; a BF16 tensor a body reads as f32 widened exactly here (and kept).
     /// Narrowing would change a stored value, so an f32 tensor a body reads as BF16 is refused.
@@ -511,17 +610,20 @@ impl DeviceLayer<'_> {
         let description = crate::plan::description();
         let values = description.values();
         let wiring = values.stated();
+        // The low-rank gated residual folds through its own connection and keeps the producer's
+        // f32 stream (the description refuses it beside the manifold fold or stream).
+        let low_rank = wiring.low_rank;
         for (on, what) in [
             (
                 wiring.own_mix,
                 "each sublayer collapses with its own mix (own_mix)",
             ),
             (
-                wiring.mean_fold,
+                wiring.mean_fold || low_rank,
                 "the head folds the copies by their mean (mean_fold)",
             ),
             (
-                wiring.bf16_stream,
+                wiring.bf16_stream || low_rank,
                 "the stream holds BF16 values (bf16_stream)",
             ),
         ] {
@@ -542,17 +644,21 @@ impl DeviceLayer<'_> {
         let world = self.routed_geometry.world;
         let dim = self.dim;
         let hc = values.hc_mult;
-        let mixer = ManifoldMixer::open(
-            cuda,
-            sparkflash_weights::mhc::HcGeometry {
-                hc_mult: hc,
-                dim,
-                hc_sinkhorn_iters: values.hc_sinkhorn_iters as _,
-                hc_eps: values.hc_eps as f32,
-                norm_eps: values.norm_eps as f32,
-            },
-            Precision::Bf16,
-        )?;
+        let manifold = if low_rank {
+            None
+        } else {
+            Some(ManifoldMixer::open(
+                cuda,
+                sparkflash_weights::mhc::HcGeometry {
+                    hc_mult: hc,
+                    dim,
+                    hc_sinkhorn_iters: values.hc_sinkhorn_iters as _,
+                    hc_eps: values.hc_eps as f32,
+                    norm_eps: values.norm_eps as f32,
+                },
+                Precision::Bf16,
+            )?)
+        };
         let tiled = TiledProjection::open(
             cuda,
             quantise,
@@ -612,6 +718,25 @@ impl DeviceLayer<'_> {
         let dense_inter = split("dense-MLP rows", values.dense_inter_dim)?;
         let kda = super::rows::recurrent_geometry()?;
         let mut allocations = Vec::new();
+        let residual = match manifold {
+            Some(mixer) => StatedResidual::Manifold(mixer),
+            None => {
+                let head =
+                    self.stated_low_rank(arena, (None, "hc_head"), (hc, dim), &mut allocations)?;
+                StatedResidual::LowRank {
+                    mixer: LowRankMixer::open(
+                        cuda,
+                        LowRankGeometry {
+                            streams: hc,
+                            hidden: dim,
+                            lowrank: head.lowrank,
+                            norm_eps: values.norm_eps as f32,
+                        },
+                    )?,
+                    head,
+                }
+            }
+        };
         let mut layers = Vec::with_capacity(values.n_layers);
         let mut any_absorbed = false;
         let mut any_indexer = false;
@@ -654,10 +779,37 @@ impl DeviceLayer<'_> {
                     )?,
                 })
             };
-            let mixes = [
-                mix("attn", "attn_norm.weight", &mut allocations).map_err(what)?,
-                mix("ffn", "ffn_norm.weight", &mut allocations).map_err(what)?,
-            ];
+            let mixes = match &residual {
+                StatedResidual::Manifold(_) => [
+                    SublayerMix::Manifold(
+                        mix("attn", "attn_norm.weight", &mut allocations).map_err(what)?,
+                    ),
+                    SublayerMix::Manifold(
+                        mix("ffn", "ffn_norm.weight", &mut allocations).map_err(what)?,
+                    ),
+                ],
+                StatedResidual::LowRank { head, .. } => {
+                    let mut low = |stem: &str| {
+                        let connection = self
+                            .stated_low_rank(
+                                arena,
+                                (Some(layer), stem),
+                                (hc, dim),
+                                &mut allocations,
+                            )
+                            .map_err(what)?;
+                        if connection.lowrank != head.lowrank {
+                            return Err(what(format!(
+                                "{stem}'s bottleneck is {} wide and the head's {}; the stack's \
+                                 connections share one width",
+                                connection.lowrank, head.lowrank
+                            )));
+                        }
+                        Ok(SublayerMix::LowRank(connection))
+                    };
+                    [low("hc_attn")?, low("hc_ffn")?]
+                }
+            };
             let mixer = match block.mixer {
                 StatedMixer::Kda => {
                     let geometry = kda.ok_or_else(|| {
@@ -931,7 +1083,7 @@ impl DeviceLayer<'_> {
             None
         };
         self.stated = Some(StatedDevice {
-            mixer,
+            residual,
             tiled,
             absorbed,
             indexer,
@@ -961,7 +1113,7 @@ impl DeviceLayer<'_> {
 /// A stated walk's rows, carved from a rows state's allocator: every row's mix, branch and
 /// routing, and a [CHUNK]'s attention and expert scratch.
 pub(super) struct StatedRows {
-    mix: ManifoldRows,
+    mix: RowsMix,
     pub(super) scratch: TiledScratch,
     /// The sublayer's f32 output before it narrows to the BF16 wire, `[rows][hidden]`.
     pub(super) branch: Deviceptr,
@@ -984,6 +1136,14 @@ pub(super) struct StatedRows {
     pub(super) bulk: Option<BulkPlan>,
     /// The rows were carved for a whole prompt chunk at once ([StatedRows::open]'s `bulk`).
     pub(super) whole: bool,
+}
+
+/// A stated walk's mix rows: the manifold mix's projection sums and coefficients, or the
+/// low-rank mix's normed streams, bottleneck and injection weights.
+#[derive(Debug, Clone, Copy)]
+enum RowsMix {
+    Manifold(ManifoldRows),
+    LowRank(LowRankRows),
 }
 
 /// A bulk chunk's routed-expert plan: the slots in expert order, the items (one expert's up to
@@ -1027,9 +1187,25 @@ impl StatedRows {
             code_scales: f32s(code_scale_bytes.div_ceil(4))?,
             code_capacity: values,
         };
-        let mix = ManifoldRows {
-            raw: f32s(d * stated.mixer.mixes())?,
-            coeffs: f32s(d * stated.mixer.mixes())?,
+        let mix = match &stated.residual {
+            StatedResidual::Manifold(mixer) => RowsMix::Manifold(ManifoldRows {
+                raw: f32s(d * mixer.mixes())?,
+                coeffs: f32s(d * mixer.mixes())?,
+            }),
+            StatedResidual::LowRank { mixer, .. } => {
+                let LowRankGeometry {
+                    streams,
+                    hidden,
+                    lowrank,
+                    ..
+                } = mixer.geometry_of();
+                RowsMix::LowRank(LowRankRows {
+                    normed: f32s(d * streams * hidden)?,
+                    raw: f32s(d * streams * hidden)?,
+                    low: f32s(d * lowrank)?,
+                    injection: f32s(d * streams)?,
+                })
+            }
         };
         let absorbed = match stated.absorbed {
             Some(body) => {
@@ -1193,12 +1369,13 @@ impl DeviceLayer<'_> {
     }
 
     /// The head's input in a stated stack: the first `n` rows' streams folded by their mean and
-    /// normed with the producer's two rounds ([ManifoldMixer::head]), narrowed to the BF16 rows
-    /// the LM head reads (exact: the norm's output is held).
+    /// normed with the producer's two rounds ([ManifoldMixer::head]), or folded through the
+    /// low-rank stack's `hc_head` connection (its own norm; `norm_weight` is not read), narrowed
+    /// to the BF16 rows the LM head reads (exact: the norm's output is held).
     pub(super) fn stated_head(
         &self,
         rows: &RowsState,
-        norm_weight: Deviceptr,
+        norm_weight: Option<Deviceptr>,
         eps: f32,
         n: usize,
     ) -> Result<(), String> {
@@ -1206,14 +1383,39 @@ impl DeviceLayer<'_> {
         let state = rows.stated.as_ref().ok_or("rows head: no stated rows")?;
         let b = rows.b;
         let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None);
-        stated
-            .mixer
-            .head(
-                &cx,
-                (Deviceptr(b.stream), norm_weight, state.head),
-                (eps, true),
-            )
-            .map_err(|error| format!("rows head: {error}"))?;
+        match (&stated.residual, state.mix) {
+            (StatedResidual::Manifold(mixer), _) => {
+                let norm = norm_weight.ok_or(
+                    "rows head: the manifold fold norms under the final norm, and the stack states none",
+                )?;
+                mixer.head(&cx, (Deviceptr(b.stream), norm, state.head), (eps, true))
+            }
+            (StatedResidual::LowRank { mixer, head }, RowsMix::LowRank(mix)) => {
+                // The fold through hc_head is the stack's last norm: no final norm follows it.
+                let [down, up] = [head.down, head.up].map(|matrix| TiledLinear {
+                    body: &stated.tiled,
+                    scratch: &state.scratch,
+                    matrix,
+                    exact: true,
+                    held: false,
+                    stage: None,
+                });
+                mixer.enter(
+                    &cx,
+                    &LowRankWeights {
+                        norm: head.norm,
+                        mix: Some((&down, &up)),
+                        inject: None,
+                    },
+                    mix,
+                    (Deviceptr(b.stream), state.head),
+                )
+            }
+            (StatedResidual::LowRank { .. }, RowsMix::Manifold(_)) => {
+                return Err("rows head: a low-rank stack's rows carved the manifold mix".to_owned());
+            }
+        }
+        .map_err(|error| format!("rows head: {error}"))?;
         cx.call(
             stated.token[3],
             calls::narrow(b.lm_normed, state.head.0, n * self.dim),
@@ -1271,25 +1473,50 @@ impl DeviceLayer<'_> {
             stage: None,
         };
         let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share);
+        let raw = |matrix: TiledMatrix| TiledLinear {
+            held: false,
+            ..linear(matrix)
+        };
         for (sublayer, mix) in tensors.mixes.iter().enumerate() {
-            let projection = TiledLinear {
-                held: false,
-                ..linear(mix.projection)
-            };
-            stated
-                .mixer
-                .enter(
+            match (&stated.residual, *mix, state.mix) {
+                (
+                    StatedResidual::Manifold(mixer),
+                    SublayerMix::Manifold(mix),
+                    RowsMix::Manifold(rows_mix),
+                ) => mixer.enter(
                     &cx,
                     &ManifoldWeights {
-                        projection: &projection,
+                        projection: &raw(mix.projection),
                         scale: mix.scale,
                         base: mix.base,
                     },
-                    state.mix,
+                    rows_mix,
                     (Deviceptr(b.stream), mix.norm, Deviceptr(b.normed)),
                     (eps, true),
-                )
-                .map_err(what)?;
+                ),
+                // The connection's own norm is the sublayer's: its mix is the branch's input.
+                (
+                    StatedResidual::LowRank { mixer, .. },
+                    SublayerMix::LowRank(mix),
+                    RowsMix::LowRank(rows_mix),
+                ) => mixer.enter(
+                    &cx,
+                    &LowRankWeights {
+                        norm: mix.norm,
+                        mix: Some((&raw(mix.down), &raw(mix.up))),
+                        inject: mix.inject.map(raw).as_ref(),
+                    },
+                    rows_mix,
+                    (Deviceptr(b.stream), Deviceptr(b.normed)),
+                ),
+                _ => {
+                    return Err(format!(
+                        "rows layer {layer}: the stack's residual, the layer's mix and the rows' \
+                         mix were attached for different residuals"
+                    ));
+                }
+            }
+            .map_err(what)?;
             if sublayer == 0 {
                 self.stated_mixer(rows, (stated, state), &tensors, layer, (p0, n))?;
                 cx.call(
@@ -1307,14 +1534,30 @@ impl DeviceLayer<'_> {
                 span(b.reduced, n * dim * 2),
                 n,
             )?;
-            stated
-                .mixer
-                .leave(
+            // The sum arrives on the BF16 wire: the manifold leave rounds the stream to the
+            // producer's BF16, the low-rank one keeps its f32 stream (D128's wire half).
+            match (&stated.residual, state.mix) {
+                (StatedResidual::Manifold(mixer), RowsMix::Manifold(rows_mix)) => mixer.leave(
                     &cx,
-                    (Deviceptr(b.stream), Deviceptr(b.reduced), state.mix.coeffs),
+                    (Deviceptr(b.stream), Deviceptr(b.reduced), rows_mix.coeffs),
                     (true, true),
-                )
-                .map_err(what)?;
+                ),
+                (StatedResidual::LowRank { mixer, .. }, RowsMix::LowRank(rows_mix)) => mixer.leave(
+                    &cx,
+                    (
+                        Deviceptr(b.stream),
+                        Deviceptr(b.reduced),
+                        Some(rows_mix.injection),
+                    ),
+                    true,
+                ),
+                _ => {
+                    return Err(format!(
+                        "rows layer {layer}: the rows' mix is not the stack's residual"
+                    ));
+                }
+            }
+            .map_err(what)?;
         }
         if let Some((kernel, features, ref targets, feature_width)) = rows.dflash_tap
             && let Some(slot) = targets.iter().position(|&id| id == layer)
@@ -1449,7 +1692,13 @@ impl DeviceLayer<'_> {
                     &recurrent.geometry,
                     scratch,
                     (normed, state.branch),
-                    (eps, crate::plan::description().values().stated().gdn_sigmoid_gate),
+                    (
+                        eps,
+                        crate::plan::description()
+                            .values()
+                            .stated()
+                            .gdn_sigmoid_gate,
+                    ),
                 )
                 .map_err(what)
             }
@@ -1847,9 +2096,7 @@ impl DeviceLayer<'_> {
                         let items = (plan.items, plan.sorted, max_items);
                         // gate and up over the chunk's rows quantised once, each output held, as
                         // the producer's FP8 experts return BF16.
-                        stated
-                            .tiled
-                            .quantise_into(&cx, normed, codes, n, dim)?;
+                        stated.tiled.quantise_into(&cx, normed, codes, n, dim)?;
                         for (table, out) in [(tables[0], state.gate), (tables[1], state.up)] {
                             grouped.body.project(
                                 &cx,
@@ -1874,9 +2121,13 @@ impl DeviceLayer<'_> {
                         )?;
                         // down over the item rows' activations into each slot's own row, at a
                         // unit route, then held; the combine applies the router's weight.
-                        stated
-                            .tiled
-                            .quantise_into(&cx, state.act, codes, max_items * ITEM_ROWS, inter)?;
+                        stated.tiled.quantise_into(
+                            &cx,
+                            state.act,
+                            codes,
+                            max_items * ITEM_ROWS,
+                            inter,
+                        )?;
                         grouped.body.project(
                             &cx,
                             tables[2],
@@ -1898,11 +2149,7 @@ impl DeviceLayer<'_> {
                         cx.call(
                             combine,
                             calls::combine_held(
-                                (
-                                    state.expert_out.0,
-                                    state.router.weights.0,
-                                    state.shared.0,
-                                ),
+                                (state.expert_out.0, state.router.weights.0, state.shared.0),
                                 b.attn_out,
                                 (n, top_k, dim),
                             ),
