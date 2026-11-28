@@ -300,6 +300,34 @@ quantizer and the layout's stated facts.
   reader, no second copy of the paging code.
 * Done when the stage matches the crate (seeded and real checkpoint) and DeepSeek's Engram reads
   are bit- and speed-unchanged (c1 and c8 within noise).
+* **Status (2026-11-28, P1 on the host).** One shared body, `sparkflash_weights::ple`
+  (`a40e8df9`): the bucket layout, the per-shift multipliers, the EOS-segment hash (stateless over
+  the token history, so a prefill and its decode steps hash alike) and the gated, convolved branch.
+  It is pinned to the released layout, the reference multipliers and the crate's 5x16 reference
+  rows. The base reads it from the description: `ModelConfig.ple` (a `PleStack`) is built from the
+  layers that carry a `Side::Ple`, and every PLE layer must state one geometry (refused by name
+  otherwise). The segment id is the first stated end-of-sequence id. The layouts give the PLE
+  tensors base slots (`layers.N.ple.*`, the table as `ple.table.shard_{s}.weight` and
+  `ple.table.scale`), and the base plans each in its stored dtype and shape (`engine_plan`
+  `the_qwen_ple_tensors_are_planned_under_their_slots`). The host walk (`forward/ple.rs`) adds the
+  branch to the widened rows before the block, as the Engram write does. It pages only the rows a
+  chunk names, decodes them as E4M3 times the one scale (unrounded, as the crate does), and keeps
+  the convolution history in the sequence state. Decisions:
+  * The stored hash constants are compared with the derived ones on every pass, and a mismatch is
+    refused by name. The checkpoint's statement of the hash is the stronger check, and a silent
+    difference would read the wrong rows.
+  * The PLE's norms are the stack's zero-centred RMSNorm. A stack whose layout states plain gains
+    is refused, never run over plain gains.
+  * The hybrid-chain seams (DeepSeek's device-chained host paths) refuse a stack with a PLE. Only
+    the whole-model walk runs it.
+
+  Gates: the crate test `the_ple_branch_is_the_shared_body_s_arithmetic` holds the crate's private
+  branch bit-equal to the shared one over a chunked sequence. The base's tests hold the pass equal
+  to an oracle written from the hash, the stored bytes and the shared body. They also check that
+  paged and whole reads agree, that any chunking equals the whole pass, and that a whole-walk
+  prefill split anywhere (an EOS inside) equals the whole one and continues into decode. Both
+  crates' tests run on the lead. P2 (the device's paged table on the Engram serving path) is next
+  with the device stated walk.
 
 ### M. MoE, head and the sum
 

@@ -942,6 +942,7 @@ when = { ffn = "moe" }
 # the FP8 shard storage.
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.key_proj.weight"
+slot = "layers.{layer}.ple.key_proj.weight"
 part = "ple"
 role = "ple_aux"
 dtype = "bf16"
@@ -952,6 +953,7 @@ when = { side = "ple" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.value_proj.weight"
+slot = "layers.{layer}.ple.value_proj.weight"
 part = "ple"
 role = "ple_aux"
 dtype = "bf16"
@@ -962,6 +964,7 @@ when = { side = "ple" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.norm_key.weight"
+slot = "layers.{layer}.ple.norm_key.weight"
 part = "ple"
 role = "ple_aux"
 dtype = "bf16"
@@ -972,6 +975,7 @@ when = { side = "ple" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.norm_query.weight"
+slot = "layers.{layer}.ple.norm_query.weight"
 part = "ple"
 role = "ple_aux"
 dtype = "bf16"
@@ -982,6 +986,7 @@ when = { side = "ple" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.norm_conv.weight"
+slot = "layers.{layer}.ple.norm_conv.weight"
 part = "ple"
 role = "ple_aux"
 dtype = "bf16"
@@ -992,6 +997,7 @@ when = { side = "ple" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.conv1d.weight"
+slot = "layers.{layer}.ple.conv1d.weight"
 part = "ple"
 role = "ple_aux"
 dtype = "bf16"
@@ -1004,6 +1010,7 @@ when = { side = "ple" }
 # ple_rows; each of the ple_shards shards holds ple_shard_rows rows of ple_head_dim.
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.ple_embedding.layer_multipliers"
+slot = "layers.{layer}.ple.multipliers"
 part = "ple"
 role = "ple_table"
 dtype = "i64"
@@ -1014,6 +1021,7 @@ when = { side = "ple" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.ple_embedding.ngram_heads_offsets"
+slot = "layers.{layer}.ple.head_offsets"
 part = "ple"
 role = "ple_table"
 dtype = "i64"
@@ -1024,6 +1032,7 @@ when = { side = "ple" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.ple_embedding.ngram_heads_vocab_sizes"
+slot = "layers.{layer}.ple.head_sizes"
 part = "ple"
 role = "ple_table"
 dtype = "i64"
@@ -1034,6 +1043,7 @@ when = { side = "ple" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.weight_scale"
+slot = "layers.{layer}.ple.table.scale"
 part = "ple"
 role = "ple_table"
 dtype = "bf16"
@@ -1044,6 +1054,7 @@ when = { side = "ple" }
 
 [[tensor]]
 name = "model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_{shard}.weight"
+slot = "layers.{layer}.ple.table.shard_{shard}.weight"
 part = "ple"
 role = "ple_table"
 dtype = "f8e4m3"

@@ -1336,6 +1336,76 @@ mod tests {
         }
     }
 
+    /// The base's host walk runs the PLE through [sparkflash_weights::ple::ple_branch]; this
+    /// crate's own branch is the oracle it must equal, bit for bit, over a chunked sequence (doc
+    /// 09 P1).
+    #[test]
+    fn the_ple_branch_is_the_shared_body_s_arithmetic() {
+        let config = Qwen4ExpConfig::tiny();
+        let width = config.hyper_width();
+        let dim = config.hidden_size;
+        let embed = config.ple_embed_dim;
+        let mut rng = Rng::new(23);
+        let weights = PleWeights {
+            key_proj: rng.mat(width, embed, 0.3),
+            value_proj: rng.mat(dim, embed, 0.3),
+            norm_key: rng.vec(width, 0.2),
+            norm_query: rng.vec(width, 0.2),
+            norm_conv: rng.vec(width, 0.2),
+            conv: rng.vec(width * config.ple_conv_kernel_size, 0.5),
+        };
+        let count = 9;
+        let hidden: Vec<Vec<f32>> = (0..count).map(|_| rng.vec(width, 1.0)).collect();
+        let embeddings: Vec<Vec<f32>> = (0..count).map(|_| rng.vec(embed, 0.5)).collect();
+        let mut state = PleState {
+            conv: vec![vec![0.0; width]; (config.ple_conv_kernel_size - 1) * config.ngram_size],
+            hasher: PleHasher::new(&config, 0).expect("an eos"),
+        };
+        let mut oracle = Vec::new();
+        for (start, end) in [(0, 4), (4, 5), (5, count)] {
+            for row in ple_forward(
+                &weights,
+                &config,
+                &hidden[start..end],
+                &embeddings[start..end],
+                &mut state,
+            ) {
+                oracle.extend(row);
+            }
+        }
+        let branch = sparkflash_weights::ple::PleBranch {
+            key_proj: &weights.key_proj.data,
+            value_proj: &weights.value_proj.data,
+            norm_key: &weights.norm_key,
+            norm_query: &weights.norm_query,
+            norm_conv: &weights.norm_conv,
+            conv: &weights.conv,
+            streams: config.hc_count,
+            dim,
+            taps: config.ple_conv_kernel_size,
+            dilation: config.ngram_size,
+            eps: config.rms_norm_eps as f32,
+        };
+        let mut history = Vec::new();
+        let mut shared = Vec::new();
+        for (start, end) in [(0, 2), (2, count)] {
+            shared.extend(sparkflash_weights::ple::ple_branch(
+                &branch,
+                &hidden[start..end].concat(),
+                &embeddings[start..end].concat(),
+                &mut history,
+            ));
+        }
+        let bits = |values: &[f32]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&oracle), bits(&shared));
+        assert!(oracle.iter().any(|value| *value != 0.0));
+    }
+
     #[test]
     fn the_ple_contribution_changes_the_logits() {
         let (config, weights, ple) = tiny_model();

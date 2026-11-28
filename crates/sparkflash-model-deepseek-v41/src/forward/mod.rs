@@ -51,6 +51,7 @@ pub mod layer_zero;
 pub mod mhc;
 pub mod moe;
 pub mod mtp;
+pub mod ple;
 pub mod recurrent;
 pub(crate) mod stated;
 mod weight_view;
@@ -79,6 +80,8 @@ pub struct SequenceState {
     recurrent: Vec<recurrent::RecurrentState>,
     /// Every backbone block's absorbed-latent caches; empty at any other block.
     absorbed: Vec<absorbed::AbsorbedCache>,
+    /// Every backbone block's PLE convolution history; empty at a block without a PLE.
+    ple: Vec<Vec<Vec<f32>>>,
 }
 
 impl SequenceState {
@@ -93,6 +96,7 @@ impl SequenceState {
             grouped: vec![grouped::GroupedCache::default(); config.n_layers],
             recurrent: vec![recurrent::RecurrentState::default(); config.n_layers],
             absorbed: vec![absorbed::AbsorbedCache::default(); config.n_layers],
+            ple: vec![Vec::new(); config.n_layers],
         }
     }
 
@@ -1369,6 +1373,17 @@ impl InferenceEngine {
             if config.engram_rows(layer).is_some() {
                 engram::engram_forward(config, layer, &mut hidden, &hashes, source, self.limit)?;
             }
+            // The PLE writes the widened rows before the block's first hyper mix (doc 09 P1).
+            ple::ple_forward(
+                config,
+                layer,
+                &mut hidden,
+                &history,
+                start_pos,
+                &mut state.ple[layer],
+                source,
+                self.limit,
+            )?;
             if let Some(tap) = tap_layers.iter().position(|&target| target == layer) {
                 let mut averaged = vec![0.0f32; dim];
                 for position in 0..seqlen {
@@ -2327,6 +2342,12 @@ impl InferenceEngine {
         progress: &mut dyn FnMut(usize, u64),
     ) -> Result<HybridTokenOutput, EngineError> {
         let config = &self.config;
+        if config.ple.is_some() {
+            return Err(EngineError::Shape {
+                what: "hybrid chain".to_owned(),
+                detail: "the stack carries a PLE, which only the whole-model walk runs".to_owned(),
+            });
+        }
         let dim = config.dim;
         let hc = config.hc_mult;
         let width = config.hc_width();
@@ -2797,6 +2818,12 @@ impl InferenceEngine {
         progress: &mut dyn FnMut(usize, u64),
     ) -> Result<HybridChunkOutput, EngineError> {
         let config = &self.config;
+        if config.ple.is_some() {
+            return Err(EngineError::Shape {
+                what: "chunked hybrid chain".to_owned(),
+                detail: "the stack carries a PLE, which only the whole-model walk runs".to_owned(),
+            });
+        }
         let dim = config.dim;
         let hc = config.hc_mult;
         let width = config.hc_width();

@@ -128,6 +128,58 @@ pub const GQA_TENSORS: GqaTensors = GqaTensors {
     index_k_norm: "attn.indexer.k_norm.weight",
 };
 
+/// A PLE layer's tensors, named below its `layers.N.` prefix: the branch's projections, norms and
+/// convolution (BF16), the stored hash constants (I64), and the FP8 table with its per-tensor
+/// scale, `shard_{s}` filling `{s}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PleTensors {
+    /// The keys' projection, `[streams * dim, embed]`.
+    pub key_proj: &'static str,
+    /// The shared value's projection, `[dim, embed]`.
+    pub value_proj: &'static str,
+    /// The keys' zero-centred gains, `[streams * dim]`.
+    pub norm_key: &'static str,
+    /// The rows' zero-centred gains, `[streams * dim]`.
+    pub norm_query: &'static str,
+    /// The convolution input's zero-centred gains, `[streams * dim]`.
+    pub norm_conv: &'static str,
+    /// The depthwise convolution, `[streams * dim, 1, taps]`.
+    pub conv: &'static str,
+    /// The stored multipliers, one a shift.
+    pub multipliers: &'static str,
+    /// The stored bucket offsets, one a head.
+    pub head_offsets: &'static str,
+    /// The stored bucket counts, one a head.
+    pub head_sizes: &'static str,
+    /// The table's per-tensor scale.
+    pub table_scale: &'static str,
+    /// One table shard; `{s}` is the shard.
+    pub table_shard: &'static str,
+}
+
+/// The PLE tensors, as the Qwen3.8 layouts' slots name them.
+pub const PLE_TENSORS: PleTensors = PleTensors {
+    key_proj: "ple.key_proj.weight",
+    value_proj: "ple.value_proj.weight",
+    norm_key: "ple.norm_key.weight",
+    norm_query: "ple.norm_query.weight",
+    norm_conv: "ple.norm_conv.weight",
+    conv: "ple.conv1d.weight",
+    multipliers: "ple.multipliers",
+    head_offsets: "ple.head_offsets",
+    head_sizes: "ple.head_sizes",
+    table_scale: "ple.table.scale",
+    table_shard: "ple.table.shard_{s}.weight",
+};
+
+impl PleTensors {
+    /// The name of table shard `shard`.
+    #[must_use]
+    pub fn shard(&self, shard: usize) -> String {
+        self.table_shard.replace("{s}", &shard.to_string())
+    }
+}
+
 /// A Gated DeltaNet block's tensors, named below its `layers.N.` prefix: five projections in the
 /// dense class, then the conv, the two decay vectors and the gated norm, stored BF16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,6 +465,7 @@ impl TensorPlan {
             plan.push_compressor(&format!("layers.{layer}"), config, layer);
             plan.push_indexer(&format!("layers.{layer}"), config, layer);
             plan.push_engram(&format!("layers.{layer}"), config, layer);
+            plan.push_ple(&format!("layers.{layer}"), config, layer);
         }
         for stage in 0..config.n_mtp_layers {
             plan.push_block(&format!("mtp.{stage}"), config, true, stage);
@@ -894,6 +947,60 @@ impl TensorPlan {
             DType::BF16,
             vec![config.hc_mult, config.dim],
         );
+    }
+
+    fn push_ple(&mut self, prefix: &str, config: &ModelConfig, layer: usize) {
+        let Some(ple) = config
+            .ple
+            .as_ref()
+            .filter(|ple| ple.layers.contains(&layer))
+        else {
+            return;
+        };
+        let names = PLE_TENSORS;
+        let width = config.hc_mult * config.dim;
+        self.plain(
+            &format!("{prefix}.{}", names.key_proj),
+            DType::BF16,
+            vec![width, ple.embed_dim],
+        );
+        self.plain(
+            &format!("{prefix}.{}", names.value_proj),
+            DType::BF16,
+            vec![config.dim, ple.embed_dim],
+        );
+        for norm in [names.norm_key, names.norm_query, names.norm_conv] {
+            self.plain(&format!("{prefix}.{norm}"), DType::BF16, vec![width]);
+        }
+        self.plain(
+            &format!("{prefix}.{}", names.conv),
+            DType::BF16,
+            vec![width, 1, ple.conv_kernel],
+        );
+        self.plain(
+            &format!("{prefix}.{}", names.multipliers),
+            DType::I64,
+            vec![ple.ngram_size],
+        );
+        for constants in [names.head_offsets, names.head_sizes] {
+            self.plain(
+                &format!("{prefix}.{constants}"),
+                DType::I64,
+                vec![ple.heads()],
+            );
+        }
+        self.plain(
+            &format!("{prefix}.{}", names.table_scale),
+            DType::BF16,
+            vec![1],
+        );
+        for shard in 0..ple.shards {
+            self.plain(
+                &format!("{prefix}.{}", names.shard(shard)),
+                DType::F8E4M3,
+                vec![ple.shard_rows(), ple.head_dim()],
+            );
+        }
     }
 
     fn push_mtp_extras(&mut self, prefix: &str, config: &ModelConfig, stage: usize) {

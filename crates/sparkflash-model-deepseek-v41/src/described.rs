@@ -393,6 +393,7 @@ pub fn from_facts(
             }),
             None => None,
         },
+        ple: ple_stack(architecture)?,
         absorbed_latent,
         index_key_norm_eps: opt_float(facts, "language.sparse_indexer.key_norm_eps").unwrap_or(0.0),
         wiring: (!wiring.is_release()).then_some(wiring),
@@ -736,6 +737,70 @@ fn stated_wiring(
         gdn_sigmoid_gate,
         index_mean_pool,
     })
+}
+
+/// The per-layer n-gram embedding from the layers that carry a `Side::Ple`: every one must state
+/// the same geometry (one hash and one table layout a stack), the segment id is the first stated
+/// end-of-sequence id, and a geometry the hash cannot run (no lookback, no heads, an embedding
+/// the heads do not split) is refused by name.
+fn ple_stack(architecture: &Architecture) -> Result<Option<crate::config::PleStack>, ConfigError> {
+    use sparkflash_model::architecture::Side;
+    let mut layers = Vec::new();
+    let mut geometry = None;
+    for layer in &architecture.layers {
+        for side in &layer.sides {
+            let Side::Ple(ple) = side else { continue };
+            match geometry {
+                None => geometry = Some(ple.clone()),
+                Some(ref first) if first == ple => {}
+                Some(_) => {
+                    return Err(format!(
+                        "layer {} states a PLE geometry unlike the first PLE layer's; the base runs one hash and one table layout a stack",
+                        layer.index
+                    ));
+                }
+            }
+            layers.push(layer.index);
+        }
+    }
+    let Some(ple) = geometry else {
+        return Ok(None);
+    };
+    let heads = ple.ngram_size.saturating_sub(1) * ple.heads_per_ngram;
+    if ple.ngram_size < 2
+        || heads == 0
+        || ple.embed_dim == 0
+        || !ple.embed_dim.is_multiple_of(heads)
+    {
+        return Err(format!(
+            "the PLE geometry (ngram_size {}, heads_per_ngram {}, ple_embed_dim {}) is not one the hash runs: it needs a lookback of at least one id, at least one head, and an embedding the {heads} heads split evenly",
+            ple.ngram_size, ple.heads_per_ngram, ple.embed_dim
+        ));
+    }
+    if ple.conv_kernel == 0 || ple.split_parts == 0 || ple.vocab_base == 0 {
+        return Err(format!(
+            "the PLE geometry states no convolution (ple_conv_kernel_size {}), no table shards (split_ngram_parts {}) or no bucket base (ngram_vocab_size_base {})",
+            ple.conv_kernel, ple.split_parts, ple.vocab_base
+        ));
+    }
+    let Some(&eos) = architecture.tokens.eos_token_ids.first() else {
+        return Err(
+            "the stack carries a PLE but states no end-of-sequence id, which the hash's segment rule needs"
+                .to_owned(),
+        );
+    };
+    Ok(Some(crate::config::PleStack {
+        layers,
+        embed_dim: ple.embed_dim,
+        conv_kernel: ple.conv_kernel,
+        ngram_size: ple.ngram_size,
+        heads_per_ngram: ple.heads_per_ngram,
+        vocab_base: ple.vocab_base,
+        vocab_multiple: ple.vocab_multiple,
+        shards: ple.split_parts,
+        seed: ple.seed,
+        eos,
+    }))
 }
 
 /// A described checkpoint's values from its `config.json` text alone: the architecture, its

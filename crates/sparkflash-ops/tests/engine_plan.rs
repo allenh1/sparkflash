@@ -1456,6 +1456,84 @@ fn the_qwen_nvfp4_scale_planes_take_the_base_names() {
     }
 }
 
+/// Qwen3.8's per-layer n-gram embedding (doc 09 P1): the base plans each PLE tensor under the
+/// slot the layouts give it, in the stored dtype and shape, and the value table carries the one
+/// PLE layer with the release's geometry. Qwen3.6 has none.
+#[test]
+fn the_qwen_ple_tensors_are_planned_under_their_slots() {
+    use sparkflash_model::layout::LayoutDtype;
+    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_model_deepseek_v41::dtype::DType;
+    use sparkflash_model_deepseek_v41::tensor::TensorPlan;
+    for (name, text) in [("Qwen NVFP4", QWEN_NVFP4), ("Qwen FP8", QWEN_FP8)] {
+        let config = described::from_config(text).expect(name);
+        let ple = config.ple.clone().expect("the PLE stack");
+        assert_eq!(
+            ple.layers,
+            vec![1],
+            "{name}: ple_layer_ids [2], one-indexed"
+        );
+        assert_eq!(
+            (ple.ngram_size, ple.heads(), ple.embed_dim % ple.heads()),
+            (3, 16, 0),
+            "{name}: bigram and trigram heads"
+        );
+        assert_eq!(ple.shards, 128, "{name}: the table's shards");
+        // The MTP stage is a grouped-query block the base plans at D; the language stack is
+        // what P reads.
+        let language = sparkflash_model_deepseek_v41::config::ModelConfig {
+            n_mtp_layers: 0,
+            ..config.clone()
+        };
+        let plan = TensorPlan::language_model(&language);
+        let architecture = Architecture::from_json(text).expect(name);
+        let layout = sparkflash_model::layout::matching(&architecture)
+            .expect("layouts")
+            .expect("the Qwen layout");
+        let tensors: Vec<_> = layout
+            .tensors(&architecture)
+            .expect("tensors")
+            .into_iter()
+            .filter(|tensor| tensor.part == sparkflash_model::Part::Ple)
+            .collect();
+        assert_eq!(tensors.len(), 10 + ple.shards, "{name}: the PLE tensors");
+        for tensor in &tensors {
+            let slot = tensor.slot.as_deref().unwrap_or_else(|| {
+                panic!("{name}: {} names no slot", tensor.name);
+            });
+            let spec = plan
+                .get(slot)
+                .unwrap_or_else(|| panic!("{name}: the base plans no {slot}"));
+            assert_eq!(spec.shape, tensor.shape, "{name}: {slot}");
+            let dtype = match tensor.dtype {
+                LayoutDtype::Bf16 => DType::BF16,
+                LayoutDtype::I64 => DType::I64,
+                LayoutDtype::F8E4M3 => DType::F8E4M3,
+                other => panic!("{name}: {slot} is stored {other:?}"),
+            };
+            assert_eq!(spec.dtype, dtype, "{name}: {slot}");
+        }
+        let planned = plan.names().filter(|name| name.contains(".ple.")).count();
+        assert_eq!(
+            planned,
+            tensors.len(),
+            "{name}: nothing planned beyond the layout"
+        );
+    }
+    assert!(
+        described::from_config(QWEN36_FP8)
+            .expect("Qwen3.6")
+            .ple
+            .is_none()
+    );
+    assert!(
+        described::from_config(DEEPSEEK)
+            .expect("DeepSeek")
+            .ple
+            .is_none()
+    );
+}
+
 /// The host reference and the device forward fill one value table from one description: the
 /// host from the config text (sparkflash_model_deepseek_v41::described::from_config), the device
 /// from its plan's facts and resolved dense format. Both routes agree, and for the released
@@ -1695,11 +1773,18 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
         if pooled {
             assert_eq!((wiring.index_pool, wiring.index_tail), (4, true), "{name}");
             assert_eq!(config.index_source_layers, config.gqa_layers, "{name}");
-            assert_eq!(config.index_topk / wiring.index_pool, 512, "{name}: the block budget");
+            assert_eq!(
+                config.index_topk / wiring.index_pool,
+                512,
+                "{name}: the block budget"
+            );
         }
     }
     let glm = described::from_config(GLM).expect("GLM opens");
-    assert!(!glm.stated().index_mean_pool, "GLM's pool is the compressed one");
+    assert!(
+        !glm.stated().index_mean_pool,
+        "GLM's pool is the compressed one"
+    );
     assert!(
         !glm.stated().unbiased_router,
         "GLM routes with its noaux bias"

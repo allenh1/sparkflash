@@ -271,6 +271,64 @@ pub struct GdnGeometry {
     pub conv: usize,
 }
 
+/// The per-layer n-gram embedding (PLE) a stack's listed layers add to the widened residual
+/// before their token mixer (Qwen3.8's `ple_layer_ids`); the arithmetic is
+/// [sparkflash_weights::ple].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PleStack {
+    /// The backbone blocks that carry the branch, ascending (zero-indexed).
+    pub layers: Vec<usize>,
+    /// The looked-up embedding's width: every head's row, concatenated.
+    pub embed_dim: usize,
+    /// The depthwise convolution's taps.
+    pub conv_kernel: usize,
+    /// The longest n-gram the hash reads (also the convolution's dilation).
+    pub ngram_size: usize,
+    /// Hashed heads per n-gram order.
+    pub heads_per_ngram: usize,
+    /// The lower bound of every head's bucket count.
+    pub vocab_base: u64,
+    /// The table's padded row count is a multiple of this.
+    pub vocab_multiple: u64,
+    /// The checkpoint shards the table is stored in.
+    pub shards: usize,
+    /// The hash multipliers' seed.
+    pub seed: u64,
+    /// The id that ends a segment and stands in for a shift outside it.
+    pub eos: u32,
+}
+
+impl PleStack {
+    /// The hashed heads: one set per n-gram order above the unigram.
+    #[must_use]
+    pub const fn heads(&self) -> usize {
+        self.ngram_size.saturating_sub(1) * self.heads_per_ngram
+    }
+
+    /// One head's row width.
+    #[must_use]
+    pub const fn head_dim(&self) -> usize {
+        self.embed_dim / if self.heads() == 0 { 1 } else { self.heads() }
+    }
+
+    /// The table's bucket layout.
+    #[must_use]
+    pub fn layout(&self) -> sparkflash_weights::ple::PleLayout {
+        sparkflash_weights::ple::PleLayout::new(
+            self.heads(),
+            self.vocab_base,
+            self.vocab_multiple,
+            self.shards,
+        )
+    }
+
+    /// The rows each shard of the table stores.
+    #[must_use]
+    pub fn shard_rows(&self) -> usize {
+        (self.layout().padded_rows / self.shards.max(1) as u64) as usize
+    }
+}
+
 /// A Kimi Delta Attention layer's geometry in a DeepSeek-shaped stack
 /// (`text_config.linear_attn_config`, the GLM-5.3-Flash spelling).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -435,6 +493,9 @@ pub struct ModelConfig {
     /// The Kimi Delta Attention layers' geometry; `None` without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kda: Option<KdaGeometry>,
+    /// The per-layer n-gram embedding; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple: Option<PleStack>,
     /// The absorbed MLA's latent, when the layout states that form; `None` for the released
     /// single-latent form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -701,6 +762,7 @@ impl ModelConfig {
             gdn: None,
             kda_layers: Vec::new(),
             kda: None,
+            ple: None,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,
@@ -1741,6 +1803,7 @@ mod released {
             gdn,
             kda_layers,
             kda,
+            ple: None,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,
