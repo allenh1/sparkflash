@@ -1681,10 +1681,21 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
             name != "Qwen BF16",
             "{name}: the stated shared-expert gate"
         );
+        // Qwen3.8's Gated DeltaNet gates its output norm by a sigmoid (`output_gate_type`);
+        // Qwen3.6's takes the SiLU of the Qwen3-Next form.
+        assert_eq!(
+            wiring.gdn_sigmoid_gate,
+            streams > 0,
+            "{name}: the Gated DeltaNet's output gate"
+        );
     }
     let glm = described::from_config(GLM).expect("GLM opens");
-    assert!(!glm.stated().unbiased_router, "GLM routes with its noaux bias");
+    assert!(
+        !glm.stated().unbiased_router,
+        "GLM routes with its noaux bias"
+    );
     assert!(!glm.stated().shared_gate, "GLM's shared expert is ungated");
+    assert!(!glm.stated().gdn_sigmoid_gate, "GLM has no Gated DeltaNet");
     assert!(!glm.stated().low_rank, "GLM's residual is the manifold one");
     assert!(!glm.stated().zero_centred, "GLM's gains are plain");
 }

@@ -350,6 +350,10 @@ pub struct StatedWiring {
     /// which is the plain top-k of the scores.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unbiased_router: bool,
+    /// The Gated DeltaNet's output norm gates by a sigmoid (`text_config.output_gate_type =
+    /// sigmoid`, the architecture's), not the SiLU the Qwen3-Next form takes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gdn_sigmoid_gate: bool,
 }
 
 fn is_false(value: &bool) -> bool {

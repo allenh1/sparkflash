@@ -629,6 +629,32 @@ fn stated_wiring(
                 .to_owned(),
         );
     }
+    // The Gated DeltaNet's output gate is the architecture's: SiLU (the release form) or a
+    // sigmoid; a stack whose recurrent blocks disagree, or that names another, is refused.
+    use sparkflash_model::architecture::{Activation, AttentionKind};
+    let gates: Vec<Activation> = architecture
+        .layers
+        .iter()
+        .filter_map(|layer| match &layer.attention.kind {
+            AttentionKind::Gdn(gdn) => Some(gdn.output_gate),
+            _ => None,
+        })
+        .collect();
+    if gates.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err(
+            "the architecture's Gated DeltaNet blocks gate their outputs differently; the base gates a stack one way"
+                .to_owned(),
+        );
+    }
+    let gdn_sigmoid_gate = match gates.first() {
+        None | Some(Activation::Silu) => false,
+        Some(Activation::Sigmoid) => true,
+        Some(other) => {
+            return Err(format!(
+                "the architecture's Gated DeltaNet output gate is {other:?}; the base gates by silu or sigmoid"
+            ));
+        }
+    };
     Ok(crate::config::StatedWiring {
         own_mix: own_mix || low_rank,
         mean_fold,
@@ -640,6 +666,7 @@ fn stated_wiring(
         zero_centred,
         shared_gate,
         unbiased_router,
+        gdn_sigmoid_gate,
     })
 }
 
