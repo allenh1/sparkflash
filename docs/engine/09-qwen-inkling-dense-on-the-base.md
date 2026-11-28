@@ -141,6 +141,12 @@ quantizer and the layout's stated facts.
 * **R4.** `one_stack.rs` counts the abbreviation prefixes; `MODEL_NAMED_KERNELS` qwen goes to 0.
 * Done when every model's bit record is unchanged (a rename moves no bits) and the cubins are
   byte- or SASS-identical, proved as GLM's `17befaae`.
+* **Status (2026-11-28).** R1-R4 are one commit (`b5b4d11f`): the images, sources, symbols, macros,
+  types, build paths and the folded NVFP4 convention take role names, and `one_stack`'s
+  `MODEL_NAMED_KERNELS` for Qwen is 0. Its proof (cubins SASS-identical, every model's bit record
+  unchanged) runs on the lead after milestone 4's end battery. One assertion the rename left behind
+  (`qwen4_moe` in `a_shared_checkpoint_is_not_replaced_by_a_loadable_cross_image`, which runs only
+  where the image is not embedded) is fixed in `743630df`.
 
 ### W. Weights
 
@@ -150,6 +156,19 @@ quantizer and the layout's stated facts.
 * **W2.** The resident wide leaves cover the Qwen16 form.
 * Done when the three releases load from base-converted files at worlds 1/2/4 (3.6 at 1), load
   time not regressed.
+* **Status (2026-11-28).** The base's value table opens all three releases (`743630df`). A fact
+  that only an unplanned part reads is now read where its part is planned, as the rotary base and
+  the indexer's widths already were: the query's low rank (MLA), the stream count (a hyper
+  residual), the Sinkhorn schedule (a manifold one), and YaRN's bounds (a YaRN-scaled rotation;
+  a plain one carries zero, which the base reads as no correction). A stated null `swiglu_limit`
+  is the reference's unclamped zero. DeepSeek and GLM state every one of these facts, so their
+  values are read as before. The language tensors take the base's slots (`e0235136`): the
+  low-rank hyper as `hc_{attn,ffn}_{norm,down,up,inject}` and `hc_head_{norm,down,up}`, the GDN
+  and GQA blocks on `GDN_TENSORS` and `GQA_TENSORS` (with per-head norms
+  `attn.{q,k}_head_norm`), the QSA indexer as `attn.indexer.{wqk,q_norm,k_norm}`, and the MoE on
+  DeepSeek's names with `ffn.shared_gate`. PLE, MTP and the tower keep their stored names until
+  P, D and the tower's move. Still open in W: the NVFP4 release's scale planes (`weight_scale`,
+  `weight_scale_2`, `input_scale`) have no slot rule yet, the converter, and the load.
 
 ### H. The low-rank hyper-connection
 
@@ -159,6 +178,23 @@ quantizer and the layout's stated facts.
 * **H2.** One stream (Qwen3.6) is the degenerate case of the same kind.
 * Done when the seeded stage-by-stage seam gate holds the part against the crate oracle at worlds
   1/2/4 and the mHC models are unmoved.
+* **Status (2026-11-28).** The part is built (`44b75142`) and is not yet in the stated walk.
+  * `sparkflash_weights::lowrank_hyper` is the host arithmetic (f32, each dot product summed in
+    column order). The crate's host forward now calls it, so the crate is its own oracle.
+  * `sparkflash_ops::roles::LowRankMixer` is the device role: the grouped zero-centred norm, the
+    down (and inject) projections on the base's tiled projection, a new `token_hyper_gates`
+    epilogue (silu of low / streams, and 2 * sigmoid of the injection / streams), the up
+    projection, and the crate's `token_hyper_mix`.
+  * `token_inject` grew a BF16-branch flag, and a null injection now means weight one, so the
+    plain residual (H2, Qwen3.6) is the same kernel rather than a copy.
+  * The crate's fused `token_hyper_down`/`token_hyper_up` stay as speed-table candidates (rule 3).
+  * Reading of the gate (decided overnight): the mixer is replicated on every rank, and the world
+    reaches it only through the base's reduce, which is already gated. The stage gate is
+    therefore a seeded part-level device check against the oracle
+    (`examples/lowrank-hyper-gate.rs`, bars written before the run: mix and injection 1e-4 per-row
+    relative L2, streams 1e-5), at rows 1, 3, 8, 9, 40 and 128 and the plain case. The
+    whole-model Qwen seam gate at worlds 1/2/4 comes once G, Q and M put a Qwen block on the
+    stated walk.
 
 ### G. GDN split by heads
 
@@ -182,6 +218,28 @@ quantizer and the layout's stated facts.
   bodies.
 * Done when sparse and full attention match the crate per stage and GLM's DSA seam gate is
   bit-unchanged.
+* **Status (2026-11-28, Q1).** The base's grouped body runs Qwen's attention on the host and on
+  the device rows path. It is not yet in the stated walk, which is Q2.
+  * Where a hybrid's geometry lives (decided overnight): a stack that mixes attention kinds
+    gives each GQA, GDN and KDA layer its own `gqa_*`/`gdn_*`/`kda_*` facts, as an MLA stack
+    already did. Its stack-wide attention facts stay its first layer's, so a stack of one kind
+    (DeepSeek, GLM, the dense arm) carries the facts it carried.
+  * The q/k norm is a stated fact, `gqa_attention.qk_norm = rms` (producer 855-856/886-887 for
+    3.8, 783-786/805-806 for 3.6). A gated geometry whose layout states none is refused by name,
+    not run without norms. This keeps the BF16 checkpoints, which match no layout yet (N1), from
+    running without their norms. Their zero-centring is read through
+    `Architecture::zero_centered_norms`, as V's reading said.
+  * The gated query is planned at twice the query rows, each head followed by its gate head.
+    A rank's even row split is therefore whole pairs. The head norms are planned BF16 and bound
+    whole.
+  * The multimodal rotary turns a text position as the plain rotary does, since a text token's
+    three positions are equal. An epoch that opens vision on such a stack is refused at its
+    vision open: the base carries no per-axis positions.
+  * `HOST_RUNS` gains the sigmoid gate, the RMS q/k norm and the f32 softmax. The producer's
+    query-typed rotation and probabilities stay refused until N3.
+  * The host is held to the crate's arithmetic, written out in
+    `a_gated_normed_block_is_the_oracle_s_arithmetic` (bar written before the run: 2e-3
+    relative L2 on the BF16 output).
 
 ### P. PLE
 
