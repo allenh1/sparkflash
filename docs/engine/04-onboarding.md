@@ -200,7 +200,8 @@ already written down:
 
 Two statements in the docs are stale and get fixed in phase 0. `03-runtime.md:266` says DeepSeek
 keeps its own `tp4_reduce::DeviceExchange`; that type's only users are the pack paths
-(`serve.rs:4658`, `glm_tp4.rs:394`), and DeepSeek already opens the shared RDMA exchange.
+(`serve.rs:4658`, `glm_tp4.rs:394`; `glm_tp4.rs` was deleted with the GLM crate on 2026-11-26,
+leaving `serve.rs`), and DeepSeek already opens the shared RDMA exchange.
 `design.md:118-119` says eight sequences share a speculative step; the code allows 32
   (`R_MAX = 64`, `2 * many.len() <= R_MAX`, `batch.rs:2214`).
 
@@ -710,22 +711,23 @@ tiles, whose few-row bodies lost on every released arm. Not scheduled.
 
 The phase-3 bullet's FP8 E4M3 and packed BF16 token bodies are written and catalogued:
 
-* `q4p_dense_fp8_rows` (Qwen's bf16 128 x 128 block scales) and `glm_decode_fp8b128_rows`
-  (GLM's f32 ones) instantiate the shared tile's few-row form
-  (`shared_prefill_mma_rows_body` in `kernels/shared_prefill_mma_sm121.cuh`): one CTA of
-  four warps, an m16 x n8 tile each, over one to eight token rows. The chain is
+* `q4p_dense_fp8_rows` (Qwen's bf16 128 x 128 block scales) and `decode_fp8b128_rows`
+  (GLM's f32 ones; `glm_decode_fp8b128_rows` before 2026-11-28) instantiate the shared tile's
+  few-row form (`shared_prefill_mma_rows_body` in `kernels/shared_prefill_mma_sm121.cuh`): one
+  CTA of four warps, an m16 x n8 tile each, over one to eight token rows. The chain is
   `shared_prefill_mma_body`'s: the same E4M3 to bf16 words, the head MMA and then the
   remainder MMA for each 16-column step with K ascending, and the 128-column block's scale
-  folded into the total in ascending block order. The GLM body is in the GLM decode image; the
+  folded into the total in ascending block order. The GLM body is in the decode image; the
   Qwen body is in the prefill image beside `q4p_dense_fp8`.
 * `q4p_dense_packed_rows` stages the packed form's tiled layout (plane A, plane B, the step's
   top, the escape list) chunk by chunk into the same few-row tile, so a packed row is the BF16
   tile's row from three quarters of the bytes.
 
 The catalogue carries them as `ComputeClass::TensorCore` on the token pass's one-to-eight row
-band (`tc_token`), on the `DenseGemm` entries of `Qwen4Prefill` and `GlmDecode`. The first
-`WAIVERS` table's row-GEMV lines are unchanged: they name the arms' present dispatch, and the
-new bodies are token-pass only, not the both-pass body a waiver line could be deleted for.
+band (`tc_token`), on the `DenseGemm` entries of `Qwen4Prefill` and `Decode` (`GlmDecode` before
+2026-11-28). The first `WAIVERS` table's row-GEMV lines are unchanged: they name the arms'
+present dispatch, and the new bodies are token-pass only, not the both-pass body a waiver line
+could be deleted for.
 
 `crates/sparkflash-kernels/tests/token_bodies_device.rs` is the gate: at 1, 2, 4 and 8 rows,
 on a shape the tile covers (256 x 512, and a 96-column partial tile) and one it does not (40

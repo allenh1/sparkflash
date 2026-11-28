@@ -37,7 +37,9 @@
 //     contributors) and NVIDIA Flare (https://github.com/NVIDIA/flare-local-inference, Apache-2.0).
 //     See the root NOTICE file for full provenance details.
 //
-// The arithmetic mirrors the GLM arm's forward.rs, which is the host reference oracle. Each kernel
+// The arithmetic mirrors the base's stated host forward
+// (crates/sparkflash-model-deepseek-v41/src/forward/; the GLM arm's forward.rs until its crate was
+// deleted on 2026-11-26), which is the host reference oracle. Each kernel
 // is named q4e_* and is loaded by name from the cubin, so a missing symbol is a load error rather
 // than a silent wrong launch.
 

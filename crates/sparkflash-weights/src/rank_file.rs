@@ -29,9 +29,10 @@
 //! kilobytes without touching a weight; each payload's own digest, and the digest of those digests
 //! in file order, are there for a full verify.
 //!
-//! The index is the model pack's: the V4.1 arm records resident groups and tiled layouts. The
-//! Qwen and GLM arms write in walk order and share one index, a [SlotIndex]: every upload of the
-//! rank's weight walk is a [Slot], planned by a first pass ([SlotPlan]), streamed by a second
+//! The index is the model pack's: the V4.1 arm records resident groups and tiled layouts, and so
+//! do GLM's ranks since its crate was deleted on 2026-11-26. The Qwen arm writes in walk order
+//! into one shared index, a [SlotIndex] (Inkling's plan-ordered files take it too): every upload of
+//! the rank's weight walk is a [Slot], planned by a first pass ([SlotPlan]), streamed by a second
 //! ([SlotFileWriter]) and found again by the load's own walk ([SlotCursor]). This module owns what
 //! every rank file shares - the preamble, the index hash, the payload digests, the page alignment,
 //! the streaming writer and the payload verify - and the slot index the walk-ordered packs share.

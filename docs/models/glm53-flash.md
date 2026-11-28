@@ -234,8 +234,8 @@ dropping the remainder chain, half the MMAs, still leaves three quarters of the 
 over a 128 x 256 tile (`block_prefill_bf16_wide`, three cp.async stages in 96 KB of shared memory)
 that reads each activation tile once for twice the output columns. Each output's chain is the
 128-column kernel's: head, then remainder, for every 16 K in ascending order into one f32
-accumulator. The bits are therefore the same, and a GPU test (`tests/glm_prefill.rs`) compares
-the two kernels over ragged shapes with both activation splits. On an 8.2k prompt, the KDA qkv
+accumulator. The bits are therefore the same, and a GPU test
+(`crates/sparkflash-ops/tests/block_prefill_device.rs`) compares the two kernels over ragged shapes with both activation splits. On an 8.2k prompt, the KDA qkv
 GEMM went from 5.98 to 4.57 ms a call, o_proj from 2.10 to 1.67, and the BF16 GEMMs together from
 688 to 532 ms. Alternating builds gave 1,514-1,555 against 1,412-1,505 tok/s at 17.9k (6.6k:
 1,371-1,452 against 1,349-1,438). The registered check and the long-suite logprob capture match

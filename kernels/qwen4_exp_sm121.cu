@@ -2463,11 +2463,15 @@ extern "C" __global__ void q4e_combine_held(const float* __restrict__ y,
 }
 
 // ---------------------------------------------------------------------------------------------
-// GLM-5.3-Flash: the kernels its device arm (sparkflash-model-glm5-next) adds to the ones above.
+// The tensor-parallel exchange's fold, which the Qwen, Inkling and shared dense groups load from
+// this image.
 //
-// The host twin is that crate's forward.rs with sparkflash_weights' mhc, linalg and topk. Where a
-// comment says a kernel mirrors the host, it takes the host's operations in the host's order, each
-// rounded on its own (__fmul_rn / __fadd_rn, so nvcc does not fuse them), and the accurate expf.
+// This section once held the GLM-5.3-Flash kernels of a device arm deleted on 2026-11-26. They are
+// kernels/decode_sm121.cu's now, run on DeepSeek-V4.1-Flash's base forward, and their host twin is
+// the base's stated forward (crates/sparkflash-model-deepseek-v41/src/forward/) with
+// sparkflash_weights' mhc, linalg and topk. Where a comment says a kernel mirrors the host, it
+// takes the host's operations in the host's order, each rounded on its own (__fmul_rn /
+// __fadd_rn, so nvcc does not fuse them), and the accurate expf.
 // ---------------------------------------------------------------------------------------------
 
 // The two-shot exchange's sum: this rank's chunk of the TP all-reduce in place, the mHC post's

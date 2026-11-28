@@ -112,7 +112,7 @@ pub enum Converter {
     DeepSeek,
     /// The Qwen pack's walk-ordered rank files, with their NVFP4 scale pairs.
     Qwen,
-    /// The GLM pack's walk-ordered rank files.
+    /// GLM's ranks in the base's converted format (its walk-ordered files went with its crate).
     Glm,
     /// Inkling-2's plan-ordered rank files, verified slot by slot against the checkpoint.
     Inkling,

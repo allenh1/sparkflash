@@ -382,12 +382,14 @@ canonical preset for a released family or `ModelProfile::default()` plus the dec
 overrides for a novel one. `MODELS` remains the canonical preset list, not a closed gate.
 
 `sparkflash convert --model ORG/REPO` dispatches from the same plan: the family's `ARMS`
-entry names the converter its checkpoint goes through (the Qwen and GLM packs' own, Inkling's
-plan-ordered writer, DeepSeek's B12x converter), and a family with no entry goes to the generic
+entry names the converter its checkpoint goes through (the Qwen pack's own, Inkling's
+plan-ordered writer, DeepSeek's B12x converter; GLM's ranks take the base's converted format
+since the GLM crate was deleted on 2026-11-26), and a family with no entry goes to the generic
 dynamic writer.
 
 **Phase-4 status.** `EngineBuilder`, `ArchitectureTensorPlan` and `SlotPack` are merged. The
-released Qwen and GLM arms implement `EngineBuilder` (`PartsDeviceBackend`), and `SlotPack` is
+released Qwen and GLM arms implement `EngineBuilder` (`PartsDeviceBackend`; GLM's went with its
+crate on 2026-11-26), and `SlotPack` is
 plan-order TP1. `ArchitectureTensorPlan` names every family: a released one in its pack's
 spelling, any other in the one shared convention of `sparkflash_ops::naming` (runtime step 15).
 `NamingDialect::probe` reads a checkpoint's choices inside the canonical Hugging Face spelling

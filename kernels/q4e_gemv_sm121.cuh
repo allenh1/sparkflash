@@ -18,9 +18,9 @@
 // over, and the block selection the decode and indexer kernels share: q4e_tiled_gemv and the
 // BF16 / E4M3 / block-scaled formats it takes, q4e_tg_fma8, q4e_tg_fold, q4e_e4m3x2,
 // q4e_tg_fp8_activation, and q4e_score_key with q4e_block_scan and q4e_pick_pools. They were
-// copied into up to three translation units (qwen4_exp, qwen4_attn, glm_decode) and the copies
-// were byte-identical. q4e_sigmoid_ref moved on to q4e_common_sm121.cuh, where the shared SwiGLU
-// epilogue can reach it without depending on this header.
+// copied into up to three translation units (qwen4_exp, qwen4_attn, glm_decode, now decode) and
+// the copies were byte-identical. q4e_sigmoid_ref moved on to q4e_common_sm121.cuh, where the
+// shared SwiGLU epilogue can reach it without depending on this header.
 //
 // The geometry the body is tuned to - eight warps, four rows a warp, eight tokens - is a
 // property of the shapes it reads, so it is stated once here: a retile is one edit instead of
