@@ -376,17 +376,27 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
     Ok(described)
 }
 
-/// The tile each tiled share is stated in, by layout slot, from a checkpoint's description: what
-/// the converter plans a padded expert share or a tile run with, so a loader that builds its own
-/// header entries plans the same shares the conversion wrote. Empty without `config.json` or
-/// when the layout states no tile.
+/// The rank splits and share tiles a checkpoint's description states, by layout slot: what the
+/// converter plans each tensor with, so a loader that builds its own header entries plans the
+/// shares the conversion wrote. Both maps are empty without `config.json`.
 ///
 /// # Errors
 /// The description does not open, or a tiled tensor's split axis is past its shape.
-pub fn described_share_tiles(
-    checkpoint_dir: &Path,
-) -> Result<BTreeMap<String, crate::resident::SplitTile>, String> {
-    Ok(described_header_metadata(checkpoint_dir)?.tiles)
+pub fn described_shares(checkpoint_dir: &Path) -> Result<DescribedShares, String> {
+    let described = described_header_metadata(checkpoint_dir)?;
+    Ok(DescribedShares {
+        splits: described.splits,
+        tiles: described.tiles,
+    })
+}
+
+/// The stated splits and tiles of [described_shares].
+#[derive(Debug, Default)]
+pub struct DescribedShares {
+    /// The stated rank split by slot, each with the runs a column split's rows stack.
+    pub splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
+    /// The tile each tiled share is stated in (a padded expert share or a tile run).
+    pub tiles: BTreeMap<String, crate::resident::SplitTile>,
 }
 
 /// Loads all safetensors headers once from `checkpoint_dir` and returns `(SafeTensorsSource, Vec<HeaderEntry>)`.

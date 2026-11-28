@@ -1483,10 +1483,12 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
             // The source's index, not the file's: it answers to the layout's slots.
             let index = source.index();
             let splits = tensor_splits(&plan);
-            // The shares the converter wrote: a padded expert share and a tile run are their own
-            // geometry, and the even split would plan another share (or refuse five FP8 tiles
-            // over four ranks).
-            let tiles = sparkflash_device::converted::described_share_tiles(path)?;
+            // The shares the converter wrote: a tensor the plan claims no split for takes the
+            // layout's stated one (the converter's), not its name's rule, and a padded expert
+            // share or a tile run is its own geometry. Without them a stage the plan does not
+            // run yet (Qwen's MTP, stated whole) split by name, and the NVFP4 experts planned
+            // the even share the conversion did not write.
+            let described = sparkflash_device::converted::described_shares(path)?;
             let mut entries = Vec::with_capacity(index.weight_map.len());
             for name in index.names() {
                 let header = source
@@ -1498,6 +1500,7 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                 let format = tensor_format(&plan, name, &tensor.dtype);
                 let (split, sections) = splits
                     .get(name)
+                    .or_else(|| described.splits.get(name))
                     .map_or((None, Vec::new()), |(rule, sections)| {
                         (Some(*rule), sections.clone())
                     });
@@ -1506,7 +1509,7 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                         .with_format(format)
                         .with_split(split)
                         .with_sections(sections)
-                        .with_tile(tiles.get(name).copied()),
+                        .with_tile(described.tiles.get(name).copied()),
                 );
             }
             let seen = entries.len();
