@@ -1277,7 +1277,7 @@ impl RowsState {
             cap: r,
             // A stated stack's chunk runs its own bodies over the stated rows: DeepSeek's chunk
             // state (its routed rows, compressor and Engram staging) would be carved unread.
-            bulk: if r > R_MAX && !stated {
+            bulk: if r > R_MAX && stated.is_none() {
                 Some(super::bulk::BulkState::open(
                     device,
                     kernel_dir,

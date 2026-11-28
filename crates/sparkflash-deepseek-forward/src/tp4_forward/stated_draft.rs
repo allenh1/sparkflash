@@ -588,13 +588,21 @@ pub(super) struct MtpDraft {
 
 /// The MTP seed's per-pass rows, f32: each row's embedding, the hidden it follows, the two
 /// normed halves eh_proj reads (`[rows][2 * dim]`) and its output.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct SeedRows {
     cap: usize,
     embed: Deviceptr,
     hidden: Deviceptr,
     eh_in: Deviceptr,
     mtp_x: Deviceptr,
+}
+
+impl Default for SeedRows {
+    /// No rows yet: the first pass grows them.
+    fn default() -> Self {
+        let none = Deviceptr(0);
+        Self { cap: 0, embed: none, hidden: none, eh_in: none, mtp_x: none }
+    }
 }
 
 impl MtpDraft {

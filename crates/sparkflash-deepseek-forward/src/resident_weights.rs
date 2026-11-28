@@ -335,6 +335,14 @@ pub fn rank_attention_geometry(
                     .map_err(|error| format!("rank_attention_geometry: {error}"))?
             }
             Mixer::Mla => Vec::new(),
+            // Relative attention (doc 09 A) has no device body yet: refused by name rather
+            // than planned as DeepSeek's MLA.
+            Mixer::Relative { .. } => {
+                return Err(format!(
+                    "rank_attention_geometry: layer {layer} is a relative-attention block, which \
+                     the device walk does not run yet"
+                ));
+            }
         };
         if !stacked.is_empty() {
             for (tail, shape) in stacked {
