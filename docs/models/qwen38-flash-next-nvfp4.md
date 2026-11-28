@@ -796,7 +796,7 @@ memory at a 16k context: `--concurrency 8` was killed during start-up with the c
 
 A fused member can verify its drafts inside the batch: its token plus the drafts it proposed are
 that member's rows of the same pass, so a verify is not a second read of the weights.
-`SPARKFLASH_QWEN4_FUSE_SPEC=1` turns it on and it is exact - the batch gate runs it, at one, two and
+It is always on (its switch, `SPARKFLASH_QWEN4_FUSE_SPEC`, is gone) and it is exact - the batch gate runs it, at one, two and
 four members, and requires every member's tokens to match a lone member's.
 
 It also took two bugs out of the way, both of which made the drafter look useless rather than
