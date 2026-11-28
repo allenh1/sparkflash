@@ -78,12 +78,68 @@ names the number it got.
 | I1-I3 vision tower | **landed in the tree, and owed one window.** The bodies (eight `opt_vision_*` entries in `glm_vision_sm121`, `Image::GlmVision` with seven catalogue entries, `the_glm_tower_resolves_to_glm_bodies`), the host plan (`glm::smart_resize`, `content_box`, `patchify`, `normalise`, `padded_canvas`, 17 image and 3 video goldens), **the tower's driver** (`sparkflash_kernels::glm_tower`: 347 tensors shape-checked before a byte is uploaded, the patch embed as a GEMM over the padded patch row, 24 blocks of q/k norm, axial rotary, bidirectional attention and the clamped SwiGLU, the 2 x 2 merge and the merger, with `Probes` for each stage and a 4,096-wide span-row copy in its own cubin), **the front end** (`sparkflash_api::glm_vision`: the processor's token-budget plan, its content box and its zero-padded top-left canvas, and the packed span `<|begin_of_image|>` rows `<|end_of_image|>`) and **the splice** (a span whose stride is its token width keeps its delimiters' own embeddings and has only its interior sentinelled, spliced and routed; the slot is the tower's own maximum; a tower with no `bias_vl` routes its span rows with the ordinary router). The device forward builds the prompt codec the checkpoint names, so a GLM checkpoint is no longer rendered with DeepSeek's template. **Measured, and short of the bar** (2026-11-27, runs `20261127T185918Z`, `20261127T201256Z` and `20261127T210148Z`): the device's rows against the producer's own `gold/` are now cos 0.99734 / rel L2 0.0731 (rgb8) and cos 0.99713 / rel L2 0.0764 (q90_444) — the cosine leg passes, the relative-L2 leg does not, so the bar is not met and no number here is claimed for it. The patch stage agrees to 7e-5; two bf16 module boundaries were then found by emulating the device in the producer and fixed (the pre-weight rounding of `Glm5NextRMSNorm` at norm1, norm2, q/k norm and `post_layernorm`, and the merger's LayerNorm-to-GELU boundary), which took block 0 from 3.5e-3 to 2.1e-3 and q90_444's rows from 0.1272 to 0.0764; a third, rounding attention scores to bf16, was tried and made it worse, so it is reverted (`1958ab9d`). A per-block probe (`7b9343f2`, `ae608c24`) places the rest: about 1.2x a block to block 12, then 20x over blocks 13-15, then saturation. The tower's own conditioning is the ceiling: a one-ULP bf16 perturbation at its input reaches the same late-block numbers (0.3232 and 0.4358, against the device's 0.3211 and 0.4358) and saturates independently of the perturbation's size, and even the smallest perturbation tried leaves the rows at 0.0600 / 0.1025 — above 0.05 — so the bar is not attainable by an independent implementation of this arithmetic and the ruling is the owner's (section 4's I note) | `7bd1b2f8`, `ee6856de`, `cf25698d`, `d9e86054`, `8baf399a`, `65195b88`, `bf4d14d7`, section 4 |
 | W1 converted ranks | landed: the converter writes GLM's ranks in the base's format from the stated splits, at TP 1, 2 and 4, weights verified (section 3) | `c38c217c` |
 | W2 synthetic writer | landed for the `glm` and `glm-wiring` variants | `45ec0a05`, `b716c1a3` |
-| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4's coverage half landed** (`a394e423`): the base's step opens and finishes the recorder, and each routed layer hands it the router's ids, in the fused and the routed-format path alike. Its monitor half has no per-slot row on a fused body, so version 4's monitor pair is a decision, not a port; **a four-rank window did capture the coverage dump and it passes the declared bar** (99.05%, 55 inputs, run `c4-20261127T081817Z`, section 4's I note). Open: S3 (kernel renames), S4's monitor half and version 4's registration, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, `a394e423`, `86c65ccb` |
+| S1-S5 serving, codec, kernels, numerics v4, deletion | in part: **S1 landed** (GLM is `Route::Base`; `GlmArm`, its `Release`, its `TYPED_PACKS` row, `apply_speculation` and the two CLI rank openers deleted; `--model` resolves to the base's path with a checkpoint and is refused without one; **every `SPARKFLASH_GLM_*` name is refused in favour of its shared name**, four of which were added to `ENV_OVERRIDES`); **S2 landed**; **S5's core landed: the crate is deleted** — workspace member, dependency, `glm_tp4.rs`, walk-format inspection, host-twin tests and two exemption rows gone, the CLI line gate 35,940 → 34,720. **S4's coverage half landed** (`a394e423`): the base's step opens and finishes the recorder, and each routed layer hands it the router's ids, in the fused and the routed-format path alike. Its monitor half has no per-slot row on a fused body, so version 4's monitor pair is a decision, not a port; **a four-rank window did capture the coverage dump and it passes the declared bar** (99.05%, 55 inputs, run `c4-20261127T081817Z`, section 4's I note). **S3 landed** (`17befaae`, 2026-11-28: 37 cubins renamed, the 186-cubin set proved equal apart from names). Open: S4's monitor half and version 4's registration, the historical-document sweep | `58898436`, `dcc4f57d`, `74a65a22`, `8124b62c`, `a394e423`, `86c65ccb` |
 | Proof: synthetic, worlds 1, 2, 4 | `glm-wiring` PASS at all three worlds (largest seam median 1.63e-2, 2.77e-2, 2.65e-2 against the 7e-2 bar); `glm` reported | section 3 |
 | Proof: producer capture | PASS on decisive BF16 `glm-tiny` (both expanded and absorbed meet the unchanged 1e-2 / 20-of-20 / 0.02 bar); the GPU run over the release's dynamic FP8 scheme is measured (A.3, section 3): every same-input sublayer is `pos0 = median = 0.000e+00` and at most `8.31e-4`, top-1 is 20 of 20 in both forms, and the `1e-2` per-position row is missed at `2.39e-2` inside the producer's own `2.07e-2`-`2.41e-2` kernel spread, so the miss is the fixture's | `68074500`, `0f526464`, `edccea24`, `89b08da4`, `66f3fa84`, `e87c28fb`, `309061a9`, section 3 |
 | Proof: conformance on the `glm` variant | PASS, 8 of 8, and the bit record is written and then replayed: `bits_equal_the_record` records 12, 1 and 1 lines at TP 1, 2 and 4 and a second pass replays each of them equal, on the second-shape GLM checkpoint with its own staged `_s2w1` cubins (section 3) | section 3 |
 | Proof: released DeepSeek unchanged | PASS: pre-milestone-4 `2f99fbe7` against HEAD, manifests, launch traces and tick identical on all four ranks | section 3 |
-| Proof: real checkpoint, tower, served gate | **PASS: the released GLM-5.3-Flash serves from the base at four ranks** — plan 45 layers / 202 part instances, converted arena 75,761 tensors (76.595 GiB), warm-up 9,268 ms, `readyz` 200 forty-five seconds after launch, no refusal anywhere; the tower is not bound and every image is refused by name, which is I1's remaining work. Speed on the four ranks: decode 16.50 / 18.61 / 18.58 tok/s end to end (17.69 / 18.91 / 18.88 inside the serve), cold prefill 104.63 tok/s over 4,406 tokens (42.1 s), prefill cache-hit 4,986 / 7,906 tok/s. The card still answers under the DeepSeek id while serving GLM's checkpoint — a real defect the 404 exposed, recorded in section 3 | `9f0b8031`, section 3 |
+| Proof: real checkpoint, tower, served gate | **PASS: the released GLM-5.3-Flash serves from the base at four ranks** — plan 45 layers / 202 part instances, converted arena 75,761 tensors (76.595 GiB), warm-up 9,268 ms, `readyz` 200 forty-five seconds after launch, no refusal anywhere; the tower is not bound and every image is refused by name, which is I1's remaining work. Speed on the four ranks: decode 16.50 / 18.61 / 18.58 tok/s end to end (17.69 / 18.91 / 18.88 inside the serve), cold prefill 104.63 tok/s over 4,406 tokens (42.1 s), prefill cache-hit 4,986 / 7,906 tok/s. The card still answers under the DeepSeek id while serving GLM's checkpoint — a real defect the 404 exposed, recorded in section 3. **That PASS read no answer's content; read, the drafted decode was garbage, and four faults are now fixed (the note below): served at `9513567f` on 2026-11-28, greedy and sampled turns are coherent and stop on their own end, and the image chat answers** | `9f0b8031`, `2485f56b`, `bd191cda`, `01c108a9`, `9513567f`, section 3 |
+
+**What the earlier served PASS did not check (2026-11-28).** The row above was the bind, the
+warm-up and the speed; no answer's content was read. Read, the served GLM's decode was garbage
+from its first drafted step, and no turn ended on its own. Four faults, each fixed on its own commit:
+
+* `2485f56b`: a description read re-published its geometry, and publishing cleared the stated
+  draft block, so the first chunk after open zeroed GLM's block and the warm-up refused its
+  first one-draft block on every rank.
+* `bd191cda`: an adaptive depth queues no verify rows in the draft block, and the step begins
+  them afterwards from `DraftState::ids` — which only a DSpark chain wrote. The stated drafter's
+  verify therefore ran its rows on the previous step's ids (`verify [84218, 0]`, then
+  `[0, 90]`, `[90, 518]`, …), rejected every draft, and emitted the stale row's argmax. Exact
+  and resumed prefill were correct, and plain decode was correct; only the stated verify was
+  wrong. The block now writes `[anchor, drafts]` to the ids buffer every time.
+* `01c108a9`: `speculation.enabled = false` meant both "do not draft" and "do not enter the
+  served epoch", so a serve with drafting off ran the teacher-forced loop and gathered the whole
+  1M window before its first token. A serve now always takes the served epoch; drafting off runs
+  plain steps there, and a depth asked for with drafting off is refused by name.
+
+* `9513567f`: the device path stopped on its end-of-sequence id alone, and GLM names three
+  ends (`<|endoftext|>`, `<|user|>`, `<|observation|>`) and ends an answer on `<|user|>`. A turn
+  ran past "Paris" into one it wrote for the user. The stop set is now `Tokens::turn_ends`: the
+  end-of-sequence id first, then the checkpoint's `eos_token_id` list. The released DeepSeek
+  names one id, so it stops exactly as it did.
+
+Served at `9513567f` (run `m4verify-20261128T004031Z`, four ranks, `readyz` 40 s after launch):
+"What is the capital of France? Answer in one word." answers `Paris` and stops (40 tokens, 38 of
+them reasoning; 19 drafts accepted, 1 rejected); "Name three primary colors" answers `Red,
+yellow, blue` and stops; a 400-token budget on "why the sky is blue" ends mid-answer after 379
+reasoning tokens; a sampled haiku (temperature 0.7, top-p 0.95) reasons coherently and spends its
+300 tokens there; and the image chat answers "The image shows a red circle." and stops (53
+accepted, 3 rejected). With drafting off (`SPARKFLASH_DRAFT=off`, run
+`m4verify-20261128T003601Z`) the serve is ready in 63 s and its greedy reasoning is the drafted
+run's word for word, so drafted output equals plain output on the served model.
+
+Still to settle before the gate is called: the serve's numerics line and its ledger name
+DeepSeek (`deepseek-ai/DeepSeek-V4.1-Flash ... registered_version=1`, "ledger DeepSeek", and
+"Gated DeltaNet block 22" for a KDA stack), which is S4's identity work; and the FP8 activation
+scale below.
+
+**Open: the device's FP8 activation scale is not the host's (found 2026-11-28).** `309061a9`
+moved the host twin to the producer's `amax * (1/448)`; GLM's decode GEMV
+(`kernels/decode_sm121.cu`) and the block tile's `block_q8_codes`
+(`kernels/shared_prefill_mma_sm121.cuh`) still divide, `largest / 448.0f`. The two differ in the
+last bit of the scale for some blocks, and `sparse_decode_device.rs`'s
+`the_fp8_gemv_quantises_its_activations_as_glms_host_forward_does` has been red since
+(3,194 of 8,192 values). Matching the producer changes GLM's served bits, and the block tile is
+shared, so it is the owner's call.
+
+Test state at `01c108a9` (the S3 proof, `s3proof2-20261128T001450Z`): the cubin comparison, the
+CLI build, `ops --lib` (118), `token_bodies_device`, and the Qwen and Inkling builds pass. Red, none
+of it S3's: `one_stack`'s 34k CLI line gate (pre-existing), three `kernel_instances` tests that
+count DeepSeek's released rows and now see GLM's (11 vision entries, a 4,096-wide
+`opt_mhc_seam`, a second catalogued head cubin; the same rows at `25b5e23c`), the FP8 scale test
+above, and an order-dependent pair in `sparkflash-deepseek-forward --lib` (a different two of 408
+each parallel run; each passes alone and the module passes single-threaded).
 
 Closed fault (`78d009c5`): a forward refused at world above 1 used to be written only to the
 rank's evidence file (`tp4-token-r<rank>.json`), because the refusal was reported after the TCP
@@ -712,8 +768,8 @@ capture has not yet been run with it, so A.3 remains owed.
       `~/.venvs/glm-producer-gpu2`. The init-time `normal_kernel_cuda` fault is gone, so the next
       run is the one that measures.
     * **A note for the launcher's environment.** The brief's rank order (rank 1 on
-      `sg1-jackson`, rank 3 on `sg1-carter`) does not match the live group (rank 1 on
-      `sg1-carter`, rank 3 on `sg1-jackson`). A stop that trusts the brief's order leaves ranks 1
+      `node1`, rank 3 on `node3`) does not match the live group (rank 1 on
+      `node3`, rank 3 on `node1`). A stop that trusts the brief's order leaves ranks 1
       and 3 serving; the launcher's own recorded command is the authority.
 
 
@@ -827,7 +883,7 @@ capture has not yet been run with it, so A.3 remains owed.
   ```
   sparkflash serve: plan glm5_next on sm121 TP0/4: 8 layers, 38 part instances, dense Fp8E4M3, experts Fp8E4M3
   sparkflash numerics: deepseek-ai/DeepSeek-V4.1-Flash world=4 profile=reference plan=tp arch=sm_121a status=overridden registered_version=1 fingerprint=4e513949b99c263e evidence=text overrides=SPARKFLASH_ON_BASE=1,SPARKFLASH_GLM_LATENT_CACHE=f32
-  sparkflash serve: TP=4 device rank 0/4: waiting for the workers on control 192.168.1.85:29701
+  sparkflash serve: TP=4 device rank 0/4: waiting for the workers on control 192.0.2.10:29701
   direct-RDMA exchange: opened rank 0 of 4 over ["rocep1s0f1", "roceP2p1s0f1"], 4 x 524288 -byte rows in a 4196944 -byte pinned slab, control port 18515
   sparkflash serve: serve_timeline phase=bind epoch_ms=1795666239906 addr=0.0.0.0:8126
   sparkflash serve: listening on http://0.0.0.0:8126
@@ -839,7 +895,7 @@ capture has not yet been run with it, so A.3 remains owed.
   exchange: opened rank 0 of 4`), which is the evidence M6 wanted. What is still missing for
   that condition is the **released** checkpoint at four ranks (section 3's C). The invocation was
   `--checkpoint <fixture> --tokenizer <the DeepSeek tokenizer> --tp4-rank R --tp4-world-size 4
-  --tp4-peers 192.168.1.85,192.168.1.63,192.168.1.88,192.168.1.68 --tp4-base-port 29601
+  --tp4-peers 192.0.2.10,192.0.2.13,192.0.2.12,192.0.2.11 --tp4-base-port 29601
   --tp4-control-port 29701 --tp4-device <cubins-w4> --bind 0.0.0.0:8126` with
   `SPARKFLASH_ON_BASE=1`, `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, `SPARKFLASH_GLM_LATENT_CACHE=f32`
   and `SPARK_COMM_REDUCE=nccl`.
@@ -847,11 +903,11 @@ capture has not yet been run with it, so A.3 remains owed.
   **Two things went wrong on 2026-11-26 before that record was read, and neither was the
   cluster.** The first launch died because `scripts/serve-four-node.sh` runs a rank on its own
   host only when `SPARK_LOCAL_RANKS` names it — `is_local` consults nothing else (line 323) — so
-  a launch without it ssh's to rank 0 as well, and `ssh -n allenh1@sg1-oneill.local` on the head
+  a launch without it ssh's to rank 0 as well, and `ssh -n node0` on the head
   node answers `Permission denied (publickey,password)` because the head node holds no key for
   itself. With `SPARK_LOCAL_RANKS=0` rank 0 runs in place under `bash -c` and ssh is never asked
   for this host, which is how the production V4.1 run always starts; ranks 1 to 3 are reached by
-  name (`ssh allenh1@sg1-jackson.local` from the head node logs in). The second got past the
+  name (`ssh node1` from the head node logs in). The second got past the
   plan — all four ranks printed `plan glm5_next on sm121 TP0/4: 8 layers, 38 part instances` —
   and then rank 0 refused to boot, before any device binding:
 
@@ -1886,7 +1942,7 @@ capture has not yet been run with it, so A.3 remains owed.
   the alternatives written down (keep the bar and record I1-I3 open; state the tower's tolerance
   on the leg it can hold, which is the cosine, at 0.99734 / 0.99713; or require bit-identity with
   the producer, which contradicts the declared bit change). The per-block and conditioning arms
-  are reproducible: `/home/allenh1/glm-vision-recon/conditioning/` holds the tables and the proof
+  are reproducible: `~/glm-vision-recon/conditioning/` holds the tables and the proof
   that the unperturbed run still reproduces `gold/` byte for byte.
 
   The bar remains rows cosine >= 0.995 **and** relative L2 <= 0.05, per image, per directory. The
@@ -2030,6 +2086,18 @@ capture has not yet been run with it, so A.3 remains owed.
   No released plan resolves them wrongly (their plans name bodies explicitly, or the family guard
   covers them), so narrowing them now would be a guess; if an arm ever launches one of the two
   scan templates, the constant and `crate::gdn::KDA_SCANS` have to change together.
+  **Landed (2026-11-28, `17befaae`).** Each GLM image, source and symbol is named by its
+  operation: `glm_prefill` is `block_prefill`, `glm_attention` is `sparse_mla`, `glm_moe` is
+  `block_routed_experts`, `glm_decode` is `decode`, `glm_vision` is `temporal_vision`,
+  `glm_common` is `block_tile`, a `_glm_sm121` shape suffix is `_h4096_sm121`, and the
+  `qwen4-exp` tests of GLM kernels moved to `sparkflash-ops` (`block_prefill_device`,
+  `sparse_decode_device`, `mla_heads_device`). `one_stack`'s
+  `kernel_files_symbols_and_images_name_no_more_model_families_than_before` holds the count.
+  Proof: the base `25b5e23c` and the renamed tree build 186 cubins each; 181 are byte-identical
+  and 5 have the same SASS once names are mapped, none differ, and 37 cubins are renamed. The
+  first attempt missed three generated names (an instance guard built from the entry name, and
+  three `CATALOGUE_*` constants built from the catalogue key), which the proof caught: the
+  patchify was missing from the renamed vision image.
 * **S4. Numerics.** Version 4 is registered with its report under `docs/numerics/glm53/`. The
   coverage and monitor recorders (`device/numerics.rs`) move to the base's shared recorder. The
   registry's GLM entries name the description, not the crate.
