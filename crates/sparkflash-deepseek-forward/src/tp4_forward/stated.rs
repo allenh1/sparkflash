@@ -34,10 +34,10 @@ use sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
 use sparkflash_ops::moe::MoePlanCall;
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{
-    AbsorbedGeometry, AbsorbedMla, AbsorbedRows, AbsorbedWeights, Bound, KdaLayer, KernelTable,
-    Launcher, LowRankGeometry, LowRankMixer, LowRankRows, LowRankWeights, ManifoldMixer,
-    ManifoldRows, ManifoldWeights, PooledGeometry, PooledIndexer, PooledRows, PooledWeights,
-    Router, RouterRows, RouterRule,
+    AbsorbedGeometry, AbsorbedMla, AbsorbedRows, AbsorbedWeights, Bound, Combine, ExpertRows,
+    ExpertShape, Injection, KdaLayer, KernelTable, Launcher, LowRankGeometry, LowRankMixer,
+    LowRankRows, LowRankWeights, ManifoldMixer, ManifoldRows, ManifoldWeights, PooledGeometry,
+    PooledIndexer, PooledRows, PooledWeights, Router, RouterRows, RouterRule, TokenExperts,
 };
 use sparkflash_ops::tiled::{
     GroupedExperts, ITEM_ROWS, TiledMatrix, TiledProjection, TiledScratch, grouped_items,
@@ -215,11 +215,37 @@ pub(super) enum FfnTensors {
     Dense(Mlp),
     Moe {
         router: TiledMatrix,
-        bias: Deviceptr,
-        /// The routed experts' `[experts][2]` (weight, scales) tables: gate, up and down.
-        tables: [Deviceptr; 3],
+        route: StatedRoute,
         shared: Option<Mlp>,
     },
+}
+
+/// How a routed layer picks its experts and which bodies run them, by the description's router.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum StatedRoute {
+    /// The noaux choice over the selection bias (GLM's), each expert block-scaled E4M3 on the
+    /// expert GEMV from its `[experts][2]` (weight, scales) tables: gate, up and down.
+    Noaux {
+        bias: Deviceptr,
+        tables: [Deviceptr; 3],
+    },
+    /// The softmax top-k (`score_func = softmax`, Qwen's), each expert NVFP4 on the shared
+    /// token expert passes from one `[experts][6]` table (gate, up and down, each its packed
+    /// nibbles and E4M3 group scales) and its `[experts][3]` weight globals, and the shared
+    /// expert under its sigmoid gate, the one `[1, dim]` row.
+    Softmax {
+        table: Deviceptr,
+        globals: Deviceptr,
+        shared_gate: TiledMatrix,
+    },
+}
+
+/// A softmax-routed stack's expert bodies: the shared plan and NVFP4 token passes
+/// ([TokenExperts]) and the MoE combine, which sums the weighted partials with the gated shared
+/// row in f32 ([Combine]).
+pub(super) struct StatedExperts {
+    pub(super) experts: TokenExperts,
+    pub(super) combine: Combine,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -255,6 +281,8 @@ pub(super) struct StatedDevice {
     pub(super) router: Router,
     /// `token_expert_gemv_e4m3_block`.
     pub(super) expert: Bound,
+    /// The softmax route's expert bodies, opened when a layer routes by softmax.
+    pub(super) experts: Option<StatedExperts>,
     /// `token_copy_rows`, `token_swiglu_held`, `token_combine_held` and `token_narrow_bf16`.
     pub(super) token: [Bound; 4],
     /// The bulk prefill's routed experts, opened when a stack with routed experts quantises its
@@ -537,6 +565,67 @@ impl DeviceLayer<'_> {
         ))
     }
 
+    /// A softmax-routed layer's route: its NVFP4 experts' `[experts][6]` table and `[experts][3]`
+    /// weight globals from the routed slices just attached, and the shared expert's sigmoid gate.
+    /// The globals are the folded convention's weight factor ([NvFp4Wide::factor]), which the
+    /// token passes fold into each group scale, as the crate's table does.
+    ///
+    /// [NvFp4Wide::factor]: sparkflash_model::format::NvFp4Wide::factor
+    fn stated_softmax_route(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        bind: &crate::tp4_resident::DeviceBind,
+        (layer, experts): (usize, &[[crate::resident_weights::MatrixBind; 3]]),
+        shared_inter: usize,
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<StatedRoute, String> {
+        use sparkflash_model::format::{NvFp4Wide, StoredFormat};
+        let format = super::routed_expert_format(layer)?;
+        if !format.same_arithmetic(StoredFormat::NVFP4_FOLDED_16)
+            || format.tensor_wide() != NvFp4Wide::Folded
+        {
+            return Err(format!(
+                "the softmax route's experts run NVFP4 with the folded weight global, and this \
+                 layer stores {}",
+                format.describe()
+            ));
+        }
+        if shared_inter == 0 {
+            return Err(
+                "the softmax route sums a gated shared expert, and this layer has none".to_owned(),
+            );
+        }
+        let mut table = Vec::with_capacity(experts.len() * 6 * 8);
+        let mut globals = Vec::with_capacity(experts.len() * 3 * 4);
+        for (expert, matrices) in experts.iter().enumerate() {
+            for (bound, matrix) in matrices.iter().zip([
+                crate::resident_weights::Matrix::Gate,
+                crate::resident_weights::Matrix::Up,
+                crate::resident_weights::Matrix::Down,
+            ]) {
+                table.extend(bound.weight.0.to_le_bytes());
+                table.extend(bound.scales.0.to_le_bytes());
+                let global = super::routed_wide_factor(
+                    self.cuda,
+                    &bind.moe,
+                    (layer, expert, matrix),
+                    format.tensor_wide(),
+                )?
+                .ok_or("the folded convention stores its weight global")?;
+                globals.extend(global.to_le_bytes());
+            }
+        }
+        Ok(StatedRoute::Softmax {
+            table: self.stated_upload(&table, allocations)?,
+            globals: self.stated_upload(&globals, allocations)?,
+            shared_gate: matrix(
+                arena,
+                claim(layer, "ffn.shared_gate.weight")?,
+                (1, self.dim),
+            )?,
+        })
+    }
+
     pub(super) fn stated_upload(
         &self,
         bytes: &[u8],
@@ -649,6 +738,7 @@ impl DeviceLayer<'_> {
     pub(super) fn attach_stated(
         &mut self,
         arena: &sparkflash_device::arena::ResidentArena,
+        bind: &crate::tp4_resident::DeviceBind,
     ) -> Result<(), String> {
         if self.stated.is_some() {
             return Err("stated: attached twice".to_owned());
@@ -694,6 +784,54 @@ impl DeviceLayer<'_> {
             ));
         }
         let quantise = wiring.activation_tile != 0;
+        // The router the description's score names: the softmax top-k (Qwen's) runs on the
+        // shared token router and the NVFP4 token experts, any other score on the noaux choice
+        // and the block-scaled expert GEMV (GLM's). Each half refuses a fact it does not run.
+        let softmax = values.score_func == "softmax";
+        let refuse = |what: &str| {
+            format!(
+                "stated: the device's {} route runs a stack that {what}, and this description \
+                 states otherwise",
+                if softmax { "softmax" } else { "noaux" }
+            )
+        };
+        if softmax {
+            for (holds, what) in [
+                (
+                    wiring.unbiased_router,
+                    "selects on its scores alone (no selection_bias)",
+                ),
+                (
+                    values.norm_topk_prob,
+                    "renormalises its top-k weights (norm_topk_prob)",
+                ),
+                (
+                    values.route_scale == 1.0,
+                    "scales its weights by one (route_scale)",
+                ),
+                (
+                    wiring.shared_gate,
+                    "gates its shared expert by a sigmoid (moe.shared_gate)",
+                ),
+                (
+                    !quantise,
+                    "reads its experts' input unquantised (W4A16, the crate's arithmetic until \
+                     doc 09 N3)",
+                ),
+                (
+                    values.swiglu_limit == 0.0,
+                    "leaves its SwiGLU unclamped (swiglu_limit)",
+                ),
+            ] {
+                if !holds {
+                    return Err(refuse(what));
+                }
+            }
+        } else if wiring.shared_gate {
+            return Err(refuse(
+                "leaves its shared expert ungated (no moe.shared_gate)",
+            ));
+        }
         let cuda = self.cuda;
         let world = self.routed_geometry.world;
         let dim = self.dim;
@@ -744,11 +882,19 @@ impl DeviceLayer<'_> {
             topk: values.index_topk,
             always_select_tail: wiring.index_tail,
         };
-        let [router] = KernelTable {
-            image: Image::Decode,
-            symbols: [("token_noaux_router", Precision::F32)],
-        }
-        .load(cuda)?;
+        let [router] = if softmax {
+            KernelTable {
+                image: Image::TokenExperts,
+                symbols: [("token_router", Precision::Bf16)],
+            }
+            .load(cuda)?
+        } else {
+            KernelTable {
+                image: Image::Decode,
+                symbols: [("token_noaux_router", Precision::F32)],
+            }
+            .load(cuda)?
+        };
         let [expert] = KernelTable {
             image: Image::Decode,
             symbols: [("token_expert_gemv_e4m3_block", Precision::Fp8E4M3)],
@@ -795,6 +941,7 @@ impl DeviceLayer<'_> {
         let mut any_absorbed = false;
         let mut any_indexer = false;
         let mut columns = (hc * dim).max(dim);
+        let mut routed_inter = geometry.local_inter;
         for layer in 0..values.n_layers {
             let what = |error: String| format!("stated layer {layer}: {error}");
             let block = match description.block_steps(layer).map_err(what)? {
@@ -1122,7 +1269,9 @@ impl DeviceLayer<'_> {
                     FfnTensors::Dense(mlp("ffn", dense_inter)?)
                 }
                 StatedFfn::Moe => {
-                    columns = columns.max(shared_inter).max(geometry.local_inter);
+                    let inter = super::routed_launch_inter(&geometry, layer).map_err(what)?;
+                    routed_inter = routed_inter.max(inter);
+                    columns = columns.max(shared_inter).max(inter);
                     let experts = self
                         .routed
                         .as_ref()
@@ -1130,29 +1279,43 @@ impl DeviceLayer<'_> {
                         .ok_or_else(|| {
                             format!("stated layer {layer}: no routed experts were attached")
                         })?;
-                    let mut tables = [Deviceptr(0); 3];
-                    for (index, table) in tables.iter_mut().enumerate() {
-                        let words: Vec<u8> = experts
-                            .iter()
-                            .flat_map(|pair| {
-                                let bind = pair[index];
-                                [bind.weight.0, bind.scales.0]
-                            })
-                            .flat_map(u64::to_le_bytes)
-                            .collect();
-                        *table = self.stated_upload(&words, &mut allocations)?;
-                    }
+                    let route = if softmax {
+                        self.stated_softmax_route(
+                            arena,
+                            bind,
+                            (layer, experts),
+                            shared_inter,
+                            &mut allocations,
+                        )
+                        .map_err(what)?
+                    } else {
+                        let mut tables = [Deviceptr(0); 3];
+                        for (index, table) in tables.iter_mut().enumerate() {
+                            let words: Vec<u8> = experts
+                                .iter()
+                                .flat_map(|pair| {
+                                    let bind = pair[index];
+                                    [bind.weight.0, bind.scales.0]
+                                })
+                                .flat_map(u64::to_le_bytes)
+                                .collect();
+                            *table = self.stated_upload(&words, &mut allocations)?;
+                        }
+                        StatedRoute::Noaux {
+                            bias: self
+                                .stated_vector(
+                                    arena,
+                                    claim(layer, "ffn.gate.bias")?,
+                                    (geometry.experts, true),
+                                    &mut allocations,
+                                )
+                                .map_err(what)?,
+                            tables,
+                        }
+                    };
                     FfnTensors::Moe {
                         router: m("ffn.gate.weight", (geometry.experts, dim))?,
-                        bias: self
-                            .stated_vector(
-                                arena,
-                                claim(layer, "ffn.gate.bias")?,
-                                (geometry.experts, true),
-                                &mut allocations,
-                            )
-                            .map_err(what)?,
-                        tables,
+                        route,
                         shared: if shared_inter == 0 {
                             None
                         } else {
@@ -1180,6 +1343,37 @@ impl DeviceLayer<'_> {
         let any_moe = layers
             .iter()
             .any(|layer| matches!(layer.ffn, FfnTensors::Moe { .. }));
+        let experts = if softmax && any_moe {
+            // One reservation stages the widest row either pass reads (the shared token rule).
+            let stage = sparkflash_ops::moe::token::stage_bytes(dim, routed_inter)?;
+            let staged = |symbol: &'static str| {
+                Bound::shared(
+                    cuda,
+                    Image::TokenExperts,
+                    Image::TokenExperts.bytes(),
+                    symbol,
+                    Precision::NvFp4,
+                    stage,
+                )
+            };
+            let [plan] = KernelTable {
+                image: Image::MoePlan,
+                symbols: [("moe_plan", Precision::Bf16)],
+            }
+            .load(cuda)?;
+            let [combine] = Combine::TABLE.load(cuda)?;
+            Some(StatedExperts {
+                experts: TokenExperts::new(
+                    plan,
+                    staged("token_expert_gate_up")?,
+                    None,
+                    staged("token_expert_down")?,
+                )?,
+                combine: Combine::new(combine)?,
+            })
+        } else {
+            None
+        };
         let bulk_rows = prefill_chunk();
         let grouped = if quantise && any_moe && bulk_rows > super::rows::R_MAX {
             let slots = bulk_rows.max(super::draft::draft_rows()) * geometry.top_k;
@@ -1201,6 +1395,7 @@ impl DeviceLayer<'_> {
             indexer,
             router: Router::new(router)?,
             expert,
+            experts,
             token,
             grouped,
             layers,
@@ -1211,7 +1406,7 @@ impl DeviceLayer<'_> {
                 }),
                 experts: geometry.experts,
                 top_k: geometry.top_k,
-                routed_inter: geometry.local_inter,
+                routed_inter,
                 mlp: shared_inter.max(dense_inter),
             },
             quantise,
@@ -1240,6 +1435,9 @@ pub(super) struct StatedRows {
     pub(super) expert_out: Deviceptr,
     /// The shared expert's held output, `[rows][hidden]` (zero where a stack has none).
     pub(super) shared: Deviceptr,
+    /// The softmax route's expert plan for a [CHUNK] (the slots in run order and the run bounds)
+    /// and every row's shared-gate logit; null on a stack with no softmax route.
+    pub(super) runs: Option<(Deviceptr, Deviceptr, Deviceptr)>,
     /// The stage a KDA projection's packed rows are placed from.
     pub(super) stage: Deviceptr,
     /// The head's folded and normed rows, f32.
@@ -1397,6 +1595,14 @@ impl StatedRows {
             act: f32s(body)?,
             expert_out: f32s(whole * widths.top_k.max(1) * dim)?,
             shared: f32s(whole * dim)?,
+            runs: match stated.experts {
+                Some(_) => Some((
+                    f32s(chunk * widths.top_k)?,
+                    f32s(2 * chunk * widths.top_k)?,
+                    f32s(d)?,
+                )),
+                None => None,
+            },
             stage: f32s(d * widths.kda_part.max(1))?,
             head: f32s(d * dim)?,
             bulk: plan,
@@ -2198,8 +2404,7 @@ impl DeviceLayer<'_> {
             }
             FfnTensors::Moe {
                 router,
-                bias,
-                tables,
+                route,
                 shared,
             } => {
                 let widths = stated.widths;
@@ -2216,12 +2421,111 @@ impl DeviceLayer<'_> {
                     cx.project(&router, normed, state.router.logits, n)
                         .map_err(what)?;
                 }
+                let (bias, tables) = match *route {
+                    StatedRoute::Noaux { bias, tables } => (bias, tables),
+                    StatedRoute::Softmax {
+                        table,
+                        globals,
+                        shared_gate,
+                    } => {
+                        // The crate's order (doc 09 M3, before N3's bit change): the softmax top-k
+                        // over every expert in f32, its renormalised weights over the first slots
+                        // of each row's probabilities; the NVFP4 experts on the shared token
+                        // passes over the f32 rows (W4A16), each slot's down row weighted; the
+                        // shared expert and its sigmoid gate's logit; the f32 combine, then the
+                        // one narrow onto the BF16 wire.
+                        let bodies = stated.experts.as_ref().ok_or_else(|| {
+                            format!("rows layer {layer}: a softmax route opened no expert bodies")
+                        })?;
+                        let (sorted, runs, gate_logit) = state.runs.ok_or_else(|| {
+                            format!(
+                                "rows layer {layer}: a softmax route's rows carve no expert plan"
+                            )
+                        })?;
+                        let body = shared.as_ref().ok_or_else(|| {
+                            format!(
+                                "rows layer {layer}: the softmax route sums a gated shared expert, \
+                                 and this layer has none"
+                            )
+                        })?;
+                        stated
+                            .router
+                            .run(
+                                &cx,
+                                RouterRule::Softmax,
+                                &RouterRows {
+                                    weights: state.router.logits,
+                                    ..state.router
+                                },
+                                (experts, top_k),
+                                n,
+                            )
+                            .map_err(what)?;
+                        if !draft {
+                            self.record_routing(state.router.indices.0, layer, n, top_k);
+                        }
+                        let shape = ExpertShape {
+                            experts,
+                            top_k,
+                            hidden: dim,
+                            intermediate: inter,
+                            weight_stride: experts,
+                        };
+                        for first in (0..n).step_by(CHUNK) {
+                            use sparkflash_ops::roles::DeviceCx;
+                            let count = CHUNK.min(n - first);
+                            let cx = RowsCx::new(self.cuda, count, share);
+                            let input = normed.offset(first * dim * 4);
+                            let gate = gate_logit.offset(first * 4);
+                            bodies
+                                .experts
+                                .run(
+                                    &cx,
+                                    (table, globals),
+                                    &ExpertRows {
+                                        indices: state.router.indices.offset(first * top_k * 4),
+                                        weights: state.router.logits.offset(first * experts * 4),
+                                        input,
+                                        sorted,
+                                        runs,
+                                        activated: state.act,
+                                        partials: state.expert_out,
+                                    },
+                                    shape,
+                                    count,
+                                    None,
+                                )
+                                .map_err(what)?;
+                            mlp(&cx, body, input, state.shared, count).map_err(what)?;
+                            // The gate's logit keeps the row GEMV's bits and stays f32.
+                            let gate_row = TiledLinear {
+                                exact: true,
+                                ..linear(shared_gate, false)
+                            };
+                            cx.project(&gate_row, input, gate, count).map_err(what)?;
+                            bodies
+                                .combine
+                                .run(
+                                    &cx,
+                                    state.branch.offset(first * dim * 4),
+                                    (state.expert_out, state.shared, Some(gate)),
+                                    Injection::NONE,
+                                    (top_k, dim),
+                                    count,
+                                )
+                                .map_err(what)?;
+                        }
+                        return RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share)
+                            .call(narrow, calls::narrow(b.attn_out, state.branch.0, n * dim))
+                            .map_err(what);
+                    }
+                };
                 stated
                     .router
                     .run(
                         &cx,
                         RouterRule::NoauxAscending {
-                            bias: *bias,
+                            bias,
                             renormalise: values.norm_topk_prob,
                             scaling: values.route_scale as f32,
                         },

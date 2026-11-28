@@ -5201,6 +5201,70 @@ fn routed_expert_format(layer: usize) -> Result<sparkflash_model::format::Stored
         })
 }
 
+/// A routed expert's rows on this rank as the launches read them. A stated stack whose layout
+/// gives its experts a split tile holds each share rounded up to that tile, zero filled (doc 09
+/// M5, the FP4 expert body's tile); the plan's own rank-local width is that share. Every other
+/// stack reads the even share, as before.
+#[cfg(feature = "cuda")]
+fn routed_launch_inter(geometry: &RoutedGeometry, layer: usize) -> Result<usize, String> {
+    if geometry.world == 1 || !crate::plan::stated_stack() {
+        return Ok(geometry.local_inter);
+    }
+    let plan = crate::plan::description().plan();
+    let tile = sparkflash_model::layout::expert_tile(plan.architecture())
+        .map_err(|error| format!("layer device routed MoE: {error}"))?;
+    if tile.is_none() {
+        return Ok(geometry.local_inter);
+    }
+    plan.layers()
+        .iter()
+        .find(|execution| execution.index == layer)
+        .and_then(|execution| {
+            execution
+                .requirements
+                .iter()
+                .find(|requirement| requirement.part == sparkflash_model::Part::Moe)
+        })
+        .map(|requirement| requirement.geometry.intermediate)
+        .ok_or_else(|| {
+            format!("layer device routed MoE: the plan states no expert width for layer {layer}")
+        })
+}
+
+/// One routed expert matrix's tensor-wide factor under `wide` ([NvFp4Wide::factor] over its two
+/// bound leaves), or `None` for a convention that stores none. The format route's table and the
+/// stated walk's NVFP4 experts read it here, so the leaves are read by one rule.
+///
+/// [NvFp4Wide::factor]: sparkflash_model::format::NvFp4Wide::factor
+#[cfg(feature = "cuda")]
+fn routed_wide_factor(
+    cuda: &Cuda,
+    moe: &crate::resident_weights::MoeBind,
+    (layer, expert, matrix): (usize, usize, crate::resident_weights::Matrix),
+    wide: sparkflash_model::format::NvFp4Wide,
+) -> Result<Option<f32>, String> {
+    if wide.leaves().is_none() {
+        return Ok(None);
+    }
+    let pair = moe
+        .routed_wide
+        .get(&(layer, expert, matrix))
+        .ok_or_else(|| {
+            format!(
+                "expert {expert} {matrix:?} has no bound {} factor pair",
+                wide.name()
+            )
+        })?;
+    let mut values = [0f32; 2];
+    for (value, ptr) in values.iter_mut().zip(pair) {
+        let mut word = [0u8; 4];
+        cuda.copy_dtoh(&mut word, ptr)
+            .map_err(|error| format!("layer device routed format: factor read: {error}"))?;
+        *value = f32::from_le_bytes(word);
+    }
+    Ok(Some(wide.factor(values[0], values[1])))
+}
+
 /// The per-rank slice base pointers of one routed-expert matrix, accepting either the plan's sharded
 /// slice shape or the released full shape (in which case the rank's slice offset is added).
 ///
@@ -14582,29 +14646,9 @@ impl<'a> DeviceLayer<'a> {
             let Some(wide) = formats[layer].map(|format| format.tensor_wide()) else {
                 return Ok(0.0);
             };
-            if wide.leaves().is_none() {
-                return Ok(0.0);
-            }
-            let pair = bind
-                .moe
-                .routed_wide
-                .get(&(layer, expert, matrix))
-                .ok_or_else(|| {
-                    format!(
-                        "{}: expert {expert} {matrix:?} has no bound {} factor pair",
-                        what(layer),
-                        wide.name()
-                    )
-                })?;
-            let mut values = [0f32; 2];
-            for (value, ptr) in values.iter_mut().zip(pair) {
-                let mut word = [0u8; 4];
-                self.cuda
-                    .copy_dtoh(&mut word, ptr)
-                    .map_err(|error| format!("layer device routed format: factor read: {error}"))?;
-                *value = f32::from_le_bytes(word);
-            }
-            Ok(wide.factor(values[0], values[1]))
+            routed_wide_factor(self.cuda, &bind.moe, (layer, expert, matrix), wide)
+                .map(|factor| factor.unwrap_or(0.0))
+                .map_err(|error| format!("{}: {error}", what(layer)))
         };
         for (layer, experts) in routed.iter().enumerate() {
             for (expert, matrices) in experts.iter().enumerate() {
@@ -15310,6 +15354,10 @@ impl<'a> DeviceLayer<'a> {
                 continue;
             }
             let format = routed_expert_format(layer)?;
+            let (rows, inner) = match routed_launch_inter(&geometry, layer)? {
+                padded if padded != geometry.local_inter => (padded, padded),
+                _ => (geometry.local_inter, geometry.inter / geometry.world),
+            };
             let mut experts = Vec::with_capacity(geometry.experts);
             for expert in 0..geometry.experts {
                 let mut pair = [crate::resident_weights::MatrixBind {
@@ -15320,17 +15368,17 @@ impl<'a> DeviceLayer<'a> {
                     (
                         crate::resident_weights::Matrix::Gate,
                         "w1",
-                        [geometry.local_inter, geometry.dim],
+                        [rows, geometry.dim],
                     ),
                     (
                         crate::resident_weights::Matrix::Up,
                         "w3",
-                        [geometry.local_inter, geometry.dim],
+                        [rows, geometry.dim],
                     ),
                     (
                         crate::resident_weights::Matrix::Down,
                         "w2",
-                        [geometry.dim, geometry.inter / geometry.world],
+                        [geometry.dim, inner],
                     ),
                 ];
                 for (index, (matrix, leaf, shape)) in wanted.into_iter().enumerate() {
@@ -18537,10 +18585,10 @@ fn run_forward_loop(
         // A stated stack's walk reads its tensors from the arena and the routed slices just
         // attached.
         if crate::plan::stated_stack() {
-            let (arena, _) = bound
+            let (arena, bind) = bound
                 .as_ref()
                 .ok_or("layer device: a stated stack's walk needs the bound arena")?;
-            device.attach_stated(arena)?;
+            device.attach_stated(arena, bind)?;
         }
         // The Engram write stage's run-scope state: the arena, the constant matrices and the six
         // symbols, all uploaded/loaded here so the first position's clock sees no setup work.

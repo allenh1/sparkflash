@@ -10,7 +10,7 @@
 use super::draft::{DraftBlock, Drafts};
 use super::rows::{LaneSegment, RowsCx, RowsState, TiledLinear, span};
 use super::stated::{
-    ACTIVATION_TILE, AbsorbedTensors, FfnTensors, IndexerTensors, Mlp, matrix, slice,
+    ACTIVATION_TILE, AbsorbedTensors, FfnTensors, IndexerTensors, Mlp, StatedRoute, matrix, slice,
 };
 use super::*;
 use sparkflash_kernels::cuda_driver::Kernel;
@@ -607,7 +607,13 @@ impl Default for SeedRows {
     /// No rows yet: the first pass grows them.
     fn default() -> Self {
         let none = Deviceptr(0);
-        Self { cap: 0, embed: none, hidden: none, eh_in: none, mtp_x: none }
+        Self {
+            cap: 0,
+            embed: none,
+            hidden: none,
+            eh_in: none,
+            mtp_x: none,
+        }
     }
 }
 
@@ -764,13 +770,15 @@ impl MtpDraft {
         };
         let ffn = FfnTensors::Moe {
             router: matrix(arena, "mtp.0.ffn.gate.weight", (experts, dim))?,
-            bias: device.stated_vector(
-                arena,
-                "mtp.0.ffn.gate.bias",
-                (experts, true),
-                &mut allocations,
-            )?,
-            tables,
+            route: StatedRoute::Noaux {
+                bias: device.stated_vector(
+                    arena,
+                    "mtp.0.ffn.gate.bias",
+                    (experts, true),
+                    &mut allocations,
+                )?,
+                tables,
+            },
             shared,
         };
         let [q_b, g_b, e_b, r_b, a_b, p_b] = KernelTable {
