@@ -2278,11 +2278,15 @@ impl DeviceLayer<'_> {
         let share = self.stated_share()?;
         let b = rows.b;
         let eps = crate::plan::description().values().norm_eps as f32;
+        // A prompt chunk's mixer projections take the bulk tiles, as both crates' prefill did
+        // (`gemv`, the bulk GEMM past the row tile); an indexer's keep the row GEMV's bits, so a
+        // chunk selects as its tokens would. A decode or verify step keeps the row GEMV's.
+        let bulk = self.stated_bulk(state, n);
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
-            exact: true,
+            exact: !bulk,
             held: true,
             stage: None,
         };
@@ -2402,7 +2406,10 @@ impl DeviceLayer<'_> {
                     .gqa
                     .is_some_and(|geometry| geometry.zero_centred);
                 let (q, k, v, o) = (linear(gqa.q), linear(gqa.k), linear(gqa.v), linear(gqa.o));
-                let projection = gqa.index.map(|(projection, _)| linear(projection));
+                let projection = gqa.index.map(|(projection, _)| TiledLinear {
+                    exact: true,
+                    ..linear(projection)
+                });
                 let index = match (gqa.index, &projection, grouped.index.as_ref()) {
                     (None, _, _) => None,
                     (Some((_, norms)), Some(projection), Some((indexer, scratch))) => {
