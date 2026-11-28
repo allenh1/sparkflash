@@ -229,23 +229,56 @@ pub(super) enum StatedRoute {
         bias: Deviceptr,
         tables: [Deviceptr; 3],
     },
-    /// The softmax top-k (`score_func = softmax`, Qwen's), each expert NVFP4 on the shared
-    /// token expert passes from one `[experts][6]` table (gate, up and down, each its packed
-    /// nibbles and E4M3 group scales) and its `[experts][3]` weight globals, and the shared
-    /// expert under its sigmoid gate, the one `[1, dim]` row.
+    /// The softmax top-k (`score_func = softmax`, Qwen's), each expert on the shared token
+    /// expert passes of its form from one `[experts][6]` table (gate, up and down, each its codes
+    /// and scales), and the shared expert under its sigmoid gate, the one `[1, dim]` row.
     Softmax {
         table: Deviceptr,
-        globals: Deviceptr,
+        form: ExpertForm,
         shared_gate: TiledMatrix,
     },
 }
 
-/// A softmax-routed stack's expert bodies: the shared plan and NVFP4 token passes
-/// ([TokenExperts]) and the MoE combine, which sums the weighted partials with the gated shared
-/// row in f32 ([Combine]).
+/// A softmax route's expert form: which token expert passes read its table.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ExpertForm {
+    /// NVFP4 packed nibbles and E4M3 group scales, with the `[experts][3]` folded weight globals
+    /// (the language layers of Qwen3.8's NVFP4 release).
+    Nvfp4 { globals: Deviceptr },
+    /// E4M3 codes and the BF16 `[rows / 128][columns / 128]` inverse-scale grid (Qwen's FP8
+    /// release, and the MTP stage of the NVFP4 one).
+    Fp8,
+}
+
+impl ExpertForm {
+    /// The scale table the passes read beside the expert table (none for FP8, whose scales are
+    /// the table's own grids).
+    fn globals(self) -> Deviceptr {
+        match self {
+            Self::Nvfp4 { globals } => globals,
+            Self::Fp8 => Deviceptr(0),
+        }
+    }
+}
+
+/// A softmax-routed stack's expert bodies: the shared plan and token passes of each form its
+/// layers store ([TokenExperts]) and the MoE combine, which sums the weighted partials with the
+/// gated shared row in f32 ([Combine]).
 pub(super) struct StatedExperts {
-    pub(super) experts: TokenExperts,
+    pub(super) nvfp4: Option<TokenExperts>,
+    pub(super) fp8: Option<TokenExperts>,
     pub(super) combine: Combine,
+}
+
+impl StatedExperts {
+    /// The passes that read `form`'s table, refused by name when the stack opened none.
+    pub(super) fn passes(&self, form: ExpertForm) -> Result<&TokenExperts, String> {
+        match form {
+            ExpertForm::Nvfp4 { .. } => self.nvfp4.as_ref(),
+            ExpertForm::Fp8 => self.fp8.as_ref(),
+        }
+        .ok_or_else(|| format!("a softmax route's {form:?} experts opened no token passes"))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -571,10 +604,12 @@ impl DeviceLayer<'_> {
         ))
     }
 
-    /// A softmax-routed layer's route: its NVFP4 experts' `[experts][6]` table and `[experts][3]`
-    /// weight globals from the routed slices just attached, and the shared expert's sigmoid gate.
-    /// The globals are the folded convention's weight factor ([NvFp4Wide::factor]), which the
-    /// token passes fold into each group scale, as the crate's table does.
+    /// A softmax-routed layer's route: its experts' `[experts][6]` table from the routed slices
+    /// just attached, and the shared expert's sigmoid gate. NVFP4 experts also take the
+    /// `[experts][3]` weight globals, the folded convention's weight factor
+    /// ([NvFp4Wide::factor]), which the token passes fold into each group scale, as the crate's
+    /// table does. 128-tile FP8 experts point each matrix at its BF16 inverse-scale grid, as the
+    /// crate's FP8 table does.
     ///
     /// [NvFp4Wide::factor]: sparkflash_model::format::NvFp4Wide::factor
     fn stated_softmax_route(
@@ -587,12 +622,12 @@ impl DeviceLayer<'_> {
     ) -> Result<StatedRoute, String> {
         use sparkflash_model::format::{NvFp4Wide, StoredFormat};
         let format = super::routed_expert_format(layer)?;
-        if !format.same_arithmetic(StoredFormat::NVFP4_FOLDED_16)
-            || format.tensor_wide() != NvFp4Wide::Folded
-        {
+        let nvfp4 = format.same_arithmetic(StoredFormat::NVFP4_FOLDED_16)
+            && format.tensor_wide() == NvFp4Wide::Folded;
+        if !nvfp4 && !format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16) {
             return Err(format!(
-                "the softmax route's experts run NVFP4 with the folded weight global, and this \
-                 layer stores {}",
+                "the softmax route's experts run NVFP4 with the folded weight global or E4M3 \
+                 with a BF16 128 x 128 tile scale, and this layer stores {}",
                 format.describe()
             ));
         }
@@ -611,6 +646,9 @@ impl DeviceLayer<'_> {
             ]) {
                 table.extend(bound.weight.0.to_le_bytes());
                 table.extend(bound.scales.0.to_le_bytes());
+                if !nvfp4 {
+                    continue;
+                }
                 let global = super::routed_wide_factor(
                     self.cuda,
                     &bind.moe,
@@ -621,9 +659,16 @@ impl DeviceLayer<'_> {
                 globals.extend(global.to_le_bytes());
             }
         }
+        let form = if nvfp4 {
+            ExpertForm::Nvfp4 {
+                globals: self.stated_upload(&globals, allocations)?,
+            }
+        } else {
+            ExpertForm::Fp8
+        };
         Ok(StatedRoute::Softmax {
             table: self.stated_upload(&table, allocations)?,
-            globals: self.stated_upload(&globals, allocations)?,
+            form,
             shared_gate: matrix(
                 arena,
                 claim(layer, "ffn.shared_gate.weight")?,
@@ -1352,13 +1397,13 @@ impl DeviceLayer<'_> {
         let experts = if softmax && any_moe {
             // One reservation stages the widest row either pass reads (the shared token rule).
             let stage = sparkflash_ops::moe::token::stage_bytes(dim, routed_inter)?;
-            let staged = |symbol: &'static str| {
+            let staged = |symbol: &'static str, precision: Precision| {
                 Bound::shared(
                     cuda,
                     Image::TokenExperts,
                     Image::TokenExperts.bytes(),
                     symbol,
-                    Precision::NvFp4,
+                    precision,
                     stage,
                 )
             };
@@ -1368,13 +1413,43 @@ impl DeviceLayer<'_> {
             }
             .load(cuda)?;
             let [combine] = Combine::TABLE.load(cuda)?;
-            Some(StatedExperts {
-                experts: TokenExperts::new(
+            // Each form a layer stores opens its passes once.
+            let stores = |nvfp4: bool| {
+                layers.iter().any(|layer| {
+                    matches!(
+                        layer.ffn,
+                        FfnTensors::Moe {
+                            route: StatedRoute::Softmax { form, .. },
+                            ..
+                        } if matches!(form, ExpertForm::Nvfp4 { .. }) == nvfp4
+                    )
+                })
+            };
+            let passes = |(gate_up, down): (&'static str, &'static str), precision: Precision| {
+                TokenExperts::new(
                     plan,
-                    staged("token_expert_gate_up")?,
+                    staged(gate_up, precision)?,
                     None,
-                    staged("token_expert_down")?,
-                )?,
+                    staged(down, precision)?,
+                )
+            };
+            Some(StatedExperts {
+                nvfp4: if stores(true) {
+                    Some(passes(
+                        ("token_expert_gate_up", "token_expert_down"),
+                        Precision::NvFp4,
+                    )?)
+                } else {
+                    None
+                },
+                fp8: if stores(false) {
+                    Some(passes(
+                        ("token_expert_gate_up_fp8", "token_expert_down_fp8"),
+                        Precision::Fp8E4M3,
+                    )?)
+                } else {
+                    None
+                },
                 combine: Combine::new(combine)?,
             })
         } else {
@@ -2436,7 +2511,7 @@ impl DeviceLayer<'_> {
                     StatedRoute::Noaux { bias, tables } => (bias, tables),
                     StatedRoute::Softmax {
                         table,
-                        globals,
+                        form,
                         shared_gate,
                     } => {
                         // The crate's order (doc 09 M3, before N3's bit change): the softmax top-k
@@ -2448,6 +2523,9 @@ impl DeviceLayer<'_> {
                         let bodies = stated.experts.as_ref().ok_or_else(|| {
                             format!("rows layer {layer}: a softmax route opened no expert bodies")
                         })?;
+                        let passes = bodies
+                            .passes(form)
+                            .map_err(|error| format!("rows layer {layer}: {error}"))?;
                         let (sorted, runs, gate_logit) = state.runs.ok_or_else(|| {
                             format!(
                                 "rows layer {layer}: a softmax route's rows carve no expert plan"
@@ -2488,11 +2566,10 @@ impl DeviceLayer<'_> {
                             let cx = RowsCx::new(self.cuda, count, share);
                             let input = normed.offset(first * dim * 4);
                             let gate = gate_logit.offset(first * 4);
-                            bodies
-                                .experts
+                            passes
                                 .run(
                                     &cx,
-                                    (table, globals),
+                                    (table, form.globals()),
                                     &ExpertRows {
                                         indices: state.router.indices.offset(first * top_k * 4),
                                         weights: state.router.logits.offset(first * experts * 4),

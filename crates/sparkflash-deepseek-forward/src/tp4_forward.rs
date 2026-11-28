@@ -5203,8 +5203,9 @@ fn routed_expert_format(layer: usize) -> Result<sparkflash_model::format::Stored
 
 /// A routed expert's rows on this rank as the launches read them. A stated stack whose layout
 /// gives its experts a split tile holds each share rounded up to that tile, zero filled (doc 09
-/// M5, the FP4 expert body's tile); the plan's own rank-local width is that share. Every other
-/// stack reads the even share, as before.
+/// M5, the FP4 expert body's tile); the plan's own rank-local width is that share. A 128-tile FP8
+/// expert's share is its run of whole tiles, which the plan also states. Every other stack reads
+/// the even share, as before.
 #[cfg(feature = "cuda")]
 fn routed_launch_inter(geometry: &RoutedGeometry, layer: usize) -> Result<usize, String> {
     // One rank's share is the whole width, which the plan states unpadded.
@@ -5214,7 +5215,15 @@ fn routed_launch_inter(geometry: &RoutedGeometry, layer: usize) -> Result<usize,
     let plan = crate::plan::description().plan();
     let tile = sparkflash_model::layout::expert_tile(plan.architecture())
         .map_err(|error| format!("layer device routed MoE: {error}"))?;
-    if tile.is_none() {
+    // A share of whole 128-wide FP8 tiles is the rank's own run (five tiles over four ranks are
+    // 2/1/1/1), which the plan states and the even width is not.
+    let run = {
+        use sparkflash_model::format::StoredFormat;
+        let format = routed_expert_format(layer)?;
+        format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128)
+            || format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16)
+    };
+    if tile.is_none() && !run {
         return Ok(geometry.local_inter);
     }
     plan.layers()
