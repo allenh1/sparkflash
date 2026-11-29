@@ -1160,8 +1160,9 @@ def run_world(
             args, out, checkpoint, tokenizer, staged, world, node_list, peer_list
         )
         seam_gated = args.stored_format in SEAM_GATED
+        seam_index = seam_prompt_index(args)
         seam_dir = out / f"seam-w{world}"
-        if seam_gated:
+        if seam_index is not None:
             # Rank 0's dump is the stream every rank holds after its reduce; warm-up off so the
             # first pass is the seam prompt's, on every rank (warm-up is a collective walk).
             shutil.rmtree(seam_dir, ignore_errors=True)
@@ -1177,9 +1178,8 @@ def run_world(
             if result.returncode != 0:
                 raise WorldFailure(f"the {world}-rank device group did not start")
             wait_ready(url, logs=out / f"logs-serve-{world}")
-            if seam_gated:
-                prompt = variant_prompts(args.stored_format)[SEAM_GATED[args.stored_format]["prompt"]]
-                post_prompt(url, prompt)
+            if seam_index is not None:
+                post_prompt(url, variant_prompts(args.stored_format)[seam_index])
                 check_seams(args.stored_format, world, seam_dir, out / "seam-host")
             agreed = run(
                 [
@@ -1405,9 +1405,18 @@ def post_prompt(url: str, prompt: list[int]) -> None:
         ) from error
 
 
+def seam_prompt_index(args: argparse.Namespace) -> int | None:
+    """The prompt whose first prefill pass both sides dump: a seam-gated variant's own, or the
+    one `run --seam-report` names for any other variant (a report, never a gate)."""
+    if args.stored_format in SEAM_GATED:
+        return SEAM_GATED[args.stored_format]["prompt"]
+    return args.seam_report
+
+
 def check_seams(variant: str, world: int, device: Path, host: Path) -> None:
-    """Hold each layer's median row to the variant's bar, and print the table."""
-    gate = SEAM_GATED[variant]
+    """Hold each layer's median row to the variant's bar, and print the table (only the table
+    for a variant run with `--seam-report`)."""
+    gate = SEAM_GATED.get(variant)
     table = seam_drift(device, host)
     worst = max(median for _, _, median, _, _ in table)
     for layer, rows, median, largest, flipped in table:
@@ -1415,6 +1424,9 @@ def check_seams(variant: str, world: int, device: Path, host: Path) -> None:
             f"  seam {layer}: median {median:.3e} max {largest:.3e} over {rows} rows; "
             f"{flipped} row(s) past {SEAM_FLIP_FACTOR:g}x the median"
         )
+    if gate is None:
+        print(f"second-shape: world {world} seam report: largest median {worst:.3e} (not gated)")
+        return
     if worst > gate["bar"]:
         raise WorldFailure(
             f"the {world}-rank device group's largest median seam is {worst:.3e}, past the bar "
@@ -1517,15 +1529,18 @@ def run_test(args: argparse.Namespace) -> int:
     global_file.write_text(result.stdout)
     global_ids = json.loads(global_file.read_text())
     print(f"second-shape: host reference {result.stdout.strip()}")
-    if args.stored_format in SEAM_GATED:
+    if seam_prompt_index(args) is not None:
         if not args.device:
-            fail(f"{args.stored_format} is gated on the device's seams; it runs with --device")
+            fail(f"{args.stored_format}'s seams are the device's; it runs with --device")
         # The reference's boundary table for the seam prompt's prefill, which every world's
         # device dump is held to.
         seam_host = out / "seam-host"
         shutil.rmtree(seam_host, ignore_errors=True)
         seam_prompts = out / "seam-prompt.json"
-        index = SEAM_GATED[args.stored_format]["prompt"]
+        index = seam_prompt_index(args)
+        prompts = variant_prompts(args.stored_format)
+        if not 0 <= index < len(prompts):
+            fail(f"--seam-report {index}: the variant has prompts 0..{len(prompts) - 1}")
         seam_prompts.write_text(json.dumps([variant_prompts(args.stored_format)[index]]))
         result = run(
             [
@@ -1611,6 +1626,13 @@ def main() -> int:
         type=float,
         help="hold the device arm to the reference at every position but its near-ties (see "
         "compare --tie-band); only for a variant in TIE_BAND_VARIANTS, at its measured band",
+    )
+    run_parser.add_argument(
+        "--seam-report",
+        type=int,
+        metavar="PROMPT",
+        help="also dump the first prefill pass of prompt PROMPT on the device at every world and "
+        "print each layer's drift from the host reference's (a report, not a gate; --device only)",
     )
     run_parser.set_defaults(func=run_test)
 
