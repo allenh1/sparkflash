@@ -618,8 +618,10 @@ quantizer and the layout's stated facts.
   no format. Test: `modelopt_u8_codes_bind_in_their_routed_format`. The crate leg of qd7 passed
   (6 of 6 greedy, 72.6 tok/s). The base legs run again in qd8 (TP 4) and qd13 (TP 1).
 * **Status (2026-11-29, windows qd8 and qd13).** The crate's reference rows on the same tip:
-  TP 4 greedy 6 of 6, 69.6 tok/s (qd8); TP 1 plain 17.8, MTP 48.7 and DFlash 2 48.9 tok/s, the
-  drafted turns identical to plain on 6 of 6 (qd13). The base legs did not reach a turn:
+  TP 4 greedy 6 of 6, 69.6 tok/s (qd8); TP 1 plain 17.8, "MTP" 48.7 and DFlash 2 48.9 tok/s, the
+  drafted turns identical to plain on 6 of 6 (qd13). The "MTP" leg drafted with DFlash 2: the crate
+  takes the DFlash 2 snapshot from the hub cache on its own when `SPARKFLASH_QWEN4_DFLASH2` is
+  unset (laptop run l4's trace, below). The base legs did not reach a turn:
   * TP 4 (qd8) refused at the bind: `layers.0.ffn.experts.0.w1.weight: arena slice is 245760
     bytes but this rank's planned payload is 204800`. Once the codes' format was known, the plan
     padded each expert share to its tile (160 columns read, 192 held), and the bind's byte rule
@@ -665,7 +667,7 @@ quantizer and the layout's stated facts.
   laptop (one RTX Spark N1X, CUDA 13.4) for TP 1, so the cluster windows no longer carry the TP 1
   legs. Both sides ran on the laptop, so the compares lean on no cluster record. The checkpoint
   converted at world 1 in 583 s (76 GB).
-  * l1 ran the crate's legs: plain 19.3, MTP 53.9 and DFlash 2 54.1 tok/s, the drafted turns
+  * l1 ran the crate's legs: plain 19.3, "MTP" 53.9 and DFlash 2 54.1 tok/s, the drafted turns
     identical to plain on 6 of 6. The base's legs did not boot. Since `5601d7f2` a one-rank base
     opens an NCCL communicator over the one-rank transport, and the laptop's server had no NCCL on
     its library path. The console sets the path itself. l2 and l3 point it at the laptop's own
@@ -687,16 +689,21 @@ quantizer and the layout's stated facts.
     default is the old test, so GLM, DeepSeek, Inkling and Dory are unchanged. Qwen's codec
     matches its own spelling. Test:
     `a_thinking_prompt_opens_the_reasoning_channel_and_a_closed_one_does_not`.
-  * Open, rule 4: the base's MTP gains nothing. Over 662 steps at depth 2 it accepted 1.01
-    drafts a step (0, 1 and 2 accepted on 219, 220 and 223 steps), so the first draft lands about
-    67% of the time. The crate's 53.9 tok/s against its 19.3 implies close to two a step. A read
-    of the entry against the crate's `mtp_pass` (the whole-width zero-centred `hnorm`, the mean
-    fold, the normed embedding, `e_proj + h_proj`, the widen), the pairing (row `q` reads the
-    main row at `q - 1` and token `q`), the chained second draft (the stage's own stream) and the
-    verify seed (decision 2 above) found no difference. The next step is a stage-by-stage compare
-    of one draft step's rows on the laptop. DFlash 2 is 13% under the crate's (47.1 against
-    54.1).
-
+  * The base's MTP gains nothing over its plain decode (26.0 against 26.2). Over 662 steps at
+    depth 2 it accepted 1.01 drafts a step (0, 1 and 2 accepted on 219, 220 and 223 steps), so
+    the first draft lands about 67% of the time. l1's crate "MTP" 53.9 drafted with DFlash 2: the
+    crate's loader takes the DFlash 2 snapshot from the hub cache when `SPARKFLASH_QWEN4_DFLASH2`
+    is unset (l4's trace showed the block's seven drafts). l5 ran the crate's real MTP head (an
+    empty `HF_HUB_CACHE`, so it logs "no draft head"): 27.5 tok/s against its plain 19.3, 6 of 6
+    turns equal to plain, and 697 of 1394 drafts accepted. That is 50% a draft at depth 2, the
+    base's rate. So the base's acceptance matches the crate's, and the done-when bar holds for
+    MTP. Both sides spend about the same on a drafted step (the base 77 ms for 2.01 tokens, the
+    crate 73 ms for 2.0). The base's plain step is 36% cheaper (38 against 52 ms), so the same
+    drafted step no longer pays for itself. That is rule 4's question for the drafted verify, not
+    a drafting fault: the 3-row verify costs the base twice its 1-row step.
+  * DFlash 2: the base 47.1 tok/s against l1's crate 54.1 (-13%), on adaptive depth. The base
+    accepted 2.68 drafts a step over 365 traced steps (0 on 90, all 7 on 70). l6 traces the
+    crate's DFlash 2 acceptance on the same prompts.
 ### N. Numerics
 
 * **N1.** `scripts/producer-capture.py` learns Qwen (HF BF16 for 3.8 and 3.6; the ModelOpt NVFP4

@@ -1,7 +1,8 @@
 # Milestone 4: GLM runs on the base, and its crate is deleted
 
-Status: **every item landed; the end battery ran** (windows `m4battC` and `m4battD2` at
-`c43a061a`, 2026-11-29), and rule 4 at the 109k prefill waits on window `m5qs11`'s probe. The released GLM-5.3-Flash serves from the base at four ranks, answers
+Status: **closed (2026-11-29).** Every item landed, the end battery ran (windows `m4battC` and
+`m4battD2` at `c43a061a`), and rule 4 holds at the 109k prefill (window `m5qs11`'s probe). The
+released GLM-5.3-Flash serves from the base at four ranks, answers
 greedy, sampled and image turns coherently and stops on its own ends. The coverage half of its
 numerics evidence is captured and passes the declared bar
 ([v4-coverage.md](../numerics/glm53/v4-coverage.md)). The tower is held stage by stage from the
@@ -95,9 +96,18 @@ four nodes, 186 cubins).
   against 0.18-0.25 s). It is behind on the 109k prefill, by 8% and 16%. Window `r4h2` measured the
   same split prefill at 104k ahead of the crate (78.5 s against 86.1 s) on a fresh boot with the
   long prompt first. In the speed script the long prompt follows two 9k prompts on the same server.
-  So the open question is whether the earlier prompts slow the base's long prefill. Window `m5qs11`
-  leads with a probe that boots twice, once with the long prompt first and once after the 9k
-  prompts. Rule 4 is not closed until it answers.
+  So the open question was whether the earlier prompts slow the base's long prefill. Window
+  `m5qs11` (2026-11-29 20:32-20:39Z, the tip `d13c9c14`) led with a probe on the base alone:
+
+  | boot | prompts in order | 109k prefill |
+  |---|---|---|
+  | r4p-1 | 84k, then 109k | 84.56 s (1293 tok/s) |
+  | r4p-2 | 109k first | 82.28 s (1329 tok/s) |
+  | r4p-2 | then 9k twice (1535, 1553 tok/s), then 109k | 82.94 s (1318 tok/s) |
+
+  The earlier prompts cost nothing, so the base's 91.6 and 98.95 s in battD2 were run-to-run spread
+  on the cluster, not a slow path. The base's 109k prefill is 82.3-84.6 s against the crate's
+  85.0-85.3 s, so rule 4 holds at 100k, and milestone 4 is closed.
 * *DFlash 2:* the base decodes at 40.0 tok/s against the crate's 33.8 (three prompts each) and
   prefills 9k at 1356 against 1136 tok/s.
 * *Prompts:* France is "Paris", 2+2 is "4", and the ready check is "READY", each with `stop`.
