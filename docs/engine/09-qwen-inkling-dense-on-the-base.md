@@ -1193,6 +1193,32 @@ world 4 only.
   * The crate's Inkling rows, for D and S (window m5dg5, 117k prompt): plain first token 113.9 s
     and 38.92 ms a token, repeat 34.29 ms; drafted 110.1 s and 28.64 ms a token (297 of 366
     accepted), repeat 14.49 ms (636 of 649).
+* **Status (2026-11-29, window m5qs3, at `5601d7f2`).** The walk got past the top-level reads and
+  refused four more seams, each fixed in `fc4c9bce`:
+  * Qwen at TP 4: `2 key/value heads over 4 ranks; the shard plan holds no shared key/value
+    head`. The base's loaders split `kv_rows` by the name rule, an even row split that hands a
+    rank half a head. A layout tensor split by key/value heads now states its `kv_heads`
+    (refused by name when the binding states none, or when the first axis is not whole heads), and
+    the shard plan reads a whole head where the world does not divide them (`ShareKind::Heads`,
+    the crate's `Shard::kv_heads` rule: rank r reads head `r * heads / world`). Where the world
+    divides the heads (Inkling's 8, GLM, DeepSeek) no run is added and the plan's hash is the same.
+    Test: `a_key_value_split_reads_whole_heads` (TP 4 runs, TP 2 and 1 unchanged, a partial head
+    refused).
+  * Qwen at TP 4: `stated layer 48: the plan states no expert format for layer 48`. The draft
+    stage's experts are claimed under `Part::Mtp` (FP8 E4M3, BF16 128 tiles), the language blocks'
+    under `Part::Moe` (NVFP4); the format lookup now asks the stage's part for the stage's block
+    (`Description::routed_expert_format`). Test: in `only_a_grouped_query_copy_is_a_stated_stage`.
+  * Inkling (second shape and release): `layer 1 claims no tensor ending .attn_res_query`. A
+    per-block tensor the layout names by slot and no part claims is found beside the block's
+    claimed names (`Description::block_tensor`). Test: `a_block_names_a_slotted_tensor_no_part_claims`.
+  * Inkling release at TP 4: `the scaled route's gate/up codes are not a uniform stride apart`.
+    The plan sorted its shards by name, so the 384 views of the stacked `experts.w13_weight` sat in
+    lexical order (0, 1, 10, 100, ...). Shards are now placed by (stored tensor, run), which is the
+    stored order; a plan without stacked views sorts as before. Test:
+    `a_stacked_tensor_s_runs_are_placed_in_run_order`.
+  * Both changes alter rank files (Qwen TP 4's attention shards, Inkling's expert slab order), and
+    `bind_plan_pair` refuses a stale file by its bytes, so window m5qs4 reconverts both.
+  * GLM at the tip, as a guard: 6 of 6 greedy at 37.9 tok/s.
 * **Decision (2026-11-29, overnight): the crate's device test allows a tie inside its bound.**
   `the_device_prefill_and_decode_agree_with_the_host` failed in m5dg5 at decode: the device chose
   122 (1.0781) and the host 156 (1.0773), with every logit inside the bound (largest difference
