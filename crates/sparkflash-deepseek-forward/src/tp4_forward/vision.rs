@@ -264,13 +264,12 @@ impl DeviceLayer<'_> {
             TowerKind::Deepseek
         } else if source.is_some_and(|source| InklingTower::stored_in(source)) {
             TowerKind::Axial
-        } else if [
-            "vision.patch_embed.proj.weight",
-            "model.visual.patch_embed.proj.weight",
-        ]
-        .iter()
-        .find_map(|name| spec(name))
-        .is_some_and(|spec| spec.shape.len() != 2)
+        } else if source
+            .and_then(|source| {
+                sparkflash_kernels::vision_tower::stored_prefix(source, "patch_embed.proj.weight")
+            })
+            .and_then(|prefix| spec(&format!("{prefix}patch_embed.proj.weight")))
+            .is_some_and(|spec| spec.shape.len() != 2)
         {
             TowerKind::Glm
         } else {

@@ -28,10 +28,7 @@ use crate::cuda_driver::{Cuda, Deviceptr, Kernel};
 use crate::vision_tower::PlacedTensor;
 use sparkflash_engine::{DType, WeightSource};
 
-/// The prefix the released checkpoint spells the tower with.
-pub const RELEASED_PREFIX: &str = "model.visual.";
-/// The prefix the base's layout gives the same tensors.
-pub const BASE_PREFIX: &str = "vision.";
+pub use crate::vision_tower::{BASE_PREFIX, RELEASED_PREFIX};
 /// The tower's width.
 pub const DIM: usize = 1024;
 /// Query heads a patch has.

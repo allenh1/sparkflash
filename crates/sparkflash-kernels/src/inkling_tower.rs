@@ -299,20 +299,15 @@ impl std::fmt::Debug for InklingTower {
     }
 }
 
-/// The tower's checkpoint prefix.
-const PREFIX: &str = "model.visual";
-
-/// The tower's patch projection, which only this tower's checkpoint names.
-fn patch_tensor() -> String {
-    format!("{PREFIX}.backbone.embeddings.patch_embedding.weight")
-}
+/// The tower's patch projection after its prefix, a name only this tower's checkpoint holds.
+const PATCH_TENSOR: &str = "backbone.embeddings.patch_embedding.weight";
 
 impl InklingTower {
     /// Whether `source` stores this tower: its patch projection, a name no other tower uses, so
     /// a caller picks the tower by the checkpoint's own index and spells none of its names.
     #[must_use]
     pub fn stored_in(source: &dyn WeightSource) -> bool {
-        source.spec(&patch_tensor()).is_ok()
+        crate::vision_tower::stored_prefix(source, PATCH_TENSOR).is_some()
     }
 
     /// Loads the kernels from `cubin` (an image that exports the six `opt_vision_*` bodies at
@@ -349,11 +344,21 @@ impl InklingTower {
             attention: kernel("opt_vision_attn")?,
         };
 
-        let prefix = PREFIX;
+        // The released checkpoint spells the tower `model.visual.*`, the base's converted ranks
+        // `vision.*` (the layout's slots); the patch projection says which this source holds.
+        let prefix = crate::vision_tower::stored_prefix(source, PATCH_TENSOR)
+            .ok_or_else(|| {
+                format!(
+                    "the source stores no {}{PATCH_TENSOR} or {}{PATCH_TENSOR}",
+                    crate::vision_tower::RELEASED_PREFIX,
+                    crate::vision_tower::BASE_PREFIX
+                )
+            })?
+            .trim_end_matches('.');
         let embeddings = format!("{prefix}.backbone.embeddings");
         let intermediate = MLP;
         let mut arena = Arena::default();
-        let patch = arena.place(patch_tensor(), &[WIDTH, CELLS.patch_values()], PATCH_STRIDE);
+        let patch = arena.place(format!("{prefix}.{PATCH_TENSOR}"), &[WIDTH, CELLS.patch_values()], PATCH_STRIDE);
         let ln_pre = arena.norm(&format!("{prefix}.backbone.ln_pre"));
         let mut blocks = Vec::with_capacity(config.depth);
         for layer in 0..config.depth {

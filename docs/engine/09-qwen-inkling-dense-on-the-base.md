@@ -955,6 +955,16 @@ world 4 only.
   Decided overnight: the base's splice (the tower's rank writes the rows, the group's exchange
   carries them) replaces the crate's summed-rows hand-off when the device arm lands, as it did for
   GLM; the plan's "summed-rows" is the crate's mechanism, not a fact of the model.
+* **Status (2026-11-29, I2b and the tower's spelling).** I2b landed as `90a0fe10` and `c8d17ba3`:
+  `sparkflash_kernels::inkling_tower` is the one driver the crate and the base run, the base
+  builds `axial_vision_sm121` from the shared bodies, and its splice binds `Tower::Axial` when the
+  source stores the backbone's patch projection. Once W wrote the tower under its slots
+  (`vision.*`, 214a5c5e), the driver's one spelling (`model.visual.*`) would have missed the base's
+  converted ranks, and the splice would have fallen through to a text-only serve. The two
+  spellings are now one shared rule (`vision_tower::stored_prefix`, which GLM's tower constants
+  and the base's tower pick also read): a tower reads the spelling its source holds, and a source
+  holding neither is refused by name. Left for I3: the image probes on the base
+  (`inkling-image-probe.py`) against the crate's, at D118's bar.
 * **W. Weights.** Ranks through `sparkflash_device::converted`; the shared writer gains an
   `inkling` variant with both expert formats, both layer kinds, a six-layer block and a tiny
   drafter.
