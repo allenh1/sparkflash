@@ -38,6 +38,74 @@ describe what it was.
 
 Line numbers are the tree's at `m3/finish` `bdeb563a`.
 
+## Rule 4 and the split default (2026-11-29, overnight)
+
+**Fixes.** Rule 4's first rounds (window r4f, 2026-11-29) found the base behind the crate on decode
+and on long prefill. Four changes, each bit-neutral for GLM except where stated, and none moving
+another model's kernels:
+
+* `e0d6341c`: the MTP layer drafted one token a step, where the carried profile states depth 3
+  and the crate drafted up to three (decode 36.8 against 42.0 tok/s). The chain now reads
+  `dspark_k`, then `speculation.drafts`, then `speculation.depth`, and stops early under the
+  verify's adaptive rule, as the crate's `draft_while` did.
+* `20a74c35`: the exact BF16 projection covered only the shapes the tiled GEMV splits once, and
+  every other exact part fell back to the row GEMV in 512-row groups (3.07 s of a 104k prefill).
+  It now takes any split count, bit-equal to the tiled GEMV at the same count.
+* `2f398be9`: a held projection wrote f32 and then ran a separate `draft_round` pass over its
+  output (18,063 passes, 3.9 s of a 104k prefill). The shared tile bodies take a held switch that
+  rounds on the store, bit-equal to the pass.
+* `5a514cde`: KDA's four held values (the conv's SiLU, beta, the delta rule's output and the
+  gated norm's output) each took the same extra pass. They now round on their stores, bit-equal.
+
+**The split default.** A stated manifold stack's prompt chunks split by rows over the ranks
+(`bca75277`, `ad53e883`; `SPARKFLASH_PREFILL_SP=0` keeps them whole). Decision (overnight,
+recorded for the owner): **split stays the default.** Teacher-forced on the same prompts
+(window gd7c), split against whole agrees on 99.90% of top-1 picks with KL 8.35e-5, and both sit
+at the same distance from version 4, so the split moves no more than the reorder already
+registered. It is faster at 9k (window gd7c) and at 100k (window r4h2, `c12e6785`): r4f's
+104,184-token prompt, uncached, on fresh boots in two alternated rounds (split, crate, whole):
+
+| prefill at 104k | round 1 | round 2 | mean |
+| :-- | --: | --: | --: |
+| base, split (the default) | 78.66 s (1,324.5 tok/s) | 78.33 s (1,330.1 tok/s) | 78.5 s |
+| crate (`sf-m4-base`) | 87.96 s (1,184.5 tok/s) | 84.20 s (1,237.3 tok/s) | 86.1 s |
+| base, whole (`SPARKFLASH_PREFILL_SP=0`) | 92.34 s (1,128.3 tok/s) | 91.18 s (1,142.6 tok/s) | 91.8 s |
+
+The default is 9% faster than the crate at 100k, so rule 4 holds there. Whole chunks on the base
+are 7% slower than the crate, which split its chunks by rows too; the opt-out keeps whole chunks
+for the comparison only.
+
+**Drafting.** At the stated depth of 3, drafted equals plain: 4 of 4 greedy turns identical
+(window gd7c), and equal to the drafted-at-1 run of window r4f.
+
+**Rule 4's table (window gd7c, `8b2ba89b`).** Three base boots against three crate boots
+(`sf-m4-base`, the pre-move build), alternated, each fresh. The two values per cell are the
+script's two prompts.
+
+| row | base | crate |
+|---|---|---|
+| 9k prefill (tok/s) | 1570 / 1549, 1533 / 1335, 1371 / 1394 | 971 / 1002, 1362 / 1277, 1248 / 1033 |
+| decode (tok/s) | 36.8 / 36.5, 33.7 / 37.5, 34.4 / 37.7 | 21.5 / 29.2, 36.6 / 33.3, 41.0 / 33.3 |
+| 100k prefill (s) | 82.4, 90.7, 89.8 | 84.3, 82.2, 83.5 |
+
+The base is faster at 9k prefill in every round and level on decode. The 100k prefill here is
+about 5% slower on the mean, though its fastest boot beats every crate boot; window r4h2 (the
+table above, timing off, the crate and the base on the same nodes in the same hour) measures the
+base 9% faster at 100k and supersedes this row. The stage ledger of one base
+boot at 104,184 tokens (84.5 s with timing on) holds 70.1 s of kernels in 27 bulk chunks of up to
+4,096 rows (the crate's chunk). The largest are the q8 expert MMA (16.2 s), the pooled index
+scores (16.1 s, the crate's kernel and launch), the wide BF16 tile (7.5 s) and the sparse
+attention (5.9 s). The crate's path records no ledger, so the comparison is by wall time only.
+
+**Rule 1, alternated (window dpab4, tip `8b2ba89b` binary `b233dfe3` against production
+`5a299b15`).** The repetitions section 5 still owed. Two ledger boots on the same 16K prompt: the
+production build 6,361.8 ms and the tip 6,302.0 ms to the first token, with 13.697 s of prefill
+kernels on both (0.2 ms apart) over the same 152 of 152 kernel rows. Then three alternated rounds
+of six prompts each (ABBA): the tip 6,721.0 / 6,331.8 / 6,861.3 ms a round (mean 6,638.0, median
+of the 18 prompts 6,809.3) against production 6,725.0 / 6,915.1 / 6,719.0 (mean 6,786.4, median
+6,812.3). The released DeepSeek is no slower. Window dpab2's 2.5-6% gap was the boot order: it ran
+each build once, in one order, and the alternation removes it.
+
 ## Progress (2026-11-26, `11cf56b0`)
 
 Items 1 to 9 of section 5 are in the tree and measured on four nodes: GLM's text stack runs on
