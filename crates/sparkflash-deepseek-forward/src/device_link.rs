@@ -60,6 +60,20 @@ pub fn vision_enabled(cubins: &Path) -> bool {
         .vision
         .unwrap_or(true)
         && cubins.join(VISION_CUBIN).is_file()
+        && tower_refusal(crate::plan::cached_values()).is_none()
+}
+
+/// Why the base cannot open the tower of the model `values` describe, if it cannot. Such a serve
+/// takes text only: a request carrying an image is refused by name, and the boot check judges the
+/// language parts alone.
+///
+/// A grouped-query stack with a multimodal rotary is one (Qwen3.8's): the base turns a text
+/// token's rotary with its three positions equal, and an image's positions differ by axis.
+#[must_use]
+pub fn tower_refusal(values: &sparkflash_engine::config::ModelConfig) -> Option<String> {
+    values
+        .gqa
+        .and_then(|geometry| geometry.refuse_unbuilt("vision", false).err())
 }
 
 /// The image placeholder's id, from the plan's own description.

@@ -5279,8 +5279,20 @@ pub(super) fn check_checkpoint_plan(
     // The DeepSeek device arm loads and runs the 14-patch tower, so its serving set keeps
     // Vision: a 16-patch document is still refused at boot. (The Qwen and GLM packs use
     // [serving_language] instead.) The catalogue's own boot_check still judges the whole plan.
+    // A tower the base cannot open (`tower_refusal`) is never bound: that serve refuses images
+    // by name, so its set is the language parts alone.
+    let towerless = sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+        .ok()
+        .and_then(|values| crate::device_link::tower_refusal(&values));
+    let parts = match &towerless {
+        Some(refusal) => {
+            eprintln!("sparkflash serve: text only, images are refused: {refusal}");
+            sparkflash_ops::parts::serving_language(Target::Sm121)
+        }
+        None => serving(Target::Sm121),
+    };
     let failures = resolver
-        .boot_check_serving(&plan, &serving(Target::Sm121))
+        .boot_check_serving(&plan, &parts)
         .err()
         .unwrap_or_default();
     if failures.is_empty() {
@@ -10339,6 +10351,38 @@ mod device_token_serve_tests {
         .expect("the released configuration");
         check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
             .expect("the released DeepSeek config plans and resolves at TP4");
+    }
+
+    /// The base cannot open Qwen3.8's tower (its multimodal rotary), so the device boot check
+    /// judges the language parts alone and the serve refuses images by name; DeepSeek's tower is
+    /// still judged.
+    #[test]
+    fn the_qwen_nvfp4_checkpoint_boots_text_only_on_the_device_arm() {
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        std::fs::write(
+            dir.path().join(CHECKPOINT_CONFIG_NAME),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
+        )
+        .expect("the carried configuration");
+        let config = dir.path().join(CHECKPOINT_CONFIG_NAME);
+        let plan = EnginePlan::from_path(&config, Target::Sm121, 4, 0).expect("Qwen plans");
+        let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan).expect("values");
+        let refusal = crate::device_link::tower_refusal(&values).expect("the tower is refused");
+        assert!(refusal.contains("multimodal rotary"), "{refusal}");
+        check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
+            .expect("Qwen3.8 NVFP4's language parts resolve at TP4");
+        let released = EnginePlan::from_json(
+            include_str!(
+                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            ),
+            Target::Sm121,
+            4,
+            0,
+        )
+        .expect("DeepSeek plans");
+        let values =
+            sparkflash_deepseek_forward::plan::values_from_plan(&released).expect("values");
+        assert_eq!(crate::device_link::tower_refusal(&values), None);
     }
 
     /// Rewrite every model_type in the document, including the nested text and vision configs.
