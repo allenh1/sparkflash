@@ -19,7 +19,9 @@
 //! a top-level tensor the walk asked for by its slot and the plan named by its stored name, a
 //! block tensor the layout slots and no part claims, the draft stage's experts asked for under
 //! the language blocks' part, a key/value split that handed a rank half a head, and a stacked
-//! tensor's experts placed out of run order. This gate asks every release the questions those
+//! tensor's experts placed out of run order. Battery m4battC found one more on a fixture: a
+//! recurrent block off the stated walk whose part claimed none of the dense format route's
+//! entries. This gate asks every release the questions those
 //! defects answered wrongly, for every rank of every world, and reports every refusal at once.
 //!
 //! It reads only headers, so it runs on a skeleton: each `*.safetensors` file's header with its
@@ -34,6 +36,7 @@ use std::path::PathBuf;
 use sparkflash_deepseek_forward::plan;
 use sparkflash_device::converted::load_checkpoint_headers_once;
 use sparkflash_device::resident::{Placement, ResidentPlan};
+use sparkflash_kernels::dense_format::DenseIo;
 use sparkflash_model::layout::TensorSplit;
 use sparkflash_model::{Architecture, Part, TpPlan};
 
@@ -137,10 +140,18 @@ fn check_rank(
         .collect();
 
     // Every name the plan holds is one the converted file holds; a stacked tensor's per-expert
-    // name, by its first expert's view.
+    // name, by its first expert's view. A layout's scale companion of a weight the checkpoint
+    // stores unscaled (a BF16 variant of a scaled layout) has nothing to hold.
+    let unscaled_weight = |name: &str| {
+        name.strip_suffix(".scale").is_some_and(|stem| {
+            shards
+                .get(format!("{stem}.weight").as_str())
+                .is_some_and(|weight| weight.format.is_some_and(|format| format.is_unscaled()))
+        })
+    };
     for name in description.tensor_names() {
         let held = name.replace("{expert}", "0");
-        if !shards.contains_key(held.as_str()) {
+        if !shards.contains_key(held.as_str()) && !unscaled_weight(&held) {
             gate.push(format!(
                 "the plan names {name:?} and the converted plan holds no such tensor"
             ));
@@ -201,6 +212,25 @@ fn check_rank(
             gate.push(format!(
                 "block {block}: the plan states no routed expert format"
             ));
+        }
+    }
+    // Off the stated walk, a grouped-query or recurrent block's projections have no released
+    // body: the dense format route reads them, so the part claims that route's four entries
+    // decoding the block's stored class (the device's `attach_dense_format`).
+    if !plan::stated_stack() {
+        for block in 0..description.values().n_layers {
+            for part in [Part::GqaAttention, Part::GdnScan, Part::KdaScan] {
+                let Some(operand) = description.operand(Some(block), part) else {
+                    continue;
+                };
+                for io in DenseIo::ALL {
+                    if let Err(error) =
+                        description.symbol_decoding(Some(block), part, io.prefix(), operand.stored)
+                    {
+                        gate.push(format!("block {block}: {error}"));
+                    }
+                }
+            }
         }
     }
     // A key/value split reads whole heads on every rank.

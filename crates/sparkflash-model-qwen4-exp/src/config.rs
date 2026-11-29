@@ -587,7 +587,8 @@ impl Qwen4ExpConfig {
     ///
     /// Three Gated DeltaNet layers and one full-attention layer, the release's 3:1 schedule, at
     /// widths the device kernels take: every inner dimension is a whole 128-column tile, so the
-    /// FP8 fixture's projections are the tile-scaled kind, and the attention head is 32 wide.
+    /// FP8 fixture's projections are the tile-scaled kind, and every key/value head and fused
+    /// GDN run is whole tiles, as the FP8 layout's head and section splits state them.
     ///
     /// # Panics
     /// Only if the rendered document cannot be parsed again, which its own test rules out.
@@ -604,14 +605,17 @@ impl Qwen4ExpConfig {
         ];
         config.num_attention_heads = 4;
         config.num_key_value_heads = 2;
-        config.head_dim = 32;
+        // A 128-wide head: each key/value head's projection rows are one whole FP8 tile.
+        config.head_dim = 128;
         config.partial_rotary_factor = 0.25;
-        config.mrope_section = [2, 1, 1];
+        config.mrope_section = [8, 4, 4];
         config.vocab_size = 256;
         config.max_position_embeddings = 512;
         config.linear_key_head_dim = 32;
         config.linear_value_head_dim = 32;
-        config.linear_num_key_heads = 2;
+        // Four key heads: the fused projection's query, key and value runs are each a whole
+        // 128-row tile, which a tile-scaled FP8 layout states its scale sections in.
+        config.linear_num_key_heads = 4;
         config.linear_num_value_heads = 4;
         config.moe_intermediate_size = 128;
         config.shared_expert_intermediate_size = 128;
@@ -1712,6 +1716,17 @@ fn default_vision_end() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The FP8 fixture opens its release's layout, which states the fused GDN projection's scale
+    /// rows as tile sections and the key/value projections' rows as whole heads: a fixture whose
+    /// runs or heads straddle a tile is refused by that layout at every world.
+    #[test]
+    fn the_qwen35_moe_fp8_fixture_opens_its_layout() {
+        let config = Qwen4ExpConfig::tiny_qwen35_moe(DenseQuant::Fp8Block);
+        sparkflash_model::layout::described_tensors(&config.architecture)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .expect("the FP8 release's layout describes the fixture");
+    }
 
     /// The packed arm resolves a boot plan from the checkpoint's own `config.json` before it reads
     /// a weight (`check_plan`), so a release that plans at TP1 and not at TP4 is refused at boot

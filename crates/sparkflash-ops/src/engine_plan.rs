@@ -1113,10 +1113,11 @@ fn part_symbols(architecture: &Architecture) -> Vec<PartSymbols> {
         .collect()
 }
 
-/// A grouped-query or Gated DeltaNet block inside the DeepSeek stack: the base runs the shared
-/// body ([crate::roles::GqaLayer], [crate::roles::GdnLayer]) with the block's projections on the
-/// dense format route, so the part claims the route's entries, as the DeepSeek image's dense-FFN
-/// part catalogues them. A stack with neither block claims nothing more.
+/// A grouped-query, Gated DeltaNet or Kimi Delta Attention block inside the DeepSeek stack: the
+/// base runs the shared body ([crate::roles::GqaLayer], [crate::roles::GdnLayer]) with the
+/// block's projections on the dense format route, so the part claims the route's entries, as the
+/// DeepSeek image's dense-FFN part catalogues them. A stack with none of these blocks claims
+/// nothing more.
 fn foreign_part_routes(architecture: &Architecture) -> Vec<PartSymbols> {
     let parts = architecture.parts();
     let Some(mlp) = crate::parts::CATALOGUE.iter().find(|entry| {
@@ -1124,7 +1125,7 @@ fn foreign_part_routes(architecture: &Architecture) -> Vec<PartSymbols> {
     }) else {
         return Vec::new();
     };
-    [Part::GqaAttention, Part::GdnScan]
+    [Part::GqaAttention, Part::GdnScan, Part::KdaScan]
         .into_iter()
         .filter(|part| parts.contains(*part))
         .map(|part| PartSymbols {
