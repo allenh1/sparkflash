@@ -287,12 +287,12 @@ impl Description {
 
     fn opened(plan: EnginePlan, crate_arithmetic: bool) -> Result<Self, ConfigError> {
         // The per-rank widths read the plan's world while the index is built. Indexing a plan is
-        // not installing it: the installed plan's world comes back after, so a description built
-        // beside the installed one (a test's second model) leaves every per-rank width alone.
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let installed = AtomicUsize::swap(&WORLD_VALUE, plan.tp().world(), Ordering::Relaxed);
+        // not installing it: the world is this thread's while it indexes, so a description built
+        // beside the installed one (a test's second model) leaves every per-rank width another
+        // thread reads alone, even while it indexes.
+        let outer = INDEXING_WORLD.with(|world| world.replace(plan.tp().world()));
         let opened = Self::indexed(plan, crate_arithmetic);
-        AtomicUsize::store(&WORLD_VALUE, installed, Ordering::Relaxed);
+        INDEXING_WORLD.with(|world| world.set(outer));
         opened
     }
 
@@ -821,6 +821,12 @@ static DSPARK_MARKOV_RANK_VALUE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static WORLD_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+std::thread_local! {
+    /// The world of the plan this thread is indexing ([Description::new]), 0 when it indexes
+    /// none: [world] reads it first, so indexing a second plan never moves the installed world.
+    static INDEXING_WORLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn publish_geometry(values: &ModelConfig) {
     use std::sync::atomic::Ordering;
     DIM.store(values.dim, Ordering::Relaxed);
@@ -856,6 +862,10 @@ fn publish_geometry(values: &ModelConfig) {
 /// scan resolves, and a world the kernels were not built for is a row the scan shows.
 #[must_use]
 pub fn world() -> usize {
+    let indexing = INDEXING_WORLD.with(std::cell::Cell::get);
+    if indexing > 0 {
+        return indexing;
+    }
     ensure_geometry();
     std::sync::atomic::AtomicUsize::load(&WORLD_VALUE, std::sync::atomic::Ordering::Relaxed).max(1)
 }
