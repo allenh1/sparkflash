@@ -1,16 +1,31 @@
 # Milestone 4: GLM runs on the base, and its crate is deleted
 
-Status: **C, I1-I3, S3 and the served gate landed; S4, the sweep and the end battery open**,
-2026-11-28 (`51fac273`); see *Progress* below. The released GLM-5.3-Flash serves from the base at
-four ranks, answers greedy, sampled and image turns coherently and stops on its own ends, and the
-coverage half of its numerics evidence is captured and passes the declared bar
+Status: **every item landed; the end battery is running** (windows `m4battC` and `m4battD` at
+`c43a061a`), 2026-11-29. The released GLM-5.3-Flash serves from the base at four ranks, answers
+greedy, sampled and image turns coherently and stops on its own ends. The coverage half of its
+numerics evidence is captured and passes the declared bar
 ([v4-coverage.md](../numerics/glm53/v4-coverage.md)). The tower is held stage by stage from the
-producer's own inputs (every block within 5e-3, the tail within the original bar, the end-to-end
-cosine), which replaced an end-to-end relative-L2 leg the tower's own conditioning cannot meet
-(section 4's I note, ruled 2026-11-28). GLM's device FP8 activation scale is the producer's
-`amax * (1/448)` (`0601a1a7`). Still open: S4's identity (the serve's numerics line and ledger name
-DeepSeek), its monitor pair and version 4's registration, the historical-document sweep, and the
-end battery (E) — each with its next step in section 4.
+producer's own inputs: every block within 5e-3, the tail within the original bar, and the
+end-to-end cosine. That replaced an end-to-end relative-L2 leg the tower's own conditioning cannot
+meet (section 4's I note, ruled 2026-11-28). GLM's device FP8 activation scale is the producer's
+`amax * (1/448)` (`0601a1a7`). What closed on 2026-11-28 and 29:
+
+* **Rule 4.** GLM on the base is no slower than on the crate: about 9% faster at 100k and level at
+  6.6k (*Rule 4 and the split default*, below).
+* **Rule 1.** The released DeepSeek is no slower on alternated rounds (window dpab4, same section).
+* **S4.**
+  * *The identity.* A base serve's numerics line and ledger name GLM: `zai-org/GLM-5.3-Flash ...
+    status=registered`, `ledger GLM`, and "Kimi Delta Attention block 22" for the KDA stack.
+  * *Registration.* Numerics version 5 is registered (D132,
+    [v5-bulk-prefill.md](../numerics/glm53/v5-bulk-prefill.md)), and version 4 is retired.
+  * *The monitor pair.* It is decided, not ported. The fused body has no per-slot expert row for
+    the monitor format to compare. The committed version 1 against version 2 pair stays. A reorder
+    bump needs no monitors row (docs/NUMERICS.md section 5).
+* **The sweep.** No code, build file or script names the crate. Every living document that does
+  says it was deleted on 2026-11-26. What else names it is history: NOTICE's attributions,
+  recorded captures and the onboarding records, which say what was true when they were written.
+
+The end battery's results are added here when the two windows finish.
 
 **The branch gate is green (2026-11-27, `86c65ccb`).** `scripts/branch-gate.sh` exits 0: fmt, both
 clippy steps under `-D warnings`, the workspace's rustdoc job under `-D missing_docs`, and
