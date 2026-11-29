@@ -18841,7 +18841,9 @@ fn run_forward_loop(
             Some(draft::DraftState::open_stated(
                 device,
                 (arena, &*rows),
-                dflare.as_ref().map(|(checkpoint, config)| (*checkpoint, config)),
+                dflare
+                    .as_ref()
+                    .map(|(checkpoint, config)| (*checkpoint, config)),
                 chunk.max(rows::R_MAX),
             )?)
         } else {
@@ -18895,7 +18897,9 @@ fn run_forward_loop(
         }
         // Serving with the vision cubin staged takes images (DECISIONS.md D59): every rank opens the
         // routing kernel, the tower rank the tower too.
-        if link.is_some() && crate::device_link::vision_enabled(dir, crate::plan::description().values()) {
+        if link.is_some()
+            && crate::device_link::vision_enabled(dir, crate::plan::description().values())
+        {
             device.open_vision(dir, request.weights, chunk.max(rows::R_MAX))?;
         }
         if device.embed_table.is_none() {

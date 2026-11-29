@@ -615,8 +615,7 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
     const INKLING: &str =
         include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-    const QWEN: &str =
-        include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+    const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
     for (name, config, rows, resolved) in [
         ("deepseek", DEEPSEEK, 7, false),

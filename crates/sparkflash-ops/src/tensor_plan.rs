@@ -3250,17 +3250,13 @@ mod layout_equality {
         let cases = [
             (
                 "nvfp4",
-                include_str!(
-                    "../../../models/configs/qwen38_flash_next_nvfp4.hf.json"
-                ),
+                include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
                 false,
                 false,
             ),
             (
                 "fp8",
-                include_str!(
-                    "../../../models/configs/qwen38_flash_next_fp8.hf.json"
-                ),
+                include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
                 true,
                 false,
             ),

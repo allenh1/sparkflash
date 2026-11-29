@@ -279,8 +279,10 @@ pub struct Qwen4ExpConfig {
     pub vision_rope_theta: Option<f64>,
 }
 
-const CARRIED_CONFIG: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
-const CARRIED_FP8_CONFIG: &str = include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json");
+const CARRIED_CONFIG: &str =
+    include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+const CARRIED_FP8_CONFIG: &str =
+    include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json");
 
 impl Qwen4ExpConfig {
     /// The released `nvidia/Qwen3.8-Flash-Next-NVFP4` configuration carried in this crate.
@@ -1983,9 +1985,10 @@ mod tests {
         // A fine-tune may drop `rope_parameters.rope_theta` and inherit the hybrid release's
         // 10,000,000 base. Before the aligned default, the typed parser invented 10,000,000 while
         // the shared architecture invented 10,000, and the cross-check refused the document.
-        let mut document: serde_json::Value =
-            serde_json::from_str(include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"))
-                .expect("the carried document");
+        let mut document: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../models/configs/qwen38_flash_next_nvfp4.hf.json"
+        ))
+        .expect("the carried document");
         document
             .get_mut("text_config")
             .and_then(serde_json::Value::as_object_mut)

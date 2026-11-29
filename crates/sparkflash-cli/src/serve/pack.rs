@@ -1745,9 +1745,8 @@ mod tests {
     /// refuses the 16-patch tower, so this does not weaken the patch rule.
     #[test]
     fn the_released_qwen_fp8_pack_boots_at_tp1_and_tp4() {
-        const QWEN_FP8: &str = include_str!(
-            "../../../../models/configs/qwen38_flash_next_fp8.hf.json"
-        );
+        const QWEN_FP8: &str =
+            include_str!("../../../../models/configs/qwen38_flash_next_fp8.hf.json");
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), QWEN_FP8)
             .expect("the carried config is written");

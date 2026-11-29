@@ -218,8 +218,7 @@ mod tests {
     const DEEPSEEK: &str =
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-    const QWEN: &str =
-        include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+    const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
     fn architecture(json: &str) -> Architecture {
         Architecture::from_json(json).expect("released config")
