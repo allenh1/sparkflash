@@ -106,6 +106,7 @@ INKLING_FIXTURE = (
     ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
 )
 INKLING_QUANT = ROOT / "crates/sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+INKLING_RELEASE = ROOT / "crates/sparkflash-model-inkling2/config/inkling2_small.hf.json"
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 # The end-of-sequence id the configuration names; the host reference stops after writing it.
 # The alternatives a reference capture records at each position (the served token included).
@@ -467,15 +468,17 @@ def variant_config(name: str, out: Path) -> Path:
     """Write the fixture's configuration with the variant's stored format, and return its path."""
     declared = STORED_FORMATS[name]
     if declared is not None and declared.get("fixture") == "inkling":
-        # As the GLM fixture: the second shape's width and vocabulary (the base's own embedding,
-        # head and sampler kernels are compiled at those two), the fixture's other widths moved
-        # only where a split or a kernel needs it. The directory holds config.json and the
-        # release's groups, so the writer and the reference read it as one checkpoint.
+        # The release's width (the relative attention, the block residual and the NVFP4 prefill
+        # bodies are compiled at it; the base's head and embedding run width-free there) and the
+        # second shape's vocabulary, the fixture's other widths moved only where a split or a
+        # kernel needs it. The directory holds config.json and the release's groups, so the
+        # writer and the reference read it as one checkpoint.
         document = json.loads(INKLING_FIXTURE.read_text())
         shape = json.loads(FIXTURE.read_text())["text_config"]
+        release = json.loads(INKLING_RELEASE.read_text())
         text = document["text_config"]
-        for key in ("hidden_size", "vocab_size"):
-            text[key] = shape[key]
+        text["hidden_size"] = (release.get("text_config") or release)["hidden_size"]
+        text["vocab_size"] = shape["vocab_size"]
         # The capped head scores the unpadded ids; the padding past them stays the fixture's.
         text["unpadded_vocab_size"] = shape["vocab_size"] - 768
         # The release's head width and group ratio (six query heads a key head), on four key

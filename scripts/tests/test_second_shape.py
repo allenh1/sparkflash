@@ -130,24 +130,24 @@ class ReuseDecisionTest(unittest.TestCase):
     def test_checkpoint_is_reused_when_the_stamp_and_config_match(self):
         checkpoint, stamp = self.checkpoint_files()
         second_shape.write_plan(stamp, second_shape.checkpoint_plan(CONFIG))
-        self.assertTrue(second_shape.checkpoint_reusable(checkpoint, stamp, CONFIG))
+        self.assertTrue(second_shape.checkpoint_reusable(checkpoint, stamp, CONFIG, CONFIG))
 
     def test_checkpoint_is_not_reused_without_the_stamp(self):
         checkpoint, stamp = self.checkpoint_files()
-        self.assertFalse(second_shape.checkpoint_reusable(checkpoint, stamp, CONFIG))
+        self.assertFalse(second_shape.checkpoint_reusable(checkpoint, stamp, CONFIG, CONFIG))
 
     def test_checkpoint_is_not_reused_when_the_config_bytes_differ(self):
         checkpoint, stamp = self.checkpoint_files()
         second_shape.write_plan(stamp, second_shape.checkpoint_plan(CONFIG))
         self.assertFalse(
-            second_shape.checkpoint_reusable(checkpoint, stamp, CONFIG + b" ")
+            second_shape.checkpoint_reusable(checkpoint, stamp, CONFIG + b" ", CONFIG)
         )
 
     def test_checkpoint_is_not_reused_when_the_directory_is_missing(self):
         _checkpoint, stamp = self.checkpoint_files()
         second_shape.write_plan(stamp, second_shape.checkpoint_plan(CONFIG))
         missing = self.root / "absent-checkpoint"
-        self.assertFalse(second_shape.checkpoint_reusable(missing, stamp, CONFIG))
+        self.assertFalse(second_shape.checkpoint_reusable(missing, stamp, CONFIG, CONFIG))
 
     def test_plan_sidecar_round_trips(self):
         sidecar = self.root / "x.plan"
