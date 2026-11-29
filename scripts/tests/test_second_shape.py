@@ -232,7 +232,7 @@ class StageTest(unittest.TestCase):
 
         return instances.world_builds(instances.load(), world)
 
-    def stage(self, world, built_names):
+    def stage(self, world, built_names, twins=()):
         root = Path(tempfile.mkdtemp())
         released, built, out = root / "released", root / "built", root / "out"
         released.mkdir()
@@ -240,11 +240,27 @@ class StageTest(unittest.TestCase):
         plan = self.plan(world)
         for stem in plan:
             (released / f"{stem}.cubin").write_bytes(b"released")
+        for twin in twins:
+            (released / f"{twin}.cubin").write_bytes(b"twin")
         for name in built_names(plan):
             (built / f"{name}.cubin").write_bytes(name.encode())
         with contextlib.redirect_stdout(io.StringIO()):
-            second_shape.stage_cubins(released, built, out, world)
+            second_shape.stage_cubins(released, built, out, world, 4096)
         return plan, out
+
+    def test_a_twin_at_the_shapes_width_holds_the_shape_build_too(self):
+        # The width-bound families resolve `<base>_h<width>_sm121` at a twin width, so a released
+        # twin left there is what the loader runs: it must be the shape's build as well.
+        for world in (1, 2, 4):
+            plan, out = self.stage(
+                world, lambda plan: plan.values(), twins=("opt_mma_h4096_sm121",)
+            )
+            self.assertEqual(
+                (out / "opt_mma_h4096_sm121.cubin").read_bytes(), plan["opt_mma_sm121"].encode()
+            )
+            self.assertEqual(
+                (out / "opt_mma_sm121.cubin").read_bytes(), plan["opt_mma_sm121"].encode()
+            )
 
     def test_every_covered_name_holds_a_shape_build_at_every_world(self):
         for world in (1, 2, 4):

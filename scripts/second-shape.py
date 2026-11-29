@@ -548,7 +548,7 @@ def variant_config(name: str, out: Path) -> Path:
     return path
 
 
-def stage_cubins(released: Path, built: Path, out: Path, world: int) -> None:
+def stage_cubins(released: Path, built: Path, out: Path, world: int, width: int) -> None:
     """Every released cubin, then a build of the second shape over each name it covers.
 
     `scripts/instances.py --world-builds` states what the world loads under each released name:
@@ -557,6 +557,13 @@ def stage_cubins(released: Path, built: Path, out: Path, world: int) -> None:
     shape covers is replaced, and a build that is listed but not on disk refuses the world by
     name: a released cubin left under a second shape is compiled for another width, and its first
     launch reads past a row instead of refusing.
+
+    The width-bound families resolve their cubin by the plan's width
+    (`sparkflash_kernels::rows_family`): at a width the tree also builds a twin set at, the loader
+    asks for `<base>_h<width>_sm121`, not the released name. A shape at that width therefore
+    stages its build under the twin's name as well, or the loader takes the twin, compiled for
+    another model's experts and intermediate (the released second shape at hidden 4,096 ran the
+    288-expert top-8 router over its 64 experts' dots and died with CUDA 700 in warm-up).
     """
     sys.path.insert(0, str(ROOT / "scripts"))
     import instances  # noqa: PLC0415 - the reader lives beside this script
@@ -575,9 +582,16 @@ def stage_cubins(released: Path, built: Path, out: Path, world: int) -> None:
             f"({', '.join(sorted(missing)[:6])}{', ...' if len(missing) > 6 else ''}); "
             "run scripts/build-cubins.sh first"
         )
+    staged = 0
     for stem, cubin in plan.items():
-        shutil.copy2(built / f"{cubin}.cubin", out / f"{stem}.cubin")
-    staged = len(plan)
+        names = [stem]
+        base = stem.removesuffix("_sm121")
+        twin = f"{base}_h{width}_sm121" if base != stem else f"{stem}_h{width}"
+        if (released / f"{twin}.cubin").is_file():
+            names.append(twin)
+        for name in names:
+            shutil.copy2(built / f"{cubin}.cubin", out / f"{name}.cubin")
+            staged += 1
     # The NVFP4 wrappers are a new body, not a second shape of a released cubin: their instance
     # names are already the names the launch asks for, so they are staged as they are built.
     for cubin in built.glob("nvfp4_prefill_sm121_*.cubin"):
@@ -1128,7 +1142,9 @@ def run_world(
     staged = out / "cubins"
     if args.device:
         staged = out / f"cubins-w{world}"
-        stage_cubins(Path(args.released_cubins), built, staged, world)
+        stated = json.loads(config)
+        width = int((stated.get("text_config") or stated)["hidden_size"])
+        stage_cubins(Path(args.released_cubins), built, staged, world, width)
 
     # The device arm is held to the split's own file at every world; world 1's file is
     # checked against the global reference above, so the anchor is not lost.
