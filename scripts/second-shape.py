@@ -578,6 +578,14 @@ def stage_cubins(released: Path, built: Path, out: Path, world: int, width: int)
     out.mkdir(parents=True, exist_ok=True)
     for cubin in released.glob("*.cubin"):
         shutil.copy2(cubin, out / cubin.name)
+    # A released cubin the shape needs no build of still loads under the twin's name at the
+    # twin's width, so the twin's file holds the released build, never the other model's (the
+    # released second shape at 4,096 ran 17 of GLM's twins, rmsnorm and the row GEMVs among
+    # them, and disagreed with its host reference at worlds 2 and 4 in m5dg2).
+    for cubin in released.glob("*_sm121.cubin"):
+        twin = out / f"{cubin.stem.removesuffix('_sm121')}_h{width}_sm121.cubin"
+        if twin.is_file():
+            shutil.copy2(cubin, twin)
     missing = [cubin for cubin in plan.values() if not (built / f"{cubin}.cubin").is_file()]
     if missing:
         raise WorldFailure(

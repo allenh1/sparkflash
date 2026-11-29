@@ -262,6 +262,27 @@ class StageTest(unittest.TestCase):
                 (out / "opt_mma_sm121.cubin").read_bytes(), plan["opt_mma_sm121"].encode()
             )
 
+    def test_a_twin_the_shape_builds_nothing_for_holds_the_released_build(self):
+        # A released cubin the shape needs no build of loads under the twin's name at the twin's
+        # width; the twin's file must be that released build, not the other model's twin.
+        for world in (1, 2, 4):
+            root = Path(tempfile.mkdtemp())
+            released, built, out = root / "released", root / "built", root / "out"
+            released.mkdir()
+            built.mkdir()
+            plan = self.plan(world)
+            for stem in plan:
+                (released / f"{stem}.cubin").write_bytes(b"released")
+            (released / "uncovered_sm121.cubin").write_bytes(b"released uncovered")
+            (released / "uncovered_h4096_sm121.cubin").write_bytes(b"other model's twin")
+            for name in plan.values():
+                (built / f"{name}.cubin").write_bytes(name.encode())
+            with contextlib.redirect_stdout(io.StringIO()):
+                second_shape.stage_cubins(released, built, out, world, 4096)
+            self.assertEqual(
+                (out / "uncovered_h4096_sm121.cubin").read_bytes(), b"released uncovered"
+            )
+
     def test_every_covered_name_holds_a_shape_build_at_every_world(self):
         for world in (1, 2, 4):
             plan, out = self.stage(world, lambda plan: plan.values())
