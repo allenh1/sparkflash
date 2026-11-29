@@ -1079,6 +1079,12 @@ impl<'a> DeviceLayer<'a> {
         rows.recurrent
             .as_ref()
             .and_then(|recurrent| recurrent.snapshots.as_ref())
+            .or_else(|| {
+                rows.stated
+                    .as_ref()
+                    .and_then(|stated| stated.block.as_ref())
+                    .and_then(|block| block.snapshots.as_ref())
+            })
             .ok_or("lanes: a verify kept fewer rows than it ran over a rows state with no snapshot slab")?
             .commit(self.cuda, None, row, &lanes.recurrent_live(lane))
             .map_err(|error| format!("lanes: lane {lane} commits row {row}: {error}"))

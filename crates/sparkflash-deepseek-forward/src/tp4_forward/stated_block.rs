@@ -124,7 +124,7 @@ pub(super) struct RelativeTensors {
 }
 
 /// A rows state's block-residual rows, `d` rows each.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct BlockRows {
     residual: BlockResidualRows,
     /// `[d][3][dim]` f32, an entry's mixed inputs.
@@ -136,6 +136,9 @@ pub(super) struct BlockRows {
     conv_out: Deviceptr,
     relative: Option<RelativePassRows>,
     scaled: Option<(ScaledRows, usize)>,
+    /// A verify state's snapshots of every relative block's four convolution histories after
+    /// each pass row, in the lane's order ([relative_history_sizes]), for the kept row's commit.
+    pub(super) snapshots: Option<sparkflash_kernels::checkpoint::VerifySnapshots>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -585,17 +588,34 @@ impl DeviceLayer<'_> {
             .ok_or_else(|| format!("rows layer {layer}: lane {lane} holds no relative caches"))
     }
 
-    /// Refuses a verify pass on the block-residual stack: its convolution histories keep no
-    /// per-row snapshots yet, so a rejected draft could not be rewound row by row.
-    fn refuse_relative_verify(&self, layer: usize) -> Result<(), String> {
-        if self.keep_recurrent {
-            return Err(format!(
-                "rows layer {layer}: a verify pass on the block-residual stack; its convolution \
-                 histories keep no per-row snapshots yet (doc 09 D), so drafting is refused \
-                 rather than rewound wrongly"
-            ));
+    /// The conv history `history` (0, 1: the key and value convolutions; 2, 3: the attention's
+    /// and the FFN's output convolutions) of relative block `layer` for segment `seg`'s rows: on
+    /// a verify pass its slab slot, the rows and a history's floats apart, else none.
+    fn relative_snapshot(
+        &self,
+        block_rows: &BlockRows,
+        layer: usize,
+        history: usize,
+        seg: &super::lanes::Seg,
+    ) -> Result<(u64, usize, u64), String> {
+        if !self.keep_recurrent {
+            return Ok((0, 0, 0));
         }
-        Ok(())
+        let slab = block_rows.snapshots.as_ref().ok_or_else(|| {
+            format!("rows layer {layer}: a verify pass ran on a rows state with no snapshot slab")
+        })?;
+        let place = crate::plan::description()
+            .values()
+            .relative_layers
+            .iter()
+            .position(|&candidate| candidate == layer)
+            .ok_or_else(|| format!("rows layer {layer}: the layer is not a relative block"))?;
+        let region = 4 * place + history;
+        let sizes = relative_history_sizes()?;
+        let slot = slab
+            .slot(region, seg.row0)
+            .map_err(|error| format!("rows layer {layer}: {error}"))?;
+        Ok((slot.0, seg.n, (sizes[region] / 4) as u64))
     }
 
     /// The block-residual stack's block `layer` over rows p0..p0+n: the attention sublayer, then
@@ -620,7 +640,6 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: a draft stage's seed on the block-residual stack (doc 09 D)"
             ));
         }
-        self.refuse_relative_verify(layer)?;
         let block_rows = state
             .block
             .as_ref()
@@ -746,7 +765,7 @@ impl DeviceLayer<'_> {
                         },
                         (dim, stack.kernel),
                         seg.n,
-                        (0, 0, 0),
+                        self.relative_snapshot(block_rows, layer, 2 + sublayer, seg)?,
                     )
                     .map_err(what)?;
             }
@@ -842,11 +861,12 @@ impl DeviceLayer<'_> {
                     },
                     out: row(pass.convolved[side], kv),
                 };
+                let snapshot = self.relative_snapshot(block_rows, layer, side, seg)?;
                 match tensors.conv {
                     RelativeConv::Static(_) => {
                         stack
                             .conv
-                            .run(&cx, &conv, (kv, kernel), seg.n, (0, 0, 0))
+                            .run(&cx, &conv, (kv, kernel), seg.n, snapshot)
                             .map_err(what)?;
                     }
                     RelativeConv::Dynamic { .. } => {
@@ -861,7 +881,7 @@ impl DeviceLayer<'_> {
                                 ),
                                 (kv, kernel),
                                 seg.n,
-                                (0, 0, 0),
+                                snapshot,
                             )
                             .map_err(what)?;
                     }
@@ -924,7 +944,7 @@ impl DeviceLayer<'_> {
 pub(super) fn carve_block_rows(
     stack: &BlockStack,
     scaled: Option<(usize, usize, usize)>,
-    (d, dim): (usize, usize),
+    (d, dim, verify): (usize, usize, bool),
     alloc: &mut impl FnMut(usize) -> Result<u64, String>,
 ) -> Result<BlockRows, String> {
     let mut f32s = |count: usize| alloc(count.max(1) * 4).map(Deviceptr);
@@ -982,6 +1002,19 @@ pub(super) fn carve_block_rows(
         }
         None => None,
     };
+    // A verify pass's rows are at most R_MAX, the slab's copies.
+    let sizes = relative_history_sizes()?;
+    let snapshots = if verify && !sizes.is_empty() {
+        let rows = super::rows::R_MAX;
+        let bytes = sparkflash_kernels::checkpoint::VerifySnapshots::slab_bytes(&sizes, rows);
+        Some(sparkflash_kernels::checkpoint::VerifySnapshots::new(
+            Deviceptr(alloc(bytes)?),
+            sizes,
+            rows,
+        ))
+    } else {
+        None
+    };
     Ok(BlockRows {
         residual,
         entry,
@@ -990,6 +1023,7 @@ pub(super) fn carve_block_rows(
         conv_out,
         relative,
         scaled,
+        snapshots,
     })
 }
 

@@ -1847,13 +1847,14 @@ pub(super) struct BulkPlan {
 impl StatedRows {
     /// The rows of a `d`-row state. A `bulk` state (a prompt chunk's) carves the attention's
     /// projections, the indexer's keys and the FFN's rows for every row, so a chunk projects
-    /// them at once; the logits and the pool scores stay a [CHUNK]'s.
+    /// them at once; the logits and the pool scores stay a [CHUNK]'s. A `verify` state (a verify
+    /// pass's) carves the block stack's history snapshots.
     ///
     /// # Errors
     /// No stated device was attached, or an allocation failed.
     pub(super) fn open(
         device: &DeviceLayer<'_>,
-        (d, bulk): (usize, bool),
+        (d, bulk, verify): (usize, bool, bool),
         alloc: &mut impl FnMut(usize) -> Result<u64, String>,
     ) -> Result<Self, String> {
         let stated = device
@@ -1871,7 +1872,7 @@ impl StatedRows {
                     .scaled
                     .as_ref()
                     .map(|_| (widths.experts, widths.top_k, widths.routed_inter)),
-                (d, dim),
+                (d, dim, verify),
                 alloc,
             )?),
             _ => None,

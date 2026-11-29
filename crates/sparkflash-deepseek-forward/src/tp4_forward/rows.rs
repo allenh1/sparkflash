@@ -1289,7 +1289,7 @@ impl RowsState {
         let stated = if stated_stack {
             Some(super::stated::StatedRows::open(
                 device,
-                (d, r > R_MAX),
+                (d, r > R_MAX, r == R_MAX),
                 &mut alloc,
             )?)
         } else {
