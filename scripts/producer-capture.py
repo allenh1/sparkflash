@@ -148,15 +148,39 @@ def stored_bf16_modules(checkpoint: Path) -> list[str]:
     }
     return sorted(bare)
 
+# The producers this script runs: the model type a checkpoint's config states, and the class the
+# producer's own `transformers` builds it with. A model type outside it is refused by name rather
+# than opened through an auto class that might pick another architecture's module.
+PRODUCERS = {
+    "glm5_next": "Glm5NextForConditionalGeneration",
+    "qwen4_exp": "Qwen4ExpForConditionalGeneration",
+}
+
+
+def producer_class(model_type):
+    """The producer's class for `model_type`, or a refusal naming the ones this script runs."""
+    import transformers
+
+    name = PRODUCERS.get(model_type)
+    if name is None:
+        fail(
+            f"the checkpoint opens as {model_type!r}; this script runs the producers of "
+            f"{', '.join(sorted(PRODUCERS))}"
+        )
+    found = getattr(transformers, name, None)
+    if found is None:
+        fail(f"transformers {transformers.__version__} has no {name} for {model_type}")
+    return found
+
+
 def producer_logits(checkpoint: Path, host: dict, dtype_name: str, device: str = "cpu"):
     """The producer's rows for the host's token prompt, from the checkpoint alone."""
     import torch
-    from transformers import AutoConfig, Glm5NextForConditionalGeneration
+    from transformers import AutoConfig
 
     python_headers_on_the_compile_path()
     config = AutoConfig.from_pretrained(str(checkpoint), trust_remote_code=False)
-    if getattr(config, "model_type", None) != "glm5_next":
-        fail(f"{checkpoint} opens as {getattr(config, 'model_type', None)}, not the producer's glm5_next")
+    model_class = producer_class(getattr(config, "model_type", None))
     dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[dtype_name]
     # The modules the checkpoint stores unquantised, told to the quantizer by name: without them
     # its FP8 modules carry a zero inverse scale and every value derived from them is NaN.
@@ -178,7 +202,7 @@ def producer_logits(checkpoint: Path, host: dict, dtype_name: str, device: str =
         elif quantization is not None:
             named = list(getattr(quantization, "modules_to_not_convert", None) or [])
             quantization.modules_to_not_convert = sorted(set(named) | set(stored_bf16))
-    model = Glm5NextForConditionalGeneration.from_pretrained(
+    model = model_class.from_pretrained(
         str(checkpoint),
         config=config,
         torch_dtype=dtype,
@@ -304,6 +328,10 @@ def main() -> int:
     config_text = (args.checkpoint / "config.json").read_text()
     config = json.loads(config_text)
     dtype_name = config.get("text_config", config).get("dtype", "bfloat16")
+    # The same-input sublayer check walks GLM's own modules (its KDA and indexer hooks, the
+    # manifold head); another producer has no such walk yet, so it is refused, never skipped.
+    if args.boundaries and config.get("model_type") != "glm5_next":
+        fail(f"--boundaries walks GLM-5.3-Flash's modules; {config.get('model_type')} has no sublayer walk")
     rows, loaded, model = producer_logits(args.checkpoint, host, dtype_name, args.device)
     sublayers = check_boundaries(model, host, args.boundaries) if args.boundaries else None
     (args.out / "producer-logits.json").write_text(
