@@ -382,6 +382,8 @@ impl Inkling2Config {
     /// A synthetic release at the release's 48 layers and the grouped MMA's smallest widths: hidden
     /// 128 (the down pass writes whole 128-column tiles, `sparkflash_ops::moe::grouped::fits`) and
     /// intermediate 64 (a row of NVFP4 block scales is a four-byte word, an MXFP8 row whole stages).
+    /// Its block residual groups the release's six layers a block, so the stack the device walk
+    /// reads is the release's eight summaries (one a layer would be 48, past the kernels' rows).
     ///
     /// # Panics
     /// Only if the carried JSON stops parsing, which is a crate bug.
@@ -397,7 +399,7 @@ impl Inkling2Config {
             "rms_norm_eps":1e-06,"use_value_norm_no_gamma":true,
             "local_layer_ids":[0],"sconv_kernel_size":4,"unpadded_vocab_size":250,
             "final_logit_softcapping":30.0,"sliding_window_size":8,
-            "n_layers_per_attn_res_block":1,"attn_res_normalize_values":true,
+            "n_layers_per_attn_res_block":6,"attn_res_normalize_values":true,
             "n_routed_experts":2,"num_experts_per_tok":1,"n_shared_experts":0,
             "intermediate_size":64,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,
             "route_scale":8.0,"use_gate_bias":true
@@ -426,7 +428,7 @@ impl Inkling2Config {
             "rms_norm_eps":1e-06,"use_value_norm_no_gamma":true,
             "local_layer_ids":[0],"sconv_kernel_size":4,"unpadded_vocab_size":250,
             "final_logit_softcapping":30.0,"sliding_window_size":8,
-            "n_layers_per_attn_res_block":1,"attn_res_normalize_values":true,
+            "n_layers_per_attn_res_block":6,"attn_res_normalize_values":true,
             "n_routed_experts":4,"num_experts_per_tok":2,"n_shared_experts":0,
             "intermediate_size":64,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,
             "route_scale":8.0,"use_gate_bias":true
