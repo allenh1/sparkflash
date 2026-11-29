@@ -310,7 +310,18 @@ impl Description {
                 for instance in &block.parts {
                     let entry = claims.entry((block.index, instance.part)).or_default();
                     for claim in &instance.claims {
-                        entry.push(claim.base_name().to_owned());
+                        let name = claim.base_name();
+                        // A stacked expert tensor's slot keeps `{expert}`: the opener serves each
+                        // expert as a view of the one stored tensor, under the slot with the
+                        // expert's index (layout `SlotExperts::Stacked`). The forward asks for
+                        // those names, so the claim stands for every view.
+                        if name.contains("{expert}") {
+                            for expert in 0..values.n_routed_experts {
+                                entry.push(name.replace("{expert}", &expert.to_string()));
+                            }
+                        } else {
+                            entry.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -2456,6 +2467,43 @@ mod tests {
                     let dense = values.dense_ffn_layers.contains(&block);
                     assert_eq!(stated.ffn == StatedFfn::Dense, dense, "block {block}");
                 }
+            }
+        }
+    }
+
+    /// Inkling stores each layer's experts stacked (`experts.w13_weight`), and its slot keeps
+    /// `{expert}`: the opener serves one view an expert. The description claims every view by the
+    /// name the forward asks for, and no claim keeps the placeholder (window m5dpab2: the second
+    /// shape panicked at the open on `experts.0.w13.weight`).
+    #[test]
+    fn a_stacked_expert_claim_stands_for_every_view() {
+        const INKLING: &str =
+            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        let architecture = sparkflash_model::layout::walked(
+            sparkflash_model::Architecture::from_json(INKLING).expect("Inkling"),
+        )
+        .expect("the layout");
+        let plan = EnginePlan::for_architecture(architecture, Target::Sm121, 4, 0).expect("plan");
+        let description = Description::at_crate_arithmetic(plan).expect("the description");
+        let experts = description.values.n_routed_experts;
+        assert!(experts > 1);
+        let names = description
+            .claims
+            .iter()
+            .filter(|((block, part), _)| *block == 0 && *part == Part::Moe)
+            .flat_map(|(_, names)| names)
+            .collect::<Vec<_>>();
+        assert!(
+            names.iter().all(|name| !name.contains("{expert}")),
+            "{names:?}"
+        );
+        for expert in [0, experts - 1] {
+            for leaf in ["w13", "w2"] {
+                let tail = format!(".ffn.experts.{expert}.{leaf}.weight");
+                assert!(
+                    names.iter().any(|name| name.ends_with(&tail)),
+                    "block 0 claims no {tail}"
+                );
             }
         }
     }

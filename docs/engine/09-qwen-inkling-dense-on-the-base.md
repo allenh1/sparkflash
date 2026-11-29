@@ -1121,6 +1121,16 @@ world 4 only.
   and 38.9 ms a token, repeat 34.3 ms a token. DSpark drafted (adaptive to 7): greedy 6 of 6 at
   40.5 tok/s; 117K 110.1 s and 28.6 ms a token (297 of 366 accepted); repeat 14.5 ms a token (636
   of 649).
+* **Status (2026-11-29, window m5dpab2, the second shape's open).** With `2e0efecf`'s end token
+  the Inkling second shape reached the open, and every rank at every world panicked: `forward open:
+  block 0 claims no tensor ending .ffn.experts.0.w13.weight`. The release stores each layer's
+  experts stacked (`experts.w13_weight`), so the layout's slot keeps `{expert}` and the opener
+  serves one view an expert (`SlotExperts::Stacked`). The device description took the claim as
+  the template, and the forward asks for each expert by name. Fixed: the description's claim table
+  stands a stacked claim for its every view (`0..n_routed_experts`), so no claim keeps the
+  placeholder. No other release stores a stacked expert, so their claims do not move. Test:
+  `a_stacked_expert_claim_stands_for_every_view`. The real release would have stopped at the same
+  open once past the tower's boot check.
 * **Decision (2026-11-29, overnight): the crate's device test allows a tie inside its bound.**
   `the_device_prefill_and_decode_agree_with_the_host` failed in m5dg5 at decode: the device chose
   122 (1.0781) and the host 156 (1.0773), with every logit inside the bound (largest difference
