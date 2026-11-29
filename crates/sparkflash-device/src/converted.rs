@@ -289,6 +289,10 @@ struct DescribedHeader {
         sparkflash_model::format::StoredFormat,
         sparkflash_model::format::StoredFormat,
     )>,
+    /// The routed experts' format by block range, when the description states a joint list
+    /// (`quantization.expert_formats`, Inkling's NVFP4 then MXFP8): a block in a range takes its
+    /// format over the single expert format.
+    expert_ranges: Vec<sparkflash_model::format::BlockPartFormat>,
     /// The tile each tiled expert share is stated in, by base name: an expert split that states
     /// a `tile` gives it to its weight and the weight's block scale (`.scale`), over the split
     /// axis's logical length; a tile run (`tiles`, `tile_rows`) gives it to its own tensor. The
@@ -321,6 +325,7 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
     let expert_format = arrange(architecture.quantization.expert_format);
     let mut described = DescribedHeader {
         formats: Some((dense_format, expert_format)),
+        expert_ranges: architecture.quantization.expert_formats.clone(),
         ..DescribedHeader::default()
     };
     if let Some(tensors) = sparkflash_model::layout::described_tensors(&architecture)
@@ -415,11 +420,17 @@ pub fn load_checkpoint_headers_once(
     let DescribedHeader {
         splits,
         formats,
+        expert_ranges,
         tiles,
     } = described_header_metadata(checkpoint_dir)?;
     let index = source.index();
+    // A stacked tensor is planned by its views' per-expert names; its own name is no slot.
+    let viewed = source.viewed();
     let mut entries = Vec::with_capacity(index.weight_map.len());
     for name in index.names() {
+        if viewed.contains(name) {
+            continue;
+        }
         let header = source
             .header(name)
             .map_err(|error| format!("{name}: {error}"))?;
@@ -427,7 +438,12 @@ pub fn load_checkpoint_headers_once(
             .tensor(name)
             .map_err(|error| format!("{name}: {error}"))?;
         let format = formats.and_then(|(dense, expert)| {
-            let is_routed = sparkflash_engine::tensor::routed_weight(name).is_some();
+            let routed = sparkflash_engine::tensor::routed_weight(name);
+            let is_routed = routed.is_some();
+            let expert = routed
+                .and_then(|weight| weight.block)
+                .and_then(|block| expert_ranges.iter().find(|range| range.covers(block)))
+                .map_or(expert, |range| range.format);
             match tensor.dtype.as_str() {
                 "F8_E4M3" => Some(if is_routed { expert } else { dense }),
                 "F4_E2M1" | "I8" => Some(if is_routed {
@@ -527,13 +543,31 @@ pub fn convert_rank_with_source(
     }
 
     let planned_shards = plan.shards();
+    // A down projection's scale plane pads only beside a weight that pads: the scale row alone
+    // (18 ue8m0 bytes) is also an MXFP8 expert's at 2304 columns over four ranks, whose E4M3
+    // codes the 640-wide MXFP4 kernel never reads.
+    let padded_weights: std::collections::BTreeSet<&str> = planned_shards
+        .iter()
+        .filter(|planned| {
+            pad_moe_640
+                && planned.placement == Placement::Resident
+                && planned.name.ends_with(".weight")
+                && moe_padded_640_layout(planned).is_some()
+        })
+        .map(|planned| planned.name.as_str())
+        .collect();
     let mut raw_slots: Vec<PlannedSlot> = Vec::new();
     for (index, planned) in planned_shards.iter().enumerate() {
         if planned.placement != Placement::Resident {
             continue;
         }
         let b12x = b12x_layout(planned).map(|(cols, inner, _block)| (cols, inner));
-        let moe_pad = if pad_moe_640 {
+        let pads =
+            |planned: &crate::resident::ResidentShard| match planned.name.strip_suffix(".scale") {
+                Some(stem) => padded_weights.contains(format!("{stem}.weight").as_str()),
+                None => padded_weights.contains(planned.name.as_str()),
+            };
+        let moe_pad = if pad_moe_640 && pads(planned) {
             moe_padded_640_layout(planned)
         } else {
             None

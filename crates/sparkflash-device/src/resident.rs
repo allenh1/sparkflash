@@ -371,7 +371,7 @@ fn is_wide_leaf(leaf: &str) -> bool {
     let Some((matrix, factor)) = leaf.split_once('.') else {
         return false;
     };
-    matches!(matrix, "w1" | "w2" | "w3")
+    matches!(matrix, "w1" | "w2" | "w3" | "w13")
         && [NvFp4Wide::Folded, NvFp4Wide::Outer]
             .into_iter()
             .filter_map(NvFp4Wide::leaves)
@@ -398,9 +398,11 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
     }
     match name {
         "embed.weight" | "head.weight" => return classified(Group::Embedding, ShardRule::Column),
-        "norm.weight" | "image_start" | "image_end" | "image_newline" => {
+        "norm.weight" | "image_start" | "image_end" | "image_newline" | "embed_norm.weight" => {
             return classified(Group::SpecialTokens, ShardRule::Replicated);
         }
+        // A block residual's closing query over the stack (Inkling's `head_res_query`), whole.
+        "head_res_query" => return classified(Group::Mhc, ShardRule::Replicated),
         // A low-rank hyper residual's closing mixer (`hc_head_*`), whole on every rank.
         "hc_head_norm.weight" | "hc_head_down.weight" | "hc_head_up.weight" => {
             return classified(Group::Mhc, ShardRule::Replicated);
@@ -453,6 +455,15 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
                 Ok(Some(Classification::stated(Group::AttentionReplicated)))
             }
             "attn_sink" => classified(Group::AttentionSink, ShardRule::Column),
+            // A relative-attention block's own tensors (Inkling's `relative_attention`): the
+            // relative projection, the output gate, the sinks, the clip gains, the key and value
+            // short convolutions and their dynamic taps by the splits its layout states, and the
+            // shared relative bank whole.
+            "wr.weight" | "gate.weight" | "sink.weight" | "q_clip_gain" | "rel_clip_gain"
+            | "rel_bank" | "k_conv.weight" | "v_conv.weight" | "k_conv_taps" | "v_conv_taps"
+            | "k_conv_proj.weight" | "v_conv_proj.weight" => {
+                Ok(Some(Classification::stated(Group::AttentionReplicated)))
+            }
             other if other.starts_with("indexer.") || other.starts_with("compressor.") => {
                 classified(Group::AttentionAux, ShardRule::Replicated)
             }
@@ -472,6 +483,19 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
     if tail.starts_with("hc_attn_") || tail.starts_with("hc_ffn_") || tail.starts_with("hc_head_") {
         return classified(Group::Mhc, ShardRule::Replicated);
     }
+    // A block residual's per-branch queries, the branch outputs' short convolutions and the
+    // key and value inputs' norms (Inkling's), by the splits the layout states.
+    if matches!(
+        tail,
+        "attn_res_query"
+            | "ffn_res_query"
+            | "attn_out_conv.weight"
+            | "ffn_out_conv.weight"
+            | "attn_key_input_norm.weight"
+            | "attn_value_input_norm.weight"
+    ) {
+        return Ok(Some(Classification::stated(Group::Mhc)));
+    }
     if let Some(rest) = tail.strip_prefix("engram.") {
         return match rest {
             "embed.weight" | "embed.scale" => Ok(Some(Classification::disk(Group::EngramTable))),
@@ -486,7 +510,9 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
             return Err(unknown());
         };
         return match leaf {
-            "w1.weight" | "w1.scale" | "w3.weight" | "w3.scale" => {
+            // The gate and up projections by their output rows, stored apart or as one
+            // interleaved `w13` (a rank's even share keeps each gate row beside its up row).
+            "w1.weight" | "w1.scale" | "w3.weight" | "w3.scale" | "w13.weight" | "w13.scale" => {
                 classified(Group::ExpertsColumn, ShardRule::Column)
             }
             "w2.weight" | "w2.scale" => classified(Group::ExpertsRow, ShardRule::Row),

@@ -106,8 +106,8 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     // Inkling-2 only: how its rank files divide the routed experts (None is the default split).
     let mut expert_split: Option<sparkflash_model_inkling2::ExpertSplit> = None;
     let mut verify = true;
-    // Qwen only, until its arms take the base (S1): convert through the base's converter (W1)
-    // instead of the crate's pack. The crate still serves from its own conversion meanwhile.
+    // Qwen and Inkling, until their arms take the base (S): convert through the base's converter
+    // (W) instead of the crate's pack. The crates still serve from their own conversions.
     let mut base = false;
     let mut inspect: Option<PathBuf> = None;
     let mut verify_weights = false;
@@ -248,7 +248,9 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             Converter::DeepSeek | Converter::Glm => {}
             // W1: Qwen's ranks in the base's converted format, planned from the layout's stated
             // splits; the PLE table shards stay on disk (the Engram table's placement).
-            Converter::Qwen if base => base_world = Some(world),
+            // W for Inkling likewise: its ranks in the base's converted format, the expert stacks
+            // split by the layout's stated intermediate share, read in their stored order.
+            Converter::Qwen | Converter::Inkling if base => base_world = Some(world),
             Converter::Qwen => {
                 let config = Qwen4ExpConfig::from_json(&text)
                     .map_err(|error| unparsed(error.to_string()))?;
@@ -259,9 +261,9 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                     },
                 );
             }
-            Converter::Inkling | Converter::Walk if base => {
+            Converter::Walk if base => {
                 return Err(format!(
-                    "--base converts a Qwen checkpoint through the base's converter; {:?} has no base conversion yet",
+                    "--base converts a Qwen or Inkling checkpoint through the base's converter; {:?} has no base conversion yet",
                     architecture.family
                 ));
             }
@@ -333,7 +335,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     }
     if base && !described {
         return Err(format!(
-            "--base converts a Qwen checkpoint through the base's converter, and {} has no config.json naming one",
+            "--base converts a Qwen or Inkling checkpoint through the base's converter, and {} has no config.json naming one",
             checkpoint_dir.display()
         ));
     }
@@ -735,7 +737,8 @@ mod tests {
             num_key_value_heads: 4,
             linear_num_key_heads: 4,
             linear_num_value_heads: 4,
-            moe_intermediate_size: 128,
+            // The MTP stage's FP8 experts split in 128-row tiles (doc 09 D1): two ranks need two.
+            moe_intermediate_size: 256,
             ..sparkflash_model_qwen4_exp::Qwen4ExpConfig::tiny()
         };
         sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory.path(), &config, 7)
@@ -773,6 +776,64 @@ mod tests {
             error.contains("--base names a conversion's converter"),
             "{error}"
         );
+    }
+
+    /// `--base` sends an Inkling checkpoint through the base's converter too (doc 09 W): the
+    /// tiny written from its description with the release's quantization groups converts at
+    /// worlds 1, 2 and 4, every rank's file and the manifest written, and an `--expert-split`
+    /// (the crate's rank-file layout) is not the base's.
+    #[test]
+    fn base_converts_an_inkling_checkpoint_through_the_base_converter() {
+        const CONFIG: &str = include_str!(
+            "../../sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
+        );
+        const QUANT: &str =
+            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json");
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        // The tiny's 32-wide experts hold one MXFP8 scale column a down row, which no split
+        // past one rank divides; 128 gives four ranks one each.
+        let mut config: serde_json::Value = serde_json::from_str(CONFIG).expect("the tiny parses");
+        config["text_config"]["intermediate_size"] = 128.into();
+        std::fs::write(directory.path().join("config.json"), config.to_string())
+            .expect("the config writes");
+        std::fs::write(directory.path().join("hf_quant_config.json"), QUANT)
+            .expect("the groups write");
+        let architecture = sparkflash_model::Architecture::from_checkpoint_dir(directory.path())
+            .expect("Inkling parses");
+        sparkflash_model_deepseek_v41::checkpoint::write_described_checkpoint(
+            directory.path(),
+            &architecture,
+            7,
+            2,
+        )
+        .expect("the tiny writes");
+        for world in [1usize, 2, 4] {
+            let output = tempfile::tempdir().expect("an output directory");
+            let world_text = world.to_string();
+            let lines = run_lines(&[
+                "--checkpoint",
+                directory.path().to_str().unwrap(),
+                "--output-dir",
+                output.path().to_str().unwrap(),
+                "--tp-world-size",
+                &world_text,
+                "--base",
+            ])
+            .unwrap_or_else(|error| panic!("world {world}: {error}"));
+            assert!(
+                lines.iter().any(|line| line.contains("manifest")),
+                "{lines:?}"
+            );
+            for rank in 0..world {
+                assert!(
+                    output
+                        .path()
+                        .join(format!("rank-{rank}-of-{world}.bin"))
+                        .is_file(),
+                    "world {world} rank {rank}"
+                );
+            }
+        }
     }
 
     /// A checkpoint whose `config.json` names Qwen4-Exp is the Qwen pack's to convert: TP=1 by
