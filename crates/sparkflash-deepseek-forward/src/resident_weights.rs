@@ -1613,7 +1613,14 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
             shared.insert(base.clone());
             shared.insert(scale_of(&base));
         }
-        for part in [RouterPart::Weight, RouterPart::Bias] {
+        // A router that selects on its scores alone (a softmax stack's) stores no selection bias,
+        // and its stack claims none.
+        let parts: &[RouterPart] = if values.stated().unbiased_router {
+            &[RouterPart::Weight]
+        } else {
+            &[RouterPart::Weight, RouterPart::Bias]
+        };
+        for &part in parts {
             router.insert(
                 crate::plan::layer_claim(layer, &format!("ffn.gate.{}", part.as_str())).to_owned(),
             );

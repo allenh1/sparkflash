@@ -14352,6 +14352,7 @@ impl<'a> DeviceLayer<'a> {
         if self.router.is_some() {
             return Err("layer device router: attached twice".to_owned());
         }
+        let unbiased = crate::plan::description().values().stated().unbiased_router;
         let mut layers = Vec::with_capacity(self.compress_ratio.len());
         let mut biases_vl = Vec::with_capacity(self.compress_ratio.len());
         for layer in 0..self.compress_ratio.len() {
@@ -14369,14 +14370,22 @@ impl<'a> DeviceLayer<'a> {
                 .ok_or_else(|| {
                     format!("layer device router: the bind has no gate weight for layer {layer}")
                 })?;
-            let bias = bind
+            // A router that selects on its scores alone stores no bias: a null entry, which a
+            // biased route refuses by name.
+            let bias = match bind
                 .moe
                 .router
                 .get(&(layer, crate::resident_weights::RouterPart::Bias))
                 .copied()
-                .ok_or_else(|| {
-                    format!("layer device router: the bind has no gate bias for layer {layer}")
-                })?;
+            {
+                Some(pointer) => pointer,
+                None if unbiased => Deviceptr(0),
+                None => {
+                    return Err(format!(
+                        "layer device router: the bind has no gate bias for layer {layer}"
+                    ));
+                }
+            };
             // The image-span bias where the layer claims one; a stack without it keeps a null
             // entry, which the vision route refuses by name.
             let claims_vl = crate::plan::layer_claim_if(layer, "ffn.gate.bias_vl").is_some();
@@ -14394,7 +14403,7 @@ impl<'a> DeviceLayer<'a> {
                     ));
                 }
             };
-            if gate.0 == 0 || bias.0 == 0 || (claims_vl && bias_vl.0 == 0) {
+            if gate.0 == 0 || (!unbiased && bias.0 == 0) || (claims_vl && bias_vl.0 == 0) {
                 return Err(format!(
                     "layer device router: layer {layer} bound a null router pointer; refusing to launch"
                 ));
