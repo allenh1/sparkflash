@@ -1167,6 +1167,14 @@ world 4 only.
   low-rank query. A stated stack never launches that projection, so the zero is refused only for
   the release walk; the head widths, which size the stated walk too, stay refused, and a zero
   shape that reached `launch_projection` is still refused by its launcher.
+* **Status (2026-11-29, window m5qs1, at `1cb41071`).** One step further, the second shape at
+  worlds 1, 2 and 4 and Qwen at TP 4 refused at the same open: `layer device seams: layer 0: no
+  hc_attn_fn for layer 0 in the resolved set`. The open resolved the release seam's mix weights
+  for every layer, and a plain or low-rank stack claims none. The stated walk
+  (`run_block_stated`) reads its residual's tensors under its own claims, so a stated stack now
+  resolves none, as the seam cache beside it decodes none; a release stage that reached one
+  refuses by name (`seam_layer`). Qwen's boot also notes `text only, images are refused: the base's
+  grouped-query body does not run the multimodal rotary over image positions (gqa_mrope_section)`.
 * **Decision (2026-11-29, overnight): the crate's device test allows a tie inside its bound.**
   `the_device_prefill_and_decode_agree_with_the_host` failed in m5dg5 at decode: the device chose
   122 (1.0781) and the host 156 (1.0773), with every logit inside the bound (largest difference

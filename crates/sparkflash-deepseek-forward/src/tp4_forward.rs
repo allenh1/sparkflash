@@ -13115,7 +13115,16 @@ impl<'a> DeviceLayer<'a> {
         cuda.copy_htod(&sink_pool, &sink_bytes)
             .map_err(|error| format!("layer device: sink pool upload: {error}"))?;
         let weights = LayerWeights::resolve(attention, mhc_seam)?;
-        let seam_weights = SeamLayerWeights::resolve(&weights, n_layers)?;
+        // The release seam's per-layer mix weights. A stated stack's walk reads its residual's
+        // tensors under its own claims (a plain or low-rank stack claims no `hc_attn_fn`), so it
+        // resolves none here, as the seam cache resolves none, and a release stage that reached
+        // one refuses by name (`seam_layer`).
+        let seam_layers = if crate::plan::stated_stack() {
+            0
+        } else {
+            n_layers
+        };
+        let seam_weights = SeamLayerWeights::resolve(&weights, seam_layers)?;
         let hc_eps = config.hc_eps as f32;
         // The stage timing ring: one host-mapped allocation the seam kernels write their 32-byte
         // trace events into. Host-mapped because the host reads it later with no copy and no
