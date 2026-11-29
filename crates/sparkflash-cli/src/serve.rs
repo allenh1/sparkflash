@@ -5201,9 +5201,16 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     );
     // Same sharing rule as the reference path: the rank-0 engine thread feeds this exporter and
     // the router serves it.
+    // The card's id is the served weights', not the released default: this path builds its own
+    // state, and it served the released id for whatever it was handed until it asked the
+    // checkpoint. A family the base serves has no pack to select it, and a coverage sweep
+    // refuses to record a dump whose model disagrees with the card, so the id is load-bearing.
+    // The numerics key names the same model, so a finetune or another family never reports the
+    // released configuration's arithmetic.
+    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
     // The host twin runs the reference arithmetic on every rank; no kernel is launched.
     let numerics = match announce_numerics(ConfigKey::tp(
-        sparkflash_model::DEFAULT_MODEL_ID,
+        descriptor.id.clone(),
         tp4.world_size,
         options.numerics,
         ARCH_HOST,
@@ -5217,14 +5224,7 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     let metrics = driver.metrics();
     let state = AppState::new(Arc::new(driver))
         .with_metrics(metrics)
-        // The card's id is the served weights', not the released default: this path builds its own
-        // state, and it served the released id for whatever it was handed until it asked the
-        // checkpoint. A family the base serves has no pack to select it, and a coverage sweep
-        // refuses to record a dump whose model disagrees with the card, so the id is load-bearing.
-        .with_model_descriptor(Arc::new(served_descriptor(
-            options.model.as_deref(),
-            options.checkpoint.as_deref(),
-        )))
+        .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
         .with_tokenizer(seam)
         .with_api_key(options.api_key.clone())
