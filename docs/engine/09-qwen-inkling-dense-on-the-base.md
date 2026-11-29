@@ -1327,16 +1327,31 @@ world 4 only.
   * A numpy rebuild of row 0 through layer 0 from the checkpoint matched the host to 1.7e-6, so the
     host is the reference the device is held to.
   * What is left is the fixture: top-2 of 8 sigmoid routers, with host gaps between the second and
-    third expert as small as 8e-5 (6-row prompt, layer 37, row 3) and 4.2e-4 (40-row prompt, layer
+    third expert as small as 2e-5 (prompt 2, layer 30, row 1) and 4.2e-4 (the 40-row prompt, layer
     4, row 16). The BF16 stream's faithful drift (3e-3 to 1.2e-2) flips those rows' experts; on the
     40-row prompt the flip reaches every later row through full attention (median 0.75 at layer
     44), while rows before it stay at 5e-3. Ids follow the flips, as for `glm-wiring`.
-* **Decision (2026-11-29, overnight): Inkling's second shape is seam-gated on a short prompt.** The
-  `inkling` variant joins `SEAM_GATED` on prompt 3 (six rows) with bar 2.5e-2, twice the largest
-  median measured (1.23e-2 at world 1, rounded up), which the bank fault clears from layer 0. A
-  long prompt is not used: one early flip moves its median. Widening the fixture does not help,
-  since a router's gap and its error scale together. Worlds 2 and 4 are measured at the next window
-  and the bar recomputed by the same rule; ids are reported, not gated.
+* **Decision (2026-11-29, overnight): Inkling's second shape holds every row before an explained
+  flip.** A median gate (glm-wiring's form) does not hold this stack. The output convolution carries
+  a flip to the next three rows at once, and full attention to every later one: on six rows one
+  flip at layer 35 (host margin 5.7e-5) put the median at 0.10. Near-ties are dense (top-2 of 8,
+  sigmoid plus bias), so neither a short prompt nor a prompt chosen by the host's margins holds
+  enough rows: a 1.2e-2 margin leaves 7 of 1,872 cells. Widening the fixture does not help either,
+  since a router's gap and its error scale together. The `inkling` variant's gate (`flips` in
+  `SEAM_GATED`), on the 40-row prompt:
+  * A row whose FFN output is ten times the layer's median from the host's is a flip only where
+    the host's own router margin there, from its FFN input and the checkpoint's router, is under
+    1.2e-2. That is twice the 5.8e-3 the largest measured score error (2.9e-3) can close, rounded
+    up. Any other such row fails the world.
+  * The flipped row and every later one stop being held, since attention and the convolutions
+    reach later rows only.
+  * Every held row's stream stays under 3e-2: twice the largest held row measured, 1.34e-2,
+    rounded up.
+  * Measured on the laptop's four runs (3, 5, 5 and 39 rows), every flip had a host margin of
+    8.8e-4 or less. The gate holds 144 of 144, 218 of 240, 188 of 240 and 697 of 1,872 rows, and it
+    fails the widened-bank run at layer 0 (3.30e-2).
+  * Worlds 2 and 4 are measured at the next window, and the bar is recomputed by the same rule.
+    Ids are reported, not gated.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.

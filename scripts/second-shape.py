@@ -130,6 +130,8 @@ VARIANT_PROMPTS = {
     + [[400 + (index * 5) % 100 for index in range(40)] + [306, 307, 308]],
 }
 VARIANT_PROMPTS["glm-wiring"] = VARIANT_PROMPTS["glm"]
+# Inkling's seam prompt: forty rows, so the rows before each held flip still cover most layers.
+VARIANT_PROMPTS["inkling"] = PROMPTS + [VARIANT_PROMPTS["glm"][3]]
 
 
 def variant_prompts(name: str) -> list[list[int]]:
@@ -1223,7 +1225,9 @@ def run_world(
             wait_ready(url, logs=out / f"logs-serve-{world}")
             if seam_index is not None:
                 post_prompt(url, variant_prompts(args.stored_format)[seam_index])
-                check_seams(args.stored_format, world, seam_dir, out / "seam-host")
+                check_seams(
+                    args.stored_format, world, seam_dir, out / "seam-host", out / "checkpoint"
+                )
             agreed = run(
                 [
                     sys.executable,
@@ -1352,6 +1356,13 @@ REPORTED = {
 # a wiring fault (a head split, a partial sum, a mixer coefficient, an expert's rows) moves every
 # row, while a flip moves a few. The bar is measured, never chosen: twice the largest median the
 # worlds measure, rounded up. Ids are still compared and printed, as a report.
+#
+# A variant with `flips` is held row by row instead. A row whose FFN output leaves the layer's
+# median by SEAM_FLIP_FACTOR is a flip only where the host's own router margin there (the k-th
+# selected score less the next, from the host's FFN input and the checkpoint's router) is under
+# `margin`; any other such row fails the world. That row and every later one stop being held (a
+# flip reaches later rows only, through attention and the convolutions), and every held row's
+# stream must stay under the bar. A wiring fault moves the rows before any flip too, so it fails.
 SEAM_GATED = {
     "glm-wiring": {
         # Measured at f9782ba0+ on four nodes: the largest median is 2.29e-2 at world 1 (layer
@@ -1363,17 +1374,26 @@ SEAM_GATED = {
         "BF16 stream's rounding; the median row holds the wiring",
     },
     "inkling": {
-        # Measured at cf7b6208 on one rank (the laptop): the largest median is 1.23e-2 (layer
-        # 47); two of the six rows flip an expert at layer 37 (host gaps 8e-5). The widened bank
-        # fault (76fadcd2) moved the median to 3.3e-2 at layer 0. A long prompt cannot be held
-        # this way: on 40 rows one flip at layer 4 (gap 4e-4) reaches every later row through
-        # full attention, so the median moves with it. Worlds 2 and 4 are measured at the next
-        # window and the bar recomputed by the rule above.
+        # Measured at cf7b6208 on one rank (the laptop), on four prompts: every row the gate let
+        # go flipped an expert where the host's own margin was 8.8e-4 or less, and the largest
+        # held row is 1.34e-2 (40 rows, layer 30). The largest router score error on a held row is
+        # 2.9e-3, so two scores close at most 5.8e-3; the margin is twice that, rounded up. The
+        # widened bank fault (76fadcd2) moved every row by 3.3e-2 at layer 0. The median cannot
+        # hold this stack: the output convolution carries a flip to the next three rows at once
+        # and full attention to every later one (six rows: median 0.10 from layer 35).
         "prompt": 3,
-        "bar": 2.5e-2,
-        "reason": "the fixture's near-tied routers (top-2 of 8, gaps to 1e-4) flip a row's "
-        "experts under the BF16 stream's rounding; the median row of a short prompt holds the "
-        "wiring",
+        "bar": 3e-2,
+        "flips": {
+            "device": "{layer}-s1-out.bin",
+            "host": "{layer}-ffn_out.f32",
+            "input": "{layer}-pre_ffn_hidden.f32",
+            "weight": "model.llm.layers.{index}.mlp.gate.weight",
+            "bias": "model.llm.layers.{index}.mlp.gate.bias",
+            "margin": 1.2e-2,
+        },
+        "reason": "the fixture's near-tied routers (top-2 of 8, margins to 2e-5) flip a row's "
+        "experts under the BF16 stream's rounding; every row before a flip the host's own margin "
+        "explains is held",
     },
 }
 
@@ -1387,10 +1407,78 @@ def read_f32(path: Path) -> list[float]:
     return values.tolist()
 
 
-def seam_drift(device: Path, host: Path) -> list[tuple[str, int, float, float, int]]:
+def read_bf16(path: Path) -> list[float]:
+    halves = array.array("H")
+    halves.frombytes(path.read_bytes())
+    widened = array.array("I", (half << 16 for half in halves))
+    values = array.array("f")
+    values.frombytes(widened.tobytes())
+    return values.tolist()
+
+
+def row_distances(got: list[float], want: list[float], width: int) -> list[float]:
+    """Each row's relative L2 distance of `got` from `want`, over the rows `got` holds."""
+    distances = []
+    for row in range(len(got) // width):
+        a = got[row * width : (row + 1) * width]
+        b = want[row * width : (row + 1) * width]
+        difference = math.sqrt(sum((x - y) * (x - y) for x, y in zip(a, b)))
+        norm = math.sqrt(sum(y * y for y in b))
+        distances.append(difference / norm if norm else difference)
+    return distances
+
+
+def checkpoint_tensor(checkpoint: Path, name: str) -> list[float]:
+    """One F32 or BF16 tensor of a safetensors checkpoint, flat."""
+    index = checkpoint / "model.safetensors.index.json"
+    files = (
+        [checkpoint / json.loads(index.read_text())["weight_map"][name]]
+        if index.is_file()
+        else sorted(checkpoint.glob("*.safetensors"))
+    )
+    for file in files:
+        with file.open("rb") as handle:
+            length = int.from_bytes(handle.read(8), "little")
+            header = json.loads(handle.read(length))
+            entry = header.get(name)
+            if entry is None:
+                continue
+            start, end = entry["data_offsets"]
+            handle.seek(8 + length + start)
+            data = handle.read(end - start)
+        values = array.array("H" if entry["dtype"] == "BF16" else "f")
+        if entry["dtype"] not in ("BF16", "F32"):
+            raise WorldFailure(f"{name} is {entry['dtype']}, not F32 or BF16")
+        values.frombytes(data)
+        if entry["dtype"] == "F32":
+            return values.tolist()
+        widened = array.array("I", (half << 16 for half in values))
+        out = array.array("f")
+        out.frombytes(widened.tobytes())
+        return out.tolist()
+    raise WorldFailure(f"{checkpoint} holds no {name}")
+
+
+def router_margin(checkpoint: Path, flips: dict, index: int, row: list[float]) -> float:
+    """The host's top-k margin on one row: the k-th selected sigmoid-plus-bias score less the
+    next, k the checkpoint's `num_experts_per_tok`."""
+    config = json.loads((checkpoint / "config.json").read_text())
+    top_k = int((config.get("text_config") or config)["num_experts_per_tok"])
+    weight = checkpoint_tensor(checkpoint, flips["weight"].format(index=index))
+    bias = checkpoint_tensor(checkpoint, flips["bias"].format(index=index))
+    width = len(row)
+    scores = []
+    for expert, offset in enumerate(bias):
+        logit = sum(w * x for w, x in zip(weight[expert * width : (expert + 1) * width], row))
+        scores.append(1.0 / (1.0 + math.exp(-logit)) + offset)
+    scores.sort(reverse=True)
+    return scores[top_k - 1] - scores[top_k]
+
+
+def seam_drift(device: Path, host: Path) -> list[tuple[str, int, float, float, int, list[float]]]:
     """Each layer's stream out on the device against the host reference's, row by row.
 
-    Returns (layer, rows, median, max, flipped rows) a layer: each row's relative L2 distance of
+    Returns (layer, rows, median, max, flipped rows, distances) a layer: each row's relative L2 distance of
     the device's `L<n>-stream.bin` (f32 [rows, hc, dim], the first prefill pass) from the host's
     `L<n>-residual_out.f32` over the rows the device's pass held."""
     shapes = json.loads((host / "shapes.json").read_text())
@@ -1417,16 +1505,10 @@ def seam_drift(device: Path, host: Path) -> list[tuple[str, int, float, float, i
                 f"{stream.name} holds {len(got)} values, not rows of {width} within the host's "
                 f"{shape[0]}"
             )
-        distances = []
-        for row in range(len(got) // width):
-            a = got[row * width : (row + 1) * width]
-            b = want[row * width : (row + 1) * width]
-            difference = math.sqrt(sum((x - y) * (x - y) for x, y in zip(a, b)))
-            norm = math.sqrt(sum(y * y for y in b))
-            distances.append(difference / norm if norm else difference)
+        distances = row_distances(got, want, width)
         median = statistics.median(distances)
         flipped = sum(1 for value in distances if value > SEAM_FLIP_FACTOR * median)
-        table.append((layer, len(distances), median, max(distances), flipped))
+        table.append((layer, len(distances), median, max(distances), flipped, distances))
     return table
 
 
@@ -1469,13 +1551,14 @@ def seam_prompt_index(args: argparse.Namespace) -> int | None:
     return args.seam_report
 
 
-def check_seams(variant: str, world: int, device: Path, host: Path) -> None:
-    """Hold each layer's median row to the variant's bar, and print the table (only the table
-    for a variant run with `--seam-report`)."""
+def check_seams(variant: str, world: int, device: Path, host: Path, checkpoint: Path) -> None:
+    """Hold each layer's median row (or, for a variant with `flips`, every row before a flip the
+    host explains) to the variant's bar, and print the table (only the table for a variant run
+    with `--seam-report`)."""
     gate = SEAM_GATED.get(variant)
     table = seam_drift(device, host)
-    worst = max(median for _, _, median, _, _ in table)
-    for layer, rows, median, largest, flipped in table:
+    worst = max(median for _, _, median, _, _, _ in table)
+    for layer, rows, median, largest, flipped, _ in table:
         print(
             f"  seam {layer}: median {median:.3e} max {largest:.3e} over {rows} rows; "
             f"{flipped} row(s) past {SEAM_FLIP_FACTOR:g}x the median"
@@ -1483,12 +1566,72 @@ def check_seams(variant: str, world: int, device: Path, host: Path) -> None:
     if gate is None:
         print(f"second-shape: world {world} seam report: largest median {worst:.3e} (not gated)")
         return
+    if "flips" in gate:
+        check_held_rows(gate, world, table, device, host, checkpoint)
+        return
     if worst > gate["bar"]:
         raise WorldFailure(
             f"the {world}-rank device group's largest median seam is {worst:.3e}, past the bar "
             f"{gate['bar']:g}"
         )
     print(f"second-shape: world {world} seams hold: largest median {worst:.3e} <= {gate['bar']:g}")
+
+
+def check_held_rows(
+    gate: dict, world: int, table: list, device: Path, host: Path, checkpoint: Path
+) -> None:
+    """The `flips` form of the seam gate (see SEAM_GATED)."""
+    flips = gate["flips"]
+    shapes = json.loads((host / "shapes.json").read_text())
+    held = table[0][1]
+    worst = 0.0
+    cells = 0
+    for layer, rows, _, _, _, distances in table:
+        index = int(layer.lstrip("L"))
+        width = 1
+        for extent in shapes[flips["host"].format(layer=layer)][1:]:
+            width *= extent
+        ffn = row_distances(
+            read_bf16(device / flips["device"].format(layer=layer)),
+            read_f32(host / flips["host"].format(layer=layer)),
+            width,
+        )
+        if held > 1:
+            median = statistics.median(ffn[:held])
+            for row in range(held):
+                if ffn[row] <= SEAM_FLIP_FACTOR * median:
+                    continue
+                inputs = read_f32(host / flips["input"].format(layer=layer))
+                margin = router_margin(
+                    checkpoint, flips, index, inputs[row * width : (row + 1) * width]
+                )
+                if margin >= flips["margin"]:
+                    raise WorldFailure(
+                        f"the {world}-rank device group's FFN output on row {row} of {layer} is "
+                        f"{ffn[row]:.3e} from the host's (median {median:.3e}), where the host's "
+                        f"router margin is {margin:.3e}, not a near tie under {flips['margin']:g}"
+                    )
+                print(
+                    f"  seam {layer}: row {row} flips (FFN {ffn[row]:.3e}, host margin "
+                    f"{margin:.1e}); rows from {row} on are no longer held"
+                )
+                held = row
+                break
+        if held:
+            largest = max(distances[:held])
+            if largest > gate["bar"]:
+                row = distances.index(largest)
+                raise WorldFailure(
+                    f"the {world}-rank device group's held row {row} of {layer} is {largest:.3e} "
+                    f"from the host's, past the bar {gate['bar']:g}"
+                )
+            worst = max(worst, largest)
+        cells += held
+    total = sum(rows for _, rows, _, _, _, _ in table)
+    print(
+        f"second-shape: world {world} seams hold: largest held row {worst:.3e} <= "
+        f"{gate['bar']:g} over {cells} of {total} rows"
+    )
 
 
 def run_test(args: argparse.Namespace) -> int:
