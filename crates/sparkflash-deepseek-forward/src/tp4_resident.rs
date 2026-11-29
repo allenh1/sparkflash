@@ -1488,7 +1488,8 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
             // the even share the conversion did not write.
             let described = sparkflash_device::converted::described_shares(path)?;
             let mut entries = Vec::with_capacity(index.weight_map.len());
-            for name in index.names() {
+            // A stacked expert tensor is planned by its views' per-expert names.
+            for name in source.planned_names() {
                 let header = source
                     .header(name)
                     .map_err(|error| format!("{name}: {error}"))?;

@@ -777,6 +777,19 @@ mod tests {
         );
         // The stored tensor keeps answering, under its new name.
         assert_eq!(source.read("stacked.w2").expect("whole").len(), 12);
+        // A plan walks each expert by its view's name and no stored tensor a view reads.
+        let planned: Vec<&str> = source.planned_names().collect();
+        for name in views.keys() {
+            assert!(planned.contains(&name.as_str()), "{name}");
+        }
+        for stored in [
+            "stacked.w2",
+            "experts.w2",
+            "experts.amax",
+            "experts.denominator",
+        ] {
+            assert!(!planned.contains(&stored), "{stored}");
+        }
         // A slice the first axis does not hold is refused when it is read.
         let wrong = BTreeMap::from([(
             "experts.0.w2.weight".to_owned(),

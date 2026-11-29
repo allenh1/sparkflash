@@ -451,12 +451,8 @@ pub fn load_checkpoint_headers_once(
     } = described_header_metadata(checkpoint_dir)?;
     let index = source.index();
     // A stacked tensor is planned by its views' per-expert names; its own name is no slot.
-    let viewed = source.viewed();
     let mut entries = Vec::with_capacity(index.weight_map.len());
-    for name in index.names() {
-        if viewed.contains(name) {
-            continue;
-        }
+    for name in source.planned_names() {
         let header = source
             .header(name)
             .map_err(|error| format!("{name}: {error}"))?;
