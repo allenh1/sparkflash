@@ -629,8 +629,20 @@ quantizer and the layout's stated facts.
     bias is claimed, and `attach_router` reads it, only when the description's
     `unbiased_router` fact is false.
 
-  Both legs run again in window gd6 (at `5a514cde`): TP 4 plain and MTP, then TP 1 plain, MTP and
+  Both legs run again in window gd7c (at `8b2ba89b`): TP 4 plain and MTP, then TP 1 plain, MTP and
   DFlash 2 against qd13's crate rows.
+* **Status (2026-11-29, window gd7c).** Neither leg reached a turn, on two new refusals:
+  * TP 4 refused at the NCCL bootstrap: `the bootstrap gather's plan digest differs by rank
+    (rank 0 sent 0xe1c5eecb, rank(s) [1, 2, 3] differ)`. The MTP stage's FP8 experts split as
+    runs of whole tiles (`tile_rows`/`tiles`), five tiles 2/1/1/1 over four ranks, and
+    `plan_hash` hashed each rank's `(first, count)`, which is that rank's slice, not the plan.
+    The hash now covers a run by its presence only. Test: `an_fp8_expert_share_is_a_run_of_whole_tiles`
+    asserts one digest on all four ranks. Plans without runs (DeepSeek, GLM) hash as before.
+  * TP 1 refused in the forward loop: `the rank plan does not carry norm.weight`. A low-rank
+    stack states no final norm (its head folds through `hc_head`, and `bind_rank_tail` binds
+    none), but the loop's run-scope cache read it for any head. It now reads it only where the
+    stack is not low-rank. The release seam's head, which norms, refuses by name when none is
+    cached.
 
 ### N. Numerics
 

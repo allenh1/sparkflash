@@ -1124,12 +1124,11 @@ impl ResidentPlan {
                     hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
                 }
             }
-            // So does a tile run.
-            if let Some((first, count)) = shard.run {
-                for word in [first, count] {
-                    hash ^= word as u64;
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                }
+            // So does a tile run, by its presence: its `(first, count)` is this rank's slice of
+            // the split (five tiles are 2/1/1/1 over four ranks), which the hash never covers.
+            if shard.run.is_some() {
+                hash ^= 0x52_55_4e;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
         hash
@@ -1554,9 +1553,11 @@ mod tests {
                 .map(|at| ((at * 31 + tensor * 7) % 251) as u8)
                 .collect::<Vec<u8>>()
         };
+        let mut hashes = Vec::new();
         for (rank, first, count) in [(0, 0, 2), (1, 2, 1), (2, 3, 1), (3, 4, 1)] {
             let tp = sparkflash_model::TpPlan::new(4, rank).expect("a rank");
             let plan = ResidentPlan::plan_with_tp(tp, entries()).expect("the runs plan");
+            hashes.push(plan.plan_hash());
             let shard_plan = plan.shard_plan().expect("the read plan");
             // (name, tensor index, rows, columns, element bytes, tile, split axis)
             for (name, tensor, rows, columns, element, tile, axis) in [
@@ -1596,6 +1597,9 @@ mod tests {
                 assert_eq!(read.bytes, expected, "{name} rank {rank}");
             }
         }
+        // Every rank plans the same names and rules: the bootstrap's digest is one value, though
+        // rank 0's run is two tiles and the others' one.
+        assert!(hashes.iter().all(|hash| *hash == hashes[0]), "{hashes:x?}");
         // One rank holds the whole axis, with no run.
         let tp = sparkflash_model::TpPlan::new(1, 0).expect("a rank");
         let one = ResidentPlan::plan_with_tp(tp, entries()).expect("one rank plans");

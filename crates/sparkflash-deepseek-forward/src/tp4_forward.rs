@@ -18408,7 +18408,12 @@ fn run_forward_loop(
     // cubins; w_block_max and head_shard_sha256 derived once from the same arena head shard; same
     // norm encoding), so the default row's head record shas and logits bin sha stay unchanged.
     let timer = BlockTimer::start(probe_on);
-    let final_norm: Option<Vec<f32>> = if head_count == 0 {
+    // A low-rank stack folds its streams through hc_head and states no final norm (the tail binds
+    // none, `bind_rank_tail`); its head runs on the stated walk, and the release seam's head refuses
+    // below when it finds no norm cached.
+    let final_norm: Option<Vec<f32>> = if head_count == 0
+        || crate::plan::description().values().stated().low_rank
+    {
         None
     } else {
         let final_norm_name = "norm.weight";
@@ -20142,7 +20147,7 @@ fn run_forward_loop(
                 transport,
                 config,
                 final_norm.as_deref().ok_or_else(|| {
-                    "forward loop: head position but the final norm is not cached".to_string()
+                    "forward loop: head position but the final norm is not cached (a low-rank stack states none; its head runs on the stated walk)".to_string()
                 })?,
                 &stream,
                 &attn_pre_mix,
