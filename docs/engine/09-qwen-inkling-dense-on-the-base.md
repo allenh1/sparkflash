@@ -661,6 +661,41 @@ quantizer and the layout's stated facts.
   check now runs over the release walk's layers only (none for a stated stack, as the seam cache
   beside it decodes none). `layer_root`, which cut a block's root from its `attn_norm` claim, now
   cuts it from any of the block's claims.
+* **Status (2026-11-29, TP 1 on the laptop, runs l1-l3, at `d13c9c14`).** The owner offered the
+  laptop (one RTX Spark N1X, CUDA 13.4) for TP 1, so the cluster windows no longer carry the TP 1
+  legs. Both sides ran on the laptop, so the compares lean on no cluster record. The checkpoint
+  converted at world 1 in 583 s (76 GB).
+  * l1 ran the crate's legs: plain 19.3, MTP 53.9 and DFlash 2 54.1 tok/s, the drafted turns
+    identical to plain on 6 of 6. The base's legs did not boot. Since `5601d7f2` a one-rank base
+    opens an NCCL communicator over the one-rank transport, and the laptop's server had no NCCL on
+    its library path. The console sets the path itself. l2 and l3 point it at the laptop's own
+    copy (2.32.3, the cluster's file). Follow-up: a one-rank group should not need the library.
+  * l2: the base refused a kernel image at the open. The laptop's CUDA 13.4 compiles
+    `b12x_mxfp8_gemv_m1_sm121` to bytes other than the cluster-built baseline pins. This is the
+    known laptop-only `kernel_baseline` gap. l3 sets the code's explicit escape,
+    `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, and the open manifest still records each image's
+    sha256.
+  * l3, the base: plain 26.2 tok/s (the crate 19.3, +36%), MTP 26.0, DFlash 2 47.1. MTP and
+    DFlash 2 equal plain on 6 of 6 turns, so both drafters are lossless on the base.
+  * The base's turns are not the crate's: 0 of 6 match. Two turns differ by a word inside the
+    reasoning after a few hundred characters ("maybe" against "common"). Section 2 rule 7 holds
+    each stage within the seam tie band, not at the crate's exact bits, so this is inside the
+    bar. The served gate decides it.
+  * The base streamed its reasoning and `</think>` as answer text. The device driver started a
+    reply in the reasoning channel only when the prompt ended on `<think>`, and Qwen's template
+    opens the block as `<think>\n`. Fixed in `ce62e307`: `PromptCodec::opens_thinking`. The
+    default is the old test, so GLM, DeepSeek, Inkling and Dory are unchanged. Qwen's codec
+    matches its own spelling. Test:
+    `a_thinking_prompt_opens_the_reasoning_channel_and_a_closed_one_does_not`.
+  * Open, rule 4: the base's MTP gains nothing. Over 662 steps at depth 2 it accepted 1.01
+    drafts a step (0, 1 and 2 accepted on 219, 220 and 223 steps), so the first draft lands about
+    67% of the time. The crate's 53.9 tok/s against its 19.3 implies close to two a step. A read
+    of the entry against the crate's `mtp_pass` (the whole-width zero-centred `hnorm`, the mean
+    fold, the normed embedding, `e_proj + h_proj`, the widen), the pairing (row `q` reads the
+    main row at `q - 1` and token `q`), the chained second draft (the stage's own stream) and the
+    verify seed (decision 2 above) found no difference. The next step is a stage-by-stage compare
+    of one draft step's rows on the laptop. DFlash 2 is 13% under the crate's (47.1 against
+    54.1).
 
 ### N. Numerics
 

@@ -1,7 +1,7 @@
 # Milestone 4: GLM runs on the base, and its crate is deleted
 
-Status: **every item landed; the end battery is running** (windows `m4battC` and `m4battD` at
-`c43a061a`), 2026-11-29. The released GLM-5.3-Flash serves from the base at four ranks, answers
+Status: **every item landed; the end battery ran** (windows `m4battC` and `m4battD2` at
+`c43a061a`, 2026-11-29), and rule 4 at the 109k prefill waits on window `m5qs11`'s probe. The released GLM-5.3-Flash serves from the base at four ranks, answers
 greedy, sampled and image turns coherently and stops on its own ends. The coverage half of its
 numerics evidence is captured and passes the declared bar
 ([v4-coverage.md](../numerics/glm53/v4-coverage.md)). The tower is held stage by stage from the
@@ -25,7 +25,117 @@ meet (section 4's I note, ruled 2026-11-28). GLM's device FP8 activation scale i
   says it was deleted on 2026-11-26. What else names it is history: NOTICE's attributions,
   recorded captures and the onboarding records, which say what was true when they were written.
 
-The end battery's results are added here when the two windows finish.
+The end battery's results are in *The end battery*, below.
+
+## The end battery (2026-11-29)
+
+Two windows at `c43a061a` (build `f42d44e7c244`): `m4battC` (rule 1, determinism, the DeepSeek
+card, cubins, the second shape, conformance, the workspace tests) and `m4battD2` (the served
+gates, rule 4, DFlash2, the v5 card, the OPT refusal, the console launch and the 1M probe).
+`m4battD2` does not restore DeepSeek (2026-11-29, the user: finish the migration first).
+
+**`m4battC`.**
+
+* *Rule 1, alternated rounds against production:* decode at one row 1.001, at eight rows 1.058,
+  prefill 1.101, and draft rows equal. Production's records leg exits 1, as before.
+* *Determinism:* three tip runs give identical bits.
+* *The DeepSeek card:* production and the tip both PASS (`4e513949...`).
+* *Cubins:* 45 equal, 1 different and 16 missing, as expected.
+* *The second shape:*
+  * released and nvfp4-outer pass at one rank. At two and four ranks they are the known near-ties
+    of section 3.1.
+  * dense-mlp passes at two ranks and is the known near-tie at four.
+  * fp8-f32, fp8-bf16, bf16, mx-fp8-row, joint, gqa-dense, gdn-dense and gdn-decoder pass at two
+    and four ranks.
+  * glm-wiring's seams hold at one, two and four ranks (6.6e-3, 7.5e-3 and 7.8e-3, bar 0.07). glm
+    passes at two and four ranks; at one rank its ids differ, the known single-rank tie.
+  * Three variants did not run, and run again in milestone 5's window `m5qs11`:
+    * packed-bf16: the run filled the disk.
+    * nvfp4-qwen and nvfp4-inkling: the window used names that are not variants. The real ones are
+      nvfp4-folded and packed-bf16.
+    * kda-dense: refused at two and four ranks, because no `dense_format_*` symbol was claimed for
+      a KDA scan. The fix, `c07779c4`, adds KdaScan to the foreign parts' dense-format routes. The
+      release open gate now checks those symbols for every foreign part, and its kda-dense skeleton
+      went from 28 such refusals to 0.
+* *Conformance:*
+  * base: 6 PASS, 1 SKIP. runtime: 5 PASS, 2 SKIP. dense: 6 PASS, 1 SKIP. dory: 5 PASS, 2 SKIP.
+    Inkling: 7 PASS.
+  * Qwen: 7 NEEDS-FIXTURE. Its tiny FP8 fixture broke two layout checks that run at evaluation
+    (`bf6e903f`, `fc4c9bce`): its sections did not add up to the first axis, and its key and value
+    rows were not whole heads. `c07779c4` widens the fixture (128-wide heads, four linear key
+    heads) and keeps the checks strict. The crate's lib tests pass (114).
+* *The workspace tests:* 23 failures, all accounted for.
+  * 15 are known (memory's list): serve_http 8, plan_aware 1, the engine_builder serving fixture
+    1, the CLI line count 1, the kernel baseline 1, and kernel_instances 3.
+  * 4 are the Qwen3.5 fixture, fixed by `c07779c4`: device_parity 3 and engine_builder 1.
+  * The source inventory grew since its starting point. `d13c9c14` brings every count back under
+    its pin; the new DFlare file gets its own stated budget.
+  * The BF16 Qwen3.5 refusal test now meets the refusal earlier, when the fixture is written. It
+    accepts that refusal (`d13c9c14`).
+  * Two web tests (`a_scan_with_a_gap_offers_neither_convert_nor_serve`,
+    `an_unresolved_custom_kernel_is_named_in_the_fit`) assume that a 2,560-wide MLA does not
+    resolve. It resolves now, so their premise is stale. They are a follow-up, not a regression
+    in serving.
+  * The branch gate exits 1 only on a stray untracked capture (`tp4-token-r0.json`) in the window's
+    worktree.
+
+**`m4battD2`** (17:51-20:25Z, the tip `f42d44e7c244` and the reference `cf91afd399f6` on all
+four nodes, 186 cubins).
+
+* *Rule 4, alternated rounds (crate, base, crate, base), the speed script:*
+
+  | round | 109k prefill | 9k prefill (twice) | decode alone |
+  |---|---|---|---|
+  | crate a | 84.99 s (1286 tok/s) | 1129 / 1111 tok/s | 30.7 / 33.5 tok/s |
+  | base a | 91.60 s (1193.5 tok/s) | 1255 / 1212 tok/s | 32.1 / 37.4 tok/s |
+  | crate b | 85.28 s (1282 tok/s) | 1123 / 1012 tok/s | |
+  | base b | 98.95 s (1104.8 tok/s) | 1154 / 1087 tok/s | |
+
+  The base is ahead on the 9k prefill, decode and the short prompt's first token (0.04-0.10 s
+  against 0.18-0.25 s). It is behind on the 109k prefill, by 8% and 16%. Window `r4h2` measured the
+  same split prefill at 104k ahead of the crate (78.5 s against 86.1 s) on a fresh boot with the
+  long prompt first. In the speed script the long prompt follows two 9k prompts on the same server.
+  So the open question is whether the earlier prompts slow the base's long prefill. Window `m5qs11`
+  leads with a probe that boots twice, once with the long prompt first and once after the 9k
+  prompts. Rule 4 is not closed until it answers.
+* *DFlash 2:* the base decodes at 40.0 tok/s against the crate's 33.8 (three prompts each) and
+  prefills 9k at 1356 against 1136 tok/s.
+* *Prompts:* France is "Paris", 2+2 is "4", and the ready check is "READY", each with `stop`.
+* *The v5 card:* the numerics check passes against `glm53-tp4-sm121a-v5` (fingerprint
+  `b01c4c97...`).
+* *The OPT refusal:* refused by name on ranks 1 and 3. The window greps rank 0 only.
+* *The console's launch* (the launcher with cubins and lanes, as the web console sends it): boots
+  at registered version 5 and answers "Paris". Its lanes gate passes (38.0 tok/s alone, 50-65
+  four at once).
+* *The 1M probe* (served defaults, the split prefill, one split notice): finds the number placed
+  at the start of the prompt at 84k, 333k and 836k tokens.
+* *The served gates:*
+
+  | model | side | lanes | lanes sampled | interleave | turns |
+  |---|---|---|---|---|---|
+  | GLM | crate | PASS 44.2 | PASS | PASS 5.24 s | FAIL |
+  | GLM | base | FAIL (bits) | FAIL (bits) | PASS 1.60 s | FAIL |
+  | Qwen | crate | PASS 63.7 | PASS | FAIL 5.49 s | crashed |
+  | Qwen | tip | PASS 65.2 | PASS 39.7 | FAIL 5.80 s | FAIL |
+  | Inkling | crate | PASS 28.7 | PASS | PASS 0.13 s | FAIL |
+  | Inkling | tip | PASS 28.6 | PASS 28.1 | PASS 0.13 s | FAIL |
+  | Dory | crate | PASS 32.9 | PASS 27.6 | FAIL 0.76 s | PASS |
+  | Dory | tip | PASS 32.3 | PASS 27.5 | FAIL 0.78 s | PASS |
+  | dense | crate | PASS 238.5 | PASS 171.0 | PASS 0.10 s | FAIL |
+  | dense | tip | PASS 242.6 | PASS 169.5 | PASS 0.10 s | FAIL |
+
+  (tok/s alone; interleave is the other lanes' pause while a long prompt loads.)
+
+  Every failure is the same as on the crate or is a known one. GLM's lanes compare the base's
+  hashes with the crate's, and the base carries the declared bit change. Its four-at-once rate is
+  55-65 tok/s against the crate's 45-55. Turns (prefix reuse) fail on every model but Dory since
+  `m4battB7`. Qwen and Dory fail interleave on both sides, as in `m4battB7` (Dory: 0.75 and
+  0.58 s). The Qwen crate's turns script lost its connection, and in `m4battB7` its verdicts
+  were empty.
+* *Inkling:* its converted directory is missing on the three workers. The crate's legs do not read
+  it.
+* *DeepSeek:* not restored (no-restore rule). The trap launched the released build's card check
+  through the console, and it passes.
 
 **The branch gate is green (2026-11-27, `86c65ccb`).** `scripts/branch-gate.sh` exits 0: fmt, both
 clippy steps under `-D warnings`, the workspace's rustdoc job under `-D missing_docs`, and
