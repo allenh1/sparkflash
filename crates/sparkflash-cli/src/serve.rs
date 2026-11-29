@@ -5300,7 +5300,7 @@ pub(super) fn check_checkpoint_plan(
     // by name, so its set is the language parts alone.
     let towerless = sparkflash_deepseek_forward::plan::values_from_plan(&plan)
         .ok()
-        .and_then(|values| crate::device_link::tower_refusal(&values));
+        .and_then(|values| crate::device_link::tower_refusal(values.gqa));
     let parts = match &towerless {
         Some(refusal) => {
             eprintln!("sparkflash serve: text only, images are refused: {refusal}");
@@ -10384,7 +10384,7 @@ mod device_token_serve_tests {
         let config = dir.path().join(CHECKPOINT_CONFIG_NAME);
         let plan = EnginePlan::from_path(&config, Target::Sm121, 4, 0).expect("Qwen plans");
         let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan).expect("values");
-        let refusal = crate::device_link::tower_refusal(&values).expect("the tower is refused");
+        let refusal = crate::device_link::tower_refusal(values.gqa).expect("the tower is refused");
         assert!(refusal.contains("multimodal rotary"), "{refusal}");
         check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
             .expect("Qwen3.8 NVFP4's language parts resolve at TP4");
@@ -10399,7 +10399,7 @@ mod device_token_serve_tests {
         .expect("DeepSeek plans");
         let values =
             sparkflash_deepseek_forward::plan::values_from_plan(&released).expect("values");
-        assert_eq!(crate::device_link::tower_refusal(&values), None);
+        assert_eq!(crate::device_link::tower_refusal(values.gqa), None);
     }
 
     /// Rewrite every model_type in the document, including the nested text and vision configs.

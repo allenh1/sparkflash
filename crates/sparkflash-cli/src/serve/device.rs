@@ -1688,7 +1688,7 @@ fn start_leader(
         // The plan is not installed here (the epoch installs it): the checkpoint's own values.
         vision: crate::device_link::vision_enabled(
             &device.cubins,
-            &super::checkpoint_values(checkpoint, tp4.world_size)?,
+            super::checkpoint_values(checkpoint, tp4.world_size)?.gqa,
         ),
         health,
     };

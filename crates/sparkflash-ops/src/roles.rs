@@ -4874,9 +4874,13 @@ impl RelativeAttention {
         symbols: [
             ("epilogue_kv_store", Precision::Bf16),
             ("relative_attn_prefill", Precision::Bf16),
-            ("epilogue_widen_f32", Precision::F32),
+            Self::WIDEN,
         ],
     };
+
+    /// The exact BF16-to-f32 widening the output takes, which the stated stacks' width-free
+    /// epilogues launch too.
+    pub const WIDEN: (&'static str, Precision) = ("epilogue_widen_f32", Precision::F32);
 
     /// The body's widest head and relative state (`RELATIVE_MAX_HEAD_DIM`, `RELATIVE_MAX_D_REL`).
     pub const MAX_HEAD_DIM: usize = 128;

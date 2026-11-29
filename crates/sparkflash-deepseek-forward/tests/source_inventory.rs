@@ -287,6 +287,19 @@ const BUDGET: &[(&str, Counts)] = &[
         },
     ),
     (
+        // A new file's stated budget (Inkling's DFlare drafter, doc 09 Inkling D): the drafter's
+        // own block size, read from its stated config.
+        "src/tp4_forward/stated_dflare.rs",
+        Counts {
+            model_config: 0,
+            config_reads: 1,
+            model_constants: 0,
+            shape_literals: 0,
+            tensor_names: 0,
+            kernel_symbols: 0,
+        },
+    ),
+    (
         "src/tp4_forward/stated_draft.rs",
         Counts {
             model_config: 0,
@@ -326,7 +339,11 @@ const BUDGET: &[(&str, Counts)] = &[
 ///
 /// The one entry left is the attn-operands evidence row: it pins the released world-4 plan's own
 /// group bytes, is not on the served path, and its constants are the released instances' sizes.
-const FOUR_RANK_BUDGET: &[(&str, usize)] = &[("src/tp4_operands.rs", 1)];
+const FOUR_RANK_BUDGET: &[(&str, usize)] = &[
+    // The drafter's sum has nothing to exchange at one rank (a world check, not a width).
+    ("src/tp4_forward/stated_dflare.rs", 1),
+    ("src/tp4_operands.rs", 1),
+];
 
 const MODEL_CONSTANTS: &[&str] = &[
     "HIDDEN",

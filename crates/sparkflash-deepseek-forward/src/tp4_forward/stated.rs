@@ -455,7 +455,7 @@ impl WidthFree {
         let [widen, scores] = KernelTable {
             image: Image::RelativeStack,
             symbols: [
-                ("epilogue_widen_f32", Precision::F32),
+                sparkflash_ops::roles::RelativeAttention::WIDEN,
                 ("epilogue_logit_softcap_scores", Precision::F32),
             ],
         }

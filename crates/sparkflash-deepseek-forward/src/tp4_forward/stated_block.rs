@@ -28,6 +28,8 @@
 //! change is version 3's.
 
 use super::rows::{RowsCx, RowsState, TiledLinear, span};
+use sparkflash_engine::tensor::STACK_TENSORS as STACK;
+
 use super::stated::{FfnTensors, StatedDevice, StatedRoute, StatedRows, claim, matrix, named};
 use super::*;
 use sparkflash_kernels::images::Image;
@@ -288,7 +290,7 @@ impl DeviceLayer<'_> {
         let epilogues = KernelTable {
             image: Image::RelativeStack,
             symbols: [
-                ("epilogue_widen_f32", Precision::F32),
+                sparkflash_ops::roles::RelativeAttention::WIDEN,
                 ("epilogue_position_taus", Precision::F32),
             ],
         }
@@ -306,17 +308,11 @@ impl DeviceLayer<'_> {
                 allocations,
             )?),
             nq: 1,
-            norms: [self.stated_vector(arena, named("norm.weight")?, (dim, false), allocations)?;
-                3],
+            norms: [self.stated_vector(arena, named(STACK.norm)?, (dim, false), allocations)?; 3],
             conv: Deviceptr(0),
         };
         let embed_norm = if wiring.embedding_norm {
-            Some(self.stated_vector(
-                arena,
-                named("embed_norm.weight")?,
-                (dim, false),
-                allocations,
-            )?)
+            Some(self.stated_vector(arena, named(STACK.embed_norm)?, (dim, false), allocations)?)
         } else {
             None
         };
@@ -369,7 +365,7 @@ impl DeviceLayer<'_> {
         } else {
             Some(vector("attn_res_query", (nq * dim, true))?)
         };
-        let attn_norm = vector("attn_norm.weight", (dim, false))?;
+        let attn_norm = vector(STACK.attn_norm, (dim, false))?;
         let norms = if full {
             [
                 attn_norm,
@@ -388,7 +384,7 @@ impl DeviceLayer<'_> {
                 (dim * values.short_conv.map_or(0, |c| c.kernel), false),
             )?,
         };
-        let ffn_norm = vector("ffn_norm.weight", (dim, false))?;
+        let ffn_norm = vector(STACK.ffn_norm, (dim, false))?;
         let ffn = BlockEntry {
             queries: Some(vector("ffn_res_query", (dim, true))?),
             nq: 1,

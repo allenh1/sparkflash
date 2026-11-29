@@ -246,7 +246,7 @@ impl DeviceLayer<'_> {
         // The base's grouped-query bodies turn the multimodal rotary as a text token's (its three
         // positions equal); an image's positions differ by axis, which the base does not carry.
         if let Some(refusal) =
-            crate::device_link::tower_refusal(crate::plan::description().values())
+            crate::device_link::tower_refusal(crate::plan::description().values().gqa)
         {
             return Err(refusal);
         }

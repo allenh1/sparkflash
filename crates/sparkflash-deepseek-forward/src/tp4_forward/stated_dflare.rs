@@ -52,12 +52,12 @@ fn fail(message: impl std::fmt::Display) -> BackendError {
 /// # Errors
 /// An unreadable config, or one half of the drafter without the other.
 pub(super) fn checkpoint_drafter(directory: &Path) -> Result<Option<DflareConfig>, String> {
-    let config = directory.join("config.json");
-    let Ok(text) = std::fs::read_to_string(&config) else {
+    let config_path = directory.join("config.json");
+    let Ok(text) = std::fs::read_to_string(&config_path) else {
         return Ok(None);
     };
-    let root: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", config.display()))?;
+    let root: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("{}: {error}", config_path.display()))?;
     let stated = DflareConfig::from_config(&root)?;
     let file = directory.join(DRAFT_FILE).is_file();
     match (stated, file) {
@@ -342,7 +342,7 @@ impl DflareDraft {
                 values.n_layers
             ));
         }
-        let head = super::stated::slice(arena, "head.weight")?;
+        let head = super::stated::slice(arena, sparkflash_engine::tensor::STACK_TENSORS.head)?;
         let rank_vocab = crate::plan::vocab_per_rank();
         if head.bytes != rank_vocab * device.dim * 2 {
             return Err(format!(

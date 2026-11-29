@@ -246,6 +246,10 @@ pub fn rank_attention_geometry(
     }
     let wide = config.n_heads * config.head_dim;
     let dim = config.dim;
+    // The released MLA's low-rank widths, each read once: the query's rank, and the grouped
+    // output's groups and their summed rank.
+    let q_lora = config.q_lora_rank;
+    let (o_groups, o_inner) = (config.o_groups, config.o_groups * config.o_lora_rank);
     let split = |value: usize, axis: &str, name: &str| -> Result<usize, String> {
         if !value.is_multiple_of(world) {
             return Err(format!(
@@ -384,7 +388,7 @@ pub fn rank_attention_geometry(
         // Replicated: the whole projection on every rank.
         map.insert(
             crate::plan::layer_claim(layer, "attn.wq_a.weight").to_owned(),
-            (config.q_lora_rank, dim),
+            (q_lora, dim),
         );
         map.insert(
             crate::plan::layer_claim(layer, "attn.wkv.weight").to_owned(),
@@ -393,22 +397,16 @@ pub fn rank_attention_geometry(
         // Column: split cols (the kernel's output rows) across ranks.
         map.insert(
             crate::plan::layer_claim(layer, "attn.wq_b.weight").to_owned(),
-            (split(wide, "cols", "wq_b")?, config.q_lora_rank),
+            (split(wide, "cols", "wq_b")?, q_lora),
         );
         map.insert(
             crate::plan::layer_claim(layer, "attn.wo_a.weight").to_owned(),
-            (
-                split(config.o_groups * config.o_lora_rank, "cols", "wo_a")?,
-                wide / config.o_groups,
-            ),
+            (split(o_inner, "cols", "wo_a")?, wide / o_groups),
         );
         // Row: split inner (the kernel's reduction width) across ranks.
         map.insert(
             crate::plan::layer_claim(layer, "attn.wo_b.weight").to_owned(),
-            (
-                dim,
-                split(config.o_groups * config.o_lora_rank, "inner", "wo_b")?,
-            ),
+            (dim, split(o_inner, "inner", "wo_b")?),
         );
     }
     Ok(map)
