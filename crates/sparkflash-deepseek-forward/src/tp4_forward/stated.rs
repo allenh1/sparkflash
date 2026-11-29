@@ -421,7 +421,52 @@ pub(super) struct StatedDevice {
     /// The logits' softcap (`logit_softcap`) and its epilogue, which also masks the padded ids
     /// past the unpadded vocabulary: the head then always scores every id.
     pub(super) head_cap: Option<(Bound, f32)>,
+    /// The head's and the embedding's bodies at a hidden the rows family has no build for.
+    pub(super) width_free: Option<WidthFree>,
     allocations: Vec<Deviceptr>,
+}
+
+/// What a stated stack runs in place of the rows family's width-bound bodies, at a hidden the
+/// family has no build for (`rows_family::is_built`): the rows bodies index a row at a compiled
+/// stride, and on a stated walk only the LM head and the embedding gather are such bodies (every
+/// block, mixer and the head's fold already run on the runtime-dimension images). The head is the
+/// stack's own tiled projection over the head weight and the shared logit scores; the embedding is
+/// the shared token body over the replicated table. At a built width (the release's, GLM's) the
+/// rows bodies stay: nothing changes there.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WidthFree {
+    /// `epilogue_widen_f32`: the BF16 rows the head reads, widened exactly to the projection's f32.
+    widen: Bound,
+    /// `epilogue_logit_softcap_scores`: each chunk's best score and entry (cap 0: none).
+    scores: Bound,
+    /// `token_embed`: a token's BF16 row widened to f32, a copy a stream.
+    embed: Bound,
+}
+
+impl WidthFree {
+    /// The bodies, or `None` at a width the rows family is built at.
+    ///
+    /// # Errors
+    /// An image this build does not embed, or a symbol it does not export.
+    pub(super) fn open(cuda: &Cuda, hidden: usize) -> Result<Option<Self>, String> {
+        if crate::rows_family::is_built(hidden) {
+            return Ok(None);
+        }
+        let [widen, scores] = KernelTable {
+            image: Image::RelativeStack,
+            symbols: [
+                ("epilogue_widen_f32", Precision::F32),
+                ("epilogue_logit_softcap_scores", Precision::F32),
+            ],
+        }
+        .load(cuda)?;
+        let [embed] = sparkflash_ops::roles::Embed::TABLE.load(cuda)?;
+        Ok(Some(Self {
+            widen,
+            scores,
+            embed,
+        }))
+    }
 }
 
 /// A bulk chunk's routed experts (doc 08 §1.3, GLM's prefill lever): the grouped plan and E4M3
@@ -1758,6 +1803,7 @@ impl DeviceLayer<'_> {
         };
         let scaled = super::stated_block::open_scaled(cuda, layers.iter().map(|layer| &layer.ffn))?;
         let head_cap = super::stated_block::open_head_cap(cuda)?;
+        let width_free = WidthFree::open(cuda, self.dim)?;
         self.stated = Some(StatedDevice {
             residual,
             tiled,
@@ -1784,6 +1830,7 @@ impl DeviceLayer<'_> {
             ple,
             scaled,
             head_cap,
+            width_free,
             allocations,
         });
         Ok(())
@@ -2195,6 +2242,135 @@ impl DeviceLayer<'_> {
             calls::narrow(b.lm_normed, state.head.0, n * self.dim),
         )
         .map_err(|error| format!("rows head: {error}"))
+    }
+
+    /// The LM head at a width the rows family has no build for ([WidthFree]): the BF16 rows the
+    /// head reads (`lm_normed`, whichever fold wrote them) widened exactly into the head's f32
+    /// rows, the stack's tiled projection over this rank's head weight into the logits (exact:
+    /// the row GEMV's bits at every row count, so a verify row scores as a decode row does), then
+    /// each chunk's best score and entry through the shared epilogue, capped at `cap` (0: none)
+    /// and cut at the `scored` ids. These are the chunk maxima the rows head writes, so the fold
+    /// and the pick that follow are the same code.
+    pub(super) fn width_free_head(
+        &self,
+        rows: &RowsState,
+        head_weight: Deviceptr,
+        n: usize,
+        (scored, cap): (usize, f32),
+        noise: calls::HeadNoise,
+    ) -> Result<(), String> {
+        let stated = self
+            .stated
+            .as_ref()
+            .ok_or("width-free head: no stated device")?;
+        let free = stated
+            .width_free
+            .as_ref()
+            .ok_or("width-free head: the rows family is built at this width")?;
+        let state = rows
+            .stated
+            .as_ref()
+            .ok_or("width-free head: no stated rows")?;
+        let b = rows.b;
+        let vocab = crate::plan::vocab_per_rank();
+        let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None);
+        cx.call(
+            free.widen,
+            calls::widen_f32(b.lm_normed, state.head.0, n * self.dim),
+        )
+        .map_err(|error| format!("width-free head: {error}"))?;
+        stated
+            .tiled
+            .project(
+                &cx,
+                &state.scratch,
+                &TiledMatrix::whole(head_weight, None, vocab, self.dim),
+                (state.head, Deviceptr(b.logits)),
+                n,
+                (true, false),
+            )
+            .map_err(|error| format!("width-free head: {error}"))?;
+        cx.call(
+            free.scores,
+            calls::logit_softcap_scores(
+                (b.logits, b.lm_block_max, b.lm_block_arg),
+                (n, vocab, crate::tp4_tail::CHUNK as usize),
+                (scored, cap),
+                noise,
+            ),
+        )
+        .map_err(|error| format!("width-free head: {error}"))
+    }
+
+    /// The embedding gather at a width the rows family has no build for ([WidthFree]): rows
+    /// `0..n` are the ids' table rows, widened and copied over the stack's streams by the shared
+    /// token body; rows `n..total` are the f32 `noise` row on every stream. It reads the whole
+    /// table on this rank (the replica, or the one shard at world 1): the rows family's
+    /// exchanged gather is built at its widths only. The pre mix is not written: no stated
+    /// residual reads it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn width_free_embed(
+        &self,
+        rows: &RowsState,
+        embed: u64,
+        ids: u64,
+        (n, total): (usize, usize),
+        noise: u64,
+        spans: bool,
+    ) -> Result<(), String> {
+        let stated = self
+            .stated
+            .as_ref()
+            .ok_or("width-free embedding: no stated device")?;
+        let free = stated
+            .width_free
+            .as_ref()
+            .ok_or("width-free embedding: the rows family is built at this width")?;
+        if n == 0 || n > total || total > rows.cap || (total > n && noise == 0) {
+            return Err(format!(
+                "width-free embedding: {n} id rows of {total} (cap {}), noise {noise:#x}",
+                rows.cap
+            ));
+        }
+        if spans && self.vision_rows() {
+            return Err(format!(
+                "width-free embedding: image rows inject into the exchanged gather, which the \
+                 rows family builds at hidden {} and {:?} only, and this stack is {}",
+                sparkflash_kernels::rows_family::RELEASED_WIDTH,
+                sparkflash_kernels::rows_family::TWIN_WIDTHS,
+                self.dim
+            ));
+        }
+        let table = match (self.embed_table, self.device_exchange()) {
+            (Some(table), _) => table,
+            (None, None) => embed,
+            (None, Some(_)) => {
+                return Err(
+                    "width-free embedding: the gather reads the replicated table, and \
+                     diagnostics.embed_replica = false keeps this rank's shard alone"
+                        .to_owned(),
+                );
+            }
+        };
+        let streams = self.hc_mult;
+        let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, total, None);
+        sparkflash_ops::roles::Embed::new(free.embed, Deviceptr(table), self.dim, streams)
+            .and_then(|body| body.rows(&cx, Deviceptr(rows.b.stream), Deviceptr(ids), n))
+            .map_err(|error| format!("width-free embedding: {error}"))?;
+        if total > n {
+            let row = streams * self.dim;
+            cx.call(
+                stated.token[0],
+                calls::copy_rows(
+                    (rows.b.stream + (n * row * 4) as u64, self.dim),
+                    (noise, 0),
+                    self.dim,
+                    (total - n) * streams,
+                ),
+            )
+            .map_err(|error| format!("width-free embedding: {error}"))?;
+        }
+        Ok(())
     }
 
     /// Layer `layer`'s stated block over rows p0..p0+n, the pass's segments `segs`: the attention

@@ -293,7 +293,7 @@ pub(super) struct RowsBuffers {
     group_key_f32: u64,
     group_key_bf16: u64,
     /// The head's raw logits `[R_MAX][vocab slice]` f32, for the truncated sampler.
-    logits: u64,
+    pub(super) logits: u64,
     /// `[GATHER_WORLD][R_MAX][TOPC_WORDS]` u32: each rank's opt_rows_topc slots, exchanged in place.
     topc_gather: u64,
     /// `[GATHER_WORLD][R_MAX][dim]` bf16: each rank's owned embedding rows, exchanged in place.
@@ -1946,6 +1946,13 @@ impl DeviceLayer<'_> {
         (_world, rank): (usize, usize),
         spans: bool,
     ) -> Result<(), String> {
+        if self
+            .stated
+            .as_ref()
+            .is_some_and(|stated| stated.width_free.is_some())
+        {
+            return self.width_free_embed(rows, embed, ids, (n, total), noise, spans);
+        }
         if self.dim != crate::plan::hidden()
             || self.hc_mult != ROWS_STREAMS
             || n == 0
@@ -6358,9 +6365,33 @@ impl DeviceLayer<'_> {
         // cut at the unpadded vocabulary in place, and the chunk maxima are the capped ones (the
         // screen's bound is the raw logits', so it never runs under a cap).
         let capped = self.stated.as_ref().and_then(|stated| stated.head_cap);
+        let width_free = self
+            .stated
+            .as_ref()
+            .is_some_and(|stated| stated.width_free.is_some());
+        let head_noise = sparkflash_ops::calls::HeadNoise {
+            inv_t: noise[0],
+            seed: noise[1],
+            position: noise[2],
+            id_base: noise[3],
+            row_params: noise[4],
+        };
+        // The ids a capped or width-free head scores: the unpadded vocabulary, else every id.
+        let scored = if width_free || capped.is_some() {
+            match crate::plan::description().values().unpadded_vocab {
+                0 => vocab * self.device_exchange().map_or(1, |(world, _)| world),
+                unpadded => unpadded,
+            }
+        } else {
+            0
+        };
         // One launch: HEAD_ROWS rows a block, the row groups' blocks of a chunk reading its weight
         // rows from L2 after the first.
         let full_head = || {
+            if width_free {
+                let cap = capped.map_or(0.0, |(_, cap)| cap);
+                return self.width_free_head(rows, tail.head_weight, n, (scored, cap), head_noise);
+            }
             self.cuda.launch(
                 rows.kernels.lm_head,
                 (n.div_ceil(HEAD_ROWS) as u32, chunks as u32, 1),
@@ -6386,11 +6417,6 @@ impl DeviceLayer<'_> {
             )?;
             if let Some((kernel, cap)) = capped {
                 use sparkflash_ops::roles::Launcher as _;
-                let values = crate::plan::description().values();
-                let scored = match values.unpadded_vocab {
-                    0 => vocab * self.device_exchange().map_or(1, |(world, _)| world),
-                    unpadded => unpadded,
-                };
                 RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None)
                     .call(
                         kernel,
@@ -6398,13 +6424,7 @@ impl DeviceLayer<'_> {
                             (b.logits, b.lm_block_max, b.lm_block_arg),
                             (n, vocab, crate::tp4_tail::CHUNK as usize),
                             (scored, cap),
-                            sparkflash_ops::calls::HeadNoise {
-                                inv_t: noise[0],
-                                seed: noise[1],
-                                position: noise[2],
-                                id_base: noise[3],
-                                row_params: noise[4],
-                            },
+                            head_noise,
                         ),
                     )
                     .map_err(|error| format!("rows head: {error}"))?;
@@ -6416,6 +6436,13 @@ impl DeviceLayer<'_> {
         // leaves the head's arithmetic to the entries a bound cannot rule out (tp4_tail.rs
         // HeadScreen): the chunk maxima fold to the same value and index. Every other step needs
         // the raw logits and takes the head whole.
+        if width_free && tail.head_screen.is_some() {
+            return Err(format!(
+                "rows head: the head screen's bodies are built at hidden {} only, and this \
+                 stack's head is width-free at {dim}",
+                sparkflash_kernels::rows_family::RELEASED_WIDTH
+            ));
+        }
         match tail
             .head_screen
             .as_ref()

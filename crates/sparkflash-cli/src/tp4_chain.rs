@@ -897,7 +897,12 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
     // The plan names the width; the width names every cubin this epoch loads. Installing it here —
     // the first moment the plan exists — is what makes every later loader agree, including the
     // ones the setup opens (the tail's head and norm, the seams, the shared expert's gather).
-    sparkflash_kernels::rows_family::install(description.values().dim);
+    // A stated stack at a width the families have no build for runs its head and embedding
+    // width-free and loads the released builds; the forward's open refuses any other plan of
+    // such a width by name.
+    if sparkflash_kernels::rows_family::is_built(description.values().dim) {
+        sparkflash_kernels::rows_family::install(description.values().dim);
+    }
     sparkflash_deepseek_forward::open_manifest::record_model_config(
         description.values(),
         args.rank,

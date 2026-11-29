@@ -18910,8 +18910,19 @@ fn run_forward_loop(
         // the first launch reads past its tensors and the driver reports an illegal address.
         // Refuse by name instead, before a weight is read. A second width needs its own
         // instances, not a wider catalogue rule. Past the refusal, every cubin this epoch loads
-        // resolves at the plan's width.
-        crate::rows_family::try_install(config.dim)?;
+        // resolves at the plan's width. A stated stack is the exception: its only width-bound
+        // launches are the head and the embedding gather, which run width-free at a width the
+        // family has no build for (stated::WidthFree); its cubins load at the released width and
+        // no width-bound body of theirs launches.
+        if crate::plan::stated_stack() && !crate::rows_family::is_built(config.dim) {
+            eprintln!(
+                "rows family: no build at hidden {}; the stated stack's head and embedding run \
+                 width-free (its tiled projection, the shared logit scores, the token body)",
+                config.dim
+            );
+        } else {
+            crate::rows_family::try_install(config.dim)?;
+        }
         let lane_count = planned_lanes(link.is_some() || walk.is_some())?;
         if lane_count > 0 {
             device.attach_lanes(&lanes::LaneGeometry {
