@@ -606,11 +606,51 @@ quantizer and the layout's stated facts.
      confidence (1.0): the chain is greedy, as the crate's.
   Left for D1: the device gate (drafted equals plain, lossless, acceptance against the crate),
   which needs S1's base route for Qwen.
+* **Status (2026-11-29, the release's U8 codes, `1d81849a`).** Window qd7, the first Qwen3.8
+  NVFP4 serve on the base at TP 4, refused in the combine. The routed experts' ModelOpt codes
+  are stored as `U8`, and the checkpoint-header binding gave that dtype no format. The shard then
+  read as a format of None, and `geometry_from_plan` reads None as the released MXFP4 (group-32
+  E8M0 scales), which disagrees with the plan's NVFP4 group-16 bytes. The shared
+  `sparkflash_device::converted::stored_format` now maps the ModelOpt stored dtype to the expert's
+  routed format, and only when that format's values are E2M1. `tp4_resident::tensor_format` calls
+  the same function, so the two bindings cannot drift. A `U8` outside a routed expert still has
+  no format. Test: `modelopt_u8_codes_bind_in_their_routed_format`. The crate leg of qd7 passed
+  (6 of 6 greedy, 72.6 tok/s). The base legs run again in qd8 (TP 4) and qd13 (TP 1).
 
 ### N. Numerics
 
 * **N1.** `scripts/producer-capture.py` learns Qwen (HF BF16 for 3.8 and 3.6; the ModelOpt NVFP4
   path for D127). Captures send temperature 0.
+* **Status (2026-11-29, N1 built: `364fc2ff`, `2589fa60`; the capture runs in window nc1).**
+  The script takes the producer's class from a table of the model types it runs (`glm5_next`,
+  `qwen4_exp`) and refuses any other by name. The ModelOpt NVFP4 release has no loader in the
+  producer's `transformers` for its class, and widened to BF16 its routed experts (126.6 GiB) and
+  n-gram table (95.4 GiB) fit no node, so `--modelopt w4a4|w4a16` (`scripts/modelopt_stream.py`)
+  builds the producer's own model on the meta device, loads the other 9.2 GiB as stored (cast to
+  BF16, as `from_pretrained` would) and replaces two modules:
+  * each layer's experts by the producer's own loop (one-hot hit list, `linear`, chunk,
+    `act(gate) * up`, `linear`, `* top_k_weights`, `index_add_`), each hit expert read from the
+    memory-mapped checkpoint and dequantized as E2M1 code x E4M3 group scale x `weight_scale_2`.
+    The GEMMs run in f32 and round to BF16, the producer's linear output type;
+  * the n-gram table by a gather over its 128 FP8 shards, a row `fp8 x weight_scale` rounded
+    once to BF16, so a prompt reads its few hundred rows and nothing else is resident.
+
+  `w4a4` is D127's recipe: every expert GEMM input takes ModelOpt's NVFP4 fake quantization with
+  the stored `input_scale` (block scale `amax / (6 x input_scale)` held as E4M3, E2M1 rounding
+  ties to even), and blocks whose scale clamps at 448 are counted. `w4a16` reads the inputs
+  unquantized, which measures the recipe's own share. Gate and up keep their own stored input
+  scales. A ModelOpt checkpoint without the flag is refused by name, and so is any tensor the
+  build leaves on the meta device outside the vision tower.
+
+  Decision (overnight): the device's logit rows are not available for this capture, since TP 4
+  refuses prompt logprobs. So the comparison is a served greedy turn teacher-forced through the
+  producer (`--capture-served` writes a `sparkflash-served-tokens/1` document). Its verdict is the
+  producer's argmax at every completion position against the served id, and the report records
+  that L2 and NLL were not measured. That is a weaker check than the GLM capture's rows, and it is
+  labelled as weaker rather than presented as the rule-2 bar. The rows bar needs a device logit
+  dump at TP 4, which is not built. The helpers' tests are `scripts/tests/test_modelopt_stream.py`
+  (8 pass in the producer venv). The first capture is window nc1, served ids from the base and
+  from the crate.
 * **N2.** First registrations for Qwen3.8 FP8 and Qwen3.6; monitors decided.
 * **N3.** The bar and the report are written before the bit change (section 5).
 
@@ -1008,6 +1048,12 @@ world 4 only.
     row beside its up row.
   * A stacked expert tensor is planned through its views' per-expert names; the index's own
     entry for it is skipped (`SafeTensorsSource::viewed`).
+    The converter was the only walk that skipped it: the serve's resident plan
+    (`tp4_resident`) and the gate's (`tp4_operands`) walked the whole index, so the `inkling`
+    second shape did not start at any world (window r4f: `model.llm.layers.0.mlp.experts.w13_weight:
+    not a tensor name the resident plan knows`). All three walks call
+    `SafeTensorsSource::planned_names` now, and `viewed` spells a stored tensor as the index does,
+    so a renamed one is skipped too (`506ad4e6`; rerun in window dpab2).
   * A routed weight takes the format of the `expert_formats` range its block is in, so the MXFP8
     layers 40-47 are not labelled NVFP4.
   * A down projection's scale plane pads to the 640-wide MXFP4 row only beside a weight that pads.
