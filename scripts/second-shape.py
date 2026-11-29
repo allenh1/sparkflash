@@ -1362,6 +1362,19 @@ SEAM_GATED = {
         "reason": "the fixture's near-tied routers and indexer flip a few rows a layer under the "
         "BF16 stream's rounding; the median row holds the wiring",
     },
+    "inkling": {
+        # Measured at cf7b6208 on one rank (the laptop): the largest median is 1.23e-2 (layer
+        # 47); two of the six rows flip an expert at layer 37 (host gaps 8e-5). The widened bank
+        # fault (76fadcd2) moved the median to 3.3e-2 at layer 0. A long prompt cannot be held
+        # this way: on 40 rows one flip at layer 4 (gap 4e-4) reaches every later row through
+        # full attention, so the median moves with it. Worlds 2 and 4 are measured at the next
+        # window and the bar recomputed by the rule above.
+        "prompt": 3,
+        "bar": 2.5e-2,
+        "reason": "the fixture's near-tied routers (top-2 of 8, gaps to 1e-4) flip a row's "
+        "experts under the BF16 stream's rounding; the median row of a short prompt holds the "
+        "wiring",
+    },
 }
 
 # A row this many times its layer's median is counted as a discrete flip in the report.

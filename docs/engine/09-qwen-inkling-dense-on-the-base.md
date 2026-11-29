@@ -1314,6 +1314,29 @@ world 4 only.
   The test now takes a different choice only when the host's own row holds the two within twice
   the bound, and prints the tie. A flip past that gap still fails, and the logit bound is
   unchanged.
+* **Status (2026-11-29, laptop runs i1-i7, world 1).** The seam report and per-sublayer dumps
+  (`8a7521c1`: `L<n>-s<k>-{normed,out,conv}` under `SPARKFLASH_ROWS_DUMP`) found two faults and
+  then the fixture's ties:
+  * The device widened the relative bank to f32 while the attention kernels read it as stored,
+    BF16: every even slot read the low half of a value, zero, so the distance-0 bias was dropped
+    (layer 0's median row 3.3e-2). `76fadcd2` reads it as stored; layer 0 is 3.3e-3 and layer 47
+    1.2e-2.
+  * A description with no image placeholder took token 0 as its placeholder, so any prompt
+    holding id 0 was refused as a bad image span. `cf7b6208` makes it an `Option`: none means no
+    image span is taken, and an image is refused by name.
+  * A numpy rebuild of row 0 through layer 0 from the checkpoint matched the host to 1.7e-6, so the
+    host is the reference the device is held to.
+  * What is left is the fixture: top-2 of 8 sigmoid routers, with host gaps between the second and
+    third expert as small as 8e-5 (6-row prompt, layer 37, row 3) and 4.2e-4 (40-row prompt, layer
+    4, row 16). The BF16 stream's faithful drift (3e-3 to 1.2e-2) flips those rows' experts; on the
+    40-row prompt the flip reaches every later row through full attention (median 0.75 at layer
+    44), while rows before it stay at 5e-3. Ids follow the flips, as for `glm-wiring`.
+* **Decision (2026-11-29, overnight): Inkling's second shape is seam-gated on a short prompt.** The
+  `inkling` variant joins `SEAM_GATED` on prompt 3 (six rows) with bar 2.5e-2, twice the largest
+  median measured (1.23e-2 at world 1, rounded up), which the bank fault clears from layer 0. A
+  long prompt is not used: one early flip moves its median. Widening the fixture does not help,
+  since a router's gap and its error scale together. Worlds 2 and 4 are measured at the next window
+  and the bar recomputed by the same rule; ids are reported, not gated.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.
