@@ -2601,6 +2601,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             self.device.check_begin(pos, queued, rows.cap)?;
         }
         let t0 = Instant::now();
+        // An adaptive depth queues no verify rows, so a drafter that drafts a token a pass stops
+        // once the drafts so far are all the depth rule would verify (the rule over the same
+        // probabilities picks the depth below, so it never asks past the chain).
+        let policy = &self.seqs[index].policy;
+        let keep = |probs: &[f32]| policy.depth(probs) >= probs.len();
+        let more: super::draft::KeepDrafting<'_> =
+            (queued == 0 && policy.is_adaptive()).then_some(&keep as &dyn Fn(&[f32]) -> bool);
         let (drafted, probs) = self.device.draft_block(
             rows,
             draft,
@@ -2618,6 +2625,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             k,
             queued,
             &sampler,
+            more,
         )?;
         let t1 = Instant::now();
         let seq = &mut self.seqs[index];

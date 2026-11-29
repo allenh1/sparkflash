@@ -38,7 +38,12 @@ selected_tokens = 2304
 
 [speculation]
 enabled = true
+# The MTP layer's chain: up to three drafts a step, each one MTP pass, stopped early once the
+# adaptive depth would verify no more.
 depth = 3
+# The depth rule's cost of a draft (ms): its MTP pass and its verify row together, from the
+# crate's fit of one stream's 34.0, 43.5, 52 and 61 ms rounds at 0 to 3 drafts (TP=4, NCCL leg).
+row_ms = "9.0"
 
 [sequence]
 parallel = true
