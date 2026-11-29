@@ -806,7 +806,7 @@ fn stored_format(dtype: &str, architecture: &Architecture) -> Option<StoredForma
 /// stored weight. The projection's input width is the stored arithmetic: `in_channels * frames *
 /// patch * patch`. An index that does not carry the projection, or whose width is not a whole
 /// number of frames, leaves the config's statement in place.
-fn apply_patch_temporal(architecture: &mut Architecture, index: &TensorIndex) {
+pub(crate) fn apply_patch_temporal(architecture: &mut Architecture, index: &TensorIndex) {
     let Some(vision) = architecture.vision.as_mut() else {
         return;
     };

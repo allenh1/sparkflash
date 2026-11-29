@@ -616,6 +616,21 @@ quantizer and the layout's stated facts.
   the same function, so the two bindings cannot drift. A `U8` outside a routed expert still has
   no format. Test: `modelopt_u8_codes_bind_in_their_routed_format`. The crate leg of qd7 passed
   (6 of 6 greedy, 72.6 tok/s). The base legs run again in qd8 (TP 4) and qd13 (TP 1).
+* **Status (2026-11-29, windows qd8 and qd13).** The crate's reference rows on the same tip:
+  TP 4 greedy 6 of 6, 69.6 tok/s (qd8); TP 1 plain 17.8, MTP 48.7 and DFlash 2 48.9 tok/s, the
+  drafted turns identical to plain on 6 of 6 (qd13). The base legs did not reach a turn:
+  * TP 4 (qd8) refused at the bind: `layers.0.ffn.experts.0.w1.weight: arena slice is 245760
+    bytes but this rank's planned payload is 204800`. Once the codes' format was known, the plan
+    padded each expert share to its tile (160 columns read, 192 held), and the bind's byte rule
+    expected the bytes read. Fixed in `9c895d4f`: one helper, `planned_slice_bytes`, takes a
+    padded share at its fill's bytes and refuses a plan that holds the share as read.
+  * TP 1 (qd13) panicked at the open: `block 0 claims no tensor ending .ffn.gate.bias`. A softmax
+    router has no bias, and the bind claimed one for every routed block. Fixed in `bf8517cd`: the
+    bias is claimed, and `attach_router` reads it, only when the description's
+    `unbiased_router` fact is false.
+
+  Both legs run again in window gd6 (at `5a514cde`): TP 4 plain and MTP, then TP 1 plain, MTP and
+  DFlash 2 against qd13's crate rows.
 
 ### N. Numerics
 
@@ -1091,6 +1106,19 @@ world 4 only.
   Window m5dg3 converts the release, serves it on the base plain and drafted (greedy equal, the
   93K and repeat rows with acceptance, lanes) and serves the crate on the same tip plain and
   DSpark-drafted for same-boot reference rows.
+* **Status (2026-11-29, window m5dg5, the base's tower plan).** The release converts at world 4,
+  and both base serves (plain and drafted) refused at boot: `vision_patch_embed ...
+  relative_stack_sm121: temporal patch 2 does not equal the kernel's 1`. The serve's plan walk
+  read the patch kernel's frames from `temporal_patch_size: 2`, the processor's frame count;
+  the release folds the pair into its projection, stored as `[1024, 1200]` (3 x 20 x 20, one
+  frame). The scan already read the frames from the stored projection (`apply_patch_temporal`);
+  the walk did not. Fixed: `EnginePlan::walk_from_path` reads the shards beside the document
+  and takes the stored frames the same way, so the serve's plan and the scan agree. Every other
+  release on the lead stores the frames its config states (DeepSeek `[1024, 588]` at 1, GLM
+  `[1024, 3, 2, 14, 14]` and Qwen3.8 `[1152, 3, 2, 16, 16]` at 2), so their plans do not move.
+  Test: `the_walk_takes_the_patch_frames_from_the_stored_projection`. Same-boot crate rows
+  (m5dg5): plain greedy 6 of 6 at 30.5 tok/s, image probe 7 answered; 117K first token 113.9 s
+  and 38.9 ms a token, repeat 34.3 ms a token.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling 79 to 0); identity and version 3 registered before the deletion.

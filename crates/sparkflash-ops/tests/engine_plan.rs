@@ -2130,6 +2130,51 @@ fn the_inkling_target_opens_on_the_base_value_table() {
 /// value table opens beside the block residual; a checkpoint whose drafter is draft stages (the
 /// released DeepSeek's MTP) still plans them.
 #[test]
+fn the_walk_takes_the_patch_frames_from_the_stored_projection() {
+    // Inkling's config states the processor's two frames, and its patch projection stores one:
+    // [width, 3 x 20 x 20]. The walk reads the shard beside the document, as the scan does, so the
+    // plan's patch kernel is the stored one-frame kernel; without a shard the document stands.
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let inkling = directory.path().join("config.json");
+    std::fs::write(
+        &inkling,
+        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+    )
+    .expect("write the Inkling config");
+    let frames = |plan: &EnginePlan| {
+        plan.architecture()
+            .vision
+            .as_ref()
+            .expect("Inkling states a tower")
+            .patch_temporal
+    };
+    let unsharded = EnginePlan::walk_from_path(&inkling, Target::Sm121, 4, 0).expect("the walk");
+    assert_eq!(
+        frames(&unsharded),
+        None,
+        "no shard: the config's statement stands"
+    );
+    let bytes = 4 * 1200 * 2;
+    let mut header = format!(
+        r#"{{"model.visual.backbone.embeddings.patch_embedding.weight":{{"dtype":"BF16","shape":[4,1200],"data_offsets":[0,{bytes}]}}}}"#
+    )
+    .into_bytes();
+    while header.len() % 8 != 0 {
+        header.push(b' ');
+    }
+    let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+    shard.extend_from_slice(&header);
+    shard.resize(shard.len() + bytes, 0);
+    std::fs::write(directory.path().join("model.safetensors"), shard).expect("write the shard");
+    let stored = EnginePlan::walk_from_path(&inkling, Target::Sm121, 4, 0).expect("the walk");
+    assert_eq!(
+        frames(&stored),
+        Some(1),
+        "the stored projection embeds one frame"
+    );
+}
+
+#[test]
 fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
     use sparkflash_model_deepseek_v41::described;
     let directory = tempfile::tempdir().expect("a scratch directory");

@@ -331,7 +331,21 @@ impl EnginePlan {
     ) -> Result<Self, PlanError> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| PlanError::Io(format!("{}: {error}", path.display())))?;
-        let architecture = sparkflash_model::layout::walked(Architecture::from_json(&text)?)
+        let mut architecture = Architecture::from_json(&text)?;
+        // The patch kernel's frame count is the stored projection's, as the scan reads it: a
+        // config states the processor's frames, and a tower may fold a temporal pair into its
+        // weight (Inkling's [1024, 3 x 20 x 20] under `temporal_patch_size: 2`). Shards beside
+        // the document are the checkpoint's word; without them the document's statement stands.
+        if architecture.vision.is_some()
+            && let Some(directory) = path.parent()
+            && let Ok(index) = sparkflash_weights::tensor_index::read_local(directory)
+        {
+            crate::scan_report::apply_patch_temporal(
+                &mut architecture,
+                &crate::TensorIndex::from_reader(&index),
+            );
+        }
+        let architecture = sparkflash_model::layout::walked(architecture)
             .map_err(|error| PlanError::Invalid(error.to_string()))?;
         Self::for_architecture(architecture, target, world, rank)
     }
