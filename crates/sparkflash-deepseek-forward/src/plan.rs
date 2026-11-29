@@ -463,6 +463,18 @@ impl Description {
             .ok_or_else(|| format!("the plan claims no tensor `{name}`"))
     }
 
+    /// Every tensor name the plan holds, claimed by a part or slotted by the layout.
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// Every part instance's claims, by (block, part).
+    pub fn claimed(&self) -> impl Iterator<Item = ((usize, Part), &[String])> {
+        self.claims
+            .iter()
+            .map(|(key, names)| (*key, names.as_slice()))
+    }
+
     /// The tensor of block `block` whose name ends with `.{tail}`: a part's claim, else a tensor
     /// the layout slots into the block that no part claims (window m5qs3: Inkling's block
     /// residual banks are top-level checkpoint tensors, `model.llm.attn_res.attn_queries.0`,
