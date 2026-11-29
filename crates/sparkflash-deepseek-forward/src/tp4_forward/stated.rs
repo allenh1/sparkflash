@@ -2966,7 +2966,8 @@ impl DeviceLayer<'_> {
         };
         // A chunk's rows run the bodies at once; a step's a CHUNK at a time.
         let step = if bulk { n.max(1) } else { CHUNK };
-        // One gated MLP over `count` rows from `input` into `output` (f32, held).
+        // One gated MLP over `count` rows from `input` into `output` (f32, held). Gate and up stay
+        // unrounded: token_swiglu_held, their one reader, holds them on the read.
         let mlp = |cx: &RowsCx<'_, TiledLinear<'s>>,
                    body: &Mlp,
                    input: Deviceptr,
@@ -2974,8 +2975,8 @@ impl DeviceLayer<'_> {
                    count: usize| {
             use sparkflash_ops::roles::DeviceCx;
             let (gate, up, down) = (
-                linear(body.gate, true),
-                linear(body.up, true),
+                linear(body.gate, false),
+                linear(body.up, false),
                 linear(body.down, true),
             );
             cx.project(&gate, input, state.gate, count)?;
@@ -3208,7 +3209,8 @@ impl DeviceLayer<'_> {
                         )?;
                         let items = (plan.items, plan.sorted, max_items);
                         // gate and up over the chunk's rows quantised once, each output held, as
-                        // the producer's FP8 experts return BF16.
+                        // the producer's FP8 experts return BF16: token_swiglu_held, their one
+                        // reader, rounds them on the read.
                         stated.tiled.quantise_into(&cx, normed, codes, n, dim)?;
                         for (table, out) in [(tables[0], state.gate), (tables[1], state.up)] {
                             grouped.body.project(
@@ -3220,7 +3222,6 @@ impl DeviceLayer<'_> {
                                 (inter, dim, top_k),
                                 None,
                             )?;
-                            sparkflash_ops::roles::round_bf16(&cx, rounding, out, item_values)?;
                         }
                         cx.call(
                             swiglu,
@@ -3233,7 +3234,8 @@ impl DeviceLayer<'_> {
                             ),
                         )?;
                         // down over the item rows' activations into each slot's own row, at a
-                        // unit route, then held; the combine applies the router's weight.
+                        // unit route, then held by token_combine_held on the read, which applies
+                        // the router's weight.
                         stated.tiled.quantise_into(
                             &cx,
                             state.act,
@@ -3249,12 +3251,6 @@ impl DeviceLayer<'_> {
                             state.expert_out,
                             (dim, inter, top_k),
                             Some(grouped.ones),
-                        )?;
-                        sparkflash_ops::roles::round_bf16(
-                            &cx,
-                            rounding,
-                            state.expert_out,
-                            slots * dim,
                         )?;
                         if let Some(body) = shared {
                             mlp(&cx, body, normed, state.shared, n)?;
@@ -3277,48 +3273,55 @@ impl DeviceLayer<'_> {
                     let input = normed.offset(first * dim * 4);
                     let indices = state.router.indices.offset(first * top_k * 4);
                     // gate and up on the token's input, down on the pair's activation; each
-                    // output held, as the producer's FP8 experts return BF16.
-                    let expert =
-                        |table: Deviceptr,
-                         (x, y): (Deviceptr, Deviceptr),
-                         (outputs, inputs, per_slot): (usize, usize, u64)| {
-                            for group in (0..count).step_by(EXPERT_TOKENS) {
-                                let tokens = EXPERT_TOKENS.min(count - group);
-                                let pairs = tokens * top_k;
-                                let x_row = if per_slot == 0 {
-                                    group * inputs
-                                } else {
-                                    group * top_k * inputs
-                                };
-                                cx.launch(
-                                    stated.expert,
-                                    (
-                                        (outputs.div_ceil(EXPERT_TILE) as u32, 1, pairs as u32),
-                                        (EXPERT_THREADS, 1, 1),
-                                    ),
-                                    &[
-                                        table.0,
-                                        indices.offset(group * top_k * 4).0,
-                                        0,
-                                        x.offset(x_row * 4).0,
-                                        y.offset(group * top_k * outputs * 4).0,
-                                        outputs as u64,
-                                        inputs as u64,
-                                        top_k as u64,
-                                        per_slot,
-                                        quantise,
-                                    ],
-                                )?;
-                            }
+                    // output held, as the producer's FP8 experts return BF16, by its reader
+                    // (token_swiglu_held, token_combine_held) on the read. The probe reads a
+                    // decode row's expert outputs itself, so that row's down output is rounded
+                    // here.
+                    let probe = n == 1 && !draft;
+                    let expert = |table: Deviceptr,
+                                  (x, y): (Deviceptr, Deviceptr),
+                                  (outputs, inputs, per_slot): (usize, usize, u64),
+                                  held: bool| {
+                        for group in (0..count).step_by(EXPERT_TOKENS) {
+                            let tokens = EXPERT_TOKENS.min(count - group);
+                            let pairs = tokens * top_k;
+                            let x_row = if per_slot == 0 {
+                                group * inputs
+                            } else {
+                                group * top_k * inputs
+                            };
+                            cx.launch(
+                                stated.expert,
+                                (
+                                    (outputs.div_ceil(EXPERT_TILE) as u32, 1, pairs as u32),
+                                    (EXPERT_THREADS, 1, 1),
+                                ),
+                                &[
+                                    table.0,
+                                    indices.offset(group * top_k * 4).0,
+                                    0,
+                                    x.offset(x_row * 4).0,
+                                    y.offset(group * top_k * outputs * 4).0,
+                                    outputs as u64,
+                                    inputs as u64,
+                                    top_k as u64,
+                                    per_slot,
+                                    quantise,
+                                ],
+                            )?;
+                        }
+                        if held {
                             sparkflash_ops::roles::round_bf16(
                                 &cx,
                                 rounding,
                                 y,
                                 count * top_k * outputs,
-                            )
-                        };
-                    expert(tables[0], (input, state.gate), (inter, dim, 0)).map_err(what)?;
-                    expert(tables[1], (input, state.up), (inter, dim, 0)).map_err(what)?;
+                            )?;
+                        }
+                        Ok(())
+                    };
+                    expert(tables[0], (input, state.gate), (inter, dim, 0), false).map_err(what)?;
+                    expert(tables[1], (input, state.up), (inter, dim, 0), false).map_err(what)?;
                     cx.call(
                         swiglu,
                         calls::swiglu_held(
@@ -3330,8 +3333,13 @@ impl DeviceLayer<'_> {
                         ),
                     )
                     .map_err(what)?;
-                    expert(tables[2], (state.act, state.expert_out), (dim, inter, 1))
-                        .map_err(what)?;
+                    expert(
+                        tables[2],
+                        (state.act, state.expert_out),
+                        (dim, inter, 1),
+                        probe,
+                    )
+                    .map_err(what)?;
                     if let Some(body) = shared {
                         mlp(&cx, body, input, state.shared, count).map_err(what)?;
                     }
