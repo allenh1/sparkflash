@@ -72,6 +72,20 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide
     shared_prefill_wide_body<false>(w, a, out, cols, inner, tokens);
 }
 
+// A held projection's outputs rounded to BF16 on the wide tile's store (spm_held): the two above's
+// sums, each written as the separate rounding pass would leave it.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_held(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
+    shared_prefill_wide_body<true, true>(w, a, out, cols, inner, tokens);
+}
+
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_bf16a_held(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
+    shared_prefill_wide_body<false, true>(w, a, out, cols, inner, tokens);
+}
+
 extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma(
     const uint8_t *__restrict__ w, const float *__restrict__ ws,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
@@ -86,6 +100,23 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_m
     uint32_t tokens) {
     block_mma_body<true, false, false>(a, w, ws, nullptr, nullptr, out, cols, inner, tokens, inner,
                                      cols, 0, 0);
+}
+
+// The two above with their outputs rounded to BF16 on the store, as a held projection keeps them.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma_held(
+    const uint8_t *__restrict__ w, const float *__restrict__ ws,
+    const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
+    uint32_t tokens) {
+    block_mma_body<true, false, true, float, true>(a, w, ws, nullptr, nullptr, out, cols, inner,
+                                                   tokens, inner, cols, 0, 0);
+}
+
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma_bf16a_held(
+    const uint8_t *__restrict__ w, const float *__restrict__ ws,
+    const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
+    uint32_t tokens) {
+    block_mma_body<true, false, false, float, true>(a, w, ws, nullptr, nullptr, out, cols, inner,
+                                                    tokens, inner, cols, 0, 0);
 }
 
 // ---- FP8 x FP8: the checkpoint's own dynamic activation scheme ----
@@ -120,6 +151,15 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_q8_mma(
                        nullptr);
 }
 
+// The same with its outputs rounded to BF16 on the store, as a held projection keeps them.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_q8_mma_held(
+    const uint8_t *__restrict__ w, const float *__restrict__ ws, const uint8_t *__restrict__ a,
+    const float *__restrict__ as, float *__restrict__ out, uint32_t cols, uint32_t inner,
+    uint32_t tokens) {
+    block_q8_body<false, float, true>(a, as, w, ws, nullptr, nullptr, out, cols, inner, tokens,
+                                      nullptr, 1u, nullptr);
+}
+
 // ---- Skinny projections ----
 
 // out = W x for a BF16 W of `outs` <= 8 JT rows (a 24-row mixer, a 16-row gate: shapes a 128-column
@@ -135,7 +175,7 @@ template <uint32_t JT>
 __device__ __forceinline__ void block_skinny_body(const __nv_bfloat16 *__restrict__ w,
                                                 const float *__restrict__ x,
                                                 float *__restrict__ out, uint32_t outs,
-                                                uint32_t columns, uint32_t rows) {
+                                                uint32_t columns, uint32_t rows, bool held) {
     constexpr uint32_t J = JT * 8u;
     // [j][lane]: row j's eight columns of lane `lane` in the round, one 16-byte word.
     __shared__ __align__(16) uint4 staged[J * 32u];
@@ -208,18 +248,22 @@ __device__ __forceinline__ void block_skinny_body(const __nv_bfloat16 *__restric
 #pragma unroll
     for (uint32_t j = 0; j < J; ++j) {
         if (lane == j && j < outs) {
-            out[(uint64_t)row0 * outs + j] = acc[0][j];
-            if (second) out[(uint64_t)(row0 + 1u) * outs + j] = acc[1][j];
+            out[(uint64_t)row0 * outs + j] = held ? spm_held(acc[0][j]) : acc[0][j];
+            if (second) {
+                out[(uint64_t)(row0 + 1u) * outs + j] = held ? spm_held(acc[1][j]) : acc[1][j];
+            }
         }
     }
 }
 
-// grid (ceil(rows / 16)), 256 threads; the entry is the one whose 8 JT covers `outs`.
+// grid (ceil(rows / 16)), 256 threads; the entry is the one whose 8 JT covers `outs`. A nonzero
+// `held` rounds each output to BF16 on its store (spm_held), as a held projection keeps it.
 #define BLOCK_SKINNY_ENTRY(JT)                                                                     \
     extern "C" __global__ __launch_bounds__(256) void block_prefill_skinny_bf16_##JT(              \
         const __nv_bfloat16 *__restrict__ w, const float *__restrict__ x,                          \
-        float *__restrict__ out, uint32_t outs, uint32_t columns, uint32_t rows) {                 \
-        block_skinny_body<JT>(w, x, out, outs, columns, rows);                                     \
+        float *__restrict__ out, uint32_t outs, uint32_t columns, uint32_t rows,                   \
+        uint32_t held) {                                                                           \
+        block_skinny_body<JT>(w, x, out, outs, columns, rows, held != 0u);                         \
     }
 BLOCK_SKINNY_ENTRY(1)
 BLOCK_SKINNY_ENTRY(2)
@@ -250,6 +294,7 @@ BLOCK_SKINNY_ENTRY(4)
 // for the router, 0.64 for a 128-row indexer part, at one round a split.
 //
 // grid (ceil(outs / 32), ceil(rows / 32)), 128 threads; out is [rows][outs]; 1 <= splits <= rounds.
+// A nonzero `held` rounds each sum to BF16 on its store (spm_held), as a held projection keeps it.
 #define GPE_OUTS 32
 #define GPE_ROWS 32
 #define GPE_LEAVES 8
@@ -261,7 +306,7 @@ __device__ __forceinline__ constexpr uint32_t gpe_lane(uint32_t j) {
 
 extern "C" __global__ __launch_bounds__(GPE_THREADS) void block_prefill_exact_bf16(
     const __nv_bfloat16 *__restrict__ w, const float *__restrict__ x, float *__restrict__ out,
-    uint32_t outs, uint32_t columns, uint32_t rows, uint32_t splits) {
+    uint32_t outs, uint32_t columns, uint32_t rows, uint32_t splits, uint32_t held) {
     constexpr uint32_t kOuts = GPE_OUTS / 8u;
     constexpr uint32_t kRows = GPE_ROWS / 16u;
     constexpr uint32_t kStages = 32u / GPE_LEAVES;
@@ -395,7 +440,9 @@ extern "C" __global__ __launch_bounds__(GPE_THREADS) void block_prefill_exact_bf
 #pragma unroll
         for (uint32_t k = 0; k < kRows; ++k) {
             const uint32_t r = row0 + kg + 16u * k;
-            if (o < outs && r < rows) out[(uint64_t)r * outs + o] = total[i][k];
+            if (o < outs && r < rows) {
+                out[(uint64_t)r * outs + o] = held != 0u ? spm_held(total[i][k]) : total[i][k];
+            }
         }
     }
 }

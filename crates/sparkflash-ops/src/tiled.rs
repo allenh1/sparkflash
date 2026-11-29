@@ -184,10 +184,13 @@ pub struct TiledProjection {
     gemv: [Bound; 3],
     /// `block_quantise_rows`, `block_prefill_fp8b128_mma(_bf16a)`, `block_prefill_exact_bf16`.
     prefill: [Bound; 4],
+    /// `block_prefill_fp8b128_mma(_bf16a)_held`: the two FP8 bodies rounding on their store.
+    fp8_held: [Bound; 2],
     /// `block_prefill_skinny_bf16_1..4`: eight output columns a step.
     skinny: [Bound; 4],
-    /// `block_prefill_q8_mma`, `block_prefill_bf16_wide(_bf16a)`.
-    shared: [Bound; 3],
+    /// `block_prefill_q8_mma`, `block_prefill_bf16_wide(_bf16a)`, then the same three rounding
+    /// on their store (`_held`).
+    shared: [Bound; 6],
     /// `draft_round`: values rounded to BF16 in place.
     hold: Bound,
     /// Whether the release quantises its FP8 linears' input.
@@ -208,7 +211,7 @@ impl TiledProjection {
     };
 
     /// The bulk bodies without a shared-memory reservation.
-    pub const PREFILL: KernelTable<8> = KernelTable {
+    pub const PREFILL: KernelTable<10> = KernelTable {
         image: Image::BlockPrefill,
         symbols: [
             ("block_quantise_rows", Precision::F32),
@@ -219,6 +222,8 @@ impl TiledProjection {
             ("block_prefill_skinny_bf16_2", Precision::Bf16),
             ("block_prefill_skinny_bf16_3", Precision::Bf16),
             ("block_prefill_skinny_bf16_4", Precision::Bf16),
+            ("block_prefill_fp8b128_mma_held", Precision::Fp8E4M3),
+            ("block_prefill_fp8b128_mma_bf16a_held", Precision::Fp8E4M3),
         ],
     };
 
@@ -229,11 +234,18 @@ impl TiledProjection {
     };
 
     /// The bodies loaded with a shared-memory reservation: symbol, arithmetic, bytes.
-    const SHARED: [(&'static str, Precision, u32); 3] = [
+    const SHARED: [(&'static str, Precision, u32); 6] = [
         ("block_prefill_q8_mma", Precision::Fp8E4M3, Q8_SHARED),
         ("block_prefill_bf16_wide", Precision::Bf16, WIDE_SHARED),
         (
             "block_prefill_bf16_wide_bf16a",
+            Precision::Bf16,
+            WIDE_SHARED,
+        ),
+        ("block_prefill_q8_mma_held", Precision::Fp8E4M3, Q8_SHARED),
+        ("block_prefill_bf16_wide_held", Precision::Bf16, WIDE_SHARED),
+        (
+            "block_prefill_bf16_wide_bf16a_held",
             Precision::Bf16,
             WIDE_SHARED,
         ),
@@ -253,9 +265,20 @@ impl TiledProjection {
             );
         }
         let gemv = Self::GEMV.load(cuda)?;
-        let [quantiser, fp8, fp8_bf16a, exact, s1, s2, s3, s4] = Self::PREFILL.load(cuda)?;
+        let [
+            quantiser,
+            fp8,
+            fp8_bf16a,
+            exact,
+            s1,
+            s2,
+            s3,
+            s4,
+            fp8_held,
+            fp8_bf16a_held,
+        ] = Self::PREFILL.load(cuda)?;
         let image = Image::BlockPrefill;
-        let mut shared = Vec::with_capacity(3);
+        let mut shared = Vec::with_capacity(Self::SHARED.len());
         for (symbol, precision, bytes) in Self::SHARED {
             shared.push(Bound::shared(
                 cuda,
@@ -270,8 +293,11 @@ impl TiledProjection {
         Ok(Self {
             gemv,
             prefill: [quantiser, fp8, fp8_bf16a, exact],
+            fp8_held: [fp8_held, fp8_bf16a_held],
             skinny: [s1, s2, s3, s4],
-            shared: [shared[0], shared[1], shared[2]],
+            shared: [
+                shared[0], shared[1], shared[2], shared[3], shared[4], shared[5],
+            ],
             hold,
             quantise,
             activation,
@@ -291,7 +317,8 @@ impl TiledProjection {
 
     /// `output[rows][matrix.rows] = input[rows][matrix.columns] x matrixᵀ`, both f32, through
     /// `scratch`: the row GEMV up to [GEMV_MAX_BATCH] rows, the bulk tiles past that (the row
-    /// GEMV's bits when `exact`), then rounded to BF16 in place when `held`.
+    /// GEMV's bits when `exact`), then rounded to BF16 in place when `held`: by the bulk kernel
+    /// on its store, or by the rounding pass after a row GEMV (the same bits).
     ///
     /// # Errors
     /// An input that is not 16-byte aligned, a bulk input the scratch cannot quantise, or the
@@ -313,15 +340,15 @@ impl TiledProjection {
         }
         if rows <= GEMV_MAX_BATCH {
             self.gemv(cx, scratch, matrix, (input, output), rows)?;
+            if held {
+                self.hold(cx, output, rows * matrix.rows)?;
+            }
+            Ok(())
         } else if exact {
-            self.exact(cx, scratch, matrix, (input, output), rows)?;
+            self.exact(cx, scratch, matrix, (input, output), rows, held)
         } else {
-            self.bulk(cx, scratch, matrix, (input, output), rows)?;
+            self.bulk(cx, scratch, matrix, (input, output), rows, held)
         }
-        if held {
-            self.hold(cx, output, rows * matrix.rows)?;
-        }
-        Ok(())
     }
 
     /// Rounds `count` f32 values at `values` to BF16 in place.
@@ -335,6 +362,24 @@ impl TiledProjection {
         count: usize,
     ) -> Result<(), BackendError> {
         crate::roles::round_bf16(cx, self.hold, values, count)
+    }
+
+    /// [Self::gemv] over one part's `rows` rows, its outputs then rounded by the pass when
+    /// `held`: the part a bulk route leaves on the row GEMV.
+    fn gemv_held<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        scratch: &TiledScratch,
+        part: &TiledMatrix,
+        (input, out): (Deviceptr, Deviceptr),
+        rows: usize,
+        held: bool,
+    ) -> Result<(), BackendError> {
+        self.gemv(cx, scratch, part, (input, out), rows)?;
+        if held {
+            self.hold(cx, out, rows * part.rows)?;
+        }
+        Ok(())
     }
 
     /// The loaded rounding kernel [Self::hold] launches, for a body that rounds its own values.
@@ -421,7 +466,8 @@ impl TiledProjection {
         )
     }
 
-    /// The bulk tiles over each part: an FP8 part's input quantised once for all parts.
+    /// The bulk tiles over each part: an FP8 part's input quantised once for all parts, and a
+    /// `held` part rounded to BF16 on the tile's store (a part on the row GEMV by the pass).
     fn bulk<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -429,7 +475,9 @@ impl TiledProjection {
         matrix: &TiledMatrix,
         (input, output): (Deviceptr, Deviceptr),
         rows: usize,
+        held: bool,
     ) -> Result<(), BackendError> {
+        let round = usize::from(held) * 3;
         let columns = matrix.columns;
         let mut quantised = false;
         for (first, end) in matrix.spans() {
@@ -439,9 +487,9 @@ impl TiledProjection {
                 match WidePolicy::GLM.bulk(part.rows, columns, rows) {
                     Route::Wide => {
                         let wide = if self.activation == TiledActivation::Bf16 {
-                            self.shared[2]
+                            self.shared[2 + round]
                         } else {
-                            self.shared[1]
+                            self.shared[1 + round]
                         };
                         let tile =
                             WideTile::call(part.weight.0, input.0, out.0, part.rows, columns, rows)
@@ -458,16 +506,17 @@ impl TiledProjection {
                             part.rows as u64,
                             columns as u64,
                             rows as u64,
+                            u64::from(held),
                         ],
                     )?,
-                    _ => self.gemv(cx, scratch, &part, (input, out), rows)?,
+                    _ => self.gemv_held(cx, scratch, &part, (input, out), rows, held)?,
                 }
                 continue;
             };
             // The block-scaled kernel indexes its scales a 128-column block at a time, so a
             // scaled part needs whole blocks, not just whole 32-column stages.
             if !fp8_tile_fits(part.rows, columns) || !first.is_multiple_of(FP8_BLOCK) {
-                self.gemv(cx, scratch, &part, (input, out), rows)?;
+                self.gemv_held(cx, scratch, &part, (input, out), rows, held)?;
                 continue;
             }
             let grid = Fp8Tile::grid(part.rows, rows);
@@ -483,7 +532,7 @@ impl TiledProjection {
                     quantised = true;
                 }
                 cx.launch(
-                    self.shared[0],
+                    self.shared[round],
                     (grid, (BLOCK, 1, 1)),
                     &[
                         part.weight.0,
@@ -497,10 +546,11 @@ impl TiledProjection {
                     ],
                 )?;
             } else {
-                let fp8 = if self.activation == TiledActivation::Bf16 {
-                    self.prefill[2]
-                } else {
-                    self.prefill[1]
+                let fp8 = match (self.activation == TiledActivation::Bf16, held) {
+                    (true, false) => self.prefill[2],
+                    (false, false) => self.prefill[1],
+                    (true, true) => self.fp8_held[1],
+                    (false, true) => self.fp8_held[0],
                 };
                 cx.launch(
                     fp8,
@@ -582,9 +632,14 @@ impl TiledProjection {
         matrix: &TiledMatrix,
         (input, output): (Deviceptr, Deviceptr),
         rows: usize,
+        held: bool,
     ) -> Result<(), BackendError> {
         if rows <= GEMV_GROUP_ROWS {
-            return self.gemv_launch(cx, scratch, matrix, (input, output), rows);
+            self.gemv_launch(cx, scratch, matrix, (input, output), rows)?;
+            if held {
+                self.hold(cx, output, rows * matrix.rows)?;
+            }
+            return Ok(());
         }
         let columns = matrix.columns;
         for (first, end) in matrix.spans() {
@@ -613,11 +668,12 @@ impl TiledProjection {
                         columns as u64,
                         rows as u64,
                         splits as u64,
+                        u64::from(held),
                     ],
                 )?;
                 continue;
             }
-            self.gemv(cx, scratch, &part, (input, out), rows)?;
+            self.gemv_held(cx, scratch, &part, (input, out), rows, held)?;
         }
         Ok(())
     }

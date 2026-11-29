@@ -1185,9 +1185,17 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("block_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_held", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a_held", &[Precision::Bf16]),
             tc_tile("block_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
             tc_tile("block_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_fp8b128_mma_held", &[Precision::Fp8E4M3]),
+            tc_tile(
+                "block_prefill_fp8b128_mma_bf16a_held",
+                &[Precision::Fp8E4M3],
+            ),
             tc_tile("block_prefill_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_q8_mma_held", &[Precision::Fp8E4M3]),
             pre("block_quantise_rows", &[Precision::F32]),
         ],
         false,
@@ -1322,9 +1330,17 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("block_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_held", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a_held", &[Precision::Bf16]),
             tc_tile("block_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
             tc_tile("block_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_fp8b128_mma_held", &[Precision::Fp8E4M3]),
+            tc_tile(
+                "block_prefill_fp8b128_mma_bf16a_held",
+                &[Precision::Fp8E4M3],
+            ),
             tc_tile("block_prefill_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_q8_mma_held", &[Precision::Fp8E4M3]),
             // The exact router and indexer parts, and the skinny BF16 part of at most four
             // rows a block: f32 activations, BF16 weights, the prefill pass.
             KernelSymbol::prefill(
