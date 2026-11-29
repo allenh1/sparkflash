@@ -900,6 +900,42 @@ world 4 only.
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6
   ms a token; repeat d7 12.0 vs 26.1 ms).
+* **Status (2026-11-29, D on the base: `d5277594`, `8132b927`, `71b2f0c6`; gate in window
+  m5dg2).** The DFlare block is one body in `sparkflash-ops::dflare` (`d5277594`), which the crate
+  runs as well. The base attaches it as a draft kind of the stated drafter (`stated_dflare.rs`).
+  The block-residual stack keeps verify snapshots (`8132b927`). Decided overnight:
+  * Which drafter: the profile's DFlash2 first, then a checkpoint's DFlare (an `mtp_config`
+    beside an `mtp.safetensors`; one without the other is refused by name), then a stated stage,
+    then MTP.
+  * The walk plans the target alone. A drafter that the layout keeps in a file of its own is not
+    planned as draft stages (`sparkflash_model::layout::walked`). The base's plan
+    (`EnginePlan::walk_from_path`) and the host reference (`host_config_dir`) open through that one
+    rule, and every other checkpoint plans as it did.
+  * Lane state. Each lane owns a drafter state. The full-layer rings are lane parts: they are
+    position-linear, so prefix reuse carries them. The local rings and the feature rows are lane
+    state regions appended to the checkpoint after the recurrent ones, so resume, save and adopt
+    carry them; recurrent commits still use the recurrent regions alone.
+  * The verify's overshoot. A local ring holds window + block - 1 rows, because the batched
+    verify injects every row it scores. Align moves the state to the accepted position from the
+    feature row kept for every position (depth + 1 rows).
+  * Exact routes: every drafter projection takes the row-GEMV bits, never FP8 bulk
+    quantisation, as the crate's drafter does.
+  * The sums go through the shared slot exchange (`token_sum_slots`), a no-op at world 1. The
+    embedding is the full table's row, normed by the stack's embedding norm.
+  * The `inkling` second shape keeps its drafter at the target's widths, so the device group
+    drafts on the tiny model against the host's plain walk.
+  * Width-free head and embedding (`03c2eaee`). A stated walk's only launches bound to the rows
+    family's compiled widths (5120 released, 4096 GLM) are the head and the embedding; every other
+    stated launch runs on runtime-dimension images. At a width the family has no build for (Qwen
+    2560, Inkling 4608) the head widens to f32 and runs the tiled exact projection, then the shared
+    softcap-scores epilogue (cap 0 is none), and the embedding runs the shared `Embed` role over
+    the replica table. Widths the family builds keep their images and bits.
+  * The `inkling` second shape is at the release's width, 4608 (`da0e86a6`), because the
+    relative stack's bodies and Inkling's NVFP4 prefill body are compiled at that width.
+  * Until N3 the base refuses the crate's arithmetic facts (Qwen's gdn scan, gqa, hyper,
+    router and static NVFP4 facts) unless `SPARKFLASH_CRATE_ARITHMETIC=1`; the windows set it.
+  * Describing a plan no longer moves the installed plan's world (`26cc546a`); the forward lib's
+    five order-dependent failures were that.
 * **I. Vision.** Inkling's tower as instance arguments of the tower template (patch 20 with the
   temporal fold, learned grid and axial RoPE, layer scale, qkv bias, erf-GELU, the concat merger);
   rank-0 tower and the summed-rows hand-off. Held by D118's bar on the base and the nine image
