@@ -856,6 +856,46 @@ world 4 only.
   infinity. The base's host walk took 74-78 s against the crate's 167-171 s for 13-15 tokens. R,
   A, C and M are proved on the host; the device arm (each part's body on the stated walk, held by
   device equals host on the `inkling` tiny at worlds 1, 2 and 4) is next.
+* **Status (2026-11-28, the device arm, `4cbe9817`; built, not yet run on a GPU).** The stated
+  walk runs the block-attention stack on the device, in its own module
+  (`tp4_forward/stated_block.rs`) beside the stated walk's other parts: the block residual's
+  enter and leave (`BlockResidualMixer`), the relative attention's store and attend
+  (`RelativeAttention`) with the key and value short convolutions (`ChunkConv`, static and
+  dynamic), the branch outputs' convolutions, the scaled experts (`ScaledExperts`, NVFP4 and
+  MXFP8 by layer) on the base's `noaux_tc`-shaped router (`RouterRule::NoauxAscending` over the
+  sigmoid scores, the stored bias selecting only), and the capped head
+  (`logit_softcap_scores`, the cut ids negative infinity). Decided overnight:
+  * The experts read the arena's stride and w13 interleaved as stored; no gather and no
+    de-interleaving copy. The converter's per-rank files (W) keep the stored order.
+  * The device arm sums on the base's BF16 wire. The branch's output convolution runs after the
+    reduce: the convolution is linear, so it commutes with the sum, and moving it is part of
+    version 3's wire change, not a new bit change of its own.
+  * The block stack's projections stay f32 (`held: false`) until version 3 changes the types
+    (D128); the router is `NoauxAscending`, not a second Inkling-only rule.
+  * The relative caches are position-addressed lane parts (`Layout::part`), windowed layers too:
+    the window bounds what the attend reads, not what is kept. Sliding a windowed layer's cache
+    below the lane floor is S's lever, measured there. This revises the plan's window-region
+    reading.
+  * The conv histories ride the lanes' recurrent regions, so a rewind and a prefix reuse restore
+    them with the other recurrent state, checkpointed after PLE's. A stack with recurrent and
+    relative blocks together is refused by name (no release has one).
+  * Verify and the draft stage on the block stack are refused by name until D; the target serves
+    plain.
+  * The scaled experts' scratch is carved for 512 rows and a longer pass walks it in chunks.
+  * A capped head always takes the full head (logits, then the cap), and the rank-local head
+    screen is off under a cap or a cut: the screen's bound does not hold past `tanh`.
+  * The block summaries are large at the release's width (a lane holds every finished block's
+    row); their memory is S's to measure.
+* **Status (2026-11-28, the device check, `a8f43da4`).** The second shape gains an `inkling`
+  variant: the `inkling-tiny` fixture at the second shape's width and vocabulary (4,096 and
+  32,768, unpadded 32,000), the release's head width and group ratio (24 query heads of 128 on 4
+  key heads, both attentions), `d_rel` 16 and the second shape's expert intermediate (512, 128 a
+  rank at world 4), with the release's `hf_quant_config.json` beside it and no drafter. The writer
+  and the host reference read the checkpoint directory as the loader does
+  (`described::host_config_dir`), so the per-layer split reaches both. The bar, written before the
+  run: the device's greedy ids equal the whole-model host reference's at worlds 1, 2 and 4 (the
+  stack is a stated one, so every world is held to the unsplit sum). It is queued on the lead
+  (window m5is2, after the Qwen and GLM windows).
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6
