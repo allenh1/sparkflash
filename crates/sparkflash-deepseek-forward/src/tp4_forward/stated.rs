@@ -2102,6 +2102,15 @@ impl DeviceLayer<'_> {
         self.prompt_rows && state.whole && n > super::rows::R_MAX
     }
 
+    /// Whether a stated stack's prompt chunks split over the ranks by rows
+    /// ([DeviceLayer::enable_prefill_sp]): its residual is the manifold mix, whose kernels each
+    /// compute a row from that row alone.
+    pub(super) fn stated_splits_rows(&self) -> bool {
+        self.stated
+            .as_ref()
+            .is_some_and(|stated| matches!(stated.residual, StatedResidual::Manifold(_)))
+    }
+
     pub(super) fn stated_share(&self) -> Result<Option<sparkflash_model::TpPlan>, String> {
         let world = self.routed_geometry.world;
         (world > 1)
@@ -2388,15 +2397,19 @@ impl DeviceLayer<'_> {
         (stream, mixer_only): (u64, bool),
         (p0, n): (usize, usize),
     ) -> Result<(), String> {
-        if self.sp_rows(rows, n).is_some() {
-            return Err(format!(
-                "rows layer {layer}: a split chunk reached a stated block; the walk projects whole rows (enable_prefill_sp)"
-            ));
-        }
         let stated = self
             .stated
             .as_ref()
             .ok_or_else(|| format!("rows layer {layer}: no stated device was attached"))?;
+        // A split chunk ([DeviceLayer::enable_prefill_sp]) mixes, posts and keeps the streams of
+        // its own rows alone; only the manifold mix splits ([Self::stated_splits_rows]).
+        let sp = self.sp_rows(rows, n);
+        if sp.is_some() && !matches!(stated.residual, StatedResidual::Manifold(_)) {
+            return Err(format!(
+                "rows layer {layer}: a split chunk reached a stated block whose residual is not \
+                 the manifold mix; that walk projects whole rows (enable_prefill_sp)"
+            ));
+        }
         let state = rows
             .stated
             .as_ref()
@@ -2458,6 +2471,20 @@ impl DeviceLayer<'_> {
             held: false,
             ..linear(matrix)
         };
+        // A split chunk's mix runs over this rank's rows: its streams, coefficients and normed
+        // rows are those rows' own, and every kernel of the mix computes a row from that row
+        // alone, so a row's values are the whole chunk's. The normed rows are then gathered for
+        // the branch, which reads every row, and the branch's partial sums reduce-scattered into
+        // the rows that rank mixes back.
+        let hc = self.hc_mult;
+        let own = |base: u64, row_bytes: usize| {
+            sp.map_or(base, |sp| base + (sp.first * row_bytes) as u64)
+        };
+        let mix_cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, sp.map_or(n, |sp| sp.count), share);
+        let own_rows = |mix: ManifoldRows, mixes: usize| ManifoldRows {
+            raw: Deviceptr(own(mix.raw.0, mixes * 4)),
+            coeffs: Deviceptr(own(mix.coeffs.0, mixes * 4)),
+        };
         let sublayers = if mixer_only { 1 } else { tensors.mixes.len() };
         for (sublayer, mix) in tensors.mixes.iter().enumerate().take(sublayers) {
             match (&stated.residual, *mix, state.mix) {
@@ -2465,20 +2492,42 @@ impl DeviceLayer<'_> {
                     StatedResidual::Manifold(mixer),
                     SublayerMix::Manifold(mix),
                     RowsMix::Manifold(rows_mix),
-                ) => mixer.enter(
-                    &cx,
-                    &ManifoldWeights {
-                        projection: &TiledLinear {
-                            exact: false,
-                            ..raw(mix.projection)
+                ) => mixer
+                    .enter(
+                        &mix_cx,
+                        &ManifoldWeights {
+                            projection: &TiledLinear {
+                                exact: false,
+                                ..raw(mix.projection)
+                            },
+                            scale: mix.scale,
+                            base: mix.base,
                         },
-                        scale: mix.scale,
-                        base: mix.base,
-                    },
-                    rows_mix,
-                    (Deviceptr(b.stream), mix.norm, Deviceptr(b.normed)),
-                    (eps, true),
-                ),
+                        own_rows(rows_mix, mixer.mixes()),
+                        (
+                            Deviceptr(own(b.stream, hc * dim * 4)),
+                            mix.norm,
+                            Deviceptr(own(b.normed, dim * 4)),
+                        ),
+                        (eps, true),
+                    )
+                    .and_then(|()| match sp {
+                        // The f32 normed rows go as their bytes: the in-place AllGather of
+                        // each rank's block.
+                        Some(sp) => self
+                            .sp_collective(
+                                rows,
+                                "all_gather_normed",
+                                true,
+                                own(b.normed, dim * 4),
+                                b.normed,
+                                sp.part * dim * 2,
+                            )
+                            .map_err(|error| {
+                                sparkflash_model::backend::BackendError::new("collective", error)
+                            }),
+                        None => Ok(()),
+                    }),
                 // The connection's own norm is the sublayer's: its mix is the branch's input.
                 (
                     StatedResidual::LowRank { mixer, .. },
@@ -2524,19 +2573,33 @@ impl DeviceLayer<'_> {
                     layer >= crate::plan::description().values().n_layers,
                 )?;
             }
-            self.reduce_layer_rows(
-                rows,
-                "all_reduce",
-                span(b.attn_out, n * dim * 2),
-                span(b.reduced, n * dim * 2),
-                n,
-            )?;
+            match sp {
+                Some(sp) => self.sp_collective(
+                    rows,
+                    "reduce_scatter",
+                    false,
+                    b.attn_out,
+                    b.reduced + (sp.first * dim * 2) as u64,
+                    sp.part * dim,
+                )?,
+                None => self.reduce_layer_rows(
+                    rows,
+                    "all_reduce",
+                    span(b.attn_out, n * dim * 2),
+                    span(b.reduced, n * dim * 2),
+                    n,
+                )?,
+            }
             // The sum arrives on the BF16 wire: the manifold leave rounds the stream to the
             // producer's BF16, the low-rank one keeps its f32 stream (D128's wire half).
             match (&stated.residual, state.mix) {
                 (StatedResidual::Manifold(mixer), RowsMix::Manifold(rows_mix)) => mixer.leave(
-                    &cx,
-                    (Deviceptr(b.stream), Deviceptr(b.reduced), rows_mix.coeffs),
+                    &mix_cx,
+                    (
+                        Deviceptr(own(b.stream, hc * dim * 4)),
+                        Deviceptr(own(b.reduced, dim * 2)),
+                        own_rows(rows_mix, mixer.mixes()).coeffs,
+                    ),
                     (true, true),
                 ),
                 (StatedResidual::LowRank { mixer, .. }, RowsMix::LowRank(rows_mix)) => mixer.leave(
@@ -2556,6 +2619,26 @@ impl DeviceLayer<'_> {
                 }
             }
             .map_err(what)?;
+        }
+        let tapped = rows
+            .dflash_tap
+            .as_ref()
+            .is_some_and(|(_, _, targets, _)| targets.contains(&layer));
+        // A split chunk's streams are whole again where a reader takes every row: a DFlash 2 tap,
+        // and past the stack's last layer the head, the drafter's seed and its rings. A draft
+        // stage's own streams (which only its keys and values leave) stay split.
+        if let Some(sp) = sp.filter(|_| {
+            stream == rows.b.stream
+                && (tapped || layer + 1 == crate::plan::description().values().n_layers)
+        }) {
+            self.sp_collective(
+                rows,
+                "all_gather_stream",
+                true,
+                own(b.stream, hc * dim * 4),
+                b.stream,
+                sp.part * hc * dim * 2,
+            )?;
         }
         if let Some((kernel, features, ref targets, feature_width)) = rows.dflash_tap
             && let Some(slot) = targets.iter().position(|&id| id == layer)

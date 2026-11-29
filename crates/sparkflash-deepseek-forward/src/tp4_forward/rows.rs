@@ -3299,7 +3299,7 @@ impl DeviceLayer<'_> {
 
     /// A split chunk's collective on the collective stream ([DeviceLayer::bulk_collective]):
     /// paired, the chunk's next reader waits for it (`ar_pending`); alone, the run's stream at once.
-    fn sp_collective(
+    pub(super) fn sp_collective(
         &self,
         rows: &RowsState,
         stage: &'static str,

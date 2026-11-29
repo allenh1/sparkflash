@@ -14194,9 +14194,17 @@ impl<'a> DeviceLayer<'a> {
             .map_err(|_| "layer device: the run's reduce handle is already borrowed".to_owned())?
             .has_bulk();
         // A split chunk's rows live on their own rank between the fused halves; a block that
-        // runs its parts one at a time reads every row, so such a stack keeps chunks whole.
-        let parts = (0..crate::plan::description().values().n_layers)
-            .find(|&layer| !Self::block_fused(layer));
+        // runs its parts one at a time reads every row, so such a stack keeps chunks whole. A
+        // stated block splits when its residual does ([Self::stated_splits_rows]).
+        let stated_splits = self.stated_splits_rows();
+        let parts = (0..crate::plan::description().values().n_layers).find(|&layer| {
+            !Self::block_fused(layer)
+                && !(stated_splits
+                    && matches!(
+                        crate::plan::description().block_steps(layer),
+                        Ok(crate::plan::BlockSteps::Stated(_))
+                    ))
+        });
         if let Some(layer) = parts.filter(|_| bulk && world > 1) {
             eprintln!(
                 "layer device: bulk chunks stay whole over the {world} ranks: block {layer} runs its parts one at a time, which reads every row"
@@ -19004,6 +19012,25 @@ fn run_forward_loop(
             device.warm_bulk_comm(crate::layer_device::DeviceSpan {
                 device: pair.b.attn_out,
                 len: pair.cap * crate::plan::hidden() * 2,
+            })?;
+        }
+        // A stated stack walks one chunk at a time; its chunk still splits over the ranks by rows
+        // when its residual does (as the crate's GLM did; SPARKFLASH_PREFILL_SP=0 keeps it whole).
+        if let Some(whole) = bulk_rows.as_ref().filter(|_| {
+            stated_alone
+                && ways == 1
+                && request.world > 1
+                && device.stated_splits_rows()
+                && sparkflash_model::active_profile()
+                    .diagnostics
+                    .prefill_sp
+                    .unwrap_or(true)
+        }) {
+            device.open_bulk_comm()?;
+            device.enable_prefill_sp(request.world)?;
+            device.warm_bulk_comm(crate::layer_device::DeviceSpan {
+                device: whole.b.attn_out,
+                len: whole.cap * crate::plan::hidden() * 2,
             })?;
         }
         for state in bulk_rows.iter_mut().chain(more_rows.iter_mut()) {
