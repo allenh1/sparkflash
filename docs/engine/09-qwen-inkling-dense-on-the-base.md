@@ -1350,8 +1350,32 @@ world 4 only.
   * Measured on the laptop's four runs (3, 5, 5 and 39 rows), every flip had a host margin of
     8.8e-4 or less. The gate holds 144 of 144, 218 of 240, 188 of 240 and 697 of 1,872 rows, and it
     fails the widened-bank run at layer 0 (3.30e-2).
-  * Worlds 2 and 4 are measured at the next window, and the bar is recomputed by the same rule.
-    Ids are reported, not gated.
+  * Worlds 2 and 4 (window m5qs12b, `770b3424`) hold too: the largest held rows are 1.71e-2
+    and 1.74e-2, over 1,328 and 1,640 of 1,872 rows. Every flip has a host margin of 9.6e-4 or
+    less. The rule would give 4e-2, but the bar stays 3e-2: every world holds under it with 1.7x
+    headroom, and it fails the widened bank at layer 0 where 4e-2 only fails it at layer 7. Ids
+    are reported, not gated.
+  * At more than one rank the sublayer dump first held rank 0's partial sum, so in m5qs12 the
+    detector let no flip go at worlds 2 and 4 and the gate failed there. `770b3424` dumps the
+    reduced output that every rank holds.
+* **Status (2026-11-29, windows m5qs12 at `ec961e7f` and m5qs12b at `770b3424`).**
+  * kda-dense (the 128-head fixture, `a9ad4c4e`) opens and serves at worlds 2 and 4. Exact ids
+    part at host near-ties, so it runs under the foreign-part tie band 0.2, as in doc 07, and
+    passes at both. The ties are at gaps 0.00028, 0.0037 and 0.019.
+  * Inkling's second shape passes at worlds 1, 2 and 4 (decision above).
+  * Qwen3.8 NVFP4 at TP 4 on the base (qs11's conversion): true plain (`SPARKFLASH_DRAFT=0`)
+    gives 6 of 6 greedy turns at 34.6 tok/s, and MTP 6 of 6 at 48.6 tok/s. Plain and MTP are 6 of
+    6 identical, so the drafted path is lossless at TP 4. Against the crate it is 0 of 6
+    identical, inside rule 7's tie band as at TP 1; the served gate decides.
+  * Inkling-2-Small at TP 4 on the base now boots, so the rendezvous deadline (`626e0144`)
+    works. Its plain turns are not coherent: three of the six repeat a fragment of the prompt
+    ("0.9 0.9 ...", "iteratively, then explain it."). On the fourth turn ranks 1 and 3 gave up
+    after 5 s waiting on a peer, while rank 0 (which also holds the tower) had taken 4.9 s to
+    prefill 31 tokens. Neither shows on the second shape, which now holds at every world. So
+    the fault is in what only the release has: log-scaling from position 8,192 (the fixture's
+    floor is 4), a relative extent and window of 1,024, two key heads a rank at TP 4, 384 experts
+    top-8, the tower, and the chat template's ids. The next window compares the release's
+    device prefill with the host walk's boundary table, layer by layer.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.
