@@ -278,6 +278,14 @@ pub fn rank_attention_geometry(
                     shapes.push((names.q_norm, (gqa.head_dim, 1)));
                     shapes.push((names.k_norm, (gqa.head_dim, 1)));
                 }
+                // A sparse grouped-query block's mean-pooled indexer, whole on every rank: its
+                // one projection (the index heads, then the one raw key head) and its two gains.
+                if crate::plan::layer_claim_if(layer, names.index_qk).is_some() {
+                    let index = config.index_head_dim;
+                    shapes.push((names.index_qk, ((config.index_n_heads + 1) * index, dim)));
+                    shapes.push((names.index_q_norm, (index, 1)));
+                    shapes.push((names.index_k_norm, (index, 1)));
+                }
                 shapes
             }
             // A Gated DeltaNet block: every projection whole on every rank, as the resident plan
@@ -496,6 +504,11 @@ pub fn rank_attention_plan_shapes(
         }
     }
     for layer in crate::plan::layers_with_fact("index_source", true) {
+        // A grouped-query block's indexer is the mean-pooled one, stated with its block above;
+        // `wq_b` is the latent indexer's query projection, which only an MLA block claims.
+        if matches!(config.mixer(layer), Ok(Mixer::Gqa(_))) {
+            continue;
+        }
         map.insert(
             crate::plan::layer_claim(layer, "attn.indexer.wq_b.weight").to_owned(),
             (
