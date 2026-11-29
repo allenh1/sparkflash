@@ -58,6 +58,15 @@ gates, rule 4, DFlash2, the v5 card, the OPT refusal, the console launch and the
       a KDA scan. The fix, `c07779c4`, adds KdaScan to the foreign parts' dense-format routes. The
       release open gate now checks those symbols for every foreign part, and its kda-dense skeleton
       went from 28 such refusals to 0.
+  * In `m5qs11` (at `d13c9c14`): packed-bf16 passes exactly at two and four ranks. nvfp4-folded
+    is the known near-tie of section 3.1 at two and four ranks: each first difference is the
+    host's second choice, within 0.0052, 0.0154 and 0.0359 of its first (it passed exactly at one
+    rank in the sweep, as nvfp4-qwen). kda-dense refused at the device's first prefill: its
+    fixture's 16 heads give a rank 8 or 4, and off the stated walk a recurrent block's per-head
+    projections (`beta`, 8 x 4096 and 4 x 4096) run on the dense format tile, which steps 32
+    output rows. `a9ad4c4e` refuses such a block at the open by name
+    (`sparkflash_kernels::dense_format::STEP`) and widens the fixture to 128 heads, rather than
+    loosening the tile. kda-dense runs again in the next window.
 * *Conformance:*
   * base: 6 PASS, 1 SKIP. runtime: 5 PASS, 2 SKIP. dense: 6 PASS, 1 SKIP. dory: 5 PASS, 2 SKIP.
     Inkling: 7 PASS.

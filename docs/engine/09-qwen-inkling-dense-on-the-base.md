@@ -677,8 +677,14 @@ quantizer and the layout's stated facts.
     known laptop-only `kernel_baseline` gap. l3 sets the code's explicit escape,
     `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, and the open manifest still records each image's
     sha256.
-  * l3, the base: plain 26.2 tok/s (the crate 19.3, +36%), MTP 26.0, DFlash 2 47.1. MTP and
-    DFlash 2 equal plain on 6 of 6 turns, so both drafters are lossless on the base.
+  * l3, the base: "plain" 26.2 tok/s, MTP 26.0, DFlash 2 47.1. MTP and DFlash 2 equal the
+    "plain" leg on 6 of 6 turns. The "plain" leg drafted with MTP: it ran 70 steps for about 140
+    tokens, an accept length of 2.0. The device serve's epoch set `SPARKFLASH_DSPARK=1`
+    unconditionally and overwrote the window's `SPARKFLASH_DSPARK=0` (fixed in `a0db3b85`: the
+    epoch sets it only when the caller set neither drafting switch). l8 ran the true plain leg as
+    `SPARKFLASH_DRAFT=0`: 19.7 tok/s, accept length 1.000 on every turn, against the crate's 19.3.
+    So the base is level with the crate on plain decode. The true plain turns equal l3's MTP and
+    DFlash 2 turns on 6 of 6, so both drafters are lossless on the base.
   * The base's turns are not the crate's: 0 of 6 match. Two turns differ by a word inside the
     reasoning after a few hundred characters ("maybe" against "common"). Section 2 rule 7 holds
     each stage within the seam tie band, not at the crate's exact bits, so this is inside the
@@ -689,18 +695,35 @@ quantizer and the layout's stated facts.
     default is the old test, so GLM, DeepSeek, Inkling and Dory are unchanged. Qwen's codec
     matches its own spelling. Test:
     `a_thinking_prompt_opens_the_reasoning_channel_and_a_closed_one_does_not`.
-  * The base's MTP gains nothing over its plain decode (26.0 against 26.2). Over 662 steps at
-    depth 2 it accepted 1.01 drafts a step (0, 1 and 2 accepted on 219, 220 and 223 steps), so
-    the first draft lands about 67% of the time. l1's crate "MTP" 53.9 drafted with DFlash 2: the
-    crate's loader takes the DFlash 2 snapshot from the hub cache when `SPARKFLASH_QWEN4_DFLASH2`
-    is unset (l4's trace showed the block's seven drafts). l5 ran the crate's real MTP head (an
-    empty `HF_HUB_CACHE`, so it logs "no draft head"): 27.5 tok/s against its plain 19.3, 6 of 6
-    turns equal to plain, and 697 of 1394 drafts accepted. That is 50% a draft at depth 2, the
-    base's rate. So the base's acceptance matches the crate's, and the done-when bar holds for
-    MTP. Both sides spend about the same on a drafted step (the base 77 ms for 2.01 tokens, the
-    crate 73 ms for 2.0). The base's plain step is 36% cheaper (38 against 52 ms), so the same
-    drafted step no longer pays for itself. That is rule 4's question for the drafted verify, not
-    a drafting fault: the 3-row verify costs the base twice its 1-row step.
+  * MTP. Over 662 steps at depth 2 the base accepted 1.01 drafts a step (0, 1 and 2 accepted on
+    219, 220 and 223 steps), so the first draft lands about 67% of the time. l1's crate "MTP" 53.9
+    drafted with DFlash 2: the crate's loader takes the DFlash 2 snapshot from the hub cache when
+    `SPARKFLASH_QWEN4_DFLASH2` is unset (l4's trace showed the block's seven drafts). l5 ran the
+    crate's real MTP head (an empty `HF_HUB_CACHE`, so it logs "no draft head"): 27.5 tok/s
+    against its plain 19.3, 6 of 6 turns equal to plain, and 697 of 1394 drafts accepted. That is
+    50% a draft at depth 2, the base's rate. So the base's acceptance matches the crate's, and the
+    done-when bar holds for MTP. Speed: the base's MTP 26.0 against the crate's 27.5 (-5%), with
+    plain level (19.7 against 19.3).
+  * DFlash 2: the base 47.1 tok/s against the crate's 53.5-54.1 (l1, l6; -12%) on adaptive depth.
+    Acceptance is the crate's: the base 2.68 drafts a step (977 over 365 traced steps), the crate
+    2.74 (1019 over about 372, l6). The base's step is about 78 ms against the crate's 70.
+  * Where the drafted step goes (l7, l8: `SPARKFLASH_STAGE_TIMING=1`, which itself costs about
+    15%, 16.8 against 19.7 tok/s plain). Decode milliseconds a step on the base:
+
+    | kernel | plain (l8) | MTP (l7) | DFlash 2 (l7) |
+    | --- | --- | --- | --- |
+    | `token_gemv_tiled_bf16_parts` | 38.3 | 52.9 | 43.7 |
+    | `token_expert_gate_up` | 4.3 | 9.4 | 13.2 |
+    | `token_expert_down` | 2.6 | 6.4 | 10.1 |
+    | `token_gemv_tiled_e4m3` (the drafter) | - | - | 5.3 |
+    | `bulk_gdn_scan` | 0.8 | 1.8 | 3.0 |
+
+    The routed experts grow with the verified rows (each row reads its own experts), which is
+    inherent. MTP's BF16 GEMV grows 14.6 ms over plain: two sequential draft passes, each a
+    projection pass of its own, where DFlash 2 drafts its block in one. Rule 4's no-regression bar
+    is the four-node speed table (section 5); this TP 1 gap is recorded as a lever, not a miss:
+    the per-row expert GEMV at verify widths (16 rows for DFlash 2) is where a grouped MMA would
+    pay.
   * DFlash 2: the base 47.1 tok/s against l1's crate 54.1 (-13%), on adaptive depth. The base
     accepted 2.68 drafts a step over 365 traced steps (0 on 90, all 7 on 70). l6 traces the
     crate's DFlash 2 acceptance on the same prompts.
@@ -1261,6 +1284,27 @@ world 4 only.
   * Both changes alter rank files (Qwen TP 4's attention shards, Inkling's expert slab order), and
     `bind_plan_pair` refuses a stale file by its bytes, so window m5qs4 reconverts both.
   * GLM at the tip, as a guard: 6 of 6 greedy at 37.9 tok/s.
+* **Status (2026-11-29, window m5qs11, at `d13c9c14`).** The first window where every leg
+  reached its turns or its own failure:
+  * Qwen at TP 4 on the base: 6 of 6 greedy turns, 0 of 6 equal to the crate's (inside rule 7's
+    tie band, as at TP 1; the served gate decides). Its "plain" leg drafted (the epoch's
+    `SPARKFLASH_DSPARK=1`, fixed in `a0db3b85`), so the window's plain-against-MTP 6 of 6 compared
+    two drafted legs. Images are refused by name (`gqa_mrope_section`, section 7).
+  * Qwen's crate conformance: 6 PASS, 1 SKIP.
+  * Inkling's second shape (`inkling`, plain) fails at worlds 1, 2 and 4, and not at host
+    near-ties. At world 1 prompt 0's first id is 3 where the host gives 2 (host 2 at -7.10, 25300
+    at -8.09; 3 is not close). Prompt 1 leaves at position 2. At world 4 prompt 0 holds five ids
+    and prompt 1 leaves at position 4. The first token differing at one rank puts the fault in
+    the stated walk itself, not the split. Laptop run i1 runs the world 1 leg with the seam report
+    on prompt 0 to find the first layer that leaves the host.
+  * Inkling-2-Small at TP 4 on the base converted (518 s, 93 GB a node) and its plain leg did not
+    boot: ranks 1 and 3 gave up at the direct-RDMA exchange's bring-up meeting after 5 s, before
+    rank 0 (which also loads the tower) arrived. The base opens the exchange at the first round
+    that reaches it, not at a barrier. `626e0144` gives the meeting its own deadline
+    (`SPARK_COMM_RENDEZVOUS_MS`, five minutes; a round keeps 5 s). The drafted leg was skipped.
+  * The crate's Inkling rows on the same window (117K prompt): plain first token 113.9 s and
+    38.9 ms a token, repeat 34.3 ms; DSpark 110.1 s and 28.6 ms a token (297 of 366), repeat
+    14.5 ms (636 of 649), as in m5dg5.
 * **Decision (2026-11-29, overnight): the crate's device test allows a tie inside its bound.**
   `the_device_prefill_and_decode_agree_with_the_host` failed in m5dg5 at decode: the device chose
   122 (1.0781) and the host 156 (1.0773), with every logit inside the bound (largest difference
