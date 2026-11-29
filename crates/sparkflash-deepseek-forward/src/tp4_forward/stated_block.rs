@@ -744,22 +744,6 @@ impl DeviceLayer<'_> {
             } else {
                 self.stated_ffn((stated, state), ffn, b, layer, n, share, false)?;
             }
-            // `SPARKFLASH_ROWS_DUMP`: the sublayer's normed input and its output before the
-            // reduce (the host's `pre_attention_hidden`/`pre_ffn_hidden` and
-            // `attention_out`/`ffn_out`).
-            let dump = super::spec::sublayer_dump_dir();
-            if let Some(dir) = dump.as_deref() {
-                self.rows_dump(
-                    dir,
-                    &format!("L{layer:02}-s{sublayer}"),
-                    &[
-                        ("normed", b.normed, n * dim * 4),
-                        ("out", b.attn_out, n * dim * 2),
-                    ],
-                    0,
-                    n,
-                )?;
-            }
             self.reduce_layer_rows(
                 rows,
                 "all_reduce",
@@ -772,6 +756,22 @@ impl DeviceLayer<'_> {
                 calls::widen_f32(b.reduced, block_rows.wide.0, n * dim),
             )
             .map_err(what)?;
+            // `SPARKFLASH_ROWS_DUMP`: the sublayer's normed input and its whole output, after the
+            // reduce, as every rank holds it (the host's `pre_attention_hidden`/`pre_ffn_hidden`
+            // and `attention_out`/`ffn_out`); a rank's partial sum is not comparable.
+            let dump = super::spec::sublayer_dump_dir();
+            if let Some(dir) = dump.as_deref() {
+                self.rows_dump(
+                    dir,
+                    &format!("L{layer:02}-s{sublayer}"),
+                    &[
+                        ("normed", b.normed, n * dim * 4),
+                        ("out", b.reduced, n * dim * 2),
+                    ],
+                    0,
+                    n,
+                )?;
+            }
             // The sublayer's output convolution over each sequence's rows, from its lane's
             // history.
             for seg in segs {
