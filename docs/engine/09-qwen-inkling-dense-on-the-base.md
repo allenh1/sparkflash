@@ -895,7 +895,7 @@ world 4 only.
   (`described::host_config_dir`), so the per-layer split reaches both. The bar, written before the
   run: the device's greedy ids equal the whole-model host reference's at worlds 1, 2 and 4 (the
   stack is a stated one, so every world is held to the unsplit sum). It is queued on the lead
-  (window m5is2, after the Qwen and GLM windows).
+  (window m5is3, after the Qwen and GLM windows).
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6
@@ -951,6 +951,28 @@ world 4 only.
   whole, token by token and in chunks across the window, with every scored logit inside the cap,
   the padding negative infinity and the greedy ids pinned. The ranks through
   `sparkflash_device::converted` come with the device arm.
+* **Status (2026-11-29, W's ranks, `010242a2`).** `sparkflash convert --base` takes an Inkling
+  checkpoint as it takes Qwen's: one rank file a rank and the base's manifest, planned from the
+  layout's stated splits. Decided overnight:
+  * The resident plan names Inkling's tensors without restating their splits: the block
+    residual's queries, the branch outputs' short convolutions, the key and value input norms and
+    the relative block's own tensors take the split the layout states
+    (`Classification::stated`); the embedding norm and the closing residual query are whole; the
+    interleaved `w13` splits by its output rows as w1 and w3 do, an even share keeping each gate
+    row beside its up row.
+  * A stacked expert tensor is planned through its views' per-expert names; the index's own
+    entry for it is skipped (`SafeTensorsSource::viewed`).
+  * A routed weight takes the format of the `expert_formats` range its block is in, so the MXFP8
+    layers 40-47 are not labelled NVFP4.
+  * A down projection's scale plane pads to the 640-wide MXFP4 row only beside a weight that pads.
+    At world 4 the release's MXFP8 down scales are 18 bytes a row, the same as DeepSeek's MXFP4
+    ones, and the name-and-row rule would have padded them.
+  * The crate's MMA table asks an MXFP8 scale row for a two-byte boundary, not four (`a5364117`):
+    its only reader, the bulk tile's `_mx8` form, takes the half-word the row's address names.
+    This admits the 48-layer tinies' four device tests.
+  Held by `base_converts_an_inkling_checkpoint_through_the_base_converter` at worlds 1, 2 and 4
+  (its experts 128 wide, so each rank holds an MXFP8 scale column), and on the device by the
+  `inkling` second shape (window m5is3, which replaced m5is2 to carry these commits).
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling 79 to 0); identity and version 3 registered before the deletion.
