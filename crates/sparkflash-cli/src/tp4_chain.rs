@@ -1022,6 +1022,19 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                                 )?);
                             }
                             let transport = forward_loop_transport.as_ref();
+                            // A one-rank group has no peers and so no loop transport: its
+                            // communicator is opened over the one-rank gather, whose rendezvous
+                            // returns its own words, so the device arm's per-layer collectives
+                            // run on the same handle at every width (one rank: NCCL's copy).
+                            let rendezvous: Option<
+                                &dyn sparkflash_comm::device_reduce::WordGather,
+                            > = match transport {
+                                Some(transport) => Some(transport),
+                                None if args.world == 1 && args.peers.is_empty() => {
+                                    Some(crate::tp4_forward::single_rank_transport())
+                                }
+                                None => None,
+                            };
                             // The run's ONE NCCL communicator (crate::tp4_reduce): the id rendezvous
                             // over this loop's own transport, one open on every rank, the setup
                             // warm-up and its single sync - all before layer 0 and outside the timed
@@ -1046,7 +1059,7 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                                 std::cell::RefCell<sparkflash_comm::RunReduce>,
                             > = None;
                             if request.arm.is_device()
-                                && let Some(transport) = transport
+                                && let Some(rendezvous) = rendezvous
                             {
                                 // The rendezvous agreement words: the arm bit, the run's
                                 // native-rounding selection, the per-process behaviour switches and
@@ -1078,7 +1091,7 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                                         )
                                     })?;
                                 let opened = crate::tp4_reduce::open_run_reduce(
-                                    transport,
+                                    rendezvous,
                                     args.world,
                                     args.rank,
                                     0, // the legacy default stream: every launch of this loop is on it

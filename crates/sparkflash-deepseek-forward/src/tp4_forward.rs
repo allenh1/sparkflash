@@ -309,6 +309,14 @@ impl sparkflash_comm::transport::Transport for SingleRankTransport {
 static SINGLE_RANK_TRANSPORT: SingleRankTransport = SingleRankTransport::new();
 
 #[cfg(feature = "cuda")]
+/// The world-1 transport the forward's slots fall back to, for a caller that opens the run's
+/// communicator at one rank (its rendezvous gathers only its own words).
+#[must_use]
+pub fn single_rank_transport() -> &'static SingleRankTransport {
+    &SINGLE_RANK_TRANSPORT
+}
+
+#[cfg(feature = "cuda")]
 /// The forward's reduce transport slot for the two per-layer collectives (attention output and the
 /// routed MoE combine).
 ///
