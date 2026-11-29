@@ -1272,9 +1272,12 @@ impl ChunkRun {
                 if let Some(slot) = sink.slot(layer.index) {
                     sink.capture(
                         shared,
-                        scratch
-                            .x
-                            .offset(first * hidden * std::mem::size_of::<f32>()),
+                        (
+                            scratch
+                                .x
+                                .offset(first * hidden * std::mem::size_of::<f32>()),
+                            hidden,
+                        ),
                         count,
                         slot,
                     )?;
@@ -2032,7 +2035,7 @@ impl ChunkRun {
                             for &(sink, first, count) in sinks {
                                 sink.capture(
                                     shared,
-                                    scratch.final_row.offset(first * hidden * byte),
+                                    (scratch.final_row.offset(first * hidden * byte), hidden),
                                     count,
                                     FINAL_TAP,
                                 )?;
@@ -2058,7 +2061,7 @@ impl ChunkRun {
                                 rows,
                             )?;
                             run(shared.rmsnorm(scratch.q_in, gain, scratch.q_in, rows, hidden))?;
-                            sink.capture(shared, scratch.q_in, rows, FINAL_TAP)?;
+                            sink.capture(shared, (scratch.q_in, hidden), rows, FINAL_TAP)?;
                         }
                     }
                 }

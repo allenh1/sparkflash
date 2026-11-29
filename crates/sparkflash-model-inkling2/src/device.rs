@@ -3394,7 +3394,7 @@ impl InklingDeviceBackend {
         let shared = Arc::get_mut(&mut self.shared)
             .ok_or("the drafter loads before any session or lanes open on this rank")?;
         shared.cuda.make_current()?;
-        let mut model = DraftModel::load(shared, directory)?;
+        let mut model = draft::load(shared, directory)?;
         // The drafter's projections take the target's dense form: the same lossless rows its
         // GEMVs read in about three quarters of the bytes, and the same bits.
         let widest = model
@@ -5317,7 +5317,7 @@ impl InklingDeviceSession {
         let state = State::allocate(shared).map_err(|error| BackendError::new(DEVICE, error))?;
         let drafter = match (shared.draft, shared.dspark.as_ref()) {
             (Some((Drafter::Dspark, _)), Some(model)) => Some(
-                DraftState::allocate(shared, model, &state.draft_rings())
+                draft::allocate(shared, model, &state.draft_rings())
                     .map_err(|error| BackendError::new(DEVICE, error))?,
             ),
             (Some((Drafter::Dspark, _)), None) => {
@@ -5574,7 +5574,7 @@ impl InklingDeviceSession {
                     let (inv_t, seed) = gumbel.draft_noise();
                     (f32::from_bits(inv_t as u32), seed)
                 });
-                drafter.draft(&shared, model, anchor, chain.min(model.max_depth()), noise)
+                drafter.draft(&*shared, model, anchor, chain.min(model.max_depth()), noise)
             }
         }
     }
@@ -5590,7 +5590,7 @@ impl InklingDeviceSession {
             .dspark
             .as_ref()
             .ok_or_else(|| Self::fail("a drafter state with no drafter on this rank"))?;
-        drafter.inject(&shared, model, rows, position)
+        drafter.inject(&*shared, model, rows, position)
     }
 
     /// Ends the last round at the rows fed: the cache keeps them, and the convolution histories
@@ -5783,7 +5783,7 @@ impl RowRun {
         if from == 0
             && let Some((sink, slot)) = taps.and_then(|sink| Some((sink, sink.slot(layer)?)))
         {
-            sink.capture(&shared, self.state.scratch.x, 1, slot)?;
+            sink.capture(&*shared, (self.state.scratch.x, shared.hidden()), 1, slot)?;
         }
         if from == 0 && trace_on() {
             eprintln!(
@@ -6271,7 +6271,12 @@ impl RowRun {
                         hidden,
                     ))?;
                     if let Some(sink) = self.taps {
-                        sink.capture(&shared, self.state.scratch.final_row, 1, FINAL_TAP)?;
+                        sink.capture(
+                            &*shared,
+                            (self.state.scratch.final_row, shared.hidden()),
+                            1,
+                            FINAL_TAP,
+                        )?;
                     }
                 }
                 (Op::Gemv, Target::Project(Projection::Head)) => {
