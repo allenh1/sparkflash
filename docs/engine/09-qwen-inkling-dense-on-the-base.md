@@ -1,6 +1,7 @@
 # Milestone 5: Qwen, Inkling and dense run on the base, and their crates are deleted
 
-Status: **planned**, 2026-11-28. This is the breakdown of milestone 5 of
+Status: **in progress**, 2026-11-29 (the base opens Qwen and Inkling; no turn served yet, see
+the status entries in section 4). Planned 2026-11-28. This is the breakdown of milestone 5 of
 [05-runtime-models.md](05-runtime-models.md) (section 6, item 5: "Qwen, Inkling, dense, one at a
 time, each with its own bit change and A/B"). Dory is not part of it (doc 05 decision 6). It
 follows [milestone 4](08-glm-on-the-base.md), which moved GLM-5.3-Flash onto DeepSeek's forward and
@@ -1175,6 +1176,23 @@ world 4 only.
   resolves none, as the seam cache beside it decodes none; a release stage that reached one
   refuses by name (`seam_layer`). Qwen's boot also notes `text only, images are refused: the base's
   grouped-query body does not run the multimodal rotary over image positions (gqa_mrope_section)`.
+* **Status (2026-11-29, window m5qs2, at `edbca386`).** Every leg opened past the seams and
+  refused at the stated walk's first top-level read, or before position 0:
+  * Inkling (second shape at worlds 1, 2 and 4, and the release at TP 4): `stated: the plan claims
+    no tensor head_res_query`. Qwen at TP 4: the same for `hc_head_down.weight`. The plan took a
+    slot only from a block's claim or a scale companion, so the tensors no block claims (the final
+    norm, the head, the embedding, the head mixer) kept their stored names, while the opener
+    serves them by slot and the walk asks for the slot. An unclaimed tensor now takes its slot
+    from `layout::checkpoint_names`, the opener's own map (`b40a14f4`); DeepSeek's layout names
+    none. Test: `a_top_level_tensor_is_named_by_its_slot` (Inkling, Qwen, GLM).
+  * Qwen at TP 1: `the device arm's per-layer collectives need the run's reduce handle, but the
+    chain's bootstrap opened none`. A one-rank group has no peers, so the chain opened no
+    communicator. It now opens one over the forward's one-rank transport, whose rendezvous returns
+    its own words, so every collective runs on the same handle at every width (`5601d7f2`).
+  * GLM at the tip, as a guard: 6 of 6 greedy at 37.8 tok/s.
+  * The crate's Inkling rows, for D and S (window m5dg5, 117k prompt): plain first token 113.9 s
+    and 38.92 ms a token, repeat 34.29 ms; drafted 110.1 s and 28.64 ms a token (297 of 366
+    accepted), repeat 14.49 ms (636 of 649).
 * **Decision (2026-11-29, overnight): the crate's device test allows a tie inside its bound.**
   `the_device_prefill_and_decode_agree_with_the_host` failed in m5dg5 at decode: the device chose
   122 (1.0781) and the host 156 (1.0773), with every logit inside the bound (largest difference
