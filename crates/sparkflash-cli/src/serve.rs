@@ -5270,7 +5270,7 @@ fn checkpoint_plan(checkpoint: &Path, world: usize) -> Result<(EnginePlan, PathB
         checkpoint.parent().unwrap_or(Path::new(".")).to_path_buf()
     };
     let config = directory.join(CHECKPOINT_CONFIG_NAME);
-    let plan = EnginePlan::from_path(&config, Target::Sm121, world, 0)
+    let plan = EnginePlan::walk_from_path(&config, Target::Sm121, world, 0)
         .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
     Ok((plan, directory))
 }

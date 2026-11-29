@@ -513,6 +513,18 @@ impl TapSink {
         self.rows
     }
 
+    /// The bytes one row's taps take: [TAPS] BF16 rows of the target's width.
+    #[must_use]
+    pub const fn row_bytes(&self) -> usize {
+        TAPS * self.hidden * 2
+    }
+
+    /// Where row `row`'s taps start.
+    #[must_use]
+    pub fn row(&self, row: usize) -> Deviceptr {
+        self.taps.offset(row * self.row_bytes())
+    }
+
     /// Tap `slot` of the first `rows` rows of `stream` (f32 rows `stride` floats apart, the
     /// first `hidden` of each taken), rounded to BF16, into the buffer's first `rows` rows.
     ///
@@ -597,6 +609,48 @@ impl DraftModel {
     #[must_use]
     pub const fn tap_layers(&self) -> [usize; FINAL_TAP] {
         self.tap_layers
+    }
+
+    /// Each layer's ring rows for a state planned for `sizes`: a full layer's the whole context,
+    /// a local layer's its window (and a widest chunk past it under [StateSizes::rewind], so a
+    /// rewind still finds the window before the boundary).
+    #[must_use]
+    pub fn ring_rows(&self, sizes: StateSizes) -> Vec<usize> {
+        let rewind_rows = if sizes.rewind {
+            sizes.prompt_chunk.saturating_sub(1)
+        } else {
+            0
+        };
+        self.layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .window
+                    .map_or(sizes.context, |window| window + rewind_rows)
+                    .min(sizes.context)
+                    .max(1)
+            })
+            .collect()
+    }
+
+    /// The bytes a tap buffer of `rows` rows takes ([TapSink::row_bytes] a row).
+    #[must_use]
+    pub const fn tap_bytes(&self, rows: usize) -> usize {
+        rows * TAPS * self.hidden * 2
+    }
+
+    /// A sink over the caller's tap buffer `taps` of `rows` rows ([Self::tap_bytes]): an arm
+    /// whose walk serves several sequences at once taps every row there and hands each
+    /// sequence its rows there ([DraftState::inject_from]).
+    #[must_use]
+    pub const fn tap_sink(&self, taps: Deviceptr, rows: usize) -> TapSink {
+        TapSink {
+            capture: self.kernels.capture,
+            taps,
+            layers: self.tap_layers,
+            hidden: self.hidden,
+            rows,
+        }
     }
 
     /// Loads the drafter `config` describes from `directory`'s [DRAFT_FILE] onto this rank: the
@@ -1066,6 +1120,22 @@ impl DraftState {
         lane: &[Option<(Deviceptr, Deviceptr)>],
         sizes: StateSizes,
     ) -> Result<Self, String> {
+        Self::allocate_in(device, model, (lane, None), sizes)
+    }
+
+    /// [Self::allocate] with any layer's rings the lane's (a local layer's, `ring_rows` of
+    /// [DraftModel::ring_rows] long, addressed modulo its rows as the arena's), and the Markov
+    /// feature too when `feature` names one ([DraftModel::feature_bytes]): what a lane keeps
+    /// rides its checkpoint and copies.
+    ///
+    /// # Errors
+    /// The allocation.
+    pub fn allocate_in<D: DflareDevice + ?Sized>(
+        device: &D,
+        model: &DraftModel,
+        (lane, lane_feature): (&[Option<(Deviceptr, Deviceptr)>], Option<Deviceptr>),
+        sizes: StateSizes,
+    ) -> Result<Self, String> {
         let hidden = model.hidden;
         let kv_width = model.kv_heads * HEAD_DIM;
         let q_width = model.heads * HEAD_DIM;
@@ -1077,20 +1147,10 @@ impl DraftState {
         let mut layout = Layout { bytes: 0 };
         let f = std::mem::size_of::<f32>();
         let rings: Vec<(Option<(Region, Region)>, usize)> = model
-            .layers
-            .iter()
+            .ring_rows(sizes)
+            .into_iter()
             .enumerate()
-            .map(|(index, layer)| {
-                let rewind_rows = if sizes.rewind {
-                    sizes.prompt_chunk.saturating_sub(1)
-                } else {
-                    0
-                };
-                let ring = layer
-                    .window
-                    .map_or(sizes.context, |window| window + rewind_rows)
-                    .min(sizes.context)
-                    .max(1);
+            .map(|(index, ring)| {
                 let in_lane = lane.get(index).copied().flatten().is_some();
                 (
                     (!in_lane).then(|| {
@@ -1160,7 +1220,7 @@ impl DraftState {
             fused: at(fused),
             context_keys: at(context_keys),
             context_values: at(context_values),
-            feature: at(feature),
+            feature: lane_feature.unwrap_or_else(|| at(feature)),
             block: at(block),
             normed: at(normed),
             queries: at(queries),
@@ -1243,6 +1303,43 @@ impl DraftState {
         self.committed
     }
 
+    /// Takes the context to `position` whose rings and feature the caller restored (a lane's
+    /// checkpoint at a prompt's boundary, or one adopted from another lane's).
+    pub fn resume(&mut self, position: usize) {
+        self.committed = position;
+    }
+
+    /// The Markov features of `rows` tap rows from `taps` (rows [TapSink::row_bytes] apart)
+    /// into `out` (`rows` rows of [DraftModel::feature_bytes]): what an arm keeps of the rows a
+    /// walk ran past the rows it will keep, so the feature of the last kept one is at hand.
+    ///
+    /// # Errors
+    /// The launch.
+    pub fn features<D: DflareDevice + ?Sized>(
+        device: &D,
+        model: &DraftModel,
+        taps: Deviceptr,
+        rows: usize,
+        out: Deviceptr,
+    ) -> Result<(), BackendError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        device.launch(
+            model.kernels.mix_norm,
+            ((rows as u32, 1, 1), (BLOCK, 1, 1)),
+            &[
+                taps.0,
+                model.alpha.offset((FUSION_ROWS - 1) * TAPS * 2).0,
+                model.markov_norm.0,
+                out.0,
+                model.hidden as u64,
+                TAPS as u64,
+                bits(model.eps),
+            ],
+        )
+    }
+
     /// Mixes the tap buffer's first `rows` rows (positions `position..position + rows`) into
     /// every layer's context, and keeps the last row's Markov feature. A local layer takes only
     /// the rows its window keeps.
@@ -1256,6 +1353,30 @@ impl DraftState {
         rows: usize,
         position: usize,
     ) -> Result<(), BackendError> {
+        if rows > self.sink.rows {
+            return Err(error(format!(
+                "{rows} rows to inject; the tap buffer holds {}",
+                self.sink.rows
+            )));
+        }
+        let taps = self.sink.taps;
+        self.inject_from(device, model, taps, rows, position)
+    }
+
+    /// [Self::inject] from the taps at `taps` (rows [TapSink::row_bytes] apart, another sink's
+    /// [TapSink::row]): an arm whose walk serves several sequences at once taps every row into
+    /// one sink and hands each sequence its own rows there.
+    ///
+    /// # Errors
+    /// A position that does not continue the context, or a device failure.
+    pub fn inject_from<D: DflareDevice + ?Sized>(
+        &mut self,
+        device: &D,
+        model: &DraftModel,
+        taps: Deviceptr,
+        rows: usize,
+        position: usize,
+    ) -> Result<(), BackendError> {
         if rows == 0 {
             return Ok(());
         }
@@ -1263,12 +1384,6 @@ impl DraftState {
             return Err(error(format!(
                 "the drafter's context ends at {} and the rows to inject start at {position}",
                 self.committed
-            )));
-        }
-        if rows > self.sink.rows {
-            return Err(error(format!(
-                "{rows} rows to inject; the tap buffer holds {}",
-                self.sink.rows
             )));
         }
         let hidden = model.hidden;
@@ -1285,7 +1400,7 @@ impl DraftState {
                     kernels.mix_norm,
                     ((take as u32, 1, 1), (BLOCK, 1, 1)),
                     &[
-                        self.sink.taps.offset(at * tap_row).0,
+                        taps.offset(at * tap_row).0,
                         model.alpha.offset(index * TAPS * 2).0,
                         layer.fusion_norm.0,
                         self.fused.0,
@@ -1330,18 +1445,12 @@ impl DraftState {
                 at += take;
             }
         }
-        device.launch(
-            kernels.mix_norm,
-            ((1, 1, 1), (BLOCK, 1, 1)),
-            &[
-                self.sink.taps.offset((rows - 1) * tap_row).0,
-                model.alpha.offset((FUSION_ROWS - 1) * TAPS * 2).0,
-                model.markov_norm.0,
-                self.feature.0,
-                hidden as u64,
-                TAPS as u64,
-                bits(model.eps),
-            ],
+        Self::features(
+            device,
+            model,
+            taps.offset((rows - 1) * tap_row),
+            1,
+            self.feature,
         )?;
         self.committed = position + rows;
         Ok(())

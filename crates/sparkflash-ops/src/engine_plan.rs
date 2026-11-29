@@ -315,6 +315,27 @@ impl EnginePlan {
         Self::from_json(&text, target, world, rank)
     }
 
+    /// Plan a checkpoint's `config.json` from `path` for the base walk: as [Self::from_path],
+    /// except that a drafter the layout keeps in a file of its own
+    /// ([sparkflash_model::layout::walked], Inkling's DFlare block) is not planned as draft
+    /// stages. The base attaches that drafter beside the walk from its own file, so the
+    /// walk's plan is the target stack's alone; every other checkpoint plans as [Self::from_path].
+    ///
+    /// # Errors
+    /// As [Self::from_path], or a layout that does not resolve.
+    pub fn walk_from_path(
+        path: &std::path::Path,
+        target: Target,
+        world: usize,
+        rank: usize,
+    ) -> Result<Self, PlanError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| PlanError::Io(format!("{}: {error}", path.display())))?;
+        let architecture = sparkflash_model::layout::walked(Architecture::from_json(&text)?)
+            .map_err(|error| PlanError::Invalid(error.to_string()))?;
+        Self::for_architecture(architecture, target, world, rank)
+    }
+
     /// Plan an architecture that is already parsed, at `rank` of `world`.
     ///
     /// This is the form an arm uses after its architecture bridge has applied a release's

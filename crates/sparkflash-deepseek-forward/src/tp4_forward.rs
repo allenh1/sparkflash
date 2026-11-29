@@ -67,6 +67,8 @@ mod stated;
 #[cfg(feature = "cuda")]
 mod stated_block;
 #[cfg(feature = "cuda")]
+mod stated_dflare;
+#[cfg(feature = "cuda")]
 mod stated_draft;
 
 /// The number of hidden streams the row kernels are built for (kernels/opt_rows_sm121.cu's
@@ -18790,6 +18792,14 @@ fn run_forward_loop(
         // every decode step is plain, and a profile that asks for a draft depth is refused.
         let chunk = prefill_chunk();
         let stated_k = sparkflash_model::active_profile().speculation.dspark_k;
+        // A stated stack's checkpoint may hold a DFlare drafter (doc 09 Inkling D): its
+        // `mtp.safetensors` beside the config's `mtp_config`.
+        let dflare = match request.checkpoint_dir {
+            Some(checkpoint) if dspark && crate::plan::stated_stack() => {
+                stated_dflare::checkpoint_drafter(checkpoint)?.map(|config| (checkpoint, config))
+            }
+            _ => None,
+        };
         let stated_drafter = dspark
             && crate::plan::stated_stack()
             && stated_k != Some(0)
@@ -18797,6 +18807,7 @@ fn run_forward_loop(
                 .speculation
                 .drafter
                 .is_some()
+                || dflare.is_some()
                 || (crate::plan::has_stated_mtp()
                     && arena
                         .slice(sparkflash_engine::tensor::MTP_ENTRY_NORM)
@@ -18829,7 +18840,8 @@ fn run_forward_loop(
             device.replicate_embedding(bind.tail.embed.0)?;
             Some(draft::DraftState::open_stated(
                 device,
-                arena,
+                (arena, &*rows),
+                dflare.as_ref().map(|(checkpoint, config)| (*checkpoint, config)),
                 chunk.max(rows::R_MAX),
             )?)
         } else {
@@ -18865,6 +18877,8 @@ fn run_forward_loop(
         if let Some(ref tap) = dflash_tap {
             rows.dflash_tap = Some(tap.clone());
         }
+        let dflare_tap = drafter.as_ref().and_then(draft::DraftState::dflare_tap);
+        rows.dflare_tap = dflare_tap;
         // `sparkflash serve --tp4-device` installs a link before the epoch: serve its requests
         // instead of the one-shot generation.
         let link = crate::device_link::take();
@@ -18900,6 +18914,7 @@ fn run_forward_loop(
                 count: lane_count,
                 draft_ring_rows: drafter.as_ref().map_or(0, draft::DraftState::ring_rows),
                 engram_rows: chunk.max(rows::R_MAX),
+                dflare: drafter.as_ref().and_then(draft::DraftState::dflare_lane),
             })?;
         }
         // More bulk states, so SPARKFLASH_PREFILL_WAYS chunks of a long prompt (default 3) run
@@ -18984,6 +18999,7 @@ fn run_forward_loop(
             if let Some(ref tap) = dflash_tap {
                 state.dflash_tap = Some(tap.clone());
             }
+            state.dflare_tap = dflare_tap;
         }
         let inputs = spec::SpecInputs {
             bulk: bulk_rows.as_ref(),

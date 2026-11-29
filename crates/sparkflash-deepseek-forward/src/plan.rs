@@ -81,7 +81,7 @@ pub fn plan_from_checkpoint(world: usize, rank: usize) -> Result<EnginePlan, Con
 /// An unreadable `config.json`, or a checkpoint the plan refuses.
 pub fn plan_from_path(dir: &Path, world: usize, rank: usize) -> Result<EnginePlan, ConfigError> {
     let config = dir.join("config.json");
-    EnginePlan::from_path(&config, Target::Sm121, world, rank)
+    EnginePlan::walk_from_path(&config, Target::Sm121, world, rank)
         .map_err(|error| format!("the checkpoint plan {}: {error}", config.display()))
 }
 

@@ -122,6 +122,17 @@ struct Offsets {
     /// histories ride the recurrent regions after the PLE layers': the checkpoint and a rewind
     /// keep them.
     relative: Vec<Option<[usize; RELATIVE_REGIONS]>>,
+    /// A DFlare drafter's regions ([DflareOffsets]), when the run drafts with one.
+    dflare: Option<DflareOffsets>,
+}
+
+/// A DFlare drafter's lane regions (doc 09 Inkling D): each layer's (keys, values) ring and
+/// whether it is a whole-context one (position-addressed, backed as the lane grows) or a window's
+/// (touched whole, riding the checkpoint), then the feature rows (touched whole, riding it too).
+#[derive(Clone, Debug)]
+struct DflareOffsets {
+    rings: Vec<(usize, usize, bool)>,
+    features: usize,
 }
 
 /// A relative-attention block's lane regions: the key and value caches, then the key, value,
@@ -149,6 +160,7 @@ pub(super) struct LanePointers {
     pub(super) ple: Vec<Option<u64>>,
     pub(super) absorbed: Vec<Option<[u64; ABSORBED_REGIONS]>>,
     pub(super) relative: Vec<Option<[u64; RELATIVE_REGIONS]>>,
+    pub(super) dflare: Option<super::stated_dflare::DflareLanePointers>,
 }
 
 /// The host counters of a lane's device state, swapped in and out with its pointers.
@@ -179,6 +191,8 @@ pub(super) struct LaneGeometry {
     /// The most rows one step uploads Engram entries for: the Engram arena is indexed by step row
     /// from here on, with this many rows per slot.
     pub(super) engram_rows: usize,
+    /// A DFlare drafter's lane memory, when the run drafts with one.
+    pub(super) dflare: Option<super::stated_dflare::DflareLaneNeeds>,
 }
 
 /// Every lane's state: the reservation, the layout and the chunk pool ([sparkflash_kernels::
@@ -199,6 +213,9 @@ pub(super) struct Lanes<'a> {
     checkpoints: Vec<Checkpoint>,
     /// The recurrent regions' bytes, in the checkpoint's order.
     recurrent_sizes: Vec<usize>,
+    /// The checkpoint's regions' bytes: the recurrent regions', then a DFlare drafter's window
+    /// rings and feature rows ([Self::checkpoint_live]).
+    checkpoint_sizes: Vec<usize>,
 }
 
 impl Lanes<'_> {
@@ -245,6 +262,17 @@ impl Lanes<'_> {
                 .iter()
                 .map(|part| part.map(|regions| regions.map(at)))
                 .collect(),
+            dflare: o
+                .dflare
+                .as_ref()
+                .map(|dflare| super::stated_dflare::DflareLanePointers {
+                    rings: dflare
+                        .rings
+                        .iter()
+                        .map(|&(keys, values, _)| (at(keys), at(values)))
+                        .collect(),
+                    features: at(dflare.features),
+                }),
         }
     }
 
@@ -269,6 +297,25 @@ impl Lanes<'_> {
                     .map(Deviceptr),
             )
             .collect()
+    }
+
+    /// Lane `lane`'s checkpoint's regions: [Self::recurrent_live], then a DFlare drafter's window
+    /// rings (each layer's keys and values, in layer order) and its feature rows. A verify's
+    /// snapshots cover only the recurrent ones: the drafter goes back over a verify's rows past
+    /// the kept one itself ([super::stated_dflare]).
+    fn checkpoint_live(&self, lane: usize) -> Vec<Deviceptr> {
+        let mut live = self.recurrent_live(lane);
+        if let Some(dflare) = &self.offsets.dflare {
+            let base = self.base + (lane * self.shape.stride) as u64;
+            let at = |offset: usize| Deviceptr(base + offset as u64);
+            for &(keys, values, whole) in &dflare.rings {
+                if !whole {
+                    live.extend([at(keys), at(values)]);
+                }
+            }
+            live.push(at(dflare.features));
+        }
+        live
     }
 
     /// Lane `lane`'s checkpoint, when the stack has recurrent blocks.
@@ -586,8 +633,39 @@ impl<'a> DeviceLayer<'a> {
             }
             recurrent_sizes.extend(histories);
         }
-        if !recurrent_sizes.is_empty() {
-            checkpoint = Some(layout.state(Checkpoint::arena_bytes(&recurrent_sizes)));
+        // A DFlare drafter's rings and feature rows: a full layer's rings position-addressed as
+        // far as the lane's positions reach (a prefix copy carries them), a local layer's window
+        // ring and the feature rows touched whole, after the stack's own regions in the
+        // checkpoint (a prompt's boundary keeps them, an adopted prefix takes them).
+        let mut checkpoint_sizes = recurrent_sizes.clone();
+        let dflare = geometry.dflare.as_ref().map(|needs| {
+            let row_bytes = needs.ring_row_bytes;
+            let rings = needs
+                .rings
+                .iter()
+                .map(|&(rows, whole)| {
+                    let bytes = rows * row_bytes;
+                    if whole {
+                        (
+                            layout.part(bytes, row_bytes, 0),
+                            layout.part(bytes, row_bytes, 0),
+                            true,
+                        )
+                    } else {
+                        checkpoint_sizes.extend([bytes, bytes]);
+                        (layout.state(bytes), layout.state(bytes), false)
+                    }
+                })
+                .collect();
+            let bytes = needs.feature_rows * needs.feature_bytes;
+            checkpoint_sizes.push(bytes);
+            DflareOffsets {
+                rings,
+                features: layout.state(bytes),
+            }
+        });
+        if !checkpoint_sizes.is_empty() {
+            checkpoint = Some(layout.state(Checkpoint::arena_bytes(&checkpoint_sizes)));
         }
         let shape = layout.finish(granularity, ROW_QUANTUM);
         let stride = shape.stride;
@@ -605,6 +683,7 @@ impl<'a> DeviceLayer<'a> {
             ple,
             absorbed,
             relative,
+            dflare,
         };
 
         // The single sequence's state goes before the lanes take memory.
@@ -665,12 +744,13 @@ impl<'a> DeviceLayer<'a> {
                     .map(|lane| {
                         Checkpoint::new(
                             Deviceptr(base + (lane * stride + offset) as u64),
-                            recurrent_sizes.clone(),
+                            checkpoint_sizes.clone(),
                         )
                     })
                     .collect()
             }),
             recurrent_sizes,
+            checkpoint_sizes,
         };
         eprintln!(
             "lanes: {count} lanes of {} MiB virtual each, {} MiB physical budget, {} KiB chunks",
@@ -988,14 +1068,14 @@ impl<'a> DeviceLayer<'a> {
         else {
             return Ok(());
         };
-        let live = lanes.recurrent_live(lane);
+        let live = lanes.checkpoint_live(lane);
         let checkpoint = lanes
             .checkpoints
             .get_mut(lane)
             .ok_or_else(|| format!("lanes: no checkpoint for lane {lane}"))?;
         if start == 0 {
             checkpoint.forget();
-            for (region, &bytes) in live.iter().zip(&lanes.recurrent_sizes) {
+            for (region, &bytes) in live.iter().zip(&lanes.checkpoint_sizes) {
                 cuda.memset_d8_async(*region, 0, bytes)?;
             }
             return Ok(());
@@ -1020,7 +1100,7 @@ impl<'a> DeviceLayer<'a> {
         else {
             return Ok(());
         };
-        let live = lanes.recurrent_live(lane);
+        let live = lanes.checkpoint_live(lane);
         lanes
             .checkpoints
             .get_mut(lane)
@@ -1049,7 +1129,7 @@ impl<'a> DeviceLayer<'a> {
         else {
             return Ok(());
         };
-        let live = lanes.recurrent_live(dst);
+        let live = lanes.checkpoint_live(dst);
         lanes
             .checkpoint(src)
             .ok_or_else(|| format!("lanes: no checkpoint for lane {src}"))?

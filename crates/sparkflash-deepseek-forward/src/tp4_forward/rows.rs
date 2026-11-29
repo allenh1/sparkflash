@@ -328,6 +328,9 @@ pub(super) struct RowsState {
     pub(super) taps: Option<(Kernel, u64, Vec<usize>)>,
     /// DFlash 2 target-layer capture for a stated stack: `(q4d_capture, features, target_layers, feature_width)`.
     pub(super) dflash_tap: Option<(Kernel, Deviceptr, Vec<usize>, usize)>,
+    /// A DFlare drafter's tap sink on a block-residual stack (doc 09 Inkling D): every row's
+    /// stream as each tap layer starts on it, and its normed output after the last layer.
+    pub(super) dflare_tap: Option<sparkflash_ops::dflare::TapSink>,
     /// The side stream the all-reduce windows' L2 prefetches run on (SPARKFLASH_L2_PREFETCH=0: none).
     side: Option<sparkflash_kernels::cuda_driver::SideStream>,
     /// The most rows a step takes: R_MAX, or a bulk prefill chunk's capacity.
@@ -1318,6 +1321,7 @@ impl RowsState {
             group_ratios: Cell::new([0; GROUP_SLOTS]),
             taps: None,
             dflash_tap: None,
+            dflare_tap: None,
             // A bulk chunk's stages read far more than the L2 holds, so it prefetches nothing.
             side: if sparkflash_model::active_profile()
                 .diagnostics

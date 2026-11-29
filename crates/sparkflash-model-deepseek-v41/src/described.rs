@@ -1232,9 +1232,10 @@ pub fn from_config(text: &str) -> Result<ModelConfig, ConfigError> {
 
 /// The target stack of a described checkpoint without its draft stages: [from_config] over the
 /// architecture with its MTP stage left out, for a caller that states it runs the target alone.
-/// Inkling's drafter is a DFlare block in its own file, not stages the base walks, and the base
-/// attaches no such drafter yet (doc 09 D), so [from_config] refuses the block residual beside
-/// it by name and a target-only caller (the seam gate, a plain host walk) asks here instead.
+/// Inkling's drafter is a DFlare block in its own file, not stages the base walks: the base
+/// attaches it beside the walk (doc 09 Inkling D), so [from_config] refuses the block residual
+/// beside it by name, a checkpoint directory opens through [sparkflash_model::layout::walked],
+/// and a target-only caller (the seam gate, a plain host walk) asks here instead.
 ///
 /// # Errors
 /// As [from_config].
@@ -1294,12 +1295,18 @@ pub fn host_config(text: &str) -> Result<ModelConfig, ConfigError> {
 /// [host_config] over a checkpoint directory: its `config.json` with the documents beside it
 /// applied ([Architecture::from_checkpoint_dir]), so a release that writes its per-layer split
 /// only in its quantization groups (Inkling's `hf_quant_config.json`) opens the classes it
-/// stores. A directory holding `config.json` alone reads as [host_config] does.
+/// stores, and the walked target alone when the layout keeps the drafter in a file of its own
+/// ([sparkflash_model::layout::walked]). A directory holding `config.json` alone reads as
+/// [host_config] does.
 ///
 /// # Errors
 /// As [host_config].
 pub fn host_config_dir(dir: &std::path::Path) -> Result<ModelConfig, ConfigError> {
     let architecture = Architecture::from_checkpoint_dir(dir).map_err(|error| error.to_string())?;
+    // A drafter in a file of its own is attached beside the walk, not walked as stages: the
+    // target the host runs is the one the base's plan runs ([sparkflash_model::layout::walked]).
+    let architecture =
+        sparkflash_model::layout::walked(architecture).map_err(|error| error.to_string())?;
     let facts = architecture.model_facts();
     refuse_unrun_wiring(&facts, "the host forward", &HOST_RUNS)?;
     from_facts(

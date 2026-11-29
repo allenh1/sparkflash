@@ -659,12 +659,29 @@ impl DraftState {
 
     pub(super) fn open_stated(
         device: &DeviceLayer<'_>,
-        arena: &sparkflash_device::arena::ResidentArena,
+        (arena, rows): (&sparkflash_device::arena::ResidentArena, &RowsState),
+        dflare: Option<(&std::path::Path, &sparkflash_ops::dflare::DflareConfig)>,
         max_rows: usize,
     ) -> Result<Self, String> {
         Ok(Self::Stated(Box::new(
-            super::stated_draft::StatedDraftState::open(device, arena, max_rows)?,
+            super::stated_draft::StatedDraftState::open(device, (arena, rows), dflare, max_rows)?,
         )))
+    }
+
+    /// A DFlare drafter's tap sink, which the walks fill.
+    pub(super) fn dflare_tap(&self) -> Option<sparkflash_ops::dflare::TapSink> {
+        match self {
+            Self::DSpark(_) => None,
+            Self::Stated(s) => s.dflare_tap(),
+        }
+    }
+
+    /// A DFlare drafter's lane memory.
+    pub(super) fn dflare_lane(&self) -> Option<super::stated_dflare::DflareLaneNeeds> {
+        match self {
+            Self::DSpark(_) => None,
+            Self::Stated(s) => s.dflare_lane(),
+        }
     }
 
     pub(super) fn pass_seqs(&self) -> usize {

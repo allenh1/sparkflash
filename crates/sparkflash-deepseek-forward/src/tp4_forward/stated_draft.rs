@@ -79,7 +79,7 @@ fn selected_drafts(raw: &[u8], block_size: usize, k: usize) -> Drafts {
 /// Resolves the full `[vocab, dim]` BF16 embedding table on device: either directly from the
 /// arena when the layout replicates `embed.weight` (`split = "whole"`), or from
 /// `device.embed_table` when replicated during open.
-fn resolve_embed_table(
+pub(super) fn resolve_embed_table(
     device: &DeviceLayer<'_>,
     arena: &sparkflash_device::arena::ResidentArena,
 ) -> Result<Deviceptr, String> {
@@ -1849,12 +1849,13 @@ pub(super) fn grouped_draft_stage() -> Option<(usize, crate::plan::StatedBlock)>
     crate::plan::description().stage_block()
 }
 
-/// Active stated-stack drafter: DFlash 2 (D2) when configured, else the stack's draft stage
-/// (doc 09 D1) or GLM's MTP layer (D1).
+/// Active stated-stack drafter: DFlash 2 (D2) when configured, else the checkpoint's DFlare
+/// drafter (doc 09 Inkling D), the stack's draft stage (doc 09 D1) or GLM's MTP layer (D1).
 pub(super) enum StatedDraftKind {
     Mtp(Box<MtpDraft>),
     Stage(Box<StageDraft>),
     DFlash2(Box<DFlash2Draft>),
+    Dflare(Box<super::stated_dflare::DflareDraft>),
 }
 
 /// Stated-stack drafter state held inside `DraftState`.
@@ -1866,9 +1867,13 @@ pub(super) struct StatedDraftState {
 }
 
 impl StatedDraftState {
+    /// The stack's drafter: the profile's DFlash 2 directory, else the DFlare drafter the
+    /// checkpoint at `checkpoint` holds (`dflare`, [super::stated_dflare::checkpoint_drafter],
+    /// opened over `rows`), else the stack's draft stage or its MTP layer.
     pub(super) fn open(
         device: &DeviceLayer<'_>,
-        arena: &sparkflash_device::arena::ResidentArena,
+        (arena, rows): (&sparkflash_device::arena::ResidentArena, &RowsState),
+        dflare: Option<(&Path, &sparkflash_ops::dflare::DflareConfig)>,
         max_rows: usize,
     ) -> Result<Self, String> {
         let drafter_dir = sparkflash_model::active_profile()
@@ -1879,6 +1884,11 @@ impl StatedDraftState {
             let dflash = DFlash2Draft::open(device, arena, Path::new(&dir), max_rows)?;
             let block = dflash.block_size().clamp(1, super::rows::R_MAX - 1);
             (StatedDraftKind::DFlash2(Box::new(dflash)), block)
+        } else if let Some(checkpoint) = dflare {
+            let draft =
+                super::stated_dflare::DflareDraft::open(device, rows, arena, checkpoint, max_rows)?;
+            let block = draft.block_size().clamp(1, super::rows::R_MAX - 1);
+            (StatedDraftKind::Dflare(Box::new(draft)), block)
         } else if let Some(stage) = grouped_draft_stage() {
             let draft = StageDraft::open(device, arena, stage)?;
             // The chain's depth: the profile's, else two (the crate's chain, one stage stepped
@@ -1919,7 +1929,25 @@ impl StatedDraftState {
     pub(super) fn dflash_tap(&self) -> Option<(Kernel, Deviceptr, Vec<usize>, usize)> {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => Some(d.tap_info()),
-            StatedDraftKind::Mtp(_) | StatedDraftKind::Stage(_) => None,
+            StatedDraftKind::Mtp(_) | StatedDraftKind::Stage(_) | StatedDraftKind::Dflare(_) => {
+                None
+            }
+        }
+    }
+
+    /// A DFlare drafter's tap sink, which the walks fill.
+    pub(super) fn dflare_tap(&self) -> Option<sparkflash_ops::dflare::TapSink> {
+        match &self.kind {
+            StatedDraftKind::Dflare(d) => Some(d.sink()),
+            _ => None,
+        }
+    }
+
+    /// A DFlare drafter's lane memory.
+    pub(super) fn dflare_lane(&self) -> Option<super::stated_dflare::DflareLaneNeeds> {
+        match &self.kind {
+            StatedDraftKind::Dflare(d) => Some(d.lane_needs()),
+            _ => None,
         }
     }
 
@@ -1932,6 +1960,7 @@ impl StatedDraftState {
     ) -> Result<(), String> {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => d.seed(device, rows, p0, n),
+            StatedDraftKind::Dflare(d) => d.seed(device, rows, p0, n),
             StatedDraftKind::Mtp(m) => m.seed(device, rows, p0, n),
             StatedDraftKind::Stage(stage) => stage.seed(device, rows, p0, n),
         }
@@ -1948,6 +1977,7 @@ impl StatedDraftState {
     ) -> Result<Vec<Drafts>, String> {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => d.draft_blocks(device, rows, transport, blocks, k),
+            StatedDraftKind::Dflare(d) => d.draft_blocks(device, rows, blocks, k),
             StatedDraftKind::Mtp(m) => m.draft_blocks(device, rows, tail, transport, blocks, k),
             StatedDraftKind::Stage(stage) => {
                 stage.draft_blocks(device, rows, tail, transport, blocks, k)
@@ -1959,6 +1989,7 @@ impl StatedDraftState {
         cuda.free_buffers(&[&self.ids]);
         match self.kind {
             StatedDraftKind::DFlash2(d) => d.release(cuda),
+            StatedDraftKind::Dflare(d) => d.release(cuda),
             StatedDraftKind::Mtp(m) => m.release(cuda),
             StatedDraftKind::Stage(stage) => stage.release(cuda),
         }

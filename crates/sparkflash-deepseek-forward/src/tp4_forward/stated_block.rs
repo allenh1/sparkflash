@@ -672,6 +672,12 @@ impl DeviceLayer<'_> {
             self.cuda
                 .copy_dtod_async(&stream, &block_rows.wide, n * dim * 4)?;
         }
+        // A DFlare drafter's tap of this layer: every row's stream as the layer starts on it.
+        if let Some(sink) = rows.dflare_tap
+            && let Some(slot) = sink.slot(layer)
+        {
+            sink.capture(&cx, (stream, dim), n, slot).map_err(what)?;
+        }
         let [attention, ffn_entry] = entries;
         let per_block = stack.per_block;
         // The summaries a sublayer's entry reads: the attention's at layer l are ceil(l / span)
@@ -777,6 +783,15 @@ impl DeviceLayer<'_> {
                     (stream, block_rows.conv_out),
                     (blocks, sublayer == 0 && layer.is_multiple_of(per_block), n),
                 )
+                .map_err(what)?;
+        }
+        // The drafter's last tap: every row's normed output, the head's entry over all of them
+        // (the head itself reads the rows it answers, through the same entry, afterwards).
+        if let Some(sink) = rows.dflare_tap
+            && layer + 1 == n_layers
+        {
+            self.block_head_from(stream, (stack, state), n)?;
+            sink.capture(&cx, (state.head, dim), n, sparkflash_ops::dflare::FINAL_TAP)
                 .map_err(what)?;
         }
         Ok(())
@@ -1003,8 +1018,14 @@ pub(super) fn carve_block_rows(
         None => None,
     };
     // A verify pass's rows are at most R_MAX, the slab's copies.
-    let sizes = relative_history_sizes()?;
-    let snapshots = if verify && !sizes.is_empty() {
+    let sizes = if verify {
+        relative_history_sizes()?
+    } else {
+        Vec::new()
+    };
+    let snapshots = if sizes.is_empty() {
+        None
+    } else {
         let rows = super::rows::R_MAX;
         let bytes = sparkflash_kernels::checkpoint::VerifySnapshots::slab_bytes(&sizes, rows);
         Some(sparkflash_kernels::checkpoint::VerifySnapshots::new(
@@ -1012,8 +1033,6 @@ pub(super) fn carve_block_rows(
             sizes,
             rows,
         ))
-    } else {
-        None
     };
     Ok(BlockRows {
         residual,
@@ -1036,6 +1055,16 @@ impl DeviceLayer<'_> {
         (stack, state): (&BlockStack, &StatedRows),
         n: usize,
     ) -> Result<(), String> {
+        self.block_head_from(Deviceptr(rows.b.stream), (stack, state), n)
+    }
+
+    /// [Self::block_head] over the first `n` rows of `stream`.
+    fn block_head_from(
+        &self,
+        stream: Deviceptr,
+        (stack, state): (&BlockStack, &StatedRows),
+        n: usize,
+    ) -> Result<(), String> {
         let what = |error: sparkflash_model::backend::BackendError| format!("rows head: {error}");
         let block_rows = state
             .block
@@ -1049,7 +1078,7 @@ impl DeviceLayer<'_> {
             .enter(
                 &cx,
                 block_rows.residual,
-                (Deviceptr(rows.b.stream), head.queries, block_rows.entry),
+                (stream, head.queries, block_rows.entry),
                 (values.n_layers.div_ceil(stack.per_block), 1, n),
             )
             .map_err(what)?;

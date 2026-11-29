@@ -28,10 +28,8 @@ use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};
 const DEEPSEEK: &str =
     include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
 const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-const QWEN_NVFP4: &str =
-    include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
-const QWEN_FP8: &str =
-    include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json");
+const QWEN_NVFP4: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+const QWEN_FP8: &str = include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json");
 const QWEN36_FP8: &str =
     include_str!("../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
 
@@ -2125,6 +2123,45 @@ fn the_inkling_target_opens_on_the_base_value_table() {
         missing_kinds,
         unplanned
     );
+}
+
+/// Doc 09 Inkling D: the base walk's plan of a checkpoint whose layout keeps the drafter in a file
+/// of its own (Inkling's DFlare block in `mtp.safetensors`) is the target stack's alone, so the
+/// value table opens beside the block residual; a checkpoint whose drafter is draft stages (the
+/// released DeepSeek's MTP) still plans them.
+#[test]
+fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
+    use sparkflash_model_deepseek_v41::described;
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let inkling = directory.path().join("inkling.json");
+    std::fs::write(
+        &inkling,
+        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+    )
+    .expect("write the Inkling config");
+    let architecture =
+        Architecture::from_json(&std::fs::read_to_string(&inkling).unwrap()).expect("Inkling");
+    assert!(architecture.mtp.is_some(), "the release states its drafter");
+    assert!(sparkflash_model::layout::drafter_in_own_file(&architecture).expect("the layout"));
+    let plan = EnginePlan::walk_from_path(&inkling, Target::Sm121, 4, 0).expect("the walk plans");
+    assert!(plan.architecture().mtp.is_none());
+    let config = described::from_facts(
+        plan.model_facts(),
+        plan.architecture(),
+        plan.stored_format(Part::DenseMlp, None),
+    )
+    .expect("the target opens beside the block residual");
+    assert_eq!(config.n_mtp_layers, 0);
+    let deepseek = directory.path().join("deepseek.json");
+    std::fs::write(
+        &deepseek,
+        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
+    )
+    .expect("write the DeepSeek config");
+    let walk = EnginePlan::walk_from_path(&deepseek, Target::Sm121, 4, 0).expect("DeepSeek");
+    let whole = EnginePlan::from_path(&deepseek, Target::Sm121, 4, 0).expect("DeepSeek");
+    assert!(walk.architecture().mtp.is_some());
+    assert_eq!(walk.architecture(), whole.architecture());
 }
 
 #[test]

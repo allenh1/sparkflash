@@ -487,9 +487,17 @@ def variant_config(name: str, out: Path) -> Path:
         text["d_rel"] = 16
         # The second shape's expert intermediate: 128 a rank at world 4.
         text["intermediate_size"] = shape["moe_intermediate_size"]
-        # The drafter is a DFlare block in its own file that the base does not attach yet (doc 09
-        # D); the target stack is held alone.
-        document.pop("mtp_config", None)
+        # The drafter is a DFlare block in its own file (`mtp.safetensors`) that the base attaches
+        # beside the walk (doc 09 Inkling D): it reads the target's taps at the target's width,
+        # and it splits its heads and intermediate the way the target's attention and experts
+        # split, so every rank holds a share at world 4. Its depth, windows, block and taps stay
+        # the fixture's.
+        drafter = document["mtp_config"]
+        drafter["hidden_size"] = text["hidden_size"]
+        drafter["num_attention_heads"] = text["num_attention_heads"]
+        drafter["num_key_value_heads"] = text["num_key_value_heads"]
+        drafter["head_dim"] = text["head_dim"]
+        drafter["intermediate_size"] = text["intermediate_size"]
         directory = out / f"config-{name}"
         directory.mkdir(parents=True, exist_ok=True)
         shutil.copy2(INKLING_QUANT, directory / "hf_quant_config.json")
