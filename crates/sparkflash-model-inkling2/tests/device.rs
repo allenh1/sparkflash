@@ -167,6 +167,7 @@ fn the_device_arm_refuses_a_context_past_the_window() {
         refused.is_err(),
         "a context past the checkpoint's window opens"
     );
+    let layers = config.num_hidden_layers;
     let opened = InklingDeviceBackend::open(
         sparkflash_model_inkling2::descriptor(),
         config,
@@ -174,12 +175,12 @@ fn the_device_arm_refuses_a_context_past_the_window() {
         16,
     )
     .expect("the fixture opens");
-    // The schedule the arm executes is the plan's, not a second walk's.
+    // The schedule the arm executes is the plan's, not a second walk's: one entry a layer.
     assert_eq!(
         opened.plan().pass(),
         sparkflash_model_inkling2::device_plan::Pass::Decode
     );
-    assert_eq!(opened.plan().layers().len(), 2);
+    assert_eq!(opened.plan().layers().len(), layers);
 }
 
 /// Lanes stepped together answer what each would decode alone, to the bit.

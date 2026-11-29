@@ -379,8 +379,9 @@ impl Inkling2Config {
         Ok(())
     }
 
-    /// A synthetic release at the release's 48 layers and the MMA tiles' smallest widths (hidden and
-    /// intermediate 64: a row of NVFP4 block scales is a four-byte word, an MXFP8 row whole stages).
+    /// A synthetic release at the release's 48 layers and the grouped MMA's smallest widths: hidden
+    /// 128 (the down pass writes whole 128-column tiles, `sparkflash_ops::moe::grouped::fits`) and
+    /// intermediate 64 (a row of NVFP4 block scales is a four-byte word, an MXFP8 row whole stages).
     ///
     /// # Panics
     /// Only if the carried JSON stops parsing, which is a crate bug.
@@ -389,7 +390,7 @@ impl Inkling2Config {
         const TINY: &str = r#"{
           "model_type":"inkling2",
           "text_config":{
-            "hidden_size":64,"num_hidden_layers":48,"vocab_size":256,"max_position_embeddings":64,
+            "hidden_size":128,"num_hidden_layers":48,"vocab_size":256,"max_position_embeddings":64,
             "num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,
             "d_rel":4,"rel_extent":8,"qk_l2_clip_threshold":22.627416997969522,
             "rel_l2_clip_threshold":8.0,"log_scaling_n_floor":16,"log_scaling_alpha":0.1,
@@ -418,7 +419,7 @@ impl Inkling2Config {
         const TINY: &str = r#"{
           "model_type":"inkling2",
           "text_config":{
-            "hidden_size":64,"num_hidden_layers":48,"vocab_size":256,"max_position_embeddings":64,
+            "hidden_size":128,"num_hidden_layers":48,"vocab_size":256,"max_position_embeddings":64,
             "num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,
             "d_rel":4,"rel_extent":8,"qk_l2_clip_threshold":22.627416997969522,
             "rel_l2_clip_threshold":8.0,"log_scaling_n_floor":16,"log_scaling_alpha":0.1,
