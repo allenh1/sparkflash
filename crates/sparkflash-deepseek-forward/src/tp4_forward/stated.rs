@@ -1988,7 +1988,9 @@ impl StatedRows {
                     keys: f32s(whole * head_dim)?,
                     gates: f32s(whole * head_dim)?,
                     head_weights: f32s(whole * heads)?,
-                    queries: f32s(chunk * heads * head_dim)?,
+                    // A prompt chunk projects every row's queries at once; the scores stay a
+                    // CHUNK's.
+                    queries: f32s(whole * heads * head_dim)?,
                     scores: f32s(chunk * body.score_stride(device.max_positions))?,
                     // The selection outlives the chunk: the next block without an indexer reads
                     // every row's.
@@ -3067,11 +3069,24 @@ impl DeviceLayer<'_> {
                     )
                     .map_err(what)?;
                 if attend {
-                    let heads = picker.geometry_of().heads;
+                    let PooledGeometry {
+                        heads, head_dim, ..
+                    } = picker.geometry_of();
+                    // Every row's queries in one projection (the bulk tile past the row GEMV's
+                    // group, at the row GEMV's bits); the scores and picks a CHUNK at a time.
+                    picker
+                        .project_queries(
+                            &RowsCx::new(self.cuda, n, share).with_segments(index),
+                            &pooled_weights,
+                            &selection,
+                            scratch.q_latent,
+                        )
+                        .map_err(what)?;
                     for first in (0..n).step_by(CHUNK) {
                         let count = CHUNK.min(n - first);
                         let index = chunk_segments(index, first, count);
                         let pooled_rows = PooledRows {
+                            queries: selection.queries.offset(first * heads * head_dim * 4),
                             head_weights: selection.head_weights.offset(first * heads * 4),
                             selected: selection.selected.offset(first * MAX_SELECTED_TOKENS * 4),
                             count: selection.count.offset(first * 4),
@@ -3082,7 +3097,7 @@ impl DeviceLayer<'_> {
                                 &RowsCx::new(self.cuda, count, share).with_segments(&index),
                                 &pooled_weights,
                                 &pooled_rows,
-                                scratch.q_latent.offset(first * q_lora * 4),
+                                None,
                                 // A prompt chunk's run past the row GEMV's batch scores on the
                                 // run body, which keeps a tile of pooled keys while it walks
                                 // the rows and computes the token kernel's floats bit for bit
@@ -3177,7 +3192,7 @@ impl DeviceLayer<'_> {
                             &cx,
                             &pooled_weights,
                             &pooled_rows,
-                            scratch.q_latent,
+                            Some(scratch.q_latent),
                             (picker.score_stride(self.max_positions), usize::MAX, true),
                         )
                         .map_err(what)?;

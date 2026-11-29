@@ -3543,8 +3543,26 @@ impl PooledIndexer {
         Ok(())
     }
 
+    /// The heads' queries projected from `query` (the normed query latent, f32
+    /// `[rows][q_lora]`) into `rows.queries`. A prompt chunk projects every row's at once and
+    /// then picks a few rows at a time with `query: None`; the projection is row by row, so the
+    /// bits are the same as projecting each pick's rows.
+    ///
+    /// # Errors
+    /// A projection the arm does not run, or the driver's refusal.
+    pub fn project_queries<C: DeviceCx>(
+        &self,
+        cx: &C,
+        weights: &PooledWeights<'_, C::Linear>,
+        rows: &PooledRows,
+        query: Deviceptr,
+    ) -> Result<(), BackendError> {
+        cx.project(weights.queries, query, rows.queries, cx.rows())
+    }
+
     /// The picking half: the heads' queries projected from `query` (the normed query latent,
-    /// f32 `[rows][q_lora]`), each row's scores over every whole pool it sees, and the picks it
+    /// f32 `[rows][q_lora]`; `None` when [Self::project_queries] already wrote them to
+    /// `rows.queries`), each row's scores over every whole pool it sees, and the picks it
     /// attends over into `rows.selected` and `rows.count`. A run longer than `token_rows` (the
     /// host's token-path rows) takes the run body, which computes the token kernel's floats. The
     /// scores are `rows.scores`, `score_stride` floats a row ([Self::score_stride]).
@@ -3557,10 +3575,9 @@ impl PooledIndexer {
         cx: &C,
         weights: &PooledWeights<'_, C::Linear>,
         rows: &PooledRows,
-        query: Deviceptr,
+        query: Option<Deviceptr>,
         (score_stride, token_rows, stated): (usize, usize, bool),
     ) -> Result<(), BackendError> {
-        let count = cx.rows();
         let PooledGeometry {
             heads,
             head_dim,
@@ -3571,7 +3588,9 @@ impl PooledIndexer {
         let floats = |values: usize| values * 4;
         let float = |value: f32| u64::from(value.to_bits());
         let inverse_sqrt = |value: usize| (1.0 / (value as f64).sqrt()) as f32;
-        cx.project(weights.queries, query, rows.queries, count)?;
+        if let Some(query) = query {
+            self.project_queries(cx, weights, rows, query)?;
+        }
         let [_, run_scores, _] = self.helpers;
         for segment in cx.segments() {
             let &[_, _, pooled] = segment.regions else {
