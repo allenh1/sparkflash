@@ -4075,7 +4075,10 @@ fn mma_pointers(
             w2_scales.offset(local * w2_scale_bytes).0,
         ]);
     }
-    // The tile copies 16 bytes of a row at a time and four bytes of its scales.
+    // The tile copies 16 bytes of a row at a time and four bytes of its scales. The MXFP8 form
+    // copies the aligned word holding a stage's two scale codes and takes the half the row's
+    // address names (`mx_half` in bulk_prefill_sm121.cu), so its scale rows need two bytes.
+    let scale_align = if body == ExpertBody::MxFp8 { 2 } else { 4 };
     const ENTRIES: [&str; MMA_TABLE_ENTRIES] = [
         "gate codes",
         "gate scales",
@@ -4086,7 +4089,7 @@ fn mma_pointers(
     ];
     for (local, row) in pointers.chunks(MMA_TABLE_ENTRIES).enumerate() {
         for (entry, (&pointer, what)) in row.iter().zip(ENTRIES).enumerate() {
-            let align = if entry % 2 == 0 { 16 } else { 4 };
+            let align = if entry % 2 == 0 { 16 } else { scale_align };
             if pointer % align != 0 {
                 return Err(format!(
                     "layer {}: local expert {local}'s {what} start at {pointer:#x}, not on the \
