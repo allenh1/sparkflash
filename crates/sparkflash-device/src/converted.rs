@@ -404,12 +404,38 @@ pub struct DescribedShares {
     pub tiles: BTreeMap<String, crate::resident::SplitTile>,
 }
 
+/// The stored format a checkpoint tensor binds as, from its safetensors dtype word: `routed` is
+/// the format the plan states for a routed expert tensor (`None` for every other tensor) and
+/// `dense` the plan's dense format. A dtype the plan states no format for answers `None`, and the
+/// tensor binds as stored bytes.
+///
+/// Packed E2M1 codes arrive under three words: `F4_E2M1` and `I8` (the released checkpoints), and
+/// `U8`, which ModelOpt writes for the same bytes ([sparkflash_weights::nvfp4::NVFP4_STORED_DTYPE]).
+/// A `U8` tensor is those codes only when it is routed and its format's values are E2M1; any
+/// other `U8` tensor states no format, as before.
+#[must_use]
+pub fn stored_format(
+    dtype: &str,
+    routed: Option<sparkflash_model::format::StoredFormat>,
+    dense: sparkflash_model::format::StoredFormat,
+) -> Option<sparkflash_model::format::StoredFormat> {
+    use sparkflash_model::format::{FormatValues, StoredFormat};
+    match dtype {
+        "F8_E4M3" => Some(routed.unwrap_or(dense)),
+        "F4_E2M1" | "I8" => Some(routed.unwrap_or(StoredFormat::MXFP4_ROW_32)),
+        word if word == sparkflash_weights::nvfp4::NVFP4_STORED_DTYPE.name() => {
+            routed.filter(|format| format.values() == FormatValues::Fp4E2M1)
+        }
+        "BF16" => Some(StoredFormat::BF16),
+        "F32" => Some(StoredFormat::F32),
+        _ => None,
+    }
+}
+
 /// Loads all safetensors headers once from `checkpoint_dir` and returns `(SafeTensorsSource, Vec<HeaderEntry>)`.
 pub fn load_checkpoint_headers_once(
     checkpoint_dir: &Path,
 ) -> Result<(SafeTensorsSource, Vec<HeaderEntry>), String> {
-    use sparkflash_model::format::StoredFormat;
-
     let index_path = checkpoint_dir.join("model.safetensors.index.json");
     // The source answers to the layout's slots, so its own index is the one to walk.
     let source = sparkflash_model::layout::open_checkpoint(checkpoint_dir, &index_path)
@@ -444,17 +470,7 @@ pub fn load_checkpoint_headers_once(
                 .and_then(|weight| weight.block)
                 .and_then(|block| expert_ranges.iter().find(|range| range.covers(block)))
                 .map_or(expert, |range| range.format);
-            match tensor.dtype.as_str() {
-                "F8_E4M3" => Some(if is_routed { expert } else { dense }),
-                "F4_E2M1" | "I8" => Some(if is_routed {
-                    expert
-                } else {
-                    StoredFormat::MXFP4_ROW_32
-                }),
-                "BF16" => Some(StoredFormat::BF16),
-                "F32" => Some(StoredFormat::F32),
-                _ => None,
-            }
+            stored_format(&tensor.dtype, is_routed.then_some(expert), dense)
         });
         entries.push(
             HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
@@ -979,6 +995,33 @@ pub fn load_converted_rank_arena(
 
 #[cfg(test)]
 mod tests {
+    /// ModelOpt's `U8` codes bind in their routed E2M1 format, as `F4_E2M1` and `I8` do; a `U8`
+    /// tensor that is not routed E2M1 codes states no format, and the released words keep theirs.
+    #[test]
+    fn modelopt_u8_codes_bind_in_their_routed_format() {
+        use sparkflash_model::format::StoredFormat;
+        let nvfp4 = Some(StoredFormat::NVFP4_FOLDED_16);
+        let dense = StoredFormat::FP8_E4M3_TILE_128;
+        for word in ["U8", "F4_E2M1", "I8"] {
+            assert_eq!(super::stored_format(word, nvfp4, dense), nvfp4, "{word}");
+        }
+        assert_eq!(super::stored_format("U8", None, dense), None);
+        assert_eq!(
+            super::stored_format("U8", Some(StoredFormat::FP8_E4M3_TILE_128), dense),
+            None
+        );
+        assert_eq!(
+            super::stored_format("I8", None, dense),
+            Some(StoredFormat::MXFP4_ROW_32)
+        );
+        assert_eq!(super::stored_format("F8_E4M3", None, dense), Some(dense));
+        assert_eq!(super::stored_format("F8_E4M3", nvfp4, dense), nvfp4);
+        assert_eq!(
+            super::stored_format("BF16", nvfp4, dense),
+            Some(StoredFormat::BF16)
+        );
+    }
+
     use super::*;
     use sparkflash_kernels::cuda_driver::Deviceptr;
 
