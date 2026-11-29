@@ -360,7 +360,7 @@ fn main() -> Result<(), String> {
         conv: conv_w,
         decay: (decay_a, decay_dt),
         norm: norm_w,
-        hold: None,
+        held: false,
     };
     let inp = alloc(64 * 4096 * 4)?;
     println!(

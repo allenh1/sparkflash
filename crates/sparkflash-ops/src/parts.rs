@@ -1133,6 +1133,20 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "bulk_kda_prep",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
+            // The held forms a layer whose producer holds its values in BF16 runs
+            // (KdaChunk::with_held): the conv, beta and the gated norm round on their stores.
+            pre(
+                "bulk_kda_prep_held",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
+            pre(
+                "bulk_gdn_conv_held",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
+            pre(
+                "bulk_gdn_gate_held",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
             pre(
                 "bulk_kda_scan",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],

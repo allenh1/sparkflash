@@ -2839,7 +2839,7 @@ impl DeviceLayer<'_> {
                     conv: *joined,
                     decay: kda.decay,
                     norm: kda.norm,
-                    hold: Some(stated.tiled.rounding()),
+                    held: true,
                 }
                 .run(
                     &RowsCx::new(self.cuda, n, share).with_segments(&segments),

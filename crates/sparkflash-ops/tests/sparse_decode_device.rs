@@ -544,6 +544,122 @@ fn the_tensor_core_prefill_scan_matches_the_host_delta_rule_at_one_rank() {
     );
 }
 
+/// Each value rounded to BF16, round to nearest even, as the scan image's `bulk_held` and the
+/// tiled projection's rounding pass hold it.
+fn held(values: &[f32]) -> Vec<f32> {
+    values
+        .iter()
+        .map(|value| bf16::from_f32(*value).to_f32())
+        .collect()
+}
+
+/// A held KDA layer's chunk forms (`bulk_gdn_conv_held`, `bulk_kda_prep_held`,
+/// `bulk_gdn_gate_held`) store the plain forms' values rounded to BF16, bit for bit: what the
+/// separate rounding passes after the conv, the prep and the scan, and after the gated norm, left.
+#[test]
+fn the_held_kda_forms_store_the_plain_forms_values_rounded() {
+    let Some(cuda) = open(true) else {
+        return;
+    };
+    if Image::BulkScan.bytes().is_empty() {
+        eprintln!("skipped: this build embeds no scan cubin");
+        return;
+    }
+    let fixture = Fixture::new();
+    let device = upload_fixture(&cuda, &fixture);
+    let scan_image = Image::BulkScan.bytes();
+    let load = |name: &'static str| cuda.load_named(scan_image, name).expect(name);
+    // The conv over the rank's q, k and v channels at GLM's four taps.
+    let (width, taps) = (3 * WIDTH, 4);
+    let mut rng = Lcg(0x6b64_615f_636f_6e76);
+    let raw = upload::<f32>(&cuda, &rng.values(TOKENS * width));
+    let history_values = rng.values((taps - 1) * width);
+    let weight = upload::<u8>(
+        &cuda,
+        &rng.values(width * taps)
+            .iter()
+            .flat_map(|value| bf16::from_f32(*value).to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let conv = |name: &'static str| {
+        let (_module, kernel) = load(name);
+        let history = upload::<f32>(&cuda, &history_values);
+        let out = upload::<f32>(&cuda, &vec![0.0; TOKENS * width]);
+        cuda.launch(
+            kernel,
+            (width.div_ceil(256) as u32, TOKENS as u32, 1),
+            (256, 1, 1),
+            &[raw.0, history.0, weight.0, out.0, width as u64, taps as u64],
+        )
+        .expect(name);
+        download::<f32>(&cuda, &out, TOKENS * width)
+    };
+    let plain = conv("bulk_gdn_conv");
+    assert!(plain.iter().any(|value| held(&[*value])[0] != *value));
+    assert_same_bits("the held conv", &held(&plain), &conv("bulk_gdn_conv_held"));
+    // The prep: the staged q and k are the plain form's, beta is held (the factor is 1).
+    let prep = |name: &'static str| {
+        let (_module, kernel) = load(name);
+        let qk = upload::<f32>(&cuda, &vec![0.0; TOKENS * HEADS * QK_ROW]);
+        let decay_beta = upload::<f32>(&cuda, &vec![0.0; TOKENS * HEADS * 2]);
+        cuda.launch(
+            kernel,
+            (HEADS as u32, TOKENS as u32, 1),
+            (DIM as u32, 1, 1),
+            &[
+                device.mixed.0,
+                device.write.0,
+                qk.0,
+                decay_beta.0,
+                WIDTH as u64,
+                HEADS as u64,
+                HEADS as u64,
+                DIM as u64,
+                1,
+            ],
+        )
+        .expect(name);
+        (
+            download::<f32>(&cuda, &qk, TOKENS * HEADS * QK_ROW),
+            download::<f32>(&cuda, &decay_beta, TOKENS * HEADS * 2),
+        )
+    };
+    let (qk, decay_beta) = prep("bulk_kda_prep");
+    let (held_qk, held_decay_beta) = prep("bulk_kda_prep_held");
+    assert_same_bits("the held prep's q and k", &qk, &held_qk);
+    assert_same_bits("the held prep's beta", &held(&decay_beta), &held_decay_beta);
+    // The gated norm: held, it reads the scan's raw output as BF16 and stores its own as BF16.
+    let scan_out = rng.values(TOKENS * WIDTH);
+    let gate = |name: &'static str, input: &[f32]| {
+        let (_module, kernel) = load(name);
+        let raw = upload::<f32>(&cuda, input);
+        let out = upload::<f32>(&cuda, &vec![0.0; TOKENS * WIDTH]);
+        cuda.launch(
+            kernel,
+            (HEADS as u32, TOKENS as u32, 1),
+            (DIM as u32, 1, 1),
+            &[
+                raw.0,
+                device.gate.0,
+                device.norm.0,
+                out.0,
+                HEADS as u64,
+                DIM as u64,
+                u64::from(EPS.to_bits()),
+                1,
+            ],
+        )
+        .expect(name);
+        download::<f32>(&cuda, &out, TOKENS * WIDTH)
+    };
+    let expected = held(&gate("bulk_gdn_gate", &held(&scan_out)));
+    assert_same_bits(
+        "the held gated norm",
+        &expected,
+        &gate("bulk_gdn_gate_held", &scan_out),
+    );
+}
+
 /// GLM-5.3-Flash's FP8 block side: one weight scale a 128 x 128 block, one activation scale a 128
 /// columns.
 const FP8_BLOCK: usize = 128;

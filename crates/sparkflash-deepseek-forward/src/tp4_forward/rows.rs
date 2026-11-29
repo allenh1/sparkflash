@@ -863,7 +863,16 @@ impl RecurrentRows {
                     Precision::Bf16,
                 )
                 .map_err(what)?;
+                // Beside each step its held form, which a layer whose producer holds its values
+                // in BF16 runs (GLM's stated walk).
+                let held_conv =
+                    ChunkConv::held(scan(ChunkConv::HELD)?, scan("bulk_gdn_conv_state")?)
+                        .map_err(what)?;
+                let held_gate = GatedNorm::held(scan(GatedNorm::HELD)?).map_err(what)?;
                 let chunk = KdaChunk::new(conv_kernels()?, decay, scan(KdaChunk::PREP)?, gate()?)
+                    .and_then(|chunk| {
+                        chunk.with_held(held_conv, scan(KdaChunk::PREP_HELD)?, held_gate)
+                    })
                     .map_err(what)?;
                 // f_a and g_a are whole: one head's width a row.
                 let low = kda.head_dim;
@@ -2776,7 +2785,7 @@ impl DeviceLayer<'_> {
             conv: *joined,
             decay: (vector(names.a_log)?, vector(names.dt_bias)?),
             norm: vector(names.norm)?,
-            hold: None,
+            held: false,
         };
         self.run_layer_attn_seam(rows, layer, p0, n)?;
         let b = rows.b;
