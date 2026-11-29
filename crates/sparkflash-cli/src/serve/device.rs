@@ -1450,14 +1450,23 @@ fn chain_args(
     Ok(args)
 }
 
-/// The environment an epoch reads: its DSpark branch from SPARKFLASH_DSPARK, and the router
+/// The environment an epoch reads: drafting on unless the caller said otherwise, and the router
 /// bounds max_tokens by the context SPARK_MAX_SEQ_LEN names.
+///
+/// Drafting is the epoch's default, so SPARKFLASH_DSPARK is set only when the caller named
+/// neither switch for `speculation.enabled` (SPARKFLASH_DSPARK or SPARKFLASH_DRAFT). Setting it
+/// unconditionally overwrote a caller's `SPARKFLASH_DSPARK=0`, so a "plain" leg drafted with
+/// the stack's own drafter and reported its drafted rate as plain (laptop runs l3 and l7).
 ///
 /// # Safety
 /// No other thread may read or write the environment while this runs.
 unsafe fn epoch_env(device: &DeviceServeOptions) {
     unsafe {
-        std::env::set_var("SPARKFLASH_DSPARK", "1");
+        if std::env::var_os("SPARKFLASH_DSPARK").is_none()
+            && std::env::var_os("SPARKFLASH_DRAFT").is_none()
+        {
+            std::env::set_var("SPARKFLASH_DSPARK", "1");
+        }
         std::env::set_var(MAX_SEQ_LEN_ENV, device.max_model_len.to_string());
     }
 }
