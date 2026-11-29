@@ -393,7 +393,10 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
     let classified =
         |group: Group, rule: ShardRule| Ok(Some(Classification::resident(group, rule)));
 
-    if name.starts_with("vision.") || name.starts_with("aligner.") {
+    if sparkflash_model::layout::TOWER_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
         return Ok(None);
     }
     match name {

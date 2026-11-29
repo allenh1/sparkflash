@@ -1009,6 +1009,32 @@ world 4 only.
   Held by `base_converts_an_inkling_checkpoint_through_the_base_converter` at worlds 1, 2 and 4
   (its experts 128 wide, so each rank holds an MXFP8 scale column), and on the device by the
   `inkling` second shape (window m5is3, which replaced m5is2 to carry these commits).
+* **Status (2026-11-29, W's tower and the release through the converter).** The release's own
+  convert at world 4 (window m5dg2) refused on every rank at the tower's first tensor
+  (`model.visual.backbone.embeddings.class_embedding: not a tensor name the resident plan
+  knows`): the plan skips a tower by the name it plans a tensor under, the slot or else the name,
+  and Inkling's 26 tower tensors stated no slot. Decided overnight:
+  * They state `vision.<rest>` slots, GLM's spelling of its tower (`model.visual.` becomes
+    `vision.`). The crate reads its tower by checkpoint name and never reads a slot, so it does
+    not move; the base's tower (I) reads the slots.
+  * The prefixes the plan skips are one list, `layout::TOWER_PREFIXES` (`vision.`, `aligner.`),
+    which `classify` reads; `every_shipped_tower_tensor_is_planned_under_a_tower_name` holds every
+    shipped layout's `role = "vision"` tensors to it, so a tower spelled another way fails a test,
+    not a convert.
+  * The crate's tinies group six layers a residual block, the release's grouping. With 48 layers
+    at one a block (since `02fc5ced`) the device walk's stack grew past the chained form's eight
+    summaries and the unchained residual refused at 18 rows, past its kernels' 17, so three of
+    the four device tests failed; no device test had passed since `02fc5ced`.
+  * A description indexes at its world on its own thread (a thread-local `plan::world` reads
+    first). `26cc546a` swapped the process's world while indexing, and a test on another thread
+    read the other plan's world meanwhile: on the lead, where the checkpoint-backed tests run, six
+    forward-lib tests failed (the embedding owner at world 1, the combine geometry at a quarter of
+    its row).
+  * The Qwen3.8 pins follow `02da9c55`'s stated `draft_fold` (each hashes to its earlier pin with
+    the fact removed).
+  Window m5dg3 converts the release, serves it on the base plain and drafted (greedy equal, the
+  93K and repeat rows with acceptance, lanes) and serves the crate on the same tip plain and
+  DSpark-drafted for same-boot reference rows.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling 79 to 0); identity and version 3 registered before the deletion.
