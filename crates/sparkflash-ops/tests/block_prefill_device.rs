@@ -1050,19 +1050,27 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
         return;
     }
     use sparkflash_ops::gemv::{TILED_GEMV_ROUND, tiled_gemv_splits};
-    // The router's shape, a partial output tile over four rounds, and one round (no split sum).
-    // Each is a shape the tiled GEMV splits one round a block, the only one the kernel takes;
-    // 600 rows run the tiled GEMV as a 512-row group and a partial one, as gemv_chunked does.
+    // The router's shape, a partial output tile over four rounds, and one round (no split sum),
+    // each at the tiled GEMV's own split count (one round a split); then shapes it splits fewer
+    // ways (eight of 16 rounds, three of 24) and the router's over one split, three, and five
+    // (the last of which holds no round). 600 rows run the tiled GEMV as a 512-row group and a
+    // partial one, as gemv_chunked does.
     let rows = 600usize;
     let mut rng = Lcg(0x676c_6578);
-    for (outs, columns) in [(288usize, 4096usize), (40, 1024), (32, 256)] {
+    for (outs, columns, splits) in [
+        (288usize, 4096usize, None),
+        (40, 1024, None),
+        (32, 256, None),
+        (512, 4096, None),
+        (2048, 6144, None),
+        (288, 4096, Some(1usize)),
+        (288, 4096, Some(3)),
+        (288, 4096, Some(5)),
+    ] {
         let tiles = outs.div_ceil(32);
         let rounds = columns / TILED_GEMV_ROUND;
-        assert_eq!(
-            tiled_gemv_splits(tiles, columns),
-            rounds,
-            "{outs} x {columns}"
-        );
+        let splits = splits.unwrap_or_else(|| tiled_gemv_splits(tiles, columns));
+        let share = rounds.div_ceil(splits);
         let mut x = rng.values(rows * columns);
         for (i, value) in x.iter_mut().enumerate().step_by(101) {
             *value = if i % 2 == 0 { 0.0 } else { -0.0 };
@@ -1097,7 +1105,7 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
             launch(
                 &cuda,
                 "token_gemv_tiled_bf16_parts",
-                (tiles as u32, rounds as u32, count.div_ceil(8) as u32),
+                (tiles as u32, splits as u32, count.div_ceil(8) as u32),
                 256,
                 &[
                     w.0,
@@ -1126,6 +1134,7 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
                 outs as u64,
                 columns as u64,
                 rows as u64,
+                splits as u64,
             ],
         );
         let expected = download::<f32>(&cuda, &tiled, (rows + 1) * outs);
@@ -1134,7 +1143,8 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
             assert_eq!(
                 got.to_bits(),
                 expected.to_bits(),
-                "{outs} x {columns}: row {} output {} is {got} against {expected}",
+                "{outs} x {columns} over {splits} splits: row {} output {} is {got} against \
+                 {expected}",
                 at / outs,
                 at % outs
             );
@@ -1145,16 +1155,19 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
                 .all(|v| v.to_bits() == sentinel.to_bits()),
             "{outs} x {columns}: a write past the last row"
         );
-        // And the tiled GEMV's own chain on a sample: lane l's fmaf over its eight columns of a
-        // round from 0.0, the xor butterfly, and the rounds' partials added in order from 0.0.
+        // And the tiled GEMV's own chain on a sample: lane l's fmaf over its eight columns of
+        // each of a split's rounds from 0.0, the xor butterfly, and the splits' partials added in
+        // order from 0.0.
         for at in (0..rows * outs).step_by(173) {
             let (r, j) = (at / outs, at % outs);
             let mut sum = 0.0f32;
-            for round in 0..rounds {
+            for split in 0..splits {
                 let mut lanes = [0.0f32; 32];
-                for (l, lane) in lanes.iter_mut().enumerate() {
-                    for c in round * 256 + l * 8..round * 256 + l * 8 + 8 {
-                        *lane = widened(j * columns + c).mul_add(x[r * columns + c], *lane);
+                for round in split * share..rounds.min((split + 1) * share) {
+                    for (l, lane) in lanes.iter_mut().enumerate() {
+                        for c in round * 256 + l * 8..round * 256 + l * 8 + 8 {
+                            *lane = widened(j * columns + c).mul_add(x[r * columns + c], *lane);
+                        }
                     }
                 }
                 for offset in [16, 8, 4, 2, 1] {
@@ -1163,12 +1176,13 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
                         *lane = before[l] + before[l ^ offset];
                     }
                 }
-                sum = if rounds > 1 { sum + lanes[0] } else { lanes[0] };
+                sum = if splits > 1 { sum + lanes[0] } else { lanes[0] };
             }
             assert_eq!(
                 got[at].to_bits(),
                 sum.to_bits(),
-                "{outs} x {columns}: row {r} output {j} is not the tiled chain"
+                "{outs} x {columns} over {splits} splits: row {r} output {j} is not the tiled \
+                 chain"
             );
         }
     }

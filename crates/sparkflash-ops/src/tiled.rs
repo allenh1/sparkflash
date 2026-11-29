@@ -572,9 +572,9 @@ impl TiledProjection {
         )
     }
 
-    /// The row GEMV's bits over more rows than its batch: each part on its own, a BF16 part
-    /// the tiled GEMV splits one 256-column round a block on `block_prefill_exact_bf16`, which
-    /// computes the same floats.
+    /// The row GEMV's bits over more rows than its batch: each part on its own, a BF16 part on
+    /// `block_prefill_exact_bf16` at the tiled GEMV's split count, which computes the same
+    /// floats.
     fn exact<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -590,11 +590,10 @@ impl TiledProjection {
         for (first, end) in matrix.spans() {
             let part = matrix.part(first, end);
             let out = output.offset(rows * first * 4);
-            let rounds = columns / TILED_GEMV_ROUND;
+            let splits = tiled_gemv_splits(part.rows.div_ceil(TILE_ROWS), columns);
             if part.scales.is_none()
                 && columns.is_multiple_of(TILED_GEMV_ROUND)
                 && part.weight.0.is_multiple_of(16)
-                && tiled_gemv_splits(part.rows.div_ceil(TILE_ROWS), columns) == rounds
             {
                 cx.launch(
                     self.prefill[3],
@@ -613,6 +612,7 @@ impl TiledProjection {
                         part.rows as u64,
                         columns as u64,
                         rows as u64,
+                        splits as u64,
                     ],
                 )?;
                 continue;
