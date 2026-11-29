@@ -5262,11 +5262,8 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
 /// The reference and host-TP4 arms run no kernel, so `Catalogue` is the honest policy there;
 /// the device arm uses `Runtime`. A missing part is named with every reason before a weight is
 /// read, the same check the packed arms make.
-pub(super) fn check_checkpoint_plan(
-    checkpoint: &Path,
-    world: usize,
-    availability: Availability,
-) -> Result<(), String> {
+/// The checkpoint's plan at TP`world` (rank 0's), and the directory that holds it.
+fn checkpoint_plan(checkpoint: &Path, world: usize) -> Result<(EnginePlan, PathBuf), String> {
     let directory = if checkpoint.is_dir() {
         checkpoint.to_path_buf()
     } else {
@@ -5275,6 +5272,26 @@ pub(super) fn check_checkpoint_plan(
     let config = directory.join(CHECKPOINT_CONFIG_NAME);
     let plan = EnginePlan::from_path(&config, Target::Sm121, world, 0)
         .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
+    Ok((plan, directory))
+}
+
+/// The model values of the checkpoint's plan at TP`world`, for a front that reads one before an
+/// epoch installs the plan.
+pub(super) fn checkpoint_values(
+    checkpoint: &Path,
+    world: usize,
+) -> Result<sparkflash_engine::config::ModelConfig, String> {
+    let (plan, directory) = checkpoint_plan(checkpoint, world)?;
+    sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+        .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))
+}
+
+pub(super) fn check_checkpoint_plan(
+    checkpoint: &Path,
+    world: usize,
+    availability: Availability,
+) -> Result<(), String> {
+    let (plan, directory) = checkpoint_plan(checkpoint, world)?;
     let resolver = KernelResolver::new(Target::Sm121, availability);
     // The DeepSeek device arm loads and runs the 14-patch tower, so its serving set keeps
     // Vision: a 16-patch document is still refused at boot. (The Qwen and GLM packs use
