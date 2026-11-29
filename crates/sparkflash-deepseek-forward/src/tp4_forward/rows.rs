@@ -2240,14 +2240,11 @@ impl DeviceLayer<'_> {
         // does not feeds text positions alone.
         geometry.refuse_unbuilt("rows grouped-query attention", !self.has_vision())?;
         let world = self.routed_geometry.world;
-        // The shard plan splits the key and value projections' rows evenly (ShardRule::Column),
-        // so a rank holds whole heads only where the world divides them.
-        if geometry.kv_heads % world != 0 {
-            return Err(format!(
-                "rows grouped-query attention: {} key/value heads over {world} ranks; the shard plan holds no shared key/value head",
-                geometry.kv_heads
-            ));
-        }
+        // The shard plan reads the key and value projections' rows as whole heads (the layout's
+        // `kv_rows`, sparkflash_device::resident::ShareKind::Heads): the even share where the
+        // world divides them, else the one head this rank's query heads read. The split below
+        // takes the same rule and refuses a count that neither divides nor is divided by the
+        // world; the bind refuses a rank file whose slices hold another share.
         let plan = sparkflash_model::TpPlan::new(world, self.tp_rank)
             .map_err(|error| error.to_string())?;
         let split = |total: usize, axis: sparkflash_model::TpAxis| {

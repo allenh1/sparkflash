@@ -221,6 +221,12 @@ pub struct HeaderEntry {
     /// The tile a split share rounds up to past one rank, when the layout states one
     /// ([SplitTile]); `None` keeps the even share.
     pub tile: Option<SplitTile>,
+    /// The stacked tensor and run this entry reads, when it is one run of a stored tensor's
+    /// first axis (an expert of Inkling's `experts.w13_weight`): the plan places a stacked
+    /// tensor's runs together in run order, so one expert's slice follows the last at a uniform
+    /// stride (the scaled bodies read the experts that way), where name order would put expert
+    /// 10 between experts 1 and 2. `None` keeps the name's place.
+    pub stacked: Option<(String, usize)>,
 }
 
 /// The tile a tensor's split share is stated in (an expert split's `tile`).
@@ -251,6 +257,11 @@ pub enum ShareKind {
     /// ([sparkflash_model::TpPlan::split_tiles]): an FP8 expert's five 128-row blocks as
     /// 2/1/1/1 over four ranks, nothing padded.
     Run,
+    /// The axis's `extent / tile` key/value heads split as heads
+    /// ([sparkflash_model::TpAxis::KvHeads]): the even share where the world divides them, else
+    /// the one head this rank's query heads read, `world / heads` ranks holding it alike (two
+    /// heads over four ranks).
+    Heads,
 }
 
 /// A rank's share padded to its tile: the rows and row bytes read from the checkpoint, and the
@@ -309,7 +320,15 @@ impl HeaderEntry {
             split: None,
             sections: Vec::new(),
             tile: None,
+            stacked: None,
         }
+    }
+
+    /// The same entry as run `run` of the stacked tensor `stored` ([Self::stacked]).
+    #[must_use]
+    pub fn with_stacked(mut self, stacked: Option<(String, usize)>) -> Self {
+        self.stacked = stacked;
+        self
     }
 
     /// The same entry with the tile its split share rounds up to.
@@ -861,6 +880,8 @@ impl ResidentPlan {
             });
         }
         let mut shards = Vec::new();
+        // Each shard's place: its name, or a stacked tensor's run beside its other runs.
+        let mut places: Vec<(String, usize)> = Vec::new();
         for entry in logical {
             if packed_escapes.contains(&entry.name) {
                 continue;
@@ -926,6 +947,15 @@ impl ResidentPlan {
                     }
                     Some(tile_run(tp, &entry.name, (rule, tile), &entry.shape)?)
                 }
+                Some((tile, rule)) if tile.kind == ShareKind::Heads => {
+                    if !sections.is_empty() {
+                        return Err(ShardError::Plan(format!(
+                            "{}: the layout states both key/value heads and row runs {sections:?}",
+                            entry.name
+                        )));
+                    }
+                    heads_run(tp, &entry.name, (rule, tile), &entry.shape)?
+                }
                 _ => None,
             };
             let (shard_bytes, mut shard_shape, ranges) = match (classification.rule, run) {
@@ -961,6 +991,12 @@ impl ResidentPlan {
                 )?,
                 _ => None,
             };
+            places.push(
+                entry
+                    .stacked
+                    .clone()
+                    .unwrap_or_else(|| (entry.name.clone(), 0)),
+            );
             shards.push(ResidentShard {
                 name: entry.name,
                 group: classification.group,
@@ -978,14 +1014,21 @@ impl ResidentPlan {
                 run,
             });
         }
-        shards.sort_by(|left, right| left.name.cmp(&right.name));
-        for pair in shards.windows(2) {
-            if pair[0].name == pair[1].name {
-                return Err(ShardError::Plan(format!(
-                    "{} was planned twice; the checkpoint index names each tensor once",
-                    pair[0].name
-                )));
-            }
+        let mut placed: Vec<((String, usize), ResidentShard)> =
+            places.into_iter().zip(shards).collect();
+        placed.sort_by(|(left_place, left), (right_place, right)| {
+            left_place
+                .cmp(right_place)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        let shards: Vec<ResidentShard> = placed.into_iter().map(|(_, shard)| shard).collect();
+        let mut names: Vec<&str> = shards.iter().map(|shard| shard.name.as_str()).collect();
+        names.sort_unstable();
+        if let Some(pair) = names.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(ShardError::Plan(format!(
+                "{} was planned twice; the checkpoint index names each tensor once",
+                pair[0]
+            )));
         }
         Ok(Self { tp, shards })
     }
@@ -1245,6 +1288,46 @@ fn tile_run(
         )));
     }
     Ok((split.offset / per, split.per_rank / per))
+}
+
+/// A key/value split's run: `extent / tile` whole heads split as
+/// [sparkflash_model::TpAxis::KvHeads]. A head count the world divides is the even column split's
+/// own share and states no run (its bytes and plan hash are the even split's); a count under the
+/// world is the one head this rank's query heads read, as `(first, count)` rows.
+fn heads_run(
+    tp: sparkflash_model::TpPlan,
+    name: &str,
+    (rule, tile): (ShardRule, SplitTile),
+    stored_shape: &[usize],
+) -> Result<Option<(usize, usize)>, ShardError> {
+    let refuse = |why: String| ShardError::Plan(format!("{name}: {why}"));
+    if rule != ShardRule::Column || tile.axis != 0 {
+        return Err(refuse(format!(
+            "its rows split by key/value heads, and the plan splits it {rule:?} on axis {}",
+            tile.axis
+        )));
+    }
+    if stored_shape.first() != Some(&tile.extent)
+        || tile.tile == 0
+        || !tile.extent.is_multiple_of(tile.tile)
+    {
+        return Err(refuse(format!(
+            "its {:?} rows are not whole {}-row key/value heads of {}",
+            stored_shape.first(),
+            tile.tile,
+            tile.extent
+        )));
+    }
+    let split = tp
+        .split(
+            tile.extent / tile.tile,
+            sparkflash_model::TpAxis::KvHeads,
+            1,
+        )
+        .map_err(|error| refuse(format!("its key/value heads: {error}")))?;
+    Ok(split
+        .is_shared()
+        .then(|| (split.offset * tile.tile, split.per_rank * tile.tile)))
 }
 
 /// The zero fill a tiled share holds: the even share of `extent / world` tile units rounds up to
@@ -1519,6 +1602,84 @@ mod tests {
         )
         .expect_err("600 rows do not stand for 640 columns");
         assert!(error.to_string().contains("does not stand for"), "{error}");
+    }
+
+    /// A key/value split reads whole heads: two 256-row heads over four ranks are one head
+    /// each, ranks 0/1 reading head 0 and 2/3 head 1 (the crate's `kv_heads`, window m5qs3),
+    /// while a world the heads divide takes the even column split with no run and the plan hash
+    /// of an entry that states no heads.
+    #[test]
+    fn a_key_value_split_reads_whole_heads() {
+        let heads = |kind| SplitTile {
+            axis: 0,
+            extent: 512,
+            tile: 256,
+            kind,
+        };
+        let entries = || {
+            [entry("layers.3.attn.wk.weight", "BF16", &[512, 64])
+                .with_tile(Some(heads(ShareKind::Heads)))]
+        };
+        for (rank, first) in [(0, 0), (1, 0), (2, 256), (3, 256)] {
+            let tp = sparkflash_model::TpPlan::new(4, rank).expect("a rank");
+            let plan = ResidentPlan::plan_with_tp(tp, entries()).expect("the shared plan");
+            let shard = &plan.shards()[0];
+            assert_eq!(shard.run, Some((first, 256)), "rank {rank}");
+            assert_eq!(shard.shard_shape, vec![256, 64], "rank {rank}");
+            assert_eq!(shard.shard_bytes, 256 * 64 * 2, "rank {rank}");
+        }
+        for (world, rank) in [(2, 1), (1, 0)] {
+            let tp = sparkflash_model::TpPlan::new(world, rank).expect("a rank");
+            let plan = ResidentPlan::plan_with_tp(tp, entries()).expect("the even plan");
+            assert_eq!(plan.shards()[0].run, None, "TP{world}");
+            let plain = ResidentPlan::plan_with_tp(
+                tp,
+                entries().into_iter().map(|entry| entry.with_tile(None)),
+            )
+            .expect("the plan with no heads");
+            assert_eq!(plan.plan_hash(), plain.plan_hash(), "TP{world}");
+        }
+        // Rows that are not whole heads are refused by name.
+        let tp = sparkflash_model::TpPlan::new(4, 0).expect("a rank");
+        let error = ResidentPlan::plan_with_tp(
+            tp,
+            [entry("layers.3.attn.wk.weight", "BF16", &[500, 64])
+                .with_tile(Some(heads(ShareKind::Heads)))],
+        )
+        .expect_err("500 rows are not two heads of 256");
+        assert!(error.to_string().contains("key/value heads"), "{error}");
+    }
+
+    /// A stacked tensor's runs are placed in run order, so expert 2 follows expert 1 at the
+    /// stride the scaled bodies read (window m5qs3: name order put experts 10-19 between them);
+    /// tensors that are no run keep their name order.
+    #[test]
+    fn a_stacked_tensor_s_runs_are_placed_in_run_order() {
+        let tp = sparkflash_model::TpPlan::new(1, 0).expect("a rank");
+        let views = (0..12).map(|expert| {
+            entry(
+                &format!("layers.0.ffn.experts.{expert}.w13.weight"),
+                "BF16",
+                &[8, 4],
+            )
+            .with_stacked(Some(("model.llm.layers.0.experts.w13".to_owned(), expert)))
+        });
+        let plan = ResidentPlan::plan_with_tp(
+            tp,
+            views
+                .chain([entry("layers.0.attn.wo.weight", "BF16", &[4, 4])])
+                .collect::<Vec<_>>(),
+        )
+        .expect("the plan");
+        let names: Vec<&str> = plan
+            .shards()
+            .iter()
+            .map(|shard| shard.name.as_str())
+            .collect();
+        let expected: Vec<String> = std::iter::once("layers.0.attn.wo.weight".to_owned())
+            .chain((0..12).map(|expert| format!("layers.0.ffn.experts.{expert}.w13.weight")))
+            .collect();
+        assert_eq!(names, expected);
     }
 
     /// An FP8 expert's share is a run of whole 128-wide tiles, the first `tiles % world` ranks a

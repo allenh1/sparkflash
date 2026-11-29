@@ -1508,7 +1508,12 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                         .with_format(format)
                         .with_split(split)
                         .with_sections(sections)
-                        .with_tile(described.tiles.get(name).copied()),
+                        .with_tile(described.tiles.get(name).copied())
+                        .with_stacked(
+                            source
+                                .stacked_run(name)
+                                .map(|(stored, run)| (stored.to_owned(), run)),
+                        ),
                 );
             }
             let seen = entries.len();

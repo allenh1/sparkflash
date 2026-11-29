@@ -463,6 +463,52 @@ impl Description {
             .ok_or_else(|| format!("the plan claims no tensor `{name}`"))
     }
 
+    /// The tensor of block `block` whose name ends with `.{tail}`: a part's claim, else a tensor
+    /// the layout slots into the block that no part claims (window m5qs3: Inkling's block
+    /// residual banks are top-level checkpoint tensors, `model.llm.attn_res.attn_queries.0`,
+    /// slotted as `layers.1.attn_res_query`). The block's prefix is cut from one of its claims,
+    /// never spelled here.
+    #[must_use]
+    pub fn block_tensor(&self, block: usize, tail: &str) -> Option<&str> {
+        let suffix = format!(".{tail}");
+        let mut prefix = None;
+        let marker = format!(".{block}.");
+        for ((candidate, _), names) in &self.claims {
+            if *candidate != block {
+                continue;
+            }
+            if let Some(name) = names.iter().find(|name| name.ends_with(&suffix)) {
+                return Some(name.as_str());
+            }
+            prefix = prefix.or_else(|| {
+                names
+                    .iter()
+                    .find_map(|name| name.find(&marker).map(|at| &name[..at + marker.len()]))
+            });
+        }
+        let slot = format!("{}{tail}", prefix?);
+        self.tensors
+            .get_key_value(&slot)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The stored format of block `block`'s routed experts: a language block's MoE part's, or
+    /// the stated draft stage's own (doc 09 D1), whose experts its draft part claims and stores
+    /// as that part states (window m5qs3: Qwen's MTP stage, E4M3 under a BF16 128-row tile scale
+    /// beside NVFP4 language experts).
+    #[must_use]
+    pub fn routed_expert_format(
+        &self,
+        block: usize,
+    ) -> Option<sparkflash_model::format::StoredFormat> {
+        let part = match self.stage {
+            Some((at, _)) if at == block => Part::Mtp,
+            _ => Part::Moe,
+        };
+        self.operand(Some(block), part)
+            .map(|operand| operand.stored)
+    }
+
     /// One layer part's tensor, by the tail its checkpoint name carries.
     ///
     /// The claim list is the only source: the name returned is the claim's own string.
@@ -1290,17 +1336,7 @@ pub fn layer_scale_claim(block: usize, weight_tail: &str) -> &'static str {
 }
 
 fn layer_claim_any(block: usize, tail: &str) -> Option<&'static str> {
-    let description = description();
-    let suffix = format!(".{tail}");
-    for ((candidate, _), names) in &description.claims {
-        if *candidate != block {
-            continue;
-        }
-        if let Some(name) = names.iter().find(|name| name.ends_with(&suffix)) {
-            return Some(name.as_str());
-        }
-    }
-    None
+    description().block_tensor(block, tail)
 }
 
 /// The layer prefix a claim under `segment` lives at, e.g. `layers.7.attn`.
@@ -2522,6 +2558,31 @@ mod tests {
         }
     }
 
+    /// Inkling's block residual banks are top-level checkpoint tensors the layout slots into the
+    /// block after each (`layers.{b+1}.attn_res_query`), and no part claims them: a block names
+    /// its bank by the slot under its own prefix (window m5qs3 refused layer 1's).
+    #[test]
+    fn a_block_names_a_slotted_tensor_no_part_claims() {
+        const INKLING: &str =
+            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        let architecture = sparkflash_model::layout::walked(
+            sparkflash_model::Architecture::from_json(INKLING).expect("Inkling"),
+        )
+        .expect("the layout");
+        for world in [1, 4] {
+            let plan = EnginePlan::for_architecture(architecture.clone(), Target::Sm121, world, 0)
+                .expect("plan");
+            let description = Description::at_crate_arithmetic(plan).expect("the description");
+            assert_eq!(
+                description.block_tensor(1, "attn_res_query"),
+                Some("layers.1.attn_res_query"),
+                "TP{world}"
+            );
+            // A tail neither claimed nor slotted stays unnamed.
+            assert_eq!(description.block_tensor(1, "no_such_tensor"), None);
+        }
+    }
+
     /// Inkling stores each layer's experts stacked (`experts.w13_weight`), and its slot keeps
     /// `{expert}`: the opener serves one view an expert. The description claims every view by the
     /// name the forward asks for, and no claim keeps the placeholder (window m5dpab2: the second
@@ -2593,6 +2654,23 @@ mod tests {
                     }
                 )),
                 "Qwen TP{world}"
+            );
+            // The stage's experts are its own claims, E4M3 under a BF16 128-row tile scale,
+            // beside the language blocks' NVFP4 (window m5qs3 refused the stage's format).
+            use sparkflash_model::format::StoredFormat;
+            let stage = qwen.values().n_layers;
+            assert!(
+                qwen.routed_expert_format(stage).is_some_and(
+                    |format| format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16)
+                ),
+                "Qwen TP{world}: the stage stores {:?}",
+                qwen.routed_expert_format(stage)
+            );
+            assert!(
+                qwen.routed_expert_format(0)
+                    .is_some_and(|format| format.same_arithmetic(StoredFormat::NVFP4_FOLDED_16)),
+                "Qwen TP{world}: block 0 stores {:?}",
+                qwen.routed_expert_format(0)
             );
             assert_eq!(open(GLM).stage_block(), None, "GLM TP{world}");
             assert_eq!(open(RELEASED).stage_block(), None, "released TP{world}");

@@ -294,6 +294,10 @@ pub struct LayoutTensor {
     /// The first axis's runs a rank takes its share of one at a time ([TensorDecl::sections]),
     /// evaluated; empty when the axis splits as one run.
     pub sections: Vec<usize>,
+    /// The key/value heads a `kv_rows` split's first axis holds (its binding's `kv_heads`), so a
+    /// rank reads whole heads: a count under the world is shared, `world / heads` ranks holding
+    /// the head their query heads read. `None` on every other split.
+    pub kv_heads: Option<usize>,
 }
 
 /// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
@@ -2296,6 +2300,34 @@ impl Layout {
                 sections
             }
         };
+        // A key/value split's rows are whole heads; a binding that states none would leave a
+        // loader cutting a head where the world is wider than the heads.
+        let kv_heads = if split == TensorSplit::KvRows {
+            let heads = vars
+                .get("kv_heads")
+                .and_then(|heads| usize::try_from(*heads).ok())
+                .filter(|heads| *heads > 0)
+                .ok_or_else(|| {
+                    LayoutError::refused(
+                        &self.id,
+                        format!(
+                            "tensor {name:?} splits by key/value heads, and its binding states no kv_heads"
+                        ),
+                    )
+                })?;
+            if !shape.first().is_some_and(|rows| rows.is_multiple_of(heads)) {
+                return Err(LayoutError::refused(
+                    &self.id,
+                    format!(
+                        "tensor {name:?}: its first axis {:?} is not whole rows of its {heads} key/value heads",
+                        shape.first()
+                    ),
+                ));
+            }
+            Some(heads)
+        } else {
+            None
+        };
         let slot_experts = if per_expert {
             let experts = vars
                 .get("routed")
@@ -2332,6 +2364,7 @@ impl Layout {
             slot_experts,
             reads_as: declaration.reads_as.clone(),
             sections,
+            kv_heads,
         });
         Ok(())
     }

@@ -857,6 +857,26 @@ impl SafeTensorsSource {
             .collect()
     }
 
+    /// The stacked tensor and run a name reads when it is one run of a stored tensor's first
+    /// axis ([StoredView::Slice], through any [StoredView::Reads]): a stacked expert tensor's
+    /// view. `None` for a stored tensor and a whole view.
+    #[must_use]
+    pub fn stacked_run(&self, name: &str) -> Option<(&str, usize)> {
+        let mut view = self.views.get(name)?;
+        loop {
+            match view {
+                StoredView::Slice { stored, index, .. } => {
+                    return Some((
+                        self.names.get(stored).map_or(stored, String::as_str),
+                        *index,
+                    ));
+                }
+                StoredView::Whole { .. } => return None,
+                StoredView::Reads { view: inner, .. } => view = inner,
+            }
+        }
+    }
+
     /// The names a plan walks: the index's, less the stored tensors it reads through views
     /// ([SafeTensorsSource::viewed]), so a stacked expert tensor is planned once an expert by its
     /// views' names and never under its own.

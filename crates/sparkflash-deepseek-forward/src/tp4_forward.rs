@@ -5206,8 +5206,7 @@ const ROUTED_FORMAT_TOKENS: usize = 256;
 #[cfg(feature = "cuda")]
 fn routed_expert_format(layer: usize) -> Result<sparkflash_model::format::StoredFormat, String> {
     crate::plan::description()
-        .operand(Some(layer), sparkflash_model::Part::Moe)
-        .map(|operand| operand.stored)
+        .routed_expert_format(layer)
         .ok_or_else(|| {
             format!("layer device routed MoE: the plan states no expert format for layer {layer}")
         })

@@ -365,6 +365,21 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
                     described.tiles.insert(format!("{stem}.scale"), tile);
                 }
             }
+            // A key/value split's rows are whole heads (a scale plane's, whole heads of blocks):
+            // a rank reads the heads its query heads read, a count under the world shared.
+            if let (TensorSplit::KvRows, Some(heads), Some(&extent)) =
+                (tensor.split, tensor.kv_heads, tensor.shape.first())
+            {
+                described.tiles.insert(
+                    base_name.to_owned(),
+                    crate::resident::SplitTile {
+                        axis: 0,
+                        extent,
+                        tile: extent / heads,
+                        kind: ShareKind::Heads,
+                    },
+                );
+            }
             let rule = match tensor.split {
                 TensorSplit::Whole => crate::shard::ShardRule::Replicated,
                 TensorSplit::Rows | TensorSplit::Conv | TensorSplit::Vector => {
@@ -478,7 +493,12 @@ pub fn load_checkpoint_headers_once(
                         .map(|(_, runs)| runs.clone())
                         .unwrap_or_default(),
                 )
-                .with_tile(tiles.get(name).copied()),
+                .with_tile(tiles.get(name).copied())
+                .with_stacked(
+                    source
+                        .stacked_run(name)
+                        .map(|(stored, run)| (stored.to_owned(), run)),
+                ),
         );
     }
     Ok((source, entries))
