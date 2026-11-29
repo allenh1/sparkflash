@@ -5292,9 +5292,12 @@ mod tests {
             // They moved again (2026-11-28, fffe8510, doc 09 Q1) by the one carried fact
             // `gqa_attention.qk_norm = rms` and nothing else (from 0x5826_58fc_ba2a_5c62,
             // 0xe4ed_e1f8_79b0_3956, 0x28d7_0fb8_9996_ff0c).
+            // Both Qwen3.8 parses moved again (2026-11-28, 02da9c55, doc 09 D1) by the one stated
+            // fact `draft_fold = "mean"` and nothing else: with it removed from both layouts each
+            // {:#?} text hashes to its earlier pin (0x4621_cd7b_1133_ed53, 0x38f5_f9b3_a06b_dbe1).
             0x40e3_f930_9220_43c5,
-            0x4621_cd7b_1133_ed53,
-            0x38f5_f9b3_a06b_dbe1,
+            0x1f70_c893_5745_e096,
+            0xc6ec_82da_2e53_7df4,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
