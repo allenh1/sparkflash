@@ -1466,9 +1466,37 @@ pub fn resident_plan_census(
 
 /// Binds one plan weight shard (and its scale grid when the plan carries one) to the arena.
 ///
-/// The byte check is the same rule for every class: a B12x-served FP8 weight must be exactly the
-/// tiled payload for its (cols, inner), a stored tensor exactly its rank shard's bytes, and a scale
-/// grid exactly its rank shard's bytes.
+/// The bytes a planned shard's arena slice holds in `layout`: the 640-wide K rows of a padded MoE
+/// down projection, the share held to its tile ([sparkflash_device::resident::ShareFill], an NVFP4
+/// expert's 160 columns as 192 at TP 4, the rest zero), the tiled payload of a B12x-served FP8
+/// weight, else the rank shard's bytes. A padded-share slice whose plan holds no fill is refused
+/// by name: the file and the plan disagree on what the rank holds.
+fn planned_slice_bytes(
+    shard: &sparkflash_device::resident::ResidentShard,
+    layout: TensorLayout,
+) -> Result<usize, String> {
+    if layout == TensorLayout::MoePadded640
+        && let Some((rows, _unpadded, padded_row)) =
+            sparkflash_device::arena::moe_padded_640_layout(shard)
+    {
+        return Ok(rows * padded_row);
+    }
+    if layout == TensorLayout::PaddedShare {
+        return shard.fill.map(|fill| fill.bytes()).ok_or_else(|| {
+            format!(
+                "{}: the arena holds a padded share, but this rank's plan holds the share as read",
+                shard.name
+            )
+        });
+    }
+    Ok(match sparkflash_device::arena::b12x_layout(shard) {
+        Some((cols, inner, _block)) => b12x_buffer_bytes(cols, inner),
+        None => shard.shard_bytes as usize,
+    })
+}
+
+/// The byte check is the same rule for every class ([planned_slice_bytes]) over the weight and
+/// its scale grid.
 fn bind_plan_pair(
     arena: &ResidentArena,
     shard: &sparkflash_device::resident::ResidentShard,
@@ -1480,17 +1508,7 @@ fn bind_plan_pair(
             shard.name
         )
     })?;
-    let expected_weight = if weight.layout == TensorLayout::MoePadded640
-        && let Some((rows, _unpadded, padded_row)) =
-            sparkflash_device::arena::moe_padded_640_layout(shard)
-    {
-        rows * padded_row
-    } else {
-        match sparkflash_device::arena::b12x_layout(shard) {
-            Some((cols, inner, _block)) => b12x_buffer_bytes(cols, inner),
-            None => shard.shard_bytes as usize,
-        }
-    };
+    let expected_weight = planned_slice_bytes(shard, weight.layout)?;
     if weight.bytes != expected_weight {
         return Err(format!(
             "{}: arena slice is {} bytes but this rank's planned payload is {expected_weight}",
@@ -1503,14 +1521,7 @@ fn bind_plan_pair(
             let slice = arena
                 .slice(&scale_name)
                 .ok_or_else(|| format!("{scale_name}: no arena slice for the scale grid"))?;
-            let expected_scale = if slice.layout == TensorLayout::MoePadded640
-                && let Some((rows, _unpadded, padded_row)) =
-                    sparkflash_device::arena::moe_padded_640_layout(scale_shard)
-            {
-                rows * padded_row
-            } else {
-                scale_shard.shard_bytes as usize
-            };
+            let expected_scale = planned_slice_bytes(scale_shard, slice.layout)?;
             if slice.bytes != expected_scale {
                 return Err(format!(
                     "{scale_name}: arena slice is {} bytes but this rank's planned grid is {expected_scale}",
@@ -2452,5 +2463,35 @@ mod mhc_seam_class_tests {
         assert!(error.contains("399 bound"), "{error}");
         assert!(error.contains("layers.7.hc_ffn_scale"), "{error}");
         assert_eq!(expected.len(), mhc_seam_plan_names(&config).len());
+    }
+
+    /// A padded share binds at the bytes the rank holds (an NVFP4 expert's 160 columns as 192 at
+    /// TP 4), and a padded slice the plan holds as read is refused by name.
+    #[test]
+    fn a_padded_share_binds_at_the_bytes_the_rank_holds() {
+        use sparkflash_device::resident::{ShareKind, SplitTile};
+        let tile = Some(SplitTile {
+            axis: 0,
+            extent: 640,
+            tile: 64,
+            kind: ShareKind::Padded,
+        });
+        let name = "layers.0.ffn.experts.0.w1.weight";
+        let entries = |tile| vec![HeaderEntry::new(name, "U8", vec![640, 1280]).with_tile(tile)];
+        let tp = sparkflash_model::TpPlan::new(4, 1).expect("a rank");
+        let padded = ResidentPlan::plan_with_tp(tp, entries(tile)).expect("the padded plan");
+        let shard = padded.shards().iter().find(|s| s.name == name).expect("w1");
+        assert_eq!(
+            planned_slice_bytes(shard, TensorLayout::PaddedShare),
+            Ok(192 * 1280)
+        );
+        assert_eq!(
+            planned_slice_bytes(shard, TensorLayout::Stored),
+            Ok(160 * 1280)
+        );
+        let even = ResidentPlan::plan_with_tp(tp, entries(None)).expect("the even plan");
+        let shard = even.shards().iter().find(|s| s.name == name).expect("w1");
+        let error = planned_slice_bytes(shard, TensorLayout::PaddedShare).expect_err("refused");
+        assert!(error.contains("holds the share as read"), "{error}");
     }
 }
