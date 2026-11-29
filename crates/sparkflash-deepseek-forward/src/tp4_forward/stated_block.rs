@@ -496,6 +496,24 @@ impl DeviceLayer<'_> {
         let first = experts
             .first()
             .ok_or("the scaled route's layer binds no experts")?;
+        // The scaled bodies read a down projection's stored rows; a rank file that padded them to
+        // the MXFP4 kernel's 640-wide K rows (a converter before the pair rule) would be read
+        // across its row ends.
+        for expert in 0..experts.len() {
+            let name =
+                crate::plan::layer_claim_if(layer, &format!("ffn.experts.{expert}.w2.weight"));
+            if let Some(name) = name
+                && arena.slice(name).is_some_and(|slice| {
+                    slice.layout == sparkflash_device::arena::TensorLayout::MoePadded640
+                })
+            {
+                return Err(format!(
+                    "{name}: the scaled route reads the down projection's stored rows, and this \
+                     rank file holds them padded to the MXFP4 kernel's 640-wide rows; reconvert \
+                     the checkpoint"
+                ));
+            }
+        }
         // The bind keeps the interleaved gate/up in the first place and the down in the last.
         let stride = |place: usize, scales: bool| -> Result<u64, String> {
             let at = |expert: usize| {

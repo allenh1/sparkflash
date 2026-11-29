@@ -575,16 +575,29 @@ pub fn convert_rank_with_source(
     }
 
     let planned_shards = plan.shards();
-    // A down projection's scale plane pads only beside a weight that pads: the scale row alone
-    // (18 ue8m0 bytes) is also an MXFP8 expert's at 2304 columns over four ranks, whose E4M3
-    // codes the 640-wide MXFP4 kernel never reads.
+    // The 640-wide MXFP4 kernel reads a down projection's codes and its ue8m0 plane together, so
+    // the pair pads together or not at all. The scale row alone (18 ue8m0 bytes) is also an MXFP8
+    // expert's at 2304 columns over four ranks, whose E4M3 codes that kernel never reads; the code
+    // row alone (288 bytes) is also an NVFP4 expert's at 2304 columns over four ranks, whose E4M3
+    // plane (36 bytes a row) it never reads either.
+    let resident_pads = |planned: &crate::resident::ResidentShard| {
+        pad_moe_640
+            && planned.placement == Placement::Resident
+            && moe_padded_640_layout(planned).is_some()
+    };
+    let padded_scales: std::collections::BTreeSet<&str> = planned_shards
+        .iter()
+        .filter(|planned| resident_pads(planned))
+        .filter_map(|planned| planned.name.strip_suffix(".scale"))
+        .collect();
     let padded_weights: std::collections::BTreeSet<&str> = planned_shards
         .iter()
         .filter(|planned| {
-            pad_moe_640
-                && planned.placement == Placement::Resident
-                && planned.name.ends_with(".weight")
-                && moe_padded_640_layout(planned).is_some()
+            resident_pads(planned)
+                && planned
+                    .name
+                    .strip_suffix(".weight")
+                    .is_some_and(|stem| padded_scales.contains(stem))
         })
         .map(|planned| planned.name.as_str())
         .collect();
@@ -1070,6 +1083,12 @@ mod tests {
     }
 
     fn write_synthetic_checkpoint(dir: &Path) {
+        write_synthetic_checkpoint_with(dir, ("F8_E8M0", 72));
+    }
+
+    /// The synthetic checkpoint with the down projection's scale plane in `scale` (its dtype and
+    /// its stored columns).
+    fn write_synthetic_checkpoint_with(dir: &Path, scale: (&str, usize)) {
         // Build a synthetic safetensors shard with:
         // - B12x attention projection (`layers.0.attn.wq_a.weight` [32, 32] F8_E4M3 + `.scale` [1, 1] F8_E8M0)
         // - Routed MoE down projection (`layers.0.ffn.experts.0.w2.weight` [4, 1152] I8 -> [4, 288] per rank -> padded to [4, 320])
@@ -1090,9 +1109,9 @@ mod tests {
             ),
             (
                 "layers.0.ffn.experts.0.w2.scale",
-                "F8_E8M0",
-                vec![4, 72],
-                (0..4 * 72).map(|i| ((i % 120) + 1) as u8).collect(),
+                scale.0,
+                vec![4, scale.1],
+                (0..4 * scale.1).map(|i| ((i % 120) + 1) as u8).collect(),
             ),
             (
                 "layers.0.ffn.experts.0.w2.weight",
@@ -1172,6 +1191,43 @@ mod tests {
         assert_eq!(
             PROGRESS_DONE.load(std::sync::atomic::Ordering::Relaxed),
             manifest.ranks[0].payload_bytes
+        );
+    }
+
+    /// An NVFP4 down projection at 2304 columns over four ranks holds the same 288 code bytes a
+    /// row as MXFP4's, beside an E4M3 plane of 36 bytes a row: the 640-wide MXFP4 kernel reads
+    /// neither, so the pair is stored as read (the scaled experts read 288-byte rows).
+    #[test]
+    fn an_nvfp4_down_projection_is_not_padded_to_the_mxfp4_row() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        write_synthetic_checkpoint_with(ckpt_dir.path(), ("F8_E4M3", 144));
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        let manifest = convert_checkpoint(&options).expect("convert_checkpoint");
+        assert_eq!(manifest.ranks[0].padded_moe_tensors, 0);
+        let (_preamble, header) =
+            inspect_converted_rank(&out_dir.path().join("rank-0-of-4.bin")).expect("inspect");
+        let moe: Vec<(&str, TensorLayout, &[usize])> = header
+            .tensors
+            .iter()
+            .filter(|t| t.group == ResidentGroup::ExpertsRow)
+            .map(|t| (t.name.as_str(), t.layout, t.shard_shape.as_slice()))
+            .collect();
+        assert_eq!(
+            moe,
+            vec![
+                (
+                    "layers.0.ffn.experts.0.w2.weight",
+                    TensorLayout::Stored,
+                    &[4, 288][..]
+                ),
+                (
+                    "layers.0.ffn.experts.0.w2.scale",
+                    TensorLayout::Stored,
+                    &[4, 36][..]
+                ),
+            ]
         );
     }
 
