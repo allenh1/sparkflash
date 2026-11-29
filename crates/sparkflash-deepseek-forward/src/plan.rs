@@ -286,11 +286,17 @@ impl Description {
     }
 
     fn opened(plan: EnginePlan, crate_arithmetic: bool) -> Result<Self, ConfigError> {
-        std::sync::atomic::AtomicUsize::store(
-            &WORLD_VALUE,
-            plan.tp().world(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        // The per-rank widths read the plan's world while the index is built. Indexing a plan is
+        // not installing it: the installed plan's world comes back after, so a description built
+        // beside the installed one (a test's second model) leaves every per-rank width alone.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let installed = AtomicUsize::swap(&WORLD_VALUE, plan.tp().world(), Ordering::Relaxed);
+        let opened = Self::indexed(plan, crate_arithmetic);
+        AtomicUsize::store(&WORLD_VALUE, installed, Ordering::Relaxed);
+        opened
+    }
+
+    fn indexed(plan: EnginePlan, crate_arithmetic: bool) -> Result<Self, ConfigError> {
         let values = values_from_plan(&plan)?;
         let mut tensors = BTreeMap::new();
         // The forward reads every tensor by the base's name: a layout slot where the checkpoint
@@ -1069,7 +1075,13 @@ static DESCRIPTION: Mutex<Option<&'static Description>> = Mutex::new(None);
 /// # Errors
 /// A plan whose facts do not fill the value object.
 pub fn install(plan: EnginePlan) -> Result<&'static Description, ConfigError> {
+    let world = plan.tp().world();
     let description: &'static Description = Box::leak(Box::new(Description::new(plan)?));
+    std::sync::atomic::AtomicUsize::store(
+        &WORLD_VALUE,
+        world,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     check_language_parts(description)?;
     *DESCRIPTION
         .lock()
