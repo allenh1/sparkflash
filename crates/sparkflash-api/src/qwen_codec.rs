@@ -665,7 +665,6 @@ impl PromptCodec for QwenCodec {
 
     fn vision_codec(&self) -> Option<Arc<dyn sparkflash_model::vision::VisionCodec>> {
         self.vision
-            .clone()
             .map(|vision| Arc::new(vision) as Arc<dyn sparkflash_model::vision::VisionCodec>)
     }
 }

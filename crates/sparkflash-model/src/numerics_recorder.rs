@@ -526,7 +526,7 @@ mod tests {
     /// The state is one `Option` check when off, and a begun forward reaches the writers when on.
     #[test]
     fn the_state_is_off_until_a_switch_names_a_path() {
-        let mut state = State::off();
+        let state = State::off();
         assert!(!state.is_recording());
         // Off: no recorder, but the calls are still safe.
         state.begin("glm", &[4, 4], 16, &[1, 2], 0, 1, true);

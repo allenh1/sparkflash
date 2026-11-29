@@ -545,9 +545,8 @@ impl<'a> DeviceLayer<'a> {
         // D1): its cache is the copied block's, at the stage's own index.
         if let Some((at, block)) = super::stated_draft::grouped_draft_stage() {
             let shape = self.grouped_shape()?.ok_or_else(|| {
-                format!(
-                    "lanes: the draft stage copies a grouped-query block, and the stack has none"
-                )
+                "lanes: the draft stage copies a grouped-query block, and the stack has none"
+                    .to_owned()
             })?;
             let row_bytes = shape.kv_width() * 2;
             let bytes = self.max_positions * row_bytes;

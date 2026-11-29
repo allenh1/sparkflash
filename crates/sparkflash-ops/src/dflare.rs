@@ -1104,6 +1104,9 @@ unsafe impl Send for DraftState {}
 // SAFETY: as above.
 unsafe impl Sync for DraftState {}
 
+/// One layer's whole-context ring of a lane, its keys and values, when the lane holds one.
+pub type LaneRing = Option<(Deviceptr, Deviceptr)>;
+
 impl DraftState {
     /// A sequence's drafter state: a full layer's rings hold the whole context, a local layer's
     /// its window (and a widest chunk past it under [StateSizes::rewind], so a rewind still finds
@@ -1117,7 +1120,7 @@ impl DraftState {
     pub fn allocate<D: DflareDevice + ?Sized>(
         device: &D,
         model: &DraftModel,
-        lane: &[Option<(Deviceptr, Deviceptr)>],
+        lane: &[LaneRing],
         sizes: StateSizes,
     ) -> Result<Self, String> {
         Self::allocate_in(device, model, (lane, None), sizes)
@@ -1133,7 +1136,7 @@ impl DraftState {
     pub fn allocate_in<D: DflareDevice + ?Sized>(
         device: &D,
         model: &DraftModel,
-        (lane, lane_feature): (&[Option<(Deviceptr, Deviceptr)>], Option<Deviceptr>),
+        (lane, lane_feature): (&[LaneRing], Option<Deviceptr>),
         sizes: StateSizes,
     ) -> Result<Self, String> {
         let hidden = model.hidden;

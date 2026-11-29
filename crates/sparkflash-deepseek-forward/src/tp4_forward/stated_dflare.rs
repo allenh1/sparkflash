@@ -460,7 +460,7 @@ impl DflareDraft {
             _ => lane,
         };
         let mut states = self.states.borrow_mut();
-        if !states.contains_key(&lane) {
+        if let std::collections::btree_map::Entry::Vacant(vacant) = states.entry(lane) {
             let pointers = device
                 .lanes
                 .as_ref()
@@ -483,14 +483,11 @@ impl DflareDraft {
                 }
             };
             let state = DraftState::allocate_in(arm, &self.model, (&rings, None), self.sizes)?;
-            states.insert(
-                lane,
-                LaneState {
-                    state,
-                    features,
-                    owned,
-                },
-            );
+            vacant.insert(LaneState {
+                state,
+                features,
+                owned,
+            });
         }
         let entry = states.get_mut(&lane).expect("opened above");
         run(&mut entry.state, entry.features)

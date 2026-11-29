@@ -1193,6 +1193,14 @@ pub fn refuse_tensor_core_decode(
     ))
 }
 
+/// One image a stated stack never launches: its switch, what it is, and the profile field that
+/// asks for it.
+pub type UnreachedImage = (
+    &'static str,
+    &'static str,
+    fn(&ModelProfile) -> Option<bool>,
+);
+
 /// The optional images a stated walk never launches: each one's switch, its image, and its field.
 ///
 /// A stated stack's description states its producer's wiring, so every block runs the stated
@@ -1200,7 +1208,7 @@ pub fn refuse_tensor_core_decode(
 /// none of these images is launched there; each serves the release's own walk. The one-shot
 /// collective (`diagnostics.oneshot`) and its two-shot split are reached through the stated
 /// reduce, so they are not listed.
-pub const STATED_UNREACHED_IMAGES: &[(&str, &str, fn(&ModelProfile) -> Option<bool>)] = &[
+pub const STATED_UNREACHED_IMAGES: &[UnreachedImage] = &[
     ("SPARKFLASH_OPT_MOE", "the opt MoE image", |p| {
         p.diagnostics.opt_moe
     }),

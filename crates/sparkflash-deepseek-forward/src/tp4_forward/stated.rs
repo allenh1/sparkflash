@@ -2694,8 +2694,9 @@ impl DeviceLayer<'_> {
             let staged = ple.staged.borrow();
             let mut covered = vec![false; n];
             for &(_, row0, count) in staged.iter().filter(|entry| entry.0 == ple_rows.codes.0) {
-                for row in row0..(row0 + count).min(n) {
-                    covered[row] = true;
+                let end = (row0 + count).min(n);
+                if row0 < end {
+                    covered[row0..end].fill(true);
                 }
             }
             if let Some(row) = covered.iter().position(|&on| !on) {

@@ -385,6 +385,9 @@ pub const POOLED_INDEXER_TENSORS: PooledIndexerTensors = PooledIndexerTensors {
     pool_ape: "attn.indexer.kpool_ape",
 };
 
+/// A tensor's name suffix and its rank's `(rows, columns)`.
+pub type NamedShape = (&'static str, (usize, usize));
+
 /// One rank's shapes of a stated stack's absorbed MLA at `layer`, with its pooled indexer when the
 /// layer is an index source: q_a, the kv_a latent and their norms whole, the query's and kv_b's
 /// rows by the rank's `heads`, o_proj's inner axis (a partial the base sums), and the pooled
@@ -396,7 +399,7 @@ pub fn absorbed_mla_rank_shapes(
     values: &ModelConfig,
     layer: usize,
     heads: usize,
-) -> Result<Vec<(&'static str, (usize, usize))>, String> {
+) -> Result<Vec<NamedShape>, String> {
     let latent = values
         .absorbed_latent
         .ok_or_else(|| format!("layer {layer} is a stated MLA without the absorbed latent"))?;

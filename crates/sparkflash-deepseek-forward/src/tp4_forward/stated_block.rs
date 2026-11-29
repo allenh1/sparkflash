@@ -99,6 +99,9 @@ impl RelativeRank {
 /// A relative layer's key and value convolutions: a windowed layer's static taps (BF16
 /// `[kv][kernel]`), or a full layer's tables (BF16 `[kernel][kv]`) and the projections of each
 /// row's own taps (`[kv_heads * kernel, dim]`).
+// A layer holds one, by value beside its other Copy tensors; boxing the full layer's form would
+// cost the Copy for 200 bytes a layer.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy)]
 pub(super) enum RelativeConv {
     Static([Deviceptr; 2]),
@@ -703,15 +706,16 @@ impl DeviceLayer<'_> {
                 block_rows.inputs[0],
                 block_rows.inputs[1],
             ];
-            for slot in 0..entry.nq {
+            for (slot, (norm, output)) in entry.norms.iter().zip(outputs).take(entry.nq).enumerate()
+            {
                 stack
                     .norm
                     .strided(
                         &cx,
                         calls::RmsNorm::new(
                             block_rows.entry.0 + (slot * dim * 4) as u64,
-                            entry.norms[slot].0,
-                            outputs[slot].0,
+                            norm.0,
+                            output.0,
                             dim,
                             eps,
                         ),

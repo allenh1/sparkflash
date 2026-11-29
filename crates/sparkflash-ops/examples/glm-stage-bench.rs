@@ -1,6 +1,6 @@
 //! Microbenchmark for Milestone 4 measurements on GLM-5.3-Flash TP4 geometry:
 //! - A1: single-launch `token_sparse_mla_attend` vs 4-launch
-//! `token_sparse_mla_scores+softmax+mix+project`
+//!   `token_sparse_mla_scores+softmax+mix+project`
 //! - A4: bulk `sparse_mla_attend + sparse_mla_heads_bf16_mma` vs 4-launch at rows=32,64,128
 //! - K5: `KdaLayer::run` decode (1 row) and prefill (64 rows) scan + conv + decay time
 
