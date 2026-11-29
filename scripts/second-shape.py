@@ -413,7 +413,9 @@ def word_level_tokenizer(out: Path, name: str, specials: dict[str, int], vocab_s
 def inkling_fixture_tokenizer(out: Path, config: dict) -> Path:
     """Write a word-level tokenizer that spells Inkling's message markers inside the fixture's
     unpadded vocabulary: the Inkling codec refuses a tokenizer without its user and end-of-message
-    markers, and the released one holds 201,024 ids, past the fixture's."""
+    markers, and the released one holds 201,024 ids, past the fixture's. It also spells the
+    release's `<|endoftext|>` at the configuration's end id: the device serve stops on the
+    tokenizer's own end token and refuses one that spells none."""
     text = config.get("text_config", config)
     markers = [
         "<|message_user|>",
@@ -428,6 +430,10 @@ def inkling_fixture_tokenizer(out: Path, config: dict) -> Path:
         "<|content_model_end_sampling|>",
     ]
     specials = {spelling: 2 + index for index, spelling in enumerate(markers)}
+    eos = config.get("eos_token_id", text.get("eos_token_id"))
+    if eos is None:
+        fail("the inkling fixture's configuration states no eos_token_id")
+    specials["<|endoftext|>"] = int(eos[0] if isinstance(eos, list) else eos)
     return word_level_tokenizer(out, "inkling", specials, int(text["unpadded_vocab_size"]))
 
 

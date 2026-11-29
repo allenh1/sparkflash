@@ -24,6 +24,7 @@ Run with:
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import tempfile
 import types
@@ -357,3 +358,16 @@ class DeviceEnvTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FixtureTokenizerTest(unittest.TestCase):
+    """A fixture tokenizer carries what the device serve needs to start on it."""
+
+    def test_the_inkling_fixture_spells_an_end_token_at_the_configurations_end_id(self):
+        out = Path(tempfile.mkdtemp())
+        config = {"eos_token_id": 249, "text_config": {"unpadded_vocab_size": 32000}}
+        path = second_shape.inkling_fixture_tokenizer(out, config)
+        document = json.loads(path.read_text())
+        added = {token["content"]: token["id"] for token in document["added_tokens"]}
+        self.assertEqual(added["<|endoftext|>"], 249)
+        self.assertEqual(added["<|end_message|>"], 10)
