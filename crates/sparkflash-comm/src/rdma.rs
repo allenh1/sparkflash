@@ -91,6 +91,11 @@ pub const RDMA_RAIL_INTERFACES: [&str; 2] = [
 
 /// Default TCP port rank 0 listens on for the QP-endpoint control plane.
 pub const DEFAULT_CONTROL_PORT: u16 = 18_515;
+
+/// The default [RdmaConfig::rendezvous]: five minutes, longer than any rank's load lead over
+/// another, and still a named failure when a rank never comes.
+pub const DEFAULT_RENDEZVOUS_MS: u64 = 300_000;
+
 /// Default GID table index: 3 is the RoCEv2 IPv4 GID the deployed vLLM recipe uses.
 pub const DEFAULT_GID_INDEX: u8 = 3;
 /// Every RoCE device in this fleet exposes port 1.
@@ -127,6 +132,12 @@ pub struct RdmaConfig {
     pub rail_count: usize,
     /// Deadline for control-plane setup and for each collective's completions.
     pub timeout: Duration,
+    /// How long a rank waits at the write exchange's bring-up meeting for the others to arrive
+    /// (`SPARK_COMM_RENDEZVOUS_MS`, five minutes unless told otherwise). The exchange opens at
+    /// the first collective round that reaches it, not at a barrier, so the ranks arrive at their
+    /// own pace: a rank that loads more than its peers (rank 0's front ends) comes later than
+    /// [Self::timeout], and the early ranks gave up on a group that was still starting.
+    pub rendezvous: Duration,
     /// Largest bf16 payload one frame may carry.
     pub max_frame_bytes: usize,
 }
@@ -210,6 +221,10 @@ impl RdmaConfig {
                 .transpose()?
                 .unwrap_or(2),
             timeout: Duration::from_millis(env_parsed::<u64>("SPARK_COMM_TIMEOUT_MS", 5_000)?),
+            rendezvous: Duration::from_millis(env_parsed::<u64>(
+                "SPARK_COMM_RENDEZVOUS_MS",
+                DEFAULT_RENDEZVOUS_MS,
+            )?),
             max_frame_bytes: env_parsed("SPARK_COMM_MAX_FRAME_BYTES", crate::ROCENANTE_MAX_BYTES)?,
         };
         config.validate()?;
@@ -257,6 +272,11 @@ impl RdmaConfig {
         if self.timeout.is_zero() {
             return Err(CommError::InvalidLayout(
                 "the collective timeout must be positive".to_owned(),
+            ));
+        }
+        if self.rendezvous.is_zero() {
+            return Err(CommError::InvalidLayout(
+                "the bring-up rendezvous must be positive".to_owned(),
             ));
         }
         Ok(())
@@ -947,6 +967,7 @@ mod tests {
             port: DEFAULT_RDMA_PORT,
             rail_count: 2,
             timeout: Duration::from_secs(5),
+            rendezvous: Duration::from_secs(300),
             max_frame_bytes: crate::ROCENANTE_MAX_BYTES,
         };
         good.validate().unwrap_or_else(|error| panic!("{error}"));
@@ -965,6 +986,9 @@ mod tests {
         assert!(matches!(bad.validate(), Err(CommError::InvalidLayout(_))));
         let mut bad = good.clone();
         bad.timeout = Duration::ZERO;
+        assert!(matches!(bad.validate(), Err(CommError::InvalidLayout(_))));
+        let mut bad = good.clone();
+        bad.rendezvous = Duration::ZERO;
         assert!(matches!(bad.validate(), Err(CommError::InvalidLayout(_))));
         let mut bad = good;
         bad.rank = 9;
