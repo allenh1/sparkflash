@@ -463,7 +463,7 @@ impl EnginePlan {
             });
         }
         let model_facts = architecture.model_facts();
-        let tensors = plan_tensors(&architecture, &tp, &stacks);
+        let tensors = plan_tensors(&architecture, &tp, &stacks)?;
         let symbols = part_symbols(&architecture);
         Ok(Self {
             architecture,
@@ -956,11 +956,25 @@ fn device_bound(name: &str, part: Part) -> bool {
 /// Every tensor the description claims at this rank, with the layout's split and the device
 /// placement the baseline names. The MTP stage is planned at every world: the base runs it on
 /// every rank, split as the layout states (doc 09 D129), and only the base reads this list.
-fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> Vec<PlanTensor> {
+///
+/// # Errors
+/// The layout's slot names do not resolve (two tensors taking one slot, say): the checkpoint
+/// opener would refuse the same layout, and a top-level tensor would otherwise keep a name the
+/// base forward never asks for.
+fn plan_tensors(
+    architecture: &Architecture,
+    tp: &TpPlan,
+    stacks: &[Stack],
+) -> Result<Vec<PlanTensor>, PlanError> {
     use crate::tensor_plan::ArchitectureTensorPlan;
     let Ok(plan) = ArchitectureTensorPlan::served_and_stages(architecture, *tp) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    // The slots of the tensors no block claims: the final norm, the head, the embedding and a
+    // stack's head mixer (`hc_head_*`, `head_res_query`). The checkpoint opener serves those by
+    // the same names, so the base reads them as DeepSeek's (whose names the layout leaves alone).
+    let names = sparkflash_model::layout::checkpoint_names(architecture)
+        .map_err(|error| PlanError::Invalid(format!("the layout's slot names: {error}")))?;
     let mut claims = BTreeMap::new();
     for stack in stacks {
         for block in &stack.blocks {
@@ -998,7 +1012,8 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
                         let weight = claims.get(&format!("{stem}.weight"))?.3.as_deref()?;
                         Some(format!("{}.{read}", weight.strip_suffix(".weight")?))
                     })
-            });
+            })
+            .or_else(|| names.get(&spec.name).cloned());
         let base = slot.as_deref().unwrap_or(&spec.name);
         let global = match base {
             "embed.weight" => Some(Part::Embedding),
@@ -1062,7 +1077,7 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
             sections,
         });
     }
-    out
+    Ok(out)
 }
 
 /// The base image's symbols for each part instance the plan executes, grouped by part.

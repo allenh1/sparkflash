@@ -2481,6 +2481,47 @@ mod tests {
         }
     }
 
+    /// A tensor no block claims (the final norm, the head mixer) is read by its layout slot, as
+    /// the checkpoint opener serves it: window m5qs2 refused Inkling on `head_res_query` and Qwen
+    /// on `hc_head_down.weight`, which the plan held under their stored names.
+    #[test]
+    fn a_top_level_tensor_is_named_by_its_slot() {
+        const INKLING: &str =
+            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+        const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        for (model, config, slots) in [
+            (
+                "Inkling",
+                INKLING,
+                &["head_res_query", "norm.weight", "embed_norm.weight"][..],
+            ),
+            ("Qwen", QWEN, &["hc_head_down.weight", "head.weight"][..]),
+            (
+                "GLM",
+                GLM,
+                &["norm.weight", "head.weight", "embed.weight"][..],
+            ),
+        ] {
+            let architecture = sparkflash_model::layout::walked(
+                sparkflash_model::Architecture::from_json(config).expect(model),
+            )
+            .expect("the layout");
+            let plan =
+                EnginePlan::for_architecture(architecture, Target::Sm121, 4, 0).expect("plan");
+            let description = Description::at_crate_arithmetic(plan).expect("the description");
+            for slot in slots {
+                assert_eq!(
+                    description
+                        .named_tensor(slot)
+                        .map_err(|error| error.to_string()),
+                    Ok(*slot),
+                    "{model}"
+                );
+            }
+        }
+    }
+
     /// Inkling stores each layer's experts stacked (`experts.w13_weight`), and its slot keeps
     /// `{expert}`: the opener serves one view an expert. The description claims every view by the
     /// name the forward asks for, and no claim keeps the placeholder (window m5dpab2: the second

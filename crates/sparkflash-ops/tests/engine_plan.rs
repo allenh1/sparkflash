@@ -2111,9 +2111,11 @@ fn the_inkling_target_opens_on_the_base_value_table() {
     let missing_kinds: std::collections::BTreeSet<String> =
         missing.iter().map(|name| pattern(name)).collect();
     let planned: std::collections::BTreeSet<&str> = plan.names().collect();
+    // The tower's slots (`vision.*`) are the layout's too, and the language model's plan holds
+    // none of them: the tower plans its own (sparkflash_ops::tower).
     let unplanned: std::collections::BTreeSet<String> = slots
         .iter()
-        .filter(|slot| !planned.contains(*slot))
+        .filter(|slot| !slot.starts_with("vision.") && !planned.contains(*slot))
         .map(|slot| pattern(slot))
         .collect();
     assert!(
