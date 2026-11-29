@@ -317,7 +317,13 @@ fn unsupported(request: &EngineRequest) -> Option<&'static str> {
 /// its token width is packed, so only the positions between its two delimiters hold the
 /// placeholder; a wider stride has a row for every position. That is the difference between GLM's
 /// span and the released tower's, and it is the span that states which one it is.
-fn bad_spans(prompt: &[u32], images: &[VisionImage], image_token: u32) -> Option<String> {
+///
+/// A stack with no placeholder (`image_token` None) takes any id in a prompt and no image span.
+fn bad_spans(prompt: &[u32], images: &[VisionImage], image_token: Option<u32>) -> Option<String> {
+    let Some(image_token) = image_token else {
+        return (!images.is_empty())
+            .then(|| "the model names no image placeholder, so it takes no image span".to_owned());
+    };
     let mut next = 0usize;
     for (index, image) in images.iter().enumerate() {
         let span = &image.span;
@@ -1939,7 +1945,7 @@ mod tests {
             forced_tokens: Vec::new(),
             scored: false,
         };
-        assert_eq!(bad_spans(&job.prompt, &job.images, PLACEHOLDER), None);
+        assert_eq!(bad_spans(&job.prompt, &job.images, Some(PLACEHOLDER)), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
         let admit: Tp4DeviceAdmit = serde_json::from_slice(&wire).unwrap();
         // The tower rank: its canvas came ahead of the admission.
@@ -1962,37 +1968,51 @@ mod tests {
         prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
         assert!(
-            bad_spans(&prompt, &[image(4)], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[image(4)], Some(PLACEHOLDER)).is_some(),
             "past the prompt"
         );
         assert!(
-            bad_spans(&prompt, &[image(1)], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[image(1)], Some(PLACEHOLDER)).is_some(),
             "a text position"
         );
         assert!(
-            bad_spans(&prompt, &[], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[], Some(PLACEHOLDER)).is_some(),
             "a stray placeholder"
         );
         let mut short = image(2);
         short.pixels = vec![0u8; 3].into();
         assert!(
-            bad_spans(&prompt, &[short], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[short], Some(PLACEHOLDER)).is_some(),
             "the canvas size"
         );
         // A grid whose span length is not the grid's own is refused before any position is read.
         let mut straggle = image(2);
         straggle.span.grid.n_llm_h = 2;
         assert!(
-            bad_spans(&prompt, &[straggle], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[straggle], Some(PLACEHOLDER)).is_some(),
             "a span that is not its grid's length"
         );
         let mut two = prompt.clone();
         two.extend([PLACEHOLDER; 5]);
-        assert_eq!(bad_spans(&two, &[image(2), image(8)], PLACEHOLDER), None);
+        assert_eq!(
+            bad_spans(&two, &[image(2), image(8)], Some(PLACEHOLDER)),
+            None
+        );
         assert!(
-            bad_spans(&two, &[image(8), image(2)], PLACEHOLDER).is_some(),
+            bad_spans(&two, &[image(8), image(2)], Some(PLACEHOLDER)).is_some(),
             "out of order"
         );
+    }
+
+    /// A stack whose description names no placeholder takes every id, 0 included, in a prompt
+    /// (the base once read the missing id as 0 and refused a generated 0 fed back), and refuses
+    /// an image span by name.
+    #[test]
+    fn a_stack_with_no_placeholder_takes_every_id() {
+        assert_eq!(bad_spans(&[0, 5, 0, 129_264], &[], None), None);
+        let mut prompt = vec![0, 5];
+        prompt.extend([PLACEHOLDER; 5]);
+        assert!(bad_spans(&prompt, &[image(2)], None).is_some());
     }
 
     /// A packed span is admitted with its delimiters in place, and only its interior is read as
@@ -2006,18 +2026,27 @@ mod tests {
         prompt.extend(span);
         prompt.push(9);
         assert_eq!(
-            bad_spans(&prompt, std::slice::from_ref(&packed), GLM_PLACEHOLDER),
+            bad_spans(
+                &prompt,
+                std::slice::from_ref(&packed),
+                Some(GLM_PLACEHOLDER)
+            ),
             None
         );
         let mut interior = prompt.clone();
         interior[3] = 7;
         assert!(
-            bad_spans(&interior, std::slice::from_ref(&packed), GLM_PLACEHOLDER).is_some(),
+            bad_spans(
+                &interior,
+                std::slice::from_ref(&packed),
+                Some(GLM_PLACEHOLDER)
+            )
+            .is_some(),
             "an interior position that is not the placeholder"
         );
         // The released layout is not this span, and this one is not the released tower's.
         assert!(
-            bad_spans(&prompt, &[image(2)], GLM_PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[image(2)], Some(GLM_PLACEHOLDER)).is_some(),
             "a packed span is not the released tower's"
         );
     }

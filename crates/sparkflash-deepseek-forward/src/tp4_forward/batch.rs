@@ -3271,7 +3271,10 @@ fn upload_ids(tokens: &[u32]) -> Vec<u8> {
     let image_token = crate::device_link::image_token_id();
     tokens
         .iter()
-        .map(|&id| if id == HASH_SENTINEL { image_token } else { id })
+        .map(|&id| match image_token {
+            Some(image_token) if id == HASH_SENTINEL => image_token,
+            _ => id,
+        })
         .flat_map(u32::to_le_bytes)
         .collect()
 }

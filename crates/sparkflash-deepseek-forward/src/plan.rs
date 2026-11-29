@@ -221,7 +221,7 @@ pub fn tiny_values() -> ModelConfig {
         weight_scale: "ue8m0".to_owned(),
         compress_rope_theta: 160_000.0,
         compress_ratios: vec![2, 2, 0],
-        image_token_id: 127,
+        image_token_id: Some(127),
         gate_temp: 1.0,
         norm_topk_prob: true,
         vision_n_layers: None,

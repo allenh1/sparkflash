@@ -755,8 +755,10 @@ pub struct ModelConfig {
     pub compress_rope_theta: f64,
     /// Per-layer compression ratio, over `n_layers + n_mtp_layers` entries.
     pub compress_ratios: Vec<usize>,
-    /// The image placeholder token.
-    pub image_token_id: u32,
+    /// The image placeholder token, or None when the checkpoint names none: then no id is a
+    /// placeholder, and a prompt may hold any of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_token_id: Option<u32>,
     /// Routing temperature. Absent from the released config; the reference default is 1.0.
     #[serde(default = "default_gate_temp")]
     pub gate_temp: f64,
@@ -968,7 +970,7 @@ impl ModelConfig {
             weight_scale: "ue8m0".to_string(),
             compress_rope_theta: 160_000.0,
             compress_ratios: vec![2, 2, 0],
-            image_token_id: 127,
+            image_token_id: Some(127),
             gate_temp: 1.0,
             norm_topk_prob: true,
             vision_n_layers: None,
@@ -2054,7 +2056,7 @@ mod released {
             weight_scale: quant.scale_fmt.clone(),
             compress_rope_theta: text.compress_rope_theta,
             compress_ratios: text.compress_ratios,
-            image_token_id,
+            image_token_id: Some(image_token_id),
             gate_temp: default_gate_temp(),
             norm_topk_prob: text.norm_topk_prob,
             vision_n_layers: Some(vision.num_hidden_layers),

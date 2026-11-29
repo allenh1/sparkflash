@@ -637,7 +637,10 @@ pub fn from_facts(
         ),
         compress_rope_theta: by_part_float(compressed, "compress_rope_theta")?,
         compress_ratios,
-        image_token_id: u32::try_from(opt_int(facts, "image_token_id").unwrap_or(0))
+        // A description that names no placeholder has none: no id stands for an image.
+        image_token_id: opt_int(facts, "image_token_id")
+            .map(u32::try_from)
+            .transpose()
             .map_err(|_| "the plan's image token does not fit u32".to_owned())?,
         gate_temp: float(facts, "gate_temp")?,
         norm_topk_prob: boolean(facts, "norm_topk_prob", true),

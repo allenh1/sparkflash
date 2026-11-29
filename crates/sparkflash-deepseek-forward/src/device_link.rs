@@ -83,15 +83,17 @@ pub fn tower_refusal(gqa: Option<sparkflash_engine::config::GqaGeometry>) -> Opt
 ///
 /// It is a fact of the checkpoint, not of this crate: V4.1's is 129,264 and GLM-5.3-Flash's is
 /// 154,854, and the plan reads whichever the served description names.
+/// None when the description names no placeholder: then no id stands for an image.
 #[must_use]
-pub fn image_token_id() -> u32 {
+pub fn image_token_id() -> Option<u32> {
     crate::plan::cached_values().image_token_id
 }
 
 /// The rank that runs the vision tower: the owner of the image placeholder's embedding row.
+/// A stack with no placeholder has no tower and no image to send it; rank 0 then.
 #[must_use]
 pub fn tower_rank() -> usize {
-    image_token_id() as usize / crate::plan::vocab_per_rank()
+    image_token_id().map_or(0, |id| id as usize / crate::plan::vocab_per_rank())
 }
 
 /// A structured-output constraint a request carries: the schema, and the table that turns it into
