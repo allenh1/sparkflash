@@ -175,20 +175,22 @@ note = "Production's launch (debug build, NCCL reduce, prefix reuse on), 128 gre
 # is deleted and GLM runs on the base engine from its description, on the producer's types (D124)
 # with the absorbed MLA and the stated bodies' sum orders (D125); v4-producer-types.md measures it
 # and records the drift bar it misses (D126).
+# Version 5 moves its prompt chunks onto the bulk bodies and splits them by rows, as the crate's
+# prefill did (rule 4 of milestone 4); v5-bulk-prefill.md measures the reorder (D132).
 [[config]]
 model = "zai-org/GLM-5.3-Flash"
 world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 4
+version = 5
 evidence = "logprobs"
-reference = "references/glm53-tp4-sm121a-v4.json"
-fingerprint = "a903ff5e2651c5eb5a500180ca2d420a75aed5a8c33e94419e6d9279acb0baba"
-report = "docs/numerics/glm53/v4-producer-types.md"
-captured = "2026-11-27"
-approved = { decision = "GLM serves on the base engine on the producer's types; registered with the drift bar recorded as missed", date = "2026-11-28", report = "docs/numerics/glm53/v4-producer-types.md" }
-note = "Version 4 serves GLM on the base engine (build 2ef0a277, binary f216c40d), with BF16 streams and module outputs and f32 only where the producer casts (D124), the absorbed MLA (D125) and the producer's amax*(1/448) activation scale. Two free captures are bit-identical. Teacher-forced over 997 positions it is 97.89% top-1 and 2.851e-02 mean abs NLL from version 3, and 96.60% / 5.244e-02 from the anchor, against version 3's own 96.70% / 4.63e-02: rule 2's drift bar (98%, 0.02 nat) is missed and not raised. The synthetic separates the cause: the BF16 roundings alone move 2.2e-02 nat and, through the dynamic FP8 quantiser, version 3 to version 4 is the quantiser's own size (4.98e-02 against 4.7-5.5e-02); against the producer's eager logits version 4 is 3.206e-02 and version 3's types 3.318e-02, inside the producer's own 2.2-3.0e-02 kernel spread. The owner registered it with the miss recorded (D126). The committed monitor pair is unchanged; the version 3 to version 4 dumps exceed its 0.5 bars in five places and are not committed."
+reference = "references/glm53-tp4-sm121a-v5.json"
+fingerprint = "b01c4c97cf1e5efd74247fc4ccf1c6cb1a1cf6d782b2413778e56f0a21a106a6"
+report = "docs/numerics/glm53/v5-bulk-prefill.md"
+captured = "2026-11-29"
+approved = { decision = "GLM's prompt chunks run on the bulk bodies and split by rows (rule 4); registered with the drift bar recorded as missed", date = "2026-11-29", report = "docs/numerics/glm53/v5-bulk-prefill.md" }
+note = "Version 5 is rule 4 of milestone 4: a prompt chunk takes the bulk tiles for its projections, the run body for its pool scores and the chunk attention body, and splits by rows over the ranks; a decode row keeps the row GEMV. Each is a summation reorder over version 4's types (no type changes, D124). Clean build c12e6785, binary 364813c4; two free captures and the card's own check are bit-identical. Teacher-forced over 998 positions it is 97.495% top-1 and 3.140e-02 mean abs NLL from version 4 (rule 2's drift bar, 98% and 0.02 nat, missed and not raised, as D126 did for version 4), and 97.010% / 4.524e-02 from the anchor, against version 4's 96.598% / 5.244e-02. Known answers 3 of 3, own NLL 0.1231 nat a token (version 4: 0.1276). Decided overnight for the owner (D132). The committed monitor pair is unchanged."
 
 # Inkling-2-Small and Dory1.0-4B were registered before their first capture: both entries named
 # the configuration, version and evidence and left `reference` and `fingerprint` out. That is the
@@ -287,6 +289,17 @@ version = 3
 reference = "references/glm53-tp4-sm121a.json"
 fingerprint = "827ec5f682d512ccc73f10e6145a1ada548fbc027710d09330b34da61c3bafd6"
 reason = "the GLM crate is deleted; version 4 serves GLM on the base engine, on the producer's types"
+
+[[retired]]
+model = "zai-org/GLM-5.3-Flash"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 4
+reference = "references/glm53-tp4-sm121a-v4.json"
+fingerprint = "a903ff5e2651c5eb5a500180ca2d420a75aed5a8c33e94419e6d9279acb0baba"
+reason = "the base's prompt chunks run on the bulk bodies and split by rows; version 5 is rule 4's reorder"
 
 [[retired]]
 model = "thinkingmachines/Inkling-2-Small"

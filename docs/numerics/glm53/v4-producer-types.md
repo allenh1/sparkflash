@@ -16,10 +16,12 @@ limitations under the License.
 
 # GLM-5.3-Flash, numerics version 4: the base, on the producer's types
 
-**Registry state: version 4** (`numerics/references/glm53-tp4-sm121a-v4.json`, `a903ff5e…`,
-captured 2026-11-27 on build `2ef0a277`, binary `f216c40d`). Version 3 is retired with "the
-GLM crate is deleted; version 4 serves GLM on the base engine, on the producer's types"; its
-reference stays committed as the card this report measures against.
+**Registry state: retired by version 5** ([v5-bulk-prefill.md](v5-bulk-prefill.md), 2026-11-29: "the
+base's prompt chunks run on the bulk bodies and split by rows"). Registered as version 4
+(`numerics/references/glm53-tp4-sm121a-v4.json`, `a903ff5e…`, captured 2026-11-27 on build
+`2ef0a277`, binary `f216c40d`). Version 3 is retired with "the GLM crate is deleted; version 4
+serves GLM on the base engine, on the producer's types"; its reference stays committed as the card
+this report measures against.
 
 Version 4 is milestone 4's move ([08-glm-on-the-base.md](../../engine/08-glm-on-the-base.md)):
 GLM-5.3-Flash runs on the shared base engine, built from its description, and the GLM crate is
