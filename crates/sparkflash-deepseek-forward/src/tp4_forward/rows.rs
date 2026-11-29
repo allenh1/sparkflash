@@ -3282,7 +3282,9 @@ impl DeviceLayer<'_> {
     /// be a rows step's (the same answer on every rank: it depends on `n` alone).
     pub(super) fn sp_rows(&self, rows: &RowsState, n: usize) -> Option<SpRows> {
         let world = self.prefill_sp?;
-        if rows.bulk.is_none() || rows.ar_done.is_none() || n <= R_MAX {
+        // A bulk chunk is one past R_MAX rows, which is when its state carries a collective
+        // event; a stated stack's chunk carves no DeepSeek bulk state, so `bulk` is not the test.
+        if rows.ar_done.is_none() || n <= R_MAX {
             return None;
         }
         let part = n.div_ceil(world);

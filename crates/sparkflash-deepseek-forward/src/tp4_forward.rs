@@ -14213,6 +14213,11 @@ impl<'a> DeviceLayer<'a> {
         }
         if bulk && world > 1 {
             self.prefill_sp = Some(world);
+            if stated_splits {
+                eprintln!(
+                    "layer device: a stated manifold stack's bulk chunks split by rows over the {world} ranks (SPARKFLASH_PREFILL_SP=0 keeps them whole)"
+                );
+            }
         }
         Ok(())
     }
