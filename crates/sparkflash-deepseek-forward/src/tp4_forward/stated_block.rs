@@ -458,8 +458,10 @@ impl DeviceLayer<'_> {
             sink: m(names.sink, (heads, dim))?,
             o: m(names.o, (dim, query))?,
             layer: RelativeLayer {
-                // The bank is read whole: every rank scores every distance.
-                bank: vector(names.rel_bank, (d_rel * rank.rel_extent, true))?,
+                // The bank is read whole: every rank scores every distance. The attention
+                // kernels read it as stored, BF16: a widened copy would put each value's zero
+                // low half in every even slot.
+                bank: vector(names.rel_bank, (d_rel * rank.rel_extent, false))?,
                 rel_extent,
                 q_scale: vector(names.q_clip, (query, true))?,
                 rel_scale: vector(names.rel_clip, (heads * d_rel, true))?,
