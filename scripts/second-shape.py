@@ -634,6 +634,11 @@ def request_completion(
 
     Under `--ids token-ids` (the device arm, which serves no logprobs) the ids are the choice's
     `token_ids` and no alternatives are known."""
+    if args.model is None:
+        try:
+            args.model = served_model(args.url)
+        except WorldFailure as error:
+            fail(str(error))
     fields: dict[str, object] = {
         "model": args.model,
         "prompt": prompt,
@@ -1369,10 +1374,23 @@ def seam_drift(device: Path, host: Path) -> list[tuple[str, int, float, float, i
     return table
 
 
+def served_model(url: str) -> str:
+    """The model id the server answers to (a fixture serves under its own architecture's id)."""
+    try:
+        with urllib.request.urlopen(url + "/v1/models", timeout=30) as answer:
+            listing = json.loads(answer.read())
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise WorldFailure(f"the server at {url} did not list its model: {error}") from error
+    models = [entry.get("id") for entry in listing.get("data") or [] if entry.get("id")]
+    if len(models) != 1:
+        raise WorldFailure(f"the server at {url} lists {len(models)} models, not one: {models}")
+    return models[0]
+
+
 def post_prompt(url: str, prompt: list[int]) -> None:
     """One greedy token for `prompt`, so the group's first prefill pass is that prompt's."""
     body = json.dumps(
-        {"model": MODEL, "prompt": prompt, "max_tokens": 1, "temperature": 0.0}
+        {"model": served_model(url), "prompt": prompt, "max_tokens": 1, "temperature": 0.0}
     ).encode()
     request = urllib.request.Request(
         url + "/v1/completions", data=body, headers={"content-type": "application/json"}
@@ -1604,7 +1622,9 @@ def main() -> int:
         "--dump",
         help="write the served ids as a JSON list of lists, plus FILE.tops.json, and exit 0",
     )
-    compare_parser.add_argument("--model", default=MODEL)
+    compare_parser.add_argument(
+        "--model", help="the model id to request (default: the one the server lists)"
+    )
     compare_parser.add_argument("--max-tokens", type=int, default=8)
     compare_parser.add_argument("--ready-timeout", type=int, default=600)
     compare_parser.add_argument(
