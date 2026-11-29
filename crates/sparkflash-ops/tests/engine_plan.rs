@@ -2172,6 +2172,22 @@ fn the_walk_takes_the_patch_frames_from_the_stored_projection() {
         Some(1),
         "the stored projection embeds one frame"
     );
+    // The serve's boot check (tower and language) judges the stored kernel: the document's two
+    // frames name no tower body, the stored one frame names the axial tower's patchify.
+    let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+    let served = sparkflash_ops::parts::serving(Target::Sm121);
+    let refused = resolver
+        .boot_check_serving(&unsharded, &served)
+        .expect_err("two frames have no patch body");
+    assert!(
+        refused
+            .iter()
+            .all(|error| error.part == Part::VisionPatchEmbed),
+        "{refused:?}"
+    );
+    resolver
+        .boot_check_serving(&stored, &served)
+        .unwrap_or_else(|errors| panic!("the stored tower boots: {errors:?}"));
 }
 
 #[test]

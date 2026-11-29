@@ -101,7 +101,8 @@ fn the_device_prefill_and_decode_agree_with_the_host() {
         .expect("the device accepts a token after the history");
 }
 
-/// The device's answer against the host's: the same best token, and logits within the bound.
+/// The device's answer against the host's: the same best token (or a tie inside the bound on the
+/// host's row), and logits within the bound.
 fn compare(what: &str, host: &[f32], device: &[f32]) {
     assert_eq!(host.len(), device.len(), "{what}: the rows differ in width");
     let best = |values: &[f32]| -> usize {
@@ -139,10 +140,21 @@ fn compare(what: &str, host: &[f32], device: &[f32]) {
             );
         }
     }
-    assert_eq!(
-        device_best, host_best,
-        "{what}: the device chose {device_best} and the host {host_best}"
+    // The same best token, unless the host's own row ties the two inside the bound: logits each
+    // within the bound of the host's can swap two candidates the host holds closer than twice the
+    // bound, and no closer check exists on a random tiny. A flip past that gap fails.
+    let gap = host[host_best] - host[device_best];
+    assert!(
+        device_best == host_best || gap <= 2.0 * RELATIVE_TOLERANCE * scale,
+        "{what}: the device chose {device_best} and the host {host_best}, {gap:.5} apart on the \
+         host's row, past twice the bound"
     );
+    if device_best != host_best {
+        eprintln!(
+            "{what}: a tie inside the bound: the device chose {device_best}, the host \
+             {host_best}, {gap:.5} apart on the host's row"
+        );
+    }
     assert!(
         difference <= RELATIVE_TOLERANCE * scale,
         "{what}: the logits differ by {difference}, past the bound {}",

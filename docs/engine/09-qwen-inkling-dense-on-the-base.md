@@ -1118,7 +1118,18 @@ world 4 only.
   `[1024, 3, 2, 14, 14]` and Qwen3.8 `[1152, 3, 2, 16, 16]` at 2), so their plans do not move.
   Test: `the_walk_takes_the_patch_frames_from_the_stored_projection`. Same-boot crate rows
   (m5dg5): plain greedy 6 of 6 at 30.5 tok/s, image probe 7 answered; 117K first token 113.9 s
-  and 38.9 ms a token, repeat 34.3 ms a token.
+  and 38.9 ms a token, repeat 34.3 ms a token. DSpark drafted (adaptive to 7): greedy 6 of 6 at
+  40.5 tok/s; 117K 110.1 s and 28.6 ms a token (297 of 366 accepted); repeat 14.5 ms a token (636
+  of 649).
+* **Decision (2026-11-29, overnight): the crate's device test allows a tie inside its bound.**
+  `the_device_prefill_and_decode_agree_with_the_host` failed in m5dg5 at decode: the device chose
+  122 (1.0781) and the host 156 (1.0773), with every logit inside the bound (largest difference
+  0.00285 against 0.0108). The tinies regroup six layers a block since `f3deec3d`, and the new
+  random row holds two candidates closer than the bound. Logits each within the bound can swap two
+  candidates that the host holds closer than twice the bound, so the argmax added nothing there.
+  The test now takes a different choice only when the host's own row holds the two within twice
+  the bound, and prints the tie. A flip past that gap still fails, and the logit bound is
+  unchanged.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling 79 to 0); identity and version 3 registered before the deletion.
