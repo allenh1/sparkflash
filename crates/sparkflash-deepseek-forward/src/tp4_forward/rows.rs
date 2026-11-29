@@ -676,11 +676,12 @@ pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeom
                 kda.heads
             ));
         }
-        return Ok(Some(sparkflash_ops::gdn::GdnGeometry::kda(
+        return off_walk_heads(sparkflash_ops::gdn::GdnGeometry::kda(
             kda.heads / world,
             kda.head_dim,
             kda.conv,
-        )));
+        ))
+        .map(Some);
     }
     if values.gdn_layers.is_empty() {
         return Ok(None);
@@ -700,13 +701,35 @@ pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeom
             gdn.key_heads, gdn.value_heads
         ));
     }
-    Ok(Some(sparkflash_ops::gdn::GdnGeometry {
+    off_walk_heads(sparkflash_ops::gdn::GdnGeometry {
         key_heads: gdn.key_heads / world,
         heads: gdn.value_heads / world,
         key_dim: gdn.key_dim,
         value_dim: gdn.value_dim,
         taps: gdn.conv,
-    }))
+    })
+    .map(Some)
+}
+
+/// A rank's recurrent geometry, refused at the open when its per-head projections cannot run.
+///
+/// Off the stated walk a recurrent block's projections run on the dense format route, and the
+/// beta (and Gated DeltaNet's decay) projection has one output row a head. The route's tile steps
+/// [sparkflash_kernels::dense_format::STEP] rows, so a rank's heads must be a whole number of
+/// steps; otherwise the first step failed at that projection (window m5qs11's kda-dense: 16 heads
+/// left 8 a rank at world 2, 4 at world 4). The stated walk's tiled projections take any width.
+fn off_walk_heads(
+    geometry: sparkflash_ops::gdn::GdnGeometry,
+) -> Result<sparkflash_ops::gdn::GdnGeometry, String> {
+    let step = sparkflash_kernels::dense_format::STEP;
+    if !crate::plan::stated_stack() && !geometry.heads.is_multiple_of(step) {
+        return Err(format!(
+            "rows {}: {} heads a rank, and off the stated walk the per-head projections run on the dense format tile, which steps {step} output rows; the block needs a multiple of {step} heads on each rank",
+            recurrent_kind(),
+            geometry.heads
+        ));
+    }
+    Ok(geometry)
 }
 
 /// Each recurrent block's two regions' bytes in block order, its conv history and then its

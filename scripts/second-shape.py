@@ -219,9 +219,11 @@ STORED_FORMATS = {
         },
     },
     # Kimi Delta Attention as the first block, in the GLM-5.3-Flash spelling (linear_attn_config:
-    # 16 heads of 128, a 4-tap conv, the forget gate bounded at -5), split by heads at worlds 2
+    # 128 heads of 128, a 4-tap conv, the forget gate bounded at -5), split by heads at worlds 2
     # and 4, with the dense-mlp variant's gated MLP on the BF16 dense route. The stack after it is
-    # the fixture's MLA.
+    # the fixture's MLA. Off the stated walk the beta projection (one output row a head) runs on
+    # the dense format tile, which steps 32 rows, so each rank holds a whole step of heads at
+    # world 4; 16 heads left 8 and 4 a rank, which the open now refuses (m5qs11).
     "kda-dense": {
         "quant_method": "bf16",
         "scale_fmt": "ue8m0",
@@ -231,7 +233,7 @@ STORED_FORMATS = {
             "intermediate_size": 1024,
             "layer_types": ["linear_attention"] + ["compressed_attention"] * 7,
             "linear_attn_config": {
-                "num_heads": 16,
+                "num_heads": 128,
                 "head_dim": 128,
                 "short_conv_kernel_size": 4,
                 "gate_lower_bound": -5.0,
