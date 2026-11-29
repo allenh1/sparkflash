@@ -18342,11 +18342,15 @@ fn run_forward_loop(
     let shared_started = std::time::Instant::now();
     // Same rule as head_total: the counters must be read before the prewarm moves them.
     let shared_prewarm_timer = BlockTimer::start(probe_on);
+    // A stack with no shared expert (Inkling's) gathers none, as the device staging below stages
+    // none; the release seam's per-layer read refuses such a layer by name.
     let mut shared_gathers: Vec<SharedExpertGather> = Vec::with_capacity(n_layers);
-    for layer in 0..n_layers {
-        shared_gathers.push(gather_shared_expert_source(
-            &cuda, arena, request, layer, transport,
-        )?);
+    if config.n_shared_experts >= 1 {
+        for layer in 0..n_layers {
+            shared_gathers.push(gather_shared_expert_source(
+                &cuda, arena, request, layer, transport,
+            )?);
+        }
     }
     // WS-D: the same full-width bytes stay on the device from here on. The B12x repack of w1/w3/w2
     // and their scale grids is warmup work inside shared_prewarm, so it is outside the step timer;

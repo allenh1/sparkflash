@@ -643,6 +643,13 @@ quantizer and the layout's stated facts.
     none), but the loop's run-scope cache read it for any head. It now reads it only where the
     stack is not low-rank. The release seam's head, which norms, refuses by name when none is
     cached.
+* **Status (2026-11-29, Inkling in window gd7c).** The release converted through the base at
+  world 4 (512 s, 93 GB a node). Both base legs, and the second shape at worlds 1, 2 and 4,
+  refused at the forward loop's open: `the plan states no stored format for layer 0's shared
+  expert`. The loop gathered a shared expert for every layer, though Inkling has none and the
+  device staging beside it already stages none for such a stack. The gather now follows the same
+  condition (`n_shared_experts >= 1`), and the release seam's per-layer read still refuses a
+  layer without one by name.
 
 ### N. Numerics
 
