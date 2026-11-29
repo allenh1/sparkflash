@@ -1912,6 +1912,7 @@ impl DeviceLayer<'_> {
     ) -> Result<(), String> {
         sparkflash_kernels::cuda_driver::stage_timing_forward("prefill", n);
         let dump = rows_dump_dir()?;
+        let _sublayers = SublayerDump::open(dump.clone());
         let b = rows.b;
         let (dim, hc) = (self.dim, self.hc_mult);
         if let Some(dir) = dump.as_deref() {
@@ -2013,7 +2014,7 @@ impl DeviceLayer<'_> {
     /// Each `(suffix, buffer, bytes)` of the rows as `<dir>/<name>-<suffix>.bin` (a suffix names its
     /// workspace span, whose dtype the span documents; the BF16 spans are half the f32 width), after the device
     /// has finished every launch queued so far. A diagnostic: it stalls the step at each call.
-    fn rows_dump(
+    pub(super) fn rows_dump(
         &self,
         dir: &std::path::Path,
         name: &str,
@@ -2063,6 +2064,40 @@ fn rows_dump_dir() -> Result<Option<std::path::PathBuf>, String> {
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("rows dump {}: {error}", dir.display()))?;
     Ok(Some(dir))
+}
+
+/// The directory of the pass [rows_dump_dir] is dumping, while it runs: a stated block's walk
+/// dumps each sublayer's rows there too ([sublayer_dump_dir]), which the per-layer dump cannot,
+/// because a block's sublayers reuse the same buffers.
+static SUBLAYER_DUMP: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Holds [SUBLAYER_DUMP] for the length of the dumped pass, and clears it however the pass ends.
+struct SublayerDump;
+
+impl SublayerDump {
+    fn open(dir: Option<std::path::PathBuf>) -> Option<Self> {
+        let dir = dir?;
+        *SUBLAYER_DUMP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir);
+        Some(Self)
+    }
+}
+
+impl Drop for SublayerDump {
+    fn drop(&mut self) {
+        *SUBLAYER_DUMP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// The directory a sublayer's rows are dumped into, while the dumped pass runs; None otherwise.
+pub(super) fn sublayer_dump_dir() -> Option<std::path::PathBuf> {
+    SUBLAYER_DUMP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// The modelled wall of a c=1 step on GB10 that verifies `depth` drafts (ms): the draft, the

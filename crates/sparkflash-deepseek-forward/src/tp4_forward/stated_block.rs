@@ -742,6 +742,22 @@ impl DeviceLayer<'_> {
             } else {
                 self.stated_ffn((stated, state), ffn, b, layer, n, share, false)?;
             }
+            // `SPARKFLASH_ROWS_DUMP`: the sublayer's normed input and its output before the
+            // reduce (the host's `pre_attention_hidden`/`pre_ffn_hidden` and
+            // `attention_out`/`ffn_out`).
+            let dump = super::spec::sublayer_dump_dir();
+            if let Some(dir) = dump.as_deref() {
+                self.rows_dump(
+                    dir,
+                    &format!("L{layer:02}-s{sublayer}"),
+                    &[
+                        ("normed", b.normed, n * dim * 4),
+                        ("out", b.attn_out, n * dim * 2),
+                    ],
+                    0,
+                    n,
+                )?;
+            }
             self.reduce_layer_rows(
                 rows,
                 "all_reduce",
@@ -774,6 +790,15 @@ impl DeviceLayer<'_> {
                         self.relative_snapshot(block_rows, layer, 2 + sublayer, seg)?,
                     )
                     .map_err(what)?;
+            }
+            if let Some(dir) = dump.as_deref() {
+                self.rows_dump(
+                    dir,
+                    &format!("L{layer:02}-s{sublayer}"),
+                    &[("conv", block_rows.conv_out.0, n * dim * 4)],
+                    0,
+                    n,
+                )?;
             }
             stack
                 .mixer

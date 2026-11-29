@@ -2211,6 +2211,15 @@ impl InferenceEngine {
                 &ffn_norm,
                 config.norm_eps as f32,
             )?;
+            if let Some(row) = boundary.as_deref_mut() {
+                row.push_block_input(
+                    config,
+                    boundary::PRE_FFN_HIDDEN,
+                    boundary::PRE_FFN_XHAT,
+                    boundary::PRE_FFN_SCALES,
+                    &scratch.ffn_in,
+                )?;
+            }
         } else if post.is_none() && config.stated().low_rank_mixer() {
             scratch.ffn_mixes.post = stated::low_rank_enter(
                 config,
