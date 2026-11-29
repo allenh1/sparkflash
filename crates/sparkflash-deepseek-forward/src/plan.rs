@@ -1327,13 +1327,23 @@ pub fn layer_prefix(block: usize, segment: &str) -> &'static str {
 
 /// The layer root a claim lives under, e.g. `layers.7`.
 ///
-/// The root is cut from a claimed name, never spelled here.
+/// The root is cut from a claimed name, never spelled here: any of the block's claims, since
+/// every claim of a block lives under its root and not every block claims the same tensors (a
+/// low-rank stack's sublayer norms are `hc_attn_norm`, and it claims no `attn_norm`).
 ///
 /// # Panics
 /// The block claims no tensor.
 #[must_use]
 pub fn layer_root(block: usize) -> &'static str {
-    let name = layer_claim(block, "attn_norm.weight");
+    let description = description();
+    let name = description
+        .claims
+        .iter()
+        .filter(|((candidate, _), _)| *candidate == block)
+        .flat_map(|(_, names)| names.iter())
+        .map(String::as_str)
+        .find(|name| name.match_indices('.').nth(1).is_some())
+        .unwrap_or_else(|| panic!("forward open: block {block} claims no tensor"));
     let at = name
         .match_indices('.')
         .nth(1)

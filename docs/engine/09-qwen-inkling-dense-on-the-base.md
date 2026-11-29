@@ -651,6 +651,16 @@ quantizer and the layout's stated facts.
   condition (`n_shared_experts >= 1`), and the release seam's per-layer read still refuses a
   layer without one by name.
 
+* **Status (2026-11-29, window m5qb2, at `c12e6785`).** Every Qwen base leg (TP 4 plain and
+  MTP, TP 1 plain, MTP and DFlash 2) panicked at the layer device's open: `forward open: block 0
+  claims no tensor ending .attn_norm.weight`. The open checked each block norm's encoding for the
+  release seam's kernel, and a low-rank stack claims its sublayer norms as `hc_attn_norm` and
+  `hc_ffn_norm`, with no `attn_norm`. A stated stack runs no seam kernel over a block norm; its
+  walk reads each norm under its own claim and `stated_vector` refuses one that is not BF16. The
+  check now runs over the release walk's layers only (none for a stated stack, as the seam cache
+  beside it decodes none). `layer_root`, which cut a block's root from its `attn_norm` claim, now
+  cuts it from any of the block's claims.
+
 ### N. Numerics
 
 * **N1.** `scripts/producer-capture.py` learns Qwen (HF BF16 for 3.8 and 3.6; the ModelOpt NVFP4
@@ -1150,6 +1160,13 @@ world 4 only.
   placeholder. No other release stores a stacked expert, so their claims do not move. Test:
   `a_stacked_expert_claim_stands_for_every_view`. The real release would have stopped at the same
   open once past the tower's boot check.
+* **Status (2026-11-29, window m5qb2, at `c12e6785`).** Past the shared-expert gather, both base
+  legs and the second shape at worlds 1, 2 and 4 refused at the layer device's open: `q_lora_rank
+  is zero, so the GEMV has no output`. The open refused a zero width for each of the release
+  walk's MLA projections, and Inkling's relative attention (like Qwen's gated GQA) states no
+  low-rank query. A stated stack never launches that projection, so the zero is refused only for
+  the release walk; the head widths, which size the stated walk too, stay refused, and a zero
+  shape that reached `launch_projection` is still refused by its launcher.
 * **Decision (2026-11-29, overnight): the crate's device test allows a tie inside its bound.**
   `the_device_prefill_and_decode_agree_with_the_host` failed in m5dg5 at decode: the device chose
   122 (1.0781) and the host 156 (1.0773), with every logit inside the bound (largest difference
@@ -1161,7 +1178,7 @@ world 4 only.
   unchanged.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
-  inkling 79 to 0); identity and version 3 registered before the deletion.
+  inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.
 
 Order: V, then R, then A, C, M beside I and W; D after R, A and M; one four-node window for the
 producer capture, the version 3 capture and the speed table; S last.

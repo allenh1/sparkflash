@@ -12380,9 +12380,17 @@ impl<'a> DeviceLayer<'a> {
         // an F32 row would stride it as BF16 - half the row read, garbage after - and say nothing,
         // so the dtype is refused here the way the host seam refuses it before position 0
         // (read_layer_seam_raw). Every layer is checked, and the refusal names the tensor and both
-        // encodings.
+        // encodings. A stated stack runs no seam kernel over a block norm: the stated walk reads
+        // each sublayer's norm under its own claim (a low-rank stack's `hc_attn_norm`, which
+        // claims no `attn_norm`) and refuses one that is not BF16 (`stated_vector`), as the seam
+        // cache below decodes no layer for it.
         let norm_dtype = if SEAM_NORM_BF16 == 1 { "BF16" } else { "F32" };
-        for layer in 0..config.n_layers {
+        let seam_norm_layers = if crate::plan::stated_stack() {
+            0
+        } else {
+            config.n_layers
+        };
+        for layer in 0..seam_norm_layers {
             for name in [
                 crate::plan::layer_claim(layer, "attn_norm.weight"),
                 crate::plan::layer_claim(layer, "ffn_norm.weight"),
@@ -12937,12 +12945,17 @@ impl<'a> DeviceLayer<'a> {
             .map_err(|_| format!("layer device: head_dim {} does not fit", config.head_dim))?;
         let q_cols_u32 = u32::try_from(q_cols)
             .map_err(|_| format!("layer device: q cols {q_cols} do not fit"))?;
+        // These are the release walk's MLA projections. A stated stack runs its own attention,
+        // and grouped-query or relative attention states no low-rank query (q_lora_rank is zero);
+        // it never launches the first, and a zero shape that reached `launch_projection` is still
+        // refused by its launcher. The head widths size the stated walk too, so they stay refused.
+        let no_low_rank_query = crate::plan::stated_stack();
         for (name, cols) in [
             ("q_lora_rank", q_lora_cols),
             ("head_dim", kv_cols),
             ("q cols", q_cols_u32),
         ] {
-            if cols == 0 {
+            if cols == 0 && !(no_low_rank_query && name == "q_lora_rank") {
                 return Err(format!(
                     "layer device: {name} is zero, so the GEMV has no output"
                 ));
