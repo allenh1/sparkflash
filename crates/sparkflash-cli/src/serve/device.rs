@@ -92,8 +92,8 @@ const SAMPLING_EPS: f32 = 1e-5;
 /// The fabric the device path reports: NCCL over the RoCE rail, plus the TCP control channel.
 const DEVICE_FABRIC: &str = "nccl roce tp4 device";
 
-/// The template's reasoning delimiters and the end of sequence, resolved by name from the tokenizer.
-const THINK_START: &str = "<think>";
+/// The template's reasoning close and the end of sequence, resolved by name from the tokenizer
+/// (the open is the codec's: [`sparkflash_model::prompt::PromptCodec::opens_thinking`]).
 const THINK_END: &str = "</think>";
 const END_OF_SEQUENCE: &str = "<｜end▁of▁sentence｜>";
 
@@ -266,7 +266,8 @@ pub struct DeviceDriver {
     max_tokens: usize,
     max_model_len: usize,
     vocab_size: usize,
-    think_start: Option<u32>,
+    /// The checkpoint's prompt codec: whether a prompt left its thinking block open.
+    codec: Arc<dyn sparkflash_model::prompt::PromptCodec>,
     end_of_sequence: u32,
     /// The end-of-sequence id, then the checkpoint's other turn ends (`Tokens::turn_ends`).
     stop_ids: Vec<u32>,
@@ -439,9 +440,7 @@ impl ApiInferenceEngine for DeviceDriver {
         };
         let greedy = request.temperature < SAMPLING_EPS;
         let seed = request.seed.unwrap_or_else(|| self.random_seed());
-        let reasoning = request.thinking
-            && self.think_start.is_some()
-            && request.prompt_tokens.last().copied() == self.think_start;
+        let reasoning = request.thinking && self.codec.opens_thinking(&request.prompt_tokens);
         // A teacher-forced request generates exactly its forced tokens, so no stop id cuts it
         // short; the router has already checked that it is greedy and asks for logprobs.
         let forced = !request.forced_tokens.is_empty();
@@ -1599,7 +1598,6 @@ fn start_leader(
         ),
     ));
     let id = |name: &str| tokenizer.tokenizer().token_to_id(name);
-    let think_start = id(THINK_START);
     let think_end = id(THINK_END);
     // The stop token is the file's, not this build's: a tokenizer from another family stops on its
     // own token (GLM's release ends on `<|endoftext|>`, not `</s>`). The engine's own name is
@@ -1678,7 +1676,7 @@ fn start_leader(
         max_model_len: device.max_model_len,
         // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
         vocab_size: architecture.vocab_size,
-        think_start,
+        codec: Arc::clone(&codec.0),
         end_of_sequence,
         stop_ids: architecture.tokens.turn_ends(end_of_sequence),
         cluster,
