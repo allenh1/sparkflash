@@ -35,16 +35,18 @@ use sparkflash_model_deepseek_v41::forward::{InferenceEngine, SequenceState};
 const CONFIG: &str = include_str!("fixtures/inkling-tiny/config.json");
 /// The release's own quantization groups: the tiny keeps its 48 layers, so every group names a
 /// tensor the tiny stores.
-const QUANT: &str =
-    include_str!("../../../models/configs/inkling2_small.hf_quant.json");
+const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
 
 /// Sixteen ids under the tiny's cut of 250: past the windowed layers' eight positions and the
 /// log scaling's floor of four, so the window trims and tau moves.
 const TOKENS: [u32; 16] = [3, 17, 42, 5, 63, 0, 28, 9, 11, 200, 7, 33, 21, 60, 14, 90];
 
 /// Every position's greedy id under the writer's recipes (the head's first rows are drawn wider,
-/// so the argmax is decided by a margin).
-const PINNED: [usize; 16] = [2, 3, 4, 7, 6, 3, 4, 3, 6, 2, 0, 0, 5, 3, 0, 6];
+/// so the argmax is decided by a margin) and the release's expert activation rules (doc 09 D127).
+/// With the rules off (`SPARKFLASH_ACTIVATIONS=wide`) the ids are the earlier pin,
+/// `[2, 3, 4, 7, 6, 3, 4, 3, 6, 2, 0, 0, 5, 3, 0, 6]`: the 4-bit inputs move a random tiny's
+/// narrow margins.
+const PINNED: [usize; 16] = [3, 6, 6, 7, 1, 2, 4, 1, 5, 5, 5, 0, 7, 3, 5, 5];
 
 struct Scratch(PathBuf);
 

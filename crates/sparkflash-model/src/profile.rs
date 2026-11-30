@@ -193,6 +193,48 @@ pub struct DecodeProfile {
     pub tensor_cores: Option<bool>,
 }
 
+/// How the routed experts' inputs take the release's activation rules (doc 09 D127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationsMode {
+    /// The rules the release's quantization groups state (`required_activation_quantization`).
+    Release,
+    /// Wide activations, no quantizer: the crate's arithmetic before D127. Refused on a release
+    /// that states no rule, where there is nothing to opt out of.
+    Wide,
+}
+
+impl ActivationsMode {
+    /// The rule each layer's experts run under `mode` (unset is [Self::Release]), from the rules
+    /// the release states (`stated`, one a layer): the release's own, or none under
+    /// [Self::Wide].
+    ///
+    /// # Errors
+    /// [Self::Wide] on a release that states no rule: there is nothing to opt out of.
+    pub fn resolve(
+        mode: Option<Self>,
+        stated: &[Option<crate::format::ActivationRule>],
+    ) -> Result<Vec<Option<crate::format::ActivationRule>>, String> {
+        match mode.unwrap_or(Self::Release) {
+            Self::Release => Ok(stated.to_vec()),
+            Self::Wide if stated.iter().all(Option::is_none) => Err(
+                "numerics.activations = \"wide\" (SPARKFLASH_ACTIVATIONS=wide) opts out of the \
+                 release's activation rules, but this release states none; unset it"
+                    .to_owned(),
+            ),
+            Self::Wide => Ok(Vec::new()),
+        }
+    }
+}
+
+/// The numerics section: choices that change a model's arithmetic against its release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NumericsProfile {
+    /// The expert activations' rule ([ActivationsMode::Release] by default).
+    pub activations: Option<ActivationsMode>,
+}
+
 /// The attention-cache representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -592,6 +634,8 @@ pub struct ModelProfile {
     pub decode: DecodeProfile,
     /// Attention caches.
     pub attention: AttentionProfile,
+    /// Arithmetic choices against the release.
+    pub numerics: NumericsProfile,
     /// Speculation.
     pub speculation: SpeculationProfile,
     /// The speculative drafter's kernel variants.
@@ -681,6 +725,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_PREFILL_ACTIVATION", "prefill.activation"),
     ("SPARKFLASH_DECODE_MMA", "decode.tensor_cores"),
     ("SPARKFLASH_LATENT_CACHE", "attention.latent_cache"),
+    ("SPARKFLASH_ACTIVATIONS", "numerics.activations"),
     ("SPARKFLASH_DSPARK", "speculation.enabled"),
     ("SPARKFLASH_DRAFT_DEPTH", "speculation.depth"),
     ("SPARKFLASH_DRAFT_DRAFTS", "speculation.drafts"),
@@ -1266,6 +1311,7 @@ pub fn refuse_stated_unreached_images(model: &str, profile: &ModelProfile) -> Re
 const ENUM_FIELDS: &[&str] = &[
     "prefill.activation",
     "attention.latent_cache",
+    "numerics.activations",
     "diagnostics.probe",
     "drafter.logits",
     "speculation.depth_policy",
@@ -1470,6 +1516,13 @@ impl ModelProfile {
                     other => return Err(env_error(name, other, field, "auto, f32 or fp8")),
                 });
             }
+            "numerics.activations" => {
+                self.numerics.activations = Some(match value {
+                    "release" => ActivationsMode::Release,
+                    "wide" => ActivationsMode::Wide,
+                    other => return Err(env_error(name, other, field, "release or wide")),
+                });
+            }
             "diagnostics.probe" => {
                 self.diagnostics.probe = Some(match value {
                     "0" | "off" => ProbeMode::Off,
@@ -1542,6 +1595,7 @@ impl ModelProfile {
         row!("prefill.drafting_prompt", self.prefill.drafting_prompt);
         row!("decode.tensor_cores", self.decode.tensor_cores);
         row!("attention.latent_cache", self.attention.latent_cache);
+        row!("numerics.activations", self.numerics.activations);
         row!("attention.selected_tokens", self.attention.selected_tokens);
         row!("speculation.enabled", self.speculation.enabled);
         row!("speculation.depth", self.speculation.depth);
@@ -1841,6 +1895,7 @@ probe = "hash"
             match field {
                 "prefill.activation" | "attention.latent_cache" | "drafter.logits" => "fp8",
                 "diagnostics.probe" => "hash",
+                "numerics.activations" => "wide",
                 "speculation.depth_policy" => "fixed",
                 other => panic!("{other} has no accepted value"),
             }

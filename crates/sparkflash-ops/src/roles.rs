@@ -938,7 +938,14 @@ pub struct ScaledLayer {
     /// The grouped MMA's table, laid out when a prompt's experts walk the tensor cores
     /// ([ExpertWalk::mma]).
     pub mma: Option<ScaledTable>,
+    /// The release's rule for both projections' inputs (doc 09 D127), `None` for wide inputs.
+    pub activation: Option<sparkflash_model::format::ActivationRule>,
 }
+
+/// Folds each of `rows` f32 row maxima at a device address over the ranks that each hold a run
+/// of the row's columns, so the four-over-six rule's row global is the whole row's (doc 09 D127).
+/// `None` where this rank holds whole rows.
+pub type RowMaxFold<'f> = &'f dyn Fn(Deviceptr, usize) -> Result<(), BackendError>;
 
 /// A layer's experts as the grouped MMA (`bulk_moe_gate_up_capped` / `bulk_moe_down` and their
 /// `_mx8` forms) reads them: [Self::ENTRIES] pointers an expert (the interleaved gate/up's codes
@@ -1037,8 +1044,11 @@ pub struct ScaledRows {
     pub activated: Deviceptr,
     /// `[slots][hidden]` f32, each slot's down row.
     pub down: Deviceptr,
-    /// `[rows][hidden]` f32, the shared mix of the slots' rows.
+    /// `[rows][hidden]` f32, the shared mix of the slots' rows; [ScaledExperts::run] stages the
+    /// gate/up input's activation rule here before the mix is written.
     pub mix: Deviceptr,
+    /// `[slots]` f32, the down input's row maxima a group folds.
+    pub amax: Deviceptr,
 }
 
 /// The scaled experts' shape on this rank.
@@ -1068,6 +1078,7 @@ pub struct ScaledShape {
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledExperts {
     kernels: [Bound; 7],
+    quantize: [Bound; 4],
     plan: Bound,
     walk: ExpertWalk,
     mma: Option<[Bound; 5]>,
@@ -1087,6 +1098,19 @@ impl ScaledExperts {
             ("epilogue_expert_mix", Precision::F32),
         ],
     };
+    /// The release's activation rules as fake quantization (doc 09 D127), and the row maxima a
+    /// group folds.
+    pub const QUANTIZE: KernelTable<4> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("epilogue_quantize_nvfp4_rows", Precision::NvFp4),
+            ("epilogue_quantize_mxfp8_rows", Precision::MxFp8),
+            ("epilogue_row_amax", Precision::F32),
+            ("epilogue_amax_fold", Precision::F32),
+        ],
+    };
+    /// The quantizers' block.
+    const QUANTIZE_BLOCK: u32 = 256;
     /// The shared plan the item walk reads.
     pub const PLAN: KernelTable<1> = KernelTable {
         image: Image::MoePlan,
@@ -1125,6 +1149,7 @@ impl ScaledExperts {
         let walk = ExpertWalk::from_env()?;
         Ok(Self {
             kernels: Self::TABLE.load(cuda)?,
+            quantize: Self::QUANTIZE.load(cuda)?,
             plan,
             walk,
             mma: if walk.mma() {
@@ -1152,6 +1177,153 @@ impl ScaledExperts {
         )
     }
 
+    /// `rule` over `rows` rows of `width` (doc 09 D127): `x` read and `y` written in their forms,
+    /// f32 (`planes` 1) or the MMA's BF16 head and remainder `plane` elements apart (2); `y` may
+    /// be `x`. An NVFP4 row's global is `amax`'s, or the row's own without one.
+    ///
+    /// # Errors
+    /// A width that is not whole blocks of the rule, or the driver's refusal.
+    #[allow(clippy::too_many_arguments)] // the two sides' forms, the maxima and the shape
+    fn quantize_rows<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        rule: sparkflash_model::format::ActivationRule,
+        (x, x_plane, in_planes): (Deviceptr, usize, usize),
+        (y, y_plane, out_planes): (Deviceptr, usize, usize),
+        amax: Option<Deviceptr>,
+        (rows, width): (usize, usize),
+    ) -> Result<(), BackendError> {
+        use sparkflash_model::format::ActivationRule;
+        let [nvfp4, mxfp8, _, _] = self.quantize;
+        let (kernel, block) = match rule {
+            ActivationRule::Nvfp4FourOverSix => (nvfp4, 16),
+            ActivationRule::Mxfp8 => (mxfp8, 32),
+        };
+        if !width.is_multiple_of(block) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the {} activation rule reads rows of whole {block}-element blocks; this \
+                     rank's rows are {width} wide",
+                    rule.name()
+                ),
+            ));
+        }
+        let grid = (
+            (u32::try_from(rows).unwrap_or(u32::MAX), 1, 1),
+            (Self::QUANTIZE_BLOCK, 1, 1),
+        );
+        match rule {
+            ActivationRule::Nvfp4FourOverSix => cx.launch(
+                kernel,
+                grid,
+                &[
+                    x.0,
+                    x_plane as u64,
+                    y.0,
+                    y_plane as u64,
+                    amax.map_or(0, |amax| amax.0),
+                    rows as u64,
+                    width as u64,
+                    in_planes as u64,
+                    out_planes as u64,
+                ],
+            ),
+            ActivationRule::Mxfp8 => cx.launch(
+                kernel,
+                grid,
+                &[
+                    x.0,
+                    x_plane as u64,
+                    y.0,
+                    y_plane as u64,
+                    rows as u64,
+                    width as u64,
+                    in_planes as u64,
+                    out_planes as u64,
+                ],
+            ),
+        }
+    }
+
+    /// The down input's activation rule over `slots` rows of `intermediate`, in place: an NVFP4
+    /// row's global folded over the group first when `group` is given.
+    fn quantize_down<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        rule: sparkflash_model::format::ActivationRule,
+        (activated, plane, planes): (Deviceptr, usize, usize),
+        (amax, group): (Deviceptr, Option<RowMaxFold<'_>>),
+        (slots, intermediate): (usize, usize),
+    ) -> Result<(), BackendError> {
+        let maxima = match (rule, group) {
+            (sparkflash_model::format::ActivationRule::Nvfp4FourOverSix, Some(fold)) => {
+                let [_, _, row_amax, _] = self.quantize;
+                cx.launch(
+                    row_amax,
+                    (
+                        (u32::try_from(slots).unwrap_or(u32::MAX), 1, 1),
+                        (Self::QUANTIZE_BLOCK, 1, 1),
+                    ),
+                    &[
+                        activated.0,
+                        plane as u64,
+                        amax.0,
+                        slots as u64,
+                        intermediate as u64,
+                        planes as u64,
+                    ],
+                )?;
+                fold(amax, slots)?;
+                Some(amax)
+            }
+            _ => None,
+        };
+        self.quantize_rows(
+            cx,
+            rule,
+            (activated, plane, planes),
+            (activated, plane, planes),
+            maxima,
+            (slots, intermediate),
+        )
+    }
+
+    /// The group's row maxima: `local` (`[count]` f32, this rank's) and every other rank's at its
+    /// slot of `gather` (`[world][count]` f32), folded by maximum into `amax` (may be `local`).
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn fold_maxima<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        (local, gather, amax): (Deviceptr, Deviceptr, Deviceptr),
+        count: usize,
+        (rank, world): (usize, usize),
+    ) -> Result<(), BackendError> {
+        let [_, _, _, fold] = self.quantize;
+        cx.launch(
+            fold,
+            (
+                (
+                    u32::try_from(count.div_ceil(Self::QUANTIZE_BLOCK as usize).max(1))
+                        .unwrap_or(u32::MAX),
+                    1,
+                    1,
+                ),
+                (Self::QUANTIZE_BLOCK, 1, 1),
+            ),
+            &[
+                local.0,
+                gather.0,
+                amax.0,
+                count as u64,
+                rank as u64,
+                world as u64,
+            ],
+        )
+    }
+
     /// The routed experts over `rows` prompt rows on the tensor cores ([ExpertWalk::Mma]):
     /// `bulk_split_bf16` puts the input's two BF16 planes in `band`, the shared plan cuts the
     /// slots into items of [crate::moe::grouped::ITEM_ROWS] an expert, the gate/up pass writes
@@ -1169,6 +1341,7 @@ impl ScaledExperts {
         buffers: &ScaledRows,
         shape: ScaledShape,
         rows: usize,
+        group: Option<RowMaxFold<'_>>,
     ) -> Result<(), BackendError> {
         use crate::moe::grouped;
         let ScaledShape {
@@ -1227,20 +1400,31 @@ impl ScaledExperts {
                 buffers.local.0,
             ],
         )?;
-        cx.launch(
-            split,
-            (
+        // The input's two BF16 planes, through the release's rule when the layer states one.
+        match layer.activation {
+            Some(rule) => self.quantize_rows(
+                cx,
+                rule,
+                (buffers.input, 0, 1),
+                (buffers.band, elements, 2),
+                None,
+                (rows, hidden),
+            )?,
+            None => cx.launch(
+                split,
                 (
-                    (elements / 2)
-                        .div_ceil(grouped::THREADS as usize)
-                        .clamp(1, 4096) as u32,
-                    1,
-                    1,
+                    (
+                        (elements / 2)
+                            .div_ceil(grouped::THREADS as usize)
+                            .clamp(1, 4096) as u32,
+                        1,
+                        1,
+                    ),
+                    (grouped::THREADS, 1, 1),
                 ),
-                (grouped::THREADS, 1, 1),
-            ),
-            &[buffers.input.0, buffers.band.0, elements as u64],
-        )?;
+                &[buffers.input.0, buffers.band.0, elements as u64],
+            )?,
+        }
         let plan = crate::moe::MoePlanCall::items(
             buffers.local.0,
             buffers.sorted.0,
@@ -1271,6 +1455,15 @@ impl ScaledExperts {
                 u64::from(caps.1.to_bits()),
             ],
         )?;
+        if let Some(rule) = layer.activation {
+            self.quantize_down(
+                cx,
+                rule,
+                (buffers.activated, slots * intermediate, 2),
+                (buffers.amax, group),
+                (slots, intermediate),
+            )?;
+        }
         cx.launch(
             down,
             down_grid,
@@ -1319,6 +1512,7 @@ impl ScaledExperts {
         buffers: &ScaledRows,
         shape: ScaledShape,
         rows: usize,
+        group: Option<RowMaxFold<'_>>,
     ) -> Result<(), BackendError> {
         let ScaledShape {
             experts,
@@ -1439,9 +1633,24 @@ impl ScaledExperts {
             ScaledForm::Nvfp4 { gate_up, down } => (gate_up.0, down.0),
             ScaledForm::Mxfp8 => (0, 0),
         };
+        // The gate/up input through the release's rule, staged in the mix rows (written last).
+        let gate_up_input = match layer.activation {
+            Some(rule) => {
+                self.quantize_rows(
+                    cx,
+                    rule,
+                    (buffers.input, 0, 1),
+                    (buffers.mix, 0, 1),
+                    None,
+                    (rows, hidden),
+                )?;
+                buffers.mix
+            }
+            None => buffers.input,
+        };
         projection(
             layer.gate_up,
-            (buffers.input, buffers.band),
+            (gate_up_input, buffers.band),
             (2 * intermediate, hidden, top_k),
             gate_up_factors,
         )?;
@@ -1463,6 +1672,15 @@ impl ScaledExperts {
                 u64::from(caps.1.to_bits()),
             ],
         )?;
+        if let Some(rule) = layer.activation {
+            self.quantize_down(
+                cx,
+                rule,
+                (buffers.activated, 0, 1),
+                (buffers.amax, group),
+                (slots, intermediate),
+            )?;
+        }
         projection(
             layer.down,
             (buffers.activated, buffers.down),

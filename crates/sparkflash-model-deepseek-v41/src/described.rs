@@ -416,6 +416,34 @@ pub fn from_facts(
                 .to_owned(),
         );
     }
+    // The experts' activation rules (doc 09 D127): the release's groups state one a layer and
+    // the profile may run them wide. A stack whose release states its rules in groups that were
+    // not read (a config-only parse) is refused, not run wide.
+    let expert_activations = match inkling {
+        Some(inkling) if inkling.layer_expert_activations.is_empty() => {
+            if sparkflash_model::profile::peek().numerics.activations
+                != Some(sparkflash_model::profile::ActivationsMode::Wide)
+            {
+                return Err(
+                    "the release states its experts' activation rules in its parameter groups \
+                     (hf_quant_config.json), which were not read; read them, or set \
+                     numerics.activations = \"wide\" (SPARKFLASH_ACTIVATIONS=wide) to run the \
+                     experts wide"
+                        .to_owned(),
+                );
+            }
+            Vec::new()
+        }
+        Some(inkling) => sparkflash_model::profile::ActivationsMode::resolve(
+            sparkflash_model::profile::peek().numerics.activations,
+            &inkling.layer_expert_activations,
+        )?,
+        // A release with no rules: `wide` has nothing to opt out of and is refused by name.
+        None => sparkflash_model::profile::ActivationsMode::resolve(
+            sparkflash_model::profile::peek().numerics.activations,
+            &[],
+        )?,
+    };
     let logit_softcap = inkling.and_then(|inkling| inkling.final_logit_softcap);
     let vocab = int(facts, "vocab_size")?;
     let unpadded_vocab = match inkling.map(|inkling| inkling.unpadded_vocab_size) {
@@ -545,6 +573,7 @@ pub fn from_facts(
         relative,
         short_conv,
         softcaps,
+        expert_activations,
         logit_softcap,
         unpadded_vocab,
         no_image_routing_bias,

@@ -75,6 +75,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "prefill.pair",
     "decode.tensor_cores",
     "attention.latent_cache",
+    "numerics.activations",
     "sequence.parallel",
     "sequence.overlap",
     "plan.threads",

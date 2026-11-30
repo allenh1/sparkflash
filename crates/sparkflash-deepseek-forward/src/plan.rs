@@ -234,6 +234,7 @@ pub fn tiny_values() -> ModelConfig {
         vision_min_pixels: None,
         vision_max_wh_ratio: None,
         vision_rope_theta: None,
+        expert_activations: Vec::new(),
     }
 }
 

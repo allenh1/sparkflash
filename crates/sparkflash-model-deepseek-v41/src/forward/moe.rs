@@ -227,12 +227,16 @@ pub struct MoeScratch {
 ///
 /// A joint declaration states one format a block range; a layer the ranges do not cover is a
 /// refusal, never the class's format. An MTP stage (`mtp.N`) takes the class's format.
-fn routed_format(cfg: &ModelConfig, prefix: &str) -> Result<StoredFormat, EngineError> {
-    let layer = prefix
+/// The backbone layer a block prefix (`layers.{n}`) names.
+fn prefix_layer(prefix: &str) -> Option<usize> {
+    prefix
         .strip_prefix("layers.")
         .and_then(|rest| rest.split('.').next())
-        .and_then(|index| index.parse::<usize>().ok());
-    match layer {
+        .and_then(|index| index.parse::<usize>().ok())
+}
+
+fn routed_format(cfg: &ModelConfig, prefix: &str) -> Result<StoredFormat, EngineError> {
+    match prefix_layer(prefix) {
         Some(layer) => cfg.expert_format_at(layer).ok_or_else(|| {
             shape_error(
                 "routed expert format",
@@ -321,6 +325,26 @@ impl MoeScratch {
                 )
             }
         };
+        // A routed body's inputs take its layer's activation rule. The four-over-six rule's row
+        // global is the whole intermediate row's maximum, which a rank's slice does not hold.
+        let activation = match body {
+            ExpertBody::Routed(_) => {
+                prefix_layer(prefix).and_then(|layer| cfg.expert_activation_at(layer))
+            }
+            ExpertBody::Shared | ExpertBody::Dense => None,
+        };
+        if activation == Some(sparkflash_model::format::ActivationRule::Nvfp4FourOverSix)
+            && inter != cfg.moe_inter_dim
+        {
+            return Err(shape_error(
+                &self.base,
+                format!(
+                    "the four-over-six activation rule takes the whole intermediate row's \
+                     maximum, which a slice of {inter} of {} columns does not hold on the host",
+                    cfg.moe_inter_dim
+                ),
+            ));
+        }
         if inter == 0 || inter > self.gate_branch.len() {
             return Err(shape_error(
                 &self.base,
@@ -367,6 +391,7 @@ impl MoeScratch {
                 gate_up: GateUp::Interleaved(w13),
                 w2,
                 inter,
+                activation,
             });
         }
         let w1 = read_weight(
@@ -400,6 +425,7 @@ impl MoeScratch {
             gate_up: GateUp::Split { w1, w3 },
             w2,
             inter,
+            activation,
         })
     }
 }
@@ -426,6 +452,8 @@ struct ExpertWeights<'a> {
     w2: WeightView<'a>,
     /// The intermediate width `inter` these share.
     inter: usize,
+    /// The rule the body's projection inputs take (doc 09 D127), `None` for wide inputs.
+    activation: Option<sparkflash_model::format::ActivationRule>,
 }
 
 /// An expert body's gate and up projections, as the checkpoint stores them.
@@ -489,6 +517,17 @@ fn expert_body(
             ),
         ));
     }
+    // The release's activation rule on the gate/up input (doc 09 D127).
+    let quantized;
+    let row = match expert.activation {
+        Some(rule) => {
+            let mut values = row.to_vec();
+            apply_activation_rule(rule, &mut values)?;
+            quantized = values;
+            &quantized[..]
+        }
+        None => row,
+    };
     match &expert.gate_up {
         GateUp::Split { w1, w3 } => {
             w1.matmul(&mut gate_branch[..inter], row, inter, dim, 1)?;
@@ -514,12 +553,33 @@ fn expert_body(
         }
     }
     swiglu(cfg, &mut gate_branch[..inter], &up_branch[..inter])?;
+    // The rule again on the down projection's input, before the routing weight.
+    if let Some(rule) = expert.activation {
+        apply_activation_rule(rule, &mut gate_branch[..inter])?;
+    }
     for value in &mut gate_branch[..inter] {
         *value *= weight;
     }
     expert
         .w2
         .matmul(&mut out[..dim], &gate_branch[..inter], dim, inter, 1)
+}
+
+/// `rule`'s fake quantization of one whole row in place (`sparkflash_weights::quant`).
+fn apply_activation_rule(
+    rule: sparkflash_model::format::ActivationRule,
+    row: &mut [f32],
+) -> Result<(), EngineError> {
+    use sparkflash_model::format::ActivationRule;
+    use sparkflash_weights::quant;
+    match rule {
+        ActivationRule::Nvfp4FourOverSix => {
+            let amax = quant::row_amax(row);
+            quant::four_over_six_row(row, amax)
+        }
+        ActivationRule::Mxfp8 => quant::mxfp8_activation_row(row),
+    }
+    .map_err(|error| shape_error("an expert's activation rule", error.to_string()))
 }
 
 /// The routed expert block for one chunk: one batched F4 call for the gate/up branches of every
@@ -550,7 +610,11 @@ fn compute_routed_batched(
     let format = routed_format(cfg, prefix)?;
     let grid = crate::config::grid_of(format).unwrap_or(ScaleGrid::PerRow32);
     // The batched kernel reads a split gate and up; an interleaved expert takes the generic body.
-    if grid != ScaleGrid::PerRow32 || cfg.stated().interleaved_gate_up {
+    // Nor does it apply an activation rule; a layer with one takes the generic body.
+    if grid != ScaleGrid::PerRow32
+        || cfg.stated().interleaved_gate_up
+        || prefix_layer(prefix).is_some_and(|layer| cfg.expert_activation_at(layer).is_some())
+    {
         return Ok(false);
     }
     let mut weights = Vec::with_capacity(count);
@@ -574,6 +638,7 @@ fn compute_routed_batched(
             gate_up: GateUp::Split { w1, w3 },
             w2,
             inter,
+            activation: None,
         });
     }
 

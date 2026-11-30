@@ -668,6 +668,9 @@ impl DeviceLayer<'_> {
                 gate_up,
                 down,
                 mma,
+                activation: crate::plan::description()
+                    .values()
+                    .expert_activation_at(layer),
             },
         })
     }
@@ -1462,6 +1465,8 @@ pub(super) fn carve_block_rows(
                     activated: f32s(slots * inter)?,
                     down: f32s(slots * dim)?,
                     mix: Deviceptr(0),
+                    // Every rank's slot of the down input's row maxima, `[world][slots]` f32.
+                    amax: f32s(crate::plan::world() * slots)?,
                 },
                 rows,
                 check,
@@ -1608,6 +1613,41 @@ impl DeviceLayer<'_> {
             intermediate: inter,
             caps,
         };
+        // A group whose ranks each hold a run of the intermediate columns folds the four-over-six
+        // rule's down-input row maxima over every rank, so the row's global is the whole row's
+        // (doc 09 D127): this rank's maxima go to its slot of the scratch's `[world][slots]` and
+        // every peer's land in theirs.
+        let world = crate::plan::world();
+        let rank = if world > 1 && layer_experts.activation.is_some() {
+            let reduce = self.reduce.ok_or_else(|| {
+                format!(
+                    "rows layer {layer}: the experts' activation rule folds each row's maximum \
+                     over the group, and the run carries no device reduce handle"
+                )
+            })?;
+            let handle = reduce.0.try_borrow().map_err(|_| {
+                format!("rows layer {layer}: the reduce handle is already borrowed")
+            })?;
+            handle.world_rank().1
+        } else {
+            0
+        };
+        let gather = scratch.amax;
+        let local = Deviceptr(gather.0 + (rank * chunk * top_k * 4) as u64);
+        let fold = |_amax: Deviceptr,
+                    slots: usize|
+         -> Result<(), sparkflash_model::backend::BackendError> {
+            let failed = |error: String| {
+                sparkflash_model::backend::BackendError::new("scaled experts fold", error)
+            };
+            // Each rank's slot holds `chunk * top_k` maxima; a short chunk's tail is not read.
+            self.exchange_slots(gather.0, 2 * chunk * top_k, rank, "the experts' row maxima")
+                .map_err(failed)?;
+            let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, slots, share);
+            body.fold_maxima(&cx, (local, gather, local), chunk * top_k, (rank, world))
+        };
+        let group: Option<sparkflash_ops::roles::RowMaxFold<'_>> =
+            (world > 1).then_some(&fold as _);
         for first in (0..n).step_by(chunk) {
             let count = chunk.min(n - first);
             let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, count, share);
@@ -1616,10 +1656,11 @@ impl DeviceLayer<'_> {
                 indices: Deviceptr(state.router.indices.0 + (first * top_k * 4) as u64),
                 shares: Deviceptr(state.router.weights.0 + (first * top_k * 4) as u64),
                 mix: Deviceptr(state.branch.0 + (first * dim * 4) as u64),
+                amax: local,
                 ..scratch
             };
             if !mma || walk == ScaledExpertWalk::Check {
-                body.run(&cx, layer_experts, &rows, shape, count)
+                body.run(&cx, layer_experts, &rows, shape, count, group)
                     .map_err(what)?;
             }
             if mma {
@@ -1639,6 +1680,7 @@ impl DeviceLayer<'_> {
                     &ScaledRows { mix, ..rows },
                     shape,
                     count,
+                    group,
                 )
                 .map_err(what)?;
                 if walk == ScaledExpertWalk::Check {

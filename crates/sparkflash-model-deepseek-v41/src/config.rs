@@ -118,6 +118,19 @@ impl ModelConfig {
     /// rather than reading the nearest arithmetic.
     #[must_use]
     pub fn expert_format_at(&self, layer: usize) -> Option<StoredFormat> {
+        self.expert_format_at_layer(layer)
+    }
+
+    /// The activation rule `layer`'s routed experts apply to their inputs, `None` for wide ones.
+    #[must_use]
+    pub fn expert_activation_at(
+        &self,
+        layer: usize,
+    ) -> Option<sparkflash_model::format::ActivationRule> {
+        self.expert_activations.get(layer).copied().flatten()
+    }
+
+    fn expert_format_at_layer(&self, layer: usize) -> Option<StoredFormat> {
         match self.expert_formats() {
             Some(formats) => formats
                 .into_iter()
@@ -620,6 +633,11 @@ pub struct ModelConfig {
     /// The routed experts' softcapped SwiGLU; `None` for the plain (or clamped) one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub softcaps: Option<ActivationSoftcaps>,
+    /// Each backbone layer's expert activation rule (doc 09 D127): the release's
+    /// `required_activation_quantization` under the profile's `numerics.activations`; empty when
+    /// the release states none or the profile runs them wide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_activations: Vec<Option<sparkflash_model::format::ActivationRule>>,
     /// The head's logit softcap `c * tanh(x / c)`; `None` for uncapped logits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logit_softcap: Option<f64>,
@@ -907,6 +925,7 @@ impl ModelConfig {
             relative: None,
             short_conv: None,
             softcaps: None,
+            expert_activations: Vec::new(),
             logit_softcap: None,
             unpadded_vocab: 0,
             no_image_routing_bias: false,
@@ -1996,6 +2015,7 @@ mod released {
             relative: None,
             short_conv: None,
             softcaps: None,
+            expert_activations: Vec::new(),
             logit_softcap: None,
             unpadded_vocab: 0,
             no_image_routing_bias: false,

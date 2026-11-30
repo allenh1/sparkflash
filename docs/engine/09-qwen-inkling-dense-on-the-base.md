@@ -1048,6 +1048,27 @@ world 4 only.
   run: the device's greedy ids equal the whole-model host reference's at worlds 1, 2 and 4 (the
   stack is a stated one, so every world is held to the unsplit sum). It is queued on the lead
   (window m5is3, after the Qwen and GLM windows).
+* **Status (2026-11-29, version 3's activations, D127 on Inkling).** The quantize groups'
+  `required_activation_quantization` is read per expert layer (`ActivationRule`:
+  `nvfp4_four_over_six` on 0-39, `mxfp8` on 40-47; any other object is refused by name), and both
+  expert projections' inputs take it: the gate/up input and the SwiGLU output before w2. The host
+  rule is `sparkflash_weights::quant::{four_over_six_row, mxfp8_activation_row}`; the device rule
+  is `epilogue_quantize_{nvfp4,mxfp8}_rows` on the shared quantize part (the unused
+  `epilogue_nvfp4_quantize_4_6` retires), launched by `ScaledExperts` on the item, band and MMA
+  walks alike (on the MMA walk the quantizer writes the BF16 head and remainder planes in place of
+  the split). Decisions taken here, under D127:
+  * The four-over-six row global is the whole intermediate row's maximum. A rank holding a run of
+    the columns (D131) sends its row maxima to every peer through the slot exchange and folds them
+    by maximum (`epilogue_row_amax`, `epilogue_amax_fold`), so the bits do not depend on the
+    world. The gate/up input is replicated, so its maximum is local; MXFP8 blocks are 32 columns
+    inside one rank's run, so they need no exchange. The host rule refuses a sliced row.
+  * The quantized value carries the outer scale (`r * s * amax / 1536`), a reassociation of the
+    producer's post-GEMM row scale (D125's kind of reorder).
+  * `numerics.activations = "wide"` (`SPARKFLASH_ACTIVATIONS`) keeps f32 inputs; it is refused on
+    a release that states no rule. A config-only Inkling parse (no quantize groups read) is
+    refused unless wide.
+  * The tiny synthetic's described pin moved with the rule (`described_inkling.rs`); its old pin
+    holds exactly under `wide`, which is the proof the rule is the only change.
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6

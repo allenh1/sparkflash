@@ -14,8 +14,8 @@
 
 // kernels/softcap_epilogue_sm121.cu
 //
-// The two Inkling-2-Small epilogues the shared stack does not have, and the NVFP4
-// four-over-six activation quantiser that sits beside the shared MX quantisers.
+// The two Inkling-2-Small epilogues the shared stack does not have, and the release's expert
+// activation rules (four-over-six NVFP4 and MXFP8) beside the shared MX quantisers.
 //
 // The routed experts' gate/up pair is the shared grouped MMA; only the activation differs.
 // The released model caps the gate at tanh(g / 4) and the up projection at tanh(u / 25),
@@ -32,12 +32,12 @@
 // tanh(logit / 30) * 30 and copies the real 200,058 entries out of the padded 201,024-row
 // vocabulary, in BF16, so the sampler never sees a padded row.
 //
-// The four-over-six quantiser is the released activation rule for the layers whose experts
-// are stored NVFP4: one E4M3 block scale a 16-element block, chosen between the candidate
-// scales amax / 4 and amax / 6 by the smaller mean absolute error after the E2M1 round trip.
-// It is a thin addition beside the shared quantisers: it emits the same packed E2M1 codes
-// and one E4M3 scale code a block, and the caller's per-expert outer scale is applied after
-// this kernel (this image does not pretend to know the checkpoint's amax denominator).
+// The activation rules are the release's `required_activation_quantization` for its experts'
+// inputs (doc 09 D127): on an NVFP4 layer a per-row global 1536 / amax and one E4M3 scale a
+// 16-element block, chosen between the /6 and /4 candidates by the smaller summed error after
+// the E2M1 round trip (ties keep /6); on an MXFP8 layer one ceiled ue8m0 scale a 32-element
+// block. They run as fake quantization: each row becomes the value its codes decode to, times
+// the row's outer scale, so the expert walks read it unchanged. The ABI is at the kernels.
 //
 // ABI:
 //
@@ -60,11 +60,6 @@
 //
 //   epilogue_position_taus(taus, rows, position, floor_positions, alpha)
 //     taus     [rows] f32, the log-scaled temperature at position + row
-//
-//   epilogue_nvfp4_quantize_4_6(x, packed, scales, rows, columns)
-//     x        [rows][columns] f32, columns a multiple of 16
-//     packed   [rows][columns / 2] uint8, two E2M1 codes a byte, low nibble first
-//     scales   [rows][columns / 16] uint8, E4M3 block scales
 //
 // The two seam kernels the arm's schedule needs and no shared image has. Both are exact: a
 // round-to-nearest-wide conversion and an addition, so their parity is a bit comparison rather
@@ -274,15 +269,6 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_position_t
     taus[row] = __fadd_rn(1.0f, __fmul_rn(alpha, logf(ratio)));
 }
 
-// The mean absolute error of one E2M1 round trip at a candidate scale.
-__device__ __forceinline__ float epilogue_four_over_six_error(float value, float scale,
-                                                             unsigned int lane) {
-    if (lane >= 16u) {
-        return 0.0f;
-    }
-    const float decoded = spark_fp4_e2m1_decode(spark_fp4_e2m1_encode(value / scale)) * scale;
-    return fabsf(__fadd_rn(value, -decoded));
-}
 
 // The f32 projections become the BF16 cache rows the attention body reads.
 extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_kv_store(
@@ -425,59 +411,226 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_piece
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) epilogue_nvfp4_quantize_4_6(
-    const float* __restrict__ x,
-    uint8_t* __restrict__ packed,
-    uint8_t* __restrict__ scales,
-    int rows,
-    int columns) {
-    OPT_PDL_ENTRY();
-    const int row = blockIdx.x;
-    if (row >= rows || (columns & 15) != 0) {
+// ---------------------------------------------------------------------------------------------
+// The release's expert activation rules (doc 09 D127), as fake quantization in f32: each row is
+// replaced by the value its quantized form decodes to, which the expert walks read unchanged.
+// sparkflash_weights::quant::{four_over_six_row, mxfp8_activation_row} are the definition; these
+// kernels equal them bit for bit. A row is read and written in one of two forms: f32
+// (`planes == 1`) or the grouped MMA's BF16 head and remainder planes `plane` elements apart
+// (`planes == 2`, bulk_split_bf16's split). One block a row.
+// ---------------------------------------------------------------------------------------------
+
+#define EPILOGUE_QUANT_BLOCK 256
+#define EPILOGUE_QUANT_WARPS (EPILOGUE_QUANT_BLOCK / 32)
+
+__device__ __forceinline__ float epilogue_quant_read(const void* x, unsigned long long plane,
+                                                     int planes, unsigned long long at) {
+    if (planes == 2) {
+        const __nv_bfloat16* rows = static_cast<const __nv_bfloat16*>(x);
+        return __fadd_rn(__bfloat162float(rows[at]), __bfloat162float(rows[plane + at]));
+    }
+    return static_cast<const float*>(x)[at];
+}
+
+__device__ __forceinline__ void epilogue_quant_write(void* y, unsigned long long plane, int planes,
+                                                     unsigned long long at, float value) {
+    if (planes == 2) {
+        __nv_bfloat16* rows = static_cast<__nv_bfloat16*>(y);
+        const __nv_bfloat16 head = __float2bfloat16_rn(value);
+        rows[at] = head;
+        rows[plane + at] = __float2bfloat16_rn(__fadd_rn(value, -__bfloat162float(head)));
         return;
     }
+    static_cast<float*>(y)[at] = value;
+}
+
+// The largest magnitude of a row, every thread of the block taking the answer.
+__device__ __forceinline__ float epilogue_quant_row_amax(const void* x, unsigned long long plane,
+                                                         int planes, unsigned long long row_at,
+                                                         int width) {
+    __shared__ float warp_amax[EPILOGUE_QUANT_WARPS];
+    float amax = 0.0f;
+    for (int column = threadIdx.x; column < width; column += EPILOGUE_QUANT_BLOCK) {
+        amax = fmaxf(amax, fabsf(epilogue_quant_read(x, plane, planes, row_at + column)));
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    }
+    if ((threadIdx.x & 31u) == 0u) {
+        warp_amax[threadIdx.x >> 5] = amax;
+    }
+    __syncthreads();
+    amax = warp_amax[0];
+#pragma unroll
+    for (int warp = 1; warp < EPILOGUE_QUANT_WARPS; ++warp) {
+        amax = fmaxf(amax, warp_amax[warp]);
+    }
+    // Every thread has read the row before any thread of the block writes it.
+    __syncthreads();
+    return amax;
+}
+
+// One E4M3 candidate scale of the four-over-six rule.
+__device__ __forceinline__ float epilogue_four_over_six_scale(float bmax, float enc, float factor) {
+    return spark_fp8_e4m3_decode(
+        spark_fp8_e4m3_encode(fminf(__fmul_rn(bmax, __fmul_rn(enc, factor)), 448.0f)));
+}
+
+// The adjacent pairwise sum over a half-warp's 16 lanes, the order the host's tree takes.
+__device__ __forceinline__ float epilogue_half_warp_sum(float value) {
+#pragma unroll
+    for (int offset = 1; offset < 16; offset <<= 1) {
+        value = __fadd_rn(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
+//   epilogue_row_amax(x, x_plane, amax, rows, width, planes)
+//     amax  [rows] f32, each row's largest magnitude
+extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_row_amax(
+    const void* __restrict__ x,
+    unsigned long long x_plane,
+    float* __restrict__ amax,
+    int rows,
+    int width,
+    int planes) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    const float value = epilogue_quant_row_amax(x, x_plane, planes, (uint64_t)row * width, width);
+    if (threadIdx.x == 0) {
+        amax[row] = value;
+    }
+}
+
+//   epilogue_amax_fold(local, gather, amax, count, rank, world)
+//     local   [count] f32, this rank's maxima
+//     gather  [world][count] f32, every other rank's maxima in its rank's slot (this rank's own
+//             slot is not read)
+//     amax    [count] f32, the group's maxima; may alias local
+extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_amax_fold(
+    const float* local,
+    const float* __restrict__ gather,
+    float* amax,
+    int count,
+    int rank,
+    int world) {
+    OPT_PDL_ENTRY();
+    for (int index = blockIdx.x * EPILOGUE_QUANT_BLOCK + threadIdx.x; index < count;
+         index += gridDim.x * EPILOGUE_QUANT_BLOCK) {
+        float value = local[index];
+        for (int peer = 0; peer < world; ++peer) {
+            if (peer != rank) {
+                value = fmaxf(value, gather[(uint64_t)peer * count + index]);
+            }
+        }
+        amax[index] = value;
+    }
+}
+
+//   epilogue_quantize_nvfp4_rows(x, x_plane, y, y_plane, amax, rows, width, in_planes, out_planes)
+//     x, y   [rows][width] in their forms, width a multiple of 16; y may alias x
+//     amax   [rows] f32, each row's full maximum, or null to take this row's own
+//     The four-over-six rule: the row's encode scale 1536 / amax, per 16-element block the /6 and
+//     /4 E4M3 candidates, each element's E2M1 round trip, and the /4 candidate only when its
+//     summed |error| is strictly smaller. The written value carries the row's outer scale.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_quantize_nvfp4_rows(
+    const void* x,
+    unsigned long long x_plane,
+    void* y,
+    unsigned long long y_plane,
+    const float* __restrict__ amax,
+    int rows,
+    int width,
+    int in_planes,
+    int out_planes) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows || (width & 15) != 0) {
+        return;
+    }
+    const uint64_t row_at = (uint64_t)row * width;
+    float row_max = epilogue_quant_row_amax(x, x_plane, in_planes, row_at, width);
+    if (amax != nullptr) {
+        row_max = amax[row];
+    }
+    const float enc = fminf(__fdiv_rn(1536.0f, row_max), 3.402823466e+38f);
+    const float dec = __fdiv_rn(1.0f, enc);
+    const float outer = __fmul_rn(row_max, 1.0f / 1536.0f);
+    const unsigned int lane = threadIdx.x & 15u;
+    const int half = (int)(threadIdx.x >> 4);
+    const int blocks = width >> 4;
+    // Every lane of a warp runs every step, so the half-warp shuffles stay converged; a half
+    // past the row's blocks computes on zeros and writes nothing.
+    for (int first = 0; first < blocks; first += EPILOGUE_QUANT_BLOCK / 16) {
+        const int block = first + half;
+        const bool live = block < blocks;
+        const uint64_t at = row_at + (uint64_t)block * 16 + lane;
+        const float value = live ? epilogue_quant_read(x, x_plane, in_planes, at) : 0.0f;
+        float bmax = fabsf(value);
+#pragma unroll
+        for (int offset = 1; offset < 16; offset <<= 1) {
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, offset));
+        }
+        const float scales[2] = {epilogue_four_over_six_scale(bmax, enc, 1.0f / 6.0f),
+                                 epilogue_four_over_six_scale(bmax, enc, 0.25f)};
+        float outputs[2];
+        float errors[2];
+#pragma unroll
+        for (int choice = 0; choice < 2; ++choice) {
+            const float scale = scales[choice];
+            const float inverse =
+                fminf(__fdiv_rn(1.0f, __fmul_rn(scale, dec)), 3.402823466e+38f);
+            const float reconstructed = __fmul_rn(
+                spark_fp4_e2m1_decode(spark_fp4_e2m1_encode(__fmul_rn(value, inverse))), scale);
+            outputs[choice] = __fmul_rn(reconstructed, outer);
+            errors[choice] = epilogue_half_warp_sum(fabsf(__fadd_rn(outputs[choice], -value)));
+        }
+        if (live) {
+            epilogue_quant_write(y, y_plane, out_planes, at, outputs[errors[1] < errors[0] ? 1 : 0]);
+        }
+    }
+}
+
+//   epilogue_quantize_mxfp8_rows(x, x_plane, y, y_plane, rows, width, in_planes, out_planes)
+//     x, y   [rows][width] in their forms, width a multiple of 32; y may alias x
+//     Per 32-element block, the ue8m0 scale at the ceiling of amax / 448's exponent (at most
+//     254), each element's E4M3 code of x / scale clamped to +-448, written as code * scale.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_quantize_mxfp8_rows(
+    const void* x,
+    unsigned long long x_plane,
+    void* y,
+    unsigned long long y_plane,
+    int rows,
+    int width,
+    int in_planes,
+    int out_planes) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows || (width & 31) != 0) {
+        return;
+    }
+    const uint64_t row_at = (uint64_t)row * width;
     const unsigned int lane = threadIdx.x & 31u;
-    const unsigned int warp = threadIdx.x >> 5;
-    const unsigned int warps = blockDim.x >> 5;
-    const int blocks = columns >> 4;
-    const float* source = x + (uint64_t)row * columns;
-    uint8_t* codes = packed + (uint64_t)row * (columns >> 1);
-    uint8_t* block_scales = scales + (uint64_t)row * blocks;
-    for (int block = (int)warp; block < blocks; block += (int)warps) {
-        const float value = lane < 16u ? source[block * 16 + lane] : 0.0f;
-        float amax = fabsf(value);
+    const int warp = (int)(threadIdx.x >> 5);
+    const int blocks = width >> 5;
+    for (int block = warp; block < blocks; block += EPILOGUE_QUANT_WARPS) {
+        const uint64_t at = row_at + (uint64_t)block * 32 + lane;
+        const float value = epilogue_quant_read(x, x_plane, in_planes, at);
+        float bmax = fabsf(value);
 #pragma unroll
-        for (int offset = 8; offset > 0; offset >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, offset));
         }
-        const float base = amax > 0.0f ? amax : 1.0f;
-        const uint8_t code4 = spark_fp8_e4m3_encode(base / 4.0f);
-        const uint8_t code6 = spark_fp8_e4m3_encode(base / 6.0f);
-        const float scale4 = spark_fp8_e4m3_decode(code4);
-        const float scale6 = spark_fp8_e4m3_decode(code6);
-        float error4 = epilogue_four_over_six_error(value, scale4, lane);
-        float error6 = epilogue_four_over_six_error(value, scale6, lane);
-#pragma unroll
-        for (int offset = 8; offset > 0; offset >>= 1) {
-            error4 += __shfl_xor_sync(0xffffffffu, error4, offset);
-            error6 += __shfl_xor_sync(0xffffffffu, error6, offset);
-        }
-        const bool take_six = error6 < error4;
-        uint8_t chosen = take_six ? code6 : code4;
-        float scale = take_six ? scale6 : scale4;
-        // A block whose amax is below E4M3's smallest subnormal would otherwise divide by a
-        // zero scale; such a block quantises to all-zero codes under the unscaled identity.
-        if (!(scale > 0.0f)) {
-            chosen = spark_fp8_e4m3_encode(1.0f);
-            scale = 1.0f;
-        }
-        const unsigned int code = spark_fp4_e2m1_encode(value / scale);
-        const unsigned int neighbour = __shfl_down_sync(0xffffffffu, code, 1u);
-        if (lane < 16u && (lane & 1u) == 0u) {
-            codes[(block * 16 + (int)lane) >> 1] = (uint8_t)(code | (neighbour << 4));
-        }
-        if (lane == 0u) {
-            block_scales[block] = chosen;
-        }
+        const uint32_t raw = __float_as_uint(__fdiv_rn(bmax, 448.0f));
+        const uint32_t exponent = min((uint32_t)(((raw + 0x7FFFFFu) & 0x7F800000u) >> 23), 254u);
+        const float scale = __uint_as_float(exponent == 0u ? 0x00400000u : exponent << 23);
+        const uint8_t code =
+            spark_fp8_e4m3_encode(fminf(fmaxf(__fdiv_rn(value, scale), -448.0f), 448.0f));
+        epilogue_quant_write(y, y_plane, out_planes, at,
+                             __fmul_rn(spark_fp8_e4m3_decode(code), scale));
     }
 }

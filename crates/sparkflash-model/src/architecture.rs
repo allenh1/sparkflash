@@ -113,6 +113,9 @@ pub struct Inkling {
     pub unpadded_vocab_size: usize,
     /// One stored expert format per decoder layer.
     pub layer_expert_formats: Vec<WeightFormat>,
+    /// One activation rule per decoder layer, as the release's parameter groups state it
+    /// (`required_activation_quantization`); empty when no groups were read.
+    pub layer_expert_activations: Vec<Option<crate::format::ActivationRule>>,
 }
 
 /// The log scaling full-attention layers apply to queries and relative states.
@@ -1556,6 +1559,7 @@ impl Architecture {
             ));
         };
         let mut formats = vec![self.quantization.expert_format; self.layers.len()];
+        let mut activations = vec![None; self.layers.len()];
         // A group's tensor names a layer's routed experts when the layout describes that name as
         // the language stack's `experts` role: the layout's own templates, not a name prefix.
         let expert_layers: std::collections::BTreeMap<String, usize> =
@@ -1623,10 +1627,18 @@ impl Architecture {
                 _ => WeightFormat::Bf16,
             };
             let tensors = string_list(read_key(group, "tensors"))?;
+            let activation = read_key(group, "required_activation_quantization")
+                .map(crate::format::ActivationRule::read)
+                .transpose()
+                .map_err(invalid)?
+                .flatten();
             for name in tensors {
                 if let Some(&layer) = expert_layers.get(&name) {
                     if let Some(slot) = formats.get_mut(layer) {
                         *slot = format;
+                    }
+                    if let Some(slot) = activations.get_mut(layer) {
+                        *slot = activation;
                     }
                     // A layout that states the per-range formats (doc 09 V) is checked against
                     // the release's own groups: a disagreement is refused, not resolved.
@@ -1676,6 +1688,7 @@ impl Architecture {
             .get_or_insert_with(|| "mixed".to_owned());
         if let Some(inkling) = &mut self.inkling {
             inkling.layer_expert_formats = formats;
+            inkling.layer_expert_activations = activations;
         }
         Ok(())
     }
@@ -3096,6 +3109,7 @@ fn inkling(text: &Value, root: &Value, vocab_size: usize) -> Result<Option<Inkli
         final_logit_softcap: optional_f64(text, "final_logit_softcapping")?,
         unpadded_vocab_size: optional_usize(text, "unpadded_vocab_size")?.unwrap_or(vocab_size),
         layer_expert_formats: vec![quantization.expert_format; layers],
+        layer_expert_activations: Vec::new(),
     }))
 }
 
@@ -5136,8 +5150,7 @@ mod tests {
     #[test]
     fn the_inkling_layout_states_its_expert_format_ranges() {
         let text = include_str!("../../../models/configs/inkling2_small.hf.json");
-        let quant_text =
-            include_str!("../../../models/configs/inkling2_small.hf_quant.json");
+        let quant_text = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
         let architecture = Architecture::from_json(text).expect("the released Inkling config");
         let nvfp4 = WeightFormat::NvFp4 {
             group_size: 16,
@@ -5283,7 +5296,10 @@ mod tests {
             // (`NvFp4Wide::Inkling` -> `Outer`, `nvfp4-inkling` -> `nvfp4-outer`): with
             // `wide: Outer`, `nvfp4-outer` and `NVFP4-OUTER` spelled by their old names again the
             // {:#?} text hashes to 0x952e_7ef4_2e24_a1b7.
-            0xc47d_4406_53ba_3e51,
+            // It moved again (2026-11-30, doc 09 D127) by the per-layer activation rules alone
+            // (`layer_expert_activations`, empty on a config-only parse): with that line removed
+            // the {:#?} text hashes to 0xc47d_4406_53ba_3e51.
+            0x8a10_b9bc_0abc_9f1d,
             // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
             // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
             // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each

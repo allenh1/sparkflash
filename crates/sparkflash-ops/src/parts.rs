@@ -1679,16 +1679,24 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         true,
     ),
-    // Inkling's routed-expert activation quantiser: the same packed-E2M1/E4M3-scale storage
-    // as the shared NVFP4 path, but with the released four-over-six block-scale choice. It sits
-    // beside the canonical DeepSeek quantisers rather than replacing them.
+    // The release's expert activation rules (doc 09 D127) as fake quantization: four-over-six
+    // NVFP4 under a per-row global and ceiled-ue8m0 MXFP8, with the row maxima a group folds
+    // when a rank holds a run of the row. They sit beside the canonical DeepSeek quantisers.
     sm121(
         Part::Quantize,
         Image::RelativeStack,
-        &[sym(
-            "epilogue_nvfp4_quantize_4_6",
-            &[Precision::Bf16, Precision::NvFp4],
-        )],
+        &[
+            sym(
+                "epilogue_quantize_nvfp4_rows",
+                &[Precision::F32, Precision::Bf16, Precision::NvFp4],
+            ),
+            sym(
+                "epilogue_quantize_mxfp8_rows",
+                &[Precision::F32, Precision::Bf16, Precision::MxFp8],
+            ),
+            sym("epilogue_row_amax", &[Precision::F32, Precision::Bf16]),
+            sym("epilogue_amax_fold", &[Precision::F32]),
+        ],
         false,
     ),
     sm121(
