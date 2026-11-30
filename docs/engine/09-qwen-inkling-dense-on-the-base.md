@@ -28,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131, D133-D148)
+## 1. Decisions taken for this milestone (D127-D131, D133-D150)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -87,6 +87,11 @@ They are recorded in `docs/DECISIONS.md`.
 * **D148.** A dense FP8 tile release's dynamic activations run on the stated stream's 128-wide
   tile, as the producer computes them; the crate kept them f32. It is the dense move's one bit
   change (6.1, window m5qs28).
+* **D149 (the owner's).** Qwen3.8 NVFP4's drift bar is taken as met at 97.43% top-1 against the
+  crate's reference (97.67% against the anchor): "Close enough" (3, N).
+* **D150 (the owner's; replaces D130).** Qwen3.8 FP8 and Qwen3.6 FP8 are skipped in this
+  milestone, with no checkpoint downloads. Qwen3.8 NVFP4 moves; the Qwen crate keeps the two FP8
+  releases' route, so its deletion waits for their move (section 7).
 
 ## 2. Rules that bind
 
@@ -764,6 +769,22 @@ quantizer and the layout's stated facts.
   latents (position-indexed, beside the lane's memory) are copied the same way; MTP resumes no
   later than the latents the source holds, and its seed writes no latent before an adopted start.
   Lossless; a floor of 0 is the old launch's bits.
+* **Status (2026-11-30, windows m5qs29-m5qs31: the bulk plan's items).** After D145, DFlash 2
+  still stopped drafting for good (every draft 0, its probabilities NaN, each token verified
+  alone: 29.6 tok/s) once any prompt chunk ran more than about half the bulk state's rows. At
+  4096-row chunks a 2,038-row pass left it drafting and 2,159 rows did not; at 1024-row chunks
+  the warm-up's 1,024-row pass broke it from the first turn; at 2048-row chunks a 3,696-row
+  prompt failed in `block_prefill_bf16_wide` (CUDA 700). The ring clamp of `f1494608`
+  (`Dflash2Config::ring_commit`: a pass longer than the rings commits only the positions they
+  keep) is a correct bound, but its commit message is wrong to call it the cure: acceptance did
+  not move. m5qs31 ran rank 0 under compute-sanitizer memcheck, and `moe_plan` wrote past a
+  9,488-byte list: the main model's bulk plan, not the drafter. The plan's items were reserved
+  for the q8 tile's 128-slot cut (`tiled::grouped_items`: 593 items for 1,024 rows of ten slots
+  over 512 experts), while Qwen's held NVFP4 walk cuts 32-slot items and tells the kernel it may
+  write `moe::grouped::items` of them (832). A chunk wide enough to need more than 593 items
+  wrote the rest over `item_count` and the allocations after it, the drafter's among them.
+  `plan_items` now reserves the larger cut; m5qs32 checks DFlash 2 after long prompts and at
+  1024- and 2048-row chunks.
 
 ### N. Numerics
 
@@ -939,7 +960,7 @@ quantizer and the layout's stated facts.
     bit split D144 keeps.
   * Drift (bar 3), teacher-forced, the base typed against the crate's reference: top-1 97.43%,
     mean KL 6.158e-3; against the anchor 97.67%, 6.246e-3. The 98% bar is missed; recorded for the
-    owner, not loosened.
+    owner, not loosened. The owner took it as met on 2026-11-30 (D149).
   * Speed (bar 4), true plain: decode base 33.6 tok/s against the crate's 30.8 (passes); prefill
     of a 22,131-token uncached prompt 1,578 and 1,563 tok/s against the crate's 1,562 and 1,974
     (offset 0 ties; offset 480,000 trails). Prefill is not met. MTP prefill 1,546 and 1,540.
@@ -1908,7 +1929,8 @@ Inkling's.
 
 ## 7. Out of scope
 
-Dory (doc 05 decision 6). Qwen's vision tower (never served; the device keeps refusing images).
+Dory (doc 05 decision 6). Qwen3.8 FP8 and Qwen3.6 FP8 (D150: skipped for now; the Qwen crate
+keeps their route). Qwen's vision tower (never served; the device keeps refusing images).
 New releases. Speed work beyond rule 3's "faster body wins" and the speed table's no-regression
 bar.
 
