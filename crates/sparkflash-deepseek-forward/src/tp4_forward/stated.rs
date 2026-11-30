@@ -705,20 +705,25 @@ impl DeviceLayer<'_> {
                  streams of {dim}"
             ));
         }
-        Ok(LowRankMix {
+        let widened = RefCell::new(Vec::new());
+        let m =
+            |name: &str, shape: (usize, usize)| self.stated_matrix(arena, name, shape, &widened);
+        let mix = LowRankMix {
             norm: self.stated_vector(arena, name("norm")?, (width, false), allocations)?,
             mix: Some((
-                matrix(arena, down_name, (lowrank, width))?,
-                matrix(arena, name("up")?, (width, lowrank))?,
+                m(down_name, (lowrank, width))?,
+                m(name("up")?, (width, lowrank))?,
             )),
             // A sublayer's connection injects its branch; the head's (the stack's, or a draft
             // stage's exit fold) folds alone.
             inject: match layer {
-                Some(_) if stem != "hc_head" => Some(matrix(arena, name("inject")?, (hc, width))?),
+                Some(_) if stem != "hc_head" => Some(m(name("inject")?, (hc, width))?),
                 _ => None,
             },
             lowrank,
-        })
+        };
+        allocations.extend(widened.into_inner());
+        Ok(mix)
     }
 
     /// A vector of `count` values in the type its body reads: the arena's own slice when it
@@ -885,11 +890,17 @@ impl DeviceLayer<'_> {
         Ok(StatedRoute::Softmax {
             table: self.stated_upload(&table, allocations)?,
             form,
-            shared_gate: matrix(
-                arena,
-                claim(layer, "ffn.shared_gate.weight")?,
-                (1, self.dim),
-            )?,
+            shared_gate: {
+                let widened = RefCell::new(Vec::new());
+                let gate = self.stated_matrix(
+                    arena,
+                    claim(layer, "ffn.shared_gate.weight")?,
+                    (1, self.dim),
+                    &widened,
+                )?;
+                allocations.extend(widened.into_inner());
+                gate
+            },
             inter,
             inputs,
         })
@@ -1004,6 +1015,45 @@ impl DeviceLayer<'_> {
         Ok(ptr)
     }
 
+    /// The rank's `[rows, columns]` matrix `name` as [matrix] reads it, where a block-scaled
+    /// E4M3 matrix may store its 128 x 128 block scales as BF16 (two bytes a block, the only
+    /// two-byte scale a layout states): those are widened once to the f32 the tiled body reads,
+    /// into `widened`. BF16 to f32 is exact, so the projection's arithmetic is the stored scales'.
+    pub(super) fn stated_matrix(
+        &self,
+        arena: &sparkflash_device::arena::ResidentArena,
+        name: &str,
+        (rows, columns): (usize, usize),
+        widened: &RefCell<Vec<Deviceptr>>,
+    ) -> Result<TiledMatrix, String> {
+        let stem = name.strip_suffix(".weight").unwrap_or(name);
+        let blocks = rows.div_ceil(ACTIVATION_TILE) * columns.div_ceil(ACTIVATION_TILE);
+        let Some(scales) = arena
+            .slice(&format!("{stem}.scale"))
+            .filter(|scales| scales.bytes == blocks * 2)
+        else {
+            return matrix(arena, name, (rows, columns));
+        };
+        let weight = slice(arena, name)?;
+        if weight.bytes != rows * columns {
+            return Err(format!(
+                "stated: {name} holds {} bytes and BF16 block scales, not a [{rows}, {columns}] E4M3 matrix",
+                weight.bytes
+            ));
+        }
+        let mut stored = vec![0u8; scales.bytes];
+        self.cuda.copy_dtoh(&mut stored, &scales.ptr)?;
+        let wide: Vec<u8> = stored
+            .chunks_exact(2)
+            .flat_map(|bits| {
+                f32::from_bits(u32::from(u16::from_le_bytes([bits[0], bits[1]])) << 16)
+                    .to_le_bytes()
+            })
+            .collect();
+        let ptr = self.stated_upload(&wide, &mut widened.borrow_mut())?;
+        Ok(TiledMatrix::whole(weight.ptr, Some(ptr), rows, columns))
+    }
+
     /// The rank's `kv_b` (`[heads (nope + value), latent]`, BF16 or block-scaled E4M3) widened
     /// to f32 in the absorbed attention's layout: a head's key rows as stored, then its value
     /// rows transposed to `[latent][value]` ([AbsorbedWeights::kv_b]).
@@ -1110,6 +1160,8 @@ impl DeviceLayer<'_> {
         if self.stated.is_some() {
             return Err("stated: attached twice".to_owned());
         }
+        // Block scales stored as BF16, widened for the tiled body ([Self::stated_matrix]).
+        let widened = RefCell::new(Vec::new());
         let description = crate::plan::description();
         let values = description.values();
         let wiring = values.stated();
@@ -1353,10 +1405,11 @@ impl DeviceLayer<'_> {
             let mixes = (2 + hc) * hc;
             let mix = |sub: &str, norm: &str, allocations: &mut Vec<Deviceptr>| {
                 Ok::<_, String>(Mix {
-                    projection: matrix(
+                    projection: self.stated_matrix(
                         arena,
                         claim(layer, &format!("hc_{sub}_fn"))?,
                         (mixes, hc * dim),
+                        &widened,
                     )?,
                     scale: self.stated_vector(
                         arena,
@@ -1443,7 +1496,8 @@ impl DeviceLayer<'_> {
                         geometry.taps,
                     );
                     let m = |tail: &str, shape: (usize, usize)| {
-                        matrix(arena, claim(layer, tail)?, shape).map_err(what)
+                        self.stated_matrix(arena, claim(layer, tail)?, shape, &widened)
+                            .map_err(what)
                     };
                     let vector =
                         |tail: &str, shape: (usize, bool), allocations: &mut Vec<Deviceptr>| {
@@ -1499,7 +1553,8 @@ impl DeviceLayer<'_> {
                         geometry.heads,
                     );
                     let m = |tail: &str, shape: (usize, usize)| {
-                        matrix(arena, claim(layer, tail)?, shape).map_err(what)
+                        self.stated_matrix(arena, claim(layer, tail)?, shape, &widened)
+                            .map_err(what)
                     };
                     let vector =
                         |tail: &str, shape: (usize, bool), allocations: &mut Vec<Deviceptr>| {
@@ -1533,7 +1588,8 @@ impl DeviceLayer<'_> {
                     let names = sparkflash_engine::tensor::GQA_TENSORS;
                     let (query, kv) = (shape.query_width(), shape.kv_width());
                     let m = |tail: &str, shape: (usize, usize)| {
-                        matrix(arena, claim(layer, tail)?, shape).map_err(what)
+                        self.stated_matrix(arena, claim(layer, tail)?, shape, &widened)
+                            .map_err(what)
                     };
                     let norms = if geometry.qk_norm == Some(true) {
                         let mut norm = |tail: &str| {
@@ -1594,7 +1650,8 @@ impl DeviceLayer<'_> {
                         q_lora,
                     } = geometry;
                     let m = |tail: &str, shape: (usize, usize)| {
-                        matrix(arena, claim(layer, tail)?, shape).map_err(what)
+                        self.stated_matrix(arena, claim(layer, tail)?, shape, &widened)
+                            .map_err(what)
                     };
                     columns = columns.max(q_lora).max(heads * value);
                     let indexer = if own_indexer {
@@ -1672,7 +1729,8 @@ impl DeviceLayer<'_> {
                 }
             };
             let m = |tail: &str, shape: (usize, usize)| {
-                matrix(arena, claim(layer, tail)?, shape).map_err(what)
+                self.stated_matrix(arena, claim(layer, tail)?, shape, &widened)
+                    .map_err(what)
             };
             let mlp = |segment: &str, inter: usize| {
                 Ok::<_, String>(Mlp {
@@ -1777,7 +1835,8 @@ impl DeviceLayer<'_> {
                     let names = sparkflash_engine::tensor::PLE_TENSORS;
                     let (width, embed) = (hc * dim, stack.embed_dim);
                     let m = |tail: &str, shape: (usize, usize)| {
-                        matrix(arena, claim(layer, tail)?, shape).map_err(what)
+                        self.stated_matrix(arena, claim(layer, tail)?, shape, &widened)
+                            .map_err(what)
                     };
                     let gains = |tail: &str, count: usize, allocations: &mut Vec<Deviceptr>| {
                         self.stated_vector(arena, claim(layer, tail)?, (count, false), allocations)
@@ -2016,7 +2075,10 @@ impl DeviceLayer<'_> {
             scaled,
             head_cap,
             width_free,
-            allocations,
+            allocations: {
+                allocations.extend(widened.into_inner());
+                allocations
+            },
         });
         Ok(())
     }
@@ -2309,12 +2371,19 @@ impl DeviceLayer<'_> {
     }
 
     /// Whether a stated stack's prompt chunks split over the ranks by rows
-    /// ([DeviceLayer::enable_prefill_sp]): its residual is the manifold mix, whose kernels each
-    /// compute a row from that row alone.
+    /// ([DeviceLayer::enable_prefill_sp]): its residual is widened, the manifold mix or the
+    /// low-rank one over several streams, whose kernels and projections each compute a row from
+    /// that row alone, so each rank mixes a quarter of the streams' bytes. The plain residual
+    /// (one stream) keeps chunks whole: its mix is the norm alone, which costs less than
+    /// gathering its f32 rows; the block-attention residual reads every row's block summaries.
     pub(super) fn stated_splits_rows(&self) -> bool {
         self.stated
             .as_ref()
-            .is_some_and(|stated| matches!(stated.residual, StatedResidual::Manifold(_)))
+            .is_some_and(|stated| match &stated.residual {
+                StatedResidual::Manifold(_) => true,
+                StatedResidual::LowRank { mixer, .. } => !mixer.plain(),
+                StatedResidual::Block(_) => false,
+            })
     }
 
     pub(super) fn stated_share(&self) -> Result<Option<sparkflash_model::TpPlan>, String> {
@@ -2613,12 +2682,12 @@ impl DeviceLayer<'_> {
             .as_ref()
             .ok_or_else(|| format!("rows layer {layer}: no stated device was attached"))?;
         // A split chunk ([DeviceLayer::enable_prefill_sp]) mixes, posts and keeps the streams of
-        // its own rows alone; only the manifold mix splits ([Self::stated_splits_rows]).
+        // its own rows alone; the manifold and low-rank mixes split ([Self::stated_splits_rows]).
         let sp = self.sp_rows(rows, n);
-        if sp.is_some() && !matches!(stated.residual, StatedResidual::Manifold(_)) {
+        if sp.is_some() && !self.stated_splits_rows() {
             return Err(format!(
-                "rows layer {layer}: a split chunk reached a stated block whose residual is not \
-                 the manifold mix; that walk projects whole rows (enable_prefill_sp)"
+                "rows layer {layer}: a split chunk reached a stated block whose residual reads \
+                 every row; that walk keeps chunks whole (enable_prefill_sp)"
             ));
         }
         let state = rows
@@ -2698,6 +2767,30 @@ impl DeviceLayer<'_> {
             raw: Deviceptr(own(mix.raw.0, mixes * 4)),
             coeffs: Deviceptr(own(mix.coeffs.0, mixes * 4)),
         };
+        // The low-rank mix's rows, f32: the normed streams and raw sums `[streams * hidden]` a
+        // row, the bottleneck `[lowrank]` (carved at least one wide) and the injection weights
+        // `[streams]`.
+        let own_low_rank = |mix: LowRankRows, geometry: LowRankGeometry| LowRankRows {
+            normed: Deviceptr(own(mix.normed.0, geometry.streams * geometry.hidden * 4)),
+            raw: Deviceptr(own(mix.raw.0, geometry.streams * geometry.hidden * 4)),
+            low: Deviceptr(own(mix.low.0, geometry.lowrank.max(1) * 4)),
+            injection: Deviceptr(own(mix.injection.0, geometry.streams * 4)),
+        };
+        // A split chunk's normed rows go whole to the branch: the in-place AllGather of each
+        // rank's block of f32 rows, sent as their bytes.
+        let gather_normed = || match sp {
+            Some(sp) => self
+                .sp_collective(
+                    rows,
+                    "all_gather_normed",
+                    true,
+                    own(b.normed, dim * 4),
+                    b.normed,
+                    sp.part * dim * 2,
+                )
+                .map_err(|error| sparkflash_model::backend::BackendError::new("collective", error)),
+            None => Ok(()),
+        };
         let sublayers = if mixer_only { 1 } else { tensors.mixes.len() };
         for (sublayer, mix) in tensors.mixes.iter().enumerate().take(sublayers) {
             match (&stated.residual, *mix, state.mix) {
@@ -2724,42 +2817,31 @@ impl DeviceLayer<'_> {
                         ),
                         (eps, true),
                     )
-                    .and_then(|()| match sp {
-                        // The f32 normed rows go as their bytes: the in-place AllGather of
-                        // each rank's block.
-                        Some(sp) => self
-                            .sp_collective(
-                                rows,
-                                "all_gather_normed",
-                                true,
-                                own(b.normed, dim * 4),
-                                b.normed,
-                                sp.part * dim * 2,
-                            )
-                            .map_err(|error| {
-                                sparkflash_model::backend::BackendError::new("collective", error)
-                            }),
-                        None => Ok(()),
-                    }),
+                    .and_then(|()| gather_normed()),
                 // The connection's own norm is the sublayer's: its mix is the branch's input.
                 (
                     StatedResidual::LowRank { mixer, .. },
                     SublayerMix::LowRank(mix),
                     RowsMix::LowRank(rows_mix),
-                ) => mixer.enter(
-                    &cx,
-                    &LowRankWeights {
-                        norm: mix.norm,
-                        mix: mix
-                            .mix
-                            .map(|(down, up)| (raw(down), raw(up)))
-                            .as_ref()
-                            .map(|(down, up)| (down, up)),
-                        inject: mix.inject.map(raw).as_ref(),
-                    },
-                    rows_mix,
-                    (Deviceptr(b.stream), Deviceptr(b.normed)),
-                ),
+                ) => mixer
+                    .enter(
+                        &mix_cx,
+                        &LowRankWeights {
+                            norm: mix.norm,
+                            mix: mix
+                                .mix
+                                .map(|(down, up)| (raw(down), raw(up)))
+                                .as_ref()
+                                .map(|(down, up)| (down, up)),
+                            inject: mix.inject.map(raw).as_ref(),
+                        },
+                        own_low_rank(rows_mix, mixer.geometry_of()),
+                        (
+                            Deviceptr(own(b.stream, hc * dim * 4)),
+                            Deviceptr(own(b.normed, dim * 4)),
+                        ),
+                    )
+                    .and_then(|()| gather_normed()),
                 _ => {
                     return Err(format!(
                         "rows layer {layer}: the stack's residual, the layer's mix and the rows' \
@@ -2816,12 +2898,13 @@ impl DeviceLayer<'_> {
                     (true, true),
                 ),
                 (StatedResidual::LowRank { mixer, .. }, RowsMix::LowRank(rows_mix)) => mixer.leave(
-                    &cx,
+                    &mix_cx,
                     (
-                        Deviceptr(b.stream),
-                        Deviceptr(b.reduced),
+                        Deviceptr(own(b.stream, hc * dim * 4)),
+                        Deviceptr(own(b.reduced, dim * 2)),
                         // The plain residual adds its branch with weight one.
-                        (!mixer.plain()).then_some(rows_mix.injection),
+                        (!mixer.plain())
+                            .then_some(own_low_rank(rows_mix, mixer.geometry_of()).injection),
                     ),
                     true,
                 ),
