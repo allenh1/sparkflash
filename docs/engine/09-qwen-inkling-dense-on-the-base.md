@@ -1469,6 +1469,24 @@ world 4 only.
     (`Layout::window`, `relative_full_layers`), as DeepSeek's window rings do: the attend reads
     the last 1,024 rows, the floor stays 16,384 behind, and a prefix adoption below a slid floor
     is already declined (`slid_past`). Memory layout only; no arithmetic changes.
+* **Status (2026-11-30, window m5qs21, `c4936817`).**
+  * A fixed 39,832-token greedy prompt (windows slid to row 20,480 during its prefill) gives
+    identical text on the unslid `5aa241f0` binary and the slid one, plain and drafted; plain
+    greedy is identical to m5qs19's on all six turns, drafted identical to plain on all six.
+  * Rank 0 over the 117k prompt now loses ~0.8 GiB (~7 KiB a token, was ~48); a whole plain leg's
+    low is 7.8 GiB (m5qs20: 4.9), a drafted leg's at 4,096 MiB 6.9 GiB.
+  * Speed against the crate (dg5):
+
+    | row | base, m5qs21 | crate |
+    |---|---|---|
+    | plain 117k first token | 55.8 s | 113.9 s |
+    | plain 117k decode | 33.91 ms a token | 38.92 |
+    | plain repeat | 29.37 ms a token | 34.29 |
+    | drafted 117k first token (4,096 MiB lanes) | 55.6 s | 110.1 s |
+    | drafted 117k decode | 21.67 ms a token | 28.64 |
+    | drafted repeat | 13.40 ms a token | 14.49 |
+
+    The base's drafted 117k turn took 149 verify steps for 512 tokens (3.4 a step).
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.
