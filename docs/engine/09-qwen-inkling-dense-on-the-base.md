@@ -28,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131, D133-D146)
+## 1. Decisions taken for this milestone (D127-D131, D133-D147)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -82,6 +82,8 @@ They are recorded in `docs/DECISIONS.md`.
   its lane holds for its sequence (D, window m5qs27).
 * **D146.** The base opens a checkpoint holding a lone `model.safetensors` from that file's
   header (6.1, window m5qs27).
+* **D147.** Inkling's crate is deleted before its version 3 capture and its served gate, which
+  run on the base alone against the crate-captured version 2 reference and anchor (4, S).
 
 ## 2. Rules that bind
 
@@ -1797,6 +1799,13 @@ world 4 only.
   The three carried files moved to `models/configs/` and `models/profiles/`, so no outside test
   names the crate's directory. The `SPARKFLASH_INKLING_*` refusals land with the route flip: the
   crate still reads those names until then, and refusing them first would break its serve.
+* **Status (2026-11-30, the route flip and the deletion, D147).** `Route::Base` on the release's
+  arm (`sparkflash-model-deepseek-v41`, world size 4, the group's lanes, cubins required, no
+  switches). `sparkflash-model-inkling2`, the CLI's `inkling_tp4`, its group server, seam example
+  and tests, and `scripts/inkling-{env,batch,serve-group}.sh` are deleted; `serve-four-node.sh`
+  serves Inkling as a TP4 group. Every `SPARKFLASH_INKLING_*` name is refused by name with its
+  replacement (three read "nothing (unset it)"). `one_stack` 34,548 -> 34,465. Version 3, the
+  lanes and turns of the served gate and the drafted legs run in window m5qs28.
 
 Order: V, then R, then A, C, M beside I and W; D after R, A and M; one four-node window for the
 producer capture, the version 3 capture and the speed table; S last.
