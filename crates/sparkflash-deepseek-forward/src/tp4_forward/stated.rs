@@ -1590,8 +1590,13 @@ impl DeviceLayer<'_> {
                                     .to_owned(),
                             ));
                         }
-                        self.attach_scaled_route(arena, bind, (layer, experts), &mut allocations)
-                            .map_err(what)?
+                        self.attach_scaled_route(
+                            arena,
+                            bind,
+                            (layer, experts, inter),
+                            &mut allocations,
+                        )
+                        .map_err(what)?
                     } else {
                         let mut tables = [Deviceptr(0); 3];
                         for (index, table) in tables.iter_mut().enumerate() {
@@ -1919,7 +1924,7 @@ impl StatedRows {
                     .scaled
                     .as_ref()
                     .map(|_| (widths.experts, widths.top_k, widths.routed_inter)),
-                (d, dim, verify),
+                (d, dim, verify, bulk),
                 alloc,
             )?),
             _ => None,

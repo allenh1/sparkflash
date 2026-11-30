@@ -136,8 +136,10 @@ struct DflareOffsets {
 }
 
 /// A relative-attention block's lane regions: the key and value caches, then the key, value,
-/// attention-output and FFN-output convolution histories.
-pub(super) const RELATIVE_REGIONS: usize = 6;
+/// attention-output and FFN-output convolution histories, then a full layer's key gains and value
+/// scales under the fast walks ([sparkflash_ops::relative_walk::KeyTables], each kv head's
+/// positions a part of their own; the base offset on a layer that keeps none).
+pub(super) const RELATIVE_REGIONS: usize = 8;
 
 /// A stated absorbed MLA block's lane regions, in the bodies' order: the latent cache and its
 /// block scales ([sparkflash_ops::roles::AbsorbedMla]), then the pooled indexer's keys, gates and
@@ -616,6 +618,8 @@ impl<'a> DeviceLayer<'a> {
         if let Some((rank, _)) = super::stated_block::relative_rank()? {
             let row_bytes = rank.kv_width() * 2;
             let histories = super::stated_block::relative_history_sizes()?;
+            let tables = super::stated_block::relative_table_layers()?;
+            let table_heads = rank.body.kv_heads.max(1);
             let relative_layers = &crate::plan::description().values().relative_layers;
             for (place, &layer) in relative_layers.iter().enumerate() {
                 let slot = relative
@@ -627,6 +631,16 @@ impl<'a> DeviceLayer<'a> {
                 regions[1] = layout.part(bytes, row_bytes, 0);
                 for (at, &size) in histories[4 * place..4 * place + 4].iter().enumerate() {
                     regions[2 + at] = layout.state(size);
+                }
+                if tables.contains(&layer) {
+                    let head_bytes = self.max_positions * 4;
+                    for side in &mut regions[6..8] {
+                        let first = layout.reserve(table_heads * head_bytes);
+                        for head in 0..table_heads {
+                            layout.region(first + head * head_bytes, head_bytes, 4, 0);
+                        }
+                        *side = first;
+                    }
                 }
                 *slot = Some(regions);
             }

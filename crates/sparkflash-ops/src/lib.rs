@@ -109,6 +109,7 @@ pub mod parts;
 pub mod parts_backend;
 pub mod plan;
 pub mod projection;
+pub mod relative_walk;
 pub mod resolver;
 pub mod roles;
 pub mod sampler;

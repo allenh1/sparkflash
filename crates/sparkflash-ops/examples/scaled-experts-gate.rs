@@ -298,6 +298,9 @@ fn gate(cuda: &Cuda, body: &ScaledExperts, case: Case) -> Result<usize, String> 
         form,
         gate_up: matrix(&gate_up)?,
         down: matrix(&down)?,
+        // The gate holds the band and item walks; the MMA walk's check is the serve's
+        // SPARKFLASH_EXPERT_WALK=check.
+        mma: None,
     };
     let slots = MAX_ROWS * top_k;
     let buffers = ScaledRows {

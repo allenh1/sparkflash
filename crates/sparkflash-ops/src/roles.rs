@@ -935,6 +935,81 @@ pub struct ScaledLayer {
     pub gate_up: ScaledMatrix,
     /// The down matrices.
     pub down: ScaledMatrix,
+    /// The grouped MMA's table, laid out when a prompt's experts walk the tensor cores
+    /// ([ExpertWalk::mma]).
+    pub mma: Option<ScaledTable>,
+}
+
+/// A layer's experts as the grouped MMA (`bulk_moe_gate_up_capped` / `bulk_moe_down` and their
+/// `_mx8` forms) reads them: [Self::ENTRIES] pointers an expert (the interleaved gate/up's codes
+/// and block scales, the same two one row on for the up rows, the down's codes and block scales),
+/// [Self::SCALES] f32 outer scales an expert (the gate/up factor twice and the down's; ones for
+/// MXFP8, which stores none), and ones the down pass reads as every slot's routing weight (the
+/// mix applies the shares).
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledTable {
+    /// `[experts][ENTRIES]` u64 device addresses.
+    pub table: Deviceptr,
+    /// `[experts][SCALES]` f32.
+    pub scales: Deviceptr,
+    /// At least `top_k` f32 ones.
+    pub ones: Deviceptr,
+}
+
+impl ScaledTable {
+    /// The pointers an expert's row of the table holds.
+    pub const ENTRIES: usize = 6;
+    /// The outer scales an expert's row holds.
+    pub const SCALES: usize = 3;
+}
+
+/// `SPARKFLASH_EXPERT_WALK`: how a prompt pass's scaled experts run.
+pub const EXPERT_WALK_ENV: &str = "SPARKFLASH_EXPERT_WALK";
+
+/// How a prompt pass walks its scaled experts. Decode and verify rows always take the band and
+/// item walks, so a row's bits there do not depend on how many lanes share the step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertWalk {
+    /// The grouped MMA ([ScaledExperts::run_mma]), the release crate's served prompt walk: each
+    /// weight exact in BF16 (E2M1 x E4M3, and MXFP8 under codes the open admits), the
+    /// activation's 16 significant bits in two BF16 planes, f32 sums in the tile's order. A
+    /// different rounding from the item walk's f32 chain. The default.
+    Mma,
+    /// The item walk ([ScaledExperts::run]), the decode rows' arithmetic.
+    Items,
+    /// Both: the item walk's mix is kept and the MMA's is compared with it, per layer and pass.
+    Check,
+}
+
+impl ExpertWalk {
+    /// The walk [EXPERT_WALK_ENV] names.
+    ///
+    /// # Errors
+    /// A value that names no walk.
+    pub fn from_env() -> Result<Self, String> {
+        Self::choose(std::env::var(EXPERT_WALK_ENV).ok().as_deref())
+    }
+
+    /// The walk `value` names: unset or empty is [Self::Mma].
+    ///
+    /// # Errors
+    /// A value that names no walk.
+    pub fn choose(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("" | "mma") => Ok(Self::Mma),
+            Some("items") => Ok(Self::Items),
+            Some("check") => Ok(Self::Check),
+            Some(other) => Err(format!(
+                "{EXPERT_WALK_ENV}={other}: the scaled experts walk mma, items or check"
+            )),
+        }
+    }
+
+    /// Whether a prompt pass runs the grouped MMA.
+    #[must_use]
+    pub const fn mma(self) -> bool {
+        !matches!(self, Self::Items)
+    }
 }
 
 /// The rows a scaled expert pass reads and writes. `slots` is `rows * top_k`.
@@ -994,6 +1069,8 @@ pub struct ScaledShape {
 pub struct ScaledExperts {
     kernels: [Bound; 7],
     plan: Bound,
+    walk: ExpertWalk,
+    mma: Option<[Bound; 5]>,
 }
 
 impl ScaledExperts {
@@ -1015,6 +1092,18 @@ impl ScaledExperts {
         image: Image::MoePlan,
         symbols: [("moe_plan", Precision::Bf16)],
     };
+    /// The grouped MMA's bodies: the activation's two BF16 planes, then the NVFP4 and the MXFP8
+    /// gate/up (the softcapped SwiGLU on the interleaved rows) and down passes.
+    pub const MMA: KernelTable<5> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_split_bf16", Precision::Bf16),
+            ("bulk_moe_gate_up_capped", Precision::NvFp4),
+            ("bulk_moe_down", Precision::NvFp4),
+            ("bulk_moe_gate_up_capped_mx8", Precision::MxFp8),
+            ("bulk_moe_down_mx8", Precision::MxFp8),
+        ],
+    };
     /// The rows from which the item walk runs.
     pub const PLANNED_ROWS: usize = 5;
     /// The rows one block of a projection computes (`EXPERT_GROUP_ROWS`, `PAIR_ROWS`).
@@ -1033,10 +1122,190 @@ impl ScaledExperts {
     /// As [KernelTable::load].
     pub fn open(cuda: &Cuda) -> Result<Self, String> {
         let [plan] = Self::PLAN.load(cuda)?;
+        let walk = ExpertWalk::from_env()?;
         Ok(Self {
             kernels: Self::TABLE.load(cuda)?,
             plan,
+            walk,
+            mma: if walk.mma() {
+                Some(Self::MMA.load(cuda)?)
+            } else {
+                None
+            },
         })
+    }
+
+    /// The prompt walk this body was opened under.
+    #[must_use]
+    pub const fn walk(&self) -> ExpertWalk {
+        self.walk
+    }
+
+    /// Whether the grouped MMA's tile covers `shape`'s experts.
+    #[must_use]
+    pub const fn mma_fits(shape: &ScaledShape) -> bool {
+        crate::moe::grouped::fits(
+            shape.hidden,
+            shape.intermediate,
+            (shape.hidden, shape.intermediate),
+            shape.experts,
+        )
+    }
+
+    /// The routed experts over `rows` prompt rows on the tensor cores ([ExpertWalk::Mma]):
+    /// `bulk_split_bf16` puts the input's two BF16 planes in `band`, the shared plan cuts the
+    /// slots into items of [crate::moe::grouped::ITEM_ROWS] an expert, the gate/up pass writes
+    /// the softcapped SwiGLU's two planes into `activated`, the down pass each slot's row into
+    /// `down` at a routing weight of one, and the mix applies the shares as [Self::run]'s does.
+    /// `buffers.items` holds [crate::moe::grouped::items] items and `band` the input's planes.
+    ///
+    /// # Errors
+    /// A body opened without the MMA, a layer with no table, a shape the tile does not cover, or
+    /// the driver's refusal.
+    pub fn run_mma<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        layer: &ScaledLayer,
+        buffers: &ScaledRows,
+        shape: ScaledShape,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        use crate::moe::grouped;
+        let ScaledShape {
+            experts,
+            top_k,
+            hidden,
+            intermediate,
+            caps,
+        } = shape;
+        let [split, gate_up_nvfp4, down_nvfp4, gate_up_mxfp8, down_mxfp8] =
+            self.mma.ok_or_else(|| {
+                BackendError::new(
+                    ROLE,
+                    format!("the scaled experts opened under {EXPERT_WALK_ENV}=items run no MMA"),
+                )
+            })?;
+        let table = layer.mma.ok_or_else(|| {
+            BackendError::new(ROLE, "a prompt pass's grouped MMA on a layer with no table")
+        })?;
+        if !Self::mma_fits(&shape) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the grouped MMA's tiles do not cover hidden {hidden}, intermediate \
+                     {intermediate} and {experts} experts; {EXPERT_WALK_ENV}=items walks them"
+                ),
+            ));
+        }
+        let (gate_up, down) = match layer.form {
+            ScaledForm::Nvfp4 { .. } => (gate_up_nvfp4, down_nvfp4),
+            ScaledForm::Mxfp8 => (gate_up_mxfp8, down_mxfp8),
+        };
+        let slots = rows * top_k;
+        let elements = rows * hidden;
+        let items = grouped::items(slots, experts);
+        let grid_items =
+            u32::try_from(items).map_err(|error| BackendError::new(ROLE, error.to_string()))?;
+        let [_, _, _, _, shares, _, mix] = self.kernels;
+        cx.launch(
+            shares,
+            (
+                (
+                    u32::try_from(slots.div_ceil(Self::SHARES_BLOCK as usize)).unwrap_or(u32::MAX),
+                    1,
+                    1,
+                ),
+                (Self::SHARES_BLOCK, 1, 1),
+            ),
+            &[
+                buffers.indices.0,
+                buffers.shares.0,
+                buffers.mix_shares.0,
+                slots as u64,
+                0,
+                experts as u64,
+                buffers.local.0,
+            ],
+        )?;
+        cx.launch(
+            split,
+            (
+                (
+                    (elements / 2)
+                        .div_ceil(grouped::THREADS as usize)
+                        .clamp(1, 4096) as u32,
+                    1,
+                    1,
+                ),
+                (grouped::THREADS, 1, 1),
+            ),
+            &[buffers.input.0, buffers.band.0, elements as u64],
+        )?;
+        let plan = crate::moe::MoePlanCall::items(
+            buffers.local.0,
+            buffers.sorted.0,
+            (buffers.items.0, buffers.item_count.0),
+            (slots, experts, top_k),
+            grouped::ITEM_ROWS,
+            items,
+        );
+        cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
+        let (gate_up_grid, down_grid) = grouped::grids(intermediate, hidden, grid_items, false);
+        cx.launch(
+            gate_up,
+            gate_up_grid,
+            &[
+                table.table.0,
+                table.scales.0,
+                buffers.sorted.0,
+                buffers.items.0,
+                buffers.item_count.0,
+                buffers.band.0,
+                elements as u64,
+                buffers.activated.0,
+                (slots * intermediate) as u64,
+                top_k as u64,
+                hidden as u64,
+                intermediate as u64,
+                u64::from(caps.0.to_bits()),
+                u64::from(caps.1.to_bits()),
+            ],
+        )?;
+        cx.launch(
+            down,
+            down_grid,
+            &[
+                table.table.0,
+                table.scales.0,
+                buffers.sorted.0,
+                buffers.items.0,
+                buffers.item_count.0,
+                buffers.activated.0,
+                (slots * intermediate) as u64,
+                table.ones.0,
+                buffers.down.0,
+                top_k as u64,
+                hidden as u64,
+                intermediate as u64,
+                // Every slot reads the same ones.
+                0,
+            ],
+        )?;
+        cx.launch(
+            mix,
+            ((calls::flat_blocks(hidden), rows as u32, 1), (BLOCK, 1, 1)),
+            &[
+                buffers.mix.0,
+                buffers.down.0,
+                buffers.mix_shares.0,
+                rows as u64,
+                top_k as u64,
+                hidden as u64,
+                0,
+                0,
+                0,
+            ],
+        )
     }
 
     /// The routed experts over `rows` rows: `rows.mix` gets each row's mix of its slots.
@@ -4861,10 +5130,16 @@ pub struct RelativeRows {
 /// order) and its BF16 output widened to f32 (`epilogue_widen_f32`). The BF16 cache and output
 /// are the release's own types; the device equals the host fed the same BF16 caches within the
 /// body's warp-reduction order and the output's rounding.
+///
+/// The walk is [crate::relative_walk::RelativeWalk::from_env]'s: under the fast walks (the
+/// default) [Self::fast] holds their bodies, and the host picks a prompt pass's tensor-core walk
+/// or a decode row's split-key walk; [Self::attend] is the exact walk whichever is chosen.
 #[derive(Debug, Clone, Copy)]
 pub struct RelativeAttention {
     geometry: calls::RelativeGeometry,
     kernels: [Bound; 3],
+    walk: crate::relative_walk::RelativeWalk,
+    fast: Option<crate::relative_walk::FastWalk>,
 }
 
 impl RelativeAttention {
@@ -4914,10 +5189,50 @@ impl RelativeAttention {
                  query heads must be whole groups"
             ));
         }
+        let walk = crate::relative_walk::RelativeWalk::from_env(&geometry)?;
+        let fast = if walk.fast() {
+            Some(crate::relative_walk::FastWalk::open(cuda, geometry)?)
+        } else {
+            None
+        };
         Ok(Self {
             geometry,
             kernels: Self::TABLE.load(cuda)?,
+            walk,
+            fast,
         })
+    }
+
+    /// The walk this body was opened under.
+    #[must_use]
+    pub const fn walk(&self) -> crate::relative_walk::RelativeWalk {
+        self.walk
+    }
+
+    /// The fast walks' bodies, under [crate::relative_walk::RelativeWalk::Fast] and `Check`.
+    #[must_use]
+    pub const fn fast(&self) -> Option<&crate::relative_walk::FastWalk> {
+        self.fast.as_ref()
+    }
+
+    /// The attention's BF16 output (`rows` rows of this rank's heads) widened to f32.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn widen<C: Launcher>(
+        &self,
+        cx: &C,
+        (attended, out): (Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        cx.call(
+            self.kernels[2],
+            calls::widen_f32(
+                attended.0,
+                out.0,
+                rows * self.geometry.heads * self.geometry.head_dim,
+            ),
+        )
     }
 
     /// The pass's `rows` key and value rows (`[rows][kv_heads][head_dim]` f32) into the caches
@@ -5005,6 +5320,27 @@ impl RelativeAttention {
 mod tests {
     use super::*;
     use sparkflash_model::architecture::{CompressedStage, KeyPooling};
+
+    #[test]
+    fn the_expert_walk_defaults_to_the_mma_and_refuses_what_it_does_not_know() {
+        assert_eq!(ExpertWalk::choose(None), Ok(ExpertWalk::Mma));
+        assert_eq!(ExpertWalk::choose(Some("")), Ok(ExpertWalk::Mma));
+        assert_eq!(ExpertWalk::choose(Some("items")), Ok(ExpertWalk::Items));
+        assert_eq!(ExpertWalk::choose(Some("check")), Ok(ExpertWalk::Check));
+        assert!(ExpertWalk::choose(Some("pairs")).is_err());
+        assert!(ExpertWalk::Check.mma() && !ExpertWalk::Items.mma());
+        // 384 experts of a 4608-wide stack under the intermediate split at TP 4: every expert a
+        // rank, 576 columns each.
+        let shape = |intermediate: usize| ScaledShape {
+            experts: 384,
+            top_k: 8,
+            hidden: 4608,
+            intermediate,
+            caps: (0.0, 0.0),
+        };
+        assert!(ScaledExperts::mma_fits(&shape(576)));
+        assert!(!ScaledExperts::mma_fits(&shape(96)));
+    }
 
     #[test]
     fn the_mean_pool_is_the_crates_selection_and_score_rows() {

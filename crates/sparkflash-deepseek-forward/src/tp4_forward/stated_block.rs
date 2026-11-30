@@ -36,10 +36,11 @@ use sparkflash_kernels::images::Image;
 use sparkflash_ops::calls;
 use sparkflash_ops::gdn::{ChunkConv, ConvRows};
 use sparkflash_ops::plan::Precision;
+use sparkflash_ops::relative_walk::{ChunkScratch, KeyTables, RelativeWalk, RowScratch};
 use sparkflash_ops::roles::{
-    BlockResidualMixer, BlockResidualRows, Bound, KernelTable, Launcher, Norm, RelativeAttention,
-    RelativeCache, RelativeLayer, RelativeRows, ScaledExperts, ScaledForm, ScaledLayer,
-    ScaledMatrix, ScaledRows, ScaledShape,
+    BlockResidualMixer, BlockResidualRows, Bound, ExpertWalk as ScaledExpertWalk, KernelTable,
+    Launcher, Norm, RelativeAttention, RelativeCache, RelativeLayer, RelativeRows, ScaledExperts,
+    ScaledForm, ScaledLayer, ScaledMatrix, ScaledRows, ScaledShape, ScaledTable,
 };
 use sparkflash_ops::tiled::TiledMatrix;
 
@@ -47,6 +48,11 @@ use sparkflash_ops::tiled::TiledMatrix;
 /// many rows at a time (each slot's band, activation and down row are its own, so the walk is the
 /// same arithmetic in pieces).
 const SCALED_CHUNK: usize = 512;
+
+/// The rows a bulk state's prompt pass walks its scaled experts at a time on the grouped MMA
+/// ([ScaledExpertWalk::Mma]): a tick's, so an expert's item reads its weights for as many rows
+/// as the pass has.
+const SCALED_MMA_CHUNK: usize = 2048;
 
 /// One sublayer's entry through the block residual: its bank of queries (`[nq][dim]` f32; `None`
 /// at layer 0's attention, which reads the stream itself), the inputs it reads, each input's norm
@@ -140,7 +146,9 @@ pub(super) struct BlockRows {
     wide: Deviceptr,
     conv_out: Deviceptr,
     relative: Option<RelativePassRows>,
-    scaled: Option<(ScaledRows, usize)>,
+    /// The scaled experts' slot scratch, the rows one pass walks at a time, and under
+    /// [ScaledExpertWalk::Check] the MMA's mix rows beside the item walk's.
+    scaled: Option<(ScaledRows, usize, Option<Deviceptr>)>,
     /// A verify state's snapshots of every relative block's four convolution histories after
     /// each pass row, in the lane's order ([relative_history_sizes]), for the kept row's commit.
     pub(super) snapshots: Option<sparkflash_kernels::checkpoint::VerifySnapshots>,
@@ -156,6 +164,13 @@ struct RelativePassRows {
     taps: [Deviceptr; 2],
     /// A full layer's per-row temperatures, `[d]` f32.
     taus: Deviceptr,
+    /// Under the fast walks, a prompt pass's tensor-core buffers ([ChunkScratch]).
+    chunk: Option<ChunkScratch>,
+    /// Under the fast walks, a decode or verify pass's split-key span ([RowScratch]); a bulk
+    /// state's passes are prompts and carve none.
+    split: Option<RowScratch>,
+    /// Under [RelativeWalk::Check], the fast walks' BF16 output beside the exact one's.
+    check: Option<Deviceptr>,
 }
 
 /// The relative attention's geometry on this rank, or `None` for a stack with no relative block.
@@ -207,6 +222,40 @@ pub(super) fn relative_rank() -> Result<Option<(RelativeRank, usize)>, String> {
         },
         kernel,
     )))
+}
+
+/// The relative layers whose lanes keep [KeyTables]: the full ones, under the fast walks.
+///
+/// # Errors
+/// As [relative_rank] and [RelativeWalk::from_env], or a relative layer whose block is not
+/// stated.
+pub(super) fn relative_table_layers() -> Result<Vec<usize>, String> {
+    let Some((rank, _)) = relative_rank()? else {
+        return Ok(Vec::new());
+    };
+    if !RelativeWalk::from_env(&rank.body)?.fast() {
+        return Ok(Vec::new());
+    }
+    let description = crate::plan::description();
+    let mut layers = Vec::new();
+    for &layer in &description.values().relative_layers {
+        match description.block_steps(layer)? {
+            crate::plan::BlockSteps::Stated(block) => {
+                if matches!(
+                    block.mixer,
+                    crate::plan::StatedMixer::Relative { windowed: false }
+                ) {
+                    layers.push(layer);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "rows relative attention: layer {layer} is relative and runs {other:?}"
+                ));
+            }
+        }
+    }
+    Ok(layers)
 }
 
 /// Each relative layer's four convolution histories' bytes, in layer order: the keys' and the
@@ -478,7 +527,7 @@ impl DeviceLayer<'_> {
         &self,
         arena: &sparkflash_device::arena::ResidentArena,
         bind: &crate::tp4_resident::DeviceBind,
-        (layer, experts): (usize, &[[crate::resident_weights::MatrixBind; 3]]),
+        (layer, experts, inter): (usize, &[[crate::resident_weights::MatrixBind; 3]], usize),
         allocations: &mut Vec<Deviceptr>,
     ) -> Result<StatedRoute, String> {
         use crate::resident_weights::Matrix;
@@ -545,29 +594,60 @@ impl DeviceLayer<'_> {
                 scale_stride: stride(place, true)?,
             })
         };
-        let form = if nvfp4 {
-            let mut factors = |matrix: Matrix| -> Result<Deviceptr, String> {
-                let mut bytes = Vec::with_capacity(experts.len() * 4);
-                for expert in 0..experts.len() {
-                    let factor = super::routed_wide_factor(
+        let experts_count = experts.len();
+        let factors = |matrix: Matrix| -> Result<Vec<f32>, String> {
+            (0..experts_count)
+                .map(|expert| {
+                    super::routed_wide_factor(
                         self.cuda,
                         &bind.moe,
                         (layer, expert, matrix),
                         format.tensor_wide(),
                     )?
-                    .ok_or("the outer convention stores its tensor-wide factor")?;
-                    bytes.extend(factor.to_le_bytes());
-                }
-                self.stated_upload(&bytes, allocations)
-            };
-            ScaledForm::Nvfp4 {
-                gate_up: factors(Matrix::GateUp)?,
-                down: factors(Matrix::Down)?,
-            }
-        } else {
-            ScaledForm::Mxfp8
+                    .ok_or_else(|| "the outer convention stores its tensor-wide factor".to_owned())
+                })
+                .collect()
         };
-        let experts_count = experts.len();
+        let wide = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        // The outer scales a local expert's gate, up and down rows take ([ScaledTable]).
+        let (form, outer) = if nvfp4 {
+            let (gate_up, down) = (factors(Matrix::GateUp)?, factors(Matrix::Down)?);
+            let outer: Vec<f32> = gate_up
+                .iter()
+                .zip(&down)
+                .flat_map(|(&gate_up, &down)| [gate_up, gate_up, down])
+                .collect();
+            (
+                ScaledForm::Nvfp4 {
+                    gate_up: self.stated_upload(&wide(&gate_up), allocations)?,
+                    down: self.stated_upload(&wide(&down), allocations)?,
+                },
+                outer,
+            )
+        } else {
+            // An MXFP8 expert stores no outer scale.
+            (
+                ScaledForm::Mxfp8,
+                vec![1.0; experts_count * ScaledTable::SCALES],
+            )
+        };
+        let (gate_up, down) = (scaled(0)?, scaled(2)?);
+        let mma = if ScaledExpertWalk::from_env()?.mma() {
+            Some(self.scaled_table(
+                (layer, nvfp4),
+                (gate_up, down),
+                (experts_count, inter),
+                &outer,
+                allocations,
+            )?)
+        } else {
+            None
+        };
         Ok(StatedRoute::Scaled {
             bias: self.stated_vector(
                 arena,
@@ -577,15 +657,162 @@ impl DeviceLayer<'_> {
             )?,
             layer: ScaledLayer {
                 form,
-                gate_up: scaled(0)?,
-                down: scaled(2)?,
+                gate_up,
+                down,
+                mma,
             },
+        })
+    }
+
+    /// A scaled layer's grouped-MMA table ([ScaledTable]) over `experts` experts of `inter`
+    /// columns: each expert's pointers, checked against the tile's copy alignment, its outer
+    /// scales `outer` and the ones the down pass reads. An MXFP8 layer's scale codes are admitted
+    /// first: the MMA forms each weight as the item walk does, the E4M3 value times 2^(code - 127)
+    /// in f32, and rounds it to BF16, which is exact (an E4M3 value has at most four significant
+    /// bits) unless the product falls under BF16's subnormal step, 2^-133; the smallest E4M3 step
+    /// is 2^-9, so codes 1 and 2 alone would lose bits, and a layer holding one is refused.
+    fn scaled_table(
+        &self,
+        (layer, nvfp4): (usize, bool),
+        (gate_up, down): (ScaledMatrix, ScaledMatrix),
+        (experts, inter): (usize, usize),
+        outer: &[f32],
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<ScaledTable, String> {
+        let hidden = self.dim;
+        // One expert's code and block-scale bytes over `rows` rows of `columns`.
+        let sizes = |rows: usize, columns: usize| -> (usize, usize) {
+            if nvfp4 {
+                (rows * columns / 2, rows * columns / 16)
+            } else {
+                (rows * columns, rows * columns / 32)
+            }
+        };
+        let (code_row, scale_row) = sizes(1, hidden);
+        let (gate_up_codes, gate_up_scales) = sizes(2 * inter, hidden);
+        let (down_codes, down_scales) = sizes(hidden, inter);
+        let strides = [
+            (gate_up.code_stride, gate_up_codes, "gate/up codes"),
+            (gate_up.scale_stride, gate_up_scales, "gate/up scales"),
+            (down.code_stride, down_codes, "down codes"),
+            (down.scale_stride, down_scales, "down scales"),
+        ];
+        for (stride, bytes, what) in strides {
+            if experts > 1 && (stride as usize) < bytes {
+                return Err(format!(
+                    "layer {layer}: the grouped MMA's {what} are {stride} bytes an expert apart, \
+                     under the {bytes} bytes an expert of {inter} columns holds"
+                ));
+            }
+        }
+        if !nvfp4 {
+            // The MXFP8 tile walks a row in 64-column stages and takes a stage's two ue8m0
+            // codes from the half of the aligned word that holds them.
+            let run = 64;
+            if !hidden.is_multiple_of(run) || !inter.is_multiple_of(run) {
+                return Err(format!(
+                    "layer {layer}: the MXFP8 MMA walks rows of whole {run}-column stages, and \
+                     the experts' rows are {hidden} and {inter} wide; {}=items walks them",
+                    sparkflash_ops::roles::EXPERT_WALK_ENV
+                ));
+            }
+            for (matrix, bytes, what) in [
+                (gate_up, gate_up_scales, "gate/up"),
+                (down, down_scales, "down"),
+            ] {
+                for expert in 0..experts {
+                    let mut block = vec![0u8; bytes];
+                    self.cuda
+                        .copy_dtoh(
+                            &mut block,
+                            &Deviceptr(matrix.scales.0 + expert as u64 * matrix.scale_stride),
+                        )
+                        .map_err(|error| format!("layer {layer} {what} scales: {error}"))?;
+                    if let Some(at) = block.iter().position(|code| matches!(code, 1 | 2)) {
+                        return Err(format!(
+                            "layer {layer}: expert {expert}'s {what} scale code {} (byte {at}) \
+                             puts the smallest E4M3 steps under BF16's subnormal step, so the \
+                             grouped MMA would not hold those weights exactly; {}=items walks \
+                             the MXFP8 layers exactly",
+                            block[at],
+                            sparkflash_ops::roles::EXPERT_WALK_ENV
+                        ));
+                    }
+                }
+            }
+        }
+        let mut pointers = Vec::with_capacity(experts * ScaledTable::ENTRIES);
+        for expert in 0..experts {
+            let expert = expert as u64;
+            let codes = gate_up.codes.0 + expert * gate_up.code_stride;
+            let block = gate_up.scales.0 + expert * gate_up.scale_stride;
+            pointers.extend([
+                codes,
+                block,
+                codes + code_row as u64,
+                block + scale_row as u64,
+                down.codes.0 + expert * down.code_stride,
+                down.scales.0 + expert * down.scale_stride,
+            ]);
+        }
+        // The tile copies 16 bytes of a row at a time and four bytes of its scales; the MXFP8
+        // form copies the aligned word holding a stage's two codes, so its scale rows need two.
+        let scale_align = if nvfp4 { 4 } else { 2 };
+        const ENTRIES: [&str; ScaledTable::ENTRIES] = [
+            "gate codes",
+            "gate scales",
+            "up codes",
+            "up scales",
+            "down codes",
+            "down scales",
+        ];
+        for (expert, row) in pointers.chunks(ScaledTable::ENTRIES).enumerate() {
+            for (entry, (&pointer, what)) in row.iter().zip(ENTRIES).enumerate() {
+                let align = if entry % 2 == 0 { 16 } else { scale_align };
+                if pointer % align != 0 {
+                    return Err(format!(
+                        "layer {layer}: expert {expert}'s {what} start at {pointer:#x}, not on \
+                         the {align}-byte boundary the grouped MMA copies from; {}=items walks \
+                         them",
+                        sparkflash_ops::roles::EXPERT_WALK_ENV
+                    ));
+                }
+            }
+        }
+        if outer.len() != experts * ScaledTable::SCALES {
+            return Err(format!(
+                "layer {layer}: {} outer scales for {experts} experts",
+                outer.len()
+            ));
+        }
+        let table: Vec<u8> = pointers
+            .iter()
+            .flat_map(|pointer| pointer.to_le_bytes())
+            .collect();
+        // The outer scales, then one a slot (every expert's count bounds the top-k).
+        let mut floats = outer.to_vec();
+        let ones_at = floats.len().next_multiple_of(2);
+        floats.resize(ones_at, 0.0);
+        floats.extend(std::iter::repeat_n(1.0f32, experts.max(1)));
+        let bytes: Vec<u8> = floats
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let scales = self.stated_upload(&bytes, allocations)?;
+        Ok(ScaledTable {
+            table: self.stated_upload(&table, allocations)?,
+            scales,
+            ones: Deviceptr(scales.0 + (ones_at * 4) as u64),
         })
     }
 
     /// Lane `lane`'s relative regions at layer `layer`: the key and value caches, the key and
     /// value histories and the two output convolutions' histories.
-    fn relative_regions(&self, layer: usize, lane: usize) -> Result<[Deviceptr; 6], String> {
+    fn relative_regions(
+        &self,
+        layer: usize,
+        lane: usize,
+    ) -> Result<[Deviceptr; super::lanes::RELATIVE_REGIONS], String> {
         let lanes = self.lanes.as_ref().ok_or_else(|| {
             format!(
                 "rows layer {layer}: a relative block keeps its caches in the lanes, and none \
@@ -842,6 +1069,59 @@ impl DeviceLayer<'_> {
         Ok(())
     }
 
+    /// Under a check walk ([RelativeWalk::Check], [ScaledExpertWalk::Check]): the largest
+    /// difference between the exact walk's `values` and the fast walk's (f32 when `wide`, else
+    /// BF16), printed per layer and pass as `what`. A diagnostic: it stalls the step.
+    fn walk_check(
+        &self,
+        (what, layer): (&str, usize),
+        (exact, fast): (Deviceptr, Deviceptr),
+        (values, wide): (usize, bool),
+        (rows, p0): (usize, usize),
+    ) -> Result<(), String> {
+        self.wait_collectives()?;
+        self.cuda.synchronize()?;
+        let read = |pointer: Deviceptr| -> Result<Vec<f32>, String> {
+            let mut bytes = vec![0u8; values * if wide { 4 } else { 2 }];
+            self.cuda
+                .copy_dtoh(&mut bytes, &pointer)
+                .map_err(|error| format!("rows layer {layer}: {what} check: {error}"))?;
+            Ok(if wide {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| f32::from_le_bytes(*word))
+                    .collect()
+            } else {
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16))
+                    .collect()
+            })
+        };
+        let (exact, fast) = (read(exact)?, read(fast)?);
+        let (mut worst, mut scale, mut differ) = (0f32, 0f32, 0usize);
+        for (a, b) in exact.iter().zip(&fast) {
+            let gap = (a - b).abs();
+            if gap.is_nan() {
+                worst = f32::INFINITY;
+            } else if gap > worst {
+                worst = gap;
+            }
+            scale = scale.max(a.abs());
+            differ += usize::from(a.to_bits() != b.to_bits());
+        }
+        println!(
+            "sparkflash serve: {what} check L{layer:02} {} rows={rows} p0={p0} \
+             max|fast-exact|={worst:.3e} max|exact|={scale:.3e} differ={differ}/{values}",
+            if self.prompt_rows { "prompt" } else { "rows" },
+        );
+        Ok(())
+    }
+
     /// The relative attention over the normed rows into the f32 branch: the projections, each
     /// sequence's key and value convolutions from its lane's history, the cache store and the
     /// attention, then the output projection.
@@ -971,26 +1251,101 @@ impl DeviceLayer<'_> {
                 }
                 _ => None,
             };
-            body.attend(
-                &cx,
-                (tensors.layer, cache),
-                RelativeRows {
-                    q: row(pass.pass.q, query),
-                    gate: row(pass.pass.gate, query),
-                    rel: row(pass.pass.rel, heads * rank.body.d_rel),
-                    sink: row(pass.pass.sink, heads),
-                    // The attended rows are BF16: half a float each.
-                    attended: Deviceptr(pass.pass.attended.0 + (seg.row0 * query * 2) as u64),
-                    out: row(pass.pass.out, query),
-                },
-                (
-                    seg.n,
-                    seg.p0,
-                    if tensors.windowed { rank.window } else { 0 },
-                ),
-                (1.0, taus),
-            )
-            .map_err(what)?;
+            let window = if tensors.windowed { rank.window } else { 0 };
+            let tables = if tensors.windowed {
+                None
+            } else {
+                Some(KeyTables {
+                    gains: regions[6],
+                    scales: regions[7],
+                    stride: self.max_positions,
+                })
+            };
+            let rows = RelativeRows {
+                q: row(pass.pass.q, query),
+                gate: row(pass.pass.gate, query),
+                rel: row(pass.pass.rel, heads * rank.body.d_rel),
+                sink: row(pass.pass.sink, heads),
+                // The attended rows are BF16: half a float each.
+                attended: Deviceptr(pass.pass.attended.0 + (seg.row0 * query * 2) as u64),
+                out: row(pass.pass.out, query),
+            };
+            let walk = body.walk();
+            if walk != RelativeWalk::Fast {
+                body.attend(
+                    &cx,
+                    (tensors.layer, cache),
+                    rows,
+                    (seg.n, seg.p0, window),
+                    (1.0, taus),
+                )
+                .map_err(what)?;
+            }
+            if let Some(fast) = body.fast() {
+                if let Some(tables) = tables {
+                    fast.store_tables(&cx, tables, cache, (seg.n, seg.p0))
+                        .map_err(what)?;
+                }
+                let out = match (walk, pass.check) {
+                    (RelativeWalk::Check, Some(check)) => {
+                        Deviceptr(check.0 + (seg.row0 * query * 2) as u64)
+                    }
+                    (RelativeWalk::Check, None) => {
+                        return Err(format!(
+                            "rows layer {layer}: the check walk runs on a rows state that \
+                             carved no check rows"
+                        ));
+                    }
+                    _ => rows.attended,
+                };
+                let shape = (seg.n, seg.p0, window);
+                if self.prompt_rows {
+                    let scratch = pass.chunk.ok_or_else(|| {
+                        format!(
+                            "rows layer {layer}: a prompt pass under the fast walks on a rows \
+                             state that carved no chunk scratch"
+                        )
+                    })?;
+                    fast.chunk(
+                        &cx,
+                        (tensors.layer, cache, tables),
+                        rows,
+                        scratch,
+                        out,
+                        shape,
+                        (1.0, taus),
+                    )
+                    .map_err(what)?;
+                } else {
+                    let scratch = pass.split.ok_or_else(|| {
+                        format!(
+                            "rows layer {layer}: a decode or verify pass under the fast walks \
+                             on a rows state that carved no split-key span"
+                        )
+                    })?;
+                    fast.rows(
+                        &cx,
+                        (tensors.layer, cache, tables),
+                        rows,
+                        scratch,
+                        out,
+                        shape,
+                        (1.0, taus),
+                    )
+                    .map_err(what)?;
+                }
+                if walk == RelativeWalk::Check {
+                    self.walk_check(
+                        ("relative", layer),
+                        (rows.attended, out),
+                        (seg.n * query, false),
+                        (seg.n, seg.p0),
+                    )?;
+                } else {
+                    body.widen(&cx, (rows.attended, rows.out), seg.n)
+                        .map_err(what)?;
+                }
+            }
         }
         cx.project(&linear(tensors.o), pass.pass.out, state.branch, n)
             .map_err(what)
@@ -1004,7 +1359,7 @@ impl DeviceLayer<'_> {
 pub(super) fn carve_block_rows(
     stack: &BlockStack,
     scaled: Option<(usize, usize, usize)>,
-    (d, dim, verify): (usize, usize, bool),
+    (d, dim, verify, bulk): (usize, usize, bool, bool),
     alloc: &mut impl FnMut(usize) -> Result<u64, String>,
 ) -> Result<BlockRows, String> {
     let mut f32s = |count: usize| alloc(count.max(1) * 4).map(Deviceptr);
@@ -1021,6 +1376,26 @@ pub(super) fn carve_block_rows(
             let (query, kv) = (rank.query_width(), rank.kv_width());
             let heads = rank.body.heads;
             let taps = rank.body.kv_heads * stack.kernel;
+            let walk = stack
+                .relative
+                .as_ref()
+                .map_or(RelativeWalk::Exact, RelativeAttention::walk);
+            let mut bytes = |count: usize| f32s(count.div_ceil(4)).map(|pointer| pointer.0);
+            let chunk = if walk.fast() {
+                Some(ChunkScratch::carve(d, &rank.body, rank.window, &mut bytes)?)
+            } else {
+                None
+            };
+            let split = if walk.fast() && !bulk {
+                Some(RowScratch::carve(&mut bytes)?)
+            } else {
+                None
+            };
+            let check = if walk == RelativeWalk::Check {
+                Some(f32s((d * query).div_ceil(2))?)
+            } else {
+                None
+            };
             Some(RelativePassRows {
                 pass: RelativeRows {
                     q: f32s(d * query)?,
@@ -1034,14 +1409,37 @@ pub(super) fn carve_block_rows(
                 convolved: [f32s(d * kv)?, f32s(d * kv)?],
                 taps: [f32s(d * taps)?, f32s(d * taps)?],
                 taus: f32s(d)?,
+                chunk,
+                split,
+                check,
             })
         }
         None => None,
     };
     let scaled = match scaled {
         Some((experts, top_k, inter)) => {
-            let rows = d.min(SCALED_CHUNK);
+            let walk = ScaledExpertWalk::from_env()?;
+            let rows = d.min(if walk.mma() && bulk {
+                SCALED_MMA_CHUNK
+            } else {
+                SCALED_CHUNK
+            });
             let slots = rows * top_k;
+            // The MMA's plan cuts items of 32 slots an expert, and its band holds the input's
+            // two BF16 planes.
+            let (items, band) = if walk.mma() {
+                (
+                    sparkflash_ops::moe::grouped::items(slots, experts).max(experts.min(slots)),
+                    (slots * 2 * inter).max(rows * dim),
+                )
+            } else {
+                (experts.min(slots), slots * 2 * inter)
+            };
+            let check = if walk == ScaledExpertWalk::Check {
+                Some(f32s(rows * dim)?)
+            } else {
+                None
+            };
             Some((
                 ScaledRows {
                     input: Deviceptr(0),
@@ -1050,14 +1448,15 @@ pub(super) fn carve_block_rows(
                     mix_shares: f32s(slots)?,
                     local: f32s(slots)?,
                     sorted: f32s(slots)?,
-                    items: f32s(4 * experts.min(slots))?,
+                    items: f32s(4 * items)?,
                     item_count: f32s(1)?,
-                    band: f32s(slots * 2 * inter)?,
+                    band: f32s(band)?,
                     activated: f32s(slots * inter)?,
                     down: f32s(slots * dim)?,
                     mix: Deviceptr(0),
                 },
                 rows,
+                check,
             ))
         }
         None => None,
@@ -1163,7 +1562,7 @@ impl DeviceLayer<'_> {
             .scaled
             .as_ref()
             .ok_or_else(|| format!("rows layer {layer}: a scaled route opened no scaled bodies"))?;
-        let (scratch, chunk) = state
+        let (scratch, chunk, check) = state
             .block
             .as_ref()
             .and_then(|rows| rows.scaled)
@@ -1190,29 +1589,59 @@ impl DeviceLayer<'_> {
             .softcaps
             .map_or((0.0, 0.0), |caps| (caps.gate as f32, caps.up as f32));
         let dim = self.dim;
+        let walk = body.walk();
+        // A prompt pass's rows take the grouped MMA; a decode or verify step's the band and
+        // item walks, whatever their count.
+        let mma = self.prompt_rows && walk.mma();
+        let shape = ScaledShape {
+            experts,
+            top_k,
+            hidden: dim,
+            intermediate: inter,
+            caps,
+        };
         for first in (0..n).step_by(chunk) {
             let count = chunk.min(n - first);
             let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, count, share);
-            body.run(
-                &cx,
-                layer_experts,
-                &ScaledRows {
-                    input: Deviceptr(normed.0 + (first * dim * 4) as u64),
-                    indices: Deviceptr(state.router.indices.0 + (first * top_k * 4) as u64),
-                    shares: Deviceptr(state.router.weights.0 + (first * top_k * 4) as u64),
-                    mix: Deviceptr(state.branch.0 + (first * dim * 4) as u64),
-                    ..scratch
-                },
-                ScaledShape {
-                    experts,
-                    top_k,
-                    hidden: dim,
-                    intermediate: inter,
-                    caps,
-                },
-                count,
-            )
-            .map_err(what)?;
+            let rows = ScaledRows {
+                input: Deviceptr(normed.0 + (first * dim * 4) as u64),
+                indices: Deviceptr(state.router.indices.0 + (first * top_k * 4) as u64),
+                shares: Deviceptr(state.router.weights.0 + (first * top_k * 4) as u64),
+                mix: Deviceptr(state.branch.0 + (first * dim * 4) as u64),
+                ..scratch
+            };
+            if !mma || walk == ScaledExpertWalk::Check {
+                body.run(&cx, layer_experts, &rows, shape, count)
+                    .map_err(what)?;
+            }
+            if mma {
+                let mix = match (walk, check) {
+                    (ScaledExpertWalk::Check, Some(check)) => check,
+                    (ScaledExpertWalk::Check, None) => {
+                        return Err(format!(
+                            "rows layer {layer}: the experts' check walk on a rows state that \
+                             carved no check rows"
+                        ));
+                    }
+                    _ => rows.mix,
+                };
+                body.run_mma(
+                    &cx,
+                    layer_experts,
+                    &ScaledRows { mix, ..rows },
+                    shape,
+                    count,
+                )
+                .map_err(what)?;
+                if walk == ScaledExpertWalk::Check {
+                    self.walk_check(
+                        ("experts", layer),
+                        (rows.mix, mix),
+                        (count * dim, true),
+                        (count, first),
+                    )?;
+                }
+            }
         }
         Ok(())
     }

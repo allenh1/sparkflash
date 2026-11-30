@@ -1376,6 +1376,59 @@ world 4 only.
     floor is 4), a relative extent and window of 1,024, two key heads a rank at TP 4, 384 experts
     top-8, the tower, and the chat template's ids. The next window compares the release's
     device prefill with the host walk's boundary table, layer by layer.
+* **Status (2026-11-29/30, windows m5qs13 to m5qs15).**
+  * m5qs13 put the fault at layer 0's routed FFN. A numpy reading of the checkpoint matched the
+    host walk (cosine 1.0000), but the device's FFN output did not (cosine ~0.01). The converter
+    applied DeepSeek's MXFP4 rule, which pads 288-byte down-projection rows to the 640-wide
+    kernel's 320, to every I8 `w2.weight` with 288-byte rows. Inkling's NVFP4 `w2` at TP 4 is
+    also 288 bytes a row, so 15,360 tensors were padded, while their E4M3 scales (36 bytes) were
+    not.
+  * Decision: a down projection is padded only beside the scale the rule pads with it
+    (`faada13b`). The scaled route also refuses a padded down projection by name ("reconvert the
+    checkpoint"). The pinned conversion digests are unchanged, and a new fixture test holds an
+    NVFP4 `w2` unpadded.
+  * m5qs14 (reconverted, padded tensors 0): layer 0's stage output is at 3.4e-3 of the host
+    (was 1.3), and layer 47's stream median is at 2.7e-2. Plain greedy gives 6 of 6 coherent
+    turns at 23.6 tok/s, and drafted 6 of 6 at 35.7 tok/s. Drafted is 6 of 6 identical to plain,
+    so drafting is lossless. Against the crate, plain first differs at character 62 of one turn,
+    and both texts are coherent. The 93k speed prompt failed: "paired prefill: 4096 rows are
+    not a bulk chunk".
+  * Decision: a stated stack prefills one chunk a tick (`3e42c8f9`). Its rows states hold no
+    bulk chunk state, so the scheduler pairs chunks only when every state it would pair has one.
+  * m5qs15: plain greedy 6 of 6 at 22.7 tok/s. The 93k speed prompt then drove rank 0 out of
+    memory. The kernel log shows NVRM out-of-memory from load onward, and the device loop
+    stalled with the lead unreachable until a reboot. After the release's weights, rank 0 has
+    ~20 GiB available. The lanes' default budget, a cap the pool maps up to as sequences grow,
+    is 24 GiB, sized for DeepSeek, which has ~41 GiB left after its weights. Inkling's stack
+    also opened two more prefill rows states and the shared routed rows for chunk pairing it
+    never does.
+  * Decision (`fc5c90cc`): a stated stack opens one prefill rows state. After warm-up, every
+    rank refuses a lane budget whose unmapped part exceeds MemAvailable, by name, with the
+    largest budget that fits (runtime.lane_memory_mb). DeepSeek's default is unchanged. Inkling
+    serves at the crate's own budget, one whole 1M context (8,320 MiB). The arena's allocation
+    of the release's rank 0 file is 2.3 GB over its stored bytes (per-tensor alignment over
+    ~74k expert tensors); that is the converted format every model shares, left as it is.
+* **Status (2026-11-30, windows m5qs16 and m5qs17).**
+  * m5qs16 (`fc5c90cc`, lanes at 8,320 MiB): plain and drafted greedy 6 of 6, drafted identical
+    to plain on all six turns, drafted 40.4 tok/s (crate 40.5), plain 25.0 (crate 30.5). The 117k
+    speed prompt gave no first token in 22 minutes (crate 113.9 s).
+  * m5qs17, the stage ledger on three uncached prompts (6.7k, 18.7k and 42.3k tokens): 229, 294
+    and 268 prompt tok/s. Of 250 s of prefill GPU time, the experts' item walk took 128 s (51%)
+    and the exact relative attention 95 s (38%). The base ran the crate's exact walks; the crate
+    serves faster ones by the owner's decisions D117, D119 and D120.
+  * Decision: the base takes those walks as its defaults, with the crate's opt-outs, in shared
+    homes (`sparkflash_ops::relative_walk`, `ScaledExperts::run_mma`).
+    * Attention (D119). A prompt pass runs on the tensor cores (`relative_attn_mma`). A decode or
+      verify row runs split by keys, each row in its own run order, so its bits do not depend on
+      the pass's width or lanes: drafted = plain still holds. A full layer keeps per-key gains and
+      value scales in two lane regions a kv head, stored as its keys are.
+      `SPARKFLASH_RELATIVE_ATTENTION=exact` keeps the exact walk; `check` runs both and prints
+      each layer's largest difference.
+    * Experts (D117, D120). A prompt pass's routed experts run the grouped MMA (`bulk_moe_*_capped`,
+      their `_mx8` forms on layers 40-47), 2,048 rows a launch on a bulk state; decode and
+      verify keep the band and item walks. An MXFP8 layer whose scale codes would not stay exact
+      in BF16 is refused at load by name. `SPARKFLASH_EXPERT_WALK=items` keeps the item walk;
+      `check` runs both.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.
