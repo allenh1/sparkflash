@@ -702,7 +702,7 @@ struct Limits {
     world_size: usize,
     /// The fused lanes a lane group steps by default.
     group_lanes: usize,
-    /// The widest prefill chunk Inkling's arm takes.
+    /// The widest prefill chunk a lane group's plan may name.
     max_prefill_chunk: usize,
 }
 
@@ -726,10 +726,11 @@ struct SupportedModel {
     /// Whether the family's group steps concurrent requests as fused lanes, with the drafting
     /// and lane-memory knobs.
     lane_group: bool,
-    /// Whether the lane group drafts when `runtime.drafting` is the default: GLM's MTP layer
-    /// does, Inkling's DSpark drafter is opt-in.
+    /// Whether the lane group drafts when `runtime.drafting` is the default: its carried
+    /// profile's `speculation.enabled` (GLM's MTP layer and Inkling's DSpark drafter both do).
     drafts_by_default: bool,
-    /// Whether the arm reads `runtime.prefill_chunk` (Inkling-2-Small).
+    /// Whether the group reads `runtime.prefill_chunk` (every lane group: the base reads one
+    /// prefill chunk for each family it serves).
     prefill_chunk: bool,
 }
 
@@ -739,6 +740,16 @@ struct SoloDefaults {
     engine: &'static str,
     id: &'static str,
     context_tokens: usize,
+}
+
+/// Whether the family the weights select drafts by default: its carried profile's
+/// `speculation.enabled`. A family with no profile, or one that does not parse, does not.
+fn drafts_by_default(weights: &str) -> bool {
+    sparkflash_model::arm_for_weights(weights)
+        .and_then(|arm| arm.profile_toml())
+        .and_then(|toml| sparkflash_model::ModelProfile::from_toml(toml).ok())
+        .and_then(|profile| profile.speculation.enabled)
+        .unwrap_or(false)
 }
 
 async fn state_snapshot(State(web): State<WebState>) -> Json<StateView> {
@@ -785,8 +796,8 @@ async fn state_snapshot(State(web): State<WebState>) -> Json<StateView> {
                     context_tokens: profile.context_tokens,
                     requires_conversion: profile.requires_conversion,
                     lane_group: profile.lane_group,
-                    drafts_by_default: profile.weights == crate::config::GLM_WEIGHTS_ID,
-                    prefill_chunk: profile.weights == crate::config::INKLING_WEIGHTS_ID,
+                    drafts_by_default: profile.lane_group && drafts_by_default(profile.weights),
+                    prefill_chunk: profile.lane_group,
                 })
                 .collect(),
             solo: SoloDefaults {
@@ -3435,9 +3446,12 @@ mod tests {
                 .display()
                 .to_string()
         };
+        // A handler on a loaded host can take longer than five seconds to reach the swap, and
+        // the job has to still be running when it does; the test asserts the refusal, not a
+        // sleep's length.
         let spec = CommandSpec {
             program: "bash".to_owned(),
-            args: vec!["-c".to_owned(), format!("sleep 5; # {scope}")],
+            args: vec!["-c".to_owned(), format!("sleep 30; # {scope}")],
             env: BTreeMap::new(),
             cwd: None,
             label: format!("Prepare {} on rank 0", crate::config::GLM_MODEL_ID),

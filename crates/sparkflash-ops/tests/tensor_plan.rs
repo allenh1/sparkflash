@@ -66,6 +66,8 @@ fn hyper() -> Residual {
         manifold: true,
         sinkhorn_iters: 20,
         epsilon: 1e-6,
+        ihc: false,
+        magnitude: None,
     })
 }
 
@@ -81,6 +83,7 @@ fn moe() -> Ffn {
         routed_scaling: 2.5,
         norm_topk: true,
         selection_bias: true,
+        group_limit: None,
         clamp: Some(10.0),
         activation: Activation::Silu,
     })
@@ -101,6 +104,7 @@ fn layer(index: usize, kind: AttentionKind, ffn: Ffn) -> Layer {
         ffn,
         residual: hyper(),
         sides: Vec::new(),
+        post_norm: false,
     }
 }
 
@@ -156,6 +160,7 @@ fn hybrid() -> Architecture {
                 scale_dtype: ScaleDType::F32,
                 dynamic_activations: true,
             },
+            expert_formats: Vec::new(),
             expert_format: WeightFormat::Fp8Tile {
                 block_m: 128,
                 block_n: 128,
@@ -167,6 +172,8 @@ fn hybrid() -> Architecture {
         vision: None,
         mtp: None,
         tokens: sparkflash_model::architecture::Tokens::default(),
+        layout_vars: std::collections::BTreeMap::new(),
+        layout_facts: std::collections::BTreeMap::new(),
     }
 }
 
@@ -209,7 +216,7 @@ fn a_hybrid_architecture_plans_every_part_it_names() {
         .expect("the KDA layer has a scan launcher");
     assert_eq!((scan.key_heads, scan.heads), (128, 128));
     // The scan body itself, not the image's first KDA symbol (its prep pass).
-    assert_eq!(scan.kernel.symbol, "q4p_kda_scan");
+    assert_eq!(scan.kernel.symbol, "bulk_kda_scan");
     assert_eq!(
         (scan.launch.grid, scan.launch.block.0),
         sparkflash_ops::gdn::gdn_scan_shape(128)
@@ -269,8 +276,7 @@ fn an_unresolvable_served_part_fails_the_boot_gate_in_both_passes() {
     );
 }
 
-const QWEN38_NVFP4: &str =
-    include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+const QWEN38_NVFP4: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
 /// A source that reports each planned tensor as a container stores it, by name.
 struct Stored(std::collections::HashMap<String, TensorSpec>);
@@ -346,7 +352,7 @@ fn the_released_nvfp4_checkpoint_opens_as_modelopt_stores_it() {
 
 fn released_family() -> Architecture {
     Architecture::from_json(
-        r#"{"model_type":"qwen4_exp","text_config":{"hidden_size":2560,"vocab_size":248320,"num_hidden_layers":1,"num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"layer_types":["linear_attention"],"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":640,"shared_expert_intermediate_size":640,"hc_count":4,"hc_lowrank":320,"indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4}}"#,
+        r#"{"model_type":"qwen4_exp","text_config":{"dtype":"bfloat16","hidden_size":2560,"vocab_size":248320,"num_hidden_layers":1,"num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"layer_types":["linear_attention"],"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":640,"shared_expert_intermediate_size":640,"hc_count":4,"hc_lowrank":320,"indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4},"quantization_config":{"quant_method":"fp8","activation_scheme":"dynamic","weight_block_size":[128,128]}}"#,
     )
     .expect("a synthetic released family document parses")
 }
@@ -406,7 +412,7 @@ fn a_released_family_plan_names_its_family() {
 fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
     use sparkflash_ops::engine_plan::PartRequirement;
     use sparkflash_ops::launchers::SparseIndexerLauncher;
-    use sparkflash_ops::plan::{PartGeometry, Precision};
+    use sparkflash_ops::plan::PartGeometry;
 
     let requirement = PartRequirement {
         part: sparkflash_model::Part::SparseIndexer,
@@ -423,7 +429,7 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
             rank: 0,
             ..PartGeometry::new()
         },
-        precision: Precision::Bf16,
+        format: sparkflash_model::format::StoredFormat::BF16,
     };
     let resolved = PlanContext::SM121_CATALOGUE
         .resolver()
@@ -438,7 +444,7 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
         .collect();
     assert_eq!(
         names,
-        vec!["q4e_qsa_pool", "q4e_qsa_scores", "q4e_qsa_pick"],
+        vec!["token_qsa_pool", "token_qsa_scores", "token_qsa_pick"],
         "the three bodies are recorded in launch order"
     );
     // The last row (position 4096, 4 rows, pool 4) sees 1025 pools. The three bodies have
@@ -487,7 +493,7 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
             rank: 0,
             ..PartGeometry::new()
         },
-        precision: Precision::Bf16,
+        format: sparkflash_model::format::StoredFormat::BF16,
     };
     let resolved = PlanContext::SM121_CATALOGUE
         .resolver()
@@ -502,7 +508,11 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
         .collect();
     assert_eq!(
         names,
-        vec!["q4e_glm_pool", "q4e_glm_index_scores", "q4e_glm_pick"],
+        vec![
+            "token_sparse_pool",
+            "token_sparse_index_scores",
+            "token_sparse_pick"
+        ],
         "the GLM bodies are recorded in launch order"
     );
     assert_eq!(launcher.symbols[0].launch.grid, (4, 1, 1));
@@ -568,7 +578,7 @@ fn the_rank_runs_reconstruct_the_five_tile_expert() {
 fn an_attention_launcher_describes_the_resolved_symbol() {
     use sparkflash_ops::engine_plan::PartRequirement;
     use sparkflash_ops::launchers::AttentionLauncher;
-    use sparkflash_ops::plan::{PartGeometry, Precision, StreamId};
+    use sparkflash_ops::plan::{PartGeometry, StreamId};
 
     let requirement = PartRequirement {
         part: sparkflash_model::Part::GqaAttention,
@@ -583,7 +593,7 @@ fn an_attention_launcher_describes_the_resolved_symbol() {
             rank: 0,
             ..PartGeometry::new()
         },
-        precision: Precision::Bf16,
+        format: sparkflash_model::format::StoredFormat::BF16,
     };
     let resolved = PlanContext::SM121_CATALOGUE
         .resolver()
@@ -633,6 +643,7 @@ fn qwen36(fp8: bool) -> Architecture {
     ))
     .expect("the carried Qwen3.6 document parses");
     if !fp8 {
+        architecture.quantization.method = None;
         architecture.quantization.dense_format = WeightFormat::Bf16;
         architecture.quantization.expert_format = WeightFormat::Bf16;
         architecture.quantization.mtp_expert_format = None;
@@ -641,39 +652,16 @@ fn qwen36(fp8: bool) -> Architecture {
 }
 
 #[test]
-fn the_qwen36_bf16_plan_is_the_released_index() {
-    // Qwen/Qwen3.6-35B-A3B: 1,045 names and `metadata.total_size` 71,903,645,408. The plan
-    // reproduced the index's name set exactly when this was written; the count and the byte
-    // total pin it.
+fn the_qwen36_bf16_document_is_refused_without_its_quantization() {
+    // qwen36.toml describes the carried FP8 release. A document with the same family and no
+    // quantization is not a release this tree describes, so the canonical fallback must not
+    // silently plan a different name set in its place.
     let tp = TpPlan::new(1, 0).expect("one rank");
-    let plan = ArchitectureTensorPlan::checkpoint(&qwen36(false), tp).expect("the plan builds");
-    assert_eq!(plan.len(), 1_045);
-    assert_eq!(plan.storage_bytes(), 71_903_645_408);
-    let fused = plan
-        .spec("model.language_model.layers.0.mlp.experts.gate_up_proj")
-        .expect("the fused gate/up experts");
-    assert_eq!(fused.shape, vec![256, 1024, 2048]);
-    let down = plan
-        .spec("model.language_model.layers.0.mlp.experts.down_proj")
-        .expect("the fused down experts");
-    assert_eq!(down.shape, vec![256, 2048, 512]);
-    assert_eq!(
-        plan.spec("mtp.fc.weight")
-            .expect("the MTP projection")
-            .shape,
-        vec![2048, 4096]
-    );
-    for name in [
-        "model.language_model.norm.weight",
-        "model.language_model.layers.3.input_layernorm.weight",
-        "model.language_model.layers.3.post_attention_layernorm.weight",
-    ] {
-        assert_eq!(plan.spec(name).expect(name).shape, vec![2048], "{name}");
-    }
+    let error = ArchitectureTensorPlan::checkpoint(&qwen36(false), tp)
+        .expect_err("the BF16 document has no shipped layout");
     assert!(
-        plan.spec("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight")
-            .is_none(),
-        "full attention has no indexer"
+        error.to_string().contains("none matches this release"),
+        "{error}"
     );
 }
 

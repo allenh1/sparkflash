@@ -24,5 +24,7 @@
 
 pub mod bootlog;
 pub mod host;
+pub mod logprobs;
+pub mod tp4;
 
 pub use host::{HostDriver, HostOptions, REUSE_BY_TEXT_ENV};

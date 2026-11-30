@@ -56,11 +56,13 @@ fn shared_error(error: sparkflash_model::ConfigError) -> ConfigError {
 }
 
 impl ModelConfig {
-    /// Refuse a typed configuration that disagrees with the shared architecture.
+    /// Refuse a typed configuration that disagrees with the shared architecture, or a typed
+    /// switch the arm does not run.
     ///
     /// # Errors
-    /// [ConfigError::Invalid] naming the first field that differs.
+    /// [ConfigError::Invalid] naming the first field that differs, or the switches.
     pub fn cross_check(&self, architecture: &Architecture) -> Result<(), ConfigError> {
+        architecture.refuse_switches(&[]).map_err(shared_error)?;
         check("hidden_size", self.dim, architecture.hidden_size)?;
         check("vocab_size", self.vocab_size, architecture.vocab_size)?;
         check(
@@ -103,13 +105,145 @@ impl ModelConfig {
             .iter()
             .filter(|layer| matches!(layer.attention.kind, AttentionKind::Mla { .. }))
             .count();
-        check("MLA layers", self.n_layers, mla)?;
+        check(
+            "MLA layers",
+            self.n_layers
+                - (self.gqa_layers.len() + self.gdn_layers.len() + self.kda_layers.len())
+                    .min(self.n_layers),
+            mla,
+        )?;
+        // A block is Kimi Delta Attention where the typed configuration names it one, with the
+        // typed geometry.
+        for (index, layer) in architecture.layers.iter().enumerate() {
+            let kda = match &layer.attention.kind {
+                AttentionKind::Kda(kda) => Some(kda),
+                _ => None,
+            };
+            check_flag(
+                "Kimi Delta Attention layer",
+                index,
+                kda.is_some(),
+                self.kda_layers.contains(&index),
+            )?;
+            if let (Some(kda), Some(geometry)) = (kda, self.kda) {
+                check("Kimi Delta Attention heads", geometry.heads, kda.heads)?;
+                check(
+                    "Kimi Delta Attention head width",
+                    geometry.head_dim,
+                    kda.head_dim,
+                )?;
+                check(
+                    "Kimi Delta Attention conv taps",
+                    geometry.conv,
+                    kda.conv_kernel,
+                )?;
+                if geometry.lower_bound.to_bits() != kda.lower_bound.to_bits() {
+                    return Err(ConfigError::Invalid {
+                        field: "Kimi Delta Attention gate bound",
+                        detail: format!(
+                            "the typed configuration says {}, the shared architecture says {}",
+                            geometry.lower_bound, kda.lower_bound
+                        ),
+                    });
+                }
+            }
+        }
+        // A block is a Gated DeltaNet where the typed configuration names it one, with the typed
+        // geometry.
+        for (index, layer) in architecture.layers.iter().enumerate() {
+            let gdn = match &layer.attention.kind {
+                AttentionKind::Gdn(gdn) => Some(gdn),
+                _ => None,
+            };
+            check_flag(
+                "Gated DeltaNet layer",
+                index,
+                gdn.is_some(),
+                self.gdn_layers.contains(&index),
+            )?;
+            if let (Some(gdn), Some(geometry)) = (gdn, self.gdn) {
+                check(
+                    "Gated DeltaNet key heads",
+                    geometry.key_heads,
+                    gdn.key_heads,
+                )?;
+                check(
+                    "Gated DeltaNet value heads",
+                    geometry.value_heads,
+                    gdn.value_heads,
+                )?;
+                check("Gated DeltaNet key width", geometry.key_dim, gdn.key_dim)?;
+                check(
+                    "Gated DeltaNet value width",
+                    geometry.value_dim,
+                    gdn.value_dim,
+                )?;
+                check("Gated DeltaNet conv taps", geometry.conv, gdn.conv_kernel)?;
+            }
+        }
+        // A block is grouped-query attention where the typed configuration names it one, with
+        // the typed geometry.
+        for (index, layer) in architecture.layers.iter().enumerate() {
+            let gqa = matches!(layer.attention.kind, AttentionKind::Gqa { .. });
+            check_flag(
+                "grouped-query layer",
+                index,
+                gqa,
+                self.gqa_layers.contains(&index),
+            )?;
+            if let (true, Some(geometry), AttentionKind::Gqa { kv_heads, .. }) =
+                (gqa, self.gqa, &layer.attention.kind)
+            {
+                check("grouped-query heads", geometry.heads, layer.attention.heads)?;
+                check(
+                    "grouped-query key/value heads",
+                    geometry.kv_heads,
+                    *kv_heads,
+                )?;
+                check(
+                    "grouped-query head width",
+                    geometry.head_dim,
+                    layer.attention.head_dim,
+                )?;
+                check(
+                    "grouped-query rotary floats",
+                    geometry.rotary,
+                    layer.attention.rope.rotated_dims,
+                )?;
+                if layer.attention.rope.scaling.is_some()
+                    || (geometry.theta - layer.attention.rope.theta).abs()
+                        > f64::EPSILON * geometry.theta.abs()
+                {
+                    return Err(ConfigError::Invalid {
+                        field: "text_config.gqa_attn_config",
+                        detail: format!(
+                            "block {index}'s rotary is {:?} and the typed geometry's an unscaled base {}",
+                            layer.attention.rope, geometry.theta
+                        ),
+                    });
+                }
+            }
+        }
+        // A block is a dense gated MLP where the typed configuration names it one
+        // (`first_k_dense_replace`), and MoE everywhere else.
+        for (index, layer) in architecture.layers.iter().enumerate() {
+            check_flag(
+                "dense FFN layer",
+                index,
+                matches!(layer.ffn, Ffn::Dense(_)),
+                self.dense_ffn_layers.contains(&index),
+            )?;
+        }
         let moe = architecture
             .layers
             .iter()
             .filter(|layer| matches!(layer.ffn, Ffn::Moe(_)))
             .count();
-        check("MoE layers", self.n_layers, moe)?;
+        check(
+            "MoE layers",
+            self.n_layers - self.dense_ffn_layers.len().min(self.n_layers),
+            moe,
+        )?;
         Ok(())
     }
 
@@ -246,6 +380,63 @@ mod tests {
             .cross_check_plan(&plan, &architecture)
             .expect_err("drift");
         assert!(error.to_string().contains("compressed layer"), "{error}");
+    }
+
+    #[test]
+    fn a_dense_ffn_prefix_agrees_and_a_drift_names_the_block() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(CARRIED_RELEASE).expect("carried json");
+        let text = document
+            .get_mut("text_config")
+            .unwrap_or_else(|| panic!("the carried release has a text_config"));
+        text["first_k_dense_replace"] = serde_json::json!(1);
+        text["intermediate_size"] = serde_json::json!(4096);
+        let json = document.to_string();
+        let config = ModelConfig::from_released_json(&json).expect("typed config");
+        let mut architecture = architecture_from_json(&json).expect("shared architecture");
+        config
+            .cross_check(&architecture)
+            .expect("a dense first block agrees");
+        let moe = architecture.layers[1].ffn.clone();
+        architecture.layers[0].ffn = moe;
+        let error = config.cross_check(&architecture).expect_err("drift");
+        assert!(error.to_string().contains("dense FFN layer"), "{error}");
+    }
+
+    /// A Kimi Delta Attention block in the GLM-5.3-Flash spelling parses on both sides and
+    /// agrees; a `kda_layers` that disagrees with `layer_types` is refused by name.
+    #[test]
+    fn a_kda_block_agrees_and_a_disagreeing_schedule_is_refused() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(CARRIED_RELEASE).expect("carried json");
+        let text = document
+            .get_mut("text_config")
+            .unwrap_or_else(|| panic!("the carried release has a text_config"));
+        let layers = text["num_hidden_layers"].as_u64().expect("layers") as usize;
+        let mut types = vec![serde_json::json!("compressed_attention"); layers];
+        types[0] = serde_json::json!("linear_attention");
+        text["layer_types"] = serde_json::json!(types);
+        text["compress_ratios"][0] = serde_json::json!(0);
+        text["linear_attn_config"] = serde_json::json!({
+            "num_heads": 16,
+            "head_dim": 128,
+            "short_conv_kernel_size": 4,
+            "gate_lower_bound": -5.0,
+            "kda_layers": [0],
+            "full_attn_layers": (1..layers).collect::<Vec<_>>(),
+        });
+        let json = document.to_string();
+        let config = ModelConfig::from_released_json(&json).expect("typed config");
+        assert_eq!(config.kda_layers, vec![0]);
+        assert!(config.gdn_layers.is_empty());
+        let architecture = architecture_from_json(&json).expect("shared architecture");
+        config
+            .cross_check(&architecture)
+            .expect("a KDA first block agrees");
+        document["text_config"]["linear_attn_config"]["kda_layers"] = serde_json::json!([1]);
+        let error = ModelConfig::from_released_json(&document.to_string())
+            .expect_err("a disagreeing schedule");
+        assert!(error.to_string().contains("kda_layers"), "{error}");
     }
 
     #[test]

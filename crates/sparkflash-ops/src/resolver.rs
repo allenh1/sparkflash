@@ -36,13 +36,14 @@
 use std::fmt;
 
 use sparkflash_kernels::images::Image;
+use sparkflash_model::format::StoredFormat;
 use sparkflash_model::parts::PartSet;
 use sparkflash_model::{Part, Target};
 
-use crate::engine_plan::{EnginePlan, PartRequirement};
+use crate::engine_plan::{EnginePlan, PartRequirement, precision_of_stored};
 use crate::error::OpError;
 use crate::parts::{self, CATALOGUE};
-use crate::plan::{KernelId, KernelPhase, KernelSymbol, PartGeometry, Precision};
+use crate::plan::{KernelId, KernelPhase, KernelSymbol, ModelFamily, PartGeometry, Precision};
 
 /// Which implementations a resolver treats as loadable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,11 +122,20 @@ pub struct ResolvedKernel {
     pub canonical: bool,
     /// The rank-local geometry that was resolved.
     pub geometry: PartGeometry,
-    /// The precision that was resolved.
-    pub precision: Precision,
+    /// The stored format the body decodes, with the layout it reads.
+    ///
+    /// This is the format the bind carries: the checkpoint's declaration as the resolved body
+    /// reads it, never a second summary of the arithmetic.
+    pub format: StoredFormat,
 }
 
 impl ResolvedKernel {
+    /// The arithmetic the resolved format runs at.
+    #[must_use]
+    pub const fn precision(&self) -> Precision {
+        precision_of_stored(self.format)
+    }
+
     /// The pass the selected symbol belongs to.
     #[must_use]
     pub const fn phase(&self) -> KernelPhase {
@@ -145,6 +155,30 @@ impl ResolvedKernel {
     }
 }
 
+/// Why a part did not resolve, without the per-candidate prose.
+///
+/// The scan needs to tell a missing part kind from a kernel that is not built for this shape or
+/// target, and parsing [ResolveError::reasons] cannot do that reliably. The prose stays for the
+/// display a user reads; this is the classification a caller can match on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveCause {
+    /// The catalogue has no entry for the part on any target.
+    NoCatalogueEntry,
+    /// The catalogue has an entry on this target, but none accepted the shape, stored format,
+    /// precision or pass.
+    ///
+    /// Under a non-catalogue [Availability] policy an entry this build cannot load also lands
+    /// here, and so does a [KernelResolver::resolve_symbol] request whose symbol no entry
+    /// exports: the three causes classify the catalogue, and the caller that named the policy or
+    /// the symbol owns that remedy.
+    ShapeOrFormatRefused,
+    /// The catalogue has entries for the part, but only on other targets.
+    OtherTargetOnly {
+        /// The targets that do have an entry, in catalogue order.
+        targets: Vec<Target>,
+    },
+}
+
 /// A part no implementation could serve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveError {
@@ -152,12 +186,14 @@ pub struct ResolveError {
     pub part: Part,
     /// The target.
     pub target: Target,
-    /// The requested precision.
-    pub precision: Precision,
+    /// The requested stored format.
+    pub format: StoredFormat,
     /// The requested pass.
     pub phase: KernelPhase,
     /// Why each candidate was refused, or that there were no candidates.
     pub reasons: Vec<String>,
+    /// The classification of the refusal, independent of the prose in [Self::reasons].
+    pub cause: ResolveCause,
 }
 
 impl fmt::Display for ResolveError {
@@ -167,7 +203,7 @@ impl fmt::Display for ResolveError {
             "{} on {} at {} in the {} pass: {}",
             self.part,
             self.target,
-            self.precision.name(),
+            self.format.describe(),
             self.phase.name(),
             if self.reasons.is_empty() {
                 "no catalogue entry".to_owned()
@@ -265,9 +301,10 @@ impl PlanContext {
             Precision::MxFp8,
             Precision::Fp8E4M3,
             Precision::NvFp4,
+            Precision::MxFp4,
         ] {
             let candidate = PartRequirement {
-                precision,
+                format: crate::engine_plan::format_of_precision(precision),
                 ..*requirement
             };
             match resolver.resolve_symbol(&candidate, phase, symbols) {
@@ -282,11 +319,31 @@ impl PlanContext {
         Err(OpError::Resolve(ResolveError {
             part: requirement.part,
             target: self.target,
-            precision: requirement.precision,
+            format: requirement.format,
             phase,
             reasons,
+            cause: cause_for(requirement.part, self.target),
         }))
     }
+}
+
+/// Classify a refusal from the catalogue, without reading the candidate prose.
+fn cause_for(part: Part, target: Target) -> ResolveCause {
+    let mut targets = Vec::new();
+    let mut any = false;
+    for entry in CATALOGUE.iter().filter(|entry| entry.part == part) {
+        any = true;
+        if entry.target == target {
+            return ResolveCause::ShapeOrFormatRefused;
+        }
+        if !targets.contains(&entry.target) {
+            targets.push(entry.target);
+        }
+    }
+    if !any {
+        return ResolveCause::NoCatalogueEntry;
+    }
+    ResolveCause::OtherTargetOnly { targets }
 }
 
 /// Resolves execution-plan parts to loadable catalogue entries.
@@ -377,9 +434,10 @@ impl KernelResolver {
             return Err(ResolveError {
                 part: requirement.part,
                 target: self.target,
-                precision: requirement.precision,
+                format: requirement.format,
                 phase,
                 reasons: Vec::new(),
+                cause: cause_for(requirement.part, self.target),
             });
         }
         let mut reasons = Vec::new();
@@ -406,9 +464,10 @@ impl KernelResolver {
         Err(ResolveError {
             part: requirement.part,
             target: self.target,
-            precision: requirement.precision,
+            format: requirement.format,
             phase,
             reasons,
+            cause: cause_for(requirement.part, self.target),
         })
     }
 
@@ -425,7 +484,7 @@ impl KernelResolver {
             symbol,
             canonical: entry.canonical,
             geometry: requirement.geometry,
-            precision: requirement.precision,
+            format: symbol.format.unwrap_or(requirement.format),
         }
     }
 
@@ -443,27 +502,73 @@ impl KernelResolver {
                 self.availability.name()
             ));
         }
+        // The canonical DeepSeek body is the DeepSeek arm's. Two arms can share a width (the
+        // second shape and GLM are both 4,096 wide), and the shape alone cannot tell them apart;
+        // a plan names its family so its own bodies answer for it.
+        if requirement
+            .geometry
+            .model
+            .is_some_and(|model| model != ModelFamily::Deepseek && model != ModelFamily::Other)
+            && entry.image == Image::Deepseek
+        {
+            return Err(format!(
+                "{} is the DeepSeek arm's body, not this plan's",
+                entry.image.name()
+            ));
+        }
+        // The GLM images' bodies take their widths at run time, so their shape rules state the
+        // kernels' bounds rather than one release's widths. Like the canonical DeepSeek body,
+        // they answer only for the family that names them: a plan of another family is not
+        // handed a body because its widths happen to fit. A synthetic requirement names no
+        // family and is answered by shape alone.
+        if matches!(
+            entry.image,
+            Image::SparseMla
+                | Image::TemporalVision
+                | Image::Decode
+                | Image::BlockPrefill
+                | Image::BlockRoutedExperts
+        ) && requirement
+            .geometry
+            .model
+            .is_some_and(|model| model != ModelFamily::Glm && model != ModelFamily::Other)
+        {
+            return Err(format!(
+                "{} is the GLM arm's body, not this plan's",
+                entry.image.name()
+            ));
+        }
         if let Err(reason) = entry.shape.accepts(&requirement.geometry) {
             return Err(format!("{}: {reason}", entry.image.name()));
         }
+        // A quantizer is chosen by the format it PRODUCES: its symbol list names the output
+        // plane, while the requirement describes the rows it reads. Its format key is therefore
+        // the output dtype's, stated by the symbol the plan named, not by the part's tensor.
+        let converts = requirement.part == Part::Quantize;
         let found = entry.symbols.iter().copied().find(|symbol| {
             name.is_none_or(|name| symbol.name == name)
-                && symbol.accepts(requirement.precision)
+                && symbol.accepts(requirement.precision())
                 && symbol.phase.serves(phase)
+                && (converts || symbol.decodes(requirement.format))
         });
         match found {
-            Some(symbol) => Ok(symbol),
+            Some(symbol) => {
+                if let Err(reason) = symbol.shape.accepts(&requirement.geometry) {
+                    return Err(format!("{} {}: {reason}", entry.image.name(), symbol.name));
+                }
+                Ok(symbol)
+            }
             None => Err(match name {
                 Some(name) => format!(
-                    "{} exports no {name} accepting {} in the {} pass",
+                    "{} exports no {name} decoding {} in the {} pass",
                     entry.image.name(),
-                    requirement.precision.name(),
+                    requirement.format.describe(),
                     phase.name()
                 ),
                 None => format!(
-                    "{} exports no symbol accepting {} in the {} pass",
+                    "{} exports no symbol decoding {} in the {} pass",
                     entry.image.name(),
-                    requirement.precision.name(),
+                    requirement.format.describe(),
                     phase.name()
                 ),
             }),
@@ -584,7 +689,7 @@ mod tests {
         PartRequirement {
             part,
             geometry,
-            precision,
+            format: crate::engine_plan::format_of_precision(precision),
         }
     }
 
@@ -606,7 +711,7 @@ mod tests {
                 rank: 0,
                 ..PartGeometry::new()
             },
-            Precision::NvFp4,
+            Precision::MxFp4,
         )
     }
 
@@ -650,7 +755,7 @@ mod tests {
             .expect("the catalogue carries MoE");
         assert_eq!(resolved.part, Part::Moe);
         assert_eq!(resolved.image, Image::Deepseek);
-        assert_eq!(resolved.precision, Precision::NvFp4);
+        assert_eq!(resolved.precision(), Precision::MxFp4);
         assert_eq!(resolved.phase(), KernelPhase::Both);
         assert!(resolved.canonical);
         assert_eq!(resolved.id().target, Target::Sm121);
@@ -659,7 +764,7 @@ mod tests {
     #[test]
     fn a_symbol_must_accept_the_precision_itself() {
         let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
-        // The Qwen token image exports q4e_gemm_bf16, but it is not an NVFP4 dense GEMM.
+        // The Qwen token image exports token_gemm_bf16, but it is not an NVFP4 dense GEMM.
         let requirement = requirement(
             Part::DenseMlp,
             PartGeometry {
@@ -674,13 +779,13 @@ mod tests {
             Precision::NvFp4,
         );
         let error = resolver
-            .resolve_symbol(&requirement, KernelPhase::Both, &["q4e_gemm_bf16"])
-            .expect_err("q4e_gemm_bf16 is not an NVFP4 body");
+            .resolve_symbol(&requirement, KernelPhase::Both, &["token_gemm_bf16"])
+            .expect_err("token_gemm_bf16 is not an NVFP4 body");
         assert!(
             error
                 .reasons
                 .iter()
-                .any(|reason| reason.contains("no q4e_gemm_bf16 accepting nvfp4")),
+                .any(|reason| reason.contains("no token_gemm_bf16 decoding NVFP4")),
             "{error}"
         );
     }
@@ -697,6 +802,9 @@ mod tests {
                 positions: 4096,
                 world: 1,
                 rank: 0,
+                // GLM's plan names its family: at 4,096 the second shape's dense format route
+                // fits the widths too, and a family-less requirement is answered by shape.
+                model: Some(crate::plan::ModelFamily::Glm),
                 ..PartGeometry::new()
             },
             Precision::Fp8E4M3,
@@ -706,18 +814,18 @@ mod tests {
                 .resolve_for(&glm, KernelPhase::Prefill)
                 .expect("prefill")
                 .image,
-            Image::GlmPrefill
+            Image::BlockPrefill
         );
         assert_eq!(
             resolver
                 .resolve_for(&glm, KernelPhase::Decode)
                 .expect("decode")
                 .image,
-            Image::GlmDecode
+            Image::Decode
         );
         assert_eq!(
             resolver.resolve(&glm).expect("either").image,
-            Image::GlmPrefill
+            Image::BlockPrefill
         );
     }
 
@@ -729,18 +837,21 @@ mod tests {
         let error = resolver
             .resolve(&requirement)
             .expect_err("the b12x kernel is compiled at 576");
+        // The routed rule is the set of rank-local widths the instance list built, so the full
+        // 2,304-wide expert intermediate is refused against that set by name.
         assert!(
             error
                 .reasons
                 .iter()
-                .any(|reason| reason.contains("does not equal 576")),
+                .any(|reason| reason.contains("intermediate 2304")),
             "{error}"
         );
+        assert_eq!(error.cause, ResolveCause::ShapeOrFormatRefused);
     }
 
     #[test]
     fn an_embedded_policy_refuses_an_image_this_build_did_not_embed() {
-        if Image::Qwen4Exp.available() {
+        if Image::Token.available() {
             return;
         }
         let resolver = KernelResolver::new(Target::Sm121, Availability::Embedded);
@@ -778,5 +889,37 @@ mod tests {
             ))
             .expect_err("sm120 is empty");
         assert!(error.reasons.is_empty());
+        assert_eq!(
+            error.cause,
+            ResolveCause::OtherTargetOnly {
+                targets: vec![Target::Sm121]
+            }
+        );
+    }
+
+    #[test]
+    fn a_recorded_cause_does_not_change_the_display() {
+        let error = ResolveError {
+            part: Part::Moe,
+            target: Target::Sm121,
+            format: StoredFormat::NVFP4_16,
+            phase: KernelPhase::Decode,
+            reasons: vec!["first".to_owned(), "second".to_owned()],
+            cause: ResolveCause::ShapeOrFormatRefused,
+        };
+        assert_eq!(
+            error.to_string(),
+            "moe on sm121 at NVFP4 (per-group scale + tensor-wide scale, one scale per 16 values, \
+             row-major) in the decode pass: first; second"
+        );
+        let empty = ResolveError {
+            reasons: Vec::new(),
+            ..error
+        };
+        assert_eq!(
+            empty.to_string(),
+            "moe on sm121 at NVFP4 (per-group scale + tensor-wide scale, one scale per 16 values, \
+             row-major) in the decode pass: no catalogue entry"
+        );
     }
 }

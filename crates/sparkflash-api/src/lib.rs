@@ -19,18 +19,25 @@
 //! a real 4x DGX Spark engine or crate::engine::MockEngine can implement, and an axum
 //! server (crate::server::router) that needs no GPU, no checkpoint and no network to test.
 
+pub mod build;
 pub mod constrained;
 pub mod device_chain;
 pub mod device_token;
 pub mod engine;
 pub mod error;
 pub mod glm;
+pub mod glm_codec;
+pub mod glm_vision;
 pub mod inkling;
+pub mod inkling_codec;
+pub mod inkling_vision;
 pub mod loop_abort;
 pub mod metrics;
 pub mod multimodal;
 pub mod prompt;
 pub mod qwen;
+pub mod qwen_codec;
+pub mod qwen_vision;
 pub mod reasoning;
 pub mod schema;
 pub mod server;
@@ -41,6 +48,7 @@ pub mod tool_parser;
 pub mod vision;
 pub mod vocab;
 
+pub use build::id as build_id;
 pub use engine::{
     Capabilities, Capability, ClusterStatsSnapshot, EngineEvent, EngineRequest, FinishReason,
     InferenceEngine, LogprobAlternative, LogprobSelection, LogprobsRequest, MODEL_ID,

@@ -32,6 +32,7 @@
 //! sequence holds its compressed stores and index keys plus a few chunks of each window ring.
 
 use super::*;
+use sparkflash_kernels::checkpoint::Checkpoint;
 use sparkflash_kernels::lane_memory::{ChunkPool, LaneShape, LaneSpan, Layout};
 
 /// The physical memory every lane's chunks may hold together (SPARKFLASH_LANE_MEMORY_MB overrides
@@ -54,8 +55,41 @@ pub(super) fn slide_floor(pos: usize) -> usize {
     pos.saturating_sub(SLIDE_KEEP) / SLIDE_STEP * SLIDE_STEP
 }
 
+/// Reserves one absorbed MLA block's lane regions in [ABSORBED_REGIONS]'s order:
+/// `[latent, scales, index_keys, index_gates, pooled_keys]`.
+pub(super) fn plan_absorbed_regions(
+    layout: &mut Layout,
+    max_positions: usize,
+    plan: super::stated::AbsorbedRegionPlan,
+) -> [Option<usize>; ABSORBED_REGIONS] {
+    let latent = Some(layout.part(
+        max_positions * plan.latent_row_bytes,
+        plan.latent_row_bytes,
+        0,
+    ));
+    let scales = plan
+        .scale_row_bytes
+        .map(|row| layout.part(max_positions * row, row, 0));
+    let [keys, gates, pooled] = match plan.indexer {
+        Some((key_row, pool)) => {
+            let keys_off = layout.reserve(max_positions * key_row);
+            layout.window(keys_off, max_positions * key_row, key_row);
+            let gates_off = layout.reserve(max_positions * key_row);
+            layout.window(gates_off, max_positions * key_row, key_row);
+            let pooled_off = layout.part(
+                max_positions.div_ceil(pool) * key_row,
+                key_row.div_ceil(pool),
+                0,
+            );
+            [Some(keys_off), Some(gates_off), Some(pooled_off)]
+        }
+        None => [None, None, None],
+    };
+    [latent, scales, keys, gates, pooled]
+}
+
 /// Where each part of a lane starts, relative to the lane's base.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Offsets {
     kv_ring: usize,
     wkv: usize,
@@ -64,14 +98,56 @@ struct Offsets {
     store_scales: usize,
     index_keys: usize,
     /// Each drafter stage's (codes, scales) ring.
-    draft: [(usize, usize); DRAFT_STAGES],
+    draft: Vec<(usize, usize)>,
+    /// Per layer, a grouped-query block's BF16 (keys, values) cache, position-addressed; `None`
+    /// at every other block.
+    grouped: Vec<Option<(usize, usize)>>,
+    /// Per layer, a sparse grouped-query block's BF16 index-key cache, position-addressed; `None`
+    /// at every other block.
+    grouped_index: Vec<Option<usize>>,
+    /// Per layer, a Gated DeltaNet block's (conv history, state), each touched whole; `None` at
+    /// every other block.
+    recurrent: Vec<Option<(usize, usize)>>,
+    /// Per layer, a PLE layer's convolution history (doc 09 P), touched whole; `None` at every
+    /// other layer. It rides the recurrent regions: the checkpoint, a verify's snapshots and a
+    /// rewind keep it with the blocks' state.
+    ple: Vec<Option<usize>>,
+    /// Per layer, a stated absorbed MLA block's regions ([ABSORBED_REGIONS]), position-addressed;
+    /// `None` at every other block, and `None` inside the array for regions a mode or shared
+    /// indexer does not carry (E4M3 scales in f32 mode; indexer caches on shared-indexer layers).
+    absorbed: Vec<Option<[Option<usize>; ABSORBED_REGIONS]>>,
+    /// Per layer, a relative-attention block's regions ([RELATIVE_REGIONS]): its BF16 key and
+    /// value caches, position-addressed, then its four convolution histories (the keys', the
+    /// values' and the two sublayer outputs'), touched whole; `None` at every other block. The
+    /// histories ride the recurrent regions after the PLE layers': the checkpoint and a rewind
+    /// keep them.
+    relative: Vec<Option<[usize; RELATIVE_REGIONS]>>,
+    /// A DFlare drafter's regions ([DflareOffsets]), when the run drafts with one.
+    dflare: Option<DflareOffsets>,
 }
 
-/// The drafter's stages (draft.rs `STAGES`).
-pub(super) const DRAFT_STAGES: usize = 3;
+/// A DFlare drafter's lane regions (doc 09 Inkling D): each layer's (keys, values) ring and
+/// whether it is a whole-context one (position-addressed, backed as the lane grows) or a window's
+/// (touched whole, riding the checkpoint), then the feature rows (touched whole, riding it too).
+#[derive(Clone, Debug)]
+struct DflareOffsets {
+    rings: Vec<(usize, usize, bool)>,
+    features: usize,
+}
+
+/// A relative-attention block's lane regions: the key and value caches, then the key, value,
+/// attention-output and FFN-output convolution histories, then a full layer's key gains and value
+/// scales under the fast walks ([sparkflash_ops::relative_walk::KeyTables], each kv head's
+/// positions a part of their own; the base offset on a layer that keeps none).
+pub(super) const RELATIVE_REGIONS: usize = 8;
+
+/// A stated absorbed MLA block's lane regions, in the bodies' order: the latent cache and its
+/// block scales ([sparkflash_ops::roles::AbsorbedMla]), then the pooled indexer's keys, gates and
+/// pooled keys ([sparkflash_ops::roles::PooledIndexer]).
+pub(super) const ABSORBED_REGIONS: usize = 5;
 
 /// One lane's device pointers, as the DeviceLayer fields hold them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct LanePointers {
     pub(super) kv_ring: u64,
     pub(super) wkv: u64,
@@ -79,7 +155,14 @@ pub(super) struct LanePointers {
     pub(super) store_codes: u64,
     pub(super) store_scales: u64,
     pub(super) index_keys: u64,
-    pub(super) draft: [(u64, u64); DRAFT_STAGES],
+    pub(super) draft: Vec<(u64, u64)>,
+    pub(super) grouped: Vec<Option<(u64, u64)>>,
+    pub(super) grouped_index: Vec<Option<u64>>,
+    pub(super) recurrent: Vec<Option<(u64, u64)>>,
+    pub(super) ple: Vec<Option<u64>>,
+    pub(super) absorbed: Vec<Option<[u64; ABSORBED_REGIONS]>>,
+    pub(super) relative: Vec<Option<[u64; RELATIVE_REGIONS]>>,
+    pub(super) dflare: Option<super::stated_dflare::DflareLanePointers>,
 }
 
 /// The host counters of a lane's device state, swapped in and out with its pointers.
@@ -110,6 +193,8 @@ pub(super) struct LaneGeometry {
     /// The most rows one step uploads Engram entries for: the Engram arena is indexed by step row
     /// from here on, with this many rows per slot.
     pub(super) engram_rows: usize,
+    /// A DFlare drafter's lane memory, when the run drafts with one.
+    pub(super) dflare: Option<super::stated_dflare::DflareLaneNeeds>,
 }
 
 /// Every lane's state: the reservation, the layout and the chunk pool ([sparkflash_kernels::
@@ -125,6 +210,14 @@ pub(super) struct Lanes<'a> {
     pub(super) host: Vec<LaneHost>,
     /// The lane whose pointers and counters the DeviceLayer holds.
     pub(super) selected: usize,
+    /// Per lane, its recurrent regions' rewind point in the lane's checkpoint arena; empty when
+    /// the stack has no recurrent block.
+    checkpoints: Vec<Checkpoint>,
+    /// The recurrent regions' bytes, in the checkpoint's order.
+    recurrent_sizes: Vec<usize>,
+    /// The checkpoint's regions' bytes: the recurrent regions', then a DFlare drafter's window
+    /// rings and feature rows ([Self::checkpoint_live]).
+    checkpoint_sizes: Vec<usize>,
 }
 
 impl Lanes<'_> {
@@ -136,7 +229,7 @@ impl Lanes<'_> {
     pub(super) fn pointers(&self, lane: usize) -> LanePointers {
         let base = self.base + (lane * self.shape.stride) as u64;
         let at = |offset: usize| base + offset as u64;
-        let o = self.offsets;
+        let o = &self.offsets;
         LanePointers {
             kv_ring: at(o.kv_ring),
             wkv: at(o.wkv),
@@ -144,8 +237,94 @@ impl Lanes<'_> {
             store_codes: at(o.store_codes),
             store_scales: at(o.store_scales),
             index_keys: at(o.index_keys),
-            draft: o.draft.map(|(codes, scales)| (at(codes), at(scales))),
+            draft: o
+                .draft
+                .iter()
+                .map(|&(codes, scales)| (at(codes), at(scales)))
+                .collect(),
+            grouped: o
+                .grouped
+                .iter()
+                .map(|part| part.map(|(keys, values)| (at(keys), at(values))))
+                .collect(),
+            grouped_index: o.grouped_index.iter().map(|part| part.map(at)).collect(),
+            recurrent: o
+                .recurrent
+                .iter()
+                .map(|part| part.map(|(history, state)| (at(history), at(state))))
+                .collect(),
+            ple: o.ple.iter().map(|part| part.map(at)).collect(),
+            absorbed: o
+                .absorbed
+                .iter()
+                .map(|part| part.map(|regions| regions.map(|offset| offset.map_or(0, at))))
+                .collect(),
+            relative: o
+                .relative
+                .iter()
+                .map(|part| part.map(|regions| regions.map(at)))
+                .collect(),
+            dflare: o
+                .dflare
+                .as_ref()
+                .map(|dflare| super::stated_dflare::DflareLanePointers {
+                    rings: dflare
+                        .rings
+                        .iter()
+                        .map(|&(keys, values, _)| (at(keys), at(values)))
+                        .collect(),
+                    features: at(dflare.features),
+                }),
         }
+    }
+
+    /// Lane `lane`'s recurrent regions in the checkpoint's order: each recurrent block's conv
+    /// history and state, in block order, then each PLE layer's convolution history
+    /// ([super::rows::recurrent_sizes]), then each relative block's four convolution histories
+    /// ([super::stated_block::relative_history_sizes]).
+    fn recurrent_live(&self, lane: usize) -> Vec<Deviceptr> {
+        let pointers = self.pointers(lane);
+        pointers
+            .recurrent
+            .into_iter()
+            .flatten()
+            .flat_map(|(history, state)| [Deviceptr(history), Deviceptr(state)])
+            .chain(pointers.ple.into_iter().flatten().map(Deviceptr))
+            .chain(
+                pointers
+                    .relative
+                    .into_iter()
+                    .flatten()
+                    // The four convolution histories; the key tables after them are stores a
+                    // position addresses, like the caches.
+                    .flat_map(|regions| regions[2..6].to_vec())
+                    .map(Deviceptr),
+            )
+            .collect()
+    }
+
+    /// Lane `lane`'s checkpoint's regions: [Self::recurrent_live], then a DFlare drafter's window
+    /// rings (each layer's keys and values, in layer order) and its feature rows. A verify's
+    /// snapshots cover only the recurrent ones: the drafter goes back over a verify's rows past
+    /// the kept one itself ([super::stated_dflare]).
+    fn checkpoint_live(&self, lane: usize) -> Vec<Deviceptr> {
+        let mut live = self.recurrent_live(lane);
+        if let Some(dflare) = &self.offsets.dflare {
+            let base = self.base + (lane * self.shape.stride) as u64;
+            let at = |offset: usize| Deviceptr(base + offset as u64);
+            for &(keys, values, whole) in &dflare.rings {
+                if !whole {
+                    live.extend([at(keys), at(values)]);
+                }
+            }
+            live.push(at(dflare.features));
+        }
+        live
+    }
+
+    /// Lane `lane`'s checkpoint, when the stack has recurrent blocks.
+    fn checkpoint(&self, lane: usize) -> Option<&Checkpoint> {
+        self.checkpoints.get(lane)
     }
 
     /// The rows lane `lane` has backed.
@@ -158,12 +337,17 @@ impl Lanes<'_> {
         self.spans.get(lane).map_or(0, LaneSpan::floor)
     }
 
-    /// Whether one sequence of `rows` positions fits the budget with every other lane empty: its
-    /// stores for every row, and its window rings from the floor of row `rows - ahead` (a tick
-    /// backs up to `ahead` rows before its lane's floor slides).
+    /// Whether one sequence of `rows` positions fits the budget with every other lane empty, at
+    /// [the most it holds on its way there](Self::peak_chunks).
     pub(super) fn fits(&self, rows: usize, ahead: usize) -> bool {
-        let floor = slide_floor(self.shape.quantized(rows).saturating_sub(ahead));
-        self.shape.chunks_for(rows, floor) <= self.pool.budget()
+        self.peak_chunks(rows, ahead) <= self.pool.budget()
+    }
+
+    /// The most chunks one sequence of `rows` positions holds on its way there, a tick at position
+    /// `p` backing up to `p + ahead` rows ([LaneShape::peak_chunks] at [slide_floor]'s steps). A
+    /// 1M sequence held ~300 MiB more a few ticks before its end than its last row costs.
+    pub(super) fn peak_chunks(&self, rows: usize, ahead: usize) -> usize {
+        self.shape.peak_chunks(rows, ahead, SLIDE_KEEP, SLIDE_STEP)
     }
 
     /// Backs lane `lane` for sequences of up to `rows` positions. Returns false, mapping nothing
@@ -233,6 +417,9 @@ impl Lanes<'_> {
     /// A driver failure unmapping a chunk.
     pub(super) fn release(&mut self, lane: usize) -> Result<(), String> {
         self.spans[lane].release(self.cuda, &self.shape, &mut self.pool)?;
+        if let Some(checkpoint) = self.checkpoints.get_mut(lane) {
+            checkpoint.forget();
+        }
         if let Some(host) = self.host.get_mut(lane) {
             host.positions_begun = 0;
             host.appended_rows.iter_mut().for_each(|count| *count = 0);
@@ -278,9 +465,10 @@ impl<'a> DeviceLayer<'a> {
         if count == 0 {
             return Err("lanes: zero lanes".to_owned());
         }
-        let Some(ring) = self.seam_ring else {
-            return Err("lanes: the run has no compressor ring".to_owned());
-        };
+        // A stack with no compressed layer has no compressor ring (attach_seam_ring), and its
+        // lanes carry no ring, store or index keys.
+        let ring = self.seam_ring;
+        let compressed = ring.is_some();
         let cuda = self.cuda;
         let granularity = cuda
             .vmm_granularity()
@@ -300,10 +488,14 @@ impl<'a> DeviceLayer<'a> {
             );
         }
         let owners = self.kv_source_layers.len().max(1);
-        let ring_span = owners * ring.rows * ring.head_dim * 4;
+        let ring_span = ring.map_or(0, |ring| owners * ring.rows * ring.head_dim * 4);
         let wkv = layout.part(ring_span, 0, 0);
         let wgate = layout.part(ring_span, 0, 0);
-        let (code_bytes, scale_bytes) = seam_store_owner_bytes(self.max_positions)?;
+        let (code_bytes, scale_bytes) = if compressed {
+            seam_store_owner_bytes(self.max_positions)?
+        } else {
+            (0, 0)
+        };
         let min_rows = sparkflash_kernels::attention_operands::EXPANDED_ROWS;
         // The owners of a store are contiguous (owner o at o * the owner's bytes).
         let mut owner_parts = |bytes: usize, row_bytes: usize, min_rows: usize| {
@@ -315,9 +507,13 @@ impl<'a> DeviceLayer<'a> {
         };
         let store_codes = owner_parts(code_bytes, CODE_BYTES, min_rows);
         let store_scales = owner_parts(scale_bytes, SCALE_BYTES, min_rows);
-        let key_bytes = self.max_positions * self.index_head_dim * 4;
-        let index_keys = owner_parts(key_bytes.max(4), self.index_head_dim * 4, 0);
-        let mut draft = [(0usize, 0usize); DRAFT_STAGES];
+        let key_bytes = if compressed {
+            (self.max_positions * self.index_head_dim * 4).max(4)
+        } else {
+            0
+        };
+        let index_keys = owner_parts(key_bytes, self.index_head_dim * 4, 0);
+        let mut draft = vec![(0usize, 0usize); crate::plan::n_mtp_layers()];
         let draft_rows = geometry.draft_ring_rows.max(1);
         let latent = self.head_width as usize;
         for stage in &mut draft {
@@ -325,6 +521,180 @@ impl<'a> DeviceLayer<'a> {
             layout.window(stage.0, draft_rows * latent, latent);
             stage.1 = layout.reserve(draft_rows * latent / 32);
             layout.window(stage.1, draft_rows * latent / 32, latent / 32);
+        }
+        // A grouped-query block's BF16 keys and values, one row of the rank's key/value heads a
+        // position, backed as far as the lane's positions reach.
+        let mut grouped = vec![None; layers];
+        if let Some(shape) = self.grouped_shape()? {
+            let row_bytes = shape.kv_width() * 2;
+            for &layer in &crate::plan::description().values().gqa_layers {
+                let slot = grouped.get_mut(layer).ok_or_else(|| {
+                    format!("lanes: grouped-query block {layer} of {layers} layers")
+                })?;
+                let bytes = self.max_positions * row_bytes;
+                *slot = Some((
+                    layout.part(bytes, row_bytes, 0),
+                    layout.part(bytes, row_bytes, 0),
+                ));
+            }
+        }
+        // A sparse grouped-query block's raw index keys, BF16 one index head a position (doc 09
+        // Q3): the pool reads every whole pool a pass's rows see from them.
+        let mut grouped_index = vec![None; layers];
+        if let Some(geometry) = super::rows::mean_pool_geometry()? {
+            let row_bytes = geometry.head_dim * 2;
+            for layer in super::rows::sparse_grouped_layers() {
+                let slot = grouped_index.get_mut(layer).ok_or_else(|| {
+                    format!("lanes: sparse grouped-query block {layer} of {layers} layers")
+                })?;
+                *slot = Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
+            }
+        }
+        // A stated draft stage runs as a grouped-query block past the language blocks (doc 09
+        // D1): its cache is the copied block's, at the stage's own index.
+        if let Some((at, block)) = super::stated_draft::grouped_draft_stage() {
+            let shape = self.grouped_shape()?.ok_or_else(|| {
+                "lanes: the draft stage copies a grouped-query block, and the stack has none"
+                    .to_owned()
+            })?;
+            let row_bytes = shape.kv_width() * 2;
+            let bytes = self.max_positions * row_bytes;
+            if grouped.len() <= at {
+                grouped.resize(at + 1, None);
+            }
+            grouped[at] = Some((
+                layout.part(bytes, row_bytes, 0),
+                layout.part(bytes, row_bytes, 0),
+            ));
+            if grouped_index.len() <= at {
+                grouped_index.resize(at + 1, None);
+            }
+            if matches!(block.mixer, crate::plan::StatedMixer::Gqa { indexed: true }) {
+                let geometry = super::rows::mean_pool_geometry()?.ok_or_else(|| {
+                    format!(
+                        "lanes: the draft stage {at} runs an indexer and the stack states no pool"
+                    )
+                })?;
+                let row_bytes = geometry.head_dim * 2;
+                grouped_index[at] = Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
+            }
+        }
+        // A stated absorbed MLA block's latent cache (E4M3 codes + f32 block scales by default, or
+        // f32 latent when attention.latent_cache = "f32"), plus the pooled indexer's caches on
+        // layers that own an indexer. The raw indexer keys and gates are only read while pooling
+        // the incomplete tail of kpool tokens, so they slide behind SLIDE_KEEP; pooled keys hold
+        // one row per kpool positions.
+        let mut absorbed = vec![None; layers];
+        for plan in super::stated::absorbed_regions()? {
+            let slot = absorbed.get_mut(plan.layer).ok_or_else(|| {
+                format!("lanes: absorbed block {} of {layers} layers", plan.layer)
+            })?;
+            *slot = Some(plan_absorbed_regions(&mut layout, self.max_positions, plan));
+        }
+        // A Gated DeltaNet block's conv history and state, each a sequence's whole, then each
+        // PLE layer's convolution history, then one checkpoint arena for them all: nothing at all
+        // for a stack with no recurrent block (which runs no PLE, [super::rows::ple_geometry]).
+        let mut recurrent = vec![None; layers];
+        let mut ple = vec![None; layers];
+        let mut checkpoint = None;
+        let mut recurrent_sizes = Vec::new();
+        if let Some(geometry) = super::rows::recurrent_geometry()? {
+            recurrent_sizes = super::rows::recurrent_sizes(&geometry)?;
+            let blocks = super::rows::recurrent_layers();
+            for (block, &layer) in blocks.iter().enumerate() {
+                let slot = recurrent
+                    .get_mut(layer)
+                    .ok_or_else(|| format!("lanes: recurrent block {layer} of {layers} layers"))?;
+                *slot = Some((
+                    layout.state(recurrent_sizes[2 * block]),
+                    layout.state(recurrent_sizes[2 * block + 1]),
+                ));
+            }
+            for (place, &layer) in super::rows::ple_layers().iter().enumerate() {
+                let slot = ple
+                    .get_mut(layer)
+                    .ok_or_else(|| format!("lanes: PLE layer {layer} of {layers} layers"))?;
+                *slot = Some(layout.state(recurrent_sizes[2 * blocks.len() + place]));
+            }
+        }
+        // A relative-attention block's BF16 key and value caches, one row of the rank's key/value
+        // heads a position: a full layer's backed as far as the lane's positions reach, a
+        // windowed layer's a window ring that slides (its attend reads the last window, far
+        // above the floor), then its convolution histories after the PLE layers' in the
+        // checkpoint's order.
+        let mut relative = vec![None; layers];
+        if let Some((rank, _)) = super::stated_block::relative_rank()? {
+            let row_bytes = rank.kv_width() * 2;
+            let histories = super::stated_block::relative_history_sizes()?;
+            let tables = super::stated_block::relative_table_layers()?;
+            let full = super::stated_block::relative_full_layers()?;
+            let table_heads = rank.body.kv_heads.max(1);
+            let relative_layers = &crate::plan::description().values().relative_layers;
+            for (place, &layer) in relative_layers.iter().enumerate() {
+                let slot = relative
+                    .get_mut(layer)
+                    .ok_or_else(|| format!("lanes: relative block {layer} of {layers} layers"))?;
+                let bytes = self.max_positions * row_bytes;
+                let mut regions = [0usize; RELATIVE_REGIONS];
+                for side in &mut regions[..2] {
+                    *side = if full.contains(&layer) {
+                        layout.part(bytes, row_bytes, 0)
+                    } else {
+                        let first = layout.reserve(bytes);
+                        layout.window(first, bytes, row_bytes);
+                        first
+                    };
+                }
+                for (at, &size) in histories[4 * place..4 * place + 4].iter().enumerate() {
+                    regions[2 + at] = layout.state(size);
+                }
+                if tables.contains(&layer) {
+                    let head_bytes = self.max_positions * 4;
+                    for side in &mut regions[6..8] {
+                        let first = layout.reserve(table_heads * head_bytes);
+                        for head in 0..table_heads {
+                            layout.region(first + head * head_bytes, head_bytes, 4, 0);
+                        }
+                        *side = first;
+                    }
+                }
+                *slot = Some(regions);
+            }
+            recurrent_sizes.extend(histories);
+        }
+        // A DFlare drafter's rings and feature rows: a full layer's rings position-addressed as
+        // far as the lane's positions reach (a prefix copy carries them), a local layer's window
+        // ring and the feature rows touched whole, after the stack's own regions in the
+        // checkpoint (a prompt's boundary keeps them, an adopted prefix takes them).
+        let mut checkpoint_sizes = recurrent_sizes.clone();
+        let dflare = geometry.dflare.as_ref().map(|needs| {
+            let row_bytes = needs.ring_row_bytes;
+            let rings = needs
+                .rings
+                .iter()
+                .map(|&(rows, whole)| {
+                    let bytes = rows * row_bytes;
+                    if whole {
+                        (
+                            layout.part(bytes, row_bytes, 0),
+                            layout.part(bytes, row_bytes, 0),
+                            true,
+                        )
+                    } else {
+                        checkpoint_sizes.extend([bytes, bytes]);
+                        (layout.state(bytes), layout.state(bytes), false)
+                    }
+                })
+                .collect();
+            let bytes = needs.feature_rows * needs.feature_bytes;
+            checkpoint_sizes.push(bytes);
+            DflareOffsets {
+                rings,
+                features: layout.state(bytes),
+            }
+        });
+        if !checkpoint_sizes.is_empty() {
+            checkpoint = Some(layout.state(Checkpoint::arena_bytes(&checkpoint_sizes)));
         }
         let shape = layout.finish(granularity, ROW_QUANTUM);
         let stride = shape.stride;
@@ -336,6 +706,13 @@ impl<'a> DeviceLayer<'a> {
             store_scales,
             index_keys,
             draft,
+            grouped,
+            grouped_index,
+            recurrent,
+            ple,
+            absorbed,
+            relative,
+            dflare,
         };
 
         // The single sequence's state goes before the lanes take memory.
@@ -343,12 +720,16 @@ impl<'a> DeviceLayer<'a> {
         let mut freed = vec![
             Deviceptr(self.kv_cache.device),
             Deviceptr(self.kv_ring_base),
-            ring.wkv,
-            ring.wgate,
-            ring.store_codes,
-            ring.store_scales,
-            ring.index_keys,
         ];
+        if let Some(ring) = ring {
+            freed.extend([
+                ring.wkv,
+                ring.wgate,
+                ring.store_codes,
+                ring.store_scales,
+                ring.index_keys,
+            ]);
+        }
         freed.retain(|ptr| ptr.0 != 0);
         cuda.free_buffers(&freed.iter().collect::<Vec<_>>());
         self.kv_cache_off = true;
@@ -387,6 +768,18 @@ impl<'a> DeviceLayer<'a> {
                 count
             ],
             selected: usize::MAX,
+            checkpoints: checkpoint.map_or_else(Vec::new, |offset| {
+                (0..count)
+                    .map(|lane| {
+                        Checkpoint::new(
+                            Deviceptr(base + (lane * stride + offset) as u64),
+                            checkpoint_sizes.clone(),
+                        )
+                    })
+                    .collect()
+            }),
+            recurrent_sizes,
+            checkpoint_sizes,
         };
         eprintln!(
             "lanes: {count} lanes of {} MiB virtual each, {} MiB physical budget, {} KiB chunks",
@@ -394,10 +787,63 @@ impl<'a> DeviceLayer<'a> {
             budget_bytes >> 20,
             granularity >> 10
         );
+        // What a sequence costs, from the layout itself rather than an estimate: the bytes each
+        // position adds past the window rings and what a 1K one holds (the scheduler logs the
+        // longest sequence the budget backs, [Self::lane_reach], once it knows its tick rows).
+        let growing: usize = lanes
+            .shape
+            .regions
+            .iter()
+            .filter(|region| !region.slides && !region.state)
+            .map(|region| region.row_bytes)
+            .sum();
+        let short = 1024.min(self.max_positions);
+        eprintln!(
+            "lanes: a sequence adds {growing} bytes a position past its windows; one of 1K holds {} MiB",
+            (lanes.shape.chunks_for(short, 0) * lanes.shape.granularity) >> 20,
+        );
         self.lanes = Some(Box::new(lanes));
         self.positions_begun = 0;
         self.appended_rows.iter_mut().for_each(|count| *count = 0);
         self.select_lane(0)
+    }
+
+    /// Refuses a lane budget this rank could not back. The pool maps its chunks as sequences
+    /// grow, so a budget past the memory left after setup is not a refusal later but a node
+    /// out of memory (the device loop stalls under reclaim). Called once setup is done.
+    ///
+    /// # Errors
+    /// The budget's unmapped part exceeds MemAvailable; runtime.lane_memory_mb
+    /// (SPARKFLASH_LANE_MEMORY_MB) sets a smaller one.
+    pub(super) fn refuse_unbackable_lanes(&self, rank: usize) -> Result<(), String> {
+        let (Some(lanes), Some(available)) = (
+            self.lanes.as_ref(),
+            sparkflash_kernels::cuda_driver::mem_available_kb().map(|kb| (kb as usize) << 10),
+        ) else {
+            return Ok(());
+        };
+        let chunk = lanes.pool.granularity();
+        let (budget, to_map) = (lanes.pool.budget() * chunk, lanes.pool.creatable() * chunk);
+        if rank == 0 {
+            eprintln!(
+                "memory: lanes may still map {} MiB of their {} MiB budget; MemAvailable {} MiB after setup",
+                to_map >> 20,
+                budget >> 20,
+                available >> 20
+            );
+        }
+        if to_map > available {
+            return Err(format!(
+                "lanes: rank {rank}'s {} MiB lane budget leaves {} MiB to map as sequences grow and \
+                 the rank has {} MiB available after setup; set runtime.lane_memory_mb \
+                 (SPARKFLASH_LANE_MEMORY_MB) to at most {} MiB",
+                budget >> 20,
+                to_map >> 20,
+                available >> 20,
+                (budget - (to_map - available)) >> 20
+            ));
+        }
+        Ok(())
     }
 
     /// Points the run's sequence state at lane `lane`: its window ring, compressor rings, stores,
@@ -577,6 +1023,31 @@ impl<'a> DeviceLayer<'a> {
             .is_none_or(|lanes| lanes.fits(rows, ahead))
     }
 
+    /// What the longest context holds at its peak ([`Lanes::peak_chunks`], in bytes) and the
+    /// longest sequence the budget backs alone, a tick backing `ahead` rows past its position;
+    /// None without lanes.
+    pub(super) fn lane_reach(&self, ahead: usize) -> Option<(usize, usize)> {
+        let lanes = self.lanes.as_ref()?;
+        let peak = lanes.peak_chunks(self.max_positions, ahead) * lanes.shape.granularity;
+        let (mut held, mut over) = (0, self.max_positions + 1);
+        while held + 1 < over {
+            let mid = held + (over - held) / 2;
+            if lanes.fits(mid, ahead) {
+                held = mid;
+            } else {
+                over = mid;
+            }
+        }
+        Some((peak, held))
+    }
+
+    /// One lane's bytes over its positions, rounded up (0 without lanes).
+    pub(super) fn lane_row_bytes(&self) -> usize {
+        self.lanes.as_ref().map_or(0, |lanes| {
+            lanes.shape.stride.div_ceil(self.max_positions.max(1))
+        })
+    }
+
     /// The lanes attached, or 0.
     pub(super) fn lane_count(&self) -> usize {
         self.lanes.as_ref().map_or(0, |lanes| lanes.count())
@@ -658,5 +1129,144 @@ impl<'a> DeviceLayer<'a> {
             host.appended_rows = counts;
         }
         Ok(true)
+    }
+    /// Whether the lanes hold recurrent state: the stack has a Gated DeltaNet block.
+    pub(super) fn has_recurrent(&self) -> bool {
+        self.lanes
+            .as_ref()
+            .is_some_and(|lanes| !lanes.checkpoints.is_empty())
+    }
+
+    /// The bytes one lane's live recurrent state holds (0 for a stack with no recurrent block).
+    pub(super) fn recurrent_bytes(&self) -> usize {
+        self.lanes
+            .as_ref()
+            .map_or(0, |lanes| lanes.recurrent_sizes.iter().sum())
+    }
+
+    /// The position lane `lane`'s recurrent checkpoint holds, when it holds one.
+    pub(super) fn recurrent_point(&self, lane: usize) -> Option<usize> {
+        self.lanes
+            .as_ref()
+            .and_then(|lanes| lanes.checkpoint(lane))
+            .and_then(Checkpoint::point)
+    }
+
+    /// Puts lane `lane`'s recurrent state at `start`, the position its rows resume from
+    /// ([sparkflash_runtime::tick::recurrent_start]): zero at 0 (the checkpoint forgets its
+    /// point, a prompt from the start saves its own), else the checkpoint's copy, which must hold
+    /// `start`. Nothing for a stack with no recurrent block. The lane must be backed.
+    ///
+    /// # Errors
+    /// A start that is neither 0 nor the checkpoint's point, or a driver failure.
+    pub(super) fn recurrent_resume(&mut self, lane: usize, start: usize) -> Result<(), String> {
+        let cuda = self.cuda;
+        let Some(lanes) = self
+            .lanes
+            .as_mut()
+            .filter(|lanes| !lanes.checkpoints.is_empty())
+        else {
+            return Ok(());
+        };
+        let live = lanes.checkpoint_live(lane);
+        let checkpoint = lanes
+            .checkpoints
+            .get_mut(lane)
+            .ok_or_else(|| format!("lanes: no checkpoint for lane {lane}"))?;
+        if start == 0 {
+            checkpoint.forget();
+            for (region, &bytes) in live.iter().zip(&lanes.checkpoint_sizes) {
+                cuda.memset_d8_async(*region, 0, bytes)?;
+            }
+            return Ok(());
+        }
+        checkpoint
+            .restore(cuda, None, &live, start)
+            .map_err(|error| format!("lanes: lane {lane} resumes at {start}: {error}"))
+    }
+
+    /// Saves lane `lane`'s recurrent state as the state after `point` positions: the prefill's
+    /// save at its resume boundary below the prompt's end. Nothing for a stack with no recurrent
+    /// block.
+    ///
+    /// # Errors
+    /// A driver failure.
+    pub(super) fn recurrent_save(&mut self, lane: usize, point: usize) -> Result<(), String> {
+        let cuda = self.cuda;
+        let Some(lanes) = self
+            .lanes
+            .as_mut()
+            .filter(|lanes| !lanes.checkpoints.is_empty())
+        else {
+            return Ok(());
+        };
+        let live = lanes.checkpoint_live(lane);
+        lanes
+            .checkpoints
+            .get_mut(lane)
+            .ok_or_else(|| format!("lanes: no checkpoint for lane {lane}"))?
+            .save(cuda, None, &live, point)
+            .map_err(|error| format!("lanes: lane {lane} saves at {point}: {error}"))
+    }
+
+    /// Gives lane `dst` lane `src`'s recurrent state at `point`, the point `src`'s checkpoint
+    /// holds and the adopted prefix's length: `dst`'s live regions and its checkpoint, so it
+    /// resumes there and may resume there again. Nothing for a stack with no recurrent block.
+    ///
+    /// # Errors
+    /// A point `src` does not hold, or a driver failure.
+    pub(super) fn recurrent_adopt(
+        &mut self,
+        dst: usize,
+        src: usize,
+        point: usize,
+    ) -> Result<(), String> {
+        let cuda = self.cuda;
+        let Some(lanes) = self
+            .lanes
+            .as_mut()
+            .filter(|lanes| !lanes.checkpoints.is_empty())
+        else {
+            return Ok(());
+        };
+        let live = lanes.checkpoint_live(dst);
+        lanes
+            .checkpoint(src)
+            .ok_or_else(|| format!("lanes: no checkpoint for lane {src}"))?
+            .restore(cuda, None, &live, point)
+            .map_err(|error| format!("lanes: lane {dst} adopts lane {src} at {point}: {error}"))?;
+        self.recurrent_save(dst, point)
+    }
+
+    /// Commits pass row `row`'s recurrent snapshots into lane `lane`'s live regions: the state
+    /// after the last row a verify kept. Nothing for a stack with no recurrent block.
+    ///
+    /// # Errors
+    /// A rows state without a snapshot slab, or a driver failure.
+    pub(super) fn commit_recurrent(
+        &self,
+        rows: &super::rows::RowsState,
+        lane: usize,
+        row: usize,
+    ) -> Result<(), String> {
+        let Some(lanes) = self
+            .lanes
+            .as_ref()
+            .filter(|lanes| !lanes.checkpoints.is_empty())
+        else {
+            return Ok(());
+        };
+        rows.recurrent
+            .as_ref()
+            .and_then(|recurrent| recurrent.snapshots.as_ref())
+            .or_else(|| {
+                rows.stated
+                    .as_ref()
+                    .and_then(|stated| stated.block.as_ref())
+                    .and_then(|block| block.snapshots.as_ref())
+            })
+            .ok_or("lanes: a verify kept fewer rows than it ran over a rows state with no snapshot slab")?
+            .commit(self.cuda, None, row, &lanes.recurrent_live(lane))
+            .map_err(|error| format!("lanes: lane {lane} commits row {row}: {error}"))
     }
 }

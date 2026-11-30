@@ -110,6 +110,8 @@ pub enum TensorLayout {
     /// Routed MoE down-projection (`w2`) padded to the 640-wide K layout (`320` packed weight
     /// bytes or `20` E8M0 scale bytes per output row).
     MoePadded640,
+    /// A tiled share's read rows with the zero fill past them ([crate::resident::ShareFill]).
+    PaddedShare,
 }
 
 impl TensorLayout {
@@ -120,6 +122,7 @@ impl TensorLayout {
             Self::Stored => "stored",
             Self::B12x => "b12x",
             Self::MoePadded640 => "moe-padded-640",
+            Self::PaddedShare => "padded-share",
         }
     }
 }
@@ -337,7 +340,10 @@ impl ResidentArena {
                 return Err(format!("arena tensor {} appears twice", tensor.name));
             }
             let payload = match (tensor.layout, tensor.b12x) {
-                (TensorLayout::Stored | TensorLayout::MoePadded640, None) => tensor.bytes.to_vec(),
+                (
+                    TensorLayout::Stored | TensorLayout::MoePadded640 | TensorLayout::PaddedShare,
+                    None,
+                ) => tensor.bytes.to_vec(),
                 (TensorLayout::B12x, Some((cols, inner))) => {
                     tile_b12x(tensor.bytes, cols, inner)
                         .map_err(|error| format!("arena tensor {}: {error}", tensor.name))?
@@ -348,7 +354,10 @@ impl ResidentArena {
                         tensor.name
                     ));
                 }
-                (TensorLayout::Stored | TensorLayout::MoePadded640, Some(_)) => {
+                (
+                    TensorLayout::Stored | TensorLayout::MoePadded640 | TensorLayout::PaddedShare,
+                    Some(_),
+                ) => {
                     return Err(format!(
                         "arena tensor {} is stored/moe-padded but has B12x geometry",
                         tensor.name
@@ -501,7 +510,7 @@ impl ResidentArena {
                 ));
             }
             let (layout, b12x) = match b12x_layout(planned) {
-                Some((cols, inner)) => (TensorLayout::B12x, Some((cols, inner))),
+                Some((cols, inner, _block)) => (TensorLayout::B12x, Some((cols, inner))),
                 None => (TensorLayout::Stored, None),
             };
             tensors.push(ArenaTensor {
@@ -538,6 +547,7 @@ impl ResidentArena {
             stored: u64,
             layout: TensorLayout,
             b12x: Option<(usize, usize)>,
+            fill: Option<crate::resident::ShareFill>,
             payload: usize,
         }
         let planned_shards = plan.shards();
@@ -546,13 +556,21 @@ impl ResidentArena {
             if planned.placement != Placement::Resident {
                 continue;
             }
-            let (layout, b12x) = match b12x_layout(planned) {
-                Some((cols, inner)) => (TensorLayout::B12x, Some((cols, inner))),
-                None => (TensorLayout::Stored, None),
+            let (layout, b12x) = match (b12x_layout(planned), planned.fill) {
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "{}: a padded share is held in its stored order, and the plan tiles it",
+                        planned.name
+                    ));
+                }
+                (Some((cols, inner, _block)), None) => (TensorLayout::B12x, Some((cols, inner))),
+                (None, Some(_)) => (TensorLayout::PaddedShare, None),
+                (None, None) => (TensorLayout::Stored, None),
             };
-            let payload = match b12x {
-                Some((cols, inner)) => b12x_buffer_bytes(cols, inner),
-                None => usize::try_from(planned.shard_bytes)
+            let payload = match (b12x, planned.fill) {
+                (Some((cols, inner)), _) => b12x_buffer_bytes(cols, inner),
+                (None, Some(fill)) => fill.bytes(),
+                (None, None) => usize::try_from(planned.shard_bytes)
                     .map_err(|_| format!("{}: shard bytes do not fit usize", planned.name))?,
             };
             slots.push(Slot {
@@ -562,6 +580,7 @@ impl ResidentArena {
                 stored: planned.shard_bytes,
                 layout,
                 b12x,
+                fill: planned.fill,
                 payload,
             });
         }
@@ -666,12 +685,16 @@ impl ResidentArena {
                     .map_err(|_| format!("{}: stored bytes do not fit usize", slot.name))?;
                 reader.read_shard_into(planned, &mut scratch[..stored_len])?;
                 let raw = &scratch[..stored_len];
-                let tiled_buf: Option<Vec<u8>> = match slot.b12x {
-                    Some((cols, inner)) => Some(
+                let tiled_buf: Option<Vec<u8>> = match (slot.b12x, slot.fill) {
+                    (Some((cols, inner)), _) => Some(
                         tile_b12x(raw, cols, inner)
                             .map_err(|error| format!("{}: {error}", slot.name))?,
                     ),
-                    None => None,
+                    (None, Some(fill)) => Some(
+                        fill.pad(raw)
+                            .map_err(|error| format!("{}: {error}", slot.name))?,
+                    ),
+                    (None, None) => None,
                 };
                 let payload: &[u8] = tiled_buf.as_deref().unwrap_or(raw);
                 if payload.len() != slot.payload {
@@ -815,25 +838,78 @@ impl ResidentArena {
 /// The choice keys off the name and the dtype, not only the group, so a future FP8 tensor in a B12x
 /// group cannot be tiled blindly: its name must be a .weight and its dtype must be F8_E4M3.
 #[must_use]
-pub fn b12x_layout(planned: &ResidentShard) -> Option<(usize, usize)> {
-    if planned.dtype != "F8_E4M3" || !planned.name.ends_with(".weight") {
+pub fn b12x_layout(planned: &ResidentShard) -> Option<(usize, usize, usize)> {
+    if !planned.name.ends_with(".weight") {
         return None;
     }
-    let tiled_group = matches!(
-        planned.group,
+    // Only the groups whose device kernels walk B12x are tiled, whatever the format says: the
+    // indexer wq_b (AttentionAux), the Engram wkv (EngramOther) and the MTP main_proj (MtpHeads)
+    // carry the same tiled-MXFP8 format, but their kernels read the stored rows. Tiling them
+    // scrambled the drafter and the indexer of the released DeepSeek (2026-11-28).
+    if !b12x_group(planned.group) {
+        return None;
+    }
+    // The plan's format decides the arrangement. A tensor the plan states no format for (a
+    // fixture's header dump, a name outside its claims) is judged by its file declaration alone,
+    // which is the arrangement the released arm has always bound.
+    let block = match planned.format {
+        Some(format) => {
+            if !reads_b12x(Some(format)) {
+                return None;
+            }
+            format.block()
+        }
+        None => {
+            if !released_tiled_operand(&planned.dtype, planned.group) {
+                return None;
+            }
+            32
+        }
+    };
+    match planned.shard_shape.as_slice() {
+        [cols, inner] if *cols > 0 && *inner > 0 => Some((*cols, *inner, block)),
+        _ => None,
+    }
+}
+
+/// The same question asked of a tensor the plan states no format for.
+///
+/// A tensor outside the plan's claims (a header dump's extra name, a fixture) has only its file
+/// declaration: E4M3 codes in a tiled group. It is a separate, narrower predicate so the format-
+/// carrying path above cannot fall back to it by accident.
+#[must_use]
+pub fn released_tiled_operand(dtype: &str, group: ResidentGroup) -> bool {
+    dtype == "F8_E4M3" && b12x_group(group)
+}
+
+/// The resident groups whose device kernels walk B12x tiles: the attention projections and the
+/// shared expert. Every other group keeps its stored rows, whatever its format.
+#[must_use]
+pub fn b12x_group(group: ResidentGroup) -> bool {
+    matches!(
+        group,
         ResidentGroup::AttentionReplicated
             | ResidentGroup::AttentionColumn
             | ResidentGroup::AttentionRow
             | ResidentGroup::SharedColumn
             | ResidentGroup::SharedRow
-    );
-    if !tiled_group {
-        return None;
-    }
-    match planned.shard_shape.as_slice() {
-        [cols, inner] if *cols > 0 && *inner > 0 => Some((*cols, *inner)),
-        _ => None,
-    }
+    )
+}
+
+/// Whether a stored format is read as the 32 x 32 B12x tiling: E4M3 codes with one power-of-two
+/// scale a 32-value block, in the tiled layout a B12x-weight GEMM walks.
+///
+/// This is the one predicate the arena's upload, the attention bind and the forward's operand
+/// census share. It reads the format the plan resolved, never a dtype word: a release stored the
+/// same arithmetic row-major is not a B12x operand, and one stored tiled is, whatever it is called.
+#[must_use]
+pub fn reads_b12x(format: Option<sparkflash_model::format::StoredFormat>) -> bool {
+    use sparkflash_model::format::{FormatLayout, FormatValues, ScaleKind};
+    matches!(format, Some(format)
+        if format.values() == FormatValues::Fp8E4M3
+            && format.block() == 32
+            && format.layout() == FormatLayout::Tile32
+            && format.has_scale(ScaleKind::PowerOfTwoGrid))
 }
 
 /// Repacks one stored FP8 weight into the B12x micro-tile order the dense kernel walks.
@@ -1518,6 +1594,18 @@ mod tests {
         );
     }
 
+    /// The format a test shard's dtype word stands for: the released tiled-MXFP8 for E4M3 codes,
+    /// bf16 and f32 for the unscaled words, and none for a scale plane (its weight sizes it).
+    fn format_of(dtype: &str) -> Option<sparkflash_model::format::StoredFormat> {
+        use sparkflash_model::format::StoredFormat;
+        match dtype {
+            "F8_E4M3" => Some(StoredFormat::MXFP8_TILED_32),
+            "BF16" => Some(StoredFormat::BF16),
+            "F32" => Some(StoredFormat::F32),
+            _ => None,
+        }
+    }
+
     #[test]
     fn the_b12x_layout_policy_tiles_only_dense_fp8_weights() {
         let planned =
@@ -1527,11 +1615,15 @@ mod tests {
                 placement: Placement::Resident,
                 rule: Some(crate::shard::ShardRule::Column),
                 dtype: dtype.to_string(),
+                format: format_of(dtype),
                 stored_shape: shape.to_vec(),
                 stored_bytes: 0,
                 shard_bytes: 0,
                 shard_shape: shape.to_vec(),
                 ranges: 0,
+                sections: Vec::new(),
+                fill: None,
+                run: None,
             };
         assert_eq!(
             b12x_layout(&planned(
@@ -1540,7 +1632,7 @@ mod tests {
                 ResidentGroup::AttentionColumn,
                 &[64, 32]
             )),
-            Some((64, 32))
+            Some((64, 32, 32))
         );
         assert_eq!(
             b12x_layout(&planned(
@@ -1549,7 +1641,7 @@ mod tests {
                 ResidentGroup::SharedColumn,
                 &[32, 64]
             )),
-            Some((32, 64))
+            Some((32, 64, 32))
         );
         assert_eq!(
             b12x_layout(&planned(
@@ -1571,5 +1663,20 @@ mod tests {
             None,
             "the routed experts are FP4, not B12x"
         );
+        // The release's kernels read these tiled-MXFP8 tensors in their stored rows.
+        for (name, group) in [
+            (
+                "layers.2.attn.indexer.wq_b.weight",
+                ResidentGroup::AttentionAux,
+            ),
+            ("layers.1.engram.wkv.weight", ResidentGroup::EngramOther),
+            ("mtp.0.main_proj.weight", ResidentGroup::MtpHeads),
+        ] {
+            assert_eq!(
+                b12x_layout(&planned(name, "F8_E4M3", group, &[64, 32])),
+                None,
+                "{name} carries the tiled-MXFP8 format but its kernel reads stored rows"
+            );
+        }
     }
 }

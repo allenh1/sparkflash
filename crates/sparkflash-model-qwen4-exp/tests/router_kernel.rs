@@ -22,22 +22,13 @@
 //! The tests skip - loudly - without an embedded cubin or a CUDA driver, like the parity suite.
 
 use sparkflash_kernels::cuda_driver::Cuda;
+use sparkflash_kernels::test_io;
 use sparkflash_model_qwen4_exp::device::{cubin_available, embedded_moe_cubin};
 
 const MAX_TOPK: usize = 64;
 
 fn open() -> Option<Cuda> {
-    if !cubin_available() {
-        eprintln!("skipped: this build embeds no Qwen4-Exp cubin");
-        return None;
-    }
-    match Cuda::load() {
-        Ok(cuda) => Some(cuda),
-        Err(error) => {
-            eprintln!("skipped: no CUDA driver ({error})");
-            None
-        }
-    }
+    test_io::cuda_or_skip((!cubin_available()).then_some("Qwen4-Exp cubin"))
 }
 
 /// A softmax the way the kernel computes it, for the expected selection.
@@ -75,8 +66,8 @@ fn route(cuda: &Cuda, logits: &[f32], topk: usize) -> (Vec<i32>, Vec<f32>, Vec<f
     cuda.copy_htod(&indices, &vec![index_bytes; topk * 4])
         .expect("poison indices");
     let (_, kernel) = cuda
-        .load_named(embedded_moe_cubin(), "q4e_router")
-        .expect("the cubin carries q4e_router");
+        .load_named(embedded_moe_cubin(), "token_router")
+        .expect("the cubin carries token_router");
     cuda.launch(
         kernel,
         (1, 1, 1),
@@ -214,7 +205,7 @@ fn the_selection_survives_the_accumulator_reset_that_follows_it() {
     let indices = cuda.alloc(topk * 4, &mut total).expect("indices");
     let accumulator = cuda.alloc(10240, &mut total).expect("accumulator");
     let (_, kernel) = cuda
-        .load_named(embedded_moe_cubin(), "q4e_router")
+        .load_named(embedded_moe_cubin(), "token_router")
         .expect("router");
     cuda.launch(
         kernel,

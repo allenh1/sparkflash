@@ -47,7 +47,8 @@
 //   outputs.
 // opt_vision_unfold: the aligner's 3 x 3 unfold of the ViT rows, [rows][9216] with feature
 //   c * 9 + ky * 3 + kx, zero past the patch grid's right and bottom edges. One thread per element.
-// opt_vision_span_rows: copies 5120-value bf16 rows into the gather slot: pair i of the table is
+// opt_vision_span_rows: copies one bf16 row, as wide as the instance's aligner, into the gather
+// slot (the released tower's 5,120, the 4,096 proof instance's own): pair i of the table is
 //   (destination row, source address). Grid count, 256 threads.
 // opt_vision_route: the image tokens' expert choice. The reference's gate picks an image-span
 //   token's experts with bias_vl instead of bias (model.py Gate); the router kernels have already
@@ -58,7 +59,24 @@
 //   holds the scores (the rows router's). One warp per listed row, grid ceil(count / 8), 256
 //   threads.
 
-#pragma once  // kernels/inkling_vision_sm121.cu includes this file for Inkling's tower
+// opt_vision_patchify_padded: a single-frame canvas (u8 RGB) to patches in 2 x 2 merge-block
+//   order, bf16 [patches][KP]: patch p is cell p / 4 of a cells_w-wide raster, then row and column
+//   in the cell; feature f < 3 * patch^2 at (py, px, c) = (f / (3 patch), f / 3 % patch, f % 3)
+//   is (x - 127.5) / 127.5 in f32 rounded once, a sample past the right or bottom edge the -1 pad;
+//   features past it zero (K padded to a multiple of 32). One thread an element. (Inkling-2's
+//   processor: it pads rather than resizes.)
+// opt_vision_layernorm_bias: LayerNorm with a weight and a bias over rows of the instance width,
+//   the statistics in f32 in two passes (mean, then the squared deviations); out may be x. One warp
+//   a row, grid ceil(m / 8), 256 threads.
+// opt_vision_rope_axial: the axial rope on the q and k thirds of rows 1..m, in place; row 0 (a class
+//   token at (0, 0)) is left alone. Interleaved pair (2i, 2i + 1) of a head turns by the patch's
+//   column (counted from one) for i < head_dim / 4 and by its row after, through the host's f32
+//   tables cos / sin [position][head_dim / 4]: (x0 c - x1 s, x1 c + x0 s) in f32, rounded once.
+//   One thread a pair, 256 threads.
+// opt_vision_layer_scale_add: the layer scale's residual over rows of the instance width,
+//   x = bf16(x + bf16(gamma * h)). One thread two values, 256 threads.
+
+#pragma once  // kernels/relative_stack_sm121.cu includes this file with its tower's instances
 
 #include "opt_pdl_sm121.cuh"
 #include "opt_common_sm121.cuh"
@@ -74,18 +92,37 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
-#define OV_DIM 1024u
-#define OV_QKV (3u * OV_DIM)
-// The patch side is a template parameter of the patchify kernel (D85): 14 for DeepSeek's and
-// GLM's towers, 16 for Qwen's. Its feature count and the GEMM K stride follow from it.
-#define OV_PATCH 14u
-#define OV_PATCH_K (3u * OV_PATCH * OV_PATCH)
-#define OV_PATCH_KP ((OV_PATCH_K + 31u) / 32u * 32u)
-#define OV_PATCH_K_16 (3u * 16u * 16u)
-#define OV_PATCH_KP_16 ((OV_PATCH_K_16 + 31u) / 32u * 32u)
-#define OV_INTER 2816u
-#define OV_UNFOLD (9u * OV_DIM)
-#define OV_ROW 5120u
+// The model shapes are instance arguments (kernels/instances.toml): this source has no default
+// width, head count, patch side, MLP/aligner width or expert count, and a build that does not
+// name an instance does not compile. Each entry below is gated on its own instance's macros, so
+// the released cubin keeps exactly the symbols the forward loads and a second shape can be built
+// into a cubin of its own. The patch side is a template parameter of the patchify body (D85): 14
+// for DeepSeek's and GLM's towers, 16 for Qwen's; its feature count and the GEMM K stride follow
+// from it.
+#if !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_16_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_GEMM_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_ROPE_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_SPAN_ROWS_4096_SM121_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_UNFOLD_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_SPAN_ROWS_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_ROUTE_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_OUT_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_PADDED_PATCH) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_BIAS_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HEADS) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_LAYER_SCALE_ADD_HIDDEN)
+#error "opt_vision_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
+#endif
 
 #define OV_GEMM_RESIDUAL 1u
 #define OV_GEMM_GELU 2u
@@ -135,6 +172,7 @@ template <uint32_t PATCH>
 __device__ __forceinline__ void opt_vision_patchify_body(
     const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_w,
     const uint32_t width, const uint32_t patches) {
+    static_assert(PATCH > 0u, "the instance names a positive patch side");
     constexpr uint32_t kFeatures = 3u * PATCH * PATCH;
     constexpr uint32_t kStride = (kFeatures + 31u) / 32u * 32u;
     const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
@@ -154,21 +192,30 @@ __device__ __forceinline__ void opt_vision_patchify_body(
 }
 
 // The 14-pixel patch DeepSeek's and GLM's towers declare.
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify(
     const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_w,
     const uint32_t width, const uint32_t patches) {
     OPT_PDL_ENTRY();
-    opt_vision_patchify_body<14u>(canvas, out, n_vit_w, width, patches);
+    opt_vision_patchify_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_PATCH>(
+        canvas, out, n_vit_w, width, patches);
 }
+#endif
 
 // The 16-pixel patch Qwen's tower declares (D85): the same body, its own instantiation.
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_16_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_16(
     const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_w,
     const uint32_t width, const uint32_t patches) {
     OPT_PDL_ENTRY();
-    opt_vision_patchify_body<16u>(canvas, out, n_vit_w, width, patches);
+    opt_vision_patchify_body<SPARK_INSTANCE_OPT_VISION_PATCHIFY_16_PATCH>(
+        canvas, out, n_vit_w, width, patches);
 }
+#endif
 
+// The projection takes rows, columns and the reduction extent at run time; only the tile shape is
+// compiled. The instance gates the symbol, not a width.
+#if defined(SPARK_INSTANCE_OPT_VISION_GEMM_HIDDEN)
 extern "C" __global__ void __launch_bounds__(256) opt_vision_gemm(
     const __nv_bfloat16 *__restrict__ a, const __nv_bfloat16 *__restrict__ w,
     const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *out, const uint32_t m, const uint32_t n,
@@ -282,19 +329,39 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_gemm(
         }
     }
 }
+#endif
 
-extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
+// Either norm entry may be the only one an instance names: the released one for DeepSeek's tower,
+// the epsilon-taking one for a description that states another (GLM's 1e-5). They share this body,
+// so a build that names both must name the same width.
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
+static_assert(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN == SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN,
+              "the two norm entries share one body, so they share one width");
+#endif
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN
+#elif defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN
+#endif
+#if defined(OV_DIM)
+static_assert(OV_DIM % 256u == 0u, "a lane's share of the row is whole uint4 words");
+// The body, with the epsilon as an argument: DeepSeek's tower keeps the single-round body
+// (RoundBeforeWeight = false, matching DeepSeek's reference); GLM's Glm5NextRMSNorm casts
+// hidden_states * rsqrt(...) back to bf16 before multiplying by self.weight, so
+// opt_vision_rmsnorm_eps instantiates RoundBeforeWeight = true to match that boundary.
+template <bool RoundBeforeWeight>
+__device__ __forceinline__ void ov_rmsnorm_body(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
-    __nv_bfloat16 *__restrict__ out, const uint32_t m) {
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
     OPT_PDL_ENTRY();
     const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
     const uint32_t lane = threadIdx.x & 31u;
     if (row >= m) return;
     const uint4 *src = reinterpret_cast<const uint4 *>(x + (uint64_t)row * OV_DIM);
-    float v[32];
+    float v[OV_DIM / 32u];
     float squares = 0.0f;
 #pragma unroll
-    for (uint32_t i = 0; i < 4u; ++i) {
+    for (uint32_t i = 0; i < OV_DIM / 256u; ++i) {
         const uint4 u = src[lane + 32u * i];
         const uint32_t words[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
@@ -308,47 +375,354 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) squares += __shfl_xor_sync(0xffffffffu, squares, offset);
-    const float r = rsqrtf(squares / (float)OV_DIM + 1e-6f);
+    const float r = rsqrtf(squares / (float)OV_DIM + eps);
     const uint4 *wsrc = reinterpret_cast<const uint4 *>(weight);
     uint4 *dst = reinterpret_cast<uint4 *>(out + (uint64_t)row * OV_DIM);
 #pragma unroll
-    for (uint32_t i = 0; i < 4u; ++i) {
+    for (uint32_t i = 0; i < OV_DIM / 256u; ++i) {
         const uint4 wu = wsrc[lane + 32u * i];
         const uint32_t words[4] = {wu.x, wu.y, wu.z, wu.w};
         uint32_t packed[4];
 #pragma unroll
         for (uint32_t j = 0; j < 4u; ++j) {
             const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&words[j]));
-            packed[j] = ov_pack(__fmul_rn(wf.x, __fmul_rn(v[8u * i + 2u * j], r)),
-                                __fmul_rn(wf.y, __fmul_rn(v[8u * i + 2u * j + 1u], r)));
+            float n0 = __fmul_rn(v[8u * i + 2u * j], r);
+            float n1 = __fmul_rn(v[8u * i + 2u * j + 1u], r);
+            if constexpr (RoundBeforeWeight) {
+                const float2 nf = __bfloat1622float2(__floats2bfloat162_rn(n0, n1));
+                n0 = nf.x;
+                n1 = nf.y;
+            }
+            packed[j] = ov_pack(__fmul_rn(wf.x, n0), __fmul_rn(wf.y, n1));
         }
         dst[lane + 32u * i] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
     }
 }
 
+// The released entry: DeepSeek's tower words, whose epsilon the body keeps.
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out, const uint32_t m) {
+    ov_rmsnorm_body<false>(x, weight, out, m, 1e-6f);
+}
+#endif
+
+// The same body with the epsilon the caller states and the producer's pre-weight bf16 boundary
+// (Glm5NextRMSNorm rounds hidden_states * rsqrt(...) to bf16 before multiplying by self.weight).
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
+    ov_rmsnorm_body<true>(x, weight, out, m, eps);
+}
+#endif
+
+#undef OV_DIM
+#endif
+
+// GLM's image patch embedding: the canvas to the two-frame patches its reference's torch
+// processor makes (Glm5NextImageProcessor.patchify over an image expanded across the temporal
+// axis). Three differences from the released patchify above, each of which is why this is its own
+// entry rather than a flag:
+//   * a token carries channel, frame, patch row, patch column — 3 * 2 * 14 * 14 = 1,176 values,
+//     where the released body carries channel, patch row, patch column (588);
+//   * a sample is normalised with the processor's CLIP mean and std (`(v / 255 - mean[c]) /
+//     std[c]`), not the released body's `(v / 255 - 0.5) / 0.5`;
+//   * tokens are in the reference's block-major order: the merge block's column varies outside its
+//     row, so a block's four tokens are not consecutive patches.
+// A sample past the right or bottom edge is zero, which is the processor's `fill=0` pad after its
+// normalisation. Both temporal slots of an image token carry the same frame.
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_HIDDEN)
+#define OV_PATCH SPARK_INSTANCE_OPT_VISION_PATCHIFY_TEMPORAL_PATCH
+#define OV_CH 3u
+#define OV_TF 2u
+#define OV_P2 (OV_PATCH * OV_PATCH)
+#define OV_FRAME (OV_CH * OV_P2)
+#define OV_KP (OV_TF * OV_FRAME)
+// The gemm that consumes a token's features walks K in whole 32-value steps and refuses a width
+// that is not one, so the patch row is written at its features rounded up to that step (1,176 to
+// 1,184 at patch 14) and the padding is zero. The released tower's patchify does the same, which is
+// why its stride is not its feature count.
+#define OV_KPAD ((OV_KP + 31u) & ~31u)
+__device__ __forceinline__ float ov_clip_normalise(uint32_t v, uint32_t c) {
+    // OPENAI_CLIP_MEAN / OPENAI_CLIP_STD, per channel, as the processor carries them.
+    const float mean[OV_CH] = {0.48145466f, 0.4578275f, 0.40821073f};
+    const float std[OV_CH] = {0.26862954f, 0.2613026f, 0.2757771f};
+    return __fdiv_rn(__fsub_rn(__fmul_rn((float)v, 0.00392156862745098f), mean[c]), std[c]);
+}
+extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_temporal(
+    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
+    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    OPT_PDL_ENTRY();
+    // Threads cover the padded row, so a token's stride is OV_KPAD and the tail a launched feature
+    // count leaves is zero rather than another token's data.
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t token = t / OV_KPAD;
+    const uint32_t f = (uint32_t)(t % OV_KPAD);
+    if (token >= patches) return;
+    float value = 0.0f;
+    if (f < OV_KP) {
+        const uint32_t px = f % OV_PATCH;
+        const uint32_t py = (f / OV_PATCH) % OV_PATCH;
+        // A token's features are the weight's own trailing axes `[c, temporal, py, px]` (sizes
+        // [3, 2, 14, 14]), so `c` is the outermost axis at stride `OV_TF * OV_P2 = 392`: `f / 392`
+        // (whereas `(f / 196) % 3` swaps the temporal and channel axes, and `f / 588` divides at
+        // half the feature vector). One image frame fills both temporal slots, so `t` is unused.
+        const uint32_t channel = f / (OV_TF * OV_P2);
+        const uint32_t block = (uint32_t)(token / 4u);
+        const uint32_t inner = (uint32_t)(token % 4u);
+        const uint32_t patch_h = (block / cells_w) * 2u + (inner >> 1);
+        const uint32_t patch_w = (block % cells_w) * 2u + (inner & 1u);
+        const uint32_t row = patch_h * OV_PATCH + py;
+        const uint32_t col = patch_w * OV_PATCH + px;
+        if (row < height && col < width) {
+            value = ov_clip_normalise(
+                canvas[((uint64_t)row * width + col) * OV_CH + channel], channel);
+        }
+    }
+    out[token * OV_KPAD + f] = __float2bfloat16_rn(value);
+}
+#undef OV_PATCH
+#undef OV_CH
+#undef OV_TF
+#undef OV_P2
+#undef OV_FRAME
+#undef OV_KP
+#endif
+
+// GLM's 2 x 2 spatial merge: the ViT rows to the aligner's input, [groups][4 * hidden] with a
+// group's feature at (c, ky, kx) = c * 4 + ky * 2 + kx holding token 4 * group + ky * 2 + kx. The
+// released unfold above is the same idea at 3 x 3 for another family's merge; this one is 2 x 2 and
+// has no edge padding, because the merge grid divides the token grid exactly.
+// The macro is the instance list's, derived from the entry's own name: `opt_vision_merge_2x2`
+// and its `hidden` key make SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN. A guard written without
+// the `_2X2` compiles the body to nothing, and the cubin then exports no such symbol — which is
+// exactly what the first window that looked found, after the instance validator had accepted the
+// row (it checks that the entry's name appears in the source, and it does).
+#if defined(SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_MERGE_2X2_HIDDEN
+extern "C" __global__ void __launch_bounds__(256) opt_vision_merge_2x2(
+    const __nv_bfloat16 *__restrict__ x, __nv_bfloat16 *__restrict__ out, const uint32_t groups) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t group = t / (4u * OV_DIM);
+    const uint32_t f = (uint32_t)(t % (4u * OV_DIM));
+    if (group >= groups) return;
+    const uint32_t c = f >> 2;
+    const uint32_t inner = f & 3u;
+    out[group * (4u * OV_DIM) + f] = x[(4u * group + inner) * OV_DIM + c];
+}
+#undef OV_DIM
+#endif
+
+// The per-head norm a vision tower applies to q and k before its rotary embedding (GLM's
+// reference: Glm5NextRMSNorm(head_dim, eps=rms_norm_eps) on each head's slice). One warp a row of
+// head_dim, the row being one head of one patch; the statistics are a warp sum in f32, and the
+// normalized value is rounded to bf16 before multiplying by the weight, matching Glm5NextRMSNorm.
+#if defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HEADS)
+#define OV_HEADS SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HEADS
+#define OV_QK_DIM (SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN / OV_HEADS)
+static_assert(OV_QK_DIM == 64u, "a lane holds two values of a 64-wide head");
+// `row_stride` and `heads` are the layout the heads live in: the tower's q and k are 1,024-wide
+// stretches of a 3,072-wide fused qkv row, so a head is not at row * 64 but at
+// (token * 3,072) + (head * 64). Both arguments carry that: a contiguous tensor passes its own
+// width and one head a row, and the caller offsets `x`/`out` to the q or the k third.
+extern "C" __global__ void __launch_bounds__(256) opt_vision_head_rmsnorm(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps,
+    const uint32_t row_stride, const uint32_t heads) {
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= m || heads == 0u) return;
+    const uint32_t token = row / heads;
+    const uint32_t head = row - token * heads;
+    const uint64_t at =
+        (uint64_t)token * row_stride + (uint64_t)head * OV_QK_DIM + 2u * lane;
+    const float2 f = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(x + at));
+    float squares = __fadd_rn(__fmul_rn(f.x, f.x), __fmul_rn(f.y, f.y));
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        squares = __fadd_rn(squares, __shfl_xor_sync(0xffffffffu, squares, offset));
+    }
+    const float r = rsqrtf(__fdiv_rn(squares, (float)OV_QK_DIM) + eps);
+    const float2 wf = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(weight + 2u * lane));
+    const float2 nf = __bfloat1622float2(
+        __floats2bfloat162_rn(__fmul_rn(f.x, r), __fmul_rn(f.y, r)));
+    *reinterpret_cast<uint32_t *>(out + at) =
+        ov_pack(__fmul_rn(wf.x, nf.x), __fmul_rn(wf.y, nf.y));
+}
+#undef OV_QK_DIM
+#undef OV_HEADS
+#endif
+
+// The same SwiGLU with the reference's clamps (GLM's vision MLP: gate clamped above at the
+// description's swiglu limit, up clamped to its two sides, then silu(gate) * up). The released
+// entry keeps no clamps, so a model that states a limit names this one.
+#if defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN)
+#define OV_INTER SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_INTERMEDIATE
+static_assert(OV_INTER % 2u == 0u, "the gate and up halves are whole pairs");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu_clamped(
+    const __nv_bfloat16 *__restrict__ g, __nv_bfloat16 *__restrict__ out, const uint32_t m,
+    const float limit) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t row = t / (OV_INTER / 2u);
+    if (row >= m) return;
+    const uint32_t j = (uint32_t)(t % (OV_INTER / 2u)) * 2u;
+    const __nv_bfloat16 *src = g + row * (2u * OV_INTER) + j;
+    const float2 gate = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src));
+    const float2 up = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + OV_INTER));
+    const float gx = fminf(gate.x, limit);
+    const float gy = fminf(gate.y, limit);
+    const float2 act = __bfloat1622float2(__floats2bfloat162_rn(ov_silu(gx), ov_silu(gy)));
+    const float ux = fminf(fmaxf(up.x, -limit), limit);
+    const float uy = fminf(fmaxf(up.y, -limit), limit);
+    *reinterpret_cast<__nv_bfloat162 *>(out + row * OV_INTER + j) =
+        __floats2bfloat162_rn(__fmul_rn(act.x, ux), __fmul_rn(act.y, uy));
+}
+#undef OV_INTER
+#endif
+
+// The merger's gated SwiGLU, the same body at the merger's own intermediate width. A second entry
+// rather than a second instance: the width is a compile-time define that drives the thread map, and
+// one cubin may hold one instance of an entry, so the wider gated half gets its own name.
+#if defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE)
+#define OV_INTER SPARK_INSTANCE_OPT_VISION_SWIGLU_MERGER_INTERMEDIATE
+static_assert(OV_INTER % 2u == 0u, "the gate and up halves are whole pairs");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu_merger(
+    const __nv_bfloat16 *__restrict__ g, __nv_bfloat16 *__restrict__ out, const uint32_t m,
+    const float limit) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t row = t / (OV_INTER / 2u);
+    if (row >= m) return;
+    const uint32_t j = (uint32_t)(t % (OV_INTER / 2u)) * 2u;
+    const __nv_bfloat16 *src = g + row * (2u * OV_INTER) + j;
+    const float2 gate = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src));
+    const float2 up = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + OV_INTER));
+    const float gx = fminf(gate.x, limit);
+    const float gy = fminf(gate.y, limit);
+    const float2 act = __bfloat1622float2(__floats2bfloat162_rn(ov_silu(gx), ov_silu(gy)));
+    const float ux = fminf(fmaxf(up.x, -limit), limit);
+    const float uy = fminf(fmaxf(up.y, -limit), limit);
+    *reinterpret_cast<__nv_bfloat162 *>(out + row * OV_INTER + j) =
+        __floats2bfloat162_rn(__fmul_rn(act.x, ux), __fmul_rn(act.y, uy));
+}
+#undef OV_INTER
+#endif
+
+// The merger's norm and activation: LayerNorm over a merged row (a weight *and* a bias, so it is
+// not the tower's RMSNorm), then the reference's erf GELU, one warp a row. GLM's vision merger is
+// a projection, this, then a gated SwiGLU; the projection and the gate/up/down matrices are
+// opt_vision_gemm launches, so this body is the only arithmetic the image was missing for it.
+#if defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_OUT_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_LAYERNORM_GELU_OUT_HIDDEN
+static_assert(OV_DIM % 64u == 0u, "a row is a whole number of 64-value passes");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_gelu(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *__restrict__ out, const uint32_t m,
+    const float eps) {
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= m) return;
+    const __nv_bfloat16 *src = x + (uint64_t)row * OV_DIM;
+    // The mean and the variance in f32, a warp sum over the row: two values a lane a pass.
+    float sum = 0.0f;
+    float squares = 0.0f;
+    for (uint32_t at = lane * 2u; at < OV_DIM; at += 64u) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + at));
+        sum = __fadd_rn(sum, __fadd_rn(f.x, f.y));
+        squares = __fadd_rn(squares, __fadd_rn(__fmul_rn(f.x, f.x), __fmul_rn(f.y, f.y)));
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, offset));
+        squares = __fadd_rn(squares, __shfl_xor_sync(0xffffffffu, squares, offset));
+    }
+    const float n = (float)OV_DIM;
+    const float mean = __fdiv_rn(sum, n);
+    const float var = fmaxf(0.0f, __fsub_rn(__fdiv_rn(squares, n), __fmul_rn(mean, mean)));
+    const float r = rsqrtf(__fadd_rn(var, eps));
+    for (uint32_t at = lane * 2u; at < OV_DIM; at += 64u) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + at));
+        const float2 w =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(weight + at));
+        const float2 b =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(bias + at));
+        const float y0 = __fadd_rn(__fmul_rn(w.x, __fmul_rn(__fsub_rn(f.x, mean), r)), b.x);
+        const float y1 = __fadd_rn(__fmul_rn(w.y, __fmul_rn(__fsub_rn(f.y, mean), r)), b.y);
+        const float2 yn = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
+        *reinterpret_cast<__nv_bfloat162 *>(out + (uint64_t)row * OV_DIM + at) =
+            __floats2bfloat162_rn(ov_gelu(yn.x), ov_gelu(yn.y));
+    }
+}
+#undef OV_DIM
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_ROPE_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ROPE_HEADS)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_ROPE_HIDDEN
+#define OV_HEADS SPARK_INSTANCE_OPT_VISION_ROPE_HEADS
+#define OV_QKV (3u * OV_DIM)
+#define OV_HEAD_DIM (OV_DIM / OV_HEADS)
+#define OV_PAIRS (OV_HEAD_DIM / 2u)
+#define OV_HALF (OV_HEAD_DIM / 4u)
+static_assert(OV_HEADS > 0u, "the instance names a head count");
+static_assert(OV_DIM % OV_HEADS == 0u, "the width divides into whole heads");
+static_assert(OV_HEAD_DIM == 64u, "the rope layout is 32 pairs of a 64-wide head");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_rope(
-    __nv_bfloat16 *__restrict__ qkv, const uint32_t m, const uint32_t n_w) {
+    __nv_bfloat16 *__restrict__ qkv, const uint32_t m, const uint32_t n_w,
+    const uint32_t merge) {
     OPT_PDL_ENTRY();
     // Thread t is pair i of head slot s of row r: t = (r * 32 + s) * 32 + i; slots 0..15 are the q
     // heads and 16..31 the k heads, so slot s starts at column 64 s.
     const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
-    const uint64_t row = t >> 10;
+    const uint64_t row = t / OV_DIM;
     if (row >= m) return;
-    const uint32_t slot = (uint32_t)(t >> 5) & 31u;
-    const uint32_t i = (uint32_t)t & 31u;
-    const uint32_t j = i & 15u;
-    const float freq = __fdiv_rn(1.0f, powf(10000.0f, __fdiv_rn((float)(2u * j), 32.0f)));
-    const float pos = (float)(i < 16u ? row / n_w : row % n_w);
+    const uint32_t slot = (uint32_t)(t / OV_PAIRS) % (2u * OV_HEADS);
+    const uint32_t i = (uint32_t)t % OV_PAIRS;
+    const uint32_t j = i % OV_HALF;
+    const float freq = __fdiv_rn(1.0f, powf(10000.0f, __fdiv_rn((float)(2u * j), (float)OV_PAIRS)));
+    // The token order is a merge cell's `merge * merge` patches, cell-major: a token's patch row
+    // is (cell row) * merge + (inner / merge) and its column (cell column) * merge + (inner %
+    // merge). A tower whose tokens are a plain grid passes merge = 1, which reduces to row / n_w
+    // and row % n_w.
+    const uint32_t per_cell = merge * merge;
+    const uint32_t cell = per_cell == 0u ? row : row / per_cell;
+    const uint32_t inner = per_cell == 0u ? 0u : row - cell * per_cell;
+    const float pos = (float)(i < OV_HALF ? (cell / n_w) * merge + inner / merge
+                                       : (cell % n_w) * merge + (inner % merge));
     const float angle = __fmul_rn(pos, freq);
     const float c = cosf(angle);
     const float s = sinf(angle);
-    __nv_bfloat16 *head = qkv + row * OV_QKV + slot * 64u;
+    __nv_bfloat16 *head = qkv + row * OV_QKV + slot * OV_HEAD_DIM;
     const float x1 = __bfloat162float(head[i]);
-    const float x2 = __bfloat162float(head[i + 32u]);
+    const float x2 = __bfloat162float(head[i + OV_PAIRS]);
     head[i] = __float2bfloat16_rn(__fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s)));
-    head[i + 32u] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s)));
+    head[i + OV_PAIRS] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s)));
 }
 
+#undef OV_HALF
+#undef OV_PAIRS
+#undef OV_HEAD_DIM
+#undef OV_QKV
+#undef OV_HEADS
+#undef OV_DIM
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ATTN_HEADS)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_ATTN_HIDDEN
+#define OV_HEADS SPARK_INSTANCE_OPT_VISION_ATTN_HEADS
+#define OV_QKV (3u * OV_DIM)
+#define OV_HEAD_DIM (OV_DIM / OV_HEADS)
+static_assert(OV_HEADS > 0u, "the instance names a head count");
+static_assert(OV_DIM % OV_HEADS == 0u, "the width divides into whole heads");
+static_assert(OV_HEAD_DIM == 64u, "the attention tiles load a 64-wide head");
 extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
     const __nv_bfloat16 *__restrict__ qkv, __nv_bfloat16 *__restrict__ out, const uint32_t n) {
     OPT_PDL_ENTRY();
@@ -372,7 +746,7 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
         const uint32_t chunk = idx & 7u;
         const bool live = q0 + row < n;
         ov_cp16(ov_smem(&s_q[row * OV_ALD + chunk * 8u]),
-                qkv + (live ? (uint64_t)(q0 + row) * OV_QKV + head * 64u + chunk * 8u : 0u), live);
+                qkv + (live ? (uint64_t)(q0 + row) * OV_QKV + head * OV_HEAD_DIM + chunk * 8u : 0u), live);
     }
     auto load_kv = [&](uint32_t stage, uint32_t tile) {
 #pragma unroll
@@ -382,7 +756,7 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
             const uint32_t chunk = idx & 7u;
             const uint32_t key = tile * OV_AK + row;
             const bool live = key < n;
-            const uint64_t at = live ? (uint64_t)key * OV_QKV + head * 64u + chunk * 8u : 0u;
+            const uint64_t at = live ? (uint64_t)key * OV_QKV + head * OV_HEAD_DIM + chunk * 8u : 0u;
             ov_cp16(ov_smem(&s_k[stage][row * OV_ALD + chunk * 8u]), qkv + (live ? at + OV_DIM : 0u), live);
             ov_cp16(ov_smem(&s_v[stage][row * OV_ALD + chunk * 8u]), qkv + (live ? at + 2u * OV_DIM : 0u), live);
         }
@@ -494,7 +868,7 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
         const float inv = 1.0f / sum;
         const uint32_t row = q0 + warp * 16u + g + 8u * r;
         if (row >= n) continue;
-        __nv_bfloat16 *dst = out + (uint64_t)row * OV_DIM + head * 64u + 2u * q;
+        __nv_bfloat16 *dst = out + (uint64_t)row * OV_DIM + head * OV_HEAD_DIM + 2u * q;
 #pragma unroll
         for (uint32_t nt = 0; nt < 8u; ++nt)
             *reinterpret_cast<__nv_bfloat162 *>(dst + nt * 8u) =
@@ -502,6 +876,15 @@ extern "C" __global__ void __launch_bounds__(128) opt_vision_attn(
     }
 }
 
+#undef OV_HEAD_DIM
+#undef OV_QKV
+#undef OV_HEADS
+#undef OV_DIM
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_HIDDEN)
+#define OV_INTER SPARK_INSTANCE_OPT_VISION_SWIGLU_INTERMEDIATE
+static_assert(OV_INTER % 2u == 0u, "the gate and up halves are whole pairs");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu(
     const __nv_bfloat16 *__restrict__ g, __nv_bfloat16 *__restrict__ out, const uint32_t m) {
     OPT_PDL_ENTRY();
@@ -517,6 +900,13 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu(
         __floats2bfloat162_rn(__fmul_rn(act.x, up.x), __fmul_rn(act.y, up.y));
 }
 
+#undef OV_INTER
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_UNFOLD_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_UNFOLD_HIDDEN
+#define OV_UNFOLD (9u * OV_DIM)
+static_assert(OV_DIM > 0u, "the instance names a width");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_unfold(
     const __nv_bfloat16 *__restrict__ x, __nv_bfloat16 *__restrict__ out, const uint32_t n_vit_h,
     const uint32_t n_vit_w, const uint32_t n_llm_w, const uint32_t rows) {
@@ -532,6 +922,13 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_unfold(
     out[t] = y < n_vit_h && xx < n_vit_w ? x[(y * n_vit_w + xx) * OV_DIM + c] : __float2bfloat16_rn(0.0f);
 }
 
+#undef OV_UNFOLD
+#undef OV_DIM
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_SPAN_ROWS_HIDDEN)
+#define OV_ROW SPARK_INSTANCE_OPT_VISION_SPAN_ROWS_OUT_HIDDEN
+static_assert(OV_ROW % 8u == 0u, "a copied row is whole 16-byte words");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_span_rows(
     const uint64_t *__restrict__ table, __nv_bfloat16 *__restrict__ dst) {
     OPT_PDL_ENTRY();
@@ -541,8 +938,31 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_span_rows(
     for (uint32_t i = threadIdx.x; i < OV_ROW / 8u; i += 256u) to[i] = src[i];
 }
 
-#define OV_EXPERTS 384u
-#define OV_TOPK 6u
+#undef OV_ROW
+#endif
+
+// The second-shape proof instance: the same row copy at a 4,096-wide aligner, built into its own
+// cubin so the released image's bytes and symbols do not move.
+#if defined(SPARK_INSTANCE_OPT_VISION_SPAN_ROWS_4096_SM121_HIDDEN)
+#define OV_ROW SPARK_INSTANCE_OPT_VISION_SPAN_ROWS_4096_SM121_OUT_HIDDEN
+static_assert(OV_ROW % 8u == 0u, "a copied row is whole 16-byte words");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_span_rows_4096_sm121(
+    const uint64_t *__restrict__ table, __nv_bfloat16 *__restrict__ dst) {
+    OPT_PDL_ENTRY();
+    const uint64_t row = table[2u * blockIdx.x];
+    const uint4 *src = reinterpret_cast<const uint4 *>(table[2u * blockIdx.x + 1u]);
+    uint4 *to = reinterpret_cast<uint4 *>(dst + row * OV_ROW);
+    for (uint32_t i = threadIdx.x; i < OV_ROW / 8u; i += 256u) to[i] = src[i];
+}
+
+#undef OV_ROW
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_ROUTE_HIDDEN)
+#define OV_EXPERTS SPARK_INSTANCE_OPT_VISION_ROUTE_EXPERTS
+#define OV_TOPK SPARK_INSTANCE_OPT_VISION_ROUTE_TOP_K
+static_assert(OV_EXPERTS % 32u == 0u, "the warp covers whole 32-expert lanes");
+static_assert(OV_TOPK > 0u && OV_TOPK <= OV_EXPERTS, "one warp picks a non-empty top-k of the experts");
 extern "C" __global__ void __launch_bounds__(256) opt_vision_route(
     const float *__restrict__ src, const uint32_t raw, const float *__restrict__ bias,
     const uint32_t *__restrict__ rows, const uint32_t count, uint32_t *__restrict__ ids,
@@ -602,3 +1022,167 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_route(
         }
     }
 }
+#undef OV_TOPK
+#undef OV_EXPERTS
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_PADDED_PATCH) || \
+    defined(SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HEADS)
+// The 2 x 2 merge-block order: where patch `patch` of a grid of cells_w cells across sits. Only an
+// image that builds one of its two readers compiles it, so the released cubin's bytes are unchanged.
+__device__ __forceinline__ void ov_patch_position_2x2(const uint32_t patch, const uint32_t cells_w,
+                                                      uint32_t &row, uint32_t &col) {
+    const uint32_t cell = patch >> 2;
+    const uint32_t inner = patch & 3u;
+    row = (cell / cells_w) * 2u + (inner >> 1);
+    col = (cell % cells_w) * 2u + (inner & 1u);
+}
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_PADDED_PATCH)
+#define OV_PATCH SPARK_INSTANCE_OPT_VISION_PATCHIFY_PADDED_PATCH
+#define OV_K (3u * OV_PATCH * OV_PATCH)
+#define OV_KP ((OV_K + 31u) / 32u * 32u)
+extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_padded(
+    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
+    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t patch = t / OV_KP;
+    const uint32_t f = (uint32_t)(t % OV_KP);
+    if (patch >= patches) return;
+    float v = 0.0f;
+    if (f < OV_K) {
+        uint32_t row, col;
+        ov_patch_position_2x2((uint32_t)patch, cells_w, row, col);
+        const uint64_t y = (uint64_t)row * OV_PATCH + f / (3u * OV_PATCH);
+        const uint64_t x = (uint64_t)col * OV_PATCH + (f / 3u) % OV_PATCH;
+        const float sample = y < height && x < width ? (float)canvas[(y * width + x) * 3u + f % 3u] : -1.0f;
+        v = __fdiv_rn(__fsub_rn(sample, 127.5f), 127.5f);
+    }
+    out[t] = __float2bfloat16_rn(v);
+}
+#undef OV_KP
+#undef OV_K
+#undef OV_PATCH
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_LAYERNORM_BIAS_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_LAYERNORM_BIAS_HIDDEN
+static_assert(OV_DIM % 256u == 0u, "a lane's share of the row is whole uint4 words");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_layernorm_bias(
+    const __nv_bfloat16 *x, const __nv_bfloat16 *__restrict__ weight,
+    const __nv_bfloat16 *__restrict__ bias, __nv_bfloat16 *out, const uint32_t m, const float eps) {
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= m) return;
+    const uint4 *src = reinterpret_cast<const uint4 *>(x + (uint64_t)row * OV_DIM);
+    float v[OV_DIM / 32u];
+    float sum = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < OV_DIM / 256u; ++i) {
+        const uint4 u = src[lane + 32u * i];
+        const uint32_t words[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&words[j]));
+            v[8u * i + 2u * j] = f.x;
+            v[8u * i + 2u * j + 1u] = f.y;
+            sum += f.x + f.y;
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    const float mean = sum / (float)OV_DIM;
+    float squares = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < OV_DIM / 32u; ++i) {
+        const float d = v[i] - mean;
+        squares += d * d;
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) squares += __shfl_xor_sync(0xffffffffu, squares, offset);
+    const float r = rsqrtf(squares / (float)OV_DIM + eps);
+    const uint4 *wsrc = reinterpret_cast<const uint4 *>(weight);
+    const uint4 *bsrc = reinterpret_cast<const uint4 *>(bias);
+    uint4 *dst = reinterpret_cast<uint4 *>(out + (uint64_t)row * OV_DIM);
+#pragma unroll
+    for (uint32_t i = 0; i < OV_DIM / 256u; ++i) {
+        const uint4 wu = wsrc[lane + 32u * i];
+        const uint4 bu = bsrc[lane + 32u * i];
+        const uint32_t wwords[4] = {wu.x, wu.y, wu.z, wu.w};
+        const uint32_t bwords[4] = {bu.x, bu.y, bu.z, bu.w};
+        uint32_t packed[4];
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&wwords[j]));
+            const float2 bf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&bwords[j]));
+            packed[j] = ov_pack((v[8u * i + 2u * j] - mean) * r * wf.x + bf.x,
+                                (v[8u * i + 2u * j + 1u] - mean) * r * wf.y + bf.y);
+        }
+        dst[lane + 32u * i] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    }
+}
+#undef OV_DIM
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HEADS)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HIDDEN
+#define OV_HEADS SPARK_INSTANCE_OPT_VISION_ROPE_AXIAL_HEADS
+#define OV_QKV (3u * OV_DIM)
+#define OV_HEAD_DIM (OV_DIM / OV_HEADS)
+#define OV_PAIRS (OV_HEAD_DIM / 2u)
+#define OV_QUARTER (OV_HEAD_DIM / 4u)
+static_assert(OV_DIM % OV_HEADS == 0u && OV_HEAD_DIM % 4u == 0u, "whole heads of whole pairs");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_rope_axial(
+    __nv_bfloat16 *__restrict__ qkv, const float *__restrict__ cos_table,
+    const float *__restrict__ sin_table, const uint32_t m, const uint32_t cells_w) {
+    OPT_PDL_ENTRY();
+    // Thread t is pair i of head slot s of row r: t = (r * 2 heads + s) * pairs + i; slots below
+    // the head count are the q heads and the rest the k heads, so slot s starts at column
+    // s * head_dim.
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t row = t / (2u * OV_HEADS * OV_PAIRS);
+    if (row >= m || row == 0u) return;
+    const uint32_t slot = (uint32_t)(t / OV_PAIRS) % (2u * OV_HEADS);
+    const uint32_t i = (uint32_t)(t % OV_PAIRS);
+    uint32_t grid_row, grid_col;
+    ov_patch_position_2x2((uint32_t)(row - 1u), cells_w, grid_row, grid_col);
+    const uint32_t position = i < OV_QUARTER ? grid_col + 1u : grid_row + 1u;
+    const uint32_t at = position * OV_QUARTER + (i % OV_QUARTER);
+    const float c = cos_table[at];
+    const float s = sin_table[at];
+    __nv_bfloat16 *pair = qkv + row * OV_QKV + slot * OV_HEAD_DIM + 2u * i;
+    const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(pair));
+    *reinterpret_cast<__nv_bfloat162 *>(pair) =
+        __floats2bfloat162_rn(__fadd_rn(__fmul_rn(x.x, c), __fmul_rn(-x.y, s)),
+                              __fadd_rn(__fmul_rn(x.y, c), __fmul_rn(x.x, s)));
+}
+#undef OV_QUARTER
+#undef OV_PAIRS
+#undef OV_HEAD_DIM
+#undef OV_QKV
+#undef OV_HEADS
+#undef OV_DIM
+#endif
+
+#if defined(SPARK_INSTANCE_OPT_VISION_LAYER_SCALE_ADD_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_LAYER_SCALE_ADD_HIDDEN
+extern "C" __global__ void __launch_bounds__(256) opt_vision_layer_scale_add(
+    __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ gamma,
+    const __nv_bfloat16 *__restrict__ h, const uint32_t m) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t row = t / (OV_DIM / 2u);
+    if (row >= m) return;
+    const uint32_t j = (uint32_t)(t % (OV_DIM / 2u)) * 2u;
+    const float2 g = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(gamma + j));
+    const float2 hv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(h + row * OV_DIM + j));
+    __nv_bfloat162 *dst = reinterpret_cast<__nv_bfloat162 *>(x + row * OV_DIM + j);
+    const float2 xv = __bfloat1622float2(*dst);
+    const float2 scaled = __bfloat1622float2(__floats2bfloat162_rn(__fmul_rn(g.x, hv.x), __fmul_rn(g.y, hv.y)));
+    *dst = __floats2bfloat162_rn(__fadd_rn(xv.x, scaled.x), __fadd_rn(xv.y, scaled.y));
+}
+#undef OV_DIM
+#endif

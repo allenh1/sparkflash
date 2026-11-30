@@ -17,12 +17,13 @@
 //! template axis and the split cap (V_DIM 64 allows at most eight splits) without a checkpoint.
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
+use sparkflash_kernels::test_io;
 use sparkflash_model_qwen4_exp::device::{
     cubin_available, embedded_scan_cubin, gdn_scan_shape_for,
 };
 
-/// The launch bound of each compiled scan entry: q4p_gdn_scan_64_64 is 256 threads,
-/// q4p_gdn_scan / q4p_gdn_scan_128_256 / the KDA forms 512.
+/// The launch bound of each compiled scan entry: bulk_gdn_scan_64_64 is 256 threads,
+/// bulk_gdn_scan / bulk_gdn_scan_128_256 / the KDA forms 512.
 fn scan_thread_bound(value_dim: usize) -> u32 {
     if value_dim == 64 { 256 } else { 512 }
 }
@@ -69,17 +70,9 @@ const HALF: usize = KEY + KEY / 8;
 const ROW: usize = 2 * HALF;
 
 fn open() -> Option<Cuda> {
-    if !cubin_available() || embedded_scan_cubin().is_empty() {
-        eprintln!("skipped: this build embeds no Qwen scan image");
-        return None;
-    }
-    match Cuda::load() {
-        Ok(cuda) => Some(cuda),
-        Err(error) => {
-            eprintln!("skipped: no CUDA driver ({error})");
-            None
-        }
-    }
+    test_io::cuda_or_skip(
+        (!cubin_available() || embedded_scan_cubin().is_empty()).then_some("Qwen scan image"),
+    )
 }
 
 struct Lcg(u64);
@@ -184,11 +177,11 @@ fn the_64_64_gdn_scan_matches_the_host_delta_rule() {
     let state = upload_f32(&cuda, &[0.0; HEADS * KEY * VALUE], &mut total);
     let raw = upload_f32(&cuda, &[0.0; TOKENS * HEADS * VALUE], &mut total);
     let (_, prep) = cuda
-        .load_named(embedded_scan_cubin(), "q4p_gdn_prep")
-        .expect("q4p_gdn_prep");
+        .load_named(embedded_scan_cubin(), "bulk_gdn_prep")
+        .expect("bulk_gdn_prep");
     let (_, scan) = cuda
-        .load_named(embedded_scan_cubin(), "q4p_gdn_scan_64_64")
-        .expect("q4p_gdn_scan_64_64");
+        .load_named(embedded_scan_cubin(), "bulk_gdn_scan_64_64")
+        .expect("bulk_gdn_scan_64_64");
     cuda.launch(
         prep,
         (KEY_HEADS as u32, TOKENS as u32, 1),

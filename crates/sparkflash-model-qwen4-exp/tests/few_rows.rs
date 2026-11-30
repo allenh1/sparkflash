@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The few-row forms of the tensor-core prefill's kernels on a device: q4p_dense_rows for its
-//! dense projection, q4p_gemm_rows for the token GEMM it falls back to, and q4p_moe_rows for its
+//! The few-row forms of the tensor-core prefill's kernels on a device: bulk_dense_rows for its
+//! dense projection, bulk_gemm_rows for the token GEMM it falls back to, and bulk_moe_rows for its
 //! routed experts.
 //!
 //! A decode step, a speculative verify and a short chunk run their projections through them, and
-//! a cold prefill of the same tokens runs them through q4p_dense_mma's 128-row tile,
-//! q4e_gemm_bf16's 64 x 128 one and the experts' 128-row panel. Two claims for the dense MMA, at
+//! a cold prefill of the same tokens runs them through bulk_dense_mma's 128-row tile,
+//! token_gemm_bf16's 64 x 128 one and the experts' 128-row panel. Two claims for the dense MMA, at
 //! the shapes the release's projections take (a partial 64-column tile, a narrow matrix split five
 //! ways, a wide one unsplit):
 //!
@@ -29,14 +29,14 @@
 //!    significant bits an activation), well inside the bound a single-BF16 activation breaks.
 //!
 //! A split few-row launch also adds its slices and applies the epilogue itself, where the tile
-//! leaves that to q4e_gemm_reduce: the finished outputs are held to the bits of the tile's partials
-//! through that reduce (or, unsplit, through q4p_epilogue), at every row count, on one set of
+//! leaves that to token_gemm_reduce: the finished outputs are held to the bits of the tile's partials
+//! through that reduce (or, unsplit, through bulk_epilogue), at every row count, on one set of
 //! arrival counters the launches must leave zeroed for the next.
 //!
 //! A grouped launch gives each matrix the bits of its own launch, at one split or at several (the
 //! attention's unsplit query beside its split keys, values and indexer), and the hyper
-//! connection's fused up projection and mix (q4p_hyper_up_rows) gives the bits of the up
-//! projection's own launch followed by q4e_hyper_mix.
+//! connection's fused up projection and mix (bulk_hyper_up_rows) gives the bits of the up
+//! projection's own launch followed by token_hyper_mix.
 //!
 //! The token GEMM's twin is held to the first claim, epilogue and reduce included, at the off-grid
 //! shapes it serves, and so is each of its CTAs riding a dense launch; its accuracy is the f32 FMA
@@ -49,24 +49,18 @@
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
 use sparkflash_kernels::m4_quant::{bf16_bits, bf16_bits_to_f32};
+use sparkflash_kernels::test_io::{self, download, upload};
 use sparkflash_model_qwen4_exp::device::{cubin_available, embedded_cubin, embedded_prefill_cubin};
+use sparkflash_ops::packed::{self, Form, Packed, PackedSet, Placement, Tiled};
 
 /// The worst |error| relative to the largest |reference| the forms may reach. The split carries
 /// about 2^-17 of each activation; dropping the remainder (one BF16 activation) lands near 6e-4.
 const ACCURACY: f64 = 5e-5;
 
 fn open() -> Option<Cuda> {
-    if !cubin_available() || embedded_prefill_cubin().is_empty() {
-        eprintln!("skipped: this build embeds no Qwen prefill image");
-        return None;
-    }
-    match Cuda::load() {
-        Ok(cuda) => Some(cuda),
-        Err(error) => {
-            eprintln!("skipped: no CUDA driver ({error})");
-            None
-        }
-    }
+    test_io::cuda_or_skip(
+        (!cubin_available() || embedded_prefill_cubin().is_empty()).then_some("Qwen prefill image"),
+    )
 }
 
 struct Lcg(u64);
@@ -80,26 +74,7 @@ impl Lcg {
     }
 }
 
-fn upload(cuda: &Cuda, bytes: &[u8]) -> Deviceptr {
-    let mut total = 0;
-    let pointer = cuda.alloc(bytes.len().max(4), &mut total).expect("alloc");
-    cuda.copy_htod(&pointer, bytes).expect("upload");
-    pointer
-}
-
-fn download_bits(cuda: &Cuda, pointer: &Deviceptr, elements: usize) -> Vec<u32> {
-    cuda.synchronize().expect("synchronize");
-    let mut bytes = vec![0u8; elements * 4];
-    cuda.copy_dtoh(&mut bytes, pointer).expect("download");
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| u32::from_le_bytes(*word))
-        .collect()
-}
-
-/// Where a q4p_dense_rows launch finishes its outputs: `y`, from the slices on `tickets`, through
+/// Where a bulk_dense_rows launch finishes its outputs: `y`, from the slices on `tickets`, through
 /// `epilogue` and `scale`.
 #[derive(Clone, Copy)]
 struct Finish {
@@ -109,8 +84,8 @@ struct Finish {
     scale: f32,
 }
 
-/// One q4p_dense_mma (`kernels.0`, `rows` false) or q4p_dense_rows (`kernels.1`) launch over
-/// `tokens` rows of `a` into out[segment][token][column]; q4p_dense_rows also finishes them.
+/// One bulk_dense_mma (`kernels.0`, `rows` false) or bulk_dense_rows (`kernels.1`) launch over
+/// `tokens` rows of `a` into out[segment][token][column]; bulk_dense_rows also finishes them.
 #[allow(clippy::too_many_arguments)]
 fn launch(
     cuda: &Cuda,
@@ -159,7 +134,7 @@ fn launch(
     .expect("the launch");
 }
 
-/// A q4p_gemm_rows grid riding a q4p_dense_rows launch: `w`'s `rows` over the launch's input,
+/// A bulk_gemm_rows grid riding a bulk_dense_rows launch: `w`'s `rows` over the launch's input,
 /// finished into `y` through `epilogue` and `scale`, split `split` ways over `partials` and
 /// `tickets`.
 #[derive(Clone, Copy)]
@@ -174,7 +149,7 @@ struct Rider {
     tickets: Deviceptr,
 }
 
-/// One q4p_dense_rows launch of up to four matrices `(w, out, y, cols, segments)` of one input,
+/// One bulk_dense_rows launch of up to four matrices `(w, out, y, cols, segments)` of one input,
 /// each split its own `segments` ways, the split ones' tickets end to end from `finish.tickets`
 /// (whose `y` is unused), and up to two `riders`.
 #[allow(clippy::too_many_arguments)]
@@ -182,6 +157,24 @@ fn launch_rows(
     cuda: &Cuda,
     kernel: Kernel,
     matrices: &[(Deviceptr, Deviceptr, Deviceptr, usize, usize)],
+    riders: &[Rider],
+    a: Deviceptr,
+    inner: usize,
+    tokens: usize,
+    finish: Finish,
+) {
+    launch_rows_packed(
+        cuda, kernel, matrices, &[None; 4], riders, a, inner, tokens, finish,
+    );
+}
+
+/// [launch_rows] with matrix m read from its packed copy `packed[m]` where there is one.
+#[allow(clippy::too_many_arguments)]
+fn launch_rows_packed(
+    cuda: &Cuda,
+    kernel: Kernel,
+    matrices: &[(Deviceptr, Deviceptr, Deviceptr, usize, usize)],
+    packed: &[Option<Packed<Tiled>>; 4],
     riders: &[Rider],
     a: Deviceptr,
     inner: usize,
@@ -227,6 +220,15 @@ fn launch_rows(
             None => args.extend_from_slice(&[0; 8]),
         }
     }
+    for copy in packed {
+        match copy {
+            Some(copy) => {
+                args.extend_from_slice(&copy.planes());
+                args.push(copy.row_bytes() as u64);
+            }
+            None => args.extend_from_slice(&[0; 4]),
+        }
+    }
     let planes = tokens.div_ceil(16);
     cuda.launch(
         kernel,
@@ -241,7 +243,7 @@ fn launch_rows(
     .expect("the launch");
 }
 
-/// One q4p_gemm_rows launch of `rider`'s grid over `count` rows of `a`, `columns` wide.
+/// One bulk_gemm_rows launch of `rider`'s grid over `count` rows of `a`, `columns` wide.
 fn launch_gemm_rows(
     cuda: &Cuda,
     kernel: Kernel,
@@ -276,7 +278,7 @@ fn launch_gemm_rows(
 }
 
 /// The tile's finished outputs: its `segments` slices of `count` outputs added in order by
-/// q4e_gemm_reduce and put through the epilogue, or, unsplit, the epilogue alone (q4p_epilogue) -
+/// token_gemm_reduce and put through the epilogue, or, unsplit, the epilogue alone (bulk_epilogue) -
 /// what the tensor-core image's launchers run after the tile. Into `y`.
 #[allow(clippy::too_many_arguments)]
 fn finish_tile(
@@ -304,7 +306,7 @@ fn finish_tile(
                 u64::from(scale.to_bits()),
             ],
         )
-        .expect("q4e_gemm_reduce");
+        .expect("token_gemm_reduce");
     } else {
         cuda.copy_dtod(&y, &partials, count * 4).expect("copy");
         cuda.launch(
@@ -318,7 +320,7 @@ fn finish_tile(
                 u64::from(scale.to_bits()),
             ],
         )
-        .expect("q4p_epilogue");
+        .expect("bulk_epilogue");
     }
 }
 
@@ -329,6 +331,148 @@ fn poison(cuda: &Cuda, pointer: Deviceptr, elements: usize) {
         .expect("memset");
 }
 
+/// A packed copy of a matrix (crates/sparkflash-ops/src/packed.rs) through bulk_dense_rows is
+/// the BF16 rows' launch, bit for bit: the tile stages the words its fetch rebuilds, so every
+/// output, split slices and finished sums alike, is the same. The weights hold zeros and values
+/// far under their step's largest, which the form keeps as escapes, so the patch is on the path;
+/// one launch holds a packed matrix beside a BF16 one, at different splits.
+#[test]
+fn a_packed_copy_gives_the_bf16_rows_bits() {
+    let Some(cuda) = open() else { return };
+    let (_rows_module, rows_kernel) = cuda
+        .load_named(embedded_prefill_cubin(), "bulk_dense_rows")
+        .expect("bulk_dense_rows");
+    let kernels = packed::Kernels::load(&cuda).expect("the packed form's kernels");
+    let scale = 1.3f32;
+    for (cols, inner, segments, epilogue) in [
+        (96usize, 2560usize, 5usize, 2u32),
+        (512, 2560, 2, 1),
+        (2560, 6144, 2, 0),
+        (4096, 2560, 1, 1),
+        (256, 1792, 1, 0),
+    ] {
+        let mut rng = Lcg((cols * 13 + inner * 5 + segments) as u64);
+        let weights: Vec<u16> = (0..cols * inner)
+            .map(|at| match at % 997 {
+                0 => 0,
+                1 => bf16_bits(rng.next() * 1e-9),
+                _ => bf16_bits(rng.next() * 0.05),
+            })
+            .collect();
+        let w = upload::<u8>(
+            &cuda,
+            &weights
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let mut set = PackedSet::new(Form::Packed, Placement::Beside).tiled();
+        set.pack(&cuda, &kernels, &[(w, cols, inner)], 0)
+            .expect("the pack");
+        let copy = set.get(w).expect("a packable shape");
+        const TOKENS: usize = 17;
+        let activations: Vec<f32> = (0..TOKENS * inner).map(|_| rng.next()).collect();
+        let a = upload::<u8>(
+            &cuda,
+            &activations
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let plane = segments * TOKENS * cols;
+        let out = [
+            upload::<u8>(&cuda, &vec![0u8; plane * 4]),
+            upload::<u8>(&cuda, &vec![0u8; plane * 4]),
+        ];
+        let y = [
+            upload::<u8>(&cuda, &vec![0u8; TOKENS * cols * 4]),
+            upload::<u8>(&cuda, &vec![0u8; TOKENS * cols * 4]),
+        ];
+        let tiles = cols.div_ceil(32) * TOKENS.div_ceil(16);
+        let tickets = upload::<u8>(&cuda, &vec![0u8; 2 * tiles * 4]);
+        let shape = format!("{cols} x {inner} split {segments} epilogue {epilogue}");
+        for count in [1usize, 3, 8, 16, 17] {
+            let mut got = Vec::new();
+            for (form, copy) in [None, Some(copy)].into_iter().enumerate() {
+                poison(&cuda, out[form], segments * count * cols);
+                poison(&cuda, y[form], count * cols);
+                launch_rows_packed(
+                    &cuda,
+                    rows_kernel,
+                    &[(w, out[form], y[form], cols, segments)],
+                    &[copy, None, None, None],
+                    &[],
+                    a,
+                    inner,
+                    count,
+                    Finish {
+                        y: y[form],
+                        tickets,
+                        epilogue,
+                        scale,
+                    },
+                );
+                let finished = if segments > 1 { y[form] } else { out[form] };
+                got.push((
+                    download::<u32>(&cuda, &out[form], segments * count * cols),
+                    download::<u32>(&cuda, &finished, count * cols),
+                ));
+            }
+            assert!(
+                got[0].0 == got[1].0 && got[0].1 == got[1].1,
+                "{shape}: a {count}-row launch over the packed copy differs from the BF16 rows'"
+            );
+            assert!(
+                got[0]
+                    .1
+                    .iter()
+                    .all(|bits| f32::from_bits(*bits).is_finite()),
+                "{shape}: a {count}-row launch left an output unwritten"
+            );
+        }
+        // Both forms in one launch, the packed matrix second at its own split.
+        let count = 5;
+        let half = upload::<u8>(&cuda, &vec![0u8; TOKENS * cols * 4]);
+        poison(&cuda, y[0], count * cols);
+        poison(&cuda, y[1], count * cols);
+        launch_rows_packed(
+            &cuda,
+            rows_kernel,
+            &[(w, half, y[0], cols, 1), (w, out[1], y[1], cols, segments)],
+            &[None, Some(copy), None, None],
+            &[],
+            a,
+            inner,
+            count,
+            Finish {
+                y: y[1],
+                tickets,
+                epilogue,
+                scale,
+            },
+        );
+        let bf16 = download::<u32>(&cuda, &half, count * cols);
+        let packed = download::<u32>(
+            &cuda,
+            &if segments > 1 { y[1] } else { out[1] },
+            count * cols,
+        );
+        if segments == 1 {
+            assert!(
+                bf16 == packed,
+                "{shape}: a grouped launch's packed matrix differs"
+            );
+        } else {
+            assert!(
+                packed.iter().all(|bits| f32::from_bits(*bits).is_finite()),
+                "{shape}: a grouped launch left a packed output unwritten"
+            );
+        }
+        let held: Vec<Deviceptr> = set.allocations().collect();
+        cuda.free_buffers(&held.iter().collect::<Vec<_>>());
+    }
+}
+
 #[test]
 fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
     let Some(cuda) = open() else { return };
@@ -336,12 +480,12 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
         cuda.load_named(embedded_prefill_cubin(), name)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
     };
-    let (_tile_module, tile_kernel) = load("q4p_dense_mma");
-    let (_rows_module, rows_kernel) = load("q4p_dense_rows");
-    let (_epilogue_module, epilogue_kernel) = load("q4p_epilogue");
+    let (_tile_module, tile_kernel) = load("bulk_dense_mma");
+    let (_rows_module, rows_kernel) = load("bulk_dense_rows");
+    let (_epilogue_module, epilogue_kernel) = load("bulk_epilogue");
     let (_reduce_module, reduce) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_reduce")
-        .expect("q4e_gemm_reduce");
+        .load_named(embedded_cubin(), "token_gemm_reduce")
+        .expect("token_gemm_reduce");
     let k = (tile_kernel, rows_kernel);
     const TOKENS: usize = 63;
     let scale = 1.7f32;
@@ -356,14 +500,14 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
             .map(|_| bf16_bits(rng.next() * 0.05))
             .collect();
         let activations: Vec<f32> = (0..TOKENS * inner).map(|_| rng.next()).collect();
-        let w = upload(
+        let w = upload::<u8>(
             &cuda,
             &weights
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        let a = upload(
+        let a = upload::<u8>(
             &cuda,
             &activations
                 .iter()
@@ -371,15 +515,15 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
                 .collect::<Vec<_>>(),
         );
         let partials = segments * TOKENS * cols;
-        let tile_out = upload(&cuda, &vec![0u8; partials * 4]);
-        let tile_y = upload(&cuda, &vec![0u8; TOKENS * cols * 4]);
-        let rows_out = upload(&cuda, &vec![0u8; partials * 4]);
+        let tile_out = upload::<u8>(&cuda, &vec![0u8; partials * 4]);
+        let tile_y = upload::<u8>(&cuda, &vec![0u8; TOKENS * cols * 4]);
+        let rows_out = upload::<u8>(&cuda, &vec![0u8; partials * 4]);
         // One counter a 32-column, 16-row tile, shared by every launch below.
-        let tickets = upload(
+        let tickets = upload::<u8>(
             &cuda,
             &vec![0u8; cols.div_ceil(32) * TOKENS.div_ceil(16) * 4],
         );
-        let rows_y = upload(&cuda, &vec![0u8; TOKENS * cols * 4]);
+        let rows_y = upload::<u8>(&cuda, &vec![0u8; TOKENS * cols * 4]);
         let finish = Finish {
             y: rows_y,
             tickets,
@@ -389,7 +533,7 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
         launch(
             &cuda, k, false, w, a, tile_out, cols, inner, TOKENS, segments, finish,
         );
-        let tile = download_bits(&cuda, &tile_out, partials);
+        let tile = download::<u32>(&cuda, &tile_out, partials);
         finish_tile(
             &cuda,
             reduce,
@@ -401,7 +545,7 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
             epilogue,
             scale,
         );
-        let finished = download_bits(&cuda, &tile_y, TOKENS * cols);
+        let finished = download::<u32>(&cuda, &tile_y, TOKENS * cols);
         let shape = format!("{cols} x {inner} split {segments} epilogue {epilogue}");
 
         // 1. Every row of an M-row launch is the tile's row, its slices and its finished outputs.
@@ -410,7 +554,7 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
             launch(
                 &cuda, k, true, w, a, rows_out, cols, inner, count, segments, finish,
             );
-            let got = download_bits(&cuda, &rows_out, segments * count * cols);
+            let got = download::<u32>(&cuda, &rows_out, segments * count * cols);
             for segment in (0..segments).filter(|_| segments > 1) {
                 for token in 0..count {
                     let at = (segment * count + token) * cols;
@@ -428,7 +572,7 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
                 }
             }
             let got = if segments > 1 {
-                download_bits(&cuda, &rows_y, count * cols)
+                download::<u32>(&cuda, &rows_y, count * cols)
             } else {
                 got
             };
@@ -459,7 +603,7 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
                 segments,
                 finish,
             );
-            let got = download_bits(&cuda, if segments > 1 { &rows_y } else { &rows_out }, cols);
+            let got = download::<u32>(&cuda, if segments > 1 { &rows_y } else { &rows_out }, cols);
             assert_eq!(
                 got,
                 finished[token * cols..(token + 1) * cols],
@@ -509,9 +653,9 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
             eprintln!(
                 "{shape}: one row through {} in {:.1} us",
                 if rows {
-                    "q4p_dense_rows"
+                    "bulk_dense_rows"
                 } else {
-                    "q4p_dense_mma"
+                    "bulk_dense_mma"
                 },
                 start.elapsed().as_secs_f64() * 1e6 / 50.0
             );
@@ -523,15 +667,15 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
 fn a_launch_of_several_matrices_gives_each_the_bits_of_its_own() {
     let Some(cuda) = open() else { return };
     let (_rows_module, rows_kernel) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_dense_rows")
-        .expect("q4p_dense_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_dense_rows")
+        .expect("bulk_dense_rows");
     const TOKENS: usize = 63;
     const INNER: usize = 2560;
     // A layer's projections of one input: the shared expert's gate and up beside the router, and
     // a wide pair, split as the release splits them and not.
     let shapes = [96usize, 512, 640, 2560];
     let mut rng = Lcg(0x9a0f);
-    let a = upload(
+    let a = upload::<u8>(
         &cuda,
         &(0..TOKENS * INNER)
             .flat_map(|_| rng.next().to_le_bytes())
@@ -540,7 +684,7 @@ fn a_launch_of_several_matrices_gives_each_the_bits_of_its_own() {
     let weights: Vec<Deviceptr> = shapes
         .iter()
         .map(|cols| {
-            upload(
+            upload::<u8>(
                 &cuda,
                 &(0..cols * INNER)
                     .flat_map(|_| bf16_bits(rng.next() * 0.05).to_le_bytes())
@@ -548,7 +692,7 @@ fn a_launch_of_several_matrices_gives_each_the_bits_of_its_own() {
             )
         })
         .collect();
-    let tickets = upload(&cuda, &vec![0u8; 256 * 4 * 4]);
+    let tickets = upload::<u8>(&cuda, &vec![0u8; 256 * 4 * 4]);
     for (segments, epilogue) in [(5usize, 1u32), (2, 0), (1, 2)] {
         let finish = Finish {
             y: Deviceptr(0),
@@ -561,8 +705,8 @@ fn a_launch_of_several_matrices_gives_each_the_bits_of_its_own() {
                 .iter()
                 .map(|cols| {
                     (
-                        upload(&cuda, &vec![0u8; segments * count * cols * 4]),
-                        upload(&cuda, &vec![0u8; count * cols * 4]),
+                        upload::<u8>(&cuda, &vec![0u8; segments * count * cols * 4]),
+                        upload::<u8>(&cuda, &vec![0u8; count * cols * 4]),
                     )
                 })
                 .collect()
@@ -590,8 +734,8 @@ fn a_launch_of_several_matrices_gives_each_the_bits_of_its_own() {
             for (i, cols) in shapes.iter().enumerate() {
                 // An unsplit launch finishes into `out`; a split one into `y`.
                 let pick = |(out, y): (Deviceptr, Deviceptr)| if segments > 1 { y } else { out };
-                let want = download_bits(&cuda, &pick(alone[i]), count * cols);
-                let got = download_bits(&cuda, &pick(together[i]), count * cols);
+                let want = download::<u32>(&cuda, &pick(alone[i]), count * cols);
+                let got = download::<u32>(&cuda, &pick(together[i]), count * cols);
                 assert_eq!(
                     got, want,
                     "matrix {i} ({cols} x {INNER}) of four, {count} rows split {segments}"
@@ -606,15 +750,15 @@ fn a_launch_of_several_matrices_gives_each_the_bits_of_its_own() {
 fn a_launch_of_matrices_at_different_splits_gives_each_the_bits_of_its_own() {
     let Some(cuda) = open() else { return };
     let (_rows_module, rows_kernel) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_dense_rows")
-        .expect("q4p_dense_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_dense_rows")
+        .expect("bulk_dense_rows");
     const TOKENS: usize = 63;
     const INNER: usize = 2560;
     // The attention's projections of one input, as the release splits them: the wide query
     // unsplit beside the keys, values and indexer split five ways, and both orders of the two.
     let shapes = [(1024usize, 1usize), (512, 5), (512, 5), (640, 5)];
     let mut rng = Lcg(0x5917);
-    let a = upload(
+    let a = upload::<u8>(
         &cuda,
         &(0..TOKENS * INNER)
             .flat_map(|_| rng.next().to_le_bytes())
@@ -623,7 +767,7 @@ fn a_launch_of_matrices_at_different_splits_gives_each_the_bits_of_its_own() {
     let weights: Vec<Deviceptr> = shapes
         .iter()
         .map(|(cols, _)| {
-            upload(
+            upload::<u8>(
                 &cuda,
                 &(0..cols * INNER)
                     .flat_map(|_| bf16_bits(rng.next() * 0.05).to_le_bytes())
@@ -631,7 +775,7 @@ fn a_launch_of_matrices_at_different_splits_gives_each_the_bits_of_its_own() {
             )
         })
         .collect();
-    let tickets = upload(&cuda, &vec![0u8; 256 * 4 * 4]);
+    let tickets = upload::<u8>(&cuda, &vec![0u8; 256 * 4 * 4]);
     let finish = Finish {
         y: Deviceptr(0),
         tickets,
@@ -645,8 +789,8 @@ fn a_launch_of_matrices_at_different_splits_gives_each_the_bits_of_its_own() {
                     .iter()
                     .map(|(cols, segments)| {
                         (
-                            upload(&cuda, &vec![0u8; segments * count * cols * 4]),
-                            upload(&cuda, &vec![0u8; count * cols * 4]),
+                            upload::<u8>(&cuda, &vec![0u8; segments * count * cols * 4]),
+                            upload::<u8>(&cuda, &vec![0u8; count * cols * 4]),
                         )
                     })
                     .collect()
@@ -676,15 +820,15 @@ fn a_launch_of_matrices_at_different_splits_gives_each_the_bits_of_its_own() {
             for (i, &(cols, segments)) in shapes.iter().enumerate() {
                 let pick = |(out, y): (Deviceptr, Deviceptr)| if segments > 1 { y } else { out };
                 assert_eq!(
-                    download_bits(&cuda, &pick(together[i]), count * cols),
-                    download_bits(&cuda, &pick(alone[i]), count * cols),
+                    download::<u32>(&cuda, &pick(together[i]), count * cols),
+                    download::<u32>(&cuda, &pick(alone[i]), count * cols),
                     "matrix {i} ({cols} x {INNER}, split {segments}) in order {order:?}, {count} \
                      rows"
                 );
             }
             // Every split tile's counter is back at zero for the next launch.
             assert!(
-                download_bits(&cuda, &tickets, 256 * 4)
+                download::<u32>(&cuda, &tickets, 256 * 4)
                     .iter()
                     .all(|c| *c == 0),
                 "a launch of mixed splits left its tickets set"
@@ -701,38 +845,38 @@ fn the_hyper_up_launch_is_the_bits_of_the_projection_and_the_mix() {
         cuda.load_named(embedded_prefill_cubin(), name)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
     };
-    let (_rows_module, rows_kernel) = load("q4p_dense_rows");
-    let (_hyper_module, hyper_kernel) = load("q4p_hyper_up_rows");
+    let (_rows_module, rows_kernel) = load("bulk_dense_rows");
+    let (_hyper_module, hyper_kernel) = load("bulk_hyper_up_rows");
     let (_mix_module, mix_kernel) = cuda
-        .load_named(embedded_cubin(), "q4e_hyper_mix")
-        .expect("q4e_hyper_mix");
+        .load_named(embedded_cubin(), "token_hyper_mix")
+        .expect("token_hyper_mix");
     const TOKENS: usize = 63;
     // The release's hyper connection (2560 hidden, four streams, rank 320) and smaller ones.
     for (hidden, hc, lowrank) in [(2560usize, 4usize, 320usize), (256, 3, 64), (64, 2, 32)] {
         let mut rng = Lcg((hidden * 7 + hc * 3 + lowrank) as u64);
         let rows = hc * hidden;
-        let up = upload(
+        let up = upload::<u8>(
             &cuda,
             &(0..rows * lowrank)
                 .flat_map(|_| bf16_bits(rng.next() * 0.1).to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        let low = upload(
+        let low = upload::<u8>(
             &cuda,
             &(0..TOKENS * lowrank)
                 .flat_map(|_| rng.next().to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        let normed = upload(
+        let normed = upload::<u8>(
             &cuda,
             &(0..TOKENS * rows)
                 .flat_map(|_| rng.next().to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        let raw = upload(&cuda, &vec![0u8; TOKENS * rows * 4]);
+        let raw = upload::<u8>(&cuda, &vec![0u8; TOKENS * rows * 4]);
         let (want, got) = (
-            upload(&cuda, &vec![0u8; TOKENS * hidden * 4]),
-            upload(&cuda, &vec![0u8; TOKENS * hidden * 4]),
+            upload::<u8>(&cuda, &vec![0u8; TOKENS * hidden * 4]),
+            upload::<u8>(&cuda, &vec![0u8; TOKENS * hidden * 4]),
         );
         let finish = Finish {
             y: Deviceptr(0),
@@ -762,9 +906,10 @@ fn the_hyper_up_launch_is_the_bits_of_the_projection_and_the_mix() {
                     hidden as u64,
                     hc as u64,
                     count as u64,
+                    0,
                 ],
             )
-            .expect("q4e_hyper_mix");
+            .expect("token_hyper_mix");
             poison(&cuda, got, count * hidden);
             cuda.launch(
                 hyper_kernel,
@@ -781,26 +926,26 @@ fn the_hyper_up_launch_is_the_bits_of_the_projection_and_the_mix() {
                     count as u64,
                 ],
             )
-            .expect("q4p_hyper_up_rows");
+            .expect("bulk_hyper_up_rows");
             assert_eq!(
-                download_bits(&cuda, &got, count * hidden),
-                download_bits(&cuda, &want, count * hidden),
+                download::<u32>(&cuda, &got, count * hidden),
+                download::<u32>(&cuda, &want, count * hidden),
                 "hidden {hidden}, {hc} streams, rank {lowrank}: {count} rows"
             );
         }
     }
-    eprintln!("the hyper up launch is the bits of the up projection and q4e_hyper_mix");
+    eprintln!("the hyper up launch is the bits of the up projection and token_hyper_mix");
 }
 
 #[test]
 fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
     let Some(cuda) = open() else { return };
     let (_rows_module, rows_kernel) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_dense_rows")
-        .expect("q4p_dense_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_dense_rows")
+        .expect("bulk_dense_rows");
     let (_gemm_module, gemm_rows) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_gemm_rows")
-        .expect("q4p_gemm_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_gemm_rows")
+        .expect("bulk_gemm_rows");
     const TOKENS: usize = 63;
     const INNER: usize = 2560;
     // Matrices off the tile beside the ones on it: the GDN gates (48 rows), the injection (4) and
@@ -808,14 +953,14 @@ fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
     let dense = [512usize, 640];
     let off_tile = [(48usize, 48usize, 0u32), (4, 48, 2), (1, 7, 1), (48, 1, 2)];
     let mut rng = Lcg(0x51de);
-    let a = upload(
+    let a = upload::<u8>(
         &cuda,
         &(0..TOKENS * INNER)
             .flat_map(|_| rng.next().to_le_bytes())
             .collect::<Vec<_>>(),
     );
     let matrix = |rows: usize, rng: &mut Lcg| {
-        upload(
+        upload::<u8>(
             &cuda,
             &(0..rows * INNER)
                 .flat_map(|_| bf16_bits(rng.next() * 0.05).to_le_bytes())
@@ -827,18 +972,18 @@ fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
         .iter()
         .map(|&(rows, ..)| matrix(rows, &mut rng))
         .collect();
-    let tickets = upload(&cuda, &vec![0u8; 256 * 4 * 4]);
+    let tickets = upload::<u8>(&cuda, &vec![0u8; 256 * 4 * 4]);
     let rider = |slot: usize, count: usize| {
         let (rows, split, epilogue) = off_tile[slot];
         Rider {
             w: rider_weights[slot],
-            y: upload(&cuda, &vec![0u8; count * rows * 4]),
+            y: upload::<u8>(&cuda, &vec![0u8; count * rows * 4]),
             rows,
             epilogue,
             scale: 1.7,
             split,
-            partials: upload(&cuda, &vec![0u8; split * count * rows * 4]),
-            tickets: upload(&cuda, &vec![0u8; (rows * count).div_ceil(128) * 4]),
+            partials: upload::<u8>(&cuda, &vec![0u8; split * count * rows * 4]),
+            tickets: upload::<u8>(&cuda, &vec![0u8; (rows * count).div_ceil(128) * 4]),
         }
     };
     for segments in [5usize, 1] {
@@ -855,8 +1000,8 @@ fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
                         .iter()
                         .map(|cols| {
                             (
-                                upload(&cuda, &vec![0u8; segments * count * cols * 4]),
-                                upload(&cuda, &vec![0u8; count * cols * 4]),
+                                upload::<u8>(&cuda, &vec![0u8; segments * count * cols * 4]),
+                                upload::<u8>(&cuda, &vec![0u8; count * cols * 4]),
                             )
                         })
                         .collect()
@@ -902,8 +1047,8 @@ fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
                     let pick =
                         |(out, y): (Deviceptr, Deviceptr)| if segments > 1 { y } else { out };
                     assert_eq!(
-                        download_bits(&cuda, &pick(together[i]), count * cols),
-                        download_bits(&cuda, &pick(alone[i]), count * cols),
+                        download::<u32>(&cuda, &pick(together[i]), count * cols),
+                        download::<u32>(&cuda, &pick(alone[i]), count * cols),
                         "dense matrix {i} ({cols} x {INNER}) beside riders {pair:?}, {count} rows \
                          split {segments}"
                     );
@@ -911,8 +1056,8 @@ fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
                 for (alone, beside) in mine.iter().zip(&riding) {
                     let (rows, split, epilogue) = (alone.rows, alone.split, alone.epilogue);
                     assert_eq!(
-                        download_bits(&cuda, &beside.y, count * rows),
-                        download_bits(&cuda, &alone.y, count * rows),
+                        download::<u32>(&cuda, &beside.y, count * rows),
+                        download::<u32>(&cuda, &alone.y, count * rows),
                         "a {rows} x {INNER} rider split {split} epilogue {epilogue}, {count} rows, \
                          beside a launch split {segments}"
                     );
@@ -921,7 +1066,7 @@ fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
                 for rider in riding {
                     let counters = (rider.rows * count).div_ceil(128);
                     assert!(
-                        download_bits(&cuda, &rider.tickets, counters)
+                        download::<u32>(&cuda, &rider.tickets, counters)
                             .iter()
                             .all(|c| *c == 0),
                         "a rider left its tickets set"
@@ -930,21 +1075,21 @@ fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
             }
         }
     }
-    eprintln!("a rider's outputs are the bits of its own q4p_gemm_rows launch");
+    eprintln!("a rider's outputs are the bits of its own bulk_gemm_rows launch");
 }
 
 #[test]
 fn a_few_rows_are_the_bits_the_token_gemm_computes() {
     let Some(cuda) = open() else { return };
     let (_tile_module, tile) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_bf16")
-        .expect("q4e_gemm_bf16");
+        .load_named(embedded_cubin(), "token_gemm_bf16")
+        .expect("token_gemm_bf16");
     let (_rows_module, rows_kernel) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_gemm_rows")
-        .expect("q4p_gemm_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_gemm_rows")
+        .expect("bulk_gemm_rows");
     let (_reduce_module, reduce) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_reduce")
-        .expect("q4e_gemm_reduce");
+        .load_named(embedded_cubin(), "token_gemm_reduce")
+        .expect("token_gemm_reduce");
     const TOKENS: usize = 63;
     // (rows, columns, segments, epilogue): the four-row injection, the GDN gates, the one-row
     // shared-expert gate, a split whose last slice is short, an unaligned inner dimension.
@@ -960,14 +1105,14 @@ fn a_few_rows_are_the_bits_the_token_gemm_computes() {
             .map(|_| bf16_bits(rng.next() * 0.05))
             .collect();
         let activations: Vec<f32> = (0..TOKENS * columns).map(|_| rng.next()).collect();
-        let w = upload(
+        let w = upload::<u8>(
             &cuda,
             &weights
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        let a = upload(
+        let a = upload::<u8>(
             &cuda,
             &activations
                 .iter()
@@ -976,16 +1121,16 @@ fn a_few_rows_are_the_bits_the_token_gemm_computes() {
         );
         let outputs = segments * TOKENS * rows;
         let (tile_y, tile_partials) = (
-            upload(&cuda, &vec![0u8; outputs * 4]),
-            upload(&cuda, &vec![0u8; outputs * 4]),
+            upload::<u8>(&cuda, &vec![0u8; outputs * 4]),
+            upload::<u8>(&cuda, &vec![0u8; outputs * 4]),
         );
         let (rows_y, rows_partials) = (
-            upload(&cuda, &vec![0u8; outputs * 4]),
-            upload(&cuda, &vec![0u8; outputs * 4]),
+            upload::<u8>(&cuda, &vec![0u8; outputs * 4]),
+            upload::<u8>(&cuda, &vec![0u8; outputs * 4]),
         );
         let scale = 1.7f32;
         // One counter a 128-output tile, shared by every launch below.
-        let tickets = upload(&cuda, &vec![0u8; (rows * TOKENS).div_ceil(128) * 4]);
+        let tickets = upload::<u8>(&cuda, &vec![0u8; (rows * TOKENS).div_ceil(128) * 4]);
         let run = |kernel,
                    grid: (usize, usize),
                    y: Deviceptr,
@@ -1035,10 +1180,10 @@ fn a_few_rows_are_the_bits_the_token_gemm_computes() {
                     u64::from(scale.to_bits()),
                 ],
             )
-            .expect("q4e_gemm_reduce");
+            .expect("token_gemm_reduce");
         }
-        let finished = download_bits(&cuda, &tile_y, TOKENS * rows);
-        let want = download_bits(&cuda, &tile_partials, outputs);
+        let finished = download::<u32>(&cuda, &tile_y, TOKENS * rows);
+        let want = download::<u32>(&cuda, &tile_partials, outputs);
         let shape = format!("{rows} x {columns} split {segments}");
         for count in 1..=TOKENS {
             poison(&cuda, rows_y, count * rows);
@@ -1050,7 +1195,7 @@ fn a_few_rows_are_the_bits_the_token_gemm_computes() {
                 count,
                 11,
             );
-            let got = download_bits(&cuda, &rows_y, count * rows);
+            let got = download::<u32>(&cuda, &rows_y, count * rows);
             if let Some(at) = (0..count * rows).find(|at| got[*at] != finished[*at]) {
                 panic!(
                     "{shape}: row {} of a {count}-row launch, output {}, finished: {:e} where the \
@@ -1064,7 +1209,7 @@ fn a_few_rows_are_the_bits_the_token_gemm_computes() {
             if segments == 1 {
                 continue;
             }
-            let got = download_bits(&cuda, &rows_partials, segments * count * rows);
+            let got = download::<u32>(&cuda, &rows_partials, segments * count * rows);
             for segment in 0..segments {
                 for token in 0..count {
                     let at = (segment * count + token) * rows;
@@ -1085,8 +1230,8 @@ fn a_few_rows_are_the_bits_the_token_gemm_computes() {
     }
 }
 
-/// One routed-expert pass over the first `tokens` rows: q4p_split_bf16, q4p_moe_plan, then
-/// gate_up and down in the 128-row panel form (`rows` false) or q4p_moe_rows'. Returns the SwiGLU
+/// One routed-expert pass over the first `tokens` rows: bulk_split_bf16, bulk_moe_plan, then
+/// gate_up and down in the 128-row panel form (`rows` false) or bulk_moe_rows'. Returns the SwiGLU
 /// rows' two bf16 planes and the routed f32 partials, both [slot][column].
 struct Moe {
     split: Kernel,
@@ -1207,14 +1352,14 @@ impl Moe {
     fn run(&self, cuda: &Cuda, rows: bool, tokens: usize) -> (Vec<u16>, Vec<u32>) {
         self.launch(cuda, rows, tokens);
         let slots = tokens * MOE_TOPK;
-        let words = download_bits(cuda, &self.activated, slots * MOE_INTERMEDIATE);
+        let words = download::<u32>(cuda, &self.activated, slots * MOE_INTERMEDIATE);
         let halves = words
             .iter()
             .flat_map(|word| [*word as u16, (*word >> 16) as u16])
             .collect();
         (
             halves,
-            download_bits(cuda, &self.partials, slots * MOE_HIDDEN),
+            download::<u32>(cuda, &self.partials, slots * MOE_HIDDEN),
         )
     }
 }
@@ -1228,11 +1373,11 @@ fn a_few_rows_are_the_bits_the_expert_panel_computes_and_within_the_split_bound(
             .unwrap_or_else(|error| panic!("{name}: {error}"))
     };
     let modules: Vec<_> = [
-        "q4p_split_bf16",
-        "q4p_moe_gate_up",
-        "q4p_moe_down",
-        "q4p_moe_rows_gate_up",
-        "q4p_moe_rows_down",
+        "bulk_split_bf16",
+        "bulk_moe_gate_up",
+        "bulk_moe_down",
+        "bulk_moe_rows_gate_up",
+        "bulk_moe_rows_down",
     ]
     .into_iter()
     .map(load)
@@ -1249,7 +1394,7 @@ fn a_few_rows_are_the_bits_the_expert_panel_computes_and_within_the_split_bound(
     let (hidden, intermediate, topk) = (MOE_HIDDEN, MOE_INTERMEDIATE, MOE_TOPK);
     let mut rng = Lcg(0x5eed);
     // Per expert: gate, up and down as E2M1 codes with an E4M3 scale every 16 columns, the
-    // weight_scale_2 of each, and the table q4p_moe_* reads them through.
+    // weight_scale_2 of each, and the table bulk_moe_* reads them through.
     let mut code = |count: usize| -> Vec<u8> {
         (0..count)
             .map(|_| ((rng.next() * 0.5 + 0.5) * 255.99) as u8)
@@ -1271,7 +1416,7 @@ fn a_few_rows_are_the_bits_the_expert_panel_computes_and_within_the_split_bound(
     let pointers: Vec<Deviceptr> = matrices
         .iter()
         .flatten()
-        .map(|m| upload(&cuda, m))
+        .map(|m| upload::<u8>(&cuda, m))
         .collect();
     let table: Vec<u8> = pointers.iter().flat_map(|p| p.0.to_le_bytes()).collect();
     let weight_scale_2: Vec<f32> = (0..MOE_EXPERTS * 3)
@@ -1298,23 +1443,23 @@ fn a_few_rows_are_the_bits_the_expert_panel_computes_and_within_the_split_bound(
         plan,
         panel: (kernel(1), kernel(2)),
         rows: (kernel(3), kernel(4)),
-        table: upload(&cuda, &table),
-        scales: upload(&cuda, &f32_bytes(&weight_scale_2)),
-        indices: upload(
+        table: upload::<u8>(&cuda, &table),
+        scales: upload::<u8>(&cuda, &f32_bytes(&weight_scale_2)),
+        indices: upload::<u8>(
             &cuda,
             &indices
                 .iter()
                 .flat_map(|i| i.to_le_bytes())
                 .collect::<Vec<_>>(),
         ),
-        mixed: upload(&cuda, &f32_bytes(&mixed)),
-        probabilities: upload(&cuda, &f32_bytes(&probabilities)),
-        x: upload(&cuda, &vec![0u8; 2 * TOKENS * hidden * 2]),
-        sorted: upload(&cuda, &vec![0u8; slots * 4]),
-        items: upload(&cuda, &vec![0u8; (slots.div_ceil(32) + MOE_EXPERTS) * 16]),
-        item_count: upload(&cuda, &[0u8; 4]),
-        activated: upload(&cuda, &vec![0u8; 2 * slots * intermediate * 2]),
-        partials: upload(&cuda, &vec![0u8; slots * hidden * 4]),
+        mixed: upload::<u8>(&cuda, &f32_bytes(&mixed)),
+        probabilities: upload::<u8>(&cuda, &f32_bytes(&probabilities)),
+        x: upload::<u8>(&cuda, &vec![0u8; 2 * TOKENS * hidden * 2]),
+        sorted: upload::<u8>(&cuda, &vec![0u8; slots * 4]),
+        items: upload::<u8>(&cuda, &vec![0u8; (slots.div_ceil(32) + MOE_EXPERTS) * 16]),
+        item_count: upload::<u8>(&cuda, &[0u8; 4]),
+        activated: upload::<u8>(&cuda, &vec![0u8; 2 * slots * intermediate * 2]),
+        partials: upload::<u8>(&cuda, &vec![0u8; slots * hidden * 4]),
     };
     let (panel_activated, panel_partials) = moe.run(&cuda, false, TOKENS);
     let plane = slots * intermediate;
@@ -1422,7 +1567,7 @@ fn a_few_rows_are_the_bits_the_expert_panel_computes_and_within_the_split_bound(
         cuda.synchronize().expect("synchronize");
         eprintln!(
             "routed experts: one row through {} in {:.1} us",
-            if rows { "q4p_moe_rows" } else { "the panel" },
+            if rows { "bulk_moe_rows" } else { "the panel" },
             start.elapsed().as_secs_f64() * 1e6 / 50.0
         );
     }

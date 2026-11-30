@@ -28,8 +28,25 @@ sparkflash-weights = { workspace = true }
 half = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# src/derived_layout.rs reads models/templates/hf-decoder.toml's parts.
+toml = { workspace = true }
+
+[build-dependencies]
+# build.rs reads kernels/instances.toml and generates the catalogue's shape rules for the kernel
+# families that take model shapes as instance arguments. The file is the one list both the build
+# and the catalogue read, so a claim cannot name a shape that was not built.
+toml = { workspace = true }
+
+[features]
+# The direct-RDMA exchange as every TP group's device leg (src/doorbell.rs), over
+# sparkflash_kernels::write_exchange and sparkflash-comm's verbs backend.
+rdma = ["sparkflash-kernels/rdma"]
 
 [dev-dependencies]
+sparkflash-model-deepseek-v41 = { workspace = true }
+# tests/one_stack.rs reads the instance list to check what kernel names say.
+toml = { workspace = true }
+flate2 = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }

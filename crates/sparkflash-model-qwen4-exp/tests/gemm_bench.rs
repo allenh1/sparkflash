@@ -22,6 +22,7 @@
 //! cargo test -p sparkflash-model-qwen4-exp --test gemm_bench -- --ignored --nocapture
 //! ```
 
+use sparkflash_kernels::test_io;
 use std::time::Instant;
 
 use sparkflash_kernels::cuda_driver::{Cuda, Kernel};
@@ -30,17 +31,7 @@ use sparkflash_model_qwen4_exp::device::{cubin_available, embedded_cubin};
 const ROUNDS: usize = 20;
 
 fn open() -> Option<Cuda> {
-    if !cubin_available() {
-        eprintln!("skipped: this build embeds no Qwen4-Exp cubin");
-        return None;
-    }
-    match Cuda::load() {
-        Ok(cuda) => Some(cuda),
-        Err(error) => {
-            eprintln!("skipped: no CUDA driver ({error})");
-            None
-        }
-    }
+    test_io::cuda_or_skip((!cubin_available()).then_some("Qwen4-Exp cubin"))
 }
 
 fn measure(
@@ -128,7 +119,7 @@ fn split_agreement(
         .alloc(segments * count * 4, &mut total)
         .expect("partials");
     let (_, reduce) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_reduce")
+        .load_named(embedded_cubin(), "token_gemm_reduce")
         .expect("reduce");
     let run = |segments: usize, partials: u64, out: sparkflash_kernels::cuda_driver::Deviceptr| {
         cuda.launch(
@@ -186,8 +177,8 @@ fn the_gemm_cost_at_the_models_shapes() {
         return;
     };
     let (_, kernel) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_bf16")
-        .expect("q4e_gemm_bf16");
+        .load_named(embedded_cubin(), "token_gemm_bf16")
+        .expect("token_gemm_bf16");
     let shapes = [
         (320_usize, 10240_usize),
         (320, 1280),
@@ -243,11 +234,11 @@ fn tiles_in_one_launch_match_launches_of_their_own() {
         return;
     };
     let (_, kernel) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_bf16")
-        .expect("q4e_gemm_bf16");
+        .load_named(embedded_cubin(), "token_gemm_bf16")
+        .expect("token_gemm_bf16");
     let (_, reduce) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_reduce")
-        .expect("q4e_gemm_reduce");
+        .load_named(embedded_cubin(), "token_gemm_reduce")
+        .expect("token_gemm_reduce");
     // A TP=4 rank's Gated DeltaNet `a` projection: eight rows of the 2,560-wide hidden row.
     let (rows, columns, batch, tiles) = (8_usize, 2560_usize, 128_usize, 3_usize);
     let count = batch * rows;

@@ -101,7 +101,8 @@ their top-20 plus one bucket for the rest.
 
 What this cannot settle: the suite is 988 tokens from eight prompts, so a flip count of 6 against
 1 or 2 is a small-number difference. Coverage inputs and per-layer monitors (§5's prerequisites)
-are not built, so a change confined to experts these prompts do not reach would not show here.
+are implemented in `scripts/numerics.py`, but no real dump is committed yet, so a change confined
+to experts these prompts do not reach would not show here.
 What it does settle: version 1 decodes exactly as it prefills. A continued turn is the bits of
 the cold one, which the token-kernel decode could not give at any distance.
 
@@ -126,3 +127,34 @@ python3 scripts/numerics.py compare --anchor numerics/references/qwen38-anchor.j
 
 Captured 2026-11-03 from the official checkpoint
 (`nvidia/Qwen3.8-Flash-Next-NVFP4`, snapshot `fc694b54`).
+
+## The speed rule, and the version it briefly chose
+
+The written speed rule (`docs/NUMERICS.md`) applies to every arm, so Qwen's tensor-core decode
+was re-measured on the current build (`18a76075`, binary `102d216d`), the declared world-1
+configuration, context 65,536, default lanes (one), fresh boots alternating
+`SPARKFLASH_DECODE_MMA`:
+
+| boot | route | tok/s | per stream |
+| :-- | :-- | --: | --: |
+| on 1 | tensor-core decode | 35.82 | 37.25 |
+| off 1 | token kernels | 36.81 | 38.28 |
+| off 2 | token kernels | 36.77 | 38.25 |
+| on 2 | tensor-core decode | 35.96 | 37.41 |
+
+The ratios are 0.9731 and 0.9780. The single-request guard (no more than 3% worse) passes in both
+pairs, but the served-concurrency aggregate (here the same number, because the arm's default lane
+count is one) is not **+2% better** in either; it is about 2.45% worse on the means. The gap has
+narrowed from the 2026-11-04 measurement's ~8%, but the rule asks for a win, not a smaller loss.
+
+Qwen briefly served the token kernels as numerics version 2 on this measurement: the reference
+was captured as `numerics/captures/qwen38/v2-token-kernels.json` (`9e122aa7…`, eight prompts,
+988 tokens from `18a76075` with `SPARKFLASH_DECODE_MMA=off`), and its floor's forced comparison
+against version 1 (982 tokens) was a precision tail: mean NLL delta +8.361e-04, mean absolute
+4.991e-03, max 1.109e-01, top-1 99.3890%, mean KL 2.180e-04. Then the resumed = fresh test
+refused it: with the decode on the token kernels a continued turn is no longer the bits of a cold
+prefill (all 64 logits of the 73-token prompt differ). The speed rule compares only routes that
+both meet §1's invariances, so **version 3 returns world 1 to this version's arithmetic**
+(`docs/numerics/qwen38/v3-tensor-core-decode.md`), on this card and anchor again; version 2 is
+retired with its capture. The world-2 and world-4 configurations are back at version 1 on their
+existing captures.

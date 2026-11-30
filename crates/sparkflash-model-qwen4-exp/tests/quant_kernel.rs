@@ -22,22 +22,15 @@
 //!
 //! It skips - loudly - without an embedded cubin or a CUDA driver.
 
-use sparkflash_kernels::cuda_driver::Cuda;
+use sparkflash_kernels::test_io;
 use sparkflash_model_qwen4_exp::device::{cubin_available, embedded_cubin};
 use sparkflash_weights::quant::f8e4m3_to_f32;
 
 #[test]
 fn every_e4m3_code_decodes_the_way_the_host_decodes_it() {
-    if !cubin_available() {
-        eprintln!("skipped: this build embeds no Qwen4-Exp cubin");
+    let Some(cuda) = test_io::cuda_or_skip((!cubin_available()).then_some("Qwen4-Exp cubin"))
+    else {
         return;
-    }
-    let cuda = match Cuda::load() {
-        Ok(cuda) => cuda,
-        Err(error) => {
-            eprintln!("skipped: no CUDA driver ({error})");
-            return;
-        }
     };
     let codes: Vec<u8> = (0u8..=255).collect();
     let mut total = 0_usize;
@@ -45,13 +38,19 @@ fn every_e4m3_code_decodes_the_way_the_host_decodes_it() {
     cuda.copy_htod(&device_codes, &codes).expect("upload codes");
     let device_out = cuda.alloc(codes.len() * 4, &mut total).expect("decoded");
     let (_, kernel) = cuda
-        .load_named(embedded_cubin(), "q4e_decode_f8e4m3")
-        .expect("the cubin carries q4e_decode_f8e4m3");
+        .load_named(embedded_cubin(), "token_decode_f8e4m3")
+        .expect("the cubin carries token_decode_f8e4m3");
     cuda.launch(
         kernel,
         (1, 1, 1),
         (256, 1, 1),
-        &[device_codes.0, device_out.0, codes.len() as u64],
+        &[
+            device_codes.0,
+            device_out.0,
+            codes.len() as u64,
+            u64::from(1.0f32.to_bits()),
+            0,
+        ],
     )
     .expect("decode launch");
     let mut bytes = vec![0_u8; codes.len() * 4];

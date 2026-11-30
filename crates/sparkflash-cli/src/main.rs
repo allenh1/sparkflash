@@ -16,8 +16,8 @@
 //!
 //! The binary is a thin dispatcher: each subcommand is one arm here and the logic lives in
 //! the crate that owns it, so everything the binary can do is also reachable as a library call
-//! and testable without a process. `models`, `doctor`, `trace`, `pack-engram` and `serve` are
-//! implemented today.
+//! and testable without a process. `models`, `onboard`, `doctor`, `trace`, `pack-engram` and
+//! `serve` are implemented today.
 //!
 //! The arms parse differently on purpose. `doctor` parses its own arguments inside
 //! `sparkflash_cli::doctor` because it takes a repeated `--nodes` list and echoes probe output
@@ -31,7 +31,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use sparkflash_cli::{convert, device_chain, doctor, inkling_tp4, models, serve};
+use sparkflash_cli::{arms, convert, device_chain, doctor, models, onboard, serve};
 use sparkflash_engram::packer::{CliArgs, run_cli};
 
 /// `pack-engram` options, shared verbatim with the standalone binary.
@@ -60,15 +60,24 @@ fn main() -> ExitCode {
         Some("pack-engram") => pack_engram(args),
         Some("convert") => convert::run(args),
         Some("models") => models::run(),
+        Some("onboard") => onboard::run(args),
+        Some("arms") => arms::run(args),
         Some("serve") => serve::run(args),
         Some("device-chain") => device_chain::run(args),
-        Some("inkling-tp4") => inkling_tp4::run(args),
+        // The Inkling device seam's command went with its crate: Inkling serves on the base. The
+        // name is refused rather than shown the usage line, which would exit as a success.
+        Some("inkling-tp4") => {
+            eprintln!(
+                "sparkflash inkling-tp4 is retired: Inkling serves on the base as a four-rank group (sparkflash serve --tp4-rank; see scripts/serve-four-node.sh)"
+            );
+            ExitCode::from(2)
+        }
         // `sparkflash --web` is the requested spelling; `sparkflash web` is the same entry point
         // with a conventional subcommand. Both hand the remaining arguments to the web crate.
         Some("--web") | Some("web") => sparkflash_web::run(args),
         _ => {
             println!(
-                "sparkflash: usage: sparkflash <models|--web|doctor|trace|pack-engram|convert|serve|device-chain|inkling-tp4>"
+                "sparkflash: usage: sparkflash <models|onboard|arms|--web|doctor|trace|pack-engram|convert|serve|device-chain>"
             );
             ExitCode::SUCCESS
         }

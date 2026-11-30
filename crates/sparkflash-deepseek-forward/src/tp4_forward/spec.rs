@@ -25,7 +25,7 @@
 //! counters back and the next step overwrites it. The Engram entries of the verify rows are written
 //! from the step's own token history before it runs.
 
-use super::batch::{Batch, ENCODER_LAYERS, Emission, Pools};
+use super::batch::{Batch, Emission, Pools};
 use super::draft::DraftState;
 use super::rows::{R_MAX, RowsState};
 use super::sample::Sampler;
@@ -43,7 +43,7 @@ const SPEC_EMBED_SEQ: u64 = u64::MAX - 0xE_0000;
 
 /// What the spec loop needs from the forward loop's scope.
 pub(super) struct SpecInputs<'s> {
-    pub(super) config: &'s sparkflash_engine::config::ModelConfig,
+    pub(super) config: &'s crate::plan::ModelConfig,
     pub(super) tail: &'s crate::tp4_tail::TailStage,
     pub(super) transport: &'s dyn sparkflash_comm::transport::Transport,
     pub(super) engram: Option<&'s EngramReader>,
@@ -80,8 +80,8 @@ pub(super) fn gather_rows(
     tokens: &[u32],
 ) -> Result<Vec<f32>, String> {
     let n = tokens.len();
-    let row_bytes = HIDDEN * 2;
-    let mut local = vec![0u16; n * HIDDEN];
+    let row_bytes = crate::plan::hidden() * 2;
+    let mut local = vec![0u16; n * crate::plan::hidden()];
     let mut bytes = vec![0u8; row_bytes];
     for (i, &token) in tokens.iter().enumerate() {
         let (owner, row) = embedding_location(token);
@@ -90,7 +90,7 @@ pub(super) fn gather_rows(
                 &mut bytes,
                 &Deviceptr(inputs.embed.0 + (row * row_bytes) as u64),
             )?;
-            for (slot, word) in local[i * HIDDEN..(i + 1) * HIDDEN]
+            for (slot, word) in local[i * crate::plan::hidden()..(i + 1) * crate::plan::hidden()]
                 .iter_mut()
                 .zip(bytes.as_chunks::<2>().0)
             {
@@ -98,7 +98,7 @@ pub(super) fn gather_rows(
             }
         }
     }
-    let mut gathered = vec![0u16; inputs.world * n * HIDDEN];
+    let mut gathered = vec![0u16; inputs.world * n * crate::plan::hidden()];
     let call = counter.get();
     counter.set(call.wrapping_add(1));
     inputs
@@ -109,12 +109,12 @@ pub(super) fn gather_rows(
             SPEC_EMBED_SEQ.wrapping_sub(call % 0x1_0000),
         )
         .map_err(|error| format!("spec embedding all-gather: {error}"))?;
-    let mut out = Vec::with_capacity(n * HIDDEN);
+    let mut out = Vec::with_capacity(n * crate::plan::hidden());
     for (i, &token) in tokens.iter().enumerate() {
         let (owner, _) = embedding_location(token);
-        let at = (owner * n + i) * HIDDEN;
+        let at = (owner * n + i) * crate::plan::hidden();
         out.extend(
-            gathered[at..at + HIDDEN]
+            gathered[at..at + crate::plan::hidden()]
                 .iter()
                 .map(|&word| f32::from_bits(u32::from(word) << 16)),
         );
@@ -133,12 +133,16 @@ pub(super) fn gather_rows(
 /// reclaims nothing, and a lookup moves only the aligned window that covers it.
 pub(super) struct EngramReader {
     slots: Vec<(Arc<fs::File>, u64, Arc<fs::File>, u64)>,
+    /// Each PLE layer's paged table (doc 09 P2), read on this path: the same files opened the
+    /// same way, the same windows, cache and threads. Empty for a stack with no PLE.
+    pub(super) ple: Vec<PleTable>,
     /// The `O_DIRECT` alignment the files are read at, or None when they are read through the page
     /// cache.
     direct: Option<u64>,
     /// The tokenizer's compressed token map: the n-grams are hashed over compressed ids
-    /// (engram.py's token map), never over raw ones.
-    compressor: sparkflash_engram::compress::TokenizerCompressor,
+    /// (engram.py's token map), never over raw ones. Its class count is the configuration's
+    /// engram_compressed_vocab_size, checked at open.
+    token_map: Vec<u32>,
     /// Entries already read, by (file, byte): the tables are weights, so an n-gram seen again (or a
     /// redrafted row) costs a copy instead of a device read.
     cache: Mutex<EntryCache>,
@@ -149,6 +153,18 @@ pub(super) struct EngramReader {
     /// Whether a gather reads each distinct table entry once and copies it to the rows that look
     /// it up again (SPARKFLASH_ENGRAM_DEDUPE=0 reads every row's entries).
     dedupe: bool,
+}
+
+/// A PLE layer's paged table: its hash (checked against the checkpoint's stored constants at
+/// open), its one scale, its head rows' width, the rows a shard holds, and each shard's file and
+/// the byte its tensor starts at.
+pub(super) struct PleTable {
+    pub(super) layer: usize,
+    hash: sparkflash_weights::ple::PleHash,
+    pub(super) scale: f32,
+    head_dim: usize,
+    shard_rows: u64,
+    shards: Vec<(Arc<fs::File>, u64)>,
 }
 
 /// Reader threads per gather: the lookups are small random reads, latency-bound one at a time, and
@@ -174,26 +190,31 @@ const ENGRAM_CACHE_ENTRIES: usize = 1 << 20;
 const ENGRAM_URING_ENTRIES: u32 = 512;
 
 impl EngramReader {
+    /// The paged tables of `config`'s Engram layers and PLE layers. `tokenizer` is read for the
+    /// Engram hash's compressed token map, and refused by name when Engram layers need it and
+    /// there is none; the PLE hashes raw ids and needs none.
     pub(super) fn open(
-        config: &sparkflash_engine::config::ModelConfig,
+        config: &crate::plan::ModelConfig,
         source: &dyn sparkflash_engine::weights::WeightSource,
-        tokenizer: &Path,
+        tokenizer: Option<&Path>,
     ) -> Result<Self, String> {
         use std::os::fd::AsRawFd as _;
-        // The hash constants (primes, offsets, multipliers) are the released model's two layers.
-        if config.engram_layer_ids != sparkflash_engram::ENGRAM_LAYERS
-            || sparkflash_engine::forward::engram::hash_columns(config)
-                != sparkflash_engram::hash::HASH_COLUMNS
-        {
-            return Err(format!(
-                "engram reader: layers {:?} with {} hash columns are not the released Engram layout",
-                config.engram_layer_ids,
-                sparkflash_engine::forward::engram::hash_columns(config)
-            ));
-        }
-        let compressor =
-            sparkflash_engram::compress::TokenizerCompressor::from_tokenizer_json(tokenizer)
+        // The layers and hash width are the open plan's facts: the reader opens the tables the
+        // plan's Engram parts claim, and the forward sizes its hash rows from the same facts.
+        // The map is the host reference's: the same builder, checked against the same
+        // configuration, hashed by the same function (engram_plan), at every shape.
+        let engram_layers = &config.engram_layer_ids;
+        let token_map = if engram_layers.is_empty() {
+            Vec::new()
+        } else {
+            let tokenizer =
+                tokenizer.ok_or("engram reader: no tokenizer.json for the compressed token map")?;
+            let token_map = sparkflash_engram::compress::compressed_token_map_json(tokenizer)
                 .map_err(|error| format!("engram reader: {}: {error}", tokenizer.display()))?;
+            sparkflash_engine::forward::engram::check_token_map(config, &token_map)
+                .map_err(|error| format!("engram reader: {}: {error}", tokenizer.display()))?;
+            token_map
+        };
         let direct = sparkflash_model::active_profile()
             .diagnostics
             .engram_direct
@@ -240,15 +261,45 @@ impl EngramReader {
             Ok((file, start))
         };
         let mut slots = Vec::new();
-        for layer in &config.engram_layer_ids {
-            let (codes, codes_at) = region(format!("layers.{layer}.engram.embed.weight"))?;
-            let (scales, scales_at) = region(format!("layers.{layer}.engram.embed.scale"))?;
+        for layer in engram_layers {
+            let (codes, codes_at) =
+                region(crate::plan::layer_claim(*layer, "engram.embed.weight").to_owned())?;
+            let (scales, scales_at) =
+                region(crate::plan::layer_claim(*layer, "engram.embed.scale").to_owned())?;
             slots.push((codes, codes_at, scales, scales_at));
+        }
+        // A PLE layer's table: its hash and scale as the host walk reads them (the stored
+        // constants checked against the derived hash), and its shards on the same path.
+        let mut ple = Vec::new();
+        for table in sparkflash_engine::forward::ple::table_reads(config, source, usize::MAX)
+            .map_err(|error| format!("engram reader: PLE: {error}"))?
+        {
+            let layer = table.layer;
+            let shards = (0..table.shards)
+                .map(|shard| {
+                    region(
+                        crate::plan::layer_claim(
+                            layer,
+                            &sparkflash_engine::tensor::PLE_TENSORS.shard(shard),
+                        )
+                        .to_owned(),
+                    )
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            ple.push(PleTable {
+                layer,
+                hash: table.hash,
+                scale: table.scale,
+                head_dim: table.head_dim,
+                shard_rows: table.shard_rows,
+                shards,
+            });
         }
         Ok(Self {
             slots,
+            ple,
             direct: direct.then_some(align),
-            compressor,
+            token_map,
             cache: Mutex::new(std::collections::HashMap::new()),
             cached: sparkflash_model::active_profile()
                 .diagnostics
@@ -314,6 +365,9 @@ fn finish_window(
 /// thread (the scope joins it).
 pub(super) struct Keepalive(Arc<KeepState>);
 
+/// The 4 KiB page the keepalive's O_DIRECT read touches: a host page size, not a model value.
+const PAGE_BYTES: usize = 4096;
+
 /// The keepalive thread's switch: armed, and the stop flag the disarmed thread waits on.
 struct KeepState {
     armed: std::sync::atomic::AtomicBool,
@@ -357,8 +411,8 @@ impl Keepalive {
         let worker = keep.clone();
         scope.spawn(move || {
             let mut page = vec![0u8; 8192];
-            let at = page.as_ptr().align_offset(4096);
-            let page = &mut page[at..at + 4096];
+            let at = page.as_ptr().align_offset(PAGE_BYTES);
+            let page = &mut page[at..at + PAGE_BYTES];
             let mut seed = 0x9E37_79B9_7F4A_7C15u64;
             loop {
                 if !worker.armed.load(Ordering::Acquire) {
@@ -373,7 +427,10 @@ impl Keepalive {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
-                if let Err(error) = file.read_exact_at(page, (seed % (len - 4096)) & !4095) {
+                if let Err(error) = file.read_exact_at(
+                    page,
+                    (seed % (len - PAGE_BYTES as u64)) & !(PAGE_BYTES as u64 - 1),
+                ) {
                     eprintln!("engram keepalive: {error}; stopping");
                     return;
                 }
@@ -1150,7 +1207,7 @@ impl DeviceLayer<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn engram_plan<'r>(
         &mut self,
-        config: &sparkflash_engine::config::ModelConfig,
+        config: &crate::plan::ModelConfig,
         reader: &'r EngramReader,
         history: &[u32],
         p0: usize,
@@ -1187,13 +1244,16 @@ impl DeviceLayer<'_> {
         let mut per_slot: Vec<Vec<ReadJob<'_>>> = vec![Vec::new(); slots];
         let mut hashes = Vec::new();
         let mut skips = Vec::with_capacity(n * slots);
-        sparkflash_engram::hash::hash_history(
-            &reader.compressor,
+        // The host reference's hash over the configuration's layout (its primes, offsets,
+        // multipliers, orders and layers), so every shape hashes as the reference does.
+        sparkflash_engine::forward::engram::ngram_hashes_mapped(
+            config,
+            Some(&reader.token_map),
             &history[..p0 + n],
             p0,
-            sparkflash_engine::forward::engram::HASH_SENTINEL,
             &mut hashes,
-        );
+        )
+        .map_err(|error| format!("engram set: {error}"))?;
         for row in 0..n {
             let position = p0 + row;
             for (slot, slot_jobs) in per_slot.iter_mut().enumerate() {
@@ -1205,8 +1265,16 @@ impl DeviceLayer<'_> {
                 let table_rows = config
                     .engram_rows(layer)
                     .ok_or("engram set: no table height")?;
-                let skip = ids.contains(&sparkflash_engine::forward::engram::HASH_SENTINEL)
-                    || ids.iter().any(|&id| id as usize >= table_rows);
+                // A dead token's row is all sentinels and takes no part. A bucket past the table
+                // means the hash layout and the table disagree, which once left Engram silently
+                // unread at another shape, so it is refused rather than skipped.
+                let skip = ids.contains(&sparkflash_engine::forward::engram::HASH_SENTINEL);
+                if !skip && let Some(&id) = ids.iter().find(|&&id| id as usize >= table_rows) {
+                    return Err(format!(
+                        "engram set: layer {layer} position {position}: bucket {id} is past the \
+                         {table_rows}-row table"
+                    ));
+                }
                 if !by_row {
                     engram.skip[slot * engram.positions + position] = skip;
                 }
@@ -1256,6 +1324,87 @@ impl DeviceLayer<'_> {
             counts,
             cached: true,
             shard,
+            dups,
+        }))
+    }
+
+    /// The PLE tables' reads for rows p0..p0+n of `history`, staged at rows row0.. of `cap` per
+    /// table (`embed` bytes a row: every head's row, in head order): the hash the host walk
+    /// takes, the same windows, cache and threads as an Engram gather. None for a stack with no
+    /// PLE.
+    ///
+    /// # Errors
+    /// Rows outside the history or the staging, or a row past the table's shards.
+    pub(super) fn ple_plan<'r>(
+        reader: &'r EngramReader,
+        history: &[u32],
+        (p0, n): (usize, usize),
+        (row0, cap): (usize, usize),
+    ) -> Result<Option<EngramGather<'r>>, String> {
+        let Some(first) = reader.ple.first() else {
+            return Ok(None);
+        };
+        if p0 + n > history.len() || row0 + n > cap {
+            return Err(format!(
+                "ple set: rows {p0}..{} of a {}-id history at staging rows {row0}.. of {cap}",
+                p0 + n,
+                history.len()
+            ));
+        }
+        let heads = first.hash.layout.heads.len();
+        let embed = heads * first.head_dim;
+        let mut per_slot: Vec<Vec<ReadJob<'_>>> = Vec::with_capacity(reader.ple.len());
+        for (slot, table) in reader.ple.iter().enumerate() {
+            if table.hash.layout.heads.len() * table.head_dim != embed {
+                return Err(format!(
+                    "ple set: layer {} rows are {} heads of {} bytes, and the first PLE layer's {embed}",
+                    table.layer,
+                    table.hash.layout.heads.len(),
+                    table.head_dim
+                ));
+            }
+            let mut jobs = Vec::with_capacity(n * heads);
+            for (row, ids) in table.hash.rows(&history[..p0 + n], p0).iter().enumerate() {
+                let base = (slot * cap + row0 + row) * embed;
+                for (head, &id) in ids.iter().enumerate() {
+                    let shard = usize::try_from(id / table.shard_rows).unwrap_or(usize::MAX);
+                    let (file, at) = table.shards.get(shard).ok_or_else(|| {
+                        format!(
+                            "ple set: layer {} position {}: row {id} is past the {} shards of {} rows",
+                            table.layer,
+                            p0 + row,
+                            table.shards.len(),
+                            table.shard_rows
+                        )
+                    })?;
+                    jobs.push((
+                        slot,
+                        &**file,
+                        at + (id % table.shard_rows) * table.head_dim as u64,
+                        base + head * table.head_dim,
+                        table.head_dim,
+                    ));
+                }
+            }
+            per_slot.push(jobs);
+        }
+        let mut dups = Vec::new();
+        if reader.dedupe {
+            dedupe_reads(&mut per_slot, &mut dups);
+        }
+        let counts = per_slot.iter().map(Vec::len).collect();
+        Ok(Some(EngramGather {
+            reader,
+            n,
+            stride: embed,
+            cap,
+            row0,
+            at: 0,
+            skips: Vec::new(),
+            jobs: per_slot.into_iter().flatten().collect(),
+            counts,
+            cached: true,
+            shard: None,
             dups,
         }))
     }
@@ -1373,7 +1522,7 @@ impl DeviceLayer<'_> {
     /// The Engram entries of rows p0..p0+n, read and uploaded before returning.
     pub(super) fn engram_set_rows(
         &mut self,
-        config: &sparkflash_engine::config::ModelConfig,
+        config: &crate::plan::ModelConfig,
         reader: &EngramReader,
         history: &[u32],
         p0: usize,
@@ -1393,6 +1542,101 @@ impl DeviceLayer<'_> {
             let at = self.engram_entry(slot, gather.at, gather.stride)?;
             self.cuda.copy_htod(&at, &bytes[offset..offset + len])?;
         }
+        Ok(())
+    }
+
+    /// Rows p0..p0+n's PLE table rows (doc 09 P2), read on the shared Engram reader into the
+    /// device's pinned staging at step rows row0.., then queued on the run's stream into the rows
+    /// state's codes. They are read before the pass's layers are queued, as the crate reads them
+    /// inside its step. A stack with no PLE reads nothing.
+    ///
+    /// # Errors
+    /// A reader whose PLE tables disagree with the device's (their count or a scale's bits), rows
+    /// past the staging or the rows state, a failed read, or the driver's refusal.
+    pub(super) fn ple_set_rows(
+        &self,
+        rows: &RowsState,
+        reader: &EngramReader,
+        history: &[u32],
+        (p0, n): (usize, usize),
+        row0: usize,
+    ) -> Result<(), String> {
+        let device = self.stated.as_ref().and_then(|stated| stated.ple.as_ref());
+        let state = rows.stated.as_ref().and_then(|state| state.ple.as_ref());
+        let (ple, ple_rows) = match (device, state) {
+            (Some(ple), Some(ple_rows)) => (ple, ple_rows),
+            (None, _) if reader.ple.is_empty() => return Ok(()),
+            (None, _) => {
+                return Err(format!(
+                    "ple set: the reader holds {} PLE tables and the device runs no PLE",
+                    reader.ple.len()
+                ));
+            }
+            (Some(_), None) => return Err("ple set: the rows state carved no PLE rows".to_owned()),
+        };
+        if reader.ple.len() != ple.scales.len()
+            || reader
+                .ple
+                .iter()
+                .zip(&ple.scales)
+                .any(|(table, scale)| table.scale.to_bits() != scale.to_bits())
+        {
+            return Err(format!(
+                "ple set: the reader's {} PLE tables (scales {:?}) are not the arena's {} (scales {:?})",
+                reader.ple.len(),
+                reader
+                    .ple
+                    .iter()
+                    .map(|table| table.scale)
+                    .collect::<Vec<_>>(),
+                ple.scales.len(),
+                ple.scales
+            ));
+        }
+        let cap = ple.staging_rows;
+        if row0 + n > cap.min(ple_rows.rows) {
+            return Err(format!(
+                "ple set: step rows {row0}..{} past the {cap}-row staging or the {}-row state",
+                row0 + n,
+                ple_rows.rows
+            ));
+        }
+        let Some(gather) = Self::ple_plan(reader, history, (p0, n), (row0, cap))? else {
+            return Ok(());
+        };
+        let embed = ple.geometry.embed;
+        if gather.stride != embed {
+            return Err(format!(
+                "ple set: the tables' rows are {} bytes and the branch embeds {embed}",
+                gather.stride
+            ));
+        }
+        {
+            let mut dirty = ple.dirty.borrow_mut();
+            if dirty
+                .iter()
+                .any(|&(start, end)| start < row0 + n && row0 < end)
+            {
+                self.cuda.host_wait(&ple.fence)?;
+                dirty.clear();
+            }
+        }
+        gather.read_all(&Staging::of(&ple.staging), ENGRAM_READ_THREADS)?;
+        for slot in 0..gather.slots() {
+            self.cuda.copy_htod_async(
+                &Deviceptr(ple_rows.codes.0 + ((slot * ple_rows.rows + row0) * embed) as u64),
+                &ple.staging,
+                (slot * cap + row0) * embed,
+                n * embed,
+            )?;
+        }
+        self.cuda.run_mark(&ple.fence)?;
+        ple.dirty.borrow_mut().push((row0, row0 + n));
+        let mut staged = ple.staged.borrow_mut();
+        staged.retain(|&(codes, start, count)| {
+            codes != ple_rows.codes.0 || start + count <= row0 || row0 + n <= start
+        });
+        staged.push((ple_rows.codes.0, row0, n));
         Ok(())
     }
 
@@ -1510,7 +1754,7 @@ impl DeviceLayer<'_> {
     /// Engram reads (`task`, staged in its pinned buffer) are waited for and uploaded just before
     /// its slot's layer (the chunks share the arena rows: the run's stream orders each upload after
     /// the previous chunk's reads of them). The first `encoder_only` chunks stop after the
-    /// encoder layers ([`ENCODER_LAYERS`]). Each chunk's launches run on its lane
+    /// encoder layers ([`super::batch::encoder_layers`]). Each chunk's launches run on its lane
     /// ([`DeviceLayer::enter_lane`]; [`super::lanes::NO_LANE`] keeps the selected one). `then`
     /// runs once every layer is queued. Returns the ms spent waiting for reads.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -1537,7 +1781,8 @@ impl DeviceLayer<'_> {
             "prefill",
             chunks.iter().map(|&(_, _, _, n, _)| n).sum(),
         );
-        if encoder_only > chunks.len() || staged.len() < ENCODER_LAYERS {
+        let encoder_layers = super::batch::encoder_layers();
+        if encoder_only > chunks.len() || staged.len() < encoder_layers {
             return Err(format!(
                 "paired prefill: {encoder_only} encoder-only chunks of {} over {} layers",
                 chunks.len(),
@@ -1573,7 +1818,7 @@ impl DeviceLayer<'_> {
             for (layer, weights) in staged.iter().enumerate() {
                 // The decoder layers run the chunks after the encoder-only ones (a suffix, so the
                 // merged pass's rows are the suffix of its list too).
-                let chunks = if layer < ENCODER_LAYERS {
+                let chunks = if layer < encoder_layers {
                     chunks
                 } else {
                     &chunks[encoder_only..]
@@ -1582,9 +1827,18 @@ impl DeviceLayer<'_> {
                     break;
                 }
                 let merged = &merged[merged.len() - chunks.len()..];
-                let merge = merge && chunks.len() > 1;
+                // A format block's experts run on the format route, a pass a chunk.
+                let merge = merge && chunks.len() > 1 && !self.routed_format_serves(layer);
                 self.set_seam_weights(*weights);
                 let slot = engram_layers.iter().position(|&target| target == layer);
+                // A block that runs its parts one at a time takes each chunk through them whole.
+                if !Self::block_fused(layer) {
+                    for &(rows, lane, p0, n, _) in chunks {
+                        self.enter_lane(lane)?;
+                        self.run_layer_rows(rows, layer, p0, n)?;
+                    }
+                    continue;
+                }
                 for &(rows, lane, p0, n, task) in chunks {
                     self.enter_lane(lane)?;
                     if let (Some(reads), Some((task, pinned)), Some(slot)) = (reads, task, slot) {
@@ -1657,13 +1911,213 @@ impl DeviceLayer<'_> {
         n: usize,
     ) -> Result<(), String> {
         sparkflash_kernels::cuda_driver::stage_timing_forward("prefill", n);
+        let dump = rows_dump_dir()?;
+        let _sublayers = SublayerDump::open(dump.clone());
+        let b = rows.b;
+        let (dim, hc) = (self.dim, self.hc_mult);
+        if let Some(dir) = dump.as_deref() {
+            self.rows_dump(
+                dir,
+                "embed",
+                &[("stream", b.stream, n * hc * dim * 4)],
+                p0,
+                n,
+            )?;
+        }
         for (layer, weights) in staged.iter().enumerate() {
             self.set_seam_weights(*weights);
-            self.run_layer_rows(rows, layer, p0, n)?;
+            let Some(dir) = dump.as_deref().filter(|_| Self::block_fused(layer)) else {
+                self.run_layer_rows(rows, layer, p0, n)?;
+                // A block that runs its parts one at a time: what its attention left (a
+                // grouped-query block's f32 rows too) and its stream out.
+                if let Some(dir) = dump.as_deref() {
+                    let name = format!("L{layer:02}");
+                    let mut buffers = vec![
+                        ("attn_normed", b.normed, n * dim * 4),
+                        ("attn_out", b.attn_out, n * dim * 2),
+                        ("attn_reduced", b.reduced, n * dim * 2),
+                        ("stream", b.stream, n * hc * dim * 4),
+                    ];
+                    if let Some(grouped) = rows.grouped.as_ref() {
+                        let (query, kv) = (grouped.shape.query_width(), grouped.shape.kv_width());
+                        let g = grouped.rows;
+                        buffers.extend([
+                            ("gqa_query", g.query.0, n * query * 4),
+                            ("gqa_key", g.key.0, n * kv * 4),
+                            ("gqa_value", g.value.0, n * kv * 4),
+                            ("gqa_attended", g.attended.0, n * query * 4),
+                        ]);
+                    }
+                    // A stated stack's FFN rows: the router's picks and weights, the routed
+                    // experts' outputs ([rows][top_k][hidden]), the shared expert's and the
+                    // sublayer's f32 branch.
+                    if let (Some(state), Some(stated)) =
+                        (rows.stated.as_ref(), self.stated.as_ref())
+                    {
+                        let top_k = stated.widths.top_k.max(1);
+                        buffers.extend([
+                            (
+                                "moe_logits",
+                                state.router.logits.0,
+                                n * stated.widths.experts.max(1) * 4,
+                            ),
+                            ("moe_indices", state.router.indices.0, n * top_k * 4),
+                            ("moe_weights", state.router.weights.0, n * top_k * 4),
+                            ("moe_expert_out", state.expert_out.0, n * top_k * dim * 4),
+                            ("moe_shared", state.shared.0, n * dim * 4),
+                            ("moe_branch", state.branch.0, n * dim * 4),
+                        ]);
+                    }
+                    if let Some(recurrent) = rows
+                        .recurrent
+                        .as_ref()
+                        .filter(|_| super::rows::recurrent_block(layer).is_ok())
+                    {
+                        let (conv, value) = (
+                            recurrent.geometry.conv_width(),
+                            recurrent.geometry.value_width(),
+                        );
+                        match &recurrent.body {
+                            super::rows::RecurrentBody::Gdn { rows: g, .. } => {
+                                buffers.extend([
+                                    ("gdn_raw", g.raw.0, n * conv * 4),
+                                    ("gdn_z", g.z.0, n * value * 4),
+                                    ("gdn_mixed", g.mixed.0, n * conv * 4),
+                                    ("gdn_gated", g.attended.0, n * value * 4),
+                                ]);
+                            }
+                            super::rows::RecurrentBody::Kda { rows: g, .. } => {
+                                buffers.extend([
+                                    ("kda_raw", g.raw.0, n * conv * 4),
+                                    ("kda_mixed", g.mixed.0, n * conv * 4),
+                                    ("kda_attended", g.attended.0, n * value * 4),
+                                ]);
+                            }
+                        }
+                    }
+                    self.rows_dump(dir, &name, &buffers, p0, n)?;
+                }
+                continue;
+            };
+            let name = format!("L{layer:02}");
+            self.run_layer_attn(rows, layer, p0, n)?;
+            self.rows_dump(
+                dir,
+                &name,
+                &[
+                    ("attn_normed", b.normed, n * dim * 4),
+                    ("attn_mix", b.attn_mix, n * super::rows::MIX_ROWS * 4),
+                    ("attn_out", b.attn_out, n * dim * 2),
+                    ("attn_reduced", b.reduced, n * dim * 2),
+                ],
+                p0,
+                n,
+            )?;
+            self.run_layer_ffn(rows, layer, p0, n)?;
+            self.rows_dump(
+                dir,
+                &name,
+                &[
+                    ("ffn_mix", b.ffn_mix, n * super::rows::MIX_ROWS * 4),
+                    ("ffn_x", b.ffn_x, n * dim * 2),
+                    ("moe_reduced", b.moe_reduced, n * dim * 2),
+                    ("stream", b.stream, n * hc * dim * 4),
+                ],
+                p0,
+                n,
+            )?;
         }
         self.wait_collectives()?;
         Ok(())
     }
+
+    /// Each `(suffix, buffer, bytes)` of the rows as `<dir>/<name>-<suffix>.bin` (a suffix names its
+    /// workspace span, whose dtype the span documents; the BF16 spans are half the f32 width), after the device
+    /// has finished every launch queued so far. A diagnostic: it stalls the step at each call.
+    pub(super) fn rows_dump(
+        &self,
+        dir: &std::path::Path,
+        name: &str,
+        buffers: &[(&str, u64, usize)],
+        p0: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        self.wait_collectives()?;
+        self.cuda.synchronize()?;
+        for &(suffix, buffer, len) in buffers {
+            let mut bytes = vec![0u8; len];
+            self.cuda
+                .copy_dtoh(&mut bytes, &Deviceptr(buffer))
+                .map_err(|error| format!("rows dump {name}-{suffix}: {error}"))?;
+            let path = dir.join(format!("{name}-{suffix}.bin"));
+            std::fs::write(&path, &bytes)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+        println!(
+            "sparkflash serve: rows dump {}/{name} rows={n} p0={p0} hc={} dim={}",
+            dir.display(),
+            self.hc_mult,
+            self.dim
+        );
+        Ok(())
+    }
+}
+
+/// Counts the prefill passes [rows_dump_dir] has handed out: only the first is dumped.
+static ROWS_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `SPARKFLASH_ROWS_DUMP=<dir>`: the directory for the first prefill pass's per-layer stream
+/// (run with `SPARKFLASH_WARMUP=0` so it is a client prompt's, not the warm-up's), created here.
+/// None once that pass has been dumped, or when unset.
+fn rows_dump_dir() -> Result<Option<std::path::PathBuf>, String> {
+    let Some(dir) = sparkflash_model::active_profile()
+        .diagnostics
+        .rows_dump
+        .clone()
+    else {
+        return Ok(None);
+    };
+    if ROWS_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("rows dump {}: {error}", dir.display()))?;
+    Ok(Some(dir))
+}
+
+/// The directory of the pass [rows_dump_dir] is dumping, while it runs: a stated block's walk
+/// dumps each sublayer's rows there too ([sublayer_dump_dir]), which the per-layer dump cannot,
+/// because a block's sublayers reuse the same buffers.
+static SUBLAYER_DUMP: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Holds [SUBLAYER_DUMP] for the length of the dumped pass, and clears it however the pass ends.
+struct SublayerDump;
+
+impl SublayerDump {
+    fn open(dir: Option<std::path::PathBuf>) -> Option<Self> {
+        let dir = dir?;
+        *SUBLAYER_DUMP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir);
+        Some(Self)
+    }
+}
+
+impl Drop for SublayerDump {
+    fn drop(&mut self) {
+        *SUBLAYER_DUMP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// The directory a sublayer's rows are dumped into, while the dumped pass runs; None otherwise.
+pub(super) fn sublayer_dump_dir() -> Option<std::path::PathBuf> {
+    SUBLAYER_DUMP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// The modelled wall of a c=1 step on GB10 that verifies `depth` drafts (ms): the draft, the
@@ -1676,42 +2130,16 @@ pub(super) const STEP_COST: StepCost = StepCost {
     prior_tokens_per_ms: 0.06,
 };
 
-/// The rows the shared step's cost model bends at: a step of up to this many rows is the
-/// narrow body, past it the wide one (the bucket split the model is fit over).
-pub(super) const BAND_ROWS: usize = 16;
-
-/// What a shared step costs for each sequence past the first, besides its anchor row (ms): its
-/// draft block, its segment's seam and select, its head row. This is the term the step model
-/// carried before it was measured; a four-number profile value keeps it, so a value that does not
-/// name it cannot move the per-sequence part of a step.
-pub(super) const SEQ_MS: f64 = 2.3;
-
-/// A shared step's cost model: a0 + a1 * rows up to [BAND_ROWS] rows, b0 + b1 * rows above,
-/// and seq_ms for each sequence past the first (ms). The trace's per-tick decode line (rows and
-/// milliseconds) is this model's target: one shared step, in rows and in sequences.
-pub(super) type StepModel = (f64, f64, f64, f64, f64);
+// The shared step's band model and its defaults moved to `sparkflash_runtime::tick`; the
+// forward's profile plumbing and cost policy stay here.
+#[cfg(test)]
+pub(super) use sparkflash_runtime::tick::BAND_ROWS;
+pub(super) use sparkflash_runtime::tick::{SEQ_MS, StepModel, band};
 
 /// The modelled wall of a shared step over the given number of verified rows (ms), for the tests
 /// that pin the model.
 #[cfg(test)]
-#[must_use]
-pub(super) fn batch_step_ms(model: StepModel, rows: usize) -> f64 {
-    band(model).rows_ms(rows)
-}
-
-/// The step model as the shared row share's wall ([sparkflash_runtime::BandWall]).
-#[must_use]
-pub(super) fn band(model: StepModel) -> sparkflash_runtime::BandWall {
-    let (a0, a1, b0, b1, seq_ms) = model;
-    sparkflash_runtime::BandWall {
-        a0,
-        a1,
-        b0,
-        b1,
-        seq_ms,
-        band_rows: BAND_ROWS,
-    }
-}
+pub(super) use sparkflash_runtime::tick::batch_step_ms;
 
 /// [batch_step_cost] over one profile value: a0,a1,b0,b1[,seq_ms], or the flat band that
 /// reproduces [STEP_COST] over the step's actual rows when the value is absent. (A malformed
@@ -1904,7 +2332,7 @@ pub(super) fn cut_step(
 pub(super) fn generate(
     device: &mut DeviceLayer<'_>,
     rows: &RowsState,
-    draft: &DraftState,
+    draft: Option<&DraftState>,
     inputs: &SpecInputs<'_>,
     k: usize,
     request: &SpecRequest<'_>,
@@ -1922,7 +2350,7 @@ pub(super) fn generate(
 pub(super) fn run_spec(
     device: &mut DeviceLayer<'_>,
     rows: &RowsState,
-    draft: &DraftState,
+    draft: Option<&DraftState>,
     inputs: &SpecInputs<'_>,
     k: usize,
     max_new: usize,
@@ -2013,7 +2441,7 @@ fn sampler_from_env() -> Result<Sampler, String> {
 pub(super) fn serve(
     device: &mut DeviceLayer<'_>,
     rows: &RowsState,
-    draft: &DraftState,
+    draft: Option<&DraftState>,
     inputs: &SpecInputs<'_>,
     k: usize,
     link: &mut dyn DeviceLink,
@@ -2028,6 +2456,32 @@ pub(super) fn serve(
             link.fail(error);
         }
         served
+    })
+}
+
+/// The conformance fixture's walk ([crate::device_link::WalkCommand]) on the serving scheduler:
+/// each command runs on this thread, through the scheduler's own prefill and token-rows bodies,
+/// until every sender is gone. The runtime owns reuse and the chunks here, so the scheduler runs
+/// in its walk mode ([Batch::walk_mode]).
+pub(super) fn serve_walk(
+    device: &mut DeviceLayer<'_>,
+    rows: &RowsState,
+    draft: Option<&DraftState>,
+    inputs: &SpecInputs<'_>,
+    k: usize,
+    walk: &std::sync::mpsc::Receiver<crate::device_link::WalkRequest>,
+) -> Result<(), String> {
+    std::thread::scope(|scope| {
+        let pools = Pools::start(scope, inputs);
+        let mut batch = Batch::new(device, rows, draft, inputs, &pools, k)?;
+        batch.walk_mode();
+        println!("walk server: {}", batch.describe());
+        while let Ok(request) = walk.recv() {
+            let answer = batch.walk_command(request.command);
+            // A walk that left before its answer loses only that answer.
+            let _ = request.reply.send(answer);
+        }
+        Ok(())
     })
 }
 
@@ -2054,9 +2508,12 @@ fn serve_ticks(
             );
         }
     }
+    batch.refuse_unbackable_lanes(inputs.rank)?;
     if inputs.rank == 0 {
+        let ledger = batch.ledger();
+        ledger.require_complete()?;
         println!("sparkflash serve: {}", batch.describe());
-        println!("sparkflash serve: {}", batch.ledger());
+        println!("sparkflash serve: {ledger}");
     }
     // SPARKFLASH_TICK_AHEAD=0: rank 0 decides each tick when the last one ends, and the
     // workers wait for its frame at every step.
@@ -2094,8 +2551,13 @@ fn serve_ticks(
             }
         };
         for Emission { seq, tokens, done } in emissions {
+            let scores = batch.take_scores(seq, tokens.len());
+            if done.is_some() {
+                // An ended sequence's rows past its last emitted token go with it.
+                batch.take_scores(seq, usize::MAX);
+            }
             if !tokens.is_empty() {
-                link.emit(seq, &tokens, done.is_some());
+                link.emit(seq, &tokens, &scores, done.is_some());
             }
             match done {
                 Some(Ok(outcome)) => link.finish(seq, Ok(&outcome.device()))?,
@@ -2141,15 +2603,12 @@ mod tests {
         EngramReader {
             slots: Vec::new(),
             direct,
-            compressor: sparkflash_engram::compress::TokenizerCompressor::from_lookup(
-                vec![0; 3],
-                sparkflash_engram::layout::COMPRESSED_VOCAB_SIZE,
-            )
-            .expect("lookup"),
+            token_map: vec![0; 3],
             cache: Mutex::new(std::collections::HashMap::new()),
             cached: true,
             shard: true,
             dedupe: true,
+            ple: Vec::new(),
         }
     }
 

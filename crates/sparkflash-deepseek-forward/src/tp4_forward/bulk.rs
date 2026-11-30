@@ -430,7 +430,13 @@ impl MoeShare {
             ids: alloc(tokens * top_k * 4, true)?.0,
             weights: alloc(tokens * top_k * 4, true)?.0,
         };
-        let [sorted, items, items_count, codes, scales, slot] = MoeBulk::buffer_bytes(tokens);
+        let [sorted, items, items_count, codes, scales, slot] = MoeBulk::buffer_bytes(
+            device.routed_geometry.experts,
+            device.routed_geometry.top_k,
+            device.routed_geometry.local_inter,
+            device.routed_geometry.dim,
+            tokens,
+        );
         Ok(Self {
             stride,
             ways,
@@ -565,17 +571,26 @@ impl BulkState {
     ) -> Result<Self, String> {
         let cuda = device.cuda;
         let mut modules = Vec::new();
-        let (mma, _) = cached_cubin(&kernel_dir.join("opt_mma_sm121.cubin"))
-            .map_err(|error| format!("bulk: {error}"))?;
+        let (mma, _) = cached_cubin(&crate::rows_family::path(
+            kernel_dir,
+            crate::rows_family::MMA,
+        ))
+        .map_err(|error| format!("bulk: {error}"))?;
         modules.push(sparkflash_kernels::mxfp8_gemv_launch::install_mma(
             cuda, &mma,
         )?);
         let (select, _) = cached_cubin(&kernel_dir.join("opt_select_sm121.cubin"))
             .map_err(|error| format!("bulk: {error}"))?;
-        let (misc, _) = cached_cubin(&kernel_dir.join("opt_misc_sm121.cubin"))
-            .map_err(|error| format!("bulk: {error}"))?;
-        let (rows_cubin, _) = cached_cubin(&kernel_dir.join("opt_rows_sm121.cubin"))
-            .map_err(|error| format!("bulk: {error}"))?;
+        let (misc, _) = cached_cubin(&crate::rows_family::path(
+            kernel_dir,
+            crate::rows_family::MISC,
+        ))
+        .map_err(|error| format!("bulk: {error}"))?;
+        let (rows_cubin, _) = cached_cubin(&crate::rows_family::path(
+            kernel_dir,
+            crate::rows_family::ROWS,
+        ))
+        .map_err(|error| format!("bulk: {error}"))?;
         let mut load = |cubin: &[u8], name: &'static str| -> Result<Kernel, String> {
             let (module, kernel) = cuda.load_named(cubin, name)?;
             modules.push(module);
@@ -650,7 +665,13 @@ impl BulkState {
                 plan_threads: sparkflash_model::active_profile().plan.block_threads(),
             },
             None => {
-                let [sorted, items, items_count, codes, scales, slot] = MoeBulk::buffer_bytes(cap);
+                let [sorted, items, items_count, codes, scales, slot] = MoeBulk::buffer_bytes(
+                    device.routed_geometry.experts,
+                    device.routed_geometry.top_k,
+                    device.routed_geometry.local_inter,
+                    device.routed_geometry.dim,
+                    cap,
+                );
                 MoeBulk {
                     plan: moe_kernels[0],
                     gate_up: moe_kernels[1],
@@ -1188,29 +1209,43 @@ impl DeviceLayer<'_> {
             (n * heads) as u32,
         )?;
         let lora = self.projections[0].cols as usize;
-        launch_opt(
-            cuda,
-            OptKind::Fp8aBf16o,
-            &OptArgs {
-                a: b.q_codes,
-                a_scales: b.q_scales,
-                w: wq_b.0,
-                ws: wq_b_scales.0,
-                out: b.idx_query,
-                cols: index_cols as u32,
-                inner: lora as u32,
-                tokens: n as u32,
-                a_tok_stride: lora as u64,
-                out_tok_stride: index_cols as u64,
-                groups: 1,
-                a_grp_stride: 0,
-                w_grp_stride: 0,
-                s_grp_stride: 0,
-                out_grp_stride: 0,
-                k_stride_blocks: 0,
-            },
-        )
-        .map_err(|error| refusal(&format!("wq_b: {error}")))?;
+        if let Some(route) = self.layer_dense(layer).indexer {
+            self.index_query_dense(
+                route,
+                wq_b,
+                wq_b_scales,
+                b.q_normed,
+                b.idx_query,
+                index_cols,
+                lora,
+                n,
+            )
+            .map_err(|error| refusal(&format!("wq_b: {error}")))?;
+        } else {
+            launch_opt(
+                cuda,
+                OptKind::Fp8aBf16o,
+                &OptArgs {
+                    a: b.q_codes,
+                    a_scales: b.q_scales,
+                    w: wq_b.0,
+                    ws: wq_b_scales.0,
+                    out: b.idx_query,
+                    cols: index_cols as u32,
+                    inner: lora as u32,
+                    tokens: n as u32,
+                    a_tok_stride: lora as u64,
+                    out_tok_stride: index_cols as u64,
+                    groups: 1,
+                    a_grp_stride: 0,
+                    w_grp_stride: 0,
+                    s_grp_stride: 0,
+                    out_grp_stride: 0,
+                    k_stride_blocks: 0,
+                },
+            )
+            .map_err(|error| refusal(&format!("wq_b: {error}")))?;
+        }
         self.bulk_rope(bulk, b.idx_query, index_dim, heads, n, p0, 1)?;
         sparkflash_kernels::pool_group_launch::launch_fp4_round_trip(
             cuda,
@@ -1353,6 +1388,7 @@ impl DeviceLayer<'_> {
         };
         let mask_bytes = rows.mask_bytes;
         let stride = n_max.next_multiple_of(8);
+        let selected_stride = crate::plan::selected_stride();
         let slice = ((SCORE_ENTRIES / stride) / SCORE_ROWS * SCORE_ROWS).max(SCORE_ROWS);
         let mut y0 = 0;
         while y0 < n {
@@ -1390,7 +1426,7 @@ impl DeviceLayer<'_> {
                     (1024, 1, 1),
                     &[
                         bulk.scores,
-                        b.selected + (y0 * SELECTED_STRIDE * 4) as u64,
+                        b.selected + (y0 * selected_stride * 4) as u64,
                         if mask_mode == 1 { masks } else { 0 },
                         if mask_mode == 2 { masks } else { 0 },
                         bulk.select_scratch,
@@ -1402,7 +1438,7 @@ impl DeviceLayer<'_> {
                         self.candidate_topk_blocks as u64,
                         self.candidate_block_size as u64,
                         stride as u64,
-                        SELECTED_STRIDE as u64,
+                        selected_stride as u64,
                         (mask_bytes / 4) as u64,
                         bulk.select_words as u64,
                     ],
@@ -1540,13 +1576,20 @@ impl DeviceLayer<'_> {
         n: usize,
     ) -> Result<(), String> {
         let b = rows.b;
+        // The expert count and top-k are the open plan's routed geometry; the resolved router
+        // entries enforce the compiled shape at open.
         let experts = self.routed_geometry.experts;
-        if experts != 384 || self.routed_geometry.top_k != 6 {
-            return Err("bulk router: the kernels hold 384 experts, top 6".to_owned());
+        // The body's column tiles are 128 wide and it bounds a partial tile at 32 columns
+        // (opt_mma_bf16_body's col_tiles), so a count under 128 (the second shape's 64) is one
+        // tile, not none.
+        if !experts.is_multiple_of(32) {
+            return Err(format!(
+                "bulk router: {experts} experts are not whole 32-column tiles"
+            ));
         }
         self.cuda.launch(
             bulk.k.router_dots,
-            ((experts / 128) as u32, (n as u32).div_ceil(128), 1),
+            ((experts as u32).div_ceil(128), (n as u32).div_ceil(128), 1),
             (256, 1, 1),
             &[
                 b.ffn_x,
@@ -1565,9 +1608,6 @@ impl DeviceLayer<'_> {
         )
     }
 }
-
-/// The selected list's row stride in u32 ids (as the rows step's).
-const SELECTED_STRIDE: usize = 512;
 
 #[cfg(test)]
 mod index_pack_tests {

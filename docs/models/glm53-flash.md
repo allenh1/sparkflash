@@ -1,8 +1,11 @@
 # GLM-5.3-Flash (FP8, TP=4)
 
-zai-org/GLM-5.3-Flash is a 321B-parameter (18B active) hybrid-attention MoE. The pack is
-`crates/sparkflash-model-glm5-next`; this page covers the serving frontend that turns the rank
-into an OpenAI-shaped endpoint.
+zai-org/GLM-5.3-Flash is a 321B-parameter (18B active) hybrid-attention MoE. It has no model
+crate: the family serves on the base's engine, built at load from its own `config.json`, and
+[08-glm-on-the-base.md](../engine/08-glm-on-the-base.md) is the record of that move. The first
+two sections below describe today's serving. **Everything from "The crate, as it was" on
+describes the GLM crate, deleted on 2026-11-26**: its numbers, switch names and file paths are
+history, kept for the measurements.
 
 ## The model
 
@@ -16,19 +19,60 @@ into an OpenAI-shaped endpoint.
 | Vocabulary / context | 154,880 / 1,048,576 positions |
 | Release | BF16 642.6 GB; FP8 328.3 GB (82 GB a rank over four 128 GB nodes) |
 
-The architecture, tensor plan, host reference and device rank are documented in the crate root
-([crate](../../crates/sparkflash-model-glm5-next/)); the device arm runs the Qwen4-Exp pack's
-cubin.
+The architecture is read from the checkpoint's `config.json`; the base's description of it is
+in [08-glm-on-the-base.md](../engine/08-glm-on-the-base.md).
 
-## The serving frontend
+## Serving on the base
+
+The base serves GLM as it serves the released DeepSeek: a four-rank `--tp4-rank` group whose
+kernels are the external cubin directory (`scripts/build-cubins.sh`), on each value's producer
+type (D124; numerics version 4, [v4-producer-types.md](../numerics/glm53/v4-producer-types.md)).
+`scripts/serve-four-node.sh` launches it:
+
+```bash
+SPARKFLASH_MODEL=zai-org/GLM-5.3-Flash SPARKFLASH_CHECKPOINT="$CKPT" \
+SPARKFLASH_CUBINS="$CUBINS" SPARKFLASH_CONVERTED_DIR="$CONV" SPARKFLASH_LANES=4 \
+    scripts/serve-four-node.sh "$TAG"
+```
+
+`SPARKFLASH_CUBINS` adds `--tp4-device` to every rank, with the NCCL reduce and the lean head.
+`SPARKFLASH_CONVERTED_DIR` boots from the `sparkflash convert` rank files (one a node); without it
+a rank lays the checkpoint out at load. The web console starts the same group when **Model** is
+`zai-org/GLM-5.3-Flash`: it requires the cubin directory and sets `SPARKFLASH_LANES` from its
+concurrency field.
+
+The switches are the base's shared ones, one name for every family:
+
+| switch | what it does |
+| :-- | :-- |
+| `SPARKFLASH_LANES` | concurrent sequence slots on the group (four by default when it opens lanes) |
+| `SPARKFLASH_DRAFTER` | the DFlash 2 block drafter's directory; without it the MTP layer drafts |
+| `SPARKFLASH_DRAFT` | `off` decodes a token a step |
+| `SPARKFLASH_LATENT_CACHE` | `f32` keeps the attention window's latent in f32 instead of E4M3 (wants a smaller `--context`) |
+| `SPARKFLASH_LANE_MEMORY_MB` | the lanes' shared memory budget |
+
+`--context` sets the window (1,048,576 by default). The base refuses, by name, what it does not
+do rather than ignore it: `--fuse-batch` and `--concurrency` (the packed models' knobs; the group
+reads `SPARKFLASH_LANES`), and any of the eight `SPARKFLASH_OPT_*` image switches set to `1`,
+since GLM's stated walk never launches those images (`=0` is accepted). The crate's
+`SPARKFLASH_GLM_*` names are gone.
+
+The proofs are doc 08 section 3's: the described-model tests
+(`crates/sparkflash-model-deepseek-v41/tests/described_glm.rs`), the `glm-wiring` seam gate at
+worlds 1, 2 and 4, the registered card (`numerics/references/glm53-tp4-sm121a-v4.json`) and the
+served gate.
+
+## The crate, as it was (historical)
+
+### The crate's serving frontend
 
 `sparkflash serve --model zai-org/GLM-5.3-Flash` dispatches to the pack's arm. The arm is the
 TP=1 device backend behind the generic `sparkflash-serve` host driver:
 
-The web console configures the four-rank release by selecting **Model** `zai-org/GLM-5.3-Flash`
-under Advanced settings. It then downloads the checkpoint, converts one rank per Spark, and starts
-`scripts/serve-four-node.sh` with `--model glm5.3-flash-fp8`; GLM needs no external cubin
-directory because its kernels are compiled into the binary.
+The web console configured the four-rank release by selecting **Model** `zai-org/GLM-5.3-Flash`
+under Advanced settings. It then downloaded the checkpoint, converted one rank per Spark, and started
+`scripts/serve-four-node.sh` with `--model glm5.3-flash-fp8`; the crate needed no external cubin
+directory because its kernels were compiled into the binary.
 
 * `Glm5NextDeviceBackend` (`src/serve.rs`) owns the device rank behind a mutex and opens one
   `DeviceSequence` a request. A rank's forward takes `&mut self` because a step writes the rank's
@@ -65,8 +109,9 @@ curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 The fixture runs with a byte codec: it proves the dispatch, driver, backend, session and router,
-not the released tokenizer or the model's quality. The gate is
-`crates/sparkflash-model-glm5-next/tests/serve_tiny.rs`, which skips on a build without the cubin.
+not the released tokenizer or the model's quality. The gate was the crate's `tests/serve_tiny.rs`
+(deleted with it); the hosted proof is
+`crates/sparkflash-model-deepseek-v41/tests/described_glm.rs`.
 
 ### The released model at TP=4
 
@@ -204,7 +249,7 @@ A CUDA-only trace of today's decode step (2026-11-08, about 50 ms untraced) puts
 floor: about 80 % of the step streams weights (the routed experts 24 ms, the KDA projections,
 BF16 in the checkpoint, 11.6 ms) and the collectives take 4.6 ms. The tiled GEMVs read at
 223-241 GB/s against the 242 GB/s a plain streaming read measures on a Spark; a double-buffered
-and a direct-activation variant of `q4e_tiled_gemv`, both bit-identical, were 2-8 % slower. A
+and a direct-activation variant of `token_tiled_gemv`, both bit-identical, were 2-8 % slower. A
 faster step reads fewer bytes (fewer selected expert pairs, above), not the same bytes faster.
 Trace with `--trace cuda` alone: the OS-runtime trace adds enough memory pressure on rank 0 to
 stretch its launches, a slow tail that is the tracer's.
@@ -213,11 +258,11 @@ stretch its launches, a slow tail that is the tracer's.
 
 A prompt of [MIN_PREFILL_ROWS](#the-released-model-at-tp4) (16) rows or more runs in chunks through
 the tensor cores
-(`kernels/glm_prefill_sm121.cu` for the dense GEMMs and `kernels/glm_moe_sm121.cu` for the
+(`kernels/block_prefill_sm121.cu` for the dense GEMMs and `kernels/block_routed_experts_sm121.cu` for the
 routed experts, embedded in the binary). The release quantises an FP8
 projection's input to E4M3 codes with an f32 scale per 128 columns, as the decode GEMV does, so
 by default the bulk GEMMs take it the same way: each chunk row is quantised once
-(`glm_quantise_rows`) and an `m16n8k32` E4M3 x E4M3 MMA runs against the block-scaled weight, both
+(`block_quantise_rows`) and an `m16n8k32` E4M3 x E4M3 MMA runs against the block-scaled weight, both
 scales folded into a per-block partial sum after every 128 K columns. A BF16 weight (the KDA
 projections) takes its f32 activation as a bf16 head and remainder, two `m16n8k16` chains a
 stage. The FP8 output tile is 128x128; the dense GEMMs visit their tiles in groups of eight output
@@ -228,11 +273,11 @@ version stored them, the expert stream held at about 126 GB/s against 205 GB/s f
 
 The BF16 GEMMs are bound by moving the f32 activation tile into the SMs, not by the MMAs:
 dropping the remainder chain, half the MMAs, still leaves three quarters of the time. So they run
-over a 128 x 256 tile (`glm_prefill_bf16_wide`, three cp.async stages in 96 KB of shared memory)
+over a 128 x 256 tile (`block_prefill_bf16_wide`, three cp.async stages in 96 KB of shared memory)
 that reads each activation tile once for twice the output columns. Each output's chain is the
 128-column kernel's: head, then remainder, for every 16 K in ascending order into one f32
-accumulator. The bits are therefore the same, and a GPU test (`tests/glm_prefill.rs`) compares
-the two kernels over ragged shapes with both activation splits. On an 8.2k prompt, the KDA qkv
+accumulator. The bits are therefore the same, and a GPU test
+(`crates/sparkflash-ops/tests/block_prefill_device.rs`) compares the two kernels over ragged shapes with both activation splits. On an 8.2k prompt, the KDA qkv
 GEMM went from 5.98 to 4.57 ms a call, o_proj from 2.10 to 1.67, and the BF16 GEMMs together from
 688 to 532 ms. Alternating builds gave 1,514-1,555 against 1,412-1,505 tok/s at 17.9k (6.6k:
 1,371-1,452 against 1,349-1,438). The registered check and the long-suite logprob capture match
@@ -244,7 +289,7 @@ slice, and scatters the weighted rows, so an expert's 6.3 MB rank slice is read 
 instead of once per row. The router and the indexer's projections stay on the token GEMV
 (`SPARKFLASH_GLM_PREFILL_EXACT=0` puts them on the tensor cores too) so expert choice and selected
 tokens are the decode path's. The KDA layers' short convolution and recurrence run over the whole
-chunk in one launch each, with the Qwen3.8 arm's prefill kernels (`q4p_gdn_conv`, `q4p_kda_scan`),
+chunk in one launch each, with the Qwen3.8 arm's prefill kernels (`bulk_gdn_conv`, `bulk_kda_scan`),
 instead of a row at a time (the scan splits each head's value columns over blocks until the heads
 fill the 48 SMs, `gdn_scan_shape`; a column's recurrence is the same in any split, so the bits
 are too); the mHC's narrow projections (24 or fewer outputs) have a kernel of
@@ -294,7 +339,7 @@ now computes the same bits faster (2026-11-08):
 - the mHC projection (24 outputs over 16,384 columns) loaded each 256-column round of its weights
   once a warp through L1, moving eight times the activations' bytes from L2; a block now stages
   the round in shared memory once (3.16 to 1.12 ms for a 4,096-row chunk);
-- `q4e_mhc_in` runs two blocks a token, and with the token on the grid's x every token's first
+- `token_mhc_in` runs two blocks a token, and with the token on the grid's x every token's first
   block launched before any second one; with the pair adjacent the second block finds the
   streams in L2 (2.51 to 1.45 ms);
 - the shared `moe_plan` placed the ranks with one thread a bucket walking every rank (~2.5 ms for
@@ -306,7 +351,7 @@ same and decode unchanged.
 
 The chunk's indexer scores then ran on the decode step's kernel, a row a block and a pool a warp,
 with five shuffles folding every four multiplies: shuffle-bound, it took 20.7 ms for a 2,798-row
-run over 1,723 pools and grew with the prompt. `glm_prefill_index_scores` takes 32 rows and 64
+run over 1,723 pools and grew with the prompt. `sparse_mla_index_scores` takes 32 rows and 64
 pools a block. A thread holds four heads of four pools, evaluates each lane chain the decode
 kernel's lane would, and adds the 32 chains in the shuffle fold's order, so every score is the
 decode kernel's float (a test holds the two to each other over every pool, bit for bit). The run
@@ -317,7 +362,7 @@ unchanged and the registered numerics check passing (fingerprint 827ec5f6).
 
 The exact router and indexer projections ran on the tiled GEMV in 512-row groups, five shuffles
 for every eight multiplies: 3.46 ms of a 4,096-row chunk for the router alone. Their shapes are
-ones the tiled GEMV splits one 256-column round a block, and for those `glm_prefill_exact_bf16`
+ones the tiled GEMV splits one 256-column round a block, and for those `block_prefill_exact_bf16`
 computes the same floats with a thread holding whole sums: each lane chain evaluated in the
 butterfly's leaf order, folded by the same carry as the index scores, and the rounds' partials
 added in split order (a test holds it to the tiled GEMV, bit for bit). The router takes 1.14-1.37
@@ -333,7 +378,7 @@ drafting rows' embeds do. The launches were hidden behind the GPU, so the rate d
 (1,314-1,355 against 1,313-1,338 tok/s at 17.9k), and every text is the same.
 
 The hyper-connections were replicated work: every rank mixed, updated and folded every row of a
-chunk, about a sixth of its time (`q4e_mhc_post` 2.41 ms, `q4e_mhc_in` 1.59 and the mixer's
+chunk, about a sixth of its time (`token_mhc_post` 2.41 ms, `token_mhc_in` 1.59 and the mixer's
 projection 1.30 a sublayer of a 7.7k prompt). A bulk chunk now runs them sequence-parallel, as
 Qwen3.8's TP arm does: the branch partials are reduce-scattered, so each rank sums and mixes
 its own quarter of the rows, and the ranks gather the normed rows each branch reads where the
@@ -424,7 +469,7 @@ cannot take: its absorbed MLA stages run at most eight rows, so a prompt of 16 r
 the f32 cache falls back to the token path.
 
 Attention runs in latent space. The query is projected into the latent once a row
-(`q4e_glm_mla_absorb`), the softmax is over the latent (`q4e_glm_mla_attend`), and the weighted
+(`token_sparse_mla_absorb`), the softmax is over the latent (`token_sparse_mla_attend`), and the weighted
 latent sum is projected by kv_b's value rows: MLA absorption (arXiv:2405.04434) rather than the
 expanded per-head K/V an earlier version of the arm cached. A rank's kv_b rows are dequantised to
 f32 once at load (184 MB a rank) because absorption folds the block scales into the weight where
@@ -441,14 +486,14 @@ nothing on this arm (35.2 ms a harness step either way). With the loads ahead PD
 That one kernel still runs a block a head and row, so a decode step's attention uses 16 of the
 48 SMs and each block gathers its 2,048 selected latents one after another: past a few thousand
 positions it was the step's largest cost after the experts. The decode path now runs it in four
-launches (`q4e_glm_mla_scores`, a warp a selected position, reading its latent once for every
-head; `q4e_glm_mla_softmax`; `q4e_glm_mla_mix`, a lane a latent column; `q4e_glm_mla_project`,
+launches (`token_sparse_mla_scores`, a warp a selected position, reading its latent once for every
+head; `token_sparse_mla_softmax`; `token_sparse_mla_mix`, a lane a latent column; `token_sparse_mla_project`,
 every row of a run over one read of kv_b), each sum in the order the one kernel keeps and each
 reduction its tree, so the outputs are its bits (`tests/glm_kernels.rs` holds the four to the one
 kernel on both cache formats). The gathers are issued before any is decoded, and the scores
 kernel scores four positions a staged query read. At 13k positions the attention went from
 18.5 ms to about 2 ms a step, and the step from 64.2 to 48.3 ms, with the same greedy texts.
-`q4e_glm_mla_attend` remains the reference the split is tested against.
+`token_sparse_mla_attend` remains the reference the split is tested against.
 
 Keeping kv_b in BF16, widened exactly in the kernels, gives the same bits and halves the weight
 read: 0.3 ms a harness step, and the same 34 ms in serve. But at 2,204 positions it stepped 51.6 ms
@@ -470,7 +515,7 @@ weights is refused at startup. Allocating the window for every request had cost 
 from 2.0 s to 0.42 s and the slowest from 2.1 s to 0.84 s, with the same texts. The first request
 after a start still ran its 40-token prompt in 0.81 s, against 0.34-0.42 s for the ones after it.
 
-## Limits
+## The crate's limits (historical)
 
 * The four-rank control protocol carries temperature and seed only; top-k, top-p and the
   penalties are the session defaults on that path (the TP=1 path carries all of them).
@@ -494,7 +539,7 @@ after a start still ran its 40-token prompt in 0.81 s, against 0.34-0.42 s for t
   refused at TP=1, and a group refuses those two and `--concurrency` above 1, rather than ignore
   them.
 
-## Evidence
+## The crate's evidence (historical)
 
 * Prompt encoding: `codec::tests` compares the rendered text with the released template's output
   for user, system, effort, `clear_thinking`, tool-catalogue and tool-call cases, and asserts the

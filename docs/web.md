@@ -111,8 +111,8 @@ and over SSH on the others, and reports:
 - every RoCE device: port state and rate, GID table, netdev, IPv4 address, prefix and MTU;
 - `arp_ignore` / `arp_announce`, addresses and routes;
 - size, time and SHA-256 of the binary, cubins and NCCL library;
-- file count and size of the checkpoint, and this rank's converted file and manifest (GLM and
-  Inkling write the rank file only, so that file is their completion marker);
+- file count and size of the checkpoint, and this rank's converted file and manifest (GLM's and
+  Qwen's checks take the rank file alone as the completion marker);
 - free space where the model goes.
 
 The report compares each node with the lead (`ready`, `missing`, `outdated`, `partial`) and lists
@@ -167,7 +167,9 @@ the files into four lists of about equal size and runs one `rsync` per list and 
 because one SSH stream does not fill the link. Once a check has confirmed the fast network, it
 connects to each node's peer address, with `HostKeyAlias` set to the node's SSH name, so the
 known host key is checked and nothing new lands in `known_hosts`. A rerun skips files that already
-match.
+match and, after every copy finishes, mirrors each copied directory: a file or directory the lead
+no longer has is deleted on the other Sparks, while an excluded name (an in-progress download) is
+never deleted. A copied single file never deletes its siblings.
 
 Downloads, copies and weight conversions print `@progress {"done": N, "total": N, "detail":
 "..."}` lines. The job keeps the latest one as its `progress`, and the UI draws each rank's
@@ -175,15 +177,20 @@ conversion and the combined bar from those values.
 
 ## Configuration
 
-The file is the source of truth. The web form edits the same typed document and writes it
-atomically (a sibling temp file, then rename). See
+The file is the source of truth: `~/.cache/sparkflash/sparkflash.toml` unless `--config` (or
+`SPARKFLASH_CONFIG`) names another. Every checkout on the node shares it, so a second checkout
+runs against the same environment; a `sparkflash.toml` in the working directory is refused unless
+it is a link to the shared file, never silently passed over. The web form edits the same typed
+document and writes it atomically (a sibling temp file, then rename), through a link to the file
+it names. The converted rank files default to `~/.cache/sparkflash/converted` the same way
+(`model.converted_dir`, and `sparkflash convert` with no `--output-dir`). See
 [`sparkflash.toml.example`](../sparkflash.toml.example) for every field with comments.
 
 | Section | What it controls |
 | :-- | :-- |
 | `[model]` | Architecture (`weights`), Hugging Face model `id`, checkpoint (empty: looked up in the hub cache), hub cache, tokenizer, converted weights, cubins |
 | `[engine]` | How the weights run (`kind`, `device`) |
-| `[runtime]` | `SPARK_MAX_SEQ_LEN` and the concurrency: `SPARKFLASH_LANES` for V4.1, `--concurrency` fused lanes for the GLM and Inkling groups (four by default, 1 for one request at a time). The lane groups also take `drafting` (`default`, `on`, `off`), `lane_memory_mb` (`SPARKFLASH_LANE_MEMORY_MB`) and `joint_rounds` (`SPARKFLASH_JOINT_ROUNDS`); Inkling takes `prefill_chunk` (`SPARKFLASH_INKLING_PREFILL_CHUNK`; the form starts Inkling at 4,096, because a 1M window leaves no room for the 8,192-row widening). Validation refuses one of these for a model that would not read it |
+| `[runtime]` | `SPARK_MAX_SEQ_LEN` and the concurrency: `SPARKFLASH_LANES` for V4.1 and for the GLM and Inkling groups, which serve on the base (four lanes by default, 1 for one request at a time). The lane groups also take `drafting` (`default`, `on`, `off`; `SPARKFLASH_DRAFT`), `lane_memory_mb` (`SPARKFLASH_LANE_MEMORY_MB`), `joint_rounds` (`SPARKFLASH_JOINT_ROUNDS`) and `prefill_chunk` (`SPARKFLASH_PREFILL_CHUNK`; empty keeps the profile's 4,096, and a 1M window leaves no room for 8,192). Validation refuses one of these for a model that would not read it |
 | `[cluster]` | Rank 0 HTTP bind, collective base port, SSH user/options, and the rank list: exactly four nodes for V4.1, exactly one local node for Qwen |
 | `[paths]` | Checkout, binary, launcher, NCCL library, log root on every node |
 | `[network]` | `NCCL_IB_HCA`, `NCCL_SOCKET_IFNAME`, `NCCL_IB_GID_INDEX`, extra rank environment |
@@ -192,7 +199,7 @@ atomically (a sibling temp file, then rename). See
 
 Validation refuses an unknown weight/engine selection, a mismatched weight/engine pair, a context
 outside the selected model's window (1..=1,048,576 for V4.1 and GLM-5.3, 1..=262,144 for Qwen), a
-concurrency outside 1..=32, a lane-group or Inkling knob for another model, duplicate SSH names or peers, a non-IP peer, a malformed socket
+concurrency outside 1..=32, a lane-group knob for another model, duplicate SSH names or peers, a non-IP peer, a malformed socket
 address/URL, and the wrong rank count: four nodes for V4.1 and GLM-5.3, one local node for Qwen. It
 also refuses SSH names and
 users that SSH would read as options (a leading `-`, whitespace, `@` in the user), extra
@@ -367,9 +374,9 @@ cannot remove. `scripts/setup.sh` runs it for the Sparks picked in the terminal.
 | Action | What it runs |
 | :-- | :-- |
 | **Download** | `python3 -I scripts/hf-download.py --repo <model.id> --cache <hub cache>` on the lead |
-| **Deploy** / **Copy** | `python3 -I scripts/sync-nodes.py --host <address>,<ssh name> … --path …` on the lead (software: binary, cubins, NCCL; model: the model's cache folder without `*.incomplete` files). Deploy runs automatically when the node check finds a missing or older copy |
+| **Deploy** / **Copy** | `python3 -I scripts/sync-nodes.py --prune --host <address>,<ssh name> … --path …` on the lead (software: binary, cubins, NCCL; model: the model's cache folder without `*.incomplete` files). Deploy runs automatically when the node check finds a missing or older copy |
 | **Prepare the weights** / per-rank **Convert** | One job per rank: rank 0 locally when `local = true`, the others over SSH. Each runs `sparkflash convert --checkpoint … --output-dir … --tp-world-size <world_size> --tp-rank R --no-verify`, plus `--no-pad-moe-640` for V4.1; the TP=1 Qwen pack converts rank 0 of 1 |
-| **Launch cluster** | `scripts/serve-four-node.sh launch` with `SPARK_NODES`, `SPARK_PEERS`, `SPARK_LOCAL_RANKS` (the `local = true` ranks, started on the lead without SSH), `SPARK_MAX_SEQ_LEN`, `SPARKFLASH_LANES` (or `SPARKFLASH_CONCURRENCY` and the lane knobs for a lane group), paths, and every `NCCL_*` value from the TOML. GLM's ranks take `--tp4-rank`; Inkling's take its own group flags (`--rank`, `--peer`, `--world`, `--converted`), which the launcher picks from the model (`SPARKFLASH_GROUP_FORM`). Each rank is started detached, so the job ends once all four are running |
+| **Launch cluster** | `scripts/serve-four-node.sh launch` with `SPARK_NODES`, `SPARK_PEERS`, `SPARK_LOCAL_RANKS` (the `local = true` ranks, started on the lead without SSH), `SPARK_MAX_SEQ_LEN`, `SPARKFLASH_LANES` and the lane knobs for a lane group, paths, and every `NCCL_*` value from the TOML. Every model's ranks take `--tp4-rank`: GLM and Inkling serve on the base's four-rank group. Each rank is started detached, so the job ends once all four are running |
 | **Start server** (local) | `scripts/serve-single-node.sh launch` with the binary, checkpoint, tokenizer, context, HTTP bind and `SPARKFLASH_QWEN_CONVERTED_DIR` (the one rank file the pack boots from). The one TP=1 process is started detached; its log and pid file are under `paths.log_root` |
 | **Stop** | `scripts/serve-four-node.sh stop`, or `scripts/serve-single-node.sh stop` (SIGTERM; rank 0 drains first) |
 | **Rank status** | `scripts/serve-four-node.sh status`, or `scripts/serve-single-node.sh status` |

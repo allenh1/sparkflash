@@ -17,8 +17,8 @@
 //! A pack owns the arithmetic, the chat template and the token ids. The process around it is the
 //! same for every pack and lives here once: resolve the checkpoint and its configuration, check
 //! the window, build the prompt seam before any weight is uploaded, open the backend, start the
-//! driver, serve the router. [`PackArm`] is the part that differs, one impl a pack, and [`Pack`]
-//! is the list of packs `--model` can name.
+//! driver, serve the router. [`PackArm`] is the code that differs, one impl a family; [`Release`]
+//! names one release of it by its `sparkflash_model::ARMS` entry; [`Pack`] is what `--model` names.
 //!
 //! An arm serves on one node behind the generic host driver ([`serve_host`]), or as one process of
 //! a tensor-parallel group whose rank 0 owns HTTP, the tokenizer, the chat template and streaming
@@ -32,14 +32,12 @@ use std::sync::Arc;
 use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
 use sparkflash_kernels::images::CUDA_ARCH;
 use sparkflash_model::numerics::ConfigKey;
-use sparkflash_model::{ModelBackend, ModelDescriptor, ModelProfile, PromptCodec, Target};
-use sparkflash_model_glm5_next::Glm5NextConfig;
+use sparkflash_model::{Dialect, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec, Target};
 use sparkflash_model_qwen4_exp::Qwen4ExpConfig;
 use sparkflash_ops::EngineBuilder;
 use sparkflash_ops::engine_plan::EnginePlan;
 use sparkflash_ops::parts::serving_language;
 use sparkflash_ops::resolver::{Availability, KernelResolver};
-use sparkflash_weights::rank_file::{find_converted_rank_file, rank_file_name};
 use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
 
 use super::{CHECKPOINT_CONFIG_NAME, EXIT_REFUSED, ServeOptions, serve_with_seam};
@@ -47,14 +45,12 @@ use super::{CHECKPOINT_CONFIG_NAME, EXIT_REFUSED, ServeOptions, serve_with_seam}
 use super::{
     ClusterStatsSnapshot, DSparkStepStats, RequestTimingStats, RoceTransportStats,
     TP4_CONTROL_TIMEOUT, Tp4Driver, Tp4EngineSpec, Tp4RankApi, Tp4RankConfig, Tp4ServeOptions,
-    default_engram_layers, empty_kv_snapshot, open_glm_lanes, open_glm_tp4_rank, open_qwen_lanes,
-    open_qwen_tp4_rank, pack_tp4_worker, tp4_rank_config,
+    default_engram_layers, empty_kv_snapshot, open_qwen_lanes, open_qwen_tp4_rank, pack_tp4_worker,
+    tp4_rank_config,
 };
 
 /// The variable naming a directory of Qwen3.8-Flash-Next rank files (`sparkflash convert`).
-pub(super) const QWEN_CONVERTED_DIR_ENV: &str = "SPARKFLASH_QWEN_CONVERTED_DIR";
-/// Where an Inkling run reads its converted rank file, when one is staged.
-pub(super) const INKLING_CONVERTED_DIR_ENV: &str = "SPARKFLASH_INKLING_CONVERTED_DIR";
+pub(super) use sparkflash_model_qwen4_exp::rank::CONVERTED_DIR_ENV as QWEN_CONVERTED_DIR_ENV;
 
 /// The default DeepSeek arm's carried profile. The arm has no [PackArm] (the reference path
 /// serves it), but its boot still reads the same typed profile as the packed arms.
@@ -62,6 +58,7 @@ pub(super) const DEEPSEEK_PROFILE_TOML: &str =
     include_str!("../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml");
 
 /// The carried profile of the Dory host-reference arm.
+#[cfg(test)]
 pub(super) const DORY_PROFILE_TOML: &str =
     include_str!("../../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml");
 
@@ -71,41 +68,28 @@ pub(super) const DORY_PROFILE_TOML: &str =
 /// typed profile; a novel family gets `ModelProfile::default()` plus the declared environment
 /// overrides, which is the documented fallback (issue #17 step 2.2).
 pub(super) fn profile_toml_for_family(family: &str) -> Option<&'static str> {
-    match family {
-        "deepseek_v41" => Some(DEEPSEEK_PROFILE_TOML),
-        "qwen4_exp" | "qwen4_exp_text" => Some(QwenArm::PROFILE_TOML),
-        "qwen3_5_moe" | "qwen3_5_moe_text" => Some(Qwen36Arm::PROFILE_TOML),
-        "glm5_next" => Some(GlmArm::PROFILE_TOML),
-        "dory" => Some(DORY_PROFILE_TOML),
-        "inkling2" => Some(sparkflash_model_inkling2::PROFILE_TOML),
-        _ => None,
-    }
+    // The family spelling and the profile beside it are one fact in `ARMS`; a [`Release`] reads
+    // its profile from the same entry.
+    sparkflash_model::arm_for_family(family).and_then(|arm| arm.profile_toml())
 }
 
-/// Opens one rank of a pack's group stepping `lanes` fused lanes ([`PackArm::OPEN_LANES`]).
+/// Opens one rank of a pack's group stepping `lanes` fused lanes ([`PackArm::open_lanes`]).
+///
+/// `lanes` is the operator's `--concurrency` when given, else `None` and the arm's own
+/// [sparkflash_runtime::Limits] names the width. The answer is rank 0's backend (a worker
+/// answers `None` once its mirror ends) and the lane count the group actually opened.
 #[cfg(feature = "tp4-serve")]
 pub(super) type GroupLanesOpen =
-    fn(&Tp4RankConfig, usize) -> Result<Option<Box<dyn ModelBackend>>, String>;
+    fn(&Tp4RankConfig, Option<usize>) -> Result<(Option<Box<dyn ModelBackend>>, usize), String>;
 
-/// What one pack's serving arm supplies; [`serve_host`] and [`serve_group`] are the rest.
+/// What one pack's serving arm supplies: the family's code. Which release it serves is a
+/// [Release]; [`serve_host`] and [`serve_group`] are the rest.
 pub(super) trait PackArm {
     /// The pack's parsed `config.json`.
     type Config;
     /// The pack's single-node device backend.
     type Backend: ModelBackend + 'static;
 
-    /// The id `/v1/models` reports and the hub cache resolves.
-    const MODEL_ID: &'static str;
-    /// The pack's carried typed profile (the TOML in its own crate).
-    const PROFILE_TOML: &'static str;
-    /// The name startup messages use.
-    const NAME: &'static str;
-    /// The tiny fixture's directory stem: `sparkflash-{FIXTURE}-fixture-{pid}`.
-    const FIXTURE: &'static str;
-    /// The pack's output ceiling; the CLI default belongs to the V4.1 surface and may be larger.
-    const MAX_OUTPUT_TOKENS: usize;
-    /// The window served without `--context`, capped by the checkpoint's own.
-    const DEFAULT_CONTEXT: usize;
     /// Whether the single-node arm steps its sessions as one batch under `--fuse-batch`.
     const FUSED_BATCH: bool;
     /// Whether the single-node arm sizes its caches against `--kv-budget-gib`.
@@ -113,15 +97,22 @@ pub(super) trait PackArm {
     /// Opens this process's rank of a tensor-parallel group.
     #[cfg(feature = "tp4-serve")]
     const OPEN_RANK: fn(&Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String>;
-    /// The group's fused lanes under `--fuse-batch` (sparkflash_runtime::GroupLanes): opens
-    /// this process's rank stepping that many lanes, and answers rank 0's backend, or `None` once
-    /// a worker's mirror of rank 0's lanes ends. `None` here: the group serves one request at a
-    /// time, and `--fuse-batch` is refused.
+    /// Opens this process's rank of the group's fused lanes under `--fuse-batch`
+    /// (sparkflash_runtime::serve_group): the operator's lane count, or the count the arm's
+    /// [sparkflash_runtime::Limits] states when the operator gave none. Every pack arm opens
+    /// lanes, so this has no default: a group either steps its arm's walk or says which world
+    /// it cannot serve.
+    ///
+    /// # Errors
+    /// A rank that cannot load the checkpoint, open its collective, or mirror rank 0's lanes.
     #[cfg(feature = "tp4-serve")]
-    const OPEN_LANES: Option<GroupLanesOpen> = None;
+    fn open_lanes(
+        config: &Tp4RankConfig,
+        lanes: Option<usize>,
+    ) -> Result<(Option<Box<dyn ModelBackend>>, usize), String>;
 
-    /// Writes the tiny fixture `--synthetic` serves into `directory`.
-    fn write_fixture(directory: &Path) -> Result<Self::Config, String>;
+    /// Writes the tiny checkpoint of `config` that `--synthetic` serves into `directory`.
+    fn write_fixture(directory: &Path, config: &Self::Config) -> Result<(), String>;
     /// The configuration of the checkpoint in `directory`.
     fn read_config(directory: &Path) -> Result<Self::Config, String>;
     /// The shared architecture the typed configuration carries, with the producer correction the
@@ -151,8 +142,63 @@ pub(super) trait PackArm {
     ) -> Result<Self::Backend, String>;
     /// Pools `concurrency` sessions into one fused batch.
     fn fuse(backend: &mut Self::Backend, concurrency: usize) -> Result<(), String>;
-    /// The pack's response dialect over the driver: its reasoning and tool channels.
-    fn respond(driver: Arc<dyn ApiInferenceEngine>) -> Arc<dyn ApiInferenceEngine>;
+}
+
+/// The dialect a release's replies are read in: the one its registration declares
+/// ([sparkflash_model::Tokenizer::dialect]).
+fn dialect<R: Release>() -> Dialect {
+    R::ARM
+        .tokenizer()
+        .dialect
+        .expect("a typed pack's registration declares its dialect")
+}
+
+/// The typed configuration of a release's arm.
+pub(super) type ConfigOf<R> = <<R as Release>::Arm as PackArm>::Config;
+
+/// One release a pack arm serves: a [sparkflash_model::ARMS] entry over the arm's code.
+///
+/// The id, the carried profile, the default window and the output ceiling are the registry's
+/// (`ARM` and its descriptor); a release states only what the registry does not hold. A second
+/// release of a family is one impl here and one row in [TYPED_PACKS].
+pub(super) trait Release {
+    /// The arm whose code serves this release.
+    type Arm: PackArm;
+    /// The release's registration: its served id, weights selector, profile and default window.
+    const ARM: &'static dyn sparkflash_model::Arm;
+    /// The name startup messages use.
+    const NAME: &'static str;
+    /// The tiny fixture's directory stem: `sparkflash-{FIXTURE}-fixture-{pid}`.
+    const FIXTURE: &'static str;
+
+    /// The tiny configuration `--synthetic` serves.
+    fn tiny() -> ConfigOf<Self>;
+
+    /// Whether the arm serves the checkpoint in `directory`. A family with releases the arm has
+    /// no kernels for answers per checkpoint; the default takes every one.
+    fn takes(_directory: &Path) -> bool {
+        true
+    }
+
+    /// The id `/v1/models` reports and the hub cache resolves.
+    fn model_id() -> &'static str {
+        Self::ARM.model_id()
+    }
+
+    /// The window served without `--context`, capped by the checkpoint's own.
+    fn default_context() -> usize {
+        Self::ARM.default_context()
+    }
+
+    /// The release's output ceiling; the CLI default belongs to the V4.1 surface and may be
+    /// larger.
+    fn max_output_tokens() -> usize {
+        Self::ARM
+            .weights()
+            .first()
+            .and_then(|weights| sparkflash_model::find_model_by_weights(weights))
+            .map_or(usize::MAX, |model| model.max_output_tokens)
+    }
 
     /// Parse the carried profile and apply the process environment as overrides.
     ///
@@ -160,11 +206,18 @@ pub(super) trait PackArm {
     /// [sparkflash_model::profile::ENV_OVERRIDES]. An out-of-domain value is refused by
     /// [ModelProfile::validate].
     fn profile_from(lookup: impl Fn(&str) -> Option<String>) -> Result<ModelProfile, String> {
-        let mut profile = ModelProfile::from_toml(Self::PROFILE_TOML)
-            .map_err(|error| format!("the {} profile: {error}", Self::NAME))?;
+        let named = |error: String| format!("the {} profile: {error}", Self::NAME);
+        let toml = Self::ARM
+            .profile_toml()
+            .ok_or_else(|| named("this build carries none".to_owned()))?;
+        let mut profile =
+            ModelProfile::from_toml(toml).map_err(|error| named(error.to_string()))?;
         profile
             .apply_env(lookup)
-            .map_err(|error| format!("the {} profile: {error}", Self::NAME))?;
+            .map_err(|error| named(error.to_string()))?;
+        // A field the arm reads but cannot honour is a boot refusal naming the switch wherever
+        // the profile is read, so the single-node arm and the group agree.
+        sparkflash_model::arms::check_profile(Self::ARM, &profile).map_err(named)?;
         Ok(profile)
     }
 
@@ -181,24 +234,20 @@ impl PackArm for QwenArm {
     type Config = Qwen4ExpConfig;
     type Backend = sparkflash_model_qwen4_exp::device::Qwen4ExpDeviceBackend;
 
-    const MODEL_ID: &'static str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID;
-    const NAME: &'static str = "Qwen3.8-Flash-Next";
-    const FIXTURE: &'static str = "qwen4";
-    const MAX_OUTPUT_TOKENS: usize = sparkflash_model::descriptor::QWEN38_MAX_OUTPUT_TOKENS;
-    const DEFAULT_CONTEXT: usize = sparkflash_model::descriptor::QWEN38_CONTEXT_TOKENS;
-    const PROFILE_TOML: &'static str =
-        include_str!("../../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.toml");
     const FUSED_BATCH: bool = true;
     const KV_BUDGET: bool = true;
     #[cfg(feature = "tp4-serve")]
     const OPEN_RANK: fn(&Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> = open_qwen_tp4_rank;
     #[cfg(feature = "tp4-serve")]
-    const OPEN_LANES: Option<GroupLanesOpen> = Some(open_qwen_lanes);
+    fn open_lanes(
+        config: &Tp4RankConfig,
+        lanes: Option<usize>,
+    ) -> Result<(Option<Box<dyn ModelBackend>>, usize), String> {
+        open_qwen_lanes(config, lanes)
+    }
 
-    fn write_fixture(directory: &Path) -> Result<Self::Config, String> {
-        let config = Qwen4ExpConfig::tiny();
-        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory, &config, 7)?;
-        Ok(config)
+    fn write_fixture(directory: &Path, config: &Self::Config) -> Result<(), String> {
+        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory, config, 7)
     }
 
     fn read_config(directory: &Path) -> Result<Self::Config, String> {
@@ -224,7 +273,7 @@ impl PackArm for QwenArm {
 
     fn codec(tokenizer: &Path, config: &Self::Config) -> Result<Arc<dyn PromptCodec>, String> {
         Ok(Arc::new(
-            sparkflash_model_qwen4_exp::QwenCodec::from_path_with_architecture(
+            sparkflash_api::qwen_codec::QwenCodec::from_path_with_architecture(
                 tokenizer,
                 &config.architecture,
             )?,
@@ -261,7 +310,8 @@ impl PackArm for QwenArm {
         }
         // A converted rank file is one slab read instead of 77.8 GiB of per-tensor uploads. The
         // checkpoint directory stays the configuration, tokenizer and host-paged PLE source.
-        let converted = converted_rank_file(QWEN_CONVERTED_DIR_ENV, 0, 1)?;
+        let converted =
+            sparkflash_weights::rank_file::converted_rank_file(QWEN_CONVERTED_DIR_ENV, 0, 1)?;
         let backend = match (converted.as_deref(), plan) {
             // The plan-aware open is the arm's EngineBuilder, so the plan's target/world gate
             // and the shared rank boot check run before the arm uploads a weight. The converted
@@ -287,7 +337,7 @@ impl PackArm for QwenArm {
         if let Some(path) = &converted {
             eprintln!(
                 "sparkflash serve: {} weights from converted {}",
-                Self::NAME,
+                sparkflash_model_qwen4_exp::rank::ARM_NAME,
                 path.display()
             );
         }
@@ -299,389 +349,186 @@ impl PackArm for QwenArm {
             .enable_fusion(concurrency)
             .map_err(|error| error.to_string())
     }
+}
 
-    fn respond(driver: Arc<dyn ApiInferenceEngine>) -> Arc<dyn ApiInferenceEngine> {
-        sparkflash_api::qwen::QwenResponseEngine::layer(driver)
+impl Release for sparkflash_model::Qwen {
+    type Arm = QwenArm;
+    const ARM: &'static dyn sparkflash_model::Arm = &Self;
+    const NAME: &'static str = sparkflash_model_qwen4_exp::rank::ARM_NAME;
+    const FIXTURE: &'static str = "qwen4";
+
+    fn tiny() -> Qwen4ExpConfig {
+        Qwen4ExpConfig::tiny()
     }
 }
 
 /// Qwen3.8-Flash-Next, the official FP8 checkpoint: the same arm and profile with the FP8
 /// release's served id, so --model qwen3.8-flash-next-fp8 resolves the FP8 snapshot rather than
 /// the NVFP4 one. The checkpoint's own quantization_config selects the expert format.
-pub(super) struct QwenFp8Arm;
-
-impl PackArm for QwenFp8Arm {
-    type Config = Qwen4ExpConfig;
-    type Backend = sparkflash_model_qwen4_exp::device::Qwen4ExpDeviceBackend;
-
-    const MODEL_ID: &'static str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_ID;
+impl Release for sparkflash_model::QwenFp8 {
+    type Arm = QwenArm;
+    const ARM: &'static dyn sparkflash_model::Arm = &Self;
     const NAME: &'static str = "Qwen3.8-Flash-Next (FP8)";
-    const FIXTURE: &'static str = QwenArm::FIXTURE;
-    const MAX_OUTPUT_TOKENS: usize = QwenArm::MAX_OUTPUT_TOKENS;
-    const DEFAULT_CONTEXT: usize = QwenArm::DEFAULT_CONTEXT;
-    const PROFILE_TOML: &'static str = QwenArm::PROFILE_TOML;
-    const FUSED_BATCH: bool = QwenArm::FUSED_BATCH;
-    const KV_BUDGET: bool = QwenArm::KV_BUDGET;
-    #[cfg(feature = "tp4-serve")]
-    const OPEN_RANK: fn(&Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> = QwenArm::OPEN_RANK;
-    #[cfg(feature = "tp4-serve")]
-    const OPEN_LANES: Option<GroupLanesOpen> = QwenArm::OPEN_LANES;
+    const FIXTURE: &'static str = "qwen4";
 
-    fn write_fixture(directory: &Path) -> Result<Self::Config, String> {
-        <QwenArm as PackArm>::write_fixture(directory)
-    }
-
-    fn read_config(directory: &Path) -> Result<Self::Config, String> {
-        <QwenArm as PackArm>::read_config(directory)
-    }
-
-    fn architecture(config: &Self::Config) -> &sparkflash_model::Architecture {
-        <QwenArm as PackArm>::architecture(config)
-    }
-
-    fn window(config: &Self::Config) -> usize {
-        <QwenArm as PackArm>::window(config)
-    }
-
-    fn descriptor(config: &Self::Config, context: usize) -> Result<ModelDescriptor, String> {
-        <QwenArm as PackArm>::descriptor(config, context)
-    }
-
-    fn codec(tokenizer: &Path, config: &Self::Config) -> Result<Arc<dyn PromptCodec>, String> {
-        <QwenArm as PackArm>::codec(tokenizer, config)
-    }
-
-    fn check_host(
-        options: &ServeOptions,
-        config: &Self::Config,
-        context: usize,
-        profile: &ModelProfile,
-    ) -> Result<(), String> {
-        <QwenArm as PackArm>::check_host(options, config, context, profile)
-    }
-
-    fn open_host(
-        directory: &Path,
-        config: Self::Config,
-        context: usize,
-        profile: &ModelProfile,
-        plan: Option<&EnginePlan>,
-    ) -> Result<Self::Backend, String> {
-        <QwenArm as PackArm>::open_host(directory, config, context, profile, plan)
-    }
-
-    fn fuse(backend: &mut Self::Backend, concurrency: usize) -> Result<(), String> {
-        <QwenArm as PackArm>::fuse(backend, concurrency)
-    }
-
-    fn respond(driver: Arc<dyn ApiInferenceEngine>) -> Arc<dyn ApiInferenceEngine> {
-        <QwenArm as PackArm>::respond(driver)
+    fn tiny() -> Qwen4ExpConfig {
+        Qwen4ExpConfig::tiny()
     }
 }
 
 /// Qwen3.6-35B-A3B, the official FP8 checkpoint: the Qwen arm's device backend over the
 /// Qwen3.5-MoE family (plain residual, full gated attention, E4M3 128x128-tile dense and expert
 /// weights). The family and stored formats select the kernels; [identity_for] refuses a release
-/// of the family this build has no kernel or identity for.
+/// of the family this build has no kernel or identity for, and such a checkpoint (the BF16
+/// release) stays on the dynamic host path that served the family before the arm.
 ///
 /// [identity_for]: sparkflash_model_qwen4_exp::device::identity_for
-pub(super) struct Qwen36Arm;
-
-impl PackArm for Qwen36Arm {
-    type Config = Qwen4ExpConfig;
-    type Backend = sparkflash_model_qwen4_exp::device::Qwen4ExpDeviceBackend;
-
-    const MODEL_ID: &'static str = sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID;
+impl Release for sparkflash_model::Qwen36 {
+    type Arm = QwenArm;
+    const ARM: &'static dyn sparkflash_model::Arm = &Self;
     const NAME: &'static str = "Qwen3.6-35B-A3B (FP8)";
     const FIXTURE: &'static str = "qwen36";
-    const MAX_OUTPUT_TOKENS: usize = sparkflash_model::descriptor::QWEN36_MAX_OUTPUT_TOKENS;
-    const DEFAULT_CONTEXT: usize = sparkflash_model::descriptor::QWEN36_CONTEXT_TOKENS;
-    const PROFILE_TOML: &'static str =
-        include_str!("../../../sparkflash-model-qwen4-exp/config/qwen36_35b_a3b_fp8.toml");
-    const FUSED_BATCH: bool = QwenArm::FUSED_BATCH;
-    const KV_BUDGET: bool = QwenArm::KV_BUDGET;
-    #[cfg(feature = "tp4-serve")]
-    const OPEN_RANK: fn(&Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> = QwenArm::OPEN_RANK;
-    #[cfg(feature = "tp4-serve")]
-    const OPEN_LANES: Option<GroupLanesOpen> = QwenArm::OPEN_LANES;
 
-    fn write_fixture(directory: &Path) -> Result<Self::Config, String> {
-        let config = Qwen4ExpConfig::tiny_qwen35_moe(
-            sparkflash_model_qwen4_exp::config::DenseQuant::Fp8Block,
-        );
-        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory, &config, 7)?;
-        Ok(config)
+    fn tiny() -> Qwen4ExpConfig {
+        Qwen4ExpConfig::tiny_qwen35_moe(sparkflash_model_qwen4_exp::config::DenseQuant::Fp8Block)
     }
 
-    fn read_config(directory: &Path) -> Result<Self::Config, String> {
-        <QwenArm as PackArm>::read_config(directory)
-    }
-
-    fn architecture(config: &Self::Config) -> &sparkflash_model::Architecture {
-        <QwenArm as PackArm>::architecture(config)
-    }
-
-    fn window(config: &Self::Config) -> usize {
-        <QwenArm as PackArm>::window(config)
-    }
-
-    fn descriptor(config: &Self::Config, context: usize) -> Result<ModelDescriptor, String> {
-        <QwenArm as PackArm>::descriptor(config, context)
-    }
-
-    fn codec(tokenizer: &Path, config: &Self::Config) -> Result<Arc<dyn PromptCodec>, String> {
-        <QwenArm as PackArm>::codec(tokenizer, config)
-    }
-
-    fn check_host(
-        options: &ServeOptions,
-        config: &Self::Config,
-        context: usize,
-        profile: &ModelProfile,
-    ) -> Result<(), String> {
-        <QwenArm as PackArm>::check_host(options, config, context, profile)
-    }
-
-    fn open_host(
-        directory: &Path,
-        config: Self::Config,
-        context: usize,
-        profile: &ModelProfile,
-        plan: Option<&EnginePlan>,
-    ) -> Result<Self::Backend, String> {
-        <QwenArm as PackArm>::open_host(directory, config, context, profile, plan)
-    }
-
-    fn fuse(backend: &mut Self::Backend, concurrency: usize) -> Result<(), String> {
-        <QwenArm as PackArm>::fuse(backend, concurrency)
-    }
-
-    fn respond(driver: Arc<dyn ApiInferenceEngine>) -> Arc<dyn ApiInferenceEngine> {
-        <QwenArm as PackArm>::respond(driver)
+    fn takes(directory: &Path) -> bool {
+        Qwen4ExpConfig::from_checkpoint_dir(directory)
+            .ok()
+            .is_some_and(|config| sparkflash_model_qwen4_exp::device::identity_for(&config).is_ok())
     }
 }
 
-/// GLM-5.3-Flash, the FP8 checkpoint.
-///
-/// The release is 328.3 GB, so one node holds only the tiny fixture; the release is served by the
-/// four-rank group.
-pub(super) struct GlmArm;
+/// Serves a resolved checkpoint of a pack's family under the checkpoint's own identity
+/// ([serve_arm_identity]).
+type ServeIdentity = fn(
+    &ServeOptions,
+    PathBuf,
+    ModelDescriptor,
+    Arc<dyn PromptCodec>,
+    usize,
+) -> Result<ExitCode, String>;
 
-impl PackArm for GlmArm {
-    type Config = Glm5NextConfig;
-    type Backend = sparkflash_model_glm5_next::Glm5NextDeviceBackend;
+/// One typed pack: a [Release] this build carries, as the serving paths read it.
+pub(super) struct TypedPack {
+    /// The release's [sparkflash_model::ARMS] entry: its weights selector and its families.
+    arm: &'static dyn sparkflash_model::Arm,
+    /// Whether the arm serves the checkpoint in a directory ([Release::takes]).
+    takes: fn(&Path) -> bool,
+    /// Whether the single-node arm steps its sessions as one batch under `--fuse-batch`.
+    fused_batch: bool,
+    /// Whether the single-node arm sizes its caches against `--kv-budget-gib`.
+    kv_budget: bool,
+    /// Serves the release `--model` names, on one node or as a rank of its group.
+    serve: fn(&ServeOptions) -> Result<ExitCode, String>,
+    /// Serves a checkpoint of the family under its own id, window and tokenizer.
+    pub(super) serve_identity: ServeIdentity,
+}
 
-    const MODEL_ID: &'static str = sparkflash_model::descriptor::GLM53_FLASH_ID;
-    const NAME: &'static str = "GLM-5.3-Flash";
-    const FIXTURE: &'static str = "glm53";
-    const MAX_OUTPUT_TOKENS: usize = sparkflash_model::descriptor::GLM53_MAX_OUTPUT_TOKENS;
-    const DEFAULT_CONTEXT: usize = sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS;
-    const PROFILE_TOML: &'static str =
-        include_str!("../../../sparkflash-model-glm5-next/config/glm53_flash.toml");
-    const FUSED_BATCH: bool = true;
-    const KV_BUDGET: bool = true;
-    #[cfg(feature = "tp4-serve")]
-    const OPEN_RANK: fn(&Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> = open_glm_tp4_rank;
-    #[cfg(feature = "tp4-serve")]
-    const OPEN_LANES: Option<GroupLanesOpen> = Some(open_glm_lanes);
-
-    fn write_fixture(directory: &Path) -> Result<Self::Config, String> {
-        let config = Glm5NextConfig::tiny();
-        sparkflash_model_glm5_next::checkpoint::write_synthetic_checkpoint(
-            directory, &config, 7, 2,
-        )?;
-        Ok(config)
-    }
-
-    /// The checkpoint's `config.json`. A checkpoint without one is refused rather than served
-    /// from a compiled-in release document.
-    fn read_config(directory: &Path) -> Result<Self::Config, String> {
-        let path = directory.join(CHECKPOINT_CONFIG_NAME);
-        if !path.is_file() {
-            return Err(format!(
-                "{} has no {CHECKPOINT_CONFIG_NAME}: a GLM-5.3 checkpoint is read from its own configuration, not the carried release",
-                directory.display()
-            ));
+impl TypedPack {
+    const fn of<R: Release>() -> Self {
+        Self {
+            arm: R::ARM,
+            takes: R::takes,
+            fused_batch: R::Arm::FUSED_BATCH,
+            kv_budget: R::Arm::KV_BUDGET,
+            serve: serve_arm::<R>,
+            serve_identity: serve_arm_identity::<R>,
         }
-        Glm5NextConfig::from_checkpoint_dir(directory)
-            .map_err(|error| format!("{}: {error}", path.display()))
-    }
-
-    fn architecture(config: &Self::Config) -> &sparkflash_model::Architecture {
-        &config.architecture
-    }
-
-    fn window(config: &Self::Config) -> usize {
-        config.max_position_embeddings
-    }
-
-    fn descriptor(config: &Self::Config, context: usize) -> Result<ModelDescriptor, String> {
-        Ok(sparkflash_model_glm5_next::serve::descriptor_for(
-            config, context,
-        ))
-    }
-
-    fn codec(tokenizer: &Path, config: &Self::Config) -> Result<Arc<dyn PromptCodec>, String> {
-        Ok(Arc::new(
-            sparkflash_model_glm5_next::GlmCodec::from_path_with_architecture(
-                tokenizer,
-                &config.architecture,
-            )?,
-        ))
-    }
-
-    fn check_host(
-        options: &ServeOptions,
-        config: &Self::Config,
-        context: usize,
-        _profile: &ModelProfile,
-    ) -> Result<(), String> {
-        // The FP8 release is 82 GB a rank over four nodes. One rank holding all four shards is
-        // not the served shape, and the server says so before it tries a 328.3 GB upload.
-        if config.num_hidden_layers >= 45 {
-            return Err(format!(
-                "{} is the released 321B-parameter FP8 checkpoint (328.3 GB): one TP=1 rank cannot hold it. Serve the tiny fixture at TP=1 (--synthetic), or serve the release with the four-rank group: build with --features tp4-serve and pass --tp4-rank/--tp4-world-size/--tp4-peers with --checkpoint.",
-                Self::MODEL_ID
-            ));
-        }
-        // Each worker opens its own window: at the 1M default that is 18.8 GiB of caches a
-        // session, so a worker count the node cannot hold is refused before the upload rather
-        // than at the first request.
-        //
-        // The admitted plan is the one the single-node rank sizes its session caches by:
-        // [Glm5NextDeviceBackend] opens TP=1 with the explicit F32 latent, and
-        // [single_rank_kv_plan] is the same choice. It is the shared plan's cache ledger, not
-        // every device allocation (its documented Qwen GDN/PLE exclusions do not apply here).
-        // The profile's `attention.latent_cache` belongs to the TP=4 arm; the single-node
-        // backend does not read it. The checkpoint-wide `fp8_block` flag must not choose here:
-        // it tiles the block-scaled projections, while `kv_b_proj.weight` is BF16 in the tensor
-        // plan, so deriving E4M3 from it under-admits the f32 latent by 18,240 bytes a token at
-        // the release geometry.
-        admit(
-            sparkflash_model_glm5_next::single_rank_kv_plan(config),
-            sparkflash_model_glm5_next::CONCURRENCY_KV_BUDGET_BYTES,
-            options,
-            context,
-        )
-    }
-
-    fn open_host(
-        directory: &Path,
-        config: Self::Config,
-        context: usize,
-        profile: &ModelProfile,
-        plan: Option<&EnginePlan>,
-    ) -> Result<Self::Backend, String> {
-        if let Some(plan) = plan {
-            check_backend_plan(plan, "glm5_next", config.num_hidden_layers)?;
-        }
-        let mut backend = match plan {
-            // The plan-aware open is the arm's EngineBuilder: its plan gate and the shared rank
-            // boot check run before the arm opens a device.
-            Some(plan) => {
-                let source = SafeTensorsSource::open(directory, &directory.join(INDEX_NAME))
-                    .map_err(|error| error.to_string())?;
-                <sparkflash_model_glm5_next::Glm5NextDeviceBackend as EngineBuilder>::open(
-                    plan, &source, context,
-                )
-                .map(|backend| backend.into_arm())
-                .map_err(|error| error.to_string())
-            }
-            None => {
-                let cuda = sparkflash_kernels::cuda_driver::Cuda::load()
-                    .map_err(|error| format!("CUDA: {error}"))?;
-                let cuda = Arc::new(sparkflash_model_glm5_next::device::CudaHandle::new(cuda));
-                sparkflash_model_glm5_next::Glm5NextDeviceBackend::open_single_rank(
-                    cuda, config, directory, context,
-                )
-                .map_err(|error| error.to_string())
-            }
-        }?;
-        apply_speculation(&mut backend, profile)?;
-        Ok(backend)
-    }
-
-    fn fuse(backend: &mut Self::Backend, concurrency: usize) -> Result<(), String> {
-        backend
-            .enable_fusion(concurrency)
-            .map_err(|error| error.to_string())
-    }
-
-    fn respond(driver: Arc<dyn ApiInferenceEngine>) -> Arc<dyn ApiInferenceEngine> {
-        // The dialect splits the model reasoning block into reasoning_content and lifts its
-        // <tool_call> XML into native tool calls (sparkflash_api::glm).
-        sparkflash_api::glm::GlmResponseEngine::layer(driver)
     }
 }
 
-/// Whether the Qwen3.5-MoE checkpoint in `directory` is one the device arm serves.
+/// The typed packs this build serves, one row a [Release].
 ///
-/// The family is many releases and formats; the device arm takes the ones it has kernels and an
-/// identity for ([identity_for]), and the rest (the BF16 release) stay on the dynamic host path
-/// that served the family before the arm.
-///
-/// [identity_for]: sparkflash_model_qwen4_exp::device::identity_for
-pub(super) fn qwen35_on_device(directory: &Path) -> bool {
-    Qwen4ExpConfig::from_checkpoint_dir(directory)
-        .ok()
-        .is_some_and(|config| sparkflash_model_qwen4_exp::device::identity_for(&config).is_ok())
+/// A new family adds an [sparkflash_model::ARMS] entry and, when it brings its own arithmetic and
+/// boot, its [PackArm] and [Release] impls and one row here; a second release of a family this
+/// build already serves is the `ARMS` entry, a `Release` impl and a row. Both the preset route
+/// ([Pack::serve]) and the dynamic route ([typed_for_checkpoint]) read this table.
+static TYPED_PACKS: &[TypedPack] = &[
+    TypedPack::of::<sparkflash_model::Qwen>(),
+    TypedPack::of::<sparkflash_model::QwenFp8>(),
+    TypedPack::of::<sparkflash_model::Qwen36>(),
+];
+
+/// The typed pack a weights selector names, if this build carries its [Release].
+fn typed_pack(weights: &str) -> Option<&'static TypedPack> {
+    TYPED_PACKS.iter().find(|entry| {
+        entry
+            .arm
+            .weights()
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(weights))
+    })
 }
 
-/// The lanes a `--tp4-rank` group whose arm opens lanes ([Pack::opens_group_lanes]) steps when
-/// neither `--concurrency` nor `--fuse-batch` is given: four, as the Inkling group serves.
-pub(super) const GROUP_LANES: usize = 4;
+/// The typed pack that serves the checkpoint of `family` in `directory`: the first release of
+/// that family whose arm takes the checkpoint.
+pub(super) fn typed_for_checkpoint(family: &str, directory: &Path) -> Option<&'static TypedPack> {
+    TYPED_PACKS
+        .iter()
+        .find(|entry| entry.arm.families().contains(&family) && (entry.takes)(directory))
+}
+
+/// How a pack's process is served: the route its [sparkflash_model::Arm] states in its
+/// [sparkflash_model::Source]. A [Route::Pack] arm is a [PackArm] behind the generic host driver
+/// and has a [TYPED_PACKS] row; a test below holds the two equal.
+pub(super) use sparkflash_model::Route;
 
 /// The packs the model registry knows, including the default DeepSeek arm.
 ///
-/// The variants are the registry's families; every id, weights selector, model type, label,
-/// context and vocabulary is read from [sparkflash_model::MODELS], never from a second table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Pack {
-    /// The default DeepSeek-V4.1-Flash arm, which the reference/TP4 path serves.
-    Deepseek,
-    Qwen,
-    /// The official FP8 release of the same Qwen arm: one family, two weight selectors.
-    QwenFp8,
-    /// Qwen3.6-35B-A3B FP8, the Qwen arm over the Qwen3.5-MoE family.
-    Qwen36,
-    Glm,
-    /// Dory1.0-4B, served by the dynamic path's device arm or host reference.
-    Dory,
-    /// Inkling-2-Small, served by its pack's host/device arm.
-    Inkling,
+/// A pack is a registry descriptor and the [sparkflash_model::Arm] that answers for its weights;
+/// every id, weights selector, model type, label, context and vocabulary is read from
+/// [sparkflash_model::MODELS] and [sparkflash_model::ARMS], never from a second table. A new
+/// family is an entry there, not a variant here.
+#[derive(Clone, Copy)]
+pub(super) struct Pack {
+    descriptor: &'static ModelDescriptor,
+    route: Route,
 }
+
+impl std::fmt::Debug for Pack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pack")
+            .field("model", &self.model_id())
+            .field("route", &self.route)
+            .finish()
+    }
+}
+
+impl PartialEq for Pack {
+    fn eq(&self, other: &Self) -> bool {
+        self.descriptor.weights_id == other.descriptor.weights_id
+    }
+}
+
+impl Eq for Pack {}
 
 impl Pack {
     /// This pack's descriptor in [sparkflash_model::MODELS].
-    ///
-    /// # Panics
-    /// Only if the registry loses the family this binary was built to serve.
-    fn descriptor(self) -> &'static ModelDescriptor {
-        let weights = match self {
-            Self::Deepseek => sparkflash_model::descriptor::DEFAULT_WEIGHTS_ID,
-            Self::Qwen => sparkflash_model::descriptor::QWEN38_FLASH_NEXT_WEIGHTS_ID,
-            Self::QwenFp8 => sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID,
-            Self::Qwen36 => sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID,
-            Self::Glm => sparkflash_model::descriptor::GLM53_FLASH_WEIGHTS_ID,
-            Self::Dory => sparkflash_model::descriptor::DORY1_0_4B_BF16_WEIGHTS_ID,
-            Self::Inkling => sparkflash_model::descriptor::INKLING2_SMALL_WEIGHTS_ID,
-        };
-        sparkflash_model::find_model_by_weights(weights)
-            .expect("the model registry carries every pack's weight selector")
+    #[cfg(test)]
+    pub(super) fn descriptor(self) -> &'static ModelDescriptor {
+        self.descriptor
     }
 
-    /// The variant serving a registry descriptor, or `None` for a family with no arm here.
-    fn from_descriptor(descriptor: &ModelDescriptor) -> Option<Self> {
-        match descriptor.weights_id.as_str() {
-            sparkflash_model::descriptor::DEFAULT_WEIGHTS_ID => Some(Self::Deepseek),
-            sparkflash_model::descriptor::QWEN38_FLASH_NEXT_WEIGHTS_ID => Some(Self::Qwen),
-            sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID => Some(Self::QwenFp8),
-            sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_WEIGHTS_ID => Some(Self::Qwen36),
-            sparkflash_model::descriptor::GLM53_FLASH_WEIGHTS_ID => Some(Self::Glm),
-            sparkflash_model::descriptor::DORY1_0_4B_BF16_WEIGHTS_ID => Some(Self::Dory),
-            sparkflash_model::descriptor::INKLING2_SMALL_WEIGHTS_ID => Some(Self::Inkling),
-            _ => None,
-        }
+    /// The [sparkflash_model::Arm] entry that answers for this pack's weights.
+    pub(super) fn arm(self) -> &'static dyn sparkflash_model::Arm {
+        sparkflash_model::arm_for_weights(&self.descriptor.weights_id)
+            .expect("a pack's weights name an ARMS entry")
+    }
+
+    /// The serving shape this pack's descriptor has.
+    #[cfg(test)]
+    pub(super) fn route(self) -> Route {
+        self.route
+    }
+
+    /// The pack serving a registry descriptor, or `None` for a weights selector with no arm.
+    fn from_descriptor(descriptor: &'static ModelDescriptor) -> Option<Self> {
+        let route = sparkflash_model::arm_for_weights(&descriptor.weights_id)?
+            .source()
+            .route;
+        Some(Self { descriptor, route })
     }
 
     /// The pack a checkpoint's own `config.json` names, if this build has its arm.
@@ -696,10 +543,15 @@ impl Pack {
         let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
         let descriptor = sparkflash_model::find_model_by_type(&architecture.family)?;
         let pack = Self::from_descriptor(descriptor)?;
-        if pack == Self::Qwen36 && !qwen35_on_device(directory) {
+        if typed_pack(&descriptor.weights_id).is_some_and(|typed| !(typed.takes)(directory)) {
             return None;
         }
         Some(pack)
+    }
+
+    /// Whether this pack serves the registry selector `weights`.
+    fn has_weights(self, weights: &str) -> bool {
+        self.descriptor.weights_id == weights
     }
 
     /// The parts a checkpoint's own `config.json` names that this build cannot load.
@@ -725,18 +577,16 @@ impl Pack {
         let served = match Self::detect(directory) {
             // Without a Dory/Qwen cubin the dynamic route opens Dory's CPU host reference,
             // which needs no kernel image. With a device arm, the catalogue is the gate.
-            Some(Self::Dory) if !sparkflash_model_dory::DoryDeviceBackend::available() => {
+            Some(pack)
+                if pack.has_weights(sparkflash_model::descriptor::DORY1_0_4B_BF16_WEIGHTS_ID)
+                    && !sparkflash_model_dory::DoryDeviceBackend::available() =>
+            {
                 return Vec::new();
             }
-            // The Inkling pack's host reference is the initial serving path; its device arm is
-            // gated by the same catalogue once it lands.
-            Some(Self::Inkling) => return Vec::new(),
-            Some(Self::Dory) | Some(Self::Deepseek) | None => {
-                sparkflash_ops::parts::serving(sparkflash_model::Target::Sm121)
-            }
-            Some(Self::Qwen | Self::QwenFp8 | Self::Qwen36 | Self::Glm) => {
+            Some(pack) if pack.route == Route::Pack || pack.route == Route::Base => {
                 sparkflash_ops::parts::serving_language(sparkflash_model::Target::Sm121)
             }
+            Some(_) | None => sparkflash_ops::parts::serving(sparkflash_model::Target::Sm121),
         };
         sparkflash_ops::parts::missing_loadable(&architecture, sparkflash_model::Target::Sm121)
             .into_iter()
@@ -744,14 +594,38 @@ impl Pack {
             .collect()
     }
 
-    /// Whether this variant has a [PackArm] (the DeepSeek arm is the default serving path).
-    pub(super) const fn is_arm(self) -> bool {
-        !matches!(self, Self::Deepseek | Self::Dory | Self::Inkling)
+    /// Whether this pack has a typed [PackArm] (the DeepSeek arm is the reference path).
+    pub(super) const fn has_pack_arm(self) -> bool {
+        matches!(self.route, Route::Pack)
+    }
+
+    /// Whether this pack is served by the V4.1 reference/TP4 engine.
+    pub(super) const fn is_reference(self) -> bool {
+        matches!(self.route, Route::Reference)
+    }
+
+    /// Whether this pack is another family served by that same engine from its own
+    /// description, with no arm crate and no typed pack of its own.
+    pub(super) const fn is_base(self) -> bool {
+        matches!(self.route, Route::Base)
+    }
+
+    /// Whether this pack is Dory1.0-4B, whose `--recurrence-rank` ring is its own path.
+    pub(super) fn is_dory(self) -> bool {
+        self.has_weights(sparkflash_model::descriptor::DORY1_0_4B_BF16_WEIGHTS_ID)
     }
 
     /// The served id of this pack.
     pub(super) fn model_id(self) -> &'static str {
-        self.descriptor().id.as_str()
+        self.descriptor.id.as_str()
+    }
+
+    /// The context one sequence of this arm allocates when the operator gave no `--context`.
+    ///
+    /// It is the arm's own default from the registry, not another model's: the `--tp4-rank`
+    /// group used to take GLM's window whatever arm it served.
+    pub(super) fn default_context(self) -> usize {
+        self.descriptor.context_tokens
     }
 
     /// The pack `model` names: a registry model id, weights id, family or id leaf, in any case.
@@ -761,17 +635,14 @@ impl Pack {
     }
 
     /// Whether this pack's `--tp4-rank` group opens its ranks as fused lanes
-    /// ([PackArm::OPEN_LANES]); such a group steps [GROUP_LANES] of them unless the operator says
-    /// otherwise, and `--concurrency 1` serves one request at a time.
+    /// ([PackArm::open_lanes]). Every typed pack arm opens lanes; such a group steps the
+    /// operator's `--concurrency` or the arm's [sparkflash_runtime::Limits] otherwise, and
+    /// `--concurrency 1` serves one request at a time.
     pub(super) fn opens_group_lanes(self) -> bool {
         #[cfg(feature = "tp4-serve")]
-        return match self {
-            Self::Qwen => QwenArm::OPEN_LANES.is_some(),
-            Self::QwenFp8 => QwenFp8Arm::OPEN_LANES.is_some(),
-            Self::Qwen36 => Qwen36Arm::OPEN_LANES.is_some(),
-            Self::Glm => GlmArm::OPEN_LANES.is_some(),
-            Self::Deepseek | Self::Dory | Self::Inkling => false,
-        };
+        {
+            self.has_pack_arm()
+        }
         #[cfg(not(feature = "tp4-serve"))]
         {
             let _ = self;
@@ -783,27 +654,21 @@ impl Pack {
     /// knobs its host arm lacks; in a group, which serves one request at a time over a window
     /// every rank allocates, `--concurrency` above 1, `--fuse-batch` and `--kv-budget-gib`.
     ///
-    /// `device_group` is the `--rank` group of the Inkling device arm, which steps concurrent
-    /// requests as fused lanes on every rank, as GLM's `--tp4-rank` group does: they take
-    /// `--concurrency` with `--fuse-batch`, and still refuse `--concurrency` alone, which would
-    /// interleave sequences in their lockstep.
+    /// A `--tp4-rank` group whose arm opens its ranks as lanes steps concurrent requests as fused
+    /// lanes on every rank: it takes `--concurrency` with `--fuse-batch`, and still refuses
+    /// `--concurrency` alone, which would interleave sequences in its lockstep.
     pub(super) fn unapplied(
         self,
         group: bool,
-        device_group: bool,
         concurrency: usize,
         fuse_batch: bool,
         kv_budget: bool,
     ) -> Vec<&'static str> {
-        let (fuses, budgets) = match self {
-            Self::Qwen | Self::QwenFp8 | Self::Qwen36 => (QwenArm::FUSED_BATCH, QwenArm::KV_BUDGET),
-            Self::Glm => (GlmArm::FUSED_BATCH, GlmArm::KV_BUDGET),
-            Self::Deepseek | Self::Dory | Self::Inkling => (false, false),
-        };
-        // The groups that step concurrent requests as fused lanes: the Inkling device group, and a
-        // `--tp4-rank` group whose arm opens its ranks as lanes ([PackArm::OPEN_LANES]).
-        let tp4_lanes = !device_group && self.opens_group_lanes();
-        let lanes = tp4_lanes || (device_group && matches!(self, Self::Inkling));
+        let (fuses, budgets) = typed_pack(self.descriptor.weights_id.as_str())
+            .map_or((false, false), |pack| (pack.fused_batch, pack.kv_budget));
+        // The groups that step concurrent requests as fused lanes: a `--tp4-rank` group whose arm
+        // opens its ranks as lanes ([PackArm::open_lanes]).
+        let lanes = self.opens_group_lanes();
         let mut unapplied = Vec::new();
         if group && concurrency != 1 && !(lanes && fuse_batch) {
             unapplied.push("--concurrency");
@@ -819,15 +684,23 @@ impl Pack {
 
     /// Serves this pack: its group arm under `--tp4-rank`, else its single-node arm.
     pub(super) fn serve(self, options: &ServeOptions) -> ExitCode {
-        let served = match self {
-            Self::Deepseek => {
+        let served = match self.route {
+            Route::Reference => {
                 unreachable!("the DeepSeek pack is served by the default reference path")
             }
-            Self::Qwen => serve_arm::<QwenArm>(options),
-            Self::QwenFp8 => serve_arm::<QwenFp8Arm>(options),
-            Self::Qwen36 => serve_arm::<Qwen36Arm>(options),
-            Self::Glm => serve_arm::<GlmArm>(options),
-            Self::Dory | Self::Inkling => {
+            Route::Pack => {
+                let pack = typed_pack(self.descriptor.weights_id.as_str())
+                    .expect("a typed pack is in TYPED_PACKS");
+                (pack.serve)(options)
+            }
+            Route::Base => {
+                eprintln!(
+                    "sparkflash serve: {} is served by the base's engine from the checkpoint's own description: pass --checkpoint <dir> without --model",
+                    self.descriptor.id
+                );
+                return ExitCode::from(EXIT_REFUSED);
+            }
+            Route::Dynamic => {
                 return super::dynamic::serve(options).unwrap_or_else(|message| {
                     eprintln!("sparkflash serve: {message}");
                     ExitCode::from(EXIT_REFUSED)
@@ -841,133 +714,24 @@ impl Pack {
     }
 }
 
-fn serve_arm<A: PackArm>(options: &ServeOptions) -> Result<ExitCode, String> {
+fn serve_arm<R: Release>(options: &ServeOptions) -> Result<ExitCode, String> {
     #[cfg(feature = "tp4-serve")]
     if let Some(tp4) = options.tp4.as_ref() {
-        return serve_group::<A>(options, tp4);
+        return serve_group::<R>(options, tp4);
     }
-    serve_host::<A>(options)
+    serve_host::<R>(options)
 }
 
 /// The directory a checkpoint path names: the path itself, or the directory holding the file.
-pub(super) fn checkpoint_directory(checkpoint: &Path) -> PathBuf {
-    if checkpoint.is_dir() {
-        checkpoint.to_path_buf()
-    } else {
-        checkpoint.parent().unwrap_or(Path::new(".")).to_path_buf()
-    }
-}
+///
+/// The rule is the rank seam's ([sparkflash_serve::tp4::checkpoint_directory]), because an arm's
+/// rank opener resolves the same path the single-node arm does.
+pub(super) use sparkflash_serve::tp4::checkpoint_directory;
 
 /// The configuration of the checkpoint in `directory`, with the pack named in a refusal.
-pub(super) fn read_config<A: PackArm>(directory: &Path) -> Result<A::Config, String> {
-    A::read_config(directory)
-        .map_err(|error| format!("cannot read the {} configuration: {error}", A::NAME))
-}
-
-/// The converted rank file for rank `rank` of `world` in the directory `var` names.
-///
-/// `None` when `var` is unset or empty. A configured directory that does not hold this rank's file
-/// is a refusal, not a silent fallback to the checkpoint's tensors.
-/// Turns the profile's speculation section into the GLM arm's drafter and depth.
-///
-/// The fields are the typed ones ([sparkflash_model::profile::SpeculationProfile]) and the
-/// environment names that set them are declared in [sparkflash_model::profile::ENV_OVERRIDES], so
-/// a switch here is a documented field rather than a new variable read at the point of use. The
-/// drafts and their depth rule are [glm_drafting]'s, which the four-rank group reads too.
-fn apply_speculation(
-    backend: &mut sparkflash_model_glm5_next::Glm5NextDeviceBackend,
-    profile: &ModelProfile,
-) -> Result<(), String> {
-    let spec = &profile.speculation;
-    if let Some(drafter) = spec.drafter.as_deref() {
-        backend
-            .load_block_drafter(Path::new(drafter))
-            .map_err(|error| format!("the DFlash 2 drafter {drafter}: {error}"))?;
-        eprintln!("sparkflash serve: GLM drafting with the DFlash 2 drafter {drafter}");
-    }
-    let (block, most) = backend
-        .drafting_limits()
-        .map_err(|error| error.to_string())?;
-    let Some(drafting) = glm_drafting(spec, block, most)? else {
-        return Ok(());
-    };
-    eprintln!("sparkflash serve: GLM speculating {}", drafting.label());
-    backend
-        .enable_speculation(drafting.drafts, Some(drafting.policy))
-        .map_err(|error| error.to_string())
-}
-
-/// How a GLM rank drafts: the most drafts a step verifies and the shared depth rule over them.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct GlmDrafting {
-    /// The most drafts a step proposes and verifies after its token.
-    pub(crate) drafts: usize,
-    /// [sparkflash_model::DepthPolicy::from_speculation] over [Self::drafts].
-    pub(crate) policy: sparkflash_model::DepthPolicy,
-}
-
-impl GlmDrafting {
-    /// For the serve log: the chain and its rule.
-    pub(crate) fn label(&self) -> String {
-        format!(
-            "up to {} draft(s) a step, {} depth",
-            self.drafts,
-            if self.policy.is_adaptive() {
-                "adaptive"
-            } else {
-                "fixed"
-            }
-        )
-    }
-}
-
-/// The GLM arm's drafting from the profile's speculation section, for a rank with a block drafter
-/// (`block`) or the MTP layer, drafting at most `most`. `None` drafts nothing.
-///
-/// Either drafter says how sure it is of each draft (the block drafter's selector, the MTP
-/// layer's softmax), so the depth is DeepSeek's: adaptive unless `speculation.depth_policy` says
-/// fixed (`SPARKFLASH_GLM_DRAFT_POLICY`), at least `speculation.min_depth`, against the drafter's
-/// own step cost. The chain is `speculation.drafts` (`SPARKFLASH_GLM_DRAFTS`), else the whole
-/// block for a block drafter, else `speculation.depth` (`SPARKFLASH_GLM_SPEC_DEPTH`; the carried
-/// profile says 3), else 2. `speculation.enabled=false` (`SPARKFLASH_GLM_SPEC=off`) drafts
-/// nothing.
-///
-/// # Errors
-/// A chain past what the rank drafts, or a draft count asked for with speculation off.
-pub(crate) fn glm_drafting(
-    spec: &sparkflash_model::profile::SpeculationProfile,
-    block: bool,
-    most: usize,
-) -> Result<Option<GlmDrafting>, String> {
-    let drafts = match (spec.enabled, spec.drafts) {
-        (Some(false), None | Some(0)) => return Ok(None),
-        (Some(false), Some(drafts)) => {
-            return Err(format!(
-                "speculation.enabled=false with speculation.drafts={drafts}: say one or the other"
-            ));
-        }
-        (_, Some(drafts)) => drafts,
-        (_, None) if block => most,
-        (_, None) => spec.depth.unwrap_or(2),
-    };
-    if drafts == 0 {
-        return Ok(None);
-    }
-    if drafts > most {
-        return Err(format!(
-            "{drafts} drafts a step (speculation.drafts or speculation.depth) is past the {most}              this rank's {} drafts",
-            if block { "block drafter" } else { "MTP layer" }
-        ));
-    }
-    let cost = if block {
-        sparkflash_model_glm5_next::DFLASH2_STEP_COST
-    } else {
-        sparkflash_model_glm5_next::MTP_STEP_COST
-    };
-    Ok(Some(GlmDrafting {
-        drafts,
-        policy: sparkflash_model::DepthPolicy::from_speculation(spec, drafts, cost),
-    }))
+pub(super) fn read_config<R: Release>(directory: &Path) -> Result<ConfigOf<R>, String> {
+    R::Arm::read_config(directory)
+        .map_err(|error| format!("cannot read the {} configuration: {error}", R::NAME))
 }
 
 /// The one KV admission rule every single-node arm runs before it uploads a weight.
@@ -996,33 +760,13 @@ pub(super) fn admit(
     Ok(())
 }
 
-pub(super) fn converted_rank_file(
-    var: &str,
-    rank: usize,
-    world: usize,
-) -> Result<Option<PathBuf>, String> {
-    let Some(directory) = std::env::var_os(var).filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    let directory = PathBuf::from(directory);
-    find_converted_rank_file(&directory, rank, world)
-        .map(Some)
-        .ok_or_else(|| {
-            format!(
-                "{var}={} holds no {} for rank {rank} of {world}",
-                directory.display(),
-                rank_file_name(rank, world)
-            )
-        })
-}
-
 /// The window this run serves: `--context`, else the pack's default capped by the checkpoint's.
-pub(super) fn pack_context<A: PackArm>(
+pub(super) fn pack_context<R: Release>(
     options: &ServeOptions,
-    config: &A::Config,
+    config: &ConfigOf<R>,
 ) -> Result<usize, String> {
-    let window = A::window(config);
-    let context = options.context.unwrap_or(A::DEFAULT_CONTEXT.min(window));
+    let window = R::Arm::window(config);
+    let context = options.context.unwrap_or(R::default_context().min(window));
     if context == 0 || context > window {
         return Err(format!("context limit {context} is outside 1..={window}"));
     }
@@ -1034,10 +778,10 @@ pub(super) fn pack_context<A: PackArm>(
 /// It is built before the checkpoint is opened. Opening a released checkpoint uploads tens of
 /// gigabytes; discovering afterwards that the tokenizer is missing (or names a vocabulary whose
 /// special ids disagree with the configuration) would waste the upload and leave the GPU full.
-fn pack_seam<A: PackArm>(
+fn pack_seam<R: Release>(
     options: &ServeOptions,
     directory: &Path,
-    config: &A::Config,
+    config: &ConfigOf<R>,
 ) -> Result<(PathBuf, Arc<dyn PromptCodec>), String> {
     let tokenizer = options
         .tokenizer
@@ -1046,33 +790,34 @@ fn pack_seam<A: PackArm>(
     if !tokenizer.is_file() {
         return Err(format!(
             "--model {} needs --tokenizer FILE, or a tokenizer.json beside the checkpoint at {}",
-            A::MODEL_ID,
+            R::model_id(),
             tokenizer.display()
         ));
     }
-    let seam = A::codec(&tokenizer, config)?;
+    let seam = R::Arm::codec(&tokenizer, config)?;
     Ok((tokenizer, seam))
 }
 
 /// The checkpoint a single-node arm serves: the tiny fixture under `--synthetic`, else
 /// `--checkpoint`, else the hub cache's snapshot of the pack's id.
-fn host_checkpoint<A: PackArm>(options: &ServeOptions) -> Result<(PathBuf, A::Config), String> {
+fn host_checkpoint<R: Release>(options: &ServeOptions) -> Result<(PathBuf, ConfigOf<R>), String> {
     if options.synthetic {
         let directory = std::env::temp_dir().join(format!(
             "sparkflash-{}-fixture-{}",
-            A::FIXTURE,
+            R::FIXTURE,
             std::process::id()
         ));
-        let config = A::write_fixture(&directory).map_err(|error| {
+        let config = R::tiny();
+        R::Arm::write_fixture(&directory, &config).map_err(|error| {
             format!(
                 "cannot write the tiny {} fixture to {}: {error}",
-                A::NAME,
+                R::NAME,
                 directory.display()
             )
         })?;
         eprintln!(
             "sparkflash serve: serving the tiny {} fixture at {} with a byte codec: this exercises the serving path, it is not the released model",
-            A::NAME,
+            R::NAME,
             directory.display()
         );
         return Ok((directory, config));
@@ -1083,7 +828,7 @@ fn host_checkpoint<A: PackArm>(options: &ServeOptions) -> Result<(PathBuf, A::Co
             // The caller's id, not the arm's compile-time one: a cached fine-tune named on the
             // command line must load its own snapshot (issue #17). A canonical weight selector
             // still maps to its registry id, so the alias and the served id resolve alike.
-            let requested = options.model.as_deref().unwrap_or(A::MODEL_ID);
+            let requested = options.model.as_deref().unwrap_or(R::model_id());
             let id = sparkflash_model::find_model(requested)
                 .map_or_else(|| requested.to_owned(), |model| model.id.clone());
             sparkflash_weights::hub::cached_model_dir(&id).ok_or_else(|| {
@@ -1093,7 +838,7 @@ fn host_checkpoint<A: PackArm>(options: &ServeOptions) -> Result<(PathBuf, A::Co
             })?
         }
     };
-    let config = read_config::<A>(&directory)?;
+    let config = read_config::<R>(&directory)?;
     Ok((directory, config))
 }
 
@@ -1128,12 +873,12 @@ fn check_backend_plan(plan: &EnginePlan, family: &str, layers: usize) -> Result<
 /// executes is resolved to a loadable image before the arm opens a weight. The check is skipped
 /// for the synthetic fixture, which exercises the serving path without claiming this build's
 /// device images.
-fn check_plan<A: PackArm>(
+fn check_plan<R: Release>(
     directory: &Path,
-    config: &A::Config,
+    config: &ConfigOf<R>,
     world: usize,
 ) -> Result<EnginePlan, String> {
-    check_plan_with::<A>(directory, config, world, Availability::runtime_env())
+    check_plan_with::<R>(directory, config, world, Availability::runtime_env())
 }
 
 /// [check_plan] under an explicit availability policy.
@@ -1143,17 +888,21 @@ fn check_plan<A: PackArm>(
 /// runs the 14-patch tower, and those two arms do not. The catalogue's own
 /// [KernelResolver::boot_check] still refuses the 16-patch tower on the plan itself, so this
 /// does not weaken the catalogue's patch constraint.
-fn check_plan_with<A: PackArm>(
+fn check_plan_with<R: Release>(
     directory: &Path,
-    config: &A::Config,
+    config: &ConfigOf<R>,
     world: usize,
     availability: Availability,
 ) -> Result<EnginePlan, String> {
     // Plan the architecture the arm parsed, not a second raw view of the document: the Qwen FP8
     // bridge corrects the producer's global fp8 flag, and the boot plan must see that correction.
-    let plan =
-        EnginePlan::for_architecture(A::architecture(config).clone(), Target::Sm121, world, 0)
-            .map_err(|error| format!("cannot plan the {} checkpoint: {error}", A::NAME))?;
+    let plan = EnginePlan::for_architecture(
+        R::Arm::architecture(config).clone(),
+        Target::Sm121,
+        world,
+        0,
+    )
+    .map_err(|error| format!("cannot plan the {} checkpoint: {error}", R::NAME))?;
     let resolver = KernelResolver::new(Target::Sm121, availability);
     // Prove both passes: a plan that resolves only because a decode symbol was accepted for a
     // prefill request has not booted, it has half-booted.
@@ -1162,54 +911,54 @@ fn check_plan_with<A: PackArm>(
         .err()
         .unwrap_or_default();
     if failures.is_empty() {
-        eprintln!("sparkflash serve: {} plan {}", A::NAME, plan.boot_summary());
+        eprintln!("sparkflash serve: {} plan {}", R::NAME, plan.boot_summary());
         return Ok(plan);
     }
     let reasons: Vec<String> = failures.iter().map(ToString::to_string).collect();
     Err(format!(
         "{} cannot execute {} at TP{world}: {}",
-        A::NAME,
+        R::NAME,
         directory.display(),
         reasons.join("; ")
     ))
 }
 
 /// A pack's single-node arm: its device backend behind the generic host driver.
-fn serve_host<A: PackArm>(options: &ServeOptions) -> Result<ExitCode, String> {
-    let (directory, config) = host_checkpoint::<A>(options)?;
-    let context = pack_context::<A>(options, &config)?;
+fn serve_host<R: Release>(options: &ServeOptions) -> Result<ExitCode, String> {
+    let (directory, config) = host_checkpoint::<R>(options)?;
+    let context = pack_context::<R>(options, &config)?;
     let plan = if options.synthetic {
         None
     } else {
-        Some(check_plan::<A>(&directory, &config, 1)?)
+        Some(check_plan::<R>(&directory, &config, 1)?)
     };
-    let profile = A::profile()?;
+    let profile = R::profile()?;
     sparkflash_model::install_active(profile.clone());
     eprintln!(
         "sparkflash serve: {} profile model={} family={} weights={}",
-        A::NAME,
+        R::NAME,
         profile.model.as_deref().unwrap_or("-"),
         profile.family.as_deref().unwrap_or("-"),
         profile.weights.as_deref().unwrap_or("-")
     );
-    A::check_host(options, &config, context, &profile)?;
+    R::Arm::check_host(options, &config, context, &profile)?;
     let released_seam = if options.synthetic {
         None
     } else {
-        Some(pack_seam::<A>(options, &directory, &config)?.1)
+        Some(pack_seam::<R>(options, &directory, &config)?.1)
     };
-    let mut backend =
-        A::open_host(&directory, config, context, &profile, plan.as_ref()).map_err(|error| {
+    let mut backend = R::Arm::open_host(&directory, config, context, &profile, plan.as_ref())
+        .map_err(|error| {
             format!(
                 "cannot open {} at {}: {error}",
-                A::NAME,
+                R::NAME,
                 directory.display()
             )
         })?;
     // One pooled session a concurrent request: the driver opens exactly `concurrency` sessions, so
     // a smaller pool would make a request wait for a slot it asked for at start-up.
     if options.fuse_batch {
-        A::fuse(&mut backend, options.concurrency)
+        R::Arm::fuse(&mut backend, options.concurrency)
             .map_err(|error| format!("cannot fuse the batch: {error}"))?;
     }
     let descriptor = backend.descriptor().clone();
@@ -1223,41 +972,46 @@ fn serve_host<A: PackArm>(options: &ServeOptions) -> Result<ExitCode, String> {
     );
     // The byte codec's output is arbitrary text, not the released template's channels, so the
     // fixture stays on the raw driver.
-    let respond = (!options.synthetic).then_some(A::respond as Respond);
+    let dialect = (!options.synthetic).then(dialect::<R>);
     serve_backend(
         options,
         Box::new(backend),
+        descriptor,
         seam,
-        options.max_tokens.min(A::MAX_OUTPUT_TOKENS),
+        options.output_ceiling(R::max_output_tokens()),
         1,
-        respond,
+        dialect,
         &banner,
+        options.concurrency,
     )
 }
 
-/// An arm's response dialect over the raw driver ([`PackArm::respond`]).
-type Respond = fn(Arc<dyn ApiInferenceEngine>) -> Arc<dyn ApiInferenceEngine>;
-
 /// Serves `backend` behind the generic host driver ([`sparkflash_serve::HostDriver`]): one
-/// session a concurrent request, `respond`'s dialect over it when given, and the numerics key of
-/// a group of `world` ranks. Every arm that serves a [`ModelBackend`] serves it here, on one
-/// node or as rank 0 of a group's fused lanes; `banner` announces what is served.
-fn serve_backend(
+/// session a concurrent request, `dialect`'s response engine over it when given
+/// ([super::dynamic::respond]), and the numerics key of a group of `world` ranks. Every route
+/// that serves a [`ModelBackend`] serves it here, typed or dynamic, on one node or as rank 0 of a
+/// group's fused lanes; `banner` announces what is served and `descriptor` is what `/v1/models`
+/// names.
+// One argument a piece of the boot line and its driver: keep the call sites shaped like the
+// serving surface rather than packing them into a struct no caller reuses.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn serve_backend(
     options: &ServeOptions,
     backend: Box<dyn ModelBackend>,
+    descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
     max_tokens: usize,
     world: usize,
-    respond: Option<Respond>,
+    dialect: Option<Dialect>,
     banner: &str,
+    concurrency: usize,
 ) -> Result<ExitCode, String> {
-    let descriptor = backend.descriptor().clone();
     let driver = sparkflash_serve::HostDriver::start(
         backend,
         Arc::clone(&seam),
         sparkflash_serve::HostOptions {
             max_tokens,
-            concurrency: options.concurrency,
+            concurrency,
             ..sparkflash_serve::HostOptions::default()
         }
         .with_env()?,
@@ -1265,8 +1019,8 @@ fn serve_backend(
     let metrics = driver.metrics();
     println!("{banner}");
     let driver: Arc<dyn ApiInferenceEngine> = Arc::new(driver);
-    let engine = match respond {
-        Some(respond) => respond(driver),
+    let engine = match dialect {
+        Some(dialect) => super::dynamic::respond(dialect, driver),
         None => driver,
     };
     let numerics = ConfigKey::tp(descriptor.id.clone(), world, options.numerics, CUDA_ARCH);
@@ -1305,37 +1059,36 @@ impl<B: ModelBackend> ModelBackend for DescriptorBackend<B> {
 ///
 /// This is the dynamic path for a cached fine-tune whose `model_type` is a released family: the
 /// arm's arithmetic and profile are used, while the descriptor, context and tokenizer are the
-/// checkpoint's. `respond` is the arm's response dialect (`A::respond`).
-pub(super) fn serve_arm_identity<A: PackArm>(
+/// checkpoint's, and the response dialect is the arm's ([dialect]).
+pub(super) fn serve_arm_identity<R: Release>(
     options: &ServeOptions,
     directory: PathBuf,
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
     context: usize,
-    respond: fn(Arc<dyn ApiInferenceEngine>) -> Arc<dyn ApiInferenceEngine>,
 ) -> Result<ExitCode, String> {
-    let config = read_config::<A>(&directory)?;
-    let window = A::window(&config);
+    let config = read_config::<R>(&directory)?;
+    let window = R::Arm::window(&config);
     if context == 0 || context > window {
         return Err(format!(
             "context limit {context} is outside 1..={window} for {}",
             descriptor.id
         ));
     }
-    let plan = check_plan::<A>(&directory, &config, 1)?;
-    let profile = A::profile()?;
+    let plan = check_plan::<R>(&directory, &config, 1)?;
+    let profile = R::profile()?;
     sparkflash_model::install_active(profile.clone());
-    A::check_host(options, &config, context, &profile)?;
-    let mut backend =
-        A::open_host(&directory, config, context, &profile, Some(&plan)).map_err(|error| {
+    R::Arm::check_host(options, &config, context, &profile)?;
+    let mut backend = R::Arm::open_host(&directory, config, context, &profile, Some(&plan))
+        .map_err(|error| {
             format!(
                 "cannot open {} at {}: {error}",
-                A::NAME,
+                R::NAME,
                 directory.display()
             )
         })?;
     if options.fuse_batch {
-        A::fuse(&mut backend, options.concurrency)
+        R::Arm::fuse(&mut backend, options.concurrency)
             .map_err(|error| format!("cannot fuse the batch: {error}"))?;
     }
     let banner = format!(
@@ -1346,16 +1099,18 @@ pub(super) fn serve_arm_identity<A: PackArm>(
     );
     let backend = DescriptorBackend {
         inner: backend,
-        descriptor,
+        descriptor: descriptor.clone(),
     };
     serve_backend(
         options,
         Box::new(backend),
+        descriptor,
         seam,
-        options.max_tokens.min(A::MAX_OUTPUT_TOKENS),
+        options.output_ceiling(R::max_output_tokens()),
         1,
-        Some(respond),
+        Some(dialect::<R>()),
         &banner,
+        options.concurrency,
     )
 }
 
@@ -1385,7 +1140,7 @@ pub(super) fn pack_cluster_snapshot(model: &str, context: usize) -> ClusterStats
 /// streaming; the other ranks run the control worker and never load a tokenizer. The control
 /// channel and the request loop are the V4.1 group's.
 #[cfg(feature = "tp4-serve")]
-fn serve_group<A: PackArm>(
+fn serve_group<R: Release>(
     options: &ServeOptions,
     tp4: &Tp4ServeOptions,
 ) -> Result<ExitCode, String> {
@@ -1395,7 +1150,7 @@ fn serve_group<A: PackArm>(
     let directory = match options.checkpoint.as_deref() {
         Some(checkpoint) => checkpoint_directory(checkpoint),
         None => {
-            let requested = options.model.as_deref().unwrap_or(A::MODEL_ID);
+            let requested = options.model.as_deref().unwrap_or(R::model_id());
             let id = sparkflash_model::find_model(requested)
                 .map_or_else(|| requested.to_owned(), |model| model.id.clone());
             sparkflash_weights::hub::cached_model_dir(&id).ok_or_else(|| {
@@ -1405,70 +1160,70 @@ fn serve_group<A: PackArm>(
             })?
         }
     };
-    let config = read_config::<A>(&directory)?;
+    let config = read_config::<R>(&directory)?;
     // Every rank derives the window from the same configuration, so the group agrees on the
     // sequence width without rank 0 sending it.
-    let context = pack_context::<A>(options, &config)?;
-    check_plan::<A>(&directory, &config, tp4.world_size)?;
+    let context = pack_context::<R>(options, &config)?;
+    check_plan::<R>(&directory, &config, tp4.world_size)?;
     // The pack's carried profile is the source of truth for this arm, exactly as it is on the
     // single-node path (serve_host installs it). Without this the four-rank arm read
     // ModelProfile::default() everywhere it asked active_profile(), so every setting the file
     // makes - the speculation depth, the prefill chunk, the plan's threads - was inert here and
     // only an environment override had any effect.
-    let profile = A::profile()?;
+    let profile = R::profile()?;
     sparkflash_model::install_active(profile.clone());
     if tp4.rank == 0 {
         eprintln!(
             "sparkflash serve: {} profile model={} family={} weights={}",
-            A::NAME,
+            R::NAME,
             profile.model.as_deref().unwrap_or("-"),
             profile.family.as_deref().unwrap_or("-"),
             profile.weights.as_deref().unwrap_or("-")
         );
     }
     if options.fuse_batch {
-        let open = A::OPEN_LANES.ok_or_else(|| {
-            format!(
-                "{} TP={} serves one request at a time: --fuse-batch has no lanes to fuse",
-                A::NAME,
-                tp4.world_size
-            )
-        })?;
-        return serve_group_lanes::<A>(options, tp4, &directory, &config, context, open);
+        return serve_group_lanes::<R>(
+            options,
+            tp4,
+            &directory,
+            &config,
+            context,
+            R::Arm::open_lanes,
+        );
     }
     if tp4.rank != 0 {
-        pack_tp4_worker(options, tp4, context, A::OPEN_RANK)
+        pack_tp4_worker(options, tp4, context, R::Arm::OPEN_RANK)
             .map_err(|message| format!("rank {}: {message}", tp4.rank))?;
         return Ok(ExitCode::SUCCESS);
     }
     // The prompt seam and the detokenizer are the same file; load it before the rank upload so a
     // missing tokenizer costs a startup message, not a load.
-    let (tokenizer, seam) = pack_seam::<A>(options, &directory, &config)?;
-    let descriptor = A::descriptor(&config, context)?;
+    let (tokenizer, seam) = pack_seam::<R>(options, &directory, &config)?;
+    let descriptor = R::Arm::descriptor(&config, context)?;
     let mut rank_config = tp4_rank_config(options, tp4, TP4_CONTROL_TIMEOUT)?;
     rank_config.context = context;
     let spec = Tp4EngineSpec {
-        model: A::MODEL_ID.to_owned(),
+        model: R::model_id().to_owned(),
         vocab_size: descriptor.vocab_size,
         capabilities: descriptor.capabilities,
-        cluster: pack_cluster_snapshot(A::MODEL_ID, context),
+        cluster: pack_cluster_snapshot(R::model_id(), context),
         tokenizer,
-        open: A::OPEN_RANK,
+        open: R::Arm::OPEN_RANK,
     };
     let driver = Tp4Driver::start(
         spec,
         rank_config,
-        options.max_tokens.min(A::MAX_OUTPUT_TOKENS),
+        options.output_ceiling(R::max_output_tokens()),
     )?;
     println!(
         "sparkflash serve: {} TP={} rank 0 on {}; control {}; workers never detokenize",
-        A::MODEL_ID,
+        R::model_id(),
         tp4.world_size,
         tp4.peers[0],
         tp4.control_port
     );
     let metrics = driver.metrics();
-    let engine = A::respond(Arc::new(driver));
+    let engine = super::dynamic::respond(dialect::<R>(), Arc::new(driver));
     let numerics = ConfigKey::tp(
         descriptor.id.clone(),
         tp4.world_size,
@@ -1480,66 +1235,169 @@ fn serve_group<A: PackArm>(
     ))
 }
 
-/// A pack's group under `--fuse-batch`: every rank opens `--concurrency` lanes
-/// ([`PackArm::OPEN_LANES`]), rank 0 serves its backend through the host driver as one node
+/// A pack's group under `--fuse-batch`: every rank opens the operator's lane count, or the
+/// count its arm's [sparkflash_runtime::Limits] states when the operator gave none
+/// ([`PackArm::open_lanes`]), rank 0 serves its backend through the host driver as one node
 /// does, and each worker mirrors rank 0's lanes until the group ends.
 #[cfg(feature = "tp4-serve")]
-fn serve_group_lanes<A: PackArm>(
+fn serve_group_lanes<R: Release>(
     options: &ServeOptions,
     tp4: &Tp4ServeOptions,
     directory: &Path,
-    config: &A::Config,
+    config: &ConfigOf<R>,
     context: usize,
     open: GroupLanesOpen,
 ) -> Result<ExitCode, String> {
     let mut rank_config = tp4_rank_config(options, tp4, TP4_CONTROL_TIMEOUT)?;
     rank_config.context = context;
+    // `--concurrency` names the lanes when the operator gave it; `None` asks the arm for the
+    // width its Limits state, so the group is not stuck at one placeholder count.
+    let requested = options.concurrency_set.then_some(options.concurrency);
     if tp4.rank != 0 {
-        open(&rank_config, options.concurrency)
-            .map_err(|message| format!("rank {}: {message}", tp4.rank))?;
+        open(&rank_config, requested).map_err(|message| format!("rank {}: {message}", tp4.rank))?;
         return Ok(ExitCode::SUCCESS);
     }
     // The tokenizer before the rank upload, as the one-request group loads it.
-    let (_, seam) = pack_seam::<A>(options, directory, config)?;
-    let backend = open(&rank_config, options.concurrency)?
-        .ok_or_else(|| format!("{} rank 0 opened no lanes", A::NAME))?;
+    let (_, seam) = pack_seam::<R>(options, directory, config)?;
+    let (backend, lanes) = open(&rank_config, requested)?;
+    let backend = backend.ok_or_else(|| format!("{} rank 0 opened no lanes", R::NAME))?;
     let banner = format!(
         "sparkflash serve: {} TP={} rank 0 on {}; control {}; {} fused lanes; workers never \
          detokenize",
-        A::MODEL_ID,
+        R::model_id(),
         tp4.world_size,
         tp4.peers[0],
         tp4.control_port,
-        options.concurrency
+        lanes
     );
+    let descriptor = backend.descriptor().clone();
     serve_backend(
         options,
         backend,
+        descriptor,
         seam,
-        options.max_tokens.min(A::MAX_OUTPUT_TOKENS),
+        options.output_ceiling(R::max_output_tokens()),
         tp4.world_size,
-        Some(A::respond),
+        Some(dialect::<R>()),
         &banner,
+        lanes,
     )
 }
 
 #[cfg(test)]
 mod tests {
+    use sparkflash_model::{Glm, Qwen, Qwen36, QwenFp8};
+
     use super::*;
 
-    const GLM_CONFIG: &str =
-        include_str!("../../../sparkflash-model-glm5-next/config/glm53_flash.hf.json");
+    /// The profile a release carries.
+    /// GLM's carried profile. The arm's [Release] impl is gone (it serves on the base), so the
+    /// tests that read its settings read the document the arm itself carries.
+    const GLM_PROFILE_TOML: &str = include_str!("../../../../models/profiles/glm53_flash.toml");
+    /// Inkling's carried profile, read from the document its arm carries for the same reason
+    /// (its crate is gone; the family serves on the base).
+    const INKLING_PROFILE_TOML: &str =
+        include_str!("../../../../models/profiles/inkling2_small.toml");
+    /// Inkling's released description and its quantization groups.
+    const INKLING_CONFIG: &str = include_str!("../../../../models/configs/inkling2_small.hf.json");
+    const INKLING_QUANT: &str =
+        include_str!("../../../../models/configs/inkling2_small.hf_quant.json");
+
+    fn toml<R: Release>() -> &'static str {
+        R::ARM.profile_toml().expect("a release carries a profile")
+    }
+
+    /// Writes a release's tiny fixture into `directory`.
+    fn fixture<R: Release>(directory: &Path) -> ConfigOf<R> {
+        let config = R::tiny();
+        R::Arm::write_fixture(directory, &config).expect("the fixture writes");
+        config
+    }
+
+    const GLM_CONFIG: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
     const QWEN_CONFIG: &str =
-        include_str!("../../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+        include_str!("../../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
     const DEEPSEEK_CONFIG: &str = include_str!(
         "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
     );
+    /// A release states no id, window or ceiling of its own: every row of the table resolves in
+    /// the registry, which holds the ones each pack arm used to repeat.
+    #[test]
+    fn a_release_reads_its_identity_from_the_registry() {
+        for pack in TYPED_PACKS {
+            let weights = pack.arm.weights().first().expect("a release has weights");
+            let model = sparkflash_model::find_model_by_weights(weights)
+                .unwrap_or_else(|| panic!("{weights} is not in the registry"));
+            assert_eq!(model.id, pack.arm.model_id());
+            assert_eq!(model.context_tokens, pack.arm.default_context());
+            assert!(
+                pack.arm.profile_toml().is_some(),
+                "{weights} has no profile"
+            );
+        }
+        use sparkflash_model::descriptor::{QWEN36_MAX_OUTPUT_TOKENS, QWEN38_MAX_OUTPUT_TOKENS};
+        assert_eq!(Qwen36::max_output_tokens(), QWEN36_MAX_OUTPUT_TOKENS);
+        assert_eq!(QwenFp8::max_output_tokens(), QWEN38_MAX_OUTPUT_TOKENS);
+    }
+
+    /// The route an arm states and the typed-pack table agree both ways: a release whose arm says
+    /// [Route::Pack] and has no row fails here, not at boot, and a row whose arm says otherwise
+    /// would never be read.
+    #[test]
+    fn every_pack_route_arm_has_a_typed_pack_row() {
+        for arm in sparkflash_model::ARMS {
+            for weights in arm.weights() {
+                assert_eq!(
+                    typed_pack(weights).is_some(),
+                    arm.source().route == Route::Pack,
+                    "{} ({weights}) states {:?}",
+                    arm.id(),
+                    arm.source().route
+                );
+            }
+        }
+        for pack in TYPED_PACKS {
+            assert_eq!(pack.arm.source().route, Route::Pack, "{}", pack.arm.id());
+        }
+    }
+
+    #[test]
+    fn the_arms_table_carries_the_same_profile_as_the_pack() {
+        // A typed pack reads its own entry and the dynamic route reads the family's first: every
+        // release of a family carries one profile, so the two routes cannot serve two settings.
+        for pack in TYPED_PACKS {
+            for family in pack.arm.families() {
+                assert_eq!(
+                    profile_toml_for_family(family),
+                    pack.arm.profile_toml(),
+                    "{} and the {family} family carry two profiles",
+                    pack.arm.id()
+                );
+            }
+        }
+        for (family, toml) in [
+            ("deepseek_v41", DEEPSEEK_PROFILE_TOML),
+            ("qwen4_exp", toml::<Qwen>()),
+            ("qwen3_5_moe", toml::<Qwen36>()),
+            ("glm5_next", GLM_PROFILE_TOML),
+            ("dory", DORY_PROFILE_TOML),
+            ("inkling2", INKLING_PROFILE_TOML),
+        ] {
+            assert_eq!(
+                profile_toml_for_family(family),
+                Some(toml),
+                "{family} moved out of ARMS"
+            );
+        }
+        assert_eq!(profile_toml_for_family("a_dynamic_family"), None);
+    }
+
     #[test]
     fn every_carried_profile_parses_and_keeps_its_registry_identity() {
         for (name, toml) in [
             ("DeepSeek-V4.1-Flash", DEEPSEEK_PROFILE_TOML),
-            ("Qwen3.8-Flash-Next", QwenArm::PROFILE_TOML),
-            ("GLM-5.3-Flash", GlmArm::PROFILE_TOML),
+            ("Qwen3.8-Flash-Next", toml::<Qwen>()),
+            ("GLM-5.3-Flash", GLM_PROFILE_TOML),
             ("Dory1.0-4B", DORY_PROFILE_TOML),
         ] {
             let profile = ModelProfile::from_toml(toml)
@@ -1571,14 +1429,14 @@ mod tests {
 
     #[test]
     fn a_profile_environment_override_wins_over_the_carried_toml() {
-        let carried = ModelProfile::from_toml(QwenArm::PROFILE_TOML).expect("the carried profile");
+        let carried = ModelProfile::from_toml(toml::<Qwen>()).expect("the carried profile");
         assert_eq!(carried.prefill.chunk, Some(4096));
         // The block drafter's whole width: seven drafts, with the adaptive policy choosing how
         // many of them a step verifies (the measured table is beside the setting).
         assert_eq!(carried.speculation.depth, Some(7));
-        let overridden = QwenArm::profile_from(|name| match name {
+        let overridden = Qwen::profile_from(|name| match name {
             "SPARKFLASH_QWEN4_PREFILL_CHUNK" => Some("2048".to_owned()),
-            "SPARKFLASH_QWEN4_SPEC_DEPTH" => Some("5".to_owned()),
+            "SPARKFLASH_DRAFT_DEPTH" => Some("5".to_owned()),
             _ => None,
         })
         .expect("an environment override is valid");
@@ -1587,16 +1445,58 @@ mod tests {
     }
 
     #[test]
+    fn glm_refuses_tensor_core_decode_where_its_profile_is_read() {
+        // Version 3's token row is the tiled row GEMV, so the switch that would run the FP8 body
+        // is refused with that row's reason.
+        let mut profile =
+            sparkflash_model::ModelProfile::from_toml(GLM_PROFILE_TOML).expect("the profile");
+        let error = profile
+            .apply_env(|name| match name {
+                "SPARKFLASH_DECODE_MMA" => Some("on".to_owned()),
+                _ => None,
+            })
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                sparkflash_model::arms::check_profile(&Glm, &profile)
+                    .map_err(|error| error.to_string())
+            })
+            .expect_err("version 3 does not run the tile's few-row body");
+        assert!(error.contains("row GEMV"), "{error}");
+        // The carried profile leaves the field unset, and the code default is the GEMV; =off is
+        // the same route and is accepted.
+        let carried = sparkflash_model::ModelProfile::from_toml(GLM_PROFILE_TOML)
+            .expect("the carried GLM profile boots");
+        assert_eq!(carried.decode.tensor_cores, None);
+        let mut off = sparkflash_model::ModelProfile::from_toml(GLM_PROFILE_TOML)
+            .expect("the carried GLM profile");
+        off.apply_env(|name| match name {
+            "SPARKFLASH_DECODE_MMA" => Some("off".to_owned()),
+            _ => None,
+        })
+        .expect("off is the served route");
+        sparkflash_model::arms::check_profile(&Glm, &off).expect("off is the served route");
+    }
+
+    #[test]
     fn every_released_config_is_detected_by_its_own_family() {
         for (config, expected) in [
-            (DEEPSEEK_CONFIG, Pack::Deepseek),
-            (QWEN_CONFIG, Pack::Qwen),
-            (GLM_CONFIG, Pack::Glm),
+            (
+                DEEPSEEK_CONFIG,
+                sparkflash_model::descriptor::DEFAULT_MODEL_ID,
+            ),
+            (
+                QWEN_CONFIG,
+                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID,
+            ),
+            (GLM_CONFIG, sparkflash_model::descriptor::GLM53_FLASH_ID),
         ] {
             let directory = tempfile::tempdir().expect("a temporary checkpoint");
             std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), config)
                 .expect("the carried config is written");
-            assert_eq!(Pack::detect(directory.path()), Some(expected));
+            assert_eq!(
+                Pack::detect(directory.path()).map(Pack::model_id),
+                Some(expected)
+            );
         }
     }
 
@@ -1620,8 +1520,14 @@ mod tests {
             flat.to_string(),
         )
         .expect("the text-only config is written");
-        assert_eq!(Pack::detect(directory.path()), Some(Pack::Qwen));
-        assert_eq!(Pack::named("qwen4_exp_text"), Some(Pack::Qwen));
+        assert_eq!(
+            Pack::detect(directory.path()).map(Pack::model_id),
+            Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
+        );
+        assert_eq!(
+            Pack::named("qwen4_exp_text").map(Pack::model_id),
+            Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID)
+        );
     }
 
     #[test]
@@ -1632,27 +1538,39 @@ mod tests {
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), CONFIG)
             .expect("the Dory config is written");
-        assert_eq!(Pack::detect(directory.path()), Some(Pack::Dory));
-        assert!(!Pack::Dory.is_arm());
+        assert_eq!(
+            Pack::detect(directory.path()).map(Pack::model_id),
+            Some(sparkflash_model::descriptor::DORY1_0_4B_BF16_ID)
+        );
+        assert!(
+            !Pack::named(sparkflash_model::descriptor::DORY1_0_4B_BF16_ID)
+                .expect("Dory is a pack")
+                .has_pack_arm()
+        );
         assert!(Pack::missing_parts(directory.path()).is_empty());
     }
 
+    /// An Inkling checkpoint detects as its family, which serves on the base: no typed pack,
+    /// so `ServeOptions::parse` keeps `--model` unset and the run takes the base's path with the
+    /// checkpoint's own description (the base's boot plan check gates its parts).
     #[test]
-    fn an_inkling_checkpoint_detects_as_the_inkling_pack() {
+    fn an_inkling_checkpoint_detects_as_a_base_family() {
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(
             directory.path().join(CHECKPOINT_CONFIG_NAME),
-            sparkflash_model_inkling2::carried_config(),
+            INKLING_CONFIG,
         )
         .expect("the released config is written");
-        std::fs::write(
-            directory.path().join("hf_quant_config.json"),
-            sparkflash_model_inkling2::carried_quant(),
-        )
-        .expect("the quant groups are written");
-        assert_eq!(Pack::detect(directory.path()), Some(Pack::Inkling));
-        assert!(!Pack::Inkling.is_arm());
-        assert!(Pack::missing_parts(directory.path()).is_empty());
+        std::fs::write(directory.path().join("hf_quant_config.json"), INKLING_QUANT)
+            .expect("the quant groups are written");
+        let pack = Pack::detect(directory.path()).expect("Inkling is detected");
+        assert_eq!(
+            pack.model_id(),
+            sparkflash_model::descriptor::INKLING2_SMALL_ID
+        );
+        assert!(pack.is_base());
+        assert!(!pack.has_pack_arm());
+        assert!(typed_pack(&pack.descriptor.weights_id).is_none());
     }
 
     #[test]
@@ -1667,69 +1585,120 @@ mod tests {
         }
         // Qwen3.6-35B-A3B FP8 is the Qwen arm's device backend over the Qwen3.5-MoE family.
         assert_eq!(
-            Pack::named(sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID),
-            Some(Pack::Qwen36)
+            Pack::named(sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID)
+                .map(Pack::model_id),
+            Some(sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID)
         );
         assert_eq!(Pack::named("example/no-arm"), None);
     }
 
     #[test]
-    fn the_glm_host_admits_the_latent_the_single_rank_allocates() {
-        // The fixture's checkpoint-wide FP8 tiling says nothing about `kv_b_proj.weight`, and
-        // the single-node rank allocates the f32 latent. One whole FP8 tile of latent keeps
-        // the E4M3 plan the old admission chose measurably smaller; the fixture's own 16-wide
-        // latent is below a tile and falls back to f32 in both plans.
-        let mut config = Glm5NextConfig::tiny();
-        config.kv_lora_rank = 128;
-        for layer in &mut config.architecture.layers {
-            if let sparkflash_model::architecture::AttentionKind::Mla { kv_lora_rank, .. } =
-                &mut layer.attention.kind
-            {
-                *kv_lora_rank = 128;
+    fn every_carried_arm_opens_a_group_at_world_two() {
+        const QWEN36_FP8: &str =
+            include_str!("../../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
+        const DORY: &str = include_str!(
+            "../../../sparkflash-model-dory/config/nvidia_nemotron_labs_dory1_0_4b_bf16.hf.json"
+        );
+        for arm in sparkflash_model::ARMS
+            .iter()
+            .filter(|arm| arm.profile_toml().is_some())
+        {
+            let pack =
+                Pack::named(arm.model_id()).unwrap_or_else(|| panic!("{} names no pack", arm.id()));
+            assert_eq!(pack.model_id(), arm.model_id());
+            let architecture = match arm.id() {
+                "DeepSeek" => sparkflash_model::Architecture::from_json(DEEPSEEK_CONFIG),
+                "Qwen" | "Qwen (FP8)" => sparkflash_model::Architecture::from_json(QWEN_CONFIG),
+                "Qwen3.6 (FP8)" => sparkflash_model::Architecture::from_json(QWEN36_FP8),
+                "GLM" => sparkflash_model::Architecture::from_json(GLM_CONFIG),
+                "Dory" => sparkflash_model::Architecture::from_json(DORY),
+                "Inkling" => sparkflash_model::Architecture::from_json(INKLING_CONFIG),
+                other => panic!("{other} has a carried profile but no config in this test"),
+            }
+            .unwrap_or_else(|error| panic!("{}: {error}", arm.id()));
+            // World 2 is a group the plan can lay out for every carried arm. The device open is
+            // the arm's own; this is the construction the group's lanes stand on.
+            let plan = EnginePlan::for_architecture(architecture, Target::Sm121, 2, 0)
+                .unwrap_or_else(|error| panic!("{} at TP2: {error}", arm.id()));
+            assert!(
+                plan.boot_summary().contains("TP0/2"),
+                "{}: {}",
+                arm.id(),
+                plan.boot_summary()
+            );
+            match pack.route() {
+                Route::Pack => {
+                    assert!(pack.has_pack_arm(), "{}", arm.id());
+                    assert!(pack.opens_group_lanes(), "{}", arm.id());
+                    assert!(
+                        typed_pack(&pack.descriptor.weights_id).is_some(),
+                        "{} has no typed opener",
+                        arm.id()
+                    );
+                }
+                Route::Reference => assert!(pack.is_reference(), "{}", arm.id()),
+                Route::Base => {
+                    assert!(pack.is_base(), "{}", arm.id());
+                    assert!(!pack.has_pack_arm(), "{}", arm.id());
+                    assert!(
+                        typed_pack(&pack.descriptor.weights_id).is_none(),
+                        "{} is on the base and has a typed pack",
+                        arm.id()
+                    );
+                }
+                Route::Dynamic => assert!(!pack.has_pack_arm(), "{}", arm.id()),
             }
         }
-        assert_eq!(config.fp8_block, Some(8));
-        let context = 10_000;
-        let budget = sparkflash_model::kv_budget_bytes(1);
-        let f32_plan = sparkflash_model_glm5_next::kv_plan_with_latent(&config, false);
-        let fp8_plan = sparkflash_model_glm5_next::kv_plan_with_latent(&config, true);
-        assert!(
-            f32_plan.concurrency_bytes(context, 64) > budget,
-            "the allocated f32 latent does not fit 1 GiB at 64 sessions"
+    }
+
+    /// The group's inner path on a device: each pack arm opens its tiny checkpoint and its walk
+    /// states the lane width a group with no `--concurrency` would step.
+    #[test]
+    #[ignore = "needs a CUDA device: opens each pack arm's tiny checkpoint"]
+    fn the_qwen_pack_arms_group_lane_width_boots_its_runtime() {
+        // The Qwen3.8 canonical drafter is looked up in the hub cache when the profile names
+        // none; an empty cache keeps a released drafter away from the tiny fixture, which is a
+        // different width.
+        let cache = tempfile::tempdir().expect("an empty hub cache");
+        unsafe { std::env::set_var("HF_HUB_CACHE", cache.path()) };
+        let directory = tempfile::tempdir().expect("a temporary checkpoint");
+        let config = fixture::<Qwen>(directory.path());
+        let context = <QwenArm as PackArm>::window(&config).min(4_096);
+        let profile = Qwen::profile_from(|_| None).expect("the profile");
+        let backend =
+            <QwenArm as PackArm>::open_host(directory.path(), config, context, &profile, None)
+                .expect("the Qwen fixture opens");
+        let qwen = backend.lane_limit().expect("the Qwen lane width");
+        assert!(qwen > 0, "Qwen states no lane width");
+
+        let directory = tempfile::tempdir().expect("a temporary checkpoint");
+        let config = fixture::<QwenFp8>(directory.path());
+        let context = <QwenArm as PackArm>::window(&config).min(4_096);
+        let profile = QwenFp8::profile_from(|_| None).expect("the profile");
+        let backend =
+            <QwenArm as PackArm>::open_host(directory.path(), config, context, &profile, None)
+                .expect("the FP8 fixture opens");
+        assert_eq!(
+            backend.lane_limit().expect("the FP8 lane width"),
+            qwen,
+            "the FP8 release is the same arm"
         );
+
+        let directory = tempfile::tempdir().expect("a temporary checkpoint");
+        let config = fixture::<Qwen36>(directory.path());
+        let context = <QwenArm as PackArm>::window(&config).min(4_096);
+        let profile = Qwen36::profile_from(|_| None).expect("the profile");
+        let backend =
+            <QwenArm as PackArm>::open_host(directory.path(), config, context, &profile, None)
+                .expect("the Qwen3.6 fixture opens");
         assert!(
-            fp8_plan.concurrency_bytes(context, 64) <= budget,
-            "the old fp8_block-derived plan fit 1 GiB, the bug"
+            backend.lane_limit().expect("the Qwen3.6 lane width") > 0,
+            "Qwen3.6 states no lane width"
         );
-        let options = |concurrency: &str| {
-            ServeOptions::parse(vec![
-                "--model".to_owned(),
-                GlmArm::MODEL_ID.to_owned(),
-                "--synthetic".to_owned(),
-                "--context".to_owned(),
-                context.to_string(),
-                "--concurrency".to_owned(),
-                concurrency.to_owned(),
-                "--kv-budget-gib".to_owned(),
-                "1".to_owned(),
-            ])
-            .expect("the GLM host options parse")
-        };
-        let profile = GlmArm::profile_from(|_| None).expect("the carried profile parses");
-        let over = options("64");
-        let error = GlmArm::check_host(&over, &config, context, &profile)
-            .expect_err("the f32 latent the rank allocates is over 1 GiB at 64 sessions");
-        assert!(error.contains("--concurrency"), "{error}");
-        // One fewer worker fits the same window and budget.
-        GlmArm::check_host(&options("63"), &config, context, &profile)
-            .expect("63 sessions fit the budget");
-        // The profile's choice belongs to the TP=4 arm: even an explicit Fp8 request is
-        // admitted against the single-node f32 latent and is still refused here.
-        let mut fp8_profile = profile.clone();
-        fp8_profile.attention.latent_cache = Some(sparkflash_model::profile::LatentCacheMode::Fp8);
-        let error = GlmArm::check_host(&over, &config, context, &fp8_profile)
-            .expect_err("the single-node arm ignores the profile's latent cache");
-        assert!(error.contains("--concurrency"), "{error}");
+
+        // GLM's tiny fixture is not device-servable (its 32-wide hidden size is refused by the
+        // mixer's 256-column threads); its group width is the world-2 plan above, and the
+        // runtime's Limits are what `open_lanes` reads on the released checkpoint.
     }
 
     #[test]
@@ -1763,9 +1732,8 @@ mod tests {
     /// refuses the 16-patch tower, so this does not weaken the patch rule.
     #[test]
     fn the_released_qwen_fp8_pack_boots_at_tp1_and_tp4() {
-        const QWEN_FP8: &str = include_str!(
-            "../../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"
-        );
+        const QWEN_FP8: &str =
+            include_str!("../../../../models/configs/qwen38_flash_next_fp8.hf.json");
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), QWEN_FP8)
             .expect("the carried config is written");
@@ -1774,10 +1742,9 @@ mod tests {
             r#"{"eos_token_id": [248044]}"#,
         )
         .expect("the carried generation config is written");
-        let config =
-            QwenFp8Arm::read_config(directory.path()).expect("the FP8 serving configuration");
+        let config = QwenArm::read_config(directory.path()).expect("the FP8 serving configuration");
         for world in [1, 4] {
-            let plan = check_plan_with::<QwenFp8Arm>(
+            let plan = check_plan_with::<QwenFp8>(
                 directory.path(),
                 &config,
                 world,
@@ -1786,7 +1753,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("Qwen FP8 TP{world}: {error}"));
             assert!(
                 plan.requirements()
-                    .any(|requirement| requirement.part == sparkflash_model::Part::Vision),
+                    .any(|requirement| sparkflash_ops::parts::is_vision_part(requirement.part)),
                 "the released document still plans the tower"
             );
             assert_eq!(
@@ -1809,13 +1776,13 @@ mod tests {
             assert!(
                 errors
                     .iter()
-                    .all(|error| error.part == sparkflash_model::Part::Vision),
+                    .all(|error| sparkflash_ops::parts::is_vision_part(error.part)),
                 "TP{world}: language parts must boot: {errors:?}"
             );
             assert!(
                 errors
                     .iter()
-                    .any(|error| error.to_string().contains("vision patch 16")),
+                    .any(|error| error.to_string().contains("1152")),
                 "TP{world}: {errors:?}"
             );
         }
@@ -1837,12 +1804,11 @@ mod tests {
         )
         .expect("the carried generation config is written");
         let config =
-            Qwen36Arm::read_config(directory.path()).expect("the Qwen3.6 serving configuration");
+            QwenArm::read_config(directory.path()).expect("the Qwen3.6 serving configuration");
         sparkflash_model_qwen4_exp::device::identity_for(&config)
             .expect("the FP8 release has a device identity");
-        let plan =
-            check_plan_with::<Qwen36Arm>(directory.path(), &config, 1, Availability::Catalogue)
-                .unwrap_or_else(|error| panic!("Qwen3.6 FP8 TP1: {error}"));
+        let plan = check_plan_with::<Qwen36>(directory.path(), &config, 1, Availability::Catalogue)
+            .unwrap_or_else(|error| panic!("Qwen3.6 FP8 TP1: {error}"));
         assert_eq!(
             plan.precision().experts,
             sparkflash_ops::plan::Precision::Fp8E4M3
@@ -1861,12 +1827,11 @@ mod tests {
     #[test]
     fn the_single_rank_serve_open_uses_the_engine_builder() {
         let qwen_directory = tempfile::tempdir().expect("a temporary Qwen checkpoint");
-        let qwen_config = <QwenArm as PackArm>::write_fixture(qwen_directory.path())
-            .expect("the Qwen fixture writes");
+        let qwen_config = fixture::<Qwen>(qwen_directory.path());
         let qwen_plan =
             EnginePlan::for_architecture(qwen_config.architecture.clone(), Target::Sm121, 2, 0)
                 .expect("the tiny Qwen architecture plans at TP2");
-        let profile = <QwenArm as PackArm>::profile_from(|_| None).expect("the Qwen profile");
+        let profile = Qwen::profile_from(|_| None).expect("the Qwen profile");
         let error = <QwenArm as PackArm>::open_host(
             qwen_directory.path(),
             qwen_config,
@@ -1878,26 +1843,6 @@ mod tests {
         assert!(
             error.contains("single-rank builder opens TP1/rank0") && error.contains("TP2/rank0"),
             "the Qwen open did not reach the builder: {error}"
-        );
-
-        let glm_directory = tempfile::tempdir().expect("a temporary GLM checkpoint");
-        let glm_config = <GlmArm as PackArm>::write_fixture(glm_directory.path())
-            .expect("the GLM fixture writes");
-        let glm_plan =
-            EnginePlan::for_architecture(glm_config.architecture.clone(), Target::Sm121, 2, 0)
-                .expect("the tiny GLM architecture plans at TP2");
-        let profile = <GlmArm as PackArm>::profile_from(|_| None).expect("the GLM profile");
-        let error = <GlmArm as PackArm>::open_host(
-            glm_directory.path(),
-            glm_config,
-            glm_plan.architecture().max_position_embeddings,
-            &profile,
-            Some(&glm_plan),
-        )
-        .expect_err("the builder refuses a TP2 plan");
-        assert!(
-            error.contains("single-rank builder opens TP1/rank0") && error.contains("TP2/rank0"),
-            "the GLM open did not reach the builder: {error}"
         );
     }
 
@@ -1914,25 +1859,24 @@ mod tests {
             return;
         }
         let directory = tempfile::tempdir().expect("a temporary Qwen checkpoint");
-        let config =
-            <QwenArm as PackArm>::write_fixture(directory.path()).expect("the Qwen fixture writes");
+        let config = fixture::<Qwen>(directory.path());
         let window = <QwenArm as PackArm>::window(&config);
         let context = window / 2;
         assert!(context < window);
         let options = ServeOptions::parse(vec![
             "--model".to_owned(),
-            QwenArm::MODEL_ID.to_owned(),
+            Qwen::model_id().to_owned(),
             "--checkpoint".to_owned(),
             directory.path().to_string_lossy().into_owned(),
             "--context".to_owned(),
             context.to_string(),
         ])
         .expect("the Qwen serve options parse");
-        let admitted = pack_context::<QwenArm>(&options, &config).expect("the context is admitted");
+        let admitted = pack_context::<Qwen>(&options, &config).expect("the context is admitted");
         assert_eq!(admitted, context);
         let plan = EnginePlan::for_architecture(config.architecture.clone(), Target::Sm121, 1, 0)
             .expect("the tiny Qwen architecture plans");
-        let profile = <QwenArm as PackArm>::profile_from(|_| None).expect("the Qwen profile");
+        let profile = Qwen::profile_from(|_| None).expect("the Qwen profile");
         let backend = <QwenArm as PackArm>::open_host(
             directory.path(),
             config,
@@ -1941,48 +1885,6 @@ mod tests {
             Some(&plan),
         )
         .expect("the plan-aware Qwen open serves the fixture");
-        assert_eq!(backend.descriptor().context_tokens, context);
-        assert_eq!(backend.context_limit(), context);
-    }
-
-    /// The same regression on the GLM arm: its plan-aware open must carry the admitted window
-    /// into `open_single_rank_with_plan`, not reopen at the architecture's full window.
-    #[test]
-    fn the_plan_aware_glm_open_keeps_the_requested_context() {
-        if sparkflash_kernels::cuda_driver::Cuda::load().is_err()
-            || !sparkflash_model_glm5_next::cubin_available()
-        {
-            eprintln!("skipped: no GLM CUDA image");
-            return;
-        }
-        let directory = tempfile::tempdir().expect("a temporary GLM checkpoint");
-        let config =
-            <GlmArm as PackArm>::write_fixture(directory.path()).expect("the GLM fixture writes");
-        let window = <GlmArm as PackArm>::window(&config);
-        let context = window / 2;
-        assert!(context < window);
-        let options = ServeOptions::parse(vec![
-            "--model".to_owned(),
-            GlmArm::MODEL_ID.to_owned(),
-            "--checkpoint".to_owned(),
-            directory.path().to_string_lossy().into_owned(),
-            "--context".to_owned(),
-            context.to_string(),
-        ])
-        .expect("the GLM serve options parse");
-        let admitted = pack_context::<GlmArm>(&options, &config).expect("the context is admitted");
-        assert_eq!(admitted, context);
-        let plan = EnginePlan::for_architecture(config.architecture.clone(), Target::Sm121, 1, 0)
-            .expect("the tiny GLM architecture plans");
-        let profile = <GlmArm as PackArm>::profile_from(|_| None).expect("the GLM profile");
-        let backend = <GlmArm as PackArm>::open_host(
-            directory.path(),
-            config.clone(),
-            admitted,
-            &profile,
-            Some(&plan),
-        )
-        .expect("the plan-aware GLM open serves the fixture");
         assert_eq!(backend.descriptor().context_tokens, context);
         assert_eq!(backend.context_limit(), context);
     }

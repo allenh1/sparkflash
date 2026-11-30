@@ -22,10 +22,10 @@
 //! (Apache-2.0; Luke Alonso `@lukealonso`, `@original-el8`, and contributors). See the root
 //! `NOTICE` file.
 //!
-//! The file is the walk-ordered rank file the GLM arm also writes
-//! ([sparkflash_weights::rank_file::SlotIndex]): every upload of the rank's walk is a slot (its
-//! key, offset, length and digest), and this pack records the two per-tensor NVFP4 scales of every
-//! NVFP4 matrix in walk order ([Nvfp4Scalars]). [convert_rank] walks the checkpoint
+//! The file is the walk-ordered rank file ([sparkflash_weights::rank_file::SlotIndex]) the GLM
+//! arm also wrote until its crate was deleted on 2026-11-26: every upload of the rank's walk is a
+//! slot (its key, offset, length and digest), and this pack records the two per-tensor NVFP4
+//! scales of every NVFP4 matrix in walk order ([Nvfp4Scalars]). [convert_rank] walks the checkpoint
 //! twice on the host: once for the slots' offsets and the scales, and once to stream each weight's
 //! bytes to its slot. [load_converted] reads the file into one device allocation and runs the same
 //! walk over a [Slab], which returns each weight's address without reading the checkpoint.
@@ -491,7 +491,10 @@ mod tests {
             .expect("the fixture round-trips through the shared parser");
         config.architecture.quantization.expert_format = match config.expert_quant {
             crate::config::ExpertQuant::Nvfp4 => {
-                sparkflash_model::architecture::WeightFormat::NvFp4 { group_size: 16 }
+                sparkflash_model::architecture::WeightFormat::NvFp4 {
+                    group_size: 16,
+                    wide: sparkflash_model::format::NvFp4Wide::Folded,
+                }
             }
             crate::config::ExpertQuant::Fp8Block => {
                 sparkflash_model::architecture::WeightFormat::Fp8Tile {

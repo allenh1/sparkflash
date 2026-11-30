@@ -49,8 +49,14 @@ pub const FRAME_MAGIC: u32 = 0x5350_4346;
 pub const FRAME_VERSION: u16 = 1;
 /// Fixed header size in bytes.
 pub const FRAME_HEADER_BYTES: usize = 24;
-/// Default cap on one frame payload, comfortably above the 2 MiB one-shot slots.
-pub const DEFAULT_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Default cap on one frame payload, above the largest transfer the group makes in one piece.
+///
+/// The one-shot slots are 2 MiB, and a serving group's weight gather is the biggest frame: GLM's
+/// shared expert stores its w1 shard as [1,536 x 4,096] bf16 = 12 MiB a rank, which the 8 MiB cap
+/// refused at the first real serve ("frame of 12582912 bytes exceeds the 8388608 byte limit").
+/// 16 MiB admits it with room, and a transport that ever needs more should chunk rather than
+/// raise this again — the receive side allocates the frame it is told to expect.
+pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// What a frame carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

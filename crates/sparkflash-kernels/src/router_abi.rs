@@ -115,6 +115,9 @@ pub fn declaration() -> KernelDecl {
 pub fn constants() -> Consts {
     let mut table = Consts::parse(ROUTER_SOURCE);
     table.extend(COMMON_HEADER);
+    // The hidden width, expert count and top-k are instance arguments now; the generated table
+    // carries the defines the compiler received from kernels/instances.toml.
+    table.extend(crate::instances::MOE_ROUTER_SM121_DEFINES);
     table
 }
 
@@ -304,7 +307,7 @@ mod tests {
         // while the manifest listed forty-three, and a test that agrees with the prose would have
         // kept saying so.
         let pins = crate::baseline::parse_pins(BASELINE).expect("the manifest parses");
-        assert_eq!(pins.len(), 49, "the manifest must pin forty-nine kernels");
+        assert_eq!(pins.len(), 48, "the manifest must pin forty-eight kernels");
         assert!(BASELINE.contains(&format!("nvcc_release={TOOLKIT_RELEASE}")));
         assert!(BASELINE.contains("arch=sm_121a"));
     }

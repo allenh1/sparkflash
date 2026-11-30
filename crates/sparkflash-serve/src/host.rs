@@ -66,6 +66,8 @@ use sparkflash_api::telemetry_types::{
     PromptTokensDetails, RequestTimingStats, RoceTransportStats, finite_or_zero,
 };
 use sparkflash_model::telemetry::PrefixMatchPlan;
+
+use crate::logprobs::{competition_rank, log_softmax};
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 use sparkflash_model::{
     ModelBackend, ModelDescriptor, ModelSession, PromptCodec, Sampling, Speculation, StepOutput,
@@ -1053,11 +1055,17 @@ fn run_request(
         };
         lease.keep(Held { session, pending });
     }
-    ending.map_err(Ending::message)
+    // The client hears the end only once the sequence is back in the pool, so a next turn sent
+    // the moment this one ends finds it held rather than racing the keep.
+    let summary = ending.map_err(Ending::message)?;
+    job.replies
+        .blocking_send(Reply::Done(summary))
+        .map_err(|_| Ending::ClientGone.message())
 }
 
 /// Runs `job` on `session` as `plan` says, and returns how it ended with the step after the last
-/// token the session holds, when the request moved the session.
+/// token the session holds, when the request moved the session. A request that ran to its end
+/// returns its summary unsent: the caller keeps the sequence first, then sends it.
 fn serve_request(
     session: &mut dyn ModelSession,
     codec: &dyn PromptCodec,
@@ -1066,7 +1074,7 @@ fn serve_request(
     plan: &Continuation,
     pending: Option<&StepOutput>,
     started: Instant,
-) -> (Result<(), Ending>, Option<StepOutput>) {
+) -> (Result<Box<HostSummary>, Ending>, Option<StepOutput>) {
     let send = |reply: Reply| {
         job.replies
             .blocking_send(reply)
@@ -1203,14 +1211,14 @@ fn serve_request(
         FinishReason::Stop
     };
     let speculation = session.speculation();
-    let ending = send(Reply::Done(Box::new(HostSummary {
+    let summary = Box::new(HostSummary {
         completion_tokens,
         finish_reason,
         timing,
         speculation,
         cached_tokens: cached,
-    })));
-    (ending, Some(step))
+    });
+    (Ok(summary), Some(step))
 }
 
 /// Decodes the whole generated prefix and returns the part that is new ([settled_delta]).
@@ -1379,37 +1387,6 @@ fn token_logprob(
         rank: (!unranked).then_some(own_rank),
         top,
     })
-}
-
-fn log_softmax(logits: &[f32]) -> Vec<f32> {
-    let max = logits
-        .iter()
-        .copied()
-        .filter(|value| value.is_finite())
-        .fold(f32::NEG_INFINITY, f32::max);
-    if !max.is_finite() {
-        return vec![f32::NEG_INFINITY; logits.len()];
-    }
-    let sum: f64 = logits
-        .iter()
-        .map(|&value| ((value - max) as f64).exp())
-        .sum();
-    if !(sum.is_finite() && sum > 0.0) {
-        return vec![f32::NEG_INFINITY; logits.len()];
-    }
-    let log_sum = sum.ln();
-    logits
-        .iter()
-        .map(|&value| ((value - max) as f64 - log_sum) as f32)
-        .collect()
-}
-
-fn competition_rank(logprobs: &[f32], token_logprob: f32) -> u32 {
-    let greater = logprobs
-        .iter()
-        .filter(|&&value| value > token_logprob)
-        .count();
-    u32::try_from(greater).unwrap_or(u32::MAX).saturating_add(1)
 }
 
 fn top_k(logprobs: &[f32], count: usize) -> Vec<usize> {

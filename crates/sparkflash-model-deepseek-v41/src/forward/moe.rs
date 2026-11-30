@@ -51,8 +51,11 @@ use std::fmt::Write as _;
 
 use sparkflash_weights::topk::noaux_top_k;
 
+use sparkflash_model::format::StoredFormat;
+
 use crate::config::{ConfigError, ModelConfig};
 use crate::dtype::DType;
+use crate::forward::stated;
 use crate::forward::weight_view::WeightView;
 use crate::linalg::{self, EngineError, ScaleGrid};
 use crate::parallel::{enter_worker, reference_threads};
@@ -220,6 +223,30 @@ pub struct MoeScratch {
     name: String,
 }
 
+/// The routed experts' format for the block a checkpoint prefix names.
+///
+/// A joint declaration states one format a block range; a layer the ranges do not cover is a
+/// refusal, never the class's format. An MTP stage (`mtp.N`) takes the class's format.
+/// The backbone layer a block prefix (`layers.{n}`) names.
+fn prefix_layer(prefix: &str) -> Option<usize> {
+    prefix
+        .strip_prefix("layers.")
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|index| index.parse::<usize>().ok())
+}
+
+fn routed_format(cfg: &ModelConfig, prefix: &str) -> Result<StoredFormat, EngineError> {
+    match prefix_layer(prefix) {
+        Some(layer) => cfg.expert_format_at(layer).ok_or_else(|| {
+            shape_error(
+                "routed expert format",
+                format!("the declaration names no expert format for layer {layer}"),
+            )
+        }),
+        None => Ok(cfg.expert_format()),
+    }
+}
+
 impl MoeScratch {
     /// Zeroed scratch sized from the configuration.
     ///
@@ -229,14 +256,21 @@ impl MoeScratch {
     pub fn for_config(cfg: &ModelConfig) -> Self {
         let widest = cfg.n_routed_experts.max(cfg.dspark_n_routed_experts);
         let widest_topk = cfg.n_activated_experts.max(cfg.dspark_n_activated_experts);
-        let inter = cfg.moe_inter_dim * cfg.n_shared_experts.max(1);
+        let inter = (cfg.moe_inter_dim * cfg.n_shared_experts.max(1)).max(cfg.dense_inter_dim);
+        // An interleaved expert's gate and up rows land in the gate branch before they are
+        // parted, so it holds both.
+        let fused = if cfg.stated().interleaved_gate_up {
+            2 * inter
+        } else {
+            inter
+        };
         MoeScratch {
             scores: vec![0.0; widest],
             selected: Vec::with_capacity(widest_topk),
             choices: Vec::new(),
             routed: vec![0.0; cfg.dim],
             expert_out: vec![0.0; cfg.dim],
-            gate_branch: vec![0.0; inter],
+            gate_branch: vec![0.0; fused],
             up_branch: vec![0.0; inter],
             base: String::with_capacity(NAME_CAPACITY),
             name: String::with_capacity(NAME_CAPACITY),
@@ -255,7 +289,7 @@ impl MoeScratch {
         local_inter: Option<usize>,
     ) -> Result<ExpertWeights<'a>, EngineError> {
         let dim = cfg.dim;
-        let (inter, grid) = match body {
+        let (inter, grid, wide) = match body {
             ExpertBody::Routed(expert) => {
                 self.base.clear();
                 write!(self.base, "{prefix}.ffn.experts.{expert}")
@@ -264,9 +298,11 @@ impl MoeScratch {
                 // geometry check below then compares the local bytes against the local shape,
                 // so a source that serves the global tensor is refused here rather than
                 // producing a wrong partial sum.
+                let format = routed_format(cfg, prefix)?;
                 (
                     local_inter.unwrap_or(cfg.moe_inter_dim),
-                    ScaleGrid::PerRow32,
+                    crate::config::grid_of(format).unwrap_or(ScaleGrid::PerRow32),
+                    format.tensor_wide(),
                 )
             }
             ExpertBody::Shared => {
@@ -275,10 +311,40 @@ impl MoeScratch {
                     .expect("a String cannot fail to be written to");
                 (
                     cfg.moe_inter_dim * cfg.n_shared_experts.max(1),
-                    ScaleGrid::Block32,
+                    cfg.dense_grid().unwrap_or(ScaleGrid::Block32),
+                    sparkflash_model::format::NvFp4Wide::None,
+                )
+            }
+            ExpertBody::Dense => {
+                self.base.clear();
+                write!(self.base, "{prefix}.ffn").expect("a String cannot fail to be written to");
+                (
+                    local_inter.unwrap_or(cfg.dense_inter_dim),
+                    cfg.dense_grid().unwrap_or(ScaleGrid::Block32),
+                    sparkflash_model::format::NvFp4Wide::None,
                 )
             }
         };
+        // A routed body's inputs take its layer's activation rule. The four-over-six rule's row
+        // global is the whole intermediate row's maximum, which a rank's slice does not hold.
+        let activation = match body {
+            ExpertBody::Routed(_) => {
+                prefix_layer(prefix).and_then(|layer| cfg.expert_activation_at(layer))
+            }
+            ExpertBody::Shared | ExpertBody::Dense => None,
+        };
+        if activation == Some(sparkflash_model::format::ActivationRule::Nvfp4FourOverSix)
+            && inter != cfg.moe_inter_dim
+        {
+            return Err(shape_error(
+                &self.base,
+                format!(
+                    "the four-over-six activation rule takes the whole intermediate row's \
+                     maximum, which a slice of {inter} of {} columns does not hold on the host",
+                    cfg.moe_inter_dim
+                ),
+            ));
+        }
         if inter == 0 || inter > self.gate_branch.len() {
             return Err(shape_error(
                 &self.base,
@@ -287,6 +353,58 @@ impl MoeScratch {
                     self.gate_branch.len()
                 ),
             ));
+        }
+        let activation = Activation::read(activation, src, &self.base, limit)?;
+        if activation.is_some_and(|activation| activation.split_gate_up())
+            && matches!(body, ExpertBody::Routed(_))
+            && cfg.stated().interleaved_gate_up
+        {
+            return Err(shape_error(
+                &self.base,
+                "the gate's and the up's inputs take their own calibrated scales, and the expert \
+                 stores their rows interleaved as one projection"
+                    .to_owned(),
+            ));
+        }
+        let down = WeightGeometry {
+            rows: dim,
+            cols: inter,
+            grid,
+            wide,
+        };
+        // A routed expert that stores its gate and up rows interleaved is read as the one
+        // `w13`; the shared expert and a dense block keep their own pair.
+        if matches!(body, ExpertBody::Routed(_)) && cfg.stated().interleaved_gate_up {
+            if 2 * inter > self.gate_branch.len() {
+                return Err(shape_error(
+                    &self.base,
+                    format!(
+                        "interleaved gate and up rows of {} do not fit a scratch of {}",
+                        2 * inter,
+                        self.gate_branch.len()
+                    ),
+                ));
+            }
+            let w13 = read_weight(
+                src,
+                &mut self.name,
+                &self.base,
+                "w13",
+                &WeightGeometry {
+                    rows: 2 * inter,
+                    cols: dim,
+                    grid,
+                    wide,
+                },
+                limit,
+            )?;
+            let w2 = read_weight(src, &mut self.name, &self.base, "w2", &down, limit)?;
+            return Ok(ExpertWeights {
+                gate_up: GateUp::Interleaved(w13),
+                w2,
+                inter,
+                activation,
+            });
         }
         let w1 = read_weight(
             src,
@@ -297,6 +415,7 @@ impl MoeScratch {
                 rows: inter,
                 cols: dim,
                 grid,
+                wide,
             },
             limit,
         )?;
@@ -309,22 +428,17 @@ impl MoeScratch {
                 rows: inter,
                 cols: dim,
                 grid,
+                wide,
             },
             limit,
         )?;
-        let w2 = read_weight(
-            src,
-            &mut self.name,
-            &self.base,
-            "w2",
-            &WeightGeometry {
-                rows: dim,
-                cols: inter,
-                grid,
-            },
-            limit,
-        )?;
-        Ok(ExpertWeights { w1, w3, w2, inter })
+        let w2 = read_weight(src, &mut self.name, &self.base, "w2", &down, limit)?;
+        Ok(ExpertWeights {
+            gate_up: GateUp::Split { w1, w3 },
+            w2,
+            inter,
+            activation,
+        })
     }
 }
 
@@ -336,19 +450,160 @@ enum ExpertBody {
     /// The shared expert: `{{prefix}}.ffn.shared_experts`, FP8 with 32x32 block scales
     /// (model.py:836, 887).
     Shared,
+    /// A dense-FFN block's one gated MLP: `{{prefix}}.ffn`, in the dense class like the shared
+    /// expert, `dense_inter_dim` wide.
+    Dense,
 }
 
-/// The three weights of one expert body, as stored (a fused view on a release source), with its
+/// The weights of one expert body, as stored (a fused view on a release source), with its
 /// intermediate width.
 struct ExpertWeights<'a> {
-    /// The gate projection `w1`, `[inter, dim]`.
-    w1: WeightView<'a>,
-    /// The up projection `w3`, `[inter, dim]`.
-    w3: WeightView<'a>,
+    /// The gate and up projections.
+    gate_up: GateUp<'a>,
     /// The down projection `w2`, `[dim, inter]`.
     w2: WeightView<'a>,
-    /// The intermediate width `inter` these three share.
+    /// The intermediate width `inter` these share.
     inter: usize,
+    /// The rule the body's projection inputs take (doc 09 D127), `None` for wide inputs.
+    activation: Option<Activation>,
+}
+
+/// A body's activation rule with the calibrated scales a static rule divides by.
+#[derive(Clone, Copy, Debug)]
+struct Activation {
+    /// The rule.
+    rule: sparkflash_model::format::ActivationRule,
+    /// The gate's, the up's and the down's `input_scale` under
+    /// [sparkflash_model::format::ActivationRule::Nvfp4Static]; ones under a dynamic rule.
+    scales: [f32; 3],
+}
+
+/// An expert's gate input and, where it differs, its up input.
+type GateUpInputs<'a> = (std::borrow::Cow<'a, [f32]>, Option<Vec<f32>>);
+
+impl Activation {
+    /// The gate's input.
+    const GATE: usize = 0;
+    /// The up's input.
+    const UP: usize = 1;
+    /// The down's input.
+    const DOWN: usize = 2;
+
+    /// `rule` on the body `base` names, with a static rule's three `{base}.w1/.w3/.w2.input_scale`
+    /// read from `src`.
+    ///
+    /// # Errors
+    /// A static rule's scale that is missing, not one value, or not a finite non-negative one.
+    fn read(
+        rule: Option<sparkflash_model::format::ActivationRule>,
+        src: &dyn WeightSource,
+        base: &str,
+        limit: usize,
+    ) -> Result<Option<Self>, EngineError> {
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        if rule != sparkflash_model::format::ActivationRule::Nvfp4Static {
+            return Ok(Some(Self {
+                rule,
+                scales: [1.0; 3],
+            }));
+        }
+        let scale = |leaf: &str| -> Result<f32, EngineError> {
+            let name = format!("{base}.{leaf}.input_scale");
+            match linalg::decode_by_name(src, &name, limit)?[..] {
+                [value] if value.is_finite() && value >= 0.0 => Ok(value),
+                ref other => Err(shape_error(
+                    &name,
+                    format!("one finite non-negative calibrated scale, got {other:?}"),
+                )),
+            }
+        };
+        Ok(Some(Self {
+            rule,
+            scales: [scale("w1")?, scale("w3")?, scale("w2")?],
+        }))
+    }
+
+    /// Whether the gate's and the up's inputs differ: a static rule whose two scales do.
+    fn split_gate_up(self) -> bool {
+        self.rule == sparkflash_model::format::ActivationRule::Nvfp4Static
+            && self.scales[Self::GATE].to_bits() != self.scales[Self::UP].to_bits()
+    }
+
+    /// The rule's fake quantization of `row` in place as projection `input`'s
+    /// ([Self::GATE], [Self::UP] or [Self::DOWN]) (`sparkflash_weights::quant`). On a `typed`
+    /// (stated BF16) walk a static rule's output returns its BF16 input's type, as ModelOpt's
+    /// quantizer does; the dynamic rules' outputs are their own.
+    fn apply(self, input: usize, row: &mut [f32], typed: bool) -> Result<(), EngineError> {
+        use sparkflash_model::format::ActivationRule;
+        use sparkflash_weights::quant;
+        match self.rule {
+            ActivationRule::Nvfp4FourOverSix => {
+                let amax = quant::row_amax(row);
+                quant::four_over_six_row(row, amax)
+            }
+            ActivationRule::Mxfp8 => quant::mxfp8_activation_row(row),
+            ActivationRule::Nvfp4Static => quant::nvfp4_static_row(row, self.scales[input])
+                .inspect(|()| {
+                    if typed {
+                        stated::round_bf16(row);
+                    }
+                }),
+        }
+        .map_err(|error| shape_error("an expert's activation rule", error.to_string()))
+    }
+
+    /// The gate's input and, where it differs ([Self::split_gate_up]), the up's: `row` under the
+    /// rule.
+    fn gate_up_inputs(
+        activation: Option<Self>,
+        row: &[f32],
+        typed: bool,
+    ) -> Result<GateUpInputs<'_>, EngineError> {
+        let Some(activation) = activation else {
+            return Ok((std::borrow::Cow::Borrowed(row), None));
+        };
+        let mut gate = row.to_vec();
+        activation.apply(Self::GATE, &mut gate, typed)?;
+        let up = if activation.split_gate_up() {
+            let mut up = row.to_vec();
+            activation.apply(Self::UP, &mut up, typed)?;
+            Some(up)
+        } else {
+            None
+        };
+        Ok((std::borrow::Cow::Owned(gate), up))
+    }
+}
+
+/// An expert body's gate and up projections, as the checkpoint stores them.
+enum GateUp<'a> {
+    /// The gate `w1` and the up `w3`, `[inter, dim]` each.
+    Split {
+        /// The gate projection.
+        w1: WeightView<'a>,
+        /// The up projection.
+        w3: WeightView<'a>,
+    },
+    /// One `w13`, `[2 * inter, dim]`: row `2c` is column `c`'s gate and `2c + 1` its up
+    /// (`moe.gate_up = interleaved`).
+    Interleaved(WeightView<'a>),
+}
+
+impl<'a> ExpertWeights<'a> {
+    /// The gate and up projections of a body a path reads as a pair; an interleaved one is
+    /// refused by name, since only [expert_body] parts its rows.
+    fn split(&self, what: &str) -> Result<(&WeightView<'a>, &WeightView<'a>), EngineError> {
+        match &self.gate_up {
+            GateUp::Split { w1, w3 } => Ok((w1, w3)),
+            GateUp::Interleaved(_) => Err(shape_error(
+                what,
+                "the expert stores its gate and up rows interleaved, which this path does not part"
+                    .to_owned(),
+            )),
+        }
+    }
 }
 
 /// Runs one expert body on one token, writing its `dim`-wide output to `out`.
@@ -383,13 +638,39 @@ fn expert_body(
             ),
         ));
     }
-    expert
-        .w1
-        .matmul(&mut gate_branch[..inter], row, inter, dim, 1)?;
-    expert
-        .w3
-        .matmul(&mut up_branch[..inter], row, inter, dim, 1)?;
+    // The release's activation rule on the gate/up input (doc 09 D127).
+    let (row, up_row) = Activation::gate_up_inputs(expert.activation, row, false)?;
+    let row = &row[..];
+    match &expert.gate_up {
+        GateUp::Split { w1, w3 } => {
+            w1.matmul(&mut gate_branch[..inter], row, inter, dim, 1)?;
+            let up_row = up_row.as_deref().unwrap_or(row);
+            w3.matmul(&mut up_branch[..inter], up_row, inter, dim, 1)?;
+        }
+        GateUp::Interleaved(w13) => {
+            if 2 * inter > gate_branch.len() {
+                return Err(shape_error(
+                    "an expert",
+                    format!(
+                        "interleaved gate and up rows of {} do not fit the scratch",
+                        2 * inter
+                    ),
+                ));
+            }
+            w13.matmul(&mut gate_branch[..2 * inter], row, 2 * inter, dim, 1)?;
+            // Part the rows in place: column c's gate is row 2c and its up row 2c + 1, and the
+            // write to c never reaches a row a later column still reads (2c' >= 2c + 2 > c).
+            for column in 0..inter {
+                up_branch[column] = gate_branch[2 * column + 1];
+                gate_branch[column] = gate_branch[2 * column];
+            }
+        }
+    }
     swiglu(cfg, &mut gate_branch[..inter], &up_branch[..inter])?;
+    // The rule again on the down projection's input, before the routing weight.
+    if let Some(activation) = expert.activation {
+        activation.apply(Activation::DOWN, &mut gate_branch[..inter], false)?;
+    }
     for value in &mut gate_branch[..inter] {
         *value *= weight;
     }
@@ -421,43 +702,41 @@ fn compute_routed_batched(
     let dim = cfg.dim;
     let inter = local_inter.unwrap_or(cfg.moe_inter_dim);
     let count = choices.len();
+    // This batched body's kernel reads the released per-row 32-value grid; NVFP4's per-16 group
+    // and tensor-wide factor take the generic path, which materialises the weight exactly.
+    let format = routed_format(cfg, prefix)?;
+    let grid = crate::config::grid_of(format).unwrap_or(ScaleGrid::PerRow32);
+    // The batched kernel reads a split gate and up; an interleaved expert takes the generic body.
+    // Nor does it apply an activation rule; a layer with one takes the generic body.
+    if grid != ScaleGrid::PerRow32
+        || cfg.stated().interleaved_gate_up
+        || prefix_layer(prefix).is_some_and(|layer| cfg.expert_activation_at(layer).is_some())
+    {
+        return Ok(false);
+    }
     let mut weights = Vec::with_capacity(count);
     for &(_, expert, _) in choices {
         let base = format!("{prefix}.ffn.experts.{expert}");
-        let w1 = WeightView::read_dense(
-            src,
-            &format!("{base}.w1"),
-            inter,
-            dim,
-            ScaleGrid::PerRow32,
-            limit,
-        )?;
-        let w3 = WeightView::read_dense(
-            src,
-            &format!("{base}.w3"),
-            inter,
-            dim,
-            ScaleGrid::PerRow32,
-            limit,
-        )?;
-        let w2 = WeightView::read_dense(
-            src,
-            &format!("{base}.w2"),
-            dim,
-            inter,
-            ScaleGrid::PerRow32,
-            limit,
-        )?;
+        // The batched body reads the packed F4 expert store on the checkpoint's own grid; any
+        // other stored expert format takes the generic path, which materialises the weight.
+        let w1 =
+            WeightView::read_optional_scale(src, &format!("{base}.w1"), inter, dim, grid, limit)?;
+        let w3 =
+            WeightView::read_optional_scale(src, &format!("{base}.w3"), inter, dim, grid, limit)?;
+        let w2 =
+            WeightView::read_optional_scale(src, &format!("{base}.w2"), dim, inter, grid, limit)?;
         if w1.f4_parts().is_none() || w3.f4_parts().is_none() || w2.f4_parts().is_none() {
             return Ok(false);
         }
-        if w1.grid() != Some(ScaleGrid::PerRow32)
-            || w3.grid() != Some(ScaleGrid::PerRow32)
-            || w2.grid() != Some(ScaleGrid::PerRow32)
-        {
+        if w1.grid() != Some(grid) || w3.grid() != Some(grid) || w2.grid() != Some(grid) {
             return Ok(false);
         }
-        weights.push(ExpertWeights { w1, w3, w2, inter });
+        weights.push(ExpertWeights {
+            gate_up: GateUp::Split { w1, w3 },
+            w2,
+            inter,
+            activation: None,
+        });
     }
 
     // Groups are interleaved [w1_0, w3_0, w1_1, w3_1, ...]. Each group's input row is the row of the
@@ -470,12 +749,11 @@ fn compute_routed_batched(
     let mut codes: Vec<&[u8]> = Vec::with_capacity(2 * count);
     let mut scales: Vec<&[u8]> = Vec::with_capacity(2 * count);
     for weight in &weights {
-        let (gate_codes, gate_scales) = weight
-            .w1
+        let (w1, w3) = weight.split("the batched experts")?;
+        let (gate_codes, gate_scales) = w1
             .f4_parts()
             .expect("the loop checked every weight is packed F4");
-        let (up_codes, up_scales) = weight
-            .w3
+        let (up_codes, up_scales) = w3
             .f4_parts()
             .expect("the loop checked every weight is packed F4");
         codes.push(gate_codes);
@@ -545,6 +823,8 @@ struct WeightGeometry {
     cols: usize,
     /// The grid of its `.scale` tensor.
     grid: ScaleGrid,
+    /// The tensor-wide convention its companions carry, if any.
+    wide: sparkflash_model::format::NvFp4Wide,
 }
 
 /// One token's routing work: the unbiased scores and the running selection.
@@ -604,6 +884,28 @@ impl Routing<'_> {
         let (n_routed, topk) = self.checks(cfg, prefix, x, bias, bias_vl)?;
         gate.matmul(&mut self.scores[..n_routed], x, n_routed, cfg.dim, 1)?;
         self.finish(cfg, prefix, n_routed, topk, bias, bias_vl)
+    }
+
+    /// [Self::run_with_gate] in the producer's types where the router's weights take its logits'
+    /// type ([crate::config::StatedWiring::typed_router], `modeling_qwen4_exp.py` 984-990): the
+    /// BF16 linear's logits, the f32 softmax, selection and shares over them, and each selected
+    /// weight cast back to BF16.
+    fn run_typed(
+        &mut self,
+        cfg: &ModelConfig,
+        prefix: &str,
+        x: &[f32],
+        gate: &WeightView<'_>,
+        bias: &[f32],
+    ) -> Result<(), EngineError> {
+        let (n_routed, topk) = self.checks(cfg, prefix, x, bias, None)?;
+        gate.matmul(&mut self.scores[..n_routed], x, n_routed, cfg.dim, 1)?;
+        stated::round_bf16(&mut self.scores[..n_routed]);
+        self.finish(cfg, prefix, n_routed, topk, bias, None)?;
+        for (_, weight) in self.selected.iter_mut() {
+            *weight = crate::quant::bf16_round(*weight);
+        }
+        Ok(())
     }
 
     /// The slice and selection-bias checks both entry points share.
@@ -817,6 +1119,22 @@ pub fn routed_forward_sharded(
     routed_forward_impl(cfg, prefix, x, src, limit, scratch, out, Some(local_inter))
 }
 
+/// The router's selection bias: the stored `ffn.gate.bias`, or zeros where the architecture
+/// states none ([crate::config::StatedWiring::unbiased_router]), so the noaux selection is the
+/// plain top-k of the scores and no tensor the checkpoint lacks is read.
+fn selection_bias(
+    cfg: &ModelConfig,
+    src: &dyn WeightSource,
+    name: &str,
+    n_routed: usize,
+    limit: usize,
+) -> Result<Vec<f32>, EngineError> {
+    if cfg.stated().unbiased_router {
+        return Ok(vec![0.0; n_routed]);
+    }
+    linalg::decode_by_name(src, name, limit)
+}
+
 #[allow(clippy::too_many_arguments)] // the routed body's inputs plus the local width; bundling them would hide which one is the shard
 fn routed_forward_impl(
     cfg: &ModelConfig,
@@ -879,7 +1197,7 @@ fn routed_forward_impl(
     let gate = WeightView::read_plain(src, &scratch.name, n_routed, dim, limit)?;
     scratch.name.clear();
     write!(scratch.name, "{prefix}.ffn.gate.bias").expect("a String cannot fail to be written to");
-    let bias = linalg::decode_by_name(src, &scratch.name, limit)?;
+    let bias = selection_bias(cfg, src, &scratch.name, n_routed, limit)?;
     if bias.len() != n_routed {
         return Err(shape_error(
             &scratch.name,
@@ -925,7 +1243,12 @@ fn routed_forward_impl(
     // [crate::parallel::enter_worker] would make those kernels serial inside a worker. The fused
     // path therefore runs one serial expert loop so every matmul gets the pool; the arithmetic is
     // identical because [expert_body] is the same body and the contributions are disjoint rows.
-    let first_expert = format!("{prefix}.ffn.experts.0.w1.weight");
+    let gate_leaf = if cfg.stated().interleaved_gate_up {
+        "w13"
+    } else {
+        "w1"
+    };
+    let first_expert = format!("{prefix}.ffn.experts.0.{gate_leaf}.weight");
     let fused = matches!(
         src.spec(&first_expert).map(|spec| spec.dtype),
         Ok(DType::F4E2M1 | DType::F8E4M3)
@@ -1022,8 +1345,376 @@ pub fn moe_forward(
     scratch: &mut MoeScratch,
     out: &mut [f32],
 ) -> Result<(), EngineError> {
+    if cfg.stated().bf16_stream {
+        return stated_ffn_forward(cfg, prefix, x, src, limit, scratch, out, ExpertBody::Shared);
+    }
     routed_forward(cfg, prefix, x, src, limit, scratch, out)?;
-    add_shared_expert(cfg, prefix, x, src, limit, scratch, out)
+    if cfg.n_shared_experts == 0 {
+        return Ok(());
+    }
+    if !cfg.stated().shared_gate {
+        return add_shared_expert(cfg, prefix, x, src, limit, scratch, out);
+    }
+    // A gated shared expert: its output scaled per token by sigmoid(gate . x), the dot summed
+    // in column order from zero, then added to the routed sum (Qwen's `moe_forward`).
+    let dim = cfg.dim;
+    let mut shared = vec![0.0f32; out.len()];
+    add_shared_expert(cfg, prefix, x, src, limit, scratch, &mut shared)?;
+    let name = format!("{prefix}.ffn.shared_gate.weight");
+    let gate = linalg::decode_by_name(src, &name, limit)?;
+    if gate.len() != dim {
+        return Err(shape_error(
+            &name,
+            format!("a [1, {dim}] gate row, got {} values", gate.len()),
+        ));
+    }
+    for ((row, input), expert) in out
+        .chunks_exact_mut(dim)
+        .zip(x.chunks_exact(dim))
+        .zip(shared.chunks_exact(dim))
+    {
+        let scale = sparkflash_weights::lowrank_hyper::sigmoid(
+            sparkflash_weights::lowrank_hyper::matvec(&gate, input)[0],
+        );
+        for (value, add) in row.iter_mut().zip(expert) {
+            *value += scale * add;
+        }
+    }
+    Ok(())
+}
+
+/// A dense-FFN block ([ModelConfig::dense_ffn_layers]): `out = w2(silu(w1 x) * w3 x)` per
+/// token, the shared expert's arithmetic ([expert_body]) on the block's own `{{prefix}}.ffn`
+/// weights. `local_inter` is a TP rank's slice of the width (its partial, summed by the caller).
+///
+/// # Errors
+/// A shape that is not whole tokens, or a weight the source refuses.
+#[allow(clippy::too_many_arguments)]
+pub fn dense_mlp_forward(
+    cfg: &ModelConfig,
+    prefix: &str,
+    x: &[f32],
+    src: &dyn WeightSource,
+    limit: usize,
+    scratch: &mut MoeScratch,
+    out: &mut [f32],
+    local_inter: Option<usize>,
+) -> Result<(), EngineError> {
+    let dim = cfg.dim;
+    if dim == 0 || !x.len().is_multiple_of(dim) || out.len() != x.len() {
+        return Err(shape_error(
+            "the dense MLP",
+            format!(
+                "dim {dim}, {} input values and {} output values do not describe whole tokens",
+                x.len(),
+                out.len()
+            ),
+        ));
+    }
+    if cfg.stated().bf16_stream {
+        if local_inter.is_some() {
+            return Err(shape_error(
+                "the dense MLP",
+                "a stated BF16 stream runs the whole MLP on one host; a rank's slice is the release's".to_owned(),
+            ));
+        }
+        return stated_ffn_forward(cfg, prefix, x, src, limit, scratch, out, ExpertBody::Dense);
+    }
+    let dense = scratch.read_expert(cfg, src, prefix, ExpertBody::Dense, limit, local_inter)?;
+    for (row, input) in out.chunks_exact_mut(dim).zip(x.chunks_exact(dim)) {
+        expert_body(
+            cfg,
+            input,
+            &dense,
+            1.0,
+            &mut scratch.gate_branch,
+            &mut scratch.up_branch,
+            &mut scratch.expert_out,
+        )?;
+        row.copy_from_slice(&scratch.expert_out);
+    }
+    Ok(())
+}
+
+/// One expert body in the producer's types (a stated BF16 stream, [stated]): each projection
+/// quantises its input on the stated activation tiles and returns BF16, the clamped gate's SiLU
+/// and its product with the up branch are BF16, and a routed choice's output is multiplied by its
+/// BF16 weight after the down projection, as the release's FP8 experts do
+/// (`finegrained_fp8.py`, `fp8_grouped_mm_experts_forward`). `base` names the body's weights.
+/// Interleaved gate and up rows are one BF16 projection; the softcapped SwiGLU is f32 rounded
+/// once; the release's activation rules quantise both projections' inputs (D127, D128).
+#[allow(clippy::too_many_arguments)] // one body's operands, as [expert_body] takes them
+fn stated_expert_body(
+    cfg: &ModelConfig,
+    src: &dyn WeightSource,
+    base: &str,
+    row: &[f32],
+    expert: &ExpertWeights,
+    weight: Option<f32>,
+    (gate_branch, up_branch): (&mut [f32], &mut [f32]),
+    out: &mut [f32],
+) -> Result<(), EngineError> {
+    let (dim, inter) = (cfg.dim, expert.inter);
+    let bf16 = crate::quant::bf16_round;
+    // The release's activation rule on the gate/up input (D127), on the BF16 row: a static rule
+    // quantises the gate's and the up's inputs under their own scales (N3).
+    let (row, up_row) = Activation::gate_up_inputs(expert.activation, row, true)?;
+    let row = &row[..];
+    match &expert.gate_up {
+        GateUp::Split { w1, w3 } => {
+            stated::project_view(
+                cfg,
+                src,
+                w1,
+                &format!("{base}.w1.weight"),
+                (inter, dim),
+                row,
+                &mut gate_branch[..inter],
+            )?;
+            stated::project_view(
+                cfg,
+                src,
+                w3,
+                &format!("{base}.w3.weight"),
+                (inter, dim),
+                up_row.as_deref().unwrap_or(row),
+                &mut up_branch[..inter],
+            )?;
+        }
+        GateUp::Interleaved(w13) => {
+            if 2 * inter > gate_branch.len() {
+                return Err(shape_error(
+                    base,
+                    format!(
+                        "interleaved gate and up rows of {} do not fit the scratch",
+                        2 * inter
+                    ),
+                ));
+            }
+            // One BF16 gate_up output (`modeling_inkling2.py` 664), parted as [expert_body]
+            // parts it.
+            stated::project_view(
+                cfg,
+                src,
+                w13,
+                &format!("{base}.w13.weight"),
+                (2 * inter, dim),
+                row,
+                &mut gate_branch[..2 * inter],
+            )?;
+            for column in 0..inter {
+                up_branch[column] = gate_branch[2 * column + 1];
+                gate_branch[column] = gate_branch[2 * column];
+            }
+        }
+    }
+    let (gate, up) = (&mut gate_branch[..inter], &mut up_branch[..inter]);
+    if cfg.softcaps.is_some() {
+        // The softcapped SwiGLU runs in f32 and returns its BF16 input's type once
+        // (`modeling_inkling2.py` 638-640).
+        swiglu(cfg, gate, up)?;
+        stated::round_bf16(gate);
+    } else {
+        let limit = cfg.swiglu_limit as f32;
+        for (gate, up) in gate.iter_mut().zip(up.iter()) {
+            let (clamped_gate, clamped_up) = if limit > 0.0 {
+                (gate.min(limit), up.clamp(-limit, limit))
+            } else {
+                (*gate, *up)
+            };
+            *gate = bf16(bf16(linalg::silu(clamped_gate)) * clamped_up);
+        }
+    }
+    if let Some(activation) = expert.activation {
+        activation.apply(Activation::DOWN, gate, true)?;
+    }
+    stated::project_view(
+        cfg,
+        src,
+        &expert.w2,
+        &format!("{base}.w2.weight"),
+        (dim, inter),
+        gate,
+        &mut out[..dim],
+    )?;
+    if let Some(weight) = weight {
+        // The FP8 grouped-mm body multiplies in BF16 (`finegrained_fp8.py:694`), as does a
+        // router whose weights take its BF16 logits' type (`modeling_qwen4_exp.py` 968, 990); the
+        // plain BF16 grouped-mm body (`moe.py:523-535`) multiplies in f32 and sums in f32 before
+        // casting once to BF16.
+        if cfg.stated().activation_tile != 0 || cfg.stated().typed_router {
+            let weight = bf16(weight);
+            for value in &mut out[..dim] {
+                *value = bf16(*value * weight);
+            }
+        } else {
+            for value in &mut out[..dim] {
+                *value *= weight;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The FFN block in the producer's types: a dense block's one MLP ([ExpertBody::Dense]), or the
+/// routed experts and the shared one ([ExpertBody::Shared]). The router is the release's (f32
+/// scores, `noaux_tc`); each choice's weighted output is BF16, the choices of a token are summed
+/// in f32 and rounded once, and the shared expert's BF16 output is added in BF16 (a stack with
+/// no shared expert casts the sum once).
+#[allow(clippy::too_many_arguments)] // the FFN's operands, as [moe_forward] takes them
+fn stated_ffn_forward(
+    cfg: &ModelConfig,
+    prefix: &str,
+    x: &[f32],
+    src: &dyn WeightSource,
+    limit: usize,
+    scratch: &mut MoeScratch,
+    out: &mut [f32],
+    body: ExpertBody,
+) -> Result<(), EngineError> {
+    let dim = cfg.dim;
+    if dim == 0 || !x.len().is_multiple_of(dim) || out.len() != x.len() {
+        return Err(shape_error(
+            "the stated FFN",
+            format!(
+                "dim {dim}, {} input values and {} output values do not describe whole tokens",
+                x.len(),
+                out.len()
+            ),
+        ));
+    }
+    let tokens = x.len() / dim;
+    let bf16 = crate::quant::bf16_round;
+    let mut expert_out = vec![0.0f32; dim];
+    if matches!(body, ExpertBody::Dense) {
+        let dense = scratch.read_expert(cfg, src, prefix, ExpertBody::Dense, limit, None)?;
+        let base = scratch.base.clone();
+        for (row, input) in out.chunks_exact_mut(dim).zip(x.chunks_exact(dim)) {
+            stated_expert_body(
+                cfg,
+                src,
+                &base,
+                input,
+                &dense,
+                None,
+                (&mut scratch.gate_branch, &mut scratch.up_branch),
+                row,
+            )?;
+        }
+        return Ok(());
+    }
+    let (n_routed, _) = counts(cfg, prefix)?;
+    scratch.name.clear();
+    write!(scratch.name, "{prefix}.ffn.gate.weight")
+        .expect("a String cannot fail to be written to");
+    let gate = WeightView::read_plain(src, &scratch.name, n_routed, dim, limit)?;
+    scratch.name.clear();
+    write!(scratch.name, "{prefix}.ffn.gate.bias").expect("a String cannot fail to be written to");
+    let bias = selection_bias(cfg, src, &scratch.name, n_routed, limit)?;
+    if bias.len() != n_routed || scratch.scores.len() < n_routed {
+        return Err(shape_error(
+            &scratch.name,
+            format!(
+                "{n_routed} experts need {n_routed} biases and scores, got {} and {}",
+                bias.len(),
+                scratch.scores.len()
+            ),
+        ));
+    }
+    scratch.choices.clear();
+    {
+        let mut routing = Routing {
+            scores: &mut scratch.scores[..n_routed],
+            selected: &mut scratch.selected,
+        };
+        for token in 0..tokens {
+            let row = &x[token * dim..][..dim];
+            if cfg.stated().typed_router {
+                routing.run_typed(cfg, prefix, row, &gate, &bias)?;
+            } else {
+                routing.run_with_gate(cfg, prefix, row, &gate, &bias, None)?;
+            }
+            for &(expert, weight) in routing.selected.iter() {
+                scratch.choices.push((token, expert, weight));
+            }
+        }
+    }
+    scratch
+        .choices
+        .sort_unstable_by_key(|(token, expert, _)| (*expert, *token));
+    let mut routed = vec![0.0f32; tokens * dim];
+    let choices = std::mem::take(&mut scratch.choices);
+    for (expert, start, end) in expert_groups(&choices) {
+        let weights =
+            scratch.read_expert(cfg, src, prefix, ExpertBody::Routed(expert), limit, None)?;
+        let base = scratch.base.clone();
+        for &(token, _, weight) in &choices[start..end] {
+            stated_expert_body(
+                cfg,
+                src,
+                &base,
+                &x[token * dim..][..dim],
+                &weights,
+                Some(weight),
+                (&mut scratch.gate_branch, &mut scratch.up_branch),
+                &mut expert_out,
+            )?;
+            for (sum, value) in routed[token * dim..][..dim].iter_mut().zip(&expert_out) {
+                *sum += value;
+            }
+        }
+    }
+    scratch.choices = choices;
+    if cfg.n_shared_experts == 0 {
+        // No shared expert: the f32 sum is cast once (`modeling_inkling2.py` 676).
+        for (slot, sum) in out.iter_mut().zip(&routed) {
+            *slot = bf16(*sum);
+        }
+        return Ok(());
+    }
+    let shared = scratch.read_expert(cfg, src, prefix, ExpertBody::Shared, limit, None)?;
+    let base = scratch.base.clone();
+    // A gated shared expert's BF16 output is scaled by its BF16 gate's BF16 sigmoid, in BF16
+    // (`modeling_qwen4_exp.py` 1010).
+    let shared_gate = if cfg.stated().shared_gate {
+        let name = format!("{prefix}.ffn.shared_gate.weight");
+        let gate = linalg::decode_by_name(src, &name, limit)?;
+        if gate.len() != dim {
+            return Err(shape_error(
+                &name,
+                format!("a [1, {dim}] gate row, got {} values", gate.len()),
+            ));
+        }
+        Some(gate)
+    } else {
+        None
+    };
+    for token in 0..tokens {
+        let input = &x[token * dim..][..dim];
+        stated_expert_body(
+            cfg,
+            src,
+            &base,
+            input,
+            &shared,
+            None,
+            (&mut scratch.gate_branch, &mut scratch.up_branch),
+            &mut expert_out,
+        )?;
+        if let Some(gate) = &shared_gate {
+            let scale = bf16(sparkflash_weights::lowrank_hyper::sigmoid(bf16(
+                sparkflash_weights::lowrank_hyper::matvec(gate, input)[0],
+            )));
+            for value in &mut expert_out {
+                *value = bf16(*value * scale);
+            }
+        }
+        let row = &mut out[token * dim..][..dim];
+        for ((slot, sum), value) in row.iter_mut().zip(&routed[token * dim..]).zip(&expert_out) {
+            *slot = bf16(bf16(*sum) + value);
+        }
+    }
+    Ok(())
 }
 
 /// Adds the dense shared expert to an already-computed routed contribution (the c4b device path).
@@ -1051,10 +1742,14 @@ pub fn add_shared_expert(
             ),
         ));
     }
+    // A stack without a shared expert adds nothing here (`n_shared_experts = 0`).
+    if cfg.n_shared_experts == 0 {
+        return Ok(());
+    }
     let tokens = x.len() / dim;
     let shared = scratch.read_expert(cfg, src, prefix, ExpertBody::Shared, limit, None)?;
     // Same guard as the routed experts: a fused shared expert must run outside a worker pool.
-    let shared_fused = !matches!(shared.w1, WeightView::F32(_));
+    let shared_fused = !matches!(shared.split(prefix)?.0, WeightView::F32(_));
     let shared_workers = if shared_fused {
         1
     } else {
@@ -1150,6 +1845,11 @@ pub fn shared_expert_rows(
             ),
         ));
     }
+    // A stack without a shared expert adds nothing here (`n_shared_experts = 0`).
+    if cfg.n_shared_experts == 0 {
+        rows.fill(0.0);
+        return Ok(());
+    }
     let tokens = x.len() / dim;
     let shared = scratch.read_expert(cfg, src, prefix, ExpertBody::Shared, limit, None)?;
     for token in 0..tokens {
@@ -1173,6 +1873,7 @@ pub fn shared_expert_rows(
 /// BF16 values; only the released F8-E4M3 32x32 store is accepted.
 fn native_linear(
     weight: &WeightView<'_>,
+    grid: ScaleGrid,
     x: &[f32],
     out: &mut [f32],
     rows: usize,
@@ -1180,13 +1881,13 @@ fn native_linear(
 ) -> Result<(), EngineError> {
     let released_store = matches!(
         weight,
-        WeightView::Coded { dtype, grid, .. }
-            if *dtype == DType::F8E4M3 && *grid == ScaleGrid::Block32
+        WeightView::Coded { dtype, grid: weight_grid, .. }
+            if *dtype == DType::F8E4M3 && *weight_grid == grid
     );
     if !released_store {
         return Err(shape_error(
             "the native shared expert",
-            "the released shared Expert stores F8-E4M3 weights with 32x32 E8M0 block scales (model.py:26-32, 210-236); this source does not".to_owned(),
+            "the shared Expert's body reads F8-E4M3 weights on the checkpoint's own scale grid; this source does not store them that way".to_owned(),
         ));
     }
     let quantised = crate::quant::quantize_activation_fp8(x)?;
@@ -1226,6 +1927,10 @@ pub fn add_shared_expert_native(
             ),
         ));
     }
+    // A stack without a shared expert adds nothing here (`n_shared_experts = 0`).
+    if cfg.n_shared_experts == 0 {
+        return Ok(());
+    }
     let tokens = x.len() / dim;
     let shared = scratch.read_expert(cfg, src, prefix, ExpertBody::Shared, limit, None)?;
     let inter = shared.inter;
@@ -1242,15 +1947,18 @@ pub fn add_shared_expert_native(
         for (slot, value) in stream.iter_mut().zip(input) {
             *slot = crate::quant::bf16_round(*value);
         }
+        let (w1, w3) = shared.split(prefix)?;
         native_linear(
-            &shared.w1,
+            w1,
+            cfg.dense_grid().unwrap_or(ScaleGrid::Block32),
             &stream,
             &mut scratch.gate_branch[..inter],
             inter,
             dim,
         )?;
         native_linear(
-            &shared.w3,
+            w3,
+            cfg.dense_grid().unwrap_or(ScaleGrid::Block32),
             &stream,
             &mut scratch.up_branch[..inter],
             inter,
@@ -1266,6 +1974,7 @@ pub fn add_shared_expert_native(
         }
         native_linear(
             &shared.w2,
+            cfg.dense_grid().unwrap_or(ScaleGrid::Block32),
             &activation,
             &mut scratch.expert_out[..dim],
             dim,
@@ -1396,7 +2105,7 @@ fn layer_index(cfg: &ModelConfig, prefix: &str) -> Result<usize, EngineError> {
 }
 
 /// `F.softplus(x)` with `beta = 1` and PyTorch's threshold of 20 (model.py:816-817).
-fn softplus(x: f32) -> f32 {
+pub(crate) fn softplus(x: f32) -> f32 {
     if x > SOFTPLUS_THRESHOLD {
         x
     } else {
@@ -1433,6 +2142,24 @@ fn swiglu(
             ),
         ));
     }
+    // The softcapped form (doc 09 M): each branch capped by `c * tanh(x / c)`, the SiLU's sigmoid
+    // over the uncapped gate, multiplied in the producer's order (capped gate times sigmoid, then
+    // the capped up). A cap of zero leaves its branch as it is.
+    if let Some(caps) = cfg.softcaps {
+        let cap = |value: f32, cap: f32| {
+            if cap.is_finite() {
+                (value / cap).tanh() * cap
+            } else {
+                value
+            }
+        };
+        let (gate_cap, up_cap) = (caps.gate as f32, caps.up as f32);
+        for (gate, up) in gate_branch.iter_mut().zip(up_branch.iter()) {
+            let uncapped = *gate;
+            *gate = cap(uncapped, gate_cap) * (1.0 / (1.0 + (-uncapped).exp())) * cap(*up, up_cap);
+        }
+        return Ok(());
+    }
     let limit = cfg.swiglu_limit as f32;
     if limit > 0.0 {
         for (gate, up) in gate_branch.iter_mut().zip(up_branch.iter()) {
@@ -1467,14 +2194,41 @@ fn read_weight<'a>(
     // source is coded, so a routed expert is never materialised as f32 on the release path.
     name.clear();
     write!(name, "{base}.{leaf}").expect("a String cannot fail to be written to");
-    WeightView::read_dense(
+    let mut view = WeightView::read_optional_scale(
         src,
         name,
         geometry.rows,
         geometry.cols,
         geometry.grid,
         limit,
-    )
+    )?;
+    let factor = tensor_wide_factor(src, name, geometry.wide, limit)?;
+    view.scale_all(factor);
+    Ok(view)
+}
+
+/// The one f32 a tensor-wide convention multiplies a matrix by.
+///
+/// Qwen's weight global is `weight_scale_2`; its `input_scale` is the activation's static
+/// global and is carried beside it, not applied to the weight (the W4A16 reference multiplies an
+/// f32 activation). Inkling's is `amax / outer_scale_denominator`; the denominator already
+/// carries the 6 x 448 block rescale. A convention whose companions are absent is refused rather
+/// than decoded with one.
+fn tensor_wide_factor(
+    src: &dyn WeightSource,
+    name: &str,
+    wide: sparkflash_model::format::NvFp4Wide,
+    limit: usize,
+) -> Result<f32, EngineError> {
+    let Some([first, second]) = wide.leaves() else {
+        return Ok(1.0);
+    };
+    let first = linalg::decode_by_name(src, &format!("{name}.{first}"), limit)?;
+    let second = linalg::decode_by_name(src, &format!("{name}.{second}"), limit)?;
+    Ok(wide.factor(
+        first.first().copied().unwrap_or(0.0),
+        second.first().copied().unwrap_or(1.0),
+    ))
 }
 
 /// A shape refusal naming the operation that could not be applied.
@@ -1543,6 +2297,24 @@ mod tests {
                 DType::F4E2M1,
                 &[rows, cols],
                 fp4_bytes(values),
+            )
+            .with(
+                &format!("{base}.scale"),
+                DType::F8E8M0,
+                &scales,
+                unit_scales(scales),
+            )
+        }
+
+        /// A row-scaled MXFP8 routed expert weight `[rows, cols]` with a `1.0` `PerRow32`
+        /// plane: one scale a row, every 32 values along K.
+        fn expert_row(self, base: &str, rows: usize, cols: usize, values: &[f32]) -> Self {
+            let scales = [rows, cols / 32];
+            self.with(
+                &format!("{base}.weight"),
+                DType::F8E4M3,
+                &[rows, cols],
+                fp8_bytes(values),
             )
             .with(
                 &format!("{base}.scale"),
@@ -2820,6 +3592,143 @@ mod tests {
         );
     }
 
+    /// The row-scaled E4M3 expert sum is not regrouping-invariant: a rank split rounds
+    /// differently from the single global sum, while the released E2M1 arm regroups exactly.
+    /// This is the measured property the world-to-world reference policy rests on.
+    #[test]
+    fn the_row_scaled_expert_split_rounds_where_the_released_arm_regroups_exactly() {
+        const DIM: usize = 128;
+        const INTER: usize = 128;
+        const EXPERTS: usize = 4;
+        const TOP_K: usize = 2;
+        fn config(row: bool, world: usize) -> ModelConfig {
+            let mut config = ModelConfig::tiny();
+            config.dim = DIM;
+            config.moe_inter_dim = INTER / world;
+            config.n_routed_experts = EXPERTS;
+            config.n_activated_experts = TOP_K;
+            config.expert_dtype = if row { "mx-fp8-row" } else { "fp4" }.to_owned();
+            config
+        }
+        fn weights(row: bool, count: usize) -> Vec<f32> {
+            (0..count)
+                .map(|index| {
+                    if row {
+                        ((index % 17) as f32 - 8.0) * 0.05
+                    } else {
+                        [-1.0, -0.5, 0.0, 0.5, 1.0][index % 5]
+                    }
+                })
+                .collect()
+        }
+        fn source(prefix: &str, row: bool, world: usize, rank: usize) -> Hand {
+            let width = INTER / world;
+            let gate = weights(row, EXPERTS * DIM);
+            let mut hand = Hand::default().gate(prefix, EXPERTS, DIM, &gate).bias(
+                prefix,
+                EXPERTS,
+                &[0.0; EXPERTS],
+            );
+            for expert in 0..EXPERTS {
+                let base = format!("{prefix}.ffn.experts.{expert}");
+                let w1 = weights(row, INTER * DIM);
+                let w3 = weights(row, INTER * DIM);
+                // The released control makes the down projection a one-hot select, so both the
+                // full sum and the split have exactly one term and the regrouping is exact.
+                let w2: Vec<f32> = if row {
+                    weights(row, DIM * INTER)
+                } else {
+                    (0..DIM * INTER)
+                        .map(|index| if index % INTER == 0 { 1.0 } else { 0.0 })
+                        .collect()
+                };
+                let mut r1 = Vec::with_capacity(width * DIM);
+                let mut r3 = Vec::with_capacity(width * DIM);
+                let mut r2 = Vec::with_capacity(DIM * width);
+                for line in 0..width {
+                    let start = (rank * width + line) * DIM;
+                    r1.extend_from_slice(&w1[start..start + DIM]);
+                    r3.extend_from_slice(&w3[start..start + DIM]);
+                }
+                for line in 0..DIM {
+                    let start = line * INTER + rank * width;
+                    r2.extend_from_slice(&w2[start..start + width]);
+                }
+                hand = if row {
+                    hand.expert_row(&format!("{base}.w1"), width, DIM, &r1)
+                        .expert_row(&format!("{base}.w3"), width, DIM, &r3)
+                        .expert_row(&format!("{base}.w2"), DIM, width, &r2)
+                } else {
+                    hand.expert(&format!("{base}.w1"), width, DIM, &r1)
+                        .expert(&format!("{base}.w3"), width, DIM, &r3)
+                        .expert(&format!("{base}.w2"), DIM, width, &r2)
+                };
+            }
+            hand
+        }
+        fn run(row: bool, world: usize) -> Vec<f32> {
+            let x: Vec<f32> = (0..DIM)
+                .map(|index| {
+                    if row {
+                        0.3 + 0.001 * index as f32
+                    } else {
+                        0.25
+                    }
+                })
+                .collect();
+            let mut sum = vec![0.0f32; DIM];
+            for rank in 0..world {
+                let config = config(row, world);
+                let hand = source("layers.0", row, world, rank);
+                let mut scratch = MoeScratch::for_config(&config);
+                let mut out = vec![0.0f32; DIM];
+                routed_forward(&config, "layers.0", &x, &hand, BIG, &mut scratch, &mut out)
+                    .expect("the routed body runs");
+                for (total, value) in sum.iter_mut().zip(out.iter()) {
+                    *total += value;
+                }
+            }
+            sum
+        }
+        let released = run(false, 1);
+        for world in [2usize, 4] {
+            let split = run(false, world);
+            assert_eq!(
+                released
+                    .iter()
+                    .zip(split.iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count(),
+                0,
+                "the released E2M1 arm regroups exactly at {world} ranks"
+            );
+        }
+        let row = run(true, 1);
+        let magnitude = row.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+        for world in [2usize, 4] {
+            let split = run(true, world);
+            let differing = row
+                .iter()
+                .zip(split.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let max_abs = row
+                .iter()
+                .zip(split.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let relative = max_abs / magnitude.max(f32::MIN_POSITIVE);
+            assert!(
+                differing > 0,
+                "the row-scaled split rounds at {world} ranks"
+            );
+            assert!(
+                relative <= 1.0e-5,
+                "the row-scaled regrouping band at {world} ranks is {relative:e}"
+            );
+        }
+    }
+
     /// A chunk's rows are the whole block's output: the block is zero when every expert is zero,
     /// which is what the storage tests above build on.
     #[test]
@@ -2831,5 +3740,58 @@ mod tests {
         let mut out = vec![9.0f32; 2 * cfg.dim];
         moe_forward(&cfg, "layers.0", &x, &source, BIG, &mut scratch, &mut out).unwrap();
         assert!(out.iter().all(|value| *value == 0.0));
+    }
+
+    /// A static rule reads each projection's own calibrated scale, splits the gate's input from
+    /// the up's when they differ, and on a typed walk hands its output back in BF16.
+    #[test]
+    fn a_static_activation_reads_three_scales_and_rounds_on_a_typed_walk() {
+        use sparkflash_model::format::ActivationRule;
+        let scale = |source: Hand, leaf: &str, value: f32| {
+            source.with(
+                &format!("layers.0.ffn.experts.0.{leaf}.input_scale"),
+                DType::F32,
+                &[1],
+                f32_bytes(&[value]),
+            )
+        };
+        let source = scale(
+            scale(scale(Hand::default(), "w1", 1.0 / 6.0), "w3", 1.0 / 3.0),
+            "w2",
+            0.5,
+        );
+        let activation = Activation::read(
+            Some(ActivationRule::Nvfp4Static),
+            &source,
+            "layers.0.ffn.experts.0",
+            BIG,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(activation.scales, [1.0 / 6.0, 1.0 / 3.0, 0.5]);
+        assert!(activation.split_gate_up());
+        let mut row = vec![0.0f32; 16];
+        row[..4].copy_from_slice(&[3.0, 1.3, -0.1, 0.2]);
+        let (gate, up) = Activation::gate_up_inputs(Some(activation), &row, true).unwrap();
+        assert_eq!(&gate[..4], &[3.0, 1.5, 0.0, 0.25]);
+        assert!(up.is_some(), "the up reads its own scale");
+        let mut odd = vec![1.0f32 / 3.0; 16];
+        odd[0] = 3.0;
+        activation.apply(Activation::DOWN, &mut odd, true).unwrap();
+        assert!(odd.iter().all(|value| quant::bf16_round(*value) == *value));
+        // A dynamic rule reads no scale; a missing static one is refused by name.
+        let dynamic = Activation::read(Some(ActivationRule::Mxfp8), &Hand::default(), "x", BIG)
+            .unwrap()
+            .unwrap();
+        assert!(!dynamic.split_gate_up());
+        let missing = Activation::read(
+            Some(ActivationRule::Nvfp4Static),
+            &Hand::default(),
+            "layers.0.ffn.experts.0",
+            BIG,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(missing.contains("w1.input_scale"), "{missing}");
     }
 }

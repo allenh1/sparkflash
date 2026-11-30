@@ -120,23 +120,22 @@ impl NormPlan {
         geometry.rows = rows;
         geometry.hidden = width;
         let symbols = match kind {
-            NormKind::RmsNorm => &["rmsnorm_sm121", "opt_rmsnorm_bf16", "q4e_rmsnorm"] as &[_],
-            NormKind::LayerNorm => &["q4e_layer_norm"],
+            NormKind::RmsNorm => &["rmsnorm_sm121", "opt_rmsnorm_bf16", "token_rmsnorm"] as &[_],
+            NormKind::LayerNorm => &["token_layer_norm"],
             NormKind::HyperConnection => &[
-                "mega_mhc_fused_bf16_sm121",
                 "opt_mhc_seam",
                 "opt_mhc_post",
-                "q4e_hyper_mix",
+                "token_hyper_mix",
                 "opt_bulk_mhc_tail",
             ],
-            NormKind::ManifoldHyperConnection => &["q4e_mhc_in", "q4e_mhc_post"],
+            NormKind::ManifoldHyperConnection => &["token_mhc_in", "token_mhc_post"],
         };
         let resolved = context
             .resolve(
                 &PartRequirement {
                     part: kind.part(),
                     geometry,
-                    precision,
+                    format: crate::engine_plan::format_of_precision(precision),
                 },
                 KernelPhase::for_rows(rows),
                 symbols,
@@ -275,7 +274,7 @@ impl RopePlan {
                 &requirement,
                 KernelPhase::for_rows(rows),
                 &[
-                    "q4e_rope",
+                    "token_rope",
                     "opt_rope_heads_bf16",
                     "rope_rotate_rows_bf16",
                     "rope_rotate_bf16",
@@ -425,19 +424,19 @@ impl ActivationPlan {
         let symbols: &[&'static str] = match kind {
             ActivationKind::SwiGlu | ActivationKind::Silu => &[
                 "swiglu_mxfp8_quant_sm121",
-                "q4e_swiglu",
-                "glm_moe_swiglu",
-                "q4e_swiglu_limited",
-                "glm_moe_swiglu_q8",
+                "token_swiglu",
+                "block_experts_swiglu",
+                "token_swiglu_limited",
+                "block_experts_swiglu_q8",
                 // The MoE pipeline's fused FP8 gated activation: a Qwen FP8 chunk's gate/up
                 // output is E4M3 at the tile, so its SwiGLU is this body, not a BF16 epilogue.
-                "q4p_moe_swiglu_fp8",
+                "bulk_moe_swiglu_fp8",
                 "shared_swiglu_f32",
                 "opt_rows_shared_swiglu",
-                "q4p_epilogue",
+                "bulk_epilogue",
             ],
             ActivationKind::Sigmoid | ActivationKind::Tanh => {
-                &["q4p_epilogue", "q4e_swiglu", "glm_moe_swiglu"]
+                &["bulk_epilogue", "token_swiglu", "block_experts_swiglu"]
             }
         };
         // Resolve the plan's own geometry (its row count and intermediate width), not the
@@ -451,7 +450,7 @@ impl ActivationPlan {
             kind,
             rows,
             width,
-            precision: resolved.precision,
+            precision: resolved.precision(),
             stream,
             geometry,
             resolved: resolved.id(),
@@ -546,7 +545,10 @@ impl QuantizePlan {
             )));
         }
         Operand::new(output, output_dtype, layout).validate("quantization output")?;
-        if !matches!(output_dtype, DType::NvFp4 | DType::Fp8E4M3 | DType::MxFp8) {
+        if !matches!(
+            output_dtype,
+            DType::NvFp4 | DType::Fp8E4M3 | DType::MxFp8 | DType::MxFp4
+        ) {
             return Err(OpError::Unsupported {
                 op: "quantization",
                 dtype: output_dtype.name(),
@@ -558,6 +560,7 @@ impl QuantizePlan {
             DType::Fp8E4M3 => Precision::Fp8E4M3,
             DType::MxFp8 => Precision::MxFp8,
             DType::NvFp4 => Precision::NvFp4,
+            DType::MxFp4 => Precision::MxFp4,
             DType::I32 | DType::U32 => {
                 return Err(OpError::Unsupported {
                     op: "quantization",
@@ -568,8 +571,8 @@ impl QuantizePlan {
         let symbols: &[&'static str] = match output_dtype {
             DType::NvFp4 => &["opt_bulk_fp4_pack"],
             DType::Fp8E4M3 => match input {
-                DType::F32 => &["glm_quantise_rows", "q4e_quantize_e4m3_rows"],
-                _ => &["q4e_quantize_e4m3_rows", "glm_quantise_rows"],
+                DType::F32 => &["block_quantise_rows", "token_quantize_e4m3_rows"],
+                _ => &["token_quantize_e4m3_rows", "block_quantise_rows"],
             },
             DType::MxFp8 => &["mxfp8_quantize_activations_sm121"],
             _ => &[],
@@ -582,7 +585,7 @@ impl QuantizePlan {
                 &PartRequirement {
                     part: Part::Quantize,
                     geometry,
-                    precision,
+                    format: crate::engine_plan::format_of_precision(precision),
                 },
                 KernelPhase::for_rows(output.rows),
                 symbols,
@@ -706,7 +709,7 @@ impl GatherPlan {
         let symbols: &[&'static str] = if engram {
             &["engram_embed_sm121", "opt_bulk_engram_embed"]
         } else {
-            &["q4e_embed", "opt_rows_embed_own"]
+            &["token_embed", "opt_rows_embed_own"]
         };
         // Resolve the table width the gather launches, not the requirement's original hidden.
         let requirement = PartRequirement {

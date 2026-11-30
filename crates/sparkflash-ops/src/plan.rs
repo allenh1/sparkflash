@@ -20,6 +20,7 @@
 //! improvement land in every model without a graph runtime or a host round trip.
 
 use sparkflash_model::Target;
+use sparkflash_model::format::StoredFormat;
 
 use crate::error::OpError;
 
@@ -36,6 +37,8 @@ pub enum DType {
     MxFp8,
     /// NVFP4: E2M1 codes with one E4M3 scale each 16 values and a per-tensor scale.
     NvFp4,
+    /// MXFP4: E2M1 codes with one power-of-two scale each 32 values.
+    MxFp4,
     /// Signed 32-bit integer, for indices and counters.
     I32,
     /// Unsigned 32-bit integer, for token ids.
@@ -49,7 +52,7 @@ impl DType {
         match self {
             Self::F32 | Self::I32 | Self::U32 => 4,
             Self::Bf16 => 2,
-            Self::Fp8E4M3 | Self::MxFp8 | Self::NvFp4 => 1,
+            Self::Fp8E4M3 | Self::MxFp8 | Self::NvFp4 | Self::MxFp4 => 1,
         }
     }
 
@@ -57,7 +60,7 @@ impl DType {
     #[must_use]
     pub const fn row_alignment(self) -> usize {
         match self {
-            Self::MxFp8 => 32,
+            Self::MxFp8 | Self::MxFp4 => 32,
             Self::NvFp4 => 16,
             _ => 16,
         }
@@ -72,6 +75,7 @@ impl DType {
             Self::Fp8E4M3 => "e4m3",
             Self::MxFp8 => "mxfp8",
             Self::NvFp4 => "nvfp4",
+            Self::MxFp4 => "mxfp4",
             Self::I32 => "i32",
             Self::U32 => "u32",
         }
@@ -91,6 +95,12 @@ pub enum Precision {
     MxFp8,
     /// NVFP4 operands with an f32 accumulator.
     NvFp4,
+    /// MXFP4 operands with an f32 accumulator.
+    ///
+    /// MXFP4 is its own arithmetic, not an NVFP4 spelling: one power-of-two code every 32 values
+    /// applies exactly, where NVFP4's per-16 E4M3 group and tensor-wide factor do not. Folding the
+    /// two let a release whose experts are stored MXFP4 resolve against an NVFP4 body.
+    MxFp4,
 }
 
 impl Precision {
@@ -103,6 +113,7 @@ impl Precision {
             Self::Fp8E4M3 => DType::Fp8E4M3,
             Self::MxFp8 => DType::MxFp8,
             Self::NvFp4 => DType::NvFp4,
+            Self::MxFp4 => DType::MxFp4,
         }
     }
 
@@ -497,13 +508,99 @@ impl KernelPhase {
     }
 }
 
+/// Which compute unit a kernel body runs on.
+///
+/// The stack chooses the body, so the class is a property of the symbol and not of the arm that
+/// happens to call it. [Self::TensorCore] is a body multiply-accumulating on the MMA tile;
+/// [Self::Row] is a dot-product body over a few token rows (a row GEMV or matvec);
+/// [Self::Elementwise] is a body that reads each value without a matrix product. A GEMM-class
+/// part needs a [Self::TensorCore] body in every pass it accepts, or a [crate::parts::WAIVERS]
+/// line that names the gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ComputeClass {
+    /// The body multiply-accumulates on the tensor-core tile.
+    TensorCore,
+    /// The body is a row dot product (a GEMV, a matvec, or a few-row tile that is not MMA).
+    Row,
+    /// The body is elementwise, a reduction, a gather or a quantiser.
+    Elementwise,
+}
+
+impl ComputeClass {
+    /// Whether this body is a matrix product the catalogue can route by row count.
+    #[must_use]
+    pub const fn is_gemm(self) -> bool {
+        matches!(self, Self::TensorCore | Self::Row)
+    }
+
+    /// The stable name used in diagnostics.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::TensorCore => "tensor_core",
+            Self::Row => "row",
+            Self::Elementwise => "elementwise",
+        }
+    }
+}
+
+/// The token-row band a kernel body is written for.
+///
+/// A row GEMV reads at most [crate::gemv::GEMV_MAX_BATCH] rows a launch, a bulk tile starts at
+/// the arm's row threshold, and an elementwise body usually serves every row count. The band is
+/// half of what lets the stack answer "is there a tensor-core body for this pass?" without
+/// knowing which arm is asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RowBand {
+    /// The fewest token rows the body takes.
+    pub first: usize,
+    /// The most token rows the body takes, inclusive.
+    pub last: usize,
+}
+
+impl RowBand {
+    /// Every positive row count.
+    pub const ALL: Self = Self {
+        first: 1,
+        last: usize::MAX,
+    };
+
+    /// A band from `first` to `last`, inclusive.
+    #[must_use]
+    pub const fn new(first: usize, last: usize) -> Self {
+        Self { first, last }
+    }
+
+    /// The bands from `first` rows up.
+    #[must_use]
+    pub const fn from(first: usize) -> Self {
+        Self {
+            first,
+            last: usize::MAX,
+        }
+    }
+
+    /// The bands of at most `last` rows.
+    #[must_use]
+    pub const fn at_most(last: usize) -> Self {
+        Self { first: 1, last }
+    }
+
+    /// Whether `rows` token rows fall in the band.
+    #[must_use]
+    pub const fn contains(self, rows: usize) -> bool {
+        rows >= self.first && rows <= self.last
+    }
+}
+
 /// One exported kernel symbol and the arithmetic it accepts.
 ///
-/// Precision and phase are per symbol, not per image or per part. An image can export a bf16 GEMM
-/// beside an NVFP4 quantiser, and a part can have a prefill body and a decode body in different
-/// images. The resolver selects a symbol only when this symbol's own mask contains the requested
-/// precision and this symbol's own phase serves the requested pass; there is no fallback to
-/// "the image exports something".
+/// Precision, phase, compute class and the row band are per symbol, not per image or per part. An
+/// image can export a bf16 GEMM beside an NVFP4 quantiser, and a part can have a prefill body and
+/// a decode body in different images. The resolver selects a symbol only when this symbol's own
+/// mask contains the requested precision, this symbol's own phase serves the requested pass, and
+/// this symbol's own row band contains the launch's rows; there is no fallback to "the image
+/// exports something".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KernelSymbol {
     /// The name the driver loads.
@@ -512,36 +609,76 @@ pub struct KernelSymbol {
     pub precisions: PrecisionMask,
     /// The pass this symbol belongs to.
     pub phase: KernelPhase,
+    /// The compute unit this body runs on.
+    pub class: ComputeClass,
+    /// The token-row band this body is written for.
+    pub rows: RowBand,
+    /// The shapes this body's own arithmetic accepts, beyond its entry's rule.
+    pub shape: ShapeConstraint,
+    /// The stored format this body decodes, when it reads a stored tensor.
+    ///
+    /// `None` is an activation-only body whose arithmetic does not depend on a weight's stored
+    /// format. A body that names a format is eligible only for that arithmetic
+    /// ([StoredFormat::same_arithmetic]), so the catalogue is keyed by part, image and format: a
+    /// release stored another way is refused by name instead of run through the wrong decode.
+    pub format: Option<StoredFormat>,
 }
 
 impl KernelSymbol {
     /// A symbol accepting exactly `precisions` in both passes.
     #[must_use]
-    pub const fn both(name: &'static str, precisions: &[Precision]) -> Self {
+    pub const fn both(
+        name: &'static str,
+        precisions: &[Precision],
+        class: ComputeClass,
+        rows: RowBand,
+    ) -> Self {
         Self {
             name,
             precisions: PrecisionMask::from_slice(precisions),
             phase: KernelPhase::Both,
+            class,
+            rows,
+            shape: ShapeConstraint::ANY,
+            format: crate::parts::entry_format(name),
         }
     }
 
     /// A bulk-prefill symbol accepting exactly `precisions`.
     #[must_use]
-    pub const fn prefill(name: &'static str, precisions: &[Precision]) -> Self {
+    pub const fn prefill(
+        name: &'static str,
+        precisions: &[Precision],
+        class: ComputeClass,
+        rows: RowBand,
+    ) -> Self {
         Self {
             name,
             precisions: PrecisionMask::from_slice(precisions),
             phase: KernelPhase::Prefill,
+            class,
+            rows,
+            shape: ShapeConstraint::ANY,
+            format: crate::parts::entry_format(name),
         }
     }
 
     /// A token/decode symbol accepting exactly `precisions`.
     #[must_use]
-    pub const fn decode(name: &'static str, precisions: &[Precision]) -> Self {
+    pub const fn decode(
+        name: &'static str,
+        precisions: &[Precision],
+        class: ComputeClass,
+        rows: RowBand,
+    ) -> Self {
         Self {
             name,
             precisions: PrecisionMask::from_slice(precisions),
             phase: KernelPhase::Decode,
+            class,
+            rows,
+            shape: ShapeConstraint::ANY,
+            format: crate::parts::entry_format(name),
         }
     }
 
@@ -549,6 +686,43 @@ impl KernelSymbol {
     #[must_use]
     pub const fn accepts(&self, precision: Precision) -> bool {
         self.precisions.contains(precision)
+    }
+
+    /// Whether this symbol serves `precision` for `rows` token rows in the requested pass.
+    ///
+    /// All three properties are the symbol's own: a body does not inherit its image's precision,
+    /// its caller's pass or another body's row band.
+    #[must_use]
+    pub const fn serves(&self, precision: Precision, phase: KernelPhase, rows: usize) -> bool {
+        self.accepts(precision) && self.phase.serves(phase) && self.rows.contains(rows)
+    }
+
+    /// This symbol with its own shape rule.
+    #[must_use]
+    pub const fn with_shape(mut self, shape: ShapeConstraint) -> Self {
+        self.shape = shape;
+        self
+    }
+
+    /// This symbol decoding exactly `format`.
+    #[must_use]
+    pub const fn decoding(mut self, format: StoredFormat) -> Self {
+        self.format = Some(format);
+        self
+    }
+
+    /// Whether this body decodes `format`'s arithmetic.
+    ///
+    /// A body that names no format accepts any; a body that names one accepts the same values,
+    /// block and scales, read through whichever layout the body was compiled for.
+    #[must_use]
+    pub fn decodes(&self, format: StoredFormat) -> bool {
+        self.format.is_none_or(|declared| {
+            declared.same_arithmetic(format)
+                // Both unscaled: bf16 and f32 are one operand class, and the precision mask
+                // decides which of the two the body's arithmetic accepts.
+                || (declared.is_unscaled() && format.is_unscaled())
+        })
     }
 }
 
@@ -560,7 +734,7 @@ impl PrecisionMask {
     /// No precision.
     pub const NONE: Self = Self(0);
     /// Every precision this tree knows.
-    pub const ALL: Self = Self(0b1_1111);
+    pub const ALL: Self = Self(0b11_1111);
 
     /// The mask naming exactly `precisions`.
     #[must_use]
@@ -583,6 +757,7 @@ impl PrecisionMask {
             Precision::Fp8E4M3 => 0b00100,
             Precision::MxFp8 => 0b01000,
             Precision::NvFp4 => 0b10000,
+            Precision::MxFp4 => 0b10_0000,
         })
     }
 
@@ -619,18 +794,71 @@ impl PrecisionMask {
 /// plan's symbol priority the host's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GroupedFp8Body {
-    /// Qwen's grouped 128-tile over E4M3 weights (`q4p_moe_*_fp8`), with its f32
+    /// Qwen's grouped 128-tile over E4M3 weights (`bulk_moe_*_fp8`), with its f32
     /// activations and slot layout.
     Tiled,
-    /// GLM's dynamic-activation q8 MMA (`glm_moe_q8_mma`): activations quantised per row,
+    /// GLM's dynamic-activation q8 MMA (`block_experts_q8_mma`): activations quantised per row,
     /// with the split-activation and BF16-activation block MMAs as its fallbacks.
     QuantizedActivation,
     /// GLM's block MMA over an unquantised BF16 activation
-    /// (`glm_moe_fp8b128_mma_bf16a`), selected by `prefill.activation = "bf16"`.
+    /// (`block_experts_fp8b128_mma_bf16a`), selected by `prefill.activation = "bf16"`.
     Bf16Activation,
-    /// GLM's block MMA over a split bf16 activation (`glm_moe_fp8b128_mma`), the
+    /// GLM's block MMA over a split bf16 activation (`block_experts_fp8b128_mma`), the
     /// `prefill.activation = "split"` body.
     SplitActivation,
+}
+
+/// The released model family a plan describes.
+///
+/// This is the plan's own fact, read from `model_type`; it is not inferred from a width. The
+/// catalogue uses it only to keep the canonical DeepSeek body from answering another arm's
+/// geometry at a width both arms happen to share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelFamily {
+    /// DeepSeek V4.1 (including the second-shape proof configuration).
+    Deepseek,
+    /// The Qwen3.8 arms.
+    Qwen,
+    /// The GLM-5.3 arms.
+    Glm,
+    /// Inkling-2.
+    Inkling,
+    /// Dory1.0.
+    Dory,
+    /// A family whose bodies share the catalogue by shape.
+    Other,
+}
+
+impl ModelFamily {
+    /// The family a configuration names, from its `model_type` or its `architectures` list.
+    ///
+    /// A document may carry an unregistered `model_type` while its architecture class still
+    /// names the family; the class list is the fallback so an unknown string does not turn a
+    /// released plan into another arm's body.
+    #[must_use]
+    pub fn of(family: &str, architectures: &[String]) -> Self {
+        std::iter::once(family)
+            .chain(architectures.iter().map(String::as_str))
+            .find_map(Self::from_name)
+            .unwrap_or(Self::Other)
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        if name.starts_with("deepseek") {
+            Some(Self::Deepseek)
+        } else if name.starts_with("qwen") {
+            Some(Self::Qwen)
+        } else if name.starts_with("glm") {
+            Some(Self::Glm)
+        } else if name.starts_with("inkling") {
+            Some(Self::Inkling)
+        } else if name.starts_with("dory") {
+            Some(Self::Dory)
+        } else {
+            None
+        }
+    }
 }
 
 /// The geometry one part runs at on this rank, after the tensor-parallel split.
@@ -641,12 +869,20 @@ pub enum GroupedFp8Body {
 /// released architecture and the [TpPlan](sparkflash_model::TpPlan); the resolver consumes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct PartGeometry {
+    /// The model arm the geometry belongs to, when the plan names one.
+    ///
+    /// A synthetic requirement leaves this [None] and the catalogue answers by shape alone.
+    /// A plan sets it from its architecture, so two arms that share a width (DeepSeek's second
+    /// shape and GLM at 4,096) cannot select each other's bodies.
+    pub model: Option<ModelFamily>,
     /// Residual width.
     pub hidden: usize,
     /// Rows the plan describes (1 for decode; a fixture may use more).
     pub rows: usize,
     /// One expert's or MLP's rank-local intermediate width, padded.
     pub intermediate: usize,
+    /// The width a projection writes, when the part is a matrix projection.
+    pub output: usize,
     /// Rank-local attention heads.
     pub heads: usize,
     /// Rank-local key/value heads.
@@ -715,6 +951,26 @@ pub struct PartGeometry {
     /// replace this with [GroupedFp8Body::Bf16Activation] or
     /// [GroupedFp8Body::SplitActivation] itself.
     pub grouped_fp8_body: Option<GroupedFp8Body>,
+    /// Image channels a vision patch embeds.
+    pub in_channels: usize,
+    /// Frames one vision patch covers.
+    pub temporal_patch: usize,
+    /// A vision norm's epsilon, as f64 bits; zero means unknown.
+    pub norm_epsilon_bits: u64,
+    /// A vision norm's kind, encoded by VisionNorm::code.
+    pub vision_norm: u8,
+    /// A vision block's activation, encoded by VisionActivation::code.
+    pub vision_activation: u8,
+    /// Whether a vision attention's projections carry a bias.
+    pub attention_bias: bool,
+    /// Whether vision queries and keys take a per-head norm; None means unknown.
+    pub qk_norm: Option<bool>,
+    /// A vision tower's position scheme, encoded by VisionPosition::code.
+    pub vision_position: u8,
+    /// A vision tower's downsample, encoded by VisionDownsample::code.
+    pub vision_downsample: u8,
+    /// A vision merger MLP's width.
+    pub merger_intermediate: usize,
     /// The tensors parallel world.
     pub world: usize,
     /// This rank in that world.
@@ -726,9 +982,11 @@ impl PartGeometry {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            model: None,
             hidden: 0,
             rows: 0,
             intermediate: 0,
+            output: 0,
             heads: 0,
             kv_heads: 0,
             head_dim: 0,
@@ -756,6 +1014,16 @@ impl PartGeometry {
             shared: 0,
             grouped_min_tokens: 0,
             grouped_fp8_body: None,
+            in_channels: 0,
+            temporal_patch: 0,
+            norm_epsilon_bits: 0,
+            vision_norm: 0,
+            vision_activation: 0,
+            attention_bias: false,
+            qk_norm: None,
+            vision_position: 0,
+            vision_downsample: 0,
+            merger_intermediate: 0,
             world: 0,
             rank: 0,
         }
@@ -779,6 +1047,8 @@ pub struct ShapeConstraint {
     pub head_dim_multiple: usize,
     /// Intermediate width must divide this.
     pub intermediate_multiple: usize,
+    /// Projection output width must divide this.
+    pub output_multiple: usize,
     /// Expert count must divide this.
     pub experts_multiple: usize,
     /// Residual stream count must divide this.
@@ -791,8 +1061,25 @@ pub struct ShapeConstraint {
     pub min_ratio: usize,
     /// The GQA group sizes this kernel implements; empty means any.
     pub gqa_groups: &'static [usize],
+    /// Hidden widths this implementation was built for; empty means any. One entry is the same
+    /// rule as [Self::hidden_equals].
+    pub hidden_in: &'static [usize],
+    /// Vocabulary rows this implementation was built for; empty means any.
+    pub vocab_in: &'static [usize],
+    /// Intermediate widths this implementation was built for; empty means any.
+    pub intermediate_in: &'static [usize],
+    /// Expert counts this implementation was built for; empty means any.
+    pub experts_in: &'static [usize],
+    /// Active-expert counts this implementation was built for; empty means any.
+    pub top_k_in: &'static [usize],
+    /// Head widths this implementation was built for; empty means any.
+    pub head_dim_in: &'static [usize],
+    /// Residual stream counts this implementation was built for; empty means any.
+    pub streams_in: &'static [usize],
     /// Hidden width that must equal this, when named and nonzero.
     pub hidden_equals: Option<usize>,
+    /// Vocabulary rows that must equal this, when named and nonzero.
+    pub vocab_equals: Option<usize>,
     /// Intermediate width that must equal this, when named and nonzero.
     pub intermediate_equals: Option<usize>,
     /// Expert count that must equal this, when named and nonzero.
@@ -809,6 +1096,10 @@ pub struct ShapeConstraint {
     pub max_top_k: Option<usize>,
     /// Most heads this implementation addresses.
     pub max_heads: Option<usize>,
+    /// Widest hidden row this implementation addresses.
+    pub max_hidden: Option<usize>,
+    /// Widest head this implementation addresses.
+    pub max_head_dim: Option<usize>,
     /// Fewest residual streams this implementation accepts.
     pub min_streams: Option<usize>,
     /// Most residual streams this implementation accepts.
@@ -823,6 +1114,41 @@ pub struct ShapeConstraint {
     pub groups_max: Option<usize>,
     /// Vision patch sides this implementation accepts; empty means any.
     pub patch_sizes: &'static [usize],
+    /// Image channels that must equal this, when named.
+    pub in_channels_equals: Option<usize>,
+    /// The exact vision norm kind code, when named.
+    pub vision_norm: Option<u8>,
+    /// The exact spatial merge factor, when named.
+    pub spatial_merge_equals: Option<usize>,
+    /// Frames per patch that must equal this, when named.
+    pub temporal_patch_equals: Option<usize>,
+    /// The exact norm epsilon (as f64 bits) this implementation hardcodes, when named.
+    pub norm_epsilon_bits: Option<u64>,
+    /// The vision activation code this implementation carries, when named.
+    pub vision_activation: Option<u8>,
+    /// Whether the vision attention must carry a bias, when named.
+    pub attention_bias: Option<bool>,
+    /// Whether the vision attention must carry q/k norms, when named.
+    pub qk_norm: Option<bool>,
+    /// Whether this body serves a plan whose q/k norm is applied *before* it rather than inside it.
+    ///
+    /// A tower can state a q/k norm the way GLM's does (its description sets `qk_norm`) while the
+    /// body only attends: the norm is then a separate step the caller runs, over the same rows,
+    /// with its own kernel (`opt_vision_head_rmsnorm`). Such a body accepts a plan whose
+    /// `qk_norm` is set; a body that normalises says `qk_norm(true)` and one that neither
+    /// normalises nor is preceded by a norm says `qk_norm(false)`.
+    pub qk_norm_by_caller: bool,
+
+    /// The vision position code this implementation carries, when named.
+    pub vision_position: Option<u8>,
+    /// The vision downsample code this implementation carries, when named.
+    pub vision_downsample: Option<u8>,
+    /// The exact merger MLP width, when named.
+    pub merger_intermediate_equals: Option<usize>,
+    /// The exact width a vision merger hands the language model, when named.
+    pub out_hidden_equals: Option<usize>,
+    /// The widths a vision merger hands the language model, empty means any.
+    pub out_hidden_in: &'static [usize],
     /// The `(key, value)` head-width template pairs this implementation accepts; empty means any.
     pub head_pairs: &'static [(usize, usize)],
     /// The routed-expert `(hidden, experts, top-k)` shapes this implementation is published at;
@@ -842,13 +1168,22 @@ impl ShapeConstraint {
         heads_multiple: 1,
         head_dim_multiple: 1,
         intermediate_multiple: 1,
+        output_multiple: 1,
         experts_multiple: 1,
         streams_multiple: 1,
         min_positions: 0,
         max_positions: 0,
         min_ratio: 0,
         gqa_groups: &[],
+        hidden_in: &[],
+        vocab_in: &[],
+        intermediate_in: &[],
+        experts_in: &[],
+        top_k_in: &[],
+        head_dim_in: &[],
+        streams_in: &[],
         hidden_equals: None,
+        vocab_equals: None,
         intermediate_equals: None,
         experts_equals: None,
         top_k_equals: None,
@@ -857,6 +1192,8 @@ impl ShapeConstraint {
         max_experts: None,
         max_top_k: None,
         max_heads: None,
+        max_hidden: None,
+        max_head_dim: None,
         min_streams: None,
         max_streams: None,
         min_window: None,
@@ -864,6 +1201,20 @@ impl ShapeConstraint {
         groups_min: None,
         groups_max: None,
         patch_sizes: &[],
+        in_channels_equals: None,
+        vision_norm: None,
+        spatial_merge_equals: None,
+        temporal_patch_equals: None,
+        norm_epsilon_bits: None,
+        vision_activation: None,
+        attention_bias: None,
+        qk_norm: None,
+        qk_norm_by_caller: false,
+        vision_position: None,
+        vision_downsample: None,
+        merger_intermediate_equals: None,
+        out_hidden_equals: None,
+        out_hidden_in: &[],
         head_pairs: &[],
         routed_shapes: &[],
         world_equals: None,
@@ -905,6 +1256,13 @@ impl ShapeConstraint {
         self
     }
 
+    /// Require the projection output width to be a multiple of `multiple`.
+    #[must_use]
+    pub const fn output_multiple(mut self, multiple: usize) -> Self {
+        self.output_multiple = multiple;
+        self
+    }
+
     /// Require the expert count to be a multiple of `multiple`.
     #[must_use]
     pub const fn experts_multiple(mut self, multiple: usize) -> Self {
@@ -941,10 +1299,76 @@ impl ShapeConstraint {
         self
     }
 
-    /// Require an exact hidden width (ignored when the geometry leaves it at zero).
+    /// Accept exactly the hidden widths the build produced.
+    #[must_use]
+    pub const fn hidden_in(mut self, widths: &'static [usize]) -> Self {
+        self.hidden_in = widths;
+        self
+    }
+
+    /// Accept exactly the vocabularies the build produced.
+    #[must_use]
+    pub const fn vocab_in(mut self, vocabularies: &'static [usize]) -> Self {
+        self.vocab_in = vocabularies;
+        self
+    }
+
+    /// Accept exactly the intermediate widths the build produced.
+    #[must_use]
+    pub const fn intermediate_in(mut self, widths: &'static [usize]) -> Self {
+        self.intermediate_in = widths;
+        self
+    }
+
+    /// Accept exactly the expert counts the build produced.
+    #[must_use]
+    pub const fn experts_in(mut self, counts: &'static [usize]) -> Self {
+        self.experts_in = counts;
+        self
+    }
+
+    /// Accept exactly the active-expert counts the build produced.
+    #[must_use]
+    pub const fn top_k_in(mut self, counts: &'static [usize]) -> Self {
+        self.top_k_in = counts;
+        self
+    }
+
+    /// Accept exactly the merger output widths the build produced.
+    #[must_use]
+    pub const fn out_hidden_in(mut self, widths: &'static [usize]) -> Self {
+        self.out_hidden_in = widths;
+        self
+    }
+
+    /// Accept exactly the head widths the build produced.
+    #[must_use]
+    pub const fn head_dim_in(mut self, widths: &'static [usize]) -> Self {
+        self.head_dim_in = widths;
+        self
+    }
+
+    /// Accept exactly the residual-stream counts the build produced.
+    #[must_use]
+    pub const fn streams_in(mut self, counts: &'static [usize]) -> Self {
+        self.streams_in = counts;
+        self
+    }
+
+    /// Require an exact hidden width.
+    ///
+    /// # Panics
+    /// Never; the constraint is checked when a geometry is tested against it.
     #[must_use]
     pub const fn hidden_equals(mut self, hidden: usize) -> Self {
         self.hidden_equals = Some(hidden);
+        self
+    }
+
+    /// Require the vocabulary to equal `vocab`.
+    #[must_use]
+    pub const fn vocab_equals(mut self, vocab: usize) -> Self {
+        self.vocab_equals = Some(vocab);
         self
     }
 
@@ -1004,6 +1428,20 @@ impl ShapeConstraint {
         self
     }
 
+    /// Cap the hidden width this implementation addresses.
+    #[must_use]
+    pub const fn max_hidden(mut self, max: usize) -> Self {
+        self.max_hidden = Some(max);
+        self
+    }
+
+    /// Cap the head width this implementation addresses.
+    #[must_use]
+    pub const fn max_head_dim(mut self, max: usize) -> Self {
+        self.max_head_dim = Some(max);
+        self
+    }
+
     /// Restrict the residual stream count to `min..=max`.
     #[must_use]
     pub const fn streams_between(mut self, min: usize, max: usize) -> Self {
@@ -1046,6 +1484,98 @@ impl ShapeConstraint {
     #[must_use]
     pub const fn routed_shapes(mut self, shapes: &'static [(usize, usize, usize)]) -> Self {
         self.routed_shapes = shapes;
+        self
+    }
+
+    /// Require an exact image channel count.
+    #[must_use]
+    pub const fn in_channels_equals(mut self, channels: usize) -> Self {
+        self.in_channels_equals = Some(channels);
+        self
+    }
+
+    /// Require an exact temporal patch size.
+    #[must_use]
+    pub const fn temporal_patch_equals(mut self, frames: usize) -> Self {
+        self.temporal_patch_equals = Some(frames);
+        self
+    }
+
+    /// Require an exact vision norm epsilon, compared as f64 bits.
+    #[must_use]
+    pub const fn norm_epsilon_bits(mut self, bits: u64) -> Self {
+        self.norm_epsilon_bits = Some(bits);
+        self
+    }
+
+    /// Require a vision norm kind code.
+    #[must_use]
+    pub const fn vision_norm(mut self, code: u8) -> Self {
+        self.vision_norm = Some(code);
+        self
+    }
+
+    /// Require an exact spatial merge factor.
+    #[must_use]
+    pub const fn spatial_merge_equals(mut self, merge: usize) -> Self {
+        self.spatial_merge_equals = Some(merge);
+        self
+    }
+
+    /// Require a vision activation code.
+    #[must_use]
+    pub const fn vision_activation(mut self, code: u8) -> Self {
+        self.vision_activation = Some(code);
+        self
+    }
+
+    /// Require a vision attention bias.
+    #[must_use]
+    pub const fn attention_bias(mut self, bias: bool) -> Self {
+        self.attention_bias = Some(bias);
+        self
+    }
+
+    /// Require a vision q/k norm: it runs before this body rather than inside it.
+    #[must_use]
+    pub const fn qk_norm_by_caller(mut self) -> Self {
+        self.qk_norm_by_caller = true;
+        self
+    }
+
+    /// State whether this vision body runs the q/k norm itself (`true`) or has none (`false`),
+    /// as opposed to [Self::qk_norm_by_caller], which says the norm runs before the body.
+    #[must_use]
+    pub const fn qk_norm(mut self, norm: bool) -> Self {
+        self.qk_norm = Some(norm);
+        self
+    }
+
+    /// Require a vision position scheme code.
+    #[must_use]
+    pub const fn vision_position(mut self, code: u8) -> Self {
+        self.vision_position = Some(code);
+        self
+    }
+
+    /// Require a vision downsample code.
+    #[must_use]
+    pub const fn vision_downsample(mut self, code: u8) -> Self {
+        self.vision_downsample = Some(code);
+        self
+    }
+
+    /// Require an exact merger MLP width.
+    #[must_use]
+    pub const fn merger_intermediate_equals(mut self, width: usize) -> Self {
+        self.merger_intermediate_equals = Some(width);
+        self
+    }
+
+    /// Require an exact merger output width.
+    #[must_use]
+    pub const fn out_hidden_equals(mut self, width: usize) -> Self {
+        self.out_hidden_equals = Some(width);
         self
     }
 
@@ -1096,6 +1626,14 @@ impl ShapeConstraint {
             }
             Ok(())
         }
+        fn one_of(name: &str, value: usize, built: &[usize]) -> Result<(), String> {
+            if built.is_empty() || built.contains(&value) {
+                return Ok(());
+            }
+            Err(format!(
+                "{name} {value} is not one of the shapes the kernel was built for ({built:?})"
+            ))
+        }
         fn at_most(name: &str, value: usize, max: Option<usize>) -> Result<(), String> {
             if let Some(max) = max {
                 if value == 0 {
@@ -1131,9 +1669,18 @@ impl ShapeConstraint {
             geometry.intermediate,
             self.intermediate_multiple,
         )?;
+        multiple("output width", geometry.output, self.output_multiple)?;
         multiple("experts", geometry.experts, self.experts_multiple)?;
         multiple("streams", geometry.streams, self.streams_multiple)?;
+        one_of("hidden", geometry.hidden, self.hidden_in)?;
+        one_of("vocab", geometry.vocab, self.vocab_in)?;
+        one_of("intermediate", geometry.intermediate, self.intermediate_in)?;
+        one_of("experts", geometry.experts, self.experts_in)?;
+        one_of("top-k", geometry.top_k, self.top_k_in)?;
+        one_of("head width", geometry.head_dim, self.head_dim_in)?;
+        one_of("streams", geometry.streams, self.streams_in)?;
         equals("hidden", geometry.hidden, self.hidden_equals)?;
+        equals("vocab", geometry.vocab, self.vocab_equals)?;
         equals(
             "intermediate",
             geometry.intermediate,
@@ -1146,6 +1693,8 @@ impl ShapeConstraint {
         at_most("experts", geometry.experts, self.max_experts)?;
         at_most("top-k", geometry.top_k, self.max_top_k)?;
         at_most("heads", geometry.heads, self.max_heads)?;
+        at_most("hidden", geometry.hidden, self.max_hidden)?;
+        at_most("head width", geometry.head_dim, self.max_head_dim)?;
         at_least("streams", geometry.streams, self.min_streams)?;
         at_most("streams", geometry.streams, self.max_streams)?;
         at_least("window", geometry.window, self.min_window)?;
@@ -1172,6 +1721,104 @@ impl ShapeConstraint {
                     geometry.patch_size, self.patch_sizes
                 ));
             }
+        }
+        if let Some(channels) = self.in_channels_equals
+            && geometry.in_channels != channels
+        {
+            return Err(format!(
+                "image channels {} do not equal the kernel's {channels}",
+                geometry.in_channels
+            ));
+        }
+        if let Some(frames) = self.temporal_patch_equals
+            && geometry.temporal_patch != frames
+        {
+            return Err(format!(
+                "temporal patch {} does not equal the kernel's {frames}",
+                geometry.temporal_patch
+            ));
+        }
+        if let Some(bits) = self.norm_epsilon_bits
+            && geometry.norm_epsilon_bits != bits
+        {
+            return Err(format!(
+                "norm epsilon bits {:#x} do not equal the kernel's {bits:#x}",
+                geometry.norm_epsilon_bits
+            ));
+        }
+        if let Some(code) = self.vision_norm
+            && geometry.vision_norm != code
+        {
+            return Err(format!(
+                "vision norm {} does not equal the kernel's {code}",
+                geometry.vision_norm
+            ));
+        }
+        if let Some(merge) = self.spatial_merge_equals
+            && geometry.spatial_merge != merge
+        {
+            return Err(format!(
+                "spatial merge {} does not equal the kernel's {merge}",
+                geometry.spatial_merge
+            ));
+        }
+        if let Some(code) = self.vision_activation
+            && geometry.vision_activation != code
+        {
+            return Err(format!(
+                "vision activation {} does not equal the kernel's {code}",
+                geometry.vision_activation
+            ));
+        }
+        if let Some(bias) = self.attention_bias
+            && geometry.attention_bias != bias
+        {
+            return Err(format!(
+                "attention bias {} does not equal the kernel's {bias}",
+                geometry.attention_bias
+            ));
+        }
+        if !self.qk_norm_by_caller
+            && let Some(norm) = self.qk_norm
+            && geometry.qk_norm != Some(norm)
+        {
+            return Err(format!(
+                "q/k norm {:?} does not equal the kernel's {norm}",
+                geometry.qk_norm
+            ));
+        }
+        if let Some(code) = self.vision_position
+            && geometry.vision_position != code
+        {
+            return Err(format!(
+                "vision position {} does not equal the kernel's {code}",
+                geometry.vision_position
+            ));
+        }
+        if let Some(code) = self.vision_downsample
+            && geometry.vision_downsample != code
+        {
+            return Err(format!(
+                "vision downsample {} does not equal the kernel's {code}",
+                geometry.vision_downsample
+            ));
+        }
+        if let Some(width) = self.merger_intermediate_equals
+            && geometry.merger_intermediate != width
+        {
+            return Err(format!(
+                "merger intermediate {} does not equal the kernel's {width}",
+                geometry.merger_intermediate
+            ));
+        }
+        one_of("merger output", geometry.out_hidden, self.out_hidden_in)?;
+        if let Some(width) = self.out_hidden_equals
+            && geometry.out_hidden != width
+        {
+            return Err(format!(
+                "merger output {} does not equal the kernel's {width}",
+                geometry.out_hidden
+            ));
         }
         if !self.head_pairs.is_empty() {
             if geometry.head_dim == 0 || geometry.v_head == 0 {

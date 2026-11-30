@@ -54,8 +54,10 @@ use sparkflash_weights::safetensors::{
     CheckpointIndex, MAX_HEADER_BYTES, SafeTensorsHeader, SafeTensorsSource,
 };
 
+use crate::calls::{self, RmsNorm, Rope};
 use crate::gemv::{
-    GEMV_MAX_BATCH, GemvDevice, GpuMat, GpuMatE4m3, tiled_gemv_e4m3_splits, tiled_operands,
+    E4M3_TILE, GEMV_MAX_BATCH, GemvDevice, GpuMat, GpuMatE4m3, GpuMatE4m3Tile,
+    tiled_gemv_e4m3_splits, tiled_operands,
 };
 use sparkflash_model::dflash2::{Dflash2Config, DraftTarget};
 use sparkflash_weights::{DType, TensorSpec, WeightSource};
@@ -143,7 +145,7 @@ unsafe impl Sync for Dflash2Kernels {}
 
 impl Dflash2Kernels {
     fn load(cuda: &Cuda) -> Result<Self, String> {
-        let token = sparkflash_kernels::images::qwen4_exp_cubin();
+        let token = sparkflash_kernels::images::token_cubin();
         if embedded_dflash2_cubin().is_empty() || token.is_empty() {
             return Err(
                 "this build has no Qwen4-Exp DFlash 2 cubin: rebuild on a host with nvcc so \
@@ -164,13 +166,13 @@ impl Dflash2Kernels {
             topk_partial: named(embedded_dflash2_cubin(), "q4d_topk_partial")?,
             topk_final: named(embedded_dflash2_cubin(), "q4d_topk_final")?,
             select: named(embedded_dflash2_cubin(), "q4d_select")?,
-            quantize: named(token, "q4e_quantize_e4m3_rows")?,
-            gemv_e4m3: named(token, "q4e_gemv_tiled_e4m3")?,
-            rmsnorm: named(token, "q4e_rmsnorm")?,
-            rope: named(token, "q4e_rope")?,
-            swiglu: named(token, "q4e_swiglu")?,
-            add: named(token, "q4e_add")?,
-            copy_flat: named(token, "q4e_copy_flat")?,
+            quantize: named(token, "token_quantize_e4m3_rows")?,
+            gemv_e4m3: named(token, "token_gemv_tiled_e4m3")?,
+            rmsnorm: named(token, "token_rmsnorm")?,
+            rope: named(token, "token_rope")?,
+            swiglu: named(token, "token_swiglu")?,
+            add: named(token, "token_add")?,
+            copy_flat: named(token, "token_copy_flat")?,
         })
     }
 }
@@ -447,15 +449,65 @@ impl Part {
     }
 
     fn of(self, bytes: &[u8], (rows, columns): (usize, usize)) -> Vec<u8> {
+        Self::all_of(&[self], bytes, (rows, columns))
+    }
+
+    /// The shape of `parts` of a `[rows, columns]` matrix laid one after another: all of them
+    /// row runs (the rows stacked) or all column runs (each row's runs side by side).
+    fn shape_of(parts: &[Self], (rows, columns): (usize, usize)) -> Result<(usize, usize), String> {
+        let stacked = parts.iter().all(|part| matches!(part, Self::Rows(..)));
+        if parts.is_empty() {
+            return Err("no part of the matrix is named".to_owned());
+        }
+        if !stacked && !parts.iter().all(|part| matches!(part, Self::Columns(..))) {
+            return Err(format!("{parts:?} mix rows and columns"));
+        }
+        let mut total = 0;
+        for part in parts {
+            let (part_rows, part_columns) = part.shape((rows, columns))?;
+            total += if stacked { part_rows } else { part_columns };
+        }
+        Ok(if stacked {
+            (total, columns)
+        } else {
+            (rows, total)
+        })
+    }
+
+    /// The bytes of `parts`, as [Self::shape_of] lays them out, of the row-major `bytes` of a
+    /// `[rows, columns]` matrix.
+    fn all_of(parts: &[Self], bytes: &[u8], (rows, columns): (usize, usize)) -> Vec<u8> {
         let row = bytes.len() / rows;
         let element = row / columns;
-        match self {
-            Self::Rows(first, count) => bytes[first * row..(first + count) * row].to_vec(),
-            Self::Columns(first, count) => bytes
-                .chunks_exact(row)
-                .flat_map(|values| &values[first * element..(first + count) * element])
+        if parts.iter().all(|part| matches!(part, Self::Rows(..))) {
+            return parts
+                .iter()
+                .flat_map(|part| match *part {
+                    Self::Rows(first, count) | Self::Columns(first, count) => {
+                        &bytes[first * row..(first + count) * row]
+                    }
+                })
                 .copied()
-                .collect(),
+                .collect();
+        }
+        bytes
+            .chunks_exact(row)
+            .flat_map(|values| {
+                parts.iter().flat_map(move |part| match *part {
+                    Self::Rows(first, count) | Self::Columns(first, count) => {
+                        &values[first * element..(first + count) * element]
+                    }
+                })
+            })
+            .copied()
+            .collect()
+    }
+
+    /// The part in whole `tile`-wide units: the part of a tile grid the part of the matrix is.
+    const fn tiles(self, tile: usize) -> Self {
+        match self {
+            Self::Rows(first, count) => Self::Rows(first / tile, count.div_ceil(tile)),
+            Self::Columns(first, count) => Self::Columns(first / tile, count.div_ceil(tile)),
         }
     }
 }
@@ -521,6 +573,118 @@ impl<'a> DraftUploader<'a> {
         })
     }
 
+    /// A block-scaled E4M3 matrix on the device: `name`'s `[rows][columns]` codes and the
+    /// `[ceil(rows / 128)][ceil(columns / 128)]` inverse scales of its `weight_scale_inv`, held as
+    /// the BF16 the tile kernels read. An F32 grid is taken when every scale is a BF16 value, so
+    /// the narrowing changes no scale; any other is refused.
+    ///
+    /// # Errors
+    /// A name that is not a `.weight`, codes or scales of another dtype or shape, an F32 scale
+    /// BF16 does not hold, and as [Self::read] and [Self::bytes].
+    pub fn mat_e4m3_tile(
+        &self,
+        name: &str,
+        rows: usize,
+        columns: usize,
+    ) -> Result<GpuMatE4m3Tile, String> {
+        self.mat_e4m3_tile_parts(name, (rows, columns), &[Part::Rows(0, rows)])
+    }
+
+    /// [Self::mat_e4m3_tile]'s [Part]s, laid one after another as [Self::mat_parts] lays a BF16
+    /// matrix's: a rank's share of a block-scaled FP8 projection, its codes and the same parts of
+    /// the tile grid. A part starts on a tile edge and holds whole tiles; only the last part, and
+    /// only where it ends the axis, may end inside the axis's partial last tile (whose one scale
+    /// it then holds alone).
+    ///
+    /// # Errors
+    /// A part that splits a scale tile (a last part inside one tile takes that tile's scale),
+    /// and as [Self::mat_e4m3_tile].
+    pub fn mat_e4m3_tile_parts(
+        &self,
+        name: &str,
+        (rows, columns): (usize, usize),
+        parts: &[Part],
+    ) -> Result<GpuMatE4m3Tile, String> {
+        let (part_rows, part_columns) = Part::shape_of(parts, (rows, columns))?;
+        for (index, part) in parts.iter().enumerate() {
+            let (first, count, total) = match *part {
+                Part::Rows(first, count) => (first, count, rows),
+                Part::Columns(first, count) => (first, count, columns),
+            };
+            // A last part may end short of a tile at the axis's end, or lie inside one source
+            // tile (a 64-row key/value head share): its rows or columns then take that tile's
+            // scale, as they do whole. Every part before it is whole tiles, so it starts a tile.
+            let last = index + 1 == parts.len();
+            let ends = last && first + count == total;
+            let inside = last && count > 0 && first / E4M3_TILE == (first + count - 1) / E4M3_TILE;
+            if !inside
+                && (!first.is_multiple_of(E4M3_TILE) || (!count.is_multiple_of(E4M3_TILE) && !ends))
+            {
+                return Err(format!(
+                    "{part:?} of the E4M3 [{rows}, {columns}] {name} splits a \
+                     {E4M3_TILE} x {E4M3_TILE} scale tile"
+                ));
+            }
+        }
+        let spec = |name: &str| self.source.spec(name).map_err(|error| error.to_string());
+        let weight = spec(name)?;
+        if weight.dtype != DType::F8E4M3 || weight.shape != [rows, columns] {
+            return Err(format!(
+                "{name} is {:?} {:?}, not E4M3 [{rows}, {columns}]",
+                weight.dtype, weight.shape
+            ));
+        }
+        let scale_name = name
+            .strip_suffix(".weight")
+            .map(|prefix| format!("{prefix}.weight_scale_inv"))
+            .ok_or_else(|| format!("{name} is not a .weight, so it names no weight_scale_inv"))?;
+        let grid = [rows.div_ceil(E4M3_TILE), columns.div_ceil(E4M3_TILE)];
+        let scale = spec(&scale_name)?;
+        if scale.shape != grid {
+            return Err(format!(
+                "{scale_name} is {:?}, not the {grid:?} grid of 128 x 128 tiles",
+                scale.shape
+            ));
+        }
+        let scales = match scale.dtype {
+            DType::BF16 => self.read(&scale_name, grid[0] * grid[1] * 2)?,
+            DType::F32 => {
+                let words = self.read(&scale_name, grid[0] * grid[1] * 4)?;
+                let mut narrowed = Vec::with_capacity(words.len() / 2);
+                for word in words.as_chunks::<4>().0 {
+                    let bits = u32::from_le_bytes(*word);
+                    if bits & 0xffff != 0 {
+                        return Err(format!(
+                            "{scale_name} holds the F32 scale {}, which BF16 does not hold",
+                            f32::from_bits(bits)
+                        ));
+                    }
+                    narrowed.extend(((bits >> 16) as u16).to_le_bytes());
+                }
+                narrowed
+            }
+            dtype => {
+                return Err(format!(
+                    "{scale_name} is {dtype:?}; the tile kernels read BF16 inverse scales"
+                ));
+            }
+        };
+        let codes = self.read(name, rows * columns)?;
+        let codes = Part::all_of(parts, &codes, (rows, columns));
+        let tiles: Vec<Part> = parts.iter().map(|part| part.tiles(E4M3_TILE)).collect();
+        let scales = Part::all_of(&tiles, &scales, (grid[0], grid[1]));
+        let weight = self.bytes(&codes)?;
+        let scales = self
+            .bytes(&scales)
+            .inspect_err(|_| self.cuda.free_buffers(&[&weight]))?;
+        Ok(GpuMatE4m3Tile {
+            weight,
+            scales,
+            rows: part_rows,
+            columns: part_columns,
+        })
+    }
+
     /// One [Part] of a row-major BF16 matrix on the device.
     ///
     /// # Errors
@@ -531,10 +695,25 @@ impl<'a> DraftUploader<'a> {
         (rows, columns): (usize, usize),
         part: Part,
     ) -> Result<GpuMat, String> {
-        let (part_rows, part_columns) = part.shape((rows, columns))?;
+        self.mat_parts(name, (rows, columns), &[part])
+    }
+
+    /// Several [Part]s of a row-major BF16 matrix on the device, one after another: row runs
+    /// stacked, or column runs side by side in each row. A rank's share of a fused projection
+    /// (a Gated DeltaNet's q, k and v rows) is three runs.
+    ///
+    /// # Errors
+    /// Parts outside the matrix or of both kinds, and as [Self::read] and [Self::bytes].
+    pub fn mat_parts(
+        &self,
+        name: &str,
+        (rows, columns): (usize, usize),
+        parts: &[Part],
+    ) -> Result<GpuMat, String> {
+        let (part_rows, part_columns) = Part::shape_of(parts, (rows, columns))?;
         let bytes = self.read(name, rows * columns * 2)?;
         Ok(GpuMat {
-            pointer: self.bytes(&part.of(&bytes, (rows, columns)))?,
+            pointer: self.bytes(&Part::all_of(parts, &bytes, (rows, columns)))?,
             rows: part_rows,
             columns: part_columns,
         })
@@ -686,6 +865,10 @@ pub struct DraftScratch {
     candidate_ids: Deviceptr,
     /// [block] The selected chain, then [block] each draft's confidence (f32).
     drafts: Deviceptr,
+    /// The first position the rings hold for the sequence this scratch drafts: 0 for one committed
+    /// from its start, later for one resumed past positions the rings hold for another
+    /// ([Self::with_floor]); the block's attention reads none before it.
+    floor: usize,
 }
 
 impl DraftScratch {
@@ -731,7 +914,15 @@ impl DraftScratch {
             candidate_values: floats(block * config.selector_top_k)?,
             candidate_ids: floats(block * config.selector_top_k)?,
             drafts: floats(2 * block)?,
+            floor: 0,
         })
+    }
+
+    /// This scratch with its block's attention reading the rings from position `floor` on: a
+    /// sequence resumed where the rings do not hold its earlier positions.
+    #[must_use]
+    pub fn with_floor(&self, floor: usize) -> Self {
+        Self { floor, ..*self }
     }
 
     /// This scratch with its captured target rows at `features` instead: a prompt chunk's, which
@@ -824,7 +1015,7 @@ fn topk_threads(candidates: usize) -> Result<u32, BackendError> {
 }
 
 /// `output = matrix input` over an E4M3 matrix ([GpuMatE4m3]) for up to GEMV_MAX_BATCH rows, by
-/// `kernel` (`q4e_gemv_tiled_e4m3`) on `device`'s stream: the tiled kernel at every width. The
+/// `kernel` (`token_gemv_tiled_e4m3`) on `device`'s stream: the tiled kernel at every width. The
 /// drafter's projections and the head copy drafts score with, the block drafter's and an MTP
 /// layer's alike.
 ///
@@ -839,7 +1030,7 @@ pub fn gemv_e4m3(
     output: Deviceptr,
     rows: usize,
 ) -> Result<(), BackendError> {
-    if rows > GEMV_MAX_BATCH || !tiled_operands(&[matrix.weight, input], matrix.columns) {
+    if rows > GEMV_MAX_BATCH || !tiled_operands(matrix, input) {
         return Err(BackendError::new(
             DOMAIN,
             format!(
@@ -853,11 +1044,13 @@ pub fn gemv_e4m3(
     device.launch(
         kernel,
         (
-            tiles as u32,
-            tiled_gemv_e4m3_splits(tiles, matrix.columns) as u32,
-            1,
+            (
+                tiles as u32,
+                tiled_gemv_e4m3_splits(tiles, matrix.columns) as u32,
+                1,
+            ),
+            (256, 1, 1),
         ),
-        (256, 1, 1),
         &[
             matrix.weight.0,
             matrix.scales.0,
@@ -895,8 +1088,7 @@ impl GpuDflash2 {
         let hidden = config.hidden_size;
         device.launch(
             self.kernels.capture,
-            (hidden.div_ceil(256) as u32, rows as u32, 1),
-            (256, 1, 1),
+            ((hidden.div_ceil(256) as u32, rows as u32, 1), (256, 1, 1)),
             &[
                 streams.offset(first * hc * hidden * 4).0,
                 scratch
@@ -912,7 +1104,8 @@ impl GpuDflash2 {
     }
 
     /// Commit `rows` captured rows of the last forward, from row `first_row` on, which sit at
-    /// `position` onward: the drafter's context path, then every layer's ring.
+    /// `position` onward: the drafter's context path, then every layer's ring. A pass longer than
+    /// the rings commits only what they keep ([`Dflash2Config::ring_commit`]).
     ///
     /// # Errors
     /// When a GEMV has no kernel for the rows or the device refuses a launch.
@@ -928,6 +1121,7 @@ impl GpuDflash2 {
             return Ok(());
         }
         let config = &self.config;
+        let (first_row, rows, position) = config.ring_commit(first_row, rows, position);
         let hidden = config.hidden_size;
         let kv_width = config.kv_width();
         let features = scratch
@@ -955,8 +1149,7 @@ impl GpuDflash2 {
             let (key_ring, value_ring) = scratch.ring(config, index);
             device.launch(
                 self.kernels.kv_ring,
-                (kv_width.div_ceil(256) as u32, rows as u32, 1),
-                (256, 1, 1),
+                ((kv_width.div_ceil(256) as u32, rows as u32, 1), (256, 1, 1)),
                 &[
                     key_ring.0,
                     value_ring.0,
@@ -996,8 +1189,7 @@ impl GpuDflash2 {
         let hidden = config.hidden_size;
         device.launch(
             kernels.block_embed,
-            (hidden.div_ceil(256) as u32, block as u32, 1),
-            (256, 1, 1),
+            ((hidden.div_ceil(256) as u32, block as u32, 1), (256, 1, 1)),
             &[
                 embed.0,
                 scratch.hidden.0,
@@ -1010,8 +1202,7 @@ impl GpuDflash2 {
         let into_residual = |kernel: Kernel| {
             device.launch(
                 kernel,
-                (rows.div_ceil(256) as u32, 1, 1),
-                (256, 1, 1),
+                ((rows.div_ceil(256) as u32, 1, 1), (256, 1, 1)),
                 &[scratch.residual.0, scratch.hidden.0, rows as u64],
             )
         };
@@ -1054,8 +1245,7 @@ impl GpuDflash2 {
         let parts = self.topk_parts();
         device.launch(
             kernels.topk_partial,
-            (parts as u32, edges as u32, 1),
-            (TOPK_THREADS as u32, 1, 1),
+            ((parts as u32, edges as u32, 1), (TOPK_THREADS as u32, 1, 1)),
             &[
                 scratch.logits.0,
                 scratch.part_values.0,
@@ -1110,8 +1300,10 @@ impl GpuDflash2 {
         let top_k = self.config.selector_top_k;
         device.launch(
             self.kernels.topk_final,
-            ((self.config.block_size - 1) as u32, 1, 1),
-            (topk_threads(parts * top_k)?, 1, 1),
+            (
+                ((self.config.block_size - 1) as u32, 1, 1),
+                (topk_threads(parts * top_k)?, 1, 1),
+            ),
             &[
                 part_values.0,
                 part_ids.0,
@@ -1140,8 +1332,7 @@ impl GpuDflash2 {
         let block = config.block_size;
         device.launch(
             self.kernels.select,
-            (1, 1, 1),
-            (256, 1, 1),
+            ((1, 1, 1), (256, 1, 1)),
             &[
                 scratch.candidate_ids.0,
                 scratch.candidate_values.0,
@@ -1241,8 +1432,10 @@ impl GpuDflash2 {
         let scale = 1.0 / (config.head_dim as f32).sqrt();
         device.launch(
             self.kernels.attn,
-            (config.num_attention_heads as u32, block as u32, 1),
-            (ATTN_THREADS, 1, 1),
+            (
+                (config.num_attention_heads as u32, block as u32, 1),
+                (ATTN_THREADS, 1, 1),
+            ),
             &[
                 scratch.query.0,
                 key_ring.0,
@@ -1258,6 +1451,7 @@ impl GpuDflash2 {
                 config.ring_positions() as u64,
                 block as u64,
                 u64::from(scale.to_bits()),
+                scratch.floor as u64,
             ],
         )?;
         self.gemv_e4m3(
@@ -1318,17 +1512,8 @@ impl GpuDflash2 {
         )?;
         self.gemv_e4m3(device, &layer.up_proj, scratch.convolved, scratch.up, block)?;
         let width = block * config.intermediate_size;
-        device.launch(
-            self.kernels.swiglu,
-            (width.div_ceil(256) as u32, 1, 1),
-            (256, 1, 1),
-            &[
-                scratch.gate.0,
-                scratch.up.0,
-                scratch.activated.0,
-                width as u64,
-            ],
-        )?;
+        let call = calls::swiglu(scratch.gate.0, scratch.up.0, scratch.activated.0, width);
+        device.call(self.kernels.swiglu, call)?;
         self.gemv_e4m3(
             device,
             &layer.down_proj,
@@ -1371,8 +1556,10 @@ impl GpuDflash2 {
         let hidden = config.hidden_size;
         device.launch(
             self.kernels.conv,
-            (hidden.div_ceil(256) as u32, config.block_size as u32, 1),
-            (256, 1, 1),
+            (
+                (hidden.div_ceil(256) as u32, config.block_size as u32, 1),
+                (256, 1, 1),
+            ),
             &[
                 input.0,
                 taps.0,
@@ -1410,22 +1597,17 @@ impl GpuDflash2 {
         groups: usize,
         group: usize,
     ) -> Result<(), BackendError> {
-        let eps = self.config.rms_norm_eps as f32;
-        device.launch(
-            self.kernels.rmsnorm,
-            (groups as u32, 1, 1),
-            (256, 1, 1),
-            &[
-                input.0,
-                weight.0,
-                output.0,
-                group as u64,
-                group as u64,
-                u64::from(eps.to_bits()),
-                0,
-                1,
-            ],
+        // Every group takes the same gains: a per-head norm, or one row a group.
+        let call = RmsNorm::new(
+            input.0,
+            weight.0,
+            output.0,
+            group,
+            self.config.rms_norm_eps as f32,
         )
+        .groups(group, true)
+        .call(groups);
+        device.call(self.kernels.rmsnorm, call)
     }
 
     /// The drafter's full-width NeoX rotary over `tokens` rows of `heads` heads, `row_stride`
@@ -1439,20 +1621,18 @@ impl GpuDflash2 {
         tokens: usize,
     ) -> Result<(), BackendError> {
         let config = &self.config;
-        device.launch(
-            self.kernels.rope,
-            (heads as u32, tokens as u32, 1),
-            (128, 1, 1),
-            &[
-                rows.0,
-                config.head_dim as u64,
-                config.head_dim as u64,
-                position as u64,
-                u64::from((config.rope_theta as f32).to_bits()),
-                row_stride as u64,
-                tokens as u64,
-            ],
-        )
+        let call = Rope {
+            rows: rows.0,
+            heads,
+            head_dim: config.head_dim,
+            rotary: config.head_dim,
+            position,
+            theta: config.rope_theta as f32,
+            row_stride,
+            tokens,
+        }
+        .call();
+        device.call(self.kernels.rope, call)
     }
 }
 
@@ -1535,7 +1715,7 @@ pub fn write_synthetic_drafter(
         .map(|spec| {
             let elements = usize::try_from(spec.elements())
                 .map_err(|_| format!("{} is too large for this machine", spec.name))?;
-            let mut state = seed ^ fnv1a(spec.name.as_bytes());
+            let mut state = seed ^ sparkflash_weights::rank_file::fnv1a(spec.name.as_bytes());
             let mut bytes = Vec::with_capacity(elements * 2);
             let norm = spec.name.contains("norm") && spec.name.ends_with(".weight");
             for _ in 0..elements {
@@ -1557,17 +1737,8 @@ pub fn write_synthetic_drafter(
     Ok(config)
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
 fn next_unit(state: &mut u64) -> f32 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut mixed = *state;
-    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    mixed ^= mixed >> 31;
+    let mixed = sparkflash_weights::rng::splitmix64(*state);
+    *state = state.wrapping_add(sparkflash_weights::rng::SPLITMIX_GAMMA);
     ((mixed >> 40) as f32) / ((1u64 << 24) as f32)
 }

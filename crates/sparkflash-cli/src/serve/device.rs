@@ -55,7 +55,6 @@ use sparkflash_api::engine::{
 };
 use sparkflash_api::telemetry_types::DSparkStepStats;
 use sparkflash_api::{AppState, Metrics};
-use sparkflash_engine::config::ModelConfig;
 use sparkflash_model::numerics::ConfigKey;
 use sparkflash_model_deepseek_v41::encoding::{HfTokenizerEncoder, TokenizerSeam};
 
@@ -70,7 +69,6 @@ use crate::device_link::{DeviceFinish, DeviceJob, DeviceLink, DeviceOutcome, Dev
 use sparkflash_api::VisionImage;
 use sparkflash_comm::control::{exit_now, watch_workers};
 use sparkflash_model::vision::{ImageGrid as Grid, ImageSpan};
-use sparkflash_vision::{Geometry, IMAGE_TOKEN_ID};
 
 /// Positions kept past `--max-model-len` for the last verify block (k drafts, the draft block and
 /// the bonus row), so a request that fills the context still has its rows.
@@ -94,8 +92,8 @@ const SAMPLING_EPS: f32 = 1e-5;
 /// The fabric the device path reports: NCCL over the RoCE rail, plus the TCP control channel.
 const DEVICE_FABRIC: &str = "nccl roce tp4 device";
 
-/// The template's reasoning delimiters and the end of sequence, resolved by name from the tokenizer.
-const THINK_START: &str = "<think>";
+/// The template's reasoning close and the end of sequence, resolved by name from the tokenizer
+/// (the open is the codec's: [`sparkflash_model::prompt::PromptCodec::opens_thinking`]).
 const THINK_END: &str = "</think>";
 const END_OF_SEQUENCE: &str = "<｜end▁of▁sentence｜>";
 
@@ -222,11 +220,38 @@ impl DeviceServeOptions {
     fn positions(&self) -> usize {
         self.max_model_len + POSITION_HEADROOM
     }
+
+    /// The loadability policy this device run's boot gate must use.
+    ///
+    /// The gate reads the arm's own kernel directory (`--tp4-device DIR`), not
+    /// `SPARKFLASH_CUBINS`: a direct launch that names the directory is a complete
+    /// statement of where the run's cubins are, and an operator who passes the flag
+    /// should not also have to repeat it in the environment. The launcher exports
+    /// `SPARKFLASH_CUBINS` for the same reason, so both routes now answer alike.
+    fn availability(&self) -> sparkflash_ops::resolver::Availability {
+        sparkflash_ops::resolver::Availability::runtime(true)
+    }
+
+    /// The pre-boot plan gate for this device run: resolve the checkpoint at this group's
+    /// world against the cubin directory the flag names.
+    ///
+    /// # Errors
+    /// The plan does not open, or a required part has no loadable implementation.
+    fn boot_check(&self, checkpoint: Option<&std::path::Path>, world: usize) -> Result<(), String> {
+        match checkpoint {
+            Some(checkpoint) => {
+                super::check_checkpoint_plan(checkpoint, world, self.availability())
+            }
+            None => Ok(()),
+        }
+    }
 }
 
 /// One admitted request, from the driver to rank 0's link.
 struct Pending {
     job: DeviceJob,
+    /// The sample logprobs the request asked for; each emitted token's scored row answers them.
+    logprobs: sparkflash_api::LogprobsRequest,
     /// Whether the template opened a reasoning block: the output starts in the reasoning channel.
     reasoning: bool,
     skip_special_tokens: bool,
@@ -241,8 +266,11 @@ pub struct DeviceDriver {
     max_tokens: usize,
     max_model_len: usize,
     vocab_size: usize,
-    think_start: Option<u32>,
+    /// The checkpoint's prompt codec: whether a prompt left its thinking block open.
+    codec: Arc<dyn sparkflash_model::prompt::PromptCodec>,
     end_of_sequence: u32,
+    /// The end-of-sequence id, then the checkpoint's other turn ends (`Tokens::turn_ends`).
+    stop_ids: Vec<u32>,
     cluster: ClusterStatsSnapshot,
     metrics: Arc<Metrics>,
     seeds: RandomState,
@@ -263,9 +291,11 @@ impl DeviceDriver {
 
 /// The first request field the device path cannot honour, if any.
 fn unsupported(request: &EngineRequest) -> Option<&'static str> {
-    if !request.logprobs.is_empty() {
+    // Sample logprobs are served: a scored request's head gathers each emitted row whole. A
+    // prompt's rows are prefill rows, whose head reads only the last one.
+    if request.logprobs.wants_prompt() {
         return Some(
-            "logprobs are not served on the TP=4 device path yet: the verify head exchanges each rank's maximum (or its top-128 for a top-p/top-k request), not a log-softmax",
+            "prompt logprobs are not served on the TP=4 device path: its prefill heads only the prompt's last row",
         );
     }
     if request.repetition_penalty != 1.0
@@ -280,34 +310,31 @@ fn unsupported(request: &EngineRequest) -> Option<&'static str> {
 }
 
 /// Why the prompt's image spans cannot be what the router built (each span in bounds, in order and
-/// apart, every span position and no other holding the placeholder, the grid the canvas makes, and
-/// a canvas of that size), if they are not.
-fn bad_spans(prompt: &[u32], images: &[VisionImage]) -> Option<String> {
+/// apart, its length the grid's, every position the tower fills holding the placeholder, and a
+/// canvas of the grid's size), if they are not.
+///
+/// The checks read the span's own layout rather than one model's geometry: a span whose stride is
+/// its token width is packed, so only the positions between its two delimiters hold the
+/// placeholder; a wider stride has a row for every position. That is the difference between GLM's
+/// span and the released tower's, and it is the span that states which one it is.
+///
+/// A stack with no placeholder (`image_token` None) takes any id in a prompt and no image span.
+fn bad_spans(prompt: &[u32], images: &[VisionImage], image_token: Option<u32>) -> Option<String> {
+    let Some(image_token) = image_token else {
+        return (!images.is_empty())
+            .then(|| "the model names no image placeholder, so it takes no image span".to_owned());
+    };
     let mut next = 0usize;
     for (index, image) in images.iter().enumerate() {
         let span = &image.span;
         let grid = span.grid;
-        let patch = Geometry::V41.patch;
+        let packed = grid.line_stride == grid.n_llm_w;
         if grid.best_height == 0
             || grid.best_width == 0
-            || grid.best_height % patch != 0
-            || grid.best_width % patch != 0
-            || {
-                let made = Geometry::V41.grid(grid.best_height, grid.best_width);
-                (
-                    made.n_llm_h,
-                    made.n_llm_w,
-                    made.best_height,
-                    made.best_width,
-                    made.n_llm_w + 1,
-                ) != (
-                    grid.n_llm_h,
-                    grid.n_llm_w,
-                    grid.best_height,
-                    grid.best_width,
-                    grid.line_stride,
-                )
-            }
+            || grid.n_llm_h == 0
+            || grid.n_llm_w == 0
+            || (!packed && grid.line_stride != grid.n_llm_w + 1)
+            || span.len() != grid.tokens()
         {
             return Some(format!("image {index}: {grid:?} is not a canvas's grid"));
         }
@@ -329,17 +356,16 @@ fn bad_spans(prompt: &[u32], images: &[VisionImage]) -> Option<String> {
         }
         if let Some(offset) = prompt[next..span.start]
             .iter()
-            .position(|&id| id == IMAGE_TOKEN_ID)
+            .position(|&id| id == image_token)
         {
             return Some(format!(
                 "position {}: the image placeholder outside an image span",
                 next + offset
             ));
         }
-        if prompt[span.start..span.end()]
-            .iter()
-            .any(|&id| id != IMAGE_TOKEN_ID)
-        {
+        let first = span.start + usize::from(packed);
+        let last = span.end() - usize::from(packed);
+        if prompt[first..last].iter().any(|&id| id != image_token) {
             return Some(format!(
                 "image {index}: a position of its span does not hold the placeholder"
             ));
@@ -348,7 +374,7 @@ fn bad_spans(prompt: &[u32], images: &[VisionImage]) -> Option<String> {
     }
     prompt[next..]
         .iter()
-        .position(|&id| id == IMAGE_TOKEN_ID)
+        .position(|&id| id == image_token)
         .map(|offset| {
             format!(
                 "position {}: the image placeholder outside an image span",
@@ -379,7 +405,11 @@ impl ApiInferenceEngine for DeviceDriver {
         if let Some(reason) = unsupported(&request) {
             return refused(reason, REFUSED_CODE);
         }
-        if let Some(reason) = bad_spans(&request.prompt_tokens, &request.vision) {
+        if let Some(reason) = bad_spans(
+            &request.prompt_tokens,
+            &request.vision,
+            crate::device_link::image_token_id(),
+        ) {
             return refused(&reason, REFUSED_CODE);
         }
         let prompt_tokens = request.prompt_tokens.len();
@@ -416,9 +446,10 @@ impl ApiInferenceEngine for DeviceDriver {
         };
         let greedy = request.temperature < SAMPLING_EPS;
         let seed = request.seed.unwrap_or_else(|| self.random_seed());
-        let reasoning = request.thinking
-            && self.think_start.is_some()
-            && request.prompt_tokens.last().copied() == self.think_start;
+        let reasoning = request.thinking && self.codec.opens_thinking(&request.prompt_tokens);
+        // A teacher-forced request generates exactly its forced tokens, so no stop id cuts it
+        // short; the router has already checked that it is greedy and asks for logprobs.
+        let forced = !request.forced_tokens.is_empty();
         let job = DeviceJob {
             max_tokens: request.max_tokens.min(self.max_tokens).max(1),
             temperature: if greedy { 0.0 } else { request.temperature },
@@ -433,14 +464,21 @@ impl ApiInferenceEngine for DeviceDriver {
                 u32::try_from(request.top_k).unwrap_or(0)
             },
             seed,
-            stop_ids: vec![self.end_of_sequence],
+            stop_ids: if forced {
+                Vec::new()
+            } else {
+                self.stop_ids.clone()
+            },
             prompt: request.prompt_tokens,
             images: request.vision,
             constraint,
+            forced_tokens: request.forced_tokens,
+            scored: request.logprobs.wants_sample(),
         };
         let (events, answers) = tokio::sync::mpsc::unbounded_channel();
         let pending = Pending {
             job,
+            logprobs: request.logprobs,
             reasoning,
             skip_special_tokens: request.skip_special_tokens,
             stop: request.stop,
@@ -512,6 +550,9 @@ impl ApiInferenceEngine for DeviceDriver {
                     .runtime
                     .constrained
                     .unwrap_or(true),
+            // Teacher forcing: every rank feeds the forced ids in place of its pick and gathers
+            // each row whole for its logprobs (DeviceJob::forced_tokens, DeviceJob::scored).
+            forced_decoding: true,
             ..Capabilities::ALL
         }
     }
@@ -547,6 +588,11 @@ struct Live {
     reasoning_tail: Option<char>,
     reasoning_tokens: usize,
     completion_tokens: usize,
+    /// The ids streamed so far, for the terminal [EngineEvent::TokenIds].
+    ids: Vec<u32>,
+    /// The ids before the next scored token, at most four: a logprob token is decoded against them
+    /// the way vLLM decodes one ([super::LogprobDecoder]).
+    logprob_context: Vec<u32>,
     decode: DecodeState,
     stop: StopBuffer,
     /// The client stopped reading: the rest of the request is not sent.
@@ -567,6 +613,8 @@ impl Live {
             reasoning_tail: None,
             reasoning_tokens: 0,
             completion_tokens: 0,
+            ids: Vec::new(),
+            logprob_context: Vec::new(),
             decode: DecodeState::default(),
             stop,
             closed: false,
@@ -605,7 +653,9 @@ impl Live {
     /// the tag inside its reasoning, quoted in inline code. The tag is held until the next token;
     /// a backtick on both sides means it was quoted, and any other neighbour makes it the
     /// channel boundary. The tag itself is recognized by token id, so a plain-text spelling never
-    /// matches; only the inline-code test reads the decoded neighbour.
+    /// matches; only the inline-code test reads the decoded neighbour. The serving loop calls
+    /// [`Self::emit_scored`]; this unscored form is the tests'.
+    #[cfg(test)]
     fn emit(
         &mut self,
         tokens: &[u32],
@@ -613,73 +663,170 @@ impl Live {
         think_end: Option<u32>,
         metrics: &Metrics,
     ) -> bool {
-        for &token in tokens {
+        self.emit_scored(tokens, &[], tokenizer, think_end, metrics)
+    }
+
+    /// [`Self::emit`] with each token's scored row (`scores`, one a token, or none for a request
+    /// that asked for no sample logprobs): the token's [EngineEvent::TokenLogprobs] follows its
+    /// own delta. A request that asked for logprobs and got no row for a token ends with an error
+    /// rather than an answer without them.
+    fn emit_scored(
+        &mut self,
+        tokens: &[u32],
+        scores: &[Vec<f32>],
+        tokenizer: &HfTokenizerEncoder,
+        think_end: Option<u32>,
+        metrics: &Metrics,
+    ) -> bool {
+        let wanted = self.pending.logprobs.wants_sample();
+        if wanted != !scores.is_empty() || (wanted && scores.len() != tokens.len()) {
+            // The first mismatch names the fault; a later emission's would only echo it.
+            self.failed.get_or_insert(format!(
+                "the device loop returned {} scored row(s) for {} token(s) of a request that {} \
+                 logprobs",
+                scores.len(),
+                tokens.len(),
+                if wanted {
+                    "asked for"
+                } else {
+                    "did not ask for"
+                }
+            ));
+            return false;
+        }
+        for (index, &token) in tokens.iter().enumerate() {
             // A tick sent ahead runs one more step after the stream ends: its tokens go nowhere.
             if self.stop.matched() || self.failed.is_some() {
                 break;
             }
-            self.completion_tokens += 1;
-            metrics.record_generation_tokens(1);
-            if self.ttft.is_none() {
-                metrics
-                    .observe_time_to_first_token(self.pending.enqueued_at.elapsed().as_secs_f64());
-                self.ttft = Some(self.started.elapsed());
-            }
-            if self.reasoning && Some(token) == think_end {
-                self.reasoning_tokens += 1;
-                if self.pending_end {
-                    // Two delimiters with no token between them: the first was quoted, so it is
-                    // reasoning text, not the channel boundary.
-                    self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                    self.reasoning_tail = Some('>');
-                }
-                self.pending_end = true;
-                continue;
-            }
-            let mut piece = match self.decode_token(token, tokenizer) {
-                Ok(piece) => piece,
-                Err(message) => {
-                    self.failed = Some(message);
-                    return false;
-                }
+            // Scored before the token joins the context it is decoded against.
+            let entry = match scores.get(index) {
+                Some(row) => match self.token_logprob(token, row, tokenizer) {
+                    Ok(entry) => Some(entry),
+                    Err(message) => {
+                        self.failed = Some(message);
+                        return false;
+                    }
+                },
+                None => None,
             };
-            if self.pending_end {
-                // A delimiter closes the channel only when it is not a quoted tag in inline code:
-                // the model writes `</think>` there, with a backtick on either side.
-                self.pending_end = false;
-                let quoted = self.reasoning_tail == Some('`')
-                    && piece.as_deref().is_some_and(|text| text.starts_with('`'));
-                if quoted {
-                    self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                    self.reasoning_tail = Some('>');
-                } else {
-                    // The content channel starts after the delimiter, with its own decoder.
-                    self.reasoning = false;
-                    self.decode = DecodeState::default();
-                    piece = match self.decode_token(token, tokenizer) {
-                        Ok(piece) => piece,
-                        Err(message) => {
-                            self.failed = Some(message);
-                            return false;
-                        }
-                    };
-                }
+            if !self.emit_token(token, tokenizer, think_end, metrics) {
+                return false;
             }
-            if self.reasoning {
-                self.reasoning_tokens += 1;
-                if let Some(piece) = piece {
-                    self.reasoning_tail = piece.chars().last();
-                    self.send(EngineEvent::ReasoningDelta(piece));
-                }
-            } else {
-                // The stop matcher owns the content: it returns what is safe to send now.
-                let text = self.stop.push(piece.as_deref());
-                if !text.is_empty() {
-                    self.send(EngineEvent::ContentDelta(text));
+            if let Some(entry) = entry {
+                self.send(EngineEvent::TokenLogprobs(Box::new(entry)));
+                self.logprob_context.push(token);
+                if self.logprob_context.len() > 4 {
+                    self.logprob_context.remove(0);
                 }
             }
         }
         !(self.stop.matched() || self.closed || self.failed.is_some())
+    }
+
+    /// One position's [sparkflash_api::TokenLogprob] from its whole row of raw logits: the
+    /// host's own log-softmax and selection ([super::token_logprob]), so a device answer and a
+    /// host answer are built by one function.
+    fn token_logprob(
+        &self,
+        token: u32,
+        row: &[f32],
+        tokenizer: &HfTokenizerEncoder,
+    ) -> Result<sparkflash_api::TokenLogprob, String> {
+        let decode_ids = |ids: &[u32]| -> Result<String, String> {
+            tokenizer.tokenizer().decode(ids, false).map_err(|error| {
+                format!(
+                    "the tokenizer could not decode {} token id(s): {error}",
+                    ids.len()
+                )
+            })
+        };
+        let mut decoder = super::LogprobDecoder::new(&decode_ids);
+        for &id in &self.logprob_context {
+            decoder.push(id);
+        }
+        let logprobs = super::log_softmax(row);
+        let token_string = decoder.decode(token)?;
+        super::token_logprob(
+            &logprobs,
+            token,
+            token_string,
+            self.pending.logprobs.sample,
+            &self.pending.logprobs.token_ids,
+            &mut decoder,
+        )
+    }
+
+    /// Streams one token; false when the request must end here (the text could not be decoded,
+    /// or a stop string matched or the client left, which the caller reads).
+    fn emit_token(
+        &mut self,
+        token: u32,
+        tokenizer: &HfTokenizerEncoder,
+        think_end: Option<u32>,
+        metrics: &Metrics,
+    ) -> bool {
+        self.completion_tokens += 1;
+        self.ids.push(token);
+        metrics.record_generation_tokens(1);
+        if self.ttft.is_none() {
+            metrics.observe_time_to_first_token(self.pending.enqueued_at.elapsed().as_secs_f64());
+            self.ttft = Some(self.started.elapsed());
+        }
+        if self.reasoning && Some(token) == think_end {
+            self.reasoning_tokens += 1;
+            if self.pending_end {
+                // Two delimiters with no token between them: the first was quoted, so it is
+                // reasoning text, not the channel boundary.
+                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
+                self.reasoning_tail = Some('>');
+            }
+            self.pending_end = true;
+            return true;
+        }
+        let mut piece = match self.decode_token(token, tokenizer) {
+            Ok(piece) => piece,
+            Err(message) => {
+                self.failed = Some(message);
+                return false;
+            }
+        };
+        if self.pending_end {
+            // A delimiter closes the channel only when it is not a quoted tag in inline code:
+            // the model writes `</think>` there, with a backtick on either side.
+            self.pending_end = false;
+            let quoted = self.reasoning_tail == Some('`')
+                && piece.as_deref().is_some_and(|text| text.starts_with('`'));
+            if quoted {
+                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
+                self.reasoning_tail = Some('>');
+            } else {
+                // The content channel starts after the delimiter, with its own decoder.
+                self.reasoning = false;
+                self.decode = DecodeState::default();
+                piece = match self.decode_token(token, tokenizer) {
+                    Ok(piece) => piece,
+                    Err(message) => {
+                        self.failed = Some(message);
+                        return false;
+                    }
+                };
+            }
+        }
+        if self.reasoning {
+            self.reasoning_tokens += 1;
+            if let Some(piece) = piece {
+                self.reasoning_tail = piece.chars().last();
+                self.send(EngineEvent::ReasoningDelta(piece));
+            }
+        } else {
+            // The stop matcher owns the content: it returns what is safe to send now.
+            let text = self.stop.push(piece.as_deref());
+            if !text.is_empty() {
+                self.send(EngineEvent::ContentDelta(text));
+            }
+        }
+        true
     }
 
     /// The request is over: the held-back text, then the terminal event.
@@ -737,6 +884,8 @@ impl Live {
                     },
                     DEVICE_FABRIC,
                 );
+                let ids = std::mem::take(&mut self.ids);
+                self.send(EngineEvent::TokenIds(ids));
                 if let EngineEvent::Finished { usage, .. } = &mut event {
                     usage.completion_tokens_details.reasoning_tokens = self.reasoning_tokens;
                     usage.prompt_tokens_details.cached_tokens = outcome.cached_tokens;
@@ -783,11 +932,14 @@ fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
                     n_llm_w: narrow(span.grid.n_llm_w),
                     best_height: narrow(span.grid.best_height),
                     best_width: narrow(span.grid.best_width),
+                    line_stride: narrow(span.grid.line_stride),
                     key: Tp4DeviceImage::hex_key(&span.key),
                 }
             })
             .collect(),
         constraint: job.constraint.as_ref().map(|spec| spec.schema.to_string()),
+        forced_tokens: job.forced_tokens.clone(),
+        scored: job.scored,
     }
 }
 
@@ -815,9 +967,9 @@ fn admitted_job(
                     n_llm_w: image.n_llm_w as usize,
                     best_height: image.best_height as usize,
                     best_width: image.best_width as usize,
-                    // This admission path is the V4.1 TP=4 group; V4.1 writes a newline after
-                    // each image row, so its stride is one longer than the token width.
-                    line_stride: image.n_llm_w as usize + 1,
+                    // The sender's own span layout: a stride of zero is a frame that named none,
+                    // and `ImageGrid::stride` then reads the packed width.
+                    line_stride: image.line_stride as usize,
                 },
                 key,
             },
@@ -860,6 +1012,8 @@ fn admitted_job(
             seed: admit.seed,
             stop_ids: admit.stop_ids,
             images,
+            forced_tokens: admit.forced_tokens,
+            scored: admit.scored,
         },
     ))
 }
@@ -1062,12 +1216,17 @@ impl DeviceLink for HubLink {
         Ok(())
     }
 
-    fn emit(&mut self, seq: u64, tokens: &[u32], last: bool) {
+    fn emit(&mut self, seq: u64, tokens: &[u32], scores: &[Vec<f32>], last: bool) {
         let Some(live) = self.live.get_mut(&seq) else {
             return;
         };
-        if !live.emit(tokens, &self.tokenizer, self.think_end, &self.metrics)
-            && !last
+        if !live.emit_scored(
+            tokens,
+            scores,
+            &self.tokenizer,
+            self.think_end,
+            &self.metrics,
+        ) && !last
             && !self.ending.contains(&seq)
         {
             self.ending.push(seq);
@@ -1173,7 +1332,7 @@ impl DeviceLink for WorkerLink {
         }
     }
 
-    fn emit(&mut self, _seq: u64, _tokens: &[u32], _last: bool) {}
+    fn emit(&mut self, _seq: u64, _tokens: &[u32], _scores: &[Vec<f32>], _last: bool) {}
 
     fn finish(&mut self, _seq: u64, _outcome: Result<&DeviceOutcome, &str>) -> Result<(), String> {
         Ok(())
@@ -1230,6 +1389,16 @@ fn epoch_args(
     let checkpoint = options.checkpoint.as_ref().ok_or(
         "--tp4-device requires --checkpoint DIR: the four ranks serve one released sharded checkpoint",
     )?;
+    chain_args(checkpoint, options.tokenizer.clone(), tp4, device)
+}
+
+/// [`epoch_args`] for `checkpoint` and `tokenizer` (the default tokenizer when `None`).
+fn chain_args(
+    checkpoint: &std::path::Path,
+    tokenizer: Option<PathBuf>,
+    tp4: &Tp4ServeOptions,
+    device: &DeviceServeOptions,
+) -> Result<Vec<String>, String> {
     let positions = device.positions();
     let cubins = device.cubins.display().to_string();
     let peers = tp4
@@ -1242,7 +1411,7 @@ fn epoch_args(
     // one-token prompt (id 0, the BOS), which the serving loop never runs.
     let ids = vec!["0"; positions].join(",");
     // The Engram n-grams hash the compressed ids of the tokenizer the requests are encoded with.
-    let tokenizer = match options.tokenizer.clone() {
+    let tokenizer = match tokenizer {
         Some(path) => path,
         None => default_tokenizer()?,
     };
@@ -1287,26 +1456,36 @@ fn epoch_args(
     Ok(args)
 }
 
+/// The environment an epoch reads: drafting on unless the caller said otherwise, and the router
+/// bounds max_tokens by the context SPARK_MAX_SEQ_LEN names.
+///
+/// Drafting is the epoch's default, so SPARKFLASH_DSPARK is set only when the caller named
+/// neither switch for `speculation.enabled` (SPARKFLASH_DSPARK or SPARKFLASH_DRAFT). Setting it
+/// unconditionally overwrote a caller's `SPARKFLASH_DSPARK=0`, so a "plain" leg drafted with
+/// the stack's own drafter and reported its drafted rate as plain (laptop runs l3 and l7).
+///
+/// # Safety
+/// No other thread may read or write the environment while this runs.
+unsafe fn epoch_env(device: &DeviceServeOptions) {
+    unsafe {
+        if std::env::var_os("SPARKFLASH_DSPARK").is_none()
+            && std::env::var_os("SPARKFLASH_DRAFT").is_none()
+        {
+            std::env::set_var("SPARKFLASH_DSPARK", "1");
+        }
+        std::env::set_var(MAX_SEQ_LEN_ENV, device.max_model_len.to_string());
+    }
+}
+
 /// Runs one rank of the device serving group until its epoch ends.
 pub(super) fn run(
     options: &ServeOptions,
     tp4: &Tp4ServeOptions,
     device: &DeviceServeOptions,
 ) -> ExitCode {
-    // SAFETY: no thread has been started yet, so nothing reads the environment concurrently. The
-    // epoch takes its DSpark branch from SPARKFLASH_DSPARK, and the router bounds max_tokens by
-    // the context SPARK_MAX_SEQ_LEN names.
-    unsafe {
-        std::env::set_var("SPARKFLASH_DSPARK", "1");
-        std::env::set_var(MAX_SEQ_LEN_ENV, device.max_model_len.to_string());
-    }
-    if let Some(checkpoint) = options.checkpoint.as_deref()
-        && let Err(message) = super::check_checkpoint_plan(
-            checkpoint,
-            tp4.world_size,
-            sparkflash_ops::resolver::Availability::runtime_env(),
-        )
-    {
+    // SAFETY: no thread has been started yet, so nothing reads the environment concurrently.
+    unsafe { epoch_env(device) };
+    if let Err(message) = device.boot_check(options.checkpoint.as_deref(), tp4.world_size) {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
@@ -1317,7 +1496,12 @@ pub(super) fn run(
             return ExitCode::from(EXIT_REFUSED);
         }
     };
-    let control = SocketAddr::new(tp4.peers[0], tp4.control_port);
+    let control_host = tp4
+        .peers
+        .first()
+        .copied()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let control = SocketAddr::new(control_host, tp4.control_port);
     if tp4.rank != 0 {
         let started = (|| -> Result<(), String> {
             // Before the control channel: an admit frame may carry a constraint schema on the
@@ -1391,10 +1575,15 @@ fn start_leader(
     device: &DeviceServeOptions,
     control: SocketAddr,
 ) -> Result<(), String> {
-    // DeepSeek's TP=4 device path serves no logprobs or token ids, so its reference fingerprints
-    // greedy texts only (docs/NUMERICS.md, evidence "text").
+    // The served weights' id, not the released default: the numerics key and the model card name
+    // the same checkpoint. A GLM serve here used to announce DeepSeek's registered arithmetic
+    // (`deepseek-ai/DeepSeek-V4.1-Flash world=4 ... status=registered`) while answering as GLM.
+    let descriptor = Arc::new(crate::serve::served_descriptor(
+        options.model.as_deref(),
+        options.checkpoint.as_deref(),
+    ));
     let numerics = crate::serve::announce_numerics(ConfigKey::tp(
-        sparkflash_model::DEFAULT_MODEL_ID,
+        descriptor.id.clone(),
         tp4.world_size,
         options.numerics,
         sparkflash_kernels::images::CUDA_ARCH,
@@ -1404,24 +1593,67 @@ fn start_leader(
         None => default_tokenizer()?,
     };
     let tokenizer = load_tokenizer(&tokenizer_path)?;
-    let seam = Arc::new(TokenizerSeam::new(load_tokenizer(&tokenizer_path)?));
+    // The prompt codec the served checkpoint names, not this path's own: it is the checkpoint's
+    // template that renders the turns and the checkpoint's front end that plans an image. A GLM
+    // checkpoint served here used to be rendered with DeepSeek's template and have its images
+    // planned as DeepSeek canvases, because the seam was built unconditionally.
+    let checkpoint = options
+        .checkpoint
+        .as_deref()
+        .ok_or("--tp4-device requires --checkpoint DIR")?;
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
+        .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
+    let codec = crate::serve::dynamic::codec(checkpoint, &architecture, Some(&tokenizer_path))?;
     // The vocabulary table a structured-output constraint masks with: built once here from the
     // same tokenizer every rank loads, so every rank admits the same ids.
     crate::device_link::install_vocabulary(Arc::new(
         sparkflash_api::vocab::TokenBytes::from_codec(
-            seam.as_ref(),
-            seam.tokenizer().get_vocab_size(true),
+            codec.0.as_ref(),
+            tokenizer.tokenizer().get_vocab_size(true),
         ),
     ));
     let id = |name: &str| tokenizer.tokenizer().token_to_id(name);
-    let think_start = id(THINK_START);
     let think_end = id(THINK_END);
-    let end_of_sequence = id(END_OF_SEQUENCE).ok_or_else(|| {
-        format!(
-            "--tokenizer {}: no {END_OF_SEQUENCE} token to stop on",
-            tokenizer_path.display()
-        )
-    })?;
+    // The stop token is the file's, not this build's: a tokenizer from another family stops on its
+    // own token (GLM's release ends on `<|endoftext|>`, not `</s>`). The engine's own name is
+    // tried first, so a family that has it is unchanged; else the first candidate the file does
+    // carry is taken and said out loud, and only a file with none of them is refused - naming
+    // every candidate costs a reader one line instead of a four-rank window that dies before its
+    // first bind.
+    const END_OF_SEQUENCE_CANDIDATES: &[&str] = &[
+        "<|endoftext|>",
+        "</s>",
+        "<|end_of_text|>",
+        "<|eot_id|>",
+        "<|im_end|>",
+        "<|end|>",
+    ];
+    let end_of_sequence = match id(END_OF_SEQUENCE) {
+        Some(id) => id,
+        None => {
+            let chosen = END_OF_SEQUENCE_CANDIDATES.iter().find_map(|name| {
+                tokenizer
+                    .tokenizer()
+                    .token_to_id(name)
+                    .map(|id| (*name, id))
+            });
+            match chosen {
+                Some((name, id)) => {
+                    println!(
+                        "sparkflash serve: this tokenizer has no {END_OF_SEQUENCE}; it stops on {name} (id {id})"
+                    );
+                    id
+                }
+                None => {
+                    return Err(format!(
+                        "--tokenizer {}: no stop token: it has none of {END_OF_SEQUENCE} or {}",
+                        tokenizer_path.display(),
+                        END_OF_SEQUENCE_CANDIDATES.join(", ")
+                    ));
+                }
+            }
+        }
+    };
     println!(
         "sparkflash serve: TP=4 device rank 0/{}: waiting for the workers on control {control}",
         tp4.world_size
@@ -1453,36 +1685,53 @@ fn start_leader(
     cluster.transport.fabric_mode = DEVICE_FABRIC.to_owned();
     let driver = DeviceDriver {
         jobs,
-        max_tokens: options.max_tokens,
+        max_tokens: options
+            .max_tokens
+            .unwrap_or(sparkflash_api::engine::MODEL_MAX_OUTPUT_TOKENS),
         max_model_len: device.max_model_len,
-        vocab_size: ModelConfig::v41_flash_cached().vocab_size,
-        think_start,
+        // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
+        vocab_size: architecture.vocab_size,
+        codec: Arc::clone(&codec.0),
         end_of_sequence,
+        stop_ids: architecture.tokens.turn_ends(end_of_sequence),
         cluster,
         metrics: Arc::clone(&metrics),
         seeds: RandomState::new(),
         draws: AtomicU64::new(0),
-        vision: crate::device_link::vision_enabled(&device.cubins),
+        // The plan is not installed here (the epoch installs it): the checkpoint's own values.
+        vision: crate::device_link::vision_enabled(
+            &device.cubins,
+            &super::checkpoint_values(checkpoint, tp4.world_size)?,
+        ),
         health,
     };
-    let state = AppState::new(Arc::new(driver))
-        .with_metrics(metrics)
-        .with_max_logprobs(options.max_logprobs)
-        .with_tokenizer(seam)
-        .with_api_key(options.api_key.clone())
-        .with_cors(options.cors.clone())
-        .with_model_aliases(crate::serve::model_aliases())
-        // This is the path a `--tp4-device` launch takes, so it is the one the model card is
-        // actually served from: without these two the card reports the released id for a served
-        // finetune and no build identifier (DECISIONS.md D38, D61).
-        .with_served_checkpoint(
-            options
-                .checkpoint
-                .as_ref()
-                .map(|path| path.display().to_string()),
-        )
-        .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
-        .with_numerics(numerics);
+    let state = AppState::new(crate::serve::dynamic::respond_device(
+        codec.1,
+        Arc::new(driver),
+    ))
+    .with_metrics(metrics)
+    // The card's id is the served weights', not the released default. Without this the device
+    // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
+    // coverage sweep refuses to record a dump whose model disagrees with the card — which is
+    // what three windows measured before this line existed.
+    .with_model_descriptor(descriptor)
+    .with_max_logprobs(options.max_logprobs)
+    // The checkpoint's own codec: its template, its vision front end and its tokenizer.
+    .with_tokenizer(codec.0)
+    .with_api_key(options.api_key.clone())
+    .with_cors(options.cors.clone())
+    .with_model_aliases(crate::serve::model_aliases())
+    // This is the path a `--tp4-device` launch takes, so it is the one the model card is
+    // actually served from: without these two the card reports the released id for a served
+    // finetune and no build identifier (DECISIONS.md D38, D61).
+    .with_served_checkpoint(
+        options
+            .checkpoint
+            .as_ref()
+            .map(|path| path.display().to_string()),
+    )
+    .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
+    .with_numerics(numerics);
     let bind = options.bind;
     let boot = Instant::now();
     std::thread::Builder::new()
@@ -1614,6 +1863,9 @@ mod tests {
             stop_ids: vec![1],
             images: Vec::new(),
             constraint: None,
+            // Every rank feeds the forced ids and joins the scored row's gather, so both travel.
+            forced_tokens: vec![11, 12],
+            scored: true,
         };
         let frame = Tp4ControlFrame::DeviceTick {
             admit: vec![admit_frame(9, &job)],
@@ -1636,18 +1888,21 @@ mod tests {
         assert_eq!(admitted_job(admit, &mut pixels), Ok((9, job)));
     }
 
-    /// A 42 x 84 canvas: one token row of two tokens, a span of 1 + 3 + 1 positions.
+    /// The released tower's placeholder id (V4.1's `image_token_id`).
+    const PLACEHOLDER: u32 = 129_264;
+
+    /// A 42 x 84 canvas of the released tower: one token row of two tokens with its newline, so
+    /// the span is 1 + (2 + 1) + 1 positions and every one of them holds the placeholder.
     fn image(start: usize) -> VisionImage {
-        let made = Geometry::V41.grid(42, 84);
         VisionImage {
             span: ImageSpan {
                 start,
                 grid: Grid {
-                    n_llm_h: made.n_llm_h,
-                    n_llm_w: made.n_llm_w,
-                    best_height: made.best_height,
-                    best_width: made.best_width,
-                    line_stride: made.n_llm_w + 1,
+                    n_llm_h: 1,
+                    n_llm_w: 2,
+                    best_height: 42,
+                    best_width: 84,
+                    line_stride: 3,
                 },
                 key: [0xa5; 32],
             },
@@ -1655,10 +1910,30 @@ mod tests {
         }
     }
 
+    /// The same canvas in a packed layout (GLM's): no newline position, so four positions, and
+    /// the two delimiters hold the model's own ids rather than the placeholder.
+    fn packed_image(start: usize, placeholder: u32) -> (VisionImage, [u32; 4]) {
+        let image = VisionImage {
+            span: ImageSpan {
+                start,
+                grid: Grid {
+                    n_llm_h: 1,
+                    n_llm_w: 2,
+                    best_height: 42,
+                    best_width: 84,
+                    line_stride: 2,
+                },
+                key: [0xa5; 32],
+            },
+            pixels: vec![7u8; 42 * 84 * 3].into(),
+        };
+        (image, [400_001, placeholder, placeholder, 400_002])
+    }
+
     #[test]
     fn an_image_admission_round_trips_its_spans_and_takes_its_canvas() {
         let mut prompt = vec![0, 5];
-        prompt.extend([IMAGE_TOKEN_ID; 5]);
+        prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
         let job = DeviceJob {
             prompt,
@@ -1670,8 +1945,10 @@ mod tests {
             stop_ids: vec![1],
             images: vec![image(2)],
             constraint: None,
+            forced_tokens: Vec::new(),
+            scored: false,
         };
-        assert_eq!(bad_spans(&job.prompt, &job.images), None);
+        assert_eq!(bad_spans(&job.prompt, &job.images, Some(PLACEHOLDER)), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
         let admit: Tp4DeviceAdmit = serde_json::from_slice(&wire).unwrap();
         // The tower rank: its canvas came ahead of the admission.
@@ -1691,20 +1968,89 @@ mod tests {
     #[test]
     fn spans_that_are_not_the_routers_are_refused() {
         let mut prompt = vec![0, 5];
-        prompt.extend([IMAGE_TOKEN_ID; 5]);
+        prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
-        assert!(bad_spans(&prompt, &[image(4)]).is_some(), "past the prompt");
-        assert!(bad_spans(&prompt, &[image(1)]).is_some(), "a text position");
-        assert!(bad_spans(&prompt, &[]).is_some(), "a stray placeholder");
+        assert!(
+            bad_spans(&prompt, &[image(4)], Some(PLACEHOLDER)).is_some(),
+            "past the prompt"
+        );
+        assert!(
+            bad_spans(&prompt, &[image(1)], Some(PLACEHOLDER)).is_some(),
+            "a text position"
+        );
+        assert!(
+            bad_spans(&prompt, &[], Some(PLACEHOLDER)).is_some(),
+            "a stray placeholder"
+        );
         let mut short = image(2);
         short.pixels = vec![0u8; 3].into();
-        assert!(bad_spans(&prompt, &[short]).is_some(), "the canvas size");
-        let mut two = prompt.clone();
-        two.extend([IMAGE_TOKEN_ID; 5]);
-        assert_eq!(bad_spans(&two, &[image(2), image(8)]), None);
         assert!(
-            bad_spans(&two, &[image(8), image(2)]).is_some(),
+            bad_spans(&prompt, &[short], Some(PLACEHOLDER)).is_some(),
+            "the canvas size"
+        );
+        // A grid whose span length is not the grid's own is refused before any position is read.
+        let mut straggle = image(2);
+        straggle.span.grid.n_llm_h = 2;
+        assert!(
+            bad_spans(&prompt, &[straggle], Some(PLACEHOLDER)).is_some(),
+            "a span that is not its grid's length"
+        );
+        let mut two = prompt.clone();
+        two.extend([PLACEHOLDER; 5]);
+        assert_eq!(
+            bad_spans(&two, &[image(2), image(8)], Some(PLACEHOLDER)),
+            None
+        );
+        assert!(
+            bad_spans(&two, &[image(8), image(2)], Some(PLACEHOLDER)).is_some(),
             "out of order"
+        );
+    }
+
+    /// A stack whose description names no placeholder takes every id, 0 included, in a prompt
+    /// (the base once read the missing id as 0 and refused a generated 0 fed back), and refuses
+    /// an image span by name.
+    #[test]
+    fn a_stack_with_no_placeholder_takes_every_id() {
+        assert_eq!(bad_spans(&[0, 5, 0, 129_264], &[], None), None);
+        let mut prompt = vec![0, 5];
+        prompt.extend([PLACEHOLDER; 5]);
+        assert!(bad_spans(&prompt, &[image(2)], None).is_some());
+    }
+
+    /// A packed span is admitted with its delimiters in place, and only its interior is read as
+    /// the placeholder: that is GLM's layout, and reading it as the released tower's would refuse
+    /// every image the model serves.
+    #[test]
+    fn a_packed_span_keeps_its_delimiters() {
+        const GLM_PLACEHOLDER: u32 = 154_854;
+        let (packed, span) = packed_image(2, GLM_PLACEHOLDER);
+        let mut prompt = vec![0, 5];
+        prompt.extend(span);
+        prompt.push(9);
+        assert_eq!(
+            bad_spans(
+                &prompt,
+                std::slice::from_ref(&packed),
+                Some(GLM_PLACEHOLDER)
+            ),
+            None
+        );
+        let mut interior = prompt.clone();
+        interior[3] = 7;
+        assert!(
+            bad_spans(
+                &interior,
+                std::slice::from_ref(&packed),
+                Some(GLM_PLACEHOLDER)
+            )
+            .is_some(),
+            "an interior position that is not the placeholder"
+        );
+        // The released layout is not this span, and this one is not the released tower's.
+        assert!(
+            bad_spans(&prompt, &[image(2)], Some(GLM_PLACEHOLDER)).is_some(),
+            "a packed span is not the released tower's"
         );
     }
     /// The reference tokenizer the device path uses in production.
@@ -1725,9 +2071,12 @@ mod tests {
             stop_ids: vec![1],
             images: Vec::new(),
             constraint: None,
+            forced_tokens: Vec::new(),
+            scored: false,
         };
         let pending = Pending {
             job,
+            logprobs: sparkflash_api::LogprobsRequest::default(),
             reasoning: true,
             skip_special_tokens: true,
             stop: Vec::new(),
@@ -1854,6 +2203,37 @@ mod tests {
     }
 
     #[test]
+    fn the_boot_gate_reads_the_cubin_directory_the_device_flag_names() {
+        // A direct `--tp4-device DIR` launch (the world-1 command) need not also export
+        // SPARKFLASH_CUBINS. The gate must take the directory from the flag, or the DeepSeek
+        // run-time image is judged unloadable and the run refuses before it opens a cubin.
+        // SAFETY: this test is the only reader of the variable in this process.
+        unsafe { std::env::remove_var(sparkflash_ops::parts::CUBIN_DIR_ENV) };
+        let dir = tempfile::tempdir().expect("a temporary checkpoint");
+        std::fs::write(
+            dir.path().join(crate::serve::CHECKPOINT_CONFIG_NAME),
+            include_str!(
+                "../../../sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+            ),
+        )
+        .expect("the second-shape configuration");
+        let device = DeviceServeOptions {
+            cubins: PathBuf::from("/nonexistent/cubins-w1"),
+            max_model_len: DEFAULT_MAX_MODEL_LEN,
+            evidence_dir: dir.path().join("evidence"),
+        };
+        assert!(
+            device
+                .availability()
+                .loadable(sparkflash_kernels::images::Image::Deepseek),
+            "the flag's directory makes the DeepSeek image loadable without the environment"
+        );
+        device.boot_check(Some(dir.path()), 1).expect(
+            "the second shape's TP1 plan resolves against the cubins the device flag names",
+        );
+    }
+
+    #[test]
     fn two_delimiters_side_by_side_keep_the_first_as_reasoning() {
         let tokenizer = tokenizer();
         let think_end = tokenizer
@@ -1880,4 +2260,172 @@ mod tests {
         assert_eq!(reasoning, "Tail </think>");
         assert_eq!(content, "Body");
     }
+}
+
+/// The DeepSeek base's generated conformance checks: one device epoch at world 1, its walk
+/// server driven through [`sparkflash_deepseek_forward::base_walk::BaseWalk`].
+#[cfg(all(test, feature = "cuda"))]
+mod base_conformance {
+    use super::{DeviceServeOptions, Tp4ServeOptions, chain_args, epoch_env};
+    use sparkflash_deepseek_forward::base_walk::{BaseWalk, CODE, layout};
+    use sparkflash_deepseek_forward::device_link::{WalkRequest, install_walk, take_walk};
+    use sparkflash_deepseek_forward::tp4_forward::{VERIFY_ROWS, prefill_chunk, step_wall};
+    use sparkflash_model::TpPlan;
+    use sparkflash_model::backend::BackendError;
+    use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};
+    use sparkflash_runtime::testing::ArmProfile;
+    use sparkflash_runtime::{ArmFixture, DraftBudget, Fixture, FormatRule, Limits};
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    use std::sync::mpsc::Sender;
+
+    /// The context the fixture's epoch opens: room for the checks' longest prompt and tokens.
+    const CONTEXT: usize = 4_096;
+
+    fn fixture_error(error: impl std::fmt::Display) -> BackendError {
+        BackendError::new("fixture", error.to_string())
+    }
+
+    /// The directory `name` names; unset is a fixture error naming what writes it.
+    fn named(name: &str) -> Result<PathBuf, BackendError> {
+        match std::env::var_os(name) {
+            Some(path) if !path.is_empty() => Ok(PathBuf::from(path)),
+            _ => Err(fixture_error(format!(
+                "{name} is unset: the DeepSeek base fixture is a synthetic checkpoint and its \
+                 staged cubins, which `scripts/second-shape.py run --device` writes \
+                 (SPARKFLASH_CONFORMANCE_CHECKPOINT, SPARKFLASH_CONFORMANCE_CUBINS, and \
+                 optionally SPARKFLASH_CONFORMANCE_TOKENIZER)"
+            ))),
+        }
+    }
+
+    /// The walk server of the one epoch a process opens: the chain's plan, profile and link are
+    /// the process's, so every fixture is a fresh handle on the same epoch.
+    fn epoch() -> Result<Sender<WalkRequest>, BackendError> {
+        static EPOCH: OnceLock<Result<Sender<WalkRequest>, String>> = OnceLock::new();
+        EPOCH
+            .get_or_init(|| open_epoch().map_err(|error| error.message().to_owned()))
+            .clone()
+            .map_err(fixture_error)
+    }
+
+    fn open_epoch() -> Result<Sender<WalkRequest>, BackendError> {
+        let checkpoint = named("SPARKFLASH_CONFORMANCE_CHECKPOINT")?;
+        let cubins = named("SPARKFLASH_CONFORMANCE_CUBINS")?;
+        let tokenizer = std::env::var_os("SPARKFLASH_CONFORMANCE_TOKENIZER").map(PathBuf::from);
+        let evidence = std::env::temp_dir().join(format!("sf-base-conf-{}", std::process::id()));
+        std::fs::create_dir_all(&evidence).map_err(fixture_error)?;
+        let device = DeviceServeOptions {
+            cubins: cubins.clone(),
+            max_model_len: CONTEXT,
+            evidence_dir: evidence,
+        };
+        let tp4 = Tp4ServeOptions {
+            rank: 0,
+            world_size: 1,
+            peers: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            base_port: 29_651,
+            control_port: 29_751,
+            device: None,
+        };
+        device
+            .boot_check(Some(&checkpoint), 1)
+            .map_err(fixture_error)?;
+        let args = chain_args(&checkpoint, tokenizer, &tp4, &device).map_err(fixture_error)?;
+        let cubins = cubins.display().to_string();
+        // SAFETY: the checks run one at a time (`--test-threads=1`) and the epoch's thread has
+        // not started; a variable the caller set is left as it is.
+        unsafe {
+            epoch_env(&device);
+            for (name, value) in [
+                ("SPARKFLASH_HEAD_SCREEN", "0"),
+                ("SPARKFLASH_UNPINNED_SECOND_SHAPE", "1"),
+                ("SPARKFLASH_LEAN_HEAD", "1"),
+                ("SPARK_COMM_REDUCE", "nccl"),
+                ("SPARK_COMM_PEERS", "127.0.0.1"),
+                ("SPARKFLASH_CUBINS", cubins.as_str()),
+            ] {
+                if std::env::var_os(name).is_none() {
+                    std::env::set_var(name, value);
+                }
+            }
+        }
+        let sender = install_walk();
+        std::thread::Builder::new()
+            .name("deepseek-base-epoch".to_owned())
+            .spawn(move || {
+                let code = crate::device_chain::run(args.into_iter());
+                eprintln!("deepseek base conformance: the epoch ended ({code:?})");
+                // Commands still queued fail rather than wait on a server that never starts.
+                drop(take_walk());
+            })
+            .map_err(fixture_error)?;
+        Ok(sender)
+    }
+
+    /// The DeepSeek base at world 1 on the checkpoint SPARKFLASH_CONFORMANCE_CHECKPOINT names.
+    pub struct DeepSeekBase;
+
+    impl ArmFixture for DeepSeekBase {
+        type Walk = BaseWalk;
+
+        fn fixture(world: usize) -> Result<Fixture<BaseWalk>, BackendError> {
+            if world > 1 {
+                return Err(BackendError::new(
+                    "group",
+                    "the base opens one device epoch a process; its worlds 2 and 4 are \
+                     `scripts/second-shape.py run --device --world 2,4`",
+                ));
+            }
+            let walk = BaseWalk::new(epoch()?)?;
+            let checkpoint = named("SPARKFLASH_CONFORMANCE_CHECKPOINT")?;
+            let architecture = sparkflash_model::Architecture::from_checkpoint_dir(&checkpoint)
+                .map_err(fixture_error)?;
+            let moe = architecture
+                .first_moe()
+                .ok_or_else(|| fixture_error("the checkpoint has no routed-expert layer"))?;
+            let tp = TpPlan::new(1, 0).map_err(|error| fixture_error(error.detail))?;
+            let tensors =
+                ArchitectureTensorPlan::served_and_mtp(&architecture, tp).map_err(fixture_error)?;
+            let (bytes, floor) = sparkflash_runtime::token_bytes(
+                tensors.rank_bytes(),
+                tensors.role_bytes(Role::Experts),
+                moe.routed_experts,
+                moe.active_experts,
+            );
+            let bulk_rows = walk.description().bulk_rows;
+            let fixture = Fixture::new(
+                walk,
+                format!("the DeepSeek checkpoint at {}", checkpoint.display()),
+                bytes,
+                floor,
+                FormatRule::classes(&architecture.quantization),
+                None,
+            );
+            // Past twice the bulk path's fewest rows, so a split prompt's halves both take it.
+            Ok(match bulk_rows {
+                0 => fixture,
+                rows => fixture.with_long_prompt(2 * rows + 64),
+            })
+        }
+
+        fn tick_engine() -> bool {
+            true
+        }
+    }
+
+    /// What the base states: its widest prompt pass, the serving lanes' 32 members, the
+    /// released plan's DSpark block of 5 drafts (`plan::draft_depth`) in one verify rows step
+    /// at the profile's band model, and the chunks a 5,000-row prompt runs in. The profile's
+    /// checks read the layout's kind, so its bytes a row are a placeholder for the epoch's.
+    fn stated() -> ArmProfile {
+        let limits = Limits::new(prefill_chunk(), 1_048_576).with_members(32);
+        ArmProfile::new("DeepSeek", layout(1, 0), limits)
+            .with_code(CODE)
+            .drafting(5, DraftBudget::OnePass(VERIFY_ROWS))
+            .with_wall(step_wall())
+            .prompt(limits, 5_000, &[4_096, 904])
+    }
+
+    sparkflash_runtime::conformance!(DeepSeekBase, profile: stated(), rounds);
 }

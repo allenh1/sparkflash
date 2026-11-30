@@ -14,477 +14,237 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Adding a model arm
+# Adding a model
 
-A model arm is configuration, a layer plan and typed op calls. It owns no CUDA and depends on no
-other model crate. This guide is the bring-up path the parity harness assumes.
+You don't write a crate to add a model. You point SparkFlash at a checkpoint, and it tells you
+what it needs. Usually that is a layout file and a few kernel shapes. Sometimes it is one new
+shared part. It is never a serving path, a converter, or a branch on the model's name.
 
-## 0. The config is the model
+This page describes the process at the end of [plan 05](engine/05-runtime-models.md). Some of
+it isn't built yet; [the last section](#what-works-today) says what is. The step-by-step
+procedure, with every gate and a checklist, is the skill at
+[`.agents/skills/adding-a-model/SKILL.md`](../.agents/skills/adding-a-model/SKILL.md). Read
+this page to understand the work, and follow the skill to do it.
 
-The released Hugging Face `config.json` is the description of the model, not a hint for a Rust
-module. `sparkflash_model::Architecture` (`architecture.rs`) reads it - flat or nested under
-`text_config` - and turns its string fields into typed pieces:
+## The short version
 
-- `layer_types` selects the attention of each layer (`linear_attention`,
-  `deepseek_sparse_attention`, `full_attention`, ...);
-- `mlp_layer_types` and `first_k_dense_replace` select a dense MLP or MoE;
-- `indexer_types` says whether a sparse layer runs its own indexer or reuses one;
-- `hidden_act`, `scoring_func` and `output_gate_type` select activations;
-- `compress_ratios`, `kv_source_layer_ids`, `index_source_layer_ids` and
-  `candidate_source_layer_id` say where CSA2 compression and the HSI pool live;
-- `hc_mult`, `hc_count`, `hc_lowrank` and `mhc` select the residual mixer;
-- `engram_layer_ids` and `ple_layer_ids` place the side lookups.
+1. Write down what you're adding: the Hub revision, the license, and the producer's modelling
+   code.
+2. Scan the checkpoint. Read every row.
+3. If the scan doesn't know the wiring, write a layout file.
+4. If a kernel isn't built at your shape, add it to the build list.
+5. If the model has an operation nobody has had, add one shared part.
+6. Prove the wiring on a tiny random checkpoint at one, two and four ranks.
+7. Check your reading against the producer's own code.
+8. Convert, serve, register the numerics, measure.
 
-The result is an [`sparkflash_model::Architecture`] whose `parts()` is the set of named
-`Part`s the run needs. `Part` is the shared vocabulary (`mla_attention`, `csa2_compression`,
-`sparse_indexer`, `moe`, `gdn_scan`, `kda_scan`, `hyper_connection`, ...). A part is
-implemented once per `Target` (`sm100`, `sm120`, `sm121`); every model that names it uses
-the same plan and the same kernel, so the second model on an existing part is configuration only.
+Most models stop needing new work at step 4.
 
-`Architecture::missing_on(Target)` is the model-side bring-up list. The per-kernel truth is
-`sparkflash_ops::parts` ([catalogue](parts-catalogue.md)): `CATALOGUE` names the target, image
-and symbols behind every part, `carried(target)` says what this tree has, and
-`missing(&Architecture, target)` is the direct answer for a checkpoint. A checkpoint whose list
-is empty has a serving path without new Rust.
+## Three things to hold onto
 
-`sparkflash serve --checkpoint DIR` uses this document when `--model` is absent: it reads the
-checkpoint's `config.json`, matches the family, checks the catalogue for the parts the target
-needs, and hands the run to that pack's arm. A missing part is a refusal that names every missing
-part, not a silent fallback.
+**Serve the model its producer built.** Compute what the producer computes, in the types it
+computes in. If the producer runs in BF16 and casts to f32 inside its norms, so do we: BF16
+outside, f32 inside, nothing wider "to be safe" and nothing narrower. Don't give a model a part
+it wasn't trained with because the base happens to have one. CSA2 belongs to DeepSeek V4.1 and
+no one else. When the base's body computes a slightly different function, the model gets its
+own instance or its own part. The model's facts never bend to fit a body.
 
-**DeepSeek is canonical.** Where more than one arm implements a part, the DeepSeek implementation
-is the preferred one: it is the most exercised in this tree. A GLM or Qwen kernel may be listed
-beside it, and may be the only implementation of a part DeepSeek does not have, but it does not
-replace the DeepSeek implementation for a model that can use it. `sparkflash_ops::parts` records
-this with exactly one `canonical` entry per `(part, target)`, and the walk never chooses a kernel
-by model name.
+**Keep the model's facts out of the code.** A width, an epsilon, a router rule, a split: each
+lives in the checkpoint or in the layout file. If you're typing a model's name or one of its
+numbers into Rust or CUDA, stop. It wants to be a layout fact or a template argument.
 
-## 1. The one stack
+**Leave DeepSeek alone.** It is the base everything runs on. If you touch a shared body, prove
+the released model's bits, traces and speed didn't move
+(`scripts/open-manifest-ab.py ab`). If it got slower, revert and say so.
 
-Kernel sources live in `kernels/` and are built by `sparkflash-kernels/build.rs`. Every cubin is
-exposed through `sparkflash_kernels::images`:
+## 1. Scan
 
-| image | accessor |
-| :-- | :-- |
-| Qwen token/norm/dense/hyper, and the shared tiled decode GEMV body | `qwen4_exp_cubin()` |
-| Qwen attention/sparse indexer/KV cache | `qwen4_attn_cubin()` |
-| Qwen decode/token routed expert (MoE) | `qwen4_moe_cubin()` |
-| Qwen tensor-core bulk prefill | `qwen4_prefill_cubin()` |
-| Qwen Gated DeltaNet / KDA scan | `qwen4_scan_cubin()` |
-| DFlash 2 block drafter | `dflash2_cubin()` |
-| GLM block-scaled bulk prefill | `glm_prefill_cubin()` |
-| GLM bulk routed expert (MoE) | `glm_moe_cubin()` |
-| GLM decode/token (mHC, router, indexer, absorbed MLA, tiled GEMV wrappers) | `glm_decode_cubin()` |
-| GLM sparse MLA attention | `glm_attention_cubin()` |
-| Dory nGPT tensor-core projections, attention and cache kernels | `dory_cubin()` |
-
-A model crate may not contain a `.cu` or `.cuh` file and may not carry a build script that
-compiles one. The workspace test `sparkflash-ops/tests/one_stack.rs` enforces both, together with
-the rule that no model crate depends on another model crate.
-
-## 1a. The DeepSeek forward
-
-DeepSeek's device forward is model code and lives in crates/sparkflash-deepseek-forward, not in
-sparkflash-cli. The move kept the module names and crate:: paths, so it is numerically inert; the
-CLI is a dispatcher over the forward crate and is under the 34k-line gate. The forward crate
-depends on the V4.1 model pack and the shared kernel stack, never on the CLI.
-
-## 2. Typed ops
-
-`sparkflash-ops` is the model-facing surface. Every op is a plan built once at load:
-
-- `gemm` — dense, tile-batched, split-K, grouped MoE, routing and combine.
-- `attention` — MLA, grouped GQA, sparse/CSA and split-KV decode.
-- `scan` — Gated DeltaNet and KDA.
-- `epilogue` — norms, RoPE, activations, quantization, embeddings and Engram gathers.
-- `collective` — one-shot, two-shot, reduce-scatter, all-gather and overlapped halves.
-
-A plan fixes shapes, precision, layout and stream. It names the kernel it runs and returns a
-`Launch`; it owns no buffers, allocates nothing at launch and never synchronizes the host. The
-same plan therefore serves every session that reads the same weights.
-
-```rust
-use sparkflash_ops::gemm::DenseGemmPlan;
-use sparkflash_ops::plan::{Layout, Matrix, OpPlan, Precision, StreamId};
-
-let plan = DenseGemmPlan::new(
-    Matrix::new(rows, columns),
-    k,
-    Precision::MxFp8,
-    Layout::BlockScaled { block: 32 },
-    StreamId(session_stream),
-    1,
-)?;
-plan.validate()?;
-let launch = plan.launch();
+```sh
+sparkflash onboard ORG/REPO
 ```
 
-The shared launch helpers live beside the plans: `gemv` (tiled decode GEMV and its split rules),
-`gdn` (scan geometry), `tp` (two-shot all-reduce) and `dflash` (the block drafter and its
-loader). An arm implements `GemvDevice` for its stream and scratch; the drafter's
-`DraftDevice` adds the profiling mark and the TP reduce.
+The web console prints the same report when you paste the Hub id. It reads the config, the
+tokenizer files and the safetensors headers. No weights are downloaded.
 
-### The execution plan
+Each row is a part of the model with one status. The status tells you what to do:
 
-`sparkflash_ops::EnginePlan` is the object an arm opens from. It reads the released
-`Architecture`, validates the `TpPlan`, and emits one `PartRequirement` per part instance with
-the rank-local `PartGeometry` and `Precision`. `KernelResolver` maps each requirement to a
-loadable `PartKernel` by target, shape and availability. A backend implements `EngineBuilder`;
-it does not parse the configuration again.
+| Status | What it means | What you do |
+| --- | --- | --- |
+| `resolved` | a kernel is chosen for prompts and for tokens | nothing |
+| `unknown layout` | the config doesn't say how the blocks are wired | write the layout (step 2) |
+| `unknown key` | a config key nothing read | read it or ignore it, in the layout |
+| `unclaimed tensor` | a tensor no part took | add the stack or tensor to the layout |
+| `not built` | the kernel exists, not at this shape or format | add a build line (step 3) |
+| `no kernel on this target` | this GPU has no body for the part | port it |
+| `no part kind` | an operation the library doesn't have | add a part (step 4) |
 
-The boot sequence is:
+Turn the rows into a work list in the model's page under `docs/models/`. Then do one check
+the scan can't do for you: for each `resolved` part, open the producer's code and confirm it
+is the same function. Same norm, same activation, same router rule. A part that resolves to a
+near neighbour is a missing layout fact, and it will serve wrong answers that look fine.
 
-```rust
-let plan = EnginePlan::from_json(&text, Target::Sm121, world, rank)?;
-let resolver = KernelResolver::new(Target::Sm121, Availability::Runtime);
-if !resolver.failures(&plan).is_empty() {
-    // refuse by part name before opening a weight
-}
-let backend = MyArm::open(&plan, &weights)?;
+## 2. Write the layout
+
+A config gives sizes and switches. It doesn't say whether a block norms before or after its
+branch, where a cast to f32 sits, or how the head folds its streams. That lives in the
+producer's Python, and the layout is where you write it down as data. The format is in
+[models/layouts/README.md](../models/layouts/README.md), and the shipped files beside it are
+worked examples.
+
+First check whether a shipped layout already matches. Most new releases reuse one.
+
+If not, read the producer's modelling file from top to bottom before you write anything. Note
+the order of operations in a block, every epsilon and clamp, every `.float()` and
+`.to(dtype)`, and keep the line number for each. Then write the file:
+
+* **`[match]`**: the producer's class and `model_type`. This is the one place in the tree
+  that compares a family name.
+* **`[[keys]]`**: every config key, either read into a fact or ignored with a reason. "Not
+  needed" is not a reason. "Training only: dropout is off at inference" is.
+* **`[stacks.*]`**: the language stack, and the draft head and vision or audio towers if the
+  checkpoint has them. A tower is a stack of ordinary parts, not one opaque box.
+* **Part facts**: the function (which attention form, which pool rule, which fold) and the
+  types (each f32 cast is its own fact). State how each recurrent block splits across ranks.
+* **`[[tensor]]`**: a name template, dtype, shape and split for every tensor. Shapes are
+  expressions over facts, never a repeated number.
+
+Put a comment on every fact saying where it came from: a producer line, a config path, or the
+tensor that proves it. If you can't source a fact, leave it out and let the scan keep saying
+`unknown layout`. A guess here is the most expensive kind of bug.
+
+You're done when the scan has no `unknown layout`, `unknown key` or `unclaimed tensor` rows,
+and the layout's tensor plan matches the checkpoint's index at one, two and four ranks
+(`crates/sparkflash-ops/tests/layout_equality.rs`).
+
+A layout you're still working on can live in `~/.cache/sparkflash/layouts/`. A finished one
+ships in `models/layouts/`.
+
+## 3. Build the missing shapes
+
+Kernels are templates, and a shape is a template argument. The shapes that get built are
+listed in one file, `kernels/instances.toml`, and the catalogue is generated from it, so
+nothing can claim a shape that wasn't compiled.
+
+For each `not built` row, add an `[instance]` with the shapes one rank sees, then:
+
+```sh
+scripts/instances.py --check
+scripts/build-cubins.sh
 ```
 
-See [engine/02-execution-plan.md](engine/02-execution-plan.md). The released-config test in
-`crates/sparkflash-ops/tests/engine_plan.rs` is the executable contract: all three configs must
-plan and resolve at TP=1 and TP=4.
+Scan again. When an operation has more than one body (a row body and a tensor-core body, say),
+measure your new instance at the row counts the model serves, so the resolver's speed table
+has a real number to choose by.
 
-### The one documented direct-launch arm
+## 4. Add a part (rarely)
 
-Dory's nGPT kernels are fused bodies the shared plans do not describe: the looped normalized
-residual, the per-head norm folded into the rope-and-cache launch, and the draft exit that runs
-the output suffix on an earlier loop's latent. Its device arm therefore launches `dory_*` by
-name from load-time geometry rather than composing a `LayerPlan`, and its boot gate is the
-catalogue (`sparkflash_ops::parts`) rather than the plan resolver. This is a deliberate,
-single-arm exception, not the bring-up path: the arm still fixes its shapes, precision, layout
-and stream at load, allocates no device buffers at launch (the serving loop does build small
-per-frame and per-batch worklists), and refuses a checkpoint whose shapes the wide tile cannot
-run. A new arm composes the typed plans and implements `GemvDevice` as this guide
-describes.
+First make sure it's really new. Read the producer's code next to the nearest part we have:
 
-## 2b. The contract: a schedule plus its unique kernels
+* Same function, different sizes: that's an instance. Go back to step 3.
+* Same function with a variant (a bias, a different epsilon, a gate): add an argument to the
+  existing body.
+* A different function: a new part.
 
-An arm does not write a serving loop. It supplies a schedule (how its walk steps rows) and the
-kernels only it has; everything else is shared and named here.
+For a new part:
 
-**The schedule** is `sparkflash_runtime::FusedArm` ([engine/03-runtime.md](engine/03-runtime.md)):
-open a slot, step a set of slots one row each, run a prompt (`begin_prompt`, `next_part` for a
-prompt split into chunks), hand back a multi-token run (`ready`, `give_back`), and say what a slot
-holds for prefix reuse (`history`). A drafting arm adds `RoundArm` (draft every chain, one verify
-walk, accept per sequence) and the runtime decides the rows each round gets (`share_rows`). A
-tensor-parallel group adds only its wire (`GroupWire`: admission, sampler and image frames);
-`GroupLanes` runs rank 0's decisions on every rank. The engine (`FusedEngine`) owns slots, the
-engine thread, admission, the prompt scheduler and reclaim.
+1. Name it for what it does (`kda_scan`, not the model).
+2. Write the host body first, in `sparkflash-weights`, following the producer line by line
+   in the producer's types. Everything else is checked against it.
+3. Write the device body as a `PartExec`: the lane state it keeps, how it splits across
+   ranks, a prompt body and a token body. It sees normed rows in and leaves its branch's rows
+   out. It knows nothing about the engine.
+4. Put the kernel under `kernels/`, named by operation, with every size a template argument.
+5. Refuse by name whatever it can't handle: a rank count that doesn't divide its heads, a
+   format it doesn't decode.
+6. Test the device body against the host body, alone, at one, two and four ranks.
 
-**What a new arm inherits.** Each strategy below is built once; the arm supplies the hook in the
-middle column and gets the rest. The default is what an arm that writes nothing gets, and the
-gate is the served check (`scripts/served-gate.py`, any model by port) that proves it on the arm.
+If your part overlaps one that exists, measure both. The faster one becomes the shared body
+and the other is deleted.
 
-| strategy | the arm supplies | default without it | served gate |
-| --- | --- | --- | --- |
-| fused lanes | `step` over several slots, each row computed as alone | (required) | `lanes`, `lanes --sampled` |
-| prompt parts | `begin_prompt` / `next_part` over the chunks its prefill already runs | whole prompts | `interleave` |
-| drafting, joint rounds | `RoundArm` (open, verify) and a `StepWall` | no drafts | `lanes` |
-| multi-token runs | `ready`, `give_back` | one step a reply | `lanes` |
-| prefix reuse | `history` and `cached_tokens`, and a prefill that forwards only past the history; an arm that commits a verify at once keeps no row past the end of turn (`sparkflash_model::kept_to_end`), or its sequence runs past the reply | renewed every request | `turns` |
-| a thinking-off turn that the next turn continues | `PromptCodec::close_thinking`, only when the template writes an empty reasoning block other than DeepSeek's `</think>` (GLM appends `</think>` to the open `<think>`) | the trailing `<think>` becomes `</think>` | `turns` (plain) |
-| a reply whose text re-encodes to its ids | nothing: the host's decode holds a character a token left unfinished until the next completes it, and releases it at the end | | `turns` |
-| renewal for a prompt that does not continue | nothing: `continues` defaults to "the prompt extends the history" | | `turns` (the cold rerun is cached 0) |
-| rewind to the last prompt | `rewind_prefix` over a `sparkflash_kernels::checkpoint::Checkpoint` of the regions its caches do not hold (recurrent memory, convolution histories, a drafter's last rows, a block drafter's context rings whole, since a reply longer than a block overwrites the window before the point), saved at each prompt's end and restored when `sparkflash_runtime::resume` says `Rewind`; `continues` and the host's claim take the point by default, even while `history` names none, and the host respells a next turn that merges the point's last id (`<think>\n\n` after a held `<think>`, `\n`); `SPARKFLASH_REWIND=off` keeps none | a re-rendered reply starts cold | `turns` (think-dropped; a cut first turn) |
-| a run its caller ended early, on an arm that commits a verify at once | `give_back` that cuts the history and names none while the state is ahead: the rewind point serves the next prompt | the slot is renewed | `turns` (a cut first turn: REWOUND) |
-| shared lane memory | where each cache that grows with a sequence lies (`sparkflash_kernels::lane_memory::SequenceLanes::plan` over a `Layout`), a `SequenceLane` a sequence reserves, `back` before a forward writes rows and `room` from `SequenceLane::room`; the pool, its budget (one whole sequence, `SPARKFLASH_LANE_MEMORY_MB`), zeroing, refusals and release are the helper's | each slot owns its whole context | `lanes` |
-| a tensor-parallel group | a `GroupWire` | one rank | every gate, on the group |
+## 5. Prove it on a tiny checkpoint
 
-A hook an arm skips shows in its ledger line as off, with the reason, so the gap is visible at
-boot rather than found later.
+A clean scan means every piece has a kernel. It doesn't mean the pieces are wired correctly.
+So build a tiny random checkpoint with the model's structure (add a variant to
+`scripts/second-shape.py`), run it through the host reference, and run it on the device at one,
+two and four ranks:
 
-**An arm that schedules its own lanes** (Dory's recurrence ring keeps a batch on every rank at
-once, which one fused walk a step cannot) still serves through the session contract, and keeps
-conversations as the fused arms do: `reusable_prefix` names the ids its lane was fed while the
-lane holds them, `rewind_prefix` the last prompt's end, `cached_tokens` the hit, and its prefill
-takes the prompt as `sparkflash_runtime::resume` says; `park` lets go of whatever runs ahead of
-the history (Dory's guessed rows) and takes the lane out of the counts that schedule running
-lanes. The host's kept pool does the rest. Such an arm builds its own `Ledger` and prints it at
-open, so its line reads as every other arm's.
-
-**The ledger** is how an arm says what it does with that schedule. `FusedArm::ledger` returns a
-`sparkflash_runtime::Ledger` stating each strategy it runs natively, looped or off, with the
-reason; the engine adds what it decides and prints the line at boot. A strategy the arm leaves
-unstated prints as off, so an arm cannot appear to support what it does not.
-
-**Shared launch rules.** A BF16 projection's kernel comes from `sparkflash_ops::projection`:
-`route_bf16` with the arm's `WidePolicy` chooses the row GEMV, the wide tensor-core tile, the
-skinny kernel or a refusal, and `WideTile::call` gives the wide tile's grid, block and arguments.
-A new arm picks a policy (or adds one, with a gate) rather than writing its own row-count test.
-The decode GEMV's splits are `sparkflash_ops::gemv`'s. Two more tiles have their rules there: the
-split-K BF16 tile (`split_k_slices` cuts the inner dimension, the cut that decides a row's sums,
-and `SplitTile::call` gives the launch) and the block-scaled FP8 tile (`fp8_tile_fits`,
-`Fp8Tile::call`, or `Fp8Tile::grid` for a body with its own arguments), which Qwen's and GLM's FP8
-projections both launch. An arm adds only what its own operands need (alignment, a slice start).
-
-**Executed plans.** Where a typed plan carries everything its launch needs, the arm launches the
-plan instead of its own copy of the geometry: a linear-attention scan is
-`ScanPlan::for_architecture(&architecture, world, rank, kind, rows)`, the same plan the boot
-resolver checked, and the arm launches its kernel on its grid and block after checking it against
-the loaded weights' shapes. Grouped-query attention is the second: `GqaBody::choose(query_groups,
-selected, granted)` names the body (four or six heads a block, or the per-head kernel), its shared
-memory and its grid (`GqaBody::grid`), the same rule the rank's `AttentionPlan` names at boot, so
-an arm loads the bodies in `GQA_GROUP_KERNELS` and launches what `choose` says over the ones the
-device granted. MLA attention, the routed experts, the indexer and the residual mixers still
-launch from the arm's load-time geometry, because their plans do not yet carry the cache layouts,
-work lists and split cuts those launches take. A new arm should launch the scan and GQA attention
-from the plan and the rest through the shared helpers in section 5, and should not add a new
-parallel launch rule for a part another arm already runs.
-
-**What stays in the arm**: its weights' layout and loader, the kernels unique to the model
-(Inkling's convolutions and relative attention, Engram, Dory's loop pipeline), its sampler wire,
-and the order of its layer walk.
-
-## 3. Configuration
-
-Every arm has one typed TOML profile:
-
-| model | profile |
-| :-- | :-- |
-| Qwen3.8-Flash-Next (NVFP4 and FP8) | `crates/sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.toml` |
-| GLM-5.3-Flash | `crates/sparkflash-model-glm5-next/config/glm53_flash.toml` |
-| DeepSeek-V4.1-Flash | `crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml` |
-| NVIDIA Nemotron Labs Dory1.0-4B (BF16) | `crates/sparkflash-model-dory/config/dory1_0_4b_bf16.toml` |
-| thinkingmachines/Inkling-2-Small (NVFP4) | `crates/sparkflash-model-inkling2/config/inkling2_small.toml` |
-
-The FP8 release shares that profile: the switches select arithmetic, and the one difference
-between the two Qwen checkpoints is the routed experts' storage (`ExpertQuant`), which the
-checkpoint's own `quantization_config` declares. A profile opens with the registry model it
-configures, beside its family and weights:
-
-```toml
-model = "zai-org/GLM-5.3-Flash"
-family = "glm5-next"
-weights = "glm5.3-flash-fp8"
+```sh
+scripts/second-shape.py run --device ... --world 1,2,4
 ```
 
-The declaration check reads `model` to know whose references a changed setting needs recaptured
-([NUMERICS.md](NUMERICS.md) §5), and a `sparkflash-model` test holds it to the descriptor that
-`weights` selects.
+Pick widths that make every split real at two and four ranks. A fixture too narrow to split
+proves nothing there.
 
-`sparkflash_model::profile::ModelProfile` parses with `deny_unknown_fields`, validates ranges and
-prints the resolved values at boot. The environment is an override only; the complete override
-table is `sparkflash_model::profile::ENV_OVERRIDES`. A value outside a field's domain is refused,
-not silently ignored.
+The bar is the same token ids as the reference. When they differ, find out why before you
+relax anything. Dump each layer's output on both sides and look at the per-row distance
+(`scripts/seam-diff.py layers HOST DEVICE`):
 
-A section groups the switches one mechanism owns. `[drafter]` is the speculative drafter's
-kernel variants, the ones an arm was qualified on:
+* Every row drifts, starting early: the wiring is wrong. Fix it.
+* A few rows jump at a router or a selection layer, and the rest hold: a random fixture's
+  near-tie flipped under rounding. Recompute the margins to confirm (`seam-diff.py router`).
 
-```toml
-[drafter]
-markov_mma = true
-moe_dedup = true
-head_fp8 = true
-seed_split = true
-row_table = true
-```
+A tie band or a seam gate exists for the second case. Both are last resorts, both are
+measured, and both need the owner's sign-off.
 
-Two sections are not per-model facts: `[plan]` holds the shared routed-expert plan's block size
-(`threads`, 512 by default, clamped to one block), which is tuning and not layout — the kernel
-derives every loop bound from `blockDim.x`, so any value in range computes the same plan.
+Then run the conformance suite on the same checkpoint: a whole prompt equals a chunked one, a
+continued turn equals a cold one, drafted equals plain, one lane equals four, and one rank
+equals two equals four.
 
-The applier is table-driven: `BOOL_FIELDS`, `COUNT_FIELDS`, `F32_FIELDS`, `F64_FIELDS` and
-`TEXT_FIELDS` map a field name to the struct member it writes, and the closed-set fields
-(`prefill.activation`, `attention.latent_cache`, `diagnostics.probe`, `speculation.depth_policy`,
-`drafter.logits`) parse their variants in `apply_one`. Two tests hold the table to the aliases:
-`every_override_settles_on_one_typed_field` refuses a field with two setters or none, and
-`every_override_moves_its_field` applies each alias and refuses one that leaves its field at the
-default. A new alias needs a table row, not a new `match` arm.
+## 6. Check against the producer
 
-Issue #20's switches are typed the same way: `prefill.index_pack_append`
-(`SPARKFLASH_INDEX_PACK_APPEND`, on unless `0`, which is the re-pack A/B arm),
-`prefill.index_pack_dedupe`/`_log`/`_verify` (`SPARKFLASH_INDEX_PACK_DEDUPE|LOG|VERIFY`),
-`diagnostics.moe_plan_in_cta` (`SPARKFLASH_MOE_PLAN_INCTA`, the in-block A/B arm of D102),
-`diagnostics.moe_dedup` (`SPARKFLASH_MOE_DEDUP`, `0` for the per-row arm),
-`diagnostics.moe_plan_stats` (`SPARKFLASH_MOE_PLAN_STATS`) and `diagnostics.moe_ids_dump`
-(`SPARKFLASH_MOE_IDS_DUMP`, a layer number). `sparkflash-kernels` does not depend on
-`sparkflash-model`, so the forward resolves the two MoE switches into
-`MoeRoutedOptions` when it opens the routed device, rather than the launcher reading the
-environment once a launch.
+Step 5 compares us with our own reading of the producer. This step checks the reading.
 
-Rules for a new switch:
+Write down the tolerance you expect before you run anything. Then run the producer's own
+classes (transformers at the revision your layout cites) on the tiny checkpoint and compare
+logits. If a producer-side stack can serve the real checkpoint, teacher-force it on the anchor
+prompts and record the distance. Do the same for a vision tower with a fixed set of images.
 
-1. add a typed field to the profile;
-2. add its environment alias to `ENV_OVERRIDES` (and to a setter table), or do not read it from
-   the environment at all;
-3. document the field and alias in this guide;
-4. never let a behaviour be reachable only through an undocumented variable.
+If you miss the tolerance, something computes a different function or sits in the wrong type.
+Find it. Don't widen the number after the fact.
 
-### What still reads the environment directly
+## 7. Serve the real thing
 
-Three classes stay raw, and none of them moves a served response's arithmetic:
+1. Download the weights and convert. The shards are computed from the description; there is
+   no converter to write.
+2. Check memory on every node, then serve at each rank count that fits.
+3. Capture the reference and register it as numerics version 1
+   (`scripts/numerics.py capture`, `numerics/registry.toml`, a short report under
+   `docs/numerics/<model>/`).
+4. Run the served gate (`scripts/served-gate.py all PORT --long FILE`).
+5. Measure: alone and four at once, greedy and sampled, short and long prompts, first token
+   at the largest window, draft acceptance.
 
-- **Lookup seams.** `ModelProfile::apply_process_env` and `parts::missing_loadable_with` take a
-  lookup closure; the CLI passes the process environment, and a test passes its own.
-- **Operational identity and transport.** `SPARKFLASH_BUILD_ID`, `SPARKFLASH_BOOT_LOG`,
-  `SPARKFLASH_SERVE_SCRIPT`, `SPARKFLASH_SERVE_KEEP_ALIVE_MS`, `SPARKFLASH_MODEL_ALIASES`,
-  `SPARKFLASH_STALL_SECS`, the allocator kill switch, `SPARKFLASH_CUBIN_DIR`,
-  `SPARKFLASH_CONVERTED_DIR`'s sibling resolvers, `SPARK_COMM_PEERS` and
-  `SPARKFLASH_CHECKPOINT` name *where* the process runs, not what it computes.
-- **Harness-only knobs.** `tp4_host`'s reference-thread, prefill-mode and prompt-logprob probe
-  variables, and `tp4_forward`'s sampler (`SPARKFLASH_DSPARK_TEMPERATURE`, `_TOP_P`, `_TOP_K`,
-  `_SEED`) belong to a diagnostic subcommand, which the profile does not describe.
+The prompt format comes from the checkpoint's chat template, sampling defaults from its
+`generation_config.json`, and image preprocessing from its `preprocessor_config.json`. Any
+default that departs from DeepSeek's needs a measurement behind it.
 
-## 4. Bring-up parity
+## 8. Land it
 
-`sparkflash_ops::parity` is the layer-by-layer gate. Build a `LayerPlan`, validate it, run the
-device path, and compare each named buffer with the reference forward:
+Sign off your commits. Update the model's page, its numerics report, `docs/DECISIONS.md` for
+anything the owner decided, and `NOTICE` for anything adapted from elsewhere. Test what you
+changed as you go, and run the full battery once at the end.
 
-```rust
-use sparkflash_ops::parity::{LayerPlan, ParityReport, Tolerance};
-use sparkflash_ops::plan::OpKind;
+## When to stop and ask
 
-let mut report = ParityReport::new("layer 0");
-report.record("after_attention", OpKind::MlaAttention, &reference, &device, Tolerance::F32_ROUNDING)?;
-assert!(report.passed(), "failed: {:?}", report.failures());
-```
+Bring the measurement to the owner when:
 
-A case names the first element outside the tolerance, not just the layer. A new arm runs the same
-harness with its host forward as the reference; the harness has no model-specific code.
+* a step can't be made free for the released DeepSeek;
+* the only way forward changes what the model computes, or narrows a value below the
+  producer's type;
+* a gate only passes if you loosen it;
+* the wiring needs a fact you can't source;
+* the model is slower on a shared body and you can't get it back.
 
-## 5. Shared homes
+Stopping is fine. Shipping a slower or less faithful model is not.
 
-Everything an arm needs outside its own forward already has one home. Add to that home, or move
-the mechanism there; never copy it into the arm.
+## What works today
 
-| mechanism | home |
-| :-- | :-- |
-| a routed-expert plan (count by expert, order the slots, cut items) | `kernels/moe_plan_sm121.cu`, `Image::MoePlan`; every arm launches it rather than carrying its own counting pass |
-| model id to checkpoint (the Hugging Face cache) | `sparkflash_weights::hub` |
-| `--synthetic` prompts without a tokenizer | `sparkflash_ops::codec::ByteCodec` |
-| a chat message's role, with OpenAI's `developer` folded onto `system` | `sparkflash_model::prompt::{message_role, template_role}`; a renderer reads every role through it |
-| `config.json` errors and a field that is one value or a list | `sparkflash_model::config::{ConfigError, OneOrMany}` |
-| an arm that renders every text channel (tools, thinking, reasoning effort) | `Capabilities::ALL`; forced decoding is the driver's, which the host and TP drivers add |
-| a tensor's byte length against its slot | `sparkflash_weights::weights::check_length` |
-| walk-ordered rank files: placement, index, writer, read-back cursor | `sparkflash_weights::rank_file::{SlotPlan, SlotIndex, SlotFileWriter, SlotCursor, SlotRecords}` |
-| `sparkflash convert` for such a pack (ranks, read-back, refusals) | `SlotPack` in `sparkflash-cli/src/convert.rs` |
-| `sparkflash serve` at TP=1 and in a tensor-parallel group | `PackArm` in `sparkflash-cli/src/serve/pack.rs` |
-| the descriptor a pack reports (window and vocabulary from the checkpoint) | `sparkflash_model::arm::PackIdentity` |
-| a session's KV claim and the `--concurrency`/`--kv-budget-gib` admission | `sparkflash_model::arm::KvPlan`, printed and refused by `pack::admit` |
-| which drafts a verify keeps, the tokens it queues, the depth, the counters | `sparkflash_model::spec::{verdict, Queue, Speculator}` |
-| sessions stepped together as one pass over the weights (`--fuse-batch`), lanes and multi-token runs | `sparkflash_runtime::{FusedArm, FusedEngine}` ([engine/03-runtime.md](engine/03-runtime.md)) |
-| several sequences' drafts verified in one walk, and the rows each is given | `sparkflash_runtime::{RoundArm, run_round, share_rows, StepWall}` |
-| splitting a streamed answer into text and `<tool_call>` bodies | `sparkflash_api::tool_block::BlockSplitter` (the family parses the body) |
-| deterministic fixture weights and hash-table sizes | `sparkflash_weights::rng::{splitmix64, is_prime}` |
+As of 2026-11-25 the scan, the layouts, the instance list, the synthetic proof and the
+conformance suite all run. GLM is the first model moving onto the base
+([08-glm-on-the-base.md](engine/08-glm-on-the-base.md)).
 
-A served arm implements `PackArm` (its ids, fixture, configuration, descriptor, tokenizer, open
-and response layer) and adds a `Pack` variant. Its descriptor is `PackIdentity`'s, its cache claim
-is a `KvPlan` derived from its own geometry, and its speculative path is `spec`'s: a decode drafts,
-one verify decides what survives, and the queue hands the rest back one token at a time. The shared driver then finds the checkpoint
-(`--checkpoint`, the hub cache or the fixture), derives the context on every rank of a group from
-the same configuration, and refuses at parse time any option the arm does not apply
-(`Pack::unapplied`). A group whose arm opens lanes (`PackArm::OPEN_LANES`: GLM's and Qwen's)
-steps four fused lanes by default (`--fuse-batch --concurrency N` for another count,
-`--concurrency 1` for one request at a time); a group whose arm opens none serves one request at a
-time and refuses `--concurrency` and `--fuse-batch`. `--kv-budget-gib` is refused in any group,
-and an arm without a fused batch or a KV budget says so at TP=1. A directory of rank files named by an environment variable resolves through
-`converted_rank_file`, which refuses a directory that holds no file for the rank.
-
-## 6. Checklist
-
-- [ ] the released `config.json` parses through `Architecture`, and every string it selects is
-      one this build knows;
-- [ ] the arm's `Architecture::parts()` is a subset of the build's catalogue, or the missing parts
-      are named in the refusal;
-- [ ] the config parses, validates, and its boot summary is in the startup log;
-- [ ] nothing in section 5 is reimplemented in the arm;
-- [ ] no `.cu`/`.cuh` and no kernel build script in the model crate;
-- [ ] no dependency on another model crate;
-- [ ] every op is a plan, validated before its first launch, and the scan launches the rank
-      plan's `ScanPlan` (section 2b);
-- [ ] the arm serves through `FusedArm` (and `RoundArm` to draft), and its ledger states every
-      strategy it runs, so the boot line shows none as `the arm does not state it`;
-- [ ] BF16 projections route through `sparkflash_ops::projection` with a `WidePolicy`; a split-K or
-      FP8 tile launches through `SplitTile` / `Fp8Tile`, and GQA attention through `GqaBody`;
-- [ ] `scripts/served-gate.py all PORT --long FILE` passes on the served arm, and its `lanes` and
-      `interleave` digests are kept (`--out`) as the baseline the next build must equal;
-- [ ] the parity harness passes layer by layer against the host reference;
-- [ ] new environment aliases are in `ENV_OVERRIDES` and documented here;
-- [ ] the arm is registered in the model registry and has a descriptor;
-- [ ] every profile override the arm adds is classified in `sparkflash_model::numerics` as
-      arithmetic or neutral, and each configuration it serves has a captured reference in
-      `numerics/registry.toml` ([NUMERICS.md](NUMERICS.md));
-- [ ] the arm's profile names its registry model (`model`, section 3).
-
-## 7. The dynamic Hugging Face path (no new arm)
-
-A checkpoint does not need a new `PackArm` to convert or serve. `sparkflash serve --model
-ORG/REPO` and `sparkflash serve --checkpoint DIR` resolve the snapshot through
-`sparkflash_weights::hub`, parse its `config.json` with the shared `Architecture`, plan it with
-`EnginePlan`, and check every requirement with `KernelResolver`. The descriptor is
-`ModelDescriptor::from_architecture`, the prompt codec is detected from `tokenizer.json`
-(GLm's `[gMASK]`/`<sop>`, ChatML's `<|im_start|>`/`<|im_end|>`), and the profile is the
-canonical preset for a released family or `ModelProfile::default()` plus the declared environment
-overrides for a novel one. `MODELS` remains the canonical preset list, not a closed gate.
-
-`sparkflash convert --model ORG/REPO` dispatches from the same plan: a released Qwen/GLM
-checkpoint goes to its pack converter, DeepSeek goes to the B12x converter, and any other
-resolved architecture goes to the generic dynamic writer.
-
-**Phase-4 status.** `EngineBuilder`, `ArchitectureTensorPlan` and `SlotPack` are merged,
-but their reach is deliberately narrow: the released Qwen and GLM arms implement `EngineBuilder`
-(`PartsDeviceBackend`), `ArchitectureTensorPlan` names only the `qwen4_exp` and `glm5_next`
-families, and `SlotPack` is plan-order TP1. A novel family has neither a plan builder nor a
-device arm, so:
-
-- a novel family is served by the CPU reference backend in
-  `sparkflash-cli/src/serve/dynamic_host.rs`, which executes the parts in
-  `sparkflash-cli/src/dynamic.rs::DYNAMIC_PARTS` (embedding, RMSNorm, GQA, Gated DeltaNet,
-  dense SwiGLU, routed/shared MoE, LM head, plain residual) with canonical Hugging Face tensor
-  names and f32 arithmetic. That list is
-  `sparkflash_ops::parts::HOST_REFERENCE_PARTS`, and it is the capability gate for both the CLI
-  and the web control plane: the CUDA catalogue answers a different question. The GQA arithmetic
-  follows Hugging Face: `rotate_half` RoPE pairs dimension `i` with `i + head_dim/2`, an
-  `attn_output_gate` query projection interleaves query and gate per head, and optional
-  `q_norm`/`k_norm` weights run before RoPE. A declared `rope.scaling` is applied for
-  `default`/`linear` and refused by name for any other rule. It is a bring-up path, not a
-  throughput claim, and it plans at TP1;
-- a novel family's rank file is the same `SlotPlan`/`SlotFileWriter` container holding the raw
-  checkpoint tensors in architecture-walk order (`DynamicRecords` in `convert.rs`), not a device
-  layout. The generic writer is TP1: a world above one is refused rather than writing several
-  whole copies labelled as shards. `convert --inspect` recognises the `dynamic` rank file and
-  verifies it, and a conversion with no `--output-dir` writes beside the working directory,
-  never inside the Hugging Face cache. A family `ArchitectureTensorPlan` names can use
-  `SlotPack` directly; the novel path cannot yet;
-- a family this backend does not execute (MLA, KDA, CSA2, an indexer, a hyper-connection, PLE
-  or Engram) is refused with the exact host-part list before a kernel is consulted. An MTP stage
-  and a vision tower are optional: the host ignores both and runs the backbone, and a quantized
-  tensor belonging to either (under `mtp.*`, `model.visual.*`, or an extra decoder layer) does
-  not refuse the backbone;
-- the host decodes BF16/F32 tensors and 128x128 tile-quantized E4M3 weights. An E4M3 weight
-  needs its `<name>_scale_inv` grid beside it, and the decoder multiplies every element by its
-  block's inverse scale. NVFP4, MXFP8 and unscaled FP8 storage are still refused;
-- `--tokenizer FILE` wins over `<checkpoint>/tokenizer.json`, and a tokenizer carrying neither
-  GLM's nor ChatML's markers is refused instead of falling back to `ByteCodec`;
-- a single-file `model.safetensors` is accepted without an index: the header synthesizes the
-  weight map. A checkpoint whose quantized storage this path cannot decode (ModelOpt `U8` +
-  scales, NVFP4, or an E4M3 tensor without its `_scale_inv` grid) is refused at boot with the
-  format and tensor name;
-
-Replacing the remaining novel-family host walk with a shared device `EngineBuilder` and adding a
-generic `ArchitectureTensorPlan` naming path is the next step; it is a new plan builder, not a
-rebase change.
-
-The web control plane evaluates a released family with the same `EnginePlan` +
-`KernelResolver` at every width its device arm runs (`crates/sparkflash-web/src/fit.rs`), and
-sizes each width from the tensor plan and the KV cache plan against the per-rank memory budget
-(`NODE_MEMORY_BUDGET_BYTES` less `MEMORY_FLOOR_BYTES`). `supported` means a device engine serves
-the checkpoint at its launch width; `context_tokens` comes from the checkpoint, and `missing_parts`
-names what is missing. A novel family with no registry entry is never `supported`: it is
-checked against the shared `HOST_REFERENCE_PARTS` set only so an explicit
-`engine.kind = "dynamic"` plan can be validated (`host_reference`), and the browser reports it
-as missing a device engine. A family registered with a `ModelProfile` whose `engine` is
-`dynamic` is judged by the kernel catalogue when a device arm reads its stored formats
-(`sparkflash_ops::parts::dynamic_device_arm`, the same rule the CLI's dynamic route and the
-arm's load apply), and otherwise by the host-reference gate, reported as running on the CPU host
-reference. Qwen3.6-35B-A3B is the first such entry: its FP8 release runs on the Qwen device arm,
-a BF16 checkpoint of the family on the host. A cached or explicit
-checkpoint is also judged by its safetensors headers, so storage-only quantization is refused
-exactly as the CLI refuses it; a Hub-only preview remains declaration-level until the shards are
-downloaded. An explicit `model.checkpoint` is authoritative over a cached `model.id` for both the
-window and support decision. Selecting a cached model never rewrites the cluster plan. A new
-family's device arm makes it appear: add its `ModelProfile` entry with the widths it runs
-(`worlds`), and the browser judges it from then on.
+Not built yet: the producer-capture script (step 6), converting and serving straight from the
+description, and the chat-template engine (step 7). Until those land, the released models still
+serve through their own crates. `sparkflash onboard --emit DIR` can still write a crate
+skeleton, and [arm-reference.md](arm-reference.md) describes those internals, but that route
+is being retired. Ask the owner before adding a crate.

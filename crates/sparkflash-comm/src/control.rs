@@ -129,9 +129,9 @@ pub enum Tp4ControlFrame {
         /// The canvas bytes after the frame.
         bytes: u64,
     },
-    /// Rank 0 -> every worker of a fused group: lane `lane` takes a request's prompt. A lane that
-    /// still holds an earlier request forgets it first, on every rank alike, unless `keep` says
-    /// rank 0's lane kept it to continue.
+    /// Rank 0 -> every worker of a lane group: lane `lane` takes a request's prompt. A lane
+    /// that still holds an earlier request forgets it first, on every rank alike, unless `keep`
+    /// says rank 0's lane kept it to continue.
     LaneRequest {
         /// The lane, `0..lanes`, in the order rank 0's pool opened them.
         lane: u32,
@@ -147,21 +147,35 @@ pub enum Tp4ControlFrame {
         /// The request's sampler, as [Tp4ControlFrame::Request] carries it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sampler: Option<Tp4FrameSampler>,
+        /// The position rank 0's `start_prompt_slot` chose: where the prompt resumes from its
+        /// lane's history, or zero. The worker starts its own prompt the same way and refuses a
+        /// start that differs, because every row frame after this one is a position from this
+        /// start. A prompt whose start runs a collective (an image encode) sends this frame
+        /// before rank 0's own start and leaves this absent; [Tp4ControlFrame::LaneStart] then
+        /// names it and the worker checks it. A frame from a rank 0 that predates the field is
+        /// the same.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<u32>,
     },
-    /// Rank 0 -> every worker of a fused group: lane `lane` is idle and gives up what it holds,
+    /// Rank 0 -> every worker of a tick group: the start rank 0's own `start_prompt_slot`
+    /// chose for the prompt its [Tp4ControlFrame::LaneRequest] opened. The request carried no
+    /// start because rank 0 had to broadcast it before its own start, which runs a collective
+    /// (an image encode) every rank joins. The worker runs the prompt on the request frame and
+    /// checks the start it reached against this one.
+    LaneStart {
+        /// The lane, as [Tp4ControlFrame::LaneRequest] names it.
+        lane: u32,
+        /// The position rank 0's start reached.
+        start: u32,
+    },
+    /// Rank 0 -> every worker of a lane group: lane `lane` is idle and gives up what it holds,
     /// so another lane can grow; its next request starts over.
     LaneRelease {
         /// The lane, as [Tp4ControlFrame::LaneRequest] names it.
         lane: u32,
     },
-    /// Rank 0 -> every worker of a fused group: one step of these lanes, each consuming the token
-    /// rank 0 sampled for it, in this order - the order is the step's row order on every rank.
-    LaneStep {
-        /// `(lane, token)` a member.
-        members: Vec<(u32, u32)>,
-    },
-    /// Rank 0 -> every worker of a fused group: lane `lane`'s caller never used the last `count`
-    /// answers of its run, so the lane rolls them back within its round (the shared engine's
+    /// Rank 0 -> every worker of a lane group: lane `lane`'s caller never used the last `count`
+    /// answers of its run, so the lane rolls them back within its round (the runtime's
     /// give-back), before the frame that follows.
     LaneGiveBack {
         /// The lane, as [Tp4ControlFrame::LaneRequest] names it.
@@ -169,11 +183,25 @@ pub enum Tp4ControlFrame {
         /// The answers to roll back.
         count: u32,
     },
-    /// Rank 0 -> every worker of a fused group: lane `lane` runs the next part of the prompt its
-    /// `LaneRequest` began, between the steps the frames around it name.
-    LanePart {
+    /// Rank 0 -> every worker of a tick group: lane `lane` runs exactly `rows` rows of the prompt
+    /// its `LaneRequest` began. The count is rank 0's scheduler decision (the tick engine's
+    /// bulk-rows and exact-rows functions), not a chunk a worker derives from its
+    /// own policy: the worker calls the runtime's rows entry with this number.
+    LaneRows {
         /// The lane, as [Tp4ControlFrame::LaneRequest] names it.
         lane: u32,
+        /// The rows to run, from the start the request frame named.
+        rows: u32,
+    },
+    /// Rank 0 -> every worker of a tick group: one decode step of these lanes, each consuming the
+    /// token rank 0 fed for it, in this order - the order is the step's row order on every rank.
+    /// `mode` is the shape rank 0's plan chose, so a worker runs the runtime's plain or round
+    /// entry with the same shape instead of choosing one of its own.
+    LaneStepMode {
+        /// `(lane, token)` a member.
+        members: Vec<(u32, u32)>,
+        /// The shape rank 0's engine ran.
+        mode: Tp4FrameStepMode,
     },
     /// The request ended normally; every worker leaves the request loop.
     End,
@@ -198,13 +226,28 @@ impl Tp4ControlFrame {
             Self::DevicePixels { .. } => "DevicePixels",
             Self::LaneRequest { .. } => "LaneRequest",
             Self::LaneRelease { .. } => "LaneRelease",
-            Self::LaneStep { .. } => "LaneStep",
+            Self::LaneStart { .. } => "LaneStart",
             Self::LaneGiveBack { .. } => "LaneGiveBack",
-            Self::LanePart { .. } => "LanePart",
+            Self::LaneRows { .. } => "LaneRows",
+            Self::LaneStepMode { .. } => "LaneStepMode",
             Self::End => "End",
             Self::Error { .. } => "Error",
         }
     }
+}
+
+/// The shape of a tick group's decode step, as [Tp4ControlFrame::LaneStepMode] carries it: `StepMode`'s
+/// wire form. The runtime is the consumer, so the frame stays a transport type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tp4FrameStepMode {
+    /// One row a member: a plain token pass.
+    Plain,
+    /// The arm's round path. `joint` says whether the members' chains verify in one pass or one
+    /// member at a time; a worker runs the same runtime entry either way.
+    Round {
+        /// Whether the members' chains share one verify.
+        joint: bool,
+    },
 }
 
 /// A request's sampler as [Tp4ControlFrame::Request] carries it, in [Tp4DeviceAdmit]'s fields.
@@ -266,6 +309,14 @@ pub struct Tp4DeviceAdmit {
     /// Every rank rebuilds the constraint from this, so it is the schema and not a pointer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<String>,
+    /// Teacher forcing: the token ids every rank feeds instead of its pick, one per emitted
+    /// token. Empty for an ordinary request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forced_tokens: Vec<u32>,
+    /// Whether every rank gathers each emitted token's row for rank 0's logprobs: the gather is a
+    /// collective, so every rank must know.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scored: bool,
 }
 
 /// One image span of an admission: where it sits in the prompt and the canvas it is made from.
@@ -281,6 +332,14 @@ pub struct Tp4DeviceImage {
     pub best_height: u32,
     /// Canvas width in pixels.
     pub best_width: u32,
+    /// Positions one image row occupies in the span, including the row separator when the model
+    /// writes one. A span without separators (GLM's, Qwen's) has a stride equal to `n_llm_w`; the
+    /// released tower writes a newline after every row, so its stride is one wider.
+    ///
+    /// The frame carries it because it is the sender's fact - it has the span - and a receiver that
+    /// assumed one model's layout would splice another model's delimiters.
+    #[serde(default)]
+    pub line_stride: u32,
     /// The canvas's content key, hex.
     pub key: String,
 }

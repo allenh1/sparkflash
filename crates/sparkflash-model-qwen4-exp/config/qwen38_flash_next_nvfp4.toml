@@ -2,7 +2,7 @@
 #
 # The typed source of truth for this arm. A field left unset takes the arm's default; the
 # environment variables listed in sparkflash_model::profile::ENV_OVERRIDES remain overrides and
-# are documented in docs/adding-a-model.md.
+# are documented in docs/arm-reference.md.
 
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
 family = "qwen4-exp"
@@ -19,6 +19,10 @@ tensor_cores = true
 exact = false
 
 [decode]
+# Version 2 served the token kernels for the 2.45% speed win the rule measured at one lane, but
+# they compute a row a tolerance away from the tensor cores, not to its bits: a resumed turn
+# stopped matching a cold prefill. Version 3 serves the tensor-core decode again
+# (docs/numerics/qwen38/v3-tensor-core-decode.md).
 tensor_cores = true
 
 [attention]

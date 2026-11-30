@@ -17,7 +17,7 @@
 //! The prompt codec renders the released ChatML template, which ends a thinking request with
 //! `<|im_start|>assistant\n<think>\n` and teaches the model to answer in
 //! `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>` XML (see
-//! `sparkflash-model-qwen4-exp::codec`). The raw engine stream therefore carries both channels as
+//! [crate::qwen_codec]). The raw engine stream therefore carries both channels as
 //! one content stream. [`QwenResponseEngine`] is the adapter that splits them back into the
 //! engine's reasoning/content/tool-call events, so every API surface (Chat Completions, Responses,
 //! Anthropic Messages) sees the same shape it sees from the V4.1 engine.

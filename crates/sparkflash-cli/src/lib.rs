@@ -18,6 +18,7 @@
 //! can be exercised as a library, with injected probes, without spawning a process.
 
 pub mod allocator;
+pub mod arms;
 #[cfg(feature = "cuda")]
 pub use sparkflash_deepseek_forward::attention_device;
 pub mod attn_seam_weights;
@@ -30,16 +31,14 @@ pub use sparkflash_deepseek_forward::device_counters;
 pub use sparkflash_deepseek_forward::device_link;
 pub use sparkflash_deepseek_forward::doctor;
 pub use sparkflash_deepseek_forward::engram_device_state;
-pub mod glm_tp4;
-pub mod inkling_tp4;
 pub use sparkflash_deepseek_forward::layer_attention_stages;
 pub use sparkflash_deepseek_forward::layer_device;
 pub use sparkflash_deepseek_forward::logits_dump;
 pub mod models;
+pub mod onboard;
 #[cfg(feature = "cuda")]
 pub use sparkflash_deepseek_forward::moe_device;
-pub use sparkflash_deepseek_forward::resident_weights;
-pub use sparkflash_deepseek_forward::run_header;
+pub use sparkflash_deepseek_forward::{plan, resident_weights, run_header};
 pub mod serve;
 pub mod tp4_chain;
 pub use sparkflash_deepseek_forward::tp4_combine;

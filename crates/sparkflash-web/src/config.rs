@@ -56,13 +56,13 @@ pub const SUPPORTED_ENGINES: &[&str] = &[
 ///
 /// The weights selector is the checkpoint's own Hugging Face id: a novel family has no registry
 /// entry, so the id is the only stable selector it has.
-pub const DYNAMIC_ENGINE_ID: &str = "dynamic";
+pub const DYNAMIC_ENGINE_ID: &str = sparkflash_model::arms::engine::DYNAMIC;
 
 /// The control-plane weight selector for V4.1-Flash.
 pub const DEFAULT_WEIGHTS_ID: &str = sparkflash_model::DEFAULT_WEIGHTS_ID;
 
 /// The control-plane engine selector for the TP=4 V4.1 engine.
-pub const DEFAULT_ENGINE_ID: &str = "deepseek-v4.1-flash";
+pub const DEFAULT_ENGINE_ID: &str = sparkflash_model::arms::engine::DEEPSEEK;
 
 /// The canonical Hugging Face id of the checkpoint the default engine reads.
 pub const DEFAULT_MODEL_ID: &str = sparkflash_model::DEFAULT_MODEL_ID;
@@ -86,13 +86,13 @@ pub const DORY_WEIGHTS_ID: &str = sparkflash_model::descriptor::DORY1_0_4B_BF16_
 pub const INKLING_WEIGHTS_ID: &str = sparkflash_model::descriptor::INKLING2_SMALL_WEIGHTS_ID;
 
 /// The control-plane engine selector for the TP=4 Inkling-2-Small pack.
-pub const INKLING_ENGINE_ID: &str = "inkling2";
+pub const INKLING_ENGINE_ID: &str = sparkflash_model::arms::engine::INKLING;
 
 /// The canonical Hugging Face id of the Qwen3.6-35B-A3B checkpoint.
 pub const QWEN36_MODEL_ID: &str = sparkflash_model::descriptor::QWEN36_FLASH_35B_A3B_FP8_ID;
 
 /// The control-plane engine selector for the TP=1 Qwen pack.
-pub const QWEN_ENGINE_ID: &str = "qwen4-exp";
+pub const QWEN_ENGINE_ID: &str = sparkflash_model::arms::engine::QWEN;
 
 /// The canonical Hugging Face id of the Qwen3.8-Flash-Next checkpoint.
 pub const QWEN_MODEL_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID;
@@ -101,7 +101,7 @@ pub const QWEN_MODEL_ID: &str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_
 pub const GLM_WEIGHTS_ID: &str = sparkflash_model::descriptor::GLM53_FLASH_WEIGHTS_ID;
 
 /// The control-plane engine selector for the TP=4 GLM-5.3-Flash pack.
-pub const GLM_ENGINE_ID: &str = "glm5-next";
+pub const GLM_ENGINE_ID: &str = sparkflash_model::arms::engine::GLM;
 
 /// The canonical Hugging Face id of the GLM-5.3-Flash checkpoint.
 pub const GLM_MODEL_ID: &str = sparkflash_model::descriptor::GLM53_FLASH_ID;
@@ -124,17 +124,21 @@ pub const SOLO_WORLD_SIZE: usize = 1;
 /// The largest concurrency the current engine is designed for.
 pub const MAX_CONCURRENCY: usize = 32;
 
-/// The fused lanes a lane group (GLM-5.3-Flash's and Inkling-2-Small's four-rank groups) steps
-/// unless the plan says otherwise: the CLI's own default for a GLM `--tp4-rank` group
-/// (`pack::GROUP_LANES`) and the Inkling site launcher's.
-pub const GROUP_LANES: usize = 4;
+/// The lanes a lane group (GLM-5.3-Flash's and Inkling-2-Small's four-rank groups, both on the
+/// base) steps unless the plan says otherwise: the registration's default for such a group.
+pub const GROUP_LANES: usize = sparkflash_model::GROUP_LANES;
 
-/// The widest prefill chunk Inkling's arm takes (`SPARKFLASH_INKLING_PREFILL_CHUNK`): a chunk's
+/// The widest prefill chunk a lane group's plan may name (`SPARKFLASH_PREFILL_CHUNK`): a chunk's
 /// rows are a launch's grid rows.
 pub const MAX_PREFILL_CHUNK: usize = 65_535;
 
-/// The default config path, relative to the lead node's working directory.
-pub const DEFAULT_CONFIG_PATH: &str = "sparkflash.toml";
+/// The default config path: the node's shared cache, so every checkout runs against the same
+/// environment ([sparkflash_weights::home]).
+pub const DEFAULT_CONFIG_PATH: &str = sparkflash_weights::home::CONFIG_FILE;
+
+/// Where the control plane kept its file before it moved to [DEFAULT_CONFIG_PATH]: the working
+/// directory. A file still there is refused unless it is the shared one, never silently passed over.
+pub const LEGACY_CONFIG_PATH: &str = "sparkflash.toml";
 
 /// One checkpoint family this build knows how to run, and the selector pair that runs it.
 ///
@@ -152,8 +156,6 @@ pub struct ModelProfile {
     pub search: &'static str,
     /// How many ranks the console launches the family on.
     pub world_size: usize,
-    /// Every tensor-parallel width the family's device arm runs, narrowest first.
-    pub worlds: &'static [usize],
     /// The organization most of the family's checkpoints live under.
     pub org: &'static str,
     /// The control-plane weight selector.
@@ -171,113 +173,25 @@ pub struct ModelProfile {
     /// Whether the family's four-rank group steps concurrent requests as fused lanes on every
     /// rank, with the drafting and lane-memory knobs of [RuntimeConfig].
     pub lane_group: bool,
+    /// Whether the family serves on the base's engine from its own description
+    /// ([sparkflash_model::Route::Base]): its group is the V4.1 `--tp4-rank` group, which reads
+    /// its lane count from `SPARKFLASH_LANES`, not a pack's `--concurrency`.
+    pub base: bool,
 }
 
-/// The deployment fields a model profile needs that the model registry does not own.
-struct Deployment {
-    /// The engine selector that runs those weights.
-    engine: &'static str,
-    /// The default Hugging Face search term for this family.
-    search: &'static str,
-    /// How many ranks the console launches the family on.
-    world_size: usize,
-    /// Every tensor-parallel width the family's device arm runs.
-    worlds: &'static [usize],
-    /// The organization most of the family's checkpoints live under.
-    org: &'static str,
-    /// Whether launch needs a per-rank converted file.
-    requires_conversion: bool,
-    /// Whether launch loads the external cubin directory built by scripts/build-cubins.sh.
-    requires_cubins: bool,
-    /// Whether the four-rank group steps concurrent requests as fused lanes.
-    lane_group: bool,
-}
-
-/// The deployment fields for the weights selector, or a panic naming the unregistered family.
-fn deployment_for(weights: &str) -> Deployment {
-    match weights {
-        DEFAULT_WEIGHTS_ID => Deployment {
-            engine: DEFAULT_ENGINE_ID,
-            search: "DeepSeek-V4.1",
-            world_size: WORLD_SIZE,
-            // The V4.1 engine is the four-rank group; it has no narrower arm.
-            worlds: &[WORLD_SIZE],
-            org: "deepseek-ai",
-            requires_conversion: true,
-            requires_cubins: true,
-            lane_group: false,
-        },
-        QWEN_WEIGHTS_ID | QWEN_FP8_WEIGHTS_ID => Deployment {
-            engine: QWEN_ENGINE_ID,
-            search: "Qwen3.8-Flash",
-            world_size: SOLO_WORLD_SIZE,
-            // The pack's single-node arm and its TP=2/TP=4 group (!205, !207).
-            worlds: &[1, 2, 4],
-            org: "Qwen",
-            requires_conversion: true,
-            requires_cubins: false,
-            lane_group: false,
-        },
-        QWEN36_WEIGHTS_ID => Deployment {
-            // The dynamic engine launches Qwen3.5-MoE from the checkpoint: the FP8 release on
-            // the Qwen pack's device arm, a BF16 one on the shared CPU host reference, both at
-            // one rank (sparkflash_ops::parts::dynamic_device_arm decides which).
-            engine: DYNAMIC_ENGINE_ID,
-            search: "Qwen3.6",
-            world_size: SOLO_WORLD_SIZE,
-            worlds: &[SOLO_WORLD_SIZE],
-            org: "Qwen",
-            requires_conversion: false,
-            requires_cubins: false,
-            lane_group: false,
-        },
-        GLM_WEIGHTS_ID => Deployment {
-            engine: GLM_ENGINE_ID,
-            search: "GLM-5.3-Flash",
-            world_size: WORLD_SIZE,
-            // The pack's single-node arm (which refuses the released 328 GB on memory, not on
-            // capability) and its TP=2/TP=4 group.
-            worlds: &[1, 2, 4],
-            org: "zai-org",
-            requires_conversion: true,
-            requires_cubins: false,
-            lane_group: true,
-        },
-        DORY_WEIGHTS_ID => Deployment {
-            // The dynamic route opens Dory's device arm when its cubins are present, and its
-            // CPU host reference otherwise. Dory's multi-rank group splits recurrent loops,
-            // not layers, so it is not one of this console's tensor-parallel worlds.
-            engine: DYNAMIC_ENGINE_ID,
-            search: "Dory1.0",
-            world_size: SOLO_WORLD_SIZE,
-            worlds: &[SOLO_WORLD_SIZE],
-            org: "nvidia",
-            requires_conversion: false,
-            requires_cubins: false,
-            lane_group: false,
-        },
-        INKLING_WEIGHTS_ID => Deployment {
-            engine: INKLING_ENGINE_ID,
-            search: "Inkling-2",
-            world_size: WORLD_SIZE,
-            // The 393.5 GB checkpoint fits four Sparks; it does not fit one or two.
-            worlds: &[WORLD_SIZE],
-            org: "thinkingmachines",
-            requires_conversion: true,
-            // The arm's kernels are built into the binary (SPARKFLASH_INKLING_CUBIN at build
-            // time); its group takes no cubin directory.
-            requires_cubins: false,
-            lane_group: true,
-        },
-        other => panic!("no web deployment profile for the registry weights {other}"),
-    }
+/// The deployment fields for the weights selector: the row its arm's registration states
+/// ([sparkflash_model::Arm::deployment]), or a panic naming the unregistered family.
+fn deployment_for(weights: &str) -> sparkflash_model::Deployment {
+    sparkflash_model::arm_for_weights(weights)
+        .and_then(|arm| arm.deployment())
+        .unwrap_or_else(|| panic!("no web deployment profile for the registry weights {weights}"))
 }
 
 /// Every model family the web control plane can configure.
 ///
-/// The identity fields (model_type, label, id, weights, context) are the model registry's; only
-/// the deployment fields above are the web layer's. A new registry model must add a deployment
-/// entry, and a test holds the two sets to the same entries.
+/// The identity fields (model_type, label, id, weights, context) are the model registry's and the
+/// deployment fields are its arm's registration, so a new registry model is configurable here
+/// once its `sparkflash_model::ARMS` entry states a deployment row.
 pub static MODEL_PROFILES: LazyLock<Vec<ModelProfile>> = LazyLock::new(|| {
     sparkflash_model::MODELS
         .iter()
@@ -288,7 +202,6 @@ pub static MODEL_PROFILES: LazyLock<Vec<ModelProfile>> = LazyLock::new(|| {
                 label: &model.label,
                 search: deployment.search,
                 world_size: deployment.world_size,
-                worlds: deployment.worlds,
                 org: deployment.org,
                 weights: &model.weights_id,
                 engine: deployment.engine,
@@ -297,6 +210,8 @@ pub static MODEL_PROFILES: LazyLock<Vec<ModelProfile>> = LazyLock::new(|| {
                 requires_conversion: deployment.requires_conversion,
                 requires_cubins: deployment.requires_cubins,
                 lane_group: deployment.lane_group,
+                base: sparkflash_model::arm_for_weights(&model.weights_id)
+                    .is_some_and(|arm| arm.source().route == sparkflash_model::Route::Base),
             }
         })
         .collect()
@@ -416,7 +331,7 @@ impl Default for ModelConfig {
             checkpoint: String::new(),
             hub_cache: String::new(),
             tokenizer: String::new(),
-            converted_dir: "~/sparkflash/converted".to_owned(),
+            converted_dir: sparkflash_weights::home::CONVERTED_DIR.to_owned(),
             cubins: "target/cubins".to_owned(),
             context_tokens: None,
         }
@@ -447,12 +362,12 @@ impl Default for EngineConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Drafting {
-    /// The arm's own default: GLM drafts, Inkling does not.
+    /// The family's own default (its profile's `speculation.enabled`): GLM and Inkling draft.
     #[default]
     Default,
-    /// Draft with the model's drafter (`SPARKFLASH_INKLING_DRAFT=dspark` for Inkling).
+    /// Draft with the model's drafter (`SPARKFLASH_DRAFT=on`).
     On,
-    /// Never draft (`SPARKFLASH_GLM_SPEC=off`, `SPARKFLASH_INKLING_DRAFT=off`).
+    /// Never draft (`SPARKFLASH_DRAFT=off`).
     Off,
 }
 
@@ -466,8 +381,8 @@ impl Drafting {
 
 /// The runtime knobs the model exposes to the operator.
 ///
-/// The first two apply to every model. The rest are the lane groups' ([ModelProfile::lane_group])
-/// and Inkling's, and a plan that sets one for a model that would not read it is refused by
+/// The first two apply to every model. The rest are the lane groups' ([ModelProfile::lane_group]),
+/// and a plan that sets one for a model that would not read it is refused by
 /// [SparkConfig::validate] rather than launched without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -488,9 +403,8 @@ pub struct RuntimeConfig {
     /// Whether a lane group's drafting lanes verify in one shared walk (`SPARKFLASH_JOINT_ROUNDS`);
     /// false runs their rounds one after another.
     pub joint_rounds: bool,
-    /// Inkling's prefill chunk rows (`SPARKFLASH_INKLING_PREFILL_CHUNK`); unset is 4,096 rows
-    /// widening to 8,192 while a long prompt has two wide chunks left. A 1M window leaves room
-    /// for 4,096-row chunks only.
+    /// A lane group's prefill chunk rows (`SPARKFLASH_PREFILL_CHUNK`); unset is the family
+    /// profile's `prefill.chunk` (4,096 rows for GLM and Inkling).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefill_chunk: Option<usize>,
 }
@@ -944,8 +858,8 @@ impl SparkConfig {
     /// that runs it. An explicit checkpoint is checked the same way when it carries a
     /// `config.json`. A model that is neither cached nor an explicit directory must be one of
     /// the canonical releases, so the download step cannot be pointed at an arbitrary repository.
-    /// Refuses a lane-group or Inkling knob the selected model would not read, so a plan is never
-    /// launched with a setting silently dropped.
+    /// Refuses a lane-group knob the selected model would not read, so a plan is never launched
+    /// with a setting silently dropped.
     fn validate_lane_knobs(&self) -> Result<(), ConfigError> {
         let runtime = &self.runtime;
         if !self.is_lane_group() {
@@ -953,6 +867,7 @@ impl SparkConfig {
                 (!runtime.drafting.is_default(), "runtime.drafting"),
                 (runtime.lane_memory_mb.is_some(), "runtime.lane_memory_mb"),
                 (!runtime.joint_rounds, "runtime.joint_rounds"),
+                (runtime.prefill_chunk.is_some(), "runtime.prefill_chunk"),
             ];
             if let Some((_, name)) = set.iter().find(|(set, _)| *set) {
                 return Err(ConfigError::new(format!(
@@ -968,19 +883,12 @@ impl SparkConfig {
                  whole context's worth",
             ));
         }
-        if let Some(chunk) = runtime.prefill_chunk {
-            if !self.is_inkling() {
-                return Err(ConfigError::new(format!(
-                    "runtime.prefill_chunk is Inkling-2-Small's prefill width; {:?} does not \
-                     read it",
-                    self.model.weights
-                )));
-            }
-            if !(1..=MAX_PREFILL_CHUNK).contains(&chunk) {
-                return Err(ConfigError::new(format!(
-                    "runtime.prefill_chunk must be in 1..={MAX_PREFILL_CHUNK}, got {chunk}"
-                )));
-            }
+        if let Some(chunk) = runtime.prefill_chunk
+            && !(1..=MAX_PREFILL_CHUNK).contains(&chunk)
+        {
+            return Err(ConfigError::new(format!(
+                "runtime.prefill_chunk must be in 1..={MAX_PREFILL_CHUNK}, got {chunk}"
+            )));
         }
         Ok(())
     }
@@ -1168,10 +1076,15 @@ impl SparkConfig {
 
     /// Saves the configuration atomically: write a sibling temp file, then rename.
     ///
+    /// A `path` that is a link saves to the file it names, so a checkout's link to the shared
+    /// file stays a link instead of being replaced by a copy.
+    ///
     /// # Errors
     /// Returns [`ConfigError`] when validation, directory creation, writing or renaming fails.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let text = self.to_toml()?;
+        let resolved = std::fs::canonicalize(path).ok();
+        let path = resolved.as_deref().unwrap_or(path);
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1342,19 +1255,20 @@ impl SparkConfig {
         self.model.weights == GLM_WEIGHTS_ID
     }
 
-    /// Whether the selected weights are the TP=4 Inkling-2-Small pack, whose device group takes
-    /// `--rank/--peer/--world` and boots from `--converted` rank files.
-    #[must_use]
-    pub fn is_inkling(&self) -> bool {
-        self.model.weights == INKLING_WEIGHTS_ID
-    }
-
     /// Whether the selected family's four-rank group steps concurrent requests as fused lanes
     /// ([ModelProfile::lane_group]).
     #[must_use]
     pub fn is_lane_group(&self) -> bool {
         !self.is_dynamic()
             && profile_for_weights(&self.model.weights).is_some_and(|profile| profile.lane_group)
+    }
+
+    /// Whether the selected family serves on the base's engine from its own description
+    /// ([ModelProfile::base]).
+    #[must_use]
+    pub fn is_base(&self) -> bool {
+        !self.is_dynamic()
+            && profile_for_weights(&self.model.weights).is_some_and(|profile| profile.base)
     }
 
     /// The model selector a packed four-rank launcher passes as its --model argument.
@@ -1478,11 +1392,13 @@ impl SparkConfig {
 
     /// Whether the node check should require a conversion manifest beside this rank's file.
     ///
-    /// The GLM, Qwen and Inkling converters write one rank file and no manifest; that file is
-    /// the completion marker. V4.1 writes a manifest after each rank file.
+    /// The Qwen pack's converter writes one rank file and no manifest; that file is the
+    /// completion marker. The base's converter (V4.1's, and Inkling's since it serves on the base)
+    /// writes a manifest after each rank file. GLM keeps the rank-file marker it had when its own
+    /// converter wrote no manifest.
     #[must_use]
     pub fn requires_conversion_manifest(&self) -> bool {
-        !(self.is_glm() || self.is_qwen() || self.is_inkling() || self.is_dynamic())
+        !(self.is_glm() || self.is_qwen() || self.is_dynamic())
     }
 
     /// The single-node launcher script, next to the four-node one.
@@ -1593,33 +1509,30 @@ impl SparkConfig {
             .join(self.conversion_scope())
     }
 
-    /// The per-checkpoint child under `model.converted_dir`.
+    /// The per-checkpoint child under `model.converted_dir`
+    /// ([sparkflash_weights::home::converted_scope], which `sparkflash convert` names its default
+    /// output with too).
     #[must_use]
     pub fn conversion_scope(&self) -> String {
-        let mut scope = if crate::hf::is_model_id(&self.model.id) {
+        let name = if crate::hf::is_model_id(&self.model.id) {
             crate::hf::repo_folder(&self.model.id)
         } else {
-            sanitize_scope(&self.model.id)
+            self.model.id.clone()
         };
-        if scope.is_empty() {
-            scope.push_str("model");
-        }
         // Always identify the resolved checkpoint path, not the spelling in the file. A command
         // built from `resolved()` has `model.checkpoint` filled in, while the node check uses
-        // the unresolved config; both must name the same directory. Hashing the resolved path
-        // also gives a re-download or a same-basename explicit checkpoint its own directory.
-        if let Ok(checkpoint) = self.resolve_checkpoint() {
-            let marker = short_hash(&checkpoint.to_string_lossy());
-            let suffix = format!("--{marker}");
-            if !marker.is_empty()
-                && !scope
-                    .to_ascii_lowercase()
-                    .ends_with(&suffix.to_ascii_lowercase())
-            {
-                scope.push_str(&suffix);
+        // the unresolved config; both must name the same directory.
+        match self.resolve_checkpoint() {
+            Ok(checkpoint) => sparkflash_weights::home::converted_scope(&name, &checkpoint),
+            Err(_) => {
+                let scope = sparkflash_weights::home::sanitize_scope(&name);
+                if scope.is_empty() {
+                    "model".to_owned()
+                } else {
+                    scope
+                }
             }
         }
-        scope
     }
 
     /// The kernel cubin directory.
@@ -1693,9 +1606,9 @@ impl SparkConfig {
             "SPARK_MAX_SEQ_LEN".to_owned(),
             self.runtime.max_context_tokens.to_string(),
         );
-        // A lane group steps its fused lanes from --concurrency; SPARKFLASH_LANES is the V4.1
-        // scheduler's, and the packs do not read it.
-        if self.is_lane_group() {
+        // A pack's lane group steps its fused lanes from --concurrency; SPARKFLASH_LANES is the
+        // V4.1 scheduler's, which a family on the base reads too (its group is that engine's).
+        if self.is_lane_group() && !self.is_base() {
             env.insert(
                 "SPARKFLASH_CONCURRENCY".to_owned(),
                 self.runtime.max_concurrency.to_string(),
@@ -1763,18 +1676,17 @@ impl SparkConfig {
         env
     }
 
-    /// The lane-group and Inkling knobs, as the switches every rank reads.
+    /// The lane-group knobs, as the shared switches every rank reads.
     fn insert_lane_env(&self, env: &mut BTreeMap<String, String>) {
         let runtime = &self.runtime;
-        let drafting = match (runtime.drafting, self.is_inkling()) {
-            (Drafting::Default, _) => None,
-            (Drafting::On, true) => Some(("SPARKFLASH_INKLING_DRAFT", "dspark")),
-            (Drafting::Off, true) => Some(("SPARKFLASH_INKLING_DRAFT", "off")),
-            (Drafting::On, false) => Some(("SPARKFLASH_GLM_SPEC", "on")),
-            (Drafting::Off, false) => Some(("SPARKFLASH_GLM_SPEC", "off")),
+        // The neutral switch every lane group reads; the per-model names are refused.
+        let drafting = match runtime.drafting {
+            Drafting::Default => None,
+            Drafting::On => Some("on"),
+            Drafting::Off => Some("off"),
         };
-        if let Some((key, value)) = drafting {
-            env.insert(key.to_owned(), value.to_owned());
+        if let Some(value) = drafting {
+            env.insert("SPARKFLASH_DRAFT".to_owned(), value.to_owned());
         }
         if let Some(mib) = runtime.lane_memory_mb {
             env.insert("SPARKFLASH_LANE_MEMORY_MB".to_owned(), mib.to_string());
@@ -1783,10 +1695,7 @@ impl SparkConfig {
             env.insert("SPARKFLASH_JOINT_ROUNDS".to_owned(), "off".to_owned());
         }
         if let Some(chunk) = runtime.prefill_chunk {
-            env.insert(
-                "SPARKFLASH_INKLING_PREFILL_CHUNK".to_owned(),
-                chunk.to_string(),
-            );
+            env.insert("SPARKFLASH_PREFILL_CHUNK".to_owned(), chunk.to_string());
         }
     }
 
@@ -1879,41 +1788,33 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(digest)
 }
 
-/// Make a model id or directory name safe as one path component.
-/// A stable short digest for a path used as one converted-weights directory component.
-fn short_hash(value: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    value.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
+/// `~` expanded against this node's home, as every node expands the paths the file names.
+pub use sparkflash_weights::home::expand_home;
 
-fn sanitize_scope(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-    let mut last_was_dash = false;
-    for character in value.trim().chars() {
-        if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-            result.push(character);
-            last_was_dash = false;
-        } else if !last_was_dash {
-            result.push('-');
-            last_was_dash = true;
+/// The file the control plane loads when no `--config` names one: [DEFAULT_CONFIG_PATH].
+///
+/// # Errors
+/// `legacy` (the working directory's `sparkflash.toml`) exists and is not the shared file itself
+/// (or a link to it): the old file would otherwise be passed over without a word.
+pub fn default_config_path(legacy: &Path) -> Result<PathBuf, String> {
+    let shared = expand_home(DEFAULT_CONFIG_PATH);
+    if legacy.exists() {
+        let same = matches!(
+            (std::fs::canonicalize(legacy), std::fs::canonicalize(&shared)),
+            (Ok(left), Ok(right)) if left == right
+        );
+        if !same {
+            return Err(format!(
+                "{} is the configuration's old home; the shared one is {} so every checkout \
+                 runs against the same environment. Move it there (or link it there), or pass \
+                 --config {}",
+                legacy.display(),
+                shared.display(),
+                legacy.display()
+            ));
         }
     }
-    result.trim_matches(['-', '.']).to_owned()
-}
-
-/// `path` with a leading `~/` (or a bare `~`) replaced by `$HOME`.
-#[must_use]
-pub fn expand_home(path: &str) -> PathBuf {
-    let home = || std::env::var_os("HOME").map(PathBuf::from);
-    if path == "~" {
-        return home().unwrap_or_else(|| PathBuf::from(path));
-    }
-    match (path.strip_prefix("~/"), home()) {
-        (Some(rest), Some(home)) => home.join(rest),
-        _ => PathBuf::from(path),
-    }
+    Ok(shared)
 }
 
 /// Resolves `path` against `root` unless it is already absolute.
@@ -1992,7 +1893,6 @@ mod tests {
         assert_eq!(profile.model_type, "qwen3_5_moe");
         assert_eq!(profile.engine, DYNAMIC_ENGINE_ID);
         assert_eq!(profile.world_size, 1);
-        assert_eq!(profile.worlds, &[1]);
         assert!(!profile.requires_conversion);
         assert!(!profile.requires_cubins);
         // The text-only spelling the checkpoint's text_config carries resolves to the same entry.
@@ -2008,7 +1908,6 @@ mod tests {
         assert_eq!(profile.model_type, "dory");
         assert_eq!(profile.engine, DYNAMIC_ENGINE_ID);
         assert_eq!(profile.world_size, 1);
-        assert_eq!(profile.worlds, &[1]);
         assert!(!profile.requires_conversion);
         assert!(!profile.requires_cubins);
     }
@@ -2127,25 +2026,37 @@ mod tests {
         config.model.weights = GLM_WEIGHTS_ID.to_owned();
         config.model.id = GLM_MODEL_ID.to_owned();
         config.model.checkpoint = "/data/GLM-5.3-Flash".to_owned();
-        config.model.cubins.clear();
         config.engine.kind = GLM_ENGINE_ID.to_owned();
         config.runtime.max_context_tokens = GLM_CONTEXT_TOKENS;
         config
             .validate()
             .expect("the GLM four-Spark plan validates");
         assert!(config.is_glm());
+        assert!(config.is_base());
+        assert!(config.is_lane_group());
         assert!(!config.is_qwen());
         assert!(!config.is_solo());
         assert_eq!(config.world_size(), WORLD_SIZE);
         assert!(config.requires_conversion());
-        assert!(!config.requires_cubins());
+        // The base's kernels are the external cubin directory.
+        assert!(config.requires_cubins());
         assert!(!config.requires_conversion_manifest());
         assert_eq!(config.max_context_tokens(), GLM_CONTEXT_TOKENS);
         let env = config.launch_env();
         assert_eq!(env["SPARKFLASH_MODEL"], GLM_WEIGHTS_ID);
         assert_eq!(env["SPARKFLASH_CONTEXT"], GLM_CONTEXT_TOKENS.to_string());
         assert_eq!(env["SPARK_MAX_SEQ_LEN"], GLM_CONTEXT_TOKENS.to_string());
-        assert!(!env.contains_key("SPARKFLASH_CUBINS"));
+        assert_eq!(
+            env["SPARKFLASH_CUBINS"],
+            config.cubins_path().display().to_string()
+        );
+        // The base's group reads the V4.1 lane count; --concurrency with --fuse-batch is a
+        // pack's, which the base refuses.
+        assert_eq!(
+            env["SPARKFLASH_LANES"],
+            config.runtime.max_concurrency.to_string()
+        );
+        assert!(!env.contains_key("SPARKFLASH_CONCURRENCY"));
     }
 
     fn inkling_plan() -> SparkConfig {
@@ -2153,42 +2064,56 @@ mod tests {
         config.model.weights = INKLING_WEIGHTS_ID.to_owned();
         config.model.id = sparkflash_model::descriptor::INKLING2_SMALL_ID.to_owned();
         config.model.checkpoint = "/data/Inkling-2-Small".to_owned();
-        config.model.cubins.clear();
         config.engine.kind = INKLING_ENGINE_ID.to_owned();
         config.runtime.max_context_tokens = sparkflash_model::descriptor::INKLING2_CONTEXT_TOKENS;
         config.runtime.max_concurrency = GROUP_LANES;
         config
     }
 
+    /// Inkling serves on the base as GLM does: the base's four-rank group with the external
+    /// cubin directory, the V4.1 lane count, the base converter's manifest, and the shared
+    /// switches for its knobs (its per-model names are refused at boot).
     #[test]
-    fn an_inkling_plan_launches_its_lane_group_with_its_knobs() {
+    fn an_inkling_plan_launches_its_lane_group_on_the_base() {
         let mut config = inkling_plan();
         config
             .validate()
             .expect("the Inkling four-Spark plan validates");
-        assert!(config.is_inkling() && config.is_lane_group());
+        assert!(config.is_base() && config.is_lane_group());
         assert_eq!(config.world_size(), WORLD_SIZE);
         assert!(config.requires_conversion());
-        // Its kernels are built into the binary, and its converter writes no manifest.
-        assert!(!config.requires_cubins());
-        assert!(!config.requires_conversion_manifest());
+        // The base's kernels are the external cubin directory, and its converter writes a
+        // manifest after each rank file.
+        assert!(config.requires_cubins());
+        assert!(config.requires_conversion_manifest());
         let env = config.launch_env();
         assert_eq!(env["SPARKFLASH_MODEL"], INKLING_WEIGHTS_ID);
-        assert_eq!(env["SPARKFLASH_CONCURRENCY"], GROUP_LANES.to_string());
-        assert!(!env.contains_key("SPARKFLASH_LANES"));
-        assert!(!env.contains_key("SPARKFLASH_CUBINS"));
-        assert!(!env.contains_key("SPARKFLASH_INKLING_DRAFT"));
+        assert_eq!(
+            env["SPARKFLASH_CONTEXT"],
+            sparkflash_model::descriptor::INKLING2_CONTEXT_TOKENS.to_string()
+        );
+        assert_eq!(
+            env["SPARKFLASH_CUBINS"],
+            config.cubins_path().display().to_string()
+        );
+        // The base's group reads the V4.1 lane count; --concurrency with --fuse-batch is a
+        // pack's, which the base refuses.
+        assert_eq!(env["SPARKFLASH_LANES"], GROUP_LANES.to_string());
+        assert!(!env.contains_key("SPARKFLASH_CONCURRENCY"));
+        assert!(!env.contains_key("SPARKFLASH_DRAFT"));
+        assert!(!env.keys().any(|key| key.starts_with("SPARKFLASH_INKLING_")));
 
-        config.runtime.drafting = Drafting::On;
+        config.runtime.drafting = Drafting::Off;
         config.runtime.lane_memory_mb = Some(9000);
         config.runtime.joint_rounds = false;
         config.runtime.prefill_chunk = Some(4096);
-        config.validate().expect("every knob is Inkling's");
+        config.validate().expect("every knob is a lane group's");
         let env = config.launch_env();
-        assert_eq!(env["SPARKFLASH_INKLING_DRAFT"], "dspark");
+        assert_eq!(env["SPARKFLASH_DRAFT"], "off");
         assert_eq!(env["SPARKFLASH_LANE_MEMORY_MB"], "9000");
         assert_eq!(env["SPARKFLASH_JOINT_ROUNDS"], "off");
-        assert_eq!(env["SPARKFLASH_INKLING_PREFILL_CHUNK"], "4096");
+        assert_eq!(env["SPARKFLASH_PREFILL_CHUNK"], "4096");
+        assert!(!env.keys().any(|key| key.starts_with("SPARKFLASH_INKLING_")));
         let text = config.to_toml().expect("encodes");
         let loaded = SparkConfig::from_toml(&text).expect("decodes");
         assert_eq!(loaded.runtime, config.runtime);
@@ -2210,10 +2135,11 @@ mod tests {
         glm.runtime.max_context_tokens = GLM_CONTEXT_TOKENS;
         glm.runtime.drafting = Drafting::Off;
         glm.validate().expect("GLM drafts");
-        assert_eq!(glm.launch_env()["SPARKFLASH_GLM_SPEC"], "off");
+        assert_eq!(glm.launch_env()["SPARKFLASH_DRAFT"], "off");
+        // The base reads one prefill chunk for every family it serves, so a lane group takes it.
         glm.runtime.prefill_chunk = Some(4096);
-        let error = glm.validate().expect_err("GLM has no prefill chunk knob");
-        assert!(error.message.contains("runtime.prefill_chunk"), "{error}");
+        glm.validate().expect("GLM's base reads the prefill chunk");
+        assert_eq!(glm.launch_env()["SPARKFLASH_PREFILL_CHUNK"], "4096");
 
         let mut deepseek = SparkConfig::default();
         deepseek.validate().expect("the default plan validates");
@@ -2228,6 +2154,12 @@ mod tests {
         deepseek.runtime.lane_memory_mb = None;
         deepseek.runtime.joint_rounds = false;
         assert!(deepseek.validate().is_err());
+        deepseek.runtime.joint_rounds = true;
+        deepseek.runtime.prefill_chunk = Some(4096);
+        let error = deepseek
+            .validate()
+            .expect_err("the plan's prefill chunk is a lane group's knob");
+        assert!(error.message.contains("runtime.prefill_chunk"), "{error}");
     }
 
     #[test]
@@ -2378,8 +2310,8 @@ mod tests {
         let home = std::env::var("HOME").expect("HOME is set for tests");
         let mut config = SparkConfig::default();
         config.paths.repo_root = "/srv/sparkflash".to_owned();
-        let converted =
-            Path::new(&home).join("sparkflash/converted/models--deepseek-ai--DeepSeek-V4.1-Flash");
+        let converted = Path::new(&home)
+            .join(".cache/sparkflash/converted/models--deepseek-ai--DeepSeek-V4.1-Flash");
         assert_eq!(config.converted_path(), converted);
         assert_eq!(
             config.cubins_path(),
@@ -2406,6 +2338,40 @@ mod tests {
         assert_eq!(config.binary_path(), cwd.join("target/release/sparkflash"));
         assert_eq!(expand_home("~"), PathBuf::from(&home));
         assert_eq!(expand_home("~other/x"), PathBuf::from("~other/x"));
+    }
+
+    #[test]
+    fn a_stray_working_directory_file_is_refused_not_passed_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("sparkflash.toml");
+        let shared = default_config_path(&legacy).expect("no old file, the shared one");
+        assert!(
+            shared.ends_with(".cache/sparkflash/sparkflash.toml"),
+            "{}",
+            shared.display()
+        );
+        std::fs::write(&legacy, "").expect("old file");
+        let error = default_config_path(&legacy).expect_err("an old file is refused");
+        assert!(error.contains("--config"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_link_keeps_the_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = dir.path().join("shared.toml");
+        let link = dir.path().join("sparkflash.toml");
+        let config = SparkConfig::default();
+        config.save(&shared).expect("save the shared file");
+        std::os::unix::fs::symlink(&shared, &link).expect("link");
+        config.save(&link).expect("save through the link");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link")
+                .file_type()
+                .is_symlink()
+        );
+        SparkConfig::load(&shared).expect("the shared file reads back");
     }
 
     #[test]

@@ -12,32 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The grouped sparse attention (q4e_attn_group) against the per-head kernel it replaces.
+//! The grouped sparse attention (token_attn_group) against the per-head kernel it replaces.
 //!
 //! The grouped kernel reads a token's selected keys and values once for four query heads of a
-//! KV head, and promises each head's output bit for bit as q4e_attn computes it alone. These
+//! KV head, and promises each head's output bit for bit as token_attn computes it alone. These
 //! tests hold it to that at the released shape and a narrower one, over selections from empty
 //! to the most it stages. They skip - loudly - without an embedded cubin or a CUDA driver.
 
 use half::bf16;
-use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
+use sparkflash_kernels::cuda_driver::{Cuda, Kernel};
+use sparkflash_kernels::test_io::{self, download, upload};
 use sparkflash_model_qwen4_exp::device::{
     MAX_SELECTED_TOKENS, cubin_available, embedded_attn_cubin,
 };
 use sparkflash_ops::attention::{GQA_GROUP_KERNELS, GQA_GROUP_SELECTED, gqa_group_shared_bytes};
 
 fn open() -> Option<Cuda> {
-    if !cubin_available() {
-        eprintln!("skipped: this build embeds no Qwen4-Exp cubin");
-        return None;
-    }
-    match Cuda::load() {
-        Ok(cuda) => Some(cuda),
-        Err(error) => {
-            eprintln!("skipped: no CUDA driver ({error})");
-            None
-        }
-    }
+    test_io::cuda_or_skip((!cubin_available()).then_some("Qwen4-Exp cubin"))
 }
 
 /// A small deterministic generator, so a failure reproduces.
@@ -57,55 +48,6 @@ impl Lcg {
     }
 }
 
-fn upload(cuda: &Cuda, bytes: &[u8]) -> Deviceptr {
-    let mut total = 0;
-    let pointer = cuda.alloc(bytes.len().max(4), &mut total).expect("alloc");
-    cuda.copy_htod(&pointer, bytes).expect("upload");
-    pointer
-}
-
-fn upload_f32(cuda: &Cuda, values: &[f32]) -> Deviceptr {
-    upload(
-        cuda,
-        &values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-}
-
-fn upload_bf16(cuda: &Cuda, values: &[bf16]) -> Deviceptr {
-    upload(
-        cuda,
-        &values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-}
-
-fn upload_i32(cuda: &Cuda, values: &[i32]) -> Deviceptr {
-    upload(
-        cuda,
-        &values
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-}
-
-fn download_bits(cuda: &Cuda, pointer: &Deviceptr, elements: usize) -> Vec<u32> {
-    cuda.synchronize().expect("synchronize");
-    let mut bytes = vec![0u8; elements * 4];
-    cuda.copy_dtoh(&mut bytes, pointer).expect("download");
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|word| u32::from_le_bytes(*word))
-        .collect()
-}
-
 struct Shape {
     heads: usize,
     kv_heads: usize,
@@ -115,7 +57,7 @@ struct Shape {
 
 /// Every token's output from the per-head kernel and the grouped one, bit for bit. A selection
 /// past what the grouped kernel stages is left out: the host sends that configuration to
-/// q4e_attn.
+/// token_attn.
 fn grouped_matches_per_head(shape: &Shape, counts: &[usize]) {
     let Some(cuda) = open() else {
         return;
@@ -146,15 +88,15 @@ fn grouped_matches_per_head(shape: &Shape, counts: &[usize]) {
         }
     }
     let count: Vec<i32> = counts.iter().map(|&count| count as i32).collect();
-    let q = upload_f32(&cuda, &q);
-    let gate = upload_f32(&cuda, &gate);
-    let keys = upload_bf16(&cuda, &keys);
-    let values = upload_bf16(&cuda, &values);
-    let selected = upload_i32(&cuda, &selected);
-    let count = upload_i32(&cuda, &count);
+    let q = upload::<f32>(&cuda, &q);
+    let gate = upload::<f32>(&cuda, &gate);
+    let keys = upload::<bf16>(&cuda, &keys);
+    let values = upload::<bf16>(&cuda, &values);
+    let selected = upload::<i32>(&cuda, &selected);
+    let count = upload::<i32>(&cuda, &count);
     let run = |kernel: Kernel, group: usize| {
         // Filled with NaN, so a head the kernel never writes cannot match by accident.
-        let out = upload_f32(&cuda, &vec![f32::NAN; tokens * width]);
+        let out = upload::<f32>(&cuda, &vec![f32::NAN; tokens * width]);
         cuda.launch(
             kernel,
             ((heads / group) as u32, tokens as u32, 1),
@@ -172,18 +114,19 @@ fn grouped_matches_per_head(shape: &Shape, counts: &[usize]) {
                 head_dim as u64,
                 groups as u64,
                 MAX_SELECTED_TOKENS as u64,
+                0,
             ],
         )
         .expect("launch");
-        download_bits(&cuda, &out, tokens * width)
+        download::<u32>(&cuda, &out, tokens * width)
     };
     let (_, per_head) = cuda
-        .load_named(embedded_attn_cubin(), "q4e_attn")
-        .expect("the cubin carries q4e_attn");
+        .load_named(embedded_attn_cubin(), "token_attn")
+        .expect("the cubin carries token_attn");
     let reference = run(per_head, 1);
     assert!(
         reference.iter().all(|&bits| !f32::from_bits(bits).is_nan()),
-        "q4e_attn left an output unwritten"
+        "token_attn left an output unwritten"
     );
     let mut checked = 0;
     for (group, name) in GQA_GROUP_KERNELS {
@@ -208,7 +151,7 @@ fn grouped_matches_per_head(shape: &Shape, counts: &[usize]) {
                 {
                     panic!(
                         "{name}: token {token} ({selected} selected) head {head} channel {dim}: \
-                         {} against q4e_attn's {}",
+                         {} against token_attn's {}",
                         f32::from_bits(grouped[at + dim]),
                         f32::from_bits(reference[at + dim]),
                     );
@@ -282,13 +225,13 @@ fn bench_the_attention_kernels() {
     let (heads, kv_heads, head_dim, context) = (24usize, 2usize, 256usize, 8192usize);
     let groups = heads / kv_heads;
     let mut rng = Lcg(0xbe_7c4);
-    let keys = upload_bf16(
+    let keys = upload::<bf16>(
         &cuda,
         &(0..context * kv_heads * head_dim)
             .map(|_| bf16::from_f32(rng.next()))
             .collect::<Vec<_>>(),
     );
-    let values = upload_bf16(
+    let values = upload::<bf16>(
         &cuda,
         &(0..context * kv_heads * head_dim)
             .map(|_| bf16::from_f32(rng.next()))
@@ -303,11 +246,11 @@ fn bench_the_attention_kernels() {
         (128, 1024),
     ] {
         let width = heads * head_dim;
-        let q = upload_f32(
+        let q = upload::<f32>(
             &cuda,
             &(0..rows * width).map(|_| rng.next()).collect::<Vec<_>>(),
         );
-        let gate = upload_f32(
+        let gate = upload::<f32>(
             &cuda,
             &(0..rows * width).map(|_| rng.next()).collect::<Vec<_>>(),
         );
@@ -328,14 +271,14 @@ fn bench_the_attention_kernels() {
                 }
             }
         }
-        let selected = upload_i32(&cuda, &selected);
-        let counts = upload_i32(&cuda, &vec![count as i32; rows]);
-        let out = upload_f32(&cuda, &vec![0.0; rows * width]);
+        let selected = upload::<i32>(&cuda, &selected);
+        let counts = upload::<i32>(&cuda, &vec![count as i32; rows]);
+        let out = upload::<f32>(&cuda, &vec![0.0; rows * width]);
         let mut line = format!("rows {rows:>3} selected {count}:");
         let grouped = GQA_GROUP_KERNELS
             .iter()
             .map(|&(group, name)| (group, name, gqa_group_shared_bytes(group)));
-        for (group, name, shared) in std::iter::once((1, "q4e_attn", 0)).chain(grouped) {
+        for (group, name, shared) in std::iter::once((1, "token_attn", 0)).chain(grouped) {
             let (_, kernel) = cuda
                 .load_named_shared(embedded_attn_cubin(), name, shared)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -357,6 +300,7 @@ fn bench_the_attention_kernels() {
                         head_dim as u64,
                         groups as u64,
                         MAX_SELECTED_TOKENS as u64,
+                        0,
                     ],
                 )
                 .expect("launch")

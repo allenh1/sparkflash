@@ -57,8 +57,6 @@ use serde_json::{Value, json};
 use sparkflash_device::resident::{
     CHAIN_LAYERS, HeaderEntry, MTP_LAYERS, OperandLayout, ResidentPlan,
 };
-use sparkflash_engine::config::ModelConfig;
-use sparkflash_engine::safetensors::{CheckpointIndex, SafeTensorsSource};
 
 /// The stage name in --run-stage.
 pub const STAGE: &str = "attn-operands";
@@ -70,7 +68,9 @@ pub const USAGE: &str = "sparkflash device-chain --run-stage attn-operands (--te
 /// The checkpoint's native dense projection kernel family (wq_a, wkv, wq_b, wo_b): E4M3
 /// activation codes with ue8m0 block-32 scales against B12x E4M3 weights, f32 accumulate, bf16
 /// output (D39 rule 1; docs/archive/build/native-kernel-arithmetic-audit.md section 2.1).
-pub const KERNEL_DENSE: &str = "b12x_mxfp8_dense_sm121";
+pub fn kernel_dense() -> &'static str {
+    crate::plan::handles().dense_fallback
+}
 /// The BF16-activation grouped wo_a kernel: the released rule's native projection for wo_a only
 /// (D39 task-29 note).
 pub const KERNEL_WO_A: &str = "b12x_bf16a_mxfp8w_wo_a_sm121";
@@ -232,7 +232,20 @@ pub fn run(args: &[&str]) -> ExitCode {
 /// Runs the gate and returns its outcome and the evidence path.
 fn run_lines(args: &[&str]) -> Result<(GateOutcome, PathBuf), String> {
     let args = GateArgs::parse(args)?;
-    let (entries, source) = load_entries(&args)?;
+    if crate::plan::installed().is_none()
+        && let Some(dir) = args.checkpoint.as_deref()
+    {
+        let plan = crate::plan::plan_from_path(dir, args.world, args.rank)?;
+        crate::plan::install(plan)
+            .map_err(|error| format!("install the checkpoint description: {error}"))?;
+    }
+    // The format the configuration declares is the one this gate judges headers against: a
+    // 128-tile release is refused here rather than bound as a B12x operand.
+    let config = match crate::plan::installed() {
+        Some(description) => description.values().clone(),
+        None => crate::plan::cached_values().clone(),
+    };
+    let (entries, source) = load_entries(&args, &config)?;
     let plan = ResidentPlan::plan(args.rank, args.world, entries)
         .map_err(|error| format!("plan rank {}: {error}", args.rank))?;
     let outcome = evaluate(&plan, args.rank, args.world, &source, args.expect_plan_hash)?;
@@ -250,9 +263,18 @@ fn run_lines(args: &[&str]) -> Result<(GateOutcome, PathBuf), String> {
 }
 
 /// Loads the header entries from a checkpoint directory or a header dump.
-fn load_entries(args: &GateArgs) -> Result<(Vec<HeaderEntry>, String), String> {
+fn load_entries(
+    args: &GateArgs,
+    config: &crate::plan::ModelConfig,
+) -> Result<(Vec<HeaderEntry>, String), String> {
     if let Some(path) = &args.tensor_index {
-        let entries = crate::tp4_resident::entries_from_tensor_index(path)?;
+        let entries = crate::tp4_resident::entries_from_tensor_index(path)?
+            .into_iter()
+            .map(|entry| {
+                let format = tensor_format(&entry.name, &entry.dtype, config);
+                entry.with_format(format)
+            })
+            .collect::<Vec<_>>();
         let seen = entries.len();
         return Ok((
             entries,
@@ -264,29 +286,56 @@ fn load_entries(args: &GateArgs) -> Result<(Vec<HeaderEntry>, String), String> {
         .as_ref()
         .ok_or_else(|| "one of --tensor-index or --checkpoint is required".to_string())?;
     let index_path = dir.join("model.safetensors.index.json");
-    let index = CheckpointIndex::load(&index_path)
-        .map_err(|error| format!("read the checkpoint index: {error}"))?;
-    let source = SafeTensorsSource::open(dir.clone(), &index_path)
+    let source = sparkflash_model::layout::open_checkpoint(dir.clone(), &index_path)
         .map_err(|error| format!("open the checkpoint {}: {error}", dir.display()))?;
+    // The source's index, not the file's: it answers to the layout's slots.
+    let index = source.index();
     let mut entries = Vec::with_capacity(index.weight_map.len());
-    for name in index.names() {
+    // A stacked expert tensor is planned by its views' per-expert names.
+    for name in source.planned_names() {
         let header = source
             .header(name)
             .map_err(|error| format!("{name}: {error}"))?;
         let tensor = header
             .tensor(name)
             .map_err(|error| format!("{name}: {error}"))?;
-        entries.push(HeaderEntry::new(
-            name.to_string(),
-            tensor.dtype.clone(),
-            tensor.shape.clone(),
-        ));
+        let format = tensor_format(name, tensor.dtype.as_str(), config);
+        entries.push(
+            HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
+                .with_format(format),
+        );
     }
     let seen = entries.len();
     Ok((
         entries,
         format!("checkpoint {} ({seen} tensors)", dir.display()),
     ))
+}
+
+/// The stored format a header states, for the tensors this gate judges.
+///
+/// The gate is the attention operand path: a projection weight is read in the dense class's
+/// format, which the configuration declares, and a scale tensor carries no arithmetic of its own
+/// (the weight's format sizes it). Every other tensor is bound as stored.
+fn tensor_format(
+    name: &str,
+    dtype: &str,
+    config: &crate::plan::ModelConfig,
+) -> Option<sparkflash_model::format::StoredFormat> {
+    let projection = [
+        ".wq_a.weight",
+        ".wkv.weight",
+        ".wq_b.weight",
+        ".wo_a.weight",
+        ".wo_b.weight",
+    ]
+    .iter()
+    .any(|leaf| name.ends_with(leaf));
+    if projection && dtype == "F8_E4M3" {
+        Some(config.dense_format())
+    } else {
+        None
+    }
 }
 
 /// The projection leaf of a planned attention weight name.
@@ -320,7 +369,7 @@ fn attention_weight_leaf(name: &str) -> Option<&'static str> {
 fn kernel_family(leaf: &str) -> &'static str {
     match leaf {
         "wo_a" => KERNEL_WO_A,
-        _ => KERNEL_DENSE,
+        _ => kernel_dense(),
     }
 }
 
@@ -332,7 +381,22 @@ fn evaluate(
     source: &str,
     expect_plan_hash: Option<u64>,
 ) -> Result<GateOutcome, String> {
-    let config = ModelConfig::v41_flash().map_err(|error| format!("model config: {error}"))?;
+    let config = match crate::plan::installed() {
+        Some(description) => description.values().clone(),
+        None => {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                crate::plan::released_values().map_err(|error| format!("model config: {error}"))?
+            }
+            #[cfg(not(any(test, feature = "test-support")))]
+            {
+                return Err(
+                    "attn operands: no plan is installed, so the rank geometry has no model                      description; pass --checkpoint or open the checkpoint first"
+                        .to_string(),
+                );
+            }
+        }
+    };
     let geometry = crate::resident_weights::rank_attention_geometry(&config, rank, world)?;
     let planned: BTreeMap<&str, &sparkflash_device::resident::ResidentShard> = plan
         .shards()
@@ -398,6 +462,7 @@ fn evaluate(
             OperandLayout::B12x {
                 cols,
                 inner,
+                block,
                 weight_bytes,
                 scale_bytes,
             } => {
@@ -408,15 +473,19 @@ fn evaluate(
                     ));
                 }
                 let scale_name = format!("{}.scale", shard.name.trim_end_matches(".weight"));
+                // The plane's size is the format's: one scale a block, block from the format the
+                // plan resolved for the weight. No dtype word is consulted.
                 match planned
                     .get(scale_name.as_str())
                     .map(|scale| scale.operand_layout())
                 {
-                    Some(OperandLayout::Stored { dtype, bytes })
-                        if dtype == "F8_E8M0" && bytes == scale_bytes => {}
+                    Some(OperandLayout::Stored { bytes, .. }) if bytes == scale_bytes => {}
                     Some(OperandLayout::Stored { dtype, bytes }) => {
                         return Err(format!(
-                            "{scale_name}: stored {dtype} {bytes} B but the B12x scale grid is F8_E8M0 {scale_bytes} B"
+                            "{scale_name}: stored {bytes} B ({dtype} in the file) but the {block}-value {} grid is {scale_bytes} B",
+                            shard
+                                .format
+                                .map_or("stored", |format| format.scale_values().name())
                         ));
                     }
                     Some(OperandLayout::B12x { .. }) => {
@@ -501,7 +570,7 @@ fn evaluate(
         let layer0_b12x = layer0
             .iter()
             .filter(|leaf| {
-                plan.operand_layout(&format!("layers.0.attn.{leaf}.weight"))
+                plan.operand_layout(crate::plan::layer_claim(0, &format!("attn.{leaf}.weight")))
                     .is_some_and(|layout| layout.is_b12x())
             })
             .count();
@@ -714,29 +783,28 @@ mod tests {
                 ("wo_b", [5120, 8192], [160, 256]),
             ] {
                 entries.push(entry(
-                    &format!("layers.{layer}.attn.{name}.weight"),
+                    crate::plan::layer_claim(layer, &format!("attn.{name}.weight")),
                     "F8_E4M3",
                     &weight,
                 ));
                 entries.push(entry(
-                    &format!("layers.{layer}.attn.{name}.scale"),
+                    crate::plan::layer_claim(layer, &format!("attn.{name}.scale")),
                     "F8_E8M0",
                     &scale,
                 ));
             }
             entries.push(entry(
-                &format!("layers.{layer}.attn.q_norm.weight"),
+                crate::plan::layer_claim(layer, "attn.q_norm.weight"),
                 "BF16",
                 &[1280],
             ));
             entries.push(entry(
-                &format!("layers.{layer}.attn.kv_norm.weight"),
+                crate::plan::layer_claim(layer, "attn.kv_norm.weight"),
                 "BF16",
                 &[512],
             ));
         }
         for layer in 0..MTP_LAYERS {
-            let prefix = format!("mtp.{layer}.attn");
             for (name, weight, scale) in [
                 ("wq_a", [1280usize, 5120], [40usize, 160]),
                 ("wq_b", [32768, 1280], [1024, 40]),
@@ -745,14 +813,26 @@ mod tests {
                 ("wo_b", [5120, 8192], [160, 256]),
             ] {
                 entries.push(entry(
-                    &format!("{prefix}.{name}.weight"),
+                    crate::plan::mtp_claim(layer, &format!("attn.{name}.weight")),
                     "F8_E4M3",
                     &weight,
                 ));
-                entries.push(entry(&format!("{prefix}.{name}.scale"), "F8_E8M0", &scale));
+                entries.push(entry(
+                    crate::plan::mtp_claim(layer, &format!("attn.{name}.scale")),
+                    "F8_E8M0",
+                    &scale,
+                ));
             }
-            entries.push(entry(&format!("{prefix}.q_norm.weight"), "BF16", &[1280]));
-            entries.push(entry(&format!("{prefix}.kv_norm.weight"), "BF16", &[512]));
+            entries.push(entry(
+                crate::plan::mtp_claim(layer, "attn.q_norm.weight"),
+                "BF16",
+                &[1280],
+            ));
+            entries.push(entry(
+                crate::plan::mtp_claim(layer, "attn.kv_norm.weight"),
+                "BF16",
+                &[512],
+            ));
         }
         entries
     }

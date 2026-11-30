@@ -32,7 +32,12 @@
 //! LM head scores it. There is deliberately no final RMSNorm: the released model has none, which
 //! is why the tensor plan has no model.norm weight.
 
+use sparkflash_model::numerics_coverage::Recorder as CoverageRecorder;
+use sparkflash_model::numerics_monitors::{
+    Probe as MonitorProbe, Recorder as MonitorRecorder, probe_eligible,
+};
 use sparkflash_weights::linear_attention::{self, Decay};
+use sparkflash_weights::lowrank_hyper::{self, sigmoid, silu};
 use sparkflash_weights::topk;
 
 use crate::config::{LayerKind, Qwen4ExpConfig};
@@ -299,14 +304,6 @@ fn narrow_to_bf16(row: &mut [f32]) {
     }
 }
 
-fn silu(value: f32) -> f32 {
-    value / (1.0 + (-value).exp())
-}
-
-fn sigmoid(value: f32) -> f32 {
-    1.0 / (1.0 + (-value).exp())
-}
-
 fn softplus(value: f32) -> f32 {
     if value > 20.0 {
         value
@@ -318,19 +315,7 @@ fn softplus(value: f32) -> f32 {
 /// The zero-centred grouped RMSNorm: the released weight is a delta from 1, and group_size
 /// splits the row into independent blocks (Qwen4ExpTextRMSNorm with group_size).
 fn rms_norm(input: &[f32], weight: &[f32], group_size: usize, eps: f32) -> Vec<f32> {
-    assert_eq!(input.len(), weight.len(), "norm width");
-    assert!(group_size > 0 && input.len().is_multiple_of(group_size));
-    let mut out = vec![0.0; input.len()];
-    for start in (0..input.len()).step_by(group_size) {
-        let block = &input[start..start + group_size];
-        let mean_square: f32 =
-            block.iter().map(|value| value * value).sum::<f32>() / group_size as f32;
-        let scale = 1.0 / (mean_square + eps).sqrt();
-        for offset in 0..group_size {
-            out[start + offset] = block[offset] * scale * (1.0 + weight[start + offset]);
-        }
-    }
-    out
+    lowrank_hyper::grouped_norm(input, weight, group_size, eps)
 }
 
 /// The output gate activation of Gated DeltaNet's gated RMSNorm
@@ -374,41 +359,21 @@ fn hyper_mix(
     config: &Qwen4ExpConfig,
     inject: bool,
 ) -> (Vec<f32>, Vec<f32>) {
-    let hc = config.hc_count;
-    let hidden = config.hidden_size;
-    let normed = rms_norm(hyper_input, &block.norm, hidden, config.rms_norm_eps as f32);
-    if config.plain_residual() {
-        // Qwen3.5/3.6: the branch reads the stream's pre-norm and its output is added back with
-        // weight one. The final "mixer" is the model's last norm.
-        return (normed, if inject { vec![1.0] } else { Vec::new() });
-    }
-    let down = block.down.matvec(&normed);
-    let down: Vec<f32> = down.iter().map(|value| silu(value / hc as f32)).collect();
-    let up = block.up.matvec(&down);
-    let mut mixed = vec![0.0f32; hidden];
-    for stream in 0..hc {
-        for column in 0..hidden {
-            mixed[column] +=
-                sigmoid(up[stream * hidden + column]) * normed[stream * hidden + column];
-        }
-    }
-    for value in &mut mixed {
-        *value /= hc as f32;
-    }
-    let injection = if inject {
-        let weights = block
-            .inject
-            .as_ref()
-            .expect("an injecting hyper-connection has a block_inject weight");
-        weights
-            .matvec(&normed)
-            .into_iter()
-            .map(|value| 2.0 * sigmoid(value / hc as f32))
-            .collect()
-    } else {
-        Vec::new()
+    // Qwen3.5/3.6's plain residual is the one-stream case: the branch reads the stream's
+    // pre-norm, its output is added back with weight one, and the final "mixer" is the model's
+    // last norm.
+    let weights = lowrank_hyper::LowRankWeights {
+        norm: &block.norm,
+        mix: (!config.plain_residual()).then_some((&block.down.data[..], &block.up.data[..])),
+        inject: block.inject.as_ref().map(|weights| &weights.data[..]),
     };
-    (mixed, injection)
+    lowrank_hyper::mix(
+        &weights,
+        hyper_input,
+        (config.hc_count, config.hidden_size),
+        config.rms_norm_eps as f32,
+        inject,
+    )
 }
 
 fn inject_branch(
@@ -417,16 +382,18 @@ fn inject_branch(
     injection: &[f32],
     hidden: usize,
 ) -> Vec<f32> {
-    let mut out = hyper_input.to_vec();
-    for (stream, weight) in injection.iter().enumerate() {
-        for column in 0..hidden {
-            out[stream * hidden + column] += branch[column] * weight;
-        }
-    }
-    out
+    lowrank_hyper::inject(hyper_input, branch, injection, hidden)
 }
 
-fn moe_forward(weights: &MoeWeights, config: &Qwen4ExpConfig, input: &[f32]) -> Vec<f32> {
+fn moe_forward(
+    weights: &MoeWeights,
+    config: &Qwen4ExpConfig,
+    input: &[f32],
+    layer: usize,
+    row: usize,
+    coverage: Option<&mut CoverageRecorder>,
+    mut monitors: Option<&mut MonitorRecorder>,
+) -> Vec<f32> {
     let hidden = config.hidden_size;
     let shared = expert_forward(&weights.shared, input);
     let gate = sigmoid(weights.shared_gate.matvec(input)[0]);
@@ -450,15 +417,30 @@ fn moe_forward(weights: &MoeWeights, config: &Qwen4ExpConfig, input: &[f32]) -> 
         1.0,
         &mut selected,
     );
+    if let Some(recorder) = coverage {
+        for (expert, _) in &selected {
+            recorder.hit(layer, *expert);
+        }
+    }
     let mut out = vec![0.0f32; hidden];
     for (expert, weight) in selected {
         let body = expert_forward(&weights.experts[expert], input);
+        if row == 0
+            && let Some(recorder) = monitors.as_mut()
+        {
+            recorder.record_expert(layer, expert, &body);
+        }
         for column in 0..hidden {
             out[column] += weight * body[column];
         }
     }
     for column in 0..hidden {
         out[column] += gate * shared[column];
+    }
+    if row == 0
+        && let Some(recorder) = monitors.as_mut()
+    {
+        recorder.record_layer(layer, &out);
     }
     out
 }
@@ -980,6 +962,49 @@ impl Qwen4ExpWeights {
                 .map_err(ForwardError::new)?;
         }
         let start_position = state.position;
+        // Off unless SPARKFLASH_NUMERICS_COVERAGE names a path. The recorder is a local, so the
+        // unset case costs one environment lookup per forward and nothing per expert.
+        let mut coverage = CoverageRecorder::from_env(
+            crate::MODEL_ID,
+            self.layers.iter().map(|_| config.num_experts).collect(),
+        );
+        if let Some(recorder) = coverage.as_mut() {
+            recorder.input_auto_ids(tokens);
+        }
+        // A monitor dump is one probe, and the probe is the first *decode step*: this forward's
+        // token chunk at its absolute position, when the chunk is at most the few-row band. A
+        // prompt's prefill is wider, runs the bulk GEMM on every build, and must not consume the
+        // probe. The reference and candidate runs must feed the same chunk.
+        let mut monitors = if probe_eligible(tokens.len()) {
+            match MonitorRecorder::from_env(
+                crate::MODEL_ID,
+                MonitorProbe {
+                    name: format!("decode-position-{start_position}"),
+                    prompt_ids: tokens.to_vec(),
+                    position: start_position,
+                    rows: tokens.len(),
+                },
+                config.hidden_size,
+            ) {
+                Ok(recorder) => recorder,
+                // A monitor dump is one probe. The first decode step in this process wrote it; a
+                // later decode step (the next token, another request) is a different probe. The
+                // recorder refuses to merge it; the serving forward stops recording rather than
+                // failing the request, and the log says why.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        eprintln!("sparkflash numerics: {error}; not recording later forwards");
+                    });
+                    None
+                }
+                Err(error) => {
+                    return Err(ForwardError::new(format!("monitor dump: {error}")));
+                }
+            }
+        } else {
+            None
+        };
         let mut hyper: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
         for token in tokens {
             let embedding = &self.embed.data
@@ -1049,10 +1074,18 @@ impl Qwen4ExpWeights {
                 mixed_rows.push(mixed);
                 injections.push(injection);
             }
-            let moe_rows: Vec<Vec<f32>> = mixed_rows
-                .iter()
-                .map(|row| moe_forward(&layer.moe, config, row))
-                .collect();
+            let mut moe_rows: Vec<Vec<f32>> = Vec::with_capacity(mixed_rows.len());
+            for (row, row_values) in mixed_rows.iter().enumerate() {
+                moe_rows.push(moe_forward(
+                    &layer.moe,
+                    config,
+                    row_values,
+                    index,
+                    row,
+                    coverage.as_mut(),
+                    monitors.as_mut(),
+                ));
+            }
             for (row, (moe_row, injection)) in
                 hyper.iter_mut().zip(moe_rows.into_iter().zip(injections))
             {
@@ -1066,6 +1099,16 @@ impl Qwen4ExpWeights {
             logits.push(self.lm_head.matvec(&mixed));
         }
         state.position += tokens.len();
+        if let Some(recorder) = coverage {
+            recorder
+                .write()
+                .map_err(|error| ForwardError::new(format!("coverage dump: {error}")))?;
+        }
+        if let Some(mut recorder) = monitors {
+            recorder
+                .write()
+                .map_err(|error| ForwardError::new(format!("monitor dump: {error}")))?;
+        }
         Ok(logits)
     }
 
@@ -1293,6 +1336,76 @@ mod tests {
         }
     }
 
+    /// The base's host walk runs the PLE through [sparkflash_weights::ple::ple_branch]; this
+    /// crate's own branch is the oracle it must equal, bit for bit, over a chunked sequence (doc
+    /// 09 P1).
+    #[test]
+    fn the_ple_branch_is_the_shared_body_s_arithmetic() {
+        let config = Qwen4ExpConfig::tiny();
+        let width = config.hyper_width();
+        let dim = config.hidden_size;
+        let embed = config.ple_embed_dim;
+        let mut rng = Rng::new(23);
+        let weights = PleWeights {
+            key_proj: rng.mat(width, embed, 0.3),
+            value_proj: rng.mat(dim, embed, 0.3),
+            norm_key: rng.vec(width, 0.2),
+            norm_query: rng.vec(width, 0.2),
+            norm_conv: rng.vec(width, 0.2),
+            conv: rng.vec(width * config.ple_conv_kernel_size, 0.5),
+        };
+        let count = 9;
+        let hidden: Vec<Vec<f32>> = (0..count).map(|_| rng.vec(width, 1.0)).collect();
+        let embeddings: Vec<Vec<f32>> = (0..count).map(|_| rng.vec(embed, 0.5)).collect();
+        let mut state = PleState {
+            conv: vec![vec![0.0; width]; (config.ple_conv_kernel_size - 1) * config.ngram_size],
+            hasher: PleHasher::new(&config, 0).expect("an eos"),
+        };
+        let mut oracle = Vec::new();
+        for (start, end) in [(0, 4), (4, 5), (5, count)] {
+            for row in ple_forward(
+                &weights,
+                &config,
+                &hidden[start..end],
+                &embeddings[start..end],
+                &mut state,
+            ) {
+                oracle.extend(row);
+            }
+        }
+        let branch = sparkflash_weights::ple::PleBranch {
+            key_proj: &weights.key_proj.data,
+            value_proj: &weights.value_proj.data,
+            norm_key: &weights.norm_key,
+            norm_query: &weights.norm_query,
+            norm_conv: &weights.norm_conv,
+            conv: &weights.conv,
+            streams: config.hc_count,
+            dim,
+            taps: config.ple_conv_kernel_size,
+            dilation: config.ngram_size,
+            eps: config.rms_norm_eps as f32,
+        };
+        let mut history = Vec::new();
+        let mut shared = Vec::new();
+        for (start, end) in [(0, 2), (2, count)] {
+            shared.extend(sparkflash_weights::ple::ple_branch(
+                &branch,
+                &hidden[start..end].concat(),
+                &embeddings[start..end].concat(),
+                &mut history,
+            ));
+        }
+        let bits = |values: &[f32]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&oracle), bits(&shared));
+        assert!(oracle.iter().any(|value| *value != 0.0));
+    }
+
     #[test]
     fn the_ple_contribution_changes_the_logits() {
         let (config, weights, ple) = tiny_model();
@@ -1332,6 +1445,95 @@ mod tests {
             )
             .expect_err("the token is out of range");
         assert!(error.to_string().contains("vocabulary"));
+    }
+
+    #[test]
+    fn the_reference_forward_can_record_routing_for_a_coverage_dump() {
+        let (config, weights, _ple) = tiny_model();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("coverage.json");
+        let mut recorder = CoverageRecorder::new(
+            "toy/qwen",
+            vec![config.num_experts; weights.layers.len()],
+            &path,
+        );
+        recorder.input("probe", 1);
+        let input = vec![0.01f32; config.hidden_size];
+        let _ = moe_forward(
+            &weights.layers[0].moe,
+            &config,
+            &input,
+            0,
+            0,
+            Some(&mut recorder),
+            None,
+        );
+        recorder.write().expect("the dump writes");
+        let text = std::fs::read_to_string(&path).expect("the dump is readable");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("the dump is JSON");
+        assert_eq!(
+            document["schema"],
+            sparkflash_model::numerics_coverage::SCHEMA
+        );
+        let hits = document["layers"][0]["hits"]
+            .as_array()
+            .expect("the layer has a hit list");
+        assert_eq!(hits.len(), config.num_experts);
+        let reached = hits
+            .iter()
+            .filter(|hit| hit.as_u64().expect("a hit count") > 0)
+            .count();
+        assert_eq!(reached, config.num_experts_per_tok);
+    }
+
+    #[test]
+    fn the_reference_forward_can_record_a_monitor_dump() {
+        let (config, weights, _ple) = tiny_model();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("monitors.json");
+        let mut recorder = MonitorRecorder::new(
+            "toy/qwen",
+            MonitorProbe {
+                name: "decode-position-0".to_owned(),
+                prompt_ids: vec![1],
+                position: 0,
+                rows: 1,
+            },
+            config.hidden_size,
+            vec![0, 1],
+            &path,
+        )
+        .expect("the sample is valid");
+        let input = vec![0.01f32; config.hidden_size];
+        let _ = moe_forward(
+            &weights.layers[0].moe,
+            &config,
+            &input,
+            0,
+            0,
+            None,
+            Some(&mut recorder),
+        );
+        recorder.write().expect("the dump writes");
+        let text = std::fs::read_to_string(&path).expect("the dump is readable");
+        let document: serde_json::Value = serde_json::from_str(&text).expect("the dump is JSON");
+        assert_eq!(
+            document["schema"],
+            sparkflash_model::numerics_monitors::SCHEMA
+        );
+        let values = document["layers"][0]["values"]
+            .as_array()
+            .expect("the layer has sampled values");
+        assert_eq!(values.len(), 2);
+        let experts = document["layers"][0]["experts"]
+            .as_array()
+            .expect("the layer has expert values");
+        assert_eq!(experts.len(), config.num_experts_per_tok);
+        assert!(experts.iter().all(|expert| {
+            expert["values"]
+                .as_array()
+                .is_some_and(|values| values.len() == 2)
+        }));
     }
 
     #[test]

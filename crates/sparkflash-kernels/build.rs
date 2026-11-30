@@ -35,7 +35,7 @@
 //!    * the kernel itself is compiled standalone, so it must be a self-contained translation
 //!      unit;
 //!    * every probed kernel is compiled on its own, so a failure names the file, and then
-//!      all forty-nine are compiled together with the trace macros enabled, which is the only
+//!      every probed source with a stem-cubin instance is compiled together with the trace macros enabled, while a stemless source is probed through its instance groups; together that is the only
 //!      check that can catch a collision BETWEEN kernel files.
 //!
 //!    None of that needs a GPU, only a CUDA frontend. When nvcc is absent but clang is present,
@@ -56,6 +56,475 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// The one list of kernel instances: source, entry symbol, and the shapes one rank sees.
+///
+/// The file is parsed here (and by sparkflash-ops' build script and scripts/instances.py) so the
+/// probe, the cubin build and the kernel baseline compile a source with the same defines. See
+/// docs/engine/06-base-reads-description.md section D.
+const INSTANCES_FILE: &str = "../../kernels/instances.toml";
+
+/// One entry symbol's shape arguments, read from kernels/instances.toml.
+#[derive(Debug, Clone)]
+struct Instance {
+    /// The file under kernels/, normalized to `kernels/<name>.cu`.
+    source: String,
+    /// The cubin the instance is linked into.
+    cubin: String,
+    /// The `-D` flags that carry the instance's shapes.
+    defines: Vec<String>,
+    /// The capacities this entry fixes that a launch reads back (`plan_rows`, `score_blocks`).
+    capacities: Vec<(String, usize)>,
+    /// The family's shape arguments, in family order, for the generated constant tables.
+    shapes: Vec<(String, usize)>,
+}
+
+/// Reads kernels/instances.toml and validates what the build depends on.
+///
+/// The validation is deliberately here and not only in the Python reader: a malformed list must
+/// fail the Cargo build, not only the shell build. It checks the fields a family needs, that the
+/// entry appears in its source, that entries are unique, and that a cubin name cannot escape the
+/// output directory.
+fn read_instances() -> Vec<Instance> {
+    let text = std::fs::read_to_string(INSTANCES_FILE).unwrap_or_else(|error| {
+        panic!("sparkflash-kernels: cannot read {INSTANCES_FILE}: {error}")
+    });
+    let document: toml::Value = toml::from_str(&text).unwrap_or_else(|error| {
+        panic!("sparkflash-kernels: {INSTANCES_FILE} is not TOML: {error}")
+    });
+    let version = document.get("version").and_then(toml::Value::as_integer);
+    assert_eq!(
+        version,
+        Some(1),
+        "sparkflash-kernels: {INSTANCES_FILE} must carry version = 1"
+    );
+    let rows = document
+        .get("instance")
+        .and_then(toml::Value::as_array)
+        .unwrap_or_else(|| {
+            panic!("sparkflash-kernels: {INSTANCES_FILE} has no [[instance]] tables")
+        });
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut instances = Vec::with_capacity(rows.len());
+    for (number, row) in rows.iter().enumerate() {
+        let table = row.as_table().unwrap_or_else(|| {
+            panic!("sparkflash-kernels: instance {} is not a table", number + 1)
+        });
+        let string = |key: &str| -> String {
+            table
+                .get(key)
+                .and_then(toml::Value::as_str)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "sparkflash-kernels: instance {} ({INSTANCES_FILE}) has no string {key}",
+                        number + 1
+                    )
+                })
+                .to_owned()
+        };
+        let named = string("source");
+        let file_name = named.strip_prefix("kernels/").unwrap_or(&named);
+        assert!(
+            !file_name.is_empty() && !file_name.contains('/'),
+            "sparkflash-kernels: instance {}: source {named:?} is not a file directly under kernels/",
+            number + 1
+        );
+        let source = format!("kernels/{file_name}");
+        let entry = string("entry");
+        assert!(
+            entry
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && entry.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "sparkflash-kernels: instance {}: entry {entry:?} is not a C identifier",
+            number + 1
+        );
+        let path = Path::new("../../kernels").join(file_name);
+        let body = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "sparkflash-kernels: instance {}: cannot read {}: {error}",
+                number + 1,
+                path.display()
+            )
+        });
+        assert!(
+            body.contains(&entry),
+            "sparkflash-kernels: instance {}: {entry} does not appear in {}",
+            number + 1,
+            path.display()
+        );
+        let family = string("family");
+        let keys: &[&str] = match family.as_str() {
+            "router" => &["hidden", "experts", "top_k"],
+            "routed" => &["hidden", "intermediate", "padded", "experts", "top_k"],
+            "seams" => &["hidden"],
+            // The DSpark drafter's one-rank geometry: the stream width and its copies, the tap
+            // layers, the attention latent and window, and the Markov head's rank.
+            "drafter" => &["hidden", "hc", "taps", "latent", "window", "markov_rank"],
+            // The multi-row/bulk family: every body is built for a hidden width; the
+            // routed-expert bodies also name the intermediate width, experts and slots.
+            "rows" => &["hidden", "intermediate", "experts", "top_k"],
+            // The certified head and the device reduction: the hidden width, this rank's
+            // vocabulary shard, and the rank shards the reduction folds.
+            "head" => &["hidden", "vocab_per_rank", "ranks"],
+            // The vision tower: width, query heads, patch side, MLP and aligner widths, and the
+            // expert count the image-token route selects over.
+            "vision" => &[
+                "hidden",
+                "heads",
+                "patch",
+                "intermediate",
+                "out_hidden",
+                "experts",
+                "top_k",
+            ],
+            // MLA / CSA2 attention: latent width, query and index head shapes, window, HSI pool.
+            "mla" => &[
+                "hidden",
+                "heads",
+                "head_dim",
+                "kv_lora",
+                "window",
+                "index_heads",
+                "index_head_dim",
+                "index_topk",
+                "hsi_blocks",
+                "hsi_block_tokens",
+                "ring_capacity",
+                "positions",
+            ],
+            // Candidate selection: indexer head shape, position bound and part geometry.
+            "select" => &[
+                "hidden",
+                "index_heads",
+                "index_head_dim",
+                "index_topk",
+                "positions",
+            ],
+            // CSA2 compression: the released hidden width, the latent width the append packs,
+            // the compression ratio and the position bound the claim states.
+            "csa2" => &["hidden", "head_dim", "ratio", "positions"],
+            // The grouped attention output projection: the query heads, their width, the
+            // output-group count and one group's output rank. The reduction width is
+            // heads / o_groups * head_dim.
+            "woa" => &["heads", "head_dim", "o_groups", "o_lora_rank"],
+            other => panic!(
+                "sparkflash-kernels: instance {}: family {other:?} is not a known family",
+                number + 1
+            ),
+        };
+        // The layer seams' hc is optional: only the hyper-connection bodies are compiled for a
+        // residual-stream count, and an instance that omits it must not be rejected.
+        let optional: &[&str] = match family.as_str() {
+            "seams" => &["hc"],
+            "routed" => &["plan_rows"],
+            "select" => &["score_blocks"],
+            _ => &[],
+        };
+        let cubin = table
+            .get("cubin")
+            .and_then(toml::Value::as_str)
+            .map_or_else(
+                || file_name.trim_end_matches(".cu").to_owned(),
+                str::to_owned,
+            );
+        assert!(
+            !cubin.is_empty() && cubin.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "sparkflash-kernels: instance {}: cubin {cubin:?} is not a stem",
+            number + 1
+        );
+        // A symbol is unique inside its cubin; a second shape exports the released symbols from
+        // its own cubin on purpose.
+        assert!(
+            seen.insert((cubin.clone(), entry.clone())),
+            "sparkflash-kernels: {entry} is listed twice in {cubin} ({INSTANCES_FILE})"
+        );
+        let mut defines = Vec::with_capacity(keys.len() + optional.len());
+        for key in keys.iter().chain(optional.iter()) {
+            let Some(value) = table.get(*key).and_then(toml::Value::as_integer) else {
+                if optional.contains(key) {
+                    continue;
+                }
+                panic!(
+                    "sparkflash-kernels: instance {} ({entry}): {key} is a positive integer",
+                    number + 1
+                );
+            };
+            assert!(
+                value > 0,
+                "sparkflash-kernels: instance {} ({entry}): {key} is a positive integer",
+                number + 1
+            );
+            defines.push(format!(
+                "-DSPARK_INSTANCE_{}_{}={value}u",
+                entry.to_ascii_uppercase(),
+                key.to_ascii_uppercase()
+            ));
+        }
+        let mut shapes = Vec::with_capacity(keys.len());
+        for key in keys.iter().chain(optional.iter()) {
+            if let Some(value) = table.get(*key).and_then(toml::Value::as_integer) {
+                shapes.push(((*key).to_owned(), value as usize));
+            }
+        }
+        let mut capacities = Vec::new();
+        for key in ["plan_rows", "score_blocks"] {
+            let Some(value) = table.get(key).and_then(toml::Value::as_integer) else {
+                continue;
+            };
+            assert!(
+                value > 0,
+                "sparkflash-kernels: instance {} ({entry}): {key} is a positive integer",
+                number + 1
+            );
+            capacities.push((key.to_ascii_uppercase(), value as usize));
+        }
+        instances.push(Instance {
+            source,
+            cubin,
+            defines,
+            capacities,
+            shapes,
+        });
+    }
+    instances
+}
+
+/// Writes the instance defines as Rust constants for the ABI tests.
+///
+/// One `<CUBIN>_DEFINES` string per compile group, holding the same `#define` lines
+/// `Consts::parse` reads from a source. A test extends its table with it, so the router and
+/// gate/up pins keep resolving the shape macros after the shapes moved out of the source.
+fn write_instance_defines(out_dir: &Path, groups: &[(String, String, Vec<String>)]) {
+    use std::fmt::Write as _;
+    let mut generated = String::from(
+        "// Generated by sparkflash-kernels/build.rs from kernels/instances.toml. Do not edit.\n",
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for (_source, cubin, defines) in groups {
+        assert!(
+            seen.insert(cubin.clone()),
+            "two compile groups share the cubin {cubin}; a cubin name is one output file"
+        );
+        let name = cubin.to_ascii_uppercase();
+        let _ = writeln!(
+            generated,
+            "/// The defines compile group {cubin} was built with."
+        );
+        let _ = write!(generated, "pub const {name}_DEFINES: &str = \"");
+        for define in defines {
+            let body = define
+                .strip_prefix("-D")
+                .unwrap_or_else(|| panic!("build.rs emits only -D flags, got {define:?}"));
+            let (key, value) = body
+                .split_once('=')
+                .unwrap_or_else(|| panic!("an instance define has no value: {define:?}"));
+            let _ = write!(generated, "#define {key} {value}\\n");
+        }
+        generated.push_str("\";\n");
+    }
+    std::fs::write(out_dir.join("kernel_instance_defines.rs"), generated)
+        .expect("write the generated instance defines");
+}
+
+/// Writes the capacities a launch reads back from the instance list.
+///
+/// A capacity is a bound the device body fixes (the routed dedup plan's row table) or the launch
+/// geometry it is measured at (the batched score blocks). Both used to be re-typed in the Rust
+/// launch code, where nothing kept them equal to the build. One cubin's entries must agree on a
+/// capacity, because the cubin is one compiled body.
+fn write_instance_capacities(out_dir: &Path, instances: &[Instance]) {
+    use std::fmt::Write as _;
+    let mut by_cubin: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, usize>,
+    > = std::collections::BTreeMap::new();
+    for instance in instances {
+        for (key, value) in &instance.capacities {
+            let slot = by_cubin
+                .entry(instance.cubin.clone())
+                .or_default()
+                .entry(key.clone())
+                .or_insert(*value);
+            assert_eq!(
+                *slot, *value,
+                "sparkflash-kernels: {} names two {key} values ({slot}, {value}); one cubin is one                  compiled body",
+                instance.cubin
+            );
+        }
+    }
+    let mut generated = String::from(
+        "// Generated by sparkflash-kernels/build.rs from kernels/instances.toml. Do not edit.
+         // The capacities the launch code reads from the instance entry.
+",
+    );
+    for (cubin, values) in by_cubin {
+        for (key, value) in values {
+            let _ = writeln!(
+                generated,
+                "/// {cubin}'s {key} capacity, from the instance entry."
+            );
+            let _ = writeln!(
+                generated,
+                "pub const {}_{}: usize = {value};",
+                cubin.to_ascii_uppercase(),
+                key
+            );
+        }
+    }
+    std::fs::write(out_dir.join("kernel_instance_capacities.rs"), generated)
+        .expect("write the generated instance capacities");
+}
+
+/// The widths `kernels/instances.toml` builds the rows family's twin set at, generated so the
+/// loader's rule (`src/rows_family.rs`) is the instance list's and no width is typed in Rust. A
+/// twin cubin is the released stem with `_h<width>` before its `_sm121` ending.
+fn write_rows_family_widths(out_dir: &Path, instances: &[Instance]) {
+    let widths: std::collections::BTreeSet<usize> = instances
+        .iter()
+        .filter_map(|instance| {
+            instance
+                .cubin
+                .strip_prefix("opt_rows_h")
+                .and_then(|rest| rest.strip_suffix("_sm121"))
+                .and_then(|width| width.parse().ok())
+        })
+        .collect();
+    let list = widths
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let generated = format!(
+        "// Generated by sparkflash-kernels/build.rs from kernels/instances.toml. Do not edit.\n\
+         /// The widths the rows family's twin set is built at (`opt_rows_h<width>_sm121`).\n\
+         pub const TWIN_WIDTHS: &[usize] = &[{list}];\n"
+    );
+    std::fs::write(out_dir.join("rows_family_widths.rs"), generated)
+        .expect("write the generated rows family widths");
+}
+
+/// The rank count a routed-device cubin builds for, read from its suffix.
+///
+/// `kernels/instances.toml`'s routed family states the per-rank intermediate width, and the world
+/// size is not a TOML field: a second-shape cubin is `_s2` at four ranks, `_s2w1` at one and
+/// `_s2w2` at two, which is the same convention `scripts/second-shape.py` stages by. A released
+/// stem builds for the released four ranks.
+fn world_from_cubin(cubin: &str) -> usize {
+    match cubin.rsplit_once("_s2w") {
+        Some((_, world)) => {
+            let world = world.parse::<usize>().unwrap_or_else(|_| {
+                panic!("sparkflash-kernels: cubin {cubin:?} does not end in a numeric rank count")
+            });
+            assert!(
+                world > 0,
+                "sparkflash-kernels: cubin {cubin:?} states a zero rank count"
+            );
+            world
+        }
+        None => 4,
+    }
+}
+
+/// Writes the routed-device geometries `kernels/instances.toml` builds, as Rust tuples.
+///
+/// [`MoeRoutedGeometry::new`] accepts the geometries in this table and refuses a shape with no
+/// instance, so the supported set is the build's own list rather than a second literal in Rust.
+/// One row per cubin: the stage and combine entries of a cubin must state the same geometry, which
+/// this asserts. Each tuple is `(dim, inter, world, experts, top_k, padded, cubin)`, where
+/// `inter` is the global intermediate width ((the row's per-rank width) * world).
+fn write_routed_device_geometries(out_dir: &Path, instances: &[Instance]) {
+    use std::fmt::Write as _;
+    const SOURCE: &str = "moe_routed_device_sm121.cu";
+    let mut rows: Vec<(usize, usize, usize, usize, usize, usize, String)> = Vec::new();
+    for instance in instances
+        .iter()
+        .filter(|instance| instance.source.ends_with(SOURCE))
+    {
+        let shape = |key: &str| -> usize {
+            instance
+                .shapes
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| *value)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "sparkflash-kernels: instance {} ({}) has no {key}",
+                        instance.cubin, instance.source
+                    )
+                })
+        };
+        let world = world_from_cubin(&instance.cubin);
+        let row = (
+            shape("hidden"),
+            shape("intermediate") * world,
+            world,
+            shape("experts"),
+            shape("top_k"),
+            shape("padded"),
+            instance.cubin.clone(),
+        );
+        match rows.iter().find(|existing| existing.6 == row.6) {
+            Some(existing) => assert!(
+                (
+                    existing.0, existing.1, existing.2, existing.3, existing.4, existing.5
+                ) == (row.0, row.1, row.2, row.3, row.4, row.5),
+                "sparkflash-kernels: the entries of {} state two geometries; one cubin is one compiled body",
+                row.6
+            ),
+            None => rows.push(row),
+        }
+    }
+    assert!(
+        !rows.is_empty(),
+        "sparkflash-kernels: {SOURCE} has no instance, so the routed device path has no build"
+    );
+    let mut generated = String::from(
+        "// Generated by sparkflash-kernels/build.rs from kernels/instances.toml. Do not edit.\n\n\
+         /// The routed-device builds the instance list states, one row a cubin, as\n\
+         /// `(dim, inter, world, experts, top_k, padded columns, cubin)`. `inter` is the global\n\
+         /// routed intermediate width, the row's per-rank width times the world its suffix states.\n",
+    );
+    generated.push_str(
+        "pub const ROUTED_DEVICE_GEOMETRIES: &[(usize, usize, usize, usize, usize, usize, &str)] = &[\n",
+    );
+    for (dim, inter, world, experts, top_k, padded, cubin) in &rows {
+        let _ = writeln!(
+            generated,
+            "    ({dim}, {inter}, {world}, {experts}, {top_k}, {padded}, \"{cubin}\"),"
+        );
+    }
+    generated.push_str("];\n");
+    std::fs::write(out_dir.join("routed_device_geometries.rs"), generated)
+        .expect("write the routed-device geometries");
+}
+
+/// The instances that share a (source, cubin) pair, in file order, as one compile group.
+fn instance_groups(instances: &[Instance]) -> Vec<(String, String, Vec<String>)> {
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut defines: std::collections::BTreeMap<(String, String), Vec<String>> =
+        std::collections::BTreeMap::new();
+    for instance in instances {
+        let key = (instance.source.clone(), instance.cubin.clone());
+        if !defines.contains_key(&key) {
+            order.push(key.clone());
+            defines.insert(key.clone(), Vec::new());
+        }
+        defines
+            .get_mut(&key)
+            .expect("the key was just inserted")
+            .extend(instance.defines.iter().cloned());
+    }
+    order
+        .into_iter()
+        .map(|key| {
+            let flags = defines.remove(&key).expect("every group has defines");
+            (key.0, key.1, flags)
+        })
+        .collect()
+}
 
 /// The probe that pins the Rust/CUDA trace ABI.
 ///
@@ -159,7 +628,7 @@ __global__ void sparkflash_roce_abi_probe(RoceOneShotSlot *slot, uint64_t *sink)
 }
 "#;
 
-/// The forty-nine device kernel sources the crate probes and pins, with the stem used for their PTX
+/// The fifty-two device kernel sources the crate probes and pins, with the stem used for their PTX
 /// output.
 ///
 /// Six of them are the Milestone 4 kernels of specification 6.2, the set m4_abi's frozen KERNELS
@@ -189,10 +658,10 @@ __global__ void sparkflash_roce_abi_probe(RoceOneShotSlot *slot, uint64_t *sink)
 /// M=1 and multi-row decode path, the bulk-prefill MMA and the D59 vision tower, loaded by name
 /// from their own cubins, one pin each). They are
 /// device sources this crate ships, the clang/nvcc probes compile them like the others, and
-/// baseline/kernel_baseline.txt records their cubins. Every one of the forty-nine is probed on every
+/// baseline/kernel_baseline.txt records their cubins. Every one of the fifty-two is probed on every
 /// build: a kernel that is only ever compiled by hand on a GPU host is a kernel nobody has
 /// type-checked, and the CI cuda-tests job runs exactly this probe.
-const PROBED_KERNELS: [(&str, &str); 49] = [
+const PROBED_KERNELS: [(&str, &str); 51] = [
     ("mega_mhc_sm121.cu", "mega_mhc_sm121"),
     ("b12x_mxfp8_dense_sm121.cu", "b12x_mxfp8_dense_sm121"),
     ("b12x_mxfp8_dense_m1_sm121.cu", "b12x_mxfp8_dense_m1_sm121"),
@@ -254,14 +723,26 @@ const PROBED_KERNELS: [(&str, &str); 49] = [
     // image; probing it here is what type-checks it on every build rather than only where nvcc
     // happens to compile the images.
     ("moe_plan_sm121.cu", "moe_plan_sm121"),
-    // Inkling-2-Small's sources. They are also composed into the Inkling image by
-    // kernels/inkling_sm121.cu; probing them on their own is what type-checks each body.
-    ("inkling_attn_sm121.cu", "inkling_attn_sm121"),
-    ("inkling_conv_sm121.cu", "inkling_conv_sm121"),
-    ("inkling_epilogue_sm121.cu", "inkling_epilogue_sm121"),
-    ("inkling_moe_sm121.cu", "inkling_moe_sm121"),
-    ("inkling_vision_sm121.cu", "inkling_vision_sm121"),
-    ("inkling_draft_sm121.cu", "inkling_draft_sm121"),
+    // The relative-attention stack's sources (first served by Inkling-2-Small). They are also
+    // composed into the relative-stack image by kernels/relative_stack_sm121.cu; probing them on
+    // their own is what type-checks each body.
+    ("relative_attention_sm121.cu", "relative_attention_sm121"),
+    ("short_conv_sm121.cu", "short_conv_sm121"),
+    ("softcap_epilogue_sm121.cu", "softcap_epilogue_sm121"),
+    ("scaled_experts_sm121.cu", "scaled_experts_sm121"),
+    ("draft_round_sm121.cu", "draft_round_sm121"),
+    // NVFP4 routed-expert wrappers over the shared prefill tile. The source has no stem-cubin
+    // instance: its cubins are the released expert geometries and the synthetic per-world
+    // shapes (`nvfp4_prefill_sm121_folded`, `_h4608`, `_i512`, `_i256`, `_i128`), and the
+    // wrappers take their geometry as launch words. The combined translation unit therefore
+    // skips it; each of its instance groups is still probed on its own below.
+    ("nvfp4_prefill_sm121.cu", "nvfp4_prefill_sm121"),
+    // DeepSeek's format routes for a stored class the released bodies do not read: routed
+    // experts and dense projections on the shared prefill tile. Like the NVFP4 wrappers, their
+    // cubins are the second shape's builds, so the combined unit skips them and each instance
+    // group is probed on its own.
+    ("routed_format_sm121.cu", "routed_format_sm121"),
+    ("dense_format_sm121.cu", "dense_format_sm121"),
 ];
 
 /// The shared header every one of those kernels includes for its model constants, the MX codecs
@@ -277,54 +758,54 @@ const M4_COMMON_HEADER: &str = "m4_common_sm121.cuh";
 /// every read on `sparkflash_model_cubin`.
 const MODEL_IMAGES: &[(&str, &str, &str)] = &[
     (
-        "qwen4_exp_sm121.cu",
-        "qwen4_exp_sm121.cubin",
-        "SPARKFLASH_QWEN4_CUBIN",
+        "token_sm121.cu",
+        "token_sm121.cubin",
+        "SPARKFLASH_TOKEN_CUBIN",
     ),
     (
-        "qwen4_attn_sm121.cu",
-        "qwen4_attn_sm121.cubin",
-        "SPARKFLASH_QWEN4_ATTN_CUBIN",
+        "token_attention_sm121.cu",
+        "token_attention_sm121.cubin",
+        "SPARKFLASH_TOKEN_ATTENTION_CUBIN",
     ),
     (
-        "qwen4_moe_sm121.cu",
-        "qwen4_moe_sm121.cubin",
-        "SPARKFLASH_QWEN4_MOE_CUBIN",
+        "token_experts_sm121.cu",
+        "token_experts_sm121.cubin",
+        "SPARKFLASH_TOKEN_EXPERTS_CUBIN",
     ),
     (
-        "qwen4_prefill_sm121.cu",
-        "qwen4_prefill_sm121.cubin",
-        "SPARKFLASH_QWEN4_PREFILL_CUBIN",
+        "bulk_prefill_sm121.cu",
+        "bulk_prefill_sm121.cubin",
+        "SPARKFLASH_BULK_PREFILL_CUBIN",
     ),
     (
-        "qwen4_scan_sm121.cu",
-        "qwen4_scan_sm121.cubin",
-        "SPARKFLASH_QWEN4_SCAN_CUBIN",
+        "bulk_scan_sm121.cu",
+        "bulk_scan_sm121.cubin",
+        "SPARKFLASH_BULK_SCAN_CUBIN",
     ),
     (
         "dflash2_sm121.cu",
         "dflash2_sm121.cubin",
-        "SPARKFLASH_QWEN4_DFLASH2_CUBIN",
+        "SPARKFLASH_DFLASH2_CUBIN",
     ),
     (
-        "glm_prefill_sm121.cu",
-        "glm_prefill_sm121.cubin",
-        "SPARKFLASH_GLM_PREFILL_CUBIN",
+        "block_prefill_sm121.cu",
+        "block_prefill_sm121.cubin",
+        "SPARKFLASH_BLOCK_PREFILL_CUBIN",
     ),
     (
-        "glm_attention_sm121.cu",
-        "glm_attention_sm121.cubin",
-        "SPARKFLASH_GLM_ATTENTION_CUBIN",
+        "sparse_mla_sm121.cu",
+        "sparse_mla_sm121.cubin",
+        "SPARKFLASH_SPARSE_MLA_CUBIN",
     ),
     (
-        "glm_moe_sm121.cu",
-        "glm_moe_sm121.cubin",
-        "SPARKFLASH_GLM_MOE_CUBIN",
+        "block_routed_experts_sm121.cu",
+        "block_routed_experts_sm121.cubin",
+        "SPARKFLASH_BLOCK_ROUTED_EXPERTS_CUBIN",
     ),
     (
-        "glm_decode_sm121.cu",
-        "glm_decode_sm121.cubin",
-        "SPARKFLASH_GLM_DECODE_CUBIN",
+        "decode_sm121.cu",
+        "decode_sm121.cubin",
+        "SPARKFLASH_DECODE_CUBIN",
     ),
     // The one plan kernel every arm's routed experts share, so a change to the counting pass
     // reaches Qwen's token path, GLM's bulk prefill and DeepSeek's bulk prefill at once.
@@ -335,22 +816,36 @@ const MODEL_IMAGES: &[(&str, &str, &str)] = &[
     ),
     ("dory_sm121.cu", "dory_sm121.cubin", "SPARKFLASH_DORY_CUBIN"),
     (
-        "inkling_sm121.cu",
-        "inkling_sm121.cubin",
-        "SPARKFLASH_INKLING_CUBIN",
+        "relative_stack_sm121.cu",
+        "relative_stack_sm121.cubin",
+        "SPARKFLASH_RELATIVE_STACK_CUBIN",
     ),
 ];
 
-/// The combined probe: all forty-nine kernel sources in one translation unit with the trace macros
+/// The combined probe: every probed source with a stem-cubin instance in one translation unit with the trace macros
 /// ENABLED. This is the only check in the build that can catch a collision BETWEEN kernels (two
 /// files defining the same macro to different values, or two identical non-inline symbols), and it
 /// is also the only one that compiles the enabled branch of every trace scope.
-fn combined_probe_source() -> String {
+fn combined_probe_source(groups: &[(String, String, Vec<String>)]) -> String {
     let mut source = String::from("#define SPARKFLASH_ENABLE_GPU_TRACE 1\n");
     source.push_str("#include \"");
     source.push_str(M4_COMMON_HEADER);
     source.push_str("\"\n");
-    for (file, _) in PROBED_KERNELS {
+    for (file, stem) in PROBED_KERNELS {
+        // A source whose cubins are all shape variants has no stem-cubin instance, so
+        // released_defines has no shape macros for it and including it here would not compile.
+        // It is still probed on its own through each of its instance groups below.
+        let has_stem = groups
+            .iter()
+            .any(|(source, cubin, _)| source.ends_with(file) && cubin == stem);
+        if !has_stem {
+            source.push_str("/* skipped: ");
+            source.push_str(file);
+            source.push_str(
+                " has no stem-cubin instance; its instance groups are probed separately */\n",
+            );
+            continue;
+        }
         source.push_str("#include \"");
         source.push_str(file);
         source.push_str("\"\n");
@@ -361,6 +856,7 @@ fn combined_probe_source() -> String {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../kernels");
+    println!("cargo:rerun-if-changed={INSTANCES_FILE}");
     println!("cargo:rerun-if-changed=cuda_stub");
     println!("cargo:rustc-check-cfg=cfg(sparkflash_cuda_toolkit)");
     println!("cargo:rustc-check-cfg=cfg(sparkflash_model_cubin)");
@@ -379,12 +875,22 @@ fn main() {
         println!("cargo:rustc-env={env}={}", out_dir.join(cubin).display());
     }
 
+    let instances = read_instances();
+    let instance_groups = instance_groups(&instances);
+    write_instance_capacities(&out_dir, &instances);
+    write_rows_family_widths(&out_dir, &instances);
+    write_routed_device_geometries(&out_dir, &instances);
+    // The library's own constant tables (router_abi, routed_gate_up_abi) resolve a source's
+    // shape macros through these defines, so the ABI tests read the same values the compiler
+    // was given rather than a second copy.
+    write_instance_defines(&out_dir, &instance_groups);
+
     let Some(nvcc) = which_nvcc() else {
         // No nvcc: the clang CUDA frontend can still parse the kernel against the stub
         // headers. That check is weaker than nvcc (no PTX validation, no ptxas), so it is
         // reported as a different kind of evidence, not as a substitute.
         match which_clang() {
-            Some(clang) => report_clang(&clang, &arch),
+            Some(clang) => report_clang(&clang, &arch, &instance_groups),
             None => println!(
                 "cargo:warning=sparkflash-kernels: neither nvcc nor clang++ was found; the \
                  CUDA ABI and kernel sources are UNVERIFIED by this build (CPU reference \
@@ -464,11 +970,12 @@ fn main() {
             &roce_kernel,
             &[Path::new("../../kernels")],
             "rocenante_oneshot_sm121",
+            &[],
         ),
     );
 
     // The probed kernel set. Every kernel is probed individually so that a failure names the file,
-    // and then all forty-nine are probed together with the trace macros enabled.
+    // and then every source with a stem-cubin instance is probed together with the trace macros enabled; a stemless source is probed through its instance groups.
     if !kernels.join(M4_COMMON_HEADER).is_file() {
         println!(
             "cargo:warning=sparkflash-kernels: {} is missing; skipping every probed-kernel probe",
@@ -476,7 +983,15 @@ fn main() {
         );
         return;
     }
+    let instanced: std::collections::BTreeSet<&str> = instance_groups
+        .iter()
+        .map(|(source, _, _)| source.strip_prefix("kernels/").unwrap_or(source))
+        .collect();
     for (file, stem) in PROBED_KERNELS {
+        // An instanced source is probed once per compile group below, with its shape defines.
+        if instanced.contains(file) {
+            continue;
+        }
         let path = kernels.join(file);
         if !path.is_file() {
             println!(
@@ -491,23 +1006,70 @@ fn main() {
             &nvcc,
             &arch,
             &format!("the probed kernel {file}"),
-            compile_file(&nvcc, &arch, &path, &[kernels], stem),
+            compile_file(&nvcc, &arch, &path, &[kernels], stem, &[]),
+        );
+    }
+    for (source, cubin, defines) in &instance_groups {
+        let path = Path::new("../../").join(source);
+        if !path.is_file() {
+            println!(
+                "cargo:warning=sparkflash-kernels: {source} is missing; the instance {cubin} \
+                 cannot be probed"
+            );
+            continue;
+        }
+        report(
+            &nvcc,
+            &arch,
+            &format!("the instance {cubin} ({source})"),
+            compile_file(&nvcc, &arch, &path, &[kernels], cubin, defines),
         );
     }
     report(
         &nvcc,
         &arch,
-        "the combined probe (all forty-nine kernels, trace macros enabled)",
-        check_m4_probe(&nvcc, &arch, kernels),
+        "the combined probe (every stem-cubin source, trace macros enabled)",
+        check_m4_probe(
+            &nvcc,
+            &arch,
+            kernels,
+            &instance_groups,
+            &released_defines(&instance_groups),
+        ),
     );
 }
 
+/// The defines of every instance whose cubin is its source's own stem.
+///
+/// Those are the released instances. The combined probe includes every source in one translation
+/// unit, so it can only carry one set of shapes per source; a second-shape instance with its own
+/// cubin is probed separately, which is exactly the isolation the instance list describes.
+fn released_defines(groups: &[(String, String, Vec<String>)]) -> Vec<String> {
+    let mut defines = Vec::new();
+    for (source, cubin, flags) in groups {
+        let stem = source
+            .strip_prefix("kernels/")
+            .unwrap_or(source)
+            .trim_end_matches(".cu");
+        if cubin == stem {
+            defines.extend(flags.iter().cloned());
+        }
+    }
+    defines
+}
+
 /// Writes and compiles the combined probe with nvcc.
-fn check_m4_probe(nvcc: &Path, arch: &str, kernels: &Path) -> Result<(), ProbeFailure> {
+fn check_m4_probe(
+    nvcc: &Path,
+    arch: &str,
+    kernels: &Path,
+    groups: &[(String, String, Vec<String>)],
+    defines: &[String],
+) -> Result<(), ProbeFailure> {
     let probe = out_dir()?.join("m4_kernels_probe.cu");
-    std::fs::write(&probe, combined_probe_source())
+    std::fs::write(&probe, combined_probe_source(groups))
         .map_err(|e| ProbeFailure::new(e.to_string()))?;
-    compile_file(nvcc, arch, &probe, &[kernels], "m4_kernels_probe")
+    compile_file(nvcc, arch, &probe, &[kernels], "m4_kernels_probe", defines)
 }
 
 /// Prints a warning for an unusable toolchain and aborts the build for a real compile error.
@@ -565,7 +1127,7 @@ fn check_trace_header(nvcc: &Path, arch: &str, header: &Path) -> Result<(), Prob
     std::fs::write(&probe, source).map_err(|e| ProbeFailure::new(e.to_string()))?;
     let include = canonical.parent().map(Path::to_path_buf);
     let includes: Vec<&Path> = include.iter().map(PathBuf::as_path).collect();
-    compile_file(nvcc, arch, &probe, &includes, "trace_abi_probe")
+    compile_file(nvcc, arch, &probe, &includes, "trace_abi_probe", &[])
 }
 
 /// Compiles the RoCEnante slot ABI probe (and, through it, the kernel) with nvcc.
@@ -573,7 +1135,7 @@ fn check_roce_probe(nvcc: &Path, arch: &str, kernels: &Path) -> Result<(), Probe
     let out_dir = out_dir()?;
     let probe = out_dir.join("roce_abi_probe.cu");
     std::fs::write(&probe, ROCE_PROBE).map_err(|e| ProbeFailure::new(e.to_string()))?;
-    compile_file(nvcc, arch, &probe, &[kernels], "roce_abi_probe")
+    compile_file(nvcc, arch, &probe, &[kernels], "roce_abi_probe", &[])
 }
 
 /// Compiles one model image to a cubin. False, with a warning, when nvcc cannot target the arch;
@@ -635,10 +1197,14 @@ fn compile_file(
     source: &Path,
     includes: &[&Path],
     stem: &str,
+    defines: &[String],
 ) -> Result<(), ProbeFailure> {
     let out_dir = out_dir()?;
     let mut command = Command::new(nvcc);
     command.args(["-std=c++17", &format!("-arch={arch}"), "--ptx"]);
+    for define in defines {
+        command.arg(define);
+    }
     for include in includes {
         command.arg("-I").arg(include);
     }
@@ -665,9 +1231,9 @@ fn out_dir() -> Result<PathBuf, ProbeFailure> {
 }
 
 /// Parses the kernel with clang's CUDA frontend, which is all a host without nvcc can do.
-fn report_clang(clang: &Path, arch: &str) {
+fn report_clang(clang: &Path, arch: &str, groups: &[(String, String, Vec<String>)]) {
     match check_kernel_syntax(clang, arch) {
-        Ok(()) => report_clang_probe(clang, arch),
+        Ok(()) => report_clang_probe(clang, arch, groups),
         // Retry once on a baseline architecture: the syntax and the slot layout do not depend
         // on the target, and an older clang may not know sm_121a yet.
         Err(failure) if failure.unusable_toolchain && arch != "sm_90" => {
@@ -678,7 +1244,7 @@ fn report_clang(clang: &Path, arch: &str) {
                          parsed cleanly for sm_90 instead. Set SPARKFLASH_CUDA_ARCH (or \
                          SPARKFLASH_CLANG) to check the real target."
                     );
-                    report_clang_probe(clang, "sm_90");
+                    report_clang_probe(clang, "sm_90", groups);
                 }
                 Err(second) => clang_outcome(second, arch),
             }
@@ -691,15 +1257,15 @@ fn report_clang(clang: &Path, arch: &str) {
 /// buys. The probe is the same translation unit nvcc would compile, so on this host it is the
 /// only place where the trace macros, the signature redeclaration and the literal slot
 /// assertions are evaluated together.
-fn report_clang_probe(clang: &Path, arch: &str) {
+fn report_clang_probe(clang: &Path, arch: &str, groups: &[(String, String, Vec<String>)]) {
     match check_roce_probe_syntax(clang, arch) {
-        Ok(()) => match check_probed_kernels_syntax(clang, arch) {
+        Ok(()) => match check_probed_kernels_syntax(clang, arch, groups) {
             Ok((checked, missing)) => {
                 // The model images are compiled by their own probes, so they are not in
                 // PROBED_KERNELS; Dory still gets the same clang type check on a host without nvcc.
                 let dory = Path::new("../../kernels/dory_sm121.cu");
                 if dory.is_file() {
-                    clang_syntax_check(clang, arch, dory).unwrap_or_else(|failure| {
+                    clang_syntax_check(clang, arch, dory, &[]).unwrap_or_else(|failure| {
                         panic!(
                             "sparkflash-kernels: the clang CUDA syntax probe failed; kernels/dory_sm121.cu does not parse:\n{}",
                             failure.stderr
@@ -709,7 +1275,7 @@ fn report_clang_probe(clang: &Path, arch: &str) {
                 println!(
                     "cargo:warning=sparkflash-kernels: nvcc not found; clang's CUDA frontend parsed \
                  kernels/rocenante_oneshot_sm121.cu, the RoCEnante ABI probe (trace macros \
-                 enabled, signature redeclared, slot static_asserts), {checked} of the forty-nine \
+                 enabled, signature redeclared, slot static_asserts), {checked} of the fifty-two \
                  probed kernels (the six Milestone 4 ABI kernels, the M7 SwiGLU quantiser \
                  epilogue and its weighted routed variant, the task-37 device router, the \
                  task-8 routed gate/up GEMM, the serving tail's RMSNorm, the certified head's \
@@ -742,16 +1308,41 @@ fn report_clang_probe(clang: &Path, arch: &str) {
     }
 }
 
-/// Parses the forty-nine probed kernels and the combined probe with clang. Returns how many kernels were
+/// Parses the fifty-two probed kernels and the combined probe with clang. Returns how many kernels were
 /// found and how many were missing, so the warning can say which evidence was gathered.
-fn check_probed_kernels_syntax(clang: &Path, arch: &str) -> Result<(usize, usize), ProbeFailure> {
+fn check_probed_kernels_syntax(
+    clang: &Path,
+    arch: &str,
+    groups: &[(String, String, Vec<String>)],
+) -> Result<(usize, usize), ProbeFailure> {
     let kernels = Path::new("../../kernels");
+    let instanced: std::collections::BTreeSet<&str> = groups
+        .iter()
+        .map(|(source, _, _)| source.strip_prefix("kernels/").unwrap_or(source))
+        .collect();
     let mut checked = 0usize;
     let mut missing = 0usize;
     for (file, _) in PROBED_KERNELS {
         let path = kernels.join(file);
+        if instanced.contains(file) {
+            // Probe every group for this source, including a second-shape instance in its own
+            // cubin. The source is one of the fifty-two; the groups are its shapes.
+            let mut found = false;
+            for (source, _, defines) in groups {
+                if source.strip_prefix("kernels/").unwrap_or(source) == file {
+                    clang_syntax_check(clang, arch, &path, defines)?;
+                    found = true;
+                }
+            }
+            if found {
+                checked += 1;
+            } else {
+                missing += 1;
+            }
+            continue;
+        }
         if path.is_file() {
-            clang_syntax_check(clang, arch, &path)?;
+            clang_syntax_check(clang, arch, &path, &[])?;
             checked += 1;
         } else {
             missing += 1;
@@ -759,9 +1350,9 @@ fn check_probed_kernels_syntax(clang: &Path, arch: &str) -> Result<(usize, usize
     }
     if checked > 0 {
         let probe = out_dir()?.join("m4_kernels_probe.cu");
-        std::fs::write(&probe, combined_probe_source())
+        std::fs::write(&probe, combined_probe_source(groups))
             .map_err(|e| ProbeFailure::new(e.to_string()))?;
-        clang_syntax_check(clang, arch, &probe)?;
+        clang_syntax_check(clang, arch, &probe, &released_defines(groups))?;
     }
     Ok((checked, missing))
 }
@@ -793,7 +1384,7 @@ fn check_kernel_syntax(clang: &Path, arch: &str) -> Result<(), ProbeFailure> {
             kernel.display()
         )));
     }
-    clang_syntax_check(clang, arch, kernel)
+    clang_syntax_check(clang, arch, kernel, &[])
 }
 
 /// Parses the RoCEnante ABI probe: the same source the nvcc path compiles, with the trace
@@ -808,11 +1399,16 @@ fn check_roce_probe_syntax(clang: &Path, arch: &str) -> Result<(), ProbeFailure>
     }
     let probe = out_dir()?.join("roce_abi_probe.cu");
     std::fs::write(&probe, ROCE_PROBE).map_err(|e| ProbeFailure::new(e.to_string()))?;
-    clang_syntax_check(clang, arch, &probe)
+    clang_syntax_check(clang, arch, &probe, &[])
 }
 
 /// Runs clang's CUDA device-only syntax check on one translation unit against the stub headers.
-fn clang_syntax_check(clang: &Path, arch: &str, source: &Path) -> Result<(), ProbeFailure> {
+fn clang_syntax_check(
+    clang: &Path,
+    arch: &str,
+    source: &Path,
+    defines: &[String],
+) -> Result<(), ProbeFailure> {
     let stub = Path::new("cuda_stub");
     if !stub.is_dir() {
         return Err(ProbeFailure::new(format!(
@@ -836,6 +1432,9 @@ fn clang_syntax_check(clang: &Path, arch: &str, source: &Path) -> Result<(), Pro
         "-I",
         "cuda_stub",
     ]);
+    for define in defines {
+        command.arg(define);
+    }
     command.arg(source);
     let output = command
         .output()
@@ -850,7 +1449,52 @@ fn clang_syntax_check(clang: &Path, arch: &str, source: &Path) -> Result<(), Pro
 }
 
 fn which_nvcc() -> Option<PathBuf> {
-    which("SPARKFLASH_NVCC", "nvcc")
+    which("SPARKFLASH_NVCC", "nvcc").or_else(cuda_toolkit_nvcc)
+}
+
+/// `nvcc` from an installed CUDA toolkit that is not on `PATH`.
+///
+/// A non-interactive shell — an `ssh` command, a CI job, a build spawned by an editor — never
+/// reads the profile that puts `/usr/local/cuda/bin` on `PATH`. On such a host a complete
+/// toolkit used to build "CPU reference kernels only": every model image stayed empty and the
+/// runtime then refused each staged part as unloadable, which reads as a wiring fault and is a
+/// `PATH` fault (milestone 4's A.4). The search is the toolkit's own install layout, newest
+/// version first, so the newest installed toolkit wins and a bare `cuda` symlink (which points
+/// at one of the versioned directories) is only a fallback.
+fn cuda_toolkit_nvcc() -> Option<PathBuf> {
+    let mut roots: Vec<(usize, usize, PathBuf)> = Vec::new();
+    for base in ["/usr/local", "/opt"] {
+        let Ok(entries) = std::fs::read_dir(base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy().into_owned();
+            let version = match name.strip_prefix("cuda") {
+                Some("") => (0, 0),
+                Some(rest) => match rest.strip_prefix('-') {
+                    Some(number) => {
+                        let mut parts = number.split('.');
+                        let major = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let minor = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                        (major, minor)
+                    }
+                    None => continue,
+                },
+                None => continue,
+            };
+            roots.push((version.0, version.1, entry.path()));
+        }
+    }
+    roots.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    roots
+        .into_iter()
+        .map(|(_, _, root)| root.join("bin").join("nvcc"))
+        .find(|candidate| candidate.is_file())
 }
 
 fn which_clang() -> Option<PathBuf> {

@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use sparkflash_engine::safetensors::{CheckpointIndex, SafeTensorsSource};
+use sparkflash_engine::safetensors::SafeTensorsSource;
 use sparkflash_kernels::cuda_driver::DirectReadReport;
 use sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes;
 pub use sparkflash_weights::rank_file::{
@@ -82,7 +82,7 @@ pub struct ConvertedTensorEntry {
     pub bytes: usize,
     /// Unpadded rank shard bytes from the checkpoint plan.
     pub stored_bytes: u64,
-    /// Device tensor layout (`Stored`, `B12x`, or `MoePadded640`).
+    /// Device tensor layout (`Stored`, `B12x`, `MoePadded640` or `PaddedShare`).
     pub layout: TensorLayout,
     /// Safetensors dtype word.
     pub dtype: String,
@@ -277,31 +277,236 @@ pub struct ConvertedLoadReport {
     pub weights_verified: bool,
 }
 
+/// What a checkpoint's description says about its stored tensors.
+#[derive(Default)]
+struct DescribedHeader {
+    /// The stated rank splits by base name, each with the runs a column split's rows stack when
+    /// it states several.
+    splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
+    /// The stored formats for the projections that state one (the attention path and the FFN),
+    /// dense then expert.
+    formats: Option<(
+        sparkflash_model::format::StoredFormat,
+        sparkflash_model::format::StoredFormat,
+    )>,
+    /// The routed experts' format by block range, when the description states a joint list
+    /// (`quantization.expert_formats`, Inkling's NVFP4 then MXFP8): a block in a range takes its
+    /// format over the single expert format.
+    expert_ranges: Vec<sparkflash_model::format::BlockPartFormat>,
+    /// The tile each tiled expert share is stated in, by base name: an expert split that states
+    /// a `tile` gives it to its weight and the weight's block scale (`.scale`), over the split
+    /// axis's logical length; a tile run (`tiles`, `tile_rows`) gives it to its own tensor. The
+    /// scalars beside them are whole.
+    tiles: BTreeMap<String, crate::resident::SplitTile>,
+}
+
+/// The stated rank splits, stored formats and share tiles from a checkpoint's description
+/// (`config.json` + layout), when `config.json` is present. A bare synthetic fixture without
+/// `config.json` gets empty maps and keeps its name rules.
+fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, String> {
+    use sparkflash_model::architecture::WeightFormat;
+    use sparkflash_model::format::{FormatLayout, StoredFormat};
+    use sparkflash_model::layout::TensorSplit;
+
+    if !checkpoint_dir.join("config.json").is_file() {
+        return Ok(DescribedHeader::default());
+    }
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint_dir)
+        .map_err(|error| format!("architecture {}: {error}", checkpoint_dir.display()))?;
+    let arrange = |format: WeightFormat| -> StoredFormat {
+        let stored = format.stored_format();
+        if matches!(format, WeightFormat::MxFp8 { .. }) {
+            stored.with_layout(FormatLayout::Tile32)
+        } else {
+            stored
+        }
+    };
+    let dense_format = arrange(architecture.quantization.dense_format);
+    let expert_format = arrange(architecture.quantization.expert_format);
+    let mut described = DescribedHeader {
+        formats: Some((dense_format, expert_format)),
+        expert_ranges: architecture.quantization.expert_formats.clone(),
+        ..DescribedHeader::default()
+    };
+    if let Some(tensors) = sparkflash_model::layout::described_tensors(&architecture)
+        .map_err(|error| format!("layout {}: {error}", checkpoint_dir.display()))?
+    {
+        for tensor in tensors {
+            let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
+            use crate::resident::ShareKind;
+            let axis = match tensor.split {
+                TensorSplit::ExpertRows => Some((0, ShareKind::Padded)),
+                TensorSplit::ExpertColumns => Some((1, ShareKind::Padded)),
+                TensorSplit::TileRows => Some((0, ShareKind::Run)),
+                TensorSplit::Tiles => Some((1, ShareKind::Run)),
+                _ => None,
+            };
+            if let (Some((axis, kind)), Some(tile)) = (axis, tensor.tile) {
+                let extent = *tensor.shape.get(axis).ok_or_else(|| {
+                    format!(
+                        "layout {}: {} splits axis {axis} and its shape is {:?}",
+                        checkpoint_dir.display(),
+                        tensor.name,
+                        tensor.shape
+                    )
+                })?;
+                let tile = crate::resident::SplitTile {
+                    axis,
+                    extent,
+                    tile,
+                    kind,
+                };
+                described.tiles.insert(base_name.to_owned(), tile);
+                // A padded share's block scale shares its weight's tile; a run's scale states
+                // its own (a tile of one block).
+                if kind == ShareKind::Padded
+                    && let Some(stem) = base_name.strip_suffix(".weight")
+                {
+                    described.tiles.insert(format!("{stem}.scale"), tile);
+                }
+            }
+            // A key/value split's rows are whole heads (a scale plane's, whole heads of blocks):
+            // a rank reads the heads its query heads read, a count under the world shared.
+            // A block-scale plane's rows are blocks the heads' rows may share (doc 09 D142).
+            if let (TensorSplit::KvRows, Some(heads), Some(&extent)) =
+                (tensor.split, tensor.kv_heads, tensor.shape.first())
+            {
+                let tile = match (tensor.tile, tensor.kv_head_rows) {
+                    (Some(block), Some(head_rows)) => crate::resident::SplitTile {
+                        axis: 0,
+                        extent,
+                        tile: block,
+                        kind: ShareKind::HeadBlocks { heads, head_rows },
+                    },
+                    _ => crate::resident::SplitTile {
+                        axis: 0,
+                        extent,
+                        tile: extent / heads,
+                        kind: ShareKind::Heads,
+                    },
+                };
+                described.tiles.insert(base_name.to_owned(), tile);
+            }
+            let rule = match tensor.split {
+                TensorSplit::Whole => crate::shard::ShardRule::Replicated,
+                TensorSplit::Rows | TensorSplit::Conv | TensorSplit::Vector => {
+                    crate::shard::ShardRule::Column
+                }
+                TensorSplit::Columns => crate::shard::ShardRule::Row,
+                _ => continue,
+            };
+            described
+                .splits
+                .insert(base_name.to_owned(), (rule, tensor.sections.clone()));
+        }
+    }
+    Ok(described)
+}
+
+/// The rank splits and share tiles a checkpoint's description states, by layout slot: what the
+/// converter plans each tensor with, so a loader that builds its own header entries plans the
+/// shares the conversion wrote. Both maps are empty without `config.json`.
+///
+/// # Errors
+/// The description does not open, or a tiled tensor's split axis is past its shape.
+pub fn described_shares(checkpoint_dir: &Path) -> Result<DescribedShares, String> {
+    let described = described_header_metadata(checkpoint_dir)?;
+    Ok(DescribedShares {
+        splits: described.splits,
+        tiles: described.tiles,
+    })
+}
+
+/// The stated splits and tiles of [described_shares].
+#[derive(Debug, Default)]
+pub struct DescribedShares {
+    /// The stated rank split by slot, each with the runs a column split's rows stack.
+    pub splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
+    /// The tile each tiled share is stated in (a padded expert share or a tile run).
+    pub tiles: BTreeMap<String, crate::resident::SplitTile>,
+}
+
+/// The stored format a checkpoint tensor binds as, from its safetensors dtype word: `routed` is
+/// the format the plan states for a routed expert tensor (`None` for every other tensor) and
+/// `dense` the plan's dense format. A dtype the plan states no format for answers `None`, and the
+/// tensor binds as stored bytes.
+///
+/// Packed E2M1 codes arrive under three words: `F4_E2M1` and `I8` (the released checkpoints), and
+/// `U8`, which ModelOpt writes for the same bytes ([sparkflash_weights::nvfp4::NVFP4_STORED_DTYPE]).
+/// A `U8` tensor is those codes only when it is routed and its format's values are E2M1; any
+/// other `U8` tensor states no format, as before.
+#[must_use]
+pub fn stored_format(
+    dtype: &str,
+    routed: Option<sparkflash_model::format::StoredFormat>,
+    dense: sparkflash_model::format::StoredFormat,
+) -> Option<sparkflash_model::format::StoredFormat> {
+    use sparkflash_model::format::{FormatValues, StoredFormat};
+    match dtype {
+        "F8_E4M3" => Some(routed.unwrap_or(dense)),
+        "F4_E2M1" | "I8" => Some(routed.unwrap_or(StoredFormat::MXFP4_ROW_32)),
+        word if word == sparkflash_weights::nvfp4::NVFP4_STORED_DTYPE.name() => {
+            routed.filter(|format| format.values() == FormatValues::Fp4E2M1)
+        }
+        "BF16" => Some(StoredFormat::BF16),
+        "F32" => Some(StoredFormat::F32),
+        _ => None,
+    }
+}
+
 /// Loads all safetensors headers once from `checkpoint_dir` and returns `(SafeTensorsSource, Vec<HeaderEntry>)`.
 pub fn load_checkpoint_headers_once(
     checkpoint_dir: &Path,
 ) -> Result<(SafeTensorsSource, Vec<HeaderEntry>), String> {
     let index_path = checkpoint_dir.join("model.safetensors.index.json");
-    let index = CheckpointIndex::load(&index_path)
-        .map_err(|error| format!("read {}: {error}", index_path.display()))?;
-    let source = SafeTensorsSource::open(checkpoint_dir, &index_path)
+    // The source answers to the layout's slots, so its own index is the one to walk.
+    let source = sparkflash_model::layout::open_checkpoint(checkpoint_dir, &index_path)
         .map_err(|error| format!("open checkpoint {}: {error}", checkpoint_dir.display()))?;
     source
         .preload_headers()
         .map_err(|error| format!("preload headers in {}: {error}", checkpoint_dir.display()))?;
+    let DescribedHeader {
+        splits,
+        formats,
+        expert_ranges,
+        tiles,
+    } = described_header_metadata(checkpoint_dir)?;
+    let index = source.index();
+    // A stacked tensor is planned by its views' per-expert names; its own name is no slot.
     let mut entries = Vec::with_capacity(index.weight_map.len());
-    for name in index.names() {
+    for name in source.planned_names() {
         let header = source
             .header(name)
             .map_err(|error| format!("{name}: {error}"))?;
         let tensor = header
             .tensor(name)
             .map_err(|error| format!("{name}: {error}"))?;
-        entries.push(HeaderEntry::new(
-            name.to_string(),
-            tensor.dtype.clone(),
-            tensor.shape.clone(),
-        ));
+        let format = formats.and_then(|(dense, expert)| {
+            let routed = sparkflash_engine::tensor::routed_weight(name);
+            let is_routed = routed.is_some();
+            let expert = routed
+                .and_then(|weight| weight.block)
+                .and_then(|block| expert_ranges.iter().find(|range| range.covers(block)))
+                .map_or(expert, |range| range.format);
+            stored_format(&tensor.dtype, is_routed.then_some(expert), dense)
+        });
+        entries.push(
+            HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
+                .with_format(format)
+                .with_split(splits.get(name).map(|(rule, _)| *rule))
+                .with_sections(
+                    splits
+                        .get(name)
+                        .map(|(_, runs)| runs.clone())
+                        .unwrap_or_default(),
+                )
+                .with_tile(tiles.get(name).copied())
+                .with_stacked(
+                    source
+                        .stacked_run(name)
+                        .map(|(stored, run)| (stored.to_owned(), run)),
+                ),
+        );
     }
     Ok((source, entries))
 }
@@ -369,6 +574,7 @@ pub fn convert_rank_with_source(
         layout: TensorLayout,
         b12x: Option<(usize, usize)>,
         moe_pad: Option<(usize, usize, usize)>,
+        fill: Option<crate::resident::ShareFill>,
         payload_bytes: usize,
         dtype: String,
         stored_shape: Vec<usize>,
@@ -376,18 +582,61 @@ pub fn convert_rank_with_source(
     }
 
     let planned_shards = plan.shards();
+    // The 640-wide MXFP4 kernel reads a down projection's codes and its ue8m0 plane together, so
+    // the pair pads together or not at all. The scale row alone (18 ue8m0 bytes) is also an MXFP8
+    // expert's at 2304 columns over four ranks, whose E4M3 codes that kernel never reads; the code
+    // row alone (288 bytes) is also an NVFP4 expert's at 2304 columns over four ranks, whose E4M3
+    // plane (36 bytes a row) it never reads either.
+    let resident_pads = |planned: &crate::resident::ResidentShard| {
+        pad_moe_640
+            && planned.placement == Placement::Resident
+            && moe_padded_640_layout(planned).is_some()
+    };
+    let padded_scales: std::collections::BTreeSet<&str> = planned_shards
+        .iter()
+        .filter(|planned| resident_pads(planned))
+        .filter_map(|planned| planned.name.strip_suffix(".scale"))
+        .collect();
+    let padded_weights: std::collections::BTreeSet<&str> = planned_shards
+        .iter()
+        .filter(|planned| {
+            resident_pads(planned)
+                && planned
+                    .name
+                    .strip_suffix(".weight")
+                    .is_some_and(|stem| padded_scales.contains(stem))
+        })
+        .map(|planned| planned.name.as_str())
+        .collect();
     let mut raw_slots: Vec<PlannedSlot> = Vec::new();
     for (index, planned) in planned_shards.iter().enumerate() {
         if planned.placement != Placement::Resident {
             continue;
         }
-        let b12x = b12x_layout(planned);
-        let moe_pad = if pad_moe_640 {
+        let b12x = b12x_layout(planned).map(|(cols, inner, _block)| (cols, inner));
+        let pads =
+            |planned: &crate::resident::ResidentShard| match planned.name.strip_suffix(".scale") {
+                Some(stem) => padded_weights.contains(format!("{stem}.weight").as_str()),
+                None => padded_weights.contains(planned.name.as_str()),
+            };
+        let moe_pad = if pad_moe_640 && pads(planned) {
             moe_padded_640_layout(planned)
         } else {
             None
         };
-        let (layout, payload_bytes, shard_shape) = if let Some((cols, inner)) = b12x {
+        if planned.fill.is_some() && (b12x.is_some() || moe_pad.is_some()) {
+            return Err(format!(
+                "{}: a padded share is held in its stored order, and the plan also tiles or pads it",
+                planned.name
+            ));
+        }
+        let (layout, payload_bytes, shard_shape) = if let Some(fill) = planned.fill {
+            (
+                TensorLayout::PaddedShare,
+                fill.bytes(),
+                planned.shard_shape.clone(),
+            )
+        } else if let Some((cols, inner)) = b12x {
             (
                 TensorLayout::B12x,
                 b12x_buffer_bytes(cols, inner),
@@ -412,6 +661,7 @@ pub fn convert_rank_with_source(
             layout,
             b12x,
             moe_pad,
+            fill: planned.fill,
             payload_bytes,
             dtype: planned.dtype.clone(),
             stored_shape: planned.stored_shape.clone(),
@@ -549,6 +799,11 @@ pub fn convert_rank_with_source(
                 Some(
                     pad_moe_rows_640(raw, rows, unpadded_row, padded_row)
                         .map_err(|error| format!("convert pad {}: {error}", slot.name))?,
+                )
+            } else if let Some(fill) = slot.fill {
+                Some(
+                    fill.pad(raw)
+                        .map_err(|error| format!("convert fill {}: {error}", slot.name))?,
                 )
             } else {
                 None
@@ -776,6 +1031,33 @@ pub fn load_converted_rank_arena(
 
 #[cfg(test)]
 mod tests {
+    /// ModelOpt's `U8` codes bind in their routed E2M1 format, as `F4_E2M1` and `I8` do; a `U8`
+    /// tensor that is not routed E2M1 codes states no format, and the released words keep theirs.
+    #[test]
+    fn modelopt_u8_codes_bind_in_their_routed_format() {
+        use sparkflash_model::format::StoredFormat;
+        let nvfp4 = Some(StoredFormat::NVFP4_FOLDED_16);
+        let dense = StoredFormat::FP8_E4M3_TILE_128;
+        for word in ["U8", "F4_E2M1", "I8"] {
+            assert_eq!(super::stored_format(word, nvfp4, dense), nvfp4, "{word}");
+        }
+        assert_eq!(super::stored_format("U8", None, dense), None);
+        assert_eq!(
+            super::stored_format("U8", Some(StoredFormat::FP8_E4M3_TILE_128), dense),
+            None
+        );
+        assert_eq!(
+            super::stored_format("I8", None, dense),
+            Some(StoredFormat::MXFP4_ROW_32)
+        );
+        assert_eq!(super::stored_format("F8_E4M3", None, dense), Some(dense));
+        assert_eq!(super::stored_format("F8_E4M3", nvfp4, dense), nvfp4);
+        assert_eq!(
+            super::stored_format("BF16", nvfp4, dense),
+            Some(StoredFormat::BF16)
+        );
+    }
+
     use super::*;
     use sparkflash_kernels::cuda_driver::Deviceptr;
 
@@ -808,6 +1090,12 @@ mod tests {
     }
 
     fn write_synthetic_checkpoint(dir: &Path) {
+        write_synthetic_checkpoint_with(dir, ("F8_E8M0", 72));
+    }
+
+    /// The synthetic checkpoint with the down projection's scale plane in `scale` (its dtype and
+    /// its stored columns).
+    fn write_synthetic_checkpoint_with(dir: &Path, scale: (&str, usize)) {
         // Build a synthetic safetensors shard with:
         // - B12x attention projection (`layers.0.attn.wq_a.weight` [32, 32] F8_E4M3 + `.scale` [1, 1] F8_E8M0)
         // - Routed MoE down projection (`layers.0.ffn.experts.0.w2.weight` [4, 1152] I8 -> [4, 288] per rank -> padded to [4, 320])
@@ -828,9 +1116,9 @@ mod tests {
             ),
             (
                 "layers.0.ffn.experts.0.w2.scale",
-                "F8_E8M0",
-                vec![4, 72],
-                (0..4 * 72).map(|i| ((i % 120) + 1) as u8).collect(),
+                scale.0,
+                vec![4, scale.1],
+                (0..4 * scale.1).map(|i| ((i % 120) + 1) as u8).collect(),
             ),
             (
                 "layers.0.ffn.experts.0.w2.weight",
@@ -910,6 +1198,43 @@ mod tests {
         assert_eq!(
             PROGRESS_DONE.load(std::sync::atomic::Ordering::Relaxed),
             manifest.ranks[0].payload_bytes
+        );
+    }
+
+    /// An NVFP4 down projection at 2304 columns over four ranks holds the same 288 code bytes a
+    /// row as MXFP4's, beside an E4M3 plane of 36 bytes a row: the 640-wide MXFP4 kernel reads
+    /// neither, so the pair is stored as read (the scaled experts read 288-byte rows).
+    #[test]
+    fn an_nvfp4_down_projection_is_not_padded_to_the_mxfp4_row() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        write_synthetic_checkpoint_with(ckpt_dir.path(), ("F8_E4M3", 144));
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        let manifest = convert_checkpoint(&options).expect("convert_checkpoint");
+        assert_eq!(manifest.ranks[0].padded_moe_tensors, 0);
+        let (_preamble, header) =
+            inspect_converted_rank(&out_dir.path().join("rank-0-of-4.bin")).expect("inspect");
+        let moe: Vec<(&str, TensorLayout, &[usize])> = header
+            .tensors
+            .iter()
+            .filter(|t| t.group == ResidentGroup::ExpertsRow)
+            .map(|t| (t.name.as_str(), t.layout, t.shard_shape.as_slice()))
+            .collect();
+        assert_eq!(
+            moe,
+            vec![
+                (
+                    "layers.0.ffn.experts.0.w2.weight",
+                    TensorLayout::Stored,
+                    &[4, 288][..]
+                ),
+                (
+                    "layers.0.ffn.experts.0.w2.scale",
+                    TensorLayout::Stored,
+                    &[4, 36][..]
+                ),
+            ]
         );
     }
 
@@ -1001,6 +1326,233 @@ mod tests {
                 .expect("w2 scale")
                 .bytes,
             4 * 20
+        );
+    }
+
+    #[test]
+    fn w1_glm_ranks_convert_into_base_format_and_load_into_arena() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json");
+        let cfg_text = fs::read_to_string(&fixture).expect("read glm-tiny config");
+        fs::write(ckpt_dir.path().join("config.json"), &cfg_text).expect("write config.json");
+
+        // Write one safetensors shard carrying GLM KDA, absorbed MLA, MoE, and head tensors
+        // under GLM's HuggingFace checkpoint names so open_checkpoint + described_header_metadata
+        // maps every slot, split, and FP8_BLOCK_128 stored format.
+        let tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
+            (
+                "model.language_model.embed_tokens.weight",
+                "BF16",
+                vec![256, 256],
+                vec![1u8; 256 * 256 * 2],
+            ),
+            (
+                "model.language_model.layers.0.self_attn.q_proj.weight",
+                "BF16",
+                vec![256, 256],
+                vec![2u8; 256 * 256 * 2],
+            ),
+            (
+                "model.language_model.layers.0.self_attn.o_proj.weight",
+                "BF16",
+                vec![256, 256],
+                vec![4u8; 256 * 256 * 2],
+            ),
+            (
+                "model.language_model.layers.0.self_attn.q_conv1d.weight",
+                "BF16",
+                vec![256, 1, 4],
+                vec![6u8; 256 * 4 * 2],
+            ),
+            (
+                "model.language_model.layers.0.self_attn.A_log",
+                "F32",
+                vec![4],
+                vec![7u8; 4 * 4],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.q_a_proj.weight",
+                "BF16",
+                vec![128, 256],
+                vec![8u8; 128 * 256 * 2],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.q_b_proj.weight",
+                "F8_E4M3",
+                vec![512, 128],
+                vec![9u8; 512 * 128],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.q_b_proj.weight_scale_inv",
+                "F32",
+                vec![4, 1],
+                vec![3u8; 4 * 4],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.o_proj.weight",
+                "F8_E4M3",
+                vec![256, 512],
+                vec![10u8; 256 * 512],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.o_proj.weight_scale_inv",
+                "F32",
+                vec![2, 4],
+                vec![5u8; 8 * 4],
+            ),
+            (
+                "model.language_model.norm.weight",
+                "BF16",
+                vec![256],
+                vec![11u8; 256 * 2],
+            ),
+            (
+                "lm_head.weight",
+                "BF16",
+                vec![256, 256],
+                vec![12u8; 256 * 256 * 2],
+            ),
+        ];
+        let shard_name = "model-00001-of-00001.safetensors";
+        let mut header = String::from("{");
+        let mut offset = 0u64;
+        for (idx, (name, dtype, shape, bytes)) in tensors.iter().enumerate() {
+            if idx > 0 {
+                header.push(',');
+            }
+            let begin = offset;
+            offset += bytes.len() as u64;
+            let shape_text = shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            header.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_text}],\"data_offsets\":[{begin},{offset}]}}"
+            ));
+        }
+        header.push('}');
+        let mut header_bytes = header.into_bytes();
+        while (8 + header_bytes.len()) % 8 != 0 {
+            header_bytes.push(b' ');
+        }
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        for (_, _, _, bytes) in &tensors {
+            file_bytes.extend_from_slice(bytes);
+        }
+        fs::write(ckpt_dir.path().join(shard_name), file_bytes).expect("write shard");
+        let mut weight_map = String::new();
+        for (idx, (name, _, _, _)) in tensors.iter().enumerate() {
+            if idx > 0 {
+                weight_map.push(',');
+            }
+            weight_map.push_str(&format!("\"{name}\":\"{shard_name}\""));
+        }
+        fs::write(
+            ckpt_dir.path().join("model.safetensors.index.json"),
+            format!("{{\"metadata\":{{}},\"weight_map\":{{{weight_map}}}}}"),
+        )
+        .expect("write index");
+
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.world_size = 4;
+        options.ranks = vec![0, 1, 2, 3];
+        options.verify = true;
+        let manifest = convert_checkpoint(&options).expect("convert glm ranks at world 4");
+        assert_eq!(manifest.ranks.len(), 4);
+        // FP8_BLOCK_128 weights must stay TensorLayout::Stored (never B12x-tiled).
+        assert_eq!(manifest.ranks[0].tiled_tensors, 0);
+        assert_eq!(manifest.ranks[0].padded_moe_tensors, 0);
+
+        let rank0_path = out_dir.path().join(rank_file_name(0, 4));
+        let (_, header) = inspect_converted_rank(&rank0_path).expect("inspect rank 0");
+        let kda_q = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.0.attn.q_proj.weight")
+            .expect("kda q_proj");
+        assert_eq!(
+            kda_q.shard_shape,
+            vec![64, 256],
+            "kda q_proj splits rows across 4 ranks"
+        );
+        assert_eq!(kda_q.layout, TensorLayout::Stored);
+        let kda_o = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.0.attn.o_proj.weight")
+            .expect("kda o_proj");
+        assert_eq!(
+            kda_o.shard_shape,
+            vec![256, 64],
+            "kda o_proj splits columns across 4 ranks"
+        );
+        let a_log = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.0.attn.A_log")
+            .expect("kda A_log");
+        assert_eq!(
+            a_log.shard_shape,
+            vec![1],
+            "kda a_log splits 1-D vector across 4 ranks"
+        );
+        let conv = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.0.attn.q_conv1d.weight")
+            .expect("kda q_conv1d");
+        assert_eq!(
+            conv.shard_shape,
+            vec![64, 1, 4],
+            "kda q_conv1d splits conv rows across 4 ranks"
+        );
+        let q_a = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.6.attn.wq_a.weight")
+            .expect("mla wq_a");
+        assert_eq!(q_a.shard_shape, vec![128, 256], "mla wq_a is replicated");
+
+        let mut allocator = TestAllocator::new();
+        let (arena, report) = load_converted_rank_arena(
+            &mut allocator,
+            &rank0_path,
+            0,
+            4,
+            ConvertedLoadOptions {
+                chunk_bytes: 4096,
+                concurrency: 2,
+                verify_weights: true,
+                ..ConvertedLoadOptions::default()
+            },
+        )
+        .expect("load converted GLM rank 0 arena");
+        assert!(report.weights_verified);
+        assert_eq!(
+            arena
+                .slice("layers.0.attn.q_proj.weight")
+                .expect("slice")
+                .bytes,
+            64 * 256 * 2
+        );
+        assert_eq!(
+            arena
+                .slice("layers.0.attn.o_proj.weight")
+                .expect("slice")
+                .bytes,
+            256 * 64 * 2
+        );
+        assert_eq!(
+            arena
+                .slice("layers.6.attn.wo.weight")
+                .expect("mla wo")
+                .bytes,
+            256 * 128
         );
     }
 }

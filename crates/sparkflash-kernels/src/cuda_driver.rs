@@ -28,8 +28,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 type CuResult = i32;
 
@@ -107,10 +107,11 @@ fn pdl_enabled() -> bool {
 }
 
 /// Whether a kernel launches with programmatic stream serialization: the opt kernels, the
-/// Qwen4-Exp pack's q4e (token) and q4p (tensor-core) kernels, Dory's dory kernels and
-/// Inkling-2's inkling kernels. Every one opens with griddepcontrol.launch_dependents +
-/// griddepcontrol.wait (OPT_PDL_ENTRY), or issues only constant weight loads between the two, so
-/// it reads and writes nothing before the previous grid has completed and stream order holds.
+/// shared token (`token_`) and tensor-core bulk (`bulk_`) kernels, Dory's dory kernels and the
+/// relative-attention stack's kernels (first served by Inkling-2). Every one opens with
+/// griddepcontrol.launch_dependents + griddepcontrol.wait (OPT_PDL_ENTRY), or issues only
+/// constant weight loads between the two, so it reads and writes nothing before the previous grid
+/// has completed and stream order holds.
 fn programmatic(kernel: &Kernel) -> bool {
     PROGRAMMATIC_PREFIXES
         .iter()
@@ -120,7 +121,24 @@ fn programmatic(kernel: &Kernel) -> bool {
 
 /// The kernel name prefixes [programmatic] launches with programmatic stream serialization;
 /// tests/pdl_entry.rs holds every such kernel in kernels/ to the dependency wait.
-pub const PROGRAMMATIC_PREFIXES: [&str; 5] = ["opt_", "q4e_", "q4p_", "dory_", "inkling_"];
+///
+/// The last six are the relative-attention stack's (relative attention, the short convolutions,
+/// the block-attention residual, the drafter's stages, the softcapped epilogues and the scaled
+/// experts). `short_conv` and `block_residual` carry no underscore because the stack's plain
+/// `short_conv` and `block_residual` kernels launch programmatically too; no other kernel starts
+/// with any of the six.
+pub const PROGRAMMATIC_PREFIXES: [&str; 10] = [
+    "opt_",
+    "token_",
+    "bulk_",
+    "dory_",
+    "relative_attn_",
+    "short_conv",
+    "block_residual",
+    "draft_",
+    "epilogue_",
+    "expert_",
+];
 
 /// The driver's CUresult names, so a report says OUT_OF_MEMORY rather than 2.
 fn name(code: CuResult) -> String {
@@ -794,8 +812,21 @@ pub fn cubin_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
             })?
             .cubin_names()
     };
+    // A rows-family stem resolves at this process's installed width first, so a plan of another
+    // width never loads a build whose compiled-in row stride is the released arm's. The plain name
+    // stays as the fallback: a cubin that is not part of the rows family keeps one build.
     let mut tried = Vec::new();
+    let mut order: Vec<String> = Vec::with_capacity(candidates.len() * 2);
     for candidate in candidates {
+        let family = crate::rows_family::stem(candidate);
+        if !order.contains(&family) {
+            order.push(family);
+        }
+        if *candidate != crate::rows_family::stem(candidate) {
+            order.push((*candidate).to_owned());
+        }
+    }
+    for candidate in &order {
         let path = dir.join(format!("{candidate}.cubin"));
         if path.is_file() {
             return Ok(path);
@@ -1591,6 +1622,28 @@ fn sync_launches_requested(env: Option<&str>) -> bool {
     }
 }
 
+/// What every blocking device-to-host readback ([Cuda::copy_dtoh], [Cuda::copy_dtoh_on],
+/// [Cuda::copy_dtoh_mapped_on]) asks once its copy has landed, when something registered it
+/// ([watch_readbacks]).
+static READBACK_WATCH: OnceLock<fn() -> Result<(), String>> = OnceLock::new();
+
+/// Makes every blocking readback of this process call `check` once its copy has landed, and fail
+/// with its error.
+///
+/// A collective whose device leg can give a round up without the stream noticing (the direct-RDMA
+/// exchange, whose kernel leaves its wait when the host abandons the round) registers its own
+/// failure check here, so no arm reads back - and serves - a step that held a failed round, and no
+/// arm has to remember to ask. The first registration stands; a process that never registers pays
+/// one atomic load a readback.
+pub fn watch_readbacks(check: fn() -> Result<(), String>) {
+    let _ = READBACK_WATCH.set(check);
+}
+
+/// The registered readback check's verdict, `Ok` when none is registered.
+fn readback_check() -> Result<(), String> {
+    READBACK_WATCH.get().map_or(Ok(()), |check| check())
+}
+
 /// Turns the async launch path on or off and returns the value in force.
 ///
 /// The four-rank forward loop calls this once at run scope; a process that never calls it keeps
@@ -2193,6 +2246,7 @@ impl Cuda {
                 name(r)
             ));
         }
+        crate::launch_trace::note_stream(stream as usize as u64);
         let begin: libloading::Symbol<unsafe extern "C" fn(CuStream, u32) -> CuResult> = match self
             .sym(b"cuStreamBeginCapture_v2")
         {
@@ -2508,6 +2562,15 @@ impl Cuda {
             shared_bytes: kernel.shared_bytes,
             args: args.to_vec(),
         };
+        crate::launch_trace::note_launch(
+            kernel.name,
+            grid,
+            block,
+            kernel.shared_bytes,
+            0,
+            programmatic(&kernel),
+            args,
+        );
         match mode {
             GRAPH_RECORD => {
                 control.records.push(record);
@@ -2733,6 +2796,7 @@ impl Cuda {
             }
             *total += bytes;
             note_alloc();
+            crate::launch_trace::note_range(p, bytes);
             Ok(Deviceptr(p))
         }
     }
@@ -2829,6 +2893,7 @@ impl Cuda {
             }
             *total += bytes;
             note_alloc();
+            crate::launch_trace::note_range(p, bytes);
             Ok(Deviceptr(p))
         }
     }
@@ -2882,6 +2947,7 @@ impl Cuda {
             }
             *total += bytes;
             note_alloc();
+            crate::launch_trace::note_range(device, bytes);
             Ok(HostMapped {
                 host,
                 device: Deviceptr(device),
@@ -2979,6 +3045,7 @@ impl Cuda {
             }
             *total += len;
             note_alloc();
+            crate::launch_trace::note_range(device, len);
             Ok(RegisteredMmap {
                 mmap,
                 host,
@@ -3091,6 +3158,7 @@ impl Cuda {
         if r != 0 {
             return Err(format!("cuMemAddressReserve({bytes}) failed: {}", name(r)));
         }
+        crate::launch_trace::note_range(base, bytes);
         Ok(Deviceptr(base))
     }
 
@@ -3312,7 +3380,7 @@ impl Cuda {
                 self.completed
                     .store(self.issued.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            Ok(())
+            readback_check()
         }
     }
 
@@ -4113,6 +4181,7 @@ impl Cuda {
                 .lock()
                 .map_err(|error| format!("module cache lock: {error}"))?;
             if let Some(hit) = cache.function(image, name) {
+                crate::open_manifest::note_kernel(cubin, name);
                 return Ok(hit);
             }
         }
@@ -4142,6 +4211,7 @@ impl Cuda {
                 .lock()
                 .map_err(|error| format!("module cache lock: {error}"))?
                 .insert_function(image, name, module, func);
+            crate::open_manifest::note_kernel(cubin, name);
             Ok((module, func))
         }
     }
@@ -4170,7 +4240,23 @@ impl Cuda {
             return self.graph_segment_launch(mode, kernel, grid, block, args);
         }
         self.launch_kernel(std::ptr::null_mut(), kernel, grid, block, args)
-            .map_err(|r| format!("cuLaunchKernel failed: {r}"))
+            .map_err(|r| {
+                // A refused launch names the kernel and the geometry it was given: the driver's
+                // code alone cannot say which of a stage's launches failed, and a run that reports
+                // only the code sends its reader to the caller's neighbour.
+                format!(
+                    "cuLaunchKernel failed: {r} on {} (grid {}x{}x{}, block {}x{}x{}, {} B \
+                     shared)",
+                    kernel.name,
+                    grid.0,
+                    grid.1,
+                    grid.2,
+                    block.0,
+                    block.1,
+                    block.2,
+                    kernel.shared_bytes
+                )
+            })
     }
 
     /// Queues one launch on `stream`, with programmatic stream serialization when the kernel
@@ -4207,7 +4293,17 @@ impl Cuda {
         args: &[u64],
     ) -> Result<(), String> {
         let (_storage, mut ptrs) = Cuda::kernel_params(args);
-        let r = if programmatic(&kernel) {
+        let programmatic = programmatic(&kernel);
+        crate::launch_trace::note_launch(
+            kernel.name,
+            grid,
+            block,
+            kernel.shared_bytes,
+            stream as usize as u64,
+            programmatic,
+            args,
+        );
+        let r = if programmatic {
             let launch_ex: libloading::Symbol<LaunchExFn> = self.sym(b"cuLaunchKernelEx")?;
             let mut attribute = CuLaunchAttribute {
                 id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
@@ -4278,6 +4374,7 @@ impl Cuda {
         if r != 0 {
             return Err(format!("cuStreamCreate for the run stream failed: {r}"));
         }
+        crate::launch_trace::note_stream(stream as usize as u64);
         Ok(RunStream { stream })
     }
 
@@ -4311,6 +4408,62 @@ impl Cuda {
     ) -> Result<(), String> {
         self.launch_kernel(stream.stream, kernel, grid, block, args)
             .map_err(|r| format!("cuLaunchKernel on the run stream failed: {r}"))
+    }
+
+    /// Launches a kernel on a stream named by its raw handle, the form a collective's
+    /// `exchange_on_device(stream, ..)` receives it in: 0 is the default stream and goes through
+    /// [Self::launch], anything else is a stream of this context ([RunStream::raw],
+    /// [SideStream::raw]).
+    ///
+    /// # Errors
+    /// A non-default stream inside a graph segment, or the driver's cuLaunchKernel failure code.
+    pub fn launch_on_raw(
+        &self,
+        stream: u64,
+        kernel: Kernel,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &[u64],
+    ) -> Result<(), String> {
+        if stream == 0 {
+            return self.launch(kernel, grid, block, args);
+        }
+        if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
+            return Err("launch_on_raw: a graph segment is active".to_owned());
+        }
+        self.launch_kernel(stream as usize as CuStream, kernel, grid, block, args)
+            .map_err(|r| format!("cuLaunchKernel on stream {stream:#x} failed: {r}"))
+    }
+
+    /// Orders everything queued on the raw stream `after` from now on behind everything queued so
+    /// far on the raw stream `before` (0 is the default stream for either), through `event`. The
+    /// host does not wait.
+    ///
+    /// # Errors
+    /// Inside a graph segment, or the driver's cuEventRecord or cuStreamWaitEvent failure code.
+    pub fn order_raw(&self, event: &StreamEvent, before: u64, after: u64) -> Result<(), String> {
+        if self.graph_mode.load(Ordering::Relaxed) != GRAPH_DIRECT {
+            return Err("order_raw: a graph segment is active".to_owned());
+        }
+        let record: libloading::Symbol<unsafe extern "C" fn(CuEvent, CuStream) -> CuResult> =
+            self.sym(b"cuEventRecord")?;
+        let wait: libloading::Symbol<unsafe extern "C" fn(CuStream, CuEvent, u32) -> CuResult> =
+            self.sym(b"cuStreamWaitEvent")?;
+        // SAFETY: the symbols come from this context's library, the event is live and both raw
+        // handles are streams of this context (0 is its default stream).
+        unsafe {
+            let r = record(event.0, before as usize as CuStream);
+            if r != 0 {
+                return Err(format!("cuEventRecord on stream {before:#x} failed: {r}"));
+            }
+            let r = wait(after as usize as CuStream, event.0, 0);
+            if r != 0 {
+                return Err(format!(
+                    "cuStreamWaitEvent on stream {after:#x} failed: {r}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Queues one device-to-device copy on a session's stream and returns without draining: it
@@ -4459,7 +4612,7 @@ impl Cuda {
         self.synchronize_stream(stream)?;
         self.completed
             .store(self.issued.load(Ordering::Relaxed), Ordering::Relaxed);
-        Ok(())
+        readback_check()
     }
 
     /// Blocks until everything queued on a session's stream has run.
@@ -4525,6 +4678,7 @@ impl Cuda {
         if r != 0 {
             return Err(format!("cuStreamCreate for the side stream failed: {r}"));
         }
+        crate::launch_trace::note_stream(stream as usize as u64);
         let r = unsafe { event_create(&mut event, CU_EVENT_DISABLE_TIMING) };
         if r != 0 {
             return Err(format!("cuEventCreate for the side stream failed: {r}"));
@@ -4596,6 +4750,7 @@ impl Cuda {
         if r != 0 {
             return Err(format!("cuStreamCreateWithPriority failed: {r}"));
         }
+        crate::launch_trace::note_stream(stream as usize as u64);
         Ok(stream)
     }
 
@@ -4933,7 +5088,10 @@ impl Cuda {
                 note_sync(started.elapsed().as_nanos() as u64);
             }
             if r != 0 {
-                return Err(format!("cuCtxSynchronize failed: {r}"));
+                return Err(format!(
+                    "cuCtxSynchronize failed: {r} after {}",
+                    kernel.name
+                ));
             }
             self.completed
                 .store(self.issued.load(Ordering::Relaxed), Ordering::Relaxed);

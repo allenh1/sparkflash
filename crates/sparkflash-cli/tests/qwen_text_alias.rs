@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use sparkflash_model_qwen4_exp::{Qwen4ExpConfig, QwenCodec, write_synthetic_checkpoint};
+use sparkflash_api::qwen_codec::QwenCodec;
+use sparkflash_model_qwen4_exp::{Qwen4ExpConfig, write_synthetic_checkpoint};
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sparkflash"))
@@ -232,6 +233,7 @@ fn a_text_only_qwen_checkpoint_serves_through_the_qwen_arm() {
     // dynamic host fallback (and its HOST_REFERENCE_PARTS gate) must not be the refusal.
     assert!(
         lines.contains("cannot open Qwen3.8-Flash-Next at")
+            || lines.contains("Qwen3.8-Flash-Next cannot execute")
             || lines.contains("Qwen rank ")
             || lines.contains("parts this build does not carry for sm121"),
         "the refusal did not reach the Qwen pack gate: {lines}"

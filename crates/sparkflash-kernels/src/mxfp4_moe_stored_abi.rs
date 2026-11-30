@@ -111,7 +111,7 @@ pub fn declaration() -> KernelDecl {
 /// The kernel's constants with the shared M4 header's names resolvable.
 #[must_use]
 pub fn constants() -> Consts {
-    let mut table = Consts::parse(SOURCE);
+    let mut table = crate::instances::consts_for_source(SOURCE, "b12x_mxfp4_moe_stored_sm121.cu");
     table.extend(COMMON_HEADER);
     table
 }
@@ -289,7 +289,7 @@ mod tests {
         // The entry count and the toolkit are part of the same claim; the count comes from the
         // entries, not from the words in the header.
         let pins = crate::baseline::parse_pins(BASELINE).expect("the manifest parses");
-        assert_eq!(pins.len(), 49, "the manifest must pin forty-nine kernels");
+        assert_eq!(pins.len(), 48, "the manifest must pin forty-eight kernels");
         assert!(BASELINE.contains(&format!("nvcc_release={TOOLKIT_RELEASE}")));
         assert!(BASELINE.contains("arch=sm_121a"));
     }

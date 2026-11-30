@@ -78,7 +78,9 @@ use sparkflash_engine::parallel_tp::{BitGather, Wire};
 use sparkflash_engine::prompt_ranks;
 use sparkflash_engine::quant;
 use sparkflash_engine::safetensors::{SafeTensorsSource, TensorHeader};
-use sparkflash_engine::tensor::{TensorPlan, TensorSpec};
+#[cfg(test)]
+use sparkflash_engine::tensor::TensorPlan;
+use sparkflash_engine::tensor::TensorSpec;
 use sparkflash_engine::weights::{WeightError, WeightSource};
 use sparkflash_scheduler::batching::PrefillMode;
 
@@ -95,8 +97,10 @@ const ELEMENT_LIMIT: usize = 1 << 31;
 ///
 /// The serve control plane uses it to tell a deterministic, request-scoped refusal (the whole
 /// group made the same decision after the same collectives, so it can keep serving) from a
-/// group-fatal forward or transport failure.
-pub const PROMPT_LOGPROBS_REFUSED_PREFIX: &str = "TP=4 prompt logprobs refused:";
+/// group-fatal forward or transport failure. The constant is the rank seam's
+/// ([sparkflash_serve::tp4]) because an arm's step adapter builds its own refusal with it; this
+/// re-export keeps the `tp4_host::` path its callers already use.
+pub use sparkflash_serve::tp4::PROMPT_LOGPROBS_REFUSED_PREFIX;
 
 /// The token span one prompt-logprob forward scores.
 ///
@@ -562,6 +566,9 @@ pub struct Tp4RankConfig {
     pub resident_cache: bool,
     /// Per-collective read timeout.
     pub timeout: Duration,
+    /// The `tokenizer.json` whose compressed map the Engram n-grams hash over; a checkpoint with
+    /// Engram layers is refused without one.
+    pub tokenizer: Option<PathBuf>,
 }
 
 impl Default for Tp4RankConfig {
@@ -575,6 +582,7 @@ impl Default for Tp4RankConfig {
             element_limit: ELEMENT_LIMIT,
             resident_cache: true,
             timeout: Duration::from_secs(180),
+            tokenizer: None,
         }
     }
 }
@@ -933,7 +941,7 @@ impl Tp4Rank {
             resident_cache: config.resident_cache,
             profile: false,
             bench_steps: 0,
-            tokenizer: None,
+            tokenizer: config.tokenizer.clone(),
         };
         Self::open_input_with_transport(
             &input,
@@ -970,11 +978,14 @@ impl Tp4Rank {
         let config = if input.source_mode == "fixture" {
             twin_config()
         } else {
-            released_config().map_err(Tp4Error::new)?
+            // The checkpoint's own document, not the released constant: a second shape's host
+            // group must describe the tensors it is about to shard, and every checkpoint this
+            // path opens carries the config.json that names them.
+            checkpoint_config(&input.source_dir).map_err(Tp4Error::new)?
         };
         let index_path = input.source_dir.join("model.safetensors.index.json");
         let source = Arc::new(
-            SafeTensorsSource::open(&input.source_dir, &index_path)
+            sparkflash_model::layout::open_checkpoint(&input.source_dir, &index_path)
                 .map_err(|error| Tp4Error::new(format!("open checkpoint: {error}")))?,
         );
         let attention_shard = attention_shard_enabled(&config, input.world);
@@ -1047,6 +1058,22 @@ impl Tp4Rank {
         };
         let mut engine = InferenceEngine::new(config.clone(), engine_source, element_limit)
             .map_err(|error| Tp4Error::new(format!("engine: {error}")))?;
+        // The Engram n-grams hash over the tokenizer's compressed map, as the reference does. The
+        // fixture's ids are synthetic and already compressed, so only it hashes them as given.
+        if !config.engram_layer_ids.is_empty() && input.source_mode != "fixture" {
+            let path = input.tokenizer.as_ref().ok_or_else(|| {
+                Tp4Error::new(format!(
+                    "the checkpoint has Engram layers {:?}: pass --tokenizer FILE, whose \
+                     compressed map the n-grams hash over",
+                    config.engram_layer_ids
+                ))
+            })?;
+            let map = sparkflash_engram::compress::compressed_token_map_json(path)
+                .map_err(|error| Tp4Error::new(format!("{}: {error}", path.display())))?;
+            engine
+                .set_engram_token_map(map)
+                .map_err(|error| Tp4Error::new(format!("{}: {error}", path.display())))?;
+        }
         if attention_shard {
             engine = engine.with_bit_gather(Box::new(Tp4Seam {
                 rank: input.rank,
@@ -1497,8 +1524,14 @@ impl Tp4Rank {
         let mut history = state.tokens().to_vec();
         history.extend_from_slice(tokens);
         let mut hashes = Vec::new();
-        engram::ngram_hashes(config, &history, start_pos, &mut hashes)
-            .map_err(|error| Tp4Error::new(format!("engram hashes: {error}")))?;
+        engram::ngram_hashes_mapped(
+            config,
+            engine.engram_token_map(),
+            &history,
+            start_pos,
+            &mut hashes,
+        )
+        .map_err(|error| Tp4Error::new(format!("engram hashes: {error}")))?;
         let per_token = hashes.len() / seqlen.max(1);
         backend.position = start_pos;
         let providers = HostProviders::for_rank(config, shared);
@@ -1662,8 +1695,14 @@ impl Tp4Rank {
         let mut history = state.tokens().to_vec();
         history.push(token);
         let mut hashes = Vec::new();
-        engram::ngram_hashes(config, &history, position, &mut hashes)
-            .map_err(|error| Tp4Error::new(format!("engram hashes: {error}")))?;
+        engram::ngram_hashes_mapped(
+            config,
+            engine.engram_token_map(),
+            &history,
+            position,
+            &mut hashes,
+        )
+        .map_err(|error| Tp4Error::new(format!("engram hashes: {error}")))?;
         let embedding = read_embedding_row(source, config, token).map_err(Tp4Error::new)?;
         backend.position = position;
         let providers = HostProviders::for_rank(config, shared);
@@ -1790,123 +1829,24 @@ fn twin_config() -> ModelConfig {
     config
 }
 
-fn released_config() -> Result<ModelConfig, String> {
-    let config = ModelConfig::v41_flash_cached().clone();
-    // The cached construction is the released model; validating here keeps a bad build from
-    // reaching a node run half-way through a layer.
+/// The checkpoint's own configuration, validated.
+fn checkpoint_config(directory: &std::path::Path) -> Result<ModelConfig, String> {
+    let path = directory.join("config.json");
+    let text =
+        std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let (config, _) = sparkflash_engine::described::checkpoint_config(&text)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     config
         .validate()
         .map_err(|error| format!("config: {error}"))?;
     Ok(config)
 }
 
-/// The finite f32 value the twin fixture writes, the same recipe as the engine test source.
-fn fixture_value(index: usize, salt: u64, seed: u64) -> f32 {
-    let mut hashed = seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    hashed ^= index as u64;
-    for _ in 0..3 {
-        hashed = hashed
-            .wrapping_mul(0xbf58_476d_1ce4_e5b9)
-            .rotate_left(17)
-            .wrapping_add(0x94d0_49bb_1331_11eb);
-    }
-    0.01 + 0.0001 * ((hashed >> 56) as f32)
-}
-
-fn name_salt(name: &str) -> u64 {
-    let mut salt = 0xcbf2_9ce4_8422_2325u64;
-    for byte in name.as_bytes() {
-        salt ^= u64::from(*byte);
-        salt = salt.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    salt
-}
-
-/// One written fixture: how many tensors and bytes, and its FNV-1a content hash.
-#[derive(Debug, Clone)]
-struct FixtureSummary {
-    tensors: usize,
-    bytes: u64,
-    hash: u64,
-}
-
-/// Writes the deterministic 40-layer twin safetensors fixture and its index.
-fn write_twin_fixture(dir: &Path) -> Result<FixtureSummary, String> {
-    fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
-    let config = twin_config();
-    let plan = TensorPlan::language_model(&config);
-    let mut entries: Vec<String> = Vec::with_capacity(plan.specs().len());
-    let mut data: Vec<u8> = Vec::new();
-    let mut tensors = 0usize;
-    for spec in plan.specs() {
-        let (dtype_word, shape, bytes) = fixture_tensor_bytes(spec);
-        entries.push(format!(
-            "{}:{{\"dtype\":\"{}\",\"shape\":{},\"data_offsets\":[{},{}]}}",
-            serde_json::to_string(&spec.name).map_err(|error| error.to_string())?,
-            dtype_word,
-            serde_json::to_string(&shape).map_err(|error| error.to_string())?,
-            data.len(),
-            data.len() + bytes.len()
-        ));
-        data.extend_from_slice(&bytes);
-        tensors += 1;
-    }
-    let header = format!(
-        "{{{},\"__metadata__\":{{\"format\":\"pt\"}}}}",
-        entries.join(",")
-    );
-    let header_len = header.len() as u64;
-    let mut file = Vec::with_capacity(8 + header.len() + data.len());
-    file.extend_from_slice(&header_len.to_le_bytes());
-    file.extend_from_slice(header.as_bytes());
-    file.extend_from_slice(&data);
-    let shard_path = dir.join("model.safetensors");
-    fs::write(&shard_path, &file)
-        .map_err(|error| format!("write {}: {error}", shard_path.display()))?;
-    let index = json!({
-        "metadata": {"total_size": data.len()},
-        "weight_map": plan.specs().iter().map(|spec| (spec.name.clone(), "model.safetensors".to_owned())).collect::<BTreeMap<_, _>>(),
-    });
-    let index_path = dir.join("model.safetensors.index.json");
-    fs::write(
-        &index_path,
-        serde_json::to_vec_pretty(&index).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("write {}: {error}", index_path.display()))?;
-    Ok(FixtureSummary {
-        tensors,
-        bytes: data.len() as u64,
-        hash: sparkflash_engine::synthetic::fnv1a(&file),
-    })
-}
-
-/// The dtype word, stored shape and bytes for one twin tensor.
-///
-/// Everything is finite f32 except the engram tensors whose plan storage is FP8, because the
-/// engine's paged Engram reader is a byte-range reader that must be described by the header (the
-/// table rows are 1 byte per value and 1 scale per 32 values); writing those as f32 would make the
-/// paged read decode the wrong bytes. The other Engram tensors stay f32.
-fn fixture_tensor_bytes(spec: &TensorSpec) -> (&'static str, Vec<usize>, Vec<u8>) {
-    let engram = spec.name.contains(".engram.");
-    if engram && spec.dtype == DType::F8E4M3 {
-        let salt = name_salt(&spec.name);
-        let elements = spec.elements() as usize;
-        let bytes = (0..elements)
-            .map(|index| quant::e4m3_encode(fixture_value(index, salt, 0x5eed)))
-            .collect();
-        ("F8_E4M3", spec.shape.clone(), bytes)
-    } else if engram && spec.dtype == DType::F8E8M0 {
-        let elements = spec.elements() as usize;
-        ("F8_E8M0", spec.shape.clone(), vec![127u8; elements])
-    } else {
-        let salt = name_salt(&spec.name);
-        let elements = spec.elements() as usize;
-        let mut bytes = Vec::with_capacity(elements * 4);
-        for index in 0..elements {
-            bytes.extend_from_slice(&fixture_value(index, salt, 0x5eed).to_le_bytes());
-        }
-        ("F32", spec.shape.clone(), bytes)
-    }
+/// Writes the deterministic 40-layer twin fixture and its index.
+fn write_twin_fixture(
+    dir: &Path,
+) -> Result<sparkflash_model_deepseek_v41::checkpoint::FixtureSummary, String> {
+    sparkflash_model_deepseek_v41::checkpoint::write_twin_fixture(dir, &twin_config())
 }
 
 /// Every non-Engram tensor the forward can touch, held in this process's memory exactly once.
@@ -2266,6 +2206,28 @@ impl RankWeights {
     fn shard_read_bytes(&self) -> u64 {
         self.read_bytes.load(Ordering::Relaxed)
     }
+
+    /// Whether the checkpoint stores `name` packed, its escape list beside it.
+    fn is_packed(&self, name: &str) -> bool {
+        sparkflash_device::shard::PackedWeight::escape_name(name)
+            .is_some_and(|escape| self.source.contains(&escape))
+    }
+
+    /// A packed weight's logical (rows, columns), from the packed row header.
+    fn packed_shape(&self, name: &str) -> Result<Option<(usize, usize)>, WeightError> {
+        sparkflash_device::shard::PackedWeight::in_source(&*self.source, name)
+            .map(|packed| packed.map(|packed| (packed.rows, packed.columns)))
+            .map_err(|error| shard_error_to_weight(name, error))
+    }
+
+    /// The logical rows and columns this rank reads of a packed matrix.
+    fn local_packed(&self, rule: ShardRule, (rows, columns): (usize, usize)) -> (usize, usize) {
+        match rule {
+            ShardRule::Replicated => (rows, columns),
+            ShardRule::Column => (rows / self.world, columns),
+            ShardRule::Row => (rows, columns / self.world),
+        }
+    }
 }
 
 fn shard_error_to_weight(name: &str, error: ShardError) -> WeightError {
@@ -2287,6 +2249,14 @@ impl WeightSource for RankWeights {
         match self.plan.rule(name) {
             None => self.source.spec(name),
             Some(rule) => {
+                if let Some((rows, columns)) = self.packed_shape(name)? {
+                    let (rows, columns) = self.local_packed(rule, (rows, columns));
+                    return Ok(TensorSpec {
+                        name: name.to_owned(),
+                        dtype: DType::BF16,
+                        shape: vec![rows, columns],
+                    });
+                }
                 let header = self.source.header(name)?;
                 let descriptor = header.tensor(name).map_err(|error| WeightError::Missing {
                     name: format!("{name} ({error})"),
@@ -2302,7 +2272,10 @@ impl WeightSource for RankWeights {
     }
 
     fn read(&self, name: &str) -> Result<Vec<u8>, WeightError> {
-        if let Some(cache) = &self.cache
+        // A packed weight is not a byte range of its stored tensor: the plan unpacks it and cuts
+        // the slice from its rows, so it bypasses the resident cache (which holds stored slices).
+        if !self.is_packed(name)
+            && let Some(cache) = &self.cache
             && let Some(bytes) = cache.get(name)
         {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -2324,6 +2297,10 @@ impl WeightSource for RankWeights {
     }
 
     fn read_view(&self, name: &str) -> Result<Option<&[u8]>, WeightError> {
+        // A packed weight's stored bytes are not its logical rows; the reader unpacks them.
+        if self.is_packed(name) {
+            return Ok(None);
+        }
         Ok(self
             .cache
             .as_ref()
@@ -3346,6 +3323,21 @@ fn resident_estimate(source: &SafeTensorsSource, plan: &ShardPlan) -> Result<u64
     for (name, rule) in plan.rules() {
         let header = source.header(name).map_err(|error| error.to_string())?;
         let descriptor = header.tensor(name).map_err(|error| error.to_string())?;
+        // A packed BF16 weight's stored bytes are not its logical rows; the estimate counts the
+        // BF16 values the unfold produces, not the packed bytes.
+        if source.contains(&format!("{}.escape", name.trim_end_matches(".weight"))) {
+            let columns = sparkflash_model::packed_bf16::columns_of_row_bytes(
+                descriptor.shape.get(1).copied().unwrap_or(0),
+            )
+            .ok_or_else(|| format!("{name}: a packed row is not one of the form's strides"))?;
+            let (rows, columns) = match rule {
+                ShardRule::Replicated => (descriptor.shape[0], columns),
+                ShardRule::Column => (descriptor.shape[0] / plan.tp_world(), columns),
+                ShardRule::Row => (descriptor.shape[0], columns / plan.tp_world()),
+            };
+            bytes = bytes.saturating_add((rows * columns * 2) as u64);
+            continue;
+        }
         let mut stored = descriptor.shape.clone();
         match rule {
             ShardRule::Replicated => {}
@@ -4049,13 +4041,6 @@ fn write_summary(directory: &Path, outcome: &RankOutcome, wall_ms: u64) -> Resul
 #[cfg(test)]
 mod tests {
     use sparkflash_comm::{LoopbackCluster, LoopbackConfig};
-    use sparkflash_engine::linalg::REFERENCE_TENSOR_LIMIT;
-    use sparkflash_engine::parallel_tp::{
-        BitGatherHandle, LocalBus, LocalRank, TpLayout, TpRuntime,
-    };
-    use sparkflash_engine::safetensors::INDEX_NAME;
-    use sparkflash_model_glm5_next::checkpoint::write_synthetic_checkpoint;
-    use sparkflash_model_glm5_next::{Glm5NextConfig, Glm5NextWeights};
 
     use super::*;
 
@@ -4785,129 +4770,6 @@ mod tests {
             reference.reference_tokens
         );
         assert!(reference.seam_comparisons >= 40);
-    }
-
-    /// GLM's sharded host forward on the tiny fixture, one thread per rank, with `seams(rank)` built
-    /// on the rank's own thread so a TCP rank can wait there for its peers. Returns every rank's
-    /// logits and what a probe through the rounded gather gave it.
-    fn glm_ranks(
-        source: &SafeTensorsSource,
-        world: usize,
-        tokens: &[u32],
-        seams: impl Fn(usize) -> Seams + Sync,
-    ) -> Vec<(Vec<Vec<f32>>, Vec<f32>)> {
-        let config = Glm5NextConfig::tiny();
-        let ranks: Vec<(TpLayout, Glm5NextWeights)> = (0..world)
-            .map(|rank| {
-                let layout = TpLayout {
-                    rank,
-                    world_size: world,
-                };
-                let weights =
-                    Glm5NextWeights::load_tp(&config, source, REFERENCE_TENSOR_LIMIT, layout)
-                        .expect("the fixture splits");
-                (layout, weights)
-            })
-            .collect();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = ranks
-                .iter()
-                .map(|(layout, weights)| {
-                    let seams = &seams;
-                    scope.spawn(move || {
-                        let (collective, gather) = seams(layout.rank);
-                        let tp =
-                            TpRuntime::new(*layout, collective).expect("the seams are this rank");
-                        let gather = BitGatherHandle::new(gather);
-                        let mut state = weights.new_state();
-                        let logits = weights
-                            .forward_tp(&tp, &gather, &mut state, tokens)
-                            .expect("the rank runs");
-                        // Thirds are not bf16 values, so the probe shows whether the gather rounds.
-                        let probe = [layout.rank as f32 + 1.0 / 3.0, -2.0 / 3.0];
-                        let mut gathered = vec![0.0; probe.len() * world];
-                        tp.all_gather(&probe, &mut gathered)
-                            .expect("the probe gathers");
-                        (logits, gathered)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("rank thread"))
-                .collect()
-        })
-    }
-
-    /// GLM's sharded host forward through this adapter: two and four ranks over sparkflash-comm's
-    /// loopback cluster and over TCP give every rank the same bits as the in-process bus, on the
-    /// canonical bf16 wire and on the exact one, and one rank with no transport gives the plain
-    /// one-rank forward.
-    #[test]
-    fn glm_over_loopback_and_tcp_matches_the_in_process_bus_bit_for_bit() {
-        let bits = |values: &[f32]| -> Vec<u32> { values.iter().map(|v| v.to_bits()).collect() };
-        let fixture = tempfile::tempdir().expect("tempdir");
-        let config = Glm5NextConfig::tiny();
-        write_synthetic_checkpoint(fixture.path(), &config, 7, 2).expect("fixture");
-        let source = SafeTensorsSource::open(fixture.path(), &fixture.path().join(INDEX_NAME))
-            .expect("source");
-        let tokens = [3, 17, 42, 5, 63, 0, 28];
-
-        let whole =
-            Glm5NextWeights::load(&config, &source, REFERENCE_TENSOR_LIMIT).expect("weights");
-        let plain = whole
-            .forward(&mut whole.new_state(), &tokens)
-            .expect("forward");
-        let one = glm_ranks(&source, 1, &tokens, |rank| {
-            tp4_seams(rank, 1, None, Wire::Bf16)
-        });
-        assert_eq!(bits(&one[0].0.concat()), bits(&plain.concat()), "one rank");
-        assert_eq!(
-            bits(&one[0].1),
-            bits(&[1.0 / 3.0, -2.0 / 3.0]),
-            "one rank's gather"
-        );
-
-        for (world, wire) in [2, 4]
-            .into_iter()
-            .flat_map(|w| [(w, Wire::Bf16), (w, Wire::F32)])
-        {
-            let bus = Arc::new(LocalBus::new(world).with_wire(wire));
-            let in_process = glm_ranks(&source, world, &tokens, |rank| {
-                let adapter = LocalRank {
-                    rank,
-                    bus: Arc::clone(&bus),
-                };
-                (Box::new(adapter.clone()), Box::new(adapter))
-            });
-            let _range = PORT_RANGE_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let base_port = free_base_port(world as u16);
-            for wiring in [Wiring::Loopback, Wiring::Tcp] {
-                let cluster = LoopbackCluster::new(LoopbackConfig {
-                    world_size: world,
-                    ..LoopbackConfig::default()
-                })
-                .expect("loopback cluster");
-                let ranks = glm_ranks(&source, world, &tokens, |rank| {
-                    let transport = wired(wiring, rank, world, base_port, &cluster);
-                    tp4_seams(rank, world, Some(transport), wire)
-                });
-                for (rank, (ours, theirs)) in ranks.iter().zip(&in_process).enumerate() {
-                    assert_eq!(
-                        bits(&ours.0.concat()),
-                        bits(&theirs.0.concat()),
-                        "world {world} rank {rank}: {wiring:?} {wire:?} logits"
-                    );
-                    assert_eq!(
-                        bits(&ours.1),
-                        bits(&theirs.1),
-                        "world {world} rank {rank}: {wiring:?} {wire:?} gather"
-                    );
-                }
-            }
-        }
     }
 
     #[test]

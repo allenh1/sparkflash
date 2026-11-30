@@ -24,20 +24,13 @@
 
 use sparkflash_kernels::cuda_driver::Cuda;
 use sparkflash_kernels::images::moe_plan_cubin;
+use sparkflash_kernels::test_io;
 use sparkflash_model_qwen4_exp::device::{cubin_available, embedded_moe_cubin};
 
 fn open() -> Option<Cuda> {
-    if !cubin_available() || moe_plan_cubin().is_empty() {
-        eprintln!("skipped: this build embeds no Qwen4-Exp or plan cubin");
-        return None;
-    }
-    match Cuda::load() {
-        Ok(cuda) => Some(cuda),
-        Err(error) => {
-            eprintln!("skipped: no CUDA driver ({error})");
-            None
-        }
-    }
+    test_io::cuda_or_skip(
+        (!cubin_available() || moe_plan_cubin().is_empty()).then_some("Qwen4-Exp or plan cubin"),
+    )
 }
 
 fn as_i32(bytes: &[u8]) -> Vec<i32> {
@@ -134,7 +127,7 @@ fn expected_bounds(indices: &[i32], perm: &[i32]) -> Vec<i32> {
 
 /// The token routed-expert GEMV at the FP8 release's expert width, above the old static caps.
 ///
-/// The staging used to be a fixed `Q4E_MAX_ROW`-sized array, and the kernel returned early for
+/// The staging used to be a fixed `TOKEN_MAX_ROW`-sized array, and the kernel returned early for
 /// a hidden width past 2,560 or an intermediate past 1,024; the FP8 release's 5,120 x 1,536
 /// expert therefore could not take it. The staging is now dynamic shared memory the host sizes,
 /// so this launches the real kernel at that geometry with a single dropped expert (whose rows
@@ -173,8 +166,8 @@ fn the_expert_gemv_serves_the_release_width_above_the_old_caps() {
         .expect("activated fill");
     let shared = (2 * HIDDEN.div_ceil(32) * 33 * std::mem::size_of::<f32>()) as u32;
     let (_, gate_up) = cuda
-        .load_named_shared(embedded_moe_cubin(), "q4e_expert_gate_up", shared)
-        .expect("q4e_expert_gate_up");
+        .load_named_shared(embedded_moe_cubin(), "token_expert_gate_up", shared)
+        .expect("token_expert_gate_up");
     assert_eq!(gate_up.shared_bytes(), shared);
     let scales = cuda.alloc(3 * 4, &mut total).expect("scales");
     cuda.launch(
@@ -273,8 +266,8 @@ fn route(cuda: &Cuda, logits: &[f32], tokens: usize, experts: usize, topk: usize
         .expect("probabilities");
     let indices = cuda.alloc(tokens * topk * 4, &mut total).expect("indices");
     let (_, kernel) = cuda
-        .load_named(embedded_moe_cubin(), "q4e_router")
-        .expect("the cubin carries q4e_router");
+        .load_named(embedded_moe_cubin(), "token_router")
+        .expect("the cubin carries token_router");
     cuda.launch(
         kernel,
         (tokens as u32, 1, 1),

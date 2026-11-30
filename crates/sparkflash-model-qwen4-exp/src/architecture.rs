@@ -27,7 +27,8 @@ use sparkflash_model::{Architecture, LayerStep};
 
 use crate::config::{ConfigError, LayerKind, Qwen4ExpConfig};
 
-const CARRIED_CONFIG: &str = include_str!("../config/qwen38_flash_next_nvfp4.hf.json");
+const CARRIED_CONFIG: &str =
+    include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
 /// Parse the shared architecture from a released Qwen3.8 `config.json`.
 ///
@@ -115,6 +116,7 @@ pub(crate) fn tiny_architecture() -> Architecture {
             routed_scaling: 1.0,
             norm_topk: true,
             selection_bias: false,
+            group_limit: None,
             clamp: None,
             activation: Activation::Silu,
         })
@@ -126,6 +128,8 @@ pub(crate) fn tiny_architecture() -> Architecture {
             manifold: false,
             sinkhorn_iters: 0,
             epsilon: 0.0,
+            ihc: false,
+            magnitude: None,
         })
     };
     Architecture {
@@ -170,6 +174,7 @@ pub(crate) fn tiny_architecture() -> Architecture {
                     split_parts: 2,
                     vocab_multiple: 8,
                 })],
+                post_norm: false,
             },
             Layer {
                 index: 1,
@@ -194,18 +199,25 @@ pub(crate) fn tiny_architecture() -> Architecture {
                         always_select_tail: false,
                         activation: Activation::Relu,
                         candidate_pool: None,
+                        compressed: None,
                     }),
                 },
                 ffn: ffn(),
                 residual: residual(),
                 sides: Vec::new(),
+                post_norm: false,
             },
         ],
         // The fixture's experts are the NVFP4 release's, declared the way the Qwen schema names
         // them, so the shared plan of its rendered document carries their scales.
         quantization: Quantization {
+            method: Some("MIXED_PRECISION".to_owned()),
             expert: Some("NVFP4".to_owned()),
-            expert_format: WeightFormat::NvFp4 { group_size: 16 },
+            expert_formats: Vec::new(),
+            expert_format: WeightFormat::NvFp4 {
+                group_size: 16,
+                wide: sparkflash_model::format::NvFp4Wide::Folded,
+            },
             // The release's MTP experts are FP8 on 128x128 tiles, declared FP8_PB_WO; the parser
             // reads that name's scale as F32, and the Qwen plan stores the BF16 the release does.
             mtp_expert_format: Some(WeightFormat::Fp8Tile {
@@ -235,6 +247,8 @@ pub(crate) fn tiny_architecture() -> Architecture {
             vision_start_token_id: Some(4),
             vision_end_token_id: Some(5),
         },
+        layout_vars: std::collections::BTreeMap::new(),
+        layout_facts: std::collections::BTreeMap::new(),
     }
 }
 
@@ -249,11 +263,13 @@ impl Qwen4ExpConfig {
         self.architecture.steps()
     }
 
-    /// Refuse a typed configuration that disagrees with the shared architecture.
+    /// Refuse a typed configuration that disagrees with the shared architecture, or a typed
+    /// switch the arm does not run.
     ///
     /// # Errors
-    /// [ConfigError::Invalid] naming the first field that differs.
+    /// [ConfigError::Invalid] naming the first field that differs, or the switches.
     pub fn cross_check(&self, architecture: &Architecture) -> Result<(), ConfigError> {
+        architecture.refuse_switches(&[])?;
         check("hidden_size", self.hidden_size, architecture.hidden_size)?;
         check("vocab_size", self.vocab_size, architecture.vocab_size)?;
         check(

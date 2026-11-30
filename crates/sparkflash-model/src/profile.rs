@@ -22,7 +22,8 @@
 //!
 //! The table [ENV_OVERRIDES] is the complete environment surface this module owns. Arms with
 //! switches not listed here keep them as deprecated aliases until their typed field lands; the
-//! gate in docs/adding-a-model.md says a new switch must be added here, not read directly.
+//! gate in docs/arm-reference.md section 3 says a new switch must be added here, not read
+//! directly.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -51,6 +52,16 @@ pub enum ProfileError {
         field: &'static str,
         /// The accepted domain.
         expected: &'static str,
+    },
+    /// A per-model setting name this phase replaced with a neutral one.
+    #[error("{name}={value:?} is a per-model setting name; use {replacement}")]
+    Refused {
+        /// The environment variable.
+        name: &'static str,
+        /// The value found.
+        value: String,
+        /// The neutral name that replaces it.
+        replacement: &'static str,
     },
     /// The file could not be read.
     #[error("profile {path}: {source}")]
@@ -87,12 +98,18 @@ pub struct RuntimeProfile {
     pub arena_hostmapped: Option<bool>,
     /// Verify every weight after loading.
     pub verify_weights: Option<bool>,
+    /// Serve a checkpoint whose family has a typed pack on the base forward from its description
+    /// instead (docs/engine/08-glm-on-the-base.md, S1).
+    pub on_base: Option<bool>,
     /// Directory holding converted rank files.
     pub converted_dir: Option<String>,
     /// Harness multi-row verify width.
     pub rows: Option<usize>,
     /// First position of the multi-row verify.
     pub rows_from: Option<usize>,
+    /// Where the section's departure from a [crate::DEFAULTS] entry was measured. Required
+    /// when a field below overrides one, refused by name otherwise.
+    pub measured: Option<String>,
 }
 
 /// Which projection path a bulk prefill takes.
@@ -162,6 +179,9 @@ pub struct PrefillProfile {
     pub index_pack_log: Option<String>,
     /// Checksum the packed store after each pack. Only `1` arms the probe.
     pub index_pack_verify: Option<String>,
+    /// Where the section's departure from a [crate::DEFAULTS] entry was measured. Required
+    /// when a field below overrides one, refused by name otherwise.
+    pub measured: Option<String>,
 }
 
 /// The decode section.
@@ -171,6 +191,48 @@ pub struct DecodeProfile {
     /// Whether a decode step and a speculative verify take the tensor cores, in the form that
     /// computes a row to the same bits at every row count.
     pub tensor_cores: Option<bool>,
+}
+
+/// How the routed experts' inputs take the release's activation rules (doc 09 D127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationsMode {
+    /// The rules the release's quantization groups state (`required_activation_quantization`).
+    Release,
+    /// Wide activations, no quantizer: the crate's arithmetic before D127. Refused on a release
+    /// that states no rule, where there is nothing to opt out of.
+    Wide,
+}
+
+impl ActivationsMode {
+    /// The rule each layer's experts run under `mode` (unset is [Self::Release]), from the rules
+    /// the release states (`stated`, one a layer): the release's own, or none under
+    /// [Self::Wide].
+    ///
+    /// # Errors
+    /// [Self::Wide] on a release that states no rule: there is nothing to opt out of.
+    pub fn resolve(
+        mode: Option<Self>,
+        stated: &[Option<crate::format::ActivationRule>],
+    ) -> Result<Vec<Option<crate::format::ActivationRule>>, String> {
+        match mode.unwrap_or(Self::Release) {
+            Self::Release => Ok(stated.to_vec()),
+            Self::Wide if stated.iter().all(Option::is_none) => Err(
+                "numerics.activations = \"wide\" (SPARKFLASH_ACTIVATIONS=wide) opts out of the \
+                 release's activation rules, but this release states none; unset it"
+                    .to_owned(),
+            ),
+            Self::Wide => Ok(Vec::new()),
+        }
+    }
+}
+
+/// The numerics section: choices that change a model's arithmetic against its release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NumericsProfile {
+    /// The expert activations' rule ([ActivationsMode::Release] by default).
+    pub activations: Option<ActivationsMode>,
 }
 
 /// The attention-cache representation.
@@ -241,6 +303,11 @@ pub struct SpeculationProfile {
     pub row_ms: Option<String>,
     /// The drafter directory or repository id.
     pub drafter: Option<String>,
+    /// The positions a DFlare drafter's full-attention layers read before the block (unset: the
+    /// whole context). A window ring holds that many rows a lane instead of one a position, so a
+    /// long sequence's drafter state stops growing; the drafter only proposes, so the window
+    /// moves acceptance past it, never an emitted token.
+    pub draft_window: Option<usize>,
 }
 
 /// Which kernel the drafter's head logits take.
@@ -493,10 +560,14 @@ pub struct DiagnosticsProfile {
     pub reduce_dump: Option<String>,
     /// File for the device-diff dump.
     pub device_diff_dump: Option<String>,
+    /// Directory for the rows path's per-layer stream dump of the first prefill.
+    pub rows_dump: Option<String>,
     /// Generate measurement-only tokens.
     pub generate: Option<bool>,
     /// Print the per-position argmax.
     pub print_argmax: Option<bool>,
+    /// Print every group control frame rank 0 sends and each worker replays (`TextWire`).
+    pub group_trace: Option<bool>,
     /// Use the L2 prefetch side stream.
     pub l2_prefetch: Option<bool>,
     /// Cache Engram reads.
@@ -522,7 +593,7 @@ pub struct DiagnosticsProfile {
     pub shared_tp: Option<bool>,
     /// Require io_uring rather than falling back.
     pub require_io_uring: Option<bool>,
-    /// Enable the vision tower.
+    /// Enable the vision tower (the neutral `SPARKFLASH_VISION`).
     pub vision: Option<bool>,
     /// Print the per-batch speculative trace.
     pub batch_trace: Option<bool>,
@@ -542,6 +613,10 @@ pub struct DiagnosticsProfile {
     pub router_twin: Option<bool>,
     /// Force the host head assembly.
     pub head_host_assembly: Option<bool>,
+    /// Open a model whose description states arithmetic the device does not run yet at the
+    /// arithmetic its crate ran (`described::CRATE_ARITHMETIC`). A named opt-out for
+    /// measuring the base against the crate before the bit change; never a default.
+    pub crate_arithmetic: Option<bool>,
 }
 
 /// One model's typed runtime profile.
@@ -564,6 +639,8 @@ pub struct ModelProfile {
     pub decode: DecodeProfile,
     /// Attention caches.
     pub attention: AttentionProfile,
+    /// Arithmetic choices against the release.
+    pub numerics: NumericsProfile,
     /// Speculation.
     pub speculation: SpeculationProfile,
     /// The speculative drafter's kernel variants.
@@ -574,6 +651,9 @@ pub struct ModelProfile {
     pub plan: PlanProfile,
     /// Diagnostics.
     pub diagnostics: DiagnosticsProfile,
+    /// Where the document's departure from a [crate::DEFAULTS] entry was measured, when the
+    /// citation is stated once at the root instead of beside the key's section.
+    pub measured: Option<String>,
 }
 
 /// The profile the process booted with.
@@ -598,6 +678,18 @@ pub fn active() -> &'static ModelProfile {
     })
 }
 
+/// The installed profile, or the environment-resolved default, without installing it: a read
+/// made before a boot has set its own environment (the serve's flag checks, ahead of the device
+/// epoch's speculation switch) must not freeze the process's profile without that switch.
+#[must_use]
+pub fn peek() -> ModelProfile {
+    ACTIVE.get().cloned().unwrap_or_else(|| {
+        let mut profile = ModelProfile::default();
+        let _ = profile.apply_process_env();
+        profile
+    })
+}
+
 /// The environment overrides this module owns, with the typed field each sets.
 ///
 /// A value the field does not accept is refused rather than silently ignored. These names are
@@ -612,11 +704,11 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_ARENA_MMAP", "runtime.arena_mmap"),
     ("SPARKFLASH_ARENA_HOSTMAPPED", "runtime.arena_hostmapped"),
     ("SPARKFLASH_VERIFY_WEIGHTS", "runtime.verify_weights"),
+    ("SPARKFLASH_ON_BASE", "runtime.on_base"),
     ("SPARKFLASH_CONVERTED_DIR", "runtime.converted_dir"),
     ("SPARKFLASH_ROWS", "runtime.rows"),
     ("SPARKFLASH_ROWS_FROM", "runtime.rows_from"),
     ("SPARKFLASH_PREFILL", "prefill.enabled"),
-    ("SPARKFLASH_GLM_PREFILL", "prefill.enabled"),
     ("SPARKFLASH_PREFILL_CHUNK", "prefill.chunk"),
     ("SPARKFLASH_PREFILL_EXACT", "prefill.exact"),
     ("SPARKFLASH_PREFILL_CHUNK_BUSY", "prefill.chunk_busy"),
@@ -633,33 +725,20 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_WARMUP_STEPS", "prefill.warmup_steps"),
     ("SPARKFLASH_TICK_AHEAD", "prefill.tick_ahead"),
     ("SPARKFLASH_QWEN4_PREFILL_CHUNK", "prefill.chunk"),
-    ("SPARKFLASH_GLM_PREFILL_CHUNK", "prefill.chunk"),
     ("SPARKFLASH_QWEN4_PREFILL_MMA", "prefill.tensor_cores"),
-    ("SPARKFLASH_GLM_PREFILL_EXACT", "prefill.exact"),
     ("SPARKFLASH_PREFILL_DRAFTING", "prefill.drafting_prompt"),
-    ("SPARKFLASH_GLM_PREFILL_DRAFTING", "prefill.drafting_prompt"),
-    ("SPARKFLASH_GLM_PREFILL_ACTIVATION", "prefill.activation"),
+    ("SPARKFLASH_PREFILL_ACTIVATION", "prefill.activation"),
     ("SPARKFLASH_DECODE_MMA", "decode.tensor_cores"),
-    ("SPARKFLASH_GLM_LATENT_CACHE", "attention.latent_cache"),
+    ("SPARKFLASH_LATENT_CACHE", "attention.latent_cache"),
+    ("SPARKFLASH_ACTIVATIONS", "numerics.activations"),
     ("SPARKFLASH_DSPARK", "speculation.enabled"),
-    ("SPARKFLASH_QWEN4_SPEC", "speculation.enabled"),
-    ("SPARKFLASH_QWEN4_SPEC_DEPTH", "speculation.depth"),
+    ("SPARKFLASH_DRAFT_DEPTH", "speculation.depth"),
+    ("SPARKFLASH_DRAFT_DRAFTS", "speculation.drafts"),
     ("SPARKFLASH_DSPARK_K", "speculation.dspark_k"),
     ("SPARKFLASH_DSPARK_DEPTH", "speculation.depth_policy"),
     ("SPARKFLASH_DSPARK_MIN_DEPTH", "speculation.min_depth"),
-    ("SPARKFLASH_QWEN4_DFLASH2_DEPTH", "speculation.depth_policy"),
-    (
-        "SPARKFLASH_QWEN4_DFLASH2_MIN_DEPTH",
-        "speculation.min_depth",
-    ),
-    (
-        "SPARKFLASH_INKLING_DRAFT_POLICY",
-        "speculation.depth_policy",
-    ),
-    (
-        "SPARKFLASH_INKLING_DRAFT_MIN_DEPTH",
-        "speculation.min_depth",
-    ),
+    ("SPARKFLASH_DRAFT_POLICY", "speculation.depth_policy"),
+    ("SPARKFLASH_DRAFT_MIN_DEPTH", "speculation.min_depth"),
     ("SPARKFLASH_DSPARK_STEPS", "speculation.dspark_steps"),
     ("SPARKFLASH_BATCH_SPEC", "speculation.batch_spec"),
     (
@@ -668,13 +747,10 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ),
     ("SPARKFLASH_QWEN4_MTP_FOLD", "speculation.mtp_fold_scale"),
     ("SPARKFLASH_QWEN4_DFLASH2", "speculation.drafter"),
-    ("SPARKFLASH_GLM_SPEC", "speculation.enabled"),
-    ("SPARKFLASH_GLM_SPEC_DEPTH", "speculation.depth"),
-    ("SPARKFLASH_GLM_DRAFTS", "speculation.drafts"),
-    ("SPARKFLASH_GLM_DRAFT_POLICY", "speculation.depth_policy"),
-    ("SPARKFLASH_GLM_DRAFT_MIN_DEPTH", "speculation.min_depth"),
-    ("SPARKFLASH_GLM_DFLASH2", "speculation.drafter"),
-    ("SPARKFLASH_GLM_PROF", "diagnostics.profile"),
+    ("SPARKFLASH_DRAFT", "speculation.enabled"),
+    ("SPARKFLASH_DRAFTER", "speculation.drafter"),
+    ("SPARKFLASH_DRAFT_WINDOW", "speculation.draft_window"),
+    ("SPARKFLASH_PROF", "diagnostics.profile"),
     ("SPARKFLASH_SEQUENCE_PARALLEL", "sequence.parallel"),
     ("SPARKFLASH_PLAN_THREADS", "plan.threads"),
     ("SPARKFLASH_SEQUENCE_OVERLAP", "sequence.overlap"),
@@ -738,8 +814,10 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
         "SPARKFLASH_DEVICE_DIFF_DUMP",
         "diagnostics.device_diff_dump",
     ),
+    ("SPARKFLASH_ROWS_DUMP", "diagnostics.rows_dump"),
     ("SPARKFLASH_GENERATE", "diagnostics.generate"),
     ("SPARKFLASH_PRINT_ARGMAX", "diagnostics.print_argmax"),
+    ("SPARKFLASH_GROUP_TRACE", "diagnostics.group_trace"),
     ("SPARKFLASH_L2_PREFETCH", "diagnostics.l2_prefetch"),
     ("SPARKFLASH_ENGRAM_CACHE", "diagnostics.engram_cache"),
     (
@@ -784,6 +862,10 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
         "diagnostics.head_host_assembly",
     ),
     (
+        "SPARKFLASH_CRATE_ARITHMETIC",
+        "diagnostics.crate_arithmetic",
+    ),
+    (
         "SPARKFLASH_FORWARD_EVIDENCE",
         "diagnostics.forward_evidence",
     ),
@@ -804,6 +886,88 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_DRAFT_LOGITS_MMA_ROWS", "drafter.logits_rows"),
     ("SPARKFLASH_DRAFT_SEED_SPLIT", "drafter.seed_split"),
     ("SPARKFLASH_DRAFT_TABLE", "drafter.row_table"),
+];
+
+/// Per-model setting names phase 2 replaces, and the neutral name that replaces each.
+///
+/// A process that sets one is refused at boot with a message naming its replacement; the
+/// neutral name writes the same typed field, or the switch the base reads at the point of use.
+/// GLM's and Inkling's own names have all moved: both families serve on the base, so their
+/// per-model spellings are refused in favour of the shared names below (four of GLM's needed a
+/// shared name, added to [ENV_OVERRIDES] with that rename). Three Inkling names chose between
+/// walks its deleted crate carried and the base has one of; their refusal says to unset the name
+/// rather than naming a replacement. The vision switch's neutral name is the [ENV_OVERRIDES]
+/// alias for `diagnostics.vision`.
+pub const REFUSED_ENV: &[(&str, &str)] = &[
+    ("SPARKFLASH_GLM_SPEC", "SPARKFLASH_DRAFT"),
+    ("SPARKFLASH_GLM_SPEC_DEPTH", "SPARKFLASH_DRAFT_DEPTH"),
+    ("SPARKFLASH_GLM_DRAFTS", "SPARKFLASH_DRAFT_DRAFTS"),
+    ("SPARKFLASH_GLM_DRAFT_POLICY", "SPARKFLASH_DRAFT_POLICY"),
+    (
+        "SPARKFLASH_GLM_DRAFT_MIN_DEPTH",
+        "SPARKFLASH_DRAFT_MIN_DEPTH",
+    ),
+    // Every `SPARKFLASH_GLM_*` name: GLM serves on the base, so its settings are the shared ones
+    // and its per-model spelling is refused wherever the profile is read. The shared name writes
+    // the same typed field the alias did.
+    ("SPARKFLASH_GLM_PREFILL", "SPARKFLASH_PREFILL"),
+    ("SPARKFLASH_GLM_PREFILL_CHUNK", "SPARKFLASH_PREFILL_CHUNK"),
+    ("SPARKFLASH_GLM_PREFILL_EXACT", "SPARKFLASH_PREFILL_EXACT"),
+    (
+        "SPARKFLASH_GLM_PREFILL_DRAFTING",
+        "SPARKFLASH_PREFILL_DRAFTING",
+    ),
+    (
+        "SPARKFLASH_GLM_PREFILL_ACTIVATION",
+        "SPARKFLASH_PREFILL_ACTIVATION",
+    ),
+    ("SPARKFLASH_GLM_LATENT_CACHE", "SPARKFLASH_LATENT_CACHE"),
+    ("SPARKFLASH_GLM_DFLASH2", "SPARKFLASH_DRAFTER"),
+    ("SPARKFLASH_GLM_PROF", "SPARKFLASH_PROF"),
+    ("SPARKFLASH_QWEN4_SPEC", "SPARKFLASH_DRAFT"),
+    ("SPARKFLASH_QWEN4_SPEC_DEPTH", "SPARKFLASH_DRAFT_DEPTH"),
+    ("SPARKFLASH_QWEN4_DFLASH2_DEPTH", "SPARKFLASH_DRAFT_POLICY"),
+    (
+        "SPARKFLASH_QWEN4_DFLASH2_MIN_DEPTH",
+        "SPARKFLASH_DRAFT_MIN_DEPTH",
+    ),
+    // Every `SPARKFLASH_INKLING_*` name the deleted crate read: Inkling serves on the base, so
+    // its settings are the shared ones and its per-model spelling is refused wherever the profile
+    // is read.
+    ("SPARKFLASH_INKLING_DRAFT", "SPARKFLASH_DRAFT"),
+    ("SPARKFLASH_INKLING_DRAFT_DEPTH", "SPARKFLASH_DRAFT_DEPTH"),
+    ("SPARKFLASH_INKLING_DRAFT_POLICY", "SPARKFLASH_DRAFT_POLICY"),
+    (
+        "SPARKFLASH_INKLING_DRAFT_MIN_DEPTH",
+        "SPARKFLASH_DRAFT_MIN_DEPTH",
+    ),
+    ("SPARKFLASH_INKLING_PREFILL", "SPARKFLASH_PREFILL_EXACT"),
+    (
+        "SPARKFLASH_INKLING_PREFILL_CHUNK",
+        "SPARKFLASH_PREFILL_CHUNK",
+    ),
+    ("SPARKFLASH_INKLING_MXFP8", "SPARKFLASH_EXPERT_WALK"),
+    (
+        "SPARKFLASH_INKLING_PLANES",
+        "nothing (unset it): the base's expert passes keep both activation planes",
+    ),
+    (
+        "SPARKFLASH_INKLING_ATTENTION",
+        "SPARKFLASH_RELATIVE_ATTENTION",
+    ),
+    ("SPARKFLASH_INKLING_REWIND", "SPARKFLASH_REWIND"),
+    ("SPARKFLASH_INKLING_OVERLAP", "SPARKFLASH_SEQUENCE_OVERLAP"),
+    ("SPARKFLASH_INKLING_TRACE", "SPARKFLASH_PROF"),
+    (
+        "SPARKFLASH_INKLING_CONVERTED_DIR",
+        "SPARKFLASH_CONVERTED_DIR",
+    ),
+    ("SPARKFLASH_INKLING_VISION", "SPARKFLASH_VISION"),
+    ("SPARKFLASH_INKLING_DRAFT_WINDOW", "SPARKFLASH_DRAFT_WINDOW"),
+    (
+        "SPARKFLASH_INKLING_RESIDUAL_CHAIN",
+        "nothing (unset it): the base's block residual has one walk",
+    ),
 ];
 
 /// Reads and writes one `Option<bool>` field of a [ModelProfile].
@@ -917,6 +1081,9 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     ("diagnostics.print_argmax", |p| {
         &mut p.diagnostics.print_argmax
     }),
+    ("diagnostics.group_trace", |p| {
+        &mut p.diagnostics.group_trace
+    }),
     ("diagnostics.l2_prefetch", |p| {
         &mut p.diagnostics.l2_prefetch
     }),
@@ -947,11 +1114,15 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     ("diagnostics.head_host_assembly", |p| {
         &mut p.diagnostics.head_host_assembly
     }),
+    ("diagnostics.crate_arithmetic", |p| {
+        &mut p.diagnostics.crate_arithmetic
+    }),
     ("runtime.arena_mmap", |p| &mut p.runtime.arena_mmap),
     ("runtime.arena_hostmapped", |p| {
         &mut p.runtime.arena_hostmapped
     }),
     ("runtime.verify_weights", |p| &mut p.runtime.verify_weights),
+    ("runtime.on_base", |p| &mut p.runtime.on_base),
     ("drafter.head_tiled", |p| &mut p.drafter.head_tiled),
     ("drafter.markov_mma", |p| &mut p.drafter.markov_mma),
     ("drafter.moe_dedup", |p| &mut p.drafter.moe_dedup),
@@ -984,6 +1155,9 @@ const COUNT_FIELDS: &[(&str, CountField)] = &[
         &mut p.speculation.dspark_steps
     }),
     ("speculation.min_depth", |p| &mut p.speculation.min_depth),
+    ("speculation.draft_window", |p| {
+        &mut p.speculation.draft_window
+    }),
     ("diagnostics.seg_blocks", |p| &mut p.diagnostics.seg_blocks),
     ("diagnostics.prefix_reuse_min_rows", |p| {
         &mut p.diagnostics.prefix_reuse_min_rows
@@ -1039,6 +1213,7 @@ const TEXT_FIELDS: &[(&str, TextField)] = &[
     ("diagnostics.device_diff_dump", |p| {
         &mut p.diagnostics.device_diff_dump
     }),
+    ("diagnostics.rows_dump", |p| &mut p.diagnostics.rows_dump),
     ("diagnostics.tolerance_arm", |p| {
         &mut p.diagnostics.tolerance_arm
     }),
@@ -1073,11 +1248,105 @@ const TEXT_FIELDS: &[(&str, TextField)] = &[
     }),
 ];
 
+/// The one refusal for a non-DeepSeek arm whose decode is the row GEMV.
+///
+/// Every released arm except DeepSeek measured its tensor-core decode under the written speed
+/// rule and kept the row GEMV (docs/NUMERICS.md). The message is the same on every arm and cites
+/// that arm's report, so an operator reads one shape: `decode.tensor_cores = true` is refused,
+/// and unsetting it (or `off`) runs the arithmetic the reference describes.
+///
+/// # Errors
+/// `profile.decode.tensor_cores` is `Some(true)`.
+pub fn refuse_tensor_core_decode(
+    arm: &str,
+    model: &str,
+    report: &str,
+    profile: &ModelProfile,
+) -> Result<(), String> {
+    if profile.decode.tensor_cores != Some(true) {
+        return Ok(());
+    }
+    Err(format!(
+        "the {arm} arm ({model}) serves its decode on the row GEMV since the speed rule ({report}); \
+         the tensor-core decode route is measured and held back. Unset SPARKFLASH_DECODE_MMA, or \
+         set it to off, to run the arithmetic the reference describes"
+    ))
+}
+
+/// One image a stated stack never launches: its switch, what it is, and the profile field that
+/// asks for it.
+pub type UnreachedImage = (
+    &'static str,
+    &'static str,
+    fn(&ModelProfile) -> Option<bool>,
+);
+
+/// The optional images a stated walk never launches: each one's switch, its image, and its field.
+///
+/// A stated stack's description states its producer's wiring, so every block runs the stated
+/// bodies. It decodes, verifies, prefills and drafts on the shared `sparkflash_ops` bodies, and
+/// none of these images is launched there; each serves the release's own walk. The one-shot
+/// collective (`diagnostics.oneshot`) and its two-shot split are reached through the stated
+/// reduce, so they are not listed.
+pub const STATED_UNREACHED_IMAGES: &[UnreachedImage] = &[
+    ("SPARKFLASH_OPT_MOE", "the opt MoE image", |p| {
+        p.diagnostics.opt_moe
+    }),
+    ("SPARKFLASH_OPT_GEMV", "the opt GEMV image", |p| {
+        p.diagnostics.opt_gemv
+    }),
+    ("SPARKFLASH_OPT_MISC", "the opt misc image", |p| {
+        p.diagnostics.opt_misc
+    }),
+    ("SPARKFLASH_OPT_HEAD", "the opt head image", |p| {
+        p.diagnostics.opt_head
+    }),
+    ("SPARKFLASH_OPT_ROUTER", "the opt router image", |p| {
+        p.diagnostics.opt_router
+    }),
+    ("SPARKFLASH_OPT_SEAMS", "the opt seam image", |p| {
+        p.diagnostics.opt_seams
+    }),
+    ("SPARKFLASH_OPT_ATTN", "the opt attention image", |p| {
+        p.diagnostics.opt_attn
+    }),
+    ("SPARKFLASH_OPT_SELECT", "the opt select image", |p| {
+        p.diagnostics.opt_select
+    }),
+];
+
+/// The one refusal for a stated stack asked to run an image its walk never launches.
+///
+/// Asking for one of [STATED_UNREACHED_IMAGES] (`= 1`) on a stated stack would be accepted and
+/// ignored, so it is refused by name. Turning one off (`= 0`) asks for what the stated walk
+/// already does, and is accepted, as `SPARKFLASH_DECODE_MMA=off` is on a row-GEMV arm.
+///
+/// # Errors
+/// One of those fields is `Some(true)`.
+pub fn refuse_stated_unreached_images(model: &str, profile: &ModelProfile) -> Result<(), String> {
+    let asked: Vec<(&str, &str)> = STATED_UNREACHED_IMAGES
+        .iter()
+        .filter(|(_, _, field)| field(profile) == Some(true))
+        .map(|(name, image, _)| (*name, *image))
+        .collect();
+    let Some(&(name, image)) = asked.first() else {
+        return Ok(());
+    };
+    let names: Vec<&str> = asked.iter().map(|(name, _)| *name).collect();
+    Err(format!(
+        "{name}=1 asks for {image}, which {model} never runs: its description states its \
+         producer's wiring, so every block runs the stated bodies (asked for: {}). Unset each, or \
+         set it to 0, to run what the stated walk runs",
+        names.join(", ")
+    ))
+}
+
 /// The fields whose override value names one of a closed set of variants.
 #[cfg(test)]
 const ENUM_FIELDS: &[&str] = &[
     "prefill.activation",
     "attention.latent_cache",
+    "numerics.activations",
     "diagnostics.probe",
     "drafter.logits",
     "speculation.depth_policy",
@@ -1091,6 +1360,7 @@ impl ModelProfile {
     pub fn from_toml(text: &str) -> Result<Self, ProfileError> {
         let profile: Self =
             toml::from_str(text).map_err(|error| ProfileError::Parse(error.to_string()))?;
+        crate::defaults::check_profile(&profile, text)?;
         profile.validate()?;
         Ok(profile)
     }
@@ -1197,6 +1467,15 @@ impl ModelProfile {
         &mut self,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<(), ProfileError> {
+        for (name, replacement) in REFUSED_ENV {
+            if let Some(value) = lookup(name) {
+                return Err(ProfileError::Refused {
+                    name,
+                    value,
+                    replacement,
+                });
+            }
+        }
         for (name, _) in ENV_OVERRIDES {
             if let Some(value) = lookup(name) {
                 self.apply_one(name, &value)?;
@@ -1272,6 +1551,13 @@ impl ModelProfile {
                     other => return Err(env_error(name, other, field, "auto, f32 or fp8")),
                 });
             }
+            "numerics.activations" => {
+                self.numerics.activations = Some(match value {
+                    "release" => ActivationsMode::Release,
+                    "wide" => ActivationsMode::Wide,
+                    other => return Err(env_error(name, other, field, "release or wide")),
+                });
+            }
             "diagnostics.probe" => {
                 self.diagnostics.probe = Some(match value {
                     "0" | "off" => ProbeMode::Off,
@@ -1344,6 +1630,7 @@ impl ModelProfile {
         row!("prefill.drafting_prompt", self.prefill.drafting_prompt);
         row!("decode.tensor_cores", self.decode.tensor_cores);
         row!("attention.latent_cache", self.attention.latent_cache);
+        row!("numerics.activations", self.numerics.activations);
         row!("attention.selected_tokens", self.attention.selected_tokens);
         row!("speculation.enabled", self.speculation.enabled);
         row!("speculation.depth", self.speculation.depth);
@@ -1447,6 +1734,58 @@ probe = "hash"
         assert!(summary.contains("diagnostics.probe = Hash"), "{summary}");
     }
 
+    #[test]
+    fn a_stated_stack_refuses_the_images_it_never_runs_by_name() {
+        let with = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            let mut profile = ModelProfile::from_toml(PROFILE).expect("the profile parses");
+            profile
+                .apply_env(|name| {
+                    pairs
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.clone())
+                })
+                .expect("the overrides apply");
+            profile
+        };
+        // Unset, and every image turned off, run what the stated walk runs.
+        refuse_stated_unreached_images("m", &with(&[])).expect("nothing asked for");
+        let off: Vec<(&str, &str)> = STATED_UNREACHED_IMAGES
+            .iter()
+            .map(|(name, _, _)| (*name, "0"))
+            .collect();
+        refuse_stated_unreached_images("m", &with(&off)).expect("off is what runs");
+        // Each one asked for is refused, naming its switch and the opt-out.
+        for (name, image, _) in STATED_UNREACHED_IMAGES {
+            let error = refuse_stated_unreached_images("m", &with(&[(name, "1")])).expect_err(name);
+            assert!(
+                error.starts_with(&format!("{name}=1 asks for {image}")),
+                "{error}"
+            );
+            assert!(error.contains("set it to 0"), "{error}");
+        }
+        // Several asked for are all named; the one-shot collective is reached and stays accepted.
+        let error = refuse_stated_unreached_images(
+            "m",
+            &with(&[
+                ("SPARKFLASH_OPT_MOE", "1"),
+                ("SPARKFLASH_OPT_SELECT", "1"),
+                ("SPARKFLASH_ONESHOT", "1"),
+            ]),
+        )
+        .expect_err("two asked for");
+        assert!(
+            error.contains("asked for: SPARKFLASH_OPT_MOE, SPARKFLASH_OPT_SELECT)"),
+            "{error}"
+        );
+        refuse_stated_unreached_images("m", &with(&[("SPARKFLASH_ONESHOT", "1")]))
+            .expect("the one-shot collective is reached");
+    }
+
     /// `scripts/numerics.py ci` asks each arm profile's `model` whose references a changed setting
     /// needs recaptured. This holds that answer to the descriptor the profile's weights select, so
     /// a wrong `model` cannot send the recapture to another model's references.
@@ -1470,6 +1809,21 @@ probe = "hash"
             }
             profiles.extend(
                 config
+                    .map(|file| file.expect("a profile").path())
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "toml")
+                    }),
+            );
+        }
+        // The profiles that left their crates for `models/profiles`.
+        let moved = crates
+            .parent()
+            .expect("the workspace")
+            .join("models/profiles");
+        if let Ok(files) = std::fs::read_dir(moved) {
+            profiles.extend(
+                files
                     .map(|file| file.expect("a profile").path())
                     .filter(|path| {
                         path.extension()
@@ -1516,7 +1870,7 @@ probe = "hash"
             .apply_env(|name| match name {
                 "SPARKFLASH_QWEN4_PREFILL_CHUNK" => Some("2048".to_owned()),
                 "SPARKFLASH_QWEN4_PROBE" => Some("dump".to_owned()),
-                "SPARKFLASH_QWEN4_SPEC" => Some("0".to_owned()),
+                "SPARKFLASH_DRAFT" => Some("0".to_owned()),
                 _ => None,
             })
             .expect("the overrides are valid");
@@ -1576,6 +1930,7 @@ probe = "hash"
             match field {
                 "prefill.activation" | "attention.latent_cache" | "drafter.logits" => "fp8",
                 "diagnostics.probe" => "hash",
+                "numerics.activations" => "wide",
                 "speculation.depth_policy" => "fixed",
                 other => panic!("{other} has no accepted value"),
             }
@@ -1633,6 +1988,57 @@ probe = "hash"
                 "{name} left {field} at its default"
             );
         }
+    }
+
+    #[test]
+    fn the_neutral_draft_switches_move_the_speculation_fields() {
+        for (name, field) in [
+            ("SPARKFLASH_DRAFT", "speculation.enabled"),
+            ("SPARKFLASH_DRAFT_DEPTH", "speculation.depth"),
+            ("SPARKFLASH_DRAFT_DRAFTS", "speculation.drafts"),
+            ("SPARKFLASH_DRAFT_POLICY", "speculation.depth_policy"),
+            ("SPARKFLASH_DRAFT_MIN_DEPTH", "speculation.min_depth"),
+        ] {
+            let value = accepted_value(field);
+            let mut profile = ModelProfile::default();
+            profile
+                .apply_env(|candidate| (candidate == name).then(|| value.to_owned()))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_ne!(profile, ModelProfile::default(), "{name} moved nothing");
+        }
+    }
+
+    #[test]
+    fn every_per_model_spec_name_is_refused_with_its_replacement() {
+        for (name, replacement) in REFUSED_ENV {
+            let mut profile = ModelProfile::default();
+            let error = profile
+                .apply_env(|candidate| (candidate == *name).then(|| "off".to_owned()))
+                .expect_err("a per-model name is refused");
+            let text = error.to_string();
+            assert!(text.contains(name), "{name}: {text}");
+            assert!(
+                text.contains(replacement),
+                "{name}'s refusal should name {replacement}: {text}"
+            );
+        }
+    }
+
+    /// The Inkling vision switch's per-model name is refused with the neutral switch named: the
+    /// replacement is already the [ENV_OVERRIDES] alias for `diagnostics.vision`, which the
+    /// base's device path reads.
+    #[test]
+    fn the_inkling_vision_name_is_refused_with_the_neutral_switch() {
+        let mut profile = ModelProfile::default();
+        let error = profile
+            .apply_env(|name| (name == "SPARKFLASH_INKLING_VISION").then(|| "off".to_owned()))
+            .expect_err("the per-model vision name is refused");
+        let text = error.to_string();
+        assert!(text.contains("SPARKFLASH_INKLING_VISION"), "{text}");
+        assert!(
+            text.contains("SPARKFLASH_VISION"),
+            "the refusal should name the neutral switch: {text}"
+        );
     }
 
     /// A cost-model value that is not the shape the reader parses is refused when the profile is

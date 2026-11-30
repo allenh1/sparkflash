@@ -32,6 +32,22 @@
 use crate::cuda_driver::{Cuda, Deviceptr, Kernel, Module};
 use sparkflash_engine::{DType, WeightSource};
 
+/// The prefix a released checkpoint spells a `model.visual` tower with (GLM's and Inkling's).
+pub const RELEASED_PREFIX: &str = "model.visual.";
+/// The prefix the base's layouts give the same tensors: their slots strip `model.visual.` to
+/// `vision.`, and the base converter writes every tensor under its slot.
+pub const BASE_PREFIX: &str = "vision.";
+
+/// Which of the two spellings `source` stores a tower under, read off one tensor's name after the
+/// prefix; `None` when it stores that tensor under neither. A released checkpoint and the base's
+/// converted ranks both open, so a tower reads the names its source holds rather than one spelling.
+#[must_use]
+pub fn stored_prefix(source: &dyn WeightSource, suffix: &str) -> Option<&'static str> {
+    [RELEASED_PREFIX, BASE_PREFIX]
+        .into_iter()
+        .find(|prefix| source.spec(&format!("{prefix}{suffix}")).is_ok())
+}
+
 /// ViT width (`vision_dim`).
 pub const DIM: usize = 1024;
 /// ViT blocks (`vision_n_layers`).
@@ -529,7 +545,8 @@ impl VisionTower {
                 k.rope,
                 (blocks_for(n * 1024, 256), 1, 1),
                 (256, 1, 1),
-                &[qkv.0, n as u64, shape.n_vit_w as u64],
+                // One patch a cell: this tower's tokens are a plain grid, so the merge is 1.
+                &[qkv.0, n as u64, shape.n_vit_w as u64, 1],
             )?;
             cuda.launch(
                 k.attn,
@@ -722,6 +739,24 @@ impl VisionTower {
         ldo: usize,
         flags: u64,
     ) -> Result<(), String> {
+        // opt_vision_gemm's tile walk requires whole 32-value K steps and 8-wide rows/columns;
+        // a shape outside those bounds would silently drop the tail rather than compute it, so
+        // refuse it by name before the launch.
+        if k == 0 || !k.is_multiple_of(32) {
+            return Err(format!(
+                "vision gemm: reduction width {k} is not a positive multiple of 32"
+            ));
+        }
+        if n == 0 || !n.is_multiple_of(8) {
+            return Err(format!(
+                "vision gemm: output width {n} is not a positive multiple of 8"
+            ));
+        }
+        if !lda.is_multiple_of(8) || !ldo.is_multiple_of(8) {
+            return Err(format!(
+                "vision gemm: strides (lda {lda}, ldo {ldo}) are not multiples of 8"
+            ));
+        }
         cuda.launch(
             self.kernels.gemm,
             (n.div_ceil(128) as u32, m.div_ceil(128) as u32, 1),
@@ -749,6 +784,51 @@ fn blocks_for(threads: usize, block: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source that holds the names it is given, every one an empty BF16 vector.
+    struct Named(Vec<&'static str>);
+
+    impl WeightSource for Named {
+        fn names(&self) -> Vec<String> {
+            self.0.iter().map(|name| (*name).to_owned()).collect()
+        }
+
+        fn spec(
+            &self,
+            name: &str,
+        ) -> Result<sparkflash_engine::TensorSpec, sparkflash_engine::WeightError> {
+            if self.0.contains(&name) {
+                Ok(sparkflash_engine::TensorSpec {
+                    name: name.to_owned(),
+                    dtype: DType::BF16,
+                    shape: vec![0],
+                })
+            } else {
+                Err(sparkflash_engine::WeightError::Missing {
+                    name: name.to_owned(),
+                })
+            }
+        }
+
+        fn read(&self, name: &str) -> Result<Vec<u8>, sparkflash_engine::WeightError> {
+            self.spec(name).map(|_| Vec::new())
+        }
+    }
+
+    /// A released checkpoint and the base's converted ranks each answer their own spelling, and a
+    /// source that holds the tensor under neither answers none (the caller refuses it by name).
+    #[test]
+    fn a_tower_reads_the_spelling_its_source_holds() {
+        let suffix = "backbone.embeddings.patch_embedding.weight";
+        let released = Named(vec![
+            "model.visual.backbone.embeddings.patch_embedding.weight",
+        ]);
+        let converted = Named(vec!["vision.backbone.embeddings.patch_embedding.weight"]);
+        let neither = Named(vec!["visual.backbone.embeddings.patch_embedding.weight"]);
+        assert_eq!(stored_prefix(&released, suffix), Some(RELEASED_PREFIX));
+        assert_eq!(stored_prefix(&converted, suffix), Some(BASE_PREFIX));
+        assert_eq!(stored_prefix(&neither, suffix), None);
+    }
 
     /// A patch's stride is its three channels of patch x patch features padded to the GEMM's
     /// 32-wide K step; the tower reads and the patchify kernel writes that one stride.
@@ -788,5 +868,77 @@ mod tests {
         assert!(VisionShape::of_with_patch(28, 42, 16).is_err());
         assert!(VisionShape::of_with_patch(0, 32, 16).is_err());
         assert!(VisionShape::of_with_patch(32, 48, 0).is_err());
+    }
+}
+/// One placed tower tensor: its name, its stored shape, the row width its arena row takes (the
+/// shape's last dimension) and its byte offset in the arena.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedTensor {
+    /// The tensor's plan name.
+    pub name: String,
+    /// The shape the checkpoint stores it in, unflattened.
+    pub shape: Vec<usize>,
+    /// The row width the arena row takes: the shape's last dimension.
+    pub stride: usize,
+    /// The tensor's first byte in the arena.
+    pub offset: usize,
+}
+
+/// Where a tower's tensors go, from the shapes a plan declares rather than a family's table.
+///
+/// The DeepSeek driver's `place` closure lays out ten tensors of known sizes; a tower whose
+/// stored shapes differ (GLM's 3-D patch kernel, its q/k norms, its 2 x 2 merge and merger MLP)
+/// cannot use it, because the table is the family. This lays out whatever the plan declares: each
+/// tensor takes its stored rank and shape, rows are padded to `ALIGN` bytes, and the result is the
+/// placement plus the arena's size. Pure arithmetic, so it is tested without a device.
+#[must_use]
+pub fn place_from_shapes(tensors: &[(String, Vec<usize>)]) -> (Vec<PlacedTensor>, usize) {
+    let mut placed = Vec::with_capacity(tensors.len());
+    let mut at = 0usize;
+    for (name, shape) in tensors {
+        let stride = shape.last().copied().unwrap_or(1);
+        let rows: usize = shape.iter().rev().skip(1).product::<usize>().max(1);
+        let bytes = rows * stride * 2;
+        let offset = at;
+        at += bytes.next_multiple_of(ALIGN);
+        placed.push(PlacedTensor {
+            name: name.clone(),
+            shape: shape.clone(),
+            stride,
+            offset,
+        });
+    }
+    (placed, at)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn a_towers_shapes_layout_without_a_family_table() {
+        let tensors = vec![
+            (
+                "vision.patch_embed.proj.weight".to_owned(),
+                vec![1024, 3, 2, 14, 14],
+            ),
+            ("vision.patch_embed.proj.bias".to_owned(), vec![1024]),
+            (
+                "vision.blocks.0.attn.wqkv.weight".to_owned(),
+                vec![3072, 1024],
+            ),
+        ];
+        let (placed, total) = place_from_shapes(&tensors);
+        assert_eq!(placed.len(), 3);
+        // The first tensor is the convolution's kernel: rows are its 3x2x14 leading dims, the
+        // row is the 14-wide last one, and no family constant appears anywhere.
+        assert_eq!(placed[0].shape, vec![1024, 3, 2, 14, 14]);
+        assert_eq!(placed[0].stride, 14);
+        assert_eq!(placed[0].offset, 0);
+        assert_eq!(
+            placed[1].offset,
+            (1024usize * 3 * 2 * 14 * 14 * 2).next_multiple_of(ALIGN)
+        );
+        assert!(total > placed[1].offset);
     }
 }

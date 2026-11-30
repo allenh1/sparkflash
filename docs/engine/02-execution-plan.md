@@ -171,7 +171,7 @@ The executable contract is `sparkflash_ops/tests/engine_plan.rs`:
 | arm | worlds | notes |
 | :-- | :-- | :-- |
 | Qwen3.8 | TP1, TP2, TP4 | the language parts resolve; the 16x16 vision document is refused because the shared tower is 14x14. That is a deliberate product decision until phase 2's templated vision tower lands, not a resolver gap. Its FP8 pack stores only the routed experts as FP8: the arm's architecture bridge corrects the document's global `fp8` flag, so the plan is BF16 dense/attention with FP8 experts |
-| GLM-5.3 | TP1, TP2, TP4 | the FP8 release; prefill and decode bodies both present. A BF16 document is an explicit boot-check refusal in both passes: the tree has no BF16 routed-expert body, and an FP8 weight body (including `glm_moe_fp8b128_mma_bf16a`, whose `_bf16a` names its activations) is not a BF16 substitute |
+| GLM-5.3 | TP1, TP2, TP4 | the FP8 release; prefill and decode bodies both present. A BF16 document is an explicit boot-check refusal in both passes: the tree has no BF16 routed-expert body, and an FP8 weight body (including `block_experts_fp8b128_mma_bf16a`, `glm_moe_fp8b128_mma_bf16a` before 2026-11-28, whose `_bf16a` names its activations) is not a BF16 substitute |
 | DeepSeek V4.1 | **TP4 only** on the kernel path | the b12x MXFP4 experts are compiled for 576 rank-local columns; TP1 and TP2 are refused with that width named. The reference engine launches no kernel and is not gated |
 
 A refusal names the part, image, precision and pass, and every candidate's reason, before a

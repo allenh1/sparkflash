@@ -29,9 +29,10 @@
 //! kilobytes without touching a weight; each payload's own digest, and the digest of those digests
 //! in file order, are there for a full verify.
 //!
-//! The index is the model pack's: the V4.1 arm records resident groups and tiled layouts. The
-//! Qwen and GLM arms write in walk order and share one index, a [SlotIndex]: every upload of the
-//! rank's weight walk is a [Slot], planned by a first pass ([SlotPlan]), streamed by a second
+//! The index is the model pack's: the V4.1 arm records resident groups and tiled layouts, and so
+//! do GLM's ranks since its crate was deleted on 2026-11-26. The Qwen arm writes in walk order
+//! into one shared index, a [SlotIndex] (Inkling's plan-ordered files take it too): every upload of
+//! the rank's weight walk is a [Slot], planned by a first pass ([SlotPlan]), streamed by a second
 //! ([SlotFileWriter]) and found again by the load's own walk ([SlotCursor]). This module owns what
 //! every rank file shares - the preamble, the index hash, the payload digests, the page alignment,
 //! the streaming writer and the payload verify - and the slot index the walk-ordered packs share.
@@ -91,6 +92,33 @@ pub fn rank_file_name(rank: usize, world: usize) -> String {
 pub fn find_converted_rank_file(dir: &Path, rank: usize, world: usize) -> Option<PathBuf> {
     let candidate = dir.join(rank_file_name(rank, world));
     candidate.is_file().then_some(candidate)
+}
+
+/// The converted rank file for rank `rank` of `world` in the directory `var` names.
+///
+/// `None` when `var` is unset or empty. A configured directory that does not hold this rank's file
+/// is a refusal, not a silent fallback to the checkpoint's tensors.
+///
+/// # Errors
+/// `var` is set and the directory holds no file for this rank.
+pub fn converted_rank_file(
+    var: &str,
+    rank: usize,
+    world: usize,
+) -> Result<Option<PathBuf>, String> {
+    let Some(directory) = std::env::var_os(var).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let directory = PathBuf::from(directory);
+    find_converted_rank_file(&directory, rank, world)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "{var}={} holds no {} for rank {rank} of {world}",
+                directory.display(),
+                rank_file_name(rank, world)
+            )
+        })
 }
 
 /// `bytes` rounded up to whole [DATA_ALIGN_BYTES] pages.

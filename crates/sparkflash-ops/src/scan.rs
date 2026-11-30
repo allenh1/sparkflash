@@ -24,19 +24,44 @@ use crate::plan::{
 };
 use crate::resolver::{Availability, PlanContext};
 
+// The model scan report (milestone 1) lives in `scan_report` and is re-exported here so callers
+// that reach the scan through this module's path spell one name. The linear-attention scans above
+// keep their existing names.
+pub use crate::scan_report::{
+    Coverage, CoverageState, ScanInputs, ScanReport, ScanRow, ScanStatus, TensorEntry, TensorIndex,
+    scan,
+};
+
 /// The GDN scan symbols for one key/value head template, most specific first.
 ///
 /// The scan image instantiates the shared body at the three pairs in the catalogue's
-/// `SCAN_HEAD_PAIRS`; the host launches `q4p_gdn_scan_64_64` and `q4p_gdn_scan_128_256` for the
+/// `SCAN_HEAD_PAIRS`; the host launches `bulk_gdn_scan_64_64` and `bulk_gdn_scan_128_256` for the
 /// two that are not the released 128/128 body (D98). Selecting the symbol from the launch's own
 /// head widths is what keeps the plan from always naming the 128/128 template on a 64/64 launch.
-/// Every list keeps `q4p_gdn_scan` and `q4e_gdn_recur` behind the template so an uninstantiated
+/// Every list keeps `bulk_gdn_scan` and `token_gdn_recur` behind the template so an uninstantiated
 /// pair still has the catalogue's reason (it will be refused by the entry's head-pair rule).
 fn gdn_symbols(key_dim: usize, value_dim: usize) -> &'static [&'static str] {
     match (key_dim, value_dim) {
-        (64, 64) => &["q4p_gdn_scan_64_64", "q4p_gdn_scan", "q4e_gdn_recur"],
-        (128, 256) => &["q4p_gdn_scan_128_256", "q4p_gdn_scan", "q4e_gdn_recur"],
-        _ => &["q4p_gdn_scan", "q4e_gdn_recur"],
+        (64, 64) => &["bulk_gdn_scan_64_64", "bulk_gdn_scan", "token_gdn_recur"],
+        (128, 256) => &["bulk_gdn_scan_128_256", "bulk_gdn_scan", "token_gdn_recur"],
+        _ => &["bulk_gdn_scan", "token_gdn_recur"],
+    }
+}
+
+/// The KDA scan template for a head's key and value widths, then the token path's decay. The
+/// scan bodies return without writing when the value width is not their template's, so a width
+/// no template serves is refused here, by name.
+fn kda_symbols(key_dim: usize, value_dim: usize) -> Result<&'static [&'static str], OpError> {
+    match (key_dim, value_dim) {
+        (128, 128) => Ok(&["bulk_kda_scan", "token_kda_decay"]),
+        (64, 64) => Ok(&["bulk_kda_scan_64_64", "token_kda_decay"]),
+        (128, 256) => Ok(&["bulk_kda_scan_128_256", "token_kda_decay"]),
+        _ => Err(OpError::shape(
+            "linear-attention scan",
+            format!(
+                "no KDA scan template takes {key_dim}-wide keys and {value_dim}-wide values (128/128, 64/64 or 128/256)"
+            ),
+        )),
     }
 }
 
@@ -114,7 +139,7 @@ impl ScanPlan {
                 requirement.part
             )));
         }
-        let precision = requirement.precision;
+        let precision = requirement.precision();
         if rows == 0 || heads == 0 || key_dim == 0 || value_dim == 0 {
             return Err(OpError::shape(
                 "linear-attention scan",
@@ -143,7 +168,7 @@ impl ScanPlan {
         geometry.v_head = value_dim;
         let symbols: &[&'static str] = match kind {
             ScanKind::Gdn => gdn_symbols(key_dim, value_dim),
-            ScanKind::Kda => &["q4p_kda_scan", "q4e_kda_decay"],
+            ScanKind::Kda => kda_symbols(key_dim, value_dim)?,
         };
         // Resolve the geometry this plan will launch, not the requirement's original one: the
         // schedule's head widths are the template the kernel must accept.
@@ -231,12 +256,15 @@ impl ScanPlan {
             return Ok(None);
         };
         if let Some(other) = scans.find(|requirement| {
-            requirement.geometry != first.geometry || requirement.precision != first.precision
+            requirement.geometry != first.geometry || requirement.precision() != first.precision()
         }) {
             return Err(OpError::Binding(format!(
                 "the plan's {kind:?} layers differ ({:?} {:?} vs {:?} {:?}); one scan launch \
                  serves them all",
-                first.geometry, first.precision, other.geometry, other.precision
+                first.geometry,
+                first.precision(),
+                other.geometry,
+                other.precision()
             )));
         }
         Self::scheduled(context, first, rows).map(Some)
@@ -335,5 +363,19 @@ impl OpPlan for ScanPlan {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kda_scan_takes_the_template_of_its_head_widths_and_refuses_the_rest() {
+        assert_eq!(kda_symbols(128, 128).unwrap()[0], "bulk_kda_scan");
+        assert_eq!(kda_symbols(64, 64).unwrap()[0], "bulk_kda_scan_64_64");
+        assert_eq!(kda_symbols(128, 256).unwrap()[0], "bulk_kda_scan_128_256");
+        let refused = kda_symbols(96, 96).unwrap_err().to_string();
+        assert!(refused.contains("96-wide keys"), "{refused}");
     }
 }

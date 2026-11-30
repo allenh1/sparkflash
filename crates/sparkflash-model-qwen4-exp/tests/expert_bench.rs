@@ -26,6 +26,7 @@
 //! cargo test -p sparkflash-model-qwen4-exp --test expert_bench -- --ignored --nocapture
 //! ```
 
+use sparkflash_kernels::test_io;
 use std::time::Instant;
 
 use sparkflash_kernels::cuda_driver::Cuda;
@@ -35,9 +36,9 @@ const HIDDEN: usize = 2560;
 const INTER: usize = 640;
 const TOPK: usize = 10;
 const BATCH: usize = 64;
-/// Rows a warp owns, mirroring `Q4E_ROWS_PER_WARP` in the kernel.
+/// Rows a warp owns, mirroring `TOKEN_ROWS_PER_WARP` in the kernel.
 const ROWS: usize = 2;
-/// Rows a down-pass warp owns, mirroring `Q4E_DOWN_ROWS_PER_WARP`.
+/// Rows a down-pass warp owns, mirroring `TOKEN_DOWN_ROWS_PER_WARP`.
 const DOWN_ROWS: usize = 4;
 const ROUNDS: usize = 40;
 
@@ -51,17 +52,7 @@ const fn expert_bytes() -> usize {
 }
 
 fn open() -> Option<Cuda> {
-    if !cubin_available() {
-        eprintln!("skipped: this build embeds no Qwen4-Exp cubin");
-        return None;
-    }
-    match Cuda::load() {
-        Ok(cuda) => Some(cuda),
-        Err(error) => {
-            eprintln!("skipped: no CUDA driver ({error})");
-            None
-        }
-    }
+    test_io::cuda_or_skip((!cubin_available()).then_some("Qwen4-Exp cubin"))
 }
 
 fn u64_bytes(values: &[u64]) -> Vec<u8> {
@@ -99,11 +90,11 @@ fn run_once(
         .expect("moe_plan");
     let shared = (2 * HIDDEN.max(INTER).div_ceil(32) * 33 * std::mem::size_of::<f32>()) as u32;
     let (_, gate_up) = cuda
-        .load_named_shared(embedded_moe_cubin(), "q4e_expert_gate_up", shared)
-        .expect("q4e_expert_gate_up");
+        .load_named_shared(embedded_moe_cubin(), "token_expert_gate_up", shared)
+        .expect("token_expert_gate_up");
     let (_, down) = cuda
-        .load_named_shared(embedded_moe_cubin(), "q4e_expert_down", shared)
-        .expect("q4e_expert_down");
+        .load_named_shared(embedded_moe_cubin(), "token_expert_down", shared)
+        .expect("token_expert_down");
     let start = Instant::now();
     cuda.launch(
         permute,

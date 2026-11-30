@@ -23,30 +23,33 @@
 //! process environment applied.
 //!
 //! A resolved preset family is served by its existing device arm with the checkpoint's own
-//! identity. Any other family is served by [super::dynamic_host::DynamicHostBackend], the CPU
-//! reference path that runs [Architecture]'s parts. Phase 4's `EngineBuilder` is merged and the
-//! released Qwen/GLM arms implement it, but a novel family has no arm to implement it; the host
-//! path is the honest substitute the issue allows, and the limitation is stated in the boot
-//! line and in docs/adding-a-model.md section 7.
+//! identity. Any other family that is the dense grouped-query decoder the shared dense arm
+//! executes ([sparkflash_ops::parts::dense_device_refusal]) is served on the device by
+//! [sparkflash_model_dense::DenseDeviceBackend], with no code of its own; the rest, and an
+//! operator who opts out with [DENSE_DEVICE_ENV]`=0`, are served by
+//! [super::dynamic_host::DynamicHostBackend], the CPU reference path that runs [Architecture]'s
+//! parts. The boot line names which one answers and, on the host, why the device arm did not;
+//! docs/arm-reference.md section 6 states the limits. The dense arm serves on the shared
+//! [sparkflash_runtime::TickEngine] with [dense_lanes] lanes; the host reference answers one
+//! request at a time and refuses `--concurrency` and `--fuse-batch`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use sparkflash_api::engine::InferenceEngine as ApiInferenceEngine;
-use sparkflash_kernels::images::CUDA_ARCH;
-use sparkflash_model::numerics::ConfigKey;
 use sparkflash_model::prompt::PromptError;
 use sparkflash_model::{
-    Architecture, Capabilities, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec, Target,
+    Architecture, Arm as _, Capabilities, ModelBackend, ModelDescriptor, ModelProfile, PromptCodec,
+    Target,
 };
+use sparkflash_model_dense::{Dense, DenseFamily, DenseParts};
 use sparkflash_ops::engine_plan::EnginePlan;
 use sparkflash_ops::plan::KernelPhase;
 use sparkflash_ops::resolver::{Availability, KernelResolver};
 
 use super::dynamic_host::DynamicHostBackend;
-use super::pack::PackArm;
-use super::{ServeOptions, pack, serve_with_seam};
+use super::{ServeOptions, pack};
 
 /// A checkpoint resolved from `--model` or `--checkpoint`, with its execution plan.
 pub(crate) struct DynamicCheckpoint {
@@ -60,24 +63,9 @@ pub(crate) struct DynamicCheckpoint {
     pub plan: EnginePlan,
 }
 
-/// The context a device-arm group admits when the operator does not name one.
-///
-/// The Inkling release's window is 1M tokens; 256K is the arm's documented serving default, and
-/// the difference is 6 GiB of KV a rank.
-const INKLING_GROUP_DEFAULT_CONTEXT: usize = 262_144;
-
-/// The prompt dialect a checkpoint's tokenizer declares.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Dialect {
-    /// GLM's `[gMASK]<sop>` and `<|user|>` turns.
-    Glm,
-    /// ChatML's `<|im_start|>`/`<|im_end|>` turns.
-    Qwen,
-    /// DeepSeek's own renderer, which its reference path normally serves.
-    Deepseek,
-    /// Inkling-2's typed messages: `<|message_model|><|content_thinking|>...<|end_message|>`.
-    Inkling,
-}
+/// The prompt dialect a checkpoint serves in: its family's registration when that declares one,
+/// else what the tokenizer's own markers say ([codec]).
+pub(crate) use sparkflash_model::Dialect;
 
 /// Resolves `options` into a checkpoint and its plan.
 ///
@@ -105,9 +93,6 @@ pub(crate) fn resolve(options: &ServeOptions) -> Result<DynamicCheckpoint, Strin
 /// The world a dynamic run plans at: one node for the host path, and the group's world only when
 /// the checkpoint belongs to a preset arm that has a group.
 fn serving_world(options: &ServeOptions) -> Result<usize, String> {
-    if let Some(group) = options.group.as_ref() {
-        return Ok(group.world);
-    }
     #[cfg(feature = "tp4-serve")]
     if let Some(tp4) = options.tp4.as_ref() {
         return Ok(tp4.world_size);
@@ -198,7 +183,7 @@ pub(crate) fn failures(plan: &EnginePlan, availability: Availability) -> Vec<Str
                 let line = format!(
                     "{} [{geometry}] at {} ({} pass): {reason}",
                     requirement.part,
-                    requirement.precision.name(),
+                    requirement.precision().name(),
                     phase.name()
                 );
                 if seen.insert(line.clone()) {
@@ -240,7 +225,7 @@ fn geometry_summary(geometry: &sparkflash_ops::plan::PartGeometry) -> String {
 /// instruction, and uses its own thinking markers on history. Delegating tokenization while
 /// rendering Dory's template keeps both halves testable.
 struct DoryCodec {
-    inner: sparkflash_model_qwen4_exp::QwenCodec,
+    inner: sparkflash_api::qwen_codec::QwenCodec,
 }
 
 impl PromptCodec for DoryCodec {
@@ -266,8 +251,13 @@ impl PromptCodec for DoryCodec {
     }
 }
 
-/// The prompt codec and dialect the checkpoint's tokenizer declares.
-fn codec(
+/// The prompt codec and dialect of a checkpoint.
+///
+/// The family's registration ([sparkflash_model::Arm::tokenizer]) declares the dialect of an arm
+/// whose tokenizer carries no marker of its own (Inkling, DeepSeek) and Dory's template over
+/// ChatML's turns; GLM's and ChatML's markers name themselves, which is also how a family with
+/// no registration is read.
+pub(super) fn codec(
     directory: &Path,
     architecture: &Architecture,
     configured: Option<&Path>,
@@ -294,54 +284,46 @@ fn codec(
     }
     let text = std::fs::read_to_string(&tokenizer)
         .map_err(|error| format!("cannot read {}: {error}", tokenizer.display()))?;
-    if text.contains(sparkflash_model_glm5_next::codec::GMASK)
-        && text.contains(sparkflash_model_glm5_next::codec::SOP)
+    let declared = sparkflash_model::arm_for_family(&architecture.family)
+        .and_then(|arm| arm.tokenizer().dialect);
+    if text.contains(sparkflash_api::glm_codec::GMASK)
+        && text.contains(sparkflash_api::glm_codec::SOP)
     {
-        let codec = sparkflash_model_glm5_next::GlmCodec::from_path_with_architecture(
+        let codec = sparkflash_api::glm_codec::GlmCodec::from_path_with_architecture(
             &tokenizer,
             architecture,
         )?;
         return Ok((Arc::new(codec), Dialect::Glm));
     }
-    if architecture.family == "inkling2" {
-        let codec = sparkflash_model_inkling2::InklingCodec::from_path(
+    if declared == Some(Dialect::Inkling) {
+        // The tower's geometry plans the image spans; a checkpoint without one serves text.
+        let codec = sparkflash_api::inkling_codec::InklingCodec::from_path_with_architecture(
             &tokenizer,
-            architecture.tokens.bos_token_id,
-            architecture.tokens.eos_token_ids.clone(),
+            architecture,
         )
         .map_err(|error| format!("{}: {error}", tokenizer.display()))?;
-        // The tower's geometry plans the image spans; a checkpoint without one serves text.
-        let config =
-            sparkflash_model_inkling2::config::Inkling2Config::from_checkpoint_dir(directory)
-                .map_err(|error| format!("{}: {error}", directory.display()))?;
-        let codec = match config.vision {
-            Some(vision) => codec
-                .with_vision(vision)
-                .map_err(|error| format!("{}: {error}", tokenizer.display()))?,
-            None => codec,
-        };
         return Ok((Arc::new(codec), Dialect::Inkling));
     }
-    if text.contains(sparkflash_model_qwen4_exp::codec::IM_START)
-        && text.contains(sparkflash_model_qwen4_exp::codec::IM_END)
+    if text.contains(sparkflash_api::qwen_codec::IM_START)
+        && text.contains(sparkflash_api::qwen_codec::IM_END)
     {
         // Dory's ChatML tokenizer has no Qwen <|endoftext|> or image delimiters, and its
         // released template is not Qwen's: it opens an empty system turn and never injects a
         // reasoning-effort instruction.
-        if architecture.family == "dory" {
-            let inner = sparkflash_model_qwen4_exp::QwenCodec::chatml_from_path_with_architecture(
+        if declared == Some(Dialect::Dory) {
+            let inner = sparkflash_api::qwen_codec::QwenCodec::chatml_from_path_with_architecture(
                 &tokenizer,
                 architecture,
             )?;
-            return Ok((Arc::new(DoryCodec { inner }), Dialect::Qwen));
+            return Ok((Arc::new(DoryCodec { inner }), Dialect::Dory));
         }
-        let codec = sparkflash_model_qwen4_exp::QwenCodec::from_path_with_architecture(
+        let codec = sparkflash_api::qwen_codec::QwenCodec::from_path_with_architecture(
             &tokenizer,
             architecture,
         )?;
         return Ok((Arc::new(codec), Dialect::Qwen));
     }
-    if architecture.family == "deepseek_v41" {
+    if declared == Some(Dialect::Deepseek) {
         let seam = sparkflash_model_deepseek_v41::encoding::TokenizerSeam::from_path(&tokenizer)
             .map_err(|error| format!("{}: {error}", tokenizer.display()))?;
         return Ok((Arc::new(seam), Dialect::Deepseek));
@@ -353,58 +335,71 @@ fn codec(
     ))
 }
 
+/// The families the shared dense arm serves with parts of their own, by `config.json`'s
+/// `model_type`: each one's crate registry (its `parts()`). A family crate adds its row here.
+const DENSE_FAMILIES: &[DenseFamily] = &[];
+
+/// The executors the dense arm opens `architecture` with: its family's registry, or the
+/// catalogue's.
+fn dense_parts(architecture: &Architecture) -> DenseParts {
+    let family = sparkflash_model::canonical_model_type(&architecture.family);
+    DENSE_FAMILIES
+        .iter()
+        .find(|(name, _)| *name == family)
+        .map_or_else(Dense::catalogue, |(_, parts)| parts())
+}
+
 /// Whether a checkpoint family is served by a released device arm (rather than the host
-/// reference), and therefore judged by the kernel catalogue. A Qwen3.5-MoE checkpoint is when
-/// the device arm has its formats ([pack::qwen35_on_device]).
+/// reference), and therefore judged by the kernel catalogue: a typed pack that takes the
+/// checkpoint ([pack::typed_for_checkpoint]; a Qwen3.5-MoE checkpoint is one when the device arm
+/// has its formats), or Dory with its images.
 fn device_family(family: &str, directory: &Path) -> bool {
-    match family {
-        "qwen4_exp" | "qwen4_exp_text" | "glm5_next" => true,
-        "qwen3_5_moe" | "qwen3_5_moe_text" => pack::qwen35_on_device(directory),
-        // A Dory checkpoint is judged by the kernel catalogue only when this build carries the
-        // Dory/Qwen cubins; otherwise the CPU host reference is its executor.
-        "dory" => sparkflash_model_dory::DoryDeviceBackend::available(),
-        _ => false,
-    }
+    // A Dory checkpoint is judged by the kernel catalogue only when this build carries the
+    // Dory/Qwen cubins; otherwise the CPU host reference is its executor.
+    pack::typed_for_checkpoint(family, directory).is_some()
+        || (family == "dory" && sparkflash_model_dory::DoryDeviceBackend::available())
 }
 
 /// The typed profile a family serves: its carried preset when one exists, else the default with
 /// the process environment's declared overrides.
 fn profile(architecture: &Architecture) -> Result<ModelProfile, String> {
+    profile_with(architecture, |name| std::env::var(name).ok())
+}
+
+/// [profile], with the environment read through `lookup` so a test can set one switch.
+fn profile_with(
+    architecture: &Architecture,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ModelProfile, String> {
     let mut profile = match pack::profile_toml_for_family(&architecture.family) {
         Some(toml) => ModelProfile::from_toml(toml)
             .map_err(|error| format!("the {} profile: {error}", architecture.family))?,
         None => ModelProfile::default(),
     };
     profile
-        .apply_process_env()
+        .apply_env(lookup)
         .map_err(|error| format!("the {} profile: {error}", architecture.family))?;
+    // An arm whose decode is the row GEMV refuses the tensor-core switch where its profile is
+    // read, in the one message every such arm gives.
+    if let Some(arm) = sparkflash_model::arm_for_family(&architecture.family) {
+        sparkflash_model::arms::check_profile(arm, &profile)?;
+    }
     Ok(profile)
 }
 
 /// Serves a dynamically resolved checkpoint.
 ///
 /// A preset family that this build has an arm for is served by that arm, with the checkpoint's
-/// own id, window and tokenizer. Any other resolved family is served by the CPU reference host
-/// backend, because the shared `EngineBuilder` backend is phase 4 and is not on this base.
+/// own id, window and tokenizer. Any other resolved family is served by the shared dense device
+/// arm when it takes the checkpoint, else by the CPU reference host backend ([serve_novel]).
 ///
 /// # Errors
 /// The resolution or plan failed, the plan has unresolved parts (the exact list is returned),
 /// the tokenizer cannot be named, or the backend cannot open.
 pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
-    #[cfg(feature = "tp4-serve")]
-    if options.tp4.is_some() {
-        return Err(
-            "a dynamically resolved model serves at TP=1 on this base: the shared EngineBuilder is TP1 and a novel family has no device arm. Name a released preset with --model to use its group, or drop the --tp4-rank flags"
-                .to_owned(),
-        );
-    }
     let checkpoint = resolve(options)?;
     let on_device = device_family(&checkpoint.architecture.family, &checkpoint.directory);
-    let unresolved = if checkpoint.architecture.family == "inkling2" {
-        // Its host backend runs the new relative/short-conv/block arithmetic itself; the CUDA
-        // catalogue is a device-arm gate, not this path's capability list.
-        Vec::new()
-    } else if on_device {
+    let unresolved = if on_device {
         // The catalogue resolver sorts canonical entries first, so a Dory plan can resolve
         // through a Qwen image. Check the Dory image's own symbol list before advertising it.
         if checkpoint.architecture.family == "dory" {
@@ -415,7 +410,10 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
         // The host reference is the executor for a novel family. The CUDA catalogue answers a
         // different question (whether a kernel image carries the part) and used to over-accept a
         // catalogue-shaped MLA while refusing a host-runnable GQA at another hidden width.
-        let parts = crate::dynamic::unsupported_parts(&checkpoint.architecture);
+        // A part the family registers runs on the dense arm, not the host reference.
+        let own = Dense::own(&dense_parts(&checkpoint.architecture));
+        let mut parts = crate::dynamic::unsupported_parts(&checkpoint.architecture);
+        parts.retain(|part| !own.contains(part));
         if parts.is_empty() {
             Vec::new()
         } else {
@@ -431,8 +429,9 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     };
     if !unresolved.is_empty() {
         return Err(format!(
-            "--model {} resolves to a plan this build cannot execute at TP1 on sm121: {}",
+            "--model {} resolves to a plan this build cannot execute at TP{} on sm121: {}",
             checkpoint.model_id,
+            serving_world(options)?,
             unresolved.join("; ")
         ));
     }
@@ -448,13 +447,6 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
     let context = options
         .context
         .unwrap_or(if window == 0 { 4096 } else { window });
-    // Every rank of the device group allocates its KV at the admitted context, and the released
-    // 1M window is not what a first server wants: the arm's documented default is 256K. An
-    // explicit --context still reaches the whole window, and validation below still bounds it.
-    let context = match (options.group.is_some(), options.context) {
-        (true, None) => context.min(INKLING_GROUP_DEFAULT_CONTEXT),
-        _ => context,
-    };
     if context == 0 || (window != 0 && context > window) {
         return Err(format!(
             "context limit {context} is outside 1..={window} for {}",
@@ -489,44 +481,32 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
         "sparkflash serve: dynamic plan {}",
         checkpoint.plan.boot_summary()
     );
+    // Only a family the match below sends to serve_novel steps lanes on this path (the shared
+    // dense device arm); every other family keeps one request at a time here, as before.
+    let family = checkpoint.plan.family();
+    let typed = pack::typed_for_checkpoint(family, &checkpoint.directory);
+    let novel = typed.is_none() && family != "dory";
+    #[cfg(feature = "tp4-serve")]
+    if options.tp4.is_some() && !novel {
+        return Err(format!(
+            "--model {} is a {family} checkpoint: a dynamically resolved model serves a --tp4-rank \
+             group only on the shared dense device arm. Name the released preset with --model to \
+             use its own group, or drop the --tp4-rank flags",
+            checkpoint.model_id
+        ));
+    }
+    if !novel && (options.concurrency != 1 || options.fuse_batch) && options.recurrence.is_none() {
+        return Err(format!(
+            "--model {} is a {family} checkpoint, which this path serves one request at a time: \
+             --concurrency and --fuse-batch step the shared dense device arm's lanes; name the \
+             released preset for its own lanes",
+            checkpoint.model_id
+        ));
+    }
+    if let Some(typed) = typed {
+        return (typed.serve_identity)(options, checkpoint.directory, descriptor, seam, context);
+    }
     match checkpoint.plan.family() {
-        "qwen4_exp" | "qwen4_exp_text" => super::pack::serve_arm_identity::<super::pack::QwenArm>(
-            options,
-            checkpoint.directory,
-            descriptor,
-            seam,
-            context,
-            super::pack::QwenArm::respond,
-        ),
-        "qwen3_5_moe" | "qwen3_5_moe_text" if on_device => {
-            super::pack::serve_arm_identity::<super::pack::Qwen36Arm>(
-                options,
-                checkpoint.directory,
-                descriptor,
-                seam,
-                context,
-                super::pack::Qwen36Arm::respond,
-            )
-        }
-        "glm5_next" => super::pack::serve_arm_identity::<super::pack::GlmArm>(
-            options,
-            checkpoint.directory,
-            descriptor,
-            seam,
-            context,
-            super::pack::GlmArm::respond,
-        ),
-        "inkling2" if options.group.is_some() => {
-            serve_inkling_group(options, checkpoint, descriptor, seam, dialect, context)
-        }
-        "inkling2" => serve_inkling_host(
-            checkpoint,
-            descriptor,
-            seam,
-            dialect,
-            context,
-            options,
-        ),
         "dory" => match options.recurrence.as_ref() {
             #[cfg(feature = "cuda")]
             Some(group) => super::recurrence::serve(
@@ -539,12 +519,84 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
             ),
             None => serve_dory_host(checkpoint, descriptor, seam, dialect, context, options),
         },
-        _ => serve_host(checkpoint, descriptor, seam, dialect, context, options),
+        _ => serve_novel(checkpoint, descriptor, seam, dialect, context, options),
     }
 }
 
-/// Serves an Inkling checkpoint through its pack's f32 host reference.
-fn serve_inkling_host(
+/// The variable that chooses where a family no pack transcribes runs: unset prefers the shared
+/// dense device arm and states why when the host reference answers instead, `1` requires the
+/// arm (a checkpoint it cannot open is a boot refusal), and `0` keeps the host reference.
+pub(crate) const DENSE_DEVICE_ENV: &str = "SPARKFLASH_DENSE_DEVICE";
+
+/// What [DENSE_DEVICE_ENV] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenseDevice {
+    /// The arm when it takes the checkpoint, else the host reference with the reason.
+    Prefer,
+    /// The arm, or a refusal.
+    Require,
+    /// The host reference.
+    Off,
+}
+
+fn dense_device(value: Option<&str>) -> Result<DenseDevice, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(DenseDevice::Prefer),
+        Some("1" | "on" | "true") => Ok(DenseDevice::Require),
+        Some("0" | "off" | "false") => Ok(DenseDevice::Off),
+        Some(other) => Err(format!(
+            "{DENSE_DEVICE_ENV}={other:?} is neither 1 (require the shared dense device arm) nor \
+             0 (serve on the host reference); unset it to prefer the arm"
+        )),
+    }
+}
+
+/// Whether a `--tp4-rank` group serves a checkpoint no pack detects on the base (doc 09 D139):
+/// the checkpoint's layout (a shipped or cached file, else one derived from its headers and
+/// registered for this process, D137) plans at `world` and its description opens to the base's
+/// values. `Ok(None)` is the base; `Ok(Some(reason))` is why the base does not take it while
+/// [DENSE_DEVICE_ENV] is unset (the caller states it and serves on the shared dense arm), or
+/// [DENSE_DEVICE_ENV]`=0`; under `=1` that reason is a refusal.
+///
+/// # Errors
+/// [DENSE_DEVICE_ENV] set to neither value, or the base's refusal under `=1`.
+pub(crate) fn base_route(
+    directory: &Path,
+    config: &str,
+    architecture: &Architecture,
+    world: usize,
+    rank: usize,
+) -> Result<Option<String>, String> {
+    let wanted = dense_device(std::env::var(DENSE_DEVICE_ENV).ok().as_deref())?;
+    if wanted == DenseDevice::Off {
+        return Ok(Some(format!("{DENSE_DEVICE_ENV}=0")));
+    }
+    let opened = (|| {
+        let value: serde_json::Value =
+            serde_json::from_str(config).map_err(|error| format!("config.json: {error}"))?;
+        let source = sparkflash_weights::safetensors::open_checkpoint(directory)
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+        sparkflash_ops::derived_layout::register(architecture, &value, &source)?;
+        let plan =
+            EnginePlan::walk_from_path(&directory.join("config.json"), Target::Sm121, world, rank)
+                .map_err(|error| error.to_string())?;
+        sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })();
+    match opened {
+        Ok(()) => Ok(None),
+        Err(reason) if wanted == DenseDevice::Require => Err(format!(
+            "--checkpoint {}: {DENSE_DEVICE_ENV}=1 requires the base: {reason}",
+            directory.display()
+        )),
+        Err(reason) => Ok(Some(reason)),
+    }
+}
+
+/// Serves a family no pack transcribes: on the shared dense device arm when it takes the
+/// checkpoint and [DENSE_DEVICE_ENV] allows it, else on the host reference, naming why.
+fn serve_novel(
     checkpoint: DynamicCheckpoint,
     descriptor: ModelDescriptor,
     seam: Arc<dyn PromptCodec>,
@@ -552,83 +604,238 @@ fn serve_inkling_host(
     context: usize,
     options: &ServeOptions,
 ) -> Result<ExitCode, String> {
-    let config =
-        sparkflash_model_inkling2::Inkling2Config::from_checkpoint_dir(&checkpoint.directory)
-            .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?;
-    // A staged converted rank file is served as it is: the same plan, the same arithmetic, and a
-    // load that is a walk over one file instead of a sharded safetensors seek per tensor.
-    let layout = sparkflash_engine::parallel_tp::TpLayout {
-        rank: 0,
-        world_size: 1,
+    let wanted = dense_device(std::env::var(DENSE_DEVICE_ENV).ok().as_deref())?;
+    #[cfg(feature = "tp4-serve")]
+    if let Some(tp4) = options.tp4.as_ref() {
+        return serve_dense_group(
+            &checkpoint,
+            descriptor,
+            seam,
+            dialect,
+            context,
+            options,
+            tp4,
+            wanted,
+        );
+    }
+    let reason = if wanted == DenseDevice::Off {
+        format!("{DENSE_DEVICE_ENV}=0")
+    } else {
+        let parts = dense_parts(&checkpoint.architecture);
+        let own = Dense::own(&parts);
+        let opened =
+            sparkflash_ops::parts::dynamic_device_arm_hosting(&checkpoint.architecture, &own)
+                .and_then(|arm| {
+                    if arm == sparkflash_ops::parts::DENSE_DEVICE_ARM {
+                        Ok(())
+                    } else {
+                        Err(format!("{arm} is not this path's"))
+                    }
+                })
+                .and_then(|()| {
+                    let source =
+                        sparkflash_weights::safetensors::open_checkpoint(&checkpoint.directory)
+                            .map_err(|error| {
+                                format!("{}: {error}", checkpoint.directory.display())
+                            })?;
+                    sparkflash_model_dense::DenseDeviceBackend::open_with(
+                        descriptor.clone(),
+                        &checkpoint.architecture,
+                        &source,
+                        context,
+                        &parts,
+                    )
+                });
+        match opened {
+            Ok(mut backend) => {
+                let lanes = dense_lanes(
+                    options.concurrency_set.then_some(options.concurrency),
+                    sparkflash_model::active_profile().runtime.concurrency,
+                )?;
+                backend
+                    .enable_fusion(lanes)
+                    .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?;
+                let banner = format!(
+                    "{} ({}) at TP=1 on {}, context {context}, shared dense device arm ({:.2} GiB \
+                     of BF16 weights, {lanes} lanes)",
+                    descriptor.id,
+                    descriptor.weights_id,
+                    checkpoint.directory.display(),
+                    backend.weight_bytes() as f64 / f64::from(1u32 << 30)
+                );
+                let mut options = options.clone();
+                options.concurrency = lanes;
+                return serve_backend(
+                    Box::new(backend),
+                    descriptor,
+                    seam,
+                    dialect,
+                    &options,
+                    &banner,
+                );
+            }
+            Err(reason) if wanted == DenseDevice::Require => {
+                return Err(format!(
+                    "--model {}: {DENSE_DEVICE_ENV}=1 requires the shared dense device arm: \
+                     {reason}",
+                    checkpoint.model_id
+                ));
+            }
+            Err(reason) => reason,
+        }
     };
-    let converted = crate::serve::pack::converted_rank_file(
-        crate::serve::pack::INKLING_CONVERTED_DIR_ENV,
-        layout.rank,
-        layout.world_size,
-    )?;
-    let (source, where_from): (Arc<dyn sparkflash_weights::WeightSource>, String) = match &converted
-    {
-        Some(path) => (
-            Arc::new(
-                sparkflash_model_inkling2::RankFileSource::open(path, &config, layout)
-                    .map_err(|error| format!("{}: {error}", path.display()))?,
-            ),
-            format!("converted {}", path.display()),
-        ),
-        None => (
-            Arc::new(
-                sparkflash_weights::safetensors::open_checkpoint(&checkpoint.directory)
-                    .map_err(|error| format!("{}: {error}", checkpoint.directory.display()))?,
-            ),
-            checkpoint.directory.display().to_string(),
-        ),
-    };
-    let backend = sparkflash_model_inkling2::Inkling2HostBackend::open(
-        descriptor.clone(),
-        config,
-        source,
-        context,
-    )
-    .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?;
-    let banner = format!(
-        "{} ({}) at TP=1 on {where_from}, context {context}, Inkling f32 host reference",
-        descriptor.id, descriptor.weights_id
+    if options.concurrency != 1 || options.fuse_batch {
+        return Err(format!(
+            "--model {}: --concurrency and --fuse-batch step the shared dense device arm's lanes, \
+             and the host reference, which serves one request at a time, answers instead: \
+             {reason}",
+            checkpoint.model_id
+        ));
+    }
+    eprintln!(
+        "sparkflash serve: {} runs on the host reference, not the shared dense device arm: \
+         {reason}",
+        checkpoint.model_id
     );
-    serve_backend(
+    serve_host(checkpoint, descriptor, seam, dialect, context, options)
+}
+
+/// Serves one rank of a `--tp4-rank` group on the shared dense device arm: each rank opens its
+/// share of the checkpoint over the pack collective ([super::open_pack_collective]: NCCL by
+/// default, the host seam with `SPARK_COMM_REDUCE=tcp`, both summing in rank order), rank 0 fuses
+/// the group's lanes behind HTTP and the workers mirror them until the group ends. The host
+/// reference runs alone, so a checkpoint the arm does not take is refused here rather than served
+/// at another world than the one asked for.
+#[cfg(feature = "tp4-serve")]
+#[allow(clippy::too_many_arguments)]
+fn serve_dense_group(
+    checkpoint: &DynamicCheckpoint,
+    descriptor: ModelDescriptor,
+    seam: Arc<dyn PromptCodec>,
+    dialect: Dialect,
+    context: usize,
+    options: &ServeOptions,
+    tp4: &super::Tp4ServeOptions,
+    wanted: DenseDevice,
+) -> Result<ExitCode, String> {
+    let model = &checkpoint.model_id;
+    if wanted == DenseDevice::Off {
+        return Err(format!(
+            "--model {model}: {DENSE_DEVICE_ENV}=0 keeps the host reference, which runs on one \
+             rank; drop the --tp4-rank flags or unset it"
+        ));
+    }
+    if tp4.device.is_some() {
+        return Err(format!(
+            "--model {model}: --tp4-device configures DeepSeek's device harness; the shared dense \
+             device arm's group takes none of it"
+        ));
+    }
+    let parts = dense_parts(&checkpoint.architecture);
+    let own = Dense::own(&parts);
+    let arm = sparkflash_ops::parts::dynamic_device_arm_hosting(&checkpoint.architecture, &own)
+        .map_err(|reason| {
+            format!(
+                "--model {model}: a --tp4-rank group needs the shared dense device arm: {reason}"
+            )
+        })?;
+    if arm != sparkflash_ops::parts::DENSE_DEVICE_ARM {
+        return Err(format!(
+            "--model {model}: a --tp4-rank group needs the shared dense device arm, not {arm}"
+        ));
+    }
+    let lanes = dense_lanes(
+        options.concurrency_set.then_some(options.concurrency),
+        sparkflash_model::active_profile().runtime.concurrency,
+    )?;
+    let mut rank_options = options.clone();
+    rank_options.checkpoint = Some(checkpoint.directory.clone());
+    let mut config = super::tp4_rank_config(&rank_options, tp4, super::TP4_CONTROL_TIMEOUT)?;
+    config.context = context;
+    let started = std::time::Instant::now();
+    let cuda =
+        sparkflash_kernels::cuda_driver::Cuda::load().map_err(|error| format!("CUDA: {error}"))?;
+    let (tp, _gather) = super::open_pack_collective(
+        &config,
+        &cuda,
+        "shared dense",
+        checkpoint.architecture.hidden_size,
+        &format!(
+            "dense-serve;{model};{};{context}",
+            checkpoint.directory.display()
+        ),
+    )?;
+    let label = tp.label();
+    let source = sparkflash_weights::safetensors::open_checkpoint(&checkpoint.directory)
+        .map_err(|error| format!("{}: {error}", checkpoint.directory.display()))?;
+    let mut backend = sparkflash_model_dense::DenseDeviceBackend::open_rank_with(
+        descriptor.clone(),
+        &checkpoint.architecture,
+        &source,
+        context,
+        tp,
+        &parts,
+    )
+    .map_err(|error| format!("--model {model} rank {}: {error}", tp4.rank))?;
+    eprintln!(
+        "sparkflash serve: {model} rank {}/{} loaded in {:.1} s on the shared dense device arm \
+         ({:.2} GiB of weights); {label} collective",
+        tp4.rank,
+        tp4.world_size,
+        started.elapsed().as_secs_f64(),
+        backend.weight_bytes() as f64 / f64::from(1u32 << 30)
+    );
+    if tp4.rank != 0 {
+        let mut control = super::tp4_control_worker(&config)?;
+        match backend
+            .mirror_group(&mut control, lanes)
+            .map_err(|error| format!("rank {}: {error}", tp4.rank))? {}
+    }
+    let hub = sparkflash_comm::control::Tp4ControlHub::start(
+        config.control_address(),
+        config.world_size,
+        config.timeout,
+    )
+    .map_err(|error| format!("rank 0 control channel: {error}"))?;
+    backend
+        .enable_group_fusion(lanes, hub)
+        .map_err(|error| format!("--model {model}: cannot fuse the group's lanes: {error}"))?;
+    let banner = format!(
+        "{} ({}) at TP={} rank 0 on {}, context {context}, shared dense device arm ({lanes} \
+         lanes; workers never detokenize)",
+        descriptor.id,
+        descriptor.weights_id,
+        tp4.world_size,
+        checkpoint.directory.display(),
+    );
+    let mut options = options.clone();
+    options.concurrency = lanes;
+    serve_backend_world(
         Box::new(backend),
         descriptor,
         seam,
         dialect,
-        options,
+        &options,
         &banner,
+        tp4.world_size,
     )
 }
 
-/// Serves an Inkling checkpoint through its four-rank device arm.
+/// The lanes the shared dense device arm steps: `--concurrency` when given, else the profile's
+/// `runtime.concurrency` (`SPARKFLASH_LANES`), else the arm's own default
+/// ([sparkflash_model::GroupDefaults::lanes]). `--concurrency 1` keeps one lane, which still
+/// keeps its conversation between requests.
 ///
-/// Rank 0 owns HTTP, the tokenizer and the control channel; every rank holds its own device state
-/// and mirrors the token ids rank 0 admits. The dispatch is here rather than in the pack because
-/// the device arm's group needs the resolved checkpoint, its tokenizer seam and the served
-/// descriptor, all of which this module built.
-fn serve_inkling_group(
-    options: &ServeOptions,
-    checkpoint: DynamicCheckpoint,
-    descriptor: ModelDescriptor,
-    seam: Arc<dyn PromptCodec>,
-    dialect: Dialect,
-    context: usize,
-) -> Result<ExitCode, String> {
-    #[cfg(feature = "tp4-serve")]
-    {
-        super::inkling_group::serve(options, checkpoint, descriptor, seam, dialect, context)
-    }
-    #[cfg(not(feature = "tp4-serve"))]
-    {
-        let _ = (options, checkpoint, descriptor, seam, dialect, context);
-        Err(
-            "--rank is the Inkling device arm's four-rank group: this build carries no tp4-serve feature, so rebuild with --features tp4-serve"
-                .to_owned(),
-        )
+/// # Errors
+/// A flag and a profile that ask for different lanes.
+fn dense_lanes(flag: Option<usize>, profile: Option<usize>) -> Result<usize, String> {
+    match (flag, profile) {
+        (Some(flag), Some(profile)) if flag != profile => Err(format!(
+            "--concurrency {flag} and the profile's runtime.concurrency = {profile} ask the shared \
+             dense device arm for different lanes; give one"
+        )),
+        (Some(lanes), _) | (None, Some(lanes)) => Ok(lanes),
+        (None, None) => Ok(sparkflash_model::Dense.group().lanes),
     }
 }
 
@@ -665,6 +872,37 @@ fn serve_host(
     )
 }
 
+/// The response engine `dialect` reads replies with, over the raw driver: the one place a
+/// dialect meets its family's reasoning and tool channels.
+pub(crate) fn respond(
+    dialect: Dialect,
+    driver: Arc<dyn ApiInferenceEngine>,
+) -> Arc<dyn ApiInferenceEngine> {
+    match dialect {
+        // Splits the model reasoning block into reasoning_content and lifts its <tool_call> XML
+        // into native tool calls (sparkflash_api::glm).
+        Dialect::Glm => sparkflash_api::glm::GlmResponseEngine::layer(driver),
+        Dialect::Qwen | Dialect::Dory => sparkflash_api::qwen::QwenResponseEngine::layer(driver),
+        Dialect::Deepseek => driver,
+        Dialect::Inkling => sparkflash_api::inkling::InklingResponseEngine::layer(driver),
+    }
+}
+
+/// The response engine the four-rank device driver answers through in `dialect`. The device
+/// driver splits a `</think>` reasoning channel and DeepSeek's calls itself, so the dialects it
+/// already served keep its raw replies. Inkling's channels are marker tokens no driver reads:
+/// without its layer a thinking message, the answer and a call's JSON reached the client as one
+/// content string, and no call was ever lifted.
+pub(crate) fn respond_device(
+    dialect: Dialect,
+    driver: Arc<dyn ApiInferenceEngine>,
+) -> Arc<dyn ApiInferenceEngine> {
+    match dialect {
+        Dialect::Inkling => respond(dialect, driver),
+        Dialect::Deepseek | Dialect::Qwen | Dialect::Glm | Dialect::Dory => driver,
+    }
+}
+
 /// Serves `backend` behind HTTP through the generic host driver, in `dialect`, under the TP=1
 /// numerics key; `banner` is the boot line's description of what answers.
 pub(crate) fn serve_backend(
@@ -682,7 +920,8 @@ pub(crate) fn serve_backend(
 ///
 /// The single-process path is [serve_backend] with `world = 1`; a four-rank device arm names its
 /// own world so the boot line's numerics identity is the configuration that actually answered.
-#[allow(clippy::too_many_arguments)]
+/// The driver is the typed route's ([pack::serve_backend]), with the operator's own output cap
+/// and concurrency.
 pub(crate) fn serve_backend_world(
     backend: Box<dyn ModelBackend>,
     descriptor: ModelDescriptor,
@@ -692,28 +931,18 @@ pub(crate) fn serve_backend_world(
     banner: &str,
     world: usize,
 ) -> Result<ExitCode, String> {
-    let driver = sparkflash_serve::HostDriver::start(
+    let ceiling = options.output_ceiling(descriptor.max_output_tokens);
+    pack::serve_backend(
+        options,
         backend,
-        Arc::clone(&seam),
-        sparkflash_serve::HostOptions {
-            max_tokens: options.max_tokens,
-            concurrency: options.concurrency,
-            ..sparkflash_serve::HostOptions::default()
-        }
-        .with_env()?,
-    )?;
-    let metrics = driver.metrics();
-    let engine: Arc<dyn ApiInferenceEngine> = match dialect {
-        Dialect::Glm => sparkflash_api::glm::GlmResponseEngine::layer(Arc::new(driver)),
-        Dialect::Qwen => sparkflash_api::qwen::QwenResponseEngine::layer(Arc::new(driver)),
-        Dialect::Deepseek => Arc::new(driver),
-        Dialect::Inkling => sparkflash_api::inkling::InklingResponseEngine::layer(Arc::new(driver)),
-    };
-    println!("sparkflash serve: {banner}");
-    let numerics = ConfigKey::tp(descriptor.id.clone(), world, options.numerics, CUDA_ARCH);
-    Ok(serve_with_seam(
-        engine, metrics, seam, None, options, descriptor, numerics,
-    ))
+        descriptor,
+        seam,
+        ceiling,
+        world,
+        Some(dialect),
+        &format!("sparkflash serve: {banner}"),
+        options.concurrency,
+    )
 }
 
 /// Serves a Dory checkpoint through its device arm, or the host reference when this build has
@@ -735,15 +964,25 @@ fn serve_dory_host(
             )
         })?;
     let device = sparkflash_model_dory::DoryDeviceBackend::available();
+    // The single-process device arm serves on the shared tick engine, so its seams are the
+    // engine's: the lanes below are the device's, and the host's reference keeps its own.
+    let mut options = options.clone();
     let backend: Box<dyn ModelBackend> = if device {
-        Box::new(
-            sparkflash_model_dory::DoryDeviceBackend::open_with_descriptor(
-                &checkpoint.directory,
-                descriptor.clone(),
-                context,
-            )
-            .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?,
+        let mut backend = sparkflash_model_dory::DoryDeviceBackend::open_with_descriptor(
+            &checkpoint.directory,
+            descriptor.clone(),
+            context,
         )
+        .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?;
+        let lanes = dense_lanes(
+            options.concurrency_set.then_some(options.concurrency),
+            sparkflash_model::active_profile().runtime.concurrency,
+        )?;
+        backend
+            .enable_fusion(lanes)
+            .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?;
+        options.concurrency = lanes;
+        Box::new(backend)
     } else {
         let source = sparkflash_weights::safetensors::open_checkpoint(&checkpoint.directory)
             .map_err(|error| format!("{}: {error}", checkpoint.directory.display()))?;
@@ -757,14 +996,18 @@ fn serve_dory_host(
             .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?,
         )
     };
+    let reference = if device {
+        format!("device arm on {} lanes", options.concurrency)
+    } else {
+        "host reference".to_owned()
+    };
     let banner = format!(
-        "{} ({}) at TP=1 on {}, context {context}, Dory {} reference",
+        "{} ({}) at TP=1 on {}, context {context}, Dory {reference}",
         descriptor.id,
         descriptor.weights_id,
         checkpoint.directory.display(),
-        if device { "device" } else { "host" }
     );
-    serve_backend(backend, descriptor, seam, dialect, options, &banner)
+    serve_backend(backend, descriptor, seam, dialect, &options, &banner)
 }
 
 /// Whether a non-registry `--model` names a DeepSeek checkpoint, which the existing reference
@@ -779,16 +1022,61 @@ pub(crate) fn names_deepseek(options: &ServeOptions) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::device_family;
+    use super::{DenseDevice, dense_device, dense_lanes, device_family, profile_with};
     use sparkflash_model::Target;
     use sparkflash_ops::engine_plan::EnginePlan;
+
+    #[test]
+    fn inkling_refuses_tensor_core_decode_where_its_profile_is_read() {
+        let architecture = sparkflash_model::Architecture::from_json(include_str!(
+            "../../../../models/configs/inkling2_small.hf.json"
+        ))
+        .expect("the carried Inkling config parses");
+        let error = profile_with(&architecture, |name| match name {
+            "SPARKFLASH_DECODE_MMA" => Some("on".to_owned()),
+            _ => None,
+        })
+        .expect_err("Inkling reads decode.tensor_cores and cannot honour it");
+        assert!(error.contains("Inkling"), "{error}");
+        assert!(error.contains("SPARKFLASH_DECODE_MMA"), "{error}");
+        assert!(error.contains("row GEMV"), "{error}");
+        assert!(
+            error.contains("docs/numerics/inkling2/v2-clean-head.md"),
+            "{error}"
+        );
+        profile_with(&architecture, |_| None).expect("the carried Inkling profile boots");
+    }
+
+    #[test]
+    fn the_dense_arms_lanes_are_the_flag_the_profile_or_four() {
+        assert_eq!(dense_lanes(None, None), Ok(sparkflash_model::GROUP_LANES));
+        assert_eq!(dense_lanes(Some(1), None), Ok(1));
+        assert_eq!(dense_lanes(None, Some(8)), Ok(8));
+        assert_eq!(dense_lanes(Some(8), Some(8)), Ok(8));
+        assert!(dense_lanes(Some(2), Some(8)).is_err());
+    }
+
+    #[test]
+    fn the_dense_device_switch_prefers_requires_or_refuses() {
+        assert_eq!(dense_device(None), Ok(DenseDevice::Prefer));
+        assert_eq!(dense_device(Some(" ")), Ok(DenseDevice::Prefer));
+        assert_eq!(dense_device(Some("1")), Ok(DenseDevice::Require));
+        assert_eq!(dense_device(Some("0")), Ok(DenseDevice::Off));
+        assert_eq!(dense_device(Some("off")), Ok(DenseDevice::Off));
+        // A value it does not know is refused, not read as either answer.
+        let refused = dense_device(Some("maybe")).expect_err("an unknown value is refused");
+        assert!(refused.contains("SPARKFLASH_DENSE_DEVICE"), "{refused}");
+    }
 
     #[test]
     fn the_qwen_text_alias_dispatches_to_the_qwen_arm() {
         let nowhere = std::path::Path::new("/nonexistent/checkpoint");
         assert!(device_family("qwen4_exp", nowhere));
         assert!(device_family("qwen4_exp_text", nowhere));
-        assert!(device_family("glm5_next", nowhere));
+        // GLM and Inkling are the base path's, not the dynamic device arm's: both are
+        // Route::Base families.
+        assert!(!device_family("glm5_next", nowhere));
+        assert!(!device_family("inkling2", nowhere));
         assert!(!device_family("acme_custom_flash", nowhere));
         // A Qwen3.5-MoE checkpoint is the device arm's only when its formats are.
         assert!(!device_family("qwen3_5_moe", nowhere));
