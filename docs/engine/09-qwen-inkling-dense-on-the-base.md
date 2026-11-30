@@ -28,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131, D133-D147)
+## 1. Decisions taken for this milestone (D127-D131, D133-D148)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -84,6 +84,9 @@ They are recorded in `docs/DECISIONS.md`.
   header (6.1, window m5qs27).
 * **D147.** Inkling's crate is deleted before its version 3 capture and its served gate, which
   run on the base alone against the crate-captured version 2 reference and anchor (4, S).
+* **D148.** A dense FP8 tile release's dynamic activations run on the stated stream's 128-wide
+  tile, as the producer computes them; the crate kept them f32. It is the dense move's one bit
+  change (6.1, window m5qs28).
 
 ## 2. Rules that bind
 
@@ -1887,6 +1890,16 @@ checkpoint's own headers. The move turns that into a layout.
   workers required an index. Decision D146. The host reference timed out (15 minutes for five
   prompts of 32 tokens) and the crate reports no generated token ids, so m5qs28 compares the
   base against the crate's text and logprobs.
+
+* **Status (2026-11-30, window m5qs28, `6f087a1f`).** The host reference (world 0) wrote its
+  logprobs for three prompts. The crate at TP 4: prefill 11,695 and 11,708 tok/s, decode 272.5
+  and 264.3 tok/s; at TP 1, 6,763 and 298.9. The crate refuses a token-logprob request (503: no
+  logits), so the base is held against the host reference's logprobs and against the crate's
+  served text. Every base leg refused the checkpoint by name: `language.quantize.activations =
+  dynamic`, which the derivation states and the device's stated runs did not name. Decision D148:
+  the stated walk runs it, each 128-wide input tile quantised at run time; a derived stack whose
+  facts the stated runs do not all name is now a failing test
+  (`every_derived_stack_opens_on_the_stated_device_runs`).
 
 Steps: (1) the description of an all-grouped-query stack (its `gqa_*` geometry, the routed facts
 only where a layer routes); (2) the derived layout and the template; (3) the route; (4) the

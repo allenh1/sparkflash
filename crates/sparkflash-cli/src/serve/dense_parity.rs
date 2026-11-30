@@ -1458,6 +1458,31 @@ fn every_fixture_reads_through_its_derived_layout() {
     }
 }
 
+/// Every derived stack states only wiring the device's stated walk runs: an FP8 tile release's
+/// `quantize.activations = dynamic` is the stated stream's tile (doc 09 D148), which the base's
+/// open refused before the run list named it.
+#[test]
+fn every_derived_stack_opens_on_the_stated_device_runs() {
+    use sparkflash_model_deepseek_v41::described;
+    for fixture in derived_fixtures() {
+        let source = fixture.source();
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let family = architecture.family.clone();
+        sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+            .unwrap_or_else(|error| panic!("{family}: the derivation refuses: {error}"))
+            .unwrap_or_else(|| panic!("{family}: a shipped layout matches a fixture"));
+        let (described, _) = Architecture::from_value_with_coverage(&fixture.config)
+            .unwrap_or_else(|error| panic!("{family}: the derived layout: {error}"));
+        described::refuse_unrun_wiring(
+            &described.model_facts(),
+            "the device",
+            &described::host_typed_runs(),
+        )
+        .unwrap_or_else(|error| panic!("{family}: {error}"));
+    }
+}
+
 /// Two 64-row key/value heads share one 128-row FP8 scale block: the derived plane states its
 /// block, and the layout carries the heads' rows, so a rank reads the block its heads fall in
 /// (doc 09 D142).

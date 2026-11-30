@@ -2009,14 +2009,14 @@ pub fn language_steps(
     values: &ModelConfig,
     crate_arithmetic: bool,
 ) -> Result<Vec<BlockSteps>, ConfigError> {
-    use sparkflash_engine::described::{BASE_RUNS, CRATE_ARITHMETIC, HOST_RUNS};
+    use sparkflash_engine::described::{BASE_RUNS, CRATE_ARITHMETIC};
     // A stack that states its producer's types runs the stated walk, whose forms are the
     // host's; any other runs the base's own.
     let stated = !values.stated().is_release();
     // A stated stack runs its crate's arithmetic facts in the producer's types (doc 09 N3), or
     // the crate's way under the opt-out; either way the device has a body for each.
     let runs: Vec<(&str, &str)> = if stated {
-        HOST_RUNS.iter().chain(&CRATE_ARITHMETIC).copied().collect()
+        sparkflash_engine::described::host_typed_runs()
     } else {
         BASE_RUNS.to_vec()
     };
