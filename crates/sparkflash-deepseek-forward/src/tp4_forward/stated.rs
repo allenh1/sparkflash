@@ -2067,13 +2067,26 @@ enum RowsMix {
     Block,
 }
 
-/// A bulk chunk's routed-expert plan: the slots in expert order, the items (one expert's up to
-/// [ITEM_ROWS] slots each) and how many were written.
+/// A bulk chunk's routed-expert plan: the slots in expert order, the items (one expert's run of
+/// slots each, cut by the grouped body that reads them) and how many were written.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BulkPlan {
     sorted: Deviceptr,
+    /// `[4 * plan_items(slots, experts)]` i32: either grouped body's cut fits.
     items: Deviceptr,
     item_count: Deviceptr,
+}
+
+/// The items a bulk plan holds for `slots` slots over `experts` experts: the most either grouped
+/// body cuts. The q8 tile ([GroupedExperts]) cuts [ITEM_ROWS]-slot items ([grouped_items]); the
+/// held NVFP4 walk ([sparkflash_ops::roles::HeldGroupedExperts]) cuts
+/// [sparkflash_ops::moe::grouped::ITEM_ROWS]-slot items and tells `moe_plan` it may write
+/// [sparkflash_ops::moe::grouped::items] of them. Sized for the first alone, a prompt chunk past
+/// about half the state's rows wrote items past the list and into what followed it.
+pub(super) const fn plan_items(slots: usize, experts: usize) -> usize {
+    let tile = grouped_items(slots, experts);
+    let held = sparkflash_ops::moe::grouped::items(slots, experts);
+    if tile > held { tile } else { held }
 }
 
 impl StatedRows {
@@ -2202,7 +2215,7 @@ impl StatedRows {
             .max(item_rows * widths.routed_inter);
         let plan = if grouped {
             let slots = d * widths.top_k;
-            let max_items = grouped_items(slots, widths.experts);
+            let max_items = plan_items(slots, widths.experts);
             Some(BulkPlan {
                 sorted: f32s(slots)?,
                 // An item is an int4.
@@ -3975,6 +3988,28 @@ mod tests {
     const ROW_QUANTUM: usize = 2048;
     const ONE_MILLION: usize = 1_048_576;
     const DEFAULT_LANE_BUDGET: usize = 24 << 30;
+
+    /// A bulk plan holds every item either grouped body may write: window qs31's memcheck caught
+    /// `moe_plan` writing the held NVFP4 walk's 32-slot items past a list sized for the q8 tile's
+    /// 128-slot ones (1,024 rows of ten slots over 512 experts: 593 reserved, up to 832 cut).
+    #[test]
+    fn a_bulk_plan_holds_either_grouped_bodys_items() {
+        assert_eq!(grouped_items(10_240, 512), 593);
+        assert_eq!(sparkflash_ops::moe::grouped::items(10_240, 512), 832);
+        for experts in [8, 64, 128, 256, 512] {
+            for slots in (1..=40_960).step_by(37) {
+                let held = plan_items(slots, experts);
+                assert!(
+                    held >= grouped_items(slots, experts),
+                    "{slots} slots, {experts}"
+                );
+                assert!(
+                    held >= sparkflash_ops::moe::grouped::items(slots, experts),
+                    "{slots} slots, {experts}"
+                );
+            }
+        }
+    }
 
     #[derive(Default)]
     struct MockDevice {
