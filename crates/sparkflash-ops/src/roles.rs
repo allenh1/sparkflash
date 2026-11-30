@@ -1075,6 +1075,11 @@ pub struct ScaledShape {
 /// expert is read once for all of its slots (the item walk). The two walks' rows are the same
 /// arithmetic in the same order. Under the intermediate split every rank holds every expert's
 /// run of columns, so the mix is this rank's partial and the group's sum completes it.
+///
+/// Typed ([Self::open_typed]): the gate/up projection's outputs and the activation are each
+/// rounded to BF16, as a producer whose projections and activation return BF16 rounds them; the
+/// down projection's per-slot outputs stay f32 (a rank's partial under the split, so the wire is
+/// where the sum rounds).
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledExperts {
     kernels: [Bound; 7],
@@ -1082,6 +1087,7 @@ pub struct ScaledExperts {
     plan: Bound,
     walk: ExpertWalk,
     mma: Option<[Bound; 5]>,
+    typed: Option<Bound>,
 }
 
 impl ScaledExperts {
@@ -1128,6 +1134,14 @@ impl ScaledExperts {
             ("bulk_moe_down_mx8", Precision::MxFp8),
         ],
     };
+    /// The grouped MMA's typed gate/up passes (NVFP4, MXFP8), in place of [Self::MMA]'s.
+    pub const MMA_TYPED: KernelTable<2> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_capped_typed", Precision::NvFp4),
+            ("bulk_moe_gate_up_capped_mx8_typed", Precision::MxFp8),
+        ],
+    };
     /// The rows from which the item walk runs.
     pub const PLANNED_ROWS: usize = 5;
     /// The rows one block of a projection computes (`EXPERT_GROUP_ROWS`, `PAIR_ROWS`).
@@ -1145,19 +1159,58 @@ impl ScaledExperts {
     /// # Errors
     /// As [KernelTable::load].
     pub fn open(cuda: &Cuda) -> Result<Self, String> {
+        Self::open_typed(cuda, false)
+    }
+
+    /// [Self::open], typed when `typed` (see the type's note).
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open_typed(cuda: &Cuda, typed: bool) -> Result<Self, String> {
         let [plan] = Self::PLAN.load(cuda)?;
         let walk = ExpertWalk::from_env()?;
+        let mma = if walk.mma() {
+            let mut mma = Self::MMA.load(cuda)?;
+            if typed {
+                [mma[1], mma[3]] = Self::MMA_TYPED.load(cuda)?;
+            }
+            Some(mma)
+        } else {
+            None
+        };
+        let typed = if typed {
+            let [hold] = crate::tiled::TiledProjection::HOLD.load(cuda)?;
+            Some(hold)
+        } else {
+            None
+        };
         Ok(Self {
             kernels: Self::TABLE.load(cuda)?,
             quantize: Self::QUANTIZE.load(cuda)?,
             plan,
             walk,
-            mma: if walk.mma() {
-                Some(Self::MMA.load(cuda)?)
-            } else {
-                None
-            },
+            mma,
+            typed,
         })
+    }
+
+    /// Whether the experts are typed ([Self::open_typed]).
+    #[must_use]
+    pub const fn typed(&self) -> bool {
+        self.typed.is_some()
+    }
+
+    /// Typed: `count` f32 values at `values` rounded to BF16 in place. Not typed, nothing.
+    fn held<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        values: Deviceptr,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        match self.typed {
+            Some(hold) => round_bf16(cx, hold, values, count),
+            None => Ok(()),
+        }
     }
 
     /// The prompt walk this body was opened under.
@@ -1654,6 +1707,7 @@ impl ScaledExperts {
             (2 * intermediate, hidden, top_k),
             gate_up_factors,
         )?;
+        self.held(cx, buffers.band, slots * 2 * intermediate)?;
         cx.launch(
             swiglu,
             (
@@ -1672,6 +1726,7 @@ impl ScaledExperts {
                 u64::from(caps.1.to_bits()),
             ],
         )?;
+        self.held(cx, buffers.activated, slots * intermediate)?;
         if let Some(rule) = layer.activation {
             self.quantize_down(
                 cx,
@@ -5352,12 +5407,40 @@ pub struct RelativeRows {
 /// The walk is [crate::relative_walk::RelativeWalk::from_env]'s: under the fast walks (the
 /// default) [Self::fast] holds their bodies, and the host picks a prompt pass's tensor-core walk
 /// or a decode row's split-key walk; [Self::attend] is the exact walk whichever is chosen.
+///
+/// Typed ([Self::open_typed]): the modules around the attention return BF16, as a stack whose
+/// producer runs them in BF16 states (`sparkflash_weights::relative_attention::attention_typed`).
+/// The queries and relative states are clipped, rounded, scaled by tau and rounded again
+/// ([Self::type_queries]), the keys clipped and the values normed, each rounded, before the
+/// store ([Self::type_keys]), and the gate multiplies the BF16 output and rounds
+/// ([Self::finish]). Every walk then runs with no clip, gain, tau, value norm or gate
+/// ([Self::attending]), each factor exactly 1.
 #[derive(Debug, Clone, Copy)]
 pub struct RelativeAttention {
     geometry: calls::RelativeGeometry,
     kernels: [Bound; 3],
     walk: crate::relative_walk::RelativeWalk,
     fast: Option<crate::relative_walk::FastWalk>,
+    typed: Option<TypedRelative>,
+}
+
+/// A typed relative attention's passes and the stated clips they apply.
+#[derive(Debug, Clone, Copy)]
+struct TypedRelative {
+    /// `relative_typed_rows`, `relative_gate_rows`.
+    kernels: [Bound; 2],
+    /// The stated geometry: its clips, value norm and epsilon.
+    stated: calls::RelativeGeometry,
+}
+
+impl TypedRelative {
+    const TABLE: KernelTable<2> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("relative_typed_rows", Precision::Bf16),
+            ("relative_gate_rows", Precision::Bf16),
+        ],
+    };
 }
 
 impl RelativeAttention {
@@ -5386,6 +5469,29 @@ impl RelativeAttention {
     /// A head wider than the body's, a relative state wider than a warp's, query heads that are
     /// not whole groups of the key/value heads, or as [KernelTable::load].
     pub fn open(cuda: &Cuda, geometry: calls::RelativeGeometry) -> Result<Self, String> {
+        Self::open_typed(cuda, geometry, false)
+    }
+
+    /// [Self::open], typed when `typed` (see the type's note): the walks open over `geometry`
+    /// without its clips and value norm, which the typed passes apply.
+    ///
+    /// # Errors
+    /// As [Self::open].
+    pub fn open_typed(
+        cuda: &Cuda,
+        stated: calls::RelativeGeometry,
+        typed: bool,
+    ) -> Result<Self, String> {
+        let geometry = if typed {
+            calls::RelativeGeometry {
+                qk_clip: 0.0,
+                rel_clip: 0.0,
+                value_norm: false,
+                ..stated
+            }
+        } else {
+            stated
+        };
         let calls::RelativeGeometry {
             heads,
             kv_heads,
@@ -5413,12 +5519,141 @@ impl RelativeAttention {
         } else {
             None
         };
+        let typed = if typed {
+            Some(TypedRelative {
+                kernels: TypedRelative::TABLE.load(cuda)?,
+                stated,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             geometry,
             kernels: Self::TABLE.load(cuda)?,
             walk,
             fast,
+            typed,
         })
+    }
+
+    /// Whether the walk is typed ([Self::open_typed]).
+    #[must_use]
+    pub const fn typed(&self) -> bool {
+        self.typed.is_some()
+    }
+
+    /// The layer and rows a walk reads: as given, or typed with no learned gains and no gate
+    /// (their factors already applied, or applied by [Self::finish]).
+    #[must_use]
+    pub const fn attending(
+        &self,
+        layer: RelativeLayer,
+        rows: RelativeRows,
+    ) -> (RelativeLayer, RelativeRows) {
+        if self.typed.is_none() {
+            return (layer, rows);
+        }
+        (
+            RelativeLayer {
+                q_scale: Deviceptr(0),
+                rel_scale: Deviceptr(0),
+                ..layer
+            },
+            RelativeRows {
+                gate: Deviceptr(0),
+                ..rows
+            },
+        )
+    }
+
+    /// Typed: the pass's `rows` queries and relative states (`pass.q`, `pass.rel`) in place,
+    /// times `layer`'s gains, clipped, rounded, times `tau` or each row's `taus`, rounded. A walk
+    /// that is not typed applies these itself and this does nothing.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn type_queries<C: Launcher>(
+        &self,
+        cx: &C,
+        layer: RelativeLayer,
+        pass: RelativeRows,
+        rows: usize,
+        (tau, taus): (f32, Option<Deviceptr>),
+    ) -> Result<(), BackendError> {
+        let Some(typed) = self.typed else {
+            return Ok(());
+        };
+        let g = typed.stated;
+        let taus = taus.map_or(0, |taus| taus.0);
+        for (data, scale, width, clip) in [
+            (pass.q, layer.q_scale, g.head_dim, g.qk_clip),
+            (pass.rel, layer.rel_scale, g.d_rel, g.rel_clip),
+        ] {
+            cx.call(
+                typed.kernels[0],
+                calls::relative_typed_rows(
+                    (data.0, scale.0, taus),
+                    (rows, g.heads, width),
+                    (tau, clip, g.eps),
+                    (false, false),
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Typed: the pass's `rows` key and value rows (`[rows][kv_heads][head_dim]` f32, the
+    /// convolutions' outputs) in place before [Self::store]: each rounded to BF16, the keys then
+    /// clipped and the values normed (as stated), each rounded. Not typed, nothing.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn type_keys<C: Launcher>(
+        &self,
+        cx: &C,
+        (key, value): (Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let Some(typed) = self.typed else {
+            return Ok(());
+        };
+        let g = typed.stated;
+        for (data, clip, norm) in [(key, g.qk_clip, false), (value, 0.0, g.value_norm)] {
+            cx.call(
+                typed.kernels[0],
+                calls::relative_typed_rows(
+                    (data.0, 0, 0),
+                    (rows, g.kv_heads, g.head_dim),
+                    (1.0, clip, g.eps),
+                    (true, norm),
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The attention's BF16 output (`rows` rows) into the output projection's f32 input: the
+    /// exact widening, or typed, the gate's product rounded to BF16.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn finish<C: Launcher>(
+        &self,
+        cx: &C,
+        pass: RelativeRows,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let count = rows * self.geometry.heads * self.geometry.head_dim;
+        match self.typed {
+            Some(typed) => cx.call(
+                typed.kernels[1],
+                calls::relative_gate_rows(pass.attended.0, pass.gate.0, pass.out.0, count),
+            ),
+            None => cx.call(
+                self.kernels[2],
+                calls::widen_f32(pass.attended.0, pass.out.0, count),
+            ),
+        }
     }
 
     /// The walk this body was opened under.
@@ -5431,26 +5666,6 @@ impl RelativeAttention {
     #[must_use]
     pub const fn fast(&self) -> Option<&crate::relative_walk::FastWalk> {
         self.fast.as_ref()
-    }
-
-    /// The attention's BF16 output (`rows` rows of this rank's heads) widened to f32.
-    ///
-    /// # Errors
-    /// The driver's refusal.
-    pub fn widen<C: Launcher>(
-        &self,
-        cx: &C,
-        (attended, out): (Deviceptr, Deviceptr),
-        rows: usize,
-    ) -> Result<(), BackendError> {
-        cx.call(
-            self.kernels[2],
-            calls::widen_f32(
-                attended.0,
-                out.0,
-                rows * self.geometry.heads * self.geometry.head_dim,
-            ),
-        )
     }
 
     /// The pass's `rows` key and value rows (`[rows][kv_heads][head_dim]` f32) into the caches
@@ -5500,10 +5715,17 @@ impl RelativeAttention {
             ));
         }
         let geometry = self.geometry;
+        let (layer, attended) = self.attending(layer, pass);
+        // Typed, tau is already in the queries and relative states (Self::type_queries).
+        let (tau, taus) = if self.typed() {
+            (1.0, None)
+        } else {
+            (tau, taus)
+        };
         cx.call(
             self.kernels[1],
             calls::relative_attention(
-                (pass.q.0, pass.gate.0, cache.keys.0, cache.values.0),
+                (attended.q.0, attended.gate.0, cache.keys.0, cache.values.0),
                 (
                     pass.rel.0,
                     layer.bank.0,
@@ -5523,14 +5745,7 @@ impl RelativeAttention {
                 (tau, taus.map_or(0, |taus| taus.0)),
             ),
         )?;
-        cx.call(
-            self.kernels[2],
-            calls::widen_f32(
-                pass.attended.0,
-                pass.out.0,
-                rows * geometry.heads * geometry.head_dim,
-            ),
-        )
+        self.finish(cx, pass, rows)
     }
 }
 

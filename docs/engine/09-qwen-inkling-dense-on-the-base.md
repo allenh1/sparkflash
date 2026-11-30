@@ -1069,6 +1069,59 @@ world 4 only.
     refused unless wide.
   * The tiny synthetic's described pin moved with the rule (`described_inkling.rs`); its old pin
     holds exactly under `wide`, which is the proof the rule is the only change.
+* **Status (2026-11-30, version 3's types, D128 on Inkling).** The layout states the stream's
+  type (`block_attention_residual.stream_update = text_config.torch_dtype`, BF16) and the norm's
+  f32 product (`rms_norm.weight_multiply = "f32"`, `StatedWiring::wide_norm_product`). The type
+  map, from `modeling_inkling2.py` (transformers 5.24.0.dev0; eager, since the model declares no
+  other attention backend):
+  * The stream is BF16: a layer's output is `(residual + h).to(dtype)` after the FFN (792, 855);
+    the attention's leave stays f32 (785). The block summaries hold the BF16 layer inputs.
+  * A norm computes in f32 and multiplies the f32 row by the widened gain, rounding once
+    (105-110): the embedding norm, each sublayer's input norms and the head's.
+  * The attention's projections (q, k, v, relative state, gate, sink, the dynamic taps) return
+    BF16; the static and dynamic key/value convolutions are f32 modules whose outputs round
+    (135-136, 148-151); the query clip rounds, then its tau product (583), the relative state's
+    likewise (589); the key clip (456) and the value norm (586) round; the attention output rounds
+    (eager BF16 probabilities against BF16 values), then the gate's product (615). The output
+    convolution rounds (728-737).
+  * The experts' gate/up outputs are BF16, the softcapped activation computes in f32 and rounds
+    (638-640), the down output times the routing weight is summed in f32 in ascending expert
+    order and rounded once (676); there is no shared expert.
+  * f32 stays where the producer keeps it: norm statistics, the router (1157-1167's
+    `_keep_in_fp32_modules_strict`), the block-residual softmax and queries, the head's logits.
+
+  Decisions taken here, under D128:
+  * The head's logits stay f32: the release's unembed group states `fwd_output_dtype: float32`,
+    which outranks the eager reference's BF16 `lm_head` output.
+  * The attention's interior (the scores, the relative bias, the softmax with its sink and the
+    value-mix weights) stays f32, as the model's own fused kernel keeps it; the eager path
+    materializes BF16 scores only because no other backend takes the score modifier (1150-1156).
+    The modules around it are typed as listed.
+  * A device rank's partial sums are not rounded before the BF16 wire, at every world: the output
+    projection's and each slot's down output. The wire's narrowing is the rounding, so world 1
+    rounds where the producer does and a split world rounds the sum, not its parts.
+  * The release's group 1 lists the router, the convolutions and the norms as `bf16`: those are
+    the weights' storage, compatible with the producer's f32 modules over them.
+  * No opt-out (GLM's precedent, doc 08 V1): `dump-host-logits --types wide` is the f32 host mode.
+
+  Host: `stated::rms_norm` (one rounding under `wide_norm_product`), `stated::hold` on the
+  projections, convolutions and the FFN's leave, `relative_attention::attention_typed`, and the
+  experts' rounded gate/up and activation (`stated_expert_body`; with no shared expert the routed
+  sum rounds once). The described pin moved (`described_inkling.rs`); with the type map cleared
+  the walk gives D127's pin exactly (`the_type_map_off_is_the_f32_walk`), which proves the types
+  are the only change. The block-residual refusal of a BF16 stream is lifted on both walks.
+
+  Device: `BlockStack::hold` rounds the norms' outputs, the output convolutions and the stream
+  after the FFN's leave; the relative projections except the output one are held. The relative
+  attention opens typed (`RelativeAttention::open_typed`): `relative_typed_rows` rounds the
+  convolutions' outputs, clips the keys and norms the values (each rounded) before the store, and
+  clips, rounds, scales by tau and rounds the queries and relative states; every walk then runs
+  with no gain, clip, tau, value norm or gate, and `relative_gate_rows` multiplies the BF16
+  output by the gate's sigmoid and rounds. The kernels' gate is nullable (`relative_attn_gate`),
+  the same arithmetic where it is present. The experts open typed (`ScaledExperts::open_typed`):
+  the band and item walks round the gate/up outputs and the activation; the grouped MMA takes
+  `bulk_moe_gate_up_capped{,_mx8}_typed` (`BulkSoftcapSwigluTyped`), whose BF16 activation leaves
+  a zero remainder plane for the unchanged down pass.
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6

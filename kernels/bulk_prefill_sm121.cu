@@ -956,6 +956,21 @@ struct BulkSoftcapSwiglu {
     }
 };
 
+// BulkSoftcapSwiglu typed: the gate and up sums are rounded to BF16 before the activation and the
+// activation to BF16 after it, as a producer whose projections and activation return BF16 rounds
+// them. A BF16 value's remainder plane is zero, so the down pass reads it unchanged.
+struct BulkSoftcapSwigluTyped {
+    static constexpr int kGateUpRows = 2;
+    float gate_cap;
+    float up_cap;
+    __device__ __forceinline__ float activate(float gate, float up, float g2, float u2) const {
+        const float typed_gate = __bfloat162float(__float2bfloat16_rn(gate * g2));
+        const float typed_up = __bfloat162float(__float2bfloat16_rn(up * u2));
+        return __bfloat162float(__float2bfloat16_rn(
+            softcapped_swiglu_value(typed_gate, typed_up, gate_cap, up_cap)));
+    }
+};
+
 // One CTA: an item's rows (up to 32) times one 128-row panel of NVFP4 weights, K in stages of 64.
 //
 // Warp w owns panel rows 8w..8w+7 and 64+8w..64+8w+7 - for gate_up the same 8 intermediate
@@ -1302,6 +1317,37 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped(
     bulk_moe_body<true>(table, scales, sorted, items, item_count, x, x_plane, nullptr, activated,
                        activated_plane, topk, hidden, intermediate, 0,
                        BulkSoftcapSwiglu{gate_cap, up_cap});
+}
+
+// bulk_moe_gate_up_capped typed (BulkSoftcapSwigluTyped): the same tile, its sums and activation
+// each rounded to BF16. Same arguments and grid.
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_typed(
+    const unsigned long long* __restrict__ table, const float* __restrict__ scales,
+    const int* __restrict__ sorted, const int4* __restrict__ items,
+    const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
+    unsigned long long x_plane, __nv_bfloat16* __restrict__ activated,
+    unsigned long long activated_plane, int topk, int hidden, int intermediate, float gate_cap,
+    float up_cap) {
+    OPT_PDL_ENTRY();
+    bulk_moe_body<true, BulkSoftcapSwigluTyped>(table, scales, sorted, items, item_count, x,
+                                                x_plane, nullptr, activated, activated_plane, topk,
+                                                hidden, intermediate, 0,
+                                                BulkSoftcapSwigluTyped{gate_cap, up_cap});
+}
+
+// bulk_moe_gate_up_capped_mx8 typed, as bulk_moe_gate_up_capped_typed rounds.
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_mx8_typed(
+    const unsigned long long* __restrict__ table, const float* __restrict__ scales,
+    const int* __restrict__ sorted, const int4* __restrict__ items,
+    const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
+    unsigned long long x_plane, __nv_bfloat16* __restrict__ activated,
+    unsigned long long activated_plane, int topk, int hidden, int intermediate, float gate_cap,
+    float up_cap) {
+    OPT_PDL_ENTRY();
+    bulk_moe_body<true, BulkSoftcapSwigluTyped, true>(table, scales, sorted, items, item_count, x,
+                                                      x_plane, nullptr, activated, activated_plane,
+                                                      topk, hidden, intermediate, 0,
+                                                      BulkSoftcapSwigluTyped{gate_cap, up_cap});
 }
 
 // Pass two: down for 128 output columns of one item, scaled by the routing weight into f32

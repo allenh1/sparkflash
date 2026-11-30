@@ -1322,6 +1322,8 @@ pub fn dense_mlp_forward(
 /// and its product with the up branch are BF16, and a routed choice's output is multiplied by its
 /// BF16 weight after the down projection, as the release's FP8 experts do
 /// (`finegrained_fp8.py`, `fp8_grouped_mm_experts_forward`). `base` names the body's weights.
+/// Interleaved gate and up rows are one BF16 projection; the softcapped SwiGLU is f32 rounded
+/// once; the release's activation rules quantise both projections' inputs (D127, D128).
 #[allow(clippy::too_many_arguments)] // one body's operands, as [expert_body] takes them
 fn stated_expert_body(
     cfg: &ModelConfig,
@@ -1335,34 +1337,84 @@ fn stated_expert_body(
 ) -> Result<(), EngineError> {
     let (dim, inter) = (cfg.dim, expert.inter);
     let bf16 = crate::quant::bf16_round;
-    let (w1, w3) = expert.split(base)?;
+    // The release's activation rule on the gate/up input (D127), on the BF16 row.
+    let quantized;
+    let row = match expert.activation {
+        Some(rule) => {
+            let mut values = row.to_vec();
+            apply_activation_rule(rule, &mut values)?;
+            quantized = values;
+            &quantized[..]
+        }
+        None => row,
+    };
+    match &expert.gate_up {
+        GateUp::Split { w1, w3 } => {
+            stated::project_view(
+                cfg,
+                src,
+                w1,
+                &format!("{base}.w1.weight"),
+                (inter, dim),
+                row,
+                &mut gate_branch[..inter],
+            )?;
+            stated::project_view(
+                cfg,
+                src,
+                w3,
+                &format!("{base}.w3.weight"),
+                (inter, dim),
+                row,
+                &mut up_branch[..inter],
+            )?;
+        }
+        GateUp::Interleaved(w13) => {
+            if 2 * inter > gate_branch.len() {
+                return Err(shape_error(
+                    base,
+                    format!(
+                        "interleaved gate and up rows of {} do not fit the scratch",
+                        2 * inter
+                    ),
+                ));
+            }
+            // One BF16 gate_up output (`modeling_inkling2.py` 664), parted as [expert_body]
+            // parts it.
+            stated::project_view(
+                cfg,
+                src,
+                w13,
+                &format!("{base}.w13.weight"),
+                (2 * inter, dim),
+                row,
+                &mut gate_branch[..2 * inter],
+            )?;
+            for column in 0..inter {
+                up_branch[column] = gate_branch[2 * column + 1];
+                gate_branch[column] = gate_branch[2 * column];
+            }
+        }
+    }
     let (gate, up) = (&mut gate_branch[..inter], &mut up_branch[..inter]);
-    stated::project_view(
-        cfg,
-        src,
-        w1,
-        &format!("{base}.w1.weight"),
-        (inter, dim),
-        row,
-        gate,
-    )?;
-    stated::project_view(
-        cfg,
-        src,
-        w3,
-        &format!("{base}.w3.weight"),
-        (inter, dim),
-        row,
-        up,
-    )?;
-    let limit = cfg.swiglu_limit as f32;
-    for (gate, up) in gate.iter_mut().zip(up.iter()) {
-        let (clamped_gate, clamped_up) = if limit > 0.0 {
-            (gate.min(limit), up.clamp(-limit, limit))
-        } else {
-            (*gate, *up)
-        };
-        *gate = bf16(bf16(linalg::silu(clamped_gate)) * clamped_up);
+    if cfg.softcaps.is_some() {
+        // The softcapped SwiGLU runs in f32 and returns its BF16 input's type once
+        // (`modeling_inkling2.py` 638-640).
+        swiglu(cfg, gate, up)?;
+        stated::round_bf16(gate);
+    } else {
+        let limit = cfg.swiglu_limit as f32;
+        for (gate, up) in gate.iter_mut().zip(up.iter()) {
+            let (clamped_gate, clamped_up) = if limit > 0.0 {
+                (gate.min(limit), up.clamp(-limit, limit))
+            } else {
+                (*gate, *up)
+            };
+            *gate = bf16(bf16(linalg::silu(clamped_gate)) * clamped_up);
+        }
+    }
+    if let Some(rule) = expert.activation {
+        apply_activation_rule(rule, gate)?;
     }
     stated::project_view(
         cfg,
@@ -1394,7 +1446,8 @@ fn stated_expert_body(
 /// The FFN block in the producer's types: a dense block's one MLP ([ExpertBody::Dense]), or the
 /// routed experts and the shared one ([ExpertBody::Shared]). The router is the release's (f32
 /// scores, `noaux_tc`); each choice's weighted output is BF16, the choices of a token are summed
-/// in f32 and rounded once, and the shared expert's BF16 output is added in BF16.
+/// in f32 and rounded once, and the shared expert's BF16 output is added in BF16 (a stack with
+/// no shared expert casts the sum once).
 #[allow(clippy::too_many_arguments)] // the FFN's operands, as [moe_forward] takes them
 fn stated_ffn_forward(
     cfg: &ModelConfig,
@@ -1494,6 +1547,13 @@ fn stated_ffn_forward(
         }
     }
     scratch.choices = choices;
+    if cfg.n_shared_experts == 0 {
+        // No shared expert: the f32 sum is cast once (`modeling_inkling2.py` 676).
+        for (slot, sum) in out.iter_mut().zip(&routed) {
+            *slot = bf16(*sum);
+        }
+        return Ok(());
+    }
     let shared = scratch.read_expert(cfg, src, prefix, ExpertBody::Shared, limit, None)?;
     let base = scratch.base.clone();
     for token in 0..tokens {

@@ -1561,6 +1561,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("relative_attn_prepare", &[Precision::Bf16]),
             sym("relative_attn_mma", &[Precision::Bf16]),
             sym("relative_attn_window", &[Precision::Bf16]),
+            // The typed walk's inputs and gate (a stack whose modules return BF16).
+            sym("relative_typed_rows", &[Precision::Bf16]),
+            sym("relative_gate_rows", &[Precision::Bf16]),
             sym("epilogue_kv_store", &[Precision::Bf16]),
             sym("epilogue_summary_push", &[Precision::Bf16]),
             sym("epilogue_widen_f32", &[Precision::F32]),
@@ -1827,6 +1830,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             // band takes it as it stands; the catalogue has no MXFP8 few-row form).
             tc("bulk_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
             tc("bulk_moe_down_mx8", &[Precision::MxFp8]),
+            // Their typed forms: the sums and the activation each rounded to BF16.
+            tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
+            tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),
@@ -1996,6 +2002,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             // band takes it as it stands; the catalogue has no MXFP8 few-row form).
             tc("bulk_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
             tc("bulk_moe_down_mx8", &[Precision::MxFp8]),
+            // Their typed forms: the sums and the activation each rounded to BF16.
+            tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
+            tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),

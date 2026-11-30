@@ -42,11 +42,15 @@ const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quan
 const TOKENS: [u32; 16] = [3, 17, 42, 5, 63, 0, 28, 9, 11, 200, 7, 33, 21, 60, 14, 90];
 
 /// Every position's greedy id under the writer's recipes (the head's first rows are drawn wider,
-/// so the argmax is decided by a margin) and the release's expert activation rules (doc 09 D127).
-/// With the rules off (`SPARKFLASH_ACTIVATIONS=wide`) the ids are the earlier pin,
-/// `[2, 3, 4, 7, 6, 3, 4, 3, 6, 2, 0, 0, 5, 3, 0, 6]`: the 4-bit inputs move a random tiny's
-/// narrow margins.
-const PINNED: [usize; 16] = [3, 6, 6, 7, 1, 2, 4, 1, 5, 5, 5, 0, 7, 3, 5, 5];
+/// so the argmax is decided by a margin), the release's expert activation rules (doc 09 D127)
+/// and the producer's types (D128: BF16 module outputs and layer boundaries, f32 inside the
+/// layer). The BF16 roundings move a random tiny's narrow margins.
+const PINNED: [usize; 16] = [6, 6, 4, 1, 6, 3, 4, 1, 5, 2, 0, 3, 6, 3, 0, 7];
+
+/// The ids with the type map taken off (every value f32, the stated BF16 stream unset): D127's
+/// pin, exactly. With the activation rules off too (`SPARKFLASH_ACTIVATIONS=wide`) they are the
+/// earlier `[2, 3, 4, 7, 6, 3, 4, 3, 6, 2, 0, 0, 5, 3, 0, 6]`.
+const PINNED_F32: [usize; 16] = [3, 6, 6, 7, 1, 2, 4, 1, 5, 5, 5, 0, 7, 3, 5, 5];
 
 struct Scratch(PathBuf);
 
@@ -69,8 +73,19 @@ fn written(tag: &str) -> (Scratch, Architecture) {
 }
 
 fn engine() -> (Scratch, InferenceEngine) {
-    let (scratch, architecture) = written("engine");
-    let config = described::target_from_architecture(architecture).expect("the target stack");
+    engine_typed("engine", true)
+}
+
+/// The engine with the description's type map (`typed`), or with every value f32.
+fn engine_typed(tag: &str, typed: bool) -> (Scratch, InferenceEngine) {
+    let (scratch, architecture) = written(tag);
+    let mut config = described::target_from_architecture(architecture).expect("the target stack");
+    let wiring = config.wiring.as_mut().expect("Inkling states its wiring");
+    assert!(wiring.bf16_stream && wiring.wide_norm_product);
+    if !typed {
+        wiring.bf16_stream = false;
+        wiring.wide_norm_product = false;
+    }
     let source = sparkflash_model::layout::open_checkpoint(
         &scratch.0,
         &scratch.0.join("model.safetensors.index.json"),
@@ -184,4 +199,18 @@ fn inkling_runs_from_its_description_whole_chunked_and_by_token_alike() {
         );
     }
     assert_eq!(bits(&rows), bits(&whole), "in chunks");
+}
+
+/// The type map is D128's only change: with it taken off, the walk is D127's to the id.
+#[test]
+fn the_type_map_off_is_the_f32_walk() {
+    let (_scratch, engine) = engine_typed("f32", false);
+    let mut state = SequenceState::new(engine.config());
+    let positions: Vec<usize> = (0..TOKENS.len()).collect();
+    let rows = engine
+        .prefill_with_position_logits(&mut state, &TOKENS, &positions)
+        .expect("the whole prompt runs")
+        .rows;
+    let ids: Vec<usize> = rows.iter().map(|row| argmax(row)).collect();
+    assert_eq!(ids, PINNED_F32);
 }

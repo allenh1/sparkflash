@@ -859,6 +859,48 @@ pub const fn widen_f32(src: u64, dst: u64, count: usize) -> Call<3> {
     }
 }
 
+/// `relative_typed_rows`: `rows` x `heads` runs of `width` f32 values at `data`
+/// (`[rows][heads][width]`), typed in place: rounded to BF16 first when `round_in`, times the
+/// learned gains `scale` (`[heads][width]`, 0 for none), then an unweighted RMSNorm at `eps`
+/// (`norm`) or the L2 clip at `clip` and the row's tau (`taus` `[rows]`, 0 for `tau` on every
+/// row), each result rounded to BF16.
+#[must_use]
+pub const fn relative_typed_rows(
+    (data, scale, taus): (u64, u64, u64),
+    (rows, heads, width): (usize, usize, usize),
+    (tau, clip, eps): (f32, f32, f32),
+    (round_in, norm): (bool, bool),
+) -> Call<11> {
+    Call {
+        grid: (heads as u32, rows as u32, 1),
+        block: (32, 1, 1),
+        args: [
+            data,
+            scale,
+            taus,
+            tau.to_bits() as u64,
+            clip.to_bits() as u64,
+            eps.to_bits() as u64,
+            rows as u64,
+            heads as u64,
+            width as u64,
+            round_in as u64,
+            norm as u64,
+        ],
+    }
+}
+
+/// `relative_gate_rows`: `count` BF16 attention outputs at `attended` times the sigmoid of their
+/// f32 `gate`, rounded to BF16 and widened into `out` (f32).
+#[must_use]
+pub const fn relative_gate_rows(attended: u64, gate: u64, out: u64, count: usize) -> Call<4> {
+    Call {
+        grid: (flat_blocks(count), 1, 1),
+        block: (BLOCK, 1, 1),
+        args: [attended, gate, out, count as u64],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

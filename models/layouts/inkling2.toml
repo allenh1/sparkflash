@@ -212,6 +212,13 @@ value = 1
 [[stacks.language.parts.facts]]
 name = "normalize"
 value = { key = "text_config.attn_res_normalize_values" }
+# The producer's types (transformers 5.24 modeling_inkling2.py, D128): a layer's input and
+# output are the model dtype (792, 855: `(residual + hidden_states).to(dtype)`), the residual
+# inside the layer f32 (783-787), the summaries the layer inputs (785, 1290), the mix over them
+# f32 throughout (728-737; `attention_input`, `mlp_input`, `final_input` keep_in_fp32, 1157-1167).
+[[stacks.language.parts.facts]]
+name = "stream_update"
+value = { key = "text_config.torch_dtype" }
 
 [[stacks.language.parts]]
 part = "relative_attention"
@@ -316,6 +323,15 @@ value = { key = "text_config.mlp_up_softcap" }
 [[stacks.language.parts.facts]]
 name = "sigmoid_input"
 value = "uncapped_gate"
+
+# modeling_inkling2.py 105-110: the norm takes its mean square in f32, multiplies the
+# normalised f32 row by the gain in f32, and casts the product once to the input dtype; every
+# sublayer norm is then cast to the model dtype (775, 790, 836-838, 853, 1294).
+[[stacks.language.parts]]
+part = "rms_norm"
+[[stacks.language.parts.facts]]
+name = "weight_multiply"
+value = "f32"
 
 # src/forward.rs:347-349: the embedding row passes an RMSNorm with the stored
 # model.llm.embed_norm.weight gain before the first layer.

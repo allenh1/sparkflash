@@ -82,6 +82,25 @@ pub(super) struct BlockStack {
     pub(super) geometry: Option<RelativeRank>,
     /// The stated embedding norm's gains (BF16), applied to the looked-up rows at layer 0.
     pub(super) embed_norm: Option<Deviceptr>,
+    /// On a BF16 stream (doc 09 D128), the rounding kernel the walk's module outputs take: the
+    /// norms (each the f32 row times the widened gain, rounded once), the sublayers' output
+    /// convolutions and the stream after each FFN's leave.
+    pub(super) hold: Option<Bound>,
+}
+
+impl BlockStack {
+    /// On a BF16 stream, `count` f32 values at `values` rounded to BF16 in place; else nothing.
+    fn held<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        values: Deviceptr,
+        count: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        match self.hold {
+            Some(hold) => sparkflash_ops::roles::round_bf16(cx, hold, values, count),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The relative attention's rank geometry: the body's, the convolution taps, the window and the
@@ -318,7 +337,10 @@ impl DeviceLayer<'_> {
                 !wiring.zero_centred,
                 "norms with plain gains (not zero-centred)",
             ),
-            (!wiring.bf16_stream, "keeps its stream in f32"),
+            (
+                !wiring.bf16_stream || wiring.wide_norm_product,
+                "rounds a BF16 stream's norm twice (the device norm rounds its f32 product once)",
+            ),
             (
                 block.layers_per_block > 0,
                 "spans at least one layer a block",
@@ -354,7 +376,11 @@ impl DeviceLayer<'_> {
         .load(cuda)?;
         let rank = relative_rank()?;
         let relative = match rank {
-            Some((rank, _)) => Some(RelativeAttention::open(cuda, rank.body)?),
+            Some((rank, _)) => Some(RelativeAttention::open_typed(
+                cuda,
+                rank.body,
+                wiring.bf16_stream,
+            )?),
             None => None,
         };
         let head = BlockEntry {
@@ -385,6 +411,12 @@ impl DeviceLayer<'_> {
             relative,
             geometry: rank.map(|(rank, _)| rank),
             embed_norm,
+            hold: if wiring.bf16_stream {
+                let [hold] = sparkflash_ops::tiled::TiledProjection::HOLD.load(cuda)?;
+                Some(hold)
+            } else {
+                None
+            },
         })
     }
 
@@ -926,6 +958,7 @@ impl DeviceLayer<'_> {
                     n,
                 )
                 .map_err(what)?;
+            stack.held(&cx, block_rows.wide, n * dim).map_err(what)?;
             self.cuda
                 .copy_dtod_async(&stream, &block_rows.wide, n * dim * 4)?;
         }
@@ -977,6 +1010,7 @@ impl DeviceLayer<'_> {
                         (entry.nq * dim, dim),
                     )
                     .map_err(what)?;
+                stack.held(&cx, output, n * dim).map_err(what)?;
             }
             if sublayer == 0 {
                 let relative = relative.ok_or_else(|| {
@@ -1049,6 +1083,9 @@ impl DeviceLayer<'_> {
                     )
                     .map_err(what)?;
             }
+            stack
+                .held(&cx, block_rows.conv_out, n * dim)
+                .map_err(what)?;
             if let Some(dir) = dump.as_deref() {
                 self.rows_dump(
                     dir,
@@ -1067,6 +1104,11 @@ impl DeviceLayer<'_> {
                     (blocks, sublayer == 0 && layer.is_multiple_of(per_block), n),
                 )
                 .map_err(what)?;
+            // The layer's output: the FFN's leave rounds to the stream's type
+            // (modeling_inkling2.py 792, 855); the attention's leave stays f32 (785).
+            if sublayer == 1 {
+                stack.held(&cx, stream, n * dim).map_err(what)?;
+            }
         }
         // The drafter's last tap: every row's normed output, the head's entry over all of them
         // (the head itself reads the rows it answers, through the same entry, afterwards).
@@ -1161,15 +1203,18 @@ impl DeviceLayer<'_> {
             .ok_or_else(|| format!("rows layer {layer}: the rows state carved no relative rows"))?;
         let share = self.stated_share()?;
         let bulk = self.stated_bulk(state, n);
-        // The block-residual stack's projections keep their f32 outputs (version 3 holds them).
-        let linear = |matrix: TiledMatrix| TiledLinear {
+        // Typed (a BF16 stream, doc 09 D128), the projections into the attention round to BF16 as
+        // the producer's BF16 linears return; the output projection's sum stays f32 to the wire.
+        let typed = body.typed();
+        let linear_held = |matrix: TiledMatrix, held: bool| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
             exact: !bulk,
-            held: false,
+            held,
             stage: None,
         };
+        let linear = |matrix: TiledMatrix| linear_held(matrix, typed);
         let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share);
         let (query, kv) = (rank.query_width(), rank.kv_width());
         let heads = rank.body.heads;
@@ -1243,6 +1288,14 @@ impl DeviceLayer<'_> {
                 values: regions[1],
                 cache_rows: 0,
             };
+            // Typed: the convolutions' outputs rounded, the keys clipped and the values normed,
+            // each rounded, before the store.
+            body.type_keys(
+                &cx,
+                (row(pass.convolved[0], kv), row(pass.convolved[1], kv)),
+                seg.n,
+            )
+            .map_err(what)?;
             body.store(
                 &cx,
                 cache,
@@ -1281,6 +1334,12 @@ impl DeviceLayer<'_> {
                 attended: Deviceptr(pass.pass.attended.0 + (seg.row0 * query * 2) as u64),
                 out: row(pass.pass.out, query),
             };
+            // Typed: the queries and relative states clipped, rounded, times tau, rounded; the walks
+            // then read them with no gain, clip, tau or gate (RelativeAttention::attending).
+            body.type_queries(&cx, tensors.layer, rows, seg.n, (1.0, taus))
+                .map_err(what)?;
+            let (attending, attending_rows) = body.attending(tensors.layer, rows);
+            let fast_taus = if typed { None } else { taus };
             let walk = body.walk();
             if walk != RelativeWalk::Fast {
                 body.attend(
@@ -1319,12 +1378,12 @@ impl DeviceLayer<'_> {
                     })?;
                     fast.chunk(
                         &cx,
-                        (tensors.layer, cache, tables),
-                        rows,
+                        (attending, cache, tables),
+                        attending_rows,
                         scratch,
                         out,
                         shape,
-                        (1.0, taus),
+                        (1.0, fast_taus),
                     )
                     .map_err(what)?;
                 } else {
@@ -1336,12 +1395,12 @@ impl DeviceLayer<'_> {
                     })?;
                     fast.rows(
                         &cx,
-                        (tensors.layer, cache, tables),
-                        rows,
+                        (attending, cache, tables),
+                        attending_rows,
                         scratch,
                         out,
                         shape,
-                        (1.0, taus),
+                        (1.0, fast_taus),
                     )
                     .map_err(what)?;
                 }
@@ -1353,13 +1412,17 @@ impl DeviceLayer<'_> {
                         (seg.n, seg.p0),
                     )?;
                 } else {
-                    body.widen(&cx, (rows.attended, rows.out), seg.n)
-                        .map_err(what)?;
+                    body.finish(&cx, rows, seg.n).map_err(what)?;
                 }
             }
         }
-        cx.project(&linear(tensors.o), pass.pass.out, state.branch, n)
-            .map_err(what)
+        cx.project(
+            &linear_held(tensors.o, false),
+            pass.pass.out,
+            state.branch,
+            n,
+        )
+        .map_err(what)
     }
 }
 
@@ -1552,7 +1615,8 @@ impl DeviceLayer<'_> {
                 ),
                 n,
             )
-            .map_err(what)
+            .map_err(what)?;
+        stack.held(&cx, state.head, n * self.dim).map_err(what)
     }
 
     /// The scaled routed experts over the normed rows into the f32 branch: the noaux choice over
@@ -1711,7 +1775,11 @@ pub(super) fn open_scaled<'f>(
             }
         )
     }) {
-        Ok(Some(ScaledExperts::open(cuda)?))
+        // On a BF16 stream the experts' projections and activation round (doc 09 D128).
+        Ok(Some(ScaledExperts::open_typed(
+            cuda,
+            crate::plan::description().values().stated().bf16_stream,
+        )?))
     } else {
         Ok(None)
     }

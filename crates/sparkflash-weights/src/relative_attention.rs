@@ -70,6 +70,45 @@ pub fn attention(
     rel_scale: &[f32],
     params: &AttentionParams,
 ) -> Result<Vec<f32>, String> {
+    attention_typed(
+        q, gate, keys, values, rel, rel_bank, sink, q_scale, k_scale, rel_scale, params, false,
+    )
+}
+
+/// [attention] in the producer's module types when `bf16` is set (`modeling_inkling2.py`,
+/// D128): the clipped query, key and relative state rounded to BF16 (the clip modules' outputs,
+/// 135-136 and 148-151), the full layer's `tau` product rounded again (583, 589); the normed value
+/// rounded (456, 586); the attention's output rounded (383), then the gate product
+/// `bf16(out * sigmoid(gate))` (484, 615). The attention's interior - the scores, the relative
+/// bias, the softmax with the sink and the value mix's weights - stays f32, as the model's fused
+/// kernel keeps it (the producer's eager path materialises it only because no other backend
+/// takes its score modification, 1150-1156). The inputs are the projections' BF16 values. With
+/// `bf16` unset it is [attention]'s f32 arithmetic, bit for bit.
+///
+/// # Errors
+/// As [attention].
+#[allow(clippy::too_many_arguments)]
+pub fn attention_typed(
+    q: &[f32],
+    gate: &[f32],
+    keys: &[Vec<f32>],
+    values: &[Vec<f32>],
+    rel: &[f32],
+    rel_bank: &[f32],
+    sink: &[f32],
+    q_scale: &[f32],
+    k_scale: Option<&[f32]>,
+    rel_scale: &[f32],
+    params: &AttentionParams,
+    bf16: bool,
+) -> Result<Vec<f32>, String> {
+    let held = |value: f32| {
+        if bf16 {
+            crate::quant::bf16_round(value)
+        } else {
+            value
+        }
+    };
     let AttentionParams {
         heads,
         kv_heads,
@@ -111,7 +150,7 @@ pub fn attention(
         }
         clip_l2(row, qk_clip);
         for value in row.iter_mut() {
-            *value *= tau;
+            *value = held(held(*value) * tau);
         }
         let row = &mut rel[head * d_rel..(head + 1) * d_rel];
         for (value, scale) in row
@@ -122,7 +161,7 @@ pub fn attention(
         }
         clip_l2(row, rel_clip);
         for value in row.iter_mut() {
-            *value *= tau;
+            *value = held(held(*value) * tau);
         }
     }
 
@@ -145,6 +184,9 @@ pub fn attention(
                 }
             }
             clip_l2(run, qk_clip);
+        }
+        for value in &mut row {
+            *value = held(*value);
         }
         clipped_keys.push(row);
     }
@@ -188,6 +230,9 @@ pub fn attention(
                 normalised
                     .extend_from_slice(&values[slot][kv_head * head_dim..(kv_head + 1) * head_dim]);
                 rms_norm_in_place(&mut normalised, eps);
+                for value in &mut normalised {
+                    *value = held(*value);
+                }
                 &normalised
             } else {
                 &values[slot][kv_head * head_dim..(kv_head + 1) * head_dim]
@@ -198,7 +243,7 @@ pub fn attention(
         }
     }
     for (value, gate) in output.iter_mut().zip(gate) {
-        *value *= 1.0 / (1.0 + (-gate).exp());
+        *value = held(held(*value) * (1.0 / (1.0 + (-gate).exp())));
     }
     Ok(output)
 }

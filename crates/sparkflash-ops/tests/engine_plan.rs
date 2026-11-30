@@ -2028,8 +2028,10 @@ fn the_inkling_block_residual_takes_the_base_slots() {
 fn the_inkling_target_opens_on_the_base_value_table() {
     use sparkflash_model_deepseek_v41::described;
     let text = include_str!("../../../models/configs/inkling2_small.hf.json");
-    let refusal = described::from_config(text).expect_err("the drafter beside the block residual");
-    assert!(refusal.contains("target_from_config"), "{refusal}");
+    // A config-only parse is refused: the release states its experts' activation rules in its
+    // parameter groups (D127), which such a parse does not read.
+    let refusal = described::from_config(text).expect_err("the release's unread groups");
+    assert!(refusal.contains("hf_quant_config.json"), "{refusal}");
     let mut architecture = Architecture::from_json(text).expect("Inkling");
     let quant: serde_json::Value = serde_json::from_str(include_str!(
         "../../../models/configs/inkling2_small.hf_quant.json"
@@ -2083,7 +2085,9 @@ fn the_inkling_target_opens_on_the_base_value_table() {
         (201_024, 200_058)
     );
     let wiring = config.stated();
-    assert!(wiring.interleaved_gate_up && wiring.embedding_norm && !wiring.bf16_stream);
+    assert!(wiring.interleaved_gate_up && wiring.embedding_norm);
+    // D128: the stream is BF16 and the norm rounds once (modeling_inkling2.py 105-110, 792).
+    assert!(wiring.bf16_stream && wiring.wide_norm_product);
     assert_eq!(config.hc_mult, 1);
     assert!(config.block_residual.is_some() && config.relative.is_some());
 
@@ -2206,7 +2210,18 @@ fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
         Architecture::from_json(&std::fs::read_to_string(&inkling).unwrap()).expect("Inkling");
     assert!(architecture.mtp.is_some(), "the release states its drafter");
     assert!(sparkflash_model::layout::drafter_in_own_file(&architecture).expect("the layout"));
-    let plan = EnginePlan::walk_from_path(&inkling, Target::Sm121, 4, 0).expect("the walk plans");
+    // The release's parameter groups state the experts' activation rules (D127); the plan reads
+    // them as a serving path does.
+    let mut grouped = architecture.clone();
+    let quant: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../models/configs/inkling2_small.hf_quant.json"
+    ))
+    .expect("the quant document");
+    grouped
+        .apply_quant_config(&quant)
+        .expect("the release's groups");
+    let grouped = sparkflash_model::layout::walked(grouped).expect("the walked layout");
+    let plan = EnginePlan::for_architecture(grouped, Target::Sm121, 4, 0).expect("the walk plans");
     assert!(plan.architecture().mtp.is_none());
     let config = described::from_facts(
         plan.model_facts(),

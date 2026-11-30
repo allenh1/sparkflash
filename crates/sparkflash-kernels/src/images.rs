@@ -326,6 +326,8 @@ impl Image {
                 "bulk_moe_gate_up_capped_head",
                 "bulk_moe_gate_up_capped_mx8",
                 "bulk_moe_gate_up_capped_mx8_head",
+                "bulk_moe_gate_up_capped_mx8_typed",
+                "bulk_moe_gate_up_capped_typed",
                 "bulk_moe_gate_up_fp8",
                 "bulk_moe_rows_down",
                 "bulk_moe_rows_gate_up",
@@ -457,6 +459,8 @@ impl Image {
                 "relative_attn_scored_part",
                 "relative_attn_scores",
                 "relative_attn_window",
+                "relative_gate_rows",
+                "relative_typed_rows",
                 // kernels/short_conv_sm121.cu: the short convolutions and the block-attention
                 // residual.
                 "block_residual",

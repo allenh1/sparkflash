@@ -136,8 +136,10 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// (the value table's `score_func`, `norm_topk_prob` and `route_scale`, each checked against the
 /// fact), interleaved gate and up rows, the softcapped SwiGLU's sigmoid over the uncapped gate,
 /// and the embedding's RMSNorm (doc 09 M). A draft stage's mean stream fold at its entry (doc 09
-/// D1): the host drafts nothing through a stage, and the device's stage drafter runs it.
-pub const HOST_RUNS: [(&str, &str); 51] = [
+/// D1): the host drafts nothing through a stage, and the device's stage drafter runs it. The
+/// block-attention residual's BF16 layer boundary, with the producer's types inside the layer
+/// (D128: f32 mixes and residual, BF16 module outputs, the norm's f32 product rounded once).
+pub const HOST_RUNS: [(&str, &str); 52] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -156,6 +158,10 @@ pub const HOST_RUNS: [(&str, &str); 51] = [
     ("language.manifold_hyper_connection.mix_input", "f32"),
     (
         "language.manifold_hyper_connection.stream_update",
+        "bfloat16",
+    ),
+    (
+        "language.block_attention_residual.stream_update",
         "bfloat16",
     ),
     ("language.sparse_indexer.scores", "f32"),
@@ -456,12 +462,6 @@ pub fn from_facts(
         }
         None => 0,
     };
-    if (softcaps.is_some() || logit_softcap.is_some() || unpadded_vocab > 0) && wiring.bf16_stream {
-        return Err(
-            "the stack states softcaps or an unpadded cut on a BF16 stream, whose types the base has not built"
-                .to_owned(),
-        );
-    }
     // The image-span routing bias is a tensor the layout declares (DeepSeek's), not a
     // consequence of a tower: a described stack whose layout declares none routes images on its
     // one bias.
@@ -477,13 +477,11 @@ pub fn from_facts(
         }),
         None => false,
     };
-    if block_residual.is_some() && (widened || wiring.bf16_stream || n_mtp_layers > 0) {
+    if block_residual.is_some() && (widened || n_mtp_layers > 0) {
         return Err(format!(
-            "the stack states a block-attention residual beside {}; the base runs it on an f32 stream of one row a position with no draft stage",
+            "the stack states a block-attention residual beside {}; the base runs it on one row a position with no draft stage",
             if widened {
                 "a widened (hyper) residual".to_owned()
-            } else if wiring.bf16_stream {
-                "a BF16 stream".to_owned()
             } else {
                 format!(
                     "{n_mtp_layers} draft stages (a target-only caller describes the stack through target_from_config)"
@@ -715,15 +713,35 @@ fn stated_wiring(
         "last_pre_mix",
         "mean",
     )?;
-    let bf16_stream = match fact("language.manifold_hyper_connection.stream_update") {
-        None => false,
-        Some("bfloat16" | "bf16") => true,
-        Some(other) => {
-            return Err(format!(
-                "the layout states the mHC stream update in {other}; the base runs a BF16 stream"
-            ));
+    // The stream's type is the residual's: the mHC stream update (GLM) or the block-attention
+    // residual's layer boundary (Inkling, D128). A stack states it on one of them.
+    let mut bf16_stream = false;
+    for (name, residual) in [
+        (
+            "language.manifold_hyper_connection.stream_update",
+            "the mHC stream update",
+        ),
+        (
+            "language.block_attention_residual.stream_update",
+            "the block-attention residual's stream",
+        ),
+    ] {
+        match fact(name) {
+            None => {}
+            Some("bfloat16" | "bf16") if !bf16_stream => bf16_stream = true,
+            Some("bfloat16" | "bf16") => {
+                return Err(
+                    "the layout states the stream's type on both the mHC and the block-attention residual"
+                        .to_owned(),
+                );
+            }
+            Some(other) => {
+                return Err(format!(
+                    "the layout states {residual} in {other}; the base runs a BF16 stream"
+                ));
+            }
         }
-    };
+    }
     // The dynamic recipe is part of the producer's type map: a description that states its
     // stream type runs its FP8 linears on the quantised input. The release's f32 reference path,
     // and the synthetic variants on it, keep their own activation handling.
@@ -873,16 +891,18 @@ fn stated_wiring(
                 .to_owned(),
         );
     }
-    match fact("language.rms_norm.weight_multiply") {
-        None => {}
-        Some("f32") if !bf16_stream => {}
+    // On an f32 stream the gain is multiplied in f32 already; on a BF16 one the stated f32
+    // product is rounded once (Inkling's RMSNorm, D128), where GLM's states nothing and rounds
+    // the normalised row before its BF16 multiply.
+    let wide_norm_product = match fact("language.rms_norm.weight_multiply") {
+        None => false,
+        Some("f32") => bf16_stream,
         Some(other) => {
             return Err(format!(
-                "the layout states language.rms_norm.weight_multiply = {other}{}; the base multiplies an f32 stream's gains in f32",
-                if bf16_stream { " on a BF16 stream" } else { "" }
+                "the layout states language.rms_norm.weight_multiply = {other}; the base multiplies a gain in f32"
             ));
         }
-    }
+    };
     let shared_gate = match fact("language.moe.shared_gate") {
         None => false,
         Some("sigmoid") => true,
@@ -983,12 +1003,6 @@ fn stated_wiring(
     }
     let interleaved_gate_up = choose("language.moe.gate_up", "split", "interleaved")?;
     let embedding_norm = choose("language.embedding.norm", "none", "rms")?;
-    if (interleaved_gate_up || embedding_norm) && bf16_stream {
-        return Err(
-            "the layout states interleaved expert rows or an embedding norm on a BF16 stream, whose types the base has not built"
-                .to_owned(),
-        );
-    }
     Ok(crate::config::StatedWiring {
         own_mix: own_mix || low_rank,
         mean_fold,
@@ -1006,6 +1020,7 @@ fn stated_wiring(
         interleaved_gate_up,
         embedding_norm,
         draft_sum_fold,
+        wide_norm_product,
     })
 }
 

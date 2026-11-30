@@ -132,7 +132,9 @@ pub(crate) fn project_view(
 
 /// A sublayer's RMSNorm in the stated type: on a BF16 stream the producer's, which normalises in
 /// f32, rounds to BF16, then multiplies by the BF16 weight and rounds again
-/// (`modeling_glm5_next.py` 74-79); the release's f32 norm otherwise.
+/// (`modeling_glm5_next.py` 74-79), or, where the layout states an f32 product
+/// ([crate::config::StatedWiring::wide_norm_product]), multiplies the f32 row by the widened gain
+/// and rounds once (`modeling_inkling2.py` 105-110); the release's f32 norm otherwise.
 ///
 /// # Errors
 /// [linalg::rms_norm]'s shape refusals.
@@ -161,11 +163,20 @@ pub(crate) fn rms_norm(
             detail: format!("{} values are not whole {dim}-wide rows", rows.len()),
         });
     }
+    let once = config.stated().wide_norm_product;
     for row in rows.chunks_mut(dim) {
         let mean = row.iter().map(|value| value * value).sum::<f32>() / dim as f32;
         let inverse = 1.0 / (mean + eps).sqrt();
         for (value, scale) in row.iter_mut().zip(weight) {
-            *value = quant::bf16_round(*scale * quant::bf16_round(*value * inverse));
+            let normed = *value * inverse;
+            *value = quant::bf16_round(
+                *scale
+                    * if once {
+                        normed
+                    } else {
+                        quant::bf16_round(normed)
+                    },
+            );
         }
     }
     Ok(())

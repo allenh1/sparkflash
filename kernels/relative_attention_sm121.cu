@@ -35,7 +35,8 @@
 // ABI (all pointers are device pointers; every nullable pointer means "not present"):
 //
 //   q             [rows][heads][head_dim]        f32, post-projection, pre-clip
-//   gate          [rows][heads][head_dim]        f32, pre-sigmoid output gate
+//   gate          [rows][heads][head_dim]        f32, pre-sigmoid output gate, nullable (a typed
+//                 walk gates the BF16 output afterwards, relative_gate_rows)
 //   keys          [positions][kv_heads][head_dim] BF16 cache
 //   values        [positions][kv_heads][head_dim] BF16 cache
 //   rel_proj      [rows][heads][d_rel]          f32, per-token relative profile
@@ -86,6 +87,12 @@ __device__ __forceinline__ float relative_attn_warp_sum(float value) {
 
 __device__ __forceinline__ float relative_attn_sigmoid(float value) {
     return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-value)));
+}
+
+// The output gate's factor at `at`: the sigmoid of the gate, or 1 where the gate is null (a
+// typed walk applies it after the BF16 output, relative_gate_rows).
+__device__ __forceinline__ float relative_attn_gate(const float* __restrict__ gate, uint64_t at) {
+    return gate != nullptr ? relative_attn_sigmoid(gate[at]) : 1.0f;
 }
 
 // What relative_attn_query reads for one (head, row), in the lane layout: the query and its
@@ -381,7 +388,7 @@ __device__ __forceinline__ void relative_attn_one(
         const int dim = (int)lane + 32 * step;
         if (dim < head_dim) {
             const float gated = __fmul_rn(__fmul_rn(acc[step], inverse),
-                                           relative_attn_sigmoid(gate_row[dim]));
+                                           relative_attn_gate(gate_row, (uint64_t)dim));
             out_row[dim] = __float2bfloat16_rn(gated);
         }
     }
@@ -419,7 +426,7 @@ extern "C" __global__ void __launch_bounds__(32) relative_attn_decode(
         return;
     }
     const uint64_t offset = (uint64_t)head * head_dim;
-    relative_attn_one(q + offset, gate + offset, keys, values, rel_proj, rel_bank, sink,
+    relative_attn_one(q + offset, gate != nullptr ? gate + offset : nullptr, keys, values, rel_proj, rel_bank, sink,
                       q_scale, k_scale, rel_scale, out + offset, head, kv_heads, head_dim, groups,
                       position, window, cache_rows, rel_extent, d_rel, qk_clip, rel_clip, tau,
                       value_norm, eps);
@@ -473,7 +480,8 @@ extern "C" __global__ void __launch_bounds__(32) relative_attn_prefill(
     const float row_tau = tau_rows != nullptr ? tau_rows[row] : tau;
     const uint64_t head_offset = (uint64_t)head * head_dim;
     const uint64_t row_offset = (uint64_t)row * heads * head_dim;
-    relative_attn_one(q + row_offset + head_offset, gate + row_offset + head_offset, keys,
+    relative_attn_one(q + row_offset + head_offset,
+                      gate != nullptr ? gate + row_offset + head_offset : nullptr, keys,
                       values, rel_proj + (uint64_t)row * heads * d_rel, rel_bank,
                       sink + (uint64_t)row * heads, q_scale, k_scale, rel_scale,
                       out + row_offset + head_offset, head, kv_heads, head_dim, groups,
@@ -1124,7 +1132,7 @@ extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_HEAD_DIM) relative_att
     if (owns_dim) {
         const float inverse = denominator > 0.0f ? 1.0f / denominator : 0.0f;
         const float gated = __fmul_rn(__fmul_rn(acc, inverse),
-                                      relative_attn_sigmoid(gate[row_head * head_dim + dim]));
+                                      relative_attn_gate(gate, row_head * head_dim + dim));
         out_row[dim] = __float2bfloat16_rn(gated);
     }
 }
@@ -1839,9 +1847,10 @@ __device__ __forceinline__ float relative_merge_factor(float top, float largest)
 }
 
 __device__ __forceinline__ __nv_bfloat16 relative_merge_out(float acc, float denominator,
-                                                           float gate) {
+                                                           const float* __restrict__ gate,
+                                                           uint64_t at) {
     const float inverse = denominator > 0.0f ? 1.0f / denominator : 0.0f;
-    return __float2bfloat16_rn(__fmul_rn(__fmul_rn(acc, inverse), relative_attn_sigmoid(gate)));
+    return __float2bfloat16_rn(__fmul_rn(__fmul_rn(acc, inverse), relative_attn_gate(gate, at)));
 }
 
 // grid (heads, rows), RELATIVE_MAX_HEAD_DIM threads (thread d owns dim d): merges a head's runs
@@ -1899,7 +1908,7 @@ extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_HEAD_DIM) relative_att
             }
         }
         out[row_head * head_dim + dim] =
-            relative_merge_out(acc, denominator, gate[row_head * head_dim + dim]);
+            relative_merge_out(acc, denominator, gate, row_head * head_dim + dim);
         return;
     }
     __shared__ float factors[RELATIVE_MERGE_RUNS];
@@ -1942,7 +1951,7 @@ extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_HEAD_DIM) relative_att
         }
     }
     out[row_head * head_dim + dim] =
-        relative_merge_out(acc, denominator, gate[row_head * head_dim + dim]);
+        relative_merge_out(acc, denominator, gate, row_head * head_dim + dim);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2207,7 +2216,7 @@ extern "C" __global__ void __cluster_dims__(1, 1, RELATIVE_WINDOW_RUNS)
             }
         }
         out[row_head * head_dim + dim] =
-            relative_merge_out(acc, denominator, gate[row_head * head_dim + dim]);
+            relative_merge_out(acc, denominator, gate, row_head * head_dim + dim);
     }
     // No block leaves while another still reads its partial.
     cluster.sync();
@@ -2431,8 +2440,8 @@ struct RelativeAttnPolicy {
         const float inverse = denominator > 0.0f ? 1.0f / denominator : 0.0f;
         const uint64_t at =
             (token * heads + head) * RELATIVE_MAX_HEAD_DIM + (uint64_t)(8 * n + 2 * t4);
-        const float g0 = __fmul_rn(__fmul_rn(v0, inverse), relative_attn_sigmoid(gate[at]));
-        const float g1 = __fmul_rn(__fmul_rn(v1, inverse), relative_attn_sigmoid(gate[at + 1]));
+        const float g0 = __fmul_rn(__fmul_rn(v0, inverse), relative_attn_gate(gate, at));
+        const float g1 = __fmul_rn(__fmul_rn(v1, inverse), relative_attn_gate(gate, at + 1));
         *reinterpret_cast<__nv_bfloat162*>(out + at) = __floats2bfloat162_rn(g0, g1);
     }
 };
@@ -2472,4 +2481,101 @@ extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_GROUPS * 32, 1) relati
     shared_attn_mma_body<RELATIVE_MAX_HEAD_DIM>(q_ready, keys, values, first_position, rows, heads,
                                                kv_heads, window, heads * RELATIVE_MAX_HEAD_DIM,
                                                cache_rows, policy);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The typed walk's passes. A stack whose modules return BF16 (the producer's clips, value norm
+// and gate each round their output) takes its inputs typed before the attention and its gate
+// after it; the attention then runs with no clip, no learned gain, tau 1, no value norm and no
+// gate, so every one of those factors is exactly 1 and the walks above read the typed operands
+// as they are.
+//
+// relative_typed_rows: grid (heads, rows), one warp a (head, row) of `width` floats (at most
+// RELATIVE_MAX_HEAD_DIM) in `data` ([rows][heads][width] f32), in place:
+//   - `round_in` non-zero: each value is first rounded to BF16 (the module before returned BF16
+//     and its f32 rows stand in for it);
+//   - `scale` non-null: times the learned gain ([heads][width]);
+//   - `norm` non-zero: an unweighted RMSNorm at `eps`, rounded to BF16;
+//   - otherwise the L2 clip at `clip` (<= 0 none, as the walks clip), rounded to BF16, then times
+//     the row's tau (`taus[row]`, or `tau` where `taus` is null; <= 0 means 1), rounded again.
+// The norm and the clip are the walks' own arithmetic (relative_attn_key_scales,
+// relative_attn_query_finish): a lane's dims in step order, then the warp.
+extern "C" __global__ void __launch_bounds__(32) relative_typed_rows(float* __restrict__ data,
+                                                                     const float* __restrict__ scale,
+                                                                     const float* __restrict__ taus,
+                                                                     float tau,
+                                                                     float clip,
+                                                                     float eps,
+                                                                     int rows,
+                                                                     int heads,
+                                                                     int width,
+                                                                     int round_in,
+                                                                     int norm) {
+    OPT_PDL_ENTRY();
+    const int head = blockIdx.x;
+    const int row = blockIdx.y;
+    if (head >= heads || row >= rows || width <= 0 || width > RELATIVE_MAX_HEAD_DIM) {
+        return;
+    }
+    const unsigned int lane = threadIdx.x & 31u;
+    float* run = data + ((uint64_t)row * heads + head) * width;
+    float v[RELATIVE_MAX_HEAD_DIM / 32];
+    float sum = 0.0f;
+#pragma unroll
+    for (int step = 0; step < RELATIVE_MAX_HEAD_DIM / 32; ++step) {
+        const int dim = (int)lane + 32 * step;
+        float value = 0.0f;
+        if (dim < width) {
+            value = run[dim];
+            if (round_in != 0) {
+                value = __bfloat162float(__float2bfloat16_rn(value));
+            }
+            if (scale != nullptr) {
+                value = __fmul_rn(value, scale[(uint64_t)head * width + dim]);
+            }
+        }
+        v[step] = value;
+        sum = __fadd_rn(sum, __fmul_rn(value, value));
+    }
+    const float total = relative_attn_warp_sum(sum);
+    float gain = 1.0f;
+    float second = 1.0f;
+    if (norm != 0) {
+        const float mean = __fdiv_rn(total, (float)width);
+        gain = __fdiv_rn(1.0f, sqrtf(__fadd_rn(mean, eps)));
+    } else {
+        const float length = sqrtf(total);
+        if (clip > 0.0f && length > clip) {
+            gain = clip / length;
+        }
+        const float row_tau = taus != nullptr ? taus[row] : tau;
+        second = row_tau > 0.0f ? row_tau : 1.0f;
+    }
+#pragma unroll
+    for (int step = 0; step < RELATIVE_MAX_HEAD_DIM / 32; ++step) {
+        const int dim = (int)lane + 32 * step;
+        if (dim < width) {
+            float value = __bfloat162float(__float2bfloat16_rn(__fmul_rn(v[step], gain)));
+            if (norm == 0) {
+                value = __bfloat162float(__float2bfloat16_rn(__fmul_rn(value, second)));
+            }
+            run[dim] = value;
+        }
+    }
+}
+
+// relative_gate_rows: flat over `count` values, the typed walk's gate on the attention's BF16
+// output: out = BF16(attended * sigmoid(gate)), widened to f32 (`out`, the output projection's
+// input). Grid-stride, any grid.
+extern "C" __global__ void relative_gate_rows(const __nv_bfloat16* __restrict__ attended,
+                                              const float* __restrict__ gate,
+                                              float* __restrict__ out,
+                                              long long count) {
+    OPT_PDL_ENTRY();
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+        const float gated =
+            __fmul_rn(__bfloat162float(attended[i]), relative_attn_sigmoid(gate[i]));
+        out[i] = __bfloat162float(__float2bfloat16_rn(gated));
+    }
 }
