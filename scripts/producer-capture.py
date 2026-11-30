@@ -398,15 +398,39 @@ def capture_served(args: argparse.Namespace) -> int:
         "temperature": 0,
         "return_token_ids": True,
     }
-    request = urllib.request.Request(
-        args.capture_served.rstrip("/") + "/v1/completions",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=600) as response:
-        reply = json.loads(response.read())
+    import urllib.error
+
+    def post(route: str, payload: dict) -> dict:
+        request = urllib.request.Request(
+            args.capture_served.rstrip("/") + route,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=600) as response:
+            return json.loads(response.read())
+
+    # An engine that reports no generated ids (the crate's group) answers 503 naming
+    # `return_token_ids`; its ids are then the serve's own tokenizer over the served text, and
+    # the document says so: a re-tokenization can split a word other than the decode did.
+    ids_from = "served"
+    try:
+        reply = post("/v1/completions", body)
+    except urllib.error.HTTPError as error:
+        reason = error.read().decode("utf-8", "replace")
+        if error.code != 503 or "return_token_ids" not in reason:
+            raise
+        del body["return_token_ids"]
+        reply = post("/v1/completions", body)
+        ids_from = "retokenized"
     choice = reply["choices"][0]
-    completion = choice.get("token_ids")
+    if ids_from == "retokenized":
+        text = choice.get("text") or ""
+        tokens = post("/tokenize", {"model": args.model, "prompt": text, "add_special_tokens": False})
+        completion = tokens.get("tokens")
+        if choice.get("finish_reason") == "stop" and reply.get("usage", {}).get("completion_tokens", 0) > len(completion or []):
+            fail("the serve stopped on an end id its text does not hold; re-tokenizing cannot recover it")
+    else:
+        completion = choice.get("token_ids")
     if not completion:
         fail("the serve returned no token_ids: it must honour return_token_ids")
     args.host.write_text(
@@ -419,10 +443,12 @@ def capture_served(args: argparse.Namespace) -> int:
                 "tokens": prompt + list(completion),
                 "finish_reason": choice.get("finish_reason"),
                 "text": choice.get("text"),
+                "ids_from": ids_from,
             }
         )
     )
-    print(f"producer-capture: {len(completion)} served ids after a {len(prompt)}-token prompt -> {args.host}")
+    label = " (re-tokenized from the served text)" if ids_from == "retokenized" else ""
+    print(f"producer-capture: {len(completion)} served ids{label} after a {len(prompt)}-token prompt -> {args.host}")
     return 0
 
 
@@ -464,6 +490,7 @@ def served_verdict(args, host: dict, rows: list, loaded, model, dtype_name: str)
             if streamed
             else {}
         ),
+        "served_ids_from": host.get("ids_from", "served"),
         "measured": ["top1"],
         "not_measured": ["relative_l2", "nll_delta"],
         "positions": len(table),
@@ -476,7 +503,9 @@ def served_verdict(args, host: dict, rows: list, loaded, model, dtype_name: str)
     (args.out / "capture.json").write_text(json.dumps(report, indent=2))
     print(
         f"producer-capture: {same}/{len(table)} served ids are the producer's argmax "
-        f"(bar {top1_bar}; L2 and NLL not measured on a served turn): {'PASS' if passed else 'FAIL'}"
+        f"(bar {top1_bar}; L2 and NLL not measured on a served turn"
+        f"{'; ids re-tokenized from the served text' if host.get('ids_from') == 'retokenized' else ''}"
+        f"): {'PASS' if passed else 'FAIL'}"
     )
     return 0 if passed else 1
 

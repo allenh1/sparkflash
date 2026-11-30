@@ -850,6 +850,37 @@ quantizer and the layout's stated facts.
   Device gates before the serve: `activation_rules_device` (the static rule bit for bit, wide and
   typed), `gqa_typed_device`, `ple-gate`, `lowrank-hyper-gate` and `token-experts-typed-gate`
   (each with its bar in its header).
+* **Status (2026-11-30, window m5qs25, `0c0a1afb`, the grouped held prefill).** Both device gates
+  pass (`token-experts-typed-gate`, `activation_rules_device`). Against the bar:
+  1. Served gate. Greedy 6 of 6 coherent under MTP (44.5 tok/s), true plain (33.8) and DFlash 2
+     (29.5); plain, MTP and DFlash 2 identical on all six turns. Plain lanes pass (78.6 tok/s four
+     at once). MTP lanes fail: three of four lanes differ from their alone runs, and two runs of
+     four differ (768 against 706 tokens), under crate arithmetic too, so the cause is in the
+     multi-lane verify, not the bit change. A verify pass of four lanes at depth 3 holds 16 rows,
+     the first width that reaches the two-shot all-reduce (`TWO_SHOT_ROWS`) and the grouped GEMV
+     past 8 rows; plain four (4 rows) and one lane at depth 3 (4 rows) reach neither. m5qs26
+     splits it. Turns and interleave fail as they do on the crate.
+  2. Producer comparison (`--modelopt w4a4`, served greedy ids, 24 positions each): the base's
+     capital prompt 24 of 24, count 23 of 24. The crate's capture answered 503: its group engine
+     reports no generated ids. The capture now re-tokenizes the served text in that case and says
+     so in its line and document; m5qs26 takes the crate's side.
+  3. Drift over 972 teacher-forced tokens against `qwen38-tp4-sm121a.json`: top-1 96.71%
+     (m5qs24: 96.91%), mean |delta NLL| 0.0334 nat (mean delta +0.0068), mean KL lower bound
+     6.9e-3; the anchor gives 96.66% and 6.8e-3. **Both bars are missed (98%, 0.02 nat)**,
+     recorded for the owner and not moved.
+  4. Speed (alternated boots; crate boots draft with DFlash 2 from the hub cache):
+
+     | row | base | crate |
+     |---|---|---|
+     | prefill, ~20-25k uncached | 1,083-1,119 tok/s | 1,521-1,563 |
+     | greedy decode, MTP | 44.5 tok/s | |
+     | greedy decode, DFlash 2 | 29.5-29.7 | 74.3-75.6 |
+     | greedy decode, true plain | 33.8 | |
+     | four lanes at once (plain / MTP / DFlash 2) | 78.6 / 80.0 / 61.2 | 79.8 (DFlash 2) |
+
+     The base's DFlash 2 accepted nothing at TP 4 (accept length 1.000 on every request), so it
+     ran under plain; MTP accepted 2.0-2.6 a step. Both speed rows miss the bar; m5qs26 takes the
+     decode and prefill ledgers and the crate's true plain row.
 
 ### S. Serving and the deletion
 
