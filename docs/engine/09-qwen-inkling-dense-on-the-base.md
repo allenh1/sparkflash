@@ -73,6 +73,10 @@ They are recorded in `docs/DECISIONS.md`.
   gate and the re-rounding it causes (window m5qs24).
 * **D142.** FP8 key/value heads that share a 128-row scale block load as the blocks a rank's
   heads fall in (section 6.1).
+* **D143.** Qwen's PLE projections keep the row GEMV's bits on a decode or verify pass at any row
+  count; only a prompt chunk takes the bulk tile (N3, window m5qs26).
+* **D144.** Qwen's low-rank mix takes the bulk tiles on a prompt chunk, as the crate's mixer did,
+  and keeps the row GEMV's bits on a decode or verify pass (N3, the m5qs26 prefill ledger).
 
 ## 2. Rules that bind
 
@@ -881,6 +885,26 @@ quantizer and the layout's stated facts.
      The base's DFlash 2 accepted nothing at TP 4 (accept length 1.000 on every request), so it
      ran under plain; MTP accepted 2.0-2.6 a step. Both speed rows miss the bar; m5qs26 takes the
      decode and prefill ledgers and the crate's true plain row.
+* **Status (2026-11-30, window m5qs26, `585a24ee`, the lanes split and the ledgers).**
+  * Lanes. Four MTP lanes with the two-shot all-reduce off still failed (lanes 0, 1 and 3 differ
+    from their alone runs; two runs of four agree with each other; 44.6 tok/s alone, 82.8-83.8
+    four at once). Depth 1 (eight verify rows) passed at 43.6 and 85.7-88.1. The reduce is
+    row-invariant; the PLE branch's key and value projections were not: built `exact = false`,
+    they took the FP8-input bulk tile past eight rows. Decision D143.
+  * DFlash 2. Booted without m5qs25's opening one-token 20k request, DFlash 2 accepts 2.3-5.7 a
+    step under crate arithmetic (greedy 83.5 tok/s, four lanes) and typed (78.9 at one lane;
+    the crate 74-76). Both m5qs25 boots opened with that request and accepted nothing after it;
+    m5qs27 sends it mid-boot to name the trigger.
+  * Ledgers, base true plain with stage timing: decode 25.2 tok/s (timing costs ~25%; m5qs25
+    without it 33.8), 48% of decode kernel time in `token_gemv_tiled_bf16_parts`. Prefill of a
+    22,131-token uncached prompt 1,151 tok/s; of 16.9 s of kernel time, 4.6 s in
+    `token_gemv_tiled_bf16_parts` and 2.8 s in `block_prefill_exact_bf16`: the low-rank mix's
+    projections kept the row GEMV's bits inside the chunk, the up projection (320 columns) a
+    grouped GEMV at a time. Decision D144.
+  * The crate, true plain: greedy 6 of 6 at 30.0 tok/s, the same prompt 1,619.7 tok/s.
+  * Producer comparison, the crate's side (`--modelopt w4a4`, its served text re-tokenized):
+    capital 24 of 24, count 21 of 24; the base's (m5qs25) 24 and 23. The base sits no further
+    from the producer than the crate: bar 2 passes.
 
 ### S. Serving and the deletion
 

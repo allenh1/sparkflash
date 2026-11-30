@@ -2652,15 +2652,17 @@ impl DeviceLayer<'_> {
         b.stream = stream;
         let dim = self.dim;
         let eps = crate::plan::description().values().norm_eps as f32;
-        // The low-rank mix's projections keep the row GEMV's bits in a chunk. The manifold
-        // mix's takes the bulk route past the row GEMV's batch, as the crate's mixer did
-        // (`gemv`, which is the bulk GEMM past eight rows): the skinny kernel over its few
-        // outputs.
+        // The low-rank mix's projections take the bulk tiles on a prompt chunk, as the crate's
+        // mixer did (its GEMM past the row GEMV's batch), and keep the row GEMV's bits on a
+        // decode or verify pass at any row count ([Self::stated_bulk], D144). The manifold mix's
+        // takes the bulk route past the row GEMV's batch, as the crate's mixer did (`gemv`,
+        // which is the bulk GEMM past eight rows): the skinny kernel over its few outputs.
+        let bulk = self.stated_bulk(state, n);
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
-            exact: true,
+            exact: !bulk,
             held: true,
             stage: None,
         };
@@ -2861,9 +2863,9 @@ impl DeviceLayer<'_> {
     /// Layer `layer`'s PLE branch over the pass's rows (doc 09 P2), added to the widened residual
     /// before the block's first mix, as the host walk and the crate add it. The rows' looked-up
     /// codes were staged by [Self::ple_set_rows]; a pass whose rows were not is refused by name.
-    /// The projections take the tiled projection's route at the pass's rows (the row GEMV to its
-    /// batch, the bulk GEMM past it), as the crate's `gemv` does, and keep their f32 output
-    /// unheld (the producer's f32 branch). A pass longer than [PLE_CHUNK] walks it a chunk at a
+    /// The projections keep the row GEMV's bits on a decode or verify pass at any row count and
+    /// take the bulk tile only on a prompt chunk ([Self::stated_bulk], D143), and keep their f32
+    /// output unheld (the producer's f32 branch) unless the stream is typed. A pass longer than [PLE_CHUNK] walks it a chunk at a
     /// time, each piece's convolution resuming from the lane's history (a verify pass, which
     /// keeps snapshots, is never that long).
     fn run_ple_stated(
@@ -2913,13 +2915,16 @@ impl DeviceLayer<'_> {
         let values = crate::plan::description().values();
         let eps = values.norm_eps as f32;
         // A stated BF16 stream runs the branch in the producer's types (doc 09 N3): the
-        // projections held, the rest in PleLayer's typed kernels.
+        // projections held, the rest in PleLayer's typed kernels. A prompt chunk takes the bulk
+        // tiles; a decode or verify step keeps the row GEMV's bits at any row count, so a lane's
+        // rows do not change with the lanes stepped beside it (doc 09 D143).
         let typed = values.stated().bf16_stream;
+        let bulk = self.stated_bulk(state, n);
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
-            exact: false,
+            exact: !bulk,
             held: typed,
             stage: None,
         };
