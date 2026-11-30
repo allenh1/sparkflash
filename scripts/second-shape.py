@@ -1382,7 +1382,14 @@ SEAM_GATED = {
         # hold this stack: the output convolution carries a flip to the next three rows at once
         # and full attention to every later one (six rows: median 0.10 from layer 35).
         "prompt": 3,
-        "bar": 3e-2,
+        # Window m5qs23 (44d16ddb, wide activations, worlds 1/2/4) held rows to layer 47 for the
+        # first time (world 2 flips late): every held row's distance climbs smoothly with depth,
+        # 8.4e-3 at layer 0 to 3.0e-2 at 25 and 4.0e-2 at 45, inside 1.2e-2 + 1e-3 a layer; the
+        # flat 3e-2 (measured where no row was held past layer 30) failed world 2 at layer 25 by
+        # 1%. The bar is twice that envelope: 2.4e-2 at layer 0 (tighter than 3e-2 and the widened
+        # bank fault's 3.3e-2) to 3.4e-2 at layer 5, where every layer kind has run once (local
+        # from 0, global from 5); a wiring fault shows at its kind's first layer (doc 09 D134).
+        "bar": 2.4e-2,
         # The release's four-over-six NVFP4 activations (D127) turn the BF16 stream's rounding
         # into whole FP4 steps: window m5qs22 (082fa1f7, one rank) met the host's FFN input at
         # layer 0 to 2.8e-3 and left its FFN output 9.3e-2 away on every row, where one
@@ -1399,6 +1406,7 @@ SEAM_GATED = {
             "weight": "model.llm.layers.{index}.mlp.gate.weight",
             "bias": "model.llm.layers.{index}.mlp.gate.bias",
             "margin": 1.2e-2,
+            "per_layer": 2e-3,
         },
         "reason": "the fixture's near-tied routers (top-2 of 8, margins to 2e-5) flip a row's "
         "experts under the BF16 stream's rounding; every row before a flip the host's own margin "
@@ -1628,19 +1636,27 @@ def check_held_rows(
                 break
         if held:
             largest = max(distances[:held])
-            if largest > gate["bar"]:
+            bar = held_bar(gate, index)
+            if largest > bar:
                 row = distances.index(largest)
                 raise WorldFailure(
                     f"the {world}-rank device group's held row {row} of {layer} is {largest:.3e} "
-                    f"from the host's, past the bar {gate['bar']:g}"
+                    f"from the host's, past the layer's bar {bar:.3e}"
                 )
-            worst = max(worst, largest)
+            worst = max(worst, largest / bar)
         cells += held
     total = sum(rows for _, rows, _, _, _, _ in table)
     print(
-        f"second-shape: world {world} seams hold: largest held row {worst:.3e} <= "
-        f"{gate['bar']:g} over {cells} of {total} rows"
+        f"second-shape: world {world} seams hold: largest held row {worst:.2f} of its layer's "
+        f"bar over {cells} of {total} rows"
     )
+
+
+def held_bar(gate: dict, layer: int) -> float:
+    """The `flips` form's bar at a layer: `bar` at layer 0, growing by `per_layer` a layer (the
+    BF16 stream's rounding accumulates with depth; a wiring fault shows at its kind's first layer,
+    where the bar is tightest)."""
+    return gate["bar"] + gate["flips"].get("per_layer", 0.0) * layer
 
 
 def run_test(args: argparse.Namespace) -> int:

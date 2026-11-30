@@ -28,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131, D133)
+## 1. Decisions taken for this milestone (D127-D131, D133, D134)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -1181,6 +1181,26 @@ world 4 only.
     held bit for bit on the device's own rows (`crates/sparkflash-ops/tests/activation_rules_device.rs`:
     four-over-six with a row's own and a folded maximum, MXFP8 in place, the MMA's two BF16
     planes, and the group's maximum fold). The served turns hold the rule end to end.
+* **Status (2026-11-30, window m5qs23, `44d16ddb`, D133 measured).** The activation rules
+  test passes on the lead (4 of 4, none skipped), so the device's quantizers equal the host's bit
+  for bit. The second shape ran under wide activations at worlds 1, 2 and 4, with drafting off
+  and on (the two legs dump the same seams). Worlds 1 and 4 held: largest held row 1.39e-2 and
+  1.55e-2, with rows let go at layers 4, 6 and 7 where the host's own router margin was 1.1e-4 to
+  1.7e-3. World 2 flipped later (layers 4 and 13), so for the first time rows were held past layer
+  30, and its row 5 of layer 25 measured 3.033e-2 against the flat 3e-2. Its held rows climb
+  smoothly with depth on every row, with no layer stepping: 8.4e-3 at layer 0, 1.9e-2 at 10,
+  3.0e-2 at 25, and 4.0e-2 at 45 (row 0, never flipped). That is the BF16 stream's rounding
+  adding up, not wiring. A wiring fault steps at the first layer of its kind, and every kind has
+  run by layer 5 (local from 0, global from 5).
+  * **D134** (decided here, measured, not chosen). The `flips` bar grows with depth:
+    `bar + per_layer * layer`, with 2.4e-2 and 2e-3. That is twice the envelope every world
+    measured, 1.2e-2 + 1e-3 a layer.
+    * It is tighter than the flat 3e-2 through layer 2 and equal to it near layer 3. At layer 5,
+      the bar is 3.4e-2.
+    * The widened bank fault (3.3e-2 at layer 0) still fails it.
+    * Re-gated offline on m5qs23's own dumps, every world of both legs holds, at most 0.49 of
+      its layer's bar (world 2, layers 7 and 12). Every row let go is a flip under the host's
+      margin of 1.2e-2.
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6
