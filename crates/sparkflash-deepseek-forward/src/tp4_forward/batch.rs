@@ -1336,10 +1336,22 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// one short chunk), and without images (their tower rows are a single chunk's). Every rank
     /// answers alike.
     fn pairs(&self, index: usize, decoding: bool) -> bool {
-        !decoding
-            && !self.inputs.bulk_more.is_empty()
+        !decoding && self.states_pair() && self.seqs[index].images.is_empty()
+    }
+
+    /// Whether the bulk rows states can run chunks together at all
+    /// ([`DeviceLayer::prefill_layers_paired`]): more than one, the collective stream open, and
+    /// each with its bulk buffers (a stated stack's states open none, so its prompts run a chunk
+    /// a tick). Every rank answers alike.
+    fn states_pair(&self) -> bool {
+        !self.inputs.bulk_more.is_empty()
             && self.device.bulk_comm_open()
-            && self.seqs[index].images.is_empty()
+            && self
+                .inputs
+                .bulk
+                .into_iter()
+                .chain(self.inputs.bulk_more)
+                .all(|state| state.bulk.is_some())
     }
 
     /// Sequence `index` ends here with `finish` and the state of `..valid`: its emission.
@@ -2281,7 +2293,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// tick are staged. Every rank answers alike.
     fn together_ways(&self) -> usize {
         if !self.attached
-            || !self.device.bulk_comm_open()
+            || !self.states_pair()
             || self.prefill_next.is_some()
             || self.prefill_more.iter().any(Option::is_some)
         {
