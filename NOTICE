@@ -408,3 +408,30 @@ Attribution:
   (q4d_attn_span_part and q4d_attn_span_merge in kernels/dflash2_sm121.cu,
   section 8). The drafter weights are Thinking Machines' and are loaded from the
   operator's copy, not redistributed.
+
+--------------------------------------------------------------------------------
+11. Tencent AngelSpec (the DFly2 drafter for DeepSeek-V4.1-Flash)
+--------------------------------------------------------------------------------
+Repositories & Models:
+- https://github.com/Tencent/AngelSpec at
+  9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee (Copyright (C) 2026 Tencent,
+  Apache License, Version 2.0)
+- The AngelSlim/DS-V4.1-Flash-DFly2-B6 drafter checkpoint (read from the
+  operator's own copy; no weights or configuration are redistributed in this
+  repository, and no license for them is claimed here)
+
+Attribution:
+- The DFly2 drafter in crates/sparkflash-deepseek-forward/src/tp4_forward/dfly2.rs
+  and kernels/dfly2_sm121.cu (three block layers that attend the paired target
+  layers' window and selected compressed keys at the anchor's previous row with
+  the block's own keys, the gated embedding-and-hidden fusion into the block's
+  first row, and the attentive hidden correction: a SwiGLU and a gated causal
+  block read over the normed hidden and the previous token's embedding with
+  relative and gate biases) follows AngelSpec's DFly2 implementation
+  (angelspec/models/dflash.py, angelspec/models/draft/dflash.py,
+  angelspec/models/draft/dsv41_mla.py and
+  angelspec/models/draft/dsv41_attentive_correction.py), which was read for the
+  arithmetic; no AngelSpec source is copied. The Rust and CUDA code is an
+  independent implementation on this repository's DSpark drafter stages
+  (tp4_forward/draft.rs). Running the correction as a Jacobi iteration over the
+  block, rather than one slot after another, is this repository's.

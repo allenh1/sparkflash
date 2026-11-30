@@ -2650,6 +2650,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             .draft
             .ok_or("decode: a speculative step needs the drafter")?;
         let lane = self.seqs[index].lane.ok_or("decode: no lane")?;
+        // A drafter that reads the target's row before the anchor (DFly2) has none after a bulk
+        // prefill chunk: one plain step captures it.
+        if !draft.ready(lane, self.seqs[index].pos) {
+            return self.plain_step(&[index], out, ahead);
+        }
         self.enter(lane)?;
         let (id, pos) = (self.seqs[index].id, self.seqs[index].pos);
         if self
@@ -3072,6 +3077,16 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let k = self.k;
         if self.exchange.is_none() {
             return Err("decode: several sequences need the exchange".to_owned());
+        }
+        // A sequence whose drafter has no row before its anchor (see [Self::spec_step]) takes the
+        // group onto one plain step, which captures it.
+        if let Some(draft) = self.draft
+            && group.iter().any(|&index| {
+                let seq = &self.seqs[index];
+                seq.lane.is_some_and(|lane| !draft.ready(lane, seq.pos))
+            })
+        {
+            return self.plain_step(group, out, ahead);
         }
         let floor = self.spec_floor.unwrap_or(0.0);
         // The step's reads land in the decode staging.

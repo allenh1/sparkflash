@@ -102,7 +102,7 @@ impl Dfly2Target {
     /// [ConfigError::Json] for a malformed document and [ConfigError::Invalid] for a document
     /// whose layer lists do not agree with its layer count.
     pub fn from_json(text: &str) -> Result<Self, ConfigError> {
-        let root: RootConfig =
+        let root: TargetRoot =
             serde_json::from_str(text).map_err(|error| ConfigError::Json(error.to_string()))?;
         Self::from_text(root.text_config)
     }
@@ -300,6 +300,12 @@ pub struct Dfly2Config {
     pub routed_experts: Option<usize>,
     /// The drafter's routed top-k, when the document states it.
     pub experts_per_token: Option<usize>,
+}
+
+/// The target's own document: its geometry only (it states no 'dfly_config').
+#[derive(Deserialize)]
+struct TargetRoot {
+    text_config: TextSection,
 }
 
 #[derive(Deserialize)]
@@ -880,6 +886,20 @@ mod tests {
             .expect("the drafter fits DeepSeek-V4.1-Flash");
         assert_eq!(target.store_owner(28), Ok(20));
         assert_eq!(target.store_owner(36), Ok(20));
+    }
+
+    #[test]
+    fn the_targets_own_document_parses() {
+        // The target's config.json states its geometry and no drafter section.
+        let mut root: serde_json::Value =
+            serde_json::from_str(RELEASED).expect("the test document parses");
+        let object = root.as_object_mut().expect("the document is an object");
+        object.remove("dfly_config");
+        let target = Dfly2Target::from_json(&root.to_string()).expect("the target parses");
+        let config = Dfly2Config::from_json(RELEASED).expect("the released config parses");
+        config
+            .check_target(&target)
+            .expect("the drafter fits its target's own document");
     }
 
     #[test]

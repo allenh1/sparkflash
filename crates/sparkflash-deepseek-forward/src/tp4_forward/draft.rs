@@ -98,74 +98,74 @@ fn markov_rank() -> usize {
     crate::plan::dspark_markov_rank()
 }
 /// The expert intermediate rows on this rank, read at open from the plan's width over the world.
-fn local_inter() -> usize {
+pub(super) fn local_inter() -> usize {
     crate::plan::moe_inter_dim() / crate::plan::world()
 }
 /// The transport sequence range the draft argmax gathers use.
 const DRAFT_GATHER_SEQ: u64 = u64::MAX - 0xD_0000;
 
-struct DraftKernels {
-    _modules: Vec<Module>,
-    taps: Kernel,
-    norm_quant: Kernel,
+pub(super) struct DraftKernels {
+    pub(super) _modules: Vec<Module>,
+    pub(super) taps: Kernel,
+    pub(super) norm_quant: Kernel,
     /// The same body also writing the normed rows, for the dense format route; None on the
     /// released dense class.
-    norm_quant_normed: Option<Kernel>,
-    attn: Kernel,
-    logits: Kernel,
-    head_quant: Kernel,
+    pub(super) norm_quant_normed: Option<Kernel>,
+    pub(super) attn: Kernel,
+    pub(super) logits: Kernel,
+    pub(super) head_quant: Kernel,
     logits_fp8: Kernel,
     /// The head logits on the tensor cores over the E4M3 copy, and whether its rows go in as
     /// E4M3 codes (opt_mma_fp8_rowscale_f32o) rather than bf16 (opt_mma_bf16a_fp8row_f32o).
-    logits_mma: Option<(Kernel, bool)>,
+    pub(super) logits_mma: Option<(Kernel, bool)>,
     /// opt_draft_head_fp8t and opt_mma_head_fp8t_f32o: the E4M3 copy in 128-entry tiles and the
     /// head logits over it at every row count, opt_mma_bf16a_fp8row_f32o's bits at twice its rate
     /// (None in an older cubin, with SPARKFLASH_DRAFT_LOGITS_MMA set, or with
     /// SPARKFLASH_DRAFT_HEAD_TILED=0).
-    head_tiled: Option<(Kernel, Kernel)>,
-    markov: Kernel,
-    fold_prob: Kernel,
-    pick_prob: Kernel,
-    embed_blocks: Kernel,
-    markov_seqs: Kernel,
+    pub(super) head_tiled: Option<(Kernel, Kernel)>,
+    pub(super) markov: Kernel,
+    pub(super) fold_prob: Kernel,
+    pub(super) pick_prob: Kernel,
+    pub(super) embed_blocks: Kernel,
+    pub(super) markov_seqs: Kernel,
     /// The sequences a pass takes: MAX_SEQS on the tensor-core Markov kernel, SIMT_SEQS on the
     /// warp-sum one, at most SPARKFLASH_DRAFT_SEQS.
-    pass_seqs: usize,
-    fold_seqs: Kernel,
-    pick_seqs: Kernel,
-    router: Kernel,
-    gate_up: Kernel,
-    down: Kernel,
+    pub(super) pass_seqs: usize,
+    pub(super) fold_seqs: Kernel,
+    pub(super) pick_seqs: Kernel,
+    pub(super) router: Kernel,
+    pub(super) gate_up: Kernel,
+    pub(super) down: Kernel,
     /// opt_moe_gate_up_dedup_k3, opt_moe_down_dedup, opt_moe_combine_k3: the routed FFN reading
     /// each distinct expert once for all its rows, bit-identical to gate_up + down (None under
     /// SPARKFLASH_DRAFT_MOE_DEDUP=0).
-    dedup: Option<[Kernel; 3]>,
+    pub(super) dedup: Option<[Kernel; 3]>,
     /// opt_moe_plan_sm121: the hoisted grouping the dedup chain reads (None with [Self::dedup]).
-    plan: Option<Kernel>,
+    pub(super) plan: Option<Kernel>,
 }
 
 /// One stage's resident operands: arena pointers (B12x weights and their scale grids), its expert
 /// pointer table and its ring.
-struct Stage {
-    attn_seam: [u64; 4],
-    ffn_seam: [u64; 4],
-    wq_a: (u64, u64),
-    wkv: (u64, u64),
-    q_norm: u64,
-    wq_b: (u64, u64),
-    kv_norm: u64,
-    sink: u64,
-    wo_a: (u64, u64),
-    wo_b: (u64, u64),
-    gate: u64,
-    bias: u64,
-    shared: [(u64, u64); 3],
+pub(super) struct Stage {
+    pub(super) attn_seam: [u64; 4],
+    pub(super) ffn_seam: [u64; 4],
+    pub(super) wq_a: (u64, u64),
+    pub(super) wkv: (u64, u64),
+    pub(super) q_norm: u64,
+    pub(super) wq_b: (u64, u64),
+    pub(super) kv_norm: u64,
+    pub(super) sink: u64,
+    pub(super) wo_a: (u64, u64),
+    pub(super) wo_b: (u64, u64),
+    pub(super) gate: u64,
+    pub(super) bias: u64,
+    pub(super) shared: [(u64, u64); 3],
     /// `[gate, up, down][draft_experts()][weight, scales]`.
-    table: u64,
+    pub(super) table: u64,
     /// The stage's index: its layer on the format route.
-    index: usize,
-    ring_codes: u64,
-    ring_scales: u64,
+    pub(super) index: usize,
+    pub(super) ring_codes: u64,
+    pub(super) ring_scales: u64,
 }
 
 /// Where the draft block's anchor row comes from.
@@ -199,63 +199,70 @@ pub(super) struct DraftBlock {
 
 /// The DSpark drafter's run-scope state.
 pub(super) struct DSparkState {
-    kernels: DraftKernels,
-    stages: Vec<Stage>,
-    main_proj: (u64, u64),
-    main_norm: u64,
-    head_norm: u64,
-    markov_head: u64,
-    markov_embed: u64,
+    pub(super) kernels: DraftKernels,
+    pub(super) stages: Vec<Stage>,
+    pub(super) main_proj: (u64, u64),
+    pub(super) main_norm: u64,
+    pub(super) head_norm: u64,
+    pub(super) markov_head: u64,
+    pub(super) markov_embed: u64,
     /// `[R_MAX][draft_taps()][dim]` f32: the rows' taps, written by the rows step's tap hook.
     pub(super) taps: u64,
-    main_x: u64,
+    pub(super) main_x: u64,
     /// `[world][R_MAX][dim / world]` f32: each rank's columns of main_proj for the rows, exchanged
     /// (draft_seed's split form).
-    seed_slices: u64,
-    main_codes: u64,
-    main_scales: u64,
-    h_codes: u64,
-    h_scales: u64,
+    pub(super) seed_slices: u64,
+    pub(super) main_codes: u64,
+    pub(super) main_scales: u64,
+    pub(super) h_codes: u64,
+    pub(super) h_scales: u64,
     /// The dedup chain's row grouping (opt_moe_sm121.cu's OptMoePlan) and its `[draft_rows() *
     /// draft_top_k()][dim]` f32 slot values.
-    moe_plan: u64,
-    slot_val: u64,
-    logits: u64,
+    pub(super) moe_plan: u64,
+    pub(super) slot_val: u64,
+    pub(super) logits: u64,
     /// Per sequence of a pass (`draft_ids_stride()` words apart; the one-block pass uses the first):
     /// `[draft_block() + 1]` u32 ids (the anchor then the drafts), then `[draft_block() + 1]` f32: the draft's
     /// softmax probability of each draft (slot 0 unused).
-    ids: u64,
+    pub(super) ids: u64,
     /// A several-sequence pass's parameters (`PARAM_WORDS`), written before its launches: the last
     /// pass that read them is done (its drafts were read back).
-    params: HostMapped,
+    pub(super) params: HostMapped,
     /// A several-sequence pass's row table (`[draft_rows()]` {lane offset, position} u64 pairs, as
     /// opt_rows_kv reads it), written like `params`: the per-block launches then run once over
     /// every block.
-    row_tab: HostMapped,
-    block_max: u64,
-    block_arg: u64,
-    block_sum: u64,
-    value: u64,
-    index: u64,
-    ticket: u64,
+    pub(super) row_tab: HostMapped,
+    pub(super) block_max: u64,
+    pub(super) block_arg: u64,
+    pub(super) block_sum: u64,
+    pub(super) value: u64,
+    pub(super) index: u64,
+    pub(super) ticket: u64,
     /// The head slice as E4M3 codes and ue8m0 scales for the draft logits (half the bf16 head's
     /// bytes), filled from the verify head at the first draft; None under
     /// SPARKFLASH_DSPARK_HEAD_FP8=0. The verify keeps the bf16 head.
     head_fp8: Option<(u64, u64)>,
     head_fp8_ready: Cell<bool>,
     /// The noise token's embedding row (f32), gathered once at open, and its device copy.
-    noise_row: Vec<f32>,
-    noise: u64,
-    ring_rows: usize,
-    allocations: Vec<Deviceptr>,
-    gathers: Cell<u64>,
+    pub(super) noise_row: Vec<f32>,
+    pub(super) noise: u64,
+    pub(super) ring_rows: usize,
+    pub(super) allocations: Vec<Deviceptr>,
+    pub(super) gathers: Cell<u64>,
     /// The stages' routed experts on the format route, when the release stores them in a format
     /// the released MXFP4 bodies do not read (one route layer a stage).
-    routed_format: Option<sparkflash_kernels::routed_format::RoutedFormatDevice>,
+    pub(super) routed_format: Option<sparkflash_kernels::routed_format::RoutedFormatDevice>,
     /// The stages' dense projections (attention, shared expert, main_proj) on the dense format
     /// route, when the release stores the dense class in a format the released MXFP8 bodies do
     /// not read.
-    dense: Option<sparkflash_kernels::dense_format::DenseFormat>,
+    pub(super) dense: Option<sparkflash_kernels::dense_format::DenseFormat>,
+    /// The stages' dense weights are BF16 whatever the plan's dense class is (the DFly2 release's
+    /// own class): the grouped wo_a's group stride is two bytes a value and it has no scales.
+    dense_bf16: bool,
+    /// The DFly2 drafter's read of the target's caches and its correction
+    /// (docs/models/ds41-dfly2-b6.md): its stages are paired with target layers whose window and
+    /// selected keys they attend to instead of rings of their own.
+    pub(super) dfly2: Option<Box<super::dfly2::Dfly2Read>>,
 }
 
 impl DSparkState {
@@ -285,153 +292,9 @@ impl DSparkState {
                 moe_plan_max(),
             ));
         }
-        let mut modules = Vec::new();
-        let mut load = |file: &str, name: &'static str| -> Result<Kernel, String> {
-            // A rows-family cubin moves to its twin set when the plan is of another width; the
-            // draft's own cubins keep their names (they carry no compiled-in row stride).
-            let stem = file.strip_suffix(".cubin").unwrap_or(file);
-            let resolved = if crate::rows_family::STEMS.contains(&stem) {
-                crate::rows_family::stem(stem)
-            } else {
-                stem.to_owned()
-            };
-            let (cubin, _sha) = cached_cubin(&kernel_dir.join(format!("{resolved}.cubin")))
-                .map_err(|error| format!("draft: {error}"))?;
-            let (module, kernel) = cuda.load_named(&cubin, name)?;
-            modules.push(module);
-            Ok(kernel)
-        };
-        let taps = load("opt_draft_sm121.cubin", "opt_draft_taps")?;
-        let norm_quant = load("opt_draft_sm121.cubin", "opt_draft_norm_quant")?;
-        // The stages' dense class: the released MXFP8 grid runs the B12x bodies, any other class
-        // the dense format route the plan's Mtp instance claims entries for. That route reads the
-        // normed rows unquantised, from the norm body's second entry in its own cubin, so the
-        // released cubin keeps its bytes.
-        let dense_class = crate::plan::description().plan().dense_stored_format();
-        let norm_quant_normed = if super::released_dense(dense_class) {
-            None
-        } else {
-            Some(load(
-                "opt_draft_dense_sm121.cubin",
-                "opt_draft_norm_quant_normed",
-            )?)
-        };
-        let attn = load("opt_draft_sm121.cubin", "opt_draft_attn")?;
-        let logits = load("opt_draft_sm121.cubin", "opt_draft_logits")?;
-        let head_quant = load("opt_draft_sm121.cubin", "opt_draft_head_fp8")?;
-        let logits_fp8 = load("opt_draft_sm121.cubin", "opt_draft_logits_fp8")?;
+        let (kernels, route_combine) = load_draft_kernels(cuda, kernel_dir)?;
         let drafter = &sparkflash_model::active_profile().drafter;
-        // The head logits on the tensor cores from the profile's row threshold
-        // ([sparkflash_model::DrafterProfile::min_logits_rows]); [DraftLogitsKernel::Simt] is the
-        // CUDA-core form at every row count, and [DraftLogitsKernel::Fp8] feeds the rows as E4M3
-        // codes into the block-scaled MMA.
-        let logits_mma = match drafter.logits_kernel() {
-            sparkflash_model::DraftLogitsKernel::Simt => None,
-            sparkflash_model::DraftLogitsKernel::Fp8 => Some((
-                load("opt_mma_sm121.cubin", "opt_mma_fp8_rowscale_f32o")?,
-                true,
-            )),
-            sparkflash_model::DraftLogitsKernel::Bf16 => Some((
-                load("opt_mma_sm121.cubin", "opt_mma_bf16a_fp8row_f32o")?,
-                false,
-            )),
-        };
-        let head_tiled = if drafter.head_tiled() {
-            load("opt_draft_sm121.cubin", "opt_draft_head_fp8t")
-                .and_then(|quant| {
-                    Ok((
-                        quant,
-                        load("opt_mma_sm121.cubin", "opt_mma_head_fp8t_f32o")?,
-                    ))
-                })
-                .ok()
-        } else {
-            None
-        };
-        let markov = load("opt_draft_sm121.cubin", "opt_draft_markov")?;
-        let fold_prob = load("opt_draft_sm121.cubin", "opt_draft_fold_prob")?;
-        let pick_prob = load("opt_draft_sm121.cubin", "opt_draft_pick_prob")?;
-        let embed_blocks = load("opt_draft_sm121.cubin", "opt_draft_embed_blocks")?;
-        // The Markov biases on the tensor cores, or a warp sum per sequence and entry, the
-        // one-sequence kernel's bits, when the profile says not.
-        let simt = !drafter.markov_mma();
-        let (markov_seqs, pass_seqs) = if simt {
-            (
-                load("opt_draft_sm121.cubin", "opt_draft_markov_seqs")?,
-                SIMT_SEQS,
-            )
-        } else {
-            (
-                load("opt_draft_sm121.cubin", "opt_draft_markov_seqs_mma")?,
-                MAX_SEQS,
-            )
-        };
-        let pass_seqs = drafter
-            .seqs
-            .map_or(pass_seqs, |seqs| seqs.clamp(1, pass_seqs));
-        let fold_seqs = load("opt_draft_sm121.cubin", "opt_draft_fold_seqs")?;
-        let pick_seqs = load("opt_draft_sm121.cubin", "opt_draft_pick_seqs")?;
-        let router = load("opt_router_sm121.cubin", crate::plan::handles().mtp_router)?;
-        let gate_up = load("opt_moe_sm121.cubin", crate::plan::handles().mtp_gate_up)?;
-        let down = load(
-            "opt_moe_sm121.cubin",
-            crate::plan::handles().mtp_down_combine,
-        )?;
-        let (dedup, plan) = if drafter.moe_dedup() {
-            (
-                Some([
-                    load(
-                        "opt_moe_sm121.cubin",
-                        crate::plan::handles().mtp_gate_up_dedup,
-                    )?,
-                    load("opt_moe_sm121.cubin", crate::plan::handles().mtp_down_dedup)?,
-                    load("opt_moe_sm121.cubin", crate::plan::handles().mtp_combine)?,
-                ]),
-                Some(load(
-                    "opt_moe_sm121.cubin",
-                    crate::plan::handles().mtp_plan,
-                )?),
-            )
-        } else {
-            (None, None)
-        };
-        // The format route sums its slots with the drafter's own top-k combine: the dedup chain's
-        // when it runs, else loaded for the route alone (the released MXFP4 stages load none).
-        let route_combine = if released_experts() {
-            None
-        } else if let Some([_, _, combine]) = dedup {
-            Some(combine)
-        } else {
-            Some(load(
-                "opt_moe_sm121.cubin",
-                crate::plan::handles().mtp_combine,
-            )?)
-        };
-        let kernels = DraftKernels {
-            _modules: modules,
-            taps,
-            norm_quant,
-            norm_quant_normed,
-            attn,
-            logits,
-            head_quant,
-            logits_fp8,
-            logits_mma,
-            head_tiled,
-            markov,
-            fold_prob,
-            pick_prob,
-            embed_blocks,
-            markov_seqs,
-            pass_seqs,
-            fold_seqs,
-            pick_seqs,
-            router,
-            gate_up,
-            down,
-            dedup,
-            plan,
-        };
+        let dense_class = crate::plan::description().plan().dense_stored_format();
 
         let ptr = |name: String| -> Result<u64, String> {
             arena
@@ -608,6 +471,91 @@ impl DSparkState {
             head_fp8,
             head_fp8_ready: Cell::new(false),
             gathers: Cell::new(0),
+            dense_bf16: false,
+            dfly2: None,
+        })
+    }
+
+    /// The DFly2 drafter's core: `stages` (resident BF16 projections, MXFP4 expert tables) on the
+    /// decode-rows dense route, `head_norm` its final norm, `noise_row` the mask token's
+    /// embedding, and its read of the target's caches. It keeps no rings (ring_rows 0).
+    ///
+    /// # Errors
+    /// A missing kernel, or an allocation failure.
+    pub(super) fn open_dfly2(
+        device: &DeviceLayer<'_>,
+        kernel_dir: &Path,
+        stages: Vec<Stage>,
+        head_norm: u64,
+        noise_row: Vec<f32>,
+        read: super::dfly2::Dfly2Read,
+    ) -> Result<Self, String> {
+        let cuda = device.cuda;
+        let dim = device.dim;
+        let (kernels, _) = load_draft_kernels(cuda, kernel_dir)?;
+        let (rows_cubin, _sha) = cached_cubin(&kernel_dir.join(DenseFormat::ROWS_CUBIN))
+            .map_err(|error| format!("dfly2: {error}"))?;
+        let dense = DenseFormat::rows_only(cuda, &rows_cubin)?;
+        let mut allocations = Vec::new();
+        let mut total = 0usize;
+        let mut alloc = |bytes: usize| -> Result<u64, String> {
+            let pointer = cuda.alloc(bytes.max(4), &mut total)?;
+            cuda.copy_htod(&pointer, &vec![0u8; bytes.max(4)])?;
+            allocations.push(pointer);
+            Ok(pointer.0)
+        };
+        let vocab = crate::plan::vocab_per_rank();
+        let chunks = crate::tp4_tail::chunks_per_rank();
+        let drafter = &sparkflash_model::active_profile().drafter;
+        let head_fp8 = if drafter.head_fp8() {
+            let entries = vocab.next_multiple_of(128);
+            Some((alloc(entries * dim)?, alloc(entries * dim / 32)?))
+        } else {
+            None
+        };
+        Ok(Self {
+            routed_format: None,
+            dense: Some(dense),
+            kernels,
+            stages,
+            main_proj: (0, 0),
+            main_norm: 0,
+            head_norm,
+            markov_head: 0,
+            markov_embed: 0,
+            taps: alloc(4)?,
+            main_x: alloc(4)?,
+            seed_slices: alloc(4)?,
+            main_codes: alloc(4)?,
+            main_scales: alloc(4)?,
+            h_codes: alloc(draft_rows() * draft_top_k() * local_inter())?,
+            h_scales: alloc(draft_rows() * draft_top_k() * local_inter() / 32)?,
+            moe_plan: alloc(moe_plan_bytes())?,
+            slot_val: alloc(draft_rows() * draft_top_k() * dim * 4)?,
+            logits: alloc(draft_rows() * vocab * 4)?,
+            ids: alloc(MAX_SEQS * draft_ids_stride() * 4)?,
+            params: cuda.alloc_host_mapped(PARAM_WORDS * 4, &mut 0)?,
+            row_tab: cuda.alloc_host_mapped(draft_rows() * 16, &mut 0)?,
+            block_max: alloc(MAX_SEQS * chunks * 4)?,
+            block_arg: alloc(MAX_SEQS * chunks * 4)?,
+            block_sum: alloc(MAX_SEQS * chunks * 4)?,
+            value: alloc(4)?,
+            index: alloc(4)?,
+            ticket: alloc(4)?,
+            noise: {
+                let bytes: Vec<u8> = noise_row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let noise = alloc(bytes.len())?;
+                cuda.copy_htod(&Deviceptr(noise), &bytes)?;
+                noise
+            },
+            noise_row,
+            ring_rows: 0,
+            allocations,
+            head_fp8,
+            head_fp8_ready: Cell::new(false),
+            gathers: Cell::new(0),
+            dense_bf16: true,
+            dfly2: Some(Box::new(read)),
         })
     }
 
@@ -623,7 +571,9 @@ impl DSparkState {
 
     /// `[draft_block() + 1]` u32: the draft's ids, the anchor then the k drafts.
     pub(super) fn ids(&self) -> u64 {
-        self.ids
+        self.dfly2
+            .as_ref()
+            .map_or(self.ids, |read| read.verify_ids())
     }
 
     /// The tap kernel and buffer the rows step's hook writes.
@@ -636,11 +586,170 @@ impl DSparkState {
         if let Some(route) = self.routed_format {
             route.release(cuda);
         }
+        if let Some(read) = self.dfly2 {
+            read.release(cuda);
+        }
         let borrowed: Vec<&Deviceptr> = self.allocations.iter().collect();
         cuda.free_buffers(&borrowed);
         cuda.free_host_mapped(&self.params);
         cuda.free_host_mapped(&self.row_tab);
     }
+}
+
+/// The drafter's kernels from `kernel_dir` (DSpark's and the DFly2 core's alike), and the top-k
+/// combine the routed format route sums its slots with (None on the released MXFP4 stages).
+fn load_draft_kernels(
+    cuda: &Cuda,
+    kernel_dir: &Path,
+) -> Result<(DraftKernels, Option<Kernel>), String> {
+    let mut modules = Vec::new();
+    let mut load = |file: &str, name: &'static str| -> Result<Kernel, String> {
+        // A rows-family cubin moves to its twin set when the plan is of another width; the
+        // draft's own cubins keep their names (they carry no compiled-in row stride).
+        let stem = file.strip_suffix(".cubin").unwrap_or(file);
+        let resolved = if crate::rows_family::STEMS.contains(&stem) {
+            crate::rows_family::stem(stem)
+        } else {
+            stem.to_owned()
+        };
+        let (cubin, _sha) = cached_cubin(&kernel_dir.join(format!("{resolved}.cubin")))
+            .map_err(|error| format!("draft: {error}"))?;
+        let (module, kernel) = cuda.load_named(&cubin, name)?;
+        modules.push(module);
+        Ok(kernel)
+    };
+    let taps = load("opt_draft_sm121.cubin", "opt_draft_taps")?;
+    let norm_quant = load("opt_draft_sm121.cubin", "opt_draft_norm_quant")?;
+    // The stages' dense class: the released MXFP8 grid runs the B12x bodies, any other class
+    // the dense format route the plan's Mtp instance claims entries for. That route reads the
+    // normed rows unquantised, from the norm body's second entry in its own cubin, so the
+    // released cubin keeps its bytes.
+    let dense_class = crate::plan::description().plan().dense_stored_format();
+    let norm_quant_normed = if super::released_dense(dense_class) {
+        None
+    } else {
+        Some(load(
+            "opt_draft_dense_sm121.cubin",
+            "opt_draft_norm_quant_normed",
+        )?)
+    };
+    let attn = load("opt_draft_sm121.cubin", "opt_draft_attn")?;
+    let logits = load("opt_draft_sm121.cubin", "opt_draft_logits")?;
+    let head_quant = load("opt_draft_sm121.cubin", "opt_draft_head_fp8")?;
+    let logits_fp8 = load("opt_draft_sm121.cubin", "opt_draft_logits_fp8")?;
+    let drafter = &sparkflash_model::active_profile().drafter;
+    // The head logits on the tensor cores from the profile's row threshold
+    // ([sparkflash_model::DrafterProfile::min_logits_rows]); [DraftLogitsKernel::Simt] is the
+    // CUDA-core form at every row count, and [DraftLogitsKernel::Fp8] feeds the rows as E4M3
+    // codes into the block-scaled MMA.
+    let logits_mma = match drafter.logits_kernel() {
+        sparkflash_model::DraftLogitsKernel::Simt => None,
+        sparkflash_model::DraftLogitsKernel::Fp8 => Some((
+            load("opt_mma_sm121.cubin", "opt_mma_fp8_rowscale_f32o")?,
+            true,
+        )),
+        sparkflash_model::DraftLogitsKernel::Bf16 => Some((
+            load("opt_mma_sm121.cubin", "opt_mma_bf16a_fp8row_f32o")?,
+            false,
+        )),
+    };
+    let head_tiled = if drafter.head_tiled() {
+        load("opt_draft_sm121.cubin", "opt_draft_head_fp8t")
+            .and_then(|quant| {
+                Ok((
+                    quant,
+                    load("opt_mma_sm121.cubin", "opt_mma_head_fp8t_f32o")?,
+                ))
+            })
+            .ok()
+    } else {
+        None
+    };
+    let markov = load("opt_draft_sm121.cubin", "opt_draft_markov")?;
+    let fold_prob = load("opt_draft_sm121.cubin", "opt_draft_fold_prob")?;
+    let pick_prob = load("opt_draft_sm121.cubin", "opt_draft_pick_prob")?;
+    let embed_blocks = load("opt_draft_sm121.cubin", "opt_draft_embed_blocks")?;
+    // The Markov biases on the tensor cores, or a warp sum per sequence and entry, the
+    // one-sequence kernel's bits, when the profile says not.
+    let simt = !drafter.markov_mma();
+    let (markov_seqs, pass_seqs) = if simt {
+        (
+            load("opt_draft_sm121.cubin", "opt_draft_markov_seqs")?,
+            SIMT_SEQS,
+        )
+    } else {
+        (
+            load("opt_draft_sm121.cubin", "opt_draft_markov_seqs_mma")?,
+            MAX_SEQS,
+        )
+    };
+    let pass_seqs = drafter
+        .seqs
+        .map_or(pass_seqs, |seqs| seqs.clamp(1, pass_seqs));
+    let fold_seqs = load("opt_draft_sm121.cubin", "opt_draft_fold_seqs")?;
+    let pick_seqs = load("opt_draft_sm121.cubin", "opt_draft_pick_seqs")?;
+    let router = load("opt_router_sm121.cubin", crate::plan::handles().mtp_router)?;
+    let gate_up = load("opt_moe_sm121.cubin", crate::plan::handles().mtp_gate_up)?;
+    let down = load(
+        "opt_moe_sm121.cubin",
+        crate::plan::handles().mtp_down_combine,
+    )?;
+    let (dedup, plan) = if drafter.moe_dedup() {
+        (
+            Some([
+                load(
+                    "opt_moe_sm121.cubin",
+                    crate::plan::handles().mtp_gate_up_dedup,
+                )?,
+                load("opt_moe_sm121.cubin", crate::plan::handles().mtp_down_dedup)?,
+                load("opt_moe_sm121.cubin", crate::plan::handles().mtp_combine)?,
+            ]),
+            Some(load(
+                "opt_moe_sm121.cubin",
+                crate::plan::handles().mtp_plan,
+            )?),
+        )
+    } else {
+        (None, None)
+    };
+    // The format route sums its slots with the drafter's own top-k combine: the dedup chain's
+    // when it runs, else loaded for the route alone (the released MXFP4 stages load none).
+    let route_combine = if released_experts() {
+        None
+    } else if let Some([_, _, combine]) = dedup {
+        Some(combine)
+    } else {
+        Some(load(
+            "opt_moe_sm121.cubin",
+            crate::plan::handles().mtp_combine,
+        )?)
+    };
+    let kernels = DraftKernels {
+        _modules: modules,
+        taps,
+        norm_quant,
+        norm_quant_normed,
+        attn,
+        logits,
+        head_quant,
+        logits_fp8,
+        logits_mma,
+        head_tiled,
+        markov,
+        fold_prob,
+        pick_prob,
+        embed_blocks,
+        markov_seqs,
+        pass_seqs,
+        fold_seqs,
+        pick_seqs,
+        router,
+        gate_up,
+        down,
+        dedup,
+        plan,
+    };
+    Ok((kernels, route_combine))
 }
 
 /// Active run-scope drafter state: DeepSeek's DSpark stages or a stated stack's drafter
@@ -660,6 +769,41 @@ impl DraftState {
         Ok(Self::DSpark(Box::new(DSparkState::open(
             device, arena, kernel_dir, noise_row,
         )?)))
+    }
+
+    /// The DFly2 drafter of release `dir` (docs/models/ds41-dfly2-b6.md).
+    pub(super) fn open_dfly2(
+        device: &DeviceLayer<'_>,
+        kernel_dir: &Path,
+        dir: &Path,
+        target_config: Option<&Path>,
+        target_norm: (u64, f32),
+    ) -> Result<Self, String> {
+        Ok(Self::DSpark(Box::new(super::dfly2::open(
+            device,
+            kernel_dir,
+            dir,
+            target_config,
+            target_norm,
+        )?)))
+    }
+
+    /// The DFly2 drafter's selection tap (copy kernel, `[3][R_MAX][selected_stride]` u32
+    /// buffer, the layers whose seam it runs before), for the decode rows state.
+    pub(super) fn dfly2_sel_tap(&self) -> Option<(Kernel, u64, [usize; 3])> {
+        match self {
+            Self::DSpark(d) => d.dfly2.as_ref().map(|read| read.sel_tap()),
+            Self::Stated(_) => None,
+        }
+    }
+
+    /// Whether the drafter can draft the anchor at `pos` of the selected lane: DFly2 reads the
+    /// target's row pos - 1, which a seed must have captured; the others always can.
+    pub(super) fn ready(&self, lane: usize, pos: usize) -> bool {
+        match self {
+            Self::DSpark(d) => d.dfly2.as_ref().is_none_or(|read| read.ready(lane, pos)),
+            Self::Stated(_) => true,
+        }
     }
 
     pub(super) fn open_stated(
@@ -691,6 +835,7 @@ impl DraftState {
 
     pub(super) fn pass_seqs(&self) -> usize {
         match self {
+            Self::DSpark(d) if d.dfly2.is_some() => 1,
             Self::DSpark(d) => d.pass_seqs(),
             Self::Stated(_) => MAX_SEQS,
         }
@@ -712,6 +857,7 @@ impl DraftState {
 
     pub(super) fn tap_sink(&self) -> Option<(Kernel, u64)> {
         match self {
+            Self::DSpark(d) if d.dfly2.is_some() => None,
             Self::DSpark(d) => Some(d.tap_sink()),
             Self::Stated(_) => None,
         }
@@ -850,7 +996,7 @@ fn open_routed_format(
     .map(Some)
 }
 
-fn span(device: u64, len: usize) -> DeviceSpan {
+pub(super) fn span(device: u64, len: usize) -> DeviceSpan {
     DeviceSpan::new(device, len)
 }
 
@@ -908,7 +1054,7 @@ impl DeviceLayer<'_> {
     /// One drafter projection on the dense format route: `out = a @ W^T` over `n` rows of the
     /// stored (row-major) weight, in the reference's unquantised arithmetic.
     #[allow(clippy::too_many_arguments)]
-    fn draft_dense(
+    pub(super) fn draft_dense(
         &self,
         route: &DenseFormat,
         io: DenseIo,
@@ -973,7 +1119,14 @@ impl DeviceLayer<'_> {
         start: usize,
     ) -> Result<(), String> {
         match draft {
-            DraftState::DSpark(_) => Ok(()),
+            DraftState::DSpark(d) => {
+                // DFly2's lane context is the target's row before the anchor, which the adopted
+                // prefix does not carry: the lane's first step after it is a plain one.
+                if let Some(read) = d.dfly2.as_ref() {
+                    read.forget(own);
+                }
+                Ok(())
+            }
             DraftState::Stated(s) => s.adopt(self, own, src, start),
         }
     }
@@ -990,6 +1143,7 @@ impl DeviceLayer<'_> {
             return Ok(());
         };
         let draft = match draft {
+            DraftState::DSpark(d) if d.dfly2.is_some() => return self.dfly2_seed(rows, d, p0, n),
             DraftState::DSpark(d) => &**d,
             DraftState::Stated(s) => return s.seed(self, rows, p0, n),
         };
@@ -1292,6 +1446,27 @@ impl DeviceLayer<'_> {
         let b = rows.b;
         let dim = self.dim;
         let hc = self.hc_mult;
+        if let DraftState::DSpark(state) = draft
+            && state.dfly2.is_some()
+        {
+            let AnchorRow::Device { embed, exchange } = anchor_row else {
+                return Err(
+                    "dfly2: the drafter embeds its block on the device exchange \
+                     (SPARKFLASH_DEVICE_GATHER)"
+                        .to_owned(),
+                );
+            };
+            return self.dfly2_block(
+                rows,
+                state,
+                tail,
+                (d, anchor),
+                (embed, exchange),
+                k,
+                verify,
+                sampler,
+            );
+        }
         let n = draft_block();
         if d + n > self.max_positions || k == 0 || k > draft_block() {
             return Err(format!(
@@ -1427,6 +1602,25 @@ impl DeviceLayer<'_> {
         k: usize,
     ) -> Result<Vec<Drafts>, String> {
         let draft = match draft {
+            DraftState::DSpark(d) if d.dfly2.is_some() => {
+                let exchange = self
+                    .device_exchange()
+                    .ok_or("dfly2: the drafter embeds its block on the device exchange")?;
+                return blocks
+                    .iter()
+                    .map(|block| {
+                        self.dfly2_block_lane(
+                            rows,
+                            d,
+                            tail,
+                            block,
+                            (embed, exchange),
+                            k,
+                            0,
+                        )
+                    })
+                    .collect();
+            }
             DraftState::DSpark(d) => &**d,
             DraftState::Stated(s) => {
                 if blocks.is_empty() {
@@ -1650,7 +1844,7 @@ impl DeviceLayer<'_> {
     /// row 0, each at its own position and attending to its lane's rings (the selected rings for
     /// [NO_LANE]). Only rope, the KV round trip, the attention and inverse rope run per block, and
     /// with the pass's row table ([Self::draft_row_table]) once over every block.
-    fn draft_stages(
+    pub(super) fn draft_stages(
         &self,
         rows: &RowsState,
         draft: &DSparkState,
@@ -1666,7 +1860,11 @@ impl DeviceLayer<'_> {
         let latent = self.head_width as usize;
         let q_cols = self.heads_per_rank as usize * latent;
         let (_, rope) = self.opt_rope.ok_or("draft: the opt rope is not loaded")?;
-        let table = self.draft_row_table(draft, blocks)?;
+        let table = if draft.dfly2.is_some() {
+            None
+        } else {
+            self.draft_row_table(draft, blocks)?
+        };
         for (index, stage) in draft.stages.iter().enumerate() {
             self.rows_seam(
                 rows,
@@ -1796,6 +1994,10 @@ impl DeviceLayer<'_> {
                 )?;
             } else {
                 for seg in blocks {
+                    if let Some(read) = draft.dfly2.as_deref() {
+                        self.dfly2_stage_attn(rows, read, stage, index, seg)?;
+                        continue;
+                    }
                     let rows_at = (seg.row0 * q_cols * 2) as u64;
                     let pair_bytes = (self.rope_pairs as usize * 4 * seg.p0) as u64;
                     self.cuda.launch(
@@ -1883,7 +2085,7 @@ impl DeviceLayer<'_> {
 
     /// [Self::reduce_rows] over `n` rows in pieces of at most R_MAX, so each piece takes the
     /// one-block pass's collective and every row sums as it would there.
-    fn draft_reduce(
+    pub(super) fn draft_reduce(
         &self,
         stage: &'static str,
         input: u64,
@@ -1905,7 +2107,7 @@ impl DeviceLayer<'_> {
     }
 
     /// wo_a over both groups, the bf16 quantiser, wo_b.
-    fn draft_output(
+    pub(super) fn draft_output(
         &self,
         rows: &RowsState,
         draft: &DSparkState,
@@ -1932,8 +2134,12 @@ impl DeviceLayer<'_> {
                     count: groups as usize,
                     a: inner,
                     out: cols,
-                    weight: (c * k * format.values().bytes_per_value()) as u64,
-                    scales: if format.is_unscaled() {
+                    weight: if draft.dense_bf16 {
+                        (c * k * 2) as u64
+                    } else {
+                        (c * k * format.values().bytes_per_value()) as u64
+                    },
+                    scales: if draft.dense_bf16 || format.is_unscaled() {
                         0
                     } else {
                         format.scale_count(c, k) as u64
@@ -2251,7 +2457,7 @@ impl DeviceLayer<'_> {
     /// norm and
     /// the shared head over the rank's vocabulary slice, block g's row r's logits at draft.logits
     /// row g k + r.
-    fn draft_logits(
+    pub(super) fn draft_logits(
         &self,
         rows: &RowsState,
         draft: &DSparkState,
@@ -2281,6 +2487,21 @@ impl DeviceLayer<'_> {
             step_seq: 0,
         };
         sparkflash_kernels::rmsnorm_launch::launch(self.cuda, self.row_norm.1, &norm)?;
+        self.draft_head_logits(rows, draft, tail, b.lm_normed, n)
+    }
+
+    /// The shared head over `n` BF16 rows at `a` (`dim` values apart) into draft.logits, on the
+    /// rank's vocabulary slice.
+    pub(super) fn draft_head_logits(
+        &self,
+        rows: &RowsState,
+        draft: &DSparkState,
+        tail: &crate::tp4_tail::TailStage,
+        a: u64,
+        n: usize,
+    ) -> Result<(), String> {
+        let b = rows.b;
+        let dim = self.dim;
         let vocab = crate::plan::vocab_per_rank();
         if let (Some((codes, scales)), Some((quant, mma))) =
             (draft.head_fp8, draft.kernels.head_tiled)
@@ -2301,7 +2522,7 @@ impl DeviceLayer<'_> {
                 (n.div_ceil(64) as u32, vocab.div_ceil(128) as u32, 1),
                 (256, 1, 1),
                 &[
-                    b.lm_normed,
+                    a,
                     codes,
                     scales,
                     draft.logits,
@@ -2332,7 +2553,7 @@ impl DeviceLayer<'_> {
                 // several sequences draft. The bf16 rows go in as they are (the head's E4M3 codes
                 // times their scales are exact in bf16); E4M3 rows cost the drafts accuracy.
                 if fp8_rows {
-                    rows.quantise_bf16(self.cuda, b.lm_normed, b.ffn_codes, b.ffn_scales, dim, n)?;
+                    rows.quantise_bf16(self.cuda, a, b.ffn_codes, b.ffn_scales, dim, n)?;
                     self.cuda.launch(
                         mma,
                         (n.div_ceil(128) as u32, vocab.div_ceil(128) as u32, 1),
@@ -2356,7 +2577,7 @@ impl DeviceLayer<'_> {
                         (vocab.div_ceil(128) as u32, n.div_ceil(128) as u32, 1),
                         (256, 1, 1),
                         &[
-                            b.lm_normed,
+                            a,
                             codes,
                             scales,
                             draft.logits,
@@ -2375,7 +2596,7 @@ impl DeviceLayer<'_> {
                 (LOGITS_BLOCKS, 1, 1),
                 (512, 1, 1),
                 &[
-                    b.lm_normed,
+                    a,
                     codes,
                     scales,
                     draft.logits,
@@ -2390,7 +2611,7 @@ impl DeviceLayer<'_> {
                     (LOGITS_BLOCKS, 1, 1),
                     (512, 1, 1),
                     &[
-                        b.lm_normed + (y0 * dim * 2) as u64,
+                        a + (y0 * dim * 2) as u64,
                         tail.head_weight.0,
                         draft.logits + (y0 * vocab * 4) as u64,
                         vocab as u64,
@@ -2605,6 +2826,6 @@ impl DeviceLayer<'_> {
 }
 
 /// The q_lora width of the layer's projections.
-fn rows_lora(device: &DeviceLayer<'_>) -> usize {
+pub(super) fn rows_lora(device: &DeviceLayer<'_>) -> usize {
     device.projections[0].cols as usize
 }
