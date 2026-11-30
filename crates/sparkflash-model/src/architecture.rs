@@ -5059,7 +5059,7 @@ mod tests {
         ),
         (
             "inkling",
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+            include_str!("../../../models/configs/inkling2_small.hf.json"),
         ),
         (
             "qwen36",
@@ -5080,7 +5080,7 @@ mod tests {
     /// interleave, softcapped SiLU input and embedding norm (carried as wiring).
     #[test]
     fn the_inkling_layout_states_its_values_and_wiring() {
-        let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        let text = include_str!("../../../models/configs/inkling2_small.hf.json");
         let architecture = Architecture::from_json(text).expect("the released Inkling config");
         let inkling = architecture.inkling.as_ref().expect("an Inkling stack");
         assert!(inkling.value_norm);
@@ -5135,9 +5135,9 @@ mod tests {
     /// parameter groups must agree with it, and a malformed statement is refused by name.
     #[test]
     fn the_inkling_layout_states_its_expert_format_ranges() {
-        let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        let text = include_str!("../../../models/configs/inkling2_small.hf.json");
         let quant_text =
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json");
+            include_str!("../../../models/configs/inkling2_small.hf_quant.json");
         let architecture = Architecture::from_json(text).expect("the released Inkling config");
         let nvfp4 = WeightFormat::NvFp4 {
             group_size: 16,

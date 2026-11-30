@@ -36,7 +36,7 @@ const CONFIG: &str = include_str!("fixtures/inkling-tiny/config.json");
 /// The release's own quantization groups: the tiny keeps its 48 layers, so every group names a
 /// tensor the tiny stores.
 const QUANT: &str =
-    include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json");
+    include_str!("../../../models/configs/inkling2_small.hf_quant.json");
 
 /// Sixteen ids under the tiny's cut of 250: past the windowed layers' eight positions and the
 /// log scaling's floor of four, so the window trims and tau moves.

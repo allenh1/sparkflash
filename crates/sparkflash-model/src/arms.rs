@@ -711,7 +711,7 @@ impl Arm for Inkling {
     }
     fn profile_toml(&self) -> Option<&'static str> {
         Some(include_str!(
-            "../../sparkflash-model-inkling2/config/inkling2_small.toml"
+            "../../../models/profiles/inkling2_small.toml"
         ))
     }
     fn default_context(&self) -> usize {

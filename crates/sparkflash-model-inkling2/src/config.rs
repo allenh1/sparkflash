@@ -674,8 +674,8 @@ fn usize_list(value: Option<&Value>) -> Result<Vec<usize>, ConfigError> {
 mod tests {
     use super::*;
 
-    const CONFIG: &str = include_str!("../config/inkling2_small.hf.json");
-    const QUANT: &str = include_str!("../config/inkling2_small.hf_quant.json");
+    const CONFIG: &str = include_str!("../../../models/configs/inkling2_small.hf.json");
+    const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
 
     #[test]
     fn the_released_document_parses_its_mixed_precision_split() {

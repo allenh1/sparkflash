@@ -1490,6 +1490,18 @@ world 4 only.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.
+* **Status (2026-11-30, the codec and the carried configuration).** The message/content codec is
+  `sparkflash_api::inkling_codec` and its image front end `sparkflash_api::inkling_vision`, beside
+  GLM's and Qwen's. The codec takes the checkpoint's `Architecture` from the caller: its end ids,
+  and the tower's cells from the shared `VisionGeometry` (patch 20, merge 2 for the release, the
+  same numbers the crate's typed config read). The placeholder's id is the tokenizer's id for the
+  template's `<|unused_200054|>`, refused when the checkpoint names a different `image_token_id`
+  (the release names none), so the crate's `IMAGE_TOKEN_ID` constant no longer gates the codec.
+  The image key keeps its prefix, so a canvas keys as before. The crate keeps the host tower, the
+  plan's bf16 patchify and `SpanCheck`, which its own device and group read and which go with it.
+  The three carried files moved to `models/configs/` and `models/profiles/`, so no outside test
+  names the crate's directory. The `SPARKFLASH_INKLING_*` refusals land with the route flip: the
+  crate still reads those names until then, and refusing them first would break its serve.
 
 Order: V, then R, then A, C, M beside I and W; D after R, A and M; one four-node window for the
 producer capture, the version 3 capture and the speed table; S last.

@@ -831,11 +831,11 @@ fn the_qwen_nvfp4_expert_share_rounds_to_the_layout_tile() {
 #[test]
 fn the_inkling_layout_states_the_intermediate_expert_split() {
     let mut architecture = Architecture::from_json(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+        "../../../models/configs/inkling2_small.hf.json"
     ))
     .expect("Inkling");
     let quant: serde_json::Value = serde_json::from_str(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+        "../../../models/configs/inkling2_small.hf_quant.json"
     ))
     .expect("the quant document");
     architecture
@@ -1910,7 +1910,7 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
 #[test]
 fn the_inkling_relative_layers_take_the_base_slots() {
     let architecture = Architecture::from_json(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+        "../../../models/configs/inkling2_small.hf.json"
     ))
     .expect("Inkling");
     let layout = sparkflash_model::layout::matching(&architecture)
@@ -1971,7 +1971,7 @@ fn the_inkling_relative_layers_take_the_base_slots() {
 #[test]
 fn the_inkling_block_residual_takes_the_base_slots() {
     let architecture = Architecture::from_json(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+        "../../../models/configs/inkling2_small.hf.json"
     ))
     .expect("Inkling");
     let layout = sparkflash_model::layout::matching(&architecture)
@@ -2027,12 +2027,12 @@ fn the_inkling_block_residual_takes_the_base_slots() {
 #[test]
 fn the_inkling_target_opens_on_the_base_value_table() {
     use sparkflash_model_deepseek_v41::described;
-    let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+    let text = include_str!("../../../models/configs/inkling2_small.hf.json");
     let refusal = described::from_config(text).expect_err("the drafter beside the block residual");
     assert!(refusal.contains("target_from_config"), "{refusal}");
     let mut architecture = Architecture::from_json(text).expect("Inkling");
     let quant: serde_json::Value = serde_json::from_str(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+        "../../../models/configs/inkling2_small.hf_quant.json"
     ))
     .expect("the quant document");
     architecture
@@ -2140,7 +2140,7 @@ fn the_walk_takes_the_patch_frames_from_the_stored_projection() {
     let inkling = directory.path().join("config.json");
     std::fs::write(
         &inkling,
-        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+        include_str!("../../../models/configs/inkling2_small.hf.json"),
     )
     .expect("write the Inkling config");
     let frames = |plan: &EnginePlan| {
@@ -2199,7 +2199,7 @@ fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
     let inkling = directory.path().join("inkling.json");
     std::fs::write(
         &inkling,
-        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+        include_str!("../../../models/configs/inkling2_small.hf.json"),
     )
     .expect("write the Inkling config");
     let architecture =

@@ -2535,7 +2535,7 @@ mod tests {
     #[test]
     fn a_top_level_tensor_is_named_by_its_slot() {
         const INKLING: &str =
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+            include_str!("../../../models/configs/inkling2_small.hf.json");
         const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
         const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
         for (model, config, slots) in [
@@ -2576,7 +2576,7 @@ mod tests {
     #[test]
     fn a_block_names_a_slotted_tensor_no_part_claims() {
         const INKLING: &str =
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+            include_str!("../../../models/configs/inkling2_small.hf.json");
         let architecture = sparkflash_model::layout::walked(
             sparkflash_model::Architecture::from_json(INKLING).expect("Inkling"),
         )
@@ -2602,7 +2602,7 @@ mod tests {
     #[test]
     fn a_stacked_expert_claim_stands_for_every_view() {
         const INKLING: &str =
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+            include_str!("../../../models/configs/inkling2_small.hf.json");
         let architecture = sparkflash_model::layout::walked(
             sparkflash_model::Architecture::from_json(INKLING).expect("Inkling"),
         )

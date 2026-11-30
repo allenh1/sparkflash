@@ -29,6 +29,8 @@ pub mod glm;
 pub mod glm_codec;
 pub mod glm_vision;
 pub mod inkling;
+pub mod inkling_codec;
+pub mod inkling_vision;
 pub mod loop_abort;
 pub mod metrics;
 pub mod multimodal;

@@ -17,8 +17,9 @@
 // src/transformers/vision_utils.py; Copyright 2026 the HuggingFace Team, Apache License 2.0),
 // which was read for it. No Transformers source is copied; see NOTICE.
 
-//! The Inkling-2-Small vision path: the image front end, the prompt span, and an f32 host
-//! reference of the tower.
+//! The Inkling-2-Small vision path: the image plan, the span check, and an f32 host reference of
+//! the tower. The request surface's front end (decode, plan, prompt span) is
+//! `sparkflash_api::inkling_vision`.
 //!
 //! What the released implementation does, and so what this module does:
 //!
@@ -45,11 +46,7 @@
 
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
-use sparkflash_model::vision::{
-    ImageGrid, ImageSpan, PreparedImage, VisionCodec, VisionError, VisionImage, VisionOptions,
-};
-use sparkflash_vision::AlphaPolicy;
+use sparkflash_model::vision::VisionImage;
 use sparkflash_weights::WeightSource;
 use sparkflash_weights::linalg::decode_by_name;
 use sparkflash_weights::quant::bf16_round;
@@ -598,130 +595,6 @@ fn gelu(value: f32) -> f32 {
     0.5 * value * (1.0 + libm::erf(f64::from(value) / std::f64::consts::SQRT_2) as f32)
 }
 
-/// Inkling's image front end: decode, plan, and the prompt span.
-///
-/// The released template writes an image as `<|content_image|>`, one placeholder and
-/// `<|end_message|>`; the processor repeats the placeholder once per cell. A span here runs from
-/// that `<|content_image|>` to that `<|end_message|>`, so [ImageSpan::row] names the delimiters
-/// [sparkflash_model::vision::SpanRow::Start] and [sparkflash_model::vision::SpanRow::End] and
-/// the cells between them [sparkflash_model::vision::SpanRow::Image] in raster order. The
-/// delimiters are ordinary text tokens; only the cells take the tower's rows.
-#[derive(Debug, Clone)]
-pub struct InklingVisionCodec {
-    config: InklingVisionConfig,
-    image_token: u32,
-    open: u32,
-    close: u32,
-}
-
-impl InklingVisionCodec {
-    /// A codec for `config`'s tower whose template writes `image_token` between `open`
-    /// (`<|content_image|>`) and `close` (`<|end_message|>`).
-    #[must_use]
-    pub fn new(config: InklingVisionConfig, image_token: u32, open: u32, close: u32) -> Self {
-        Self {
-            config,
-            image_token,
-            open,
-            close,
-        }
-    }
-
-    /// The tower geometry the codec plans for.
-    #[must_use]
-    pub fn config(&self) -> &InklingVisionConfig {
-        &self.config
-    }
-}
-
-/// The key names the family, the canvas geometry and the pixels, so two canvases with the same
-/// bytes and a different shape never collide, and no other family's key is in this namespace.
-fn image_key(pixels: &[u8], width: usize, height: usize, rows: usize, columns: usize) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"inkling2-small/vision/v1\0");
-    for value in [width, height, rows, columns] {
-        hasher.update(u64::try_from(value).unwrap_or(u64::MAX).to_le_bytes());
-    }
-    hasher.update(pixels);
-    hasher.finalize().into()
-}
-
-impl VisionCodec for InklingVisionCodec {
-    fn image_token_id(&self) -> u32 {
-        self.image_token
-    }
-
-    fn prepare(&self, bytes: &[u8], options: &VisionOptions) -> Result<PreparedImage, VisionError> {
-        let limits = sparkflash_vision::DecodeLimits {
-            max_bytes: options.max_bytes,
-            max_dimension: options.max_dimension,
-        };
-        let mut image =
-            sparkflash_vision::decode_with_alpha(bytes, &limits, AlphaPolicy::Checkerboard)
-                .map_err(|error| VisionError::new(error.to_string()))?;
-        // Low detail is this server's option, not the processor's: the processor never resizes,
-        // so a full-detail image is its own pixels and a low-detail one is shrunk first.
-        if let Some(long_side) = options.max_long_side {
-            image = sparkflash_vision::shrink_long_side(&image, long_side as usize);
-        }
-        let (rows, columns) =
-            plan_cells(image.height, image.width, &self.config).map_err(VisionError::new)?;
-        let key = image_key(&image.data, image.width, image.height, rows, columns);
-        Ok(PreparedImage {
-            grid: ImageGrid {
-                n_llm_h: rows,
-                n_llm_w: columns,
-                best_height: image.height,
-                best_width: image.width,
-                line_stride: columns,
-            },
-            pixels: Arc::from(image.data),
-            key,
-        })
-    }
-
-    fn expand(
-        &self,
-        prompt: &[u32],
-        images: &[PreparedImage],
-    ) -> Result<(Vec<u32>, Vec<ImageSpan>), VisionError> {
-        let placeholders = prompt.iter().filter(|id| **id == self.image_token).count();
-        if placeholders != images.len() {
-            return Err(VisionError::new(format!(
-                "the prompt has {placeholders} image placeholders but the request has {} images",
-                images.len()
-            )));
-        }
-        let mut ids = Vec::with_capacity(prompt.len());
-        let mut spans = Vec::with_capacity(images.len());
-        for (index, &token) in prompt.iter().enumerate() {
-            if token != self.image_token {
-                ids.push(token);
-                continue;
-            }
-            let image = &images[spans.len()];
-            if ids.last() != Some(&self.open) || prompt.get(index + 1) != Some(&self.close) {
-                return Err(VisionError::new(format!(
-                    "image {} is not written as the template writes it, an image placeholder \
-                     between <|content_image|> and <|end_message|>",
-                    spans.len() + 1
-                )));
-            }
-            let start = ids.len() - 1;
-            ids.extend(std::iter::repeat_n(
-                self.image_token,
-                image.grid.image_rows(),
-            ));
-            spans.push(ImageSpan {
-                start,
-                grid: image.grid,
-                key: image.key,
-            });
-        }
-        Ok((ids, spans))
-    }
-}
-
 /// What a rank checks of a prompt's image spans before it prefills them, and what rank 0 checks
 /// before it broadcasts them: every rank of a group runs the same check on the same frames, so a
 /// span one rank would refuse is refused before any rank has started the request.
@@ -829,61 +702,5 @@ impl SpanCheck {
             covered = span.end();
         }
         stray(covered, tokens.len())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn released() -> InklingVisionConfig {
-        InklingVisionConfig {
-            depth: 23,
-            hidden_size: 1024,
-            heads: 16,
-            patch_size: 20,
-            temporal_patch_size: 2,
-            adapter_merge_size: 2,
-            projection_hidden_dim: 4096,
-            posemb_grid_size: 32,
-            layer_norm_eps: 1e-5,
-            out_hidden_size: 4608,
-        }
-    }
-
-    /// The span runs from `<|content_image|>` to `<|end_message|>` with one placeholder a cell.
-    #[test]
-    fn expand_repeats_the_placeholder_once_per_cell() {
-        let codec = InklingVisionCodec::new(released(), 9, 7, 8);
-        let image = PreparedImage {
-            grid: ImageGrid {
-                n_llm_h: 2,
-                n_llm_w: 3,
-                best_height: 60,
-                best_width: 100,
-                line_stride: 3,
-            },
-            pixels: Arc::from(vec![0u8; 60 * 100 * 3]),
-            key: [1; 32],
-        };
-        let (ids, spans) = codec
-            .expand(&[1, 7, 9, 8, 2], std::slice::from_ref(&image))
-            .expect("expand");
-        assert_eq!(ids, vec![1, 7, 9, 9, 9, 9, 9, 9, 8, 2]);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].start, 1);
-        assert_eq!(spans[0].end(), 9);
-        assert_eq!(spans[0].row(2), sparkflash_model::vision::SpanRow::Image(0));
-        assert!(
-            codec
-                .expand(&[1, 9, 8], std::slice::from_ref(&image))
-                .is_err()
-        );
-        assert!(
-            codec
-                .expand(&[1, 7, 9, 2], std::slice::from_ref(&image))
-                .is_err()
-        );
-        assert!(codec.expand(&[1, 7, 9, 8], &[]).is_err());
     }
 }

@@ -105,8 +105,8 @@ GLM_FIXTURE = ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/glm-ti
 INKLING_FIXTURE = (
     ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
 )
-INKLING_QUANT = ROOT / "crates/sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
-INKLING_RELEASE = ROOT / "crates/sparkflash-model-inkling2/config/inkling2_small.hf.json"
+INKLING_QUANT = ROOT / "models/configs/inkling2_small.hf_quant.json"
+INKLING_RELEASE = ROOT / "models/configs/inkling2_small.hf.json"
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 # The end-of-sequence id the configuration names; the host reference stops after writing it.
 # The alternatives a reference capture records at each position (the served token included).

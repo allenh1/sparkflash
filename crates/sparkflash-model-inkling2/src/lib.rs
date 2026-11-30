@@ -11,8 +11,8 @@
 //! Inkling is a 594B-parameter / 17B-active hybrid: 48 decoder layers, 40 sliding-window and
 //! 8 full-attention, a learned relative bias instead of RoPE, four short convolutions a layer,
 //! a block-attention residual stream and 384 sigmoid-routed experts. This crate owns the typed
-//! configuration, the shared-architecture bridge, the tensor plan, the prompt seam and the f32
-//! reference forward. The device tables live in the shared kernel catalogue.
+//! configuration, the shared-architecture bridge, the tensor plan and the f32
+//! reference forward; the prompt dialect is `sparkflash_api::inkling_codec`. The device tables live in the shared kernel catalogue.
 
 pub mod architecture;
 pub mod collective;
@@ -24,7 +24,6 @@ pub mod fixture;
 pub mod forward;
 pub mod group;
 pub mod host;
-pub mod prompt;
 pub mod reference;
 pub mod tensor;
 pub mod tp4_run;
@@ -52,19 +51,18 @@ pub use device_plan::{
 pub use forward::{Inkling2State, Inkling2Weights};
 pub use group::{GroupOptions, MasterRank, open_master, run_worker};
 pub use host::Inkling2HostBackend;
-pub use prompt::InklingCodec;
 pub use reference::{AttentionParams, attention, softcapped_swiglu};
 pub use tensor::{ExpertSplit, InklingTensorPlan, Role, Slice};
 pub use tp4_run::{Tp4Args, Tp4Outcome, Tp4Run, rank_file};
 pub use vision::{
-    IMAGE_TOKEN_ID, InklingVision, InklingVisionCodec, MAX_MERGED_TOKENS, SpanCheck, patch_values,
-    patchify, plan_cells, plan_grid,
+    IMAGE_TOKEN_ID, InklingVision, MAX_MERGED_TOKENS, SpanCheck, patch_values, patchify,
+    plan_cells, plan_grid,
 };
 
 use sparkflash_model::ModelDescriptor;
 
 /// The pack's carried typed profile.
-pub const PROFILE_TOML: &str = include_str!("../config/inkling2_small.toml");
+pub const PROFILE_TOML: &str = include_str!("../../../models/profiles/inkling2_small.toml");
 
 /// The descriptor this pack serves.
 #[must_use]
@@ -75,11 +73,11 @@ pub fn descriptor() -> ModelDescriptor {
 /// The released configuration carried in this crate.
 #[must_use]
 pub fn carried_config() -> &'static str {
-    include_str!("../config/inkling2_small.hf.json")
+    include_str!("../../../models/configs/inkling2_small.hf.json")
 }
 
 /// The released external quantization groups carried in this crate.
 #[must_use]
 pub fn carried_quant() -> &'static str {
-    include_str!("../config/inkling2_small.hf_quant.json")
+    include_str!("../../../models/configs/inkling2_small.hf_quant.json")
 }
