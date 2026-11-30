@@ -295,7 +295,9 @@ impl Lanes<'_> {
                     .relative
                     .into_iter()
                     .flatten()
-                    .flat_map(|regions| regions[2..].to_vec())
+                    // The four convolution histories; the key tables after them are stores a
+                    // position addresses, like the caches.
+                    .flat_map(|regions| regions[2..6].to_vec())
                     .map(Deviceptr),
             )
             .collect()
