@@ -415,9 +415,10 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_piece
 // The release's expert activation rules (doc 09 D127), as fake quantization in f32: each row is
 // replaced by the value its quantized form decodes to, which the expert walks read unchanged.
 // sparkflash_weights::quant::{four_over_six_row, mxfp8_activation_row} are the definition; these
-// kernels equal them bit for bit. A row is read and written in one of two forms: f32
-// (`planes == 1`) or the grouped MMA's BF16 head and remainder planes `plane` elements apart
-// (`planes == 2`, bulk_split_bf16's split). One block a row.
+// kernels equal them bit for bit. A row is read and written in one of three forms: f32
+// (`planes == 1`), the grouped MMA's BF16 head and remainder planes `plane` elements apart
+// (`planes == 2`, bulk_split_bf16's split), or its head plane alone (`planes == 3`, the head-only
+// passes' BF16 rows: a write rounds to BF16, `plane` unused). One block a row.
 // ---------------------------------------------------------------------------------------------
 
 #define EPILOGUE_QUANT_BLOCK 256
@@ -429,6 +430,9 @@ __device__ __forceinline__ float epilogue_quant_read(const void* x, unsigned lon
         const __nv_bfloat16* rows = static_cast<const __nv_bfloat16*>(x);
         return __fadd_rn(__bfloat162float(rows[at]), __bfloat162float(rows[plane + at]));
     }
+    if (planes == 3) {
+        return __bfloat162float(static_cast<const __nv_bfloat16*>(x)[at]);
+    }
     return static_cast<const float*>(x)[at];
 }
 
@@ -439,6 +443,10 @@ __device__ __forceinline__ void epilogue_quant_write(void* y, unsigned long long
         const __nv_bfloat16 head = __float2bfloat16_rn(value);
         rows[at] = head;
         rows[plane + at] = __float2bfloat16_rn(__fadd_rn(value, -__bfloat162float(head)));
+        return;
+    }
+    if (planes == 3) {
+        static_cast<__nv_bfloat16*>(y)[at] = __float2bfloat16_rn(value);
         return;
     }
     static_cast<float*>(y)[at] = value;

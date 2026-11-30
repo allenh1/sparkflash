@@ -1868,6 +1868,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("bulk_moe_down_mx8_head", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_runs_head", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8_head", &[Precision::MxFp8]),
+            // The held pair over BF16 activations (a BF16 producer's types, doc 09 N3), in the
+            // tail form an intermediate of whole 32-column halves takes.
+            tc_tile("bulk_moe_gate_up_held_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_head_tail", &[Precision::NvFp4]),
         ],
         false,
     ),
@@ -2040,6 +2044,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("bulk_moe_down_mx8_head", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_runs_head", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8_head", &[Precision::MxFp8]),
+            // The held pair over BF16 activations (a BF16 producer's types, doc 09 N3), in the
+            // tail form an intermediate of whole 32-column halves takes.
+            tc_tile("bulk_moe_gate_up_held_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_head_tail", &[Precision::NvFp4]),
         ],
         false,
     ),

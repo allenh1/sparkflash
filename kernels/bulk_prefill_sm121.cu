@@ -971,6 +971,20 @@ struct BulkSoftcapSwigluTyped {
     }
 };
 
+// BulkSiluSwiglu in a BF16 producer's types (token_expert_gate_up_held's form): the gate and up
+// projections each return BF16, the SiLU (the accurate sigmoid) is rounded, and so is its product
+// with the up, bf16(bf16(g * sigmoid(g)) * u). The value is a BF16 value, so the head plane holds
+// it whole.
+struct BulkSiluSwigluHeld {
+    static constexpr int kGateUpRows = 1;
+    __device__ __forceinline__ float activate(float gate, float up, float g2, float u2) const {
+        const float g = __bfloat162float(__float2bfloat16_rn(__fmul_rn(gate, g2)));
+        const float u = __bfloat162float(__float2bfloat16_rn(__fmul_rn(up, u2)));
+        const float silu = __bfloat162float(__float2bfloat16_rn(__fmul_rn(g, token_sigmoid_ref(g))));
+        return __bfloat162float(__float2bfloat16_rn(__fmul_rn(silu, u)));
+    }
+};
+
 // One CTA: an item's rows (up to 32) times one 128-row panel of NVFP4 weights, K in stages of 64.
 //
 // Warp w owns panel rows 8w..8w+7 and 64+8w..64+8w+7 - for gate_up the same 8 intermediate
@@ -1008,8 +1022,16 @@ struct BulkSoftcapSwigluTyped {
 // its bf16 head plane alone, a_plane unread, and gate_up writes only the head of its SwiGLU rows
 // (out_plane unwritten). Half the MMAs and half the activation bytes, and a different sum: the
 // activation keeps 8 significant bits where the two planes keep 16.
+//
+// TAIL takes an intermediate width that is whole 32-column halves of a stage rather than whole
+// stages and CTAs (a rank's share of a 640-wide expert over four ranks is 160): gate_up's panel
+// rows past `intermediate` are zero-filled and its columns there unwritten, and down's last K
+// stage copies only the half the row holds, the other half's codes, scales and activations zero
+// (so its products are zeros, never a stray scale's NaN). A down scale row is then
+// `intermediate / 16` bytes, two-byte aligned, so its stage word is read as two halves and stored
+// rather than copied. The arithmetic of every column it computes is the untailed form's.
 template <bool GATE_UP, class Epi = BulkSiluSwiglu, bool MX8 = false, bool RUNS = false,
-          int PLANES = 2>
+          int PLANES = 2, bool TAIL = false>
 __device__ __forceinline__ void bulk_moe_body(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
@@ -1019,6 +1041,7 @@ __device__ __forceinline__ void bulk_moe_body(
     const Epi epi = Epi(), int a_piece = 0, unsigned long long a_piece_stride = 0) {
     static_assert(!(RUNS && GATE_UP), "only the down pass reads runs");
     static_assert(PLANES == 1 || PLANES == 2, "an activation is its head or head and remainder");
+    static_assert(!(TAIL && (MX8 || RUNS)), "the tail form reads NVFP4 rows whole");
     constexpr int kStages = MX8 && PLANES == 2 ? BULK_STAGES_MX8 : BULK_STAGES;
     // The words of one staged weight row: 64 E2M1 nibbles or 64 E4M3 bytes.
     constexpr int kRowWords = MX8 ? 16 : 8;
@@ -1069,9 +1092,14 @@ __device__ __forceinline__ void bulk_moe_body(
     const int b_row = tid >> 1;
     const int b_half = tid & 1;
     const unsigned char* b_base;
+    // TAIL: whether this thread's gate_up panel row is one of the expert's.
+    [[maybe_unused]] bool b_live = true;
     if (GATE_UP) {
         const int which = b_row < BULK_BN / 2 ? 0 : 2;
         const unsigned long long row = (unsigned long long)(n0 + (b_row & (BULK_BN / 2 - 1)));
+        if constexpr (TAIL) {
+            b_live = row < (unsigned long long)intermediate;
+        }
         b_base = (const unsigned char*)table[expert * 6 + which] +
                  row * (Epi::kGateUpRows * packed_row);
     } else {
@@ -1095,6 +1123,9 @@ __device__ __forceinline__ void bulk_moe_body(
                (unsigned long long)(n0 + row) * scale_row;
     };
     const unsigned char* sc_base = tid < BULK_BN ? scale_base(tid) : nullptr;
+    // TAIL: whether this thread's scale row is one of the expert's (gate_up's panel rows).
+    [[maybe_unused]] const bool sc_live =
+        !TAIL || !GATE_UP || n0 + (tid & (BULK_BN / 2 - 1)) < intermediate;
     auto load = [&](int buffer, int ks) {
         Stage& st = stages[buffer];
         const __nv_bfloat16* at;
@@ -1106,9 +1137,11 @@ __device__ __forceinline__ void bulk_moe_body(
         } else {
             at = a_base + ks * BULK_BK + a_chunk * 8;
         }
-        om_cp16(om_smem(&st.a[0][a_dst]), at, a_slot >= 0);
+        // TAIL: down's last stage holds only the row's first half.
+        const bool a_live = a_slot >= 0 && (!TAIL || GATE_UP || ks * BULK_BK + a_chunk * 8 < inner);
+        om_cp16(om_smem(&st.a[0][a_dst]), at, a_live);
         if constexpr (PLANES == 2) {
-            om_cp16(om_smem(&st.a[1][a_dst]), at + a_plane, a_slot >= 0);
+            om_cp16(om_smem(&st.a[1][a_dst]), at + a_plane, a_live);
         }
         if constexpr (MX8) {
             const unsigned char* src = b_base + ks * BULK_BK + b_half * 32;
@@ -1118,6 +1151,21 @@ __device__ __forceinline__ void bulk_moe_body(
                 // The aligned word holding this stage's two codes.
                 bulk_cp4(om_smem(&st.s[tid]),
                         (const void*)((uintptr_t)(sc_base + 2 * ks) & ~(uintptr_t)3));
+            }
+        } else if constexpr (TAIL) {
+            const int k_half = ks * BULK_BK + b_half * 32;
+            om_cp16(om_smem(&st.b[b_dst]), b_base + ks * (BULK_BK / 2) + b_half * 16,
+                    b_live && (GATE_UP || k_half < inner));
+            if (sc_base != nullptr) {
+                if constexpr (GATE_UP) {
+                    om_cp4(om_smem(&st.s[tid]), sc_base + ks * (BULK_BK / 16), sc_live);
+                } else {
+                    const unsigned short* half =
+                        reinterpret_cast<const unsigned short*>(sc_base + ks * (BULK_BK / 16));
+                    const uint32_t lo = ks * BULK_BK < inner ? half[0] : 0u;
+                    const uint32_t hi = ks * BULK_BK + 32 < inner ? half[1] : 0u;
+                    st.s[tid] = lo | (hi << 16);
+                }
             }
         } else {
             om_cp16(om_smem(&st.b[b_dst]), b_base + ks * (BULK_BK / 2) + b_half * 16, true);
@@ -1137,7 +1185,7 @@ __device__ __forceinline__ void bulk_moe_body(
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
 
-    const int ksteps = inner / BULK_BK;
+    const int ksteps = TAIL ? (inner + BULK_BK - 1) / BULK_BK : inner / BULK_BK;
 #pragma unroll
     for (int s = 0; s < kStages - 1; ++s) {
         if (s < ksteps) {
@@ -1248,6 +1296,9 @@ __device__ __forceinline__ void bulk_moe_body(
                     continue;
                 }
                 const int slot = s_slot[r];
+                if (TAIL && column >= intermediate) {
+                    continue;
+                }
                 const float a0 = epi.activate(acc[mt][0][2 * h], acc[mt][1][2 * h], g2, u2);
                 const float a1 = epi.activate(acc[mt][0][2 * h + 1], acc[mt][1][2 * h + 1], g2, u2);
                 __nv_bfloat162 head;
@@ -1509,6 +1560,36 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_runs_mx8_head
         table, scales, sorted, items, item_count, activated, activated_plane, route_weights,
         partials, 0, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(), a_piece,
         a_piece_stride);
+}
+
+// The held pair (a BF16 producer's types, doc 09 N3) over BF16 activations, whose remainder plane
+// is zero, so the head-only body reads them whole: bulk_moe_gate_up's arguments under
+// BulkSiluSwigluHeld, and bulk_moe_down_head's. Both are the TAIL form, so an intermediate of
+// whole 32-column halves runs (a 640-wide expert's quarter); the grid's x is then rounded up
+// (gate_up ceil(intermediate / 64)). down writes route * (sum * weight_scale_2) unrounded, which
+// token_combine_held rounds on the read as it rounds token_expert_down_held's rows.
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_held_head(
+    const unsigned long long* __restrict__ table, const float* __restrict__ scales,
+    const int* __restrict__ sorted, const int4* __restrict__ items,
+    const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
+    unsigned long long x_plane, __nv_bfloat16* __restrict__ activated,
+    unsigned long long activated_plane, int topk, int hidden, int intermediate) {
+    OPT_PDL_ENTRY();
+    bulk_moe_body<true, BulkSiluSwigluHeld, false, false, 1, true>(
+        table, scales, sorted, items, item_count, x, x_plane, nullptr, activated, activated_plane,
+        topk, hidden, intermediate, 0);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_head_tail(
+    const unsigned long long* __restrict__ table, const float* __restrict__ scales,
+    const int* __restrict__ sorted, const int4* __restrict__ items,
+    const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
+    unsigned long long activated_plane, const float* __restrict__ route_weights,
+    float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride) {
+    OPT_PDL_ENTRY();
+    bulk_moe_body<false, BulkSiluSwiglu, false, false, 1, true>(
+        table, scales, sorted, items, item_count, activated, activated_plane, route_weights,
+        partials, 0, topk, hidden, intermediate, weight_stride);
 }
 
 // K-stage pairs a bulk_moe_rows lane has in flight: 16 bytes of a packed row each (128 columns).

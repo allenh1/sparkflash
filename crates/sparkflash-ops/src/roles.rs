@@ -702,6 +702,19 @@ impl StaticInputs {
         (rows, width): (usize, usize),
         typed: bool,
     ) -> Result<(), BackendError> {
+        self.quantize_forms(cx, ((x, 1), (y, 1)), scale, (rows, width), typed)
+    }
+
+    /// [Self::quantize] with `x` read and `y` written in their forms (the kernel's `planes`: 1
+    /// f32, 3 one BF16 plane).
+    fn quantize_forms<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        ((x, in_planes), (y, out_planes)): ((Deviceptr, u64), (Deviceptr, u64)),
+        scale: Deviceptr,
+        (rows, width): (usize, usize),
+        typed: bool,
+    ) -> Result<(), BackendError> {
         if !width.is_multiple_of(Self::GROUP) {
             return Err(BackendError::new(
                 ROLE,
@@ -726,9 +739,203 @@ impl StaticInputs {
                 scale.0,
                 rows as u64,
                 width as u64,
-                1,
-                1,
+                in_planes,
+                out_planes,
                 u64::from(typed),
+            ],
+        )
+    }
+}
+
+/// The rows [HeldGroupedExperts::run] reads and writes over `count` rows of `top_k` slots.
+#[derive(Clone, Copy, Debug)]
+pub struct HeldGroupedRows {
+    /// `[slots]` i32, the router's choice.
+    pub indices: Deviceptr,
+    /// `[count][hidden]` f32, the normed rows.
+    pub input: Deviceptr,
+    /// `[count][hidden]` BF16, the gate/up input after the static rule.
+    pub staged: Deviceptr,
+    /// `[slots]` i32, the plan's slot order.
+    pub sorted: Deviceptr,
+    /// `[4 * items]` i32, the plan's items.
+    pub items: Deviceptr,
+    /// One i32, the plan's item count.
+    pub item_count: Deviceptr,
+    /// `[slots][intermediate]` BF16, the held SwiGLU, then the down input after its rule.
+    pub activated: Deviceptr,
+    /// `[slots][hidden]` f32, each slot's down row, unweighted (`token_combine_held` holds and
+    /// weighs it).
+    pub partials: Deviceptr,
+    /// At least `top_k` f32 ones, the routing weight the down pass reads for every slot.
+    pub ones: Deviceptr,
+}
+
+/// The held routed experts over a prompt chunk on the tensor cores (doc 09 N3): [TokenExperts]'
+/// held NVFP4 form under the static activation rule ([StaticInputs]), as the grouped MMA
+/// (`bulk_moe_gate_up_held_head` / `bulk_moe_down_head_tail`). The shared plan cuts the chunk's
+/// slots into items of [crate::moe::grouped::ITEM_ROWS] an expert, so each expert's weights are
+/// read once a chunk, where the token passes read them once a [TokenExperts] run. The rule's
+/// values are BF16 values, so the activations are the MMA's head plane alone and exact; the
+/// weights are exact in BF16 (E2M1 x E4M3); each projection's sum is f32 in the tile's order, a
+/// different order from the token passes' (`token-experts-typed-gate` holds both to the host).
+#[derive(Clone, Copy, Debug)]
+pub struct HeldGroupedExperts {
+    plan: Bound,
+    gate_up: Bound,
+    down: Bound,
+}
+
+impl HeldGroupedExperts {
+    /// The passes.
+    pub const TABLE: KernelTable<2> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_held_head", Precision::NvFp4),
+            ("bulk_moe_down_head_tail", Precision::NvFp4),
+        ],
+    };
+    /// The intermediate the tail form takes: whole halves of a K stage.
+    const HALF_STAGE: usize = crate::moe::grouped::K_STAGE / 2;
+    /// The rule's one-BF16-plane form (`epilogue_quant_read`'s `planes` 3).
+    const BF16_ROWS: u64 = 3;
+
+    /// Opens the plan and the passes.
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open(cuda: &Cuda) -> Result<Self, String> {
+        let [plan] = ScaledExperts::PLAN.load(cuda)?;
+        let [gate_up, down] = Self::TABLE.load(cuda)?;
+        Ok(Self {
+            plan,
+            gate_up,
+            down,
+        })
+    }
+
+    /// Whether the tiles cover an expert of `hidden` and `intermediate` on this rank, at most
+    /// [crate::moe::MAX_EXPERTS] of them.
+    #[must_use]
+    pub const fn fits(hidden: usize, intermediate: usize, experts: usize) -> bool {
+        use crate::moe::grouped::{DOWN_COLUMNS, K_STAGE};
+        hidden.is_multiple_of(DOWN_COLUMNS)
+            && hidden.is_multiple_of(K_STAGE)
+            && intermediate.is_multiple_of(Self::HALF_STAGE)
+            && intermediate > 0
+            && experts <= crate::moe::MAX_EXPERTS
+    }
+
+    /// The plan, the gate/up input's rule, gate/up with the held SwiGLU, the down input's rule
+    /// and down over `count` rows of `table` (`[experts][6]` gate, up and down codes and scales)
+    /// and `scales` (`[experts][3]` weight globals). `rows.partials` gets each slot's row.
+    ///
+    /// # Errors
+    /// A shape the tiles do not cover, by name, or the driver's refusal.
+    pub fn run<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        (table, scales): (Deviceptr, Deviceptr),
+        rows: &HeldGroupedRows,
+        shape: ExpertShape,
+        count: usize,
+        rule: &StaticInputs,
+    ) -> Result<(), BackendError> {
+        use crate::moe::grouped;
+        let ExpertShape {
+            experts,
+            top_k,
+            hidden,
+            intermediate,
+            ..
+        } = shape;
+        if !Self::fits(hidden, intermediate, experts) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the held grouped experts' tiles do not cover hidden {hidden}, intermediate \
+                     {intermediate} and {experts} experts; {EXPERT_WALK_ENV}=items walks them on \
+                     the token passes"
+                ),
+            ));
+        }
+        let slots = count * top_k;
+        let items = grouped::items(slots, experts);
+        let grid_items =
+            u32::try_from(items).map_err(|error| BackendError::new(ROLE, error.to_string()))?;
+        let plan = crate::moe::MoePlanCall::items(
+            rows.indices.0,
+            rows.sorted.0,
+            (rows.items.0, rows.item_count.0),
+            (slots, experts, top_k),
+            grouped::ITEM_ROWS,
+            items,
+        );
+        cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
+        rule.quantize_forms(
+            cx,
+            ((rows.input, 1), (rows.staged, Self::BF16_ROWS)),
+            rule.gate_up,
+            (count, hidden),
+            true,
+        )?;
+        let block = (grouped::THREADS, 1, 1);
+        cx.launch(
+            self.gate_up,
+            (
+                (
+                    intermediate.div_ceil(grouped::GATE_UP_COLUMNS) as u32,
+                    grid_items,
+                    1,
+                ),
+                block,
+            ),
+            &[
+                table.0,
+                scales.0,
+                rows.sorted.0,
+                rows.items.0,
+                rows.item_count.0,
+                rows.staged.0,
+                0,
+                rows.activated.0,
+                0,
+                top_k as u64,
+                hidden as u64,
+                intermediate as u64,
+            ],
+        )?;
+        rule.quantize_forms(
+            cx,
+            (
+                (rows.activated, Self::BF16_ROWS),
+                (rows.activated, Self::BF16_ROWS),
+            ),
+            rule.down,
+            (slots, intermediate),
+            true,
+        )?;
+        cx.launch(
+            self.down,
+            (
+                ((hidden / grouped::DOWN_COLUMNS) as u32, grid_items, 1),
+                block,
+            ),
+            &[
+                table.0,
+                scales.0,
+                rows.sorted.0,
+                rows.items.0,
+                rows.item_count.0,
+                rows.activated.0,
+                0,
+                rows.ones.0,
+                rows.partials.0,
+                top_k as u64,
+                hidden as u64,
+                intermediate as u64,
+                // Every slot reads the same ones.
+                0,
             ],
         )
     }

@@ -19,7 +19,9 @@
 //! (sparkflash-model-deepseek-v41 forward/moe.rs `stated_expert_body` and `stated_ffn_forward`).
 //!
 //! Each case routes a few rows to experts chosen with repeats across the rows (so a run groups
-//! slots), at a small shape and a rank's share of a wide one. The static rule's input scales are
+//! slots), at a small shape and a rank's share of a wide one. Both device walks run each case:
+//! the token passes (a decode step's and a short chunk's) and [HeldGroupedExperts], the grouped
+//! MMA a prompt chunk takes, whose sums run in the tile's order; one bar holds both. The static rule's input scales are
 //! calibrated from the case's own values, as the release's are from its calibration set, so the
 //! rule's blocks span its E4M3 range instead of saturating.
 //!
@@ -43,7 +45,8 @@ use sparkflash_model::backend::BackendError;
 use sparkflash_ops::calls;
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{
-    Bound, ExpertRows, ExpertShape, KernelTable, Launcher, StaticInputs, TokenExperts,
+    Bound, ExpertRows, ExpertShape, HeldGroupedExperts, HeldGroupedRows, KernelTable, Launcher,
+    StaticInputs, TokenExperts,
 };
 use sparkflash_weights::quant::{self, f4e2m1_to_f32, f8e4m3_to_f32};
 
@@ -306,6 +309,15 @@ fn main() -> Result<(), String> {
             intermediate: 256,
             rows: 9,
         },
+        // A rank's quarter of a 640-wide expert at four ranks (the grouped MMA's tail form), and
+        // enough rows that an expert's slots fill more than one item.
+        Case {
+            experts: 512,
+            top_k: 10,
+            hidden: 2560,
+            intermediate: 160,
+            rows: 72,
+        },
     ] {
         failures += gate(&cuda, case).map_err(|error| format!("{GATE}: {error}"))?;
     }
@@ -443,66 +455,182 @@ fn gate(cuda: &Cuda, case: Case) -> Result<usize, String> {
     }
     .load(cuda)?;
     let [rule_kernel] = StaticInputs::TABLE.load(cuda)?;
+    let grouped = HeldGroupedExperts::open(cuda)?;
     let slots = rows * top_k;
     let x_d = device.upload(&f32_bytes(&x))?;
     let indices_d = device.upload(&i32_bytes(&indices))?;
     let weights_d = device.upload(&f32_bytes(&weight_rows))?;
-    let activated_d = device.zeros(slots * intermediate)?;
-    let partials_d = device.zeros(slots * hidden)?;
     let shared_d = device.upload(&f32_bytes(&shared))?;
     let logits_d = device.upload(&f32_bytes(&logits))?;
-    let out_d = device.zeros(rows * hidden)?;
-    let rule = StaticInputs {
-        kernel: rule_kernel,
-        gate_up: device.upload(&f32_bytes(&[gate_up_scale]))?,
-        down: device.upload(&f32_bytes(&[down_scale]))?,
-        staged: device.zeros(rows * hidden)?,
+    let ones_d = device.upload(&f32_bytes(&vec![1.0f32; top_k]))?;
+    let shape = ExpertShape {
+        experts,
+        top_k,
+        hidden,
+        intermediate,
+        weight_stride: experts,
     };
-    passes
-        .run(
-            &cx,
-            (table_d, globals_d),
-            &ExpertRows {
-                indices: indices_d,
-                weights: weights_d,
-                input: x_d,
-                sorted: device.zeros(slots)?,
-                runs: device.zeros(2 * slots)?,
-                activated: activated_d,
-                partials: partials_d,
+    let mut failures = 0;
+    // Both walks under the one bar: the token passes (a decode step's and a short chunk's) and
+    // the grouped MMA (a prompt chunk's), each from the same rows to the held combine.
+    for walk in [Walk::Token, Walk::Grouped] {
+        let activated_d = device.zeros(slots * intermediate)?;
+        let partials_d = device.zeros(slots * hidden)?;
+        let out_d = device.zeros(rows * hidden)?;
+        let rule = StaticInputs {
+            kernel: rule_kernel,
+            gate_up: device.upload(&f32_bytes(&[gate_up_scale]))?,
+            down: device.upload(&f32_bytes(&[down_scale]))?,
+            staged: device.zeros(rows * hidden)?,
+        };
+        match walk {
+            Walk::Token => passes.run(
+                &cx,
+                (table_d, globals_d),
+                &ExpertRows {
+                    indices: indices_d,
+                    weights: weights_d,
+                    input: x_d,
+                    sorted: device.zeros(slots)?,
+                    runs: device.zeros(2 * slots)?,
+                    activated: activated_d,
+                    partials: partials_d,
+                },
+                shape,
+                rows,
+                (None, Some(&rule)),
+            ),
+            Walk::Grouped => grouped.run(
+                &cx,
+                (table_d, globals_d),
+                &HeldGroupedRows {
+                    indices: indices_d,
+                    input: x_d,
+                    staged: rule.staged,
+                    sorted: device.zeros(slots)?,
+                    items: device.zeros(4 * sparkflash_ops::moe::grouped::items(slots, experts))?,
+                    item_count: device.zeros(1)?,
+                    activated: activated_d,
+                    partials: partials_d,
+                    ones: ones_d,
+                },
+                shape,
+                rows,
+                &rule,
+            ),
+        }
+        .map_err(|error| error.to_string())?;
+        cx.call(
+            combine,
+            calls::combine_held_gated(
+                (partials_d.0, weights_d.0, shared_d.0),
+                (logits_d.0, indices_d.0, experts),
+                out_d.0,
+                (rows, top_k, hidden),
+            ),
+        )
+        .map_err(|error| error.to_string())?;
+        // The token passes write f32 words holding BF16 values; the grouped MMA writes its
+        // rule's rows and activations as BF16 words and its down rows unrounded, which the held
+        // combine rounds on the read: each is held as the combine sees it.
+        let (staged_x, activated, partials) = match walk {
+            Walk::Token => (
+                device.read(rule.staged, rows * hidden)?,
+                device.read(activated_d, slots * intermediate)?,
+                device.read(partials_d, slots * hidden)?,
+            ),
+            Walk::Grouped => (
+                device.read_bf16(rule.staged, rows * hidden)?,
+                device.read_bf16(activated_d, slots * intermediate)?,
+                device
+                    .read(partials_d, slots * hidden)?
+                    .into_iter()
+                    .map(bf16)
+                    .collect(),
+            ),
+        };
+        let out = device.read_bf16(out_d, rows * hidden)?;
+        println!("{GATE}: the {} walk", walk.name());
+        failures += hold(
+            &Host {
+                case,
+                xq: &xq,
+                act: &act,
+                down_scale,
+                weights: &weights,
+                indices: &indices,
+                weight_rows: &weight_rows,
+                shared: &shared,
+                logits: &logits,
             },
-            ExpertShape {
+            (&staged_x, &activated, &partials, &out),
+        )?;
+    }
+    Ok(failures)
+}
+
+/// Which device walk a pass of the gate runs.
+#[derive(Clone, Copy)]
+enum Walk {
+    Token,
+    Grouped,
+}
+
+impl Walk {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Token => "token passes'",
+            Self::Grouped => "grouped MMA's",
+        }
+    }
+}
+
+/// The host's side of a case: the rule's gate/up rows, the activations before the down rule,
+/// the weights and the routing.
+struct Host<'a> {
+    case: Case,
+    xq: &'a [f32],
+    act: &'a [f32],
+    down_scale: f32,
+    weights: &'a [Vec<Stored>],
+    indices: &'a [i32],
+    weight_rows: &'a [f32],
+    shared: &'a [f32],
+    logits: &'a [f32],
+}
+
+/// One walk's device stages against the host: the staged gate/up input, the activations after
+/// the down rule, the down rows and the combined rows. Returns the checks past the bar.
+#[allow(clippy::too_many_lines)]
+fn hold(
+    host: &Host<'_>,
+    (staged_x, activated, partials, out): (&[f32], &[f32], &[f32], &[f32]),
+) -> Result<usize, String> {
+    let Host {
+        case:
+            Case {
                 experts,
                 top_k,
                 hidden,
                 intermediate,
-                weight_stride: experts,
+                rows,
             },
-            rows,
-            (None, Some(&rule)),
-        )
-        .map_err(|error| error.to_string())?;
-    cx.call(
-        combine,
-        calls::combine_held_gated(
-            (partials_d.0, weights_d.0, shared_d.0),
-            (logits_d.0, indices_d.0, experts),
-            out_d.0,
-            (rows, top_k, hidden),
-        ),
-    )
-    .map_err(|error| error.to_string())?;
-    let staged_x = device.read(rule.staged, rows * hidden)?;
-    let activated = device.read(activated_d, slots * intermediate)?;
-    let partials = device.read(partials_d, slots * hidden)?;
-    let out = device.read_bf16(out_d, rows * hidden)?;
-
+        xq,
+        act,
+        down_scale,
+        weights,
+        indices,
+        weight_rows,
+        shared,
+        logits,
+    } = *host;
+    let slots = rows * top_k;
     let mut failures = 0;
     // The gate/up input's rule: the rule kernel's own test holds it bit for bit; here it is the
     // wiring (the staged rows the passes read).
     if staged_x
         .iter()
-        .zip(&xq)
+        .zip(xq)
         .any(|(g, w)| g.to_bits() != w.to_bits())
     {
         println!("{GATE}: the staged gate/up input is not the rule's rows bit for bit");
@@ -515,7 +643,7 @@ fn gate(cuda: &Cuda, case: Case) -> Result<usize, String> {
         act_q.extend(static_rule(row, down_scale)?);
         act_steps.extend(steps(row, down_scale));
     }
-    failures += held_stage("activations", &activated, &act_q, intermediate, false);
+    failures += held_stage("activations", activated, &act_q, intermediate, false);
     let far = activated
         .iter()
         .zip(&act_q)
@@ -543,7 +671,7 @@ fn gate(cuda: &Cuda, case: Case) -> Result<usize, String> {
             ));
         }
     }
-    failures += held_stage("down rows", &partials, &down_want, hidden, true);
+    failures += held_stage("down rows", partials, &down_want, hidden, true);
     // The combine from the device's down rows, and the host's whole walk end to end.
     let combine_host = |down: &[f32]| -> Vec<f32> {
         let mut out = vec![0.0f32; rows * hidden];
@@ -563,13 +691,7 @@ fn gate(cuda: &Cuda, case: Case) -> Result<usize, String> {
         }
         out
     };
-    failures += held_stage(
-        "combined rows",
-        &out,
-        &combine_host(&partials),
-        hidden,
-        true,
-    );
+    failures += held_stage("combined rows", out, &combine_host(partials), hidden, true);
     let mut down_end = Vec::with_capacity(slots * hidden);
     for row in 0..rows {
         for slot in 0..top_k {
@@ -582,7 +704,7 @@ fn gate(cuda: &Cuda, case: Case) -> Result<usize, String> {
             ));
         }
     }
-    let end = cosine(&out, &combine_host(&down_end));
+    let end = cosine(out, &combine_host(&down_end));
     println!("{GATE}: end to end cosine {end:.7} (bar {END_COSINE})");
     if end < END_COSINE {
         failures += 1;

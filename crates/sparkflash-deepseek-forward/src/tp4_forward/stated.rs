@@ -314,6 +314,11 @@ pub(super) struct StatedExperts {
     /// The static activation rule's kernel (`epilogue_quantize_nvfp4_static_rows`), when a
     /// layer states the rule (doc 09 N3).
     pub(super) static_rule: Option<Bound>,
+    /// A prompt chunk's held NVFP4 experts on the grouped MMA and the ones its down pass reads
+    /// as every slot's routing weight, opened on the typed walk when a layer states the static
+    /// rule and the profile's chunk takes bulk rows (`SPARKFLASH_EXPERT_WALK=items` keeps the
+    /// token passes).
+    pub(super) grouped: Option<(sparkflash_ops::roles::HeldGroupedExperts, Deviceptr)>,
 }
 
 impl StatedExperts {
@@ -888,6 +893,63 @@ impl DeviceLayer<'_> {
             inter,
             inputs,
         })
+    }
+
+    /// The held grouped experts a typed softmax route's prompt chunks take (doc 09 N3), when
+    /// `wanted` (the typed walk, a layer under the static rule, NVFP4 experts) and the profile's
+    /// chunk takes bulk rows: `None` under `SPARKFLASH_EXPERT_WALK=items`, refused by name under
+    /// `check` (the route has no item walk to compare with; `token-experts-typed-gate` holds both
+    /// walks to the host) and where a layer's experts are a shape the tiles do not cover.
+    fn open_held_grouped(
+        &self,
+        cuda: &Cuda,
+        layers: &[StatedLayer],
+        wanted: bool,
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<Option<(sparkflash_ops::roles::HeldGroupedExperts, Deviceptr)>, String> {
+        use sparkflash_ops::roles::{EXPERT_WALK_ENV, ExpertWalk, HeldGroupedExperts};
+        if !wanted || prefill_chunk() <= super::rows::R_MAX {
+            return Ok(None);
+        }
+        match ExpertWalk::from_env()? {
+            ExpertWalk::Items => return Ok(None),
+            ExpertWalk::Check => {
+                return Err(format!(
+                    "{EXPERT_WALK_ENV}=check compares the scaled experts' two walks; the softmax \
+                     route's prompt walk is held to the host by token-experts-typed-gate (take mma \
+                     or items)"
+                ));
+            }
+            ExpertWalk::Mma => {}
+        }
+        let geometry = self.routed_geometry;
+        for (layer, stated) in layers.iter().enumerate() {
+            if let FfnTensors::Moe {
+                route:
+                    StatedRoute::Softmax {
+                        form: ExpertForm::Nvfp4 { .. },
+                        inter,
+                        ..
+                    },
+                ..
+            } = stated.ffn
+                && !HeldGroupedExperts::fits(self.dim, inter, geometry.experts)
+            {
+                return Err(format!(
+                    "stated layer {layer}: the held grouped experts' tiles do not cover hidden \
+                     {}, intermediate {inter} and {} experts; {EXPERT_WALK_ENV}=items walks a \
+                     prompt on the token passes",
+                    self.dim, geometry.experts
+                ));
+            }
+        }
+        let ones: Vec<u8> = std::iter::repeat_n(1.0f32.to_le_bytes(), geometry.top_k.max(1))
+            .flatten()
+            .collect();
+        Ok(Some((
+            HeldGroupedExperts::open(cuda)?,
+            self.stated_upload(&ones, allocations)?,
+        )))
     }
 
     /// The draft stage's routed experts on this rank, bound from the arena by the stage's own
@@ -1829,6 +1891,12 @@ impl DeviceLayer<'_> {
                 } else {
                     None
                 },
+                grouped: self.open_held_grouped(
+                    cuda,
+                    &layers,
+                    values.stated().bf16_stream && any_static && stores(true),
+                    &mut allocations,
+                )?,
             })
         } else {
             None
@@ -2109,7 +2177,13 @@ impl StatedRows {
             }
             None => None,
         };
-        let grouped = bulk && widths.experts > 0 && stated.grouped.is_some();
+        let grouped = bulk
+            && widths.experts > 0
+            && (stated.grouped.is_some()
+                || stated
+                    .experts
+                    .as_ref()
+                    .is_some_and(|experts| experts.grouped.is_some()));
         let item_rows = if grouped {
             grouped_items(d * widths.top_k, widths.experts) * ITEM_ROWS
         } else {
@@ -2409,7 +2483,10 @@ impl DeviceLayer<'_> {
                 n,
                 // Exact, and held when the head returns BF16 logits (N3): the maxima, the cap
                 // and the sampled distribution are then the BF16 logits'.
-                (true, crate::plan::description().values().stated().bf16_logits),
+                (
+                    true,
+                    crate::plan::description().values().stated().bf16_logits,
+                ),
             )
             .map_err(|error| format!("width-free head: {error}"))?;
         cx.call(
@@ -3527,6 +3604,57 @@ impl DeviceLayer<'_> {
                                 ));
                             }
                         };
+                        // A prompt chunk on the grouped MMA (doc 09 N3): each expert's weights
+                        // read once for the chunk's slots, the same held types, the static rule
+                        // on both inputs, then the shared expert, its gate's logit and the held
+                        // combine over every row at once.
+                        if let (true, Some(plan), Some((grouped, ones)), Some(rule), true) = (
+                            bulk,
+                            state.bulk,
+                            bodies.grouped,
+                            rule.as_ref(),
+                            matches!(form, ExpertForm::Nvfp4 { .. }),
+                        ) {
+                            use sparkflash_ops::roles::DeviceCx;
+                            let run = || -> Result<(), sparkflash_model::backend::BackendError> {
+                                grouped.run(
+                                    &cx,
+                                    (table, form.globals()),
+                                    &sparkflash_ops::roles::HeldGroupedRows {
+                                        indices: state.router.indices,
+                                        input: normed,
+                                        staged: rule.staged,
+                                        sorted: plan.sorted,
+                                        items: plan.items,
+                                        item_count: plan.item_count,
+                                        activated: state.act,
+                                        partials: state.expert_out,
+                                        ones,
+                                    },
+                                    shape,
+                                    n,
+                                    rule,
+                                )?;
+                                // The staged input is read; the shared expert's row takes its
+                                // place.
+                                mlp(&cx, body, normed, state.shared, n)?;
+                                let gate_row = TiledLinear {
+                                    exact: true,
+                                    ..linear(shared_gate, false)
+                                };
+                                cx.project(&gate_row, normed, gate_logit, n)?;
+                                cx.call(
+                                    combine,
+                                    calls::combine_held_gated(
+                                        (state.expert_out.0, state.router.logits.0, state.shared.0),
+                                        (gate_logit.0, state.router.indices.0, experts),
+                                        b.attn_out,
+                                        (n, top_k, dim),
+                                    ),
+                                )
+                            };
+                            return run().map_err(what);
+                        }
                         for first in (0..n).step_by(CHUNK) {
                             use sparkflash_ops::roles::DeviceCx;
                             let count = CHUNK.min(n - first);
