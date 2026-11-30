@@ -334,6 +334,19 @@ impl LowRank {
     }
 }
 
+/// The rounding a stack's stream values take: BF16 on a stated BF16 stream (the producer's
+/// typed module outputs, doc 09 N3), none on the f32 reference stream.
+pub(crate) fn stream_round(config: &ModelConfig) -> impl Fn(f32) -> f32 + Copy {
+    let typed = config.stated().bf16_stream;
+    move |value| {
+        if typed {
+            crate::quant::bf16_round(value)
+        } else {
+            value
+        }
+    }
+}
+
 /// The shapes a low-rank connection's tensors must have for `hc` streams of `dim`: the norm one
 /// gain a stream value, the bottleneck `[low, hc dim]` and `[hc dim, low]`, the injection one
 /// row a stream.
@@ -416,12 +429,13 @@ pub(crate) fn low_rank_enter(
         .chunks_exact(hc * dim)
         .zip(input.chunks_exact_mut(dim))
     {
-        let (mixed, weights) = sparkflash_weights::lowrank_hyper::mix(
+        let (mixed, weights) = sparkflash_weights::lowrank_hyper::mix_rounded(
             &weights,
             row,
             (hc, dim),
             config.norm_eps as f32,
             true,
+            stream_round(config),
         );
         out.copy_from_slice(&mixed);
         injection.extend_from_slice(&weights);
@@ -456,11 +470,12 @@ pub(crate) fn low_rank_leave(
     }
     for position in 0..positions {
         let row = &mut streams[position * hc * dim..][..hc * dim];
-        let added = sparkflash_weights::lowrank_hyper::inject(
+        let added = sparkflash_weights::lowrank_hyper::inject_rounded(
             row,
             &output[position * dim..][..dim],
             &injection[position * hc..][..hc],
             dim,
+            stream_round(config),
         );
         row.copy_from_slice(&added);
     }
@@ -497,12 +512,13 @@ pub(crate) fn low_rank_fold(
         .chunks_exact(hc * dim)
         .zip(out.chunks_exact_mut(dim))
     {
-        let (mixed, _) = sparkflash_weights::lowrank_hyper::mix(
+        let (mixed, _) = sparkflash_weights::lowrank_hyper::mix_rounded(
             &weights,
             row,
             (hc, dim),
             config.norm_eps as f32,
             false,
+            stream_round(config),
         );
         folded.copy_from_slice(&mixed);
     }

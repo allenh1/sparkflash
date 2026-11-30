@@ -763,6 +763,43 @@ quantizer and the layout's stated facts.
   from the crate.
 * **N2.** First registrations for Qwen3.8 FP8 and Qwen3.6; monitors decided.
 * **N3.** The bar and the report are written before the bit change (section 5).
+* **Status (2026-11-30, N3's host oracle).** The host runs Qwen3.8's stated facts in the
+  producer's types (`described::host_typed_runs`: HOST_RUNS and the fifteen CRATE_ARITHMETIC
+  facts); the device plan still runs them the crate's way and opens them only under
+  `SPARKFLASH_CRATE_ARITHMETIC=1`, which the device move retires. The type map, from
+  `$ref/modeling_qwen4_exp.py`:
+  * The stream is BF16 (`hyper_connection.stream_update = text_config.dtype`, 1305-1315): the
+    low-rank mix, fold and injection round where the producer's ops return BF16; the mean pool
+    sums in f32 and rounds once (1017-1048). The GDN's beta is `bf16(sigmoid)`, its convolution
+    and SiLU BF16; the GQA rotary BF16, its scores f32 and probabilities BF16.
+  * The PLE branch is a BF16 chain (1197-1272), and the per-layer table's rows round to BF16 on
+    a typed stream.
+  * The router's linear returns BF16 logits; softmax, top-k and the renormalized shares run in
+    f32 and each selected weight returns to BF16 (`.to(logits.dtype)`, 984-990; `typed_router`,
+    keyed on `router_weights = logits`). The shared expert is `bf16(sigmoid(bf16(gate x)))` times
+    its BF16 output (1003-1014).
+  * The experts' NVFP4 inputs take ModelOpt's static W4A4 rule (`ActivationRule::Nvfp4Static`,
+    `quant::nvfp4_static_row`): per 16-block `e4m3(min(amax / (6 x input_scale), 448))` times
+    `input_scale` steps the E2M1 codes, a zero step writes zero, and the output returns to BF16.
+    Gate, up and down read their own `input_scale` (`{base}.w1/.w3/.w2.input_scale`); split
+    gate/up scales on an interleaved `w13` are refused by name. The MTP's FP8 experts (group 1)
+    take no activation rule.
+  * The head's logits are BF16 (`lm_head.logits = text_config.dtype`, 2530).
+
+  Decided here, under D124 and D127:
+  * f32 attention scores with BF16 probabilities; the expert sum in f32, rounded once (the
+    producer's `index_add_` on a BF16 buffer rounds per add, which order-dependent hardware
+    atomics do not reproduce either); the producer's QSA tail as written.
+  * Qwen3.6 states neither new fact: its stream's home is step 6's decision (it has no
+    hyper-connection fact to carry it).
+  * Under the opt-out the host and device both keep the crate's f32 stream and W4A16, so a
+    crate-arithmetic run compares like with like.
+
+  Tests: `nvfp4_static_steps_by_the_block_scale_times_the_input_scale`,
+  `a_static_activation_reads_three_scales_and_rounds_on_a_typed_walk`, and the value table's
+  `bf16_stream`/`typed_router`/`bf16_logits`/static-layer counts in `engine_plan.rs`; the
+  Qwen3.8 parse pins moved by the two layout facts alone. Left: the producer comparison at the
+  release's shapes (the N1 capture with `--modelopt w4a4`), then the device kernels.
 
 ### S. Serving and the deletion
 

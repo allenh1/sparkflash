@@ -496,6 +496,15 @@ pub struct StatedWiring {
     /// sum (`moe.shared_gate = sigmoid`), the gate one `[1, dim]` row (`ffn.shared_gate`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub shared_gate: bool,
+    /// On a stated BF16 stream, the router's weights take its logits' type
+    /// (`moe.router_weights = logits`): the gate's linear returns BF16 logits, the softmax and
+    /// shares run in f32 over them, the selected weights are cast back to BF16 and each routed
+    /// output is multiplied by its weight in BF16 (doc 09 N3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub typed_router: bool,
+    /// On a stated BF16 stream, the head's linear returns BF16 logits (`lm_head.logits`, N3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bf16_logits: bool,
     /// The router selects on its scores alone: the architecture states no selection bias, so
     /// the checkpoint holds no `ffn.gate.bias` and the noaux selection runs over a zero bias,
     /// which is the plain top-k of the scores.

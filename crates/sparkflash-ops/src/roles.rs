@@ -1248,9 +1248,20 @@ impl ScaledExperts {
     ) -> Result<(), BackendError> {
         use sparkflash_model::format::ActivationRule;
         let [nvfp4, mxfp8, _, _] = self.quantize;
+        let unbuilt = || {
+            BackendError::new(
+                ROLE,
+                format!(
+                    "the {} activation rule divides by each projection's calibrated input scale, \
+                     which this role's kernels do not read yet",
+                    rule.name()
+                ),
+            )
+        };
         let (kernel, block) = match rule {
             ActivationRule::Nvfp4FourOverSix => (nvfp4, 16),
             ActivationRule::Mxfp8 => (mxfp8, 32),
+            ActivationRule::Nvfp4Static => return Err(unbuilt()),
         };
         if !width.is_multiple_of(block) {
             return Err(BackendError::new(
@@ -1296,6 +1307,7 @@ impl ScaledExperts {
                     out_planes as u64,
                 ],
             ),
+            ActivationRule::Nvfp4Static => Err(unbuilt()),
         }
     }
 

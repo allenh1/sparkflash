@@ -354,6 +354,18 @@ impl MoeScratch {
                 ),
             ));
         }
+        let activation = Activation::read(activation, src, &self.base, limit)?;
+        if activation.is_some_and(|activation| activation.split_gate_up())
+            && matches!(body, ExpertBody::Routed(_))
+            && cfg.stated().interleaved_gate_up
+        {
+            return Err(shape_error(
+                &self.base,
+                "the gate's and the up's inputs take their own calibrated scales, and the expert \
+                 stores their rows interleaved as one projection"
+                    .to_owned(),
+            ));
+        }
         let down = WeightGeometry {
             rows: dim,
             cols: inter,
@@ -453,7 +465,113 @@ struct ExpertWeights<'a> {
     /// The intermediate width `inter` these share.
     inter: usize,
     /// The rule the body's projection inputs take (doc 09 D127), `None` for wide inputs.
-    activation: Option<sparkflash_model::format::ActivationRule>,
+    activation: Option<Activation>,
+}
+
+/// A body's activation rule with the calibrated scales a static rule divides by.
+#[derive(Clone, Copy, Debug)]
+struct Activation {
+    /// The rule.
+    rule: sparkflash_model::format::ActivationRule,
+    /// The gate's, the up's and the down's `input_scale` under
+    /// [sparkflash_model::format::ActivationRule::Nvfp4Static]; ones under a dynamic rule.
+    scales: [f32; 3],
+}
+
+impl Activation {
+    /// The gate's input.
+    const GATE: usize = 0;
+    /// The up's input.
+    const UP: usize = 1;
+    /// The down's input.
+    const DOWN: usize = 2;
+
+    /// `rule` on the body `base` names, with a static rule's three `{base}.w1/.w3/.w2.input_scale`
+    /// read from `src`.
+    ///
+    /// # Errors
+    /// A static rule's scale that is missing, not one value, or not a finite non-negative one.
+    fn read(
+        rule: Option<sparkflash_model::format::ActivationRule>,
+        src: &dyn WeightSource,
+        base: &str,
+        limit: usize,
+    ) -> Result<Option<Self>, EngineError> {
+        let Some(rule) = rule else {
+            return Ok(None);
+        };
+        if rule != sparkflash_model::format::ActivationRule::Nvfp4Static {
+            return Ok(Some(Self {
+                rule,
+                scales: [1.0; 3],
+            }));
+        }
+        let scale = |leaf: &str| -> Result<f32, EngineError> {
+            let name = format!("{base}.{leaf}.input_scale");
+            match linalg::decode_by_name(src, &name, limit)?[..] {
+                [value] if value.is_finite() && value >= 0.0 => Ok(value),
+                ref other => Err(shape_error(
+                    &name,
+                    format!("one finite non-negative calibrated scale, got {other:?}"),
+                )),
+            }
+        };
+        Ok(Some(Self {
+            rule,
+            scales: [scale("w1")?, scale("w3")?, scale("w2")?],
+        }))
+    }
+
+    /// Whether the gate's and the up's inputs differ: a static rule whose two scales do.
+    fn split_gate_up(self) -> bool {
+        self.rule == sparkflash_model::format::ActivationRule::Nvfp4Static
+            && self.scales[Self::GATE].to_bits() != self.scales[Self::UP].to_bits()
+    }
+
+    /// The rule's fake quantization of `row` in place as projection `input`'s
+    /// ([Self::GATE], [Self::UP] or [Self::DOWN]) (`sparkflash_weights::quant`). On a `typed`
+    /// (stated BF16) walk a static rule's output returns its BF16 input's type, as ModelOpt's
+    /// quantizer does; the dynamic rules' outputs are their own.
+    fn apply(self, input: usize, row: &mut [f32], typed: bool) -> Result<(), EngineError> {
+        use sparkflash_model::format::ActivationRule;
+        use sparkflash_weights::quant;
+        match self.rule {
+            ActivationRule::Nvfp4FourOverSix => {
+                let amax = quant::row_amax(row);
+                quant::four_over_six_row(row, amax)
+            }
+            ActivationRule::Mxfp8 => quant::mxfp8_activation_row(row),
+            ActivationRule::Nvfp4Static => quant::nvfp4_static_row(row, self.scales[input])
+                .inspect(|()| {
+                    if typed {
+                        stated::round_bf16(row);
+                    }
+                }),
+        }
+        .map_err(|error| shape_error("an expert's activation rule", error.to_string()))
+    }
+
+    /// The gate's input and, where it differs ([Self::split_gate_up]), the up's: `row` under the
+    /// rule.
+    fn gate_up_inputs(
+        activation: Option<Self>,
+        row: &[f32],
+        typed: bool,
+    ) -> Result<(std::borrow::Cow<'_, [f32]>, Option<Vec<f32>>), EngineError> {
+        let Some(activation) = activation else {
+            return Ok((std::borrow::Cow::Borrowed(row), None));
+        };
+        let mut gate = row.to_vec();
+        activation.apply(Self::GATE, &mut gate, typed)?;
+        let up = if activation.split_gate_up() {
+            let mut up = row.to_vec();
+            activation.apply(Self::UP, &mut up, typed)?;
+            Some(up)
+        } else {
+            None
+        };
+        Ok((std::borrow::Cow::Owned(gate), up))
+    }
 }
 
 /// An expert body's gate and up projections, as the checkpoint stores them.
@@ -518,20 +636,13 @@ fn expert_body(
         ));
     }
     // The release's activation rule on the gate/up input (doc 09 D127).
-    let quantized;
-    let row = match expert.activation {
-        Some(rule) => {
-            let mut values = row.to_vec();
-            apply_activation_rule(rule, &mut values)?;
-            quantized = values;
-            &quantized[..]
-        }
-        None => row,
-    };
+    let (row, up_row) = Activation::gate_up_inputs(expert.activation, row, false)?;
+    let row = &row[..];
     match &expert.gate_up {
         GateUp::Split { w1, w3 } => {
             w1.matmul(&mut gate_branch[..inter], row, inter, dim, 1)?;
-            w3.matmul(&mut up_branch[..inter], row, inter, dim, 1)?;
+            let up_row = up_row.as_deref().unwrap_or(row);
+            w3.matmul(&mut up_branch[..inter], up_row, inter, dim, 1)?;
         }
         GateUp::Interleaved(w13) => {
             if 2 * inter > gate_branch.len() {
@@ -554,8 +665,8 @@ fn expert_body(
     }
     swiglu(cfg, &mut gate_branch[..inter], &up_branch[..inter])?;
     // The rule again on the down projection's input, before the routing weight.
-    if let Some(rule) = expert.activation {
-        apply_activation_rule(rule, &mut gate_branch[..inter])?;
+    if let Some(activation) = expert.activation {
+        activation.apply(Activation::DOWN, &mut gate_branch[..inter], false)?;
     }
     for value in &mut gate_branch[..inter] {
         *value *= weight;
@@ -563,23 +674,6 @@ fn expert_body(
     expert
         .w2
         .matmul(&mut out[..dim], &gate_branch[..inter], dim, inter, 1)
-}
-
-/// `rule`'s fake quantization of one whole row in place (`sparkflash_weights::quant`).
-fn apply_activation_rule(
-    rule: sparkflash_model::format::ActivationRule,
-    row: &mut [f32],
-) -> Result<(), EngineError> {
-    use sparkflash_model::format::ActivationRule;
-    use sparkflash_weights::quant;
-    match rule {
-        ActivationRule::Nvfp4FourOverSix => {
-            let amax = quant::row_amax(row);
-            quant::four_over_six_row(row, amax)
-        }
-        ActivationRule::Mxfp8 => quant::mxfp8_activation_row(row),
-    }
-    .map_err(|error| shape_error("an expert's activation rule", error.to_string()))
 }
 
 /// The routed expert block for one chunk: one batched F4 call for the gate/up branches of every
@@ -787,6 +881,28 @@ impl Routing<'_> {
         let (n_routed, topk) = self.checks(cfg, prefix, x, bias, bias_vl)?;
         gate.matmul(&mut self.scores[..n_routed], x, n_routed, cfg.dim, 1)?;
         self.finish(cfg, prefix, n_routed, topk, bias, bias_vl)
+    }
+
+    /// [Self::run_with_gate] in the producer's types where the router's weights take its logits'
+    /// type ([crate::config::StatedWiring::typed_router], `modeling_qwen4_exp.py` 984-990): the
+    /// BF16 linear's logits, the f32 softmax, selection and shares over them, and each selected
+    /// weight cast back to BF16.
+    fn run_typed(
+        &mut self,
+        cfg: &ModelConfig,
+        prefix: &str,
+        x: &[f32],
+        gate: &WeightView<'_>,
+        bias: &[f32],
+    ) -> Result<(), EngineError> {
+        let (n_routed, topk) = self.checks(cfg, prefix, x, bias, None)?;
+        gate.matmul(&mut self.scores[..n_routed], x, n_routed, cfg.dim, 1)?;
+        stated::round_bf16(&mut self.scores[..n_routed]);
+        self.finish(cfg, prefix, n_routed, topk, bias, None)?;
+        for (_, weight) in self.selected.iter_mut() {
+            *weight = crate::quant::bf16_round(*weight);
+        }
+        Ok(())
     }
 
     /// The slice and selection-bias checks both entry points share.
@@ -1337,17 +1453,10 @@ fn stated_expert_body(
 ) -> Result<(), EngineError> {
     let (dim, inter) = (cfg.dim, expert.inter);
     let bf16 = crate::quant::bf16_round;
-    // The release's activation rule on the gate/up input (D127), on the BF16 row.
-    let quantized;
-    let row = match expert.activation {
-        Some(rule) => {
-            let mut values = row.to_vec();
-            apply_activation_rule(rule, &mut values)?;
-            quantized = values;
-            &quantized[..]
-        }
-        None => row,
-    };
+    // The release's activation rule on the gate/up input (D127), on the BF16 row: a static rule
+    // quantises the gate's and the up's inputs under their own scales (N3).
+    let (row, up_row) = Activation::gate_up_inputs(expert.activation, row, true)?;
+    let row = &row[..];
     match &expert.gate_up {
         GateUp::Split { w1, w3 } => {
             stated::project_view(
@@ -1365,7 +1474,7 @@ fn stated_expert_body(
                 w3,
                 &format!("{base}.w3.weight"),
                 (inter, dim),
-                row,
+                up_row.as_deref().unwrap_or(row),
                 &mut up_branch[..inter],
             )?;
         }
@@ -1413,8 +1522,8 @@ fn stated_expert_body(
             *gate = bf16(bf16(linalg::silu(clamped_gate)) * clamped_up);
         }
     }
-    if let Some(rule) = expert.activation {
-        apply_activation_rule(rule, gate)?;
+    if let Some(activation) = expert.activation {
+        activation.apply(Activation::DOWN, gate, true)?;
     }
     stated::project_view(
         cfg,
@@ -1426,10 +1535,11 @@ fn stated_expert_body(
         &mut out[..dim],
     )?;
     if let Some(weight) = weight {
-        // The FP8 grouped-mm body multiplies in BF16 (`finegrained_fp8.py:694`); the plain BF16
-        // grouped-mm body (`moe.py:523-535`) multiplies in f32 and sums in f32 before casting once
-        // to BF16.
-        if cfg.stated().activation_tile != 0 {
+        // The FP8 grouped-mm body multiplies in BF16 (`finegrained_fp8.py:694`), as does a
+        // router whose weights take its BF16 logits' type (`modeling_qwen4_exp.py` 968, 990); the
+        // plain BF16 grouped-mm body (`moe.py:523-535`) multiplies in f32 and sums in f32 before
+        // casting once to BF16.
+        if cfg.stated().activation_tile != 0 || cfg.stated().typed_router {
             let weight = bf16(weight);
             for value in &mut out[..dim] {
                 *value = bf16(*value * weight);
@@ -1515,7 +1625,12 @@ fn stated_ffn_forward(
             selected: &mut scratch.selected,
         };
         for token in 0..tokens {
-            routing.run_with_gate(cfg, prefix, &x[token * dim..][..dim], &gate, &bias, None)?;
+            let row = &x[token * dim..][..dim];
+            if cfg.stated().typed_router {
+                routing.run_typed(cfg, prefix, row, &gate, &bias)?;
+            } else {
+                routing.run_with_gate(cfg, prefix, row, &gate, &bias, None)?;
+            }
             for &(expert, weight) in routing.selected.iter() {
                 scratch.choices.push((token, expert, weight));
             }
@@ -1556,17 +1671,41 @@ fn stated_ffn_forward(
     }
     let shared = scratch.read_expert(cfg, src, prefix, ExpertBody::Shared, limit, None)?;
     let base = scratch.base.clone();
+    // A gated shared expert's BF16 output is scaled by its BF16 gate's BF16 sigmoid, in BF16
+    // (`modeling_qwen4_exp.py` 1010).
+    let shared_gate = if cfg.stated().shared_gate {
+        let name = format!("{prefix}.ffn.shared_gate.weight");
+        let gate = linalg::decode_by_name(src, &name, limit)?;
+        if gate.len() != dim {
+            return Err(shape_error(
+                &name,
+                format!("a [1, {dim}] gate row, got {} values", gate.len()),
+            ));
+        }
+        Some(gate)
+    } else {
+        None
+    };
     for token in 0..tokens {
+        let input = &x[token * dim..][..dim];
         stated_expert_body(
             cfg,
             src,
             &base,
-            &x[token * dim..][..dim],
+            input,
             &shared,
             None,
             (&mut scratch.gate_branch, &mut scratch.up_branch),
             &mut expert_out,
         )?;
+        if let Some(gate) = &shared_gate {
+            let scale = bf16(sparkflash_weights::lowrank_hyper::sigmoid(bf16(
+                sparkflash_weights::lowrank_hyper::matvec(gate, input)[0],
+            )));
+            for value in &mut expert_out {
+                *value = bf16(*value * scale);
+            }
+        }
         let row = &mut out[token * dim..][..dim];
         for ((slot, sum), value) in row.iter_mut().zip(&routed[token * dim..]).zip(&expert_out) {
             *slot = bf16(bf16(*sum) + value);
@@ -3598,5 +3737,58 @@ mod tests {
         let mut out = vec![9.0f32; 2 * cfg.dim];
         moe_forward(&cfg, "layers.0", &x, &source, BIG, &mut scratch, &mut out).unwrap();
         assert!(out.iter().all(|value| *value == 0.0));
+    }
+
+    /// A static rule reads each projection's own calibrated scale, splits the gate's input from
+    /// the up's when they differ, and on a typed walk hands its output back in BF16.
+    #[test]
+    fn a_static_activation_reads_three_scales_and_rounds_on_a_typed_walk() {
+        use sparkflash_model::format::ActivationRule;
+        let scale = |source: Hand, leaf: &str, value: f32| {
+            source.with(
+                &format!("layers.0.ffn.experts.0.{leaf}.input_scale"),
+                DType::F32,
+                &[1],
+                f32_bytes(&[value]),
+            )
+        };
+        let source = scale(
+            scale(scale(Hand::default(), "w1", 1.0 / 6.0), "w3", 1.0 / 3.0),
+            "w2",
+            0.5,
+        );
+        let activation = Activation::read(
+            Some(ActivationRule::Nvfp4Static),
+            &source,
+            "layers.0.ffn.experts.0",
+            BIG,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(activation.scales, [1.0 / 6.0, 1.0 / 3.0, 0.5]);
+        assert!(activation.split_gate_up());
+        let mut row = vec![0.0f32; 16];
+        row[..4].copy_from_slice(&[3.0, 1.3, -0.1, 0.2]);
+        let (gate, up) = Activation::gate_up_inputs(Some(activation), &row, true).unwrap();
+        assert_eq!(&gate[..4], &[3.0, 1.5, 0.0, 0.25]);
+        assert!(up.is_some(), "the up reads its own scale");
+        let mut odd = vec![1.0f32 / 3.0; 16];
+        odd[0] = 3.0;
+        activation.apply(Activation::DOWN, &mut odd, true).unwrap();
+        assert!(odd.iter().all(|value| quant::bf16_round(*value) == *value));
+        // A dynamic rule reads no scale; a missing static one is refused by name.
+        let dynamic = Activation::read(Some(ActivationRule::Mxfp8), &Hand::default(), "x", BIG)
+            .unwrap()
+            .unwrap();
+        assert!(!dynamic.split_gate_up());
+        let missing = Activation::read(
+            Some(ActivationRule::Nvfp4Static),
+            &Hand::default(),
+            "layers.0.ffn.experts.0",
+            BIG,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(missing.contains("w1.input_scale"), "{missing}");
     }
 }

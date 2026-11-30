@@ -1073,6 +1073,37 @@ pub fn mxfp8_activation_row(row: &mut [f32]) -> Result<(), QuantError> {
     Ok(())
 }
 
+/// Replaces `row` with ModelOpt's static NVFP4 activation fake quantization (the W4A4 recipe of
+/// the Qwen3.8 NVFP4 release: `input_activations` `num_bits = 4`, `type = float`, `group_size =
+/// 16`, `dynamic = false`) under one projection's calibrated `input_scale`, step for step in f32:
+/// per 16-element block of maximum `amax`, the block scale `s = e4m3(min(amax / (6 *
+/// input_scale), 448))` and the step `s * input_scale`; each element is `e2m1(x / step) * step`
+/// (nearest, ties even, saturating at 6), and a block whose step is zero reads zero
+/// (scripts/modelopt_stream.py `fake_quant_nvfp4_activation`).
+///
+/// # Errors
+/// [QuantError::TileWidth] when the row is not whole blocks.
+pub fn nvfp4_static_row(row: &mut [f32], input_scale: f32) -> Result<(), QuantError> {
+    if !row.len().is_multiple_of(FOUR_OVER_SIX_BLOCK) {
+        return Err(QuantError::TileWidth {
+            elements: row.len(),
+            tile: FOUR_OVER_SIX_BLOCK,
+        });
+    }
+    for block in row.as_chunks_mut::<FOUR_OVER_SIX_BLOCK>().0 {
+        let wanted = row_amax(block) / (6.0 * input_scale);
+        let step = f8e4m3_to_f32(e4m3_encode(wanted.min(FP8_E4M3_MAX))) * input_scale;
+        for value in block.iter_mut() {
+            *value = if step > 0.0 {
+                f4e2m1_to_f32(f4e2m1_encode(*value / step)) * step
+            } else {
+                0.0
+            };
+        }
+    }
+    Ok(())
+}
+
 /// `2^(exponent - 127)` as an f32, the subnormal `2^-127` at exponent 0.
 fn mxfp8_activation_scale(exponent: u32) -> f32 {
     if exponent == 0 {
@@ -1112,6 +1143,25 @@ mod tests {
             assert!((value - input).abs() <= amax / 6.0, "{input} -> {value}");
         }
         assert!(four_over_six_row(&mut [0.0; 8], 1.0).is_err());
+    }
+
+    /// The static NVFP4 rule divides each block by its E4M3 scale times the calibrated input
+    /// scale: under input scale 1/6 a block of maximum 3 takes scale 3 and step 0.5, so 1.3 reads
+    /// 1.5 (code 3), -0.1 reads zero (-0.2 is under the 0.25 tie), 0.2 reads 0.25 (code 0.5), and
+    /// a zero block stays zero.
+    #[test]
+    fn nvfp4_static_steps_by_the_block_scale_times_the_input_scale() {
+        let mut row = [0.0f32; 32];
+        row[0] = 3.0;
+        row[1] = 1.3;
+        row[2] = -0.1;
+        row[3] = 0.2;
+        nvfp4_static_row(&mut row, 1.0 / 6.0).expect("two blocks");
+        let step = f8e4m3_to_f32(e4m3_encode(3.0 / (6.0 * (1.0 / 6.0)))) * (1.0 / 6.0);
+        assert_eq!(step, 0.5);
+        assert_eq!(&row[..4], &[3.0, 1.5, 0.0, 0.25]);
+        assert!(row[16..].iter().all(|value| *value == 0.0));
+        assert!(nvfp4_static_row(&mut [0.0; 8], 1.0).is_err());
     }
 
     /// The MXFP8 rule's scale is the ceiled power of two over amax / 448: a block whose maximum

@@ -580,6 +580,10 @@ impl InferenceEngine {
     /// past the unpadded vocabulary, so rows stay vocab-long and the sampled distribution is the
     /// cut one (Inkling's `logit_softcap`, doc 09 M). A stack stating neither is untouched.
     fn finish_logits(&self, logits: &mut [f32]) {
+        // A head stated in BF16 rounds its linear's output first (N3).
+        if self.config.stated().bf16_logits {
+            stated::round_bf16(logits);
+        }
         let vocab = self.config.vocab_size;
         let scored = match self.config.unpadded_vocab {
             0 => vocab,

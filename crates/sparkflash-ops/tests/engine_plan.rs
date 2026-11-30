@@ -1848,7 +1848,25 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
         );
         assert_eq!(wiring.low_rank_mixer(), name != "Qwen BF16", "{name}");
         assert_eq!(wiring.own_mix, stated, "{name}: its own mix");
-        assert!(!wiring.bf16_stream && !wiring.mean_fold, "{name}");
+        // Qwen3.8 states its stream's type on the low-rank residual, and its router and head in
+        // the model dtype (doc 09 N3); Qwen3.6's plain residual states none yet.
+        assert_eq!(wiring.bf16_stream, stated, "{name}: the BF16 stream");
+        assert_eq!(wiring.typed_router, stated, "{name}: the BF16 router");
+        assert_eq!(wiring.bf16_logits, stated, "{name}: the BF16 head");
+        assert!(!wiring.mean_fold, "{name}");
+        // Only the NVFP4 release states the static rule, on every backbone layer's experts.
+        let rule = sparkflash_model::format::ActivationRule::Nvfp4Static;
+        assert_eq!(
+            (0..config.n_layers)
+                .filter(|&layer| config.expert_activation_at(layer) == Some(rule))
+                .count(),
+            if name == "Qwen NVFP4" {
+                config.n_layers
+            } else {
+                0
+            },
+            "{name}: the static NVFP4 rule"
+        );
         assert_eq!(
             wiring.zero_centred,
             name != "Qwen BF16",

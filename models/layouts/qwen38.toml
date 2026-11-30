@@ -338,6 +338,13 @@ value = false
 # (transformers models/qwen4_exp/modeling_qwen4_exp.py). The stream and every module output
 # take the config's dtype; the producer casts to f32 only where a fact below says so.
 #
+# 2530: the head's linear returns its logits in the model dtype.
+[[stacks.language.parts]]
+part = "lm_head"
+[[stacks.language.parts.facts]]
+name = "logits"
+value = { key = "text_config.dtype" }
+
 # 175-180: every RMSNorm (the hyper norm at 1023, q_norm/k_norm at 855, the indexer's at
 # 705-706) takes its mean square in f32, multiplies by (1 + weight) widened to f32, a
 # zero-centred weight, and casts the product back to the input dtype.
@@ -386,6 +393,11 @@ name = "draft_fold"
 value = "mean"
 [[stacks.language.parts.facts]]
 name = "coefficients"
+value = { key = "text_config.dtype" }
+# 1305-1315 on the producer's BF16 model: the streams, the mixed input and each injected sum are
+# the model dtype; the stream's type is the residual's (doc 09 N3).
+[[stacks.language.parts.facts]]
+name = "stream_update"
 value = { key = "text_config.dtype" }
 
 # 881-883: q_proj yields the query and an output gate per head; 912: the attention output is

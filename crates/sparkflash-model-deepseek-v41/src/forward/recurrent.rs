@@ -139,6 +139,8 @@ pub(crate) fn recurrent_attention_forward(
         let count = input.len() / inputs;
         let mut projected = vec![0.0f32; count * outputs];
         view.matmul(&mut projected, input, outputs, inputs, count)?;
+        // A stated BF16 stream holds each projection in it (the producer's BF16 linears).
+        super::stated::hold(config, &mut projected);
         Ok::<_, EngineError>(projected)
     };
     let mixed = project("in_proj_qkv", width, dim, x)?;
@@ -158,8 +160,15 @@ pub(crate) fn recurrent_attention_forward(
         dt_bias: &dt_bias,
         norm: &norm,
     };
+    // On a BF16 stream the conv returns BF16 before SiLU, SiLU and beta are BF16, the rule's
+    // output is cast back and the gated norm takes its typed products, as the producer returns
+    // them (`modeling_qwen4_exp.py` 195-259, 598); the decay, the rule and the state stay f32.
+    let narrow_silu = |value: f32| quant::bf16_round(linalg::silu(quant::bf16_round(value)));
+    let narrow = |value: f32| quant::bf16_round(value);
+    let identity = |value: f32| value;
+    let typed = config.stated().bf16_stream;
     let activations = GdnActivations {
-        conv: &linalg::silu,
+        conv: if typed { &narrow_silu } else { &linalg::silu },
         // The output gate is the architecture's (silu, or Qwen3.8's sigmoid).
         gate: if config.stated().gdn_sigmoid_gate {
             &linalg::sigmoid
@@ -168,6 +177,7 @@ pub(crate) fn recurrent_attention_forward(
         },
         softplus: &super::moe::softplus,
         sigmoid: &linalg::sigmoid,
+        narrow: if typed { &narrow } else { &identity },
     };
     let heads_out = geometry.value_heads;
     let mut attended = Vec::with_capacity(rows * value_width);

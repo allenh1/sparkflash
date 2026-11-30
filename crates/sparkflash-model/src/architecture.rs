@@ -5327,9 +5327,12 @@ mod tests {
             // Both Qwen3.8 parses moved again (2026-11-28, 02da9c55, doc 09 D1) by the one stated
             // fact `draft_fold = "mean"` and nothing else: with it removed from both layouts each
             // {:#?} text hashes to its earlier pin (0x4621_cd7b_1133_ed53, 0x38f5_f9b3_a06b_dbe1).
+            // Both moved again (2026-11-30, doc 09 N3) by the two stated facts
+            // `hyper_connection.stream_update` and `lm_head.logits` (the model dtype) and nothing
+            // else (from 0x1f70_c893_5745_e096, 0xc6ec_82da_2e53_7df4).
             0x40e3_f930_9220_43c5,
-            0x1f70_c893_5745_e096,
-            0xc6ec_82da_2e53_7df4,
+            0x8744_3656_abc5_bfd3,
+            0x5974_5f3b_6d0f_7cbd,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {

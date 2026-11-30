@@ -1990,12 +1990,10 @@ const fn absorbed(part: Part) -> bool {
     )
 }
 
-/// Whether the profile names the opt-out `diagnostics.crate_arithmetic`.
+/// Whether the profile names the opt-out `diagnostics.crate_arithmetic`, as the description's
+/// values read it ([sparkflash_engine::described::crate_arithmetic]).
 fn crate_arithmetic() -> bool {
-    sparkflash_model::active_profile()
-        .diagnostics
-        .crate_arithmetic
-        .unwrap_or(false)
+    sparkflash_engine::described::crate_arithmetic()
 }
 
 /// Each language block's steps, in block order. With the opt-out `diagnostics.crate_arithmetic`

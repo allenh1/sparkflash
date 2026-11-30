@@ -778,6 +778,11 @@ pub enum ActivationRule {
     Nvfp4FourOverSix,
     /// MXFP8 E4M3 in 32-element blocks under ue8m0 scales, rounded to nearest.
     Mxfp8,
+    /// ModelOpt's static NVFP4 (W4A4): E2M1 in 16-element blocks under E4M3 block scales over
+    /// each projection's calibrated `input_scale` (`input_activations` `dynamic = false`,
+    /// `num_bits = 4`, `group_size = 16`; doc 09 N3). The scales are the projection's tensors,
+    /// read beside its weights.
+    Nvfp4Static,
 }
 
 impl ActivationRule {
@@ -787,6 +792,7 @@ impl ActivationRule {
         match self {
             Self::Nvfp4FourOverSix => "nvfp4 four-over-six",
             Self::Mxfp8 => "mxfp8",
+            Self::Nvfp4Static => "nvfp4 static",
         }
     }
 

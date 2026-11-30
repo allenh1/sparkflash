@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sparkflash_weights::ple::{PleBranch, PleHash, layer_multipliers, ple_branch};
+use sparkflash_weights::ple::{PleBranch, PleHash, layer_multipliers, ple_branch_rounded};
 
 use crate::config::{ModelConfig, PleStack};
 use crate::dtype::DType;
@@ -98,7 +98,13 @@ pub fn ple_forward(
     let hash = layer_hash(config, ple, place);
     check_constants(&prefix, &hash, source)?;
     let rows = hash.rows(history, start_pos);
-    let embeddings = lookup(&prefix, ple, &rows, source, limit)?;
+    let mut embeddings = lookup(&prefix, ple, &rows, source, limit)?;
+    // On a stated BF16 stream the table's rows are the module's BF16 weights, the dequantised
+    // code rounded once (doc 09 N3); the f32 reference keeps them unrounded.
+    let round = super::stated::stream_round(config);
+    if config.stated().bf16_stream {
+        super::stated::round_bf16(&mut embeddings);
+    }
     let read = |name: &str| linalg::decode_by_name(source, &format!("{prefix}.{name}"), limit);
     let names = PLE_TENSORS;
     let (key_proj, value_proj) = (read(names.key_proj)?, read(names.value_proj)?);
@@ -136,9 +142,9 @@ pub fn ple_forward(
         dilation: ple.ngram_size,
         eps: config.norm_eps as f32,
     };
-    let added = ple_branch(&branch, hidden, &embeddings, conv);
+    let added = ple_branch_rounded(&branch, hidden, &embeddings, conv, round);
     for (value, addition) in hidden.iter_mut().zip(added) {
-        *value += addition;
+        *value = round(*value + addition);
     }
     Ok(true)
 }
@@ -385,6 +391,7 @@ mod tests {
     use crate::config::StatedWiring;
     use crate::tensor::{TensorPlan, TensorSpec};
     use crate::weights::WeightError;
+    use sparkflash_weights::ple::ple_branch;
 
     /// A tiny stack with one PLE layer: bigrams and trigrams, two heads an order, embeddings of
     /// eight, three taps, four shards.
