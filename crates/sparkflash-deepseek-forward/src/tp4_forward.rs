@@ -18893,6 +18893,34 @@ fn run_forward_loop(
                         .slice(sparkflash_engine::tensor::MTP_ENTRY_NORM)
                         .is_some()));
         let dspark_drafter = dspark && crate::plan::dspark_block_size() > 0;
+        // A drafter directory belongs to the stated path. The released plan declares its own
+        // draft block, and DSpark wins the choice below, so a profile that also names a
+        // directory would have that directory silently ignored and the run would draft with
+        // DSpark while the caller believed otherwise. Refuse by name, and name what the
+        // directory carries when this tree has no body for it.
+        if dspark_drafter
+            && let Some(dir) = sparkflash_model::active_profile()
+                .speculation
+                .drafter
+                .as_deref()
+        {
+            let document = std::fs::read_to_string(std::path::Path::new(dir).join("config.json"))
+                .map_err(|error| format!("speculation.drafter {dir}: {error}"))?;
+            let named = match sparkflash_model::dfly2::Dfly2Config::from_json(&document) {
+                Ok(config) => format!(
+                    "it is a DFly2 drafter for a {}-layer target with {} layers drafting blocks of {} ({} drafts),",
+                    config.target_layers,
+                    config.num_hidden_layers,
+                    config.block_size,
+                    config.drafts()
+                ),
+                Err(_) => "it is not a DFly2 drafter".to_owned(),
+            };
+            return Err(format!(
+                "speculation.drafter names {dir}, but this release's plan drafts with its own DSpark block (block {}, which wins the choice); {named} and this tree has no body to run it. Unset SPARKFLASH_DRAFTER to draft with DSpark.",
+                crate::plan::dspark_block_size()
+            ));
+        }
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)
             .map(|layer| seam_wq_b.as_ref().and_then(|seam| seam.staged_for(layer)))
             .collect();
