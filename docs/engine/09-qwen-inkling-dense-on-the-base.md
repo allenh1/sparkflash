@@ -28,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131, D133-D136)
+## 1. Decisions taken for this milestone (D127-D131, D133-D141)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -67,6 +67,10 @@ They are recorded in `docs/DECISIONS.md`.
   held-row bar grown with depth (section 4, m5qs22 and m5qs23).
 * **D135, D136.** Qwen's static rule reads one input scale per matrix kind a layer, and a rank's
   held expert combine rounds its own partial (section 3, N3 on the device).
+* **D137-D140.** Dense moves through a derived layout whose arithmetic is a shipped template's,
+  takes `Route::Base`, and its parity suite becomes the base's (section 6.1).
+* **D141.** The typed PLE branch's device gate holds two BF16 ulps, one of a stream's rounded
+  gate and the re-rounding it causes (window m5qs24).
 
 ## 2. Rules that bind
 
@@ -1727,6 +1731,45 @@ The dense arm already reads the shared architecture, resolves names through
 move is the base's GQA (from Q1/Q2), the dense FFN on the stated walk, `Route::Base` at TP 1 and 4,
 and the deletion. Its bit change is the type move (BF16 streams where the producer is BF16) and the
 base's tiled bodies, held by the same four checks on the families it serves today.
+
+### 6.1 Breakdown (D137-D140)
+
+The base reads a checkpoint through its layout ([layout.rs](../../crates/sparkflash-model/src/layout.rs)):
+`[[tensor]]` rows map stored names to the base's slots, and `[stacks.language.parts]` state the
+producer's arithmetic. A family no pack transcribes has no layout, so the dense arm's one real
+asset is `sparkflash_ops::naming`, which spells every tensor of a grouped-query decoder from the
+checkpoint's own headers. The move turns that into a layout.
+
+* **D137. A checkpoint no layout matches is read through a derived layout.** The shared naming
+  probes the checkpoint and writes the same TOML a shipped layout holds (its `[[tensor]]` rows,
+  with slots, dtypes, shapes and splits from the planned tensors); `LayoutSet::load` takes it as a
+  source of this process, after the shipped and cached files, so every base reader (the plan,
+  the loader, the converter) reads it the one way. A shipped or cached layout that also matches
+  is an ambiguity refusal, as two files are today. Nothing is derived for a checkpoint the naming
+  refuses; the refusal is the naming's.
+* **D138. The derived layout's arithmetic is the Hugging Face decoder's, stated in data.** The
+  derived rows say nothing about arithmetic. Its `[stacks.language.parts]` come from one shipped
+  template, `models/layouts/hf-decoder.toml`, which states the calculus every decoder the dense
+  arm serves shares in its producer (`modeling_llama` and its copies): the norm accumulates in
+  f32 and its weight multiplies the input-typed value, the softmax runs in f32 and its
+  probabilities return to the query's type, RoPE rotates in the query's type, routing follows
+  the config's score function. The template matches no checkpoint by itself. A family whose
+  producer computes otherwise needs its own layout (`sparkflash onboard` writes the derived one
+  to `~/.cache/sparkflash/layouts/` for editing), never a branch in Rust.
+* **D139. Such a checkpoint takes `Route::Base` at TP 1 and TP 4.** `serve --checkpoint` sends a
+  checkpoint that no pack detects and whose derived layout and description open to the base's
+  engine, as GLM's; `SPARKFLASH_DENSE_DEVICE=0` still keeps the host reference, and `=1` now
+  requires the base (a checkpoint it refuses is a boot refusal naming why).
+* **D140. The dense parity suite becomes the base's.** `dense_parity.rs` holds the dense arm
+  against the host reference on in-memory fixtures; its base form writes the same fixtures to a
+  temporary checkpoint and holds the base's forward against the host on the same rows (BF16
+  stream, the base's tiled bodies), at worlds 1 and 2. `sparkflash onboard` emits the derived
+  layout instead of a crate.
+
+Steps: (1) the description of an all-grouped-query stack (its `gqa_*` geometry, the routed facts
+only where a layer routes); (2) the derived layout and the template; (3) the route; (4) the
+parity suite on the base, run on the device; (5) onboard; (6) the deletion with Qwen's and
+Inkling's.
 
 ## 7. Out of scope
 

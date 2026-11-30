@@ -426,6 +426,8 @@ pub fn from_facts(
             .as_ref()
             .is_some_and(|scaling| scaling.kind == "yarn")
     });
+    // The routed experts' facts are required only where a layer routes.
+    let routed = architecture.first_moe().is_some();
     let indexed = !integers(facts, "index_source_layers")?.is_empty();
     let compress_ratios = integers(facts, "compress_ratios")?;
     let compressed = compress_ratios.iter().any(|ratio| *ratio > 0);
@@ -444,10 +446,12 @@ pub fn from_facts(
         }
     };
     // The SwiGLU clamp sits inside the reference's `if swiglu_limit > 0`: a description that
-    // states no limit (a null) clamps nothing, which the base spells as zero. A missing fact is
-    // still refused.
+    // states no limit (a null) clamps nothing, which the base spells as zero. The clamp is the
+    // routed experts' (`Moe::clamp`), so a stack without them carries zero; a routed stack's
+    // missing fact is still refused.
     let swiglu_limit = match facts.get("swiglu_limit") {
         Some(FactValue::Null) => 0.0,
+        None if architecture.first_moe().is_none() => 0.0,
         _ => float(facts, "swiglu_limit")?,
     };
     let absorbed_latent = match facts
@@ -600,7 +604,7 @@ pub fn from_facts(
     Ok(ModelConfig {
         vocab_size: int(facts, "vocab_size")?,
         dim: int(facts, "dim")?,
-        moe_inter_dim: int(facts, "moe_inter_dim")?,
+        moe_inter_dim: by_part_int(routed, "moe_inter_dim")?,
         dense_ffn_layers: match facts.get("dense_ffn_layers") {
             Some(_) => integers(facts, "dense_ffn_layers")?,
             None => Vec::new(),
@@ -705,11 +709,24 @@ pub fn from_facts(
         dspark_n_activated_experts: opt_int(facts, "dspark_n_activated_experts")
             .unwrap_or_default(),
         n_heads: int(facts, "n_heads")?,
-        n_routed_experts: int(facts, "n_routed_experts")?,
-        n_shared_experts: int(facts, "n_shared_experts")?,
-        n_activated_experts: int(facts, "n_activated_experts")?,
-        score_func: text(facts, "score_func")?,
-        route_scale: float(facts, "route_scale")?,
+        n_routed_experts: by_part_int(routed, "n_routed_experts")?,
+        n_shared_experts: by_part_int(routed, "n_shared_experts")?,
+        n_activated_experts: by_part_int(routed, "n_activated_experts")?,
+        // A stack without routed experts routes nothing; the router's facts are the experts'.
+        score_func: if routed {
+            text(facts, "score_func")?
+        } else {
+            facts
+                .get("score_func")
+                .and_then(FactValue::as_text)
+                .unwrap_or_default()
+                .to_owned()
+        },
+        route_scale: if routed {
+            float(facts, "route_scale")?
+        } else {
+            opt_float(facts, "route_scale").unwrap_or(1.0)
+        },
         swiglu_limit,
         q_lora_rank: by_part_int(latent, "q_lora_rank")?,
         head_dim: int(facts, "head_dim")?,

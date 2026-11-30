@@ -2629,6 +2629,30 @@ mod tests {
         }
     }
 
+    /// A stack of grouped-query layers with dense FFNs (a family no pack transcribes, doc 09
+    /// section 6.1 step 1) states its own geometry for every layer and needs no routed fact.
+    #[test]
+    fn a_grouped_query_stack_states_its_own_geometry() {
+        const DENSE: &str = r#"{"model_type":"acme_dense","architectures":["AcmeDenseForCausalLM"],
+            "hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,
+            "num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":256,
+            "max_position_embeddings":512,"rms_norm_eps":1e-6,"rope_theta":10000.0,
+            "hidden_act":"silu","tie_word_embeddings":false}"#;
+        for world in [1, 4] {
+            let plan = EnginePlan::from_json(DENSE, Target::Sm121, world, 0).expect("the plan");
+            let description = Description::new(plan)
+                .unwrap_or_else(|refusal| panic!("dense TP{world}: {refusal}"));
+            let values = description.values();
+            assert_eq!(values.gqa_layers, [0, 1], "dense TP{world}");
+            assert_eq!(values.dense_ffn_layers, [0, 1], "dense TP{world}");
+            assert_eq!(
+                (values.n_heads, values.head_dim, values.q_lora_rank),
+                (4, 64, 0),
+                "dense TP{world}"
+            );
+        }
+    }
+
     /// Qwen3.8's MTP stage copies a sparse grouped-query block with routed experts and runs as
     /// it at the stage's own index; GLM's stage copies an absorbed MLA block and the released
     /// stack is not stated, so neither has one (doc 09 D1).

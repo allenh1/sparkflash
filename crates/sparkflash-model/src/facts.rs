@@ -79,6 +79,14 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
     let foreign_kda = |layer: &crate::architecture::Layer| {
         mla_stack && matches!(layer.attention.kind, AttentionKind::Kda(_))
     };
+    // A stack of grouped-query layers alone states their geometry the same way (`gqa_*`), so the
+    // device walk reads one form for a grouped-query layer whatever stack it sits in; its
+    // stack-wide attention facts stay its first layer's.
+    let gqa_stack = !mla_stack
+        && architecture
+            .layers
+            .iter()
+            .all(|layer| matches!(layer.attention.kind, AttentionKind::Gqa { .. }));
     let first = architecture
         .layers
         .iter()
@@ -223,11 +231,12 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
             FactValue::Integer(dense.intermediate as i64),
         );
     }
-    // The grouped-query layers of an MLA stack, and their one geometry.
+    // The grouped-query layers of an MLA or mixed stack, or of a grouped-query stack, and their
+    // one geometry.
     let gqa_layers: Vec<&crate::architecture::Layer> = architecture
         .layers
         .iter()
-        .filter(|layer| foreign_gqa(layer))
+        .filter(|layer| gqa_stack || foreign_gqa(layer))
         .collect();
     if let Some(gqa) = gqa_layers.first() {
         let indices = gqa_layers.iter().map(|layer| layer.index as i64).collect();
