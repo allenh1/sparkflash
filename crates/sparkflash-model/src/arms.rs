@@ -114,7 +114,8 @@ pub enum Converter {
     Qwen,
     /// GLM's ranks in the base's converted format (its walk-ordered files went with its crate).
     Glm,
-    /// Inkling-2's plan-ordered rank files, verified slot by slot against the checkpoint.
+    /// Inkling-2's ranks in the base's converted format (its plan-ordered files went with its
+    /// crate).
     Inkling,
     /// The shared architecture walk: every tensor the dynamic path reads, in walk order, at TP1.
     Walk,
@@ -728,7 +729,7 @@ impl Arm for Inkling {
     }
     fn conversion(&self) -> Conversion {
         Conversion {
-            world_size: 1,
+            world_size: 4,
             converter: Converter::Inkling,
             name: "Inkling-2-Small",
             takes_no_pad: true,
@@ -739,7 +740,7 @@ impl Arm for Inkling {
             // The release's whole window (1M): the model card's, and the group's rank files plus
             // its KV fit the four Sparks at it. --context narrows it.
             context: None,
-            lanes: 1,
+            lanes: GROUP_LANES,
         }
     }
     fn row_decode_report(&self) -> Option<&'static str> {
@@ -753,17 +754,21 @@ impl Arm for Inkling {
             // The 393.5 GB checkpoint fits four Sparks; it does not fit one or two.
             org: "thinkingmachines",
             requires_conversion: true,
-            // The arm's kernels are built into the binary (SPARKFLASH_RELATIVE_STACK_CUBIN at build
-            // time); its group takes no cubin directory.
-            requires_cubins: false,
+            // Served by the base's four-rank group from the checkpoint's own description: the
+            // base's kernels are the external cubin directory, as the released DeepSeek's are.
+            requires_cubins: true,
             lane_group: true,
         })
     }
     fn source(&self) -> Source {
         Source {
-            crate_name: "sparkflash-model-inkling2",
-            route: Route::Dynamic,
-            switches: &["SPARKFLASH_INKLING_"],
+            // The base crate carries this family's hosted proof (its described_inkling test);
+            // the family has no arm crate of its own.
+            crate_name: "sparkflash-model-deepseek-v41",
+            route: Route::Base,
+            // Its per-model names are refused (profile.rs's REFUSED_ENV): the shared prefixes at
+            // the top of the launcher's list cover every setting it reads.
+            switches: &[],
         }
     }
 }

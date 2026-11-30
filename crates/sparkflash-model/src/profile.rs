@@ -734,14 +734,6 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_DSPARK_MIN_DEPTH", "speculation.min_depth"),
     ("SPARKFLASH_DRAFT_POLICY", "speculation.depth_policy"),
     ("SPARKFLASH_DRAFT_MIN_DEPTH", "speculation.min_depth"),
-    (
-        "SPARKFLASH_INKLING_DRAFT_POLICY",
-        "speculation.depth_policy",
-    ),
-    (
-        "SPARKFLASH_INKLING_DRAFT_MIN_DEPTH",
-        "speculation.min_depth",
-    ),
     ("SPARKFLASH_DSPARK_STEPS", "speculation.dspark_steps"),
     ("SPARKFLASH_BATCH_SPEC", "speculation.batch_spec"),
     (
@@ -893,15 +885,13 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
 /// Per-model setting names phase 2 replaces, and the neutral name that replaces each.
 ///
 /// A process that sets one is refused at boot with a message naming its replacement; the
-/// neutral name writes the same typed field. Inkling's own drafting switch and its depth/policy
-/// names remain aliases because phase 0's console launches Inkling with them and the arm reads
-/// them directly; they move when that arm's settings do. GLM's own names have all moved: the
-/// family serves on the base, so its per-model spellings are refused in favour of the shared
-/// names below (four needed a shared name, added to [ENV_OVERRIDES] with this rename). The
-/// vision switch has moved too: its neutral name is the [ENV_OVERRIDES] alias for
-/// `diagnostics.vision`, which DeepSeek's device path reads through the profile and Inkling's
-/// group reads at open under the same name, so the Inkling name is refused here. The deployed site file that still sets the old name changes in
-/// the deploy that carries this rename, and that deploy waits for the owner's go-ahead.
+/// neutral name writes the same typed field, or the switch the base reads at the point of use.
+/// GLM's and Inkling's own names have all moved: both families serve on the base, so their
+/// per-model spellings are refused in favour of the shared names below (four of GLM's needed a
+/// shared name, added to [ENV_OVERRIDES] with that rename). Three Inkling names chose between
+/// walks its deleted crate carried and the base has one of; their refusal says to unset the name
+/// rather than naming a replacement. The vision switch's neutral name is the [ENV_OVERRIDES]
+/// alias for `diagnostics.vision`.
 pub const REFUSED_ENV: &[(&str, &str)] = &[
     ("SPARKFLASH_GLM_SPEC", "SPARKFLASH_DRAFT"),
     ("SPARKFLASH_GLM_SPEC_DEPTH", "SPARKFLASH_DRAFT_DEPTH"),
@@ -935,7 +925,46 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "SPARKFLASH_QWEN4_DFLASH2_MIN_DEPTH",
         "SPARKFLASH_DRAFT_MIN_DEPTH",
     ),
+    // Every `SPARKFLASH_INKLING_*` name the deleted crate read: Inkling serves on the base, so
+    // its settings are the shared ones and its per-model spelling is refused wherever the profile
+    // is read.
+    ("SPARKFLASH_INKLING_DRAFT", "SPARKFLASH_DRAFT"),
+    ("SPARKFLASH_INKLING_DRAFT_DEPTH", "SPARKFLASH_DRAFT_DEPTH"),
+    ("SPARKFLASH_INKLING_DRAFT_POLICY", "SPARKFLASH_DRAFT_POLICY"),
+    (
+        "SPARKFLASH_INKLING_DRAFT_MIN_DEPTH",
+        "SPARKFLASH_DRAFT_MIN_DEPTH",
+    ),
+    ("SPARKFLASH_INKLING_PREFILL", "SPARKFLASH_PREFILL_EXACT"),
+    (
+        "SPARKFLASH_INKLING_PREFILL_CHUNK",
+        "SPARKFLASH_PREFILL_CHUNK",
+    ),
+    ("SPARKFLASH_INKLING_MXFP8", "SPARKFLASH_EXPERT_WALK"),
+    (
+        "SPARKFLASH_INKLING_PLANES",
+        "nothing (unset it): the base's expert passes keep both activation planes",
+    ),
+    (
+        "SPARKFLASH_INKLING_ATTENTION",
+        "SPARKFLASH_RELATIVE_ATTENTION",
+    ),
+    ("SPARKFLASH_INKLING_REWIND", "SPARKFLASH_REWIND"),
+    ("SPARKFLASH_INKLING_OVERLAP", "SPARKFLASH_SEQUENCE_OVERLAP"),
+    ("SPARKFLASH_INKLING_TRACE", "SPARKFLASH_PROF"),
+    (
+        "SPARKFLASH_INKLING_CONVERTED_DIR",
+        "SPARKFLASH_CONVERTED_DIR",
+    ),
     ("SPARKFLASH_INKLING_VISION", "SPARKFLASH_VISION"),
+    (
+        "SPARKFLASH_INKLING_DRAFT_WINDOW",
+        "nothing (unset it): the base's drafter reads the window its layout states",
+    ),
+    (
+        "SPARKFLASH_INKLING_RESIDUAL_CHAIN",
+        "nothing (unset it): the base's block residual has one walk",
+    ),
 ];
 
 /// Reads and writes one `Option<bool>` field of a [ModelProfile].
@@ -1990,8 +2019,8 @@ probe = "hash"
     }
 
     /// The Inkling vision switch's per-model name is refused with the neutral switch named: the
-    /// replacement is already the [ENV_OVERRIDES] alias for `diagnostics.vision`, which
-    /// DeepSeek's device path and Inkling's group both read.
+    /// replacement is already the [ENV_OVERRIDES] alias for `diagnostics.vision`, which the
+    /// base's device path reads.
     #[test]
     fn the_inkling_vision_name_is_refused_with_the_neutral_switch() {
         let mut profile = ModelProfile::default();

@@ -409,9 +409,10 @@ def capture_served(args: argparse.Namespace) -> int:
         with urllib.request.urlopen(request, timeout=600) as response:
             return json.loads(response.read())
 
-    # An engine that reports no generated ids (the crate's group) answers 503 naming
-    # `return_token_ids`; its ids are then the serve's own tokenizer over the served text, and
-    # the document says so: a re-tokenization can split a word other than the decode did.
+    # An engine that reports no generated ids (the deleted Inkling crate's group was one) answers
+    # 503 naming `return_token_ids`; its ids are then the serve's own tokenizer over the served
+    # text, and the document says so: a re-tokenization can split a word other than the decode
+    # did.
     ids_from = "served"
     try:
         reply = post("/v1/completions", body)

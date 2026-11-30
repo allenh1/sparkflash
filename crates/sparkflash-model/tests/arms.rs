@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sparkflash_model::{ARMS, Arm as _, ModelProfile, Strategy, arm_for_weights};
+use sparkflash_model::{ARMS, ModelProfile, Strategy, arm_for_weights};
 
 /// The model crates whose arms still read the environment at the point of use.
 ///
@@ -37,11 +37,6 @@ const ENV_READ_EXCEPTIONS: &[(&str, usize)] = &[
     // out of the profile. The third is the part plug-in's integration test, which boots the same
     // synthetic checkpoint through the same switch.
     ("sparkflash-model-dense", 3),
-    // The arm's own switches stay at the point of use. One of the twenty is the neutral
-    // SPARKFLASH_VISION read at a group's open: the profile's alias writes diagnostics.vision
-    // for DeepSeek, and the group reads the same variable directly so every rank chooses the
-    // same engine. The per-model SPARKFLASH_INKLING_VISION is refused by profile.rs.
-    ("sparkflash-model-inkling2", 20),
     // The device arm reads the numerics dumps' switches once a session
     // (SPARKFLASH_NUMERICS_COVERAGE/_MONITORS/_MODEL/_SAMPLE). They select a diagnostic dump
     // path, not served arithmetic, so they stay out of the profile table like the recorders'
@@ -277,14 +272,5 @@ fn the_group_launcher_forwards_every_arms_switches() {
                 arm.id()
             );
         }
-    }
-    // Inkling's site launcher forwards the arm's own prefix the same way.
-    let inkling = fs::read_to_string(root().join("scripts/inkling-env.sh"))
-        .expect("the Inkling launcher's environment");
-    for switch in sparkflash_model::Inkling.source().switches {
-        assert!(
-            inkling.contains(&format!("grep '^{switch}'")),
-            "scripts/inkling-env.sh does not forward {switch}*"
-        );
     }
 }

@@ -10,7 +10,13 @@ weights = "inkling2-small-nvfp4"
 
 [runtime]
 context_tokens = 262144
-concurrency = 1
+# The four-rank group serves four lanes at once, the registration's GROUP_LANES.
+concurrency = 4
+# The memory every lane's chunks may hold together on a rank (MiB). The base refuses a budget it
+# cannot back once setup is done, and an Inkling rank has about 20 GiB left after its weights and
+# scratch, so the base's 24 GiB default is refused; 4 GiB backs four lanes' windowed relative KV
+# and their prefixes with room to spare.
+lane_memory_mb = 4096
 
 [prefill]
 enabled = true
@@ -25,8 +31,9 @@ exact = false
 tensor_cores = false
 
 [speculation]
-# The five-layer DSpark stage is carried but the first serving milestone does not draft.
-enabled = false
+# The checkpoint's DSpark drafter stage drafts: on the base a drafted turn's tokens equal the
+# plain turn's, and it decodes faster.
+enabled = true
 
 [sequence]
 parallel = false

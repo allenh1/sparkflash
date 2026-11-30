@@ -1993,9 +1993,9 @@ struct RelativeWindowShared {
     float part[MG][2 + RELATIVE_MAX_HEAD_DIM];
 };
 
-// device.rs launches the window with WINDOW_SHARED dynamic bytes.
+// The relative walk launches the window with WINDOW_SHARED dynamic bytes, so the two must agree.
 static_assert(sizeof(RelativeWindowShared<RELATIVE_WINDOW_GROUPS>) == 75920,
-              "WINDOW_SHARED in crates/sparkflash-model-inkling2/src/device.rs");
+              "WINDOW_SHARED in crates/sparkflash-ops/src/relative_walk.rs");
 
 // A run's staged value rows: key i's at staged[i].
 struct RelativeStagedRows {

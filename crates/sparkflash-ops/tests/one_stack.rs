@@ -565,7 +565,13 @@ fn the_ops_crate_is_a_workspace_member() {
 /// identity and teacher forcing then took it to 35,003, over the gate; the vLLM logprob
 /// arithmetic those paths share moved to `sparkflash_serve::logprobs` (doc 09), where the generic
 /// host driver reads the same functions, and the tree measured 34,547, so the gate is one above.
-const CLI_SOURCE_LINE_LIMIT: usize = 34_548;
+/// The tree stood at 35,027, over the gate, at the head milestone 5's Inkling move started from.
+/// Milestone 5 (2026-11-30) took 563 lines out with Inkling's move
+/// onto the base: the `inkling-tp4` subcommand (`inkling_tp4.rs`, 173), the device group's serve
+/// (`serve/inkling_group.rs`, 76) and the group options, the group branches of the dynamic route,
+/// and the plan-ordered converter's branches. The tree measured 34,464 after the crate was
+/// deleted, so the gate is one above that.
+const CLI_SOURCE_LINE_LIMIT: usize = 34_465;
 
 #[test]
 fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {

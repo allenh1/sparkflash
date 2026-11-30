@@ -29,9 +29,9 @@
 #   SPARKFLASH_OLD_BIN       the frozen pre-move build with the tick-trace emission cherry-picked
 #   DEEPSEEK_CHECKPOINT      the DeepSeek-V4.1 checkpoint directory on every node
 #   GLM_CHECKPOINT           GLM-5.3-Flash FP8, QWEN_CHECKPOINT Qwen3.8-Flash-Next NVFP4
+#   INKLING_CHECKPOINT       Inkling-2-Small NVFP4 (served on the base, as GLM is)
 #   DENSE_CHECKPOINT         a dense checkpoint (the synthetic one is enough), DENSE_MODEL its id
 #   LONG_PROMPT              the served checks' long prompt (a text file of 60,000 characters)
-#   INKLING_SITE             the Inkling site file scripts/inkling-env.sh reads
 set -uo pipefail
 
 APPLY=0
@@ -46,6 +46,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 : "${DEEPSEEK_CHECKPOINT:=<DeepSeek-V4.1 checkpoint>}"
 : "${GLM_CHECKPOINT:=<GLM-5.3-Flash FP8 checkpoint>}"
 : "${QWEN_CHECKPOINT:=<Qwen3.8-Flash-Next NVFP4 checkpoint>}"
+: "${INKLING_CHECKPOINT:=<Inkling-2-Small NVFP4 checkpoint>}"
 : "${DENSE_CHECKPOINT:=<dense checkpoint>}"
 : "${DENSE_MODEL:=<dense model id>}"
 : "${LONG_PROMPT:=<long prompt file>}"
@@ -57,7 +58,7 @@ STEPS=(
   "dense TP 4 on the NCCL leg|SPARKFLASH_CHECKPOINT=$DENSE_CHECKPOINT SPARKFLASH_MODEL=$DENSE_MODEL SPARK_COMM_REDUCE=nccl $FOUR launch|$GATE|$FOUR stop"
   "GLM-5.3 TP 4, released checkpoint, NCCL leg|SPARKFLASH_CHECKPOINT=$GLM_CHECKPOINT SPARKFLASH_MODEL=glm5.3-flash-fp8 SPARK_COMM_REDUCE=nccl $FOUR launch|$GATE|python3 $ROOT/scripts/numerics.py check --url http://127.0.0.1:8000|$FOUR stop"
   "Qwen3.8 TP 4, released checkpoint, NCCL leg|SPARKFLASH_CHECKPOINT=$QWEN_CHECKPOINT SPARKFLASH_MODEL=qwen3.8-flash-next-nvfp4 SPARK_COMM_REDUCE=nccl $FOUR launch|$GATE|python3 $ROOT/scripts/numerics.py check --url http://127.0.0.1:8000|$FOUR stop"
-  "Inkling's image group (the request frame before the start)|$ROOT/scripts/inkling-serve-group.sh launch|python3 $ROOT/scripts/inkling-image-probe.py|$GATE|$ROOT/scripts/inkling-serve-group.sh stop"
+  "Inkling-2 TP 4 on the base, image turns (the request frame before the start)|SPARKFLASH_CHECKPOINT=$INKLING_CHECKPOINT SPARKFLASH_MODEL=inkling2-small-nvfp4 SPARK_COMM_REDUCE=nccl $FOUR launch|python3 $ROOT/scripts/inkling-image-probe.py|$GATE|$FOUR stop"
   "DeepSeek TP 4 on the two-rail RDMA exchange (the default)|SPARKFLASH_CHECKPOINT=$DEEPSEEK_CHECKPOINT $FOUR launch|$GATE|$FOUR stop"
   "DeepSeek's Batch device gate (the tick-trace A/B)|python3 $ROOT/scripts/tick-trace-ab.py --old $SPARKFLASH_OLD_BIN --new $SPARKFLASH_BIN --checkpoint $DEEPSEEK_CHECKPOINT --site-script $FOUR"
 )

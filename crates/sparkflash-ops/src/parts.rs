@@ -226,9 +226,9 @@ const SHORT_CONV_MAX_KERNEL: usize = 8;
 
 /// The first row a chained block residual takes.
 ///
-/// The chunk walk chains a residual only when it has more than `RESIDUAL_SPLIT_PAIRS` (8) rows
-/// (`crates/sparkflash-model-inkling2/src/device.rs`), so the catalogue's band starts one past
-/// that. Below it the walk launches the one- or two-launch form.
+/// The chained residual is for more than eight rows (the `RESIDUAL_SPLIT_PAIRS` of the Inkling
+/// crate's chunk walk, deleted 2026-11-30), so the catalogue's band starts one past that. Below
+/// it a walk launches the one- or two-launch form.
 const INKLING_CHAIN_FIRST_ROWS: usize = 9;
 
 /// The shape rule of one catalogue entry.
@@ -1866,7 +1866,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),
-            // The six passes' head-only forms (SPARKFLASH_INKLING_PLANES=head).
+            // The six passes' head-only forms; the base launches none, and the deleted Inkling
+            // crate's planes switch was their only caller.
             tc_tile("bulk_moe_gate_up_capped_head", &[Precision::NvFp4]),
             tc_tile("bulk_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_head", &[Precision::NvFp4]),
@@ -2042,7 +2043,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),
-            // The six passes' head-only forms (SPARKFLASH_INKLING_PLANES=head).
+            // The six passes' head-only forms; the base launches none, and the deleted Inkling
+            // crate's planes switch was their only caller.
             tc_tile("bulk_moe_gate_up_capped_head", &[Precision::NvFp4]),
             tc_tile("bulk_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_head", &[Precision::NvFp4]),

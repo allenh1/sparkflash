@@ -25,11 +25,12 @@
 //!
 //! A checkpoint whose `config.json` names Qwen4-Exp's model type is converted by its pack
 //! instead ([sparkflash_model_qwen4_exp::convert]), or through the base's converter with `--base`
-//! (W1, until its arms take the base); GLM-5.3's converts through the base's converter, the same
-//! walk over the description's stated splits. Inkling-2 and a novel architecture convert
-//! into the same container, one walk-ordered file a rank of the `--tp-world-size` world holding
-//! that rank's share ([sparkflash_weights::rank_file::SlotIndex]); one path converts and inspects
-//! both. `--inspect` tells the three apart by the model a file's index names.
+//! (W1, until its arm takes the base); GLM-5.3's and Inkling-2's convert through the base's
+//! converter, the same walk over the description's stated splits. A novel architecture converts
+//! into the same container as the Qwen pack, one walk-ordered file a rank of the
+//! `--tp-world-size` world holding that rank's share
+//! ([sparkflash_weights::rank_file::SlotIndex]); one path converts and inspects both. `--inspect`
+//! tells the three apart by the model a file's index names.
 //!
 //! `--model ORG/REPO` resolves the snapshot through the hub cache. Dispatch is the checkpoint's
 //! own `Architecture` and the converter its family's `sparkflash_model::ARMS` entry names
@@ -52,10 +53,6 @@ use sparkflash_device::converted::{
 use sparkflash_engine::parallel_tp::TpLayout;
 use sparkflash_engine::safetensors::SafeTensorsSource;
 use sparkflash_model::{Architecture, Arm as _, Converter, Target};
-use sparkflash_model_inkling2::config::Inkling2Config;
-use sparkflash_model_inkling2::convert::{
-    InklingRecords, convert_rank as inkling_convert_rank, verify_rank as inkling_verify_rank,
-};
 use sparkflash_model_qwen4_exp::Qwen4ExpConfig;
 use sparkflash_model_qwen4_exp::convert::{Nvfp4Scalars, convert_rank as qwen_convert_rank};
 use sparkflash_ops::engine_plan::EnginePlan;
@@ -73,7 +70,15 @@ fn emit_progress(done: u64, total: u64, detail: &str) {
 }
 
 /// Usage string for `sparkflash convert`.
-pub const USAGE: &str = "sparkflash convert (--checkpoint DIR | --model ORG/REPO) [--output-dir DIR] [--tp-world-size W] [--tp-rank R | --ranks 0,1,2,3] [--no-pad-moe-640] [--expert-split experts|intermediate|rows] [--base] [--no-verify] | sparkflash convert --inspect FILE [--verify-weights]";
+pub const USAGE: &str = "sparkflash convert (--checkpoint DIR | --model ORG/REPO) [--output-dir DIR] [--tp-world-size W] [--tp-rank R | --ranks 0,1,2,3] [--no-pad-moe-640] [--base] [--no-verify] | sparkflash convert --inspect FILE [--verify-weights]";
+
+/// The refusal `--expert-split` gets. The flag chose how Inkling-2's own rank files divided the
+/// routed experts; its family converts through the base's converter now, whose rank files split
+/// the experts by the share the checkpoint's layout states, so the flag has nothing to choose.
+const EXPERT_SPLIT_RETIRED: &str = "--expert-split is retired: Inkling-2 converts through the base's converter, whose rank files split the routed experts by the share the layout states";
+
+/// The model name Inkling-2's retired plan-ordered rank files recorded in their index.
+const RETIRED_INKLING_MODEL: &str = "inkling2";
 
 /// Entry point called by `main.rs`.
 pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
@@ -103,11 +108,9 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     let mut world_size: Option<usize> = None;
     let mut ranks: Vec<usize> = Vec::new();
     let mut pad_moe_640 = true;
-    // Inkling-2 only: how its rank files divide the routed experts (None is the default split).
-    let mut expert_split: Option<sparkflash_model_inkling2::ExpertSplit> = None;
     let mut verify = true;
-    // Qwen and Inkling, until their arms take the base (S): convert through the base's converter
-    // (W) instead of the crate's pack. The crates still serve from their own conversions.
+    // Qwen, until its arm takes the base (S): convert through the base's converter (W) instead of
+    // the crate's pack. The crate still serves from its own conversions.
     let mut base = false;
     let mut inspect: Option<PathBuf> = None;
     let mut verify_weights = false;
@@ -155,13 +158,8 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                 }
             }
             "--no-pad-moe-640" => pad_moe_640 = false,
-            "--expert-split" => {
-                let raw = take("--expert-split")?;
-                expert_split = Some(
-                    sparkflash_model_inkling2::ExpertSplit::parse(&raw)
-                        .map_err(|error| format!("--expert-split: {error}"))?,
-                );
-            }
+            // Inkling-2's retired rank-file layout: refused by name, never accepted and dropped.
+            "--expert-split" => return Err(EXPERT_SPLIT_RETIRED.to_owned()),
             "--no-verify" => verify = false,
             "--base" => base = true,
             "--verify-weights" | "--verify" => {
@@ -176,12 +174,6 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     }
 
     if let Some(path) = inspect {
-        if expert_split.is_some() {
-            return Err(
-                "--expert-split names a conversion's layout; --inspect reads it from the file"
-                    .to_owned(),
-            );
-        }
         if base {
             return Err(
                 "--base names a conversion's converter; --inspect reads the file's own".to_owned(),
@@ -218,12 +210,6 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
         let conversion = sparkflash_model::arm_for_family(&architecture.family)
             .map_or(sparkflash_model::Dense.conversion(), |arm| arm.conversion());
         let world = world_size.unwrap_or(conversion.world_size);
-        if expert_split.is_some() && conversion.converter != Converter::Inkling {
-            return Err(format!(
-                "--expert-split is Inkling-2's rank-file layout, and this checkpoint is {:?}",
-                architecture.family
-            ));
-        }
         if !conversion.released() && world != 1 {
             return Err(format!(
                 "{} (model_type {:?}) is a dynamic host checkpoint, whose raw walk order is TP1; --tp-world-size {world} would write {world} whole copies, not a shard",
@@ -243,14 +229,13 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             allows_no_pad: conversion.takes_no_pad,
         };
         match conversion.converter {
-            // DeepSeek and GLM convert through the base's converter, below, with or without
-            // --base: the flag states what they already do.
-            Converter::DeepSeek | Converter::Glm => {}
+            // DeepSeek, GLM and Inkling convert through the base's converter, below, with or
+            // without --base: the flag states what they already do. Inkling's expert stacks split
+            // by the layout's stated intermediate share, read in their stored order.
+            Converter::DeepSeek | Converter::Glm | Converter::Inkling => {}
             // W1: Qwen's ranks in the base's converted format, planned from the layout's stated
             // splits; the PLE table shards stay on disk (the Engram table's placement).
-            // W for Inkling likewise: its ranks in the base's converted format, the expert stacks
-            // split by the layout's stated intermediate share, read in their stored order.
-            Converter::Qwen | Converter::Inkling if base => base_world = Some(world),
+            Converter::Qwen if base => base_world = Some(world),
             Converter::Qwen => {
                 let config = Qwen4ExpConfig::from_json(&text)
                     .map_err(|error| unparsed(error.to_string()))?;
@@ -263,36 +248,9 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             }
             Converter::Walk if base => {
                 return Err(format!(
-                    "--base converts a Qwen or Inkling checkpoint through the base's converter; {:?} has no base conversion yet",
+                    "--base converts a Qwen checkpoint through the base's converter; {:?} has no base conversion yet",
                     architecture.family
                 ));
-            }
-            Converter::Inkling => {
-                // Inkling-2's plan already names every rank's bytes, so its converter is a walk
-                // over that plan through the shared rank-file container; the pack only selects
-                // the ranks and prints. The closure verifies the file against the checkpoint,
-                // slot digest included, so the pack's own payload re-read would be a third pass
-                // over 97.5 GB per rank for a weaker check (the header against itself).
-                let mut config = Inkling2Config::from_checkpoint_dir(&checkpoint_dir)
-                    .map_err(|error| unparsed(error.to_string()))?;
-                if let Some(split) = expert_split.take() {
-                    config.expert_split = split;
-                }
-                let slot_pack = SlotPack {
-                    verify: false,
-                    ..slot_pack
-                };
-                return slot_pack.convert::<InklingRecords>(
-                    &checkpoint_dir,
-                    |source, layout, label| {
-                        let converted =
-                            inkling_convert_rank(source, &config, layout, &out_dir, label)?;
-                        if verify {
-                            inkling_verify_rank(&converted.path, source, &config, layout)?;
-                        }
-                        Ok(converted)
-                    },
-                );
             }
             Converter::Walk => {
                 // A novel architecture composed of supported parts: convert it through the
@@ -327,15 +285,9 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             }
         }
     }
-    if expert_split.is_some() {
-        return Err(format!(
-            "--expert-split is Inkling-2's rank-file layout, and {} has no config.json naming one",
-            checkpoint_dir.display()
-        ));
-    }
     if base && !described {
         return Err(format!(
-            "--base converts a Qwen or Inkling checkpoint through the base's converter, and {} has no config.json naming one",
+            "--base converts a Qwen checkpoint through the base's converter, and {} has no config.json naming one",
             checkpoint_dir.display()
         ));
     }
@@ -430,13 +382,6 @@ impl SlotRecords for DynamicRecords {
     const MODEL: &'static str = "dynamic";
 }
 
-impl ShownRecords for InklingRecords {
-    fn shown(&self) -> String {
-        // The plan names every slot from the configuration and this split.
-        format!(", experts split by {}", self.experts.name())
-    }
-}
-
 impl ShownRecords for DynamicRecords {
     fn shown(&self) -> String {
         String::new()
@@ -505,7 +450,7 @@ impl ShownRecords for Nvfp4Scalars {
     }
 }
 
-/// A conversion by a pack that writes walk-ordered rank files (Qwen4-Exp and GLM-5.3).
+/// A conversion that writes walk-ordered rank files (the Qwen4-Exp pack and the shared walk).
 struct SlotPack<'a> {
     /// The model, as an error names it.
     name: &'static str,
@@ -617,8 +562,13 @@ fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String
     if model == Some(DynamicRecords::MODEL) {
         return inspect_slot_file::<DynamicRecords>(path, preamble, verify_weights);
     }
-    if model == Some(InklingRecords::MODEL) {
-        return inspect_slot_file::<InklingRecords>(path, preamble, verify_weights);
+    // Inkling-2's plan-ordered format went with its crate: its family converts on the base now,
+    // so a file from that format is refused by name rather than misread as the base's.
+    if model == Some(RETIRED_INKLING_MODEL) {
+        return Err(format!(
+            "{} is an Inkling-2 rank file in the retired plan-ordered format; reconvert the checkpoint (sparkflash convert), which writes the base's ranks",
+            path.display()
+        ));
     }
     let (preamble, header) = inspect_converted_rank(path)?;
     if verify_weights {
@@ -778,12 +728,13 @@ mod tests {
         );
     }
 
-    /// `--base` sends an Inkling checkpoint through the base's converter too (doc 09 W): the
-    /// tiny written from its description with the release's quantization groups converts at
-    /// worlds 1, 2 and 4, every rank's file and the manifest written, and an `--expert-split`
-    /// (the crate's rank-file layout) is not the base's.
+    /// An Inkling checkpoint converts through the base's converter (doc 09 W), as GLM's does:
+    /// the tiny written from its description with the release's quantization groups converts at
+    /// worlds 1, 2 and 4, every rank's file and the manifest written, with or without `--base`
+    /// (the flag states what the family already does). `--expert-split`, the deleted crate's
+    /// rank-file layout, is refused by name rather than accepted and dropped.
     #[test]
-    fn base_converts_an_inkling_checkpoint_through_the_base_converter() {
+    fn an_inkling_checkpoint_converts_through_the_base_converter() {
         const CONFIG: &str = include_str!(
             "../../sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
         );
@@ -807,19 +758,23 @@ mod tests {
             2,
         )
         .expect("the tiny writes");
-        for world in [1usize, 2, 4] {
+        // World 1 says --base; world 4 is the registration's, so it names no world at all.
+        for (world, named, base) in [(1usize, true, true), (2, true, false), (4, false, false)] {
             let output = tempfile::tempdir().expect("an output directory");
             let world_text = world.to_string();
-            let lines = run_lines(&[
+            let mut args = vec![
                 "--checkpoint",
                 directory.path().to_str().unwrap(),
                 "--output-dir",
                 output.path().to_str().unwrap(),
-                "--tp-world-size",
-                &world_text,
-                "--base",
-            ])
-            .unwrap_or_else(|error| panic!("world {world}: {error}"));
+            ];
+            if named {
+                args.extend(["--tp-world-size", world_text.as_str()]);
+            }
+            if base {
+                args.push("--base");
+            }
+            let lines = run_lines(&args).unwrap_or_else(|error| panic!("world {world}: {error}"));
             assert!(
                 lines.iter().any(|line| line.contains("manifest")),
                 "{lines:?}"
@@ -834,6 +789,17 @@ mod tests {
                 );
             }
         }
+        let error = run_lines(&[
+            "--checkpoint",
+            directory.path().to_str().unwrap(),
+            "--expert-split",
+            "rows",
+        ])
+        .expect_err("the retired layout flag is refused");
+        assert!(
+            error.contains("--expert-split is retired"),
+            "the refusal should name the flag: {error}"
+        );
     }
 
     /// A checkpoint whose `config.json` names Qwen4-Exp is the Qwen pack's to convert: TP=1 by

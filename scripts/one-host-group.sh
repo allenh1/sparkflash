@@ -22,11 +22,11 @@
 #                             [--port PORT] [--apply]
 #
 # <arm> names the group the ranks form, which is the serve flag set they take:
-#   dense, glm, qwen, deepseek
+#   dense, glm, qwen, deepseek, inkling
 #                      --tp4-rank: a tensor-parallel group, partials summed on the host seam
 #                      (SPARK_COMM_REDUCE=tcp), since one GPU has no NCCL peer of its own.
-#                      DeepSeek also takes --cubins DIR (its device kernels) and --tokenizer
-#   inkling            --rank: the device arm's group, over --converted rank files
+#                      DeepSeek, and GLM and Inkling on the base, also take --cubins DIR (the
+#                      base's device kernels); DeepSeek takes --tokenizer
 #   dory               --recurrence-rank: the latent-recurrence ring (NCCL, --recurrence-net any)
 # world is 2 or 4 (default 2); deepseek also takes 1, where the engine opens no communicator and
 # no transport. Dory's ring takes world == its loop count and needs an NCCL
@@ -93,7 +93,7 @@ fi
 # Each rank's group flags, and the weights one rank holds as a share of the checkpoint's.
 ENVIRONMENT=()
 case "$ARM" in
-  dense|glm|qwen|deepseek)
+  dense|glm|qwen|deepseek|inkling)
     ENVIRONMENT=(SPARK_COMM_REDUCE=tcp)
     [ -n "$CUBINS" ] && ENVIRONMENT+=(SPARKFLASH_CUBINS="$CUBINS")
     group() {
@@ -102,11 +102,6 @@ case "$ARM" in
       echo "$ranks"
       [ -n "$CUBINS" ] && echo --tp4-device "$CUBINS"
     }
-    SHARE="$WORLD" ;;
-  inkling)
-    [ -n "$CONVERTED" ] || { echo "one-host-group: inkling's group reads --converted DIR (its rank files)" >&2; exit 2; }
-    ENVIRONMENT=(SPARK_COMM_REDUCE=tcp)
-    group() { echo "--rank $1 --world $WORLD --peer $PEERS --control-port 29620 --converted $CONVERTED"; }
     SHARE="$WORLD" ;;
   dory)
     group() { echo "--recurrence-rank $1 --recurrence-peers $PEERS --recurrence-port 29801 --recurrence-net any"; }

@@ -68,8 +68,8 @@ cuda = ["dep:cudarc"]
 # The direct-RDMA exchange's device side (src/write_exchange.rs): the pinned slab, the doorbell
 # kernels' launches and the run-wide switch, over sparkflash-comm's verbs backend. It is a
 # feature because the verbs backend is: a build without it still has every kernel, and the
-# arms that ring the doorbell (the DeepSeek forward, the Inkling device arm) turn it on with
-# their own rdma feature. The edge is acyclic: sparkflash-comm depends on no kernel crate.
+# crates that ring the doorbell (the base's forward and the shared ops) turn it on with their
+# own rdma feature. The edge is acyclic: sparkflash-comm depends on no kernel crate.
 rdma = ["dep:sparkflash-comm", "sparkflash-comm/rdma"]
 
 [dev-dependencies]

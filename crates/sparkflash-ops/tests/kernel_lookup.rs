@@ -76,12 +76,6 @@ const EXEMPTIONS: &[Exemption] = &[
         why: "a single-operation check loads the cubin it measures by symbol, not through a serving arm",
     },
     Exemption {
-        crate_name: "sparkflash-model-inkling2",
-        file: "examples/nvfp4_expert_inkling.rs",
-        sites: 3,
-        why: "a single-operation check loads the cubin it measures by symbol, not through a serving arm",
-    },
-    Exemption {
         crate_name: "sparkflash-deepseek-forward",
         file: "src/tp4_forward/vision.rs",
         sites: 1,
@@ -237,7 +231,6 @@ fn a_converted_arm_holds_no_string_lookup() {
     for arm in [
         "sparkflash-model-dense",
         "sparkflash-model-qwen4-exp",
-        "sparkflash-model-inkling2",
         "sparkflash-model-dory",
     ] {
         // A file under examples/ is a check tool, not a serving launch: it loads the cubin it
