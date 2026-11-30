@@ -577,13 +577,9 @@ pub(crate) fn base_route(
         let source = sparkflash_weights::safetensors::open_checkpoint(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
         sparkflash_ops::derived_layout::register(architecture, &value, &source)?;
-        let plan = EnginePlan::walk_from_path(
-            &directory.join("config.json"),
-            Target::Sm121,
-            world,
-            rank,
-        )
-        .map_err(|error| error.to_string())?;
+        let plan =
+            EnginePlan::walk_from_path(&directory.join("config.json"), Target::Sm121, world, rank)
+                .map_err(|error| error.to_string())?;
         sparkflash_deepseek_forward::plan::values_from_plan(&plan)
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -889,6 +885,21 @@ pub(crate) fn respond(
         Dialect::Qwen | Dialect::Dory => sparkflash_api::qwen::QwenResponseEngine::layer(driver),
         Dialect::Deepseek => driver,
         Dialect::Inkling => sparkflash_api::inkling::InklingResponseEngine::layer(driver),
+    }
+}
+
+/// The response engine the four-rank device driver answers through in `dialect`. The device
+/// driver splits a `</think>` reasoning channel and DeepSeek's calls itself, so the dialects it
+/// already served keep its raw replies. Inkling's channels are marker tokens no driver reads:
+/// without its layer a thinking message, the answer and a call's JSON reached the client as one
+/// content string, and no call was ever lifted.
+pub(crate) fn respond_device(
+    dialect: Dialect,
+    driver: Arc<dyn ApiInferenceEngine>,
+) -> Arc<dyn ApiInferenceEngine> {
+    match dialect {
+        Dialect::Inkling => respond(dialect, driver),
+        Dialect::Deepseek | Dialect::Qwen | Dialect::Glm | Dialect::Dory => driver,
     }
 }
 
