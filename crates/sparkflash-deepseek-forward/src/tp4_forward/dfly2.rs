@@ -166,9 +166,24 @@ pub(super) struct Dfly2Read {
     collapse: u64,
     /// dfly2_scan's `[MAX_BLOCK][chunks]` greatest values, their indices and chunk masses.
     scan: [u64; 3],
-    /// (blocks drafted, correction passes), for the periodic report.
-    passes: Cell<(u64, u64)>,
+    /// The blocks drafted so far, for the periodic report.
+    passes: Cell<Tally>,
     allocations: Vec<Deviceptr>,
+}
+
+/// The blocks a [Dfly2Read] has drafted, for its periodic report.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    blocks: u64,
+    /// Correction passes.
+    passes: u64,
+    /// Drafts handed to the verify.
+    drafts: u64,
+    /// Blocks the depth rule ended before all k drafts were the chain's.
+    stopped: u64,
+    /// From the block's start to its first pass's read, and from there to its last pass's.
+    first_ms: f64,
+    later_ms: f64,
 }
 
 impl Dfly2Read {
@@ -714,7 +729,7 @@ pub(super) fn open(
             [alloc(entries * 4)?, alloc(entries * 4)?, alloc(entries * 4)?]
         },
         correction,
-        passes: Cell::new((0, 0)),
+        passes: Cell::new(Tally::default()),
         allocations,
     };
     eprintln!(
@@ -1285,6 +1300,12 @@ impl DeviceLayer<'_> {
     /// fusion, the three layers, the uncorrected head's drafts, then correction passes until the
     /// first `k` drafts are the chain's. With `verify` rows the verify's first rows are embedded
     /// after (see [DeviceLayer::draft_block]).
+    ///
+    /// Draft i is the chain's (the one a slot-by-slot correction would pick) once the drafts
+    /// before it were a pass's inputs, and so is its probability. With `more`, the passes also
+    /// stop once those exact drafts are more than the depth rule would verify: the rule's depth
+    /// over a prefix it would not verify all of is its depth over the whole chain, so the block
+    /// returns that exact prefix and the verify takes the same depth it would have over all k.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dfly2_block_lane(
         &self,
@@ -1295,7 +1316,9 @@ impl DeviceLayer<'_> {
         (embed, exchange): (u64, (usize, usize)),
         k: usize,
         verify: usize,
+        more: super::draft::KeepDrafting<'_>,
     ) -> Result<Drafts, String> {
+        let started = std::time::Instant::now();
         let read = draft.dfly2.as_deref().ok_or("dfly2: no read")?;
         let b = rows.b;
         let dim = self.dim;
@@ -1306,6 +1329,11 @@ impl DeviceLayer<'_> {
             return Err(format!(
                 "dfly2: a block at {d} with {k} drafts and {verify} verify rows is outside the run \
                  or the block's {drafts} drafts"
+            ));
+        }
+        if more.is_some() && verify > 0 {
+            return Err(format!(
+                "dfly2: a block that may stop early queues no verify rows, not {verify}"
             ));
         }
         let slot = self.dfly2_slot(read, block.lane)?;
@@ -1405,6 +1433,9 @@ impl DeviceLayer<'_> {
         )?;
         let mut words = [0u32; CHAIN_WORDS];
         let mut passes = 0u64;
+        let mut first_read = None;
+        // How many leading drafts the block hands out: k, or the exact prefix the rule stopped at.
+        let mut handed = k;
         for pass in 0..drafts {
             self.dfly2_copy(
                 read,
@@ -1427,6 +1458,7 @@ impl DeviceLayer<'_> {
             for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
                 *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
+            first_read.get_or_insert_with(std::time::Instant::now);
             // Draft i is exact once the drafts before it were the pass's inputs.
             let exact = 1 + (0..drafts - 1)
                 .take_while(|&i| words[CHAIN_USED + i] == words[2 + i])
@@ -1434,14 +1466,38 @@ impl DeviceLayer<'_> {
             if exact >= k {
                 break;
             }
+            if let Some(keep) = more {
+                let probs: Vec<f32> = words[CHAIN_PROBS..CHAIN_PROBS + exact]
+                    .iter()
+                    .map(|&bits| f32::from_bits(bits))
+                    .collect();
+                if !keep(&probs) {
+                    handed = exact;
+                    break;
+                }
+            }
         }
-        let (blocks, total) = read.passes.get();
-        read.passes.set((blocks + 1, total + passes));
-        if (blocks + 1) % 256 == 0 && rank == 0 {
+        let ended = std::time::Instant::now();
+        let first = first_read.unwrap_or(ended);
+        let mut tally = read.passes.get();
+        tally.blocks += 1;
+        tally.passes += passes;
+        tally.drafts += handed as u64;
+        tally.stopped += u64::from(handed < k);
+        tally.first_ms += (first - started).as_secs_f64() * 1e3;
+        tally.later_ms += (ended - first).as_secs_f64() * 1e3;
+        read.passes.set(tally);
+        if tally.blocks % 256 == 0 && rank == 0 {
+            let blocks = tally.blocks as f64;
             eprintln!(
-                "dfly2: {} blocks, {:.2} correction passes a block",
-                blocks + 1,
-                (total + passes) as f64 / (blocks + 1) as f64
+                "dfly2: {} blocks, {:.2} correction passes and {:.2} drafts a block ({:.1}% ended \
+                 by the depth rule), {:.2} ms to the first pass's read, {:.2} ms a later pass",
+                tally.blocks,
+                tally.passes as f64 / blocks,
+                tally.drafts as f64 / blocks,
+                100.0 * tally.stopped as f64 / blocks,
+                tally.first_ms / blocks,
+                tally.later_ms / (tally.passes - tally.blocks).max(1) as f64,
             );
         }
         if verify > 0 {
@@ -1457,8 +1513,8 @@ impl DeviceLayer<'_> {
             )?;
         }
         Ok((
-            words[2..2 + k].to_vec(),
-            words[CHAIN_PROBS..CHAIN_PROBS + k]
+            words[2..2 + handed].to_vec(),
+            words[CHAIN_PROBS..CHAIN_PROBS + handed]
                 .iter()
                 .map(|&bits| f32::from_bits(bits))
                 .collect(),
@@ -1477,6 +1533,7 @@ impl DeviceLayer<'_> {
         k: usize,
         verify: usize,
         sampler: &super::sample::Sampler,
+        more: super::draft::KeepDrafting<'_>,
     ) -> Result<Drafts, String> {
         self.dfly2_block_lane(
             rows,
@@ -1491,6 +1548,7 @@ impl DeviceLayer<'_> {
             device_row,
             k,
             verify,
+            more,
         )
     }
 }

@@ -1465,6 +1465,7 @@ impl DeviceLayer<'_> {
                 k,
                 verify,
                 sampler,
+                more,
             );
         }
         let n = draft_block();
@@ -1617,6 +1618,7 @@ impl DeviceLayer<'_> {
                             (embed, exchange),
                             k,
                             0,
+                            None,
                         )
                     })
                     .collect();

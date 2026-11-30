@@ -1282,6 +1282,18 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.device.vision_release(id);
         let seq = &mut self.seqs[index];
         seq.done = true;
+        if self.print && seq.steps > 0 {
+            let per = |total: f64| total / seq.steps as f64;
+            println!(
+                "spec request {id}: {} steps, {:.3} tokens a step, {:.2} drafts verified a step, \
+                 draft {:.2} ms a step, verify {:.2} ms a step",
+                seq.steps,
+                (seq.accepted + seq.steps) as f64 / seq.steps as f64,
+                per(seq.verified as f64),
+                per(seq.draft_ms),
+                per(seq.verify_ms),
+            );
+        }
         if let Some(lane) = seq.lane.take() {
             let lane = &mut self.lanes[lane];
             lane.seq = None;
@@ -2862,9 +2874,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         if self.print {
             println!(
-                "spec step {}: pos {pos} drafts {drafted:?} probs {probs:.3?} depth {depth} verify {:?} accepted {m}",
+                "spec step {}: pos {pos} drafts {drafted:?} probs {probs:.3?} depth {depth} verify {:?} accepted {m} draft {:.2} ms",
                 seq.steps,
-                picks.iter().map(|pick| pick.0).collect::<Vec<_>>()
+                picks.iter().map(|pick| pick.0).collect::<Vec<_>>(),
+                (t1 - t0).as_secs_f64() * 1e3,
             );
         }
         seq.draft_ms += (t1 - t0).as_secs_f64() * 1e3;
