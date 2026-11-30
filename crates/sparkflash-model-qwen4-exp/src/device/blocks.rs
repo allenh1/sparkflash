@@ -783,7 +783,7 @@ impl DeviceSequence {
                 &rows,
                 shape,
                 batch,
-                None,
+                (None, None),
             ),
             ExpertOperand::Fp8(experts) => kernels.experts_fp8.run(
                 self,
@@ -791,7 +791,7 @@ impl DeviceSequence {
                 &rows,
                 shape,
                 batch,
-                None,
+                (None, None),
             ),
         }
     }

@@ -2796,7 +2796,7 @@ impl Shared {
                 weight_stride: top_k,
             },
             rows,
-            shape.clamp,
+            (shape.clamp, None),
         )?;
         match shared {
             Some(mlp) => mlp.run(cx, shape.clamp, b.shared_out)?,
