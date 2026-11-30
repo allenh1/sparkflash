@@ -2204,6 +2204,7 @@ pub struct GqaAttention {
     attention: Bound,
     combine: Bound,
     chunk: Option<usize>,
+    typed: bool,
 }
 
 impl GqaAttention {
@@ -2235,7 +2236,22 @@ impl GqaAttention {
             attention,
             combine,
             chunk,
+            typed: false,
         })
+    }
+
+    /// The same body in a BF16 producer's types when `typed` (Qwen's, doc 09 N3): the head norms
+    /// round each normed value and the rotary rounds as `rotate_half_rounded` does. The causal
+    /// attention has no typed form; a typed stack attends through [MeanPoolIndexer].
+    #[must_use]
+    pub const fn typed(self, typed: bool) -> Self {
+        Self { typed, ..self }
+    }
+
+    /// Whether the body runs in a BF16 producer's types ([Self::typed]).
+    #[must_use]
+    pub const fn is_typed(&self) -> bool {
+        self.typed
     }
 
     /// The rotary's kernel, which an arm's other heads (an indexer's) also take.
@@ -2281,7 +2297,8 @@ impl GqaAttention {
                     cx,
                     calls::RmsNorm::new(values.0, gains.0, values.0, width, eps)
                         .zero_centred(zero_centred)
-                        .groups(shape.head_dim, true),
+                        .groups(shape.head_dim, true)
+                        .rounded(self.typed),
                     count,
                 )?;
             }
@@ -2321,7 +2338,7 @@ impl GqaAttention {
                     row_stride: width,
                     tokens: count,
                 };
-                cx.call(self.rope, rope.call())?;
+                cx.call(self.rope, rope.typed_call(self.typed))?;
             }
         }
         let at = (position * kv_width * 2) as u64;
@@ -2353,6 +2370,13 @@ impl GqaAttention {
         (first, count): (usize, usize),
         mut each: impl FnMut() -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
+        if self.typed {
+            return Err(BackendError::new(
+                ROLE,
+                "a typed causal attention (BF16 probabilities over every position) is not \
+                 built; a typed stack attends through the mean-pooled indexer",
+            ));
+        }
         let width = shape.query_width();
         let row = |base: Deviceptr, at: usize| base.0 + ((first + at) * width * 4) as u64;
         let mut piece = |at: usize, count: usize| {
@@ -4260,6 +4284,7 @@ pub struct MeanPoolIndexer {
     geometry: MeanPoolGeometry,
     kernels: [Bound; 5],
     groups: [Option<(usize, Bound)>; 2],
+    typed: bool,
 }
 
 /// The shape of a [MeanPoolIndexer].
@@ -4397,7 +4422,17 @@ impl MeanPoolIndexer {
             geometry,
             kernels,
             groups,
+            typed: false,
         })
+    }
+
+    /// The same indexer in a BF16 producer's types when `typed` (Qwen's, doc 09 N3): the index
+    /// queries' and pooled keys' norms round each value, the rotaries round as
+    /// `rotate_half_rounded` does, the pool rounds its mean, and the attention rounds its
+    /// probabilities, its output and the gate's sigmoid (`token_attn`'s `typed`).
+    #[must_use]
+    pub const fn typed(self, typed: bool) -> Self {
+        Self { typed, ..self }
     }
 
     /// The indexer's geometry.
@@ -4446,6 +4481,13 @@ impl MeanPoolIndexer {
                 ),
             ));
         }
+        if self.typed && !zero_centred {
+            return Err(BackendError::new(
+                ROLE,
+                "a typed mean-pooled indexer takes zero-centred norm gains (its pool's norm is \
+                 zero-centred); the layer states plain ones",
+            ));
+        }
         let [cache, pool_body, scores_body, pick, per_head] = self.kernels;
         let (query_width, row_width) = (self.geometry.query_width(), self.geometry.row_width());
         let floats = |values: usize| values * 4;
@@ -4457,7 +4499,8 @@ impl MeanPoolIndexer {
             cx,
             calls::RmsNorm::new(source.0, q_gains.0, queries.0, query_width, eps)
                 .zero_centred(zero_centred)
-                .groups(head_dim, true),
+                .groups(head_dim, true)
+                .rounded(self.typed),
             count,
             (row_width, query_width),
         )?;
@@ -4472,7 +4515,7 @@ impl MeanPoolIndexer {
                 row_stride: query_width,
                 tokens: count,
             };
-            cx.call(attention.rope(), rope.call())?;
+            cx.call(attention.rope(), rope.typed_call(self.typed))?;
         }
         cx.call(
             cache,
@@ -4496,6 +4539,7 @@ impl MeanPoolIndexer {
                     rotary as u64,
                     float(theta),
                     float(eps),
+                    u64::from(self.typed),
                 ],
             )?;
         }
@@ -4556,6 +4600,7 @@ impl MeanPoolIndexer {
                     shape.head_dim as u64,
                     groups as u64,
                     MAX_SELECTED_TOKENS as u64,
+                    u64::from(self.typed),
                 ],
             )?;
             base += chunk;

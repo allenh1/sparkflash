@@ -464,6 +464,9 @@ impl GroupedRows {
             )
         };
         let what = |error: String| format!("rows grouped-query attention: {error}");
+        // A stated BF16 stream (Qwen's N3) holds the producer's types in the heads, the rotaries,
+        // the pool and the selected attention.
+        let typed = crate::plan::description().values().stated().bf16_stream;
         let body = GqaAttention::new(
             [
                 token("token_deinterleave").map_err(what)?,
@@ -474,7 +477,8 @@ impl GroupedRows {
             ],
             Some(R_MAX),
         )
-        .map_err(what)?;
+        .map_err(what)?
+        .typed(typed);
         let index_geometry = mean_pool_geometry()?;
         // The index queries' norm reads them out of the wider projection row: the strided body.
         let strided = match index_geometry {
@@ -519,7 +523,8 @@ impl GroupedRows {
                     [cache?, pool?, scores?, pick?, per_head?],
                     groups,
                 )
-                .map_err(what)?;
+                .map_err(what)?
+                .typed(typed);
                 let chunk = rows.clamp(1, MEAN_POOL_CHUNK);
                 let selected = sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
                 Some((

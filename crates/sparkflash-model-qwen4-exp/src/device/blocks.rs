@@ -249,6 +249,7 @@ impl DeviceSequence {
                     config.rotary_dim().min(config.indexer_head_dim) as u64,
                     (config.rope_theta as f32).to_bits() as u64,
                     (config.rms_norm_eps as f32).to_bits() as u64,
+                    0,
                 ],
             )?;
         }
@@ -328,6 +329,7 @@ impl DeviceSequence {
                     config.head_dim as u64,
                     config.query_groups() as u64,
                     MAX_SELECTED_TOKENS as u64,
+                    0,
                 ],
             )?;
             // Marked inside the loop, or the next piece's pick would be charged for this attention.

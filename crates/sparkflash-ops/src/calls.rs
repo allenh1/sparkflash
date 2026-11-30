@@ -237,6 +237,9 @@ pub struct RmsNorm {
     /// Whether each group takes the same `group` gains (a per-head norm) rather than its
     /// columns of a row's.
     pub weight_per_group: bool,
+    /// Whether each normed value is rounded to BF16 (a BF16 producer's norm, the kernels'
+    /// `TOKEN_NORM_ROUNDED` bit).
+    pub rounded: bool,
 }
 
 impl RmsNorm {
@@ -252,7 +255,14 @@ impl RmsNorm {
             eps,
             zero_centred: false,
             weight_per_group: false,
+            rounded: false,
         }
+    }
+
+    /// The same norm, each normed value rounded to BF16 or not.
+    #[must_use]
+    pub const fn rounded(self, rounded: bool) -> Self {
+        Self { rounded, ..self }
     }
 
     /// The same norm, its gains zero-centred or not.
@@ -283,7 +293,7 @@ impl RmsNorm {
             self.width as u64,
             self.group as u64,
             self.eps.to_bits() as u64,
-            self.zero_centred as u64,
+            self.zero_centred as u64 | ((self.rounded as u64) << 1),
             self.weight_per_group as u64,
         ]
     }
@@ -351,9 +361,16 @@ pub struct Rope {
 }
 
 impl Rope {
-    /// A block a (head, row).
+    /// A block a (head, row), in f32.
     #[must_use]
-    pub const fn call(&self) -> Call<7> {
+    pub const fn call(&self) -> Call<8> {
+        self.typed_call(false)
+    }
+
+    /// A block a (head, row), in a BF16 producer's types when `typed` (the kernel's
+    /// `token_rope_pair_rounded`: rounded cosine and sine, products and sums).
+    #[must_use]
+    pub const fn typed_call(&self, typed: bool) -> Call<8> {
         Call {
             grid: (self.heads as u32, self.tokens as u32, 1),
             block: (ROPE_BLOCK, 1, 1),
@@ -365,6 +382,7 @@ impl Rope {
                 self.theta.to_bits() as u64,
                 self.row_stride as u64,
                 self.tokens as u64,
+                typed as u64,
             ],
         }
     }
@@ -1002,8 +1020,13 @@ mod tests {
             Call {
                 grid: (16, 3, 1),
                 block: (128, 1, 1),
-                args: [7, 256, 64, 40, u64::from(1e7f32.to_bits()), 4096, 3],
+                args: [7, 256, 64, 40, u64::from(1e7f32.to_bits()), 4096, 3, 0],
             }
+        );
+        assert_eq!(
+            rope.typed_call(true).args[7],
+            1,
+            "a typed rotary says so last"
         );
         assert_eq!(add(1, 2, 513).grid, (3, 1, 1));
         assert_eq!(add(1, 2, 0).grid, (1, 1, 1), "an empty launch is one block");

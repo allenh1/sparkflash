@@ -1431,10 +1431,7 @@ extern "C" __global__ void token_shared_gate_up(
 // token_rmsnorm_group's zero_centred bit that rounds each normed value to BF16.
 #define TOKEN_NORM_ROUNDED 2
 
-// x rounded to BF16 (nearest even) and widened back exactly: a producer's BF16 value in f32.
-__device__ __forceinline__ float token_bf16_round(float x) {
-    return __bfloat162float(__float2bfloat16_rn(x));
-}
+// token_bf16_round (token_gemv_sm121.cuh) is a producer's BF16 value in f32.
 
 // One group's RMSNorm: dst[i] = src[i] * rsqrt(mean(src^2) + eps) * (zero_centred ? 1 + w : w)
 // for i < group, the gain w = weight[weight_per_group ? i : (weight_start + i) % width].
@@ -2319,9 +2316,9 @@ extern "C" __global__ void token_gdn_recur_columns(
 // token. A row is token_stride floats apart, so the same kernel rotates a [tokens][heads][dim]
 // projection, a [tokens][kv_heads][dim] KV staging row, or a [tokens][kv_width] slice of the KV
 // cache itself (where successive tokens are exactly one kv_width apart). The absolute position of
-// token t is position + t.
+// token t is position + t. `typed` turns in a BF16 producer's types (token_rope_pair_rounded).
 extern "C" __global__ void token_rope(float* rows, int head_dim, int rotary, int position, float theta,
-                                    int token_stride, int tokens) {
+                                    int token_stride, int tokens, int typed) {
     OPT_PDL_ENTRY();
     int head = blockIdx.x;
     int token = blockIdx.y;
@@ -2334,7 +2331,11 @@ extern "C" __global__ void token_rope(float* rows, int head_dim, int rotary, int
     // to the head so the upper half never names the next head's first element.
     const int half = (rotary < head_dim ? rotary : head_dim) / 2;
     for (int index = threadIdx.x; index < half; index += blockDim.x) {
-        token_rope_pair(base, base, index, half, rotary, position_f, theta);
+        if (typed) {
+            token_rope_pair_rounded(base, base, index, half, rotary, position_f, theta);
+        } else {
+            token_rope_pair(base, base, index, half, rotary, position_f, theta);
+        }
     }
 }
 

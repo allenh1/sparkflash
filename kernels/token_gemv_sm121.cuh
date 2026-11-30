@@ -772,6 +772,30 @@ __device__ __forceinline__ void token_pick_pools(const float* scores, int* selec
 // is one expression and a score is one selection rule, and the two arms had written each twice.
 // ---------------------------------------------------------------------------------------------
 
+// x rounded to BF16 (nearest even) and widened back exactly: a producer's BF16 value in f32.
+__device__ __forceinline__ float token_bf16_round(float x) {
+    return __bfloat162float(__float2bfloat16_rn(x));
+}
+
+// token_rope_pair in a BF16 producer's types (Hugging Face's rotate_half on BF16 tensors,
+// sparkflash_weights::gqa::rotate_half_rounded): the inverse frequency and angle in f32, the
+// cosine and sine (accurate, not the fast intrinsics) rounded to BF16, each product rounded and
+// the sum rounded.
+__device__ __forceinline__ void token_rope_pair_rounded(const float* src, float* dst, int index,
+                                                      int half, int rotary, float position,
+                                                      float theta) {
+    const float frequency = 1.0f / powf(theta, (float)(2 * index) / (float)rotary);
+    const float angle = position * frequency;
+    float sine, cosine;
+    sincosf(angle, &sine, &cosine);
+    cosine = token_bf16_round(cosine);
+    sine = token_bf16_round(sine);
+    const float a = src[index];
+    const float b = src[index + half];
+    dst[index] = token_bf16_round(token_bf16_round(a * cosine) + token_bf16_round(-(b * sine)));
+    dst[index + half] = token_bf16_round(token_bf16_round(b * cosine) + token_bf16_round(a * sine));
+}
+
 // One cached indexer key as f32: Qwen caches BF16 keys, GLM caches f32 keys.
 template <typename CacheT>
 __device__ __forceinline__ float token_indexer_key(const CacheT value) {
@@ -790,6 +814,8 @@ __device__ __forceinline__ float token_indexer_key(const CacheT value) {
 // With `stated` (GLM's producer types, modeling_glm5_next.py) the gated form reads its keys and
 // gates as the BF16 values their modules return, casts each weight to BF16, rounds each product,
 // and rounds the f32 sum once.
+// With `stated` (Qwen's producer types, modeling_qwen4_exp.py 757-765) the mean-pool form rounds
+// the f32 mean and the normed key to BF16 and turns it with token_rope_pair_rounded.
 template <typename CacheT, bool kGated>
 __device__ __forceinline__ void token_indexer_pool_body(
     const CacheT* __restrict__ keys, const float* __restrict__ gates,
@@ -818,16 +844,19 @@ __device__ __forceinline__ void token_indexer_pool_body(
             for (int token = 0; token < pool; ++token) {
                 sum += token_indexer_key(keys[(unsigned long long)token * dim + channel]);
             }
-            value = sum / (float)pool;
+            value = narrow(sum / (float)pool);
         }
         const float scale = rsqrtf(token_block_sum(value * value, scratch) / (float)dim + eps);
         if (live) {
             pooled[channel] =
-                value * scale * (1.0f + __bfloat162float(k_weight[channel]));
+                narrow(value * scale * (1.0f + __bfloat162float(k_weight[channel])));
         }
         __syncthreads();
         const int half = rotary < dim ? rotary / 2 : dim / 2;
-        if (channel < half) {
+        if (stated && channel < half) {
+            // Each thread turns its own pair in place.
+            token_rope_pair_rounded(pooled, pooled, channel, half, rotary, (float)first, theta);
+        } else if (channel < half) {
             const float frequency = powf(theta, -2.0f * (float)channel / (float)rotary);
             const float angle = (float)first * frequency;
             const float cosine = __cosf(angle);

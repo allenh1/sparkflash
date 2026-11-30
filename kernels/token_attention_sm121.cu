@@ -98,7 +98,7 @@ extern "C" __global__ void token_cache_rows_bf16(__nv_bfloat16* __restrict__ dst
 extern "C" __global__ void token_qsa_pool(const __nv_bfloat16* index_keys,
                                         const __nv_bfloat16* k_weight, float* pooled_keys,
                                         int index_dim, int ratio, int rotary, float theta,
-                                        float eps) {
+                                        float eps, int typed) {
     OPT_PDL_ENTRY();
     const int block = blockIdx.x;
     if (index_dim > 128 || blockDim.x < 128) {
@@ -107,7 +107,7 @@ extern "C" __global__ void token_qsa_pool(const __nv_bfloat16* index_keys,
     token_indexer_pool_body<__nv_bfloat16, false>(
         index_keys + (unsigned long long)block * ratio * index_dim, nullptr, nullptr, k_weight,
         pooled_keys + (unsigned long long)block * index_dim, index_dim, ratio, rotary, theta, eps,
-        block * ratio);
+        block * ratio, typed != 0);
 }
 
 
@@ -164,6 +164,26 @@ extern "C" __global__ void token_qsa_pick(const float* scores, int* selected, in
                    false);
 }
 
+// A typed attention (`typed`, a BF16 producer's softmax(dtype=float32).to(bf16) and BF16
+// matmul; sparkflash_weights::gqa::attend_rounded): each slot's weight (expf, the accurate
+// exponent) becomes its probability rounded to BF16, the value sum runs in f32 over those, and
+// the attended value is rounded; a gated head then takes round(out * round(sigmoid(gate))).
+__device__ __forceinline__ void token_attn_typed_probabilities(float* weights, int count,
+                                                             float total) {
+    for (int slot = threadIdx.x; slot < count; slot += blockDim.x) {
+        weights[slot] = token_bf16_round(weights[slot] / total);
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ float token_attn_typed_out(float accumulator, const float* gate) {
+    const float out = token_bf16_round(accumulator);
+    if (gate == nullptr) {
+        return out;
+    }
+    return token_bf16_round(out * token_bf16_round(1.0f / (1.0f + expf(-*gate))));
+}
+
 // GQA attention over the selected keys, with the sigmoid output gate and f32 softmax. A null
 // gate leaves the output ungated (GLM-5.3-Flash's DSA).
 //
@@ -182,7 +202,7 @@ extern "C" __global__ void token_attn(const float* __restrict__ q, const float* 
                                     const int* __restrict__ selected,
                                     const int* __restrict__ selected_count,
                                     float* __restrict__ out, int heads, int kv_heads, int head_dim,
-                                    int groups, int select_stride) {
+                                    int groups, int select_stride, int typed) {
     OPT_PDL_ENTRY();
     __shared__ float logits[TOKEN_MAX_SELECTED];
     __shared__ float reduce[TOKEN_BLOCK];
@@ -235,11 +255,14 @@ extern "C" __global__ void token_attn(const float* __restrict__ q, const float* 
     const float maximum = token_block_max(local_max, reduce);
     float local_sum = 0.0f;
     for (int slot = threadIdx.x; slot < nsel; slot += blockDim.x) {
-        const float weight = __expf(logits[slot] - maximum);
+        const float weight = typed ? expf(logits[slot] - maximum) : __expf(logits[slot] - maximum);
         logits[slot] = weight;
         local_sum += weight;
     }
     const float total = token_block_sum(local_sum, reduce);
+    if (typed) {
+        token_attn_typed_probabilities(logits, nsel, total);
+    }
 
     for (int dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
         float accumulator = 0.0f;
@@ -249,8 +272,9 @@ extern "C" __global__ void token_attn(const float* __restrict__ q, const float* 
                                values[(unsigned long long)sel[slot] * kv_heads * head_dim +
                                       kv_head * head_dim + dim]);
         }
-        outh[dim] = gh != nullptr ? accumulator / total / (1.0f + __expf(-gh[dim]))
-                                  : accumulator / total;
+        outh[dim] = typed ? token_attn_typed_out(accumulator, gh != nullptr ? &gh[dim] : nullptr)
+                    : gh != nullptr ? accumulator / total / (1.0f + __expf(-gh[dim]))
+                                    : accumulator / total;
     }
 }
 
@@ -482,7 +506,7 @@ __device__ __forceinline__ void token_attn_group_heads(const float* __restrict__
                                                      const int* __restrict__ selected_count,
                                                      float* __restrict__ out, int heads,
                                                      int kv_heads, int head_dim, int groups,
-                                                     int select_stride) {
+                                                     int select_stride, bool typed) {
     constexpr int IN = TOKEN_ATTN_GROUP_KEYS;
     constexpr int UNROLL = TOKEN_ATTN_GROUP_VALUES;
     extern __shared__ float token_attn_shared[];
@@ -591,13 +615,23 @@ __device__ __forceinline__ void token_attn_group_heads(const float* __restrict__
     for (int head = 0; head < HEADS; ++head) {
         total[head] = 0.0f;
         for (int slot = threadIdx.x; slot < nsel; slot += blockDim.x) {
-            const float weight =
-                __expf(logits[head * TOKEN_ATTN_GROUP_SELECTED + slot] - maximum[head]);
+            const float shifted = logits[head * TOKEN_ATTN_GROUP_SELECTED + slot] - maximum[head];
+            const float weight = typed ? expf(shifted) : __expf(shifted);
             logits[head * TOKEN_ATTN_GROUP_SELECTED + slot] = weight;
             total[head] += weight;
         }
     }
     token_block_sum_heads<HEADS>(total, reduce);
+    if (typed) {
+#pragma unroll
+        for (int head = 0; head < HEADS; ++head) {
+            for (int slot = threadIdx.x; slot < nsel; slot += blockDim.x) {
+                logits[head * TOKEN_ATTN_GROUP_SELECTED + slot] =
+                    token_bf16_round(logits[head * TOKEN_ATTN_GROUP_SELECTED + slot] / total[head]);
+            }
+        }
+        __syncthreads();
+    }
 
     for (int dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
         float accumulator[HEADS];
@@ -634,8 +668,9 @@ __device__ __forceinline__ void token_attn_group_heads(const float* __restrict__
 #pragma unroll
         for (int head = 0; head < HEADS; ++head) {
             out[row + head * head_dim + dim] =
-                accumulator[head] / total[head] /
-                (1.0f + __expf(-gate[row + head * head_dim + dim]));
+                typed ? token_attn_typed_out(accumulator[head], &gate[row + head * head_dim + dim])
+                      : accumulator[head] / total[head] /
+                            (1.0f + __expf(-gate[row + head * head_dim + dim]));
         }
     }
 }
@@ -647,10 +682,11 @@ extern "C" __global__ void token_attn_group(const float* __restrict__ q,
                                           const int* __restrict__ selected,
                                           const int* __restrict__ selected_count,
                                           float* __restrict__ out, int heads, int kv_heads,
-                                          int head_dim, int groups, int select_stride) {
+                                          int head_dim, int groups, int select_stride, int typed) {
     OPT_PDL_ENTRY();
     token_attn_group_heads<TOKEN_ATTN_GROUP>(q, gate, keys, values, selected, selected_count, out,
-                                         heads, kv_heads, head_dim, groups, select_stride);
+                                         heads, kv_heads, head_dim, groups, select_stride,
+                                         typed != 0);
 }
 
 extern "C" __global__ void token_attn_group6(const float* __restrict__ q,
@@ -660,8 +696,8 @@ extern "C" __global__ void token_attn_group6(const float* __restrict__ q,
                                            const int* __restrict__ selected,
                                            const int* __restrict__ selected_count,
                                            float* __restrict__ out, int heads, int kv_heads,
-                                           int head_dim, int groups, int select_stride) {
+                                           int head_dim, int groups, int select_stride, int typed) {
     OPT_PDL_ENTRY();
     token_attn_group_heads<6>(q, gate, keys, values, selected, selected_count, out, heads,
-                            kv_heads, head_dim, groups, select_stride);
+                            kv_heads, head_dim, groups, select_stride, typed != 0);
 }
