@@ -28,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131, D133, D134)
+## 1. Decisions taken for this milestone (D127-D131, D133-D136)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -63,6 +63,10 @@ They are recorded in `docs/DECISIONS.md`.
   one-stream case, not a branch (H2).
 * **D131. Inkling stays on the intermediate expert split.** D122 is served and approved; the base's
   expert split is the same rule. The `rows` split is not carried over.
+* **D133, D134.** Inkling's second-shape seams: the activation rules held on their own, the
+  held-row bar grown with depth (section 4, m5qs22 and m5qs23).
+* **D135, D136.** Qwen's static rule reads one input scale per matrix kind a layer, and a rank's
+  held expert combine rounds its own partial (section 3, N3 on the device).
 
 ## 2. Rules that bind
 
@@ -819,10 +823,10 @@ quantizer and the layout's stated facts.
     stage, drafting is lossless, and the entry's types move acceptance only.
 
   Decided here (recorded for the owner):
-  * The release states one input scale per matrix kind a layer (every expert's gate/up scale is
+  * **D135.** The release states one input scale per matrix kind a layer (every expert's gate/up scale is
     its up scale, and the down scales agree); a layer whose experts' scales differ is refused by
     name, since the kernel reads one scale a pass.
-  * At TP > 1 each rank's held combine rounds its own partial before the reduce, as GLM's held
+  * **D136.** At TP > 1 each rank's held combine rounds its own partial before the reduce, as GLM's held
     combine does (D128's wire): one more BF16 rounding than the producer's single sum, measured
     by the drift check below and not separately.
 
