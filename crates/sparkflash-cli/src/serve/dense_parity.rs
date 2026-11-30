@@ -511,8 +511,6 @@ fn noaux_fp8_routed() -> Fixture {
     let mut fixture = noaux_routed();
     fixture.config["model_type"] = json!("acme_moe_noaux_fp8");
     fixture.config["architectures"] = json!(["AcmeMoeNoauxFp8ForCausalLM"]);
-    // One key/value head: two 64-row heads would share a 128-row scale tile (doc 09 D142).
-    fixture.config["num_key_value_heads"] = json!(1);
     fixture.config["quantization_config"] = json!({
         "quant_method": "fp8",
         "activation_scheme": "dynamic",
@@ -593,8 +591,6 @@ fn fp8_routed() -> Fixture {
     let mut fixture = routed();
     fixture.config["model_type"] = json!("acme_moe_fp8");
     fixture.config["architectures"] = json!(["AcmeMoeFp8ForCausalLM"]);
-    // One key/value head: two 64-row heads would share a 128-row scale tile (doc 09 D142).
-    fixture.config["num_key_value_heads"] = json!(1);
     fixture.config["quantization_config"] = json!({
         "quant_method": "fp8",
         "activation_scheme": "dynamic",
@@ -1422,25 +1418,7 @@ fn kept_lane(fixture: &Fixture) {
 /// tensor is planned.
 #[test]
 fn every_fixture_reads_through_its_derived_layout() {
-    for fixture in [
-        plain(),
-        gated(),
-        routed(),
-        sigmoid_routed(),
-        noaux_routed(),
-        noaux_fp8_routed(),
-        softplus_routed(),
-        fp8_dense(),
-        fp8_routed(),
-        hybrid(),
-        {
-            // Two 64-row key/value heads share one 128-row scale tile, which the derivation
-            // refuses (doc 09 D142, below); one head holds a whole tile.
-            let mut fixture = hybrid_fp8_routed();
-            fixture.config["num_key_value_heads"] = json!(1);
-            fixture
-        },
-    ] {
+    for fixture in derived_fixtures() {
         let source = fixture.source();
         let architecture =
             Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
@@ -1480,13 +1458,89 @@ fn every_fixture_reads_through_its_derived_layout() {
     }
 }
 
+/// Two 64-row key/value heads share one 128-row FP8 scale block: the derived plane states its
+/// block, and the layout carries the heads' rows, so a rank reads the block its heads fall in
+/// (doc 09 D142).
 #[test]
-fn a_derivation_refuses_key_value_heads_that_share_a_scale_tile() {
+fn a_derived_key_value_scale_plane_states_its_block() {
     let fixture = hybrid_fp8_routed();
     let source = fixture.source();
     let architecture =
         Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
-    let error = sparkflash_ops::derived_layout::derive(&architecture, &fixture.config, &source)
-        .expect_err("two 64-row heads in one 128-row tile");
-    assert!(error.contains("D142"), "{error}");
+    sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+        .expect("the derivation")
+        .expect("a derived layout");
+    let (described, _) =
+        Architecture::from_value_with_coverage(&fixture.config).expect("the derived layout");
+    let tensors = sparkflash_model::layout::described_tensors(&described)
+        .expect("the tensors")
+        .expect("a match");
+    let planes: Vec<_> = tensors
+        .iter()
+        .filter(|tensor| tensor.split == sparkflash_model::TensorSplit::KvRows)
+        .filter(|tensor| tensor.name.ends_with("_scale_inv"))
+        .collect();
+    assert!(!planes.is_empty(), "no key/value scale plane");
+    for plane in planes {
+        assert_eq!(plane.shape[0], 1, "{}", plane.name);
+        assert_eq!(plane.tile, Some(128), "{}", plane.name);
+        assert_eq!(plane.kv_heads, Some(2), "{}", plane.name);
+        assert_eq!(plane.kv_head_rows, Some(64), "{}", plane.name);
+    }
+}
+
+/// Every fixture the derivation reads.
+fn derived_fixtures() -> Vec<Fixture> {
+    vec![
+        plain(),
+        gated(),
+        routed(),
+        sigmoid_routed(),
+        noaux_routed(),
+        noaux_fp8_routed(),
+        softplus_routed(),
+        fp8_dense(),
+        fp8_routed(),
+        hybrid(),
+        hybrid_fp8_routed(),
+    ]
+}
+
+/// `fixture` written as a checkpoint under `directory`: its config and one shard.
+fn write_fixture(fixture: &Fixture, directory: &std::path::Path) -> String {
+    let text = serde_json::to_string_pretty(&fixture.config).expect("the config renders");
+    std::fs::create_dir_all(directory).expect("the fixture directory");
+    std::fs::write(directory.join("config.json"), &text).expect("the config writes");
+    let tensors: Vec<(TensorSpec, Vec<u8>)> = fixture.source().0.into_values().collect();
+    sparkflash_weights::safetensors::write_checkpoint(directory, &tensors, 1)
+        .expect("the checkpoint writes");
+    text
+}
+
+#[test]
+fn every_fixture_opens_on_the_base_at_worlds_one_and_two() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let mut refused = Vec::new();
+    for fixture in derived_fixtures() {
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let directory = root.path().join(&architecture.family);
+        let text = write_fixture(&fixture, &directory);
+        for world in [1, 2] {
+            match super::dynamic::base_route(&directory, &text, &architecture, world, 0) {
+                Ok(None) => {}
+                Ok(Some(reason)) | Err(reason) => {
+                    refused.push(format!(
+                        "{} at world {world}: {reason}",
+                        architecture.family
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "the base refuses:\n{}",
+        refused.join("\n")
+    );
 }

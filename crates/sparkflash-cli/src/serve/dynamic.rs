@@ -583,6 +583,53 @@ fn dense_device(value: Option<&str>) -> Result<DenseDevice, String> {
     }
 }
 
+/// Whether a `--tp4-rank` group serves a checkpoint no pack detects on the base (doc 09 D139):
+/// the checkpoint's layout (a shipped or cached file, else one derived from its headers and
+/// registered for this process, D137) plans at `world` and its description opens to the base's
+/// values. `Ok(None)` is the base; `Ok(Some(reason))` is why the base does not take it while
+/// [DENSE_DEVICE_ENV] is unset (the caller states it and serves on the shared dense arm), or
+/// [DENSE_DEVICE_ENV]`=0`; under `=1` that reason is a refusal.
+///
+/// # Errors
+/// [DENSE_DEVICE_ENV] set to neither value, or the base's refusal under `=1`.
+pub(crate) fn base_route(
+    directory: &Path,
+    config: &str,
+    architecture: &Architecture,
+    world: usize,
+    rank: usize,
+) -> Result<Option<String>, String> {
+    let wanted = dense_device(std::env::var(DENSE_DEVICE_ENV).ok().as_deref())?;
+    if wanted == DenseDevice::Off {
+        return Ok(Some(format!("{DENSE_DEVICE_ENV}=0")));
+    }
+    let opened = (|| {
+        let value: serde_json::Value =
+            serde_json::from_str(config).map_err(|error| format!("config.json: {error}"))?;
+        let source = sparkflash_weights::safetensors::open_checkpoint(directory)
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+        sparkflash_ops::derived_layout::register(architecture, &value, &source)?;
+        let plan = EnginePlan::walk_from_path(
+            &directory.join("config.json"),
+            Target::Sm121,
+            world,
+            rank,
+        )
+        .map_err(|error| error.to_string())?;
+        sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    })();
+    match opened {
+        Ok(()) => Ok(None),
+        Err(reason) if wanted == DenseDevice::Require => Err(format!(
+            "--checkpoint {}: {DENSE_DEVICE_ENV}=1 requires the base: {reason}",
+            directory.display()
+        )),
+        Err(reason) => Ok(Some(reason)),
+    }
+}
+
 /// Serves a family no pack transcribes: on the shared dense device arm when it takes the
 /// checkpoint and [DENSE_DEVICE_ENV] allows it, else on the host reference, naming why.
 fn serve_novel(

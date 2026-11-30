@@ -71,8 +71,8 @@ They are recorded in `docs/DECISIONS.md`.
   takes `Route::Base`, and its parity suite becomes the base's (section 6.1).
 * **D141.** The typed PLE branch's device gate holds two BF16 ulps, one of a stream's rounded
   gate and the re-rounding it causes (window m5qs24).
-* **D142.** A derived layout refuses FP8 key/value heads that share a 128-row scale tile
-  (section 6.1).
+* **D142.** FP8 key/value heads that share a 128-row scale block load as the blocks a rank's
+  heads fall in (section 6.1).
 
 ## 2. Rules that bind
 
@@ -1767,14 +1767,18 @@ checkpoint's own headers. The move turns that into a layout.
   temporary checkpoint and holds the base's forward against the host on the same rows (BF16
   stream, the base's tiled bodies), at worlds 1 and 2. `sparkflash onboard` emits the derived
   layout instead of a crate.
-* **D142. FP8 key/value heads that share a scale tile are refused by name.** A key/value split
-  cuts whole heads, and its inverse scales' rows with them; two 64-row heads under one 128-row
-  tile would leave each rank part of a tile, which the layout's `kv_rows` split refuses and the
-  base's kernels (local row i reads scale row i / 128) cannot address. The derivation refuses
-  such a checkpoint naming D142 rather than replicate the grid; the host reference still serves
-  it (`SPARKFLASH_DENSE_DEVICE=0`, or the fallback of D139). The FP8 fixtures the derivation
-  reads take one key/value head; `hybrid_fp8_routed` keeps its two for the host's two-rank test
-  and is the refusal's own test. Released FP8 grouped-query checkpoints use 128-dim heads.
+* **D142. FP8 key/value heads may share a scale block; a rank reads the blocks its heads fall
+  in.** A key/value split cuts whole heads. Its inverse scales' rows are 128-row blocks, which
+  two 64-row heads share (the battery's dense checkpoint: four such heads). The derived plane
+  states its block on the split (`split = "kv_rows"`, `tile = 128`), the layout checks its rows
+  are the blocks of `kv_heads x head_dim` and carries the heads' rows (`kv_head_rows`), and the
+  converter plans the plane as `ShareKind::HeadBlocks`: the heads split as `TpAxis::KvHeads`, and
+  a rank reads the blocks its heads' rows fall in (four heads over four ranks: ranks 0/1 block 0,
+  2/3 block 1; a share the even split already gives states no run and keeps its plan hash).
+  Since the base reads a share's local row i at block i / 128, a share that starts inside a
+  block and runs past it is refused by name at load (six 64-row heads over two ranks). No
+  arithmetic changes: each row reads the scale its producer stored for it. All eleven fixtures
+  derive and open on the base at worlds 1 and 2 with their own heads.
 
 Steps: (1) the description of an all-grouped-query stack (its `gqa_*` geometry, the routed facts
 only where a layer routes); (2) the derived layout and the template; (3) the route; (4) the

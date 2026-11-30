@@ -300,6 +300,10 @@ pub struct LayoutTensor {
     /// rank reads whole heads: a count under the world is shared, `world / heads` ranks holding
     /// the head their query heads read. `None` on every other split.
     pub kv_heads: Option<usize>,
+    /// The rows one key/value head holds, on a `kv_rows` block-scale plane that states a `tile`
+    /// (the projection rows one of its rows covers): the heads' rows may share a block, so a
+    /// rank's share is the blocks its heads' rows fall in (doc 09 D142). `None` otherwise.
+    pub kv_head_rows: Option<usize>,
 }
 
 /// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
@@ -777,15 +781,26 @@ impl Layout {
                     format!("tensor {:?}: a stacked split's tile is zero", tensor.name),
                 ));
             }
+            // On a key/value split the tile marks a block-scale plane: the projection rows one of
+            // its rows covers (doc 09 D142).
+            let kv_split = split == TensorSplit::KvRows;
+            if kv_split && tensor.tile == Some(0) {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!("tensor {:?}: a key/value split's tile is zero", tensor.name),
+                ));
+            }
             if !matches!(split, TensorSplit::Tiles | TensorSplit::TileRows)
                 && !expert_split
                 && !stacked_split
+                && !kv_split
                 && tensor.tile.is_some()
             {
                 return Err(LayoutError::invalid(
                     origin,
                     format!(
-                        "tensor {:?}: tile is only meaningful on a tile, expert or stacked split",
+                        "tensor {:?}: tile is only meaningful on a tile, expert, stacked or \
+                         key/value split",
                         tensor.name
                     ),
                 ));
@@ -2317,19 +2332,51 @@ impl Layout {
                         ),
                     )
                 })?;
-            if !shape.first().is_some_and(|rows| rows.is_multiple_of(heads)) {
-                return Err(LayoutError::refused(
-                    &self.id,
-                    format!(
-                        "tensor {name:?}: its first axis {:?} is not whole rows of its {heads} key/value heads",
-                        shape.first()
-                    ),
-                ));
+            match declaration.tile {
+                // A block-scale plane: its rows are blocks of `block` projection rows, which
+                // the heads' rows may share (doc 09 D142).
+                Some(block) => {
+                    let head_rows = vars
+                        .get("head_dim")
+                        .and_then(|rows| usize::try_from(*rows).ok())
+                        .filter(|rows| *rows > 0)
+                        .ok_or_else(|| {
+                            LayoutError::refused(
+                                &self.id,
+                                format!(
+                                    "tensor {name:?} is a key/value block-scale plane, and its binding states no head_dim"
+                                ),
+                            )
+                        })?;
+                    let blocks = (heads * head_rows).div_ceil(block);
+                    if shape.first() != Some(&blocks) {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!(
+                                "tensor {name:?}: its first axis {:?} is not the {blocks} {block}-row blocks of its {heads} key/value heads of {head_rows} rows",
+                                shape.first()
+                            ),
+                        ));
+                    }
+                    (Some(heads), Some(head_rows))
+                }
+                None => {
+                    if !shape.first().is_some_and(|rows| rows.is_multiple_of(heads)) {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!(
+                                "tensor {name:?}: its first axis {:?} is not whole rows of its {heads} key/value heads",
+                                shape.first()
+                            ),
+                        ));
+                    }
+                    (Some(heads), None)
+                }
             }
-            Some(heads)
         } else {
-            None
+            (None, None)
         };
+        let (kv_heads, kv_head_rows) = kv_heads;
         let slot_experts = if per_expert {
             let experts = vars
                 .get("routed")
@@ -2367,6 +2414,7 @@ impl Layout {
             reads_as: declaration.reads_as.clone(),
             sections,
             kv_heads,
+            kv_head_rows,
         });
         Ok(())
     }

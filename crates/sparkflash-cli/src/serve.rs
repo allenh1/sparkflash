@@ -872,22 +872,68 @@ impl ServeOptions {
                         config.display()
                     )
                 })?;
-                let plan = EnginePlan::from_path(&config, Target::Sm121, 1, 0)
-                    .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
-                let parts = crate::dynamic::unsupported_parts(&architecture);
-                if !parts.is_empty() {
-                    let names: Vec<String> = parts.iter().map(ToString::to_string).collect();
-                    return Err(format!(
-                        "--checkpoint {} (model_type {:?}) names parts the dynamic host path does not execute: {}",
-                        directory.display(),
-                        architecture.family,
-                        names.join(", ")
-                    ));
+                // A `--tp4-rank` group serves it on the base when its layout (derived from the
+                // shared naming when no file describes it) opens there (doc 09 D139): `cli.model`
+                // stays unset, as a base pack's does. Every rank parses these arguments, so each
+                // registers the same derived layout before it reads a weight.
+                #[cfg(feature = "tp4-serve")]
+                let on_base = match cli.tp4_rank {
+                    Some(rank) => match dynamic::base_route(
+                        &directory,
+                        &text,
+                        &architecture,
+                        cli.tp4_world_size.unwrap_or(4),
+                        rank,
+                    )? {
+                        None => true,
+                        Some(reason) => {
+                            eprintln!(
+                                "sparkflash serve: {} is not served on the base: {reason}",
+                                directory.display()
+                            );
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                #[cfg(not(feature = "tp4-serve"))]
+                let on_base = false;
+                if !on_base {
+                    Self::novel_model(&mut cli, &directory, &config, &architecture)?;
                 }
-                let _ = plan;
-                cli.model = Some(dynamic::directory_id(&directory));
             }
         }
+        Self::with_model(cli)
+    }
+
+    /// A checkpoint no pack detects and the base does not serve: its plan, the host path's
+    /// parts, and the dynamic path's id.
+    fn novel_model(
+        cli: &mut ServeArgs,
+        directory: &Path,
+        config: &Path,
+        architecture: &Architecture,
+    ) -> Result<(), String> {
+        let plan = EnginePlan::from_path(config, Target::Sm121, 1, 0)
+            .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
+        let parts = crate::dynamic::unsupported_parts(architecture);
+        if !parts.is_empty() {
+            let names: Vec<String> = parts.iter().map(ToString::to_string).collect();
+            return Err(format!(
+                "--checkpoint {} (model_type {:?}) names parts the dynamic host path does not execute: {}",
+                directory.display(),
+                architecture.family,
+                names.join(", ")
+            ));
+        }
+        let _ = plan;
+        cli.model = Some(dynamic::directory_id(directory));
+        Ok(())
+    }
+
+    /// The options from parsed arguments whose model (a pack, the dynamic path's id, or the
+    /// base's `None`) is settled.
+    fn with_model(mut cli: ServeArgs) -> Result<Self, String> {
         // A registry model name selects a pack; the default DeepSeek arm is a pack identity but
         // not a PackArm, so the packed-model flag checks below are keyed on `is_arm`.
         let pack = cli.model.as_deref().and_then(pack::Pack::named);

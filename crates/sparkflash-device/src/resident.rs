@@ -262,6 +262,17 @@ pub enum ShareKind {
     /// the one head this rank's query heads read, `world / heads` ranks holding it alike (two
     /// heads over four ranks).
     Heads,
+    /// A key/value projection's block-scale plane: `extent` blocks of `tile` projection rows
+    /// over `heads` heads of `head_rows` rows, which may share a block. A rank reads the blocks
+    /// its heads' rows fall in (split as [ShareKind::Heads]); a share that starts inside a block
+    /// and spans past it is refused, since the base reads a share's row `i` at block
+    /// `i / tile` (doc 09 D142).
+    HeadBlocks {
+        /// The key/value heads.
+        heads: usize,
+        /// The rows one head holds.
+        head_rows: usize,
+    },
 }
 
 /// A rank's share padded to its tile: the rows and row bytes read from the checkpoint, and the
@@ -947,7 +958,9 @@ impl ResidentPlan {
                     }
                     Some(tile_run(tp, &entry.name, (rule, tile), &entry.shape)?)
                 }
-                Some((tile, rule)) if tile.kind == ShareKind::Heads => {
+                Some((tile, rule))
+                    if matches!(tile.kind, ShareKind::Heads | ShareKind::HeadBlocks { .. }) =>
+                {
                     if !sections.is_empty() {
                         return Err(ShardError::Plan(format!(
                             "{}: the layout states both key/value heads and row runs {sections:?}",
@@ -1307,6 +1320,9 @@ fn heads_run(
             tile.axis
         )));
     }
+    if let ShareKind::HeadBlocks { heads, head_rows } = tile.kind {
+        return head_blocks_run(tp, name, tile, (heads, head_rows), stored_shape);
+    }
     if stored_shape.first() != Some(&tile.extent)
         || tile.tile == 0
         || !tile.extent.is_multiple_of(tile.tile)
@@ -1328,6 +1344,51 @@ fn heads_run(
     Ok(split
         .is_shared()
         .then(|| (split.offset * tile.tile, split.per_rank * tile.tile)))
+}
+
+/// A key/value block-scale plane's run ([ShareKind::HeadBlocks]): the blocks this rank's heads'
+/// rows fall in. The even column split's own share states no run, so its bytes and plan hash are
+/// the even split's.
+fn head_blocks_run(
+    tp: sparkflash_model::TpPlan,
+    name: &str,
+    tile: SplitTile,
+    (heads, head_rows): (usize, usize),
+    stored_shape: &[usize],
+) -> Result<Option<(usize, usize)>, ShardError> {
+    let refuse = |why: String| ShardError::Plan(format!("{name}: {why}"));
+    let block = tile.tile;
+    if block == 0
+        || heads == 0
+        || head_rows == 0
+        || (heads * head_rows).div_ceil(block) != tile.extent
+        || stored_shape.first() != Some(&tile.extent)
+    {
+        return Err(refuse(format!(
+            "its {:?} rows are not the {}-row blocks of {heads} key/value heads of {head_rows} \
+             rows",
+            stored_shape.first(),
+            block
+        )));
+    }
+    let split = tp
+        .split(heads, sparkflash_model::TpAxis::KvHeads, 1)
+        .map_err(|error| refuse(format!("its key/value heads: {error}")))?;
+    let start = split.offset * head_rows;
+    let end = start + split.per_rank * head_rows;
+    let (first, last) = (start / block, (end - 1) / block);
+    if !start.is_multiple_of(block) && first != last {
+        return Err(refuse(format!(
+            "rank {}'s key/value rows {start}..{end} start inside a {block}-row block and run \
+             past it, so the share's own rows would not read their blocks in place",
+            tp.rank()
+        )));
+    }
+    let run = (first, last + 1 - first);
+    let world = tp.world();
+    let even = tile.extent.is_multiple_of(world)
+        && run == (tp.rank() * tile.extent / world, tile.extent / world);
+    Ok((!even).then_some(run))
 }
 
 /// The zero fill a tiled share holds: the even share of `extent / world` tile units rounds up to
@@ -1648,6 +1709,50 @@ mod tests {
         )
         .expect_err("500 rows are not two heads of 256");
         assert!(error.to_string().contains("key/value heads"), "{error}");
+    }
+
+    /// A key/value block-scale plane whose heads share a block (doc 09 D142): four 64-row heads
+    /// are two 128-row blocks, so over four ranks heads 0/1 read block 0 and heads 2/3 block 1;
+    /// over two the even split holds with no run and the plan hash of an entry with no heads;
+    /// a share that starts inside a block and runs past it is refused by name.
+    #[test]
+    fn a_key_value_scale_plane_reads_the_blocks_its_heads_fall_in() {
+        let blocks = |heads, head_rows, extent| SplitTile {
+            axis: 0,
+            extent,
+            tile: 128,
+            kind: ShareKind::HeadBlocks { heads, head_rows },
+        };
+        let entries = || {
+            [entry("layers.3.attn.wk.scale", "F32", &[2, 8]).with_tile(Some(blocks(4, 64, 2)))]
+        };
+        for (rank, first) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
+            let tp = sparkflash_model::TpPlan::new(4, rank).expect("a rank");
+            let plan = ResidentPlan::plan_with_tp(tp, entries()).expect("the shared plan");
+            let shard = &plan.shards()[0];
+            assert_eq!(shard.run, Some((first, 1)), "rank {rank}");
+            assert_eq!(shard.shard_shape, vec![1, 8], "rank {rank}");
+            assert_eq!(shard.shard_bytes, 8 * 4, "rank {rank}");
+        }
+        for (world, rank) in [(2, 1), (1, 0)] {
+            let tp = sparkflash_model::TpPlan::new(world, rank).expect("a rank");
+            let plan = ResidentPlan::plan_with_tp(tp, entries()).expect("the even plan");
+            assert_eq!(plan.shards()[0].run, None, "TP{world}");
+            let plain = ResidentPlan::plan_with_tp(
+                tp,
+                entries().into_iter().map(|entry| entry.with_tile(None)),
+            )
+            .expect("the plan with no heads");
+            assert_eq!(plan.plan_hash(), plain.plan_hash(), "TP{world}");
+        }
+        // Six 64-row heads over two ranks: rank 1's rows 192..384 start inside block 1.
+        let tp = sparkflash_model::TpPlan::new(2, 1).expect("a rank");
+        let error = ResidentPlan::plan_with_tp(
+            tp,
+            [entry("layers.3.attn.wk.scale", "F32", &[3, 8]).with_tile(Some(blocks(6, 64, 3)))],
+        )
+        .expect_err("a share straddling a block");
+        assert!(error.to_string().contains("start inside"), "{error}");
     }
 
     /// A stacked tensor's runs are placed in run order, so expert 2 follows expert 1 at the

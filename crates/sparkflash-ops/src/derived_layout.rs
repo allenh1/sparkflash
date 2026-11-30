@@ -224,7 +224,9 @@ impl<S: WeightSource + ?Sized> Reader<'_, S> {
                      inverse scale a block-scaled projection keeps beside it"
                 )
             })?;
-            self.record(&companion, layer, expert, scale, class, None)?;
+            // A key/value split's plane states its block, since heads may share one (D142).
+            let tile = (scale.split == "kv_rows").then_some(FP8_BLOCK);
+            self.record(&companion, layer, expert, scale, class, tile)?;
         }
         Ok(())
     }
@@ -476,28 +478,9 @@ pub fn derive<S: WeightSource + ?Sized>(
                     q_norm,
                     k_norm,
                 },
-                AttentionKind::Gqa {
-                    output_gate,
-                    kv_heads,
-                },
+                AttentionKind::Gqa { output_gate, .. },
             ) => {
                 gqa = true;
-                // A key/value split's rows are whole heads, its inverse scales' rows too (D142):
-                // heads that share a scale tile would leave a rank holding part of a tile.
-                let kv_rows = kv_heads * layer.attention.head_dim;
-                let fp8 = source.spec(k).is_ok_and(|spec| spec.dtype == DType::F8E4M3);
-                if fp8
-                    && !kv_rows
-                        .div_ceil(FP8_BLOCK)
-                        .is_multiple_of((*kv_heads).max(1))
-                {
-                    return Err(format!(
-                        "layer {index}'s {kv_heads} key/value heads of {} rows share {FP8_BLOCK}-row \
-                         FP8 scale tiles, which a key/value split cannot cut by whole heads (doc 09 \
-                         D142)",
-                        layer.attention.head_dim
-                    ));
-                }
                 gated |= *output_gate;
                 let query = if *output_gate {
                     "2 * heads * head_dim"
@@ -978,11 +961,16 @@ pub fn register<S: WeightSource + ?Sized>(
     config: &Value,
     source: &S,
 ) -> Result<Option<String>, String> {
-    if sparkflash_model::layout::matching(architecture)
-        .map_err(|error| error.to_string())?
-        .is_some()
+    if let Some(held) =
+        sparkflash_model::layout::matching(architecture).map_err(|error| error.to_string())?
     {
-        return Ok(None);
+        // The layout this process derived for the checkpoint earlier answers again with its
+        // text (a derivation is deterministic); any other is a shipped or cached one.
+        let again = derive(architecture, config, source).ok().filter(|text| {
+            sparkflash_model::layout::Layout::parse("derived", text)
+                .is_ok_and(|derived| derived.id == held.id)
+        });
+        return Ok(again);
     }
     let text = derive(architecture, config, source)?;
     sparkflash_model::layout::register_derived(
