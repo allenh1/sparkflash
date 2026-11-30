@@ -1535,6 +1535,40 @@ fn a_derived_shared_expert_states_its_stored_scale_dtype() {
     );
 }
 
+/// A derived checkpoint that states no tower serves text only: the base opens no tower for it,
+/// whatever cubins are staged, where it once bound the released tower and failed at its first
+/// weight (`vision.patch_embed.proj.weight`, window m5qs34).
+#[test]
+fn a_derived_checkpoint_without_a_tower_serves_text_only() {
+    let mut checked = 0;
+    for fixture in derived_fixtures() {
+        if fixture.config.get("vision_config").is_some() {
+            continue;
+        }
+        let source = fixture.source();
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let family = architecture.family.clone();
+        sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+            .unwrap_or_else(|error| panic!("{family}: the derivation refuses: {error}"))
+            .unwrap_or_else(|| panic!("{family}: a shipped layout matches a fixture"));
+        let plan = sparkflash_ops::EnginePlan::for_architecture(
+            architecture,
+            sparkflash_model::Target::Sm121,
+            1,
+            0,
+        )
+        .unwrap_or_else(|error| panic!("{family}: the plan: {error}"));
+        let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+            .unwrap_or_else(|error| panic!("{family}: the values: {error}"));
+        let refusal = crate::device_link::tower_refusal(&values)
+            .unwrap_or_else(|| panic!("{family}: a towerless checkpoint opens a tower"));
+        assert!(refusal.contains("no vision tower"), "{family}: {refusal}");
+        checked += 1;
+    }
+    assert!(checked > 0, "a derived fixture states no tower");
+}
+
 /// Two 64-row key/value heads share one 128-row FP8 scale block: the derived plane states its
 /// block, and the layout carries the heads' rows, so a rank reads the block its heads fall in
 /// (doc 09 D142).

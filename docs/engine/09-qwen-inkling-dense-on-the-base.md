@@ -28,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131, D133-D150)
+## 1. Decisions taken for this milestone (D127-D131, D133-D152)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -92,6 +92,16 @@ They are recorded in `docs/DECISIONS.md`.
 * **D150 (the owner's; replaces D130).** Qwen3.8 FP8 and Qwen3.6 FP8 are skipped in this
   milestone, with no checkpoint downloads. Qwen3.8 NVFP4 moves; the Qwen crate keeps the two FP8
   releases' route, so its deletion waits for their move (section 7).
+* **D151. A widened low-rank residual's prompt chunks split by rows over the ranks.** The base's
+  sequence-parallel split (`sp_rows`, each rank's own rows of a chunk, reduce-scatter and
+  all-gather in place of the all-reduce) ran for GLM's manifold residual only. It now runs for a
+  low-rank residual of more than one stream (Qwen3.8's): the mix runs on each rank's own rows
+  and the normed rows are gathered before the projections. A plain one-stream residual (dense,
+  Qwen3.6) and Inkling's block residual keep their chunks whole, so only Qwen's bits move: a
+  chunk's sums reassociate, held by drift and the producer comparison. `SPARKFLASH_PREFILL_SP=0`
+  keeps them whole.
+* **D152 (the owner's).** Qwen3.8 NVFP4 prefills in 8192-row chunks on the base (m5qs33: 8192
+  about 4% over 4096, 16256 no better). The crate's chunk stays 4096, its scratch's cap.
 
 ## 2. Rules that bind
 
@@ -968,6 +978,32 @@ quantizer and the layout's stated facts.
     request (79.6), and accept 1.000 everywhere after the 22,131-token prompt (29.6; lanes 61.3).
     Prefix reuse did not carry the drafter's rings, and a commit past 0 never reset them: the
     lane drafted from another turn's slots. Decision D145; m5qs28 re-checks.
+* **Status (2026-11-30, windows m5qs32 to m5qs34: DFlash 2, the chunk width and the row split).**
+  * DFlash 2 after `386af9f8` (the bulk plan's items): one lane accepts 2.46 a step (56.4-57.4
+    tok/s) fresh and after prompts of 6,600 to 30,000 characters, at 1024-, 2048-, 4096- and
+    8192-row chunks, split or whole. At four lanes greedy is 6 of 6 at 78.9 tok/s before a
+    22,131-token prompt and 79.6 after it, accepting 2.3-5.2 a step after it; lanes pass (67.9
+    alone, 100.6 and 112.6 four at once). The plan's items were the whole cause.
+  * Chunk width, plain, whole chunks (24.6k / 22.1k / 19.2k-token prompts, tok/s): 2048 1,457 /
+    1,456 / 1,409; 4096 about 1,563 on the 22.1k; 8192 1,620-1,629 / 1,570; 16256 1,620 / 1,627 /
+    1,525. 8192 is Qwen's width (D152); 16256 buys nothing.
+  * Why the base trailed the crate: the crate splits a prompt chunk's rows over the ranks (its
+    sequence-parallel prefill, MR !205), and the base ran Qwen's chunks whole on every rank. The
+    base has the same split, but it was keyed to GLM's manifold residual (`stated_splits_rows`),
+    and the paired walk is refused by Qwen's GDN scan, so Qwen fell off both. The lesson is the
+    owner's: a model moving onto the base takes its crate's speed features up front, by widening
+    the base's own mechanism; a base gate keyed to one model's shape is a bug, not a fallback.
+  * The row split (`05aee0de`, D151), m5qs34 at 8192-row chunks, same window: split 2,006 /
+    1,993 / 1,924 and again 1,983 / 1,992 / 1,903, whole 1,614 / 1,611 / 1,545: +24%. The crate
+    took 1,562 and 1,974 on the 22.1k prompt in m5qs27 (4096 rows, its cap). Bar 4's prefill is
+    met; decode was met in m5qs27 (33.6 against 30.8 tok/s).
+  * The split's bits: greedy 6 of 6 identical to m5qs27's plain (these prompts take the row
+    walk, below the split); MTP 6 of 6 identical to plain; lanes pass (greedy 45.3 alone, 83.5
+    and 83.3 four at once; sampled 41.3, 72.0 and 76.6). Drift against the crate's reference
+    97.53% top-1, mean KL 6.222e-3 (m5qs27: 97.43%); against the anchor 97.77%, 6.293e-3 (the
+    crate's reference: 97.67%). Bars 2 and 3 hold. Turns fail as before, gate-wide.
+  * Not ported: the crate's overlapped halves (one half of a chunk's rows on an urgent stream
+    while the other half's collective runs). The bar is met without them.
 
 ### S. Serving and the deletion
 
