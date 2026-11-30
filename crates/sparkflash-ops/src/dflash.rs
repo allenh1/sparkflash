@@ -1104,7 +1104,8 @@ impl GpuDflash2 {
     }
 
     /// Commit `rows` captured rows of the last forward, from row `first_row` on, which sit at
-    /// `position` onward: the drafter's context path, then every layer's ring.
+    /// `position` onward: the drafter's context path, then every layer's ring. A pass longer than
+    /// the rings commits only what they keep ([`Dflash2Config::ring_commit`]).
     ///
     /// # Errors
     /// When a GEMV has no kernel for the rows or the device refuses a launch.
@@ -1120,6 +1121,7 @@ impl GpuDflash2 {
             return Ok(());
         }
         let config = &self.config;
+        let (first_row, rows, position) = config.ring_commit(first_row, rows, position);
         let hidden = config.hidden_size;
         let kv_width = config.kv_width();
         let features = scratch

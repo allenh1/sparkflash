@@ -382,6 +382,20 @@ impl Dflash2Config {
         self.window_left + 1 + self.block_size
     }
 
+    /// The part of a commit of `rows` rows from `first_row` at `position` onward that the rings
+    /// take, as `(first_row, rows, position)`: all of it, or a longer pass's last
+    /// [ring_positions](Self::ring_positions) rows. The rings keep only those, and the ring write
+    /// runs every row at once, so two rows a ring apart would race for one slot.
+    pub fn ring_commit(
+        &self,
+        first_row: usize,
+        rows: usize,
+        position: usize,
+    ) -> (usize, usize, usize) {
+        let dropped = rows.saturating_sub(self.ring_positions());
+        (first_row + dropped, rows - dropped, position + dropped)
+    }
+
     /// The commits a forward's captured rows take into the context: `rows` rows at `position`
     /// onward, of a sequence whose next block follows position `end`. That block's anchor row
     /// reaches `window_left` positions back, so a row before `end - window_left` is never read
@@ -445,6 +459,18 @@ mod tests {
 
     /// A forward commits only the rows the next block can read, in pieces aligned to the step
     /// from the forward's first row, whether it is a step's rows or a prompt's chunk.
+    #[test]
+    fn a_pass_longer_than_the_rings_commits_only_what_they_keep() {
+        let config = Dflash2Config::from_json(RELEASED).expect("the released config parses");
+        let ring = config.ring_positions();
+        assert_eq!(config.ring_commit(3, 1708, 40), (3, 1708, 40));
+        assert_eq!(config.ring_commit(0, ring, 0), (0, ring, 0));
+        assert_eq!(
+            config.ring_commit(5, 3696, 100),
+            (5 + 3696 - ring, ring, 100 + 3696 - ring)
+        );
+    }
+
     #[test]
     fn a_forward_commits_only_the_rows_the_next_block_reads() {
         let config = Dflash2Config::from_json(RELEASED).expect("the released config parses");
