@@ -125,7 +125,14 @@ __device__ __forceinline__ float bulk_conv_input(const float* __restrict__ raw,
 #define BULK_CONV_RESIDUAL 1
 #define BULK_CONV_RESIDUAL_DYNAMIC 2
 
-template <int FORM, bool kHeld = false>
+// kHold (BULK_CONV_SILU only): 0 stores the f32 value; BULK_HOLD_OUT rounds the activated value to
+// BF16 on its store (KDA's); BULK_HOLD_TYPED also rounds the sum before the SiLU, as a producer
+// whose BF16 conv returns its sum and whose SiLU returns BF16 takes it (Gated DeltaNet's,
+// modeling_qwen4_exp.py 598).
+#define BULK_HOLD_OUT 1
+#define BULK_HOLD_TYPED 2
+
+template <int FORM, int kHold = 0>
 __device__ __forceinline__ void bulk_depthwise_conv(const float* __restrict__ raw,
                                                     const float* __restrict__ state,
                                                     const __nv_bfloat16* __restrict__ weight,
@@ -145,8 +152,9 @@ __device__ __forceinline__ void bulk_depthwise_conv(const float* __restrict__ ra
                 bulk_conv_input(raw, state, t - (history - tap), history, width, column);
             accumulator += __bfloat162float(weight[column * taps + tap]) * source;
         }
-        const float activated = bulk_silu(accumulator);
-        out[(unsigned long long)t * width + column] = kHeld ? bulk_held(activated) : activated;
+        const float activated =
+            bulk_silu(kHold == BULK_HOLD_TYPED ? bulk_held(accumulator) : accumulator);
+        out[(unsigned long long)t * width + column] = kHold ? bulk_held(activated) : activated;
     } else if constexpr (FORM == BULK_CONV_RESIDUAL) {
         for (int tap = 0; tap < taps; ++tap) {
             const float source =
@@ -198,7 +206,19 @@ extern "C" __global__ void bulk_gdn_conv_held(const float* __restrict__ raw,
                                              const __nv_bfloat16* __restrict__ weight,
                                              float* __restrict__ out, int width, int taps) {
     OPT_PDL_ENTRY();
-    bulk_depthwise_conv<BULK_CONV_SILU, true>(raw, state, weight, nullptr, out, width, taps, 1);
+    bulk_depthwise_conv<BULK_CONV_SILU, BULK_HOLD_OUT>(raw, state, weight, nullptr, out, width,
+                                                      taps, 1);
+}
+
+// bulk_gdn_conv in the producer's types (BULK_HOLD_TYPED): the sum and the SiLU each rounded to
+// BF16 (sparkflash_weights::linear_attention's typed conv on a BF16 stream).
+extern "C" __global__ void bulk_gdn_conv_typed(const float* __restrict__ raw,
+                                              const float* __restrict__ state,
+                                              const __nv_bfloat16* __restrict__ weight,
+                                              float* __restrict__ out, int width, int taps) {
+    OPT_PDL_ENTRY();
+    bulk_depthwise_conv<BULK_CONV_SILU, BULK_HOLD_TYPED>(raw, state, weight, nullptr, out, width,
+                                                        taps, 1);
 }
 
 extern "C" __global__ void bulk_residual_conv(const float* __restrict__ raw,
@@ -353,6 +373,24 @@ extern "C" __global__ __launch_bounds__(128) void bulk_gdn_prep(
     } else if (key_dim == 64) {
         bulk_gdn_prep_body<64, false>(mixed, a, b, a_log, dt_bias, qk, decay_beta, key_width,
                                      key_heads, heads, value_dim, groups);
+    }
+}
+
+// bulk_gdn_prep with beta held to BF16 on its store (the producer's sigmoid of a BF16 logit,
+// modeling_qwen4_exp.py 408); the decay factor stays f32.
+extern "C" __global__ __launch_bounds__(128) void bulk_gdn_prep_held(
+    const float* __restrict__ mixed, const float* __restrict__ a, const float* __restrict__ b,
+    const __nv_bfloat16* __restrict__ a_log, const __nv_bfloat16* __restrict__ dt_bias,
+    float* __restrict__ qk, float2* __restrict__ decay_beta, int key_width, int key_heads,
+    int heads, int value_dim, int groups) {
+    OPT_PDL_ENTRY();
+    const int key_dim = key_heads > 0 ? key_width / key_heads : key_width;
+    if (key_dim == 128) {
+        bulk_gdn_prep_body<128, false, true>(mixed, a, b, a_log, dt_bias, qk, decay_beta,
+                                            key_width, key_heads, heads, value_dim, groups);
+    } else if (key_dim == 64) {
+        bulk_gdn_prep_body<64, false, true>(mixed, a, b, a_log, dt_bias, qk, decay_beta,
+                                           key_width, key_heads, heads, value_dim, groups);
     }
 }
 
@@ -640,7 +678,12 @@ extern "C" __global__ __launch_bounds__(512) void bulk_kda_scan_128_256(
 
 // The gated RMSNorm on the scan's raw head outputs, as token_gdn_recur's tail computes it.
 // Grid (heads, tokens), value_dim threads (a multiple of 32, at most 1024).
-template <bool kHeld>
+//
+// kHold: 0 is f32 throughout; BULK_HOLD_OUT reads the scan's output and stores the norm's in BF16
+// (KDA's); BULK_HOLD_TYPED also rounds the normed value and its product with the gain, as the
+// producer's gated RMSNorm returns each (modeling_qwen4_exp.py 195-204,
+// sparkflash_weights::linear_attention::rms_norm_gated_rounded).
+template <int kHold>
 __device__ __forceinline__ void bulk_gated_norm(const float* __restrict__ raw,
                                                 const float* __restrict__ z,
                                                 const __nv_bfloat16* __restrict__ norm,
@@ -652,7 +695,7 @@ __device__ __forceinline__ void bulk_gated_norm(const float* __restrict__ raw,
     const int c = threadIdx.x;
     const unsigned long long at = ((unsigned long long)token * heads + head) * value_dim + c;
     // Held, the scan's raw output is read as the producer returns it, in BF16.
-    const float value = kHeld ? bulk_held(raw[at]) : raw[at];
+    const float value = kHold ? bulk_held(raw[at]) : raw[at];
     float sum = value * value;
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -667,11 +710,14 @@ __device__ __forceinline__ void bulk_gated_norm(const float* __restrict__ raw,
         total += reduce[w];
     }
     const float out_scale = rsqrtf(total / (float)value_dim + eps);
-    const float normed = value * out_scale * __bfloat162float(norm[c]);
+    const float normed =
+        kHold == BULK_HOLD_TYPED
+            ? bulk_held(bulk_held(value * out_scale) * __bfloat162float(norm[c]))
+            : value * out_scale * __bfloat162float(norm[c]);
     const float gated = z[at];
     const float activated = sigmoid_gate ? (1.0f / (1.0f + __expf(-gated))) : bulk_silu(gated);
     const float gated_out = normed * activated;
-    out[at] = kHeld ? bulk_held(gated_out) : gated_out;
+    out[at] = kHold ? bulk_held(gated_out) : gated_out;
 }
 
 extern "C" __global__ void bulk_gdn_gate(const float* __restrict__ raw,
@@ -680,7 +726,7 @@ extern "C" __global__ void bulk_gdn_gate(const float* __restrict__ raw,
                                         float* __restrict__ out, int heads, int value_dim,
                                         float eps, int sigmoid_gate) {
     OPT_PDL_ENTRY();
-    bulk_gated_norm<false>(raw, z, norm, out, heads, value_dim, eps, sigmoid_gate);
+    bulk_gated_norm<0>(raw, z, norm, out, heads, value_dim, eps, sigmoid_gate);
 }
 
 // bulk_gdn_gate with the scan's output read as BF16 and the gated norm's output stored as BF16
@@ -691,5 +737,15 @@ extern "C" __global__ void bulk_gdn_gate_held(const float* __restrict__ raw,
                                              float* __restrict__ out, int heads, int value_dim,
                                              float eps, int sigmoid_gate) {
     OPT_PDL_ENTRY();
-    bulk_gated_norm<true>(raw, z, norm, out, heads, value_dim, eps, sigmoid_gate);
+    bulk_gated_norm<BULK_HOLD_OUT>(raw, z, norm, out, heads, value_dim, eps, sigmoid_gate);
+}
+
+// bulk_gdn_gate in the producer's types (BULK_HOLD_TYPED): Gated DeltaNet's on a BF16 stream.
+extern "C" __global__ void bulk_gdn_gate_typed(const float* __restrict__ raw,
+                                              const float* __restrict__ z,
+                                              const __nv_bfloat16* __restrict__ norm,
+                                              float* __restrict__ out, int heads, int value_dim,
+                                              float eps, int sigmoid_gate) {
+    OPT_PDL_ENTRY();
+    bulk_gated_norm<BULK_HOLD_TYPED>(raw, z, norm, out, heads, value_dim, eps, sigmoid_gate);
 }

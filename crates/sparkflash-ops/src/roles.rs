@@ -3401,13 +3401,17 @@ pub struct LowRankRows {
 /// stream with no bottleneck is the plain residual: the branch reads the stream's pre-norm and
 /// its output is added with weight one.
 ///
-/// The values are f32 throughout, the arithmetic of the hyper arm's own kernels: the norm is
+/// The values are f32, the arithmetic of the hyper arm's own kernels: the norm is
 /// `token_rmsnorm`, the bottleneck's gates `token_hyper_gates` (`token_hyper_down`'s expressions
 /// after the arm's projection), the mix `token_hyper_mix` and the write-back `token_inject`. A
+/// typed mixer ([Self::open]'s `typed`) holds the producer's BF16 stream: each value its modules
+/// return is rounded to BF16 where they return it, the mean over the streams summed in f32 and
+/// rounded once (`sparkflash_weights::lowrank_hyper::mix_rounded` and `inject_rounded`). A
 /// mixer is replicated: every rank mixes the same rows.
 #[derive(Debug, Clone, Copy)]
 pub struct LowRankMixer {
     geometry: LowRankGeometry,
+    typed: bool,
     kernels: [Bound; 4],
 }
 
@@ -3485,15 +3489,22 @@ impl LowRankMixer {
         })
     }
 
-    /// Opens the mix over `geometry`.
+    /// Opens the mix over `geometry`, holding the producer's BF16 stream when `typed`.
     ///
     /// # Errors
     /// As [KernelTable::load].
-    pub fn open(cuda: &Cuda, geometry: LowRankGeometry) -> Result<Self, String> {
+    pub fn open(cuda: &Cuda, geometry: LowRankGeometry, typed: bool) -> Result<Self, String> {
         Ok(Self {
             geometry,
+            typed,
             kernels: Self::TABLE.load(cuda)?,
         })
+    }
+
+    /// Whether the mix holds the producer's BF16 stream.
+    #[must_use]
+    pub const fn typed(&self) -> bool {
+        self.typed
     }
 
     /// The mix's geometry.
@@ -3530,7 +3541,8 @@ impl LowRankMixer {
                 (count * hidden) as u64,
                 hidden as u64,
                 u64::from(norm_eps.to_bits()),
-                1,
+                // Zero-centred gains, and on a typed mix the norm's BF16 output.
+                1 | (u64::from(self.typed) << 1),
                 0,
             ],
         )
@@ -3592,6 +3604,7 @@ impl LowRankMixer {
                 rows.injection.0,
                 injected as u64,
                 count as u64,
+                u64::from(self.typed),
             ],
         )?;
         cx.project(up, rows.low, rows.raw, n)?;
@@ -3608,6 +3621,7 @@ impl LowRankMixer {
                 hidden as u64,
                 count as u64,
                 n as u64,
+                u64::from(self.typed),
             ],
         )
     }
@@ -3653,6 +3667,7 @@ impl LowRankMixer {
                 0,
                 1,
                 u64::from(wire_bf16),
+                u64::from(self.typed),
             ],
         )
     }

@@ -642,6 +642,8 @@ impl DeviceSequence {
                 rank,
                 world,
                 0,
+                // The crate's f32 stream.
+                0,
             ],
         )
     }

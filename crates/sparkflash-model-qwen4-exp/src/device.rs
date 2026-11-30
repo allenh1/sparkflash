@@ -4927,6 +4927,8 @@ impl DeviceSequence {
                     config.hidden_size as u64,
                     config.hc_count as u64,
                     batch as u64,
+                    // The crate's f32 stream.
+                    0,
                 ],
             )?;
             self.prof_mark("hyper_down")?;

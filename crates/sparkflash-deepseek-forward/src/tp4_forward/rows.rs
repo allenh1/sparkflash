@@ -864,8 +864,19 @@ impl RecurrentRows {
         let mut carve = |floats: usize| alloc(floats * 4).map(Deviceptr);
         let body = match kda {
             None => RecurrentBody::Gdn {
-                chunk: GdnChunk::new(conv_kernels()?, scan("bulk_gdn_prep")?, gate()?)
-                    .map_err(what)?,
+                // A stated BF16 stream (doc 09 N3) runs the producer's types; any other stack the
+                // f32 chunk.
+                chunk: if values.stated().bf16_stream {
+                    GdnChunk::typed(
+                        ChunkConv::typed(scan(ChunkConv::TYPED)?, scan("bulk_gdn_conv_state")?)
+                            .map_err(what)?,
+                        scan(GdnChunk::PREP_HELD)?,
+                        GatedNorm::typed(scan(GatedNorm::TYPED)?).map_err(what)?,
+                    )
+                } else {
+                    GdnChunk::new(conv_kernels()?, scan("bulk_gdn_prep")?, gate()?)
+                }
+                .map_err(what)?,
                 rows: GdnRows {
                     raw: carve(rows * conv)?,
                     z: carve(rows * value)?,

@@ -1176,6 +1176,8 @@ impl DeviceLayer<'_> {
                             lowrank: head.lowrank,
                             norm_eps: values.norm_eps as f32,
                         },
+                        // A stated BF16 stream (N3) holds the producer's types in the mix.
+                        wiring.bf16_stream,
                     )?,
                     head,
                 }

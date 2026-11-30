@@ -26,6 +26,12 @@
 //! differences allowed are the device's `__expf` against `exp` and the dot products' summation
 //! order; nothing in the part rounds below f32.
 //!
+//! The typed mixer (doc 09 N3: the producer's BF16 stream) is held against `mix_rounded` and
+//! `inject_rounded` under BF16 rounding, on BF16 streams, at 2^-8 a row for every check (bar
+//! written before the run): one BF16 ulp on every value of the row, the most a value rounded
+//! from inputs the summation order moved by a few f32 ulps can move. A wiring fault (a missed
+//! stream, a wrong scale or weight) moves a row by far more.
+//!
 //! `cargo run --release -p sparkflash-ops --example lowrank-hyper-gate` on a GB10 (the kernels are
 //! the build's embedded Token image). The shapes are a release's (`--hidden`, `--streams`,
 //! `--lowrank`, `--eps`); the default is Qwen3.8-Flash-Next's (2560, 4, 320, 1e-6).
@@ -45,6 +51,7 @@ use sparkflash_weights::lowrank_hyper;
 const GATE: &str = "lowrank-hyper-gate";
 const MIX_BAR: f64 = 1e-4;
 const STREAM_BAR: f64 = 1e-5;
+const TYPED_BAR: f64 = 1.0 / 256.0;
 const ROWS: [usize; 6] = [1, 3, 8, 9, 40, 128];
 
 struct GateCx<'a> {
@@ -235,7 +242,9 @@ fn main() -> Result<(), String> {
             ..widened
         },
     ] {
-        failures += gate(&cuda, shape).map_err(|error| format!("{GATE}: {error}"))?;
+        for typed in [false, true] {
+            failures += gate(&cuda, shape, typed).map_err(|error| format!("{GATE}: {error}"))?;
+        }
     }
     if failures == 0 {
         println!("{GATE}: PASS");
@@ -247,7 +256,7 @@ fn main() -> Result<(), String> {
 
 /// Runs every row count of `shape` and returns the checks over the bar.
 #[allow(clippy::too_many_lines)]
-fn gate(cuda: &Cuda, shape: Shape) -> Result<usize, String> {
+fn gate(cuda: &Cuda, shape: Shape, typed: bool) -> Result<usize, String> {
     let Shape {
         hidden,
         streams,
@@ -266,7 +275,19 @@ fn gate(cuda: &Cuda, shape: Shape) -> Result<usize, String> {
         magnitude: None,
     });
     let geometry = LowRankMixer::geometry(hyper.as_ref(), hidden, eps)?;
-    let mixer = LowRankMixer::open(cuda, geometry)?;
+    let mixer = LowRankMixer::open(cuda, geometry, typed)?;
+    let round = move |value: f32| {
+        if typed {
+            half::bf16::from_f32(value).to_f32()
+        } else {
+            value
+        }
+    };
+    let (mix_bar, stream_bar) = if typed {
+        (TYPED_BAR, TYPED_BAR)
+    } else {
+        (MIX_BAR, STREAM_BAR)
+    };
     let tiled = TiledProjection::open(cuda, false, TiledProjection::default_activation(false))?;
     let [fused_down, fused_up] = KernelTable {
         image: Image::Token,
@@ -326,11 +347,17 @@ fn gate(cuda: &Cuda, shape: Shape) -> Result<usize, String> {
         println!("  {what:<44} {distance:.3e} (bar {bar:.0e}) {verdict}");
     };
     println!(
-        "{GATE}: hidden {hidden}, {streams} streams, low rank {lowrank}{}",
-        if plain { " (plain residual)" } else { "" }
+        "{GATE}: hidden {hidden}, {streams} streams, low rank {lowrank}{}{}",
+        if plain { " (plain residual)" } else { "" },
+        if typed { ", typed (BF16 stream)" } else { "" }
     );
     for rows in ROWS {
-        let input = seeded.values(rows * width, 1.0);
+        // A typed mix reads a BF16 stream.
+        let input: Vec<f32> = seeded
+            .values(rows * width, 1.0)
+            .into_iter()
+            .map(round)
+            .collect();
         let branch = seeded.values(rows * hidden, 0.5);
         let (branch_words, branch_bf16) = bf16(&branch);
         // The host oracle, row by row.
@@ -340,18 +367,25 @@ fn gate(cuda: &Cuda, shape: Shape) -> Result<usize, String> {
         let mut want_streams_bf16 = Vec::with_capacity(rows * width);
         for row in 0..rows {
             let stream = &input[row * width..(row + 1) * width];
-            let (mixed, injection) =
-                lowrank_hyper::mix(&host_weights, stream, (streams, hidden), eps, true);
+            let (mixed, injection) = lowrank_hyper::mix_rounded(
+                &host_weights,
+                stream,
+                (streams, hidden),
+                eps,
+                true,
+                round,
+            );
             let branch_row = &branch[row * hidden..(row + 1) * hidden];
             let branch_row_bf16 = &branch_bf16[row * hidden..(row + 1) * hidden];
-            want_streams.extend(lowrank_hyper::inject(
-                stream, branch_row, &injection, hidden,
+            want_streams.extend(lowrank_hyper::inject_rounded(
+                stream, branch_row, &injection, hidden, round,
             ));
-            want_streams_bf16.extend(lowrank_hyper::inject(
+            want_streams_bf16.extend(lowrank_hyper::inject_rounded(
                 stream,
                 branch_row_bf16,
                 &injection,
                 hidden,
+                round,
             ));
             want_mixed.extend(mixed);
             want_injection.extend(injection);
@@ -383,7 +417,7 @@ fn gate(cuda: &Cuda, shape: Shape) -> Result<usize, String> {
         check(
             &format!("rows {rows:>3}: mix"),
             worst(&mixed, &want_mixed, hidden),
-            MIX_BAR,
+            mix_bar,
         );
         let injection = if plain {
             None
@@ -392,13 +426,13 @@ fn gate(cuda: &Cuda, shape: Shape) -> Result<usize, String> {
             check(
                 &format!("rows {rows:>3}: injection"),
                 worst(&got, &want_injection, streams),
-                MIX_BAR,
+                mix_bar,
             );
             Some(lanes.injection)
         };
 
-        // The arm's fused decode kernels on the same rows, a group of eight at a time.
-        if !plain {
+        // The arm's fused decode kernels on the same rows, a group of eight at a time (f32 only).
+        if !plain && !typed {
             let fused = device.zeros(rows * hidden)?;
             let low = device.zeros(rows * lowrank)?;
             let injection_fused = device.zeros(rows * streams)?;
@@ -457,7 +491,7 @@ fn gate(cuda: &Cuda, shape: Shape) -> Result<usize, String> {
         check(
             &format!("rows {rows:>3}: streams after the leave"),
             worst(&after, &want_streams, width),
-            STREAM_BAR,
+            stream_bar,
         );
         let streams_d = device.upload(&f32_bytes(&input))?;
         let wire_d = device.upload(&branch_words)?;
@@ -468,7 +502,7 @@ fn gate(cuda: &Cuda, shape: Shape) -> Result<usize, String> {
         check(
             &format!("rows {rows:>3}: streams after the BF16-wire leave"),
             worst(&after, &want_streams_bf16, width),
-            STREAM_BAR,
+            stream_bar,
         );
         // The head's fold: the mix with no injection.
         if !plain {
@@ -485,7 +519,7 @@ fn gate(cuda: &Cuda, shape: Shape) -> Result<usize, String> {
             check(
                 &format!("rows {rows:>3}: head fold"),
                 worst(&folded, &want_mixed, hidden),
-                MIX_BAR,
+                mix_bar,
             );
         }
     }

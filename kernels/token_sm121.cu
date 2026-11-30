@@ -1428,9 +1428,18 @@ extern "C" __global__ void token_shared_gate_up(
 // held), so per-head and indexer-width groups keep the unheld walk; hidden-width rows (Inkling's
 // 4608, Qwen's 5120, GLM's 7168) measured as fast or faster held. Both walks give the same bits.
 #define TOKEN_NORM_ROWS_HELD_MIN 2048
+// token_rmsnorm_group's zero_centred bit that rounds each normed value to BF16.
+#define TOKEN_NORM_ROUNDED 2
+
+// x rounded to BF16 (nearest even) and widened back exactly: a producer's BF16 value in f32.
+__device__ __forceinline__ float token_bf16_round(float x) {
+    return __bfloat162float(__float2bfloat16_rn(x));
+}
 
 // One group's RMSNorm: dst[i] = src[i] * rsqrt(mean(src^2) + eps) * (zero_centred ? 1 + w : w)
-// for i < group, the gain w = weight[weight_per_group ? i : (weight_start + i) % width]. The
+// for i < group, the gain w = weight[weight_per_group ? i : (weight_start + i) % width].
+// zero_centred is a mask: bit 0 takes the zero-centred gain, bit 1 (TOKEN_NORM_ROUNDED) rounds each
+// product to BF16 once, as a producer whose norm returns its input's BF16 type casts it. The
 // caller has run OPT_PDL_LAUNCH; this waits on the previous grid once it has what it can read
 // before it.
 //
@@ -1457,7 +1466,8 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
         for (int offset = threadIdx.x; offset < group; offset += blockDim.x) {
             float gain =
                 __bfloat162float(weight[weight_per_group ? offset : ((weight_start + offset) % width)]);
-            dst[offset] = src[offset] * scale * (zero_centred ? (1.0f + gain) : gain);
+            const float value = src[offset] * scale * ((zero_centred & 1) ? (1.0f + gain) : gain);
+            dst[offset] = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
         }
         return;
     }
@@ -1468,7 +1478,7 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
         if (offset < group) {
             const float gain =
                 __bfloat162float(weight[weight_per_group ? offset : ((weight_start + offset) % width)]);
-            gains[k] = zero_centred ? (1.0f + gain) : gain;
+            gains[k] = (zero_centred & 1) ? (1.0f + gain) : gain;
         }
     }
     OPT_PDL_WAIT();
@@ -1494,7 +1504,8 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
     for (int k = 0; k < TOKEN_NORM_HELD; ++k) {
         const int offset = threadIdx.x + k * blockDim.x;
         if (offset < group) {
-            dst[offset] = held[k] * scale * gains[k];
+            const float value = held[k] * scale * gains[k];
+            dst[offset] = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
         }
     }
 }
@@ -1702,9 +1713,14 @@ extern "C" __global__ void token_hyper_up(const float* __restrict__ normed,
 
 // The mixing half of hyper_up, after the GEMM has produced every stream's raw dot product:
 // mixed[t][column] = mean over streams of sigmoid(raw[t][s][column]) * normed[t][s][column].
+//
+// typed takes the producer's BF16 module outputs (modeling_qwen4_exp.py 1017-1048): the raw
+// projection, its sigmoid and each gated stream rounded to BF16, the mean summed in f32 from zero
+// in stream order and rounded once (sparkflash_weights::lowrank_hyper::mix_rounded).
 extern "C" __global__ void token_hyper_mix(const float* __restrict__ raw,
                                           const float* __restrict__ normed,
-                                          float* __restrict__ mixed, int hidden, int hc, int batch) {
+                                          float* __restrict__ mixed, int hidden, int hc, int batch,
+                                          int typed) {
     OPT_PDL_ENTRY();
     const int total = batch * hidden;
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < total;
@@ -1715,9 +1731,15 @@ extern "C" __global__ void token_hyper_mix(const float* __restrict__ raw,
         float accumulator = 0.0f;
         for (int stream = 0; stream < hc; ++stream) {
             const unsigned long long at = base + (unsigned long long)stream * hidden;
-            accumulator += (1.0f / (1.0f + __expf(-raw[at]))) * normed[at];
+            if (typed) {
+                const float gate = token_bf16_round(1.0f / (1.0f + __expf(-token_bf16_round(raw[at]))));
+                accumulator += token_bf16_round(gate * normed[at]);
+            } else {
+                accumulator += (1.0f / (1.0f + __expf(-raw[at]))) * normed[at];
+            }
         }
-        mixed[index] = accumulator / (float)hc;
+        const float mean = accumulator / (float)hc;
+        mixed[index] = typed ? token_bf16_round(mean) : mean;
     }
 }
 
@@ -1725,14 +1747,23 @@ extern "C" __global__ void token_hyper_mix(const float* __restrict__ raw,
 // low_count floats at low becomes silu(raw / hc), and each of the injection_count floats at
 // injection becomes 2 * sigmoid(raw / hc) - token_hyper_down's expressions, for a host whose
 // projection takes no epilogue.
+//
+// typed rounds each value the producer returns in BF16 (modeling_qwen4_exp.py 1017-1048): the
+// projection, its scale, and the SiLU or the sigmoid (whose doubling is exact).
 extern "C" __global__ void token_hyper_gates(float* __restrict__ low, int low_count,
                                            float* __restrict__ injection, int injection_count,
-                                           int hc) {
+                                           int hc, int typed) {
     OPT_PDL_ENTRY();
     const int total = low_count + injection_count;
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < total;
          index += blockDim.x * gridDim.x) {
-        if (index < low_count) {
+        if (typed) {
+            float* at = index < low_count ? low + index : injection + (index - low_count);
+            const float scaled = token_bf16_round(token_bf16_round(*at) / (float)hc);
+            *at = index < low_count
+                      ? token_bf16_round(token_silu(scaled))
+                      : 2.0f * token_bf16_round(1.0f / (1.0f + __expf(-scaled)));
+        } else if (index < low_count) {
             low[index] = token_silu(low[index] / (float)hc);
         } else {
             float* at = injection + (index - low_count);
@@ -1769,10 +1800,13 @@ extern "C" __global__ void token_hyper_inject(const float* __restrict__ normed,
 //
 // branch_bf16 reads the branch as BF16 words (a sum the group already took on its BF16 wire, at
 // world 1 here), widened exactly. A null injection is the plain residual's weight of one.
+//
+// typed holds a BF16 stream (modeling_qwen4_exp.py 1314-1315): each scaled branch and each
+// stream's sum rounded to BF16 (sparkflash_weights::lowrank_hyper::inject_rounded).
 extern "C" __global__ void token_inject(float* __restrict__ hyper, const float* __restrict__ branch,
                                       const float* __restrict__ injection, int hc, int hidden,
                                       const float* __restrict__ slots, int rank, int world,
-                                      int branch_bf16) {
+                                      int branch_bf16, int typed) {
     OPT_PDL_ENTRY();
     const int b = blockIdx.y;
     float* hyper_b = hyper + (unsigned long long)b * hc * hidden;
@@ -1792,8 +1826,9 @@ extern "C" __global__ void token_inject(float* __restrict__ hyper, const float* 
             y = sum;
         }
         for (int stream = 0; stream < hc; ++stream) {
-            hyper_b[(unsigned long long)stream * hidden + column] +=
-                injection != nullptr ? y * injection_b[stream] : y;
+            float* at = hyper_b + (unsigned long long)stream * hidden + column;
+            const float added = injection != nullptr ? y * injection_b[stream] : y;
+            *at = typed ? token_bf16_round(*at + token_bf16_round(added)) : *at + added;
         }
     }
 }

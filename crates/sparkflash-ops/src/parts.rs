@@ -1147,6 +1147,21 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "bulk_gdn_gate_held",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
+            // The typed forms a Gated DeltaNet on a BF16 stream runs (GdnChunk::typed): the conv's
+            // sum and SiLU, beta, and every value of the gated norm round as the producer returns
+            // them (doc 09 N3).
+            pre(
+                "bulk_gdn_conv_typed",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
+            pre(
+                "bulk_gdn_prep_held",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
+            pre(
+                "bulk_gdn_gate_typed",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
             pre(
                 "bulk_kda_scan",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],

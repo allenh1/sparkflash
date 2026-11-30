@@ -352,6 +352,10 @@ impl ChunkConv {
     /// The SiLU body with each value held to BF16 on its store, which [Self::held] takes.
     pub const HELD: &'static str = "bulk_gdn_conv_held";
 
+    /// The SiLU body in the producer's types, its sum and its SiLU each rounded to BF16, which
+    /// [Self::typed] takes (Gated DeltaNet's on a BF16 stream).
+    pub const TYPED: &'static str = "bulk_gdn_conv_typed";
+
     /// The residual forms' bodies, either of which [Self::new] takes in `SYMBOLS[0]`'s place.
     pub const RESIDUAL_SYMBOLS: [&'static str; 2] =
         ["bulk_residual_conv", "bulk_residual_conv_dynamic"];
@@ -377,6 +381,17 @@ impl ChunkConv {
     /// Another kernel in a place, by name.
     pub fn held(rows: Bound, history: Bound) -> Result<Self, String> {
         runs(rows, Self::HELD, "the held chunk conv").map_err(|error| error.to_string())?;
+        runs(history, Self::SYMBOLS[1], "the chunk conv").map_err(|error| error.to_string())?;
+        Ok(Self { rows, history })
+    }
+
+    /// The SiLU conv in the producer's types: `rows` the loaded [Self::TYPED], `history`
+    /// `SYMBOLS[1]`.
+    ///
+    /// # Errors
+    /// Another kernel in a place, by name.
+    pub fn typed(rows: Bound, history: Bound) -> Result<Self, String> {
+        runs(rows, Self::TYPED, "the typed chunk conv").map_err(|error| error.to_string())?;
         runs(history, Self::SYMBOLS[1], "the chunk conv").map_err(|error| error.to_string())?;
         Ok(Self { rows, history })
     }
@@ -540,6 +555,9 @@ impl GatedNorm {
     pub const SYMBOL: &'static str = "bulk_gdn_gate";
     /// The kernel that reads the scan's output and stores the norm's as BF16 ([Self::held]).
     pub const HELD: &'static str = "bulk_gdn_gate_held";
+    /// [Self::HELD] with the normed value and its product with the gain also rounded to BF16
+    /// ([Self::typed]).
+    pub const TYPED: &'static str = "bulk_gdn_gate_typed";
 
     /// The loaded [Self::SYMBOL].
     ///
@@ -557,6 +575,16 @@ impl GatedNorm {
     /// Another kernel, by name.
     pub fn held(kernel: Bound) -> Result<Self, String> {
         runs(kernel, Self::HELD, "the held gated norm").map_err(|error| error.to_string())?;
+        Ok(Self { kernel })
+    }
+
+    /// The loaded [Self::TYPED]: the producer's gated RMSNorm on a BF16 stream, every value it
+    /// returns rounded to BF16 (`sparkflash_weights::linear_attention::rms_norm_gated_rounded`).
+    ///
+    /// # Errors
+    /// Another kernel, by name.
+    pub fn typed(kernel: Bound) -> Result<Self, String> {
+        runs(kernel, Self::TYPED, "the typed gated norm").map_err(|error| error.to_string())?;
         Ok(Self { kernel })
     }
 
@@ -609,6 +637,8 @@ pub struct GdnChunk {
 impl GdnChunk {
     /// The prep's kernel.
     pub const PREP: &'static str = "bulk_gdn_prep";
+    /// The prep with beta held to BF16 on its store ([Self::typed]).
+    pub const PREP_HELD: &'static str = "bulk_gdn_prep_held";
 
     /// The steps, `prep` the loaded [Self::PREP].
     ///
@@ -616,6 +646,32 @@ impl GdnChunk {
     /// Another prep kernel, by name.
     pub fn new(conv: ChunkConv, prep: Bound, gate: GatedNorm) -> Result<Self, String> {
         runs(prep, Self::PREP, "the Gated DeltaNet prep").map_err(|error| error.to_string())?;
+        Ok(Self { conv, prep, gate })
+    }
+
+    /// The steps in the producer's types on a BF16 stream (doc 09 N3): the typed conv
+    /// ([ChunkConv::typed]), the prep with beta held (the loaded [Self::PREP_HELD]) and the typed
+    /// gated norm ([GatedNorm::typed]); the decay, the rule and the state stay f32.
+    ///
+    /// # Errors
+    /// A conv, prep or norm not in its typed form, by name.
+    pub fn typed(conv: ChunkConv, prep: Bound, gate: GatedNorm) -> Result<Self, String> {
+        if conv.name() != ChunkConv::TYPED {
+            return Err(format!(
+                "the typed Gated DeltaNet conv is {}, not {}",
+                conv.name(),
+                ChunkConv::TYPED
+            ));
+        }
+        runs(prep, Self::PREP_HELD, "the typed Gated DeltaNet prep")
+            .map_err(|error| error.to_string())?;
+        if gate.kernel.kernel().name() != GatedNorm::TYPED {
+            return Err(format!(
+                "the typed Gated DeltaNet gated norm is {}, not {}",
+                gate.kernel.kernel().name(),
+                GatedNorm::TYPED
+            ));
+        }
         Ok(Self { conv, prep, gate })
     }
 
