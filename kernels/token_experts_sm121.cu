@@ -525,7 +525,11 @@ __device__ __forceinline__ void token_bf16_row_dot_group(const unsigned char* ro
 
 // CLAMP limits the gate and up dots before the SwiGLU (silu(min(gate, limit)) *
 // clamp(up, -limit, limit), GLM's swiglu_limit form); the unclamped entries compile it out.
-template <int QUANT, bool CLAMP = false>
+// HELD writes the pass in a BF16 producer's types (doc 09 N3): the gate and up projections each
+// return BF16, the SiLU (the accurate sigmoid) is rounded, and so is its product with the up
+// (bf16(bf16(silu(g)) * u), token_swiglu_held's form; the host twin is forward/moe.rs
+// stated_expert_body).
+template <int QUANT, bool CLAMP = false, bool HELD = false>
 __device__ __forceinline__ void token_expert_gate_up_body(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ indices, const int* __restrict__ perm,
@@ -678,14 +682,26 @@ __device__ __forceinline__ void token_expert_gate_up_body(
                     if (m < count) {
                         float gate = token_warp_sum(g[m]);
                         float up = token_warp_sum(u[m]);
+                        if constexpr (HELD) {
+                            gate = token_bf16_round(gate);
+                            up = token_bf16_round(up);
+                        }
                         if constexpr (CLAMP) {
                             gate = fminf(gate, limit);
                             up = fminf(fmaxf(up, -limit), limit);
                         }
                         if (lane == 0) {
                             const int total_slot = perm[begin + group + m];
+                            float value;
+                            if constexpr (HELD) {
+                                value = token_bf16_round(__fmul_rn(
+                                    token_bf16_round(__fmul_rn(gate, token_sigmoid_ref(gate))),
+                                    up));
+                            } else {
+                                value = token_silu(gate) * up;
+                            }
                             activated[(unsigned long long)total_slot * intermediate + row] =
-                                token_silu(gate) * up;
+                                value;
                         }
                     }
                 }
@@ -716,6 +732,17 @@ extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_fp8(
                                            slots, hidden, intermediate);
 }
 
+// The NVFP4 pass in a BF16 producer's types (HELD): token_expert_gate_up's arguments.
+extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_held(
+    const unsigned long long* __restrict__ table, const float* __restrict__ scales,
+    const int* __restrict__ indices, const int* __restrict__ perm,
+    const int* __restrict__ run_bounds, const float* __restrict__ x,
+    float* __restrict__ activated, int slots, int hidden, int intermediate) {
+    OPT_PDL_ENTRY();
+    token_expert_gate_up_body<TOKEN_QUANT_NVFP4, false, true>(
+        table, scales, indices, perm, run_bounds, x, activated, slots, hidden, intermediate);
+}
+
 // The FP8 pass under a release's swiglu_limit: the same arguments and a positive `limit`.
 extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_fp8_clamped(
     const unsigned long long* __restrict__ table, const int* __restrict__ indices,
@@ -729,7 +756,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_fp8_cl
 
 // Routed-experts pass two: down projection with conflict-free shared-memory staging
 // (blockIdx.y = slot, blockIdx.z = batch token). One block per expert run, as in pass one.
-template <int QUANT>
+// HELD writes each slot's down row as the producer's BF16 projection returns it, unweighted:
+// token_combine_held applies the routing weight in BF16 (the weights are not read here).
+template <int QUANT, bool HELD = false>
 __device__ __forceinline__ void token_expert_down_body(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ indices, const int* __restrict__ perm,
@@ -844,10 +873,15 @@ __device__ __forceinline__ void token_expert_down_body(
                     const float sum = expert >= 0 ? token_warp_sum(value[r][m]) : 0.0f;
                     const int total_slot = perm[begin + group + m];
                     if (lane == 0) {
-                        const int b = total_slot / slots;
-                        const int slot = total_slot % slots;
-                        const float w = weights[(unsigned long long)b * weight_stride + slot];
-                        partials[(unsigned long long)total_slot * hidden + row] = w * sum;
+                        if constexpr (HELD) {
+                            partials[(unsigned long long)total_slot * hidden + row] =
+                                token_bf16_round(sum);
+                        } else {
+                            const int b = total_slot / slots;
+                            const int slot = total_slot % slots;
+                            const float w = weights[(unsigned long long)b * weight_stride + slot];
+                            partials[(unsigned long long)total_slot * hidden + row] = w * sum;
+                        }
                     }
                 }
             }
@@ -866,6 +900,19 @@ extern "C" __global__ __launch_bounds__(256, 4) void token_expert_down(
     token_expert_down_body<TOKEN_QUANT_NVFP4>(table, scales, indices, perm, run_bounds, weights,
                                           activated, partials, slots, hidden, intermediate,
                                           weight_stride);
+}
+
+// The NVFP4 down pass in a BF16 producer's types (HELD): token_expert_down's arguments.
+extern "C" __global__ __launch_bounds__(256, 4) void token_expert_down_held(
+    const unsigned long long* __restrict__ table, const float* __restrict__ scales,
+    const int* __restrict__ indices, const int* __restrict__ perm,
+    const int* __restrict__ run_bounds, const float* __restrict__ weights,
+    const float* __restrict__ activated, float* __restrict__ partials, int slots, int hidden,
+    int intermediate, int weight_stride) {
+    OPT_PDL_ENTRY();
+    token_expert_down_body<TOKEN_QUANT_NVFP4, true>(table, scales, indices, perm, run_bounds,
+                                                    weights, activated, partials, slots, hidden,
+                                                    intermediate, weight_stride);
 }
 
 extern "C" __global__ __launch_bounds__(256, 4) void token_expert_down_fp8(

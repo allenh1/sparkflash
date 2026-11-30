@@ -5264,6 +5264,26 @@ fn routed_wide_factor(
     (layer, expert, matrix): (usize, usize, crate::resident_weights::Matrix),
     wide: sparkflash_model::format::NvFp4Wide,
 ) -> Result<Option<f32>, String> {
+    Ok(routed_wide_pair(cuda, moe, (layer, expert, matrix), wide)?
+        .map(|(values, _)| wide.factor(values[0], values[1])))
+}
+
+/// A routed matrix's two stored factor values and their device pointers ([routed_wide_pair]).
+#[cfg(feature = "cuda")]
+type WidePair = ([f32; 2], [Deviceptr; 2]);
+
+/// One routed matrix's two stored factor values under `wide` ([NvFp4Wide::leaves]' order) and
+/// their device pointers; `None` for no convention. The folded convention's second value is the
+/// activation's calibrated input scale, which a static activation rule reads.
+///
+/// [NvFp4Wide::leaves]: sparkflash_model::format::NvFp4Wide::leaves
+#[cfg(feature = "cuda")]
+fn routed_wide_pair(
+    cuda: &Cuda,
+    moe: &crate::resident_weights::MoeBind,
+    (layer, expert, matrix): (usize, usize, crate::resident_weights::Matrix),
+    wide: sparkflash_model::format::NvFp4Wide,
+) -> Result<Option<WidePair>, String> {
     if wide.leaves().is_none() {
         return Ok(None);
     }
@@ -5283,7 +5303,7 @@ fn routed_wide_factor(
             .map_err(|error| format!("layer device routed format: factor read: {error}"))?;
         *value = f32::from_le_bytes(word);
     }
-    Ok(Some(wide.factor(values[0], values[1])))
+    Ok(Some((values, *pair)))
 }
 
 /// The per-rank slice base pointers of one routed-expert matrix, accepting either the plan's sharded

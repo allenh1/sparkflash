@@ -595,6 +595,65 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_quan
     }
 }
 
+//   epilogue_quantize_nvfp4_static_rows(x, x_plane, y, y_plane, input_scale, rows, width,
+//                                        in_planes, out_planes, typed)
+//     x, y          [rows][width] in their forms, width a multiple of 16; y may alias x
+//     input_scale   one f32, the projection's calibrated activation global
+//     ModelOpt's static NVFP4 rule (sparkflash_weights::quant::nvfp4_static_row): per 16-element
+//     block of maximum amax, the step e4m3(min(amax / (6 * input_scale), 448)) * input_scale and
+//     each element's E2M1 round trip of x / step times the step (a zero step reads zero); typed,
+//     the value returns its BF16 input's type (rounded to BF16), as the producer's quantizer does.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_quantize_nvfp4_static_rows(
+    const void* x,
+    unsigned long long x_plane,
+    void* y,
+    unsigned long long y_plane,
+    const float* __restrict__ input_scale,
+    int rows,
+    int width,
+    int in_planes,
+    int out_planes,
+    int typed) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows || (width & 15) != 0) {
+        return;
+    }
+    const uint64_t row_at = (uint64_t)row * width;
+    const float scale = input_scale[0];
+    const float denominator = __fmul_rn(6.0f, scale);
+    const unsigned int lane = threadIdx.x & 15u;
+    const int half = (int)(threadIdx.x >> 4);
+    const int blocks = width >> 4;
+    // As the four-over-six rule: every lane runs every step, so the half-warp maxima stay
+    // converged; a half past the row's blocks computes on zeros and writes nothing.
+    for (int first = 0; first < blocks; first += EPILOGUE_QUANT_BLOCK / 16) {
+        const int block = first + half;
+        const bool live = block < blocks;
+        const uint64_t at = row_at + (uint64_t)block * 16 + lane;
+        const float value = live ? epilogue_quant_read(x, x_plane, in_planes, at) : 0.0f;
+        float bmax = fabsf(value);
+#pragma unroll
+        for (int offset = 1; offset < 16; offset <<= 1) {
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, offset));
+        }
+        const float wanted = __fdiv_rn(bmax, denominator);
+        const float step =
+            __fmul_rn(spark_fp8_e4m3_decode(spark_fp8_e4m3_encode(fminf(wanted, 448.0f))), scale);
+        float out = step > 0.0f
+                        ? __fmul_rn(spark_fp4_e2m1_decode(
+                                        spark_fp4_e2m1_encode(__fdiv_rn(value, step))),
+                                    step)
+                        : 0.0f;
+        if (typed != 0) {
+            out = __bfloat162float(__float2bfloat16_rn(out));
+        }
+        if (live) {
+            epilogue_quant_write(y, y_plane, out_planes, at, out);
+        }
+    }
+}
+
 //   epilogue_quantize_mxfp8_rows(x, x_plane, y, y_plane, rows, width, in_planes, out_planes)
 //     x, y   [rows][width] in their forms, width a multiple of 32; y may alias x
 //     Per 32-element block, the ue8m0 scale at the ceiling of amax / 448's exponent (at most

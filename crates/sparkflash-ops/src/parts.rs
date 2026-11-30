@@ -1698,7 +1698,7 @@ pub const CATALOGUE: &[PartKernel] = &[
         true,
     ),
     // The release's expert activation rules (doc 09 D127) as fake quantization: four-over-six
-    // NVFP4 under a per-row global and ceiled-ue8m0 MXFP8, with the row maxima a group folds
+    // NVFP4 under a per-row global, static NVFP4 under a calibrated one and ceiled-ue8m0 MXFP8, with the row maxima a group folds
     // when a rank holds a run of the row. They sit beside the canonical DeepSeek quantisers.
     sm121(
         Part::Quantize,
@@ -1714,6 +1714,11 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             sym("epilogue_row_amax", &[Precision::F32, Precision::Bf16]),
             sym("epilogue_amax_fold", &[Precision::F32]),
+            // The static NVFP4 rule under a projection's calibrated input scale (doc 09 N3).
+            sym(
+                "epilogue_quantize_nvfp4_static_rows",
+                &[Precision::F32, Precision::Bf16, Precision::NvFp4],
+            ),
         ],
         false,
     ),
@@ -1813,6 +1818,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             // A BF16 or F32 document has no routed-expert body here.
             row_dec("token_expert_gate_up", &[Precision::NvFp4]),
             row_dec("token_expert_down", &[Precision::NvFp4]),
+            // The NVFP4 passes in a BF16 producer's types (doc 09 N3).
+            row_dec("token_expert_gate_up_held", &[Precision::NvFp4]),
+            row_dec("token_expert_down_held", &[Precision::NvFp4]),
             // The token FP8 experts are the short-batch path (a decode step and a chunk below
             // GEMM_MIN_BATCH); the grouped FP8 tile in the PREFILL entry below is the chunk path.
             row("token_expert_gate_up_fp8", &[Precision::Fp8E4M3]),

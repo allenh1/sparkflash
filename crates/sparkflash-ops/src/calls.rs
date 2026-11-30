@@ -143,18 +143,42 @@ pub const fn swiglu_held(gate: u64, up: u64, out: u64, count: usize, limit: f32)
 }
 
 /// `token_combine_held`: `rows` tokens' `topk` held expert outputs `y` ([rows][topk][dim]) times
-/// their BF16 weights, summed in slot order, rounded and added to the held `shared` output, as
-/// BF16 words at `out`.
+/// their BF16 weights ([rows][topk]), summed in slot order, rounded and added to the held `shared`
+/// output, as BF16 words at `out` ([combine_held_gated] with no gate and no order).
 #[must_use]
 pub const fn combine_held(
     (y, weights, shared): (u64, u64, u64),
     out: u64,
     (rows, topk, dim): (usize, usize, usize),
-) -> Call<6> {
+) -> Call<9> {
+    combine_held_gated((y, weights, shared), (0, 0, topk), out, (rows, topk, dim))
+}
+
+/// `token_combine_held` with a gated shared expert: [combine_held] over `weights` `weight_stride`
+/// floats a row, the choices summed in ascending expert order by `indices` ([rows][topk] i32;
+/// 0 takes slot order), and the shared row scaled by the BF16 sigmoid of `shared_gate`'s BF16
+/// logit ([rows] f32; 0 adds it ungated).
+#[must_use]
+pub const fn combine_held_gated(
+    (y, weights, shared): (u64, u64, u64),
+    (shared_gate, indices, weight_stride): (u64, u64, usize),
+    out: u64,
+    (rows, topk, dim): (usize, usize, usize),
+) -> Call<9> {
     Call {
         grid: (flat_blocks(dim), rows as u32, 1),
         block: (BLOCK, 1, 1),
-        args: [y, weights, shared, out, dim as u64, topk as u64],
+        args: [
+            y,
+            weights,
+            shared,
+            shared_gate,
+            indices,
+            out,
+            dim as u64,
+            topk as u64,
+            weight_stride as u64,
+        ],
     }
 }
 

@@ -661,17 +661,96 @@ pub struct TokenExperts {
     gate_up_clamped: Option<Bound>,
     down: Bound,
     scaled: bool,
+    held: bool,
+}
+
+/// A layer's static activation rule on the token passes' inputs (ModelOpt's W4A4 recipe, doc 09
+/// N3, `epilogue_quantize_nvfp4_static_rows`): the gate/up input quantised once a row under the
+/// layer's gate/up input scale into `staged`, and the activations in place under its down scale.
+/// Every expert of a layer shares each scale (the release calibrates one a projection a layer;
+/// the attach refuses a layer whose experts differ), so a row is quantised once, not once a slot.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticInputs {
+    /// The loaded `epilogue_quantize_nvfp4_static_rows`.
+    pub kernel: Bound,
+    /// The gate/up input scale, one f32 on the device.
+    pub gate_up: Deviceptr,
+    /// The down input scale, one f32 on the device.
+    pub down: Deviceptr,
+    /// `[rows][hidden]` f32 the gate/up input is quantised into.
+    pub staged: Deviceptr,
+}
+
+impl StaticInputs {
+    /// The rule's kernel.
+    pub const TABLE: KernelTable<1> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [("epilogue_quantize_nvfp4_static_rows", Precision::NvFp4)],
+    };
+    /// The rule's block (`EPILOGUE_QUANT_BLOCK`).
+    const BLOCK: u32 = 256;
+    /// The rule's element block.
+    const GROUP: usize = 16;
+
+    /// The rule over `rows` f32 rows of `width` from `x` into `y` (which may be `x`) under the
+    /// scale at `scale`, each value rounded to BF16 when `typed`.
+    fn quantize<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        (x, y): (Deviceptr, Deviceptr),
+        scale: Deviceptr,
+        (rows, width): (usize, usize),
+        typed: bool,
+    ) -> Result<(), BackendError> {
+        if !width.is_multiple_of(Self::GROUP) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the static NVFP4 activation rule reads rows of whole {}-element blocks; \
+                     this rank's rows are {width} wide",
+                    Self::GROUP
+                ),
+            ));
+        }
+        cx.launch(
+            self.kernel,
+            (
+                (u32::try_from(rows).unwrap_or(u32::MAX), 1, 1),
+                (Self::BLOCK, 1, 1),
+            ),
+            &[
+                x.0,
+                0,
+                y.0,
+                0,
+                scale.0,
+                rows as u64,
+                width as u64,
+                1,
+                1,
+                u64::from(typed),
+            ],
+        )
+    }
 }
 
 impl TokenExperts {
-    /// The formats: gate/up, its clamped form under a `swiglu_limit`, down, and whether the
-    /// bodies read the NVFP4 scale table.
-    pub const FORMS: [(&'static str, Option<&'static str>, &'static str, bool); 3] = [
-        ("token_expert_gate_up", None, "token_expert_down", true),
+    /// The formats: gate/up, its clamped form under a `swiglu_limit`, down, whether the bodies
+    /// read the NVFP4 scale table, and whether they are held (a BF16 producer's types: the down
+    /// rows unweighted, which `token_combine_held` weighs).
+    pub const FORMS: [(&'static str, Option<&'static str>, &'static str, bool, bool); 4] = [
+        (
+            "token_expert_gate_up",
+            None,
+            "token_expert_down",
+            true,
+            false,
+        ),
         (
             "token_expert_gate_up_fp8",
             Some("token_expert_gate_up_fp8_clamped"),
             "token_expert_down_fp8",
+            false,
             false,
         ),
         (
@@ -679,6 +758,14 @@ impl TokenExperts {
             Some("token_expert_gate_up_bf16_clamped"),
             "token_expert_down_bf16",
             false,
+            false,
+        ),
+        (
+            "token_expert_gate_up_held",
+            None,
+            "token_expert_down_held",
+            true,
+            true,
         ),
     ];
 
@@ -695,7 +782,7 @@ impl TokenExperts {
     ) -> Result<Self, String> {
         runs(plan, "moe_plan", "the expert plan").map_err(|error| error.to_string())?;
         let name = gate_up.kernel().name();
-        let Some(&(_, clamped, down_symbol, scaled)) =
+        let Some(&(_, clamped, down_symbol, scaled, held)) =
             Self::FORMS.iter().find(|(symbol, ..)| *symbol == name)
         else {
             return Err(format!(
@@ -719,6 +806,7 @@ impl TokenExperts {
             gate_up_clamped,
             down,
             scaled,
+            held,
         })
     }
 
@@ -728,8 +816,16 @@ impl TokenExperts {
         self.scaled
     }
 
+    /// Whether the bodies are held: each slot's down row written unweighted and BF16, for
+    /// `token_combine_held` to weigh.
+    #[must_use]
+    pub const fn held(&self) -> bool {
+        self.held
+    }
+
     /// The plan, gate/up and down over `count` rows of `table` (and, for the scaled format,
-    /// `scales`), the gate/up clamped at `limit` when one is given.
+    /// `scales`), the gate/up clamped at `limit` when one is given, and the inputs under a
+    /// static activation rule when `inputs` gives one.
     ///
     /// # Errors
     /// A limit on a format with no clamped body, by name, or the driver's refusal.
@@ -741,7 +837,7 @@ impl TokenExperts {
         rows: &ExpertRows,
         shape: ExpertShape,
         count: usize,
-        limit: Option<f32>,
+        (limit, inputs): (Option<f32>, Option<&StaticInputs>),
     ) -> Result<(), BackendError> {
         let ExpertShape {
             experts,
@@ -757,6 +853,19 @@ impl TokenExperts {
             (count * top_k, experts, top_k),
         );
         cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
+        let input = match inputs {
+            Some(rule) => {
+                rule.quantize(
+                    cx,
+                    (rows.input, rule.staged),
+                    rule.gate_up,
+                    (count, hidden),
+                    self.held,
+                )?;
+                rule.staged
+            }
+            None => rows.input,
+        };
         let mut gate_up = Vec::with_capacity(11);
         gate_up.push(table.0);
         if self.scaled {
@@ -766,7 +875,7 @@ impl TokenExperts {
             rows.indices.0,
             rows.sorted.0,
             rows.runs.0,
-            rows.input.0,
+            input.0,
             rows.activated.0,
             top_k as u64,
             hidden as u64,
@@ -788,6 +897,15 @@ impl TokenExperts {
                 gate_up.push(u64::from(limit.to_bits()));
                 cx.launch(clamped, grid, &gate_up)?;
             }
+        }
+        if let Some(rule) = inputs {
+            rule.quantize(
+                cx,
+                (rows.activated, rows.activated),
+                rule.down,
+                (count * top_k, intermediate),
+                self.held,
+            )?;
         }
         let mut down = Vec::with_capacity(12);
         down.push(table.0);

@@ -2531,29 +2531,58 @@ extern "C" __global__ void token_swiglu_held(const float* __restrict__ gate,
 
 // A token's routed choices and its shared expert in the producer's BF16 types: each choice's
 // output held (rounded here on the read, as token_swiglu_held rounds its gate and up) times its
-// BF16 weight, rounded (bf16(bf16(y) bf16(w))), summed in f32 in slot order (the
-// router writes a token's slots in ascending expert order, the host's order), the sum rounded
-// once and the shared expert's held output added in BF16. y is [rows][topk][dim], weights
-// [rows][topk], shared [rows][dim]; out [rows][dim] BF16 words. The host twin is forward/moe.rs
-// stated_ffn_forward. grid (ceil(dim / 256), rows), 256 threads.
+// BF16 weight, rounded (bf16(bf16(y) bf16(w))), summed in f32 in ascending expert order (the
+// host's order: GLM's router writes a token's slots in that order, so a null `indices` takes the
+// slots as they stand; a softmax router writes them by score, and `indices` [rows][topk] orders
+// them), the sum rounded once and the shared expert's held output added in BF16. A non-null
+// `shared_gate` ([rows] f32 logits) first scales the shared row by the BF16 sigmoid of the BF16
+// logit, in BF16 (bf16(shared * bf16(1 / (1 + e^-bf16(logit)))), Qwen's gated shared expert).
+// y is [rows][topk][dim], weights [rows][weight_stride] (the first topk read), shared
+// [rows][dim]; out [rows][dim] BF16 words. The host twin is forward/moe.rs stated_ffn_forward.
+// grid (ceil(dim / 256), rows), 256 threads.
 extern "C" __global__ void token_combine_held(const float* __restrict__ y,
                                             const float* __restrict__ weights,
                                             const float* __restrict__ shared,
-                                            __nv_bfloat16* __restrict__ out, int dim, int topk) {
+                                            const float* __restrict__ shared_gate,
+                                            const int* __restrict__ indices,
+                                            __nv_bfloat16* __restrict__ out, int dim, int topk,
+                                            int weight_stride) {
     OPT_PDL_ENTRY();
     const int row = blockIdx.y;
     const int column = blockIdx.x * blockDim.x + threadIdx.x;
     if (column >= dim) {
         return;
     }
+    const int* picks = indices != nullptr ? indices + (unsigned long long)row * topk : nullptr;
     float sum = 0.0f;
-    for (int slot = 0; slot < topk; ++slot) {
+    // The (expert, slot) pair last summed; each step takes the smallest pair past it.
+    long long last = -1;
+    for (int step = 0; step < topk; ++step) {
+        int slot = step;
+        if (picks != nullptr) {
+            long long best = -1;
+            for (int candidate = 0; candidate < topk; ++candidate) {
+                const long long key =
+                    ((long long)(picks[candidate] + 1) << 32) | (long long)candidate;
+                if (key > last && (best < 0 || key < best)) {
+                    best = key;
+                }
+            }
+            last = best;
+            slot = (int)(best & 0xFFFFFFFFll);
+        }
         const unsigned long long pair = (unsigned long long)row * topk + slot;
-        const float weight = token_held(weights[pair]);
+        const float weight = token_held(weights[(unsigned long long)row * weight_stride + slot]);
         sum = __fadd_rn(sum, token_held(__fmul_rn(token_held(y[pair * dim + column]), weight)));
     }
     const unsigned long long at = (unsigned long long)row * dim + column;
-    out[at] = __float2bfloat16_rn(__fadd_rn(token_held(sum), shared[at]));
+    float added = shared[at];
+    if (shared_gate != nullptr) {
+        const float logit = token_held(shared_gate[row]);
+        const float scale = token_held(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-logit))));
+        added = token_held(__fmul_rn(added, scale));
+    }
+    out[at] = __float2bfloat16_rn(__fadd_rn(token_held(sum), added));
 }
 
 // ---------------------------------------------------------------------------------------------

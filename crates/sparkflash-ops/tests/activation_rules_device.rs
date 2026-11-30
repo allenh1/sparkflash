@@ -15,7 +15,8 @@
 //! The experts' activation rules on the device (doc 09 D127) equal the host's bit for bit on the
 //! same rows: `epilogue_quantize_nvfp4_rows` against `sparkflash_weights::quant::four_over_six_row`
 //! (the row's own maximum and a folded one), `epilogue_quantize_mxfp8_rows` against
-//! `mxfp8_activation_row`, the MMA's two BF16 planes, and `epilogue_amax_fold` against the
+//! `mxfp8_activation_row`, `epilogue_quantize_nvfp4_static_rows` against `nvfp4_static_row`
+//! (doc 09 N3, wide and typed), the MMA's two BF16 planes, and `epilogue_amax_fold` against the
 //! maximum. The second shape holds Inkling's seams with the rule off on both sides (D133), where
 //! a BF16 ulp the rule turns into a whole FP4 step cannot hide a wiring fault; this test is what
 //! holds the rule itself.
@@ -157,6 +158,59 @@ fn the_four_over_six_rows_equal_the_host_bit_for_bit() {
             } else {
                 "four-over-six"
             },
+            &host,
+            &device,
+        );
+    }
+}
+
+/// The static NVFP4 rule (doc 09 N3) over f32 rows under a calibrated input scale, wide and
+/// typed (each value rounded to BF16 after the rule), in place on the typed side as the down
+/// input's pass runs it.
+#[test]
+fn the_static_rows_equal_the_host_bit_for_bit() {
+    let Some(cuda) = open() else { return };
+    let x = rows();
+    // A scale that puts the rows' largest blocks near the top of the E4M3 range and leaves the
+    // small ones on its subnormals, as a calibrated one does.
+    let scale = quant::row_amax(&x) / (6.0 * 448.0) * 1.33;
+    for typed in [false, true] {
+        let mut host = x.clone();
+        for row in host.chunks_mut(WIDTH) {
+            quant::nvfp4_static_row(row, scale).expect("whole blocks");
+            if typed {
+                for value in row.iter_mut() {
+                    *value = widen(bf16_bits(*value));
+                }
+            }
+        }
+        let x_d = upload(&cuda, &x);
+        let scale_d = upload(&cuda, &[scale]);
+        let y_d = if typed {
+            x_d
+        } else {
+            upload(&cuda, &vec![0f32; x.len()])
+        };
+        launch(
+            &cuda,
+            "epilogue_quantize_nvfp4_static_rows",
+            ROWS as u32,
+            &[
+                x_d.0,
+                0,
+                y_d.0,
+                0,
+                scale_d.0,
+                ROWS as u64,
+                WIDTH as u64,
+                1,
+                1,
+                u64::from(typed),
+            ],
+        );
+        let device: Vec<f32> = download(&cuda, &y_d, x.len());
+        assert_bits(
+            if typed { "static, typed" } else { "static" },
             &host,
             &device,
         );
