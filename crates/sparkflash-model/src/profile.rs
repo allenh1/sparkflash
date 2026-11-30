@@ -303,6 +303,11 @@ pub struct SpeculationProfile {
     pub row_ms: Option<String>,
     /// The drafter directory or repository id.
     pub drafter: Option<String>,
+    /// The positions a DFlare drafter's full-attention layers read before the block (unset: the
+    /// whole context). A window ring holds that many rows a lane instead of one a position, so a
+    /// long sequence's drafter state stops growing; the drafter only proposes, so the window
+    /// moves acceptance past it, never an emitted token.
+    pub draft_window: Option<usize>,
 }
 
 /// Which kernel the drafter's head logits take.
@@ -744,6 +749,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_QWEN4_DFLASH2", "speculation.drafter"),
     ("SPARKFLASH_DRAFT", "speculation.enabled"),
     ("SPARKFLASH_DRAFTER", "speculation.drafter"),
+    ("SPARKFLASH_DRAFT_WINDOW", "speculation.draft_window"),
     ("SPARKFLASH_PROF", "diagnostics.profile"),
     ("SPARKFLASH_SEQUENCE_PARALLEL", "sequence.parallel"),
     ("SPARKFLASH_PLAN_THREADS", "plan.threads"),
@@ -957,10 +963,7 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "SPARKFLASH_CONVERTED_DIR",
     ),
     ("SPARKFLASH_INKLING_VISION", "SPARKFLASH_VISION"),
-    (
-        "SPARKFLASH_INKLING_DRAFT_WINDOW",
-        "nothing (unset it): the base's drafter reads the window its layout states",
-    ),
+    ("SPARKFLASH_INKLING_DRAFT_WINDOW", "SPARKFLASH_DRAFT_WINDOW"),
     (
         "SPARKFLASH_INKLING_RESIDUAL_CHAIN",
         "nothing (unset it): the base's block residual has one walk",
@@ -1152,6 +1155,9 @@ const COUNT_FIELDS: &[(&str, CountField)] = &[
         &mut p.speculation.dspark_steps
     }),
     ("speculation.min_depth", |p| &mut p.speculation.min_depth),
+    ("speculation.draft_window", |p| {
+        &mut p.speculation.draft_window
+    }),
     ("diagnostics.seg_blocks", |p| &mut p.diagnostics.seg_blocks),
     ("diagnostics.prefix_reuse_min_rows", |p| {
         &mut p.diagnostics.prefix_reuse_min_rows

@@ -423,6 +423,16 @@ greedy request proposes after each token. Every proposal is a draft: the verify 
 leading run the target itself picks and always keeps the anchor (`spec.rs:17-45`). Gate:
 `the_verdict_keeps_the_leading_run_and_always_the_anchor` (`spec.rs:260`).
 
+### `speculation.draft_window`
+
+Read at `crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dflare.rs` and passed to
+`DraftModel::load` (`crates/sparkflash-ops/src/dflare.rs`, `full_window`). It gives the DFlare
+drafter's full-attention layers a window of that many positions, read the way a local layer reads
+its own, so a lane holds a window ring instead of one row a position. It changes which keys the
+drafter attends to, so it moves the proposals and their acceptance; every emitted token is still
+the target's verify pick. Gate: the `verdict` rule above (a drafted turn's ids equal the plain
+turn's).
+
 ### `speculation.dspark_k`
 
 Read at `crates/sparkflash-deepseek-forward/src/tp4_forward.rs:17214`. It is the number of

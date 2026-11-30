@@ -782,6 +782,39 @@ impl<'a> DeviceLayer<'a> {
             budget_bytes >> 20,
             granularity >> 10
         );
+        // What a sequence costs, from the layout itself rather than an estimate: the bytes each
+        // position adds past the window rings, what the longest context holds, and the longest
+        // sequence the budget backs alone (an operator sizes the budget from these).
+        let growing: usize = lanes
+            .shape
+            .regions
+            .iter()
+            .filter(|region| !region.slides && !region.state)
+            .map(|region| region.row_bytes)
+            .sum();
+        let at = |rows: usize| {
+            lanes
+                .shape
+                .chunks_for(rows, slide_floor(lanes.shape.quantized(rows)))
+                * lanes.shape.granularity
+        };
+        let (mut held, mut over) = (0, self.max_positions + 1);
+        while held + 1 < over {
+            let mid = held + (over - held) / 2;
+            if lanes.fits(mid, 0) {
+                held = mid;
+            } else {
+                over = mid;
+            }
+        }
+        eprintln!(
+            "lanes: a sequence adds {growing} bytes a position past its windows; one of {} \
+             positions holds {} MiB, one of 1K {} MiB; the budget backs one sequence of up to {held} \
+             positions",
+            self.max_positions,
+            at(self.max_positions) >> 20,
+            at(1024.min(self.max_positions)) >> 20,
+        );
         self.lanes = Some(Box::new(lanes));
         self.positions_begun = 0;
         self.appended_rows.iter_mut().for_each(|count| *count = 0);

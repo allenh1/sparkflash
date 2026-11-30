@@ -395,7 +395,17 @@ impl DflareDraft {
                 rows,
                 parts: &parts,
             };
-            DraftModel::load(&arm, config, target, directory, None)?
+            // The full layers' window the profile states (speculation.draft_window): a count
+            // of positions, refused when it is zero (no window reads nothing).
+            let window = sparkflash_model::active_profile().speculation.draft_window;
+            if window == Some(0) {
+                return Err(
+                    "speculation.draft_window (SPARKFLASH_DRAFT_WINDOW) is 0: state a positive \
+                     count of positions, or unset it for the whole context"
+                        .to_owned(),
+                );
+            }
+            DraftModel::load(&arm, config, target, directory, window)?
         };
         let taps = alloc(model.tap_bytes(max_rows))?;
         let sink = model.tap_sink(taps, max_rows);
