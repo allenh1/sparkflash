@@ -355,6 +355,7 @@ fn plain() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "tie_word_embeddings": false
         }),
         gated: false,
@@ -380,6 +381,7 @@ fn gated() -> Fixture {
             "rope_theta": 1000000.0,
             "partial_rotary_factor": 0.5,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "attn_output_gate": true,
             "tie_word_embeddings": true
         }),
@@ -412,6 +414,7 @@ fn routed() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "tie_word_embeddings": false
         }),
         gated: false,
@@ -448,6 +451,7 @@ fn sigmoid_routed() -> Fixture {
             "rope_theta": 1000000.0,
             "partial_rotary_factor": 0.5,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "attn_output_gate": true,
             "tie_word_embeddings": true
         }),
@@ -492,6 +496,7 @@ fn noaux_routed() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "tie_word_embeddings": false
         }),
         gated: false,
@@ -506,6 +511,8 @@ fn noaux_fp8_routed() -> Fixture {
     let mut fixture = noaux_routed();
     fixture.config["model_type"] = json!("acme_moe_noaux_fp8");
     fixture.config["architectures"] = json!(["AcmeMoeNoauxFp8ForCausalLM"]);
+    // One key/value head: two 64-row heads would share a 128-row scale tile (doc 09 D142).
+    fixture.config["num_key_value_heads"] = json!(1);
     fixture.config["quantization_config"] = json!({
         "quant_method": "fp8",
         "activation_scheme": "dynamic",
@@ -537,6 +544,7 @@ fn softplus_routed() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "tie_word_embeddings": false
         }),
         gated: false,
@@ -564,6 +572,7 @@ fn fp8_dense() -> Fixture {
             "rms_norm_eps": 1e-6,
             "rope_theta": 1000000.0,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "attn_output_gate": true,
             "tie_word_embeddings": false,
             "quantization_config": {
@@ -584,6 +593,8 @@ fn fp8_routed() -> Fixture {
     let mut fixture = routed();
     fixture.config["model_type"] = json!("acme_moe_fp8");
     fixture.config["architectures"] = json!(["AcmeMoeFp8ForCausalLM"]);
+    // One key/value head: two 64-row heads would share a 128-row scale tile (doc 09 D142).
+    fixture.config["num_key_value_heads"] = json!(1);
     fixture.config["quantization_config"] = json!({
         "quant_method": "fp8",
         "activation_scheme": "dynamic",
@@ -620,6 +631,7 @@ fn hybrid() -> Fixture {
             "rope_theta": 1000000.0,
             "partial_rotary_factor": 0.5,
             "hidden_act": "silu",
+            "torch_dtype": "bfloat16",
             "attn_output_gate": true,
             "tie_word_embeddings": false
         }),
@@ -1403,4 +1415,78 @@ fn kept_lane(fixture: &Fixture) {
         "the turn goes back to the end of the last prompt"
     );
     against_cold(&parted, &rewound.logits, "a turn from the rewind point");
+}
+
+/// Every fixture's checkpoint, read through the layout derived from its own headers (doc 09
+/// D137): each row the layout plans is a stored tensor of the shape it states, and every stored
+/// tensor is planned.
+#[test]
+fn every_fixture_reads_through_its_derived_layout() {
+    for fixture in [
+        plain(),
+        gated(),
+        routed(),
+        sigmoid_routed(),
+        noaux_routed(),
+        noaux_fp8_routed(),
+        softplus_routed(),
+        fp8_dense(),
+        fp8_routed(),
+        hybrid(),
+        {
+            // Two 64-row key/value heads share one 128-row scale tile, which the derivation
+            // refuses (doc 09 D142, below); one head holds a whole tile.
+            let mut fixture = hybrid_fp8_routed();
+            fixture.config["num_key_value_heads"] = json!(1);
+            fixture
+        },
+    ] {
+        let source = fixture.source();
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let family = architecture.family.clone();
+        let text =
+            sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+                .unwrap_or_else(|error| panic!("{family}: the derivation refuses: {error}"))
+                .unwrap_or_else(|| panic!("{family}: a shipped layout matches a fixture"));
+        let (described, _) = Architecture::from_value_with_coverage(&fixture.config)
+            .unwrap_or_else(|error| {
+                panic!("{family}: the derived layout does not apply: {error}\n{text}")
+            });
+        let tensors = sparkflash_model::layout::described_tensors(&described)
+            .unwrap_or_else(|error| panic!("{family}: {error}\n{text}"))
+            .unwrap_or_else(|| panic!("{family}: the derived layout does not match"));
+        let mut planned = std::collections::BTreeSet::new();
+        for tensor in &tensors {
+            let spec = source.spec(&tensor.name).unwrap_or_else(|_| {
+                panic!(
+                    "{family}: the layout plans {} the checkpoint lacks",
+                    tensor.name
+                )
+            });
+            assert_eq!(
+                spec.shape, tensor.shape,
+                "{family}: {} shape\n{text}",
+                tensor.name
+            );
+            planned.insert(tensor.name.clone());
+        }
+        for name in source.names() {
+            assert!(
+                planned.contains(&name),
+                "{family}: {name} is stored and not planned\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_derivation_refuses_key_value_heads_that_share_a_scale_tile() {
+    let fixture = hybrid_fp8_routed();
+    let source = fixture.source();
+    let architecture =
+        Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+    let error = sparkflash_ops::derived_layout::derive(&architecture, &fixture.config, &source)
+        .expect_err("two 64-row heads in one 128-row tile");
+    assert!(error.contains("D142"), "{error}");
 }

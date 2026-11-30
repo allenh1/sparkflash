@@ -33,7 +33,9 @@
 //! Shipped layouts live in models/layouts/ and are embedded at build time. This node's
 //! ~/.cache/sparkflash/layouts/*.toml files are read as well; a cache file replaces a shipped
 //! layout only by naming it in replaces. Two files that match one checkpoint are a refusal
-//! that names both, never a silent precedence rule.
+//! that names both, never a silent precedence rule. A layout this process derived from a
+//! checkpoint no file describes ([register_derived], doc 09 D137) is read after both, under the
+//! same rule.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -3280,6 +3282,16 @@ impl LayoutSet {
             }
             layouts.push(layout);
         }
+        for (origin, text) in derived_sources() {
+            let layout = Layout::parse(&origin, &text)?;
+            if !ids.insert(layout.id.clone()) {
+                return Err(LayoutError::invalid(
+                    &origin,
+                    format!("duplicate layout id {:?}", layout.id),
+                ));
+            }
+            layouts.push(layout);
+        }
         Ok(Self { layouts })
     }
 
@@ -3599,6 +3611,48 @@ pub fn open_checkpoint(
 #[must_use]
 pub fn cache_dir() -> PathBuf {
     sparkflash_weights::home::expand_home(CACHE_DIR)
+}
+
+/// The layouts this process derived from checkpoints no shipped or cached file describes, each
+/// with its origin ([register_derived]).
+static DERIVED: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+
+/// Register `text`, a layout derived from a checkpoint's own headers (doc 09 D137), as a source
+/// every later [LayoutSet::load] in this process reads after the shipped and cached files. A
+/// shipped or cached layout that also matches the checkpoint is then an ambiguity refusal, as
+/// two files are. Registering the same text again is a no-op.
+///
+/// # Errors
+/// A layout that does not parse, or a different layout under an id already registered.
+pub fn register_derived(origin: &str, text: &str) -> Result<(), LayoutError> {
+    let layout = Layout::parse(origin, text)?;
+    let mut derived = DERIVED
+        .write()
+        .map_err(|_| LayoutError::invalid(origin, "the derived layouts' lock is poisoned"))?;
+    for (held_origin, held) in derived.iter() {
+        let other = Layout::parse(held_origin, held)?;
+        if other.id == layout.id {
+            return if held == text {
+                Ok(())
+            } else {
+                Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "layout id {:?} is already derived differently ({held_origin})",
+                        layout.id
+                    ),
+                ))
+            };
+        }
+    }
+    derived.push((origin.to_owned(), text.to_owned()));
+    Ok(())
+}
+
+/// The registered derived layouts ([register_derived]); none when the lock is poisoned, which
+/// only a panic inside [register_derived] leaves behind.
+fn derived_sources() -> Vec<(String, String)> {
+    DERIVED.read().map(|held| held.clone()).unwrap_or_default()
 }
 
 fn cache_paths() -> Result<Vec<PathBuf>, LayoutError> {

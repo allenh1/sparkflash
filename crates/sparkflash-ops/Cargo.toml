@@ -28,6 +28,8 @@ sparkflash-weights = { workspace = true }
 half = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# src/derived_layout.rs reads models/templates/hf-decoder.toml's parts.
+toml = { workspace = true }
 
 [build-dependencies]
 # build.rs reads kernels/instances.toml and generates the catalogue's shape rules for the kernel
