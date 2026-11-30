@@ -3618,7 +3618,9 @@ fn checkpoint_reads(architecture: &Architecture) -> Result<CheckpointReads, Layo
 /// Opens a checkpoint directory under the names the base forward reads it by: the layout's
 /// slots (see [checkpoint_names]), read from the directory's own `config.json`. A drop-in for
 /// [sparkflash_weights::safetensors::SafeTensorsSource::open]: a directory without a config, or
-/// whose layout gives no slot, opens exactly as that does.
+/// whose layout gives no slot, opens exactly as that does. A directory holding a lone
+/// `model.safetensors` and no index, the layout Hugging Face writes for a small release, opens
+/// from that file's header ([sparkflash_weights::safetensors::open_checkpoint]).
 ///
 /// # Errors
 /// As the plain open; [WeightError::Malformed] when the config does not parse, the layout does
@@ -3627,9 +3629,14 @@ pub fn open_checkpoint(
     directory: impl Into<PathBuf>,
     index_path: &Path,
 ) -> Result<sparkflash_weights::safetensors::SafeTensorsSource, sparkflash_weights::WeightError> {
+    use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
     let directory = directory.into();
     let config = directory.join("config.json");
-    let source = sparkflash_weights::safetensors::SafeTensorsSource::open(directory, index_path)?;
+    let source = if !index_path.is_file() && index_path == directory.join(INDEX_NAME) {
+        sparkflash_weights::safetensors::open_checkpoint(&directory)?
+    } else {
+        SafeTensorsSource::open(directory, index_path)?
+    };
     if !config.is_file() {
         return Ok(source);
     }
@@ -3736,6 +3743,25 @@ id = "one"
 [match]
 model_types = ["synthetic"]
 "#;
+
+    /// A small Hugging Face release ships a lone `model.safetensors` and no index; the base's
+    /// open reads it from the file's own header, as conversion does.
+    #[test]
+    fn a_single_file_checkpoint_opens_without_an_index() {
+        use sparkflash_weights::WeightSource;
+        let dir = tempfile::tempdir().expect("a directory");
+        let header = br#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header);
+        file.extend_from_slice(&[0u8; 8]);
+        std::fs::write(dir.path().join("model.safetensors"), file).expect("a shard");
+        let index = dir.path().join("model.safetensors.index.json");
+        let source = open_checkpoint(dir.path(), &index).expect("a single-file checkpoint");
+        assert!(source.index().weight_map.contains_key("w"));
+        assert!(source.contains("w"));
+        // An index named elsewhere is the caller's, and still must exist.
+        assert!(open_checkpoint(dir.path(), &dir.path().join("other.json")).is_err());
+    }
 
     #[test]
     fn a_file_is_parsed_and_matched_by_model_type() {

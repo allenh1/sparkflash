@@ -28,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131, D133-D142)
+## 1. Decisions taken for this milestone (D127-D131, D133-D146)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -77,6 +77,11 @@ They are recorded in `docs/DECISIONS.md`.
   count; only a prompt chunk takes the bulk tile (N3, window m5qs26).
 * **D144.** Qwen's low-rank mix takes the bulk tiles on a prompt chunk, as the crate's mixer did,
   and keeps the row GEMV's bits on a decode or verify pass (N3, the m5qs26 prefill ledger).
+* **D145.** A lane that resumes a prefix carries its drafter's lane state (DFlash 2's rings,
+  MTP's latents), and DFlash 2's block attention reads no ring slot before the first position
+  its lane holds for its sequence (D, window m5qs27).
+* **D146.** The base opens a checkpoint holding a lone `model.safetensors` from that file's
+  header (6.1, window m5qs27).
 
 ## 2. Rules that bind
 
@@ -741,6 +746,20 @@ quantizer and the layout's stated facts.
   * DFlash 2: the base 47.1 tok/s against l1's crate 54.1 (-13%), on adaptive depth. The base
     accepted 2.68 drafts a step over 365 traced steps (0 on 90, all 7 on 70). l6 traces the
     crate's DFlash 2 acceptance on the same prompts.
+* **D145 (2026-11-30, window m5qs27).** A drafter's lane state that lives beside the lane's
+  memory follows prefix reuse. DFlash 2 accepted 2.3-5.2 a step at four lanes until one
+  22,131-token prompt wrapped a lane's ring (2,056 positions: the 2,047-position window, one, and
+  a block); afterwards every turn accepted nothing (29.6 tok/s). An adopted lane took the source
+  lane's target memory but not its rings, and a commit from a position past 0 resets nothing, so
+  the block's attention read slots another turn wrote. Each lane now keeps the span its rings
+  hold for its sequence (`RingSpan`: from the last commit's end back one ring, never before the
+  position the sequence resumed from); an adoption copies the source's rings and span, and
+  `q4d_attn` takes the span's floor and reads no slot before it. A lane resumed past another
+  turn's slots drafts from its own positions only, and refills its window as it goes. GLM's MTP
+  latents (position-indexed, beside the lane's memory) are copied the same way; MTP resumes no
+  later than the latents the source holds, and its seed writes no latent before an adopted start.
+  Lossless; a floor of 0 is the old launch's bits.
+
 ### N. Numerics
 
 * **N1.** `scripts/producer-capture.py` learns Qwen (HF BF16 for 3.8 and 3.6; the ModelOpt NVFP4
@@ -905,6 +924,24 @@ quantizer and the layout's stated facts.
   * Producer comparison, the crate's side (`--modelopt w4a4`, its served text re-tokenized):
     capital 24 of 24, count 21 of 24; the base's (m5qs25) 24 and 23. The base sits no further
     from the producer than the crate: bar 2 passes.
+* **Status (2026-11-30, window m5qs27, `0df5b007`, D143 and D144).**
+  * MTP (typed, four lanes): greedy 6 of 6 coherent at 48.2 tok/s; lanes pass greedy (45.7 alone,
+    80.2 and 85.7 four at once) and sampled (41.8; 74.9 and 73.9). D143 holds.
+  * Turns fail, as they do for every crate reference in the m4 battery (GLM, Inkling, dense) and
+    for the Qwen crate (m5qs24); only Dory passes. Recorded gate-wide. On the base, plain's second
+    turn equals its cold run; reuse covers the first turn's prompt (36 of 109 cached) where the
+    crate hits 84 on "four"; "think four" differs from cold in two of four, the bulk-against-row
+    bit split D144 keeps.
+  * Drift (bar 3), teacher-forced, the base typed against the crate's reference: top-1 97.43%,
+    mean KL 6.158e-3; against the anchor 97.67%, 6.246e-3. The 98% bar is missed; recorded for the
+    owner, not loosened.
+  * Speed (bar 4), true plain: decode base 33.6 tok/s against the crate's 30.8 (passes); prefill
+    of a 22,131-token uncached prompt 1,578 and 1,563 tok/s against the crate's 1,562 and 1,974
+    (offset 0 ties; offset 480,000 trails). Prefill is not met. MTP prefill 1,546 and 1,540.
+  * DFlash 2 (four lanes): greedy 78.9 tok/s at accept 2.3-5.2, unchanged after a one-token
+    request (79.6), and accept 1.000 everywhere after the 22,131-token prompt (29.6; lanes 61.3).
+    Prefix reuse did not carry the drafter's rings, and a commit past 0 never reset them: the
+    lane drafted from another turn's slots. Decision D145; m5qs28 re-checks.
 
 ### S. Serving and the deletion
 
@@ -1834,6 +1871,13 @@ checkpoint's own headers. The move turns that into a layout.
   block and runs past it is refused by name at load (six 64-row heads over two ranks). No
   arithmetic changes: each row reads the scale its producer stored for it. All eleven fixtures
   derive and open on the base at worlds 1 and 2 with their own heads.
+
+* **Status (2026-11-30, window m5qs27, `0df5b007`).** The crate's device arm at TP 4: prefill
+  of 4,096 tokens 11,642 and 11,670 tok/s, decode 246.0 and 229.0 tok/s. Every base leg (TP 1, 2
+  and 4) failed to open: the dense checkpoint is a lone `model.safetensors`, and the base's
+  workers required an index. Decision D146. The host reference timed out (15 minutes for five
+  prompts of 32 tokens) and the crate reports no generated token ids, so m5qs28 compares the
+  base against the crate's text and logprobs.
 
 Steps: (1) the description of an all-grouped-query stack (its `gqa_*` geometry, the routed facts
 only where a layer routes); (2) the derived layout and the template; (3) the route; (4) the

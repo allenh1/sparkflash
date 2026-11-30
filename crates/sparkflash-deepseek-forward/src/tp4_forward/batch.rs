@@ -1621,6 +1621,17 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         if recurrent {
             start = recurrent_start(start, self.device.recurrent_point(src));
         }
+        // A drafter whose lane state lives beside the lane's memory resumes only where that state
+        // can be carried (D145); a recurrent state stays at the point `src` saved.
+        if let Some(draft) = self.draft {
+            let carried = self
+                .device
+                .resume_boundary(self.device.draft_adopt_start(draft, src, start, shared));
+            if recurrent && carried != start {
+                return Ok(());
+            }
+            start = carried;
+        }
         if start < seq.pos + ADOPT_MIN {
             return Ok(());
         }
@@ -1633,6 +1644,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         if recurrent {
             self.device.recurrent_adopt(own, src, start)?;
+        }
+        if let Some(draft) = self.draft {
+            self.device.draft_adopt(draft, own, src, start)?;
         }
         self.lanes[own].skip_end = skip_end;
         let bulk = self.bulk_from(target, start);
