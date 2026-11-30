@@ -2186,7 +2186,22 @@ impl StatedRows {
         };
         let mut f32s = |count: usize| alloc(count * 4).map(Deviceptr);
         let (partials, counters) = TiledScratch::gemv_bytes();
-        let values = d * widths.columns;
+        let grouped = bulk
+            && widths.experts > 0
+            && (stated.grouped.is_some()
+                || stated
+                    .experts
+                    .as_ref()
+                    .is_some_and(|experts| experts.grouped.is_some()));
+        let item_rows = if grouped {
+            grouped_items(d * widths.top_k, widths.experts) * ITEM_ROWS
+        } else {
+            0
+        };
+        // The codes hold the widest activation a body quantises: a chunk's rows at the widest
+        // projection input, or the grouped experts' item rows at their intermediate (the down
+        // projection's input), which is the wider when a rank holds a whole expert.
+        let values = (d * widths.columns).max(item_rows * widths.routed_inter);
         let (code_bytes, code_scale_bytes) =
             TiledScratch::code_bytes(values.next_multiple_of(ACTIVATION_TILE));
         let scratch = TiledScratch {
@@ -2259,18 +2274,6 @@ impl StatedRows {
                 })
             }
             None => None,
-        };
-        let grouped = bulk
-            && widths.experts > 0
-            && (stated.grouped.is_some()
-                || stated
-                    .experts
-                    .as_ref()
-                    .is_some_and(|experts| experts.grouped.is_some()));
-        let item_rows = if grouped {
-            grouped_items(d * widths.top_k, widths.experts) * ITEM_ROWS
-        } else {
-            0
         };
         let body = (chunk * widths.top_k * widths.routed_inter)
             .max(whole * widths.mlp)

@@ -1655,3 +1655,91 @@ fn every_fixture_opens_on_the_base_at_worlds_one_and_two() {
         refused.join("\n")
     );
 }
+
+/// A diagnostic, not a gate: the host reference's residual after every layer for one prompt of a
+/// checkpoint on disk, written as `<out>/L<layer>-stream.bin` (`[positions][hidden]` f32) and
+/// `<out>/logits.bin` (the last position's), to hold a device's `SPARKFLASH_ROWS_DUMP` against.
+/// `SPARKFLASH_HOST_TRACE=<checkpoint>:<out>:<id,id,...>`.
+#[test]
+#[ignore = "a diagnostic over a checkpoint on disk"]
+fn host_trace_of_a_checkpoint_on_disk() {
+    let spec = std::env::var("SPARKFLASH_HOST_TRACE").expect("SPARKFLASH_HOST_TRACE");
+    let mut parts = spec.splitn(3, ':');
+    let (directory, out, ids) = (
+        std::path::PathBuf::from(parts.next().expect("a checkpoint")),
+        std::path::PathBuf::from(parts.next().expect("an output directory")),
+        parts.next().expect("prompt ids"),
+    );
+    let ids: Vec<u32> = ids
+        .split(',')
+        .map(|id| id.trim().parse().expect("an id"))
+        .collect();
+    let architecture = Architecture::from_checkpoint_dir(&directory).expect("the architecture");
+    let context = architecture.max_position_embeddings;
+    let descriptor = ModelDescriptor::from_architecture(
+        architecture.family.clone(),
+        &architecture,
+        context,
+        Capabilities::ALL,
+    );
+    let source =
+        sparkflash_weights::safetensors::open_checkpoint(&directory).expect("the checkpoint");
+    let host = DynamicHostBackend::open(
+        descriptor,
+        Arc::new(architecture),
+        Arc::new(source),
+        context,
+    )
+    .expect("the host reference opens");
+    let mut host = host.host_session().expect("a host session");
+    host.trace(true);
+    let mut logits = Vec::new();
+    for id in &ids {
+        logits = host.forward(*id).expect("the host forward");
+    }
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let le = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    for (layer, rows) in host.take_trace().iter().enumerate() {
+        std::fs::write(out.join(format!("L{layer:02}-stream.bin")), le(rows)).expect("a layer");
+    }
+    std::fs::write(out.join("logits.bin"), le(&logits)).expect("the logits");
+    eprintln!("host trace: {} ids, argmax {}", ids.len(), argmax(&logits));
+}
+
+#[test]
+#[ignore = "a diagnostic over a checkpoint on disk"]
+fn plan_of_a_checkpoint_on_disk() {
+    let directory = std::path::PathBuf::from(std::env::var("SPARKFLASH_PLAN_PROBE").expect("dir"));
+    let architecture = Architecture::from_checkpoint_dir(&directory).expect("the architecture");
+    let config: Value =
+        serde_json::from_str(&std::fs::read_to_string(directory.join("config.json")).unwrap())
+            .unwrap();
+    let source = sparkflash_weights::safetensors::open_checkpoint(&directory).expect("checkpoint");
+    sparkflash_ops::derived_layout::register(&architecture, &config, &source)
+        .expect("the derivation")
+        .expect("derived");
+    for world in [1, 4] {
+        let plan = sparkflash_ops::EnginePlan::for_architecture(
+            architecture.clone(),
+            sparkflash_model::Target::Sm121,
+            world,
+            0,
+        )
+        .expect("the plan");
+        for execution in plan.layers().iter().take(2) {
+            for requirement in &execution.requirements {
+                if requirement.part == sparkflash_model::Part::Moe {
+                    eprintln!(
+                        "world {world} layer {}: {:?}",
+                        execution.index, requirement.geometry
+                    );
+                }
+            }
+        }
+    }
+}
