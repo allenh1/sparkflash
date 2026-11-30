@@ -203,10 +203,9 @@ pub fn inject_rounded(
     round: impl Fn(f32) -> f32,
 ) -> Vec<f32> {
     let mut out = streams.to_vec();
-    for (stream, weight) in injection.iter().enumerate() {
-        for column in 0..hidden {
-            let at = stream * hidden + column;
-            out[at] = round(out[at] + round(branch[column] * weight));
+    for (row, weight) in out.chunks_mut(hidden).zip(injection) {
+        for (value, &b) in row.iter_mut().zip(&branch[..hidden]) {
+            *value = round(*value + round(b * weight));
         }
     }
     out

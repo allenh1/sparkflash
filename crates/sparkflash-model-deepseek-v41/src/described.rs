@@ -208,9 +208,9 @@ pub const HOST_RUNS: [(&str, &str); 52] = [
 /// the input type behind an f32 gate, its L2 q/k norm; the grouped-query body's query-typed
 /// rotation and probabilities; the low-rank residual's BF16 coefficients and stream; the router's
 /// logit weights; the head's BF16 logits; and the static NVFP4 activations. The host runs them the producer's way
-/// ([host_typed_runs]); the device's stated walk accepts them only under the named opt-out
-/// `diagnostics.crate_arithmetic` (`SPARKFLASH_CRATE_ARITHMETIC=1`) and runs them the crate's way
-/// until N3 reaches its kernels. Under the opt-out the description keeps the crate's f32 stream
+/// ([host_typed_runs]), and so does the device's stated walk; the named opt-out
+/// `diagnostics.crate_arithmetic` (`SPARKFLASH_CRATE_ARITHMETIC=1`) runs them the crate's way on
+/// both. Under the opt-out the description keeps the crate's f32 stream
 /// and wide expert inputs on host and device alike ([crate_arithmetic]).
 pub const CRATE_ARITHMETIC: [(&str, &str); 15] = [
     ("language.gdn_scan.beta", "input"),

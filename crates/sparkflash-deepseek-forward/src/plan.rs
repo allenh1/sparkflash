@@ -2013,28 +2013,18 @@ pub fn language_steps(
     // A stack that states its producer's types runs the stated walk, whose forms are the
     // host's; any other runs the base's own.
     let stated = !values.stated().is_release();
-    let runs: Vec<(&str, &str)> = if !stated {
-        BASE_RUNS.to_vec()
-    } else if crate_arithmetic {
+    // A stated stack runs its crate's arithmetic facts in the producer's types (doc 09 N3), or
+    // the crate's way under the opt-out; either way the device has a body for each.
+    let runs: Vec<(&str, &str)> = if stated {
         HOST_RUNS.iter().chain(&CRATE_ARITHMETIC).copied().collect()
     } else {
-        HOST_RUNS.to_vec()
+        BASE_RUNS.to_vec()
     };
     sparkflash_engine::described::refuse_unrun_wiring(
         plan.model_facts(),
         "forward open: the device forward",
         &runs,
-    )
-    .map_err(|refusal| {
-        if stated && !crate_arithmetic {
-            format!(
-                "{refusal} (SPARKFLASH_CRATE_ARITHMETIC=1, diagnostics.crate_arithmetic, runs \
-                 the facts a crate ran its own way the crate's way until doc 09 N3)"
-            )
-        } else {
-            refusal
-        }
-    })?;
+    )?;
     if stated && crate_arithmetic {
         let facts = plan.model_facts();
         let crate_run: Vec<&str> = CRATE_ARITHMETIC
@@ -2654,15 +2644,12 @@ mod tests {
                 EnginePlan::from_json(json, Target::Sm121, world, 0).expect("the plan")
             };
             let open = |json: &str| Description::new(plan(json)).expect("the description");
-            // Qwen opens on the device only at its crate's arithmetic before N3; the stated open
-            // names the opt-out.
-            let qwen = Description::at_crate_arithmetic(plan(QWEN))
-                .unwrap_or_else(|refusal| panic!("Qwen TP{world}: {refusal}"));
-            assert!(
-                Description::new(plan(QWEN))
-                    .is_err_and(|refusal| refusal.contains("SPARKFLASH_CRATE_ARITHMETIC")),
-                "Qwen TP{world}: the stated refusal names the opt-out"
-            );
+            // Qwen opens on the device in its producer's types (doc 09 N3) and at its crate's
+            // arithmetic under the opt-out.
+            let qwen = open(QWEN);
+            Description::at_crate_arithmetic(plan(QWEN)).unwrap_or_else(|refusal| {
+                panic!("Qwen TP{world} at the crate's arithmetic: {refusal}")
+            });
             assert_eq!(
                 qwen.stage_block(),
                 Some((

@@ -800,6 +800,46 @@ quantizer and the layout's stated facts.
   `bf16_stream`/`typed_router`/`bf16_logits`/static-layer counts in `engine_plan.rs`; the
   Qwen3.8 parse pins moved by the two layout facts alone. Left: the producer comparison at the
   release's shapes (the N1 capture with `--modelopt w4a4`), then the device kernels.
+* **Status (2026-11-30, N3 on the device: `d7b28bb5`, `2e017cec`, `e25eab52`, `46da110e` and the
+  open commit).** The stated walk runs the fifteen facts in the producer's types, and the device
+  opens Qwen3.8 without `SPARKFLASH_CRATE_ARITHMETIC=1` (the opt-out still runs the crate's way on
+  both walks). The device's pieces:
+  * the low-rank mix, injection and fold round where the host's do; the GDN chunk takes the BF16
+    beta, convolution and SiLU (`d7b28bb5`);
+  * GQA's BF16 rotary and probabilities over f32 scores, and the typed mean pool (`2e017cec`);
+  * the PLE chain in BF16 (`e25eab52`);
+  * the router's held logits, the held gate/up (`bf16(bf16(silu(g)) x u)`) and down passes, the
+    static rule on both expert inputs (`epilogue_quantize_nvfp4_static_rows`), and the held
+    combine: each output times its BF16 weight, summed in ascending expert order in f32, plus
+    `bf16(shared x bf16(sigmoid(bf16(gate))))` (`46da110e`);
+  * the head's BF16 logits on the width-free head; the rows-family head refuses `bf16_logits` by
+    name (it has no held projection);
+  * the MTP stage's FP8 experts on held FP8 passes, no activation rule. The stage's entry (norms,
+    fold, eh projection) stays on the hyper arm's f32 kernels: the host oracle runs no draft
+    stage, drafting is lossless, and the entry's types move acceptance only.
+
+  Decided here (recorded for the owner):
+  * The release states one input scale per matrix kind a layer (every expert's gate/up scale is
+    its up scale, and the down scales agree); a layer whose experts' scales differ is refused by
+    name, since the kernel reads one scale a pass.
+  * At TP > 1 each rank's held combine rounds its own partial before the reduce, as GLM's held
+    combine does (D128's wire): one more BF16 rounding than the producer's single sum, measured
+    by the drift check below and not separately.
+
+  The bar, written before the run (section 5, unchanged):
+  1. `served-gate.py` coherent, plain and drafted, greedy and sampled, the crate's own failures
+     only.
+  2. The producer comparison (`producer-capture.py --modelopt w4a4`, teacher-forced on served
+     greedy ids from the base and from the crate): the base's served ids sit no further from the
+     producer's argmax than the crate's do.
+  3. Drift against `qwen38-tp4-sm121a.json` and the anchor: top-1 at least 98 %, mean |delta NLL|
+     at most 0.02 nat.
+  4. Speed on alternated fresh boots against the crate: prefill at about 18k tokens and decode,
+     the base at or above the crate.
+
+  Device gates before the serve: `activation_rules_device` (the static rule bit for bit, wide and
+  typed), `gqa_typed_device`, `ple-gate`, `lowrank-hyper-gate` and `token-experts-typed-gate`
+  (each with its bar in its header).
 
 ### S. Serving and the deletion
 

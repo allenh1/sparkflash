@@ -743,6 +743,17 @@ extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_held(
         table, scales, indices, perm, run_bounds, x, activated, slots, hidden, intermediate);
 }
 
+// The FP8 pass in a BF16 producer's types (HELD): token_expert_gate_up_fp8's arguments.
+extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_fp8_held(
+    const unsigned long long* __restrict__ table, const int* __restrict__ indices,
+    const int* __restrict__ perm, const int* __restrict__ run_bounds,
+    const float* __restrict__ x, float* __restrict__ activated, int slots, int hidden,
+    int intermediate) {
+    OPT_PDL_ENTRY();
+    token_expert_gate_up_body<TOKEN_QUANT_FP8, false, true>(
+        table, nullptr, indices, perm, run_bounds, x, activated, slots, hidden, intermediate);
+}
+
 // The FP8 pass under a release's swiglu_limit: the same arguments and a positive `limit`.
 extern "C" __global__ __launch_bounds__(256, 4) void token_expert_gate_up_fp8_clamped(
     const unsigned long long* __restrict__ table, const int* __restrict__ indices,
@@ -924,6 +935,18 @@ extern "C" __global__ __launch_bounds__(256, 4) void token_expert_down_fp8(
     token_expert_down_body<TOKEN_QUANT_FP8>(table, nullptr, indices, perm, run_bounds, weights,
                                         activated, partials, slots, hidden, intermediate,
                                         weight_stride);
+}
+
+// The FP8 down pass in a BF16 producer's types (HELD): token_expert_down_fp8's arguments.
+extern "C" __global__ __launch_bounds__(256, 4) void token_expert_down_fp8_held(
+    const unsigned long long* __restrict__ table, const int* __restrict__ indices,
+    const int* __restrict__ perm, const int* __restrict__ run_bounds,
+    const float* __restrict__ weights, const float* __restrict__ activated,
+    float* __restrict__ partials, int slots, int hidden, int intermediate, int weight_stride) {
+    OPT_PDL_ENTRY();
+    token_expert_down_body<TOKEN_QUANT_FP8, true>(table, nullptr, indices, perm, run_bounds,
+                                                  weights, activated, partials, slots, hidden,
+                                                  intermediate, weight_stride);
 }
 
 // The BF16 experts' two passes: the FP8 passes' arguments, rows of plain BF16 with no scale (the

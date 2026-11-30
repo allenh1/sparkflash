@@ -1123,8 +1123,8 @@ impl DeviceLayer<'_> {
                 ),
                 (
                     !quantise,
-                    "reads its experts' input unquantised (W4A16, the crate's arithmetic until \
-                     doc 09 N3)",
+                    "quantises its experts' input by the layer's activation rule, not on \
+                     activation tiles (quantize.activations)",
                 ),
                 (
                     values.swiglu_limit == 0.0,
@@ -1777,12 +1777,12 @@ impl DeviceLayer<'_> {
                 })
             };
             // The forms' bodies are the token experts' own table (NVFP4's, then FP8's); a typed
-            // walk's NVFP4 experts are the held form (doc 09 N3).
-            let [nvfp4_plain, fp8_form, _, nvfp4_held] = TokenExperts::FORMS;
-            let nvfp4_form = if values.stated().bf16_stream {
-                nvfp4_held
+            // walk's are the held forms (doc 09 N3), the draft stage's FP8 experts included.
+            let [nvfp4_plain, fp8_plain, _, nvfp4_held, fp8_held] = TokenExperts::FORMS;
+            let (nvfp4_form, fp8_form) = if values.stated().bf16_stream {
+                (nvfp4_held, fp8_held)
             } else {
-                nvfp4_plain
+                (nvfp4_plain, fp8_plain)
             };
             let any_static = layers.iter().any(|layer| {
                 matches!(
@@ -1903,6 +1903,16 @@ impl DeviceLayer<'_> {
         let scaled = super::stated_block::open_scaled(cuda, layers.iter().map(|layer| &layer.ffn))?;
         let head_cap = super::stated_block::open_head_cap(cuda)?;
         let width_free = WidthFree::open(cuda, self.dim)?;
+        // A head stated in BF16 (`lm_head.logits`, N3) holds its linear's output: the width-free
+        // head's tiled projection does; the rows family's fused head-and-maxima body does not.
+        if width_free.is_none() && values.stated().bf16_logits {
+            return Err(format!(
+                "stated: the head returns BF16 logits (lm_head.logits), which the width-free \
+                 head holds; this stack's hidden width {} takes the rows family's fused head, \
+                 which returns f32 ones",
+                self.dim
+            ));
+        }
         self.stated = Some(StatedDevice {
             residual,
             tiled,
@@ -2397,7 +2407,9 @@ impl DeviceLayer<'_> {
                 &TiledMatrix::whole(head_weight, None, vocab, self.dim),
                 (state.head, Deviceptr(b.logits)),
                 n,
-                (true, false),
+                // Exact, and held when the head returns BF16 logits (N3): the maxima, the cap
+                // and the sampled distribution are then the BF16 logits'.
+                (true, crate::plan::description().values().stated().bf16_logits),
             )
             .map_err(|error| format!("width-free head: {error}"))?;
         cx.call(

@@ -1825,6 +1825,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             // GEMM_MIN_BATCH); the grouped FP8 tile in the PREFILL entry below is the chunk path.
             row("token_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
             row("token_expert_down_fp8", &[Precision::Fp8E4M3]),
+            row("token_expert_gate_up_fp8_held", &[Precision::Fp8E4M3]),
+            row("token_expert_down_fp8_held", &[Precision::Fp8E4M3]),
         ],
         false,
     ),

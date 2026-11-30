@@ -478,6 +478,9 @@ struct Activation {
     scales: [f32; 3],
 }
 
+/// An expert's gate input and, where it differs, its up input.
+type GateUpInputs<'a> = (std::borrow::Cow<'a, [f32]>, Option<Vec<f32>>);
+
 impl Activation {
     /// The gate's input.
     const GATE: usize = 0;
@@ -557,7 +560,7 @@ impl Activation {
         activation: Option<Self>,
         row: &[f32],
         typed: bool,
-    ) -> Result<(std::borrow::Cow<'_, [f32]>, Option<Vec<f32>>), EngineError> {
+    ) -> Result<GateUpInputs<'_>, EngineError> {
         let Some(activation) = activation else {
             return Ok((std::borrow::Cow::Borrowed(row), None));
         };
