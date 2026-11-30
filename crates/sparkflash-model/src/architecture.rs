@@ -1494,25 +1494,7 @@ impl Architecture {
     /// A read error, a malformed document, or a shape [Self::from_json] refuses.
     pub fn from_checkpoint_dir(dir: &std::path::Path) -> Result<Self, ConfigError> {
         let mut architecture = Self::from_path(&dir.join("config.json"))?;
-        let quant = dir.join("hf_quant_config.json");
-        if quant.is_file() {
-            let text = std::fs::read_to_string(&quant)
-                .map_err(|error| ConfigError::Json(format!("{}: {error}", quant.display())))?;
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|error| ConfigError::Json(error.to_string()))?;
-            // Two documents share the name. Inkling's lists parameter groups, the only place its
-            // per-layer split is written, so it is applied. ModelOpt's export (Qwen3.8's NVFP4
-            // release) restates the quantization_config that config.json carries and this parse
-            // has already read, so that reading stands. Any other document is refused.
-            let model = object(&value, "model").unwrap_or(&value);
-            let export = object(&value, "quantization")
-                .is_some_and(|quantization| read_key(quantization, "quant_algo").is_some());
-            let read = architecture.quantization.dense_format != WeightFormat::Bf16
-                || architecture.quantization.expert_format != WeightFormat::Bf16;
-            if read_key(model, "parameter_groups").is_some() || !(export && read) {
-                architecture.apply_quant_config(&value)?;
-            }
-        }
+        architecture.apply_sibling_quant_config(dir)?;
         let generation = dir.join("generation_config.json");
         if generation.is_file() {
             let text = std::fs::read_to_string(&generation)
@@ -1536,6 +1518,37 @@ impl Architecture {
             }
         }
         Ok(architecture)
+    }
+
+    /// Apply the `hf_quant_config.json` beside a checkpoint's `config.json`, when there is one.
+    ///
+    /// Two documents share the name. Inkling's lists parameter groups, the only place its
+    /// per-layer split (and its experts' activation rules) is written, so it is applied.
+    /// ModelOpt's export (Qwen3.8's NVFP4 release) restates the quantization_config that
+    /// config.json carries and the parse has already read, so that reading stands. Any other
+    /// document is refused by [Self::apply_quant_config]. Every reader of a checkpoint directory
+    /// (the serve's plan walk too) takes the document this way.
+    ///
+    /// # Errors
+    /// A read error, a malformed document, or one [Self::apply_quant_config] refuses.
+    pub fn apply_sibling_quant_config(&mut self, dir: &std::path::Path) -> Result<(), ConfigError> {
+        let quant = dir.join("hf_quant_config.json");
+        if !quant.is_file() {
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(&quant)
+            .map_err(|error| ConfigError::Json(format!("{}: {error}", quant.display())))?;
+        let value: Value =
+            serde_json::from_str(&text).map_err(|error| ConfigError::Json(error.to_string()))?;
+        let model = object(&value, "model").unwrap_or(&value);
+        let export = object(&value, "quantization")
+            .is_some_and(|quantization| read_key(quantization, "quant_algo").is_some());
+        let read = self.quantization.dense_format != WeightFormat::Bf16
+            || self.quantization.expert_format != WeightFormat::Bf16;
+        if read_key(model, "parameter_groups").is_some() || !(export && read) {
+            self.apply_quant_config(&value)?;
+        }
+        Ok(())
     }
 
     /// Apply a released `hf_quant_config.json` to the parsed architecture.
@@ -5299,7 +5312,10 @@ mod tests {
             // It moved again (2026-11-30, doc 09 D127) by the per-layer activation rules alone
             // (`layer_expert_activations`, empty on a config-only parse): with that line removed
             // the {:#?} text hashes to 0xc47d_4406_53ba_3e51.
-            0x8a10_b9bc_0abc_9f1d,
+            // It moved again (2026-11-30, doc 09 D128) by the two stated type facts alone
+            // (`block_attention_residual.stream_update`, `rms_norm.weight_multiply`): with them
+            // removed from the layout the {:#?} text hashes to 0x8a10_b9bc_0abc_9f1d.
+            0x7f08_826e_be05_a253,
             // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
             // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
             // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
