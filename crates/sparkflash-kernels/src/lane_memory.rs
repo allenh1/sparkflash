@@ -307,6 +307,12 @@ impl ChunkPool {
         self.created - self.free.len()
     }
 
+    /// The chunks the budget can still create: what growing lanes would newly map.
+    #[must_use]
+    pub fn creatable(&self) -> usize {
+        self.budget.saturating_sub(self.created)
+    }
+
     fn take(&mut self, device: &impl ChunkDevice) -> Result<u64, String> {
         if let Some(handle) = self.free.pop() {
             return Ok(handle);
@@ -1030,13 +1036,20 @@ mod tests {
         let mut pool = ChunkPool::new(1024, 4 * 1024);
         let mut first = LaneSpan::new(0, &shape);
         let mut second = LaneSpan::new(shape.stride as u64, &shape);
+        assert_eq!(pool.creatable(), 4);
         assert!(first.ensure(&device, &shape, &mut pool, 32).unwrap());
         assert_eq!(pool.spare(), 1);
+        assert_eq!(pool.creatable(), 1);
         assert!(!second.fits(&shape, &pool, 32));
         assert!(!second.ensure(&device, &shape, &mut pool, 32).unwrap());
         assert_eq!(second.mapped(), 0, "a refused growth maps nothing");
         first.release(&device, &shape, &mut pool).unwrap();
         assert_eq!(pool.spare(), 4);
+        assert_eq!(
+            pool.creatable(),
+            1,
+            "a released chunk is free, not new memory to map"
+        );
         assert!(second.ensure(&device, &shape, &mut pool, 32).unwrap());
         assert_eq!(pool.mapped(), 3);
     }

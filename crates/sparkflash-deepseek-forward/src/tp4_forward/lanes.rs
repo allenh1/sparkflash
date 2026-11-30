@@ -763,6 +763,44 @@ impl<'a> DeviceLayer<'a> {
         self.select_lane(0)
     }
 
+    /// Refuses a lane budget this rank could not back. The pool maps its chunks as sequences
+    /// grow, so a budget past the memory left after setup is not a refusal later but a node
+    /// out of memory (the device loop stalls under reclaim). Called once setup is done.
+    ///
+    /// # Errors
+    /// The budget's unmapped part exceeds MemAvailable; runtime.lane_memory_mb
+    /// (SPARKFLASH_LANE_MEMORY_MB) sets a smaller one.
+    pub(super) fn refuse_unbackable_lanes(&self, rank: usize) -> Result<(), String> {
+        let (Some(lanes), Some(available)) = (
+            self.lanes.as_ref(),
+            sparkflash_kernels::cuda_driver::mem_available_kb().map(|kb| (kb as usize) << 10),
+        ) else {
+            return Ok(());
+        };
+        let chunk = lanes.pool.granularity();
+        let (budget, to_map) = (lanes.pool.budget() * chunk, lanes.pool.creatable() * chunk);
+        if rank == 0 {
+            eprintln!(
+                "memory: lanes may still map {} MiB of their {} MiB budget; MemAvailable {} MiB after setup",
+                to_map >> 20,
+                budget >> 20,
+                available >> 20
+            );
+        }
+        if to_map > available {
+            return Err(format!(
+                "lanes: rank {rank}'s {} MiB lane budget leaves {} MiB to map as sequences grow and \
+                 the rank has {} MiB available after setup; set runtime.lane_memory_mb \
+                 (SPARKFLASH_LANE_MEMORY_MB) to at most {} MiB",
+                budget >> 20,
+                to_map >> 20,
+                available >> 20,
+                (budget - (to_map - available)) >> 20
+            ));
+        }
+        Ok(())
+    }
+
     /// Points the run's sequence state at lane `lane`: its window ring, compressor rings, stores,
     /// index keys and drafter rings, and swaps its position counters in.
     ///

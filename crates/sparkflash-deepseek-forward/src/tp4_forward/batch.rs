@@ -679,6 +679,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// served arm's ([declared_rows]). The line is named for the weights it serves: the arm whose
     /// family is the installed description's, or the description's own family when no arm
     /// declares it. A GLM serve used to print "ledger DeepSeek", then DeepSeek's kernel rows.
+    /// [DeviceLayer::refuse_unbackable_lanes] on this scheduler's device.
+    pub(super) fn refuse_unbackable_lanes(&self, rank: usize) -> Result<(), String> {
+        self.device.refuse_unbackable_lanes(rank)
+    }
+
     pub(super) fn ledger(&self) -> sparkflash_runtime::Ledger {
         use sparkflash_runtime::{Ledger, Mode, Strategy};
         let (_, budget) = self.device.lane_memory();

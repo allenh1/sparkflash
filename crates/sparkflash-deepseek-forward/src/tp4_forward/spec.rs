@@ -2488,6 +2488,7 @@ fn serve_ticks(
             );
         }
     }
+    batch.refuse_unbackable_lanes(inputs.rank)?;
     if inputs.rank == 0 {
         let ledger = batch.ledger();
         ledger.require_complete()?;

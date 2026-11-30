@@ -19026,8 +19026,13 @@ fn run_forward_loop(
             (None, Some(0)) => 1,
             (None, _) => prefill.ways.unwrap_or(3),
         };
+        // A stated stack's chunks never pair (its rows states hold no bulk chunk state,
+        // Batch::states_pair): the other ways' rows states and the shared routed rows would be
+        // allocated and never read, so only the one chunk's state opens.
+        let stated_stack = device.stated.is_some();
         let moe_share = if chunk > rows::R_MAX
             && ways > 1
+            && !stated_stack
             && ways <= sparkflash_kernels::moe_routed_device::MAX_BULK_SEGMENTS
         {
             // A way holds a bulk state's rows (the drafter's floor included).
@@ -19052,7 +19057,7 @@ fn run_forward_loop(
             {
                 device.enable_prefill_sp(request.world)?;
             }
-            for way in 1..ways {
+            for way in (1..ways).filter(|_| !stated_stack) {
                 more_rows.push(rows::RowsState::open_shared(
                     device,
                     dir,
@@ -19060,11 +19065,27 @@ fn run_forward_loop(
                     way_of(way),
                 )?);
             }
-            let pair = &more_rows[0];
-            device.warm_bulk_comm(crate::layer_device::DeviceSpan {
-                device: pair.b.attn_out,
-                len: pair.cap * crate::plan::hidden() * 2,
-            })?;
+            let warm = more_rows
+                .first()
+                .or(bulk_rows.as_ref())
+                .ok_or("prefill: no bulk rows state to warm the bulk communicator on")?;
+            let span = crate::layer_device::DeviceSpan {
+                device: warm.b.attn_out,
+                len: warm.cap * crate::plan::hidden() * 2,
+            };
+            device.warm_bulk_comm(span)?;
+        }
+        if request.rank == 0 {
+            eprintln!(
+                "memory: {} prefill rows state(s) of {chunk} rows{}; MemAvailable {} MiB",
+                usize::from(bulk_rows.is_some()) + more_rows.len(),
+                if moe_share.is_some() {
+                    " sharing routed rows"
+                } else {
+                    ""
+                },
+                sparkflash_kernels::cuda_driver::mem_available_kb().map_or(0, |kb| kb >> 10)
+            );
         }
         // A stated stack walks one chunk at a time; its chunk still splits over the ranks by rows
         // when its residual does (as the crate's GLM did; SPARKFLASH_PREFILL_SP=0 keeps it whole).
