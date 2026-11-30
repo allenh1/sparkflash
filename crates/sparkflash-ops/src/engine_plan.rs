@@ -838,10 +838,13 @@ fn stored_formats(
         // `ffn.shared_experts.*` and the layout claims them under [Part::Moe], but their
         // arithmetic is the class their own dtype declares, not the routed experts' packed class
         // beside them. Tally those tensors by block so the forward can state the shared expert's
-        // format without borrowing a dense-MLP part the layer does not carry.
+        // format without borrowing a dense-MLP part the layer does not carry. Its tile scale is
+        // read in the dtype its plane is stored in, as a dense tensor's is ([stored_scale]).
         if tensor.role == "shared_expert"
             && let Some(block) = tensor.block
-            && let Some(format) = layout_format(tensor.dtype, architecture).map(stored_arrangement)
+            && let Some(format) = layout_format(tensor.dtype, architecture)
+                .map(|format| stored_scale(format, &tensor.name, &scale_dtypes))
+                .map(stored_arrangement)
         {
             add_format(
                 shared_expert_totals.entry(block).or_default(),

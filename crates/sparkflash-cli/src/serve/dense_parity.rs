@@ -1483,6 +1483,58 @@ fn every_derived_stack_opens_on_the_stated_device_runs() {
     }
 }
 
+/// A derived FP8 release's shared expert reads its tile scales in the dtype their plane is
+/// stored in: the base's shared-expert gather refuses a plane the plan states otherwise, which
+/// the derived FP8 releases' BF16 planes met before the shared expert's format read them.
+#[test]
+fn a_derived_shared_expert_states_its_stored_scale_dtype() {
+    use sparkflash_model::format::ScaleValues;
+    let mut checked = 0;
+    for fixture in derived_fixtures() {
+        let source = fixture.source();
+        let architecture =
+            Architecture::from_json(&fixture.config.to_string()).expect("the fixture parses");
+        let family = architecture.family.clone();
+        sparkflash_ops::derived_layout::register(&architecture, &fixture.config, &source)
+            .unwrap_or_else(|error| panic!("{family}: the derivation refuses: {error}"))
+            .unwrap_or_else(|| panic!("{family}: a shipped layout matches a fixture"));
+        let plan = sparkflash_ops::EnginePlan::for_architecture(
+            architecture,
+            sparkflash_model::Target::Sm121,
+            1,
+            0,
+        )
+        .unwrap_or_else(|error| panic!("{family}: the plan: {error}"));
+        for (name, (spec, _)) in &source.0 {
+            let Some(rest) = name.strip_prefix("model.layers.") else {
+                continue;
+            };
+            if !name.ends_with("shared_experts.gate_proj.weight_scale_inv") {
+                continue;
+            }
+            let layer: usize = rest
+                .split('.')
+                .next()
+                .and_then(|index| index.parse().ok())
+                .expect("a layer index");
+            let stored = match spec.dtype {
+                DType::BF16 => ScaleValues::Bf16,
+                DType::F32 => ScaleValues::F32,
+                other => panic!("{family}: {name} is stored as {other:?}"),
+            };
+            let format = plan
+                .shared_expert_format(layer)
+                .unwrap_or_else(|| panic!("{family}: layer {layer} states no shared expert"));
+            assert_eq!(format.scale_values(), stored, "{family}: {name}");
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 0,
+        "a derived fixture carries an FP8 shared expert"
+    );
+}
+
 /// Two 64-row key/value heads share one 128-row FP8 scale block: the derived plane states its
 /// block, and the layout carries the heads' rows, so a rank reads the block its heads fall in
 /// (doc 09 D142).
