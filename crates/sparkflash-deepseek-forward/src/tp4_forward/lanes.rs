@@ -613,14 +613,16 @@ impl<'a> DeviceLayer<'a> {
             }
         }
         // A relative-attention block's BF16 key and value caches, one row of the rank's key/value
-        // heads a position, backed as far as the lane's positions reach (a windowed layer's too:
-        // its slide is a speed lever, doc 09 S), then its convolution histories after the PLE
-        // layers' in the checkpoint's order.
+        // heads a position: a full layer's backed as far as the lane's positions reach, a
+        // windowed layer's a window ring that slides (its attend reads the last window, far
+        // above the floor), then its convolution histories after the PLE layers' in the
+        // checkpoint's order.
         let mut relative = vec![None; layers];
         if let Some((rank, _)) = super::stated_block::relative_rank()? {
             let row_bytes = rank.kv_width() * 2;
             let histories = super::stated_block::relative_history_sizes()?;
             let tables = super::stated_block::relative_table_layers()?;
+            let full = super::stated_block::relative_full_layers()?;
             let table_heads = rank.body.kv_heads.max(1);
             let relative_layers = &crate::plan::description().values().relative_layers;
             for (place, &layer) in relative_layers.iter().enumerate() {
@@ -629,8 +631,15 @@ impl<'a> DeviceLayer<'a> {
                     .ok_or_else(|| format!("lanes: relative block {layer} of {layers} layers"))?;
                 let bytes = self.max_positions * row_bytes;
                 let mut regions = [0usize; RELATIVE_REGIONS];
-                regions[0] = layout.part(bytes, row_bytes, 0);
-                regions[1] = layout.part(bytes, row_bytes, 0);
+                for side in &mut regions[..2] {
+                    *side = if full.contains(&layer) {
+                        layout.part(bytes, row_bytes, 0)
+                    } else {
+                        let first = layout.reserve(bytes);
+                        layout.window(first, bytes, row_bytes);
+                        first
+                    };
+                }
                 for (at, &size) in histories[4 * place..4 * place + 4].iter().enumerate() {
                     regions[2 + at] = layout.state(size);
                 }

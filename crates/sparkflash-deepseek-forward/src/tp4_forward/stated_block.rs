@@ -236,6 +236,14 @@ pub(super) fn relative_table_layers() -> Result<Vec<usize>, String> {
     if !RelativeWalk::from_env(&rank.body)?.fast() {
         return Ok(Vec::new());
     }
+    relative_full_layers()
+}
+
+/// The relative layers that attend over the whole context; the others read a window.
+///
+/// # Errors
+/// A relative layer whose block is not stated.
+pub(super) fn relative_full_layers() -> Result<Vec<usize>, String> {
     let description = crate::plan::description();
     let mut layers = Vec::new();
     for &layer in &description.values().relative_layers {

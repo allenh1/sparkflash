@@ -1025,7 +1025,9 @@ world 4 only.
   * The relative caches are position-addressed lane parts (`Layout::part`), windowed layers too:
     the window bounds what the attend reads, not what is kept. Sliding a windowed layer's cache
     below the lane floor is S's lever, measured there. This revises the plan's window-region
-    reading.
+    reading. (Revised again after m5qs20: every layer's cache backed for every position cost
+    rank 0 ~48 KiB a token, six times what the crate's one-1M budget of 8,320 MiB holds, so a
+    windowed layer's cache is now a window ring that slides; see the m5qs20 status.)
   * The conv histories ride the lanes' recurrent regions, so a rewind and a prefix reuse restore
     them with the other recurrent state, checkpointed after PLE's. A stack with recurrent and
     relative blocks together is refused by name (no release has one).
@@ -1429,6 +1431,44 @@ world 4 only.
       verify keep the band and item walks. An MXFP8 layer whose scale codes would not stay exact
       in BF16 is refused at load by name. `SPARKFLASH_EXPERT_WALK=items` keeps the item walk;
       `check` runs both.
+* **Status (2026-11-30, windows m5qs18 and m5qs19).**
+  * m5qs18 (`5432f711`): every rank refused at the first lane save. The checkpoint took a
+    relative block's regions from 2 on, which with the key tables was 288 regions for 192.
+    `5aa241f0` saves the four convolution histories (regions 2-5); the tables, like the caches,
+    are stores a position addresses.
+  * m5qs19 (`5aa241f0`), the check walks on a 6.7k prompt and 16-token turns, 6 of 6:
+
+    | walk | passes | max \|fast - exact\| | max \|exact\| | values that differ |
+    |---|---|---|---|---|
+    | experts, prompt | 1,008 | 5.0e-4 (L35) | 40.7 | almost all (f32 sum order) |
+    | attention, prompt | 912 | 1.6e-2 (L05) | 9.56 | 0.17% |
+    | attention, decode rows | 4,992 | 7.8e-3 (L04) | 5.59 | 450 of 7.7M |
+
+    Each attention gap is under one BF16 step at its magnitude.
+  * Plain greedy 6 of 6 (35.2 tok/s); drafted 6 of 6 (47.7 tok/s), identical to plain on all six
+    turns. Fast plain differs from the crate's plain and from the base's exact walk in wording,
+    the drift the owner's D117/D119/D120 accepted for these walks; every turn stays coherent.
+  * Speed, plain, against the crate (dg5): 117k first token 59.4 s (crate 113.9 s), 33.63 ms a
+    token (38.92), repeat 29.12 ms a token (34.29).
+  * The drafted 117k prompt tripped the window's 3 GiB guard on rank 0 (2,473 MiB left): drafted
+    setup leaves 9,766 MiB with 7,156 MiB of lanes unmapped, plain 11,110 and 7,208.
+* **Status (2026-11-30, window m5qs20, `5aa241f0`, rank 0 sampled each second).**
+  * Plain at 8,320 MiB: rank 0 fell from 10.9 to 5.5 GiB over the 117k prompt and the serve's RSS
+    stayed at 3.9 GiB, so the growth was lane chunks: ~48 KiB a token, one KiB of BF16 keys and
+    values for each of the 48 layers. Every relative layer's cache was a position-addressed part,
+    windowed ones too. The crate's budget of 8,320 MiB is one 1M context (~8 KiB a token).
+  * Drafted at 8,320 MiB (this time above the guard, low 3.6 GiB): 117k first token 59.3 s (crate
+    110.1 s), 25.96 ms a token (28.64), repeat 14.82 (14.49). Drafted at 4,096 MiB refused the
+    117k prompt by name ("does not fit the device's lane memory") and ran the repeat at 13.40.
+  * Acceptance. The crate's counters do not add up (297 accepted + 140 verify steps is 437 of
+    512 tokens), so its rates are not the base's measure. On the comparable one, decode speed on
+    the same six greedy turns, the base's drafted turns beat the crate's on each (41.4/57.2/45.3/
+    44.6/57.0/40.8 tok/s against 33.8/49.0/37.6/38.7/48.3/35.5). Drafting's gain over plain is
+    1.36x on the base and 1.33x on the crate.
+  * Decision: a windowed relative layer's keys and values are a window ring that slides
+    (`Layout::window`, `relative_full_layers`), as DeepSeek's window rings do: the attend reads
+    the last 1,024 rows, the floor stays 16,384 behind, and a prefix adoption below a slid floor
+    is already declined (`slid_past`). Memory layout only; no arithmetic changes.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.
