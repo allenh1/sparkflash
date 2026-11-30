@@ -1383,6 +1383,15 @@ SEAM_GATED = {
         # and full attention to every later one (six rows: median 0.10 from layer 35).
         "prompt": 3,
         "bar": 3e-2,
+        # The release's four-over-six NVFP4 activations (D127) turn the BF16 stream's rounding
+        # into whole FP4 steps: window m5qs22 (082fa1f7, one rank) met the host's FFN input at
+        # layer 0 to 2.8e-3 and left its FFN output 9.3e-2 away on every row, where one
+        # four-over-six pass alone takes those inputs 2.5e-2 apart (the wide host sits 1.56e-1
+        # away, so the device's rule is on). The seams are held wide on both sides, which keeps
+        # the bar and its power over the wiring; the rule's kernels are held to the host bit for
+        # bit on the same rows (crates/sparkflash-ops/tests/activation_rules_device.rs; doc 09
+        # D133).
+        "activations": "wide",
         "flips": {
             "device": "{layer}-s1-out.bin",
             "host": "{layer}-ffn_out.f32",
@@ -1645,6 +1654,21 @@ def run_test(args: argparse.Namespace) -> int:
               f"{TIE_BAND_VARIANTS[args.stored_format]}")
     if args.device:
         require_nccl_library()
+    activations = SEAM_GATED.get(args.stored_format, {}).get("activations")
+    if activations is not None:
+        # Both sides read the one variable (the host reference and every rank of the group,
+        # which serve-four-node forwards); an operator's other value is refused, not overridden.
+        stated = os.environ.get("SPARKFLASH_ACTIVATIONS")
+        if stated not in (None, activations):
+            fail(
+                f"{args.stored_format}'s seams are held with SPARKFLASH_ACTIVATIONS={activations}; "
+                f"the environment sets {stated}"
+            )
+        os.environ["SPARKFLASH_ACTIVATIONS"] = activations
+        print(
+            f"second-shape: {args.stored_format} runs its experts' activations {activations} on "
+            "the host and the device (SEAM_GATED)"
+        )
     all_nodes = os.environ.get("SPARK_NODES", "").split()
     four_node = args.device and bool(all_nodes)
     if four_node and not os.path.isabs(args.out):

@@ -2530,13 +2530,29 @@ mod tests {
         }
     }
 
+    /// Inkling as its release is read: `config.json` and the parameter groups beside it, where its
+    /// experts' activation rules are written (doc 09 D127; a config-only parse is refused).
+    fn inkling_release() -> sparkflash_model::Architecture {
+        let mut architecture = sparkflash_model::Architecture::from_json(include_str!(
+            "../../../models/configs/inkling2_small.hf.json"
+        ))
+        .expect("Inkling");
+        let quant: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../models/configs/inkling2_small.hf_quant.json"
+        ))
+        .expect("the quant document");
+        architecture
+            .apply_quant_config(&quant)
+            .expect("the parameter groups");
+        architecture
+    }
+
     /// A tensor no block claims (the final norm, the head mixer) is read by its layout slot, as
     /// the checkpoint opener serves it: window m5qs2 refused Inkling on `head_res_query` and Qwen
     /// on `hc_head_down.weight`, which the plan held under their stored names.
     #[test]
     fn a_top_level_tensor_is_named_by_its_slot() {
-        const INKLING: &str =
-            include_str!("../../../models/configs/inkling2_small.hf.json");
+        const INKLING: &str = include_str!("../../../models/configs/inkling2_small.hf.json");
         const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
         const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
         for (model, config, slots) in [
@@ -2552,9 +2568,11 @@ mod tests {
                 &["norm.weight", "head.weight", "embed.weight"][..],
             ),
         ] {
-            let architecture = sparkflash_model::layout::walked(
-                sparkflash_model::Architecture::from_json(config).expect(model),
-            )
+            let architecture = sparkflash_model::layout::walked(if model == "Inkling" {
+                inkling_release()
+            } else {
+                sparkflash_model::Architecture::from_json(config).expect(model)
+            })
             .expect("the layout");
             let plan =
                 EnginePlan::for_architecture(architecture, Target::Sm121, 4, 0).expect("plan");
@@ -2576,12 +2594,7 @@ mod tests {
     /// its bank by the slot under its own prefix (window m5qs3 refused layer 1's).
     #[test]
     fn a_block_names_a_slotted_tensor_no_part_claims() {
-        const INKLING: &str =
-            include_str!("../../../models/configs/inkling2_small.hf.json");
-        let architecture = sparkflash_model::layout::walked(
-            sparkflash_model::Architecture::from_json(INKLING).expect("Inkling"),
-        )
-        .expect("the layout");
+        let architecture = sparkflash_model::layout::walked(inkling_release()).expect("the layout");
         for world in [1, 4] {
             let plan = EnginePlan::for_architecture(architecture.clone(), Target::Sm121, world, 0)
                 .expect("plan");
@@ -2602,12 +2615,7 @@ mod tests {
     /// shape panicked at the open on `experts.0.w13.weight`).
     #[test]
     fn a_stacked_expert_claim_stands_for_every_view() {
-        const INKLING: &str =
-            include_str!("../../../models/configs/inkling2_small.hf.json");
-        let architecture = sparkflash_model::layout::walked(
-            sparkflash_model::Architecture::from_json(INKLING).expect("Inkling"),
-        )
-        .expect("the layout");
+        let architecture = sparkflash_model::layout::walked(inkling_release()).expect("the layout");
         let plan = EnginePlan::for_architecture(architecture, Target::Sm121, 4, 0).expect("plan");
         let description = Description::at_crate_arithmetic(plan).expect("the description");
         let experts = description.values.n_routed_experts;

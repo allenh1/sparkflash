@@ -28,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131)
+## 1. Decisions taken for this milestone (D127-D131, D133)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -1122,6 +1122,28 @@ world 4 only.
   the band and item walks round the gate/up outputs and the activation; the grouped MMA takes
   `bulk_moe_gate_up_capped{,_mx8}_typed` (`BulkSoftcapSwigluTyped`), whose BF16 activation leaves
   a zero remainder plane for the unchanged down pass.
+* **Status (2026-11-30, window m5qs22, `082fa1f7`, version 3 whole).** The served turns are
+  coherent on the release at four ranks: plain 6/6 greedy turns at 31.4 tok/s mean decode (TTFT
+  0.31-0.44 s), drafted 6/6 at 45.9 tok/s (0.42-0.52 s). The second shape (`inkling`, prompt 3,
+  bar 3e-2) failed at world 1: the held row 8 of layer 0 is 1.325e-1 from the host's. Worlds 2
+  and 4 never started: ranks 1-3 `cd` into the lead's `/tmp` worktree, which the reboot had
+  removed from the workers (`serve-four-node.sh` now starts a rank in its log directory where the
+  node has no checkout). The stage dumps place the gap at the experts:
+  * Layer 0's FFN input is 2.8e-3 from the host's (median row); its FFN output is 9.3e-2 from the
+    ruled host and 1.56e-1 from a host run with `SPARKFLASH_ACTIVATIONS=wide`, which is itself
+    1.56e-1 from the ruled host. So the device applies the rule.
+  * One four-over-six pass over the two hosts' FFN inputs takes them from 2.8e-3 to 2.5e-2 apart
+    (each pass quantizes at 8.8e-2 relative error); an expert takes two passes. So the gap is the
+    rule's amplification of the BF16 stream's rounding, not wiring. The host and device
+    quantizers are the same arithmetic in the same order
+    (`four_over_six_row`, `epilogue_quantize_nvfp4_rows`).
+  * **D133** (decided here; a stronger check, not a looser bar). The `inkling` seam gate runs both
+    sides with `SPARKFLASH_ACTIVATIONS=wide` (`SEAM_GATED["inkling"]["activations"]`, forwarded to
+    every rank; an operator's other value is refused). That keeps the 3e-2 bar and its power: the
+    widened bank fault (3.3e-2 at layer 0) would hide under the rule's 9e-2. The rule itself is
+    held bit for bit on the device's own rows (`crates/sparkflash-ops/tests/activation_rules_device.rs`:
+    four-over-six with a row's own and a folded maximum, MXFP8 in place, the MMA's two BF16
+    planes, and the group's maximum fold). The served turns hold the rule end to end.
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6
