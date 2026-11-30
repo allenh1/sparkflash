@@ -2364,6 +2364,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                 ],
             ),
             sym("token_decode_f8e4m3", &[Precision::F32]),
+            // A typed branch's sums (doc 09 N3).
+            sym("token_add_held", &[Precision::F32]),
             sym("token_rope", &[Precision::Bf16]),
         ],
         true,

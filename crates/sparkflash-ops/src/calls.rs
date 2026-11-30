@@ -64,6 +64,13 @@ pub const fn add(into: u64, from: u64, count: usize) -> Call<3> {
     flat(count, [into, from, count as u64])
 }
 
+/// `token_add_held`: `into[i] = bf16(into[i] + from[i])` over `count` floats, a BF16 producer's
+/// sum of two BF16 tensors.
+#[must_use]
+pub const fn add_held(into: u64, from: u64, count: usize) -> Call<3> {
+    flat(count, [into, from, count as u64])
+}
+
 /// `token_swiglu`: `out[i] = silu(gate[i]) * up[i]` over `count` floats (`out` may be `up`).
 #[must_use]
 pub const fn swiglu(gate: u64, up: u64, out: u64, count: usize) -> Call<4> {
@@ -77,11 +84,20 @@ pub const fn swiglu_clamped(gate: u64, up: u64, out: u64, count: usize, limit: f
     flat(count, [gate, up, out, count as u64, limit.to_bits() as u64])
 }
 
-/// `token_decode_f8e4m3`: `count` E4M3 codes widened to f32 times `scale`, unrounded (a PLE
-/// table row's decode, the host's `f8e4m3_to_f32(code) * scale`).
+/// `token_decode_f8e4m3`: `count` E4M3 codes widened to f32 times `scale` (a PLE table row's
+/// decode, the host's `f8e4m3_to_f32(code) * scale`), unrounded or (`typed`) rounded to BF16.
 #[must_use]
-pub const fn decode_e4m3(codes: u64, out: u64, count: usize, scale: f32) -> Call<4> {
-    flat(count, [codes, out, count as u64, scale.to_bits() as u64])
+pub const fn decode_e4m3(codes: u64, out: u64, count: usize, scale: f32, typed: bool) -> Call<5> {
+    flat(
+        count,
+        [
+            codes,
+            out,
+            count as u64,
+            scale.to_bits() as u64,
+            typed as u64,
+        ],
+    )
 }
 
 /// `token_copy_flat`: `count` floats from `src` to `dst`.
@@ -445,6 +461,7 @@ pub const fn deinterleave(
 /// `gated` is the gate times the shared value, and `normed` is `gated` under a zero-centred RMSNorm
 /// with the BF16 `conv_norm` gains. A block a group, `blockIdx.y` a row. `key`, `query`, `gated`
 /// and `normed` are `[rows][streams * dim]`, `value` `[rows][dim]`, all f32 and none aliased.
+/// `typed` runs it in a BF16 producer's types (`sparkflash_weights::ple::ple_branch_rounded`).
 #[must_use]
 pub const fn ple_gate(
     (key, value, query): (u64, u64, u64),
@@ -452,8 +469,8 @@ pub const fn ple_gate(
     (gated, normed): (u64, u64),
     (streams, dim): (usize, usize),
     rows: usize,
-    eps: f32,
-) -> Call<9> {
+    (eps, typed): (f32, bool),
+) -> Call<10> {
     Call {
         grid: (streams as u32, rows as u32, 1),
         block: (BLOCK, 1, 1),
@@ -467,6 +484,7 @@ pub const fn ple_gate(
             streams as u64,
             dim as u64,
             eps.to_bits() as u64,
+            typed as u64,
         ],
     }
 }
@@ -476,14 +494,16 @@ pub const fn ple_gate(
 /// `(taps - 1) * dilation` normed rows (oldest first, f32) and is left holding the pass's last
 /// ones; `weight` is BF16 `[width][taps]`. With a snapshot `(slab, rows, stride)` the history as it
 /// stood after row t is copied to `slab + t * stride` floats for t below `rows`; `(0, 0, 0)` keeps
-/// none. `normed` and `out` are `[rows][width]` f32, not aliased.
+/// none. `normed` and `out` are `[rows][width]` f32, not aliased. `typed` rounds the sum and its
+/// SiLU to BF16.
 #[must_use]
 pub const fn ple_conv(
     (normed, history, weight, out): (u64, u64, u64, u64),
     (width, taps, dilation): (usize, usize, usize),
     rows: usize,
     (slab, kept, stride): (u64, usize, u64),
-) -> Call<11> {
+    typed: bool,
+) -> Call<12> {
     Call {
         grid: (flat_blocks(width), 1, 1),
         block: (BLOCK, 1, 1),
@@ -499,6 +519,7 @@ pub const fn ple_conv(
             slab,
             kept as u64,
             stride,
+            typed as u64,
         ],
     }
 }

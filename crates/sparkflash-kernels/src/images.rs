@@ -227,6 +227,7 @@ impl Image {
         match self {
             Self::Token => &[
                 "token_add",
+                "token_add_held",
                 "token_argmax_prob_slices",
                 "token_argmax_slices",
                 "token_copy_flat",

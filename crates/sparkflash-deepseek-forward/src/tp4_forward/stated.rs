@@ -2721,13 +2721,17 @@ impl DeviceLayer<'_> {
         }
         let segments = self.ple_segments(rows, layer, (p0, n))?;
         let share = self.stated_share()?;
-        let eps = crate::plan::description().values().norm_eps as f32;
+        let values = crate::plan::description().values();
+        let eps = values.norm_eps as f32;
+        // A stated BF16 stream runs the branch in the producer's types (doc 09 N3): the
+        // projections held, the rest in PleLayer's typed kernels.
+        let typed = values.stated().bf16_stream;
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
             exact: false,
-            held: false,
+            held: typed,
             stage: None,
         };
         let (key, value) = (linear(tensors.key), linear(tensors.value));
@@ -2738,6 +2742,7 @@ impl DeviceLayer<'_> {
             norm_query: tensors.norm_query,
             norm_conv: tensors.norm_conv,
             conv: tensors.conv,
+            typed,
         };
         let (embed, width) = (ple.geometry.embed, ple.geometry.width());
         let mut first = 0;

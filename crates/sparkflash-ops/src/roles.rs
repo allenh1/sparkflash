@@ -2771,7 +2771,8 @@ pub struct PleRows {
 }
 
 /// The PLE branch's kernels: the table rows' widening (`token_decode_f8e4m3`), the gate
-/// (`token_ple_gate`), the convolution (`token_ple_conv`), the shared norm and `token_add`.
+/// (`token_ple_gate`), the convolution (`token_ple_conv`), the shared norm, `token_add` and a
+/// typed branch's `token_add_held`.
 #[derive(Clone, Copy, Debug)]
 pub struct PleKernels {
     widen: Bound,
@@ -2779,17 +2780,19 @@ pub struct PleKernels {
     conv: Bound,
     norm: Norm,
     add: Bound,
+    add_held: Bound,
 }
 
 impl PleKernels {
-    /// The widening, the gate, the convolution and the sum.
-    pub const TABLE: KernelTable<4> = KernelTable {
+    /// The widening, the gate, the convolution and the sums.
+    pub const TABLE: KernelTable<5> = KernelTable {
         image: Image::Token,
         symbols: [
             ("token_decode_f8e4m3", Precision::F32),
             ("token_ple_gate", Precision::F32),
             ("token_ple_conv", Precision::F32),
             ("token_add", Precision::F32),
+            ("token_add_held", Precision::F32),
         ],
     };
 
@@ -2797,18 +2800,20 @@ impl PleKernels {
     ///
     /// # Errors
     /// Another kernel in a place, by name.
-    pub fn new([widen, gate, conv, add]: [Bound; 4], norm: Norm) -> Result<Self, String> {
+    pub fn new([widen, gate, conv, add, add_held]: [Bound; 5], norm: Norm) -> Result<Self, String> {
         let [
             (widen_symbol, _),
             (gate_symbol, _),
             (conv_symbol, _),
             (add_symbol, _),
+            (held_symbol, _),
         ] = Self::TABLE.symbols;
         for (bound, symbol, what) in [
             (widen, widen_symbol, "the PLE table rows' widening"),
             (gate, gate_symbol, "the PLE gate"),
             (conv, conv_symbol, "the PLE convolution"),
             (add, add_symbol, "the PLE sum"),
+            (add_held, held_symbol, "the typed PLE sum"),
         ] {
             runs(bound, symbol, what).map_err(|error| error.to_string())?;
         }
@@ -2818,6 +2823,7 @@ impl PleKernels {
             conv,
             norm,
             add,
+            add_held,
         })
     }
 }
@@ -2842,6 +2848,11 @@ pub struct PleLayer<'a, L: ?Sized> {
     pub norm_conv: Deviceptr,
     /// The convolution's weights.
     pub conv: Deviceptr,
+    /// Whether the branch runs in a BF16 producer's types (doc 09 N3,
+    /// `sparkflash_weights::ple::ple_branch_rounded`): the table rows, the norms, the gate, the
+    /// convolution and both sums rounded where the producer returns BF16. The projections' own
+    /// rounding is the linear's (`key` and `value` held).
+    pub typed: bool,
 }
 
 impl<L: ?Sized> PleLayer<'_, L> {
@@ -2873,7 +2884,7 @@ impl<L: ?Sized> PleLayer<'_, L> {
         let width = geometry.width();
         cx.call(
             kernels.widen,
-            calls::decode_e4m3(codes.0, rows.embedding.0, count * embed, scale),
+            calls::decode_e4m3(codes.0, rows.embedding.0, count * embed, scale, self.typed),
         )?;
         cx.project(self.key, rows.embedding, rows.key, count)?;
         cx.project(self.value, rows.embedding, rows.value, count)?;
@@ -2881,6 +2892,7 @@ impl<L: ?Sized> PleLayer<'_, L> {
             calls::RmsNorm::new(input.0, weight.0, output.0, width, eps)
                 .zero_centred(true)
                 .groups(dim, false)
+                .rounded(self.typed)
         };
         kernels
             .norm
@@ -2896,7 +2908,7 @@ impl<L: ?Sized> PleLayer<'_, L> {
                 (rows.gated.0, rows.normed.0),
                 (streams, dim),
                 count,
-                eps,
+                (eps, self.typed),
             ),
         )?;
         for segment in cx.segments() {
@@ -2930,17 +2942,17 @@ impl<L: ?Sized> PleLayer<'_, L> {
                     (width, taps, dilation),
                     segment.rows,
                     snapshot,
+                    self.typed,
                 ),
             )?;
         }
-        cx.call(
-            kernels.add,
-            calls::add(rows.gated.0, rows.out.0, count * width),
-        )?;
-        cx.call(
-            kernels.add,
-            calls::add(stream.0, rows.gated.0, count * width),
-        )
+        let (add, sum): (_, fn(u64, u64, usize) -> calls::Call<3>) = if self.typed {
+            (kernels.add_held, calls::add_held)
+        } else {
+            (kernels.add, calls::add)
+        };
+        cx.call(add, sum(rows.gated.0, rows.out.0, count * width))?;
+        cx.call(add, sum(stream.0, rows.gated.0, count * width))
     }
 }
 

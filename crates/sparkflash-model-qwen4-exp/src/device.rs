@@ -5326,6 +5326,7 @@ impl DeviceSequence {
                 config.hc_count as u64,
                 config.hidden_size as u64,
                 (config.rms_norm_eps as f32).to_bits() as u64,
+                0,
             ],
         )?;
         self.probe_finite(index, "ple_gated", self.ple_gated, batch * width)?;
@@ -5348,6 +5349,7 @@ impl DeviceSequence {
                 ple_snapshot,
                 snapshot_rows as u64,
                 region_stride,
+                0,
             ],
         )?;
         self.probe_finite(index, "ple_conv_out", self.ple_conv_out, batch * width)?;
