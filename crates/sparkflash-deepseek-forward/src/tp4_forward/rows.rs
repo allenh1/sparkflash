@@ -466,7 +466,8 @@ impl GroupedRows {
         let what = |error: String| format!("rows grouped-query attention: {error}");
         // A stated BF16 stream (Qwen's N3) holds the producer's types in the heads, the rotaries,
         // the pool and the selected attention.
-        let typed = crate::plan::description().values().stated().bf16_stream;
+        let wiring = crate::plan::description().values().stated();
+        let typed = wiring.bf16_stream;
         let body = GqaAttention::new(
             [
                 token("token_deinterleave").map_err(what)?,
@@ -478,7 +479,23 @@ impl GroupedRows {
             Some(R_MAX),
         )
         .map_err(what)?
-        .typed(typed);
+        .typed(typed)
+        // A norm whose gain multiplies the input-typed row (no `rms_norm.weight_multiply = f32`)
+        // rounds the normalised row first on a BF16 stream.
+        .norm_typed_input(typed && !wiring.wide_norm_product);
+        // A typed stack's causal layers attend in the producer's types (the indexed ones through
+        // the mean-pooled indexer).
+        let body = if typed {
+            let [stats, values, combine] = GqaAttention::TYPED_FULL_SYMBOLS.map(attention);
+            body.with_typed_full([
+                stats.map_err(what)?,
+                values.map_err(what)?,
+                combine.map_err(what)?,
+            ])
+            .map_err(what)?
+        } else {
+            body
+        };
         let index_geometry = mean_pool_geometry()?;
         // The index queries' norm reads them out of the wider projection row: the strided body.
         let strided = match index_geometry {

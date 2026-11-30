@@ -139,7 +139,9 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// D1): the host drafts nothing through a stage, and the device's stage drafter runs it. The
 /// block-attention residual's BF16 layer boundary, with the producer's types inside the layer
 /// (D128: f32 mixes and residual, BF16 module outputs, the norm's f32 product rounded once).
-pub const HOST_RUNS: [(&str, &str); 52] = [
+/// A plain norm gain, and on a BF16 stream the gain multiplying the input-typed normalised row
+/// (the Hugging Face decoders' RMSNorm, D138).
+pub const HOST_RUNS: [(&str, &str); 54] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -178,7 +180,9 @@ pub const HOST_RUNS: [(&str, &str); 52] = [
     ("language.hyper_connection.head_fold", "mixer"),
     ("language.hyper_connection.draft_fold", "mean"),
     ("language.rms_norm.weight", "zero_centred"),
+    ("language.rms_norm.weight", "plain"),
     ("language.rms_norm.weight_multiply", "f32"),
+    ("language.rms_norm.weight_multiply", "input"),
     ("language.moe.router", "softmax"),
     ("language.moe.router_softmax", "f32"),
     ("language.moe.shared_gate", "sigmoid"),
@@ -833,8 +837,9 @@ fn stated_wiring(
         "mean",
     )?;
     // The stream's type is the residual's: the mHC stream update (GLM), the block-attention
-    // residual's layer boundary (Inkling, D128) or the low-rank residual's stream (Qwen, N3). A
-    // stack states it on one of them.
+    // residual's layer boundary (Inkling, D128) or the low-rank residual's stream (Qwen, N3),
+    // whose one-stream case is the plain residual (a Hugging Face decoder's, D138). A stack
+    // states it on one of them.
     let mut bf16_stream = false;
     for (name, residual) in [
         (
@@ -1000,11 +1005,10 @@ fn stated_wiring(
         );
     }
     let zero_centred = choose("language.rms_norm.weight", "plain", "zero_centred")?;
-    // A stack of plain residuals with zero-centred gains is the low-rank mixer's one-stream case
-    // (doc 09 H2, Qwen3.6): the mixer's norm is the `1 + w` one. A plain stack with plain gains
-    // keeps its own path.
-    let plain_residual = zero_centred
-        && !architecture.layers.is_empty()
+    // A stack of plain residuals is the low-rank mixer's one-stream case (doc 09 H2): each
+    // sublayer reads the stream through its own norm, `1 + w` on zero-centred gains (Qwen3.6) and
+    // `w` on plain ones (the Hugging Face decoders, D138).
+    let plain_residual = !architecture.layers.is_empty()
         && architecture.layers.iter().all(|layer| {
             matches!(
                 layer.residual,
@@ -1018,14 +1022,15 @@ fn stated_wiring(
         );
     }
     // On an f32 stream the gain is multiplied in f32 already; on a BF16 one the stated f32
-    // product is rounded once (Inkling's RMSNorm, D128), where GLM's states nothing and rounds
-    // the normalised row before its BF16 multiply.
+    // product is rounded once (Inkling's RMSNorm, D128), where the input-typed multiply rounds
+    // the normalised row before its BF16 multiply (`weight * hidden.to(input_dtype)`, the
+    // Hugging Face decoders', D138). GLM's layout states nothing, which is the input-typed form.
     let wide_norm_product = match fact("language.rms_norm.weight_multiply") {
-        None => false,
+        None | Some("input") => false,
         Some("f32") => bf16_stream,
         Some(other) => {
             return Err(format!(
-                "the layout states language.rms_norm.weight_multiply = {other}; the base multiplies a gain in f32"
+                "the layout states language.rms_norm.weight_multiply = {other}; the base multiplies a gain in f32 or the input's type"
             ));
         }
     };

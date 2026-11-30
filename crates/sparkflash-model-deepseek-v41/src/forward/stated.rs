@@ -423,6 +423,13 @@ pub(crate) fn low_rank_enter(
             ),
         });
     }
+    // The plain residual's entry is the sublayer's own norm in the stack's form ([rms_norm]:
+    // the gains, and on a BF16 stream the producer's product), its injection weight one.
+    if config.stated().plain_residual {
+        input.copy_from_slice(streams);
+        rms_norm(config, input, &connection.norm, config.norm_eps as f32)?;
+        return Ok(vec![1.0; input.len() / dim.max(1)]);
+    }
     let weights = connection.weights();
     let mut injection = Vec::with_capacity(input.len() / dim.max(1) * hc);
     for (row, out) in streams
@@ -506,6 +513,11 @@ pub(crate) fn low_rank_fold(
                 out.len()
             ),
         });
+    }
+    // The plain residual's head fold is the final norm in the stack's form ([rms_norm]).
+    if config.stated().plain_residual {
+        out.copy_from_slice(streams);
+        return rms_norm(config, out, &connection.norm, config.norm_eps as f32);
     }
     let weights = connection.weights();
     for (row, folded) in streams

@@ -1120,7 +1120,9 @@ impl DeviceLayer<'_> {
         // The block-attention residual (Inkling's) keeps its own f32 stream and folds through
         // its own entry; its attach refuses what it does not run ([Self::attach_block_stack]).
         let block_stack = values.block_residual.is_some();
-        if low_rank && !wiring.zero_centred {
+        // A plain residual norms each sublayer's input with the stack's own gains; the mix
+        // through a bottleneck keeps its zero-centred ones ([LowRankMixer::with_gains]).
+        if wiring.low_rank && !wiring.zero_centred {
             return Err(
                 "stated: the low-rank mixer norms with zero-centred gains (`1 + w`), and this \
                  layout states plain ones"
@@ -1307,6 +1309,12 @@ impl DeviceLayer<'_> {
                         },
                         // A stated BF16 stream (N3) holds the producer's types in the mix.
                         wiring.bf16_stream,
+                    )?
+                    // The stack's gains, and on a BF16 stream whose norm multiplies the
+                    // input-typed row the normalised row rounded before its gain.
+                    .with_gains(
+                        wiring.zero_centred,
+                        wiring.bf16_stream && !wiring.wide_norm_product,
                     )?,
                     head,
                 }

@@ -2537,9 +2537,21 @@ pub struct GqaAttention {
     combine: Bound,
     chunk: Option<usize>,
     typed: bool,
+    /// The typed causal attention's stats, value and combine passes ([Self::with_typed_full]).
+    typed_full: Option<[Bound; 3]>,
+    /// Whether the head norms' gains multiply the BF16-rounded normalised row
+    /// ([Self::norm_typed_input]).
+    norm_typed_input: bool,
 }
 
 impl GqaAttention {
+    /// The typed causal attention's kernels in the order [Self::with_typed_full] takes them.
+    pub const TYPED_FULL_SYMBOLS: [&'static str; 3] = [
+        "token_attn_full_stats",
+        "token_attn_full_typed",
+        "token_attn_full_typed_combine",
+    ];
+
     /// The kernels in the order [Self::new] takes them.
     pub const SYMBOLS: [&'static str; 5] = [
         "token_deinterleave",
@@ -2569,12 +2581,44 @@ impl GqaAttention {
             combine,
             chunk,
             typed: false,
+            typed_full: None,
+            norm_typed_input: false,
+        })
+    }
+
+    /// The same body with its q/k head norms' gains multiplying the BF16-rounded normalised row
+    /// when `typed_input`: a producer whose norm is `weight * hidden.to(input_dtype)` (the
+    /// Hugging Face decoders' RMSNorm), where a [Self::typed] body otherwise rounds the f32
+    /// product once.
+    #[must_use]
+    pub const fn norm_typed_input(self, typed_input: bool) -> Self {
+        Self {
+            norm_typed_input: typed_input,
+            ..self
+        }
+    }
+
+    /// The same body with the typed causal attention's loaded [Self::TYPED_FULL_SYMBOLS]: a
+    /// [Self::typed] body attends over every causal position in a BF16 producer's types
+    /// (`sparkflash_weights::gqa::attend_rounded`), each probability rounded against its row's
+    /// whole softmax, the attended value rounded and gated as `token_attn`'s typed form.
+    ///
+    /// # Errors
+    /// Another kernel in a place, by name.
+    pub fn with_typed_full(self, kernels: [Bound; 3]) -> Result<Self, String> {
+        for (kernel, symbol) in kernels.iter().zip(Self::TYPED_FULL_SYMBOLS) {
+            runs(*kernel, symbol, "typed causal attention").map_err(|error| error.to_string())?;
+        }
+        Ok(Self {
+            typed_full: Some(kernels),
+            ..self
         })
     }
 
     /// The same body in a BF16 producer's types when `typed` (Qwen's, doc 09 N3): the head norms
     /// round each normed value and the rotary rounds as `rotate_half_rounded` does. The causal
-    /// attention has no typed form; a typed stack attends through [MeanPoolIndexer].
+    /// attention's typed form needs [Self::with_typed_full]; without it a typed stack attends
+    /// through [MeanPoolIndexer].
     #[must_use]
     pub const fn typed(self, typed: bool) -> Self {
         Self { typed, ..self }
@@ -2630,7 +2674,8 @@ impl GqaAttention {
                     calls::RmsNorm::new(values.0, gains.0, values.0, width, eps)
                         .zero_centred(zero_centred)
                         .groups(shape.head_dim, true)
-                        .rounded(self.typed),
+                        .rounded(self.typed)
+                        .typed_input(self.typed && self.norm_typed_input),
                     count,
                 )?;
             }
@@ -2702,13 +2747,18 @@ impl GqaAttention {
         (first, count): (usize, usize),
         mut each: impl FnMut() -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
-        if self.typed {
-            return Err(BackendError::new(
-                ROLE,
-                "a typed causal attention (BF16 probabilities over every position) is not \
-                 built; a typed stack attends through the mean-pooled indexer",
-            ));
-        }
+        let typed_full = match (self.typed, self.typed_full) {
+            (false, _) => None,
+            (true, Some(kernels)) => Some(kernels),
+            (true, None) => {
+                return Err(BackendError::new(
+                    ROLE,
+                    "a typed causal attention (BF16 probabilities over every position) was not \
+                     opened with its kernels; a typed stack attends through the mean-pooled \
+                     indexer or opens them (with_typed_full)",
+                ));
+            }
+        };
         let width = shape.query_width();
         let row = |base: Deviceptr, at: usize| base.0 + ((first + at) * width * 4) as u64;
         let mut piece = |at: usize, count: usize| {
@@ -2723,12 +2773,21 @@ impl GqaAttention {
                 kv_heads: shape.kv_heads,
                 head_dim: shape.head_dim,
             };
-            cx.call(self.attention, attention.call())?;
             let gate = if shape.gated { row(rows.gate, at) } else { 0 };
-            cx.call(
-                self.combine,
-                attention.combine(gate, row(rows.attended, at)),
-            )?;
+            match typed_full {
+                None => {
+                    cx.call(self.attention, attention.call())?;
+                    cx.call(
+                        self.combine,
+                        attention.combine(gate, row(rows.attended, at)),
+                    )?;
+                }
+                Some([stats, values, combine]) => {
+                    cx.call(stats, attention.stats())?;
+                    cx.call(values, attention.call())?;
+                    cx.call(combine, attention.combine(gate, row(rows.attended, at)))?;
+                }
+            }
             each()
         };
         match self.chunk {
@@ -3780,6 +3839,10 @@ pub struct LowRankRows {
 pub struct LowRankMixer {
     geometry: LowRankGeometry,
     typed: bool,
+    /// The stream norm's gains: zero-centred (`1 + w`, the low-rank mixer's own) or plain, and
+    /// whether a plain residual's gain multiplies the BF16-rounded normalised row
+    /// ([Self::with_gains]).
+    gains: (bool, bool),
     kernels: [Bound; 4],
 }
 
@@ -3865,7 +3928,28 @@ impl LowRankMixer {
         Ok(Self {
             geometry,
             typed,
+            gains: (true, false),
             kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// The same mix with its stream norm's gains `zero_centred` (`1 + w`) or plain, and with
+    /// `typed_input` the normalised row rounded to BF16 before the gain multiplies it (a producer
+    /// whose norm multiplies the input-typed row, `weight * hidden.to(input_dtype)`). A mix
+    /// through a bottleneck keeps its zero-centred gains.
+    ///
+    /// # Errors
+    /// Plain gains or a typed input on a mix through a bottleneck.
+    pub fn with_gains(self, zero_centred: bool, typed_input: bool) -> Result<Self, String> {
+        if !self.plain() && (!zero_centred || typed_input) {
+            return Err(
+                "the low-rank mix through a bottleneck norms with zero-centred gains on the f32 normalised row"
+                    .to_owned(),
+            );
+        }
+        Ok(Self {
+            gains: (zero_centred, typed_input),
+            ..self
         })
     }
 
@@ -3909,8 +3993,11 @@ impl LowRankMixer {
                 (count * hidden) as u64,
                 hidden as u64,
                 u64::from(norm_eps.to_bits()),
-                // Zero-centred gains, and on a typed mix the norm's BF16 output.
-                1 | (u64::from(self.typed) << 1),
+                // The gains' form, on a typed mix the norm's BF16 output, and the normalised
+                // row's BF16 rounding before the gain where the producer multiplies it typed.
+                u64::from(self.gains.0)
+                    | (u64::from(self.typed) << 1)
+                    | (u64::from(self.gains.1) << 2),
                 0,
             ],
         )

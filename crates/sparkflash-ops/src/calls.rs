@@ -280,6 +280,9 @@ pub struct RmsNorm {
     /// Whether each normed value is rounded to BF16 (a BF16 producer's norm, the kernels'
     /// `TOKEN_NORM_ROUNDED` bit).
     pub rounded: bool,
+    /// Whether the normalised row is rounded to BF16 before its gain multiplies it (a producer
+    /// whose gain multiplies the input-typed row, the kernels' `TOKEN_NORM_TYPED_INPUT` bit).
+    pub typed_input: bool,
 }
 
 impl RmsNorm {
@@ -296,6 +299,7 @@ impl RmsNorm {
             zero_centred: false,
             weight_per_group: false,
             rounded: false,
+            typed_input: false,
         }
     }
 
@@ -303,6 +307,15 @@ impl RmsNorm {
     #[must_use]
     pub const fn rounded(self, rounded: bool) -> Self {
         Self { rounded, ..self }
+    }
+
+    /// The same norm, its normalised row rounded to BF16 before the gain multiplies it or not.
+    #[must_use]
+    pub const fn typed_input(self, typed_input: bool) -> Self {
+        Self {
+            typed_input,
+            ..self
+        }
     }
 
     /// The same norm, its gains zero-centred or not.
@@ -333,7 +346,9 @@ impl RmsNorm {
             self.width as u64,
             self.group as u64,
             self.eps.to_bits() as u64,
-            self.zero_centred as u64 | ((self.rounded as u64) << 1),
+            self.zero_centred as u64
+                | ((self.rounded as u64) << 1)
+                | ((self.typed_input as u64) << 2),
             self.weight_per_group as u64,
         ]
     }
@@ -628,8 +643,22 @@ impl FullAttention {
         }
     }
 
+    /// The typed form's stats pass (`token_attn_full_stats`): each split's maximum and sum, a
+    /// block a (head, row, split) as [Self::call].
+    #[must_use]
+    pub const fn stats(&self) -> Call<8> {
+        let full = self.call();
+        let a = full.args;
+        Call {
+            grid: full.grid,
+            block: full.block,
+            args: [a[0], a[1], a[3], a[4], a[5], a[6], a[7], a[8]],
+        }
+    }
+
     /// The combine into `out` (`[rows][heads][head_dim]`), times `sigmoid(gate)` when `gate`
-    /// is not null: a block a (head, row).
+    /// is not null: a block a (head, row). The typed form's value pass (`token_attn_full_typed`)
+    /// takes [Self::call]'s arguments and its combine (`token_attn_full_typed_combine`) these.
     #[must_use]
     pub const fn combine(&self, gate: u64, out: u64) -> Call<6> {
         Call {

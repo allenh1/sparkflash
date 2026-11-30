@@ -1062,6 +1062,11 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "token_attn_full_combine",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
+            // The same causal attention in a BF16 producer's types: the split stats, the
+            // rounded probabilities' value sums and their typed combine.
+            sym("token_attn_full_stats", &[Precision::Bf16]),
+            sym("token_attn_full_typed", &[Precision::Bf16]),
+            sym("token_attn_full_typed_combine", &[Precision::Bf16]),
             // The BF16 cache a boundary row appends to its lane, and the row-at-a-time form
             // the sparse indexer writes its keys through.
             sym("token_cache_bf16", &[Precision::Bf16]),

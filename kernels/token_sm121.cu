@@ -1430,13 +1430,18 @@ extern "C" __global__ void token_shared_gate_up(
 #define TOKEN_NORM_ROWS_HELD_MIN 2048
 // token_rmsnorm_group's zero_centred bit that rounds each normed value to BF16.
 #define TOKEN_NORM_ROUNDED 2
+// token_rmsnorm_group's zero_centred bit that rounds the normalised row to BF16 before the gain
+// multiplies it (with TOKEN_NORM_ROUNDED, the product rounded again).
+#define TOKEN_NORM_TYPED_INPUT 4
 
 // token_bf16_round (token_gemv_sm121.cuh) is a producer's BF16 value in f32.
 
 // One group's RMSNorm: dst[i] = src[i] * rsqrt(mean(src^2) + eps) * (zero_centred ? 1 + w : w)
 // for i < group, the gain w = weight[weight_per_group ? i : (weight_start + i) % width].
 // zero_centred is a mask: bit 0 takes the zero-centred gain, bit 1 (TOKEN_NORM_ROUNDED) rounds each
-// product to BF16 once, as a producer whose norm returns its input's BF16 type casts it. The
+// product to BF16 once, as a producer whose norm returns its input's BF16 type casts it, and bit 2
+// (TOKEN_NORM_TYPED_INPUT) rounds the normalised value to BF16 before the gain multiplies it, as a
+// producer whose gain multiplies the input-typed row (`weight * hidden.to(input_dtype)`). The
 // caller has run OPT_PDL_LAUNCH; this waits on the previous grid once it has what it can read
 // before it.
 //
@@ -1463,7 +1468,10 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
         for (int offset = threadIdx.x; offset < group; offset += blockDim.x) {
             float gain =
                 __bfloat162float(weight[weight_per_group ? offset : ((weight_start + offset) % width)]);
-            const float value = src[offset] * scale * ((zero_centred & 1) ? (1.0f + gain) : gain);
+            const float normed = src[offset] * scale;
+            const float value =
+                ((zero_centred & TOKEN_NORM_TYPED_INPUT) ? token_bf16_round(normed) : normed) *
+                ((zero_centred & 1) ? (1.0f + gain) : gain);
             dst[offset] = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
         }
         return;
@@ -1501,7 +1509,9 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
     for (int k = 0; k < TOKEN_NORM_HELD; ++k) {
         const int offset = threadIdx.x + k * blockDim.x;
         if (offset < group) {
-            const float value = held[k] * scale * gains[k];
+            const float normed = held[k] * scale;
+            const float value =
+                ((zero_centred & TOKEN_NORM_TYPED_INPUT) ? token_bf16_round(normed) : normed) * gains[k];
             dst[offset] = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
         }
     }

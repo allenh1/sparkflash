@@ -418,6 +418,194 @@ extern "C" __global__ void token_attn_full_combine(const float* __restrict__ par
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Typed full causal attention: a BF16 producer's softmax(dtype=float32).to(bf16) and BF16 matmul
+// over every causal position (sparkflash_weights::gqa::attend_rounded; token_attn's `typed`). A
+// probability is rounded against the row's whole softmax, so the online form cannot round it: a
+// stats pass leaves each split's maximum and sum (token_attn_full_stats), the value pass recombines
+// them to the row's maximum and total in split order (each CTA of a row the same walk, so the
+// same values), rounds each probability and sums its run of values in f32 (token_attn_full_typed),
+// and the combine adds the splits in order and rounds the attended value, then the gate as
+// token_attn's typed form does (token_attn_full_typed_combine). The splits, the tiles and the dot
+// products are token_attn_full's; the exponent is the accurate expf, as token_attn's typed form.
+// ---------------------------------------------------------------------------------------------
+
+// The logits of keys base .. base + count of one (row, head): logits[slot] = q . k / sqrt(head_dim),
+// a warp a key, as token_attn_full walks them. Ends with a barrier.
+__device__ __forceinline__ void token_full_tile_logits(const float* qh,
+                                                      const __nv_bfloat16* __restrict__ keys,
+                                                      unsigned long long kv_row, int kv_head,
+                                                      int head_dim, int base, int count,
+                                                      float scale, float* logits) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    for (int slot = warp; slot < count; slot += warps) {
+        const __nv_bfloat16* krow = keys + (unsigned long long)(base + slot) * kv_row + kv_head * head_dim;
+        float dot = 0.0f;
+        for (int dim = lane; dim < head_dim; dim += 32) {
+            dot += qh[dim] * __bfloat162float(krow[dim]);
+        }
+        dot = token_warp_sum(dot);
+        if (lane == 0) {
+            logits[slot] = dot / scale;
+        }
+    }
+    __syncthreads();
+}
+
+// The split's run of keys, as token_attn_full splits a row's visible positions; false for a split
+// past the row's count.
+__device__ __forceinline__ bool token_full_split_run(int position, int row, int split, int* first,
+                                                     int* last) {
+    const int visible = position + row + 1;
+    const int splits = token_full_splits(visible);
+    if (split >= splits) {
+        return false;
+    }
+    const int span = (visible + splits - 1) / splits;
+    *first = split * span;
+    *last = min(visible, *first + span);
+    return true;
+}
+
+// The stats pass: grid and partials as token_attn_full's; each split's running maximum and its sum
+// of expf(logit - maximum), rescaled as the maximum moves, in part[0] and part[1].
+extern "C" __global__ void token_attn_full_stats(const float* __restrict__ q,
+                                               const __nv_bfloat16* __restrict__ keys,
+                                               float* __restrict__ partials, int position,
+                                               int heads, int kv_heads, int head_dim, int groups) {
+    OPT_PDL_ENTRY();
+    __shared__ float logits[TOKEN_FULL_TILE];
+    __shared__ float reduce[TOKEN_BLOCK];
+    const int head = blockIdx.x;
+    const int row = blockIdx.y;
+    const int split = blockIdx.z;
+    int first = 0;
+    int last = 0;
+    if (head_dim <= 0 || head_dim > TOKEN_BLOCK ||
+        !token_full_split_run(position, row, split, &first, &last)) {
+        return;
+    }
+    const float* qh = q + ((unsigned long long)row * heads + head) * head_dim;
+    const float scale = sqrtf((float)head_dim);
+    const unsigned long long kv_row = (unsigned long long)kv_heads * head_dim;
+    float maximum = -INFINITY;
+    float sum = 0.0f;
+    for (int base = first; base < last; base += TOKEN_FULL_TILE) {
+        const int count = min(TOKEN_FULL_TILE, last - base);
+        token_full_tile_logits(qh, keys, kv_row, head / groups, head_dim, base, count, scale, logits);
+        float local_max = -INFINITY;
+        for (int slot = threadIdx.x; slot < count; slot += blockDim.x) {
+            local_max = fmaxf(local_max, logits[slot]);
+        }
+        const float next = fmaxf(maximum, token_block_max(local_max, reduce));
+        float local_sum = 0.0f;
+        for (int slot = threadIdx.x; slot < count; slot += blockDim.x) {
+            local_sum += expf(logits[slot] - next);
+        }
+        sum = sum * expf(maximum - next) + token_block_sum(local_sum, reduce);
+        maximum = next;
+        __syncthreads();
+    }
+    float* part = partials +
+                  (((unsigned long long)row * heads + head) * TOKEN_FULL_SPLITS + split) *
+                      (head_dim + 2);
+    if (threadIdx.x == 0) {
+        part[0] = maximum;
+        part[1] = sum;
+    }
+}
+
+// The row's maximum and total over its splits' stats, in split order.
+__device__ __forceinline__ void token_full_row_softmax(const float* part, int splits, int stride,
+                                                       float* maximum, float* total) {
+    float top = -INFINITY;
+    for (int split = 0; split < splits; ++split) {
+        top = fmaxf(top, part[split * stride]);
+    }
+    float sum = 0.0f;
+    for (int split = 0; split < splits; ++split) {
+        sum += part[split * stride + 1] * expf(part[split * stride] - top);
+    }
+    *maximum = top;
+    *total = sum;
+}
+
+// The value pass: grid as token_attn_full's; each probability round(expf(logit - maximum) / total)
+// against the row's softmax, the split's values summed in f32 in key order into part[2 + dim].
+extern "C" __global__ void token_attn_full_typed(const float* __restrict__ q,
+                                               const __nv_bfloat16* __restrict__ keys,
+                                               const __nv_bfloat16* __restrict__ values,
+                                               float* __restrict__ partials, int position,
+                                               int heads, int kv_heads, int head_dim, int groups) {
+    OPT_PDL_ENTRY();
+    __shared__ float logits[TOKEN_FULL_TILE];
+    const int head = blockIdx.x;
+    const int row = blockIdx.y;
+    const int split = blockIdx.z;
+    int first = 0;
+    int last = 0;
+    if (head_dim <= 0 || head_dim > TOKEN_BLOCK ||
+        !token_full_split_run(position, row, split, &first, &last)) {
+        return;
+    }
+    const int stride = head_dim + 2;
+    float* row_parts = partials + ((unsigned long long)row * heads + head) * TOKEN_FULL_SPLITS * stride;
+    float maximum = 0.0f;
+    float total = 0.0f;
+    token_full_row_softmax(row_parts, token_full_splits(position + row + 1), stride, &maximum,
+                           &total);
+    const int kv_head = head / groups;
+    const float* qh = q + ((unsigned long long)row * heads + head) * head_dim;
+    const float scale = sqrtf((float)head_dim);
+    const unsigned long long kv_row = (unsigned long long)kv_heads * head_dim;
+    float accumulator = 0.0f;
+    for (int base = first; base < last; base += TOKEN_FULL_TILE) {
+        const int count = min(TOKEN_FULL_TILE, last - base);
+        token_full_tile_logits(qh, keys, kv_row, kv_head, head_dim, base, count, scale, logits);
+        for (int slot = threadIdx.x; slot < count; slot += blockDim.x) {
+            logits[slot] = token_bf16_round(expf(logits[slot] - maximum) / total);
+        }
+        __syncthreads();
+        if (threadIdx.x < head_dim) {
+            for (int slot = 0; slot < count; ++slot) {
+                accumulator += logits[slot] *
+                               __bfloat162float(values[(unsigned long long)(base + slot) * kv_row +
+                                                       kv_head * head_dim + threadIdx.x]);
+            }
+        }
+        // The next tile's logits overwrite this one's probabilities.
+        __syncthreads();
+    }
+    if (threadIdx.x < head_dim) {
+        row_parts[split * stride + 2 + threadIdx.x] = accumulator;
+    }
+}
+
+// out = round(the splits' value sums added in split order), gated as token_attn's typed form:
+// grid (heads, rows), TOKEN_BLOCK threads.
+extern "C" __global__ void token_attn_full_typed_combine(const float* __restrict__ partials,
+                                                       const float* __restrict__ gate,
+                                                       float* __restrict__ out, int position,
+                                                       int heads, int head_dim) {
+    OPT_PDL_ENTRY();
+    const int head = blockIdx.x;
+    const int row = blockIdx.y;
+    const int splits = token_full_splits(position + row + 1);
+    const int stride = head_dim + 2;
+    const float* part =
+        partials + ((unsigned long long)row * heads + head) * TOKEN_FULL_SPLITS * stride;
+    const unsigned long long at = ((unsigned long long)row * heads + head) * head_dim;
+    for (int dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
+        float accumulator = 0.0f;
+        for (int split = 0; split < splits; ++split) {
+            accumulator += part[split * stride + 2 + dim];
+        }
+        out[at + dim] = token_attn_typed_out(accumulator, gate != nullptr ? &gate[at + dim] : nullptr);
+    }
+}
+
 // Block reductions of HEADS values at once, each over the same tree as token_block_max and
 // token_block_sum, so each head's result is bit-identical to reducing it alone; scratch holds
 // HEADS * blockDim.x floats. Reusable back to back, as those are.
