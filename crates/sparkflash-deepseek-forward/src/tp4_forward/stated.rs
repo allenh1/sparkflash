@@ -1041,17 +1041,23 @@ impl DeviceLayer<'_> {
                 weight.bytes
             ));
         }
-        let mut stored = vec![0u8; scales.bytes];
-        self.cuda.copy_dtoh(&mut stored, &scales.ptr)?;
-        let wide: Vec<u8> = stored
+        let wide = self.widened_block_scales(scales.ptr, blocks)?;
+        let ptr = self.stated_upload(&wide, &mut widened.borrow_mut())?;
+        Ok(TiledMatrix::whole(weight.ptr, Some(ptr), rows, columns))
+    }
+
+    /// `blocks` 128 x 128 block scales stored as BF16 at `scales`, widened to the f32 the E4M3
+    /// bodies read. BF16 to f32 is exact, so a projection's arithmetic stays the stored scales'.
+    fn widened_block_scales(&self, scales: Deviceptr, blocks: usize) -> Result<Vec<u8>, String> {
+        let mut stored = vec![0u8; blocks * 2];
+        self.cuda.copy_dtoh(&mut stored, &scales)?;
+        Ok(stored
             .chunks_exact(2)
             .flat_map(|bits| {
                 f32::from_bits(u32::from(u16::from_le_bytes([bits[0], bits[1]])) << 16)
                     .to_le_bytes()
             })
-            .collect();
-        let ptr = self.stated_upload(&wide, &mut widened.borrow_mut())?;
-        Ok(TiledMatrix::whole(weight.ptr, Some(ptr), rows, columns))
+            .collect())
     }
 
     /// The rank's `kv_b` (`[heads (nope + value), latent]`, BF16 or block-scaled E4M3) widened
@@ -1795,9 +1801,58 @@ impl DeviceLayer<'_> {
                         )
                         .map_err(what)?
                     } else {
+                        // The expert GEMVs read f32 block scales: a layer that stores its experts'
+                        // 128 x 128 scales as BF16 has them widened once, exactly, into one
+                        // allocation the tables point into (as [Self::stated_matrix] widens a
+                        // matrix's). Read raw, two BF16 scales made one f32 and the rows past the
+                        // stored grid's half scaled by whatever followed it.
+                        let format = super::routed_expert_format(layer).map_err(what)?;
+                        let binds: Vec<[crate::resident_weights::MatrixBind; 3]> = if format
+                            .same_arithmetic(
+                                sparkflash_model::format::StoredFormat::FP8_E4M3_TILE_128_BF16,
+                            ) {
+                            let gate_rows = if values.stated().interleaved_gate_up {
+                                2 * inter
+                            } else {
+                                inter
+                            };
+                            let shapes = [(gate_rows, dim), (inter, dim), (dim, inter)];
+                            let blocks = |(rows, columns): (usize, usize)| {
+                                rows.div_ceil(ACTIVATION_TILE) * columns.div_ceil(ACTIVATION_TILE)
+                            };
+                            let mut wide = Vec::new();
+                            let mut offsets = Vec::with_capacity(experts.len() * 3);
+                            for pair in experts {
+                                for (bound, &shape) in pair.iter().zip(&shapes) {
+                                    offsets.push(wide.len());
+                                    if bound.scales.0 != 0 {
+                                        wide.extend(
+                                            self.widened_block_scales(bound.scales, blocks(shape))
+                                                .map_err(what)?,
+                                        );
+                                    }
+                                }
+                            }
+                            let base = self.stated_upload(&wide, &mut allocations)?;
+                            experts
+                                .iter()
+                                .zip(offsets.chunks_exact(3))
+                                .map(|(pair, offsets)| {
+                                    std::array::from_fn(|index| {
+                                        let mut bound = pair[index];
+                                        if bound.scales.0 != 0 {
+                                            bound.scales = base.offset(offsets[index]);
+                                        }
+                                        bound
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            experts.to_vec()
+                        };
                         let mut tables = [Deviceptr(0); 3];
                         for (index, table) in tables.iter_mut().enumerate() {
-                            let words: Vec<u8> = experts
+                            let words: Vec<u8> = binds
                                 .iter()
                                 .flat_map(|pair| {
                                     let bind = pair[index];
