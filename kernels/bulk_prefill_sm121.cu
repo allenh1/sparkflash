@@ -1632,7 +1632,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_head_tail(
 #define BULK_NATIVE_ROWS 64
 #endif
 #ifndef BULK_NATIVE_STAGES
-#define BULK_NATIVE_STAGES 4
+#define BULK_NATIVE_STAGES 3
 #endif
 #ifndef BULK_NATIVE_STAGES_MX8
 #define BULK_NATIVE_STAGES_MX8 3
@@ -1650,12 +1650,14 @@ __device__ __forceinline__ void bulk_native_cp4(uint32_t dst, const void* src, b
                  "r"(valid ? 4 : 0));
 }
 
+// A stage holds 64 bytes of every row: 64 MXFP8 columns, or 128 NVFP4 columns (two k64 steps,
+// each with its own scale word).
 template <bool MX8>
 struct BulkNativeStage {
-    uint32_t a[BULK_NATIVE_ROWS * (MX8 ? 16 : 8)];
-    uint32_t as[BULK_NATIVE_ROWS];
-    uint32_t b[BULK_BN * (MX8 ? 16 : 8)];
-    uint32_t s[BULK_BN];
+    uint32_t a[BULK_NATIVE_ROWS * 16];
+    uint32_t as[BULK_NATIVE_ROWS * (MX8 ? 1 : 2)];
+    uint32_t b[BULK_BN * 16];
+    uint32_t s[BULK_BN * (MX8 ? 1 : 2)];
 };
 
 __device__ __forceinline__ void bulk_mma_nvf4(float d[4], const uint32_t a[4], uint32_t b0,
@@ -1680,7 +1682,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
     constexpr int kStages = MX8 ? BULK_NATIVE_STAGES_MX8 : BULK_NATIVE_STAGES;
     constexpr int kRows = BULK_NATIVE_ROWS;
     constexpr int kTiles = kRows / 16;
-    constexpr int kRowWords = MX8 ? 16 : 8;
+    constexpr int kRowWords = 16;
     using Stage = BulkNativeStage<MX8>;
     __shared__ __align__(16) Stage stages[kStages];
     __shared__ int s_slot[kRows];
@@ -1707,10 +1709,12 @@ __device__ __forceinline__ void bulk_moe_native_body(
     }
     __syncthreads();
 
-    // The activation rows: a stage row is 32 (NVFP4) or 64 (MXFP8) code bytes, 16-byte chunks;
-    // threads 0..2 * kRows - 1 (NVFP4) or 0..4 * kRows - 1 (MXFP8) copy one chunk each, threads
-    // 128..128 + kRows - 1 a row's scale word.
-    constexpr int kAChunks = MX8 ? 4 : 2;
+    // The activation rows: a stage row is 64 code bytes, four 16-byte chunks; threads
+    // 0..4 * kRows - 1 copy one chunk each. MXFP8: threads 128..128 + kRows - 1 a row's scale
+    // word; NVFP4: threads 0..2 * kRows - 1 one of a row's two (one a k64 step).
+    // An NVFP4 K of an odd number of k64 steps leaves its last stage's second step unread.
+    const int k64_steps = inner / 64;
+    constexpr int kAChunks = 4;
     const int a_row = tid / kAChunks;
     const int a_chunk = tid % kAChunks;
     const bool a_copier = tid < kRows * kAChunks;
@@ -1718,12 +1722,13 @@ __device__ __forceinline__ void bulk_moe_native_body(
     const int a_index = a_slot < 0 ? -1 : (GATE_UP ? a_slot / topk : a_slot);
     const uint8_t* a_row_codes =
         a_index >= 0 ? a_codes + (unsigned long long)a_index * packed_row : a_codes;
-    // NVFP4 rows swap their two 16-byte halves on rows with bit 2 set; MXFP8 rows XOR their four
-    // chunks with 2 on rows with bit 1 set: the weight stage's swizzles.
+    // MXFP8 rows XOR their four chunks with 2 on rows with bit 1 set; NVFP4 rows with bits 1
+    // and 2 of the row: the weight stage's swizzles.
     const uint32_t a_dst =
         MX8 ? (uint32_t)(a_row * 16 + ((a_chunk ^ (((a_row >> 1) & 1) << 1)) * 4))
-            : (uint32_t)(a_row * 8 + ((a_chunk ^ ((a_row >> 2) & 1)) * 4));
-    const int as_row = tid - 128;
+            : (uint32_t)(a_row * 16 + ((a_chunk ^ ((a_row >> 1) & 3)) * 4));
+    const int as_row = MX8 ? tid - 128 : tid >> 1;
+    const int as_word = MX8 ? 0 : tid & 1;
     const bool as_copier = as_row >= 0 && as_row < kRows;
     const int as_slot = as_copier ? s_slot[as_row] : -1;
     const int as_index = as_slot < 0 ? -1 : (GATE_UP ? as_slot / topk : as_slot);
@@ -1742,7 +1747,9 @@ __device__ __forceinline__ void bulk_moe_native_body(
         b_base = (const unsigned char*)table[expert * 6 + 4] +
                  (unsigned long long)(n0 + b_row) * packed_row;
     }
-    const uint32_t b_dst = (uint32_t)(b_row * 8 + ((b_half ^ ((b_row >> 2) & 1)) * 4));
+    const int nv_swizzle = (b_row >> 1) & 3;
+    const uint32_t nv_dst0 = (uint32_t)(b_row * 16 + (((2 * b_half) ^ nv_swizzle) * 4));
+    const uint32_t nv_dst1 = (uint32_t)(b_row * 16 + (((2 * b_half + 1) ^ nv_swizzle) * 4));
     const int mx_swizzle = ((b_row >> 1) & 1) << 1;
     const uint32_t mx_dst0 = (uint32_t)(b_row * 16 + (((2 * b_half) ^ mx_swizzle) * 4));
     const uint32_t mx_dst1 = (uint32_t)(b_row * 16 + (((2 * b_half + 1) ^ mx_swizzle) * 4));
@@ -1756,19 +1763,23 @@ __device__ __forceinline__ void bulk_moe_native_body(
         return (const unsigned char*)table[expert * 6 + 5] +
                (unsigned long long)(n0 + row) * scale_row;
     };
-    const unsigned char* sc_base = tid < BULK_BN ? scale_base(tid) : nullptr;
+    // MXFP8: thread r < 128 copies row r's scale word; NVFP4: thread t row t / 2's word t % 2.
+    const unsigned char* sc_base =
+        MX8 ? (tid < BULK_BN ? scale_base(tid) : nullptr) : scale_base(tid >> 1) + 4 * (tid & 1);
     auto load = [&](int buffer, int ks) {
         Stage& st = stages[buffer];
         if (a_copier) {
-            bulk_native_cp16(om_smem(&st.a[a_dst]), a_row_codes + ks * (MX8 ? BULK_BK : BULK_BK / 2) +
-                                               a_chunk * 16,
-                    a_slot >= 0);
+            const bool live = MX8 || 2 * ks + (a_chunk >> 1) < k64_steps;
+            bulk_native_cp16(om_smem(&st.a[a_dst]), a_row_codes + ks * 64 + a_chunk * 16,
+                             a_slot >= 0 && live);
         }
         if (as_copier) {
-            // NVFP4: the stage's four scales are one aligned word (the stride is whole words).
-            // MXFP8: the aligned word holding its two (stages 2p and 2p + 1 share it).
-            const uint8_t* at = MX8 ? as_base + ((2 * ks) & ~3) : as_base + 4 * ks;
-            bulk_native_cp4(om_smem(&st.as[as_row]), at, as_slot >= 0);
+            // NVFP4: each k64 step's four scales are one aligned word (the stride is whole
+            // words). MXFP8: the aligned word holding its two (stages 2p and 2p + 1 share it).
+            const uint8_t* at = MX8 ? as_base + ((2 * ks) & ~3) : as_base + 8 * ks + 4 * as_word;
+            const bool live = MX8 || 2 * ks + as_word < k64_steps;
+            bulk_native_cp4(om_smem(&st.as[MX8 ? as_row : 2 * as_row + as_word]), at,
+                            as_slot >= 0 && live);
         }
         if constexpr (MX8) {
             const unsigned char* src = b_base + ks * BULK_BK + b_half * 32;
@@ -1779,10 +1790,11 @@ __device__ __forceinline__ void bulk_moe_native_body(
                          (const void*)((uintptr_t)(sc_base + 2 * ks) & ~(uintptr_t)3), true);
             }
         } else {
-            bulk_native_cp16(om_smem(&st.b[b_dst]), b_base + ks * (BULK_BK / 2) + b_half * 16, true);
-            if (sc_base != nullptr) {
-                bulk_native_cp4(om_smem(&st.s[tid]), sc_base + ks * (BULK_BK / 16), true);
-            }
+            const bool live = 2 * ks + b_half < k64_steps;
+            const unsigned char* src = b_base + ks * 64 + b_half * 32;
+            bulk_native_cp16(om_smem(&st.b[nv_dst0]), src, live);
+            bulk_native_cp16(om_smem(&st.b[nv_dst1]), src + 16, live);
+            bulk_native_cp4(om_smem(&st.s[tid]), sc_base + 8 * ks, 2 * ks + (tid & 1) < k64_steps);
         }
     };
 
@@ -1796,7 +1808,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
 
-    const int ksteps = inner / BULK_BK;
+    const int ksteps = MX8 ? inner / BULK_BK : (k64_steps + 1) / 2;
 #pragma unroll
     for (int s = 0; s < kStages - 1; ++s) {
         if (s < ksteps) {
@@ -1806,7 +1818,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
     }
     // Rows g, g + 8, 16 + g and 24 + g share bits 1 and 2 with g, so one swizzle serves every
     // A and B row a lane reads.
-    const int b_sw = ((g >> 2) & 1) << 2;
+    const int nv_sw = (g >> 1) & 3;
     const int mx_sw = ((g >> 1) & 1) << 1;
     int mx_half[2] = {0, 0};
     if constexpr (MX8) {
@@ -1861,26 +1873,35 @@ __device__ __forceinline__ void bulk_moe_native_body(
                 }
             }
         } else {
-            uint32_t bf[2][2];
-            uint32_t sb[2];
+            // Each k64 step of the stage in order: lane (g, t) word t of the step's two chunks.
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int row = 64 * j + 8 * warp + g;
-                bf[j][0] = st.b[row * kRowWords + (t ^ b_sw)];
-                bf[j][1] = st.b[row * kRowWords + ((t + 4) ^ b_sw)];
-                sb[j] = st.s[row];
-            }
-#pragma unroll
-            for (int mt = 0; mt < kTiles; ++mt) {
-                const int r0 = mt * 16 + g;
-                const uint32_t af[4] = {st.a[r0 * kRowWords + (t ^ b_sw)],
-                                        st.a[(r0 + 8) * kRowWords + (t ^ b_sw)],
-                                        st.a[r0 * kRowWords + ((t + 4) ^ b_sw)],
-                                        st.a[(r0 + 8) * kRowWords + ((t + 4) ^ b_sw)]};
-                const uint32_t sfa = st.as[mt * 16 + sa_row];
+            for (int kb = 0; kb < 2; ++kb) {
+                if (kb == 1 && 2 * ks + 1 >= k64_steps) {
+                    break;
+                }
+                const int c0 = ((2 * kb) ^ nv_sw) * 4 + t;
+                const int c1 = ((2 * kb + 1) ^ nv_sw) * 4 + t;
+                uint32_t bf[2][2];
+                uint32_t sb[2];
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    bulk_mma_nvf4(acc[mt][j], af, bf[j][0], bf[j][1], sfa, sb[j]);
+                    const int row = 64 * j + 8 * warp + g;
+                    bf[j][0] = st.b[row * kRowWords + c0];
+                    bf[j][1] = st.b[row * kRowWords + c1];
+                    sb[j] = st.s[2 * row + kb];
+                }
+#pragma unroll
+                for (int mt = 0; mt < kTiles; ++mt) {
+                    const int r0 = mt * 16 + g;
+                    const uint32_t af[4] = {st.a[r0 * kRowWords + c0],
+                                            st.a[(r0 + 8) * kRowWords + c0],
+                                            st.a[r0 * kRowWords + c1],
+                                            st.a[(r0 + 8) * kRowWords + c1]};
+                    const uint32_t sfa = st.as[2 * (mt * 16 + sa_row) + kb];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        bulk_mma_nvf4(acc[mt][j], af, bf[j][0], bf[j][1], sfa, sb[j]);
+                    }
                 }
             }
         }
