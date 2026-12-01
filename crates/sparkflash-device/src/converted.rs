@@ -190,6 +190,22 @@ pub struct ConvertedManifest {
     pub pad_moe_640: bool,
     /// Converted rank summaries.
     pub ranks: Vec<ConvertedRankSummary>,
+    /// The checkpoint shards a rank pages at serve time, placed under
+    /// [TABLES_DIR](sparkflash_weights::rank_file::TABLES_DIR).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<TableShard>,
+}
+
+/// One checkpoint shard placed in a converted directory's
+/// [TABLES_DIR](sparkflash_weights::rank_file::TABLES_DIR).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableShard {
+    /// The shard's file name, as the checkpoint index names it.
+    pub shard: String,
+    /// Its length in bytes.
+    pub bytes: u64,
+    /// `present`, `linked` or `copied` ([Placed](sparkflash_weights::rank_file::Placed)).
+    pub placed: String,
 }
 
 /// Options for `convert_checkpoint` / `convert_rank`.
@@ -518,6 +534,7 @@ pub fn convert_checkpoint(options: &ConvertOptions) -> Result<ConvertedManifest,
     fs::create_dir_all(&options.output_dir)
         .map_err(|error| format!("create {}: {error}", options.output_dir.display()))?;
     let (source, entries) = load_checkpoint_headers_once(&options.checkpoint_dir)?;
+    let table_shards = paged_table_shards(&source, &entries, &ranks, options.world_size)?;
     let mut summaries = Vec::with_capacity(ranks.len());
     for rank in ranks {
         let summary = convert_rank_with_source(
@@ -538,6 +555,7 @@ pub fn convert_checkpoint(options: &ConvertOptions) -> Result<ConvertedManifest,
         world_size: options.world_size,
         pad_moe_640: options.pad_moe_640,
         ranks: summaries,
+        tables: place_table_shards(&source, &table_shards, &options.output_dir)?,
     };
     let manifest_path = options.output_dir.join(CONVERTED_MANIFEST_NAME);
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -545,6 +563,60 @@ pub fn convert_checkpoint(options: &ConvertOptions) -> Result<ConvertedManifest,
     fs::write(&manifest_path, manifest_bytes)
         .map_err(|error| format!("write {}: {error}", manifest_path.display()))?;
     Ok(manifest)
+}
+
+/// The checkpoint shard files holding the tensors a rank pages from disk at serve time
+/// ([Placement::Disk]: the Engram tables and PLE table shards), which the rank file does not
+/// carry. The placement is a fact of the tensor's name, so the first selected rank's plan
+/// answers for every rank.
+fn paged_table_shards(
+    source: &SafeTensorsSource,
+    entries: &[HeaderEntry],
+    ranks: &[usize],
+    world: usize,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let Some(&rank) = ranks.first() else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    let plan = ResidentPlan::plan(rank, world, entries.to_vec())
+        .map_err(|error| format!("plan rank {rank}/{world}: {error}"))?;
+    plan.shards()
+        .iter()
+        .filter(|planned| planned.placement == Placement::Disk)
+        .map(|planned| {
+            source
+                .index()
+                .shard_of(&planned.name)
+                .map(str::to_owned)
+                .map_err(|error| format!("{}: {error}", planned.name))
+        })
+        .collect()
+}
+
+/// Places each paged-table shard under `output_dir`'s
+/// [TABLES_DIR](sparkflash_weights::rank_file::TABLES_DIR) (linked when the checkpoint shares the
+/// filesystem, else copied), so the serve pages them from local disk wherever the checkpoint is.
+fn place_table_shards(
+    source: &SafeTensorsSource,
+    shards: &std::collections::BTreeSet<String>,
+    output_dir: &Path,
+) -> Result<Vec<TableShard>, String> {
+    let dir = output_dir.join(sparkflash_weights::rank_file::TABLES_DIR);
+    shards
+        .iter()
+        .map(|shard| {
+            let (path, placed) =
+                sparkflash_weights::rank_file::place_shard(&source.dir().join(shard), &dir)?;
+            let bytes = fs::metadata(&path)
+                .map_err(|error| format!("stat {}: {error}", path.display()))?
+                .len();
+            Ok(TableShard {
+                shard: shard.clone(),
+                bytes,
+                placed: placed.as_str().to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// Converts a single rank into `output_dir/rank-{rank}-of-{world}.bin`.
@@ -1129,7 +1201,32 @@ mod tests {
             ("norm.weight", "BF16", vec![32], vec![1u8; 64]),
         ];
 
-        let shard_name = "model-00001-of-00001.safetensors";
+        write_checkpoint_shards(dir, &[("model-00001-of-00001.safetensors", tensors)]);
+    }
+
+    /// One tensor of a synthetic shard: name, dtype word, shape, stored bytes.
+    type SyntheticTensor<'a> = (&'a str, &'a str, Vec<usize>, Vec<u8>);
+
+    /// Writes each `(shard file, tensors)` pair as a safetensors shard, and one index naming them.
+    fn write_checkpoint_shards(dir: &Path, shards: &[(&str, Vec<SyntheticTensor<'_>>)]) {
+        let mut weight_map = Vec::new();
+        for (shard_name, tensors) in shards {
+            fs::write(dir.join(shard_name), shard_bytes(tensors)).expect("write shard");
+            weight_map.extend(
+                tensors
+                    .iter()
+                    .map(|(name, ..)| format!("\"{name}\":\"{shard_name}\"")),
+            );
+        }
+        let index_text = format!(
+            "{{\"metadata\":{{}},\"weight_map\":{{{}}}}}",
+            weight_map.join(",")
+        );
+        fs::write(dir.join("model.safetensors.index.json"), index_text).expect("write index");
+    }
+
+    /// The bytes of one safetensors shard holding `tensors` in order.
+    fn shard_bytes(tensors: &[SyntheticTensor<'_>]) -> Vec<u8> {
         let mut header = String::from("{");
         let mut offset = 0u64;
         for (idx, (name, dtype, shape, bytes)) in tensors.iter().enumerate() {
@@ -1155,20 +1252,136 @@ mod tests {
         let mut file_bytes = Vec::new();
         file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
         file_bytes.extend_from_slice(&header_bytes);
-        for (_, _, _, bytes) in &tensors {
+        for (_, _, _, bytes) in tensors {
             file_bytes.extend_from_slice(bytes);
         }
-        fs::write(dir.join(shard_name), file_bytes).expect("write shard");
+        file_bytes
+    }
 
-        let mut weight_map = String::new();
-        for (idx, (name, _, _, _)) in tensors.iter().enumerate() {
-            if idx > 0 {
-                weight_map.push(',');
-            }
-            weight_map.push_str(&format!("\"{name}\":\"{shard_name}\""));
-        }
-        let index_text = format!("{{\"metadata\":{{}},\"weight_map\":{{{weight_map}}}}}");
-        fs::write(dir.join("model.safetensors.index.json"), index_text).expect("write index");
+    /// The synthetic checkpoint's tensors in one shard and an Engram table (layer 1) in a shard
+    /// of its own, the way the release keeps its tables apart.
+    fn write_checkpoint_with_engram_table(dir: &Path) -> Vec<u8> {
+        write_synthetic_checkpoint(dir);
+        let index: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("model.safetensors.index.json")).expect("index"),
+        )
+        .expect("index json");
+        assert_eq!(index["weight_map"].as_object().map(|m| m.len()), Some(5));
+        fs::remove_file(dir.join("model-00001-of-00001.safetensors")).expect("remove shard");
+        let table: Vec<u8> = (0..1024usize).map(|i| (i % 249) as u8).collect();
+        let main: Vec<SyntheticTensor<'_>> = vec![
+            (
+                "layers.0.attn.wq_a.scale",
+                "F8_E8M0",
+                vec![1, 1],
+                vec![0x7f],
+            ),
+            (
+                "layers.0.attn.wq_a.weight",
+                "F8_E4M3",
+                vec![32, 32],
+                (0..1024usize).map(|i| (i % 251) as u8).collect(),
+            ),
+            (
+                "layers.0.ffn.experts.0.w2.scale",
+                "F8_E8M0",
+                vec![4, 72],
+                (0..4 * 72).map(|i| ((i % 120) + 1) as u8).collect(),
+            ),
+            (
+                "layers.0.ffn.experts.0.w2.weight",
+                "I8",
+                vec![4, 1152],
+                (0..4 * 1152).map(|i| (i % 253) as u8).collect(),
+            ),
+            ("norm.weight", "BF16", vec![32], vec![1u8; 64]),
+        ];
+        let tables: Vec<SyntheticTensor<'_>> = vec![
+            (
+                "layers.1.engram.embed.scale",
+                "F8_E8M0",
+                vec![4, 8],
+                vec![0x7f; 32],
+            ),
+            (
+                "layers.1.engram.embed.weight",
+                "F8_E4M3",
+                vec![4, 256],
+                table.clone(),
+            ),
+        ];
+        write_checkpoint_shards(
+            dir,
+            &[
+                ("model-00001-of-00002.safetensors", main),
+                ("model-00002-of-00002.safetensors", tables),
+            ],
+        );
+        table
+    }
+
+    /// The shards a rank pages at serve time (here the Engram table's) land in the converted
+    /// directory's tables (linked on one filesystem), a second convert keeps them, and a source
+    /// over the checkpoint opened with them reads the table from there.
+    #[test]
+    fn conversion_places_the_paged_table_shards_beside_the_rank_files() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        let table_bytes = write_checkpoint_with_engram_table(ckpt_dir.path());
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        let manifest = convert_checkpoint(&options).expect("convert_checkpoint");
+        let table = "model-00002-of-00002.safetensors";
+        let stored = fs::metadata(ckpt_dir.path().join(table))
+            .expect("shard")
+            .len();
+        assert_eq!(manifest.tables.len(), 1, "{:?}", manifest.tables);
+        assert_eq!(manifest.tables[0].shard, table);
+        assert_eq!(manifest.tables[0].bytes, stored);
+        assert_eq!(manifest.tables[0].placed, "linked");
+        let tables = out_dir
+            .path()
+            .join(sparkflash_weights::rank_file::TABLES_DIR);
+        assert_eq!(
+            fs::metadata(tables.join(table)).expect("placed").len(),
+            stored
+        );
+        assert!(!tables.join("model-00001-of-00002.safetensors").exists());
+
+        let again = convert_checkpoint(&options).expect("convert again");
+        assert_eq!(again.tables[0].placed, "present");
+
+        let source = SafeTensorsSource::open(
+            ckpt_dir.path(),
+            &ckpt_dir.path().join("model.safetensors.index.json"),
+        )
+        .expect("source")
+        .with_local_shards(&tables)
+        .expect("local shards");
+        assert_eq!(source.local_shards().len(), 1);
+        assert_eq!(source.shard_path(table), tables.join(table));
+        // A local copy of another length than the checkpoint's own is refused, never read.
+        let stale = tempfile::tempdir().expect("stale");
+        fs::write(stale.path().join(table), b"stale").expect("stale copy");
+        let refused = SafeTensorsSource::open(
+            ckpt_dir.path(),
+            &ckpt_dir.path().join("model.safetensors.index.json"),
+        )
+        .expect("source")
+        .with_local_shards(stale.path());
+        assert!(refused.is_err());
+        // With the checkpoint's own copy gone, the table still reads from the converted dir.
+        fs::remove_file(ckpt_dir.path().join(table)).expect("remove checkpoint table");
+        let (file, start, len) = sparkflash_weights::weights::WeightSource::file_region(
+            &source,
+            "layers.1.engram.embed.weight",
+        )
+        .expect("a file source")
+        .expect("region");
+        assert_eq!(len as usize, table_bytes.len());
+        let mut read = vec![0u8; table_bytes.len()];
+        std::os::unix::fs::FileExt::read_exact_at(&*file, &mut read, start).expect("read placed");
+        assert_eq!(read, table_bytes);
     }
 
     static PROGRESS_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

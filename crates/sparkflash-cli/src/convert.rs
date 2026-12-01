@@ -318,6 +318,15 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             summary.convert_ms,
         ));
     }
+    let tables = out_dir.join(sparkflash_weights::rank_file::TABLES_DIR);
+    for table in &manifest.tables {
+        lines.push(format!(
+            "sparkflash convert: paged table: {} ({} bytes, {})",
+            tables.join(&table.shard).display(),
+            table.bytes,
+            table.placed,
+        ));
+    }
     lines.push(format!(
         "sparkflash convert: manifest: {}",
         out_dir
