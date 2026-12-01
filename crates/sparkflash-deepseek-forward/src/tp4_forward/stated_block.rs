@@ -55,6 +55,25 @@ const SCALED_CHUNK: usize = 512;
 /// for 4096 rows as for 2048; the slot scratch is ~205 KB a row).
 const SCALED_MMA_CHUNK: usize = 4096;
 
+/// The switch for [SCALED_MMA_CHUNK]: the rows a prompt pass walks its scaled experts at a time,
+/// a multiple of 512 (the pass carves its slot scratch for that many). The arithmetic is the same
+/// at any size; a larger walk reads each expert's weights for more rows and carves more memory.
+const SCALED_MMA_CHUNK_ENV: &str = "SPARKFLASH_EXPERT_CHUNK";
+
+/// [SCALED_MMA_CHUNK_ENV]'s rows, or [SCALED_MMA_CHUNK] unset.
+fn scaled_mma_chunk() -> Result<usize, String> {
+    match std::env::var(SCALED_MMA_CHUNK_ENV).ok().as_deref() {
+        None | Some("") => Ok(SCALED_MMA_CHUNK),
+        Some(value) => match value.parse::<usize>() {
+            Ok(rows) if rows >= SCALED_CHUNK && rows.is_multiple_of(SCALED_CHUNK) => Ok(rows),
+            _ => Err(format!(
+                "{SCALED_MMA_CHUNK_ENV}={value} is not a row count: use a multiple of \
+                 {SCALED_CHUNK} (unset: {SCALED_MMA_CHUNK})"
+            )),
+        },
+    }
+}
+
 /// One sublayer's entry through the block residual: its bank of queries (`[nq][dim]` f32; `None`
 /// at layer 0's attention, which reads the stream itself), the inputs it reads, each input's norm
 /// gains (BF16; the attention's query input under `attn_norm`, a full layer's key and value
@@ -1581,7 +1600,7 @@ pub(super) fn carve_block_rows(
         Some((experts, top_k, inter)) => {
             let walk = ScaledExpertWalk::from_env()?;
             let rows = d.min(if walk.mma() && bulk {
-                SCALED_MMA_CHUNK
+                scaled_mma_chunk()?
             } else {
                 SCALED_CHUNK
             });
