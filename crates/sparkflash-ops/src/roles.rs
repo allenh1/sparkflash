@@ -1309,11 +1309,16 @@ pub const EXPERT_WALK_ENV: &str = "SPARKFLASH_EXPERT_WALK";
 /// item walks, so a row's bits there do not depend on how many lanes share the step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertWalk {
-    /// The grouped MMA ([ScaledExperts::run_mma]), the release crate's served prompt walk: each
-    /// weight exact in BF16 (E2M1 x E4M3, and MXFP8 under codes the open admits), the
-    /// activation's 16 significant bits in two BF16 planes, f32 sums in the tile's order. A
-    /// different rounding from the item walk's f32 chain. The default.
+    /// The grouped MMA ([ScaledExperts::run_mma]) on the block-scaled tensor cores wherever the
+    /// layer states its activation rule (doc 09 D156): the activation's own codes and block
+    /// scales times the weight's (`kind::mxf4nvf4` for NVFP4, `kind::mxf8f6f4` for MXFP8), the
+    /// outer scales on the f32 sum. A layer with wide inputs (no rule) takes [Self::Planes]'
+    /// body, the one that multiplies an unquantized activation. The default.
     Mma,
+    /// The grouped MMA with every weight exact in BF16 (E2M1 x E4M3, and MXFP8 under codes the
+    /// open admits) and the activation's 16 significant bits in two BF16 planes, f32 sums in the
+    /// tile's order: the release crate's served prompt walk, and [Self::Mma]'s before D156.
+    Planes,
     /// The item walk ([ScaledExperts::run]), the decode rows' arithmetic.
     Items,
     /// Both: the item walk's mix is kept and the MMA's is compared with it, per layer and pass.
@@ -1336,10 +1341,11 @@ impl ExpertWalk {
     pub fn choose(value: Option<&str>) -> Result<Self, String> {
         match value.map(str::trim) {
             None | Some("" | "mma") => Ok(Self::Mma),
+            Some("planes") => Ok(Self::Planes),
             Some("items") => Ok(Self::Items),
             Some("check") => Ok(Self::Check),
             Some(other) => Err(format!(
-                "{EXPERT_WALK_ENV}={other}: the scaled experts walk mma, items or check"
+                "{EXPERT_WALK_ENV}={other}: the scaled experts walk mma, planes, items or check"
             )),
         }
     }
@@ -1348,6 +1354,12 @@ impl ExpertWalk {
     #[must_use]
     pub const fn mma(self) -> bool {
         !matches!(self, Self::Items)
+    }
+
+    /// Whether the MMA multiplies a stated rule's quantized activation as its codes (D156).
+    #[must_use]
+    pub const fn native(self) -> bool {
+        matches!(self, Self::Mma | Self::Check)
     }
 }
 
@@ -1419,8 +1431,20 @@ pub struct ScaledExperts {
     plan: Bound,
     walk: ExpertWalk,
     mma: Option<[Bound; 5]>,
+    native: Option<Native>,
     typed: Option<Bound>,
 }
+
+/// The block-scaled passes (doc 09 D156): the activation packers, then the NVFP4 and the MXFP8
+/// gate/up and down passes.
+#[derive(Clone, Copy, Debug)]
+struct Native {
+    pack: [Bound; 2],
+    passes: [Bound; 4],
+}
+
+/// The grouped MMA's K stage (`BULK_BK`): a packed row is whole stages.
+const BULK_K: usize = 64;
 
 impl ScaledExperts {
     /// The bodies.
@@ -1464,6 +1488,32 @@ impl ScaledExperts {
             ("bulk_moe_down", Precision::NvFp4),
             ("bulk_moe_gate_up_capped_mx8", Precision::MxFp8),
             ("bulk_moe_down_mx8", Precision::MxFp8),
+        ],
+    };
+    /// The activation rules written as their codes, block scales and row outer scales.
+    pub const PACK: KernelTable<2> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("epilogue_pack_nvfp4_rows", Precision::NvFp4),
+            ("epilogue_pack_mxfp8_rows", Precision::MxFp8),
+        ],
+    };
+    /// The block-scaled passes: NVFP4 gate/up and down, MXFP8 gate/up and down.
+    pub const NATIVE: KernelTable<4> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_capped_nvf4", Precision::NvFp4),
+            ("bulk_moe_down_nvf4", Precision::NvFp4),
+            ("bulk_moe_gate_up_capped_mxf8", Precision::MxFp8),
+            ("bulk_moe_down_mxf8", Precision::MxFp8),
+        ],
+    };
+    /// The block-scaled typed gate/up passes (NVFP4, MXFP8), in place of [Self::NATIVE]'s.
+    pub const NATIVE_TYPED: KernelTable<2> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_capped_typed_nvf4", Precision::NvFp4),
+            ("bulk_moe_gate_up_capped_typed_mxf8", Precision::MxFp8),
         ],
     };
     /// The grouped MMA's typed gate/up passes (NVFP4, MXFP8), in place of [Self::MMA]'s.
@@ -1510,6 +1560,18 @@ impl ScaledExperts {
         } else {
             None
         };
+        let native = if walk.native() {
+            let mut passes = Self::NATIVE.load(cuda)?;
+            if typed {
+                [passes[0], passes[2]] = Self::NATIVE_TYPED.load(cuda)?;
+            }
+            Some(Native {
+                pack: Self::PACK.load(cuda)?,
+                passes,
+            })
+        } else {
+            None
+        };
         let typed = if typed {
             let [hold] = crate::tiled::TiledProjection::HOLD.load(cuda)?;
             Some(hold)
@@ -1522,6 +1584,7 @@ impl ScaledExperts {
             plan,
             walk,
             mma,
+            native,
             typed,
         })
     }
@@ -1721,6 +1784,233 @@ impl ScaledExperts {
         )
     }
 
+    /// The scale bytes a packed row of `width` keeps for blocks of `block`: whole words, so a
+    /// stage's scales are one aligned word (NVFP4) or half of one (MXFP8).
+    #[must_use]
+    pub const fn scale_stride(width: usize, block: usize) -> usize {
+        (width / block).next_multiple_of(4)
+    }
+
+    /// `rule` over `rows` f32 rows of `width` at `x`, written as its codes, block scales and
+    /// (NVFP4) row outer scales into `at`, laid out as the block-scaled passes read them: codes,
+    /// then scales, then outer scales. Returns the three addresses and the scale stride.
+    #[allow(clippy::too_many_arguments)] // the rule, both sides and the shape
+    fn pack_rows<L: Launcher + ?Sized>(
+        cx: &L,
+        native: Native,
+        rule: sparkflash_model::format::ActivationRule,
+        x: Deviceptr,
+        amax: Option<Deviceptr>,
+        at: Deviceptr,
+        (rows, width): (usize, usize),
+    ) -> Result<(Deviceptr, Deviceptr, Deviceptr, usize), BackendError> {
+        use sparkflash_model::format::ActivationRule;
+        let grid = (
+            (u32::try_from(rows).unwrap_or(u32::MAX), 1, 1),
+            (Self::QUANTIZE_BLOCK, 1, 1),
+        );
+        let [nvfp4, mxfp8] = native.pack;
+        let offset = |p: Deviceptr, bytes: usize| Deviceptr(p.0 + bytes as u64);
+        match rule {
+            ActivationRule::Nvfp4FourOverSix => {
+                if !width.is_multiple_of(BULK_K) {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!("NVFP4 rows {width} wide are not whole {BULK_K}-column stages"),
+                    ));
+                }
+                let stride = Self::scale_stride(width, 16);
+                let codes = at;
+                let scales = offset(codes, rows * width / 2);
+                let outer = offset(scales, rows * stride);
+                cx.launch(
+                    nvfp4,
+                    grid,
+                    &[
+                        x.0,
+                        0,
+                        1,
+                        amax.map_or(0, |amax| amax.0),
+                        codes.0,
+                        scales.0,
+                        outer.0,
+                        rows as u64,
+                        width as u64,
+                        stride as u64,
+                    ],
+                )?;
+                Ok((codes, scales, outer, stride))
+            }
+            ActivationRule::Mxfp8 => {
+                if !width.is_multiple_of(BULK_K) {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!("MXFP8 rows {width} wide are not whole {BULK_K}-column stages"),
+                    ));
+                }
+                let stride = Self::scale_stride(width, 32);
+                let codes = at;
+                let scales = offset(codes, rows * width);
+                cx.launch(
+                    mxfp8,
+                    grid,
+                    &[
+                        x.0,
+                        0,
+                        1,
+                        codes.0,
+                        scales.0,
+                        rows as u64,
+                        width as u64,
+                        stride as u64,
+                    ],
+                )?;
+                Ok((codes, scales, Deviceptr(0), stride))
+            }
+            ActivationRule::Nvfp4Static => Err(BackendError::new(
+                ROLE,
+                "the static NVFP4 rule divides by each projection's calibrated input scale, which \
+                 the block-scaled passes do not read yet",
+            )),
+        }
+    }
+
+    /// [Self::run_mma] on the block-scaled tensor cores (doc 09 D156), the shares already
+    /// written: the input packed by `rule` into `band`, the plan, gate/up into `activated` as
+    /// f32, the down input's row maxima folded over the group, packed into `band`, down, mix.
+    #[allow(clippy::too_many_arguments)] // the layer, the rows and the group
+    fn run_native<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        native: Native,
+        (layer, rule, table): (&ScaledLayer, sparkflash_model::format::ActivationRule, ScaledTable),
+        buffers: &ScaledRows,
+        shape: ScaledShape,
+        (rows, grid_items): (usize, u32),
+        group: Option<RowMaxFold<'_>>,
+    ) -> Result<(), BackendError> {
+        use crate::moe::grouped;
+        let ScaledShape {
+            experts,
+            top_k,
+            hidden,
+            intermediate,
+            caps,
+        } = shape;
+        let slots = rows * top_k;
+        let items = grid_items as usize;
+        let [gate_up_nvf4, down_nvf4, gate_up_mxf8, down_mxf8] = native.passes;
+        let (gate_up, down) = match layer.form {
+            ScaledForm::Nvfp4 { .. } => (gate_up_nvf4, down_nvf4),
+            ScaledForm::Mxfp8 => (gate_up_mxf8, down_mxf8),
+        };
+        let (codes, scales, outer, stride) =
+            Self::pack_rows(cx, native, rule, buffers.input, None, buffers.band, (rows, hidden))?;
+        let plan = crate::moe::MoePlanCall::items(
+            buffers.local.0,
+            buffers.sorted.0,
+            (buffers.items.0, buffers.item_count.0),
+            (slots, experts, top_k),
+            grouped::ITEM_ROWS,
+            items,
+        );
+        cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
+        let (gate_up_grid, down_grid) = grouped::grids(intermediate, hidden, grid_items, false);
+        cx.launch(
+            gate_up,
+            gate_up_grid,
+            &[
+                table.table.0,
+                table.scales.0,
+                buffers.sorted.0,
+                buffers.items.0,
+                buffers.item_count.0,
+                codes.0,
+                scales.0,
+                outer.0,
+                stride as u64,
+                buffers.activated.0,
+                top_k as u64,
+                hidden as u64,
+                intermediate as u64,
+                u64::from(caps.0.to_bits()),
+                u64::from(caps.1.to_bits()),
+            ],
+        )?;
+        // The down input's global is the whole row's: each rank's maxima folded over the group.
+        let maxima = match (rule, group) {
+            (sparkflash_model::format::ActivationRule::Nvfp4FourOverSix, Some(fold)) => {
+                let [_, _, row_amax, _] = self.quantize;
+                cx.launch(
+                    row_amax,
+                    (
+                        (u32::try_from(slots).unwrap_or(u32::MAX), 1, 1),
+                        (Self::QUANTIZE_BLOCK, 1, 1),
+                    ),
+                    &[
+                        buffers.activated.0,
+                        0,
+                        buffers.amax.0,
+                        slots as u64,
+                        intermediate as u64,
+                        1,
+                    ],
+                )?;
+                fold(buffers.amax, slots)?;
+                Some(buffers.amax)
+            }
+            _ => None,
+        };
+        // The gate/up pass has read the input's codes: the down input's take their place.
+        let (codes, scales, outer, stride) = Self::pack_rows(
+            cx,
+            native,
+            rule,
+            buffers.activated,
+            maxima,
+            buffers.band,
+            (slots, intermediate),
+        )?;
+        cx.launch(
+            down,
+            down_grid,
+            &[
+                table.table.0,
+                table.scales.0,
+                buffers.sorted.0,
+                buffers.items.0,
+                buffers.item_count.0,
+                codes.0,
+                scales.0,
+                outer.0,
+                stride as u64,
+                table.ones.0,
+                buffers.down.0,
+                top_k as u64,
+                hidden as u64,
+                intermediate as u64,
+                // Every slot reads the same ones.
+                0,
+            ],
+        )?;
+        let [_, _, _, _, _, _, mix] = self.kernels;
+        cx.launch(
+            mix,
+            ((calls::flat_blocks(hidden), rows as u32, 1), (BLOCK, 1, 1)),
+            &[
+                buffers.mix.0,
+                buffers.down.0,
+                buffers.mix_shares.0,
+                rows as u64,
+                top_k as u64,
+                hidden as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+
     /// The routed experts over `rows` prompt rows on the tensor cores ([ExpertWalk::Mma]):
     /// `bulk_split_bf16` puts the input's two BF16 planes in `band`, the shared plan cuts the
     /// slots into items of [crate::moe::grouped::ITEM_ROWS] an expert, the gate/up pass writes
@@ -1797,6 +2087,17 @@ impl ScaledExperts {
                 buffers.local.0,
             ],
         )?;
+        if let (Some(native), Some(rule)) = (self.native, layer.activation) {
+            return self.run_native(
+                cx,
+                native,
+                (layer, rule, table),
+                buffers,
+                shape,
+                (rows, grid_items),
+                group,
+            );
+        }
         // The input's two BF16 planes, through the release's rule when the layer states one.
         match layer.activation {
             Some(rule) => self.quantize_rows(
@@ -6005,11 +6306,17 @@ impl RelativeAttention {
     /// A head wider than the body's, a relative state wider than a warp's, query heads that are
     /// not whole groups of the key/value heads, or as [KernelTable::load].
     pub fn open(cuda: &Cuda, geometry: calls::RelativeGeometry) -> Result<Self, String> {
-        Self::open_typed(cuda, geometry, false)
+        Self::open_typed(
+            cuda,
+            geometry,
+            false,
+            crate::relative_walk::PromptPlanes::Split,
+        )
     }
 
     /// [Self::open], typed when `typed` (see the type's note): the walks open over `geometry`
-    /// without its clips and value norm, which the typed passes apply.
+    /// without its clips and value norm, which the typed passes apply. The tensor-core prompt
+    /// walk carries q and the softmax weights on `planes`.
     ///
     /// # Errors
     /// As [Self::open].
@@ -6017,6 +6324,7 @@ impl RelativeAttention {
         cuda: &Cuda,
         stated: calls::RelativeGeometry,
         typed: bool,
+        planes: crate::relative_walk::PromptPlanes,
     ) -> Result<Self, String> {
         let geometry = if typed {
             calls::RelativeGeometry {
@@ -6051,7 +6359,7 @@ impl RelativeAttention {
         }
         let walk = crate::relative_walk::RelativeWalk::from_env(&geometry)?;
         let fast = if walk.fast() {
-            Some(crate::relative_walk::FastWalk::open(cuda, geometry)?)
+            Some(crate::relative_walk::FastWalk::open(cuda, geometry, planes)?)
         } else {
             None
         };
@@ -6296,8 +6604,13 @@ mod tests {
         assert_eq!(ExpertWalk::choose(Some("")), Ok(ExpertWalk::Mma));
         assert_eq!(ExpertWalk::choose(Some("items")), Ok(ExpertWalk::Items));
         assert_eq!(ExpertWalk::choose(Some("check")), Ok(ExpertWalk::Check));
+        assert_eq!(ExpertWalk::choose(Some("planes")), Ok(ExpertWalk::Planes));
         assert!(ExpertWalk::choose(Some("pairs")).is_err());
-        assert!(ExpertWalk::Check.mma() && !ExpertWalk::Items.mma());
+        assert!(ExpertWalk::Check.mma() && !ExpertWalk::Items.mma() && ExpertWalk::Planes.mma());
+        assert!(ExpertWalk::Mma.native() && ExpertWalk::Check.native());
+        assert!(!ExpertWalk::Planes.native() && !ExpertWalk::Items.native());
+        assert_eq!(ScaledExperts::scale_stride(4608, 16), 288);
+        assert_eq!(ScaledExperts::scale_stride(576, 32), 20);
         // 384 experts of a 4608-wide stack under the intermediate split at TP 4: every expert a
         // rank, 576 columns each.
         let shape = |intermediate: usize| ScaledShape {

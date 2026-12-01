@@ -517,6 +517,24 @@ pub(super) fn latent_cache_fp8_for(
     !matches!(mode, Some(sparkflash_model::profile::LatentCacheMode::F32))
 }
 
+/// The activation form the stated stack's tensor-core projections take: the profile's
+/// `prefill.activation` when set, the release's default otherwise (FP8 for a release with dynamic
+/// activations, the two-plane split for a BF16 one). `fp8` on a release without dynamic
+/// activations is refused by [TiledProjection::open], never quietly turned into a split.
+pub(super) fn tiled_activation(
+    quantise: bool,
+    mode: Option<sparkflash_model::profile::ActivationMode>,
+) -> sparkflash_ops::tiled::TiledActivation {
+    use sparkflash_model::profile::ActivationMode;
+    use sparkflash_ops::tiled::TiledActivation;
+    match mode {
+        None => TiledProjection::default_activation(quantise),
+        Some(ActivationMode::Fp8) => TiledActivation::Fp8,
+        Some(ActivationMode::Split) => TiledActivation::Split,
+        Some(ActivationMode::Bf16) => TiledActivation::Bf16,
+    }
+}
+
 pub(super) fn latent_cache_fp8() -> bool {
     latent_cache_fp8_for(sparkflash_model::active_profile().attention.latent_cache)
 }
@@ -958,7 +976,8 @@ impl DeviceLayer<'_> {
                      or items)"
                 ));
             }
-            ExpertWalk::Mma => {}
+            // The held grouped walk has one MMA form: planes names it as well.
+            ExpertWalk::Mma | ExpertWalk::Planes => {}
         }
         let geometry = self.routed_geometry;
         for (layer, stated) in layers.iter().enumerate() {
@@ -1301,7 +1320,7 @@ impl DeviceLayer<'_> {
         let tiled = TiledProjection::open(
             cuda,
             quantise,
-            TiledProjection::default_activation(quantise),
+            tiled_activation(quantise, sparkflash_model::active_profile().prefill.activation),
         )?;
         let split = |what: &str, count: usize| {
             if count.is_multiple_of(world) {

@@ -36,7 +36,7 @@ use sparkflash_kernels::images::Image;
 use sparkflash_ops::calls;
 use sparkflash_ops::gdn::{ChunkConv, ConvRows};
 use sparkflash_ops::plan::Precision;
-use sparkflash_ops::relative_walk::{ChunkScratch, KeyTables, RelativeWalk, RowScratch};
+use sparkflash_ops::relative_walk::{ChunkScratch, KeyTables, PromptPlanes, RelativeWalk, RowScratch};
 use sparkflash_ops::roles::{
     BlockResidualMixer, BlockResidualRows, Bound, ExpertWalk as ScaledExpertWalk, KernelTable,
     Launcher, Norm, RelativeAttention, RelativeCache, RelativeLayer, RelativeRows, ScaledExperts,
@@ -190,6 +190,21 @@ struct RelativePassRows {
     split: Option<RowScratch>,
     /// Under [RelativeWalk::Check], the fast walks' BF16 output beside the exact one's.
     check: Option<Deviceptr>,
+}
+
+/// The planes the relative attention's tensor-core prompt walk carries q and the softmax
+/// weights on: one when the profile's `prefill.activation` is `bf16` (the producer's bfloat16
+/// compute, D155), the head-and-remainder split otherwise. `fp8` names the GEMMs' quantised
+/// activations, which the attention has none of, so it keeps the split.
+pub(super) fn prompt_planes(mode: Option<sparkflash_model::profile::ActivationMode>) -> PromptPlanes {
+    match mode {
+        Some(sparkflash_model::profile::ActivationMode::Bf16) => PromptPlanes::Bf16,
+        Some(
+            sparkflash_model::profile::ActivationMode::Split
+            | sparkflash_model::profile::ActivationMode::Fp8,
+        )
+        | None => PromptPlanes::Split,
+    }
 }
 
 /// The relative attention's geometry on this rank, or `None` for a stack with no relative block.
@@ -380,6 +395,7 @@ impl DeviceLayer<'_> {
                 cuda,
                 rank.body,
                 wiring.bf16_stream,
+                prompt_planes(sparkflash_model::active_profile().prefill.activation),
             )?),
             None => None,
         };

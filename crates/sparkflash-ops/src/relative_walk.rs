@@ -87,16 +87,17 @@ impl RelativeWalk {
                 ));
             }
         };
+        // The two-plane walk is the wider of the prompt walks: a shape it fits, both fit.
         match named {
             Some(Self::Exact) => Ok(Self::Exact),
-            Some(walk) => match fits(geometry) {
+            Some(walk) => match fits(geometry, PromptPlanes::Split) {
                 Ok(_) => Ok(walk),
                 Err(why) => Err(format!(
                     "{WALK_ENV}={}: {why}; set {WALK_ENV}=exact for the serial body",
                     walk.name()
                 )),
             },
-            None => match fits(geometry) {
+            None => match fits(geometry, PromptPlanes::Split) {
                 Ok(_) => Ok(Self::Fast),
                 Err(why) => {
                     eprintln!(
@@ -167,11 +168,38 @@ const WINDOW_SHARED: u32 = 75_920;
 /// heads in whole runs.
 const SCORE_BUDGET: usize = 1 << 21;
 
-/// `relative_attn_mma`'s dynamic shared memory for `groups` query heads a kv head: q's BF16 head
-/// and remainder for the group's rows, a key and a value tile, the tile's key gains and value
-/// scales, and a bias tile a warp.
-const fn mma_shared(groups: usize) -> usize {
-    (2 * groups * MMA_Q + 2 * MMA_KEYS) * MMA_HEAD_DIM * 2
+/// How many BF16 planes the tensor-core prompt walk carries q and the softmax weights on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromptPlanes {
+    /// A BF16 head and the BF16 of its remainder, two MMAs a fragment (`relative_attn_mma`).
+    #[default]
+    Split,
+    /// The BF16 head alone, the producer's bfloat16 attention compute (`relative_attn_mma_bf16`,
+    /// DECISIONS.md D155): a declared bit change against [Self::Split].
+    Bf16,
+}
+
+impl PromptPlanes {
+    const fn count(self) -> usize {
+        match self {
+            Self::Split => 2,
+            Self::Bf16 => 1,
+        }
+    }
+
+    const fn symbol(self) -> &'static str {
+        match self {
+            Self::Split => "relative_attn_mma",
+            Self::Bf16 => "relative_attn_mma_bf16",
+        }
+    }
+}
+
+/// `relative_attn_mma`'s dynamic shared memory for `groups` query heads a kv head: q's BF16
+/// planes for the group's rows, a key and a value tile, the tile's key gains and value scales,
+/// and a bias tile a warp.
+const fn mma_shared(groups: usize, planes: PromptPlanes) -> usize {
+    (planes.count() * groups * MMA_Q + 2 * MMA_KEYS) * MMA_HEAD_DIM * 2
         + 2 * MMA_KEYS * 4
         + groups * MMA_Q * MMA_REL_STRIDE * 4
 }
@@ -182,7 +210,7 @@ const fn mma_shared(groups: usize) -> usize {
 /// # Errors
 /// A head that is not [MMA_HEAD_DIM] wide, a relative state wider than [MMA_D_REL], or groups
 /// past [SCORE_GROUPS] or the shared-memory ceiling.
-pub fn fits(geometry: &RelativeGeometry) -> Result<u32, String> {
+pub fn fits(geometry: &RelativeGeometry, planes: PromptPlanes) -> Result<u32, String> {
     let groups = geometry.heads / geometry.kv_heads.max(1);
     if geometry.head_dim != MMA_HEAD_DIM {
         return Err(format!(
@@ -197,7 +225,7 @@ pub fn fits(geometry: &RelativeGeometry) -> Result<u32, String> {
             geometry.d_rel
         ));
     }
-    let shared = mma_shared(groups);
+    let shared = mma_shared(groups, planes);
     if groups == 0 || groups > SCORE_GROUPS || shared > MMA_SHARED_LIMIT {
         return Err(format!(
             "the fast walks serve 1..={SCORE_GROUPS} query heads a kv head within \
@@ -332,21 +360,24 @@ impl FastWalk {
             ("relative_attn_merge", Precision::Bf16),
         ],
     };
-    /// The two bodies loaded with dynamic shared memory.
-    pub const SHARED: [(&'static str, Precision); 2] = [
-        ("relative_attn_mma", Precision::Bf16),
-        ("relative_attn_window", Precision::Bf16),
-    ];
+    /// The window body, loaded with dynamic shared memory beside the prompt walk's
+    /// ([PromptPlanes] names that one).
+    pub const WINDOW: (&'static str, Precision) = ("relative_attn_window", Precision::Bf16);
 
-    /// Opens the walks over `geometry`.
+    /// Opens the walks over `geometry`, the prompt walk on `planes`.
     ///
     /// # Errors
     /// A shape [fits] refuses, or as [KernelTable::load] and [Bound::shared].
-    pub fn open(cuda: &Cuda, geometry: RelativeGeometry) -> Result<Self, String> {
-        let shared = fits(&geometry)?;
+    pub fn open(
+        cuda: &Cuda,
+        geometry: RelativeGeometry,
+        planes: PromptPlanes,
+    ) -> Result<Self, String> {
+        let shared = fits(&geometry, planes)?;
         let kernels = Self::TABLE.load(cuda)?;
         let cubin = Image::RelativeStack.bytes();
-        let [(mma, mma_precision), (window, window_precision)] = Self::SHARED;
+        let (mma, mma_precision) = (planes.symbol(), Precision::Bf16);
+        let (window, window_precision) = Self::WINDOW;
         Ok(Self {
             geometry,
             kernels,
@@ -867,7 +898,15 @@ mod tests {
     fn the_walk_defaults_to_fast_and_refuses_what_it_does_not_know() {
         // Inkling-2-Small at TP 4: 12 query heads over 2 kv heads of 128, 16 relative dims.
         let inkling = geometry(12, 2, 128, 16);
-        assert_eq!(fits(&inkling), Ok(mma_shared(6) as u32));
+        assert_eq!(
+            fits(&inkling, PromptPlanes::Split),
+            Ok(mma_shared(6, PromptPlanes::Split) as u32)
+        );
+        // One plane frees the q remainder's tile: 6 x 16 rows of 128 BF16.
+        assert_eq!(
+            mma_shared(6, PromptPlanes::Split) - mma_shared(6, PromptPlanes::Bf16),
+            6 * 16 * 128 * 2
+        );
         assert_eq!(RelativeWalk::choose(None, &inkling), Ok(RelativeWalk::Fast));
         assert_eq!(
             RelativeWalk::choose(Some(""), &inkling),
