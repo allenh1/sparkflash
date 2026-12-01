@@ -205,18 +205,36 @@ pub struct Dfly2Rope {
 
 /// Name a document that is a DFly2 drafter rather than a model, for a reader's refusal.
 ///
-/// A drafter checkpoint copies the target's 'model_type' and 'text_config', so a reader that
-/// only looks at those describes a backbone that is not in the file. This reads the three facts
-/// that identify the document as a drafter and describes it, or returns 'None' for anything
-/// else. It is a description for a message, not a validation: [Dfly2Config::from_json] is the
-/// parse a body uses.
+/// A drafter checkpoint copies the target's 'model_type' (and, for DeepSeek, its 'text_config'),
+/// so a reader that only looks at those describes a backbone that is not in the file. This reads
+/// the facts that identify the document as one of the two releases' drafters and describes it,
+/// with its document, or returns 'None' for anything else. It is a description for a message,
+/// not a validation: [Dfly2Config::from_json] and [Dfly2GlmConfig::from_json] are the parses a
+/// body uses.
 #[must_use]
 pub fn drafter_note(root: &serde_json::Value) -> Option<String> {
     let classes = root.get("architectures")?.as_array()?;
-    if !classes
-        .iter()
-        .any(|class| class.as_str() == Some(Dfly2Config::ARCHITECTURE))
-    {
+    let names = |class: &str| classes.iter().any(|name| name.as_str() == Some(class));
+    if names(Dfly2GlmConfig::ARCHITECTURE) {
+        let detailed = (
+            root.get("num_hidden_layers")
+                .and_then(serde_json::Value::as_u64),
+            root.get("dflash_config")
+                .and_then(|section| section.get("block_size"))
+                .and_then(serde_json::Value::as_u64),
+        );
+        let what = match detailed {
+            (Some(drafts), Some(block)) => format!(
+                "{} is GLM-5.3-Flash's DFly2 drafter: {drafts} draft layers drafting blocks of \
+                 {block} ({} drafts)",
+                Dfly2GlmConfig::ARCHITECTURE,
+                block.saturating_sub(1)
+            ),
+            _ => format!("{} is a DFly2 drafter", Dfly2GlmConfig::ARCHITECTURE),
+        };
+        return Some(format!("{what} (docs/models/glm53-dfly2-b6.md)"));
+    }
+    if !names(Dfly2Config::ARCHITECTURE) {
         return None;
     }
     let detailed = (
@@ -230,7 +248,7 @@ pub fn drafter_note(root: &serde_json::Value) -> Option<String> {
             .and_then(|text| text.get("num_hidden_layers"))
             .and_then(serde_json::Value::as_u64),
     );
-    Some(match detailed {
+    let what = match detailed {
         (Some(drafts), Some(block), Some(target)) => format!(
             "{} is a DFly2 drafter for a {target}-layer target: {drafts} draft layers drafting \
              blocks of {block} ({} drafts)",
@@ -238,7 +256,8 @@ pub fn drafter_note(root: &serde_json::Value) -> Option<String> {
             block.saturating_sub(1)
         ),
         _ => format!("{} is a DFly2 drafter", Dfly2Config::ARCHITECTURE),
-    })
+    };
+    Some(format!("{what} (docs/models/ds41-dfly2-b6.md)"))
 }
 
 /// A DFly2 drafter's shape and wiring, as the checkpoint's 'config.json' states them.
@@ -1295,6 +1314,13 @@ mod tests {
         )
         .expect("the target document parses");
         assert_eq!(drafter_note(&target), None);
+        let root: serde_json::Value =
+            serde_json::from_str(RELEASED_GLM).expect("the GLM test document parses");
+        let note = drafter_note(&root).expect("the released GLM document is a drafter");
+        assert!(note.contains("GLM-5.3-Flash's DFly2 drafter"), "{note}");
+        assert!(note.contains("3 draft layers"), "{note}");
+        assert!(note.contains("blocks of 6"), "{note}");
+        assert!(note.contains("docs/models/glm53-dfly2-b6.md"), "{note}");
     }
 
     #[test]

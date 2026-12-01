@@ -1065,8 +1065,8 @@ impl Architecture {
         // Name what the document is instead.
         if let Some(note) = crate::dfly2::drafter_note(root) {
             return Err(ConfigError::Invalid(format!(
-                "{note}; a drafter is not a servable checkpoint, and no layout describes a \
-                 drafter-only checkpoint yet (docs/models/ds41-dfly2-b6.md)"
+                "{note}; a drafter is not a servable checkpoint: serve its target and name this \
+                 directory in SPARKFLASH_DRAFTER to draft with it"
             )));
         }
         let (parsed, mut coverage) = with_recording(root, || Self::parse(root, tensors));
@@ -3936,6 +3936,7 @@ mod tests {
         assert!(text.contains("3 draft layers"), "{text}");
         assert!(text.contains("blocks of 6"), "{text}");
         assert!(text.contains("docs/models/ds41-dfly2-b6.md"), "{text}");
+        assert!(text.contains("SPARKFLASH_DRAFTER"), "{text}");
     }
 
     const DEEPSEEK: &str =
