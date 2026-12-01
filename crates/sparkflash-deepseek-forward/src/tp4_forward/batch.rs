@@ -140,16 +140,47 @@ pub(super) fn recurrent_decoder_block() -> Option<usize> {
 }
 
 /// Whether prompt rows before the last [decoder_warm] stop after the encoder layers: the
-/// profile's `prefill_decoder_skip` (on by default), off when a recurrent block sits among the
-/// decoder layers ([recurrent_decoder_block]; the ledger says so).
+/// profile's `prefill_decoder_skip` (on by default) on a stack that has an encoder half, else off
+/// ([decoder_skip_rule]).
 ///
 /// # Errors
-/// A profile that asks for the skip over such a stack: refused by name, not ignored.
+/// A profile that asks for the skip over a stack it would corrupt: refused by name, not ignored.
 fn prefill_decoder_skip() -> Result<bool, String> {
     let asked = sparkflash_model::active_profile()
         .diagnostics
         .prefill_decoder_skip;
-    match recurrent_decoder_block() {
+    let sources = !crate::plan::description()
+        .values()
+        .kv_source_layers
+        .is_empty();
+    decoder_skip_rule(asked, sources, recurrent_decoder_block())
+}
+
+/// The decoder skip's rule. The skip holds only for a stack split as DeepSeek's is: the layers up
+/// to the last one that owns compressed keys (`sources`) write every cache a later row reads past
+/// its window, and the layers after them read only their own short window beside those caches.
+/// A stack with no such layer has no encoder half: every layer reads its own keys over the whole
+/// prompt, so a prompt row that stopped halfway would leave the upper layers' caches unwritten
+/// and every later row would attend to whatever an earlier sequence left in that memory. A
+/// recurrent block among the decoder layers folds every prompt row into its state, so it rules
+/// the skip out too. Off for either; asked for over either, refused by name.
+fn decoder_skip_rule(
+    asked: Option<bool>,
+    sources: bool,
+    recurrent: Option<usize>,
+) -> Result<bool, String> {
+    if !sources {
+        return if asked == Some(true) {
+            Err("prefill_decoder_skip: no layer owns compressed keys, so the stack has no encoder \
+                 half and every layer reads its own keys over the whole prompt: a prompt row that \
+                 stopped halfway would leave the upper layers' caches unwritten (leave \
+                 prefill_decoder_skip unset or false)"
+                .to_owned())
+        } else {
+            Ok(false)
+        };
+    }
+    match recurrent {
         None => Ok(asked.unwrap_or(true)),
         Some(layer) if asked == Some(true) => Err(format!(
             "prefill_decoder_skip: block {layer} is a recurrent block among the decoder layers, \
@@ -3516,11 +3547,29 @@ impl Drop for Batch<'_, '_, '_> {
 mod tests {
     use super::{
         DecodeShare, R_MAX, bulk_rows, common_prefix, constraint_refusal, decoder_resume,
-        decoder_warm, encoder_layers, reusable_shared, runs_decoder, share_rows, skip_end_after,
+        decoder_skip_rule, decoder_warm, encoder_layers, reusable_shared, runs_decoder,
+        share_rows, skip_end_after,
     };
     use sparkflash_api::constrained::TokenConstraint;
     use sparkflash_api::vocab::TokenBytes;
     use sparkflash_runtime::tick::PREFIX_REUSE_MIN_ROWS;
+
+    /// The decoder skip runs only on a stack with an encoder half (DeepSeek's compressed-key
+    /// owners) and no recurrent decoder block. A stack without one (Inkling, GLM, the dense arm)
+    /// never skips, and asking for it there is refused: the skipped rows would leave the upper
+    /// layers' caches holding an earlier sequence's rows.
+    #[test]
+    fn the_decoder_skip_needs_an_encoder_half() {
+        assert_eq!(decoder_skip_rule(None, true, None), Ok(true));
+        assert_eq!(decoder_skip_rule(Some(false), true, None), Ok(false));
+        assert_eq!(decoder_skip_rule(Some(true), true, None), Ok(true));
+        assert_eq!(decoder_skip_rule(None, false, None), Ok(false));
+        assert_eq!(decoder_skip_rule(Some(false), false, None), Ok(false));
+        let refused = decoder_skip_rule(Some(true), false, None).expect_err("refused by name");
+        assert!(refused.contains("no encoder half"), "{refused}");
+        assert_eq!(decoder_skip_rule(None, true, Some(30)), Ok(false));
+        assert!(decoder_skip_rule(Some(true), true, Some(30)).is_err());
+    }
 
     /// A GLM serve's kernel rows are the GLM arm's (its row GEMV decode), not the base's
     /// tensor-core decode; DeepSeek keeps its own; an undeclared family keeps the base's rows.

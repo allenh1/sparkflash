@@ -1844,6 +1844,13 @@ world 4 only.
     | drafted repeat | 13.40 ms a token | 14.49 |
 
     The base's drafted 117k turn took 149 verify steps for 512 tokens (3.4 a step).
+
+    Corrected 2026-11-30 (D154): the base's first-token rows are not a prefill. DeepSeek's
+    decoder skip was on for Inkling, so every prompt row but the last 3,176 ran layers 0-23 only
+    and the upper half's caches kept an earlier sequence's rows; the halved first token is that
+    skip. The 117k answer shows it: it quotes "a Python function that returns the n-th Fibonacci
+    number", the greedy turn run before it on the same server, which the long prompt never
+    contains. The decode rows' timings stand; their text does not.
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.
@@ -1866,6 +1873,34 @@ world 4 only.
   serves Inkling as a TP4 group. Every `SPARKFLASH_INKLING_*` name is refused by name with its
   replacement (three read "nothing (unset it)"). `one_stack` 34,548 -> 34,465. Version 3, the
   lanes and turns of the served gate and the drafted legs run in window m5qs28.
+* **Status (2026-11-30, 1M context and the device reply layer, D153).** The four-rank device
+  driver went to HTTP without the Inkling response layer, so on the device arm a thinking
+  message, the answer and a call's JSON reached the client as one content string and no call
+  was ever returned (the layer had also inherited the client's `skip_special_tokens`, which
+  drops every marker). `respond_device` puts the layer over the driver for Inkling only, and the
+  layer asks for the markers whatever the client asked. Window m5ik2 (`3307cd72`): reasoning in
+  `reasoning_content` plain and streamed, `get_weather` returned with `finish_reason: tool_calls`
+  plain and streamed, and the result turn answered from the tool. The profile defaults to 1M:
+  `speculation.draft_window = 65536` (the drafter's full layer becomes a ring), 2048-row prompt
+  chunks and a 10240 MiB lane budget. Lane setup logs the bytes a position adds (8,608) and
+  what a 1K sequence holds (830 MiB).
+  * A lane's peak comes at the last row of a slide step, not at its last row (`4f9412ef`): one of
+    1,048,592 positions holds up to 10,652 MiB on its way, so 10240 MiB backs one of up to
+    1,001,472 positions alone. Admission now checks that peak, and a sequence that outgrew the
+    budget while it ran alone is refused by name instead of being preempted and recomputed
+    forever. About 2.5 GiB stays on the lead rank with the pool full.
+  * Window m5ik3: reasoning and calls pass again; a 993,715-token needle prefilled in ~956 s
+    (with the decoder skip below) and then failed in its first 8-row verify with CUDA 700,
+    reported at layer 20's `epilogue_kv_store` on every rank. Open; to be rerun with the skip off
+    and a core dump on the exception.
+  * **The owner's agent turns hallucinated and failed their calls** (~120k-142k tokens, each
+    resuming the last turn's prefix). Cause: the prompt's decoder skip (D154). It is DeepSeek's:
+    rows before the last `decoder_warm` stop after the "encoder" layers, which on DeepSeek own
+    the compressed keys every later layer reads, the rest keeping a 128-row window. Inkling owns
+    no compressed keys, so the encoder fell back to half the stack, and its upper 24 layers,
+    whose relative attention reads every position, attended over rows an earlier sequence left.
+    Prompts under 3,176 tokens never skipped, which is why the short checks passed. Fixed: the
+    skip needs a layer that owns compressed keys, and asking for it without one is refused.
 
 Order: V, then R, then A, C, M beside I and W; D after R, A and M; one four-node window for the
 producer capture, the version 3 capture and the speed table; S last.
