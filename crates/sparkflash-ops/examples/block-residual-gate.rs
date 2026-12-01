@@ -26,7 +26,8 @@
 //!
 //! The bar, written before the run:
 //! * the stream and every summary equal the host's bit for bit after every leave (the leave is an
-//!   f32 add or a copy, rounded as the host rounds it);
+//!   f32 add or a copy, rounded as the host rounds it; the FFN's add held to BF16 on its store,
+//!   as a BF16 stream's is, the host's sum rounded to nearest even);
 //! * each entry's inputs within relative L2 1e-5 of the host's, row by row (the differences
 //!   allowed are the device's thread-strided dot and square sums, its score scaled by
 //!   `1 / sqrt(hidden)` where the host divides, and `expf` against `exp`);
@@ -320,7 +321,7 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
         // One leave: a seeded output, compared bit for bit after.
         let leave_both = |host: &mut HostPass,
                           blocks: &mut usize,
-                          block_start: bool,
+                          (block_start, held): (bool, bool),
                           seeded: &mut Seeded,
                           what: &str|
          -> Result<bool, String> {
@@ -332,7 +333,7 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
                     rows_d,
                     (stream_d, output_d),
                     (*blocks, block_start, rows),
-                    false,
+                    held,
                 )
                 .map_err(|error| format!("{what}: {error}"))?;
             for (row, output) in outputs.iter().enumerate() {
@@ -342,6 +343,11 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
                     output,
                     block_start,
                 );
+                if held && !block_start {
+                    for value in &mut host.partials[row] {
+                        *value = bf16_held(*value);
+                    }
+                }
             }
             if block_start {
                 *blocks += 1;
@@ -380,7 +386,7 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
             let same = leave_both(
                 &mut host,
                 &mut blocks,
-                layer % block == 0,
+                (layer % block == 0, false),
                 &mut seeded,
                 &format!("layer {layer} attention leave"),
             )?;
@@ -408,7 +414,7 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
             let same = leave_both(
                 &mut host,
                 &mut blocks,
-                false,
+                (false, true),
                 &mut seeded,
                 &format!("layer {layer} ffn leave"),
             )?;
@@ -433,4 +439,11 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
     }
     println!("  chained entries: {chained} run, {chain_breaks} differing from two launches");
     Ok(failures + chain_breaks)
+}
+
+/// `value` rounded to BF16, to nearest even (`__float2bfloat16_rn` on a finite value).
+fn bf16_held(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000;
+    f32::from_bits(rounded)
 }
