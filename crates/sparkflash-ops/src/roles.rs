@@ -1886,7 +1886,7 @@ impl ScaledExperts {
         (layer, rule, table): (&ScaledLayer, sparkflash_model::format::ActivationRule, ScaledTable),
         buffers: &ScaledRows,
         shape: ScaledShape,
-        (rows, grid_items): (usize, u32),
+        rows: usize,
         group: Option<RowMaxFold<'_>>,
     ) -> Result<(), BackendError> {
         use crate::moe::grouped;
@@ -1898,7 +1898,9 @@ impl ScaledExperts {
             caps,
         } = shape;
         let slots = rows * top_k;
-        let items = grid_items as usize;
+        let items = grouped::native_items(slots, experts);
+        let grid_items =
+            u32::try_from(items).map_err(|error| BackendError::new(ROLE, error.to_string()))?;
         let [gate_up_nvf4, down_nvf4, gate_up_mxf8, down_mxf8] = native.passes;
         let (gate_up, down) = match layer.form {
             ScaledForm::Nvfp4 { .. } => (gate_up_nvf4, down_nvf4),
@@ -1911,7 +1913,7 @@ impl ScaledExperts {
             buffers.sorted.0,
             (buffers.items.0, buffers.item_count.0),
             (slots, experts, top_k),
-            grouped::ITEM_ROWS,
+            grouped::NATIVE_ITEM_ROWS,
             items,
         );
         cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
@@ -2094,7 +2096,7 @@ impl ScaledExperts {
                 (layer, rule, table),
                 buffers,
                 shape,
-                (rows, grid_items),
+                rows,
                 group,
             );
         }

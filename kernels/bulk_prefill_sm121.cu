@@ -1606,7 +1606,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_head_tail(
 // epilogue. Against the planes' walk the sum is the same terms in another order and the
 // activation is its exact quantized value rather than that value's 16 leading bits.
 //
-// The tile is bulk_moe_body's: an item's 32 rows by a 128-row weight panel, K in stages of 64,
+// The tile is bulk_moe_body's with BULK_NATIVE_ROWS item rows: an item's rows by a 128-row weight panel, K in stages of 64,
 // the weight stage staged exactly as there (its NVFP4 words are already the MMA's B fragments:
 // lane (g, t) word t and t + 4 of row g are columns 8t..8t+7 and 32+8t..32+8t+7, and the stage's
 // scale word is the four E4M3 scales of its four 16-column blocks in K order, the 4X operand).
@@ -1625,10 +1625,23 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_head_tail(
 //   outer   [rows] f32, each row's outer scale (NVFP4; MXFP8 has none and passes null)
 // ---------------------------------------------------------------------------------------------
 
+// The native passes' item rows (the plan's item_rows, grouped::NATIVE_ITEM_ROWS) and K stages in
+// flight. An item's 64 rows share each staged weight panel; every output is still its K stages'
+// MMAs in order, so the tile changes no bits.
+#ifndef BULK_NATIVE_ROWS
+#define BULK_NATIVE_ROWS 64
+#endif
+#ifndef BULK_NATIVE_STAGES
+#define BULK_NATIVE_STAGES 4
+#endif
+#ifndef BULK_NATIVE_STAGES_MX8
+#define BULK_NATIVE_STAGES_MX8 3
+#endif
+
 template <bool MX8>
 struct BulkNativeStage {
-    uint32_t a[BULK_MOE_ROWS * (MX8 ? 16 : 8)];
-    uint32_t as[BULK_MOE_ROWS];
+    uint32_t a[BULK_NATIVE_ROWS * (MX8 ? 16 : 8)];
+    uint32_t as[BULK_NATIVE_ROWS];
     uint32_t b[BULK_BN * (MX8 ? 16 : 8)];
     uint32_t s[BULK_BN];
 };
@@ -1652,12 +1665,14 @@ __device__ __forceinline__ void bulk_moe_native_body(
     const uint8_t* __restrict__ a_scales, const float* __restrict__ a_outer, int a_scale_stride,
     const float* __restrict__ route_weights, float* __restrict__ out, int topk, int hidden,
     int intermediate, int weight_stride, const Epi epi = Epi()) {
-    constexpr int kStages = BULK_STAGES;
+    constexpr int kStages = MX8 ? BULK_NATIVE_STAGES_MX8 : BULK_NATIVE_STAGES;
+    constexpr int kRows = BULK_NATIVE_ROWS;
+    constexpr int kTiles = kRows / 16;
     constexpr int kRowWords = MX8 ? 16 : 8;
     using Stage = BulkNativeStage<MX8>;
     __shared__ __align__(16) Stage stages[kStages];
-    __shared__ int s_slot[BULK_MOE_ROWS];
-    __shared__ float s_outer[BULK_MOE_ROWS];
+    __shared__ int s_slot[kRows];
+    __shared__ float s_outer[kRows];
     if ((int)blockIdx.y >= *item_count) {
         return;
     }
@@ -1672,7 +1687,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
     const int n0 = blockIdx.x * (GATE_UP ? BULK_BN / 2 : BULK_BN);
     const int packed_row = MX8 ? inner : inner >> 1;
     const int scale_row = MX8 ? inner >> 5 : inner >> 4;
-    if (tid < BULK_MOE_ROWS) {
+    if (tid < kRows) {
         const int slot = tid < count ? sorted[first + tid] : -1;
         s_slot[tid] = slot;
         const int a_index = slot < 0 ? -1 : (GATE_UP ? slot / topk : slot);
@@ -1681,12 +1696,12 @@ __device__ __forceinline__ void bulk_moe_native_body(
     __syncthreads();
 
     // The activation rows: a stage row is 32 (NVFP4) or 64 (MXFP8) code bytes, 16-byte chunks;
-    // threads 0..63 (NVFP4) or 0..127 (MXFP8) copy one chunk each, threads 128..159 a row's scale
-    // word.
+    // threads 0..2 * kRows - 1 (NVFP4) or 0..4 * kRows - 1 (MXFP8) copy one chunk each, threads
+    // 128..128 + kRows - 1 a row's scale word.
     constexpr int kAChunks = MX8 ? 4 : 2;
     const int a_row = tid / kAChunks;
     const int a_chunk = tid % kAChunks;
-    const bool a_copier = tid < BULK_MOE_ROWS * kAChunks;
+    const bool a_copier = tid < kRows * kAChunks;
     const int a_slot = a_copier ? s_slot[a_row] : -1;
     const int a_index = a_slot < 0 ? -1 : (GATE_UP ? a_slot / topk : a_slot);
     const uint8_t* a_row_codes =
@@ -1697,7 +1712,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
         MX8 ? (uint32_t)(a_row * 16 + ((a_chunk ^ (((a_row >> 1) & 1) << 1)) * 4))
             : (uint32_t)(a_row * 8 + ((a_chunk ^ ((a_row >> 2) & 1)) * 4));
     const int as_row = tid - 128;
-    const bool as_copier = as_row >= 0 && as_row < BULK_MOE_ROWS;
+    const bool as_copier = as_row >= 0 && as_row < kRows;
     const int as_slot = as_copier ? s_slot[as_row] : -1;
     const int as_index = as_slot < 0 ? -1 : (GATE_UP ? as_slot / topk : as_slot);
     const uint8_t* as_base =
@@ -1761,9 +1776,9 @@ __device__ __forceinline__ void bulk_moe_native_body(
 
     const int g = lane >> 2;
     const int t = lane & 3;
-    float acc[2][2][4];
+    float acc[kTiles][2][4];
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < kTiles; ++i)
 #pragma unroll
         for (int j = 0; j < 2; ++j)
 #pragma unroll
@@ -1815,7 +1830,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
                 sb[j][1] = (sw >> 8) & 0xffu;
             }
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
+            for (int mt = 0; mt < kTiles; ++mt) {
                 const int r0 = mt * 16 + g;
                 const uint32_t* w0 = &st.a[r0 * kRowWords];
                 const uint32_t* w8 = &st.a[(r0 + 8) * kRowWords];
@@ -1844,7 +1859,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
                 sb[j] = st.s[row];
             }
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
+            for (int mt = 0; mt < kTiles; ++mt) {
                 const int r0 = mt * 16 + g;
                 const uint32_t af[4] = {st.a[r0 * kRowWords + (t ^ b_sw)],
                                         st.a[(r0 + 8) * kRowWords + (t ^ b_sw)],
@@ -1867,7 +1882,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
         const float u2 = scales[expert * 3 + 1];
         const int column = n0 + 8 * warp + 2 * t;
 #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
+        for (int mt = 0; mt < kTiles; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int r = mt * 16 + g + 8 * h;
@@ -1887,7 +1902,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
     } else {
         const float d2 = scales[expert * 3 + 2];
 #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
+        for (int mt = 0; mt < kTiles; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int r = mt * 16 + g + 8 * h;
