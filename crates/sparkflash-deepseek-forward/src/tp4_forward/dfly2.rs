@@ -53,23 +53,23 @@ use sparkflash_model::dfly2::{Dfly2Config, Dfly2Target};
 use sparkflash_weights::safetensors::SafeTensorsSource;
 
 /// The cubin of the drafter's own kernels.
-const CUBIN: &str = "dfly2_sm121.cubin";
+pub(super) const CUBIN: &str = "dfly2_sm121.cubin";
 /// The rows of a step a seed keeps a lane: the next anchor's previous row is one of the step's
 /// last rows (a verify's accepted ones), whichever the acceptance turns out to be.
-const SEED_ROWS: usize = 8;
+pub(super) const SEED_ROWS: usize = 8;
 /// The chain's words: [0] and [1] the anchor (the previous token of the block's first two
 /// slots), [2, 2 + drafts) the drafts, [USED, USED + drafts) the drafts the last pass read,
 /// [PROBS, PROBS + drafts) the drafts' probabilities.
-const CHAIN_WORDS: usize = 24;
-const CHAIN_USED: usize = 9;
-const CHAIN_PROBS: usize = 17;
+pub(super) const CHAIN_WORDS: usize = 24;
+pub(super) const CHAIN_USED: usize = 9;
+pub(super) const CHAIN_PROBS: usize = 17;
 /// opt_draft_pick_seqs writes sequence g's pick at ids[g * stride + 1] and its probability at
 /// ids[g * stride + offset + 1]: with ids = chain + 1 word and stride 1, the drafts land at
 /// chain[2 + g] and the probabilities at chain[CHAIN_PROBS + g].
-const PICK_PROBS_OFFSET: u64 = (CHAIN_PROBS - 2) as u64;
-/// dfly2_scan's chunk (DS_CHUNK) and opt_draft_fold_seqs's most chunks a row (a warp).
+pub(super) const PICK_PROBS_OFFSET: u64 = (CHAIN_PROBS - 2) as u64;
+/// dfly2_scan's chunk width here and opt_draft_fold_seqs's most chunks a row (a warp).
 const SCAN_CHUNK: usize = 1024;
-const FOLD_MAX_CHUNKS: usize = 32;
+pub(super) const FOLD_MAX_CHUNKS: usize = 32;
 /// The most rows a block takes: the decode-rows dense route's rows (dense_rows_sm121.cu).
 const MAX_BLOCK: usize = 8;
 
@@ -208,13 +208,21 @@ impl Dfly2Read {
     /// Whether the drafter can draft the anchor at `pos` of `lane` (its own lane, or [NO_LANE]
     /// for the lane-less sequence).
     pub(super) fn ready(&self, lane: usize, pos: usize) -> bool {
-        let slot = if lane == NO_LANE { self.slots - 1 } else { lane };
+        let slot = if lane == NO_LANE {
+            self.slots - 1
+        } else {
+            lane
+        };
         slot < self.slots && self.holds(slot, pos).is_some()
     }
 
     /// Drops `lane`'s kept rows (its sequence changed under it).
     pub(super) fn forget(&self, lane: usize) {
-        let slot = if lane == NO_LANE { self.slots - 1 } else { lane };
+        let slot = if lane == NO_LANE {
+            self.slots - 1
+        } else {
+            lane
+        };
         if let Some(entry) = self.ctx.borrow_mut().get_mut(slot) {
             *entry = None;
         }
@@ -234,7 +242,7 @@ impl Dfly2Read {
 
 /// How a tensor is cut for this rank.
 #[derive(Clone, Copy)]
-enum Cut {
+pub(super) enum Cut {
     Whole,
     /// The rank's equal share of the first dimension.
     Rows,
@@ -243,7 +251,7 @@ enum Cut {
 }
 
 /// The release's tensors, cut and packed into one device allocation in the order taken.
-struct Pack<'s> {
+pub(super) struct Pack<'s> {
     source: &'s SafeTensorsSource,
     world: usize,
     rank: usize,
@@ -252,6 +260,17 @@ struct Pack<'s> {
 }
 
 impl<'s> Pack<'s> {
+    /// An empty pack over `source` for `rank` of `world`.
+    pub(super) const fn new(source: &'s SafeTensorsSource, world: usize, rank: usize) -> Self {
+        Self {
+            source,
+            world,
+            rank,
+            pieces: Vec::new(),
+            bytes: 0,
+        }
+    }
+
     /// Takes `name` (under `model.`), checking its stored dtype and shape, cut by `cut`: returns
     /// its offset in the pack.
     fn take(
@@ -261,6 +280,37 @@ impl<'s> Pack<'s> {
         shape: &[usize],
         cut: Cut,
     ) -> Result<usize, String> {
+        let (full, ranges, bytes) = self.ranges(name, dtype, shape, cut)?;
+        let offset = self.bytes.next_multiple_of(256);
+        self.bytes = offset + bytes;
+        self.pieces.push((full, ranges, offset));
+        Ok(offset)
+    }
+
+    /// This rank's bytes of `name` (under `model.`), checked and cut as [Self::take] takes it,
+    /// read to the host rather than packed.
+    pub(super) fn read(
+        &self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        cut: Cut,
+    ) -> Result<Vec<u8>, String> {
+        let (full, ranges, _) = self.ranges(name, dtype, shape, cut)?;
+        self.source
+            .read_ranges(&full, &ranges)
+            .map_err(|error| format!("dfly2 {full}: {error}"))
+    }
+
+    /// `name`'s full name, this rank's byte ranges of it and their total, its stored dtype and
+    /// shape checked against `dtype` and `shape`.
+    fn ranges(
+        &self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        cut: Cut,
+    ) -> Result<(String, Vec<(u64, usize)>, usize), String> {
         let full = format!("model.{name}");
         let header = self
             .source
@@ -287,7 +337,10 @@ impl<'s> Pack<'s> {
             Cut::Whole => vec![(0, total)],
             Cut::Rows => {
                 if lead % self.world != 0 {
-                    return Err(format!("dfly2 {full}: {lead} rows do not split {} ways", self.world));
+                    return Err(format!(
+                        "dfly2 {full}: {lead} rows do not split {} ways",
+                        self.world
+                    ));
                 }
                 let share = lead / self.world * row;
                 vec![((self.rank * share) as u64, share)]
@@ -307,10 +360,7 @@ impl<'s> Pack<'s> {
             }
         };
         let bytes: usize = ranges.iter().map(|&(_, len)| len).sum();
-        let offset = self.bytes.next_multiple_of(256);
-        self.bytes = offset + bytes;
-        self.pieces.push((full, ranges, offset));
-        Ok(offset)
+        Ok((full, ranges, bytes))
     }
 
     /// Allocates the pack and reads every piece into it: returns its base.
@@ -347,8 +397,8 @@ pub(super) fn open(
     let cuda = device.cuda;
     let document = std::fs::read_to_string(dir.join("config.json"))
         .map_err(|error| format!("dfly2 {}: {error}", dir.display()))?;
-    let config =
-        Dfly2Config::from_json(&document).map_err(|error| format!("dfly2 {}: {error}", dir.display()))?;
+    let config = Dfly2Config::from_json(&document)
+        .map_err(|error| format!("dfly2 {}: {error}", dir.display()))?;
     if let Some(path) = target_config {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("dfly2: target config {}: {error}", path.display()))?;
@@ -378,9 +428,14 @@ pub(super) fn open(
         .map_err(|_| "dfly2: the arm runs three draft layers".to_owned())?;
     let checks = [
         (config.vocab_size == crate::plan::vocab(), "vocabulary"),
-        (config.target_layers == crate::plan::n_layers(), "target depth"),
         (
-            layers.iter().all(|&layer| layer + 1 < crate::plan::n_layers()),
+            config.target_layers == crate::plan::n_layers(),
+            "target depth",
+        ),
+        (
+            layers
+                .iter()
+                .all(|&layer| layer + 1 < crate::plan::n_layers()),
             "paired layers' depth",
         ),
         (config.hidden_size == dim, "hidden width"),
@@ -390,18 +445,27 @@ pub(super) fn open(
         (config.num_hidden_layers == 3, "draft layers"),
         ((2..=MAX_BLOCK).contains(&block), "block size"),
         (config.index_topk == device.index_topk, "selected keys"),
-        (config.target_index_layers == config.target_kv_layers, "paired layers"),
+        (
+            config.target_index_layers == config.target_kv_layers,
+            "paired layers",
+        ),
         (config.o_groups == geometry.groups * world, "output groups"),
         (config.o_lora_rank == geometry.o_lora_rank, "output rank"),
         (inter == super::draft::local_inter(), "expert width"),
         (config.moe_intermediate_size % world == 0, "expert split"),
         (config.hidden_correction % world == 0, "correction width"),
         (config.max_block_slots == 16, "block slots"),
-        (vocab.div_ceil(SCAN_CHUNK) <= FOLD_MAX_CHUNKS, "vocabulary slice"),
         (
-            layers
-                .iter()
-                .all(|&layer| device.compress_ratio.get(layer).is_some_and(|&ratio| ratio > 0)),
+            vocab.div_ceil(SCAN_CHUNK) <= FOLD_MAX_CHUNKS,
+            "vocabulary slice",
+        ),
+        (
+            layers.iter().all(|&layer| {
+                device
+                    .compress_ratio
+                    .get(layer)
+                    .is_some_and(|&ratio| ratio > 0)
+            }),
             "paired layers' compression",
         ),
         ((block - 1) <= CHAIN_USED - 2, "chain"),
@@ -416,13 +480,7 @@ pub(super) fn open(
     let source = sparkflash_weights::safetensors::open_checkpoint(dir)
         .map_err(|error| format!("dfly2 {}: {error}", dir.display()))?;
     let mut allocations = Vec::new();
-    let mut pack = Pack {
-        source: &source,
-        world,
-        rank,
-        pieces: Vec::new(),
-        bytes: 0,
-    };
+    let mut pack = Pack::new(&source, world, rank);
     let d2 = 2 * dim;
     let q_rows = config.num_attention_heads * latent;
     let o_rows = config.o_groups * geometry.o_lora_rank;
@@ -480,14 +538,34 @@ pub(super) fn open(
             &[config.num_attention_heads],
             Cut::Rows,
         )?;
-        let wo_a = pack.take(&at("attn.wo_a.weight"), "BF16", &[o_rows, o_inner], Cut::Rows)?;
+        let wo_a = pack.take(
+            &at("attn.wo_a.weight"),
+            "BF16",
+            &[o_rows, o_inner],
+            Cut::Rows,
+        )?;
         let wo_b = pack.take(&at("attn.wo_b.weight"), "BF16", &[dim, o_rows], Cut::Cols)?;
         let gate = pack.take(&at("ffn.gate.weight"), "BF16", &[experts, dim], Cut::Whole)?;
         let bias = pack.take(&at("ffn.gate.bias"), "F32", &[experts], Cut::Whole)?;
         let shared = [
-            pack.take(&at("ffn.shared_experts.w1.weight"), "BF16", &[full_inter, dim], Cut::Rows)?,
-            pack.take(&at("ffn.shared_experts.w3.weight"), "BF16", &[full_inter, dim], Cut::Rows)?,
-            pack.take(&at("ffn.shared_experts.w2.weight"), "BF16", &[dim, full_inter], Cut::Cols)?,
+            pack.take(
+                &at("ffn.shared_experts.w1.weight"),
+                "BF16",
+                &[full_inter, dim],
+                Cut::Rows,
+            )?,
+            pack.take(
+                &at("ffn.shared_experts.w3.weight"),
+                "BF16",
+                &[full_inter, dim],
+                Cut::Rows,
+            )?,
+            pack.take(
+                &at("ffn.shared_experts.w2.weight"),
+                "BF16",
+                &[dim, full_inter],
+                Cut::Cols,
+            )?,
         ];
         let mut table = Vec::with_capacity(experts);
         for expert in 0..experts {
@@ -538,7 +616,12 @@ pub(super) fn open(
         // gate then up, adjacent: one two-group projection.
         pack.take(&hc("gate_proj.weight"), "BF16", &[full_corr, d2], Cut::Rows)?,
         pack.take(&hc("up_proj.weight"), "BF16", &[full_corr, d2], Cut::Rows)?,
-        pack.take(&hc("down_proj.weight"), "BF16", &[dim, full_corr], Cut::Cols)?,
+        pack.take(
+            &hc("down_proj.weight"),
+            "BF16",
+            &[dim, full_corr],
+            Cut::Cols,
+        )?,
         pack.take(&ca("q_in.weight"), "BF16", &[lora, d2], Cut::Whole)?,
         pack.take(&ca("kv_in.weight"), "BF16", &[latent, d2], Cut::Whole)?,
         pack.take(&ca("block_gate.weight"), "BF16", &[n_heads, d2], Cut::Whole)?,
@@ -548,7 +631,12 @@ pub(super) fn open(
         pack.take(&ca("attn_sink"), "F32", &[n_heads], Cut::Rows)?,
         pack.take(&ca("block_sink"), "F32", &[n_heads], Cut::Rows)?,
         pack.take(&ca("block_rel_bias"), "F32", &[n_heads, slots16], Cut::Rows)?,
-        pack.take(&ca("block_gate_bias"), "F32", &[n_heads, slots16], Cut::Rows)?,
+        pack.take(
+            &ca("block_gate_bias"),
+            "F32",
+            &[n_heads, slots16],
+            Cut::Rows,
+        )?,
         pack.take(&ca("wo_a.weight"), "BF16", &[o_rows, o_inner], Cut::Rows)?,
         pack.take(&ca("wo_b.weight"), "BF16", &[dim, o_rows], Cut::Cols)?,
     ];
@@ -636,8 +724,8 @@ pub(super) fn open(
     };
 
     let kernels = {
-        let (cubin, _sha) = cached_cubin(&kernel_dir.join(CUBIN))
-            .map_err(|error| format!("dfly2: {error}"))?;
+        let (cubin, _sha) =
+            cached_cubin(&kernel_dir.join(CUBIN)).map_err(|error| format!("dfly2: {error}"))?;
         let mut modules = Vec::new();
         let mut load = |name: &'static str| -> Result<Kernel, String> {
             let (module, kernel) = cuda.load_named(&cubin, name)?;
@@ -726,7 +814,11 @@ pub(super) fn open(
         collapse: alloc(SEED_ROWS * dim * 2)?,
         scan: {
             let entries = MAX_BLOCK * vocab.div_ceil(SCAN_CHUNK);
-            [alloc(entries * 4)?, alloc(entries * 4)?, alloc(entries * 4)?]
+            [
+                alloc(entries * 4)?,
+                alloc(entries * 4)?,
+                alloc(entries * 4)?,
+            ]
         },
         correction,
         passes: Cell::new(Tally::default()),
@@ -765,7 +857,11 @@ impl DeviceLayer<'_> {
         let (ring, codes, scales) = match self.lanes.as_ref() {
             Some(lanes) if lane != NO_LANE => {
                 let pointers = lanes.pointers(lane);
-                (pointers.kv_ring, pointers.store_codes, pointers.store_scales)
+                (
+                    pointers.kv_ring,
+                    pointers.store_codes,
+                    pointers.store_scales,
+                )
             }
             _ => {
                 let seam = self.seam_ring.as_ref().ok_or("dfly2: no seam ring")?;
@@ -1041,6 +1137,7 @@ impl DeviceLayer<'_> {
                 read.scan[2],
                 read.params.device().0,
                 (rank * vocab) as u64,
+                SCAN_CHUNK as u64,
             ],
         )?;
         self.cuda.launch(
@@ -1346,10 +1443,15 @@ impl DeviceLayer<'_> {
         let ctx_pos = d - 1;
         let (world, rank) = exchange;
         let (inv_t, seed) = block.sampler.draft_noise();
-        let params: Vec<u8> = [inv_t as u32, seed as u32, (seed >> 32) as u32, (d + 1) as u32]
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect();
+        let params: Vec<u8> = [
+            inv_t as u32,
+            seed as u32,
+            (seed >> 32) as u32,
+            (d + 1) as u32,
+        ]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
         read.params.write_at(0, &params)?;
         for word in [0u64, 1] {
             self.cuda.launch(
@@ -1460,9 +1562,10 @@ impl DeviceLayer<'_> {
             }
             first_read.get_or_insert_with(std::time::Instant::now);
             // Draft i is exact once the drafts before it were the pass's inputs.
-            let exact = 1 + (0..drafts - 1)
-                .take_while(|&i| words[CHAIN_USED + i] == words[2 + i])
-                .count();
+            let exact = 1
+                + (0..drafts - 1)
+                    .take_while(|&i| words[CHAIN_USED + i] == words[2 + i])
+                    .count();
             if exact >= k {
                 break;
             }

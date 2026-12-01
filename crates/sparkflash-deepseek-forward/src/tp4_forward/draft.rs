@@ -793,7 +793,7 @@ impl DraftState {
     pub(super) fn dfly2_sel_tap(&self) -> Option<(Kernel, u64, [usize; 3])> {
         match self {
             Self::DSpark(d) => d.dfly2.as_ref().map(|read| read.sel_tap()),
-            Self::Stated(_) => None,
+            Self::Stated(s) => s.dfly2_sel_tap(),
         }
     }
 
@@ -802,7 +802,7 @@ impl DraftState {
     pub(super) fn ready(&self, lane: usize, pos: usize) -> bool {
         match self {
             Self::DSpark(d) => d.dfly2.as_ref().is_none_or(|read| read.ready(lane, pos)),
-            Self::Stated(_) => true,
+            Self::Stated(s) => s.ready(lane, pos),
         }
     }
 
@@ -811,9 +811,16 @@ impl DraftState {
         (arena, rows): (&sparkflash_device::arena::ResidentArena, &RowsState),
         dflare: Option<(&std::path::Path, &sparkflash_ops::dflare::DflareConfig)>,
         max_rows: usize,
+        kernel_dir: &std::path::Path,
     ) -> Result<Self, String> {
         Ok(Self::Stated(Box::new(
-            super::stated_draft::StatedDraftState::open(device, (arena, rows), dflare, max_rows)?,
+            super::stated_draft::StatedDraftState::open(
+                device,
+                (arena, rows),
+                dflare,
+                max_rows,
+                kernel_dir,
+            )?,
         )))
     }
 
@@ -1610,16 +1617,7 @@ impl DeviceLayer<'_> {
                 return blocks
                     .iter()
                     .map(|block| {
-                        self.dfly2_block_lane(
-                            rows,
-                            d,
-                            tail,
-                            block,
-                            (embed, exchange),
-                            k,
-                            0,
-                            None,
-                        )
+                        self.dfly2_block_lane(rows, d, tail, block, (embed, exchange), k, 0, None)
                     })
                     .collect();
             }
@@ -2597,14 +2595,7 @@ impl DeviceLayer<'_> {
                 draft.kernels.logits_fp8,
                 (LOGITS_BLOCKS, 1, 1),
                 (512, 1, 1),
-                &[
-                    a,
-                    codes,
-                    scales,
-                    draft.logits,
-                    vocab as u64,
-                    n as u64,
-                ],
+                &[a, codes, scales, draft.logits, vocab as u64, n as u64],
             )?;
         } else {
             for y0 in (0..n).step_by(LOGITS_GROUP) {

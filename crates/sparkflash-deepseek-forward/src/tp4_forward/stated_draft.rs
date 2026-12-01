@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Quantises this rank's BF16 `lm_head.weight` slice in `arena` to a row-scaled E4M3 matrix (D3).
-fn quantize_lm_head_e4m3(
+pub(super) fn quantize_lm_head_e4m3(
     cuda: &Cuda,
     arena: &sparkflash_device::arena::ResidentArena,
     quantize_kernel: Kernel,
@@ -122,16 +122,16 @@ fn all_gather_u32_words(
 }
 
 /// Lightweight `GemvDevice` / `DraftDevice` adapter over `DeviceLayer` + `RowsState`.
-struct StatedDraftDevice<'a, 'b> {
-    device: &'a DeviceLayer<'b>,
-    rows: &'a RowsState,
-    partials: Deviceptr,
-    counters: Deviceptr,
-    reduce_in: Deviceptr,
-    reduce_out: Deviceptr,
-    reduce_f32: Deviceptr,
-    embed_kernel: Option<Kernel>,
-    add_kernel: Option<Kernel>,
+pub(super) struct StatedDraftDevice<'a, 'b> {
+    pub(super) device: &'a DeviceLayer<'b>,
+    pub(super) rows: &'a RowsState,
+    pub(super) partials: Deviceptr,
+    pub(super) counters: Deviceptr,
+    pub(super) reduce_in: Deviceptr,
+    pub(super) reduce_out: Deviceptr,
+    pub(super) reduce_f32: Deviceptr,
+    pub(super) embed_kernel: Option<Kernel>,
+    pub(super) add_kernel: Option<Kernel>,
 }
 
 impl Launcher for StatedDraftDevice<'_, '_> {
@@ -853,6 +853,7 @@ impl MtpDraft {
                     &mut allocations,
                 )?,
                 tables,
+                widths: None,
             },
             shared,
         };
@@ -1995,13 +1996,15 @@ pub(super) fn grouped_draft_stage() -> Option<(usize, crate::plan::StatedBlock)>
     crate::plan::description().stage_block()
 }
 
-/// Active stated-stack drafter: DFlash 2 (D2) when configured, else the checkpoint's DFlare
-/// drafter (doc 09 Inkling D), the stack's draft stage (doc 09 D1) or GLM's MTP layer (D1).
+/// Active stated-stack drafter: the configured drafter directory's (GLM's DFly2 release,
+/// docs/models/glm53-dfly2-b6.md, else DFlash 2, D2), else the checkpoint's DFlare drafter
+/// (doc 09 Inkling D), the stack's draft stage (doc 09 D1) or GLM's MTP layer (D1).
 pub(super) enum StatedDraftKind {
     Mtp(Box<MtpDraft>),
     Stage(Box<StageDraft>),
     DFlash2(Box<DFlash2Draft>),
     Dflare(Box<super::stated_dflare::DflareDraft>),
+    Dfly2(Box<super::stated_dfly2::Dfly2Glm>),
 }
 
 /// The MTP layer's chain, the most drafts a step proposes: the run's `speculation.dspark_k`
@@ -2040,20 +2043,30 @@ pub(super) struct StatedDraftState {
 }
 
 impl StatedDraftState {
-    /// The stack's drafter: the profile's DFlash 2 directory, else the DFlare drafter the
-    /// checkpoint at `checkpoint` holds (`dflare`, [super::stated_dflare::checkpoint_drafter],
-    /// opened over `rows`), else the stack's draft stage or its MTP layer.
+    /// The stack's drafter: the profile's drafter directory (a DFly2 release, its kernels from
+    /// `kernel_dir`, else DFlash 2), else the DFlare drafter the checkpoint at `checkpoint`
+    /// holds (`dflare`, [super::stated_dflare::checkpoint_drafter], opened over `rows`), else
+    /// the stack's draft stage or its MTP layer.
     pub(super) fn open(
         device: &DeviceLayer<'_>,
         (arena, rows): (&sparkflash_device::arena::ResidentArena, &RowsState),
         dflare: Option<(&Path, &sparkflash_ops::dflare::DflareConfig)>,
         max_rows: usize,
+        kernel_dir: &Path,
     ) -> Result<Self, String> {
         let drafter_dir = sparkflash_model::active_profile()
             .speculation
             .drafter
             .clone();
-        let (kind, block_size) = if let Some(dir) = drafter_dir {
+        let (kind, block_size) = if let Some(dir) = drafter_dir
+            .as_deref()
+            .filter(|dir| super::stated_dfly2::Dfly2Glm::names(Path::new(dir)))
+        {
+            let draft =
+                super::stated_dfly2::Dfly2Glm::open(device, arena, kernel_dir, Path::new(dir))?;
+            let block = draft.drafts();
+            (StatedDraftKind::Dfly2(Box::new(draft)), block)
+        } else if let Some(dir) = drafter_dir {
             let dflash = DFlash2Draft::open(device, arena, Path::new(&dir), max_rows)?;
             let block = dflash.block_size().clamp(1, super::rows::R_MAX - 1);
             (StatedDraftKind::DFlash2(Box::new(dflash)), block)
@@ -2097,9 +2110,27 @@ impl StatedDraftState {
     pub(super) fn dflash_tap(&self) -> Option<(Kernel, Deviceptr, Vec<usize>, usize)> {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => Some(d.tap_info()),
-            StatedDraftKind::Mtp(_) | StatedDraftKind::Stage(_) | StatedDraftKind::Dflare(_) => {
-                None
-            }
+            StatedDraftKind::Mtp(_)
+            | StatedDraftKind::Stage(_)
+            | StatedDraftKind::Dflare(_)
+            | StatedDraftKind::Dfly2(_) => None,
+        }
+    }
+
+    /// A DFly2 drafter's selection tap (the copy kernel, the buffer, the paired layers).
+    pub(super) fn dfly2_sel_tap(&self) -> Option<(Kernel, u64, [usize; 3])> {
+        match &self.kind {
+            StatedDraftKind::Dfly2(d) => Some(d.sel_tap()),
+            _ => None,
+        }
+    }
+
+    /// Whether the drafter can draft the anchor at `pos` of `lane`: a DFly2 drafter reads the
+    /// target's rows before the anchor, which a step it did not see leaves it without.
+    pub(super) fn ready(&self, lane: usize, pos: usize) -> bool {
+        match &self.kind {
+            StatedDraftKind::Dfly2(d) => d.ready(lane, pos),
+            _ => true,
         }
     }
 
@@ -2124,7 +2155,7 @@ impl StatedDraftState {
     /// and the draft stage's lane state is the lane copy's, or enters on zero.
     pub(super) fn adopt_start(&self, src: usize, start: usize, shared: usize) -> usize {
         match &self.kind {
-            StatedDraftKind::DFlash2(_) => start,
+            StatedDraftKind::DFlash2(_) | StatedDraftKind::Dfly2(_) => start,
             StatedDraftKind::Mtp(m) => m.adopt_start(src, start, shared),
             StatedDraftKind::Dflare(_) | StatedDraftKind::Stage(_) => start,
         }
@@ -2140,6 +2171,11 @@ impl StatedDraftState {
     ) -> Result<(), String> {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => d.adopt(device.cuda, own, src),
+            StatedDraftKind::Dfly2(d) => {
+                // Its kept rows are the step's last ones; the adopting lane's next step seeds it.
+                d.forget(own);
+                Ok(())
+            }
             StatedDraftKind::Mtp(m) => m.adopt(device, own, src, start),
             StatedDraftKind::Dflare(_) | StatedDraftKind::Stage(_) => Ok(()),
         }
@@ -2154,6 +2190,7 @@ impl StatedDraftState {
     ) -> Result<(), String> {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => d.seed(device, rows, p0, n),
+            StatedDraftKind::Dfly2(d) => d.seed(device, rows, p0, n),
             StatedDraftKind::Dflare(d) => d.seed(device, rows, p0, n),
             StatedDraftKind::Mtp(m) => m.seed(device, rows, p0, n),
             StatedDraftKind::Stage(stage) => stage.seed(device, rows, p0, n),
@@ -2176,6 +2213,7 @@ impl StatedDraftState {
     ) -> Result<Vec<Drafts>, String> {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => d.draft_blocks(device, rows, transport, blocks, k),
+            StatedDraftKind::Dfly2(d) => d.draft_blocks(device, rows, blocks, k, more),
             StatedDraftKind::Dflare(d) => d.draft_blocks(device, rows, blocks, k),
             StatedDraftKind::Mtp(m) => {
                 m.draft_blocks(device, rows, tail, transport, blocks, k, more)
@@ -2190,6 +2228,7 @@ impl StatedDraftState {
         cuda.free_buffers(&[&self.ids]);
         match self.kind {
             StatedDraftKind::DFlash2(d) => d.release(cuda),
+            StatedDraftKind::Dfly2(d) => d.release(cuda),
             StatedDraftKind::Dflare(d) => d.release(cuda),
             StatedDraftKind::Mtp(m) => m.release(cuda),
             StatedDraftKind::Stage(stage) => stage.release(cuda),

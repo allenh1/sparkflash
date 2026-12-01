@@ -71,11 +71,11 @@ const EXPERT_TILE: usize = 32;
 /// One sublayer's manifold mix: the `fn` projection, its f32 scale and base, and the sublayer
 /// norm's BF16 gains.
 #[derive(Debug, Clone, Copy)]
-struct Mix {
-    projection: TiledMatrix,
-    scale: Deviceptr,
-    base: Deviceptr,
-    norm: Deviceptr,
+pub(super) struct Mix {
+    pub(super) projection: TiledMatrix,
+    pub(super) scale: Deviceptr,
+    pub(super) base: Deviceptr,
+    pub(super) norm: Deviceptr,
 }
 
 /// One low-rank connection's tensors (`layers.{layer}.hc_attn`, `layers.{layer}.hc_ffn` or the
@@ -256,6 +256,9 @@ pub(super) enum StatedRoute {
     Noaux {
         bias: Deviceptr,
         tables: [Deviceptr; 3],
+        /// A drafter's own (experts, top-k) where they are not the stack's (the DFly2 drafter's
+        /// 128 experts top-3, [super::stated_dfly2]); `None` routes by the stack's widths.
+        widths: Option<(usize, usize)>,
     },
     /// The softmax top-k (`score_func = softmax`, Qwen's), each expert on the shared token
     /// expert passes of its form from one `[experts][6]` table (gate, up and down, each its codes
@@ -632,6 +635,30 @@ pub(super) fn matrix(
             Ok(TiledMatrix::whole(weight.ptr, None, rows, columns))
         }
     }
+}
+
+/// A `kv_b` (`[heads (nope + value), latent]` values) in the absorbed attention's f32 layout
+/// ([AbsorbedWeights::kv_b]): a head's key rows as stored, then its value rows transposed to
+/// `[latent][value]`, as little-endian bytes.
+pub(super) fn absorbed_kv_b_layout(decoded: &[f32], geometry: AbsorbedGeometry) -> Vec<u8> {
+    let AbsorbedGeometry {
+        heads,
+        nope,
+        value,
+        latent,
+        ..
+    } = geometry;
+    let mut laid = Vec::with_capacity(heads * (nope + value) * latent);
+    for head in 0..heads {
+        let first = head * (nope + value);
+        laid.extend_from_slice(&decoded[first * latent..(first + nope) * latent]);
+        for column in 0..latent {
+            for row in 0..value {
+                laid.push(decoded[(first + nope + row) * latent + column]);
+            }
+        }
+    }
+    laid.iter().flat_map(|value| value.to_le_bytes()).collect()
 }
 
 /// The norm tail a sublayer (`attn` or `ffn`) reads its input through, one spelling for every
@@ -1137,17 +1164,7 @@ impl DeviceLayer<'_> {
                     .collect()
             }
         };
-        let mut laid = Vec::with_capacity(rows * latent);
-        for head in 0..heads {
-            let first = head * (nope + value);
-            laid.extend_from_slice(&decoded[first * latent..(first + nope) * latent]);
-            for column in 0..latent {
-                for row in 0..value {
-                    laid.push(decoded[(first + nope + row) * latent + column]);
-                }
-            }
-        }
-        let bytes: Vec<u8> = laid.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let bytes = absorbed_kv_b_layout(&decoded, geometry);
         Ok((self.stated_upload(&bytes, allocations)?, bf16_pair))
     }
 
@@ -1872,6 +1889,7 @@ impl DeviceLayer<'_> {
                                 )
                                 .map_err(what)?,
                             tables,
+                            widths: None,
                         }
                     };
                     FfnTensors::Moe {
@@ -2454,7 +2472,7 @@ impl DeviceLayer<'_> {
 
     /// The absorbed block's lane regions for every segment of `segs`: the attention's (latent
     /// cache, scales) and the indexer's (keys, gates, pooled keys).
-    fn absorbed_segments(
+    pub(super) fn absorbed_segments(
         &self,
         layer: usize,
         segs: &[super::lanes::Seg],
@@ -2910,6 +2928,37 @@ impl DeviceLayer<'_> {
             .map_err(what)?;
             if sublayer == 0 {
                 self.stated_mixer(rows, (stated, state), &tensors, layer, segs, n)?;
+                // The GLM DFly2 drafter's selection tap (super::stated_dfly2): after a paired
+                // layer's attention, a pass's picks and counts at it, which the next sparse layer
+                // overwrites. Bulk and split passes are not kept: their next step is a plain one.
+                let rows_max = super::rows::R_MAX;
+                if let Some((copy, tap, layers)) = rows.dfly2_sel.as_ref()
+                    && sp.is_none()
+                    && n <= rows_max
+                    && let Some(slot) = layers.iter().position(|&paired| paired == layer)
+                    && let Some(pooled) = state.pooled
+                {
+                    for (src, dst, words) in [
+                        (
+                            pooled.selected.0,
+                            tap + (slot * rows_max * MAX_SELECTED_TOKENS * 4) as u64,
+                            n * MAX_SELECTED_TOKENS,
+                        ),
+                        (
+                            pooled.count.0,
+                            tap + ((3 * rows_max * MAX_SELECTED_TOKENS + slot * rows_max) * 4)
+                                as u64,
+                            n,
+                        ),
+                    ] {
+                        self.cuda.launch(
+                            *copy,
+                            (words.div_ceil(256).min(1024) as u32, 1, 1),
+                            (256, 1, 1),
+                            &[src, dst, words as u64],
+                        )?;
+                    }
+                }
                 cx.call(
                     stated.token[3],
                     calls::narrow(b.attn_out, state.branch.0, n * dim),
@@ -3654,7 +3703,8 @@ impl DeviceLayer<'_> {
                 shared,
             } => {
                 let widths = stated.widths;
-                let (experts, top_k, inter) = (widths.experts, widths.top_k, widths.routed_inter);
+                let (mut experts, mut top_k, inter) =
+                    (widths.experts, widths.top_k, widths.routed_inter);
                 let values = crate::plan::description().values();
                 let cx = RowsCx::new(self.cuda, n, share);
                 // A softmax route on the typed walk takes its router's logits as the producer's
@@ -3672,7 +3722,23 @@ impl DeviceLayer<'_> {
                         .map_err(what)?;
                 }
                 let (bias, tables) = match *route {
-                    StatedRoute::Noaux { bias, tables } => (bias, tables),
+                    StatedRoute::Noaux {
+                        bias,
+                        tables,
+                        widths: own,
+                    } => {
+                        if let Some((own_experts, own_top_k)) = own {
+                            if own_experts > widths.experts || own_top_k > widths.top_k {
+                                return Err(format!(
+                                    "rows layer {layer}: {own_experts} experts top-{own_top_k} \
+                                     route past the rows' {} experts top-{}",
+                                    widths.experts, widths.top_k
+                                ));
+                            }
+                            (experts, top_k) = (own_experts, own_top_k);
+                        }
+                        (bias, tables)
+                    }
                     StatedRoute::Scaled {
                         bias,
                         layer: scaled,

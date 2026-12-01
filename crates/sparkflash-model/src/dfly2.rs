@@ -780,6 +780,278 @@ impl Dfly2Config {
     }
 }
 
+/// The GLM-5.3-Flash DFly2 drafter's shape and wiring ([AngelSlim/GLM-5.3-Flash-DFly2-B6],
+/// docs/models/glm53-dfly2-b6.md), as its 'config.json' states them.
+///
+/// Unlike the DeepSeek release, this one is stored as a plain GLM-shaped text document (the
+/// drafter's own three layers at the top level, the drafting facts under 'dflash_config'), in
+/// BF16 only. Its layers are GLM's absorbed MLA with no rope (`qk_rope_head_dim` 0), a causal
+/// block, a sigmoid noaux top-k over its own 128 experts with one shared expert, and the mHC
+/// residual; its correction attends the last paired layer's cache through a gated read of the
+/// block's own keys.
+///
+/// [AngelSlim/GLM-5.3-Flash-DFly2-B6]: https://huggingface.co/AngelSlim/GLM-5.3-Flash-DFly2-B6
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dfly2GlmConfig {
+    pub hidden_size: usize,
+    pub vocab_size: usize,
+    /// The drafter's own layers, one a paired target layer.
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub qk_nope_head_dim: usize,
+    pub v_head_dim: usize,
+    pub moe_intermediate_size: usize,
+    pub n_routed_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub n_shared_experts: usize,
+    pub routed_scaling_factor: f64,
+    pub norm_topk_prob: bool,
+    pub swiglu_limit: f64,
+    pub shared_expert_swiglu_clamp: bool,
+    pub hc_mult: usize,
+    pub hc_sinkhorn_iters: usize,
+    pub hc_eps: f64,
+    pub rms_norm_eps: f64,
+    /// The rows a block takes: the anchor, then `block_size - 1` drafts.
+    pub block_size: usize,
+    pub mask_token_id: u32,
+    /// The target layer each draft layer is paired with, in layer order.
+    pub target_kv_layers: Vec<usize>,
+    /// The selections a paired layer keeps a row.
+    pub target_index_topk: usize,
+    /// The correction MLP's intermediate width.
+    pub correction_inter: usize,
+}
+
+#[derive(Deserialize)]
+struct GlmRoot {
+    #[serde(default)]
+    architectures: Vec<String>,
+    #[serde(default)]
+    model_type: String,
+    hidden_size: usize,
+    vocab_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    q_lora_rank: usize,
+    kv_lora_rank: usize,
+    qk_nope_head_dim: usize,
+    qk_rope_head_dim: usize,
+    v_head_dim: usize,
+    moe_intermediate_size: usize,
+    n_routed_experts: usize,
+    num_experts_per_tok: usize,
+    n_shared_experts: usize,
+    routed_scaling_factor: f64,
+    norm_topk_prob: bool,
+    swiglu_limit: f64,
+    #[serde(default)]
+    shared_expert_swiglu_clamp: bool,
+    scoring_func: String,
+    topk_method: String,
+    #[serde(default)]
+    first_k_dense_replace: usize,
+    #[serde(default)]
+    mlp_layer_types: Vec<String>,
+    #[serde(default)]
+    mhc: bool,
+    hc_mult: usize,
+    hc_sinkhorn_iters: usize,
+    hc_eps: f64,
+    rms_norm_eps: f64,
+    dflash_config: GlmDflashSection,
+}
+
+#[derive(Deserialize)]
+struct GlmDflashSection {
+    block_size: usize,
+    mask_token_id: u32,
+    causal: bool,
+    target_kv_layers: Vec<usize>,
+    target_index_topk: usize,
+    mtp_fusion: String,
+    hidden_correction: GlmCorrectionSection,
+}
+
+#[derive(Deserialize)]
+struct GlmCorrectionSection {
+    intermediate_size: usize,
+    attentive: GlmAttentiveSection,
+}
+
+#[derive(Deserialize)]
+struct GlmAttentiveSection {
+    source_layer: i64,
+    block_mode: String,
+    block_kv_in: String,
+}
+
+impl Dfly2GlmConfig {
+    /// The checkpoint class this module runs.
+    pub const ARCHITECTURE: &'static str = "DFlyGlm53DraftModel";
+
+    /// Whether a 'config.json' document names this drafter's class.
+    #[must_use]
+    pub fn names_class(text: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(text).is_ok_and(|root| {
+            root.get("architectures")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|classes| {
+                    classes
+                        .iter()
+                        .any(|class| class.as_str() == Some(Self::ARCHITECTURE))
+                })
+        })
+    }
+
+    /// Parse the GLM DFly2 drafter's 'config.json'.
+    ///
+    /// # Errors
+    /// [ConfigError::Json] for a malformed document and [ConfigError::Invalid], by name, for a
+    /// drafter this arm does not run: another class, a rope, a non-causal block, a fusion or
+    /// correction mode other than the release's, a route other than the sigmoid noaux top-k, a
+    /// dense layer, or a block past [MIN_BLOCK_SIZE]..=[MAX_BLOCK_SIZE].
+    pub fn from_json(text: &str) -> Result<Self, ConfigError> {
+        let root: GlmRoot =
+            serde_json::from_str(text).map_err(|error| ConfigError::Json(error.to_string()))?;
+        let refuse = |what: String| Err(ConfigError::Invalid(what));
+        if !root
+            .architectures
+            .iter()
+            .any(|name| name == Self::ARCHITECTURE)
+        {
+            return refuse(format!(
+                "architectures {:?} do not name {}",
+                root.architectures,
+                Self::ARCHITECTURE
+            ));
+        }
+        if !root.model_type.is_empty() && root.model_type != "glm5_next_text" {
+            return refuse(format!(
+                "model_type {:?}; the GLM drafter is stored as glm5_next_text",
+                root.model_type
+            ));
+        }
+        let section = root.dflash_config;
+        let attentive = &section.hidden_correction.attentive;
+        let checks: [(bool, String); 12] = [
+            (
+                root.qk_rope_head_dim == 0,
+                format!(
+                    "qk_rope_head_dim {}; the target's MLA has no rope",
+                    root.qk_rope_head_dim
+                ),
+            ),
+            (
+                section.causal,
+                "dflash_config.causal false; this arm drafts a causal block".to_owned(),
+            ),
+            (
+                section.mtp_fusion == "slot0",
+                format!("mtp_fusion {:?}; only slot0 is run", section.mtp_fusion),
+            ),
+            (
+                attentive.block_mode == "gated",
+                format!(
+                    "attentive.block_mode {:?}; only gated is run",
+                    attentive.block_mode
+                ),
+            ),
+            (
+                attentive.block_kv_in == "hidden_embed",
+                format!(
+                    "attentive.block_kv_in {:?}; only hidden_embed is run",
+                    attentive.block_kv_in
+                ),
+            ),
+            (
+                attentive.source_layer == -1,
+                format!(
+                    "attentive.source_layer {}; the correction reads the last paired layer (-1)",
+                    attentive.source_layer
+                ),
+            ),
+            (
+                root.scoring_func == "sigmoid" && root.topk_method == "noaux_tc",
+                format!(
+                    "scoring_func {:?} / topk_method {:?}; only the sigmoid noaux_tc route is run",
+                    root.scoring_func, root.topk_method
+                ),
+            ),
+            (
+                root.first_k_dense_replace == 0
+                    && root.mlp_layer_types.iter().all(|kind| kind == "sparse"),
+                "a dense draft layer; every draft layer here is routed".to_owned(),
+            ),
+            (
+                root.mhc,
+                "mhc false; the draft layers run the target's manifold mix".to_owned(),
+            ),
+            (
+                (MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&section.block_size),
+                format!(
+                    "block_size {}; a block takes {MIN_BLOCK_SIZE}..={MAX_BLOCK_SIZE} rows",
+                    section.block_size
+                ),
+            ),
+            (
+                section.target_kv_layers.len() == root.num_hidden_layers,
+                format!(
+                    "target_kv_layers {:?} pair {} layers, the drafter has {}",
+                    section.target_kv_layers,
+                    section.target_kv_layers.len(),
+                    root.num_hidden_layers
+                ),
+            ),
+            (
+                root.n_shared_experts == 1 && root.num_experts_per_tok <= root.n_routed_experts,
+                format!(
+                    "{} shared experts, top-{} of {}; the arm runs one shared expert",
+                    root.n_shared_experts, root.num_experts_per_tok, root.n_routed_experts
+                ),
+            ),
+        ];
+        if let Some((_, what)) = checks.into_iter().find(|(ok, _)| !ok) {
+            return refuse(what);
+        }
+        Ok(Self {
+            hidden_size: root.hidden_size,
+            vocab_size: root.vocab_size,
+            num_hidden_layers: root.num_hidden_layers,
+            num_attention_heads: root.num_attention_heads,
+            q_lora_rank: root.q_lora_rank,
+            kv_lora_rank: root.kv_lora_rank,
+            qk_nope_head_dim: root.qk_nope_head_dim,
+            v_head_dim: root.v_head_dim,
+            moe_intermediate_size: root.moe_intermediate_size,
+            n_routed_experts: root.n_routed_experts,
+            num_experts_per_tok: root.num_experts_per_tok,
+            n_shared_experts: root.n_shared_experts,
+            routed_scaling_factor: root.routed_scaling_factor,
+            norm_topk_prob: root.norm_topk_prob,
+            swiglu_limit: root.swiglu_limit,
+            shared_expert_swiglu_clamp: root.shared_expert_swiglu_clamp,
+            hc_mult: root.hc_mult,
+            hc_sinkhorn_iters: root.hc_sinkhorn_iters,
+            hc_eps: root.hc_eps,
+            rms_norm_eps: root.rms_norm_eps,
+            block_size: section.block_size,
+            mask_token_id: section.mask_token_id,
+            target_kv_layers: section.target_kv_layers,
+            target_index_topk: section.target_index_topk,
+            correction_inter: section.hidden_correction.intermediate_size,
+        })
+    }
+
+    /// The drafts a block proposes after its anchor.
+    #[must_use]
+    pub const fn drafts(&self) -> usize {
+        self.block_size - 1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,6 +1097,42 @@ mod tests {
             "dense_dtype": "bfloat16"
         }
     }"#;
+
+    /// The GLM release's document at its own numbers (docs/models/glm53-dfly2-b6.md).
+    const RELEASED_GLM: &str = r#"{
+        "architectures": ["DFlyGlm53DraftModel"], "model_type": "glm5_next_text",
+        "hidden_size": 4096, "vocab_size": 154880, "num_hidden_layers": 3,
+        "num_attention_heads": 64, "q_lora_rank": 1536, "kv_lora_rank": 512,
+        "qk_nope_head_dim": 256, "qk_rope_head_dim": 0, "v_head_dim": 256,
+        "moe_intermediate_size": 2048, "n_routed_experts": 128, "num_experts_per_tok": 3,
+        "n_shared_experts": 1, "routed_scaling_factor": 2.5, "norm_topk_prob": true,
+        "swiglu_limit": 10.0, "shared_expert_swiglu_clamp": true, "scoring_func": "sigmoid",
+        "topk_method": "noaux_tc", "first_k_dense_replace": 0,
+        "mlp_layer_types": ["sparse", "sparse", "sparse"], "mhc": true, "hc_mult": 4,
+        "hc_sinkhorn_iters": 20, "hc_eps": 1e-6, "rms_norm_eps": 1e-5,
+        "dflash_config": {
+            "block_size": 6, "mask_token_id": 154821, "causal": true,
+            "target_kv_layers": [35, 39, 43], "target_index_topk": 2048, "mtp_fusion": "slot0",
+            "hidden_correction": {"intermediate_size": 4096,
+                "attentive": {"source_layer": -1, "block_mode": "gated",
+                              "block_kv_in": "hidden_embed"}}
+        }
+    }"#;
+
+    #[test]
+    fn the_released_glm_drafter_parses_and_a_rope_is_refused() {
+        assert!(Dfly2GlmConfig::names_class(RELEASED_GLM));
+        let config = Dfly2GlmConfig::from_json(RELEASED_GLM).unwrap();
+        assert_eq!(config.target_kv_layers, vec![35, 39, 43]);
+        assert_eq!(config.drafts(), 5);
+        assert_eq!(config.correction_inter, 4096);
+        let roped = RELEASED_GLM.replace("\"qk_rope_head_dim\": 0", "\"qk_rope_head_dim\": 64");
+        let error = Dfly2GlmConfig::from_json(&roped).unwrap_err().to_string();
+        assert!(error.contains("qk_rope_head_dim 64"), "{error}");
+        let parallel = RELEASED_GLM.replace("\"causal\": true", "\"causal\": false");
+        assert!(Dfly2GlmConfig::from_json(&parallel).is_err());
+        assert!(!Dfly2GlmConfig::names_class(RELEASED));
+    }
 
     #[test]
     fn the_released_drafter_parses() {

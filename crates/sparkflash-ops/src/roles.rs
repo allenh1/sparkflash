@@ -5345,9 +5345,31 @@ impl AbsorbedMla {
         cx: &C,
         weights: &AbsorbedWeights<'_, C::Linear>,
         rows: &AbsorbedRows,
+        selection: (Deviceptr, Deviceptr),
+        output: Deviceptr,
+        flags: (bool, bool, bool),
+    ) -> Result<(), BackendError> {
+        self.attend_with(cx, weights, rows, selection, output, flags, None)
+    }
+
+    /// [Self::attend] with `mixed`, a hook on the token kernels between the mix and the value
+    /// projection: it gets each segment's first row and rows, and may add to their mixed latents
+    /// (`rows.mixed`, `heads x latent` f32 a row) before they are projected. The DFly2 drafter's
+    /// correction adds its gated block read there. The bulk body mixes and projects in one pass,
+    /// so a hook is refused on it.
+    ///
+    /// # Errors
+    /// As [Self::attend], a hook on the bulk body, or the hook's own.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn attend_with<C: DeviceCx>(
+        &self,
+        cx: &C,
+        weights: &AbsorbedWeights<'_, C::Linear>,
+        rows: &AbsorbedRows,
         (selected, count): (Deviceptr, Deviceptr),
         output: Deviceptr,
         (quantise, stated, prompt): (bool, bool, bool),
+        mixed: Option<&dyn Fn(u64, u32) -> Result<(), BackendError>>,
     ) -> Result<(), BackendError> {
         let AbsorbedGeometry {
             heads,
@@ -5362,6 +5384,14 @@ impl AbsorbedMla {
             .bulk
             .filter(|_| self.bulk_attends(quantise, prompt, total_rows))
         {
+            if mixed.is_some() {
+                return Err(BackendError::new(
+                    "absorbed attention",
+                    "a hook on the mixed latents runs on the token kernels, and these rows take \
+                     the bulk body"
+                        .to_owned(),
+                ));
+            }
             let row_tiles = total_rows.div_ceil(128) as u32;
             match weights.kv_b_bf16 {
                 Some((_, key_t)) => cx.launch(
@@ -5567,6 +5597,9 @@ impl AbsorbedMla {
                 ]
                 .concat(),
             )?;
+            if let Some(hook) = mixed {
+                hook(first, len)?;
+            }
             cx.launch(
                 self.kernels[6],
                 (

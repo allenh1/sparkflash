@@ -329,7 +329,9 @@ pub(super) struct RowsState {
     /// The DFly2 drafter's selection capture (super::dfly2): a u32 copy kernel, the
     /// `[3][R_MAX][selected_stride]` buffer, and the layers whose seams it runs before (each the
     /// layer after a paired one, whose selections the selected buffer still holds then). Steps
-    /// over R_MAX rows are not captured.
+    /// over R_MAX rows are not captured. On a stated stack (super::stated_dfly2) the layers are
+    /// the paired ones themselves: the tap runs after each one's attention, keeping a pass of at
+    /// most R_MAX rows' picks and counts (`[3][R_MAX]` i32 after the selections).
     pub(super) dfly2_sel: Option<(Kernel, u64, [usize; 3])>,
     /// DFlash 2 target-layer capture for a stated stack: `(q4d_capture, features, target_layers, feature_width)`.
     pub(super) dflash_tap: Option<(Kernel, Deviceptr, Vec<usize>, usize)>,

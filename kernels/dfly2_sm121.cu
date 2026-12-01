@@ -13,8 +13,9 @@
 // limitations under the License.
 //
 // The arithmetic follows Tencent Hunyuan's AngelSpec (commit 9f11dd0, Apache License 2.0):
-// angelspec/models/draft/dsv41_mla.py, dsv41_attentive_correction.py and models/dflash.py, read
-// for the DFly2 drafter's operations; no AngelSpec source is copied (NOTICE).
+// angelspec/models/draft/dsv41_mla.py, dsv41_attentive_correction.py, glm53_mla.py,
+// attentive_correction.py and models/dflash.py, read for the DFly2 drafters' operations; no
+// AngelSpec source is copied (NOTICE).
 
 // kernels/dfly2_sm121.cu
 //
@@ -36,6 +37,20 @@
 //   dfly2_add_bf16   a + b over BF16 values.
 //   dfly2_widen_row  one embedding row widened to f32 (the mask row of the block).
 //   dfly2_copy_u32   an on-stream copy of 32-bit words.
+//
+// The GLM-5.3-Flash drafter's (crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dfly2.rs,
+// docs/models/glm53-dfly2-b6.md), whose attention runs on the base's absorbed MLA bodies:
+//
+//   dfly2_glm_select      each block row's picks: the paired layer's picks of the anchor's
+//                         previous row, then (with `append`) the block's positions up to its own.
+//   dfly2_glm_block_in    the block's input rows (the anchor's embedding plus the gated fusion,
+//                         then the mask's) as the first layer's input and every stream copy.
+//   dfly2_glm_collapse    a sublayer's input: the streams folded by a mix's pre coefficients
+//                         (copy 0 without them), rounded to BF16, then the BF16 RMSNorm.
+//   dfly2_glm_cat_norm    [norm_a(a) ; norm_b(b)] rows of f32 rows or embedding rows by id.
+//   dfly2_glm_block_read  the correction's gated causal read of the block keys, added to the
+//                         context read's mixed latents before the value projection.
+//   dfly2_glm_add         out = bf16(bf16(a) + b), a f32 and b the BF16 wire.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -343,12 +358,13 @@ extern "C" __global__ void __launch_bounds__(DF_THREADS) dfly2_attn(
 }
 
 // Row r's chunk blockIdx.x of the rank's head slice (`vocab` entries, logits_stride floats a
-// row): the greatest value (logit, or logit * inv_t + Gumbel(seed, pos0 + r, id_base + entry) when
-// sampling), the first index holding it, and the chunk's mass sum exp(value - greatest), at
-// [r][chunk] of the three outputs. params = [inv_t bits, seed low, seed high, pos0].
+// row, `width` entries a chunk): the greatest value (logit, or logit * inv_t + Gumbel(seed, pos0 +
+// r, id_base + entry) when sampling), the first index holding it, and the chunk's mass sum
+// exp(value - greatest), at [r][chunk] of the three outputs. params = [inv_t bits, seed low, seed
+// high, pos0]. The fold reads at most a warp of chunks a row, so a wider slice takes wider chunks
+// (DeepSeek's 1024, GLM's 2048).
 #define DS_THREADS 512u
 #define DS_WARPS (DS_THREADS / 32u)
-#define DS_CHUNK 1024u
 
 __device__ __forceinline__ void ds_fold(float &best, uint32_t &best_i, float &sum, float o_best, uint32_t o_i,
                                         float o_sum) {
@@ -370,7 +386,8 @@ extern "C" __global__ void __launch_bounds__(DS_THREADS) dfly2_scan(
     uint32_t *__restrict__ block_arg,
     float *__restrict__ block_sum,
     const uint32_t *__restrict__ params,
-    const uint32_t id_base) {
+    const uint32_t id_base,
+    const uint32_t width) {
     __shared__ float s_best[DS_WARPS];
     __shared__ float s_sum[DS_WARPS];
     __shared__ uint32_t s_best_i[DS_WARPS];
@@ -385,8 +402,8 @@ extern "C" __global__ void __launch_bounds__(DS_THREADS) dfly2_scan(
     const float *row = logits + (uint64_t)r * logits_stride;
     float best = DF_NEG_MAX, sum = 0.0f;
     uint32_t best_i = 0xffffffffu;
-    const uint32_t end = (chunk + 1u) * DS_CHUNK < vocab ? (chunk + 1u) * DS_CHUNK : vocab;
-    for (uint32_t entry = chunk * DS_CHUNK + t; entry < end; entry += DS_THREADS) {
+    const uint32_t end = (chunk + 1u) * width < vocab ? (chunk + 1u) * width : vocab;
+    for (uint32_t entry = chunk * width + t; entry < end; entry += DS_THREADS) {
         const float logit = row[entry];
         const float value =
             inv_t == 0.0f ? logit : fmaf(logit, inv_t, opt_sample_gumbel(seed, pos, id_base + entry));
@@ -512,4 +529,225 @@ extern "C" __global__ void dfly2_copy_u32(
     const uint32_t count) {
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x)
         dst[i] = src[i];
+}
+
+// ---- GLM-5.3-Flash (glm53_mla.py, attentive_correction.py, dflash.py) ----
+
+#define DG_THREADS 256u
+#define DG_MAX_BLOCK 16u
+#define DG_MAX_HC 8u
+
+__device__ __forceinline__ float dg_bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+
+__device__ __forceinline__ float dg_block_sum(float v, float *s_part) {
+    v = opt_warp_sum(v);
+    if ((threadIdx.x & 31u) == 0u) s_part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float total = 0.0f;
+    for (uint32_t w = 0; w < blockDim.x / 32u; ++w) total += s_part[w];
+    __syncthreads();
+    return total;
+}
+
+// Block row r = blockIdx.x (grid block rows, 256 threads): dst row r holds the first
+// min(count, stride - extra) picks of the one source row, then, with `append`, the block's
+// positions first_pos ..= first_pos + r (extra = r + 1, else 0); dst_count[r] their number. The
+// source row is the paired layer's picks of the anchor's previous row, at or before it, so the
+// block's own positions never repeat one.
+extern "C" __global__ void __launch_bounds__(DG_THREADS) dfly2_glm_select(
+    const int *__restrict__ src_sel,
+    const int *__restrict__ src_count,
+    int *__restrict__ dst_sel,
+    int *__restrict__ dst_count,
+    const uint32_t stride,
+    const uint32_t first_pos,
+    const uint32_t append) {
+    const uint32_t r = blockIdx.x;
+    const uint32_t extra = append != 0u ? r + 1u : 0u;
+    int counted = src_count[0];
+    uint32_t count = counted > 0 ? (uint32_t)counted : 0u;
+    count = count < stride - extra ? count : stride - extra;
+    int *dst = dst_sel + (uint64_t)r * stride;
+    for (uint32_t i = threadIdx.x; i < count; i += DG_THREADS) dst[i] = src_sel[i];
+    for (uint32_t i = threadIdx.x; i < extra; i += DG_THREADS) dst[count + i] = (int)(first_pos + i);
+    if (threadIdx.x == 0u) dst_count[r] = (int)(count + extra);
+}
+
+// The block's input (dflash.py: the noise embedding, the fusion added to slot 0): row 0 is
+// bf16(E(anchor) + bf16(gate * bf16(f))), rows 1.. are E(mask); each row lands in `collapsed`
+// (the first layer's attention input) and in every one of the `hc` stream copies, f32. The anchor
+// is params[4]; chain[0] and chain[1] take it (the previous token of the block's first two slots).
+// grid (ceil(dim / 256), rows), 256 threads.
+extern "C" __global__ void __launch_bounds__(DG_THREADS) dfly2_glm_block_in(
+    const uint32_t *__restrict__ params,
+    const uint32_t mask_id,
+    const __nv_bfloat16 *__restrict__ table,
+    const __nv_bfloat16 *__restrict__ gate,
+    const float *__restrict__ fused,
+    float *__restrict__ collapsed,
+    float *__restrict__ streams,
+    uint32_t *__restrict__ chain,
+    const uint32_t hc,
+    const uint32_t dim) {
+    const uint32_t r = blockIdx.y;
+    const uint32_t i = blockIdx.x * DG_THREADS + threadIdx.x;
+    const uint32_t anchor = params[4];
+    if (r == 0u && i == 0u) {
+        chain[0] = anchor;
+        chain[1] = anchor;
+    }
+    if (i >= dim) return;
+    const uint32_t id = r == 0u ? anchor : mask_id;
+    float v = __bfloat162float(table[(uint64_t)id * dim + i]);
+    if (r == 0u) {
+        const float delta = dg_bf16r(__bfloat162float(gate[i]) * dg_bf16r(fused[i]));
+        v = dg_bf16r(v + delta);
+    }
+    collapsed[(uint64_t)r * dim + i] = v;
+    for (uint32_t c = 0; c < hc; ++c) streams[((uint64_t)r * hc + c) * dim + i] = v;
+}
+
+// A sublayer's input (dflash.py's mHC layer): row r's `hc` stream copies [hc][dim] folded by
+// coeffs[r][0..hc) (the pre coefficients of a mix, [rows][mixes]) in copy order from zero, or
+// copy 0 alone when `coeffs` is null (the first layer, whose copies are equal), rounded to BF16
+// (hc_pre); then the RMSNorm in f32 over that row, rounded, times the BF16 weight, rounded
+// (the producer's types, as token_mhc_in's stated collapse). grid rows, 256 threads; `out` f32
+// [rows][dim] holds the BF16 values.
+extern "C" __global__ void __launch_bounds__(DG_THREADS) dfly2_glm_collapse(
+    const float *__restrict__ streams,
+    const float *__restrict__ coeffs,
+    const uint32_t mixes,
+    const __nv_bfloat16 *__restrict__ weight,
+    float *__restrict__ out,
+    const uint32_t dim,
+    const uint32_t hc,
+    const uint32_t eps_bits) {
+    __shared__ float s_part[DG_THREADS / 32u];
+    const uint32_t r = blockIdx.x;
+    float pre[DG_MAX_HC];
+#pragma unroll
+    for (uint32_t c = 0; c < DG_MAX_HC; ++c)
+        pre[c] = c < hc ? (coeffs != nullptr ? coeffs[(uint64_t)r * mixes + c] : (c == 0u ? 1.0f : 0.0f)) : 0.0f;
+    const float *x = streams + (uint64_t)r * hc * dim;
+    float *y = out + (uint64_t)r * dim;
+    float squares = 0.0f;
+    for (uint32_t j = threadIdx.x; j < dim; j += DG_THREADS) {
+        float acc = 0.0f;
+#pragma unroll
+        for (uint32_t c = 0; c < DG_MAX_HC; ++c)
+            if (c < hc) acc = __fadd_rn(acc, __fmul_rn(pre[c], x[(uint64_t)c * dim + j]));
+        const float mixed = dg_bf16r(acc);
+        y[j] = mixed;
+        squares = __fadd_rn(squares, __fmul_rn(mixed, mixed));
+    }
+    const float total = dg_block_sum(squares, s_part);
+    const float inv = rsqrtf(total / (float)dim + __uint_as_float(eps_bits));
+    for (uint32_t j = threadIdx.x; j < dim; j += DG_THREADS) {
+        const float gain = __bfloat162float(weight[j]);
+        y[j] = dg_bf16r(__fmul_rn(gain, dg_bf16r(__fmul_rn(y[j], inv))));
+    }
+}
+
+// out[r] = [norm(a_r) * w_a ; norm(b_r) * w_b], f32 [rows][2 dim] of BF16 values (grid rows x 2,
+// 256 threads): half h is written when bit h of `mask` is set. A half's row is src + r * dim
+// (f32 holding BF16 values) when src is set, else the embedding row table + ids[r] * dim.
+// DFlashRMSNorm: RMSNorm in f32, rounded to BF16, then times the BF16 weight, rounded.
+extern "C" __global__ void __launch_bounds__(DG_THREADS) dfly2_glm_cat_norm(
+    float *__restrict__ out,
+    const uint32_t dim,
+    const uint32_t eps_bits,
+    const uint32_t mask,
+    const __nv_bfloat16 *__restrict__ table,
+    const float *__restrict__ src_a,
+    const uint32_t *__restrict__ ids_a,
+    const __nv_bfloat16 *__restrict__ w_a,
+    const float *__restrict__ src_b,
+    const uint32_t *__restrict__ ids_b,
+    const __nv_bfloat16 *__restrict__ w_b) {
+    __shared__ float s_part[DG_THREADS / 32u];
+    const uint32_t r = blockIdx.x;
+    const uint32_t half = blockIdx.y;
+    if (((mask >> half) & 1u) == 0u) return;
+    const float *src = half == 0u ? src_a : src_b;
+    const uint32_t *ids = half == 0u ? ids_a : ids_b;
+    const __nv_bfloat16 *weight = half == 0u ? w_a : w_b;
+    const float *row_f = src != nullptr ? src + (uint64_t)r * dim : nullptr;
+    const __nv_bfloat16 *row_e = src != nullptr ? nullptr : table + (uint64_t)ids[r] * dim;
+    float *dst = out + (uint64_t)r * 2u * dim + (uint64_t)half * dim;
+    float ss = 0.0f;
+    for (uint32_t i = threadIdx.x; i < dim; i += DG_THREADS) {
+        const float v = row_f != nullptr ? row_f[i] : __bfloat162float(row_e[i]);
+        ss = fmaf(v, v, ss);
+    }
+    const float total = dg_block_sum(ss, s_part);
+    const float inv = rsqrtf(total / (float)dim + __uint_as_float(eps_bits));
+    for (uint32_t i = threadIdx.x; i < dim; i += DG_THREADS) {
+        const float v = row_f != nullptr ? row_f[i] : __bfloat162float(row_e[i]);
+        dst[i] = dg_bf16r(dg_bf16r(v * inv) * __bfloat162float(weight[i]));
+    }
+}
+
+// The correction's gated block read (attentive_correction.py _attend_block_gated), added into
+// the context read's mixed latents in place before the value projection: row y = first +
+// blockIdx.y (block slot s = y % block, its block's first row y - s), head blockIdx.x of this
+// rank's `heads`. logits_i = (absorbed . key_i) / score_div + rel_bias[head][s - i] over the
+// block keys i <= s; total = logaddexp(logsumexp(logits), sink[head]); read = sum_i
+// exp(logits_i - total) key_i; mixed += tanh(gate_lin[y][head] + gate_bias[head][s]) * read.
+// absorbed and mixed are [rows][heads][latent], keys [rows][latent] (the normed kv_in latents),
+// gate_lin [rows][heads]; rel_bias and gate_bias [heads][16]. grid (heads, rows), 256 threads.
+extern "C" __global__ void __launch_bounds__(DG_THREADS) dfly2_glm_block_read(
+    const float *__restrict__ absorbed,
+    const float *__restrict__ keys,
+    const float *__restrict__ gate_lin,
+    const float *__restrict__ gate_bias,
+    const float *__restrict__ rel_bias,
+    const float *__restrict__ sink,
+    float *__restrict__ mixed,
+    const uint32_t first,
+    const uint32_t block,
+    const uint32_t latent,
+    const uint32_t score_div_bits) {
+    __shared__ float s_logit[DG_MAX_BLOCK];
+    const uint32_t head = blockIdx.x;
+    const uint32_t heads = gridDim.x;
+    const uint32_t y = first + blockIdx.y;
+    const uint32_t s = y % block;
+    const uint32_t base = y - s;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    if (block > DG_MAX_BLOCK) return;
+    const float *q = absorbed + ((uint64_t)y * heads + head) * latent;
+    const float score_div = __uint_as_float(score_div_bits);
+    for (uint32_t i = warp; i <= s; i += DG_THREADS / 32u) {
+        const float *k = keys + (uint64_t)(base + i) * latent;
+        float dot = 0.0f;
+        for (uint32_t c = lane; c < latent; c += 32u) dot = fmaf(q[c], k[c], dot);
+        dot = opt_warp_sum(dot);
+        if (lane == 0u) s_logit[i] = dot / score_div + rel_bias[head * DG_MAX_BLOCK + (s - i)];
+    }
+    __syncthreads();
+    const float sk = sink[head];
+    float top = sk;
+    for (uint32_t i = 0; i <= s; ++i) top = s_logit[i] > top ? s_logit[i] : top;
+    float den = __expf(sk - top);
+    for (uint32_t i = 0; i <= s; ++i) den += __expf(s_logit[i] - top);
+    const float gate = tanhf(gate_lin[(uint64_t)y * heads + head] + gate_bias[head * DG_MAX_BLOCK + s]);
+    float *m = mixed + ((uint64_t)y * heads + head) * latent;
+    for (uint32_t c = threadIdx.x; c < latent; c += DG_THREADS) {
+        float read = 0.0f;
+        for (uint32_t i = 0; i <= s; ++i)
+            read = fmaf(__expf(s_logit[i] - top) / den, keys[(uint64_t)(base + i) * latent + c], read);
+        m[c] += gate * read;
+    }
+}
+
+// out[i] = bf16(bf16(a[i]) + b[i]) over `count` values: a and out f32, b the BF16 wire (the
+// correction's delta summed over the ranks). out may be a.
+extern "C" __global__ void dfly2_glm_add(
+    const float *a,
+    const __nv_bfloat16 *__restrict__ b,
+    float *out,
+    const uint32_t count) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x)
+        out[i] = dg_bf16r(dg_bf16r(a[i]) + __bfloat162float(b[i]));
 }

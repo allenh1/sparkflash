@@ -71,6 +71,8 @@ mod stated_block;
 #[cfg(feature = "cuda")]
 mod stated_dflare;
 #[cfg(feature = "cuda")]
+mod stated_dfly2;
+#[cfg(feature = "cuda")]
 mod stated_draft;
 
 /// The number of hidden streams the row kernels are built for (kernels/opt_rows_sm121.cu's
@@ -18970,6 +18972,7 @@ fn run_forward_loop(
                     .as_ref()
                     .map(|(checkpoint, config)| (*checkpoint, config)),
                 chunk.max(rows::R_MAX),
+                dir,
             )?)
         } else {
             None
@@ -19000,9 +19003,7 @@ fn run_forward_loop(
             rows.taps = Some((tap_kernel, sink, config.dspark_target_layer_ids.clone()));
             Some(tap_kernel)
         });
-        rows.dfly2_sel = drafter
-            .as_ref()
-            .and_then(draft::DraftState::dfly2_sel_tap);
+        rows.dfly2_sel = drafter.as_ref().and_then(draft::DraftState::dfly2_sel_tap);
         let dflash_tap = drafter.as_ref().and_then(draft::DraftState::dflash_tap);
         if let Some(ref tap) = dflash_tap {
             rows.dflash_tap = Some(tap.clone());
