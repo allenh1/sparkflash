@@ -50,9 +50,10 @@ use sparkflash_ops::tiled::TiledMatrix;
 const SCALED_CHUNK: usize = 512;
 
 /// The rows a bulk state's prompt pass walks its scaled experts at a time on the grouped MMA
-/// ([ScaledExpertWalk::Mma]): a tick's, so an expert's item reads its weights for as many rows
-/// as the pass has.
-const SCALED_MMA_CHUNK: usize = 2048;
+/// ([ScaledExpertWalk::Mma]): up to a 4096-row tick's, so an expert's item reads its weights
+/// for as many rows as the pass has (the gate/up pass reads its weights in about the same time
+/// for 4096 rows as for 2048; the slot scratch is ~205 KB a row).
+const SCALED_MMA_CHUNK: usize = 4096;
 
 /// One sublayer's entry through the block residual: its bank of queries (`[nq][dim]` f32; `None`
 /// at layer 0's attention, which reads the stream itself), the inputs it reads, each input's norm
