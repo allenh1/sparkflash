@@ -1168,15 +1168,21 @@ impl HubLink {
             ids += pending.job.prompt.len();
             self.admit(pending, &mut tick.admit);
         }
-        // The canvases go to the tower rank ahead of the tick that admits their requests.
+        // The canvases go to the tower rank ahead of the tick that admits their requests, or to
+        // every worker when each rank runs the tower (a width with no exchanged gather).
+        let every = crate::device_link::tower_on_every_rank();
         let tower = crate::device_link::tower_rank();
-        if tower != 0 {
+        if every || tower != 0 {
             for (seq, job) in &tick.admit {
                 for (index, image) in job.images.iter().enumerate() {
                     let index = u32::try_from(index).unwrap_or(u32::MAX);
                     let frame = control_pixels_bytes(*seq, index, &image.pixels)
                         .map_err(|error| format!("control DevicePixels: {error}"))?;
-                    self.control.send(tower, frame.into())?;
+                    if every {
+                        self.control.broadcast(&frame.into())?;
+                    } else {
+                        self.control.send(tower, frame.into())?;
+                    }
                 }
             }
         }

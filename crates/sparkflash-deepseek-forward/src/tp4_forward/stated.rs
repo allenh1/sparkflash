@@ -2736,15 +2736,6 @@ impl DeviceLayer<'_> {
                 rows.cap
             ));
         }
-        if spans && self.vision_rows() {
-            return Err(format!(
-                "width-free embedding: image rows inject into the exchanged gather, which the \
-                 rows family builds at hidden {} and {:?} only, and this stack is {}",
-                sparkflash_kernels::rows_family::RELEASED_WIDTH,
-                sparkflash_kernels::rows_family::TWIN_WIDTHS,
-                self.dim
-            ));
-        }
         let table = match (self.embed_table, self.device_exchange()) {
             (Some(table), _) => table,
             (None, None) => embed,
@@ -2761,6 +2752,32 @@ impl DeviceLayer<'_> {
         sparkflash_ops::roles::Embed::new(free.embed, Deviceptr(table), self.dim, streams)
             .and_then(|body| body.rows(&cx, Deviceptr(rows.b.stream), Deviceptr(ids), n))
             .map_err(|error| format!("width-free embedding: {error}"))?;
+        // A prefill chunk's image rows: no exchanged gather carries the tower rank's splice here,
+        // so every rank ran the tower and widens the encoded rows over the placeholder's with the
+        // same body, the encoded image standing for the table.
+        if spans {
+            let (run_ids, runs) = self.vision_image_runs()?;
+            let row = streams * self.dim;
+            for run in runs {
+                if run.offset + run.count > n {
+                    return Err(format!(
+                        "width-free embedding: image rows {}..{} pass the chunk's {n}",
+                        run.offset,
+                        run.offset + run.count
+                    ));
+                }
+                sparkflash_ops::roles::Embed::new(free.embed, run.slot, self.dim, streams)
+                    .and_then(|body| {
+                        body.rows(
+                            &cx,
+                            Deviceptr(rows.b.stream + (run.offset * row * 4) as u64),
+                            Deviceptr(run_ids.0 + (run.ids_at * 4) as u64),
+                            run.count,
+                        )
+                    })
+                    .map_err(|error| format!("width-free embedding: image rows: {error}"))?;
+            }
+        }
         if total > n {
             let row = streams * self.dim;
             cx.call(

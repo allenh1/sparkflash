@@ -101,6 +101,21 @@ pub fn tower_rank() -> usize {
     image_token_id().map_or(0, |id| id as usize / crate::plan::vocab_per_rank())
 }
 
+/// Whether every rank runs the tower: a stack whose width the rows family has no build for
+/// (Inkling's 4,608) embeds on each rank from the whole table, with no exchanged gather for one
+/// rank's image rows to ride. Each rank then encodes the image itself and splices its own rows
+/// after its gather; the tower is the same body on the same canvas, so the ranks' rows agree.
+#[must_use]
+pub fn tower_on_every_rank() -> bool {
+    !crate::rows_family::is_built(crate::plan::cached_values().dim)
+}
+
+/// Whether rank `rank` runs the tower ([tower_rank], or every rank by [tower_on_every_rank]).
+#[must_use]
+pub fn runs_tower(rank: usize) -> bool {
+    tower_on_every_rank() || rank == tower_rank()
+}
+
 /// A structured-output constraint a request carries: the schema, and the table that turns it into
 /// admissible vocabulary ids.
 ///
