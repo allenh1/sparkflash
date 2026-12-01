@@ -410,15 +410,16 @@ Attribution:
   operator's copy, not redistributed.
 
 --------------------------------------------------------------------------------
-11. Tencent AngelSpec (the DFly2 drafter for DeepSeek-V4.1-Flash)
+11. Tencent AngelSpec (the DFly2 drafters for DeepSeek-V4.1-Flash and GLM-5.3-Flash)
 --------------------------------------------------------------------------------
 Repositories & Models:
 - https://github.com/Tencent/AngelSpec at
   9f11dd0450c44ec5a0a7c18eb35f8a8565fb52ee (Copyright (C) 2026 Tencent,
   Apache License, Version 2.0)
-- The AngelSlim/DS-V4.1-Flash-DFly2-B6 drafter checkpoint (read from the
-  operator's own copy; no weights or configuration are redistributed in this
-  repository, and no license for them is claimed here)
+- The AngelSlim/DS-V4.1-Flash-DFly2-B6 and AngelSlim/GLM-5.3-Flash-DFly2-B6
+  drafter checkpoints (read from the operator's own copy; no weights or
+  configuration are redistributed in this repository, and no license for them
+  is claimed here)
 
 Attribution:
 - The DFly2 drafter in crates/sparkflash-deepseek-forward/src/tp4_forward/dfly2.rs
@@ -435,3 +436,17 @@ Attribution:
   independent implementation on this repository's DSpark drafter stages
   (tp4_forward/draft.rs). Running the correction as a Jacobi iteration over the
   block, rather than one slot after another, is this repository's.
+- The GLM-5.3-Flash DFly2 drafter in
+  crates/sparkflash-deepseek-forward/src/tp4_forward/stated_dfly2.rs and the
+  dfly2_glm_* kernels in kernels/dfly2_sm121.cu (three MLA and routed-expert
+  layers under staggered manifold hyper-connections that attend the paired
+  target layers' latent cache at the indexer's picks of the anchor's previous
+  row with the block's own latents, the gated fusion into the block's first
+  row, and the attentive correction with its gated causal block read) follows
+  AngelSpec's DFly2 implementation for GLM-5.3-Flash
+  (angelspec/models/dflash.py, angelspec/models/draft/dflash.py,
+  angelspec/models/draft/glm53_mla.py and
+  angelspec/models/draft/attentive_correction.py), which was read for the
+  arithmetic; no AngelSpec source is copied. The layers run on this
+  repository's own stated-stack bodies (tp4_forward/stated.rs); quantising the
+  released BF16 projections to E4M3 tiles at load is this repository's.

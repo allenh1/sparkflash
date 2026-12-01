@@ -13,9 +13,9 @@
 // limitations under the License.
 //
 // The drafter's arithmetic follows Tencent Hunyuan's AngelSpec (commit 9f11dd0, Apache License
-// 2.0): angelspec/models/dflash.py, angelspec/models/draft/glm53_mla.py and
-// attentive_correction.py, read for the GLM DFly2 drafter's operations; no AngelSpec source is
-// copied (NOTICE).
+// 2.0): angelspec/models/dflash.py and, under angelspec/models/draft/, dflash.py, glm53_mla.py
+// and attentive_correction.py, read for the GLM DFly2 drafter's operations; no AngelSpec source
+// is copied (NOTICE).
 
 //! The GLM-5.3-Flash DFly2 drafter (docs/models/glm53-dfly2-b6.md) on the stated stack's bodies.
 //!
@@ -219,12 +219,15 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+/// A matrix quantised to E4M3 128 x 128 tiles: its codes and its f32 tile scales.
+type Tiles = (Vec<u8>, Vec<f32>);
+
 /// Each of `pieces` (a `[rows, columns]` BF16 matrix's bytes) quantised to E4M3 tiles, the pieces
 /// spread over the host's threads.
 fn quantize_pieces(
     pieces: &[Vec<u8>],
     (rows, columns): (usize, usize),
-) -> Result<Vec<(Vec<u8>, Vec<f32>)>, String> {
+) -> Result<Vec<Tiles>, String> {
     let threads = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
         .clamp(1, pieces.len().max(1));
@@ -1603,7 +1606,7 @@ impl Dfly2Glm {
         tally.first_ms += (first - started).as_secs_f64() * 1e3;
         tally.later_ms += (ended - first).as_secs_f64() * 1e3;
         self.tally.set(tally);
-        if tally.blocks % 256 == 0 && exchange.1 == 0 {
+        if tally.blocks.is_multiple_of(256) && exchange.1 == 0 {
             let blocks = tally.blocks as f64;
             eprintln!(
                 "dfly2 glm: {} blocks, {:.2} correction passes and {:.2} drafts a block ({:.1}% \
