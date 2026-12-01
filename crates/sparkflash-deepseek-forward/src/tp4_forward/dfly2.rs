@@ -250,12 +250,15 @@ pub(super) enum Cut {
     Cols,
 }
 
+/// A tensor's byte ranges in its file: (offset, length) pairs.
+type Ranges = Vec<(u64, usize)>;
+
 /// The release's tensors, cut and packed into one device allocation in the order taken.
 pub(super) struct Pack<'s> {
     source: &'s SafeTensorsSource,
     world: usize,
     rank: usize,
-    pieces: Vec<(String, Vec<(u64, usize)>, usize)>,
+    pieces: Vec<(String, Ranges, usize)>,
     bytes: usize,
 }
 
@@ -310,7 +313,7 @@ impl<'s> Pack<'s> {
         dtype: &str,
         shape: &[usize],
         cut: Cut,
-    ) -> Result<(String, Vec<(u64, usize)>, usize), String> {
+    ) -> Result<(String, Ranges, usize), String> {
         let full = format!("model.{name}");
         let header = self
             .source
@@ -760,8 +763,10 @@ pub(super) fn open(
         &Deviceptr(table + u64::from(config.mask_token_id) * (dim * 2) as u64),
     )?;
     let noise_row: Vec<f32> = mask_row
-        .chunks_exact(2)
-        .map(|pair| f32::from_bits(u32::from(u16::from_le_bytes([pair[0], pair[1]])) << 16))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| f32::from_bits(u32::from(u16::from_le_bytes(pair)) << 16))
         .collect();
 
     let stride = crate::plan::selected_stride();
@@ -1557,8 +1562,8 @@ impl DeviceLayer<'_> {
             passes += 1;
             let mut bytes = [0u8; CHAIN_WORDS * 4];
             self.cuda.copy_dtoh(&mut bytes, &Deviceptr(read.chain))?;
-            for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
-                *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for (word, &chunk) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(chunk);
             }
             first_read.get_or_insert_with(std::time::Instant::now);
             // Draft i is exact once the drafts before it were the pass's inputs.
