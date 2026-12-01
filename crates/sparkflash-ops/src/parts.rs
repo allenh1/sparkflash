@@ -1580,6 +1580,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("relative_attn_merge", &[Precision::Bf16]),
             sym("relative_attn_prepare", &[Precision::Bf16]),
             sym("relative_attn_mma", &[Precision::Bf16]),
+            // Its one-plane form: q and P as one BF16 copy (doc 09 D155).
+            sym("relative_attn_mma_bf16", &[Precision::Bf16]),
             sym("relative_attn_window", &[Precision::Bf16]),
             // The typed walk's inputs and gate (a stack whose modules return BF16).
             sym("relative_typed_rows", &[Precision::Bf16]),
@@ -1717,6 +1719,9 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "epilogue_quantize_mxfp8_rows",
                 &[Precision::F32, Precision::Bf16, Precision::MxFp8],
             ),
+            // The same rules packed as codes and block scales for the block-scaled MMA (D156).
+            sym("epilogue_pack_nvfp4_rows", &[Precision::F32, Precision::NvFp4]),
+            sym("epilogue_pack_mxfp8_rows", &[Precision::F32, Precision::MxFp8]),
             sym("epilogue_row_amax", &[Precision::F32, Precision::Bf16]),
             sym("epilogue_amax_fold", &[Precision::F32]),
             // The static NVFP4 rule under a projection's calibrated input scale (doc 09 N3).
@@ -1863,6 +1868,13 @@ pub const CATALOGUE: &[PartKernel] = &[
             // Their typed forms: the sums and the activation each rounded to BF16.
             tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
             tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
+            // The block-scaled passes over the release rule's own activation codes (doc 09 D156).
+            tc_tile("bulk_moe_gate_up_capped_nvf4", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up_capped_typed_nvf4", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_nvf4", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up_capped_mxf8", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_gate_up_capped_typed_mxf8", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_down_mxf8", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),
@@ -2040,6 +2052,13 @@ pub const CATALOGUE: &[PartKernel] = &[
             // Their typed forms: the sums and the activation each rounded to BF16.
             tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
             tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
+            // The block-scaled passes over the release rule's own activation codes (doc 09 D156).
+            tc_tile("bulk_moe_gate_up_capped_nvf4", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up_capped_typed_nvf4", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_nvf4", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_gate_up_capped_mxf8", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_gate_up_capped_typed_mxf8", &[Precision::MxFp8]),
+            tc_tile("bulk_moe_down_mxf8", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),
