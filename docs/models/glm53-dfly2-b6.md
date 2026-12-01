@@ -139,6 +139,14 @@ At 32k the two tie (DFly2's acceptance by depth rises to 79-82% on this text); a
 leads by 7%. DFly2's fixed read keeps its draft cost flat with context, as designed, but DFlash 2's
 is lower at both lengths.
 
+**Retest after the decoder-skip fix (183366f2, at b0126295).** GLM's prompts never took the
+decoder skip: its ledger already read "every prompt row runs the decoder layers" (the Kimi Delta
+Attention block 22 sits among them) in the windows above. The rerun of every arm reproduced them:
+the same output hashes on every prompt, the 32k and 100k first tokens within noise (20.5 s,
+73.7 s plain), c1 28.87 plain / 45.03 DFlash 2 / 39.60 DFly2, c4 54.75-55.35 against 47.35-47.94,
+long 40.31 / 37.76 against 40.84 / 36.21 tok/s, and the card setting's τ identical to the third
+decimal.
+
 ## 7. Verdict
 
 The bar was DFlash 2's 45.1 tok/s at one stream and about 56 aggregate at four. DFly2 does not reach
