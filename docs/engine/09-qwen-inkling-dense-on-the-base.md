@@ -1901,6 +1901,14 @@ world 4 only.
     whose relative attention reads every position, attended over rows an earlier sequence left.
     Prompts under 3,176 tokens never skipped, which is why the short checks passed. Fixed: the
     skip needs a layer that owns compressed keys, and asking for it without one is refused.
+  * Window m5ik4 (`183366f2`, 2026-12-01): a short Fibonacci turn first, then a 145,725-token
+    "main subject" turn: first token 174.8 s, an accurate summary with no trace of the earlier
+    turn. A 149,743-token turn named three real topics; its cached follow-up (first token 1.2 s)
+    quoted the notes' first sentence exactly; a 149,941-token tool turn made two well-formed
+    parallel `search_notes` calls. The follow-up replayed cold on a fresh boot gave the same quote
+    and topic, its wording parting from the cached one at a near tie in the reasoning's first
+    words: the cached resume chunks the prompt at other boundaries, so its bits are not the cold
+    bits (the resume drift DeepSeek has too), not stale caches.
 
 Order: V, then R, then A, C, M beside I and W; D after R, A and M; one four-node window for the
 producer capture, the version 3 capture and the speed table; S last.
