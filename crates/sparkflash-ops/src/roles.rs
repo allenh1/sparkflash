@@ -6067,7 +6067,7 @@ impl BlockResidualRows {
 pub struct BlockResidualMixer {
     hidden: usize,
     eps: f32,
-    kernels: [Bound; 4],
+    kernels: [Bound; 5],
     chain: Option<[Bound; 6]>,
 }
 
@@ -6093,13 +6093,14 @@ pub fn chain_request(value: Option<&str>) -> Result<bool, String> {
 
 impl BlockResidualMixer {
     /// The residual's kernels.
-    pub const TABLE: KernelTable<4> = KernelTable {
+    pub const TABLE: KernelTable<5> = KernelTable {
         image: Image::RelativeStack,
         symbols: [
             ("block_residual_stats", Precision::Bf16),
             ("block_residual_mix", Precision::Bf16),
             ("epilogue_summary_push", Precision::Bf16),
             ("epilogue_residual_add", Precision::Bf16),
+            ("epilogue_residual_add_held", Precision::Bf16),
         ],
     };
 
@@ -6243,7 +6244,7 @@ impl BlockResidualMixer {
                 ),
             ));
         }
-        let [stats, mix, push, _] = self.kernels;
+        let [stats, mix, push, _, _] = self.kernels;
         let Some(queries) = queries else {
             for slot in 0..nq {
                 cx.call(
@@ -6275,7 +6276,9 @@ impl BlockResidualMixer {
 
     /// A sublayer's leave over the pass's rows: `output` (`[rows][hidden]` f32) added into
     /// `stream`, or at a block start the stream pushed as each row's summary `blocks` and then
-    /// restarted from `output`.
+    /// restarted from `output`. With `held`, the sum is rounded to BF16 on its store (a BF16
+    /// stream's FFN leave); a restarted stream is `output` as it came, which a BF16 stream's
+    /// caller has already held.
     ///
     /// # Errors
     /// A push past the stack's last summary, or the driver's refusal.
@@ -6285,12 +6288,13 @@ impl BlockResidualMixer {
         rows: BlockResidualRows,
         (stream, output): (Deviceptr, Deviceptr),
         (blocks, block_start, count): (usize, bool, usize),
+        held: bool,
     ) -> Result<(), BackendError> {
         let hidden = self.hidden;
-        let [_, _, push, add] = self.kernels;
+        let [_, _, push, add, add_held] = self.kernels;
         if !block_start {
             return cx.call(
-                add,
+                if held { add_held } else { add },
                 calls::residual_add((stream.0, output.0, stream.0), hidden, count),
             );
         }

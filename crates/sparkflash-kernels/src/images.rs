@@ -371,6 +371,7 @@ impl Image {
                 "bulk_kda_scan_64_64",
                 "bulk_residual_conv",
                 "bulk_residual_conv_dynamic",
+                "bulk_residual_conv_held",
             ],
             Self::Dflash2 => &[
                 "q4d_attn",
@@ -512,6 +513,7 @@ impl Image {
                 "epilogue_quantize_nvfp4_rows",
                 "epilogue_quantize_nvfp4_static_rows",
                 "epilogue_residual_add",
+                "epilogue_residual_add_held",
                 "epilogue_row_amax",
                 "epilogue_softcapped_swiglu",
                 "epilogue_summary_push",

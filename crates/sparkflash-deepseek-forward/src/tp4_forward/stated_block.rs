@@ -102,25 +102,10 @@ pub(super) struct BlockStack {
     pub(super) geometry: Option<RelativeRank>,
     /// The stated embedding norm's gains (BF16), applied to the looked-up rows at layer 0.
     pub(super) embed_norm: Option<Deviceptr>,
-    /// On a BF16 stream (doc 09 D128), the rounding kernel the walk's module outputs take: the
-    /// norms (each the f32 row times the widened gain, rounded once), the sublayers' output
-    /// convolutions and the stream after each FFN's leave.
-    pub(super) hold: Option<Bound>,
-}
-
-impl BlockStack {
-    /// On a BF16 stream, `count` f32 values at `values` rounded to BF16 in place; else nothing.
-    fn held<L: Launcher + ?Sized>(
-        &self,
-        cx: &L,
-        values: Deviceptr,
-        count: usize,
-    ) -> Result<(), sparkflash_model::backend::BackendError> {
-        match self.hold {
-            Some(hold) => sparkflash_ops::roles::round_bf16(cx, hold, values, count),
-            None => Ok(()),
-        }
-    }
+    /// On a BF16 stream (doc 09 D128), whether the walk's module outputs are held to BF16 on
+    /// their stores: the norms (each the f32 row times the widened gain, rounded once), the
+    /// sublayers' output convolutions and the stream after each FFN's leave.
+    pub(super) held: bool,
 }
 
 /// The relative attention's rank geometry: the body's, the convolution taps, the window and the
@@ -406,10 +391,18 @@ impl DeviceLayer<'_> {
         let cuda = self.cuda;
         let dim = self.dim;
         let kernel = values.short_conv.map_or(0, |conv| conv.kernel);
+        // On a BF16 stream the static output convolution holds its stores to BF16 itself.
         let [residual, dynamic, history] = KernelTable {
             image: Image::BulkScan,
             symbols: [
-                (ChunkConv::RESIDUAL_SYMBOLS[0], Precision::Bf16),
+                (
+                    if wiring.bf16_stream {
+                        ChunkConv::RESIDUAL_HELD
+                    } else {
+                        ChunkConv::RESIDUAL_SYMBOLS[0]
+                    },
+                    Precision::Bf16,
+                ),
                 (ChunkConv::RESIDUAL_SYMBOLS[1], Precision::Bf16),
                 (ChunkConv::SYMBOLS[1], Precision::Bf16),
             ],
@@ -462,12 +455,7 @@ impl DeviceLayer<'_> {
             relative,
             geometry: rank.map(|(rank, _)| rank),
             embed_norm,
-            hold: if wiring.bf16_stream {
-                let [hold] = sparkflash_ops::tiled::TiledProjection::HOLD.load(cuda)?;
-                Some(hold)
-            } else {
-                None
-            },
+            held: wiring.bf16_stream,
         })
     }
 
@@ -1010,11 +998,11 @@ impl DeviceLayer<'_> {
                 .norm
                 .run(
                     &cx,
-                    calls::RmsNorm::new(stream.0, gains.0, block_rows.wide.0, dim, eps),
+                    calls::RmsNorm::new(stream.0, gains.0, block_rows.wide.0, dim, eps)
+                        .rounded(stack.held),
                     n,
                 )
                 .map_err(what)?;
-            stack.held(&cx, block_rows.wide, n * dim).map_err(what)?;
             self.cuda
                 .copy_dtod_async(&stream, &block_rows.wide, n * dim * 4)?;
         }
@@ -1104,12 +1092,12 @@ impl DeviceLayer<'_> {
                             output.0,
                             dim,
                             eps,
-                        ),
+                        )
+                        .rounded(stack.held),
                         n,
                         (entry.nq * dim, dim),
                     )
                     .map_err(what)?;
-                stack.held(&cx, output, n * dim).map_err(what)?;
             }
             if sublayer == 0 {
                 let relative = relative.ok_or_else(|| {
@@ -1182,9 +1170,6 @@ impl DeviceLayer<'_> {
                     )
                     .map_err(what)?;
             }
-            stack
-                .held(&cx, block_rows.conv_out, n * dim)
-                .map_err(what)?;
             if let Some(dir) = dump.as_deref() {
                 self.rows_dump(
                     dir,
@@ -1201,13 +1186,11 @@ impl DeviceLayer<'_> {
                     block_rows.residual,
                     (stream, block_rows.conv_out),
                     (blocks, sublayer == 0 && layer.is_multiple_of(per_block), n),
+                    // The layer's output: the FFN's leave rounds to the stream's type
+                    // (modeling_inkling2.py 792, 855); the attention's leave stays f32 (785).
+                    sublayer == 1 && stack.held,
                 )
                 .map_err(what)?;
-            // The layer's output: the FFN's leave rounds to the stream's type
-            // (modeling_inkling2.py 792, 855); the attention's leave stays f32 (785).
-            if sublayer == 1 {
-                stack.held(&cx, stream, n * dim).map_err(what)?;
-            }
         }
         // The drafter's last tap: every row's normed output, the head's entry over all of them
         // (the head itself reads the rows it answers, through the same entry, afterwards).
@@ -1721,11 +1704,11 @@ impl DeviceLayer<'_> {
                     state.head.0,
                     self.dim,
                     values.norm_eps as f32,
-                ),
+                )
+                .rounded(stack.held),
                 n,
             )
-            .map_err(what)?;
-        stack.held(&cx, state.head, n * self.dim).map_err(what)
+            .map_err(what)
     }
 
     /// The scaled routed experts over the normed rows into the f32 branch: the noaux choice over

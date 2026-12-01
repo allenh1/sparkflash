@@ -1623,6 +1623,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "bulk_residual_conv_dynamic",
                 &[Precision::Bf16, Precision::F32],
             ),
+            // The static form held to BF16 on its store (a BF16 stream's output convolution).
+            pre("bulk_residual_conv_held", &[Precision::Bf16]),
         ],
         // The relative stack's entry above stays canonical until the base serves the part.
         false,
@@ -1648,6 +1650,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("block_residual_stats", &[Precision::Bf16]),
             sym("block_residual_mix", &[Precision::Bf16]),
             sym("epilogue_residual_add", &[Precision::Bf16]),
+            sym("epilogue_residual_add_held", &[Precision::Bf16]),
             sym("epilogue_join_pieces", &[Precision::F32]),
             sym("epilogue_widen_f32", &[Precision::F32]),
         ],

@@ -125,8 +125,9 @@ __device__ __forceinline__ float bulk_conv_input(const float* __restrict__ raw,
 #define BULK_CONV_RESIDUAL 1
 #define BULK_CONV_RESIDUAL_DYNAMIC 2
 
-// kHold (BULK_CONV_SILU only): 0 stores the f32 value; BULK_HOLD_OUT rounds the activated value to
-// BF16 on its store (KDA's); BULK_HOLD_TYPED also rounds the sum before the SiLU, as a producer
+// kHold: 0 stores the f32 value; BULK_HOLD_OUT rounds the stored value to BF16 (KDA's activated
+// value; the static residual convolution's output on a BF16 stream); BULK_HOLD_TYPED (SiLU only)
+// also rounds the sum before the SiLU, as a producer
 // whose BF16 conv returns its sum and whose SiLU returns BF16 takes it (Gated DeltaNet's,
 // modeling_qwen4_exp.py 598).
 #define BULK_HOLD_OUT 1
@@ -166,8 +167,8 @@ __device__ __forceinline__ void bulk_depthwise_conv(const float* __restrict__ ra
         }
         const float current = raw[(unsigned long long)t * width + column];
         const float scale = 1.0f / sqrtf((float)(taps + 1));
-        out[(unsigned long long)t * width + column] =
-            __fmul_rn(__fadd_rn(accumulator, current), scale);
+        const float value = __fmul_rn(__fadd_rn(accumulator, current), scale);
+        out[(unsigned long long)t * width + column] = kHold ? bulk_held(value) : value;
     } else {
         const int heads = width / head_dim;
         const int head = column / head_dim;
@@ -227,6 +228,18 @@ extern "C" __global__ void bulk_residual_conv(const float* __restrict__ raw,
                                              float* __restrict__ out, int width, int taps) {
     OPT_PDL_ENTRY();
     bulk_depthwise_conv<BULK_CONV_RESIDUAL>(raw, state, weight, nullptr, out, width, taps, 1);
+}
+
+// bulk_residual_conv with each output held to BF16 on its store: on a BF16 stream the sublayer's
+// output convolution returns the stream's type, which a separate rounding pass gave before, bit
+// for bit.
+extern "C" __global__ void bulk_residual_conv_held(const float* __restrict__ raw,
+                                                  const float* __restrict__ state,
+                                                  const __nv_bfloat16* __restrict__ weight,
+                                                  float* __restrict__ out, int width, int taps) {
+    OPT_PDL_ENTRY();
+    bulk_depthwise_conv<BULK_CONV_RESIDUAL, BULK_HOLD_OUT>(raw, state, weight, nullptr, out, width,
+                                                          taps, 1);
 }
 
 extern "C" __global__ void bulk_residual_conv_dynamic(const float* __restrict__ raw,

@@ -317,6 +317,27 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_residual_a
     }
 }
 
+// epilogue_residual_add with the sum held to BF16 on its store: a BF16 stream's FFN leave
+// (modeling_inkling2.py 792, 855), which a separate rounding pass gave before, bit for bit.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_residual_add_held(
+    const float* __restrict__ residual,
+    const float* __restrict__ delta,
+    float* __restrict__ out,
+    int rows,
+    int width) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.y;
+    if (row >= rows || width <= 0) {
+        return;
+    }
+    const uint64_t offset = (uint64_t)row * width;
+    for (int column = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; column < width;
+         column += gridDim.x * EPILOGUE_BLOCK) {
+        out[offset + column] = __bfloat162float(
+            __float2bfloat16_rn(__fadd_rn(residual[offset + column], delta[offset + column])));
+    }
+}
+
 // Append every row's stream to that row's block-summary stack: a chunk's rows each own a stack,
 // and the boundary layer's pre-attention stream is the new entry of it.
 extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_summary_push(

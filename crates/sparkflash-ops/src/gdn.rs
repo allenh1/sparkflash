@@ -360,13 +360,21 @@ impl ChunkConv {
     pub const RESIDUAL_SYMBOLS: [&'static str; 2] =
         ["bulk_residual_conv", "bulk_residual_conv_dynamic"];
 
+    /// The static residual form with each output held to BF16 on its store, which [Self::new]
+    /// also takes in `SYMBOLS[0]`'s place: the static form followed by a separate rounding pass,
+    /// bit for bit.
+    pub const RESIDUAL_HELD: &'static str = "bulk_residual_conv_held";
+
     /// The loaded body (any of the three forms) and `SYMBOLS[1]`.
     ///
     /// # Errors
     /// Another kernel in a place, by name.
     pub fn new(rows: Bound, history: Bound) -> Result<Self, String> {
         let name = rows.kernel().name();
-        if name != Self::SYMBOLS[0] && !Self::RESIDUAL_SYMBOLS.contains(&name) {
+        if name != Self::SYMBOLS[0]
+            && !Self::RESIDUAL_SYMBOLS.contains(&name)
+            && name != Self::RESIDUAL_HELD
+        {
             runs(rows, Self::SYMBOLS[0], "the chunk conv").map_err(|error| error.to_string())?;
         }
         runs(history, Self::SYMBOLS[1], "the chunk conv").map_err(|error| error.to_string())?;

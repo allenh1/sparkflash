@@ -332,6 +332,7 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
                     rows_d,
                     (stream_d, output_d),
                     (*blocks, block_start, rows),
+                    false,
                 )
                 .map_err(|error| format!("{what}: {error}"))?;
             for (row, output) in outputs.iter().enumerate() {
