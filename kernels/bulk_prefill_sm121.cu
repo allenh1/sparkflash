@@ -1638,6 +1638,18 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_head_tail(
 #define BULK_NATIVE_STAGES_MX8 3
 #endif
 
+// The native passes' 16- and 4-byte copies with an L2 prefetch of the 256 bytes around the
+// source: a stage reads 32 (NVFP4) or 64 (MXFP8) bytes of each weight and activation row, and
+// the next stages read the rest of the line, so DRAM sees whole bursts.
+__device__ __forceinline__ void bulk_native_cp16(uint32_t dst, const void* src, bool valid) {
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16, %2;" ::"r"(dst), "l"(src),
+                 "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void bulk_native_cp4(uint32_t dst, const void* src, bool valid) {
+    asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 4, %2;" ::"r"(dst), "l"(src),
+                 "r"(valid ? 4 : 0));
+}
+
 template <bool MX8>
 struct BulkNativeStage {
     uint32_t a[BULK_NATIVE_ROWS * (MX8 ? 16 : 8)];
@@ -1748,7 +1760,7 @@ __device__ __forceinline__ void bulk_moe_native_body(
     auto load = [&](int buffer, int ks) {
         Stage& st = stages[buffer];
         if (a_copier) {
-            om_cp16(om_smem(&st.a[a_dst]), a_row_codes + ks * (MX8 ? BULK_BK : BULK_BK / 2) +
+            bulk_native_cp16(om_smem(&st.a[a_dst]), a_row_codes + ks * (MX8 ? BULK_BK : BULK_BK / 2) +
                                                a_chunk * 16,
                     a_slot >= 0);
         }
@@ -1756,20 +1768,20 @@ __device__ __forceinline__ void bulk_moe_native_body(
             // NVFP4: the stage's four scales are one aligned word (the stride is whole words).
             // MXFP8: the aligned word holding its two (stages 2p and 2p + 1 share it).
             const uint8_t* at = MX8 ? as_base + ((2 * ks) & ~3) : as_base + 4 * ks;
-            om_cp4(om_smem(&st.as[as_row]), at, as_slot >= 0);
+            bulk_native_cp4(om_smem(&st.as[as_row]), at, as_slot >= 0);
         }
         if constexpr (MX8) {
             const unsigned char* src = b_base + ks * BULK_BK + b_half * 32;
-            om_cp16(om_smem(&st.b[mx_dst0]), src, true);
-            om_cp16(om_smem(&st.b[mx_dst1]), src + 16, true);
+            bulk_native_cp16(om_smem(&st.b[mx_dst0]), src, true);
+            bulk_native_cp16(om_smem(&st.b[mx_dst1]), src + 16, true);
             if (sc_base != nullptr) {
-                bulk_cp4(om_smem(&st.s[tid]),
-                         (const void*)((uintptr_t)(sc_base + 2 * ks) & ~(uintptr_t)3));
+                bulk_native_cp4(om_smem(&st.s[tid]),
+                         (const void*)((uintptr_t)(sc_base + 2 * ks) & ~(uintptr_t)3), true);
             }
         } else {
-            om_cp16(om_smem(&st.b[b_dst]), b_base + ks * (BULK_BK / 2) + b_half * 16, true);
+            bulk_native_cp16(om_smem(&st.b[b_dst]), b_base + ks * (BULK_BK / 2) + b_half * 16, true);
             if (sc_base != nullptr) {
-                bulk_cp4(om_smem(&st.s[tid]), sc_base + ks * (BULK_BK / 16));
+                bulk_native_cp4(om_smem(&st.s[tid]), sc_base + ks * (BULK_BK / 16), true);
             }
         }
     };
