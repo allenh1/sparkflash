@@ -458,7 +458,13 @@ impl DeviceLayer<'_> {
             None
         };
         Ok(BlockStack {
-            mixer: BlockResidualMixer::open(cuda, dim, block.normalize, values.norm_eps as f32)?,
+            mixer: BlockResidualMixer::open(
+                cuda,
+                dim,
+                block.normalize,
+                wiring.bf16_stream,
+                values.norm_eps as f32,
+            )?,
             head,
             per_block: block.layers_per_block,
             conv: ChunkConv::new(residual, history)?,

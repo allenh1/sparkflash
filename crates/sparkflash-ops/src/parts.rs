@@ -1652,6 +1652,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             // widening.
             sym("block_residual_stats", &[Precision::Bf16]),
             sym("block_residual_mix", &[Precision::Bf16]),
+            // The block start's push into the BF16 summaries.
+            sym("block_residual_retire", &[Precision::Bf16]),
             sym("epilogue_residual_add", &[Precision::Bf16]),
             sym("epilogue_residual_add_held", &[Precision::Bf16]),
             sym("epilogue_join_pieces", &[Precision::F32]),

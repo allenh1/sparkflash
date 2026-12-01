@@ -778,7 +778,8 @@ pub const fn block_residual_chain(
 
 /// `epilogue_summary_push`: each of `rows` rows of `x` (`[rows][hidden]` f32) copied to entry
 /// `slot` of that row's run at `summaries + row * stride` floats. With `stride = hidden` and slot
-/// 0 it is a stream-ordered row copy.
+/// 0 it is a stream-ordered row copy. `block_residual_retire` takes the same arguments into a
+/// BF16 stack (`stride` in elements).
 #[must_use]
 pub const fn summary_push(
     (x, summaries): (u64, u64),

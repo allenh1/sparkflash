@@ -80,6 +80,9 @@
 //                          summary_stride)
 //     summaries  [rows][summary_stride] f32, of which row r's stack is the first
 //                `blocks * hidden` floats; a single-row walk passes stride 0
+//                (the two-launch and chained forms below hold their stacks in BF16 instead:
+//                a summary is the stream at a block start, which a BF16 stream has held, so
+//                the BF16 copy is the same value; block_residual_retire pushes it)
 //     partial    [rows][hidden] f32, nullable: each row's current sublayer input
 //     queries    [nq][hidden] f32 learned, shared by every row
 //     out        [rows][nq][hidden] f32
@@ -315,9 +318,19 @@ extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) short_conv_dynami
 // the scores are softmaxed and the row mix is the query's output. The learned query is the
 // only thing that differs between the one-query and three-query schedules; nq is a launch
 // parameter.
+// A stack element as f32: a summary row's BF16 (exact, a bit insertion) or a partial's f32.
+__device__ __forceinline__ float block_residual_load(const float* __restrict__ row, int index) {
+    return row[index];
+}
+__device__ __forceinline__ float block_residual_load(const __nv_bfloat16* __restrict__ row,
+                                                     int index) {
+    return __bfloat162float(row[index]);
+}
+
 // One row of the stack: its RMS inverse and its normalised dot against `query`, scaled by
 // 1 / sqrt(hidden). Every thread of the block takes part; the results are thread 0's to keep.
-__device__ __forceinline__ void block_residual_row(const float* __restrict__ source,
+template <typename T>
+__device__ __forceinline__ void block_residual_row(const T* __restrict__ source,
                                                      const float* __restrict__ query,
                                                      int hidden,
                                                      float eps,
@@ -326,7 +339,7 @@ __device__ __forceinline__ void block_residual_row(const float* __restrict__ sou
                                                      float* score_out) {
     float squares = 0.0f;
     for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
-        const float value = source[index];
+        const float value = block_residual_load(source, index);
         squares = __fadd_rn(squares, __fmul_rn(value, value));
     }
     const float total = short_conv_block_sum(squares, scratch);
@@ -334,7 +347,8 @@ __device__ __forceinline__ void block_residual_row(const float* __restrict__ sou
     const float inverse = __fdiv_rn(1.0f, sqrtf(__fadd_rn(mean, eps)));
     float dot = 0.0f;
     for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
-        dot = __fadd_rn(dot, __fmul_rn(query[index], __fmul_rn(source[index], inverse)));
+        dot = __fadd_rn(dot, __fmul_rn(query[index],
+                                       __fmul_rn(block_residual_load(source, index), inverse)));
     }
     const float reduced = short_conv_block_sum(dot, scratch);
     *inverse_out = inverse;
@@ -362,7 +376,8 @@ __device__ __forceinline__ void block_residual_softmax(const float* scores,
 
 // Element `index` of the query's mix: the normalised rows weighted in stack order, the partial
 // row last.
-__device__ __forceinline__ float block_residual_mix_value(const float* __restrict__ summaries,
+template <typename S>
+__device__ __forceinline__ float block_residual_mix_value(const S* __restrict__ summaries,
                                                       const float* __restrict__ partial,
                                                       const float* probabilities,
                                                       const float* inv_norm,
@@ -373,7 +388,8 @@ __device__ __forceinline__ float block_residual_mix_value(const float* __restric
     for (int row = 0; row < blocks; ++row) {
         mixed = __fadd_rn(
             mixed, __fmul_rn(probabilities[row],
-                             __fmul_rn(summaries[(uint64_t)row * hidden + index], inv_norm[row])));
+                             __fmul_rn(block_residual_load(summaries + (uint64_t)row * hidden, index),
+                                       inv_norm[row])));
     }
     if (partial != nullptr) {
         mixed = __fadd_rn(mixed, __fmul_rn(probabilities[blocks],
@@ -453,7 +469,7 @@ extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual(
 // BLOCK_RESIDUAL_HELD a thread takes block_residual_row itself.
 #define BLOCK_RESIDUAL_HELD 32
 extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual_stats(
-    const float* __restrict__ summaries,
+    const __nv_bfloat16* __restrict__ summaries,
     const float* __restrict__ partial,
     const float* __restrict__ queries,
     float* __restrict__ stats,
@@ -478,13 +494,18 @@ extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual_st
         partial += (uint64_t)sequence_row * hidden;
     }
     __shared__ float scratch[SHORT_CONV_BLOCK];
-    const float* source = row < blocks ? summaries + (uint64_t)row * hidden : partial;
+    // A summary row (BF16) or the partial (f32): one of the two is null.
+    const __nv_bfloat16* summary = row < blocks ? summaries + (uint64_t)row * hidden : nullptr;
     const float* query = queries + (uint64_t)query_index * hidden;
     float inverse;
     float score;
     if (hidden > BLOCK_RESIDUAL_HELD * SHORT_CONV_BLOCK) {
         OPT_PDL_WAIT();
-        block_residual_row(source, query, hidden, eps, scratch, &inverse, &score);
+        if (summary != nullptr) {
+            block_residual_row(summary, query, hidden, eps, scratch, &inverse, &score);
+        } else {
+            block_residual_row(partial, query, hidden, eps, scratch, &inverse, &score);
+        }
     } else {
         // Predicated, not a break: every load of a pass is in flight at once.
         float held_query[BLOCK_RESIDUAL_HELD];
@@ -498,7 +519,9 @@ extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual_st
 #pragma unroll
         for (int k = 0; k < BLOCK_RESIDUAL_HELD; ++k) {
             const int index = threadIdx.x + k * SHORT_CONV_BLOCK;
-            held[k] = index < hidden ? source[index] : 0.0f;
+            held[k] = index >= hidden          ? 0.0f
+                      : summary != nullptr     ? __bfloat162float(summary[index])
+                                               : partial[index];
         }
         float squares = 0.0f;
 #pragma unroll
@@ -534,7 +557,7 @@ extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual_st
 // Mix: grid (ceil(hidden / SHORT_CONV_BLOCK), nq, sequence rows). Each block softmaxes the scores
 // itself, so every block holds the same probabilities.
 extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual_mix(
-    const float* __restrict__ summaries,
+    const __nv_bfloat16* __restrict__ summaries,
     const float* __restrict__ partial,
     const float* __restrict__ stats,
     float* __restrict__ out,
@@ -629,7 +652,7 @@ __device__ __forceinline__ float block_residual_chain_warps_total(const float* s
 
 template <int NQ, int NEXT>
 __device__ __forceinline__ void block_residual_chain_body(
-    const float* __restrict__ summaries,
+    const __nv_bfloat16* __restrict__ summaries,
     const float* __restrict__ partial,
     const float* __restrict__ queries,
     float* __restrict__ out,
@@ -682,10 +705,13 @@ __device__ __forceinline__ void block_residual_chain_body(
     // The statistics of the rows not handed over, as block_residual_row forms them, every
     // query's dot reduced at once.
     for (int row = carried; row < rows; ++row) {
-        const float* source = row < blocks ? summaries + (uint64_t)row * hidden : partial;
+        const __nv_bfloat16* summary = row < blocks ? summaries + (uint64_t)row * hidden : nullptr;
+        auto load = [&](int index) {
+            return summary != nullptr ? __bfloat162float(summary[index]) : partial[index];
+        };
         float squares = 0.0f;
         for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
-            const float value = source[index];
+            const float value = load(index);
             squares = __fadd_rn(squares, __fmul_rn(value, value));
         }
         squares = block_residual_chain_warp_sum(squares);
@@ -701,7 +727,7 @@ __device__ __forceinline__ void block_residual_chain_body(
             dots[query] = 0.0f;
         }
         for (int index = threadIdx.x; index < hidden; index += SHORT_CONV_BLOCK) {
-            const float value = source[index];
+            const float value = load(index);
 #pragma unroll
             for (int query = 0; query < NQ; ++query) {
                 dots[query] =
@@ -755,8 +781,8 @@ __device__ __forceinline__ void block_residual_chain_body(
 #pragma unroll
         for (int row = 0; row < BLOCK_RESIDUAL_CHAIN_SUMMARIES; ++row) {
             if (row < blocks) {
-                const float value =
-                    __fmul_rn(summaries[(uint64_t)row * hidden + index], inv_norm[row]);
+                const float value = __fmul_rn(
+                    __bfloat162float(summaries[(uint64_t)row * hidden + index]), inv_norm[row]);
 #pragma unroll
                 for (int query = 0; query < NQ; ++query) {
                     mixed[query] =
@@ -813,7 +839,7 @@ __device__ __forceinline__ void block_residual_chain_body(
 #define BLOCK_RESIDUAL_CHAIN_ENTRY(NQ, NEXT)                                                      \
     extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK)                                \
         block_residual_chain_q##NQ##_n##NEXT(                                                     \
-            const float* __restrict__ summaries, const float* __restrict__ partial,               \
+            const __nv_bfloat16* __restrict__ summaries, const float* __restrict__ partial,       \
             const float* __restrict__ queries, float* __restrict__ out,                           \
             float* __restrict__ carry, const float* __restrict__ next_queries, int blocks,        \
             int hidden, float eps, int summary_stride, int carried, int carry_stride) {           \
@@ -831,6 +857,30 @@ BLOCK_RESIDUAL_CHAIN_ENTRY(1, 3)
 BLOCK_RESIDUAL_CHAIN_ENTRY(3, 0)
 BLOCK_RESIDUAL_CHAIN_ENTRY(3, 1)
 BLOCK_RESIDUAL_CHAIN_ENTRY(3, 3)
+
+// A block start's push: every row's stream (`x`, [rows][hidden] f32) as summary `blocks` of
+// that row's BF16 stack at `summaries + row * block_stride` elements. The stream at a block
+// start is the previous layer's held FFN leave (or the held embedding), a BF16 value, so the
+// store is exact; the mixer opens only over a BF16 stream (BlockResidualMixer::open). Grid
+// (ceil(hidden / SHORT_CONV_BLOCK), rows).
+extern "C" __global__ void __launch_bounds__(SHORT_CONV_BLOCK) block_residual_retire(
+    const float* __restrict__ x,
+    __nv_bfloat16* __restrict__ summaries,
+    int hidden,
+    int blocks,
+    int block_stride) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.y;
+    if (hidden <= 0) {
+        return;
+    }
+    __nv_bfloat16* target = summaries + (uint64_t)row * block_stride + (uint64_t)blocks * hidden;
+    const float* source = x + (uint64_t)row * hidden;
+    for (int index = blockIdx.x * SHORT_CONV_BLOCK + threadIdx.x; index < hidden;
+         index += gridDim.x * SHORT_CONV_BLOCK) {
+        target[index] = __float2bfloat16_rn(source[index]);
+    }
+}
 
 // One history's conversion between the two layouts (short_conv_history_copy), this thread's
 // elements first, first + step, ... of its channels * history.

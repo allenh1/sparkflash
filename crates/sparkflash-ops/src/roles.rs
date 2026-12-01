@@ -6043,8 +6043,9 @@ impl EngramSide {
     }
 }
 
-/// The block-attention residual's rows, f32, a sequence row's own stack each (doc 09 R): the
-/// summaries `[rows][depth][hidden]` and the statistics
+/// The block-attention residual's rows, a sequence row's own stack each (doc 09 R): the BF16
+/// summaries `[rows][depth][hidden]` (a summary is the stream at a block start, which a BF16
+/// stream holds, so its BF16 copy is the same value) and the f32 statistics
 /// `[rows][queries][calls::BLOCK_RESIDUAL_MAX_BLOCKS + 1][2]` for the most queries an entry
 /// takes.
 #[derive(Debug, Clone, Copy)]
@@ -6066,10 +6067,10 @@ impl BlockResidualRows {
         layers.div_ceil(per_block)
     }
 
-    /// The bytes of `rows` rows' summary stacks of `depth` summaries `hidden` wide.
+    /// The bytes of `rows` rows' BF16 summary stacks of `depth` summaries `hidden` wide.
     #[must_use]
     pub const fn summary_bytes(rows: usize, hidden: usize, depth: usize) -> usize {
-        rows * depth * hidden * 4
+        rows * depth * hidden * 2
     }
 
     /// The bytes of `rows` rows' statistics for entries of at most `queries` queries.
@@ -6086,9 +6087,12 @@ impl BlockResidualRows {
 /// sublayer's output to the stream, or at a block start pushes the stream onto the summaries and
 /// restarts it from the output.
 ///
-/// The values are f32 throughout, the crate's own kernels: the statistics
-/// `block_residual_stats`, the mix `block_residual_mix`, the push `epilogue_summary_push` and the
-/// add `epilogue_residual_add`. The dots and norms sum in the kernels' thread-strided order, so
+/// The stream, entries and statistics are f32 and the summaries BF16, the crate's own kernels:
+/// the statistics `block_residual_stats`, the mix `block_residual_mix`, the block start's push
+/// `block_residual_retire`, the stream copies `epilogue_summary_push` and the add
+/// `epilogue_residual_add`. A summary is the stream at a block start: a BF16 stream's held FFN
+/// leave or its held embedding, so storing it in BF16 is exact and halves what every entry
+/// reads; the mixer refuses a stream it cannot hold that way. The dots and norms sum in the kernels' thread-strided order, so
 /// the device equals the host within its summation order, not bit for bit. A mixer is
 /// replicated: every rank mixes the same rows.
 ///
@@ -6100,7 +6104,7 @@ impl BlockResidualRows {
 pub struct BlockResidualMixer {
     hidden: usize,
     eps: f32,
-    kernels: [Bound; 5],
+    kernels: [Bound; 6],
     chain: Option<[Bound; 6]>,
 }
 
@@ -6126,7 +6130,7 @@ pub fn chain_request(value: Option<&str>) -> Result<bool, String> {
 
 impl BlockResidualMixer {
     /// The residual's kernels.
-    pub const TABLE: KernelTable<5> = KernelTable {
+    pub const TABLE: KernelTable<6> = KernelTable {
         image: Image::RelativeStack,
         symbols: [
             ("block_residual_stats", Precision::Bf16),
@@ -6134,6 +6138,7 @@ impl BlockResidualMixer {
             ("epilogue_summary_push", Precision::Bf16),
             ("epilogue_residual_add", Precision::Bf16),
             ("epilogue_residual_add_held", Precision::Bf16),
+            ("block_residual_retire", Precision::Bf16),
         ],
     };
 
@@ -6162,12 +6167,27 @@ impl BlockResidualMixer {
     /// row leaves the device idle and the two-launch form spreads a row's stack over blocks.
     pub const CHAIN_FIRST_ROWS: usize = crate::parts::INKLING_CHAIN_FIRST_ROWS;
 
-    /// Opens the residual over a `hidden`-wide stream whose entries normalise at `eps`.
+    /// Opens the residual over a `hidden`-wide stream whose entries normalise at `eps`;
+    /// `bf16_stream` is the stack's promise that the stream holds BF16 values at every block
+    /// start (its FFN leaves and embedding held), which the BF16 summaries store exactly.
     ///
     /// # Errors
-    /// A stack that does not normalise its entries (the kernels always do), a zero width, or as
-    /// [KernelTable::load].
-    pub fn open(cuda: &Cuda, hidden: usize, normalize: bool, eps: f32) -> Result<Self, String> {
+    /// A stack that does not normalise its entries (the kernels always do), a stream not held to
+    /// BF16, a zero width, or as [KernelTable::load].
+    pub fn open(
+        cuda: &Cuda,
+        hidden: usize,
+        normalize: bool,
+        bf16_stream: bool,
+        eps: f32,
+    ) -> Result<Self, String> {
+        if !bf16_stream {
+            return Err(
+                "a block residual over an f32 stream: the device's summaries are BF16 (a BF16 \
+                 stream's block-start values, stored exactly), and no body keeps f32 summaries"
+                    .to_owned(),
+            );
+        }
         if !normalize {
             return Err(
                 "a block residual whose entries are not RMS-normalised: the device's mix \
@@ -6277,7 +6297,7 @@ impl BlockResidualMixer {
                 ),
             ));
         }
-        let [stats, mix, push, _, _] = self.kernels;
+        let [stats, mix, push, ..] = self.kernels;
         let Some(queries) = queries else {
             for slot in 0..nq {
                 cx.call(
@@ -6324,7 +6344,7 @@ impl BlockResidualMixer {
         held: bool,
     ) -> Result<(), BackendError> {
         let hidden = self.hidden;
-        let [_, _, push, add, add_held] = self.kernels;
+        let [_, _, push, add, add_held, _] = self.kernels;
         if !block_start {
             return cx.call(
                 if held { add_held } else { add },
@@ -6352,7 +6372,7 @@ impl BlockResidualMixer {
         count: usize,
     ) -> Result<(), BackendError> {
         let hidden = self.hidden;
-        let [_, _, push, _, _] = self.kernels;
+        let [.., retire] = self.kernels;
         if blocks >= rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS) {
             return Err(BackendError::new(
                 ROLE,
@@ -6363,7 +6383,7 @@ impl BlockResidualMixer {
             ));
         }
         cx.call(
-            push,
+            retire,
             calls::summary_push(
                 (stream.0, rows.summaries.0),
                 (hidden, blocks, rows.depth * hidden),

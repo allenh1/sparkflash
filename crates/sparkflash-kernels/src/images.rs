@@ -494,6 +494,7 @@ impl Image {
                 "block_residual_chain_q3_n1",
                 "block_residual_chain_q3_n3",
                 "block_residual_mix",
+                "block_residual_retire",
                 "block_residual_stats",
                 "short_conv",
                 "short_conv_decode",

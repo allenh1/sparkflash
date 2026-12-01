@@ -124,6 +124,19 @@ impl Device<'_> {
         self.cuda.copy_htod(&pointer, &f32_bytes(values))
     }
 
+    /// `count` BF16 values, widened (exactly) to f32.
+    fn read_bf16(&self, pointer: Deviceptr, count: usize) -> Result<Vec<f32>, String> {
+        self.cuda.synchronize()?;
+        let mut bytes = vec![0u8; count * 2];
+        self.cuda.copy_dtoh(&mut bytes, &pointer)?;
+        Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|half| f32::from_bits(u32::from(u16::from_le_bytes(*half)) << 16))
+            .collect())
+    }
+
     fn read(&self, pointer: Deviceptr, floats: usize) -> Result<Vec<f32>, String> {
         self.cuda.synchronize()?;
         let mut bytes = vec![0u8; floats * 4];
@@ -165,9 +178,12 @@ fn main() -> Result<(), String> {
     };
     let eps = arg("--eps", 1e-6f32)?;
     let cuda = Cuda::load()?;
-    let refused = BlockResidualMixer::open(&cuda, release.hidden, false, eps)
+    let refused = BlockResidualMixer::open(&cuda, release.hidden, false, true, eps)
         .expect_err("a raw mix must be refused");
     println!("{GATE}: normalize = false refused: {refused}");
+    let refused = BlockResidualMixer::open(&cuda, release.hidden, true, false, eps)
+        .expect_err("an f32 stream must be refused");
+    println!("{GATE}: an f32 stream refused: {refused}");
     let mut failures = 0;
     for shape in [
         release,
@@ -212,7 +228,7 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
             "{layers} layers of {block} push more summaries than the stack's {BLOCK_RESIDUAL_MAX_BLOCKS}"
         ));
     }
-    let mixer = BlockResidualMixer::open(cuda, hidden, true, eps)?;
+    let mixer = BlockResidualMixer::open(cuda, hidden, true, true, eps)?;
     let cx = GateCx { cuda };
     let mut device = Device { cuda };
     let max_rows = *ROWS.iter().max().expect("rows");
@@ -242,8 +258,18 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
     };
     println!("{GATE}: hidden {hidden}, {layers} layers of {block} a block");
     for rows in ROWS {
+        // The stream starts held, as a BF16 stream's embedding is: every block start then
+        // pushes a BF16 value, which the BF16 summaries store exactly.
         let mut host = HostPass {
-            partials: (0..rows).map(|_| seeded.values(hidden, 1.0)).collect(),
+            partials: (0..rows)
+                .map(|_| {
+                    seeded
+                        .values(hidden, 1.0)
+                        .into_iter()
+                        .map(bf16_held)
+                        .collect()
+                })
+                .collect(),
             summaries: vec![Vec::new(); rows],
         };
         device.write(stream_d, &host.partials.concat())?;
@@ -353,9 +379,9 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
                 *blocks += 1;
             }
             let stream = device.read(stream_d, rows * hidden)?;
-            let summaries = device.read(
+            let summaries = device.read_bf16(
                 rows_d.summaries,
-                BlockResidualRows::summary_bytes(rows, hidden, BLOCK_RESIDUAL_MAX_BLOCKS) / 4,
+                BlockResidualRows::summary_bytes(rows, hidden, BLOCK_RESIDUAL_MAX_BLOCKS) / 2,
             )?;
             let mut same = stream == host.partials.concat();
             for (row, stack) in host.summaries.iter().enumerate() {
