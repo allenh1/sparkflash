@@ -318,6 +318,7 @@ fn gate(cuda: &Cuda, body: &ScaledExperts, case: Case) -> Result<usize, String> 
         down: device.zeros(slots * hidden)?,
         mix: device.zeros(MAX_ROWS * hidden)?,
         amax: device.zeros(slots)?,
+        wire: Deviceptr(0),
     };
     let shape = ScaledShape {
         experts,

@@ -504,6 +504,7 @@ impl Image {
                 // kernels/softcap_epilogue_sm121.cu: the softcapped epilogues and the seam kernels.
                 "epilogue_amax_fold",
                 "epilogue_expert_mix",
+                "epilogue_expert_mix_wire",
                 "epilogue_join_pieces",
                 "epilogue_kv_store",
                 "epilogue_logit_softcap",

@@ -1672,6 +1672,7 @@ pub(super) fn carve_block_rows(
                     mix: Deviceptr(0),
                     // Every rank's slot of the down input's row maxima, `[world][slots]` f32.
                     amax: f32s(crate::plan::world() * slots)?,
+                    wire: Deviceptr(0),
                 },
                 rows,
                 check,
@@ -1771,10 +1772,10 @@ impl DeviceLayer<'_> {
         &self,
         (stated, state): (&StatedDevice, &StatedRows),
         (bias, layer_experts): (Deviceptr, &ScaledLayer),
-        normed: Deviceptr,
+        (normed, wire): (Deviceptr, Deviceptr),
         layer: usize,
         (n, share, draft): (usize, Option<sparkflash_model::TpPlan>, bool),
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let what =
             |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
         let values = crate::plan::description().values();
@@ -1815,6 +1816,10 @@ impl DeviceLayer<'_> {
         // A prompt pass's rows take the grouped MMA; a decode or verify step's the band and
         // item walks, whatever their count.
         let mma = self.prompt_rows && walk.mma();
+        // The tensor-core walk rounds its mix straight onto the BF16 wire `[n][dim]` at `wire`,
+        // the narrow's bits; the band and item walks (and the check walk, which compares the f32
+        // mixes) leave the f32 mix for the caller to narrow.
+        let wired = mma && walk != ScaledExpertWalk::Check;
         let shape = ScaledShape {
             experts,
             top_k,
@@ -1866,6 +1871,11 @@ impl DeviceLayer<'_> {
                 shares: Deviceptr(state.router.weights.0 + (first * top_k * 4) as u64),
                 mix: Deviceptr(state.branch.0 + (first * dim * 4) as u64),
                 amax: local,
+                wire: if wired {
+                    Deviceptr(wire.0 + (first * dim * 2) as u64)
+                } else {
+                    Deviceptr(0)
+                },
                 ..scratch
             };
             if !mma || walk == ScaledExpertWalk::Check {
@@ -1902,7 +1912,7 @@ impl DeviceLayer<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(wired)
     }
 }
 

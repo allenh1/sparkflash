@@ -252,6 +252,7 @@ fn main() -> Result<(), String> {
         down: alloc(&cuda, slots * HIDDEN * 4)?,
         mix: alloc(&cuda, rows * HIDDEN * 4)?,
         amax: alloc(&cuda, slots * 4)?,
+        wire: Deviceptr(0),
     };
     let input: Vec<f32> = (0..rows * HIDDEN).map(|_| seeded.uniform(2.0)).collect();
     cuda.copy_htod(&buffers.input, &bytes_of(&input))?;

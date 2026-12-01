@@ -97,6 +97,9 @@
 //     owner_experts names it - is that sum, and they are folded in ascending rank order from 0.0:
 //     an expert-parallel rank's local mix and its exchange's sum, term for term.
 //
+//   epilogue_expert_mix_wire(out, ...) is the same mix with out [rows][width] bf16: each sum
+//     rounded once (RN), the bits token_narrow_bf16 makes of the f32 row.
+//
 //   epilogue_join_pieces(dst, src, rows, piece, world)
 //     src  [world][rows][piece] 16-byte words, dst [rows][world * piece]
 //     The ranks' gathered runs of a row side by side, so a row each rank computed a run of
@@ -372,8 +375,9 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_widen_f32(
 }
 
 // The routed experts' mix: out = sum over the selected slots of scales[slot] * partials[slot].
-extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix(
-    float* __restrict__ out,
+template <typename Out>
+__device__ __forceinline__ void epilogue_expert_mix_body(
+    Out* __restrict__ out,
     const float* __restrict__ partials,
     const float* __restrict__ scales,
     int rows,
@@ -382,7 +386,6 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
     const int* __restrict__ indices,
     int owner_experts,
     int owners) {
-    OPT_PDL_ENTRY();
     const int row = blockIdx.y;
     if (row >= rows || slots <= 0 || width <= 0) {
         return;
@@ -391,7 +394,7 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
     const float* shares = scales + (uint64_t)row * slots;
     const int* picks = indices != nullptr ? indices + (uint64_t)row * slots : nullptr;
     const bool grouped = owners > 0 && owner_experts > 0 && picks != nullptr;
-    float* target = out + (uint64_t)row * width;
+    Out* target = out + (uint64_t)row * width;
     for (int column = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; column < width;
          column += gridDim.x * EPILOGUE_BLOCK) {
         float total = 0.0f;
@@ -410,8 +413,46 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
             // Ungrouped, the one mix is the row; grouped, the ranks' mixes fold from 0.0.
             total = grouped ? __fadd_rn(total, value) : value;
         }
-        target[column] = total;
+        if constexpr (sizeof(Out) == 2) {
+            target[column] = __float2bfloat16_rn(total);
+        } else {
+            target[column] = total;
+        }
     }
+}
+
+
+// The mix (epilogue_expert_mix_body) into its f32 row.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix(
+    float* __restrict__ out,
+    const float* __restrict__ partials,
+    const float* __restrict__ scales,
+    int rows,
+    int slots,
+    int width,
+    const int* __restrict__ indices,
+    int owner_experts,
+    int owners) {
+    OPT_PDL_ENTRY();
+    epilogue_expert_mix_body(out, partials, scales, rows, slots, width, indices, owner_experts,
+                             owners);
+}
+
+// The same mix rounded once onto the BF16 wire (__float2bfloat16_rn, token_narrow_bf16's
+// rounding), in place of the f32 row and its narrow: the same bits on the wire.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix_wire(
+    __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ partials,
+    const float* __restrict__ scales,
+    int rows,
+    int slots,
+    int width,
+    const int* __restrict__ indices,
+    int owner_experts,
+    int owners) {
+    OPT_PDL_ENTRY();
+    epilogue_expert_mix_body(out, partials, scales, rows, slots, width, indices, owner_experts,
+                             owners);
 }
 
 extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_pieces(

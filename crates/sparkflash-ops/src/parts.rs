@@ -1996,7 +1996,10 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::MoeCombine,
         Image::RelativeStack,
-        &[sym("epilogue_expert_mix", &[Precision::F32])],
+        &[
+            sym("epilogue_expert_mix", &[Precision::F32]),
+            sym("epilogue_expert_mix_wire", &[Precision::Bf16]),
+        ],
         false,
     ),
     sm121(

@@ -3793,13 +3793,16 @@ impl DeviceLayer<'_> {
                                  this layer has one"
                             ));
                         }
-                        self.scaled_ffn(
+                        let wired = self.scaled_ffn(
                             (stated, state),
                             (bias, &scaled),
-                            normed,
+                            (normed, Deviceptr(b.attn_out)),
                             layer,
                             (n, share, draft),
                         )?;
+                        if wired {
+                            return Ok(());
+                        }
                         return RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share)
                             .call(narrow, calls::narrow(b.attn_out, state.branch.0, n * dim))
                             .map_err(what);

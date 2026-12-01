@@ -1393,6 +1393,10 @@ pub struct ScaledRows {
     pub mix: Deviceptr,
     /// `[slots]` f32, the down input's row maxima a group folds.
     pub amax: Deviceptr,
+    /// `[rows][hidden]` bf16, or null: the tensor-core walks ([ScaledExperts::run_mma]) round
+    /// the mix once onto this wire (`epilogue_expert_mix_wire`, the narrow's bits) and leave
+    /// `mix` unwritten. The other walks refuse a wire.
+    pub wire: Deviceptr,
 }
 
 /// The scaled experts' shape on this rank.
@@ -1427,6 +1431,7 @@ pub struct ScaledShape {
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledExperts {
     kernels: [Bound; 7],
+    wire_mix: Bound,
     quantize: [Bound; 4],
     plan: Bound,
     walk: ExpertWalk,
@@ -1459,6 +1464,11 @@ impl ScaledExperts {
             ("epilogue_softcapped_swiglu", Precision::F32),
             ("epilogue_expert_mix", Precision::F32),
         ],
+    };
+    /// The mix rounded onto the BF16 wire ([ScaledRows::wire]).
+    pub const WIRE: KernelTable<1> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [("epilogue_expert_mix_wire", Precision::Bf16)],
     };
     /// The release's activation rules as fake quantization (doc 09 D127), and the row maxima a
     /// group folds.
@@ -1578,8 +1588,10 @@ impl ScaledExperts {
         } else {
             None
         };
+        let [wire_mix] = Self::WIRE.load(cuda)?;
         Ok(Self {
             kernels: Self::TABLE.load(cuda)?,
+            wire_mix,
             quantize: Self::QUANTIZE.load(cuda)?,
             plan,
             walk,
@@ -2007,11 +2019,28 @@ impl ScaledExperts {
             ],
         )?;
         let [_, _, _, _, _, _, mix] = self.kernels;
+        self.mix_rows(cx, mix, buffers, (rows, top_k, hidden))
+    }
+
+    /// The tensor-core walks' mix of each row's slots: into `buffers.mix` (f32), or, with a
+    /// [ScaledRows::wire], rounded once onto it.
+    fn mix_rows<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        mix: Bound,
+        buffers: &ScaledRows,
+        (rows, top_k, hidden): (usize, usize, usize),
+    ) -> Result<(), BackendError> {
+        let (kernel, out) = if buffers.wire.0 == 0 {
+            (mix, buffers.mix)
+        } else {
+            (self.wire_mix, buffers.wire)
+        };
         cx.launch(
-            mix,
+            kernel,
             ((calls::flat_blocks(hidden), rows as u32, 1), (BLOCK, 1, 1)),
             &[
-                buffers.mix.0,
+                out.0,
                 buffers.down.0,
                 buffers.mix_shares.0,
                 rows as u64,
@@ -2195,21 +2224,7 @@ impl ScaledExperts {
                 0,
             ],
         )?;
-        cx.launch(
-            mix,
-            ((calls::flat_blocks(hidden), rows as u32, 1), (BLOCK, 1, 1)),
-            &[
-                buffers.mix.0,
-                buffers.down.0,
-                buffers.mix_shares.0,
-                rows as u64,
-                top_k as u64,
-                hidden as u64,
-                0,
-                0,
-                0,
-            ],
-        )
+        self.mix_rows(cx, mix, buffers, (rows, top_k, hidden))
     }
 
     /// The routed experts over `rows` rows: `rows.mix` gets each row's mix of its slots.
@@ -2232,6 +2247,13 @@ impl ScaledExperts {
             intermediate,
             caps,
         } = shape;
+        if buffers.wire.0 != 0 {
+            return Err(BackendError::new(
+                ROLE,
+                "the scaled experts' band and item walks write the f32 mix only; a BF16 wire is \
+                 the tensor-core walks' (run_mma)",
+            ));
+        }
         if !hidden.is_multiple_of(Self::RUN) || !intermediate.is_multiple_of(Self::RUN) {
             return Err(BackendError::new(
                 ROLE,
