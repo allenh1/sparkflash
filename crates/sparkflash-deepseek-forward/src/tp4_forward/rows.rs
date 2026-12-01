@@ -1309,7 +1309,14 @@ impl RowsState {
             attn_scores: alloc(R_MAX * attn_heads * attn_max_attended * 4)?,
             attn_probs: alloc(R_MAX * attn_max_attended * attn_heads * 4)?,
             attn_ssum: alloc(R_MAX * attn_heads * 4)?,
-            masks: alloc(r * mask_bytes)?,
+            // The release attention's candidate masks (`rows_seam_select`, `bulk_index`), a row's
+            // bit per position: ~128 KiB a row at 1M positions, which a stated stack's mixers
+            // never read.
+            masks: alloc(if crate::plan::stated_stack() {
+                4
+            } else {
+                r * mask_bytes
+            })?,
             seam_partials: alloc(d * SEAM_PARTIAL_FLOATS * 4)?,
             seam_row_buf: alloc(d * dim * 4)?,
             seam_tickets: alloc(d * 4)?,

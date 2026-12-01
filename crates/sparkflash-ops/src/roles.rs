@@ -6009,7 +6009,7 @@ impl EngramSide {
 }
 
 /// The block-attention residual's rows, f32, a sequence row's own stack each (doc 09 R): the
-/// summaries `[rows][calls::BLOCK_RESIDUAL_MAX_BLOCKS][hidden]` and the statistics
+/// summaries `[rows][depth][hidden]` and the statistics
 /// `[rows][queries][calls::BLOCK_RESIDUAL_MAX_BLOCKS + 1][2]` for the most queries an entry
 /// takes.
 #[derive(Debug, Clone, Copy)]
@@ -6018,13 +6018,23 @@ pub struct BlockResidualRows {
     pub summaries: Deviceptr,
     /// Each row's RMS inverses and scores of its stack under the entry's queries.
     pub stats: Deviceptr,
+    /// The summaries a row's stack holds, at most [calls::BLOCK_RESIDUAL_MAX_BLOCKS]: the
+    /// stack's blocks ([Self::depth_of]), so a prompt row carves no slot its stack never pushes.
+    pub depth: usize,
 }
 
 impl BlockResidualRows {
-    /// The bytes of `rows` rows' summary stacks `hidden` wide.
+    /// The summaries a stack of `layers` layers in blocks of `per_block` pushes and its head
+    /// reads: one a block.
     #[must_use]
-    pub const fn summary_bytes(rows: usize, hidden: usize) -> usize {
-        rows * calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden * 4
+    pub const fn depth_of(layers: usize, per_block: usize) -> usize {
+        layers.div_ceil(per_block)
+    }
+
+    /// The bytes of `rows` rows' summary stacks of `depth` summaries `hidden` wide.
+    #[must_use]
+    pub const fn summary_bytes(rows: usize, hidden: usize, depth: usize) -> usize {
+        rows * depth * hidden * 4
     }
 
     /// The bytes of `rows` rows' statistics for entries of at most `queries` queries.
@@ -6103,13 +6113,13 @@ impl BlockResidualMixer {
         (blocks, nq, count): (usize, usize, usize),
     ) -> Result<(), BackendError> {
         let hidden = self.hidden;
-        if blocks > calls::BLOCK_RESIDUAL_MAX_BLOCKS || nq == 0 {
+        if blocks > rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS) || nq == 0 {
             return Err(BackendError::new(
                 ROLE,
                 format!(
                     "a block-residual entry over {blocks} summaries and {nq} queries: the stack \
                      holds at most {} and an entry takes at least one",
-                    calls::BLOCK_RESIDUAL_MAX_BLOCKS
+                    rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS)
                 ),
             ));
         }
@@ -6123,7 +6133,7 @@ impl BlockResidualMixer {
             }
             return Ok(());
         };
-        let stride = calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden;
+        let stride = rows.depth * hidden;
         cx.call(
             stats,
             calls::block_residual_stats(
@@ -6164,12 +6174,12 @@ impl BlockResidualMixer {
                 calls::residual_add((stream.0, output.0, stream.0), hidden, count),
             );
         }
-        if blocks >= calls::BLOCK_RESIDUAL_MAX_BLOCKS {
+        if blocks >= rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS) {
             return Err(BackendError::new(
                 ROLE,
                 format!(
                     "a block start pushes summary {blocks}, past the stack's {}",
-                    calls::BLOCK_RESIDUAL_MAX_BLOCKS
+                    rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS)
                 ),
             ));
         }
@@ -6177,7 +6187,7 @@ impl BlockResidualMixer {
             push,
             calls::summary_push(
                 (stream.0, rows.summaries.0),
-                (hidden, blocks, calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden),
+                (hidden, blocks, rows.depth * hidden),
                 count,
             ),
         )?;

@@ -2190,10 +2190,16 @@ pub(super) struct StatedRows {
     pub(super) gate: Deviceptr,
     pub(super) up: Deviceptr,
     pub(super) act: Deviceptr,
-    /// The routed experts' held outputs, a chunk's `[rows][top_k][hidden]`.
+    /// The routed experts' held outputs, a chunk's `[rows][top_k][hidden]`; one word on a stack
+    /// whose routes all mix in place ([StatedRoute::Scaled]), see [Self::held_routes].
     pub(super) expert_out: Deviceptr,
-    /// The shared expert's held output, `[rows][hidden]` (zero where a stack has none).
+    /// The shared expert's held output, `[rows][hidden]` (zero where a stack has none); one word
+    /// where [Self::held_routes] is false.
     pub(super) shared: Deviceptr,
+    /// Whether a layer's route holds its slots' rows (noaux or softmax) and so reads
+    /// [Self::expert_out] and [Self::shared]. A scaled route mixes into the branch itself, so a
+    /// stack of only those (Inkling's) carves neither: ~166 KB a prompt row at Inkling's widths.
+    pub(super) held_routes: bool,
     /// The softmax route's expert plan for a [CHUNK] (the slots in run order and the run bounds)
     /// and every row's shared-gate logit; null on a stack with no softmax route.
     pub(super) runs: Option<(Deviceptr, Deviceptr, Deviceptr)>,
@@ -2276,6 +2282,15 @@ impl StatedRows {
             )?),
             _ => None,
         };
+        let held_routes = stated.layers.iter().any(|layer| {
+            matches!(
+                layer.ffn,
+                FfnTensors::Moe {
+                    route: StatedRoute::Noaux { .. } | StatedRoute::Softmax { .. },
+                    ..
+                }
+            )
+        });
         let mut f32s = |count: usize| alloc(count * 4).map(Deviceptr);
         let (partials, counters) = TiledScratch::gemv_bytes();
         let grouped = bulk
@@ -2417,8 +2432,13 @@ impl StatedRows {
             gate: f32s(body)?,
             up: f32s(body)?,
             act: f32s(body)?,
-            expert_out: f32s(whole * widths.top_k.max(1) * dim)?,
-            shared: f32s(whole * dim)?,
+            expert_out: f32s(if held_routes {
+                whole * widths.top_k.max(1) * dim
+            } else {
+                1
+            })?,
+            shared: f32s(if held_routes { whole * dim } else { 1 })?,
+            held_routes,
             runs: match stated.experts {
                 Some(_) => Some((
                     f32s(chunk * widths.top_k)?,

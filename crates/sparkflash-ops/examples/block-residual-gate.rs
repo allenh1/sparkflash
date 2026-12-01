@@ -213,8 +213,11 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
     let mut device = Device { cuda };
     let max_rows = *ROWS.iter().max().expect("rows");
     let rows_d = BlockResidualRows {
-        summaries: device.zeros(BlockResidualRows::summary_bytes(max_rows, hidden) / 4)?,
+        summaries: device.zeros(
+            BlockResidualRows::summary_bytes(max_rows, hidden, BLOCK_RESIDUAL_MAX_BLOCKS) / 4,
+        )?,
         stats: device.zeros(BlockResidualRows::stats_bytes(max_rows, MAX_QUERIES) / 4)?,
+        depth: BLOCK_RESIDUAL_MAX_BLOCKS,
     };
     let stream_d = device.zeros(max_rows * hidden)?;
     let output_d = device.zeros(max_rows * hidden)?;
@@ -313,7 +316,7 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
             let stream = device.read(stream_d, rows * hidden)?;
             let summaries = device.read(
                 rows_d.summaries,
-                BlockResidualRows::summary_bytes(rows, hidden) / 4,
+                BlockResidualRows::summary_bytes(rows, hidden, BLOCK_RESIDUAL_MAX_BLOCKS) / 4,
             )?;
             let mut same = stream == host.partials.concat();
             for (row, stack) in host.summaries.iter().enumerate() {

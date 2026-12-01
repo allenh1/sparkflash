@@ -1453,9 +1453,16 @@ pub(super) fn carve_block_rows(
     alloc: &mut impl FnMut(usize) -> Result<u64, String>,
 ) -> Result<BlockRows, String> {
     let mut f32s = |count: usize| alloc(count.max(1) * 4).map(Deviceptr);
+    // One summary a block (8 for Inkling's 48 layers of 6), not the kernels' most: a prompt
+    // row's stack is its widest buffer.
+    let depth = BlockResidualRows::depth_of(
+        crate::plan::description().values().n_layers,
+        stack.per_block,
+    );
     let residual = BlockResidualRows {
-        summaries: f32s(BlockResidualRows::summary_bytes(d, dim) / 4)?,
+        summaries: f32s(BlockResidualRows::summary_bytes(d, dim, depth) / 4)?,
         stats: f32s(BlockResidualRows::stats_bytes(d, 3) / 4)?,
+        depth,
     };
     let entry = f32s(d * 3 * dim)?;
     let inputs = [f32s(d * dim)?, f32s(d * dim)?];
