@@ -77,27 +77,25 @@ fn scaled_mma_chunk() -> Result<usize, String> {
 }
 
 /// The bands a bulk prompt pass's block-scaled expert walk ([ScaledExpertWalk::Mma]) runs its
-/// down pass and mix over, one after another: the per-slot f32 down rows (`[slots][hidden]`, 147
-/// KB a prompt row at Inkling's top-8) shrink to a band's columns. Each output column is the same
-/// sum in the same order at any band count, so this trades only launches for memory. A divisor of
-/// the hidden size whose bands are whole 128-column panels; unset is 1 (whole rows).
-const DOWN_BANDS_ENV: &str = "SPARKFLASH_EXPERT_DOWN_BANDS";
-
-/// [DOWN_BANDS_ENV]'s band width for a hidden size of `dim`: `dim / bands`.
+/// down pass and mix over, one after another (`prefill.expert_down_bands`,
+/// `SPARKFLASH_EXPERT_DOWN_BANDS`): the per-slot f32 down rows (`[slots][hidden]`, 147 KB a
+/// prompt row at Inkling's top-8) shrink to a band's columns. Each output column is the same sum
+/// in the same order at any band count, so this trades only launches for memory. A divisor of the
+/// hidden size whose bands are whole 128-column panels; unset is 1 (whole rows).
+///
+/// The band width for a hidden size of `dim`: `dim / bands`.
 fn down_band(dim: usize) -> Result<usize, String> {
-    let bands = match std::env::var(DOWN_BANDS_ENV).ok().as_deref() {
-        None | Some("") => 1,
-        Some(value) => value
-            .parse::<usize>()
-            .map_err(|_| format!("{DOWN_BANDS_ENV}={value} is not a band count (unset: 1)"))?,
-    };
+    let bands = sparkflash_model::active_profile()
+        .prefill
+        .expert_down_bands
+        .unwrap_or(1);
     if bands == 0
         || !dim.is_multiple_of(bands)
         || !(dim / bands).is_multiple_of(sparkflash_ops::moe::grouped::DOWN_COLUMNS)
     {
         return Err(format!(
-            "{DOWN_BANDS_ENV}={bands}: the bands must split hidden {dim} into whole panels of {} \
-             columns (unset: 1)",
+            "prefill.expert_down_bands = {bands} (SPARKFLASH_EXPERT_DOWN_BANDS): the bands must \
+             split hidden {dim} into whole panels of {} columns (unset: 1)",
             sparkflash_ops::moe::grouped::DOWN_COLUMNS
         ));
     }

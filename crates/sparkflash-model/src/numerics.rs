@@ -151,6 +151,9 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "prefill.warmup",
     "prefill.warmup_steps",
     "prefill.tick_ahead",
+    // Each output column is the same sum in the same order at any band count (native-experts-bench
+    // --bands holds the mix bit-identical; served greedy equal).
+    "prefill.expert_down_bands",
     "prefill.decode_share",
     "prefill.deadline_ms",
     "prefill.index_pack_append",
