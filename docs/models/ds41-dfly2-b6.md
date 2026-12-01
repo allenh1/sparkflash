@@ -1,10 +1,16 @@
 # DeepSeek-V4.1-Flash's DFly2 block-6 drafter (`AngelSlim/DS-V4.1-Flash-DFly2-B6`)
 
-Status: **intake done, the document is recognised and refused by name, no device body.**
+Status (2026-12-01): **drafts served DeepSeek at TP=4, lossless; paused on a target mismatch.**
+The device body landed after this document was written (291c83fe..47b64b85,
+`tp4_forward/dfly2.rs`). The release names the original DeepSeek-V4.1-Flash as its target, while
+the cluster serves the post-trained `-1017`; there its first draft is accepted 61.5% of the time
+(68.6% for the plan's DSpark, about 85% by the card), and it reaches 61.4 tok/s at one stream
+against DSpark's 77. No engine change recovers acceptance lost to a different target. The GLM
+release of the same family has its own arm on the stated stack:
+[glm53-dfly2-b6.md](glm53-dfly2-b6.md).
+§7-§8 below record the intake as of 2026-11-27.
+
 Written 2026-11-27 from the release's own files and AngelSpec at `9f11dd0` (the producer).
-What runs today is `crates/sparkflash-model/src/dfly2.rs`: it parses this document, checks it
-against the target it would draft for, and names the facts the document does not state (§7).
-Nothing drafts with it yet; §8 is the work list, in the onboarding stages' order.
 
 Path abbreviations below:
 
