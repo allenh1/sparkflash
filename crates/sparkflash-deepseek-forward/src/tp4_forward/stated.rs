@@ -2829,10 +2829,15 @@ impl DeviceLayer<'_> {
                 MixerTensors::Relative(relative) => Some(relative),
                 _ => None,
             };
+            // The next layer's attention entry, which this layer's FFN entry scores for.
+            let next_attention = match stated.layers.get(layer + 1).map(|next| next.mixes[0]) {
+                Some(SublayerMix::Block(entry)) => Some(entry),
+                _ => None,
+            };
             return self.run_block_relative(
                 rows,
                 (stated, state, stack),
-                ([attention, ffn], relative, &tensors.ffn),
+                ([attention, ffn], next_attention, relative, &tensors.ffn),
                 layer,
                 segs,
                 (stream, mixer_only),

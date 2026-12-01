@@ -229,7 +229,7 @@ const SHORT_CONV_MAX_KERNEL: usize = 8;
 /// The chained residual is for more than eight rows (the `RESIDUAL_SPLIT_PAIRS` of the Inkling
 /// crate's chunk walk, deleted 2026-11-30), so the catalogue's band starts one past that. Below
 /// it a walk launches the one- or two-launch form.
-const INKLING_CHAIN_FIRST_ROWS: usize = 9;
+pub(crate) const INKLING_CHAIN_FIRST_ROWS: usize = 9;
 
 /// The shape rule of one catalogue entry.
 ///

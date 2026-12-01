@@ -172,6 +172,21 @@ pub(super) struct BlockRows {
     /// A verify state's snapshots of every relative block's four convolution histories after
     /// each pass row, in the lane's order ([relative_history_sizes]), for the kept row's commit.
     pub(super) snapshots: Option<sparkflash_kernels::checkpoint::VerifySnapshots>,
+    /// What the residual's statistics rows carry for the next entry, when the last entry was
+    /// chained and scored that entry's queries ([BlockResidualMixer::enter_chained]).
+    carry: std::cell::Cell<Option<CarryTag>>,
+}
+
+/// The entry a chained block-residual entry scored its summary rows for: sublayer `sublayer` of
+/// layer `layer` over the first `n` rows of `stream`, whose first `scored` summary rows the carry
+/// holds. Any other entry finds no carry and reads its whole stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CarryTag {
+    layer: usize,
+    sublayer: usize,
+    stream: u64,
+    n: usize,
+    scored: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -933,7 +948,12 @@ impl DeviceLayer<'_> {
         &self,
         rows: &RowsState,
         (stated, state, stack): (&StatedDevice, &StatedRows, &BlockStack),
-        (entries, relative, ffn): ([BlockEntry; 2], Option<RelativeTensors>, &FfnTensors),
+        (entries, next_attention, relative, ffn): (
+            [BlockEntry; 2],
+            Option<BlockEntry>,
+            Option<RelativeTensors>,
+            &FfnTensors,
+        ),
         layer: usize,
         segs: &[super::lanes::Seg],
         (stream, mixer_only): (u64, bool),
@@ -993,16 +1013,59 @@ impl DeviceLayer<'_> {
             (layer.div_ceil(per_block), attention),
             (layer / per_block + 1, ffn_entry),
         ];
+        // The entry after each: the FFN's after the attention, the next layer's attention after
+        // the FFN (none after the last layer's; the head reads only the rows it answers).
+        let followers = [
+            ffn_entry.queries.map(|queries| ((queries, ffn_entry.nq), (layer, 1))),
+            next_attention
+                .and_then(|next| next.queries.map(|queries| (queries, next.nq)))
+                .map(|next| (next, (layer + 1, 0))),
+        ];
         for (sublayer, (blocks, entry)) in entries.into_iter().enumerate() {
-            stack
-                .mixer
-                .enter(
-                    &cx,
-                    block_rows.residual,
-                    (stream, entry.queries, block_rows.entry),
-                    (blocks, entry.nq, n),
-                )
-                .map_err(what)?;
+            // A carry is taken only by the entry it was scored for, over the same rows.
+            let carried = match block_rows.carry.take() {
+                Some(tag)
+                    if (tag.layer, tag.sublayer, tag.stream, tag.n)
+                        == (layer, sublayer, stream.0, n) =>
+                {
+                    tag.scored.min(blocks)
+                }
+                _ => 0,
+            };
+            let follower = followers[sublayer];
+            let next_nq = follower.map_or(0, |((_, nq), _)| nq);
+            match entry.queries {
+                Some(queries) if stack.mixer.chains(blocks, entry.nq, next_nq, n) => {
+                    stack
+                        .mixer
+                        .enter_chained(
+                            &cx,
+                            block_rows.residual,
+                            (stream, queries, block_rows.entry),
+                            (blocks, entry.nq, n),
+                            (carried, follower.map(|(next, _)| next)),
+                        )
+                        .map_err(what)?;
+                    if let Some((_, (next_layer, next_sublayer))) = follower {
+                        block_rows.carry.set(Some(CarryTag {
+                            layer: next_layer,
+                            sublayer: next_sublayer,
+                            stream: stream.0,
+                            n,
+                            scored: blocks,
+                        }));
+                    }
+                }
+                _ => stack
+                    .mixer
+                    .enter(
+                        &cx,
+                        block_rows.residual,
+                        (stream, entry.queries, block_rows.entry),
+                        (blocks, entry.nq, n),
+                    )
+                    .map_err(what)?,
+            }
             // Each input under its own norm: the first into the normed rows, a full layer's key
             // and value inputs into their own.
             let outputs = [
@@ -1587,6 +1650,7 @@ pub(super) fn carve_block_rows(
         relative,
         scaled,
         snapshots,
+        carry: std::cell::Cell::new(None),
     })
 }
 
@@ -1617,6 +1681,8 @@ impl DeviceLayer<'_> {
         let values = crate::plan::description().values();
         let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None);
         let head = stack.head;
+        // The two-launch entry writes the statistics rows the chained entries carry through.
+        block_rows.carry.set(None);
         stack
             .mixer
             .enter(

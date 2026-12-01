@@ -736,6 +736,46 @@ pub const fn block_residual_mix(
     }
 }
 
+/// The f32s of a sequence row's carry in the chained entry ([block_residual_chain]): its
+/// share of the statistics rows carved for three queries
+/// (`[BLOCK_RESIDUAL_MAX_BLOCKS + 1][3][2]`), which holds the chain's
+/// `[BLOCK_RESIDUAL_MAX_BLOCKS + 1][1 + 3]` RMS inverses and scores.
+pub const BLOCK_RESIDUAL_CHAIN_STRIDE: usize = (BLOCK_RESIDUAL_MAX_BLOCKS + 1) * 3 * 2;
+
+/// `block_residual_chain_q<nq>_n<next>` (the relative stack's image): a block a sequence row for
+/// all `nq` queries, the same bits as [block_residual_stats] and [block_residual_mix]. The
+/// row's first `carried` summary rows take their RMS inverses and scores from `carry`
+/// (`[rows][BLOCK_RESIDUAL_CHAIN_STRIDE]` f32, the previous call's promise); with
+/// `next_queries` (`[next][hidden]` f32) the mix pass scores the summary rows against the next
+/// call's queries into `carry`.
+#[must_use]
+pub const fn block_residual_chain(
+    (summaries, partial, queries, out): (u64, u64, u64, u64),
+    (carry, next_queries): (u64, u64),
+    (blocks, hidden, carried): (usize, usize, usize),
+    (summary_stride, rows): (usize, usize),
+    eps: f32,
+) -> Call<12> {
+    Call {
+        grid: (rows as u32, 1, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            summaries,
+            partial,
+            queries,
+            out,
+            carry,
+            next_queries,
+            blocks as u64,
+            hidden as u64,
+            eps.to_bits() as u64,
+            summary_stride as u64,
+            carried as u64,
+            BLOCK_RESIDUAL_CHAIN_STRIDE as u64,
+        ],
+    }
+}
+
 /// `epilogue_summary_push`: each of `rows` rows of `x` (`[rows][hidden]` f32) copied to entry
 /// `slot` of that row's run at `summaries + row * stride` floats. With `stride = hidden` and slot
 /// 0 it is a stream-ordered row copy.

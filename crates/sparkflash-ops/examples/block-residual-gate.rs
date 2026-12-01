@@ -29,7 +29,10 @@
 //!   f32 add or a copy, rounded as the host rounds it);
 //! * each entry's inputs within relative L2 1e-5 of the host's, row by row (the differences
 //!   allowed are the device's thread-strided dot and square sums, its score scaled by
-//!   `1 / sqrt(hidden)` where the host divides, and `expf` against `exp`).
+//!   `1 / sqrt(hidden)` where the host divides, and `expf` against `exp`);
+//! * where the chained entry runs ([BlockResidualMixer::chains]), its inputs equal the two-launch
+//!   form's bit for bit twice: reading every stack row (and scoring the summary rows for the
+//!   same queries, as for a next entry), then taking those scores from the carry.
 //!
 //! `cargo run --release -p sparkflash-ops --example block-residual-gate` on a GB10 (the kernels
 //! are the build's embedded relative-stack image). The shape is a release's (`--hidden`,
@@ -222,11 +225,14 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
     let stream_d = device.zeros(max_rows * hidden)?;
     let output_d = device.zeros(max_rows * hidden)?;
     let inputs_d = device.zeros(max_rows * MAX_QUERIES * hidden)?;
+    let chained_d = device.zeros(max_rows * MAX_QUERIES * hidden)?;
     let queries_d = device.zeros(MAX_QUERIES * hidden)?;
 
     let mut seeded = Seeded(0x00b1_0c4e_5000_u64 + (hidden * 131 + layers * 7 + block) as u64);
     let mut failures = 0;
     let mut worst_entry = 0.0f64;
+    let mut chained = 0usize;
+    let mut chain_breaks = 0usize;
     let mut check = |what: &str, distance: f64, bar: f64| {
         if distance > bar {
             failures += 1;
@@ -244,7 +250,8 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
         let mut leaves = 0usize;
         let mut entries = 0usize;
         // One entry: `nq` queries (none for layer 0's attention), compared row by row.
-        let entry = |host: &HostPass,
+        let mut chain_counts = (0usize, 0usize);
+        let mut entry = |host: &HostPass,
                      blocks: usize,
                      nq: usize,
                      query: bool,
@@ -264,6 +271,31 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
                 )
                 .map_err(|error| format!("{what}: {error}"))?;
             let got = device.read(inputs_d, rows * nq * hidden)?;
+            // The chained form, bit for bit: every row read (scoring the summary rows for these
+            // queries as a next entry's), then the summary rows' statistics from that carry.
+            if query && mixer.chains(blocks, nq, nq, rows) {
+                for (carried, next) in [(0, Some((queries_d, nq))), (blocks, None)] {
+                    mixer
+                        .enter_chained(
+                            &cx,
+                            rows_d,
+                            (stream_d, queries_d, chained_d),
+                            (blocks, nq, rows),
+                            (carried, next),
+                        )
+                        .map_err(|error| format!("{what} chained: {error}"))?;
+                    let have = device.read(chained_d, rows * nq * hidden)?;
+                    let same = have
+                        .iter()
+                        .zip(&got)
+                        .all(|(a, b)| a.to_bits() == b.to_bits());
+                    chain_counts.0 += 1;
+                    if !same {
+                        chain_counts.1 += 1;
+                        println!("  {what} chained ({carried} carried) differs from two launches");
+                    }
+                }
+            }
             let mut worst = 0.0f64;
             for row in 0..rows {
                 let want = if query {
@@ -390,10 +422,14 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
         check(&format!("rows {rows} head entry"), distance, ENTRY_BAR);
         worst_entry = worst_entry.max(distance);
         entries += 1;
+        drop(entry);
+        chained += chain_counts.0;
+        chain_breaks += chain_counts.1;
         println!(
             "  rows {rows}: {entries} entries, {leaves} leaves, {blocks} summaries; worst entry \
              relative L2 {worst_entry:.3e}"
         );
     }
-    Ok(failures)
+    println!("  chained entries: {chained} run, {chain_breaks} differing from two launches");
+    Ok(failures + chain_breaks)
 }

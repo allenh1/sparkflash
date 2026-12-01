@@ -6058,11 +6058,37 @@ impl BlockResidualRows {
 /// add `epilogue_residual_add`. The dots and norms sum in the kernels' thread-strided order, so
 /// the device equals the host within its summation order, not bit for bit. A mixer is
 /// replicated: every rank mixes the same rows.
+///
+/// A prompt pass's entries can instead take the chained form ([Self::enter_chained],
+/// [CHAIN_ENV]): a block a sequence row for all of an entry's queries, its mix pass also scoring
+/// the next entry's queries against the summary rows, so an entry reads its stack once rather
+/// than twice for every query. The bits are the two-launch form's.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockResidualMixer {
     hidden: usize,
     eps: f32,
     kernels: [Bound; 4],
+    chain: Option<[Bound; 6]>,
+}
+
+/// The switch for the block residual's chained entry: `on` (the default) or `off` (every entry
+/// the two-launch form). Either way the bits are the same.
+pub const CHAIN_ENV: &str = "SPARKFLASH_BLOCK_RESIDUAL_CHAIN";
+
+/// Whether [CHAIN_ENV]'s `value` chains the entries.
+///
+/// # Errors
+/// A value other than unset, empty, `on` or `off`.
+pub fn chain_request(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("" | "on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(other) => Err(format!(
+            "{CHAIN_ENV}={other} is not a switch: use on (the default: a prompt pass's block \
+             residual entries each read their summary stack once) or off (each entry reads it \
+             twice for every query); the bits are the same"
+        )),
+    }
 }
 
 impl BlockResidualMixer {
@@ -6076,6 +6102,31 @@ impl BlockResidualMixer {
             ("epilogue_residual_add", Precision::Bf16),
         ],
     };
+
+    /// The chained entry's kernels, one a (queries, next queries) pair of [Self::CHAIN_PAIRS].
+    pub const CHAIN_TABLE: KernelTable<6> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("block_residual_chain_q1_n0", Precision::Bf16),
+            ("block_residual_chain_q1_n1", Precision::Bf16),
+            ("block_residual_chain_q1_n3", Precision::Bf16),
+            ("block_residual_chain_q3_n0", Precision::Bf16),
+            ("block_residual_chain_q3_n1", Precision::Bf16),
+            ("block_residual_chain_q3_n3", Precision::Bf16),
+        ],
+    };
+
+    /// The (queries, next queries) pairs the chained entry is built for, [Self::CHAIN_TABLE]'s
+    /// order: Inkling's sliding attention (one query), full attention (three), FFN and head (one).
+    pub const CHAIN_PAIRS: [(usize, usize); 6] = [(1, 0), (1, 1), (1, 3), (3, 0), (3, 1), (3, 3)];
+
+    /// The summary rows the chained entry holds (`BLOCK_RESIDUAL_CHAIN_SUMMARIES`): a thread
+    /// keeps the next entry's dots a summary row in registers through its whole pass.
+    pub const CHAIN_SUMMARIES: usize = 8;
+
+    /// The fewest pass rows the chained entry takes (the catalogue's band): below it, a block a
+    /// row leaves the device idle and the two-launch form spreads a row's stack over blocks.
+    pub const CHAIN_FIRST_ROWS: usize = crate::parts::INKLING_CHAIN_FIRST_ROWS;
 
     /// Opens the residual over a `hidden`-wide stream whose entries normalise at `eps`.
     ///
@@ -6093,11 +6144,78 @@ impl BlockResidualMixer {
         if hidden == 0 {
             return Err("a block residual over a zero-wide stream".to_owned());
         }
+        let chain = if chain_request(std::env::var(CHAIN_ENV).ok().as_deref())? {
+            Some(Self::CHAIN_TABLE.load(cuda)?)
+        } else {
+            None
+        };
         Ok(Self {
             hidden,
             eps,
             kernels: Self::TABLE.load(cuda)?,
+            chain,
         })
+    }
+
+    /// Whether an entry over `blocks` summaries, `nq` queries and `count` pass rows, scoring
+    /// `next` queries for the entry after it (0 for none), takes the chained form.
+    #[must_use]
+    pub fn chains(&self, blocks: usize, nq: usize, next: usize, count: usize) -> bool {
+        self.chain.is_some()
+            && count >= Self::CHAIN_FIRST_ROWS
+            && blocks <= Self::CHAIN_SUMMARIES
+            && Self::CHAIN_PAIRS.contains(&(nq, next))
+    }
+
+    /// [Self::enter] in the chained form, the same bits: each row's first `carried` summary
+    /// rows take their statistics from the carry (`rows.stats`, carved for three queries) that the
+    /// previous entry over these rows scored for these queries; with `next` (the next entry's
+    /// `[next][hidden]` f32 queries and their count) this entry scores its summary rows for that
+    /// one.
+    ///
+    /// # Errors
+    /// An entry [Self::chains] refuses, more carried rows than summaries, or the driver's refusal.
+    pub fn enter_chained<C: Launcher>(
+        &self,
+        cx: &C,
+        rows: BlockResidualRows,
+        (stream, queries, out): (Deviceptr, Deviceptr, Deviceptr),
+        (blocks, nq, count): (usize, usize, usize),
+        (carried, next): (usize, Option<(Deviceptr, usize)>),
+    ) -> Result<(), BackendError> {
+        let next_count = next.map_or(0, |(_, count)| count);
+        let entry = Self::CHAIN_PAIRS
+            .iter()
+            .position(|&pair| pair == (nq, next_count));
+        let (Some(chain), Some(entry), true, true) = (
+            self.chain,
+            entry,
+            self.chains(blocks, nq, next_count, count) && blocks <= rows.depth,
+            carried <= blocks,
+        ) else {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a chained block-residual entry over {blocks} summaries ({carried} carried), \
+                     {nq} queries scoring {next_count} and {count} rows: the chained kernels hold \
+                     {} summaries for the pairs {:?} from {} rows ({CHAIN_ENV}={})",
+                    Self::CHAIN_SUMMARIES,
+                    Self::CHAIN_PAIRS,
+                    Self::CHAIN_FIRST_ROWS,
+                    if self.chain.is_some() { "on" } else { "off" }
+                ),
+            ));
+        };
+        cx.call(
+            chain[entry],
+            calls::block_residual_chain(
+                (rows.summaries.0, stream.0, queries.0, out.0),
+                (rows.stats.0, next.map_or(0, |(queries, _)| queries.0)),
+                (blocks, self.hidden, carried),
+                (rows.depth * self.hidden, count),
+                self.eps,
+            ),
+        )
     }
 
     /// A sublayer's entry over the pass's rows: each row's `nq` inputs into `out`
