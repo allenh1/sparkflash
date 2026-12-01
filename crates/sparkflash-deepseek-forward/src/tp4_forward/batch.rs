@@ -273,6 +273,9 @@ struct Seq {
     steps: usize,
     accepted: usize,
     verified: usize,
+    /// Per draft position: the steps that verified it with every draft before it taken, and
+    /// the steps that took it (the trace's acceptance by depth).
+    reached: [(u32, u32); 16],
     draft_ms: f64,
     verify_ms: f64,
     phase_ms: [f64; 4],
@@ -287,6 +290,17 @@ struct Seq {
 }
 
 impl Seq {
+    /// Counts a step that verified `depth` drafts and took the first `taken`.
+    fn reach(&mut self, depth: usize, taken: usize) {
+        for (at, (reached, took)) in self.reached.iter_mut().enumerate().take(depth) {
+            if at > taken {
+                break;
+            }
+            *reached += 1;
+            *took += u32::from(at < taken);
+        }
+    }
+
     /// A sequence waiting for a lane, with nothing run yet.
     #[allow(clippy::too_many_arguments)]
     fn waiting(
@@ -325,6 +339,7 @@ impl Seq {
             steps: 0,
             accepted: 0,
             verified: 0,
+            reached: [(0, 0); 16],
             draft_ms: 0.0,
             verify_ms: 0.0,
             phase_ms: [0.0; 4],
@@ -1284,14 +1299,23 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         seq.done = true;
         if self.print && seq.steps > 0 {
             let per = |total: f64| total / seq.steps as f64;
+            let by_depth: Vec<String> = seq
+                .reached
+                .iter()
+                .take_while(|(reached, _)| *reached > 0)
+                .map(|&(reached, took)| {
+                    format!("{:.0}", 100.0 * f64::from(took) / f64::from(reached))
+                })
+                .collect();
             println!(
                 "spec request {id}: {} steps, {:.3} tokens a step, {:.2} drafts verified a step, \
-                 draft {:.2} ms a step, verify {:.2} ms a step",
+                 draft {:.2} ms a step, verify {:.2} ms a step, taken by depth % {}",
                 seq.steps,
                 (seq.accepted + seq.steps) as f64 / seq.steps as f64,
                 per(seq.verified as f64),
                 per(seq.draft_ms),
                 per(seq.verify_ms),
+                by_depth.join("/"),
             );
         }
         if let Some(lane) = seq.lane.take() {
@@ -2853,6 +2877,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         seq.policy.observe(&probs, depth, m);
         seq.steps += 1;
         seq.accepted += m;
+        seq.reach(depth, m);
         let mut step = drafts[..m].to_vec();
         step.push(bonus);
         let emitted = seq.emitted() - drafts.len();
@@ -3138,6 +3163,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             seq.policy.observe(probs, depth, m);
             seq.steps += 1;
             seq.accepted += m;
+            seq.reach(depth, m);
             seq.draft_ms += draft_ms;
             seq.verify_ms += verify_ms;
             let mut step = drafts[..m].to_vec();
