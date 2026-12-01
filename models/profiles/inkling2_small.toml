@@ -1,10 +1,11 @@
 # Inkling-2-Small (NVFP4) runtime profile.
 #
 # The released checkpoint is 393.5 GB on disk and needs four Sparks at TP=4. The context default
-# is the model's 2^20 positions. Measured on the lead rank (2026-11-30): ~13.0 GiB is left after
-# weights, network and setup at 2048-row prompt chunks; a sequence adds 8608 bytes a position
-# past its window rings, and one of 1,048,576 positions holds up to 10652 MiB of lane memory on
-# its way (the lanes log both at boot, with the longest sequence the budget backs).
+# is the model's 2^20 positions. Measured on the lead rank (2026-12-01, window ipf11, D157): 11.5
+# GiB is left after weights, network, setup and the 4096-row prompt chunk's rows; a sequence adds
+# 8608 bytes a position past its window rings, and one of 1,048,576 positions holds up to 10710
+# MiB of lane memory on its way (the lanes log both at boot, with the longest sequence the budget
+# backs).
 
 model = "thinkingmachines/Inkling-2-Small"
 family = "inkling2"
@@ -16,9 +17,9 @@ context_tokens = 1048576
 concurrency = 4
 # The memory every lane's chunks may hold together on a rank (MiB). The base refuses a budget it
 # cannot back once setup is done (the 24 GiB default is refused here); 10240 backs one sequence
-# of up to 1,001,472 positions, or four lanes sharing it, and leaves ~2.5 GiB on the lead rank
-# once its pool is full. A longer sequence is refused by name at admission: the full 2^20 would
-# take 10652 MiB, more than the lead rank keeps.
+# of up to 991,232 positions, or four lanes sharing it, and leaves ~3.2 GiB on the lead rank once
+# its pool is full. A longer sequence is refused by name at admission: the full 2^20 would take
+# 10710 MiB, more than the lead rank keeps.
 lane_memory_mb = 10240
 
 [prefill]

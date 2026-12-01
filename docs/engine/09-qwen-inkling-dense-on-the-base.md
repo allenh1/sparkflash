@@ -1909,6 +1909,22 @@ world 4 only.
     and topic, its wording parting from the cached one at a near tie in the reasoning's first
     words: the cached resume chunks the prompt at other boundaries, so its bits are not the cold
     bits (the resume drift DeepSeek has too), not stale caches.
+* **Status (2026-12-01, prefill, D155-D157, numerics version 3).** The base's Inkling prefill
+  doubles at the profile's defaults (windows ipf1-ipf13, `2e09432a`): 8K 1,120 -> 2,048, 32K
+  984 -> 2,030, 89.6K 884 -> 1,804 tok/s. The levers: single-plane BF16 activations for the
+  relative attention and dense GEMMs (D155; the device serve never installed a profile, so the
+  device arm now installs the carried prefill section for Inkling only), the experts' block
+  scales read by the MMA itself (D156), DeepSeek's 4096-row prompt chunks (D157, replacing
+  D153's 2048), and bit-neutral moves (NVFP4 128-column stages, chained block-residual entries,
+  the expert mix on the BF16 wire, BF16-held block summaries, the reduced rows convolved
+  straight into the stream, and `prefill.expert_down_bands = 4`, which cuts the down
+  projection's per-slot buffer from 604 to 151 MiB). The lead keeps 11.5 GiB after setup and
+  ~3.2 GiB with the lane pool full; 10240 MiB backs up to 991,232 positions. Version 3 is
+  registered ([report](../numerics/inkling2/v3-base-prefill.md)); a card is captured cold
+  (`SPARKFLASH_PREFIX_CACHE=0`), since a held prefix resumes one id short. Open: the
+  block-residual gate's entry-accuracy bar (1.032e-5 against 1e-5 on the BF16-held seed), and
+  the 6k goal: at these shapes the experts are weight-read bound and the attention grows with
+  the prompt, so ~2.5-3k is the honest ceiling without a further arithmetic ruling.
 
 Order: V, then R, then A, C, M beside I and W; D after R, A and M; one four-node window for the
 producer capture, the version 3 capture and the speed table; S last.
