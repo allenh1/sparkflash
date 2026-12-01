@@ -1262,9 +1262,17 @@ impl RowsState {
             sizes.push(bytes);
             Ok(ptr.0)
         };
+        // A block-residual stack's bulk chunk (Inkling's) runs the stated walk alone: the release
+        // walk's mHC rows, seam rows and routed-combine rows (read only by `run_block_parts`,
+        // `run_layer_*`, `rows_seam`, `rows_moe_routed` and the release drafter's stages, which a
+        // stated stack never reaches; its paired prefill refuses a state with no `bulk`) would be
+        // ~100 KB a prompt row carved unread. They stay null, so a stray use faults rather than
+        // writes over another buffer.
+        let lean =
+            r > R_MAX && stated && crate::plan::description().values().block_residual.is_some();
         let b = RowsBuffers {
             stream: alloc(d * hc_width * 4)?,
-            hc_rows: alloc(d * hc_width * 4)?,
+            hc_rows: if lean { 0 } else { alloc(d * hc_width * 4)? },
             normed: alloc(d * dim * 4)?,
             pre_mix: alloc(d * device.hc_mult * 4)?,
             attn_mix: alloc(d * MIX_ROWS * 4)?,
@@ -1284,7 +1292,7 @@ impl RowsState {
             o_scales: alloc(d * lo_cols / 32)?,
             attn_out: alloc(d * dim * 2)?,
             reduced: alloc(d * dim * 2)?,
-            seam_row: alloc(d * dim * 4)?,
+            seam_row: if lean { 0 } else { alloc(d * dim * 4)? },
             ffn_codes: match shared {
                 Some(rows) => rows.act_codes,
                 None => alloc(d * dim)?,
@@ -1303,12 +1311,12 @@ impl RowsState {
                 None => alloc(d * top_k * 4)?,
             },
             scores: alloc(d * experts * 4)?,
-            delta_f32: alloc(d * dim * 4)?,
+            delta_f32: if lean { 0 } else { alloc(d * dim * 4)? },
             delta_bf16: alloc(d * dim * 2)?,
             moe_reduced: alloc(d * dim * 2)?,
             shared_gate: alloc(2 * d * mlp_local * 4)?,
             shared_swiglu: alloc(d * mlp_local * 4)?,
-            shared_out: alloc(d * dim * 4)?,
+            shared_out: if lean { 0 } else { alloc(d * dim * 4)? },
             selected: alloc(r * selected_stride * 4)?,
             attn_scores: alloc(R_MAX * attn_heads * attn_max_attended * 4)?,
             attn_probs: alloc(R_MAX * attn_max_attended * attn_heads * 4)?,
@@ -1321,8 +1329,12 @@ impl RowsState {
             } else {
                 r * mask_bytes
             })?,
-            seam_partials: alloc(d * SEAM_PARTIAL_FLOATS * 4)?,
-            seam_row_buf: alloc(d * dim * 4)?,
+            seam_partials: if lean {
+                0
+            } else {
+                alloc(d * SEAM_PARTIAL_FLOATS * 4)?
+            },
+            seam_row_buf: if lean { 0 } else { alloc(d * dim * 4)? },
             seam_tickets: alloc(d * 4)?,
             engram_codes: alloc(r * engram_inner)?,
             engram_scales: alloc(r * engram_inner / 32)?,

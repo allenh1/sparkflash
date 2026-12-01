@@ -76,6 +76,34 @@ fn scaled_mma_chunk() -> Result<usize, String> {
     }
 }
 
+/// The bands a bulk prompt pass's block-scaled expert walk ([ScaledExpertWalk::Mma]) runs its
+/// down pass and mix over, one after another: the per-slot f32 down rows (`[slots][hidden]`, 147
+/// KB a prompt row at Inkling's top-8) shrink to a band's columns. Each output column is the same
+/// sum in the same order at any band count, so this trades only launches for memory. A divisor of
+/// the hidden size whose bands are whole 128-column panels; unset is 1 (whole rows).
+const DOWN_BANDS_ENV: &str = "SPARKFLASH_EXPERT_DOWN_BANDS";
+
+/// [DOWN_BANDS_ENV]'s band width for a hidden size of `dim`: `dim / bands`.
+fn down_band(dim: usize) -> Result<usize, String> {
+    let bands = match std::env::var(DOWN_BANDS_ENV).ok().as_deref() {
+        None | Some("") => 1,
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| format!("{DOWN_BANDS_ENV}={value} is not a band count (unset: 1)"))?,
+    };
+    if bands == 0
+        || !dim.is_multiple_of(bands)
+        || !(dim / bands).is_multiple_of(sparkflash_ops::moe::grouped::DOWN_COLUMNS)
+    {
+        return Err(format!(
+            "{DOWN_BANDS_ENV}={bands}: the bands must split hidden {dim} into whole panels of {} \
+             columns (unset: 1)",
+            sparkflash_ops::moe::grouped::DOWN_COLUMNS
+        ));
+    }
+    Ok(dim / bands)
+}
+
 /// One sublayer's entry through the block residual: its bank of queries (`[nq][dim]` f32; `None`
 /// at layer 0's attention, which reads the stream itself), the inputs it reads, each input's norm
 /// gains (BF16; the attention's query input under `attn_norm`, a full layer's key and value
@@ -1647,6 +1675,13 @@ pub(super) fn carve_block_rows(
                 SCALED_CHUNK
             });
             let slots = rows * top_k;
+            // Only the bulk pass's block-scaled walk runs its down pass in bands; the item walk
+            // (decode, verify, the check walk's reference) writes whole rows.
+            let down_columns = if walk == ScaledExpertWalk::Mma && bulk {
+                down_band(dim)?
+            } else {
+                dim
+            };
             // The MMA's plan cuts items of 32 slots an expert, and its band holds the input's
             // two BF16 planes.
             let (items, band) = if walk.mma() {
@@ -1674,7 +1709,8 @@ pub(super) fn carve_block_rows(
                     item_count: f32s(1)?,
                     band: f32s(band)?,
                     activated: f32s(slots * inter)?,
-                    down: f32s(slots * dim)?,
+                    down: f32s(slots * down_columns)?,
+                    down_columns,
                     mix: Deviceptr(0),
                     // Every rank's slot of the down input's row maxima, `[world][slots]` f32.
                     amax: f32s(crate::plan::world() * slots)?,

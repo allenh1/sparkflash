@@ -1386,8 +1386,14 @@ pub struct ScaledRows {
     pub band: Deviceptr,
     /// `[slots][intermediate]` f32, the softcapped SwiGLU.
     pub activated: Deviceptr,
-    /// `[slots][hidden]` f32, each slot's down row.
+    /// `[slots][down_columns]` f32, each slot's down row, or a band of its columns.
     pub down: Deviceptr,
+    /// The columns `down` holds a slot: `hidden`, or a band of them (a divisor of `hidden` and a
+    /// multiple of [crate::moe::grouped::DOWN_COLUMNS]) that the block-scaled walk
+    /// ([ScaledExperts::run_mma] under a layer's activation rule) runs its down pass and mix
+    /// over in turn, each output column's arithmetic the whole row's. The other walks refuse a
+    /// band.
+    pub down_columns: usize,
     /// `[rows][hidden]` f32, the shared mix of the slots' rows; [ScaledExperts::run] stages the
     /// gate/up input's activation rule here before the mix is written.
     pub mix: Deviceptr,
@@ -1913,6 +1919,18 @@ impl ScaledExperts {
             intermediate,
             caps,
         } = shape;
+        let band = buffers.down_columns;
+        if band == 0 || !hidden.is_multiple_of(band) || !band.is_multiple_of(grouped::DOWN_COLUMNS)
+        {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a down band of {band} columns: use a divisor of hidden {hidden} that is \
+                     whole panels of {}",
+                    grouped::DOWN_COLUMNS
+                ),
+            ));
+        }
         let slots = rows * top_k;
         let items = grouped::native_items(slots, experts);
         let grid_items =
@@ -1940,7 +1958,7 @@ impl ScaledExperts {
             items,
         );
         cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
-        let (gate_up_grid, down_grid) = grouped::grids(intermediate, hidden, grid_items, false);
+        let (gate_up_grid, down_grid) = grouped::grids(intermediate, band, grid_items, false);
         cx.launch(
             gate_up,
             gate_up_grid,
@@ -1996,59 +2014,69 @@ impl ScaledExperts {
             buffers.band,
             (slots, intermediate),
         )?;
-        cx.launch(
-            down,
-            down_grid,
-            &[
-                table.table.0,
-                table.scales.0,
-                buffers.sorted.0,
-                buffers.items.0,
-                buffers.item_count.0,
-                codes.0,
-                scales.0,
-                outer.0,
-                stride as u64,
-                table.ones.0,
-                buffers.down.0,
-                top_k as u64,
-                hidden as u64,
-                intermediate as u64,
-                // Every slot reads the same ones.
-                0,
-            ],
-        )?;
+        // The down pass and the mix over each band of columns in turn: every output column is
+        // the same sum of the same products, so the bands are the whole row's bits.
         let [_, _, _, _, _, _, mix] = self.kernels;
-        self.mix_rows(cx, mix, buffers, (rows, top_k, hidden))
+        for base in (0..hidden).step_by(band) {
+            cx.launch(
+                down,
+                down_grid,
+                &[
+                    table.table.0,
+                    table.scales.0,
+                    buffers.sorted.0,
+                    buffers.items.0,
+                    buffers.item_count.0,
+                    codes.0,
+                    scales.0,
+                    outer.0,
+                    stride as u64,
+                    table.ones.0,
+                    buffers.down.0,
+                    top_k as u64,
+                    hidden as u64,
+                    intermediate as u64,
+                    // Every slot reads the same ones.
+                    0,
+                    base as u64,
+                    band as u64,
+                ],
+            )?;
+            self.mix_rows(cx, mix, buffers, (rows, top_k, hidden), (base, band))?;
+        }
+        Ok(())
     }
 
-    /// The tensor-core walks' mix of each row's slots: into `buffers.mix` (f32), or, with a
-    /// [ScaledRows::wire], rounded once onto it.
+    /// The tensor-core walks' mix of each row's slots over the columns `[base, base + band)`
+    /// that `buffers.down` holds: into `buffers.mix` (f32), or, with a [ScaledRows::wire],
+    /// rounded once onto it.
     fn mix_rows<L: Launcher + ?Sized>(
         &self,
         cx: &L,
         mix: Bound,
         buffers: &ScaledRows,
         (rows, top_k, hidden): (usize, usize, usize),
+        (base, band): (usize, usize),
     ) -> Result<(), BackendError> {
         let (kernel, out) = if buffers.wire.0 == 0 {
-            (mix, buffers.mix)
+            (mix, Deviceptr(buffers.mix.0 + (base * 4) as u64))
         } else {
-            (self.wire_mix, buffers.wire)
+            (self.wire_mix, Deviceptr(buffers.wire.0 + (base * 2) as u64))
         };
         cx.launch(
             kernel,
-            ((calls::flat_blocks(hidden), rows as u32, 1), (BLOCK, 1, 1)),
+            ((calls::flat_blocks(band), rows as u32, 1), (BLOCK, 1, 1)),
             &[
                 out.0,
                 buffers.down.0,
                 buffers.mix_shares.0,
                 rows as u64,
                 top_k as u64,
+                band as u64,
+                0,
+                0,
+                0,
                 hidden as u64,
-                0,
-                0,
-                0,
             ],
         )
     }
@@ -2140,6 +2168,21 @@ impl ScaledExperts {
                 group,
             );
         }
+        if buffers.down_columns != hidden {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a down band of {} columns is the block-scaled walk's; this layer's walk \
+                     ({}) writes whole rows of {hidden}",
+                    buffers.down_columns,
+                    if self.native.is_some() {
+                        "no activation rule, the BF16 planes"
+                    } else {
+                        "the BF16 planes"
+                    }
+                ),
+            ));
+        }
         // The input's two BF16 planes, through the release's rule when the layer states one.
         match layer.activation {
             Some(rule) => self.quantize_rows(
@@ -2224,7 +2267,7 @@ impl ScaledExperts {
                 0,
             ],
         )?;
-        self.mix_rows(cx, mix, buffers, (rows, top_k, hidden))
+        self.mix_rows(cx, mix, buffers, (rows, top_k, hidden), (0, hidden))
     }
 
     /// The routed experts over `rows` rows: `rows.mix` gets each row's mix of its slots.
@@ -2252,6 +2295,16 @@ impl ScaledExperts {
                 ROLE,
                 "the scaled experts' band and item walks write the f32 mix only; a BF16 wire is \
                  the tensor-core walks' (run_mma)",
+            ));
+        }
+        if buffers.down_columns != hidden {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the scaled experts' band and item walks write whole down rows ({hidden} \
+                     columns); a band of {} is the block-scaled walk's (run_mma)",
+                    buffers.down_columns
+                ),
             ));
         }
         if !hidden.is_multiple_of(Self::RUN) || !intermediate.is_multiple_of(Self::RUN) {
@@ -2438,6 +2491,7 @@ impl ScaledExperts {
                 0,
                 0,
                 0,
+                hidden as u64,
             ],
         )
     }

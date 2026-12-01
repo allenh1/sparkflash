@@ -83,10 +83,12 @@
 //     projection that follows reads f32, so this is the one conversion between them. It is the
 //     inverse of what epilogue_kv_store does on the key/value path.
 //
-//   epilogue_expert_mix(out, partials, scales, rows, slots, width, indices, owner_experts, owners)
+//   epilogue_expert_mix(out, partials, scales, rows, slots, width, indices, owner_experts, owners,
+//                       out_stride)
 //     partials  [rows][slots][width] f32, one selected expert's projection a slot
 //     scales    [rows][slots] f32, the expert's share of the mix
-//     out       [rows][width] f32
+//     out       [rows][out_stride] f32, of which each row's first width columns are written (a
+//               band of a wider row: the caller offsets out to the band's first column)
 //     The three expert formats differ only in where their per-expert factor comes from, so the
 //     mix is one body: the arm hands it the router weight times whatever scale the format stores
 //     on the expert, and the sum is the layer's MLP output. It is a plain sum of scaled rows, in
@@ -385,7 +387,8 @@ __device__ __forceinline__ void epilogue_expert_mix_body(
     int width,
     const int* __restrict__ indices,
     int owner_experts,
-    int owners) {
+    int owners,
+    int out_stride) {
     const int row = blockIdx.y;
     if (row >= rows || slots <= 0 || width <= 0) {
         return;
@@ -394,7 +397,7 @@ __device__ __forceinline__ void epilogue_expert_mix_body(
     const float* shares = scales + (uint64_t)row * slots;
     const int* picks = indices != nullptr ? indices + (uint64_t)row * slots : nullptr;
     const bool grouped = owners > 0 && owner_experts > 0 && picks != nullptr;
-    Out* target = out + (uint64_t)row * width;
+    Out* target = out + (uint64_t)row * out_stride;
     for (int column = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; column < width;
          column += gridDim.x * EPILOGUE_BLOCK) {
         float total = 0.0f;
@@ -432,10 +435,11 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
     int width,
     const int* __restrict__ indices,
     int owner_experts,
-    int owners) {
+    int owners,
+    int out_stride) {
     OPT_PDL_ENTRY();
     epilogue_expert_mix_body(out, partials, scales, rows, slots, width, indices, owner_experts,
-                             owners);
+                             owners, out_stride);
 }
 
 // The same mix rounded once onto the BF16 wire (__float2bfloat16_rn, token_narrow_bf16's
@@ -449,10 +453,11 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
     int width,
     const int* __restrict__ indices,
     int owner_experts,
-    int owners) {
+    int owners,
+    int out_stride) {
     OPT_PDL_ENTRY();
     epilogue_expert_mix_body(out, partials, scales, rows, slots, width, indices, owner_experts,
-                             owners);
+                             owners, out_stride);
 }
 
 extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_pieces(

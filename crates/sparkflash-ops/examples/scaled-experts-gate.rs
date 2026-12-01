@@ -316,6 +316,7 @@ fn gate(cuda: &Cuda, body: &ScaledExperts, case: Case) -> Result<usize, String> 
         band: device.zeros(slots * 2 * intermediate)?,
         activated: device.zeros(slots * intermediate)?,
         down: device.zeros(slots * hidden)?,
+        down_columns: hidden,
         mix: device.zeros(MAX_ROWS * hidden)?,
         amax: device.zeros(slots)?,
         wire: Deviceptr(0),

@@ -1678,7 +1678,8 @@ __device__ __forceinline__ void bulk_moe_native_body(
     const int* __restrict__ item_count, const uint8_t* __restrict__ a_codes,
     const uint8_t* __restrict__ a_scales, const float* __restrict__ a_outer, int a_scale_stride,
     const float* __restrict__ route_weights, float* __restrict__ out, int topk, int hidden,
-    int intermediate, int weight_stride, const Epi epi = Epi()) {
+    int intermediate, int weight_stride, const Epi epi = Epi(), int column_base = 0,
+    int band = 0) {
     constexpr int kStages = MX8 ? BULK_NATIVE_STAGES_MX8 : BULK_NATIVE_STAGES;
     constexpr int kRows = BULK_NATIVE_ROWS;
     constexpr int kTiles = kRows / 16;
@@ -1698,7 +1699,9 @@ __device__ __forceinline__ void bulk_moe_native_body(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int inner = GATE_UP ? hidden : intermediate;
-    const int n0 = blockIdx.x * (GATE_UP ? BULK_BN / 2 : BULK_BN);
+    // The down pass's panels start at column_base: a band of `band` output columns, each slot's
+    // row of them at out[slot * band]. The gate/up pass walks every column (column_base 0).
+    const int n0 = column_base + blockIdx.x * (GATE_UP ? BULK_BN / 2 : BULK_BN);
     const int packed_row = MX8 ? inner : inner >> 1;
     const int scale_row = MX8 ? inner >> 5 : inner >> 4;
     if (tid < kRows) {
@@ -1948,8 +1951,8 @@ __device__ __forceinline__ void bulk_moe_native_body(
                     route_weights[(unsigned long long)(slot / topk) * weight_stride + slot % topk];
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    const int column = n0 + 64 * j + 8 * warp + 2 * t;
-                    *reinterpret_cast<float2*>(&out[(unsigned long long)slot * hidden + column]) =
+                    const int column = n0 - column_base + 64 * j + 8 * warp + 2 * t;
+                    *reinterpret_cast<float2*>(&out[(unsigned long long)slot * band + column]) =
                         make_float2(bulk_routed(__fmul_rn(acc[mt][j][2 * h], o), route, d2),
                                     bulk_routed(__fmul_rn(acc[mt][j][2 * h + 1], o), route, d2));
                 }
@@ -1960,8 +1963,10 @@ __device__ __forceinline__ void bulk_moe_native_body(
 
 // The native passes Inkling-2-Small's prompt walk launches: gate/up under the softcapped SwiGLU,
 // plain or typed (f32 rows into out[slot][intermediate]), and down at a routing weight per
-// slot (f32 partials[slot][hidden]), over NVFP4 and over MXFP8 weights. Grids as
-// bulk_moe_gate_up_capped's and bulk_moe_down's; 256 threads.
+// slot over the output columns [column_base, column_base + band) (f32 partials[slot][band]; the
+// whole row is column_base 0, band hidden), over NVFP4 and over MXFP8 weights. Grids as
+// bulk_moe_gate_up_capped's and bulk_moe_down's (the down grid over band / BULK_BN panels);
+// 256 threads.
 #define BULK_NATIVE_ARGS                                                                        \
     const unsigned long long *__restrict__ table, const float *__restrict__ scales,             \
         const int *__restrict__ sorted, const int4 *__restrict__ items,                         \
@@ -2004,19 +2009,21 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_mxf
 }
 extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_nvf4(
     BULK_NATIVE_ARGS, const float* __restrict__ route_weights, float* __restrict__ partials,
-    int topk, int hidden, int intermediate, int weight_stride) {
+    int topk, int hidden, int intermediate, int weight_stride, int column_base, int band) {
     OPT_PDL_ENTRY();
     bulk_moe_native_body<false, BulkSiluSwiglu, false>(
         table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
-        route_weights, partials, topk, hidden, intermediate, weight_stride);
+        route_weights, partials, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(),
+        column_base, band);
 }
 extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_mxf8(
     BULK_NATIVE_ARGS, const float* __restrict__ route_weights, float* __restrict__ partials,
-    int topk, int hidden, int intermediate, int weight_stride) {
+    int topk, int hidden, int intermediate, int weight_stride, int column_base, int band) {
     OPT_PDL_ENTRY();
     bulk_moe_native_body<false, BulkSiluSwiglu, true>(
         table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
-        route_weights, partials, topk, hidden, intermediate, weight_stride);
+        route_weights, partials, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(),
+        column_base, band);
 }
 #undef BULK_NATIVE_ARGS
 

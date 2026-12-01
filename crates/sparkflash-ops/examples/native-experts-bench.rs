@@ -17,8 +17,11 @@
 //! weights and rows, each launch on its own, and writes or compares the slot rows and mixes so a
 //! retiled pass can be held to the pass it replaces bit for bit.
 //!
-//! `native-experts-bench nvfp4|mxfp8 ROWS ITERS [--dump FILE] [--compare FILE]` on a GB10, with
-//! `SPARKFLASH_CUBINS` naming the cubins and `SPARKFLASH_EXPERT_WALK` the walk (default `mma`).
+//! `native-experts-bench nvfp4|mxfp8 ROWS ITERS [--bands N] [--dump FILE] [--compare FILE]` on a
+//! GB10, with `SPARKFLASH_CUBINS` naming the cubins and `SPARKFLASH_EXPERT_WALK` the walk (default
+//! `mma`). `--bands N` runs the down pass and mix over N column bands ([ScaledRows::down_columns]);
+//! the slot rows then hold the last band only, so its dump and compare are the mix alone (a
+//! whole-row file's mix is its tail).
 
 use std::time::Instant;
 
@@ -238,6 +241,15 @@ fn main() -> Result<(), String> {
     };
     let slots = rows * TOP_K;
     let items = sparkflash_ops::moe::grouped::items(slots, EXPERTS);
+    let bands = match flag("--bands") {
+        Some(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|bands| *bands > 0 && HIDDEN.is_multiple_of(*bands))
+            .ok_or_else(|| format!("{BENCH}: --bands {value} does not divide {HIDDEN}"))?,
+        None => 1,
+    };
+    let down_columns = HIDDEN / bands;
     let buffers = ScaledRows {
         input: alloc(&cuda, rows * HIDDEN * 4)?,
         indices: alloc(&cuda, slots * 4)?,
@@ -249,7 +261,8 @@ fn main() -> Result<(), String> {
         item_count: alloc(&cuda, 4)?,
         band: alloc(&cuda, slots * 2 * INTERMEDIATE * 4)?,
         activated: alloc(&cuda, slots * INTERMEDIATE * 4)?,
-        down: alloc(&cuda, slots * HIDDEN * 4)?,
+        down: alloc(&cuda, slots * down_columns * 4)?,
+        down_columns,
         mix: alloc(&cuda, rows * HIDDEN * 4)?,
         amax: alloc(&cuda, slots * 4)?,
         wire: Deviceptr(0),
@@ -299,7 +312,10 @@ fn main() -> Result<(), String> {
     ];
     let times = cx.times.borrow();
     let label = if mxfp8 { "mxfp8" } else { "nvfp4" };
-    println!("{BENCH}: {label} rows {rows} items {items}: {:.3} ms a pass", wall * 1e3);
+    println!(
+        "{BENCH}: {label} rows {rows} items {items} bands {bands}: {:.3} ms a pass",
+        wall * 1e3
+    );
     for (at, time) in times.iter().enumerate() {
         let name = if times.len() == names.len() {
             names[at]
@@ -308,9 +324,12 @@ fn main() -> Result<(), String> {
         };
         println!("  {at} {name:<10} {:8.3} ms", time / iters as f64 * 1e3);
     }
-    let got_down = read(&cuda, buffers.down, slots * HIDDEN)?;
     let got_mix = read(&cuda, buffers.mix, rows * HIDDEN)?;
-    let mut out = bytes_of(&got_down);
+    let mut out = if bands == 1 {
+        bytes_of(&read(&cuda, buffers.down, slots * HIDDEN)?)
+    } else {
+        Vec::new()
+    };
     out.extend(bytes_of(&got_mix));
     let finite = got_mix.iter().all(|v| v.is_finite());
     println!("  mix finite {finite}, rms {:.4e}", {
@@ -321,7 +340,11 @@ fn main() -> Result<(), String> {
         std::fs::write(&path, &out).map_err(|error| format!("{path}: {error}"))?;
     }
     if let Some(path) = flag("--compare") {
-        let want = std::fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
+        let mut want = std::fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
+        // A banded pass holds the mix alone: a whole-row file's mix is its tail.
+        if bands > 1 && want.len() > out.len() {
+            want.drain(..want.len() - out.len());
+        }
         if want.len() != out.len() {
             return Err(format!("{BENCH}: {path} holds {} bytes, the pass {}", want.len(), out.len()));
         }
