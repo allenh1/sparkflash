@@ -1625,6 +1625,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             // The static form held to BF16 on its store (a BF16 stream's output convolution).
             pre("bulk_residual_conv_held", &[Precision::Bf16]),
+            // The static form from the BF16 wire straight into the stream, and its history.
+            pre("bulk_residual_conv_stream", &[Precision::Bf16]),
+            pre("bulk_residual_conv_state_bf16", &[Precision::Bf16]),
         ],
         // The relative stack's entry above stays canonical until the base serves the part.
         false,
@@ -1723,8 +1726,14 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::F32, Precision::Bf16, Precision::MxFp8],
             ),
             // The same rules packed as codes and block scales for the block-scaled MMA (D156).
-            sym("epilogue_pack_nvfp4_rows", &[Precision::F32, Precision::NvFp4]),
-            sym("epilogue_pack_mxfp8_rows", &[Precision::F32, Precision::MxFp8]),
+            sym(
+                "epilogue_pack_nvfp4_rows",
+                &[Precision::F32, Precision::NvFp4],
+            ),
+            sym(
+                "epilogue_pack_mxfp8_rows",
+                &[Precision::F32, Precision::MxFp8],
+            ),
             sym("epilogue_row_amax", &[Precision::F32, Precision::Bf16]),
             sym("epilogue_amax_fold", &[Precision::F32]),
             // The static NVFP4 rule under a projection's calibrated input scale (doc 09 N3).

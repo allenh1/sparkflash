@@ -372,6 +372,8 @@ impl Image {
                 "bulk_residual_conv",
                 "bulk_residual_conv_dynamic",
                 "bulk_residual_conv_held",
+                "bulk_residual_conv_state_bf16",
+                "bulk_residual_conv_stream",
             ],
             Self::Dflash2 => &[
                 "q4d_attn",

@@ -1883,7 +1883,11 @@ impl ScaledExperts {
         &self,
         cx: &L,
         native: Native,
-        (layer, rule, table): (&ScaledLayer, sparkflash_model::format::ActivationRule, ScaledTable),
+        (layer, rule, table): (
+            &ScaledLayer,
+            sparkflash_model::format::ActivationRule,
+            ScaledTable,
+        ),
         buffers: &ScaledRows,
         shape: ScaledShape,
         rows: usize,
@@ -1906,8 +1910,15 @@ impl ScaledExperts {
             ScaledForm::Nvfp4 { .. } => (gate_up_nvf4, down_nvf4),
             ScaledForm::Mxfp8 => (gate_up_mxf8, down_mxf8),
         };
-        let (codes, scales, outer, stride) =
-            Self::pack_rows(cx, native, rule, buffers.input, None, buffers.band, (rows, hidden))?;
+        let (codes, scales, outer, stride) = Self::pack_rows(
+            cx,
+            native,
+            rule,
+            buffers.input,
+            None,
+            buffers.band,
+            (rows, hidden),
+        )?;
         let plan = crate::moe::MoePlanCall::items(
             buffers.local.0,
             buffers.sorted.0,
@@ -6298,6 +6309,28 @@ impl BlockResidualMixer {
                 calls::residual_add((stream.0, output.0, stream.0), hidden, count),
             );
         }
+        self.retire(cx, rows, stream, blocks, count)?;
+        cx.call(
+            push,
+            calls::summary_push((output.0, stream.0), (hidden, 0, hidden), count),
+        )
+    }
+
+    /// A block start's first half: the stream pushed as each row's summary `blocks`, for a
+    /// caller that restarts the stream itself (a convolution storing straight into it).
+    ///
+    /// # Errors
+    /// A push past the stack's last summary, or the driver's refusal.
+    pub fn retire<C: Launcher>(
+        &self,
+        cx: &C,
+        rows: BlockResidualRows,
+        stream: Deviceptr,
+        blocks: usize,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        let hidden = self.hidden;
+        let [_, _, push, _, _] = self.kernels;
         if blocks >= rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS) {
             return Err(BackendError::new(
                 ROLE,
@@ -6314,10 +6347,6 @@ impl BlockResidualMixer {
                 (hidden, blocks, rows.depth * hidden),
                 count,
             ),
-        )?;
-        cx.call(
-            push,
-            calls::summary_push((output.0, stream.0), (hidden, 0, hidden), count),
         )
     }
 }
@@ -6493,7 +6522,9 @@ impl RelativeAttention {
         }
         let walk = crate::relative_walk::RelativeWalk::from_env(&geometry)?;
         let fast = if walk.fast() {
-            Some(crate::relative_walk::FastWalk::open(cuda, geometry, planes)?)
+            Some(crate::relative_walk::FastWalk::open(
+                cuda, geometry, planes,
+            )?)
         } else {
             None
         };

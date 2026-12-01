@@ -21,6 +21,11 @@
 //! one-row chunk), the history carried between them in the row form the linear-attention mixers'
 //! conv keeps; every chunk keeps a verify's snapshots of the history after each of its rows.
 //!
+//! The stream form ([StreamConv], `bulk_residual_conv_stream`) reads BF16 rows and stores into a
+//! seeded stream; its chunks cycle through the stores the block walk makes (a held value added,
+//! a held restart, an added sum held, a plain add), each mirrored on the host after the static
+//! body.
+//!
 //! The bar, written before the run: every convolved row, the carried history after every chunk
 //! and every snapshot equal the host's bit for bit. Each product and sum is rounded on its own in
 //! the host body's order, so there is no tolerance.
@@ -31,7 +36,7 @@
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
 use sparkflash_kernels::images::Image;
 use sparkflash_model::backend::BackendError;
-use sparkflash_ops::gdn::{ChunkConv, ConvRows};
+use sparkflash_ops::gdn::{ChunkConv, ConvRows, StreamConv, StreamStore};
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{KernelTable, Launcher};
 use sparkflash_weights::short_conv::{dynamic_conv, static_conv};
@@ -108,6 +113,11 @@ impl Device<'_> {
         Ok(pointer)
     }
 
+    fn upload_into(&self, pointer: Deviceptr, bytes: &[u8]) -> Result<(), String> {
+        self.cuda.synchronize()?;
+        self.cuda.copy_htod(&pointer, bytes)
+    }
+
     fn zeros(&mut self, floats: usize) -> Result<Deviceptr, String> {
         self.upload(&vec![0u8; floats.max(4) * 4])
     }
@@ -149,9 +159,18 @@ fn main() -> Result<(), String> {
         ],
     }
     .load(&cuda)?;
+    let [stream_rows, stream_history] = KernelTable {
+        image: Image::BulkScan,
+        symbols: [
+            (StreamConv::SYMBOLS[0], Precision::Bf16),
+            (StreamConv::SYMBOLS[1], Precision::Bf16),
+        ],
+    }
+    .load(&cuda)?;
     let forms = (
         ChunkConv::new(residual, history)?,
         ChunkConv::new(dynamic, history)?,
+        StreamConv::new(stream_rows, stream_history)?,
     );
     let mut failures = 0;
     for shape in [
@@ -207,7 +226,7 @@ fn host_history(rows: &[Vec<f32>], taps: usize, width: usize) -> Vec<f32> {
 #[allow(clippy::too_many_lines)]
 fn gate(
     cuda: &Cuda,
-    (residual, dynamic): (ChunkConv, ChunkConv),
+    (residual, dynamic, stream): (ChunkConv, ChunkConv, StreamConv),
     shape: Shape,
 ) -> Result<usize, String> {
     let Shape {
@@ -230,6 +249,7 @@ fn gate(
     if head_dim.is_some() {
         forms.push(("dynamic", true));
     }
+    failures += stream_gate(cuda, stream, (width, taps), &mut seeded)?;
     for (form, is_dynamic) in forms {
         let heads = head_dim.map_or(1, |dim| width / dim);
         // The static form's taps are channel-major and oldest first; the dynamic form's are
@@ -314,5 +334,130 @@ fn gate(
              {checks} checks"
         );
     }
+    Ok(failures)
+}
+
+/// The stream form over one shape: BF16 rows convolved into a seeded stream, each chunk's store
+/// one of the walk's, against the static host body and the store on the host.
+fn stream_gate(
+    cuda: &Cuda,
+    stream: StreamConv,
+    (width, taps): (usize, usize),
+    seeded: &mut Seeded,
+) -> Result<usize, String> {
+    let cx = GateCx { cuda };
+    let mut device = Device { cuda };
+    let held = |value: f32| half::bf16::from_f32(value).to_f32();
+    // The rows as the BF16 wire carries them, and their exact widening.
+    let wire: Vec<(Vec<u8>, Vec<f32>)> = (0..LENGTH)
+        .map(|_| bf16(&seeded.values(width, 1.0)))
+        .collect();
+    let rows: Vec<Vec<f32>> = wire.iter().map(|(_, values)| values.clone()).collect();
+    let (tap_bytes, tap_values) = bf16(&seeded.values(width * taps, 0.6));
+    let max_chunk = *CUTS.iter().max().expect("cuts");
+    let history_floats = (taps - 1) * width;
+    let raw_d = device.zeros(max_chunk * width)?;
+    let stream_d = device.zeros(max_chunk * width)?;
+    let history_d = device.zeros(history_floats)?;
+    let snapshot_d = device.zeros(max_chunk * history_floats)?;
+    let weight_d = device.upload(&tap_bytes)?;
+    let stores = [
+        StreamStore {
+            hold: true,
+            add: true,
+            hold_sum: false,
+        },
+        StreamStore {
+            hold: true,
+            add: false,
+            hold_sum: false,
+        },
+        StreamStore {
+            hold: true,
+            add: true,
+            hold_sum: true,
+        },
+        StreamStore {
+            hold: false,
+            add: true,
+            hold_sum: false,
+        },
+    ];
+    let mut failures = 0;
+    let mut done = 0;
+    let mut chunks = 0;
+    let mut cut = CUTS.iter().cycle();
+    while done < LENGTH {
+        let count = (*cut.next().expect("cycle")).min(LENGTH - done);
+        let store = stores[chunks % stores.len()];
+        let bytes: Vec<u8> = wire[done..done + count]
+            .iter()
+            .flat_map(|(words, _)| words.iter().copied())
+            .collect();
+        device.upload_into(raw_d, &bytes)?;
+        let before = seeded.values(count * width, 2.0);
+        device.write(stream_d, &before)?;
+        stream
+            .run(
+                &cx,
+                &ConvRows {
+                    raw: raw_d,
+                    history: history_d,
+                    weight: weight_d,
+                    out: stream_d,
+                },
+                (width, taps),
+                count,
+                (snapshot_d.0, count, history_floats as u64),
+                store,
+            )
+            .map_err(|error| error.to_string())?;
+        let host_past: Vec<Vec<f32>> = rows[done.saturating_sub(taps - 1)..done].to_vec();
+        let convolved = static_conv(
+            &rows[done..done + count],
+            &host_past,
+            &tap_values,
+            width,
+            taps,
+        )
+        .concat();
+        let want: Vec<f32> = convolved
+            .iter()
+            .zip(&before)
+            .map(|(&value, &stream)| {
+                let value = if store.hold { held(value) } else { value };
+                let value = if store.add { stream + value } else { value };
+                if store.hold_sum { held(value) } else { value }
+            })
+            .collect();
+        let got = device.read(stream_d, count * width)?;
+        let label = format!(
+            "width {width} taps {taps} stream {store:?} rows {done}..{}",
+            done + count
+        );
+        if got
+            .iter()
+            .zip(&want)
+            .any(|(g, w)| g.to_bits() != w.to_bits())
+        {
+            failures += 1;
+            println!("  {label}: the stream differs");
+        }
+        let snapshots = device.read(snapshot_d, count * history_floats)?;
+        for at in 0..count {
+            let host = host_history(&rows[..done + at + 1], taps, width);
+            if snapshots[at * history_floats..][..history_floats] != host[..] {
+                failures += 1;
+                println!("  {label}: the snapshot after row {} differs", done + at);
+            }
+        }
+        done += count;
+        if device.read(history_d, history_floats)? != host_history(&rows[..done], taps, width) {
+            failures += 1;
+            println!("  {label}: the carried history differs");
+        }
+        chunks += 1;
+    }
+    println!("{GATE}: width {width}, {taps} taps, stream: {chunks} chunks over {LENGTH} rows");
     Ok(failures)
 }

@@ -242,6 +242,62 @@ extern "C" __global__ void bulk_residual_conv_held(const float* __restrict__ raw
                                                           taps, 1);
 }
 
+// The static residual convolution straight into the stream it leaves into: the raw rows are the
+// sublayer's reduced output as the BF16 wire carries it (bulk_residual_conv reads their f32
+// widening, which is exact), and the value goes into `stream` the way the leave takes the
+// separate output: with BULK_STREAM_ADD it is added (epilogue_residual_add's
+// `__fadd_rn(stream, value)`), else it restarts the stream (a block start, whose push the caller
+// has made). BULK_STREAM_HOLD holds the value to BF16 first (bulk_residual_conv_held's store),
+// BULK_STREAM_HOLD_SUM the sum after (epilogue_residual_add_held's). Every product, sum and
+// rounding is the separate kernels', in their order, so the stream takes the same bits; the
+// widened copy, the separate output and the add's pass over both are gone. Grid (width / 256,
+// rows), 256 threads; bulk_residual_conv_state_bf16 advances the history from the same rows.
+#define BULK_STREAM_HOLD 1
+#define BULK_STREAM_ADD 2
+#define BULK_STREAM_HOLD_SUM 4
+
+__device__ __forceinline__ float bulk_wire(const __nv_bfloat16* __restrict__ rows,
+                                          unsigned long long at) {
+    return __bfloat162float(rows[at]);
+}
+
+extern "C" __global__ void bulk_residual_conv_stream(const __nv_bfloat16* __restrict__ raw,
+                                                    const float* __restrict__ state,
+                                                    const __nv_bfloat16* __restrict__ weight,
+                                                    float* __restrict__ stream, int width,
+                                                    int taps, int mode) {
+    OPT_PDL_ENTRY();
+    const int column = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (column >= width) {
+        return;
+    }
+    const int history = taps - 1;
+    float accumulator = 0.0f;
+    for (int tap = 0; tap < taps; ++tap) {
+        const int j = t - (history - tap);
+        const float source = j >= 0 ? bulk_wire(raw, (unsigned long long)j * width + column)
+                                    : state[(unsigned long long)(history + j) * width + column];
+        accumulator = __fadd_rn(
+            accumulator,
+            __fmul_rn(__bfloat162float(weight[(unsigned long long)column * taps + tap]), source));
+    }
+    const unsigned long long at = (unsigned long long)t * width + column;
+    const float current = bulk_wire(raw, at);
+    const float scale = 1.0f / sqrtf((float)(taps + 1));
+    float value = __fmul_rn(__fadd_rn(accumulator, current), scale);
+    if (mode & BULK_STREAM_HOLD) {
+        value = bulk_held(value);
+    }
+    if (mode & BULK_STREAM_ADD) {
+        value = __fadd_rn(stream[at], value);
+    }
+    if (mode & BULK_STREAM_HOLD_SUM) {
+        value = bulk_held(value);
+    }
+    stream[at] = value;
+}
+
 extern "C" __global__ void bulk_residual_conv_dynamic(const float* __restrict__ raw,
                                                      const float* __restrict__ state,
                                                      const __nv_bfloat16* __restrict__ weight,
@@ -260,11 +316,13 @@ extern "C" __global__ void bulk_residual_conv_dynamic(const float* __restrict__ 
 // batch - history + r. When snapshot is non-null, region t of it (region_stride floats apart)
 // receives the history as it stood after row t, for t < snapshot_rows, as token_gdn_conv writes it. Grid
 // (width / 256), 256 threads; taps - 1 is at most BULK_CONV_HISTORY (the host checks).
-extern "C" __global__ void bulk_gdn_conv_state(const float* __restrict__ raw,
-                                              float* __restrict__ state, int width, int taps,
-                                              int batch, float* __restrict__ snapshot,
-                                              int snapshot_rows, long long region_stride) {
-    OPT_PDL_ENTRY();
+template <typename Raw>
+__device__ __forceinline__ void bulk_conv_state_body(const Raw* __restrict__ raw,
+                                                     float* __restrict__ state, int width,
+                                                     int taps, int batch,
+                                                     float* __restrict__ snapshot,
+                                                     int snapshot_rows,
+                                                     long long region_stride) {
     const int column = blockIdx.x * blockDim.x + threadIdx.x;
     const int history = taps - 1;
     if (column >= width || history <= 0 || history > BULK_CONV_HISTORY) {
@@ -286,7 +344,11 @@ extern "C" __global__ void bulk_gdn_conv_state(const float* __restrict__ raw,
                 value = carried[r];
             }
         }
-        return j >= 0 ? raw[(unsigned long long)j * width + column] : value;
+        if constexpr (sizeof(Raw) == 2) {
+            return j >= 0 ? __bfloat162float(raw[(unsigned long long)j * width + column]) : value;
+        } else {
+            return j >= 0 ? raw[(unsigned long long)j * width + column] : value;
+        }
     };
     if (snapshot != nullptr) {
         for (int at = 0; at < snapshot_rows && at < batch; ++at) {
@@ -299,6 +361,25 @@ extern "C" __global__ void bulk_gdn_conv_state(const float* __restrict__ raw,
     for (int r = 0; r < history; ++r) {
         state[(unsigned long long)r * width + column] = input(batch - history + r);
     }
+}
+
+extern "C" __global__ void bulk_gdn_conv_state(const float* __restrict__ raw,
+                                              float* __restrict__ state, int width, int taps,
+                                              int batch, float* __restrict__ snapshot,
+                                              int snapshot_rows, long long region_stride) {
+    OPT_PDL_ENTRY();
+    bulk_conv_state_body(raw, state, width, taps, batch, snapshot, snapshot_rows, region_stride);
+}
+
+// bulk_gdn_conv_state over BF16 raw rows (bulk_residual_conv_stream's), each widened exactly.
+extern "C" __global__ void bulk_residual_conv_state_bf16(const __nv_bfloat16* __restrict__ raw,
+                                                        float* __restrict__ state, int width,
+                                                        int taps, int batch,
+                                                        float* __restrict__ snapshot,
+                                                        int snapshot_rows,
+                                                        long long region_stride) {
+    OPT_PDL_ENTRY();
+    bulk_conv_state_body(raw, state, width, taps, batch, snapshot, snapshot_rows, region_stride);
 }
 
 // Per (token, key head): the L2-normalised query (also scaled by 1/sqrt(key_dim)) and key, laid

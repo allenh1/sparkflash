@@ -253,11 +253,11 @@ fn gate(cuda: &Cuda, shape: Shape, eps: f32) -> Result<usize, String> {
         // One entry: `nq` queries (none for layer 0's attention), compared row by row.
         let mut chain_counts = (0usize, 0usize);
         let mut entry = |host: &HostPass,
-                     blocks: usize,
-                     nq: usize,
-                     query: bool,
-                     seeded: &mut Seeded,
-                     what: &str|
+                         blocks: usize,
+                         nq: usize,
+                         query: bool,
+                         seeded: &mut Seeded,
+                         what: &str|
          -> Result<f64, String> {
             let bank = seeded.values(nq * hidden, 1.0);
             if query {

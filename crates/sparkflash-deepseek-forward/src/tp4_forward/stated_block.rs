@@ -34,9 +34,11 @@ use super::stated::{FfnTensors, StatedDevice, StatedRoute, StatedRows, claim, ma
 use super::*;
 use sparkflash_kernels::images::Image;
 use sparkflash_ops::calls;
-use sparkflash_ops::gdn::{ChunkConv, ConvRows};
+use sparkflash_ops::gdn::{ChunkConv, ConvRows, StreamConv, StreamStore};
 use sparkflash_ops::plan::Precision;
-use sparkflash_ops::relative_walk::{ChunkScratch, KeyTables, PromptPlanes, RelativeWalk, RowScratch};
+use sparkflash_ops::relative_walk::{
+    ChunkScratch, KeyTables, PromptPlanes, RelativeWalk, RowScratch,
+};
 use sparkflash_ops::roles::{
     BlockResidualMixer, BlockResidualRows, Bound, ExpertWalk as ScaledExpertWalk, KernelTable,
     Launcher, Norm, RelativeAttention, RelativeCache, RelativeLayer, RelativeRows, ScaledExperts,
@@ -93,6 +95,8 @@ pub(super) struct BlockStack {
     pub(super) head: BlockEntry,
     pub(super) per_block: usize,
     pub(super) conv: ChunkConv,
+    /// The static output convolution from the BF16 wire straight into the stream.
+    pub(super) stream_conv: StreamConv,
     pub(super) dynamic: ChunkConv,
     pub(super) kernel: usize,
     pub(super) norm: Norm,
@@ -216,7 +220,9 @@ struct RelativePassRows {
 /// weights on: one when the profile's `prefill.activation` is `bf16` (the producer's bfloat16
 /// compute, D155), the head-and-remainder split otherwise. `fp8` names the GEMMs' quantised
 /// activations, which the attention has none of, so it keeps the split.
-pub(super) fn prompt_planes(mode: Option<sparkflash_model::profile::ActivationMode>) -> PromptPlanes {
+pub(super) fn prompt_planes(
+    mode: Option<sparkflash_model::profile::ActivationMode>,
+) -> PromptPlanes {
     match mode {
         Some(sparkflash_model::profile::ActivationMode::Bf16) => PromptPlanes::Bf16,
         Some(
@@ -408,6 +414,14 @@ impl DeviceLayer<'_> {
             ],
         }
         .load(cuda)?;
+        let [stream_rows, stream_history] = KernelTable {
+            image: Image::BulkScan,
+            symbols: [
+                (StreamConv::SYMBOLS[0], Precision::Bf16),
+                (StreamConv::SYMBOLS[1], Precision::Bf16),
+            ],
+        }
+        .load(cuda)?;
         let [contiguous, strided] = Norm::TABLE.load(cuda)?;
         let epilogues = KernelTable {
             image: Image::RelativeStack,
@@ -448,6 +462,7 @@ impl DeviceLayer<'_> {
             head,
             per_block: block.layers_per_block,
             conv: ChunkConv::new(residual, history)?,
+            stream_conv: StreamConv::new(stream_rows, stream_history)?,
             dynamic: ChunkConv::new(dynamic, history)?,
             kernel,
             norm: Norm::new(contiguous, Some(strided))?,
@@ -1023,7 +1038,9 @@ impl DeviceLayer<'_> {
         // The entry after each: the FFN's after the attention, the next layer's attention after
         // the FFN (none after the last layer's; the head reads only the rows it answers).
         let followers = [
-            ffn_entry.queries.map(|queries| ((queries, ffn_entry.nq), (layer, 1))),
+            ffn_entry
+                .queries
+                .map(|queries| ((queries, ffn_entry.nq), (layer, 1))),
             next_attention
                 .and_then(|next| next.queries.map(|queries| (queries, next.nq)))
                 .map(|next| (next, (layer + 1, 0))),
@@ -1128,6 +1145,45 @@ impl DeviceLayer<'_> {
                 span(b.reduced, n * dim * 2),
                 n,
             )?;
+            let block_start = sublayer == 0 && layer.is_multiple_of(per_block);
+            // The layer's output: the FFN's leave rounds to the stream's type
+            // (modeling_inkling2.py 792, 855); the attention's leave stays f32 (785).
+            let hold_sum = sublayer == 1 && stack.held;
+            let dump = super::spec::sublayer_dump_dir();
+            if dump.is_none() {
+                // The output convolution from the reduced BF16 rows straight into the stream:
+                // the widened copy, the separate output and the leave's add below, bit for bit.
+                if block_start {
+                    stack
+                        .mixer
+                        .retire(&cx, block_rows.residual, stream, blocks, n)
+                        .map_err(what)?;
+                }
+                for seg in segs {
+                    let regions = self.relative_regions(layer, seg.lane)?;
+                    stack
+                        .stream_conv
+                        .run(
+                            &cx,
+                            &ConvRows {
+                                raw: Deviceptr(b.reduced + (seg.row0 * dim * 2) as u64),
+                                history: regions[4 + sublayer],
+                                weight: entry.conv,
+                                out: Deviceptr(stream.0 + (seg.row0 * dim * 4) as u64),
+                            },
+                            (dim, stack.kernel),
+                            seg.n,
+                            self.relative_snapshot(block_rows, layer, 2 + sublayer, seg)?,
+                            StreamStore {
+                                hold: stack.held,
+                                add: !block_start,
+                                hold_sum,
+                            },
+                        )
+                        .map_err(what)?;
+                }
+                continue;
+            }
             cx.call(
                 widen,
                 calls::widen_f32(b.reduced, block_rows.wide.0, n * dim),
@@ -1136,7 +1192,6 @@ impl DeviceLayer<'_> {
             // `SPARKFLASH_ROWS_DUMP`: the sublayer's normed input and its whole output, after the
             // reduce, as every rank holds it (the host's `pre_attention_hidden`/`pre_ffn_hidden`
             // and `attention_out`/`ffn_out`); a rank's partial sum is not comparable.
-            let dump = super::spec::sublayer_dump_dir();
             if let Some(dir) = dump.as_deref() {
                 self.rows_dump(
                     dir,
@@ -1185,10 +1240,8 @@ impl DeviceLayer<'_> {
                     &cx,
                     block_rows.residual,
                     (stream, block_rows.conv_out),
-                    (blocks, sublayer == 0 && layer.is_multiple_of(per_block), n),
-                    // The layer's output: the FFN's leave rounds to the stream's type
-                    // (modeling_inkling2.py 792, 855); the attention's leave stays f32 (785).
-                    sublayer == 1 && stack.held,
+                    (blocks, block_start, n),
+                    hold_sum,
                 )
                 .map_err(what)?;
         }
