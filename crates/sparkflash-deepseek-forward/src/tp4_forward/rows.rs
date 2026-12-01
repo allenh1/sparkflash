@@ -1252,10 +1252,14 @@ impl RowsState {
         let shared = moe_way.map(|way| way.rows(dim, top_k));
         let mut allocations = Vec::new();
         let mut total = 0usize;
+        // SPARKFLASH_ROWS_LEDGER=1: every allocation's bytes, in carve order, printed once the
+        // state is carved (a diagnostic for what a prompt row costs).
+        let mut sizes = Vec::new();
         let mut alloc = |bytes: usize| -> Result<u64, String> {
             let ptr = cuda.alloc(bytes.max(4), &mut total)?;
             cuda.copy_htod(&ptr, &vec![0u8; bytes.max(4)])?;
             allocations.push(ptr);
+            sizes.push(bytes);
             Ok(ptr.0)
         };
         let b = RowsBuffers {
@@ -1377,6 +1381,22 @@ impl RowsState {
         } else {
             None
         };
+        if std::env::var_os("SPARKFLASH_ROWS_LEDGER").is_some() {
+            let all: usize = sizes.iter().sum();
+            let listed: Vec<String> = sizes
+                .iter()
+                .enumerate()
+                .filter(|&(_, &bytes)| bytes >= d * 64)
+                .map(|(index, &bytes)| format!("#{index}:{}", bytes / d))
+                .collect();
+            eprintln!(
+                "rows ledger: {d} rows, {} MiB, {} B a row; allocations of 64 B a row or more \
+                 (index:bytes a row) {}",
+                all >> 20,
+                all / d,
+                listed.join(" ")
+            );
+        }
         let head_params = cuda.alloc_host_mapped(R_MAX * 8 * 4, &mut 0)?;
         Ok(Self {
             kernels,
