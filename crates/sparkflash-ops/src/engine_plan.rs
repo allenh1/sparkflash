@@ -332,10 +332,11 @@ impl EnginePlan {
         let text = std::fs::read_to_string(path)
             .map_err(|error| PlanError::Io(format!("{}: {error}", path.display())))?;
         let mut architecture = Architecture::from_json(&text)?;
-        // The release's quantization groups beside the document are the checkpoint's word too
-        // (Inkling's per-layer formats and activation rules, D127).
+        // The documents beside it are the checkpoint's word too: the release's quantization
+        // groups (Inkling's per-layer formats and activation rules, D127) and the processor's
+        // image placeholder (Inkling's, which config.json does not name).
         if let Some(directory) = path.parent() {
-            architecture.apply_sibling_quant_config(directory)?;
+            architecture.apply_sibling_documents(directory)?;
         }
         // The patch kernel's frame count is the stored projection's, as the scan reads it: a
         // config states the processor's frames, and a tower may fold a temporal pair into its

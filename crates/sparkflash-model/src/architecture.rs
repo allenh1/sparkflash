@@ -1504,7 +1504,7 @@ impl Architecture {
     /// A read error, a malformed document, or a shape [Self::from_json] refuses.
     pub fn from_checkpoint_dir(dir: &std::path::Path) -> Result<Self, ConfigError> {
         let mut architecture = Self::from_path(&dir.join("config.json"))?;
-        architecture.apply_sibling_quant_config(dir)?;
+        architecture.apply_sibling_documents(dir)?;
         let generation = dir.join("generation_config.json");
         if generation.is_file() {
             let text = std::fs::read_to_string(&generation)
@@ -1528,6 +1528,84 @@ impl Architecture {
             }
         }
         Ok(architecture)
+    }
+
+    /// Apply the documents beside a checkpoint's `config.json` that state its facts too: the
+    /// quantization groups ([Self::apply_sibling_quant_config]) and the processor's image
+    /// placeholder ([Self::apply_sibling_image_token]). Every reader of a checkpoint directory
+    /// (the serve's plan walk and the API's codec among them) takes them through here, so the
+    /// readers cannot disagree on a fact one of them read.
+    ///
+    /// # Errors
+    /// As either application.
+    pub fn apply_sibling_documents(&mut self, dir: &std::path::Path) -> Result<(), ConfigError> {
+        self.apply_sibling_quant_config(dir)?;
+        self.apply_sibling_image_token(dir)
+    }
+
+    /// Name the image placeholder from the processor beside the checkpoint, when `config.json`
+    /// names none and the checkpoint carries a tower.
+    ///
+    /// Inkling-2's release states its placeholder only as the processor's `image_token`
+    /// (`<|unused_200054|>`), whose id is the tokenizer's. Without it the device plan has no
+    /// placeholder and refuses every image, while the API's front end (which resolves the same
+    /// spelling) has already built the span. A `config.json` that names an id keeps it: the
+    /// API's codec checks the tokenizer's placeholder against that id.
+    ///
+    /// # Errors
+    /// A processor that names a placeholder the tokenizer beside it does not carry, or a
+    /// malformed document.
+    pub fn apply_sibling_image_token(&mut self, dir: &std::path::Path) -> Result<(), ConfigError> {
+        if self.tokens.image_token_id.is_some() || self.vision.is_none() {
+            return Ok(());
+        }
+        let read = |name: &str| -> Result<Option<Value>, ConfigError> {
+            let path = dir.join(name);
+            if !path.is_file() {
+                return Ok(None);
+            }
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| ConfigError::Json(format!("{}: {error}", path.display())))?;
+            serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|error| ConfigError::Json(format!("{}: {error}", path.display())))
+        };
+        let Some(processor) = read("processor_config.json")? else {
+            return Ok(());
+        };
+        let Some(spelling) = processor.get("image_token").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let tokenizer = read("tokenizer.json")?.ok_or_else(|| {
+            invalid(format!(
+                "processor_config.json names image token {spelling}, and there is no \
+                 tokenizer.json beside it to give its id"
+            ))
+        })?;
+        let added = tokenizer
+            .get("added_tokens")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|token| token.get("content").and_then(Value::as_str) == Some(spelling))
+            .and_then(|token| token.get("id"));
+        let vocabulary = tokenizer
+            .get("model")
+            .and_then(|model| model.get("vocab"))
+            .and_then(|vocab| vocab.get(spelling));
+        // Read whole, not recorded: the config coverage is config.json's alone.
+        let id = added
+            .or(vocabulary)
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "processor_config.json names image token {spelling}, and tokenizer.json \
+                     carries no such token"
+                ))
+            })?;
+        self.tokens.image_token_id = Some(id);
+        Ok(())
     }
 
     /// Apply the `hf_quant_config.json` beside a checkpoint's `config.json`, when there is one.
@@ -5185,6 +5263,54 @@ mod tests {
             format!("{refusal}").contains("log_scaling_alpha"),
             "{refusal}"
         );
+    }
+
+    /// Inkling's config names no image token; its processor does (`image_token`), and the
+    /// tokenizer beside it gives the id. A processor naming a token the tokenizer lacks is
+    /// refused by name, and a checkpoint with no processor keeps the config's silence.
+    #[test]
+    fn the_processor_names_inklings_image_placeholder() {
+        let config = include_str!("../../../models/configs/inkling2_small.hf.json");
+        assert_eq!(
+            Architecture::from_json(config)
+                .expect("the released Inkling config")
+                .tokens
+                .image_token_id,
+            None
+        );
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let write = |name: &str, text: &str| {
+            std::fs::write(directory.path().join(name), text).expect("a sibling document");
+        };
+        write("config.json", config);
+        let silent = Architecture::from_checkpoint_dir(directory.path()).expect("no processor");
+        assert_eq!(silent.tokens.image_token_id, None);
+
+        write(
+            "processor_config.json",
+            r#"{"image_token": "<|unused_200054|>", "processor_class": "Inkling2Processor"}"#,
+        );
+        write(
+            "tokenizer.json",
+            r#"{"added_tokens": [{"id": 200005, "content": "<|content_image|>"},
+                                 {"id": 200054, "content": "<|unused_200054|>"}],
+                "model": {"vocab": {}}}"#,
+        );
+        let named = Architecture::from_checkpoint_dir(directory.path()).expect("the processor");
+        assert_eq!(named.tokens.image_token_id, Some(200_054));
+        assert_eq!(
+            named.model_facts().get("image_token_id"),
+            Some(&crate::FactValue::Integer(200_054))
+        );
+
+        write(
+            "tokenizer.json",
+            r#"{"added_tokens": [], "model": {"vocab": {}}}"#,
+        );
+        let error = Architecture::from_checkpoint_dir(directory.path())
+            .expect_err("a placeholder the tokenizer lacks")
+            .to_string();
+        assert!(error.contains("<|unused_200054|>"), "{error}");
     }
 
     /// The layout states the routed experts' format a layer range (doc 09 V); the release's
