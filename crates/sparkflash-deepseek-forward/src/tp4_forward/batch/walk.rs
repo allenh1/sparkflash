@@ -290,7 +290,7 @@ impl Batch<'_, '_, '_> {
         for (&index, &(_, token, sampler)) in group.iter().zip(rows) {
             self.walk_anchor(index, token, sampler);
         }
-        let (_, (picks, _)) = self.token_rows(&group, &mut |_, _| Ok(()))?;
+        let (_, (picks, _)) = self.token_rows(&group, &mut NoLink)?;
         for &index in &group {
             let seq = &mut self.seqs[index];
             seq.pos += 1;
@@ -378,7 +378,7 @@ impl Batch<'_, '_, '_> {
             seq.verified += depth;
             seq.tokens.extend_from_slice(&chunk[1..]);
         }
-        let (_, segs, picks) = self.verify_segments(&group, &depths, &mut |_, _| Ok(()))?;
+        let (_, segs, picks) = self.verify_segments(&group, &depths, &mut NoLink)?;
         let mut answers = Vec::with_capacity(group.len());
         for ((&index, (_, chunk)), seg) in group.iter().zip(members).zip(&segs) {
             let depth = seg.n - 1;

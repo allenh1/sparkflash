@@ -86,9 +86,50 @@ type Verified = (usize, Vec<Seg>, Vec<(u32, f32)>);
 
 mod walk;
 
-/// A tick's call to rank 0's link with the next tick's room and hold, made once the decode
-/// step's device work is queued ([`crate::device_link::DeviceLink::ahead`]).
-pub(super) type Ahead<'a> = &'a mut dyn FnMut(usize, bool) -> Result<(), String>;
+/// What a tick sends through rank 0's link before its own device work has ended.
+pub(super) trait Under {
+    /// The next tick's room and hold, once the decode step's device work is queued
+    /// ([`crate::device_link::DeviceLink::ahead`]).
+    ///
+    /// # Errors
+    /// The link's.
+    fn ahead(&mut self, room: usize, hold: bool) -> Result<(), String>;
+
+    /// Sequence `seq`'s first token (and its scored row, if it is scored), sampled by its
+    /// prompt's last row, before the tick's decode step for the other sequences: the step would
+    /// hold it back for its whole time. False when the link does not take it; the tick then
+    /// returns it with its other emissions.
+    fn first(&mut self, seq: u64, tokens: &[u32], scores: &[Vec<f32>]) -> bool;
+}
+
+/// A tick's link to rank 0 ([Under]).
+pub(super) type Ahead<'a> = &'a mut dyn Under;
+
+/// No link: a scheduler run by itself (the warm-up, one request alone) sends nothing ahead and
+/// reads every token from its ticks' emissions.
+pub(super) struct NoLink;
+
+impl Under for NoLink {
+    fn ahead(&mut self, _room: usize, _hold: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn first(&mut self, _seq: u64, _tokens: &[u32], _scores: &[Vec<f32>]) -> bool {
+        false
+    }
+}
+
+/// The emissions from `placed` on that are a prompt's first token and nothing else (tokens, not
+/// an end), taken out of `out` in order: what a tick sends before its decode step
+/// ([`Under::first`]). An emission that ends its sequence stays, so its outcome follows its
+/// tokens.
+fn first_tokens(out: &mut Vec<Emission>, placed: usize) -> Vec<Emission> {
+    let (first, rest): (Vec<_>, Vec<_>) = out
+        .drain(placed..)
+        .partition(|emission| emission.done.is_none() && !emission.tokens.is_empty());
+    out.extend(rest);
+    first
+}
 
 /// A bulk prefill chunk's rows while another sequence decodes (SPARKFLASH_PREFILL_CHUNK_BUSY).
 /// Every chunk reads every expert's weights (about a quarter second), so a smaller one stalls the
@@ -1156,7 +1197,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// next tick's decisions reach the workers before they finish this one. The room counts the
     /// sequences that end in this tick: the next tick only has more.
     fn send_ahead(&self, ahead: Ahead<'_>) -> Result<(), String> {
-        ahead(self.room(), self.hold_after())
+        ahead.ahead(self.room(), self.hold_after())
     }
 
     /// Runs one tick: placements, one prefill chunk (unless `hold`, rank 0's
@@ -1197,6 +1238,16 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let batch = if first_token {
             0
         } else {
+            // Other sequences decode in this tick: a prompt that just ended sends its first
+            // token before their step, not after it.
+            for emission in first_tokens(&mut out, placed) {
+                let scores = self.take_scores(emission.seq, emission.tokens.len());
+                if !ahead.first(emission.seq, &emission.tokens, &scores) {
+                    self.scores
+                        .splice(0..0, scores.into_iter().map(|row| (emission.seq, row)));
+                    out.push(emission);
+                }
+            }
             self.decode(&mut out, ahead)?
         };
         // The decode step reads its tokens back, so the tick's wall time covers its device work.
@@ -1264,7 +1315,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             None,
         )?;
         loop {
-            for emission in self.tick(false, &mut |_, _| Ok(()))? {
+            for emission in self.tick(false, &mut NoLink)? {
                 let last = emission.done.is_some();
                 let go = on_step(&emission.tokens, last)?;
                 if let Some(done) = emission.done {
@@ -1307,7 +1358,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             )?;
         }
         while !self.idle() {
-            for emission in self.tick(false, &mut |_, _| Ok(()))? {
+            for emission in self.tick(false, &mut NoLink)? {
                 if let Some(Err(error)) = emission.done {
                     return Err(format!("warm-up: {error}"));
                 }
@@ -3109,7 +3160,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 0,
                 n,
             )?;
-            ahead(room, hold)?;
+            ahead.ahead(room, hold)?;
             let samplers: Vec<(Sampler, usize)> = group
                 .iter()
                 .map(|&index| (self.seqs[index].sampler, self.seqs[index].pos + 1))
@@ -3410,7 +3461,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             );
             self.device.keep_recurrent = false;
             layers?;
-            ahead(room, hold)?;
+            ahead.ahead(room, hold)?;
             let samplers: Vec<(Sampler, usize)> = group
                 .iter()
                 .zip(&segs)
@@ -3619,12 +3670,37 @@ impl Drop for Batch<'_, '_, '_> {
 mod tests {
     use super::{
         DecodeShare, R_MAX, bulk_rows, common_prefix, constraint_refusal, decoder_resume,
-        decoder_skip_rule, decoder_warm, encoder_layers, reusable_shared, runs_decoder,
-        share_rows, skip_end_after,
+        decoder_skip_rule, decoder_warm, encoder_layers, first_tokens, reusable_shared,
+        runs_decoder, share_rows, skip_end_after,
     };
     use sparkflash_api::constrained::TokenConstraint;
     use sparkflash_api::vocab::TokenBytes;
     use sparkflash_runtime::tick::PREFIX_REUSE_MIN_ROWS;
+
+    #[test]
+    fn a_tick_sends_first_tokens_ahead_and_keeps_the_ends() {
+        let emission = |seq, tokens: &[u32], done: bool| super::Emission {
+            seq,
+            tokens: tokens.to_vec(),
+            done: done.then(|| Err("ended".to_owned())),
+        };
+        // A placement's refusal, then the prompt half: a first token, a prompt that ended on its
+        // first token, an end with no token.
+        let mut out = vec![
+            emission(1, &[], true),
+            emission(2, &[7], false),
+            emission(3, &[8], true),
+            emission(4, &[], true),
+        ];
+        let first = first_tokens(&mut out, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].seq, first[0].tokens.as_slice()), (2, &[7][..]));
+        let left: Vec<u64> = out.iter().map(|emission| emission.seq).collect();
+        assert_eq!(left, [1, 3, 4]);
+        // Nothing from the prompt half: nothing moves.
+        assert!(first_tokens(&mut out, 3).is_empty());
+        assert_eq!(out.len(), 3);
+    }
 
     /// The decoder skip runs only on a stack with an encoder half (DeepSeek's compressed-key
     /// owners) and no recurrent decoder block. A stack without one (Inkling, GLM, the dense arm)
