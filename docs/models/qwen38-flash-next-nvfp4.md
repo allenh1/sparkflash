@@ -2,7 +2,10 @@
 
 Status: **served at TP=1 on an RTX Spark (GB10), and at TP=2 and TP=4 over DGX Sparks
 ([Tensor parallel](#tensor-parallel-tp2-and-tp4)), with a tensor-core prefill and the DFlash 2
-block drafter.** The pack is `sparkflash-model-qwen4-exp`, registered as
+block drafter.** Version 2 changed the decode route for every world, but the speed rule measured
+it at world 1: the world-2 and world-4 numerics entries are retired with their tensor-core
+captures, so those boots report `unregistered` until a capture lands
+([the version 2 report](../numerics/qwen38/v2-token-kernels.md)). The pack is `sparkflash-model-qwen4-exp`, registered as
 `nvidia/Qwen3.8-Flash-Next-NVFP4` (weight selector `qwen3.8-flash-next-nvfp4`). There is no host
 forward arm: the model runs on the device or not at all. The current rates are in
 [Where it stands](#where-it-stands); the sections after it record how the arm got there.
@@ -153,21 +156,30 @@ bytes in request order, from four threads at once.
 | `SPARKFLASH_QWEN4_PREFILL_MMA=0` | every chunk on the token kernels, at their 128-token chunk |
 | `SPARKFLASH_QWEN4_PREFILL_CHUNK=N` | tokens per chunk, clamped to 16..4,096 and, past 512, rounded down to a multiple of 512; the scratch is about 0.85 MiB a token |
 | `SPARKFLASH_QWEN4_PREFILL_PARTS=dense,experts,gdn` | which of the image's three paths a chunk may take, for bisecting a difference against the token kernels |
-| `SPARKFLASH_DECODE_MMA=off` | decode steps, verifies and chunks under 64 rows on the token kernels ([Decode on the tensor cores](#decode-on-the-tensor-cores)) |
+| `SPARKFLASH_DECODE_MMA=off` | decode steps, verifies and chunks under 64 rows on the token kernels ([Decode on the tensor cores](#decode-on-the-tensor-cores)); the shipped default since numerics version 2, and the serving check refuses `on` |
 
 ### Decode on the tensor cores
 
-`[decode] tensor_cores` (on by default; `SPARKFLASH_DECODE_MMA=off` turns it off, the DeepSeek
-arm's switch, spelling and default) puts every forward on the tensor-core image: a decode step, a
+**The shipped profile decodes on the token kernels since numerics version 2.** The speed rule
+measured the tensor-core route 2.45% behind the token kernels at the arm's default one lane, so
+`[decode] tensor_cores` is `false`, the arm's ledger row states the row GEMV, and the serving
+check refuses `decode.tensor_cores = true` ([v2-token-kernels.md](../numerics/qwen38/v2-token-kernels.md)).
+What follows describes the tensor-core route, which the plan still carries: `PrefillPlan::new(chunk,
+true)` puts every forward on the image, and a later route takes it back by passing the rule.
+
+`[decode] tensor_cores` (the DeepSeek arm's switch, spelling and default,
+`SPARKFLASH_DECODE_MMA`) puts every forward on the tensor-core image: a decode step, a
 speculative verify, a chunk under 64 rows and the suffix of a continued request. Each kernel there
 computes a row to the bits it gets in a 4,096-token chunk, whatever else shares the launch, so a
 chat turn continued from the sequence a worker kept ([Serving](#serving)) is bit for bit
 a cold prefill of its whole transcript. On the eight-prompt resume set (first turns of up to 480
 tokens, then a second user turn), every continued turn matched its cold prefill exactly, with the
-drafter and without. With the token kernels decoding, seven of the eight continued turns differed
-(all eight without the drafter): mean KL 6.4e-4 a token against the cold prefill, top-1 agreement
-99.2%, and two of the eight greedy continuations changed (three without the drafter). The
-numerics report is [v1-tc-decode.md](../numerics/qwen38/v1-tc-decode.md).
+drafter and without. On the token kernels, which version 2 ships, seven of the eight continued
+turns differ (all eight without the drafter): mean KL 6.4e-4 a token against the cold prefill,
+top-1 agreement 99.2%, and two of the eight greedy continuations change (three without the
+drafter). The tensor-core route's report is
+[v1-tc-decode.md](../numerics/qwen38/v1-tc-decode.md); version 2's is
+[v2-token-kernels.md](../numerics/qwen38/v2-token-kernels.md).
 
 Three of the image's kernels have a tile cut for wide chunks, so each has a few-row twin that runs
 the same chain of MMAs on the same operands and differs only in how the work is cut:
@@ -228,12 +240,13 @@ cores take no f32 operand and TF32 keeps 10 bits, so the image splits each f32 a
 bf16 head and the bf16 of what is left, about 16 significant bits, and runs both through the same
 weight fragments into one f32 accumulator. At the release's shapes that is within 5e-5 of the
 largest output against f64 (measured 7e-6 to 5e-5), where a single bf16 activation lands near
-6e-4. It is the prefill's own arithmetic: decode now matches the prompt rather than the reverse.
+6e-4. It is the prefill's own arithmetic: on the tensor-core route decode matches the prompt
+rather than the reverse.
 
 On DGX Sparks (greedy, the median of five 256-token completions of raw story prompts, timed from
-the first streamed token to the last), the default against `SPARKFLASH_DECODE_MMA=off`:
+the first streamed token to the last), `SPARKFLASH_DECODE_MMA=on` against `off`:
 
-| | tensor cores (default) | token kernels |
+| | tensor cores | token kernels |
 | :-- | ---: | ---: |
 | TP=1, no drafter (`SPARKFLASH_DRAFT=0`) | 18.5 tok/s | 20.1 tok/s |
 | TP=1, DFlash 2 (`SPARKFLASH_DRAFT=1`) | 28.0 tok/s | 29.9 tok/s |
@@ -256,7 +269,7 @@ Since then the PLE read pool ([Prefill on the tensor cores](#prefill-on-the-tens
 paths), attention's in-projection as one launch and the fused hyper up (the tensor cores only)
 measure, at TP=1 over two alternating rounds of the same completions (TP=4 not re-measured):
 
-| | tensor cores (default) | token kernels |
+| | tensor cores | token kernels |
 | :-- | ---: | ---: |
 | TP=1, no drafter (`SPARKFLASH_DRAFT=0`) | 19.7 tok/s | 20.6 to 20.7 tok/s |
 | TP=1, DFlash 2 (`SPARKFLASH_DRAFT=1`) | 30.4 to 30.5 tok/s | 30.3 to 31.2 tok/s |
@@ -299,10 +312,10 @@ drafts over the eight-prompt set - is the drafter's own, not a mis-fed one; and 
 confirms the taps are a TP1/CP1 capture, which is what this arm serves.
 
 A step verifies the chain as one forward of the target over up to eight rows. Every row computes
-exactly as the one-token decode step it stands in for - by default on the tensor-core image's
-few-row forms, which `tests/few_rows.rs` holds to the bits a row gets at any row count; with
-`SPARKFLASH_DECODE_MMA=off` on the batched GEMV, the tiled wide GEMVs and the hyper passes, which
-`tests/verify_rows.rs` holds to the row-alone bits - so the greedy text with a drafter is the text
+exactly as the one-token decode step it stands in for - on the token kernels, which version 2
+ships, on the batched GEMV, the tiled wide GEMVs and the hyper passes, which `tests/verify_rows.rs`
+holds to the row-alone bits; on the tensor-core image's few-row forms, which `tests/few_rows.rs`
+holds to the bits a row gets at any row count - so the greedy text with a drafter is the text
 without one. The verify leaves each Gated DeltaNet layer's recurrent state
 as it found it, writes its last row's state into a spare, and keeps the rows' convolved inputs and
 gates. A step that keeps every row swaps the spare in; one that keeps fewer first replays just
@@ -766,10 +779,10 @@ Concurrency alone does not add throughput. A decode step reads about 10.9 GB of 
 row, so two sessions on their own streams read it twice: measured on this node with four 256-token
 prompts, 29.9 tok/s aggregate at one session with the DFlash 2 drafter, 32.8 at two and 32.4 at
 four (1.10x), and 1.03x on 32-token greedy requests. The DRAM is the ceiling and the streams share
-no bytes. These figures, and the table below, were measured on the token kernels, before D68 made
-the tensor-core decode the default; they are what `SPARKFLASH_DECODE_MMA=off` serves. On the
-default, one session with the drafter measures 28.0 tok/s, and four `--fuse-batch` streams
-measure the same as on the token kernels within the run's noise
+no bytes. These figures, and the table below, were measured on the token kernels, which are what
+the shipped profile serves again since numerics version 2; between D68 and version 2 the
+tensor-core decode was the default, and one session with the drafter measured 28.0 tok/s on it,
+with four `--fuse-batch` streams at the same aggregate as the token kernels within the run's noise
 ([Decode on the tensor cores](#decode-on-the-tensor-cores)).
 
 `--fuse-batch` (requires `--concurrency` above 1, `--model` only) steps the sessions as one batch
@@ -1066,12 +1079,12 @@ rewind to:
 * with `--concurrency` above 1 a request is served by whichever worker takes it, so only a
   request the same worker keeps continues from a prefix, and a `--fuse-batch` session keeps none
   yet: every request prefills its whole prompt;
-* the suffix is prefilled as its own chunk, and with the decode steps on the tensor cores (the
-  default) every row computes to the bits it gets in any chunk, so a continued request is bit for
-  bit a cold prefill of its transcript ([Decode on the tensor
-  cores](#decode-on-the-tensor-cores)). With `SPARKFLASH_DECODE_MMA=off` the decode steps and a
-  short suffix run on the token kernels and a continued request is not a cold one: on the resume
-  set, mean KL 6.4e-4 a token and two of eight greedy continuations changed.
+* the suffix is prefilled as its own chunk, and with the decode steps on the tensor cores every
+  row computes to the bits it gets in any chunk, so a continued request is bit for bit a cold
+  prefill of its transcript ([Decode on the tensor cores](#decode-on-the-tensor-cores)). Since
+  numerics version 2 the decode steps and a short suffix run on the token kernels (the shipped
+  default) and a continued request is not a cold one: on the resume set, mean KL 6.4e-4 a token
+  and two of eight greedy continuations changed.
 
 Decode used to fall with context because `q4e_qsa_pick` scanned all 512 kept blocks for every
 block past the indexer budget. The kept set is a min-heap now, so each later block costs

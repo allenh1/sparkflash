@@ -157,9 +157,10 @@ fn parity_with(config: Qwen4ExpConfig, label: &str, prompt_len: usize) -> bool {
 }
 
 /// The loop under a chosen prefill plan, with the bound the logits must meet. The decode steps
-/// after the prefill run under the same plan - on the tensor cores when its chunks are, as
-/// SPARKFLASH_DECODE_MMA has them by default - so they also check the caches and recurrent state
-/// the prefill left behind.
+/// after the prefill run under the same plan - on the tensor cores when the plan takes them there
+/// (`PrefillPlan::new` does; the shipped profile since version 2 leaves `decode.tensor_cores`
+/// false and passes `with_decode(false)`) - so they also check the caches and recurrent state the
+/// prefill left behind.
 fn parity_on(
     mut config: Qwen4ExpConfig,
     label: &str,

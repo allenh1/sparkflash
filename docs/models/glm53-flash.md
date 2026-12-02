@@ -204,8 +204,8 @@ A CUDA-only trace of version 1's decode step (2026-11-08, about 50 ms untraced) 
 floor: about 80 % of the step streams weights (the routed experts 24 ms, the KDA projections,
 BF16 in the checkpoint, 11.6 ms) and the collectives take 4.6 ms. The tiled GEMVs read at
 223-241 GB/s against the 242 GB/s a plain streaming read measures on a Spark (version 1 decoded
-on those GEMVs; version 2's one-to-eight-row FP8 parts take the tile's few-row body,
-[v2-fp8-token-body.md](../numerics/glm53/v2-fp8-token-body.md)); a double-buffered
+on those GEMVs and version 3 does again; version 2's one-to-eight-row FP8 parts took the tile's
+few-row body, [v2-fp8-token-body.md](../numerics/glm53/v2-fp8-token-body.md)); a double-buffered
 and a direct-activation variant of `q4e_tiled_gemv`, both bit-identical, were 2-8 % slower. A
 faster step reads fewer bytes (fewer selected expert pairs, above), not the same bytes faster.
 Trace with `--trace cuda` alone: the OS-runtime trace adds enough memory pressure on rank 0 to
@@ -218,8 +218,8 @@ the tensor cores
 (`kernels/glm_prefill_sm121.cu` for the dense GEMMs and `kernels/glm_moe_sm121.cu` for the
 routed experts, embedded in the binary). The release quantises an FP8
 projection's input to E4M3 codes with an f32 scale per 128 columns, as version 1's decode GEMV
-did (version 2's decode takes the f32 row on the tile body), so by default the bulk GEMMs take it
-the same way: each chunk row is quantised once
+did (version 2's decode took the f32 row on the tile body; version 3 is back on the GEMV), so by
+default the bulk GEMMs take it the same way: each chunk row is quantised once
 (`glm_quantise_rows`) and an `m16n8k32` E4M3 x E4M3 MMA runs against the block-scaled weight, both
 scales folded into a per-block partial sum after every 128 K columns. A BF16 weight (the KDA
 projections) takes its f32 activation as a bf16 head and remainder, two `m16n8k16` chains a

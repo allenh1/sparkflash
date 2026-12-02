@@ -388,8 +388,9 @@ fn control_frames_round_trip_on_a_loopback_socket() {
             }],
             keep: false,
             sampler: None,
+            start: None,
         },
-        // A kept lane's next turn, with its sampler.
+        // A kept lane's next turn, with its sampler and the start rank 0 chose.
         Tp4ControlFrame::LaneRequest {
             lane: 1,
             prompt_ids: vec![5, 6, 7],
@@ -404,6 +405,21 @@ fn control_frames_round_trip_on_a_loopback_socket() {
                 presence_penalty_bits: 0.5f32.to_bits(),
                 frequency_penalty_bits: 0.0f32.to_bits(),
             }),
+            start: Some(3),
+        },
+        // A tick group's chunk and step frames: the rows rank 0 decided and the shape it ran.
+        Tp4ControlFrame::LaneRows {
+            lane: 0,
+            rows: 4_096,
+        },
+        Tp4ControlFrame::LaneStepMode {
+            members: vec![(0, 7), (1, 9)],
+            mode: sparkflash_comm::control::Tp4FrameStepMode::Round { joint: true },
+        },
+        Tp4ControlFrame::LaneRows { lane: 1, rows: 8 },
+        Tp4ControlFrame::LaneStepMode {
+            members: vec![(1, 9)],
+            mode: sparkflash_comm::control::Tp4FrameStepMode::Plain,
         },
         Tp4ControlFrame::Token { token_id: 7 },
         Tp4ControlFrame::End,
@@ -1208,8 +1224,9 @@ fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
 
 #[test]
 fn glm_drafting_reads_the_carried_profile_and_refuses_a_count_it_cannot_draft() {
-    use pack::{GlmArm, PackArm, glm_drafting};
+    use pack::{GlmArm, PackArm};
     use sparkflash_model::profile::{DepthMode, SpeculationProfile};
+    use sparkflash_model_glm5_next::glm_drafting;
     let drafts = |spec: &SpeculationProfile, block, most| {
         glm_drafting(spec, block, most).map(|drafting| {
             drafting.map(|drafting| (drafting.drafts, drafting.policy.is_adaptive()))
@@ -1247,16 +1264,6 @@ fn glm_drafting_reads_the_carried_profile_and_refuses_a_count_it_cannot_draft() 
             .is_err_and(|error| error.contains("speculation.enabled=false"))
     );
     assert!(drafts(&spec(None, Some(8)), true, 7).is_err_and(|error| error.contains("past the 7")));
-}
-
-#[test]
-fn a_group_without_concurrency_opens_the_plans_four_lanes() {
-    // The plan's four (docs/engine/03-runtime.md), not the arm's row width: at four lanes a
-    // GLM batch keeps half of `MAX_ROWS` for draft rows, and at eight it would keep none.
-    assert_eq!(group_lanes(None, 8), 4);
-    assert_eq!(group_lanes(None, 2), 2);
-    assert_eq!(group_lanes(Some(8), 8), 8);
-    assert_eq!(group_lanes(Some(1), 8), 1);
 }
 
 #[test]

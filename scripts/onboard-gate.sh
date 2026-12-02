@@ -29,9 +29,10 @@
 # docs/engine/04-onboarding.md mechanism 6 describes the refusal as planned, not built.
 #
 # The conformance checks boot the arm's own fixture, not a served server:
-#   dense     SPARKFLASH_CONFORMANCE_CHECKPOINT, or a synthetic checkpoint this script writes
-#             with scripts/dense-synthetic-checkpoint.py from SPARKFLASH_TOKENIZER_DIR when the
-#             caller named no path; a named path that is not a directory is refused
+#   dense     SPARKFLASH_CONFORMANCE_CHECKPOINT, or the synthetic checkpoint this script writes
+#             with scripts/dense-synthetic-checkpoint.py from SPARKFLASH_TOKENIZER_DIR. A direct
+#             cargo test writes the same checkpoint to the same path when the switch is unset; a
+#             named path that is not a directory is refused
 #   GLM       the synthetic small checkpoint the arm writes
 #   Qwen      the synthetic tiny checkpoint the arm writes
 #   Inkling   the tiny source fixture the device tests share
@@ -234,9 +235,13 @@ fi
 NUMERICS=(python3 "$ROOT/scripts/numerics.py" capture --url "$URL" --out "$REFERENCE" --evidence "$EVIDENCE")
 CONFORMANCE=(cargo test -p "$CRATE" --lib "conformance::" -- --ignored --nocapture --test-threads=1)
 
+# The direct test invocation writes this checkpoint too (WalkFixture for DenseWalk), so a
+# partial or missing directory is rewritten here rather than left to the checks. A directory
+# that already holds both files is reused, which is what keeps repeated gate runs cheap.
 FIXTURE_CMD=()
-if [ "$CRATE" = "sparkflash-model-dense" ] && [ ! -d "$FIXTURE" ]; then
-    if [ "$FIXTURE_DEFAULTED" -eq 0 ]; then
+if [ "$CRATE" = "sparkflash-model-dense" ] &&
+    { [ ! -f "$FIXTURE/config.json" ] || [ ! -f "$FIXTURE/model.safetensors" ]; }; then
+    if [ "$FIXTURE_DEFAULTED" -eq 0 ] && [ ! -d "$FIXTURE" ]; then
         echo "onboard-gate: fixture $FIXTURE is not a directory; a path the caller named is never replaced with a synthetic checkpoint" >&2
         exit 2
     fi
