@@ -114,6 +114,39 @@ pub fn values_from_plan(plan: &EnginePlan) -> Result<ModelConfig, ConfigError> {
         vocab_size: int(facts, "vocab_size")?,
         dim: int(facts, "dim")?,
         moe_inter_dim: int(facts, "moe_inter_dim")?,
+        dense_ffn_layers: match facts.get("dense_ffn_layers") {
+            Some(_) => integers(facts, "dense_ffn_layers")?,
+            None => Vec::new(),
+        },
+        dense_inter_dim: opt_int(facts, "dense_inter_dim").unwrap_or(0),
+        gqa_layers: match facts.get("gqa_layers") {
+            Some(_) => integers(facts, "gqa_layers")?,
+            None => Vec::new(),
+        },
+        gqa: match facts.get("gqa_layers") {
+            Some(_) => Some(sparkflash_engine::config::GqaGeometry {
+                heads: int(facts, "gqa_heads")?,
+                kv_heads: int(facts, "gqa_kv_heads")?,
+                head_dim: int(facts, "gqa_head_dim")?,
+                rotary: int(facts, "gqa_rotary")?,
+                theta: float(facts, "gqa_rope_theta")?,
+            }),
+            None => None,
+        },
+        gdn_layers: match facts.get("gdn_layers") {
+            Some(_) => integers(facts, "gdn_layers")?,
+            None => Vec::new(),
+        },
+        gdn: match facts.get("gdn_layers") {
+            Some(_) => Some(sparkflash_engine::config::GdnGeometry {
+                key_heads: int(facts, "gdn_key_heads")?,
+                value_heads: int(facts, "gdn_value_heads")?,
+                key_dim: int(facts, "gdn_key_dim")?,
+                value_dim: int(facts, "gdn_value_dim")?,
+                conv: int(facts, "gdn_conv")?,
+            }),
+            None => None,
+        },
         n_layers,
         n_mtp_layers,
         dspark_block_size: opt_int(facts, "dspark_block_size").unwrap_or(0),
@@ -289,6 +322,12 @@ pub fn tiny_values() -> ModelConfig {
         vocab_size: 128,
         dim: 64,
         moe_inter_dim: 32,
+        dense_ffn_layers: Vec::new(),
+        dense_inter_dim: 0,
+        gqa_layers: Vec::new(),
+        gqa: None,
+        gdn_layers: Vec::new(),
+        gdn: None,
         n_layers: 2,
         n_mtp_layers: 1,
         dspark_block_size: 2,
@@ -369,6 +408,8 @@ pub struct Description {
     operands: BTreeMap<(Option<usize>, Part), crate::operand::Operand>,
     /// The draft block's tap layers, read from its part facts once at open.
     tap_layers: Box<[usize]>,
+    /// Each language block's steps, decided once at open from its parts ([language_steps]).
+    steps: Vec<BlockSteps>,
 }
 
 impl std::fmt::Debug for Description {
@@ -427,6 +468,7 @@ impl Description {
                     };
                     let claimed = symbols
                         .get(&(Some(block.index), instance.part))
+                        .or_else(|| symbols.get(&(None, instance.part)))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     let operand = crate::operand::Operand {
@@ -466,6 +508,7 @@ impl Description {
                 })
             })
             .unwrap_or_default();
+        let steps = language_steps(&plan)?;
         Ok(Self {
             plan,
             values,
@@ -474,6 +517,21 @@ impl Description {
             symbols,
             operands,
             tap_layers,
+            steps,
+        })
+    }
+
+    /// How the rows path runs language block `block`: the fused halves, or its parts one at a
+    /// time. A block the plan does not have is the fused one's refusal, not a default.
+    ///
+    /// # Errors
+    /// The plan has no language block `block`.
+    pub fn block_steps(&self, block: usize) -> Result<&BlockSteps, ConfigError> {
+        self.steps.get(block).ok_or_else(|| {
+            format!(
+                "forward: block {block} is past the plan's {} language blocks",
+                self.steps.len()
+            )
         })
     }
 
@@ -553,10 +611,15 @@ impl Description {
     }
 
     /// The catalogue symbols of one part instance, in catalogue order.
+    ///
+    /// The plan groups the image's symbols by part, not by block: one entry serves every block
+    /// of that part. A block-keyed list, when the plan states one, answers for its block;
+    /// otherwise the part's list does.
     #[must_use]
     pub fn symbols(&self, block: Option<usize>, part: Part) -> &[&'static str] {
         self.symbols
             .get(&(block, part))
+            .or_else(|| self.symbols.get(&(None, part)))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -1173,6 +1236,56 @@ pub fn shared_expert_format(
         })
 }
 
+/// The gated MLP a layer's FFN runs on its dense projections: a MoE block's shared expert beside
+/// its routed experts, or a dense-FFN block's one MLP in their place.
+#[derive(Debug, Clone, Copy)]
+pub struct LayerMlp {
+    /// The claim segment its `w1`/`w2`/`w3` live under (`ffn.shared_experts`, or `ffn`).
+    pub segment: &'static str,
+    /// Its whole intermediate width, every rank's slice together.
+    pub inter: usize,
+    /// Its stored format.
+    pub format: sparkflash_model::format::StoredFormat,
+    /// Whether it is a dense-FFN block's MLP (no router and no routed experts beside it).
+    pub dense: bool,
+}
+
+/// Layer `block`'s gated MLP ([LayerMlp]).
+///
+/// # Errors
+/// The plan states no format for it, by layer.
+pub fn layer_mlp(block: usize) -> Result<LayerMlp, ConfigError> {
+    let values = description().config();
+    if block_has_part(block, Part::DenseMlp) {
+        let format = description()
+            .plan()
+            .stored_format(Part::DenseMlp, Some(block))
+            .ok_or_else(|| {
+                format!("the plan states no stored format for layer {block}'s dense MLP")
+            })?;
+        return Ok(LayerMlp {
+            segment: "ffn",
+            inter: values.dense_inter_dim,
+            format,
+            dense: true,
+        });
+    }
+    Ok(LayerMlp {
+        segment: "ffn.shared_experts",
+        inter: values.moe_inter_dim * values.n_shared_experts.max(1),
+        format: shared_expert_format(block)?,
+        dense: false,
+    })
+}
+
+/// The widest gated MLP of the stack ([layer_mlp]), whole: what a buffer every layer's MLP shares
+/// is sized by.
+#[must_use]
+pub fn widest_mlp() -> usize {
+    let values = description().config();
+    (values.moe_inter_dim * values.n_shared_experts.max(1)).max(values.dense_inter_dim)
+}
+
 /// The layer `block` claims a tensor whose name ends with `tail`.
 ///
 /// The name is the claim's own string; a plan that does not claim it is a refusal, never a
@@ -1184,9 +1297,17 @@ pub fn shared_expert_format(
 #[must_use]
 pub fn layer_claim(block: usize, tail: &str) -> &'static str {
     layer_claim_any(block, tail)
+        .unwrap_or_else(|| panic!("forward open: block {block} claims no tensor ending .{tail}"))
 }
 
-fn layer_claim_any(block: usize, tail: &str) -> &'static str {
+/// The tensor the layer `block` claims whose name ends with `tail`, or `None` where its parts
+/// claim none (a grouped-query block claims no MLA norm).
+#[must_use]
+pub fn layer_claim_if(block: usize, tail: &str) -> Option<&'static str> {
+    layer_claim_any(block, tail)
+}
+
+fn layer_claim_any(block: usize, tail: &str) -> Option<&'static str> {
     let description = description();
     let suffix = format!(".{tail}");
     for ((candidate, _), names) in &description.claims {
@@ -1194,10 +1315,10 @@ fn layer_claim_any(block: usize, tail: &str) -> &'static str {
             continue;
         }
         if let Some(name) = names.iter().find(|name| name.ends_with(&suffix)) {
-            return name.as_str();
+            return Some(name.as_str());
         }
     }
-    panic!("forward open: block {block} claims no tensor ending .{tail}");
+    None
 }
 
 /// The layer prefix a claim under `segment` lives at, e.g. `layers.7.attn`.
@@ -1230,7 +1351,7 @@ pub fn layer_prefix(block: usize, segment: &str) -> &'static str {
 /// The block claims no tensor.
 #[must_use]
 pub fn layer_root(block: usize) -> &'static str {
-    let name = layer_claim_any(block, "attn_norm.weight");
+    let name = layer_claim(block, "attn_norm.weight");
     let at = name
         .match_indices('.')
         .nth(1)
@@ -1467,9 +1588,12 @@ pub const fn forward_has_body(part: Part) -> bool {
             | Part::HyperConnection
             | Part::ManifoldHyperConnection
             | Part::MlaAttention
+            | Part::GqaAttention
+            | Part::GdnScan
             | Part::Csa2Compression
             | Part::SparseIndexer
             | Part::Moe
+            | Part::DenseMlp
             | Part::Engram
             | Part::Mtp
             | Part::Embedding
@@ -1484,12 +1608,104 @@ pub const fn forward_has_body(part: Part) -> bool {
     )
 }
 
-/// Refuse, at open, a language block part the forward has no body for.
+/// How the rows path runs one language block, decided at open from the block's parts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockSteps {
+    /// The block's parts are the ones the base's four fused halves cover (the attention seam and
+    /// rest, the FFN seam and rest): the same launches and the same trace as a released block.
+    Fused,
+    /// Any other block: the pending residual lands, then each part runs on its own, in plan
+    /// order, its delta folded back before the next one reads the rows.
+    Parts(Vec<Part>),
+}
+
+/// The parts the fused halves cover. A block of only these, carrying both the attention and the
+/// MoE part, runs [BlockSteps::Fused].
+const FUSED_PARTS: [Part; 8] = [
+    Part::RmsNorm,
+    Part::HyperConnection,
+    Part::ManifoldHyperConnection,
+    Part::MlaAttention,
+    Part::Csa2Compression,
+    Part::SparseIndexer,
+    Part::Moe,
+    Part::Engram,
+];
+
+/// Whether the base runs `part` on its own, outside the fused halves: the MLA attention (its
+/// entry seam, its sublayers and its post), the grouped-query attention (the same entry seam, the
+/// shared [sparkflash_ops::roles::GqaLayer] body and the base's reduce), the Gated DeltaNet scan
+/// (the same seam, the shared [sparkflash_ops::roles::GdnLayer] body and the reduce), the dense
+/// gated MLP (its seam, the shared [sparkflash_ops::roles::GatedMlp] body and its post) and the
+/// MoE (the fused block's FFN half: its seam folds the attention part's post, so an attention
+/// part runs before it).
+#[must_use]
+pub const fn runs_alone(part: Part) -> bool {
+    matches!(
+        part,
+        Part::MlaAttention | Part::GqaAttention | Part::GdnScan | Part::DenseMlp | Part::Moe
+    )
+}
+
+/// Whether `part` is an attention part: the mixer an FFN part's seam folds the post of.
+#[must_use]
+pub const fn is_attention(part: Part) -> bool {
+    matches!(
+        part,
+        Part::MlaAttention | Part::GqaAttention | Part::GdnScan
+    )
+}
+
+/// Whether `part` has a body for a pass that interleaves several prompt chunks
+/// ([crate::tp4_forward] `ways`): the base's own parts do; a foreign part runs one chunk at a time
+/// until its body takes interleaved chunks, and the scan says so.
+#[must_use]
+pub const fn interleaves(part: Part) -> bool {
+    !matches!(part, Part::GqaAttention | Part::GdnScan)
+}
+
+/// The first language block part with no body for interleaved prompt chunks ([interleaves]), and
+/// its block: the base then runs prompt chunks one at a time.
+#[must_use]
+pub fn first_non_interleaving() -> Option<(usize, Part)> {
+    description()
+        .plan
+        .stacks()
+        .iter()
+        .filter(|stack| stack.kind == sparkflash_model::StackKind::Language)
+        .flat_map(|stack| &stack.blocks)
+        .find_map(|block| {
+            block
+                .parts
+                .iter()
+                .find(|instance| !interleaves(instance.part))
+                .map(|instance| (block.index, instance.part))
+        })
+}
+
+/// The sublayers a part that runs alone carries inside its own body: the norms and the stream
+/// mixers (every part's seam and post), the compression and the indexer (the attention's), and
+/// the Engram write (the attention seam's).
+const fn absorbed(part: Part) -> bool {
+    matches!(
+        part,
+        Part::RmsNorm
+            | Part::HyperConnection
+            | Part::ManifoldHyperConnection
+            | Part::Csa2Compression
+            | Part::SparseIndexer
+            | Part::Engram
+    )
+}
+
+/// Each language block's steps, in block order.
 ///
 /// # Errors
-/// The part is not in [forward_has_body]; the message names it and its block.
-pub fn check_language_parts(description: &Description) -> Result<(), ConfigError> {
-    for stack in description.plan().stacks() {
+/// A block carries a part the forward has no body for, or a block that is not fused carries a
+/// part that does not run on its own; the message names the block and the part.
+pub fn language_steps(plan: &EnginePlan) -> Result<Vec<BlockSteps>, ConfigError> {
+    let mut steps = Vec::new();
+    for stack in plan.stacks() {
         if stack.kind != sparkflash_model::StackKind::Language {
             continue;
         }
@@ -1503,29 +1719,64 @@ pub fn check_language_parts(description: &Description) -> Result<(), ConfigError
                 }
             }
             let has = |part| block.parts.iter().any(|instance| instance.part == part);
-            // The fused attention-post/FFN seam is one body that spans the attention part and
-            // the MoE part. It is chosen only when the block carries both; a block that carries
-            // the MoE part without the attention part is refused by name because the fused body
-            // would read an attention post that does not exist.
-            if has(Part::Moe) && !has(Part::MlaAttention) {
+            let fused = has(Part::MlaAttention)
+                && has(Part::Moe)
+                && block
+                    .parts
+                    .iter()
+                    .all(|instance| FUSED_PARTS.contains(&instance.part));
+            if fused {
+                steps.push(BlockSteps::Fused);
+                continue;
+            }
+            // The fused attention-post/FFN seam spans the attention part and the MoE part, and a
+            // compression or indexer sublayer belongs to the attention part; outside the halves
+            // each part must run alone, and the first one that cannot names the refusal.
+            let mut parts = Vec::new();
+            if has(Part::Moe)
+                && !block
+                    .parts
+                    .iter()
+                    .any(|instance| is_attention(instance.part))
+            {
                 return Err(format!(
-                    "forward open: block {} carries the MoE part but no MlaAttention part; the fused attention/FFN seam covers both, so the block is refused by name",
+                    "forward open: block {} carries the Moe part: its FFN half folds an attention part's post, and the block carries no attention part",
                     block.index
                 ));
             }
-            // A compression or indexer sublayer without the attention part it belongs to is
-            // refused for the same reason.
-            for sublayer in [Part::Csa2Compression, Part::SparseIndexer] {
-                if has(sublayer) && !has(Part::MlaAttention) {
+            for instance in &block.parts {
+                let sublayer = matches!(instance.part, Part::Csa2Compression | Part::SparseIndexer);
+                if absorbed(instance.part) && (!sublayer || has(Part::MlaAttention)) {
+                    continue;
+                }
+                if !runs_alone(instance.part) {
+                    let why = match instance.part {
+                        Part::Csa2Compression | Part::SparseIndexer if !has(Part::MlaAttention) => {
+                            "the sublayer belongs to an MlaAttention part the block does not carry"
+                        }
+                        _ => {
+                            "the base runs it only inside the fused halves, and this block is not one they cover"
+                        }
+                    };
                     return Err(format!(
-                        "forward open: block {} carries the {sublayer:?} part but no MlaAttention part",
-                        block.index
+                        "forward open: block {} carries the {:?} part: {why}",
+                        block.index, instance.part
                     ));
                 }
+                parts.push(instance.part);
             }
+            steps.push(BlockSteps::Parts(parts));
         }
     }
-    Ok(())
+    Ok(steps)
+}
+
+/// Refuse, at open, a language block part the forward has no body for.
+///
+/// # Errors
+/// As [language_steps].
+pub fn check_language_parts(description: &Description) -> Result<(), ConfigError> {
+    language_steps(description.plan()).map(|_| ())
 }
 
 #[cfg(test)]

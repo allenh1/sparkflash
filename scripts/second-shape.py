@@ -43,7 +43,9 @@ world's ids as `host-reference-w{W}.json`. World 1 is compared with the global
 `host-reference.json` and must equal it; the device group at world W is compared with that
 world's file, exactly. Each world's file is also reported against the global one, with the
 prompts that differ and the top-2 logprob gap at the first divergence, but that drift never
-fails the run. Token ids are never compared with a tolerance.
+fails the run. Token ids are compared with a tolerance only under `--tie-band`, and only for a
+variant in TIE_BAND_VARIANTS (each with its reason) at a band measured from the reference's own
+drift between worlds.
 
 Every requested world runs in one invocation. A world that fails is recorded and the run goes on
 to the next one; the closing summary gives each world's verdict, and the exit code is 1 when any
@@ -54,7 +56,7 @@ the file instead of rewriting it.
 The host arm runs on a CPU host; `--device` needs a GPU host. `compare` is what `--check`
 calls while the group is up; it is also usable alone against a group someone else started. With
 `--dump` it writes the served ids as the same JSON list of lists the host reference writes and
-exits 0; a sidecar beside the dump records the top-2 alternatives each position saw.
+exits 0; a sidecar beside the dump records the top alternatives each position saw.
 
 For a four-node device run (SPARK_NODES set), `--out` must be an absolute directory that exists
 and is writable on every node at the same path: the checkpoint, the world's staged cubins and,
@@ -85,8 +87,26 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "crates/sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 # The end-of-sequence id the configuration names; the host reference stops after writing it.
+# The alternatives a reference capture records at each position (the served token included).
+TOPS = 8
 EOS = 1
 PROMPTS = [[100, 101, 102, 103], [200, 201, 202], [300, 301, 302, 303, 304, 305]]
+# A recurrent variant's prompts: the ones above, then one that extends the last of them, so the
+# group serves it from the kept state of the request before (prefix reuse) and the reference runs
+# it fresh. The decoder variant's prompts are longer than the decoder's warm-up rows (255), so
+# the recurrent block above the encoder layers sees rows the skip would have dropped.
+_LONG_A = [1000 + (index * 7) % 5000 for index in range(300)]
+_LONG_B = [2000 + index for index in range(270)]
+VARIANT_PROMPTS = {
+    "gdn-dense": PROMPTS + [PROMPTS[2] + [306, 307, 308]],
+    "gdn-decoder": [_LONG_A, _LONG_B, _LONG_A + [6000 + index for index in range(20)]],
+}
+
+
+def variant_prompts(name: str) -> list[list[int]]:
+    """The prompts a variant runs: its own where it names some, PROMPTS otherwise."""
+    return VARIANT_PROMPTS.get(name, PROMPTS)
+
 # A sidecar beside a reference or the checkpoint records the hash of every input that produced the
 # file. A matching hash lets the next invocation reuse the file instead of rebuilding it.
 PLAN_SCHEMA = "second-shape-plan/1"
@@ -94,6 +114,13 @@ PLAN_SCHEMA = "second-shape-plan/1"
 # grid, FP8 on 128 x 128 tiles with the inverse scale stored f32 or bf16, or an unquantized
 # BF16 dense class in its row-major or packed arrangement. The variant is the checkpoint's own
 # declaration - the writer, the reference and the group all read this one file.
+GDN_GEOMETRY = {
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+    }
 STORED_FORMATS = {
     "released": None,
     # The two NVFP4 expert conventions: the dense class stays the fixture's released 32 x 32
@@ -119,6 +146,61 @@ STORED_FORMATS = {
     # fixture's released grid; only the routed experts move.
     "joint-nvfp4-mxfp8-row": {
         "expert_dtype": "nvfp4-qwen@0-3,mx-fp8-row@4-7",
+    },
+    # A block with no experts: the first layer a dense-FFN block (one gated MLP 1024 wide in
+    # the MoE's place, no router), the stack after it the fixture's. The dense class is BF16, so
+    # the MLP runs on the dense format route; the blocks after it keep the released experts.
+    "dense-mlp": {
+        "quant_method": "bf16",
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+        "text_config": {"first_k_dense_replace": 1, "intermediate_size": 1024},
+    },
+    # A foreign token mixer: the first block's attention grouped-query (32 query heads over 8
+    # key/value heads, 128 wide, the stack's unscaled rope_theta over every float) and its FFN
+    # the dense-mlp variant's gated MLP, on the BF16 dense route. The stack after it is the
+    # fixture's MLA.
+    "gqa-dense": {
+        "quant_method": "bf16",
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+        "text_config": {
+            "first_k_dense_replace": 1,
+            "intermediate_size": 1024,
+            "layer_types": ["gqa_attention"] + ["compressed_attention"] * 7,
+            "gqa_attn_config": {
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+            },
+        },
+    },
+    # A recurrent token mixer: the first block a Gated DeltaNet (16 key heads, 32 value heads,
+    # 128 wide each, a 4-tap conv; the Qwen3-Next spelling) with the dense-mlp variant's gated MLP
+    # on the BF16 dense route. The stack after it is the fixture's MLA.
+    "gdn-dense": {
+        "quant_method": "bf16",
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+        "text_config": {
+            "first_k_dense_replace": 1,
+            "intermediate_size": 1024,
+            "layer_types": ["linear_attention"] + ["compressed_attention"] * 7,
+            **GDN_GEOMETRY,
+        },
+    },
+    # The same Gated DeltaNet as the last block, above the encoder layers, with its compress
+    # ratio 0 (a recurrent block compresses nothing) and the fixture's MoE; the stack below it is
+    # the fixture's.
+    "gdn-decoder": {
+        "quant_method": "bf16",
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+        "text_config": {
+            "layer_types": ["compressed_attention"] * 7 + ["linear_attention"],
+            "compress_ratios": [0, 0, 2, 2, 2, 2, 1, 0, 1, 1],
+            **GDN_GEOMETRY,
+        },
     },
 }
 
@@ -242,6 +324,8 @@ def variant_config(name: str, out: Path) -> Path:
     if declared is not None:
         declared = dict(declared)
         block = declared.pop("block", None)
+        # A variant may also change the stack's shape (which blocks carry experts).
+        document["text_config"].update(declared.pop("text_config", {}))
         quantization = document["quantization_config"]
         quantization.update(declared)
         if "quant_method" in declared:
@@ -305,7 +389,15 @@ def rank_failure(logs: Path | None) -> str | None:
         except OSError:
             continue
         for line in text.splitlines():
-            if "device_failure" in line or "panicked at" in line:
+            if any(
+                mark in line
+                for mark in (
+                    "device_failure",
+                    "panicked at",
+                    "forward refused on rank",
+                    "the server cannot answer",
+                )
+            ):
                 return f"{log.name}: {line.strip()}"
     return None
 
@@ -336,24 +428,24 @@ def parse_token_id(token: object) -> int:
 
 
 def request_completion(
-    args: argparse.Namespace, prompt: list[int]
+    args: argparse.Namespace, prompt: list[int], max_tokens: int | None = None
 ) -> tuple[list[int], list[list[list[float]]]]:
-    """One greedy completion, its ids, and the top-2 alternatives each generated position saw.
+    """One greedy completion, its ids, and the top alternatives each generated position saw.
 
     Under `--ids token-ids` (the device arm, which serves no logprobs) the ids are the choice's
     `token_ids` and no alternatives are known."""
     fields: dict[str, object] = {
         "model": args.model,
         "prompt": prompt,
-        "max_tokens": args.max_tokens,
+        "max_tokens": args.max_tokens if max_tokens is None else max_tokens,
         "temperature": 0.0,
     }
     if args.ids == "token-ids":
         fields["return_token_ids"] = True
     else:
-        # The engine's Top(n) selection includes the served token; asking for two alternatives
-        # leaves the served token plus its nearest rival, which is the gap.
-        fields["logprobs"] = 2
+        # The engine's Top(n) selection includes the served token: the served token and its
+        # nearest rivals, so a divergence can be placed among the reference's own choices.
+        fields["logprobs"] = TOPS
         fields["return_tokens_as_token_ids"] = True
     body = json.dumps(fields).encode()
     request = urllib.request.Request(
@@ -444,7 +536,7 @@ def compare(args: argparse.Namespace) -> int:
             gaps.append(tops)
             print(f"second-shape: prompt {index} captured ({len(ids)} tokens)")
         Path(args.dump).write_text(json.dumps(captured, indent=2) + "\n")
-        Path(str(args.dump) + ".top2.json").write_text(json.dumps(gaps) + "\n")
+        Path(str(args.dump) + ".tops.json").write_text(json.dumps(gaps) + "\n")
         print(f"second-shape: wrote {len(captured)} prompt(s) to {args.dump}")
         return 0
     if not args.expected:
@@ -452,12 +544,21 @@ def compare(args: argparse.Namespace) -> int:
     expected = json.loads(Path(args.expected).read_text())
     if len(expected) != len(prompts):
         fail(f"{args.expected} holds {len(expected)} prompt(s), {args.prompts} holds {len(prompts)}")
+    expected_tops = None
+    if args.tie_band is not None:
+        tops_file = Path(str(args.expected) + ".tops.json")
+        if not tops_file.is_file():
+            fail(f"--tie-band needs the reference's alternatives sidecar {tops_file}")
+        expected_tops = json.loads(tops_file.read_text())
     passed = True
     for index, prompt in enumerate(prompts):
         got, tops = request_completion(args, prompt)
         want = expected[index]
         status = "ok" if got == want else "MISMATCH"
-        if got != want:
+        if got != want and expected_tops is not None:
+            ties = forced_ties(args, prompt, got, want, expected_tops[index], args.tie_band)
+            status = "MISMATCH" if ties is None else f"ok at {len(ties)} tie(s) {ties}"
+        if status == "MISMATCH":
             passed = False
         print(f"second-shape: prompt {index} {status} ({len(got)} tokens)")
         if got != want:
@@ -466,6 +567,60 @@ def compare(args: argparse.Namespace) -> int:
             report_divergence(got, want, tops)
     print(f"second-shape: VERDICT {'PASS' if passed else 'FAIL'}")
     return 0 if passed else 1
+
+
+def forced_ties(
+    args: argparse.Namespace,
+    prompt: list[int],
+    got: list[int],
+    want: list[int],
+    want_tops: list[list[list[float]]],
+    band: float,
+) -> list[int] | None:
+    """The positions where the device took another of the reference's near-tied choices, or None.
+
+    For a variant the device cannot match bit for bit (`run --tie-band`), any two accumulation
+    orders part at the reference's near-ties, so a free-running comparison stops meaning anything
+    after the first one. Every position is still compared under the reference's own context: at
+    a divergence the device's id must be among the reference's recorded alternatives there, at
+    most `band` nats under the reference's choice; the device then continues from the
+    reference's prefix through that position, and the next stretch is held to the reference
+    again, to the last token. Any other divergence is a mismatch."""
+    ties: list[int] = []
+    base = 0
+    while got != want[base:]:
+        at = base + first_divergence(got, want[base:])
+        if at >= len(want) or at - base >= len(got):
+            print(f"  prompt length differs from the reference at position {at}")
+            return None
+        alternatives = want_tops[at] if at < len(want_tops) else []
+        device = got[at - base]
+        if not alternatives or int(alternatives[0][0]) != want[at]:
+            print(f"  position {at}: the reference recorded no alternatives for its choice")
+            return None
+        top_lp = alternatives[0][1]
+        device_lp = next(
+            (value for token, value in alternatives if int(token) == device), None
+        )
+        if device_lp is None or top_lp - device_lp > band:
+            where = (
+                f"not among the reference's {len(alternatives)} recorded choices"
+                if device_lp is None
+                else f"{top_lp - device_lp:.6g} nats under it"
+            )
+            print(
+                f"  position {at}: device {device} against reference {want[at]} is {where} "
+                f"(band {band:.6g}): not a tie"
+            )
+            return None
+        gap = top_lp - device_lp
+        print(f"  position {at}: a tie (gap {gap:.6g} <= {band:.6g}); forcing the reference prefix")
+        ties.append(at)
+        base = at + 1
+        if base >= len(want):
+            return ties
+        got, _ = request_completion(args, prompt + want[:base], len(want) - base)
+    return ties
 
 
 def differing_prompts(expected: list[list[int]], global_ids: list[list[int]]) -> list[int]:
@@ -682,9 +837,9 @@ def run_world(
     # from a live group before any device arm is launched. The sidecar records the inputs that
     # produced it, so an unchanged checkpoint, world, prompt list and token budget reuse it.
     expected_file = out / f"host-reference-w{world}.json"
-    tops_file = Path(str(expected_file) + ".top2.json")
+    tops_file = Path(str(expected_file) + ".tops.json")
     plan_file = Path(str(expected_file) + ".plan")
-    plan = reference_plan(config, world, PROMPTS, args.max_tokens)
+    plan = reference_plan(config, world, variant_prompts(args.stored_format), args.max_tokens)
     if reference_reusable(expected_file, plan_file, plan) and tops_file.is_file():
         print(
             f"second-shape: reusing {expected_file.name}; "
@@ -798,6 +953,7 @@ def run_world(
                     "60",
                     "--ids",
                     "token-ids",
+                    *(("--tie-band", str(args.tie_band)) if args.tie_band is not None else ()),
                 ]
             ).returncode
         finally:
@@ -849,7 +1005,36 @@ def run_world(
     return f"the host group agreed with {expected_for_check.name}"
 
 
+# The variants the device arm cannot match the host reference on bit for bit, each with its
+# reason. Only these may run with --tie-band, and each one's band is measured, never chosen: twice
+# the largest |logprob| difference of shared alternatives between the host reference at one rank
+# and at two and four, rounded up (the drift the reference's own regrouping shows). Every other
+# variant is held to exact ids.
+_FAST_MATH = (
+    "the foreign part's device kernels use fast-math __expf and split partials the host "
+    "reference cannot reproduce"
+)
+TIE_BAND_VARIANTS = {
+    # Row-scaled E4M3 codes change their f32 bits when the routed-expert sum is regrouped (the
+    # released E2M1 arm does not), measured by
+    # `the_row_scaled_expert_split_rounds_where_the_released_arm_regroups_exactly`.
+    "mx-fp8-row": "the regrouped E4M3 routed-expert sum is not regrouping-invariant",
+    "joint-nvfp4-mxfp8-row": "the regrouped E4M3 routed-expert sum is not regrouping-invariant",
+    "gqa-dense": _FAST_MATH,
+    "gdn-dense": _FAST_MATH,
+    "gdn-decoder": _FAST_MATH,
+}
+
+
 def run_test(args: argparse.Namespace) -> int:
+    if args.tie_band is not None and args.stored_format not in TIE_BAND_VARIANTS:
+        fail(
+            f"--tie-band is for a variant the device cannot match bit for bit "
+            f"({', '.join(sorted(TIE_BAND_VARIANTS))}); {args.stored_format} is held to exact ids"
+        )
+    if args.tie_band is not None:
+        print(f"tie band {args.tie_band} for {args.stored_format}: "
+              f"{TIE_BAND_VARIANTS[args.stored_format]}")
     if args.device:
         require_nccl_library()
     all_nodes = os.environ.get("SPARK_NODES", "").split()
@@ -897,7 +1082,7 @@ def run_test(args: argparse.Namespace) -> int:
 
     prompts_file = out / "prompts.json"
     global_file = out / "host-reference.json"
-    prompts_file.write_text(json.dumps(PROMPTS))
+    prompts_file.write_text(json.dumps(variant_prompts(args.stored_format)))
     # The reference hashes Engram n-grams over the tokenizer's compressed map, as the device does.
     tokenizer = args.tokenizer or str(Path(args.released) / "tokenizer.json")
     result = run(
@@ -976,6 +1161,12 @@ def main() -> int:
     )
     run_parser.add_argument("--port", type=int, default=8126)
     run_parser.add_argument("--max-tokens", type=int, default=8)
+    run_parser.add_argument(
+        "--tie-band",
+        type=float,
+        help="hold the device arm to the reference at every position but its near-ties (see "
+        "compare --tie-band); only for a variant in TIE_BAND_VARIANTS, at its measured band",
+    )
     run_parser.set_defaults(func=run_test)
 
     compare_parser = subs.add_parser("compare")
@@ -984,7 +1175,7 @@ def main() -> int:
     compare_parser.add_argument("--expected", help="the ids to compare with (required without --dump)")
     compare_parser.add_argument(
         "--dump",
-        help="write the served ids as a JSON list of lists, plus FILE.top2.json, and exit 0",
+        help="write the served ids as a JSON list of lists, plus FILE.tops.json, and exit 0",
     )
     compare_parser.add_argument("--model", default=MODEL)
     compare_parser.add_argument("--max-tokens", type=int, default=8)
@@ -995,6 +1186,13 @@ def main() -> int:
         choices=("logprobs", "token-ids"),
         help="where the ids come from: logprobs (with the top-2 gaps) or the choice's token_ids "
         "(the device arm, which serves no logprobs)",
+    )
+    compare_parser.add_argument(
+        "--tie-band",
+        type=float,
+        help="accept a divergence only where the device's id is at most this many nats under the "
+        "reference's choice among the reference's recorded alternatives, then continue from the "
+        "reference's prefix (a variant in TIE_BAND_VARIANTS; default: exact ids)",
     )
     compare_parser.set_defaults(func=compare)
 

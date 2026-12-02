@@ -36,6 +36,9 @@ use super::rows::{R_MAX, RowsState};
 use super::*;
 use crate::layer_device::DeviceSpan;
 use sparkflash_kernels::cuda_driver::{HostMapped, Kernel, Module};
+use sparkflash_kernels::dense_format::{
+    DenseFormat, DenseGroups, DenseIo, DenseMatrix, DenseRows, RowForm,
+};
 use sparkflash_kernels::moe_routed_device::{
     OPT_MOE_GATE_UP_DEDUP_ARGS, OPT_MOE_PLAN_ARGS, plan_in_cta_from,
 };
@@ -105,6 +108,9 @@ struct DraftKernels {
     _modules: Vec<Module>,
     taps: Kernel,
     norm_quant: Kernel,
+    /// The same body also writing the normed rows, for the dense format route; None on the
+    /// released dense class.
+    norm_quant_normed: Option<Kernel>,
     attn: Kernel,
     logits: Kernel,
     head_quant: Kernel,
@@ -241,6 +247,10 @@ pub(super) struct DraftState {
     /// The stages' routed experts on the format route, when the release stores them in a format
     /// the released MXFP4 bodies do not read (one route layer a stage).
     routed_format: Option<sparkflash_kernels::routed_format::RoutedFormatDevice>,
+    /// The stages' dense projections (attention, shared expert, main_proj) on the dense format
+    /// route, when the release stores the dense class in a format the released MXFP8 bodies do
+    /// not read.
+    dense: Option<sparkflash_kernels::dense_format::DenseFormat>,
 }
 
 impl DraftState {
@@ -280,6 +290,19 @@ impl DraftState {
         };
         let taps = load("opt_draft_sm121.cubin", "opt_draft_taps")?;
         let norm_quant = load("opt_draft_sm121.cubin", "opt_draft_norm_quant")?;
+        // The stages' dense class: the released MXFP8 grid runs the B12x bodies, any other class
+        // the dense format route the plan's Mtp instance claims entries for. That route reads the
+        // normed rows unquantised, from the norm body's second entry in its own cubin, so the
+        // released cubin keeps its bytes.
+        let dense_class = crate::plan::description().plan().dense_stored_format();
+        let norm_quant_normed = if super::released_dense(dense_class) {
+            None
+        } else {
+            Some(load(
+                "opt_draft_dense_sm121.cubin",
+                "opt_draft_norm_quant_normed",
+            )?)
+        };
         let attn = load("opt_draft_sm121.cubin", "opt_draft_attn")?;
         let logits = load("opt_draft_sm121.cubin", "opt_draft_logits")?;
         let head_quant = load("opt_draft_sm121.cubin", "opt_draft_head_fp8")?;
@@ -359,10 +382,23 @@ impl DraftState {
         } else {
             (None, None)
         };
+        // The format route sums its slots with the drafter's own top-k combine: the dedup chain's
+        // when it runs, else loaded for the route alone (the released MXFP4 stages load none).
+        let route_combine = if released_experts() {
+            None
+        } else if let Some([_, _, combine]) = dedup {
+            Some(combine)
+        } else {
+            Some(load(
+                "opt_moe_sm121.cubin",
+                crate::plan::handles().mtp_combine,
+            )?)
+        };
         let kernels = DraftKernels {
             _modules: modules,
             taps,
             norm_quant,
+            norm_quant_normed,
             attn,
             logits,
             head_quant,
@@ -390,11 +426,19 @@ impl DraftState {
                 .map(|pointer| pointer.0)
                 .ok_or_else(|| format!("draft: the arena holds no {name}"))
         };
+        // An unscaled dense class (BF16) stores no scale plane beside its weights.
+        let unscaled = crate::plan::description()
+            .plan()
+            .dense_stored_format()
+            .is_unscaled();
         let pair = |base: String| -> Result<(u64, u64), String> {
-            Ok((
-                ptr(format!("{base}.weight"))?,
-                ptr(format!("{base}.scale"))?,
-            ))
+            let weight = ptr(format!("{base}.weight"))?;
+            let scales = if unscaled {
+                0
+            } else {
+                ptr(format!("{base}.scale"))?
+            };
+            Ok((weight, scales))
         };
         let mut allocations = Vec::new();
         let mut total = 0usize;
@@ -414,10 +458,14 @@ impl DraftState {
             let mut words = Vec::with_capacity(3 * draft_experts() * 2);
             for leaf in ["w1", "w3", "w2"] {
                 for expert in 0..draft_experts() {
-                    let (weight, scales) = pair(
+                    // A routed expert keeps its own plane whatever the dense class is.
+                    let base =
                         crate::plan::mtp_prefix(stage, &format!("ffn.experts.{expert}.{leaf}"))
-                            .to_owned(),
-                    )?;
+                            .to_owned();
+                    let (weight, scales) = (
+                        ptr(format!("{base}.weight"))?,
+                        ptr(format!("{base}.scale"))?,
+                    );
                     words.push(weight);
                     words.push(scales);
                 }
@@ -460,16 +508,34 @@ impl DraftState {
             });
         }
 
-        // main_proj is stored row-major (it is replicated, not a B12x shard): tile it once here.
+        let dense = if super::released_dense(dense_class) {
+            None
+        } else {
+            Some(super::open_dense_format(
+                cuda,
+                kernel_dir,
+                None,
+                sparkflash_model::Part::Mtp,
+                dense_class,
+                "the drafter's stages",
+            )?)
+        };
+        // main_proj is stored row-major (it is replicated, not a B12x shard): tile it once here
+        // for the B12x bodies; the dense format route reads it as stored.
         let (proj_codes, proj_scales) = pair("mtp.0.main_proj".to_owned())?;
         let inner = draft_taps() * dim;
-        let mut row_major = vec![0u8; dim * inner];
-        cuda.copy_dtoh(&mut row_major, &Deviceptr(proj_codes))?;
-        let tiled = sparkflash_device::arena::tile_b12x(&row_major, dim, inner)
-            .map_err(|error| format!("draft: main_proj tiling: {error}"))?;
-        drop(row_major);
-        let main_proj_tiled = alloc(tiled.len())?;
-        cuda.copy_htod(&Deviceptr(main_proj_tiled), &tiled)?;
+        let main_proj_tiled = if dense.is_some() {
+            proj_codes
+        } else {
+            let mut row_major = vec![0u8; dim * inner];
+            cuda.copy_dtoh(&mut row_major, &Deviceptr(proj_codes))?;
+            let tiled = sparkflash_device::arena::tile_b12x(&row_major, dim, inner)
+                .map_err(|error| format!("draft: main_proj tiling: {error}"))?;
+            drop(row_major);
+            let main_proj_tiled = alloc(tiled.len())?;
+            cuda.copy_htod(&Deviceptr(main_proj_tiled), &tiled)?;
+            main_proj_tiled
+        };
 
         let vocab = crate::plan::vocab_per_rank();
         let chunks = crate::tp4_tail::chunks_per_rank();
@@ -486,10 +552,11 @@ impl DraftState {
         } else {
             None
         };
-        let routed_format = open_routed_format(device, arena, kernel_dir)?;
+        let routed_format = open_routed_format(device, arena, kernel_dir, route_combine)?;
         let r = R_MAX;
         Ok(Self {
             routed_format,
+            dense,
             kernels,
             stages,
             main_proj: (main_proj_tiled, proj_scales),
@@ -563,6 +630,15 @@ impl DraftState {
     }
 }
 
+/// Whether the drafter's stages store their experts as the released MXFP4, which the released
+/// bodies read (no format route).
+fn released_experts() -> bool {
+    crate::plan::description()
+        .values()
+        .expert_format()
+        .same_arithmetic(sparkflash_model::format::StoredFormat::MXFP4_ROW_32)
+}
+
 /// The drafter's format route, when its stages' expert format is not the released MXFP4.
 ///
 /// A stage's experts take the class's format (the ranges a joint declaration states are the
@@ -573,14 +649,15 @@ fn open_routed_format(
     device: &DeviceLayer<'_>,
     arena: &sparkflash_device::arena::ResidentArena,
     kernel_dir: &Path,
+    combine: Option<Kernel>,
 ) -> Result<Option<sparkflash_kernels::routed_format::RoutedFormatDevice>, String> {
     use sparkflash_kernels::routed_format::{
-        FormatEntries, RoutedFormatDevice, RoutedFormatGeometry, SharedKernels, matrix_words,
+        CUBIN, FormatEntries, RoutedFormatDevice, RoutedFormatGeometry, SWIGLU_CUBIN,
+        SharedKernels, matrix_words,
     };
-    use sparkflash_model::format::StoredFormat;
     let description = crate::plan::description();
     let format = description.values().expert_format();
-    if format.same_arithmetic(StoredFormat::MXFP4_ROW_32) {
+    if released_experts() {
         return Ok(None);
     }
     let cuda = device.cuda;
@@ -588,14 +665,12 @@ fn open_routed_format(
         "draft: the stages store their experts as {}",
         format.describe()
     );
-    let load = |file: &str, name: &'static str| -> Result<Kernel, String> {
-        let (cubin, _sha) = cached_cubin(&kernel_dir.join(file))
-            .map_err(|error| format!("{what}, which only the format route reads: {error}"))?;
-        // The modules stay loaded for the process, as every by-name load here does.
-        cuda.load_named(&cubin, name)
-            .map(|(_module, kernel)| kernel)
-            .map_err(|error| format!("{what}: load {name}: {error}"))
+    let image = |file: &str| {
+        cached_cubin(&kernel_dir.join(file))
+            .map(|(cubin, _sha)| cubin)
+            .map_err(|error| format!("{what}, which only the format route reads: {error}"))
     };
+    let cubin = image(CUBIN)?;
     // The MoE part claims the format entries; any backbone block's instance names them.
     let entry = |prefix: &str| -> Result<&'static str, String> {
         (0..description.values().n_layers)
@@ -606,29 +681,23 @@ fn open_routed_format(
             })
             .ok_or_else(|| format!("{what}: the plan claims no `{prefix}*` entry decoding it"))
     };
-    let entries = FormatEntries {
-        gate_up: load(
-            "routed_format_sm121.cubin",
-            entry("routed_format_gate_up_")?,
-        )?,
-        down: load("routed_format_sm121.cubin", entry("routed_format_down_")?)?,
-    };
-    let plan_image = sparkflash_kernels::images::moe_plan_cubin();
-    if plan_image.is_empty() {
-        return Err(format!(
-            "{what}: this build embeds no routed-expert plan cubin"
-        ));
-    }
-    let (_plan_module, plan) = cuda
-        .load_named(plan_image, "moe_plan")
-        .map_err(|error| format!("{what}: load moe_plan: {error}"))?;
-    let shared = SharedKernels {
-        plan,
-        plan_threads: sparkflash_model::active_profile().plan.block_threads(),
-        swiglu: load("opt_rows_sm121.cubin", "opt_rows_shared_swiglu")?,
-        combine: load("opt_moe_sm121.cubin", crate::plan::handles().mtp_combine)?,
-        widen: load("routed_format_sm121.cubin", "routed_format_widen_sm121")?,
-    };
+    let entries = FormatEntries::load(
+        cuda,
+        &cubin,
+        entry("routed_format_gate_up_")?,
+        entry("routed_format_down_")?,
+    )
+    .map_err(|error| format!("{what}: {error}"))?;
+    let combine = combine
+        .ok_or_else(|| format!("{what}: the drafter loaded no top-k combine for the route"))?;
+    let shared = SharedKernels::load(
+        cuda,
+        &cubin,
+        &image(SWIGLU_CUBIN)?,
+        combine,
+        sparkflash_model::active_profile().plan.block_threads(),
+    )
+    .map_err(|error| format!("{what}: {error}"))?;
     let ptr = |name: &str| -> Result<Deviceptr, String> {
         arena
             .device_ptr(name)
@@ -734,6 +803,40 @@ impl DeviceLayer<'_> {
         )
     }
 
+    /// One drafter projection on the dense format route: `out = a @ W^T` over `n` rows of the
+    /// stored (row-major) weight, in the reference's unquantised arithmetic.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_dense(
+        &self,
+        route: &DenseFormat,
+        io: DenseIo,
+        w: (u64, u64),
+        (a, a_stride): (u64, usize),
+        (out, out_stride): (u64, usize),
+        (cols, inner): (usize, usize),
+        n: usize,
+        groups: DenseGroups,
+    ) -> Result<(), String> {
+        route.project(
+            self.cuda,
+            io,
+            &DenseMatrix {
+                weight: w.0,
+                scales: w.1,
+                cols,
+                inner,
+            },
+            &DenseRows {
+                a,
+                a_stride,
+                out,
+                out_stride,
+                tokens: n,
+            },
+            groups,
+        )
+    }
+
     /// The plain rope table pair (the MTP stages are window-only, compress ratio 0).
     fn draft_rope(&self) -> (u64, u64) {
         let span = self.buffers.workspace.rope_tables_plain;
@@ -797,32 +900,67 @@ impl DeviceLayer<'_> {
             }
             None => (dim, 0, main_x, dim),
         };
-        // The tiled weight: tile t's K-blocks at t * k_blocks * 1024 bytes, its scales at
-        // t * k_blocks.
-        let k_blocks = draft_taps() * dim / 32;
-        launch_opt(
-            self.cuda,
-            OptKind::F32aF32o,
-            &OptArgs {
-                a: taps,
-                a_scales: 0,
-                w: draft.main_proj.0 + (first_tile * k_blocks * 1024) as u64,
-                ws: draft.main_proj.1 + (first_tile * k_blocks) as u64,
-                out,
-                cols: cols as u32,
-                inner: (draft_taps() * dim) as u32,
-                tokens: n as u32,
-                a_tok_stride: (draft_taps() * dim) as u64,
-                out_tok_stride: out_stride as u64,
-                groups: 1,
-                a_grp_stride: 0,
-                w_grp_stride: 0,
-                s_grp_stride: 0,
-                out_grp_stride: 0,
-                k_stride_blocks: 0,
-            },
-        )
-        .map_err(|error| format!("draft main_proj: {error}"))?;
+        let inner = draft_taps() * dim;
+        if let Some(route) = draft.dense.as_ref() {
+            // The stored weight is row-major: a rank's columns start `first column` rows in, and
+            // its scale rows `first column / block` grid rows in.
+            let format = crate::plan::description().plan().dense_stored_format();
+            let first_col = first_tile * 32;
+            let block = format.block().max(1);
+            if split.is_some() && !first_col.is_multiple_of(block) {
+                return Err(format!(
+                    "draft main_proj: a rank's first column {first_col} is not on the {block}-wide \
+                     scale grid of the dense class {}",
+                    format.describe()
+                ));
+            }
+            let weight =
+                draft.main_proj.0 + (first_col * inner * format.values().bytes_per_value()) as u64;
+            let scales = if format.is_unscaled() {
+                0
+            } else {
+                draft.main_proj.1
+                    + ((first_col / block) * inner.div_ceil(block) * format.scale_bytes()) as u64
+            };
+            self.draft_dense(
+                route,
+                DenseIo::new(RowForm::F32, RowForm::F32),
+                (weight, scales),
+                (taps, inner),
+                (out, out_stride),
+                (cols, inner),
+                n,
+                DenseGroups::ONE,
+            )
+            .map_err(|error| format!("draft main_proj: {error}"))?;
+        } else {
+            // The tiled weight: tile t's K-blocks at t * k_blocks * 1024 bytes, its scales at
+            // t * k_blocks.
+            let k_blocks = inner / 32;
+            launch_opt(
+                self.cuda,
+                OptKind::F32aF32o,
+                &OptArgs {
+                    a: taps,
+                    a_scales: 0,
+                    w: draft.main_proj.0 + (first_tile * k_blocks * 1024) as u64,
+                    ws: draft.main_proj.1 + (first_tile * k_blocks) as u64,
+                    out,
+                    cols: cols as u32,
+                    inner: (draft_taps() * dim) as u32,
+                    tokens: n as u32,
+                    a_tok_stride: (draft_taps() * dim) as u64,
+                    out_tok_stride: out_stride as u64,
+                    groups: 1,
+                    a_grp_stride: 0,
+                    w_grp_stride: 0,
+                    s_grp_stride: 0,
+                    out_grp_stride: 0,
+                    k_stride_blocks: 0,
+                },
+            )
+            .map_err(|error| format!("draft main_proj: {error}"))?;
+        }
         if let Some((world, rank)) = split {
             let chunk = dim / world;
             self.exchange_slots(
@@ -847,18 +985,21 @@ impl DeviceLayer<'_> {
                 ],
             )?;
         }
-        self.cuda.launch(
-            draft.kernels.norm_quant,
-            (n as u32, 1, 1),
-            (256, 1, 1),
-            &[
-                main_x,
-                draft.main_norm,
-                u64::from(self.eps.to_bits()),
-                main_codes,
-                main_scales,
-            ],
-        )?;
+        let norm_args = [
+            main_x,
+            draft.main_norm,
+            u64::from(self.eps.to_bits()),
+            main_codes,
+            main_scales,
+            // The dense format route reads the normed rows unquantised: written in place.
+            main_x,
+        ];
+        let (norm_kernel, norm_args) = match draft.kernels.norm_quant_normed {
+            Some(normed) => (normed, &norm_args[..]),
+            None => (draft.kernels.norm_quant, &norm_args[..5]),
+        };
+        self.cuda
+            .launch(norm_kernel, (n as u32, 1, 1), (256, 1, 1), norm_args)?;
         let (cos, sin) = self.draft_rope();
         let latent = self.head_width as usize;
         let segs = self.step_segs(p0, n);
@@ -866,16 +1007,29 @@ impl DeviceLayer<'_> {
         // lanes' offsets, as the window rings do).
         let table = self.row_table(rows, &segs).filter(|_| sp.is_none());
         for (index, stage) in draft.stages.iter().enumerate() {
-            self.draft_gemv(
-                OptKind::Fp8aBf16o,
-                main_codes,
-                main_scales,
-                stage.wkv,
-                b.kv_latent,
-                latent,
-                dim,
-                n,
-            )
+            if let Some(route) = draft.dense.as_ref() {
+                self.draft_dense(
+                    route,
+                    DenseIo::new(RowForm::F32, RowForm::Bf16),
+                    stage.wkv,
+                    (main_x, dim),
+                    (b.kv_latent, latent),
+                    (latent, dim),
+                    n,
+                    DenseGroups::ONE,
+                )
+            } else {
+                self.draft_gemv(
+                    OptKind::Fp8aBf16o,
+                    main_codes,
+                    main_scales,
+                    stage.wkv,
+                    b.kv_latent,
+                    latent,
+                    dim,
+                    n,
+                )
+            }
             .map_err(|error| format!("draft seed wkv: {error}"))?;
             if let (Some(table), Some(first)) = (table, segs.first()) {
                 let ring = self.seg_draft_ring(stage, index, first);
@@ -1328,28 +1482,35 @@ impl DeviceLayer<'_> {
                 0,
                 1,
             )?;
-            self.draft_gemv(
-                OptKind::Fp8aBf16o,
-                b.act_codes,
-                b.act_scales,
-                stage.wq_a,
-                b.q_lora,
-                lora,
-                dim,
-                n,
-            )
-            .map_err(|error| format!("draft wq_a: {error}"))?;
-            self.draft_gemv(
-                OptKind::Fp8aBf16o,
-                b.act_codes,
-                b.act_scales,
-                stage.wkv,
-                b.kv_latent,
-                latent,
-                dim,
-                n,
-            )
-            .map_err(|error| format!("draft wkv: {error}"))?;
+            for (w, out, cols, what) in [
+                (stage.wq_a, b.q_lora, lora, "wq_a"),
+                (stage.wkv, b.kv_latent, latent, "wkv"),
+            ] {
+                if let Some(route) = draft.dense.as_ref() {
+                    self.draft_dense(
+                        route,
+                        DenseIo::new(RowForm::F32, RowForm::Bf16),
+                        w,
+                        (b.normed, dim),
+                        (out, cols),
+                        (cols, dim),
+                        n,
+                        DenseGroups::ONE,
+                    )
+                } else {
+                    self.draft_gemv(
+                        OptKind::Fp8aBf16o,
+                        b.act_codes,
+                        b.act_scales,
+                        w,
+                        out,
+                        cols,
+                        dim,
+                        n,
+                    )
+                }
+                .map_err(|error| format!("draft {what}: {error}"))?;
+            }
             self.row_norm(
                 span(b.q_lora, n * lora * 2),
                 span(stage.q_norm, lora * 2),
@@ -1359,17 +1520,30 @@ impl DeviceLayer<'_> {
                 0,
                 d as u64,
             )?;
-            rows.quantise_bf16(self.cuda, b.q_normed, b.q_codes, b.q_scales, lora, n)?;
-            self.draft_gemv(
-                OptKind::Fp8aBf16o,
-                b.q_codes,
-                b.q_scales,
-                stage.wq_b,
-                b.q,
-                q_cols,
-                lora,
-                n,
-            )
+            if let Some(route) = draft.dense.as_ref() {
+                self.draft_dense(
+                    route,
+                    DenseIo::new(RowForm::Bf16, RowForm::Bf16),
+                    stage.wq_b,
+                    (b.q_normed, lora),
+                    (b.q, q_cols),
+                    (q_cols, lora),
+                    n,
+                    DenseGroups::ONE,
+                )
+            } else {
+                rows.quantise_bf16(self.cuda, b.q_normed, b.q_codes, b.q_scales, lora, n)?;
+                self.draft_gemv(
+                    OptKind::Fp8aBf16o,
+                    b.q_codes,
+                    b.q_scales,
+                    stage.wq_b,
+                    b.q,
+                    q_cols,
+                    lora,
+                    n,
+                )
+            }
             .map_err(|error| format!("draft wq_b: {error}"))?;
             if let (Some(table), Some(first)) = (table, blocks.first()) {
                 let ring = self.seg_draft_ring(stage, index, first);
@@ -1479,7 +1653,7 @@ impl DeviceLayer<'_> {
                     )?;
                 }
             }
-            self.draft_output(rows, stage, n)?;
+            self.draft_output(rows, draft, stage, n)?;
             self.draft_reduce("all_reduce", b.attn_out, b.reduced, n)?;
             self.rows_post(rows, n, b.hc_rows, b.attn_mix, b.reduced, b.stream)?;
             self.rows_seam(
@@ -1529,11 +1703,56 @@ impl DeviceLayer<'_> {
     }
 
     /// wo_a over both groups, the bf16 quantiser, wo_b.
-    fn draft_output(&self, rows: &RowsState, stage: &Stage, n: usize) -> Result<(), String> {
+    fn draft_output(
+        &self,
+        rows: &RowsState,
+        draft: &DraftState,
+        stage: &Stage,
+        n: usize,
+    ) -> Result<(), String> {
         let b = rows.b;
         let geometry = self.out_geometry;
         let groups = geometry.groups as u64;
         let (cols, inner) = (geometry.o_lora_rank as u64, geometry.group_inner as u64);
+        if let Some(route) = draft.dense.as_ref() {
+            let format = crate::plan::description().plan().dense_stored_format();
+            let io = DenseIo::new(RowForm::Bf16, RowForm::Bf16);
+            let (c, k) = (cols as usize, inner as usize);
+            self.draft_dense(
+                route,
+                io,
+                stage.wo_a,
+                (b.attn_body, k * groups as usize),
+                (b.attn_lo, c * groups as usize),
+                (c, k),
+                n,
+                DenseGroups {
+                    count: groups as usize,
+                    a: inner,
+                    out: cols,
+                    weight: (c * k * format.values().bytes_per_value()) as u64,
+                    scales: if format.is_unscaled() {
+                        0
+                    } else {
+                        format.scale_count(c, k) as u64
+                    },
+                },
+            )
+            .map_err(|error| format!("draft wo_a: {error}"))?;
+            let lo = c * groups as usize;
+            return self
+                .draft_dense(
+                    route,
+                    io,
+                    stage.wo_b,
+                    (b.attn_lo, lo),
+                    (b.attn_out, geometry.hidden),
+                    (geometry.hidden, lo),
+                    n,
+                    DenseGroups::ONE,
+                )
+                .map_err(|error| format!("draft wo_b: {error}"));
+        }
         draft_launch(
             self.cuda,
             OptKind::Bf16aBf16o,
@@ -1606,61 +1825,91 @@ impl DeviceLayer<'_> {
         )?;
         let local = rows.shared_local;
         let [(w1, s1), (w3, s3), (w2, s2)] = stage.shared;
-        draft_launch(
-            self.cuda,
-            OptKind::F32aF32o,
-            &OptArgs {
-                a: b.seam_row,
-                a_scales: 0,
-                w: w1,
-                ws: s1,
-                out: b.shared_gate,
-                cols: local as u32,
-                inner: dim as u32,
-                tokens: n as u32,
-                a_tok_stride: dim as u64,
-                out_tok_stride: local as u64,
-                groups: 2,
-                a_grp_stride: 0,
-                w_grp_stride: w3.wrapping_sub(w1),
-                s_grp_stride: s3.wrapping_sub(s1),
-                out_grp_stride: (n * local) as u64,
-                k_stride_blocks: 0,
-            },
-        )
-        .map_err(|error| format!("draft shared gate/up: {error}"))?;
-        rows.swiglu(
-            self.cuda,
-            b.shared_gate,
-            b.shared_gate + (n * local * 4) as u64,
-            b.shared_swiglu,
-            self.swiglu_limit,
-            n * local,
-        )
-        .map_err(|error| format!("draft shared swiglu: {error}"))?;
-        draft_launch(
-            self.cuda,
-            OptKind::F32aF32o,
-            &OptArgs {
-                a: b.shared_swiglu,
-                a_scales: 0,
-                w: w2,
-                ws: s2,
-                out: b.shared_out,
-                cols: dim as u32,
-                inner: local as u32,
-                tokens: n as u32,
-                a_tok_stride: local as u64,
-                out_tok_stride: dim as u64,
-                groups: 1,
-                a_grp_stride: 0,
-                w_grp_stride: 0,
-                s_grp_stride: 0,
-                out_grp_stride: 0,
-                k_stride_blocks: 0,
-            },
-        )
-        .map_err(|error| format!("draft shared down: {error}"))?;
+        if let Some(&route) = draft.dense.as_ref() {
+            // The arena holds this rank's gate/up rows and its [dim][local] slice of the down
+            // as stored.
+            let io = DenseIo::new(RowForm::F32, RowForm::F32);
+            let linear = |(weight, scales): (u64, u64), (cols, inner): (usize, usize)| {
+                super::rows::RouteLinear {
+                    route,
+                    matrix: DenseMatrix {
+                        weight,
+                        scales,
+                        cols,
+                        inner,
+                    },
+                    io,
+                }
+            };
+            self.gated_mlp(
+                rows,
+                [
+                    &linear((w1, s1), (local, dim)),
+                    &linear((w3, s3), (local, dim)),
+                    &linear((w2, s2), (dim, local)),
+                ],
+                local,
+                (b.seam_row, b.shared_out),
+                n,
+            )
+            .map_err(|error| format!("draft shared expert: {error}"))?;
+        } else {
+            draft_launch(
+                self.cuda,
+                OptKind::F32aF32o,
+                &OptArgs {
+                    a: b.seam_row,
+                    a_scales: 0,
+                    w: w1,
+                    ws: s1,
+                    out: b.shared_gate,
+                    cols: local as u32,
+                    inner: dim as u32,
+                    tokens: n as u32,
+                    a_tok_stride: dim as u64,
+                    out_tok_stride: local as u64,
+                    groups: 2,
+                    a_grp_stride: 0,
+                    w_grp_stride: w3.wrapping_sub(w1),
+                    s_grp_stride: s3.wrapping_sub(s1),
+                    out_grp_stride: (n * local) as u64,
+                    k_stride_blocks: 0,
+                },
+            )
+            .map_err(|error| format!("draft shared gate/up: {error}"))?;
+            rows.swiglu(
+                self.cuda,
+                b.shared_gate,
+                b.shared_gate + (n * local * 4) as u64,
+                b.shared_swiglu,
+                self.swiglu_limit,
+                n * local,
+            )
+            .map_err(|error| format!("draft shared swiglu: {error}"))?;
+            draft_launch(
+                self.cuda,
+                OptKind::F32aF32o,
+                &OptArgs {
+                    a: b.shared_swiglu,
+                    a_scales: 0,
+                    w: w2,
+                    ws: s2,
+                    out: b.shared_out,
+                    cols: dim as u32,
+                    inner: local as u32,
+                    tokens: n as u32,
+                    a_tok_stride: local as u64,
+                    out_tok_stride: dim as u64,
+                    groups: 1,
+                    a_grp_stride: 0,
+                    w_grp_stride: 0,
+                    s_grp_stride: 0,
+                    out_grp_stride: 0,
+                    k_stride_blocks: 0,
+                },
+            )
+            .map_err(|error| format!("draft shared down: {error}"))?;
+        }
         if let Some(route) = draft.routed_format.as_ref() {
             return route.run(
                 self.cuda,

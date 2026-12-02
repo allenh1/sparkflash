@@ -41,9 +41,10 @@
 //! test.
 //!
 //! The released document carries no `first_k_dense_replace`, `n_group` or `topk_group`, and neither
-//! does the runtime one: they are DeepSeek-V3-era fields, every V4.1 block is a MoE block
-//! (model.py:929) and the gate is an ungrouped top-k over all routed experts (model.py:808-823), so
-//! nothing in this crate needs them. `gate.bias_vl` is absent for a different reason: it is a tensor
+//! does the runtime one: they are DeepSeek-V3-era fields, every released V4.1 block is a MoE block
+//! (model.py:929) and the gate is an ungrouped top-k over all routed experts (model.py:808-823). A
+//! document that does carry `first_k_dense_replace` (with the dense `intermediate_size`) gets that
+//! many leading blocks whose FFN is one dense gated MLP; the grouped gate stays unread. `gate.bias_vl` is absent for a different reason: it is a tensor
 //! rather than a config field, present only where the vision tower exists (model.py:807), and the
 //! text path never reads it (forward/moe.rs:461).
 
@@ -59,6 +60,16 @@ fn default_weight_block() -> usize {
 /// The scale values a release that does not state them uses.
 fn default_weight_scale() -> String {
     "ue8m0".to_owned()
+}
+
+/// Whether `block` is the released grid's, which the open manifest leaves out as it always did.
+fn is_default_weight_block(block: &usize) -> bool {
+    *block == default_weight_block()
+}
+
+/// Whether `scale` is the released grid's, which the open manifest leaves out as it always did.
+fn is_default_weight_scale(scale: &str) -> bool {
+    scale == default_weight_scale()
 }
 
 use sparkflash_model::format::{FormatLayout, StoredFormat};
@@ -184,6 +195,54 @@ pub const V41_FLASH_RUNTIME_CONFIG: &str =
 
 pub use sparkflash_weights::ConfigError;
 
+/// A grouped-query layer's geometry in a DeepSeek-shaped stack (`gqa_attn_config`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GqaGeometry {
+    /// Query heads.
+    pub heads: usize,
+    /// Key/value heads.
+    pub kv_heads: usize,
+    /// One head's width.
+    pub head_dim: usize,
+    /// The floats of a head that rotate: every one (the stack's `partial_rotary_factor` is MLA's).
+    pub rotary: usize,
+    /// The rotary base: the stack's `rope_theta`, unscaled (the stack's YaRN is MLA's).
+    pub theta: f64,
+}
+
+/// A Gated DeltaNet layer's geometry in a DeepSeek-shaped stack (`text_config.linear_*`, the
+/// Qwen3-Next spelling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GdnGeometry {
+    /// Key heads (`linear_num_key_heads`).
+    pub key_heads: usize,
+    /// Value heads, a whole multiple of the key heads (`linear_num_value_heads`).
+    pub value_heads: usize,
+    /// A key head's width (`linear_key_head_dim`).
+    pub key_dim: usize,
+    /// A value head's width (`linear_value_head_dim`).
+    pub value_dim: usize,
+    /// The conv's taps (`linear_conv_kernel_dim`).
+    pub conv: usize,
+}
+
+/// Whether a width is zero: a stack without the block it sizes, whose field the open manifest
+/// leaves out so the released configuration records the fields it always has.
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// A backbone block's token mixer, as [ModelConfig::mixer] answers it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mixer {
+    /// The released multi-head latent attention.
+    Mla,
+    /// Grouped-query attention, with the stack's geometry.
+    Gqa(GqaGeometry),
+    /// A Gated DeltaNet, with the stack's geometry.
+    Gdn(GdnGeometry),
+}
+
 /// The hyperparameters of one DeepSeek-V4.1-Flash-shaped model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -193,6 +252,27 @@ pub struct ModelConfig {
     pub dim: usize,
     /// Intermediate width of one routed expert.
     pub moe_inter_dim: usize,
+    /// The backbone blocks whose FFN is one dense gated MLP instead of the MoE block
+    /// (`first_k_dense_replace`), ascending. The released stack has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dense_ffn_layers: Vec<usize>,
+    /// The dense gated MLP's intermediate width (`intermediate_size`); zero without one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dense_inter_dim: usize,
+    /// The backbone blocks whose token mixer is grouped-query attention instead of MLA
+    /// (`layer_types` naming `gqa_attention`), ascending. The released stack has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gqa_layers: Vec<usize>,
+    /// The grouped-query layers' geometry (`gqa_attn_config`); `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gqa: Option<GqaGeometry>,
+    /// The backbone blocks whose token mixer is a Gated DeltaNet instead of MLA (`layer_types`
+    /// naming `linear_attention`), ascending. The released stack has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gdn_layers: Vec<usize>,
+    /// The Gated DeltaNet layers' geometry; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdn: Option<GdnGeometry>,
     /// Backbone blocks.
     pub n_layers: usize,
     /// DSpark MTP stages, which the checkpoint names `mtp.{0..n_mtp_layers-1}`.
@@ -290,10 +370,16 @@ pub struct ModelConfig {
     /// The expert weight format (`fp4`, or `fp8` for a release that stores the experts as tiles).
     pub expert_dtype: String,
     /// The block one weight scale covers: 32 for a power-of-two grid, 128 for a tile.
-    #[serde(default = "default_weight_block")]
+    #[serde(
+        default = "default_weight_block",
+        skip_serializing_if = "is_default_weight_block"
+    )]
     pub weight_block: usize,
     /// The scale plane's values, as the config spells them (`ue8m0`, `f32` or `bf16`).
-    #[serde(default = "default_weight_scale")]
+    #[serde(
+        default = "default_weight_scale",
+        skip_serializing_if = "is_default_weight_scale"
+    )]
     pub weight_scale: String,
     /// RoPE base for the compressor.
     pub compress_rope_theta: f64,
@@ -434,6 +520,12 @@ impl ModelConfig {
             vocab_size: 128,
             dim: 64,
             moe_inter_dim: 32,
+            dense_ffn_layers: Vec::new(),
+            dense_inter_dim: 0,
+            gqa_layers: Vec::new(),
+            gqa: None,
+            gdn_layers: Vec::new(),
+            gdn: None,
             n_layers: 2,
             n_mtp_layers: 1,
             dspark_block_size: 2,
@@ -680,6 +772,27 @@ impl ModelConfig {
         self.vision_n_layers.is_some_and(|layers| layers > 0)
     }
 
+    /// The token mixer of backbone block `layer`: grouped-query attention or a Gated DeltaNet
+    /// where [Self::gqa_layers] or [Self::gdn_layers] lists it, with the stack's geometry, and MLA
+    /// otherwise. Every reader of a block's mixer asks here, so a stacked block has one answer.
+    ///
+    /// # Errors
+    /// A block listed without its stack's geometry: the document parser refuses that, so only a
+    /// configuration put together by hand reaches it.
+    pub fn mixer(&self, layer: usize) -> Result<Mixer, String> {
+        if self.gdn_layers.contains(&layer) {
+            return self.gdn.map(Mixer::Gdn).ok_or_else(|| {
+                format!("block {layer} is a Gated DeltaNet and the stack has no geometry")
+            });
+        }
+        if self.gqa_layers.contains(&layer) {
+            return self.gqa.map(Mixer::Gqa).ok_or_else(|| {
+                format!("block {layer} is grouped-query attention and the stack has no geometry")
+            });
+        }
+        Ok(Mixer::Mla)
+    }
+
     /// Whether a layer index addresses an MTP stage rather than a backbone block.
     pub fn is_mtp(&self, layer: usize) -> bool {
         layer >= self.n_layers
@@ -733,7 +846,9 @@ impl ModelConfig {
 mod released {
     use serde::Deserialize;
 
-    use super::{ConfigError, ModelConfig, default_gate_temp};
+    use super::{ConfigError, GdnGeometry, GqaGeometry, ModelConfig, default_gate_temp};
+
+    use sparkflash_model::architecture::GDN_LAYER_TYPE;
 
     /// The released document's top-level object.
     #[derive(Deserialize)]
@@ -797,6 +912,39 @@ mod released {
         hidden_size: usize,
         /// One routed expert's intermediate width.
         moe_intermediate_size: usize,
+        /// The leading blocks whose FFN is one dense gated MLP; absent in the release.
+        #[serde(default)]
+        first_k_dense_replace: Option<usize>,
+        /// The dense gated MLP's intermediate width; read only beside `first_k_dense_replace`.
+        #[serde(default)]
+        intermediate_size: Option<usize>,
+        /// Each block's token mixer: `compressed_attention` (MLA), `gqa_attention` or
+        /// `linear_attention` (Gated DeltaNet); absent in the release, where every block is MLA.
+        #[serde(default)]
+        layer_types: Option<Vec<String>>,
+        /// The `gqa_attention` blocks' geometry; required beside one.
+        #[serde(default)]
+        gqa_attn_config: Option<GqaAttnConfig>,
+        /// The `linear_attention` (Gated DeltaNet) blocks' key heads; required beside one, with
+        /// the four widths below.
+        #[serde(default)]
+        linear_num_key_heads: Option<usize>,
+        /// Their value heads.
+        #[serde(default)]
+        linear_num_value_heads: Option<usize>,
+        /// A key head's width.
+        #[serde(default)]
+        linear_key_head_dim: Option<usize>,
+        /// A value head's width.
+        #[serde(default)]
+        linear_value_head_dim: Option<usize>,
+        /// The conv's taps.
+        #[serde(default)]
+        linear_conv_kernel_dim: Option<usize>,
+        /// The Gated DeltaNet's output gate; SiLU, the Qwen3-Next default, is the only one a
+        /// DeepSeek-shaped stack runs.
+        #[serde(default)]
+        output_gate_type: Option<String>,
         /// Backbone blocks.
         num_hidden_layers: usize,
         /// DSpark stages; the runtime name is `n_mtp_layers`.
@@ -914,6 +1062,15 @@ mod released {
         topk_method: String,
         /// RoPE scaling.
         rope_scaling: Scaling,
+    }
+
+    /// `text_config.gqa_attn_config`.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GqaAttnConfig {
+        num_attention_heads: usize,
+        num_key_value_heads: usize,
+        head_dim: usize,
     }
 
     /// `vision_config`: the tower the released checkpoint carries.
@@ -1130,10 +1287,153 @@ mod released {
             });
         }
 
+        let mut gqa_layers = Vec::new();
+        let mut gdn_layers = Vec::new();
+        if let Some(types) = text.layer_types.as_ref() {
+            if types.len() != text.num_hidden_layers {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.layer_types",
+                    detail: format!(
+                        "names {} blocks and the document has {}",
+                        types.len(),
+                        text.num_hidden_layers
+                    ),
+                });
+            }
+            for (layer, kind) in types.iter().enumerate() {
+                match kind.as_str() {
+                    "compressed_attention" => {}
+                    sparkflash_model::architecture::GQA_LAYER_TYPE => gqa_layers.push(layer),
+                    GDN_LAYER_TYPE => gdn_layers.push(layer),
+                    other => {
+                        return Err(ConfigError::Invalid {
+                            field: "text_config.layer_types",
+                            detail: format!(
+                                "block {layer} is {other:?}; a block is compressed_attention, {:?} or {GDN_LAYER_TYPE:?}",
+                                sparkflash_model::architecture::GQA_LAYER_TYPE
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        let gqa = match (&text.gqa_attn_config, gqa_layers.is_empty()) {
+            (Some(nested), false) => Some(GqaGeometry {
+                heads: nested.num_attention_heads,
+                kv_heads: nested.num_key_value_heads,
+                head_dim: nested.head_dim,
+                rotary: nested.head_dim,
+                theta: text.rope_theta,
+            }),
+            (None, false) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.gqa_attn_config",
+                    detail: format!(
+                        "blocks {gqa_layers:?} are grouped-query attention and the document states no geometry for them"
+                    ),
+                });
+            }
+            (Some(_), true) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.gqa_attn_config",
+                    detail:
+                        "the document states grouped-query geometry and no block is gqa_attention"
+                            .to_owned(),
+                });
+            }
+            (None, true) => None,
+        };
+        let linear = [
+            text.linear_num_key_heads,
+            text.linear_num_value_heads,
+            text.linear_key_head_dim,
+            text.linear_value_head_dim,
+            text.linear_conv_kernel_dim,
+        ];
+        if let Some(gate) = text
+            .output_gate_type
+            .as_deref()
+            .filter(|gate| *gate != "silu")
+        {
+            return Err(ConfigError::Invalid {
+                field: "text_config.output_gate_type",
+                detail: format!(
+                    "the Gated DeltaNet output gate is {gate:?}; this stack's recurrent blocks take silu"
+                ),
+            });
+        }
+        let gdn = match (linear, gdn_layers.is_empty()) {
+            (
+                [
+                    Some(key_heads),
+                    Some(value_heads),
+                    Some(key_dim),
+                    Some(value_dim),
+                    Some(conv),
+                ],
+                false,
+            ) => {
+                if key_heads == 0
+                    || key_dim == 0
+                    || value_dim == 0
+                    || value_heads % key_heads != 0
+                    || conv == 0
+                {
+                    return Err(ConfigError::Invalid {
+                        field: "text_config.linear_num_value_heads",
+                        detail: format!(
+                            "{value_heads} value heads over {key_heads} key heads with a {conv}-tap conv; a Gated DeltaNet needs nonzero head widths, a whole number of value heads a key head and one tap or more"
+                        ),
+                    });
+                }
+                Some(GdnGeometry {
+                    key_heads,
+                    value_heads,
+                    key_dim,
+                    value_dim,
+                    conv,
+                })
+            }
+            (_, false) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.linear_num_key_heads",
+                    detail: format!(
+                        "blocks {gdn_layers:?} are Gated DeltaNet and the document does not state all of linear_num_key_heads, linear_num_value_heads, linear_key_head_dim, linear_value_head_dim and linear_conv_kernel_dim"
+                    ),
+                });
+            }
+            (linear, true) if linear.iter().any(Option::is_some) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.linear_num_key_heads",
+                    detail: format!(
+                        "the document states Gated DeltaNet geometry and no block is {GDN_LAYER_TYPE}"
+                    ),
+                });
+            }
+            (_, true) => None,
+        };
         Ok(ModelConfig {
             vocab_size: text.vocab_size,
             dim: text.hidden_size,
             moe_inter_dim: text.moe_intermediate_size,
+            dense_ffn_layers: (0..text.first_k_dense_replace.unwrap_or(0)).collect(),
+            dense_inter_dim: match (text.first_k_dense_replace, text.intermediate_size) {
+                (Some(dense), Some(width)) if dense > 0 => width,
+                (Some(dense), None) if dense > 0 => {
+                    return Err(ConfigError::Invalid {
+                        field: "text_config.intermediate_size",
+                        detail: format!(
+                            "first_k_dense_replace names {dense} dense blocks but the document \
+                             states no dense intermediate_size"
+                        ),
+                    });
+                }
+                _ => 0,
+            },
+            gqa_layers: gqa_layers.clone(),
+            gqa,
+            gdn_layers,
+            gdn,
             n_layers: text.num_hidden_layers,
             n_mtp_layers: text.num_nextn_predict_layers,
             dspark_block_size: text.dspark_block_size,

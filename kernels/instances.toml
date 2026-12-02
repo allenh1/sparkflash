@@ -433,6 +433,22 @@ latent = 512
 window = 128
 markov_rank = 256
 
+# The dense format route's norm entry: the released body, also writing the normed rows. Its own
+# cubin, so the released opt_draft_sm121 keeps its bytes.
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_norm_quant_normed"
+cubin = "opt_draft_dense_sm121"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 5120
+hc = 4
+taps = 3
+latent = 512
+window = 128
+markov_rank = 256
+
 [[instance]]
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_attn"
@@ -3176,6 +3192,22 @@ markov_rank = 256
 source = "opt_draft_sm121.cu"
 entry = "opt_draft_norm_quant"
 cubin = "opt_draft_sm121_s2"
+family = "drafter"
+format = "bf16"
+catalogue = "deepseek-mtp"
+hidden = 4096
+hc = 4
+taps = 2
+latent = 512
+window = 128
+markov_rank = 256
+
+# The dense format route's norm entry: the released body, also writing the normed rows. Its own
+# cubin, so the released opt_draft_sm121_s2 keeps its bytes.
+[[instance]]
+source = "opt_draft_sm121.cu"
+entry = "opt_draft_norm_quant_normed"
+cubin = "opt_draft_dense_sm121_s2"
 family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
@@ -9585,3 +9617,103 @@ hidden = 4096
 intermediate = 256
 experts = 64
 top_k = 4
+
+# --- DeepSeek dense projections in every non-released dense class ----------------------------
+# kernels/dense_format_sm121.cu: the shared tile's dense mode, one entry a class. The matrix
+# shapes are runtime launch words, so one build serves every world.
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_f32a_f32o_fp8_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "fp8"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_f32a_f32o_fp8_bf16_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "fp8-bf16"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_f32a_f32o_bf16_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "bf16"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_f32a_bf16o_fp8_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "fp8"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_f32a_bf16o_fp8_bf16_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "fp8-bf16"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_f32a_bf16o_bf16_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "bf16"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_bf16a_f32o_fp8_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "fp8"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_bf16a_f32o_fp8_bf16_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "fp8-bf16"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_bf16a_f32o_bf16_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "bf16"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_bf16a_bf16o_fp8_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "fp8"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_bf16a_bf16o_fp8_bf16_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "fp8-bf16"
+hidden = 4096
+
+[[instance]]
+source = "dense_format_sm121.cu"
+entry = "dense_format_bf16a_bf16o_bf16_sm121"
+cubin = "dense_format_sm121_s2"
+family = "seams"
+format = "bf16"
+hidden = 4096

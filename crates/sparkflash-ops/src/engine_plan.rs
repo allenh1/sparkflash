@@ -726,7 +726,19 @@ fn stored_formats(
                 .find(|range| range.covers(block))
                 .copied()
         });
-        let format = if tensor.part == Part::Moe {
+        // An MTP stage's routed experts are the same packed containers as the backbone's, so
+        // they take the same reading: a row-scaled E4M3 weight is MXFP8 row-32, not the 32-tile
+        // a dense E4M3 weight with a u8 scale grid would be. The stage's dense tensors keep the
+        // class reading below.
+        let draft_expert = tensor.part == Part::Mtp
+            && match tensor.dtype {
+                LayoutDtype::Expert | LayoutDtype::U8 | LayoutDtype::F4E2M1 => true,
+                LayoutDtype::F8E4M3 => layout_scale_name(&tensor.name)
+                    .and_then(|scale| scale_shapes.get(&scale))
+                    .is_some_and(|scale| is_row_scale(&tensor.shape, scale)),
+                _ => false,
+            };
+        let format = if tensor.part == Part::Moe || draft_expert {
             if let Some(range) = declared {
                 Some(range.format)
             } else {
@@ -850,14 +862,24 @@ fn winning_format(entries: Vec<(StoredFormat, usize)>) -> Option<StoredFormat> {
 /// reads at open is carried here once, on the plan, so a backend never re-parses the checkpoint.
 fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
     let mut facts = BTreeMap::new();
-    let first = architecture.layers.first();
-    let first_moe = architecture
+    use sparkflash_model::architecture::AttentionKind;
+    // A grouped-query layer inside an MLA stack carries its own geometry (the `gqa_*` facts
+    // below); the stack-wide attention facts are the MLA layers'. No other stack mixes the two.
+    let mla_stack = architecture
         .layers
         .iter()
-        .find_map(|layer| match &layer.ffn {
-            sparkflash_model::architecture::Ffn::Moe(moe) => Some(moe),
-            sparkflash_model::architecture::Ffn::Dense(_) => None,
-        });
+        .any(|layer| matches!(layer.attention.kind, AttentionKind::Mla { .. }));
+    // A Gated DeltaNet layer in an MLA stack likewise carries its own geometry (`gdn_*`).
+    let foreign_gqa = |layer: &sparkflash_model::architecture::Layer| {
+        mla_stack && matches!(layer.attention.kind, AttentionKind::Gqa { .. })
+    };
+    let foreign_gdn =
+        |layer: &sparkflash_model::architecture::Layer| whole_recurrent_block(architecture, layer);
+    let first = architecture
+        .layers
+        .iter()
+        .find(|layer| !foreign_gqa(layer) && !foreign_gdn(layer));
+    let first_moe = architecture.first_moe();
     let first_hyper = architecture
         .layers
         .iter()
@@ -953,6 +975,69 @@ fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
             put("o_groups", FactValue::Integer(groups.groups as i64));
             put("o_lora_rank", FactValue::Integer(groups.rank as i64));
         }
+    }
+    // The layers whose FFN is one dense gated MLP, and its width: a stack that mixes them with
+    // MoE layers (`first_k_dense_replace`) runs them as their own part.
+    let dense_layers: Vec<i64> = architecture
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, layer)| matches!(layer.ffn, sparkflash_model::architecture::Ffn::Dense(_)))
+        .map(|(index, _)| index as i64)
+        .collect();
+    if let Some(dense) = architecture
+        .layers
+        .iter()
+        .find_map(|layer| match &layer.ffn {
+            sparkflash_model::architecture::Ffn::Dense(dense) => Some(dense),
+            sparkflash_model::architecture::Ffn::Moe(_) => None,
+        })
+    {
+        put("dense_ffn_layers", FactValue::Integers(dense_layers));
+        put(
+            "dense_inter_dim",
+            FactValue::Integer(dense.intermediate as i64),
+        );
+    }
+    // The grouped-query layers of an MLA stack, and their one geometry.
+    let gqa_layers: Vec<&sparkflash_model::architecture::Layer> = architecture
+        .layers
+        .iter()
+        .filter(|layer| foreign_gqa(layer))
+        .collect();
+    if let Some(gqa) = gqa_layers.first() {
+        let indices = gqa_layers.iter().map(|layer| layer.index as i64).collect();
+        put("gqa_layers", FactValue::Integers(indices));
+        put("gqa_heads", FactValue::Integer(gqa.attention.heads as i64));
+        if let AttentionKind::Gqa { kv_heads, .. } = gqa.attention.kind {
+            put("gqa_kv_heads", FactValue::Integer(kv_heads as i64));
+        }
+        put(
+            "gqa_head_dim",
+            FactValue::Integer(gqa.attention.head_dim as i64),
+        );
+        put(
+            "gqa_rotary",
+            FactValue::Integer(gqa.attention.rope.rotated_dims as i64),
+        );
+        put("gqa_rope_theta", FactValue::Float(gqa.attention.rope.theta));
+    }
+    let gdn_layers: Vec<&sparkflash_model::architecture::Layer> = architecture
+        .layers
+        .iter()
+        .filter(|layer| foreign_gdn(layer))
+        .collect();
+    if let Some(AttentionKind::Gdn(gdn)) = gdn_layers.first().map(|layer| &layer.attention.kind) {
+        let indices = gdn_layers.iter().map(|layer| layer.index as i64).collect();
+        put("gdn_layers", FactValue::Integers(indices));
+        put("gdn_key_heads", FactValue::Integer(gdn.key_heads as i64));
+        put(
+            "gdn_value_heads",
+            FactValue::Integer(gdn.value_heads as i64),
+        );
+        put("gdn_key_dim", FactValue::Integer(gdn.key_dim as i64));
+        put("gdn_value_dim", FactValue::Integer(gdn.value_dim as i64));
+        put("gdn_conv", FactValue::Integer(gdn.conv_kernel as i64));
     }
     if let Some(moe) = first_moe {
         put("moe_inter_dim", FactValue::Integer(moe.intermediate as i64));
@@ -1354,6 +1439,35 @@ fn part_symbols(architecture: &Architecture) -> Vec<PartSymbols> {
             image: "deepseek",
             symbols: entry.symbols.iter().map(|symbol| symbol.name).collect(),
         })
+        .chain(foreign_part_routes(architecture))
+        .collect()
+}
+
+/// A grouped-query or Gated DeltaNet block inside the DeepSeek stack: the base runs the shared
+/// body ([crate::roles::GqaLayer], [crate::roles::GdnLayer]) with the block's projections on the
+/// dense format route, so the part claims the route's entries, as the DeepSeek image's dense-FFN
+/// part catalogues them. A stack with neither block claims nothing more.
+fn foreign_part_routes(architecture: &Architecture) -> Vec<PartSymbols> {
+    let parts = architecture.parts();
+    let Some(mlp) = crate::parts::CATALOGUE.iter().find(|entry| {
+        entry.part == Part::DenseMlp && entry.image == sparkflash_kernels::images::Image::Deepseek
+    }) else {
+        return Vec::new();
+    };
+    [Part::GqaAttention, Part::GdnScan]
+        .into_iter()
+        .filter(|part| parts.contains(*part))
+        .map(|part| PartSymbols {
+            part,
+            block: None,
+            image: "deepseek",
+            symbols: mlp
+                .symbols
+                .iter()
+                .map(|symbol| symbol.name)
+                .filter(|name| name.starts_with("dense_format_"))
+                .collect(),
+        })
         .collect()
 }
 /// The scale tensor a weight tensor's name implies, for the two layout spellings.
@@ -1590,6 +1704,23 @@ fn global_requirements(
     Ok(globals)
 }
 
+/// Whether `layer` is a Gated DeltaNet block inside an MLA stack. The DeepSeek base runs such a
+/// block through the shared body, whole on every rank: its tensors are replicated
+/// (`sparkflash-device` `resident.rs`) and no sum follows it. So the block states its own facts
+/// (`gdn_*`), and its scan is planned over the block's whole heads at any world, never the
+/// stack's per-rank share.
+fn whole_recurrent_block(
+    architecture: &Architecture,
+    layer: &sparkflash_model::architecture::Layer,
+) -> bool {
+    use sparkflash_model::architecture::AttentionKind;
+    matches!(layer.attention.kind, AttentionKind::Gdn(_))
+        && architecture
+            .layers
+            .iter()
+            .any(|layer| matches!(layer.attention.kind, AttentionKind::Mla { .. }))
+}
+
 fn geometry_for(
     part: Part,
     layer: &sparkflash_model::architecture::Layer,
@@ -1662,6 +1793,14 @@ fn geometry_for(
         },
         Part::GdnScan => match &attention.kind {
             AttentionKind::Gdn(gdn) => {
+                // A block the stack runs whole on every rank scans every head at any world.
+                let whole;
+                let tp = if whole_recurrent_block(architecture, layer) {
+                    whole = TpPlan::new(1, 0)?;
+                    &whole
+                } else {
+                    tp
+                };
                 let key = split(tp, gdn.key_heads, TpAxis::Heads, 1)?;
                 let value = split(tp, gdn.value_heads, TpAxis::KvHeads, 1)?;
                 geometry.heads = key.padded;

@@ -297,6 +297,19 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
                 classified(Group::AttentionColumn, ShardRule::Column)
             }
             "wo_b.weight" | "wo_b.scale" => classified(Group::AttentionRow, ShardRule::Row),
+            // A grouped-query block (`gqa_attention`): the query, key and value projections by
+            // their output rows (a rank's heads), the output projection by its inner axis.
+            "wq.weight" | "wq.scale" | "wk.weight" | "wk.scale" | "wv.weight" | "wv.scale" => {
+                classified(Group::AttentionColumn, ShardRule::Column)
+            }
+            "wo.weight" | "wo.scale" => classified(Group::AttentionRow, ShardRule::Row),
+            // A Gated DeltaNet block (`linear_attention`) runs whole on every rank: its fused
+            // q/k/v rows split as three runs and its conv by the same channels, which no single
+            // shard rule states.
+            "in_proj_qkv.weight" | "in_proj_qkv.scale" | "in_proj_z.weight" | "in_proj_z.scale"
+            | "in_proj_b.weight" | "in_proj_b.scale" | "in_proj_a.weight" | "in_proj_a.scale"
+            | "out_proj.weight" | "out_proj.scale" | "conv1d.weight" | "A_log" | "dt_bias"
+            | "norm.weight" => classified(Group::AttentionReplicated, ShardRule::Replicated),
             "attn_sink" => classified(Group::AttentionSink, ShardRule::Column),
             other if other.starts_with("indexer.") || other.starts_with("compressor.") => {
                 classified(Group::AttentionAux, ShardRule::Replicated)
@@ -356,6 +369,17 @@ pub fn classify(name: &str) -> Result<Option<Classification>, ShardError> {
             "w2.weight" | "w2.scale" => classified(Group::SharedRow, ShardRule::Row),
             _ => Err(unknown()),
         };
+    }
+    // A dense-FFN block's one gated MLP (first_k_dense_replace): the shared expert's split, the
+    // gate and up projections by their output rows and the down projection by its inner axis.
+    if let Some(rest) = tail.strip_prefix("ffn.") {
+        match rest {
+            "w1.weight" | "w1.scale" | "w3.weight" | "w3.scale" => {
+                return classified(Group::SharedColumn, ShardRule::Column);
+            }
+            "w2.weight" | "w2.scale" => return classified(Group::SharedRow, ShardRule::Row),
+            _ => {}
+        }
     }
     if let Some(rest) = tail.strip_prefix("ffn.gate.") {
         return match rest {
@@ -496,8 +520,9 @@ pub struct GroupTotals {
 ///
 /// This is the census half of the four-rank operand path: the arena bind reports the two device
 /// pointers it bound per weight, and the forward refuses a tensor whose pair cannot be the planned
-/// layout. B12x needs two live and distinct buffers (the tiled codes and the scale grid); a stored
-/// tensor repeats its one pointer in the scale slot. A null pointer, a shared pointer for a B12x
+/// layout. B12x needs two live and distinct buffers (the tiled codes and the scale grid), and so
+/// does a scaled stored class (its codes and its stored scale plane); an unscaled stored tensor
+/// repeats its one pointer in the scale slot. A null pointer, a shared pointer for a B12x
 /// operand, or a distinct pointer for a stored tensor is a reported refusal carrying the tensor
 /// name, never a launch.
 ///
@@ -534,7 +559,17 @@ pub fn check_operand_bind(
                     layout.as_str()
                 ));
             }
-            if scale_pointer != 0 && scale_pointer != weight_pointer {
+            // A scaled stored class keeps its scale plane as stored, its own buffer beside the
+            // codes; an unscaled tensor has none and repeats its one pointer.
+            let scaled = shard.format.is_some_and(|format| !format.is_unscaled());
+            if scaled && (scale_pointer == 0 || scale_pointer == weight_pointer) {
+                return Err(format!(
+                    "{}: plan says {} with a stored scale plane but the bind gave scale {scale_pointer:#x} (weight {weight_pointer:#x}); refusing to launch",
+                    shard.name,
+                    layout.as_str()
+                ));
+            }
+            if !scaled && scale_pointer != 0 && scale_pointer != weight_pointer {
                 return Err(format!(
                     "{}: plan says {} but the bind returned a distinct scale pointer {scale_pointer:#x} (weight {weight_pointer:#x}); refusing to launch",
                     shard.name,
@@ -580,8 +615,54 @@ impl ResidentPlan {
         tp: sparkflash_model::TpPlan,
         entries: impl IntoIterator<Item = HeaderEntry>,
     ) -> Result<Self, ShardError> {
+        let entries: Vec<HeaderEntry> = entries.into_iter().collect();
+        let names: std::collections::BTreeSet<&str> =
+            entries.iter().map(|entry| entry.name.as_str()).collect();
+        let mut packed_escapes = std::collections::BTreeSet::new();
+        let mut logical = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let has_escape = crate::shard::PackedWeight::escape_name(&entry.name)
+                .is_some_and(|escape| names.contains(escape.as_str()));
+            let Some(packed) = crate::shard::PackedWeight::of(
+                &entry.dtype,
+                &entry.shape,
+                &entry.name,
+                has_escape,
+            )?
+            else {
+                logical.push(entry.clone());
+                continue;
+            };
+            // A packed weight is planned as the BF16 rows it stands for: the slice a rank holds
+            // and the bytes it uploads are those rows', and its escape list is read with it.
+            if let Some(format) = entry.format
+                && format.layout() != sparkflash_model::format::FormatLayout::Packed
+            {
+                return Err(ShardError::Plan(format!(
+                    "{}: the checkpoint stores it packed (its escape list {} beside it), but the plan reads it as {}",
+                    entry.name,
+                    packed.escape,
+                    format.name()
+                )));
+            }
+            packed_escapes.insert(packed.escape.clone());
+            logical.push(HeaderEntry {
+                dtype: "BF16".to_owned(),
+                shape: packed.shape(),
+                ..entry.clone()
+            });
+        }
         let mut shards = Vec::new();
-        for entry in entries {
+        for entry in logical {
+            if packed_escapes.contains(&entry.name) {
+                continue;
+            }
+            if entry.name.ends_with(".escape") {
+                return Err(ShardError::Plan(format!(
+                    "{}: an escape list with no packed weight beside it",
+                    entry.name
+                )));
+            }
             let Some(classification) = classify(&entry.name)? else {
                 continue;
             };
@@ -867,6 +948,100 @@ mod tests {
 
     fn entry(name: &str, dtype: &str, shape: &[usize]) -> HeaderEntry {
         HeaderEntry::new(name, dtype, shape.to_vec())
+    }
+
+    #[test]
+    fn a_packed_weight_is_planned_as_its_bf16_rows_and_carries_its_escape_list() {
+        let stride = sparkflash_model::packed_bf16::row_bytes(512);
+        let plan = ResidentPlan::plan(
+            0,
+            2,
+            [
+                entry("layers.0.attn.wq_b.weight", "U8", &[64, stride]),
+                entry("layers.0.attn.wq_b.escape", "U8", &[260]),
+            ],
+        )
+        .expect("the packed weight plans");
+        let shards = plan.shards();
+        assert_eq!(shards.len(), 1, "the escape list is read with its weight");
+        assert_eq!(shards[0].dtype, "BF16");
+        assert_eq!(shards[0].stored_shape, vec![64, 512]);
+        assert_eq!(shards[0].shard_shape, vec![32, 512]);
+        assert_eq!(shards[0].shard_bytes, 32 * 512 * 2);
+        let orphan = ResidentPlan::plan(0, 2, [entry("layers.0.attn.wq_b.escape", "U8", &[260])])
+            .expect_err("an escape list alone is refused");
+        assert!(orphan.to_string().contains("no packed weight"), "{orphan}");
+    }
+
+    #[test]
+    fn a_dense_ffn_block_splits_like_the_shared_expert() {
+        for (leaf, rule) in [
+            ("w1.weight", ShardRule::Column),
+            ("w3.scale", ShardRule::Column),
+            ("w2.weight", ShardRule::Row),
+        ] {
+            let name = format!("layers.0.ffn.{leaf}");
+            let classification = classify(&name).expect("known").expect("resident");
+            assert_eq!(classification.rule, Some(rule), "{name}");
+        }
+        assert!(classify("layers.0.ffn.w4.weight").is_err());
+    }
+
+    #[test]
+    fn a_gated_deltanet_block_is_whole_on_every_rank() {
+        for leaf in [
+            "in_proj_qkv.weight",
+            "in_proj_z.scale",
+            "in_proj_b.weight",
+            "in_proj_a.weight",
+            "out_proj.weight",
+            "conv1d.weight",
+            "A_log",
+            "dt_bias",
+            "norm.weight",
+        ] {
+            let name = format!("layers.7.attn.{leaf}");
+            let classification = classify(&name).expect("known").expect("resident");
+            assert_eq!(
+                (classification.group, classification.rule),
+                (
+                    ResidentGroup::AttentionReplicated,
+                    Some(ShardRule::Replicated)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_grouped_query_block_splits_by_heads_then_the_inner_axis() {
+        for (leaf, group, rule) in [
+            (
+                "wq.weight",
+                ResidentGroup::AttentionColumn,
+                ShardRule::Column,
+            ),
+            (
+                "wk.weight",
+                ResidentGroup::AttentionColumn,
+                ShardRule::Column,
+            ),
+            (
+                "wv.scale",
+                ResidentGroup::AttentionColumn,
+                ShardRule::Column,
+            ),
+            ("wo.weight", ResidentGroup::AttentionRow, ShardRule::Row),
+        ] {
+            let name = format!("layers.0.attn.{leaf}");
+            let classification = classify(&name).expect("known").expect("resident");
+            assert_eq!(
+                (classification.group, classification.rule),
+                (group, Some(rule)),
+                "{name}"
+            );
+        }
+        assert!(classify("layers.0.attn.wx.weight").is_err());
     }
 
     #[test]
@@ -1408,6 +1583,26 @@ mod tests {
             distinct.contains("q_norm.weight") && distinct.contains("distinct scale pointer"),
             "{distinct}"
         );
+
+        // A scaled class the B12x bodies do not read (128-wide FP8 tiles, read by the dense
+        // format route) is stored with its scale plane beside it: two buffers, both required.
+        let mut tiled = wq_a.clone();
+        tiled.format = Some(sparkflash_model::format::StoredFormat::FP8_E4M3_TILE_128);
+        assert!(
+            !tiled.operand_layout().is_b12x(),
+            "the 128-wide tile is stored, not B12x"
+        );
+        assert!(
+            check_operand_bind(&tiled, 0x1000, 0x2000).is_ok(),
+            "a scaled stored class binds its codes and its stored scale plane"
+        );
+        let codes_as_scales = check_operand_bind(&tiled, 0x1000, 0x1000)
+            .expect_err("a scaled stored class cannot read its codes as its scales");
+        assert!(
+            codes_as_scales.contains("stored scale plane") && codes_as_scales.contains("wq_a"),
+            "{codes_as_scales}"
+        );
+        check_operand_bind(&tiled, 0x1000, 0).expect_err("a missing scale plane is refused");
     }
 
     #[test]

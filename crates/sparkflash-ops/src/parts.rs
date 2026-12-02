@@ -509,6 +509,42 @@ const fn deepseek_sym(name: &'static str, precisions: &[Precision]) -> KernelSym
     KernelSymbol::both(name, precisions, ComputeClass::TensorCore, RowBand::ALL)
 }
 
+/// A DeepSeek part's symbol list ending in the dense format route's entries: the shared tile's
+/// dense mode (kernels/dense_format_sm121.cu), one entry an activation, output and weight class.
+/// Every part whose projections can be stored in a class the released bodies do not read lists
+/// them, from this one place.
+macro_rules! with_dense_format {
+    ($($symbol:expr),* $(,)?) => {
+        &[
+            $($symbol,)*
+            deepseek_sym("dense_format_f32a_f32o_fp8_sm121", &[Precision::Fp8E4M3]),
+            deepseek_sym(
+                "dense_format_f32a_f32o_fp8_bf16_sm121",
+                &[Precision::Fp8E4M3],
+            ),
+            deepseek_sym("dense_format_f32a_f32o_bf16_sm121", &[Precision::Bf16]),
+            deepseek_sym("dense_format_f32a_bf16o_fp8_sm121", &[Precision::Fp8E4M3]),
+            deepseek_sym(
+                "dense_format_f32a_bf16o_fp8_bf16_sm121",
+                &[Precision::Fp8E4M3],
+            ),
+            deepseek_sym("dense_format_f32a_bf16o_bf16_sm121", &[Precision::Bf16]),
+            deepseek_sym("dense_format_bf16a_f32o_fp8_sm121", &[Precision::Fp8E4M3]),
+            deepseek_sym(
+                "dense_format_bf16a_f32o_fp8_bf16_sm121",
+                &[Precision::Fp8E4M3],
+            ),
+            deepseek_sym("dense_format_bf16a_f32o_bf16_sm121", &[Precision::Bf16]),
+            deepseek_sym("dense_format_bf16a_bf16o_fp8_sm121", &[Precision::Fp8E4M3]),
+            deepseek_sym(
+                "dense_format_bf16a_bf16o_fp8_bf16_sm121",
+                &[Precision::Fp8E4M3],
+            ),
+            deepseek_sym("dense_format_bf16a_bf16o_bf16_sm121", &[Precision::Bf16]),
+        ]
+    };
+}
+
 /// A bulk-prefill symbol accepting exactly these precisions.
 const fn pre(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
     KernelSymbol::prefill(name, precisions, ComputeClass::Elementwise, RowBand::ALL)
@@ -732,7 +768,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::MlaAttention,
         Image::Deepseek,
-        &[
+        with_dense_format![
             deepseek_sym(
                 "opt_bulk_attn",
                 &[Precision::Bf16, Precision::Fp8E4M3, Precision::MxFp8],
@@ -852,7 +888,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::SparseIndexer,
         Image::Deepseek,
-        &[
+        with_dense_format![
             deepseek_sym("opt_ref_select_fast", &[Precision::MxFp8]),
             deepseek_sym("opt_mma_index_scores", &[Precision::MxFp8]),
             deepseek_sym("opt_select_scores", &[Precision::MxFp8]),
@@ -1008,7 +1044,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::DenseMlp,
         Image::Deepseek,
-        &[
+        with_dense_format![
             deepseek_sym(
                 "swiglu_mxfp8_quant_sm121",
                 &[Precision::Bf16, Precision::F32, Precision::MxFp8],
@@ -1497,7 +1533,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::Moe,
         Image::Deepseek,
-        &[
+        with_dense_format![
             deepseek_sym("b12x_mxfp4_moe_stored_sm121", &[Precision::MxFp4]),
             deepseek_sym("opt_moe_gate_up_sm121", &[Precision::MxFp4]),
             deepseek_sym("opt_moe_gate_up_k3_sm121", &[Precision::MxFp4]),
@@ -1524,14 +1560,31 @@ pub const CATALOGUE: &[PartKernel] = &[
             // format from the instance list.
             deepseek_sym("routed_format_gate_up_fp8_sm121", &[Precision::Fp8E4M3]),
             deepseek_sym("routed_format_down_fp8_sm121", &[Precision::Fp8E4M3]),
-            deepseek_sym("routed_format_gate_up_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
+            deepseek_sym(
+                "routed_format_gate_up_fp8_bf16_sm121",
+                &[Precision::Fp8E4M3],
+            ),
             deepseek_sym("routed_format_down_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
-            deepseek_sym("routed_format_gate_up_nvfp4_qwen_sm121", &[Precision::NvFp4]),
+            deepseek_sym(
+                "routed_format_gate_up_nvfp4_qwen_sm121",
+                &[Precision::NvFp4],
+            ),
             deepseek_sym("routed_format_down_nvfp4_qwen_sm121", &[Precision::NvFp4]),
-            deepseek_sym("routed_format_gate_up_nvfp4_inkling_sm121", &[Precision::NvFp4]),
-            deepseek_sym("routed_format_down_nvfp4_inkling_sm121", &[Precision::NvFp4]),
+            deepseek_sym(
+                "routed_format_gate_up_nvfp4_inkling_sm121",
+                &[Precision::NvFp4],
+            ),
+            deepseek_sym(
+                "routed_format_down_nvfp4_inkling_sm121",
+                &[Precision::NvFp4],
+            ),
             deepseek_sym("routed_format_gate_up_mxfp8_row_sm121", &[Precision::MxFp8]),
             deepseek_sym("routed_format_down_mxfp8_row_sm121", &[Precision::MxFp8]),
+            // A split chunk's gathered BF16 rows widened to f32 for the combine.
+            deepseek_sym(
+                sparkflash_kernels::routed_format::WIDEN,
+                &[Precision::Bf16, Precision::F32],
+            ),
         ],
         true,
     ),
@@ -2129,7 +2182,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::Mtp,
         Image::Deepseek,
-        &[
+        with_dense_format![
             deepseek_sym("opt_draft_fold_prob", &[Precision::Bf16, Precision::F32]),
             deepseek_sym("opt_draft_pick_prob", &[Precision::Bf16, Precision::F32]),
             deepseek_sym("opt_draft_embed_blocks", &[Precision::Bf16]),
@@ -2147,6 +2200,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             deepseek_sym("opt_draft_logits_fp8", &[Precision::MxFp8]),
             deepseek_sym("opt_draft_taps", &[Precision::Bf16]),
             deepseek_sym("opt_draft_norm_quant", &[Precision::Bf16, Precision::F32]),
+            deepseek_sym(
+                "opt_draft_norm_quant_normed",
+                &[Precision::Bf16, Precision::F32],
+            ),
             deepseek_sym("opt_mma_bf16a_fp8row_f32o", &[Precision::MxFp8]),
             deepseek_sym("opt_mma_head_fp8t_f32o", &[Precision::MxFp8]),
             // The MTP stage's routed experts are the backbone's MXFP4 arithmetic in the k3 forms
@@ -2164,14 +2221,31 @@ pub const CATALOGUE: &[PartKernel] = &[
             // (kernels/routed_format_sm121.cu) at the stage's top-k.
             deepseek_sym("routed_format_gate_up_fp8_sm121", &[Precision::Fp8E4M3]),
             deepseek_sym("routed_format_down_fp8_sm121", &[Precision::Fp8E4M3]),
-            deepseek_sym("routed_format_gate_up_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
+            deepseek_sym(
+                "routed_format_gate_up_fp8_bf16_sm121",
+                &[Precision::Fp8E4M3],
+            ),
             deepseek_sym("routed_format_down_fp8_bf16_sm121", &[Precision::Fp8E4M3]),
-            deepseek_sym("routed_format_gate_up_nvfp4_qwen_sm121", &[Precision::NvFp4]),
+            deepseek_sym(
+                "routed_format_gate_up_nvfp4_qwen_sm121",
+                &[Precision::NvFp4],
+            ),
             deepseek_sym("routed_format_down_nvfp4_qwen_sm121", &[Precision::NvFp4]),
-            deepseek_sym("routed_format_gate_up_nvfp4_inkling_sm121", &[Precision::NvFp4]),
-            deepseek_sym("routed_format_down_nvfp4_inkling_sm121", &[Precision::NvFp4]),
+            deepseek_sym(
+                "routed_format_gate_up_nvfp4_inkling_sm121",
+                &[Precision::NvFp4],
+            ),
+            deepseek_sym(
+                "routed_format_down_nvfp4_inkling_sm121",
+                &[Precision::NvFp4],
+            ),
             deepseek_sym("routed_format_gate_up_mxfp8_row_sm121", &[Precision::MxFp8]),
             deepseek_sym("routed_format_down_mxfp8_row_sm121", &[Precision::MxFp8]),
+            // A split chunk's gathered BF16 rows widened to f32 for the combine.
+            deepseek_sym(
+                sparkflash_kernels::routed_format::WIDEN,
+                &[Precision::Bf16, Precision::F32],
+            ),
         ],
         true,
     ),

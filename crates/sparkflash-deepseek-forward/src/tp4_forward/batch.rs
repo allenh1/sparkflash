@@ -71,12 +71,20 @@ use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::tick::{
     ADOPT_MIN, Decision, DecodePlan, DecodeShare, LaneCandidate, QUEUE, ShareClock, TickHost,
     TickRows, TogetherHost, TraceSink, WallClock, bulk_budget, bulk_from, bulk_rows, common_prefix,
-    decode_plan, decoder_resume, pick_lane, prefill_order, reusable_shared, runs_decoder,
-    skip_end_after, tick_prefill, tick_rows, whole_chunk_fits,
+    decode_plan, decoder_resume, pick_lane, prefill_order, recurrent_start, reusable_shared,
+    runs_decoder, save_cut, save_point, skip_end_after, tick_prefill, tick_rows, whole_chunk_fits,
 };
 use sparkflash_vision::IMAGE_TOKEN_ID;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// A drafted block: its draft ids and the drafter's probability of each.
+type Drafted = (Vec<u32>, Vec<f32>);
+
+/// A verify step's rows, its segments and each row's pick with its probability.
+type Verified = (usize, Vec<Seg>, Vec<(u32, f32)>);
+
+mod walk;
 
 /// A tick's call to rank 0's link with the next tick's room and hold, made once the decode
 /// step's device work is queued ([`crate::device_link::DeviceLink::ahead`]).
@@ -119,6 +127,40 @@ pub(super) fn decoder_warm() -> usize {
     let window = sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
     let decoder_layers = crate::plan::n_layers().saturating_sub(encoder_layers());
     (window - 1) * decoder_layers + window
+}
+
+/// The stack's first recurrent block among the decoder layers ([encoder_layers] on), if any: its
+/// state is the fold of every row before it, so a prompt row that stopped after the encoder would
+/// leave it wrong.
+pub(super) fn recurrent_decoder_block() -> Option<usize> {
+    let encoder = encoder_layers();
+    crate::plan::description()
+        .values()
+        .gdn_layers
+        .iter()
+        .copied()
+        .find(|&layer| layer >= encoder)
+}
+
+/// Whether prompt rows before the last [decoder_warm] stop after the encoder layers: the
+/// profile's `prefill_decoder_skip` (on by default), off when a recurrent block sits among the
+/// decoder layers ([recurrent_decoder_block]; the ledger says so).
+///
+/// # Errors
+/// A profile that asks for the skip over such a stack: refused by name, not ignored.
+fn prefill_decoder_skip() -> Result<bool, String> {
+    let asked = sparkflash_model::active_profile()
+        .diagnostics
+        .prefill_decoder_skip;
+    match recurrent_decoder_block() {
+        None => Ok(asked.unwrap_or(true)),
+        Some(layer) if asked == Some(true) => Err(format!(
+            "prefill_decoder_skip: block {layer} is a Gated DeltaNet among the decoder layers, \
+             whose state folds every prompt row, so prompt rows cannot stop after the encoder \
+             (leave prefill_decoder_skip unset or false)"
+        )),
+        Some(_) => Ok(false),
+    }
 }
 
 /// The least calibrated chain probability a draft needs for a verify row of a shared speculative
@@ -232,9 +274,56 @@ struct Seq {
     verify_ms: f64,
     phase_ms: [f64; 4],
     reused: Option<usize>,
+    /// The end of the walk's last bulk chunk of this sequence, while nothing else has run on it
+    /// since ([Batch::walk_mode]): a chunk that starts there appends to the packed-key store.
+    walk_bulk_end: Option<usize>,
 }
 
 impl Seq {
+    /// A sequence waiting for a lane, with nothing run yet.
+    #[allow(clippy::too_many_arguments)]
+    fn waiting(
+        id: u64,
+        tokens: Vec<u32>,
+        images: &[VisionImage],
+        prompt_len: usize,
+        max_new: usize,
+        sampler: Sampler,
+        constraint: Option<sparkflash_api::constrained::TokenConstraint>,
+        stop_ids: &[u32],
+        exact: bool,
+        policy: DepthPolicy,
+    ) -> Self {
+        Self {
+            id,
+            tokens,
+            images: images.to_vec(),
+            prompt_len,
+            max_new,
+            sampler,
+            constraint,
+            refused: None,
+            stop_ids: stop_ids.to_vec(),
+            exact,
+            lane: None,
+            pos: 0,
+            phase: Phase::Waiting,
+            policy,
+            done: false,
+            admitted: Instant::now(),
+            prefill_ms: 0.0,
+            decode_started: None,
+            steps: 0,
+            accepted: 0,
+            verified: 0,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            phase_ms: [0.0; 4],
+            reused: None,
+            walk_bulk_end: None,
+        }
+    }
+
     fn emitted(&self) -> usize {
         self.tokens.len() - self.prompt_len
     }
@@ -278,6 +367,24 @@ fn constraint_refusal(
         .advance(id)
         .err()
         .map(|error| format!("structured output: token {id} leaves the schema: {error}"))
+}
+
+/// Refuses an id past the vocabulary: the device embedding reads row `id` of the table
+/// unchecked, and an id past it would fault the context.
+fn in_vocabulary(ids: &[u32]) -> Result<(), String> {
+    match ids.iter().find(|&&id| id as usize >= crate::plan::vocab()) {
+        Some(&id) => Err(format!(
+            "token {id} is outside the {}-token vocabulary",
+            crate::plan::vocab()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether a lane whose window rings start at `floor` has slid past a resume at `start`: the rows
+/// a resume starts read both windows behind it, the layers' and the drafter's.
+fn slid_past(floor: usize, start: usize) -> bool {
+    floor > 0 && start < floor + 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW
 }
 
 /// A lane as the scheduler sees it.
@@ -431,6 +538,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let room = device
             .max_positions
             .saturating_sub(k + draft::draft_block() + 2);
+        let decoder_skip = prefill_decoder_skip()?;
         Ok(Self {
             device,
             rows,
@@ -459,10 +567,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .prefill
                 .exact
                 .unwrap_or(false),
-            decoder_skip: sparkflash_model::active_profile()
-                .diagnostics
-                .prefill_decoder_skip
-                .unwrap_or(true),
+            decoder_skip,
             busy_chunk: busy_chunk(),
             busy_exact_steps: busy_exact_steps(),
             spec_floor: batch_spec_floor(),
@@ -543,21 +648,30 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 )
             },
         );
-        ledger.set(
-            Strategy::PromptParts,
-            Mode::native(if self.exact_prefill {
-                format!(
-                    "exact steps, {} of {R_MAX} rows a tick while other lanes decode",
-                    self.busy_exact_steps
-                )
-            } else {
-                format!(
-                    "bulk chunks, {} rows a tick while other lanes decode, the decoders' share up \
-                     to {:.2}",
-                    self.busy_chunk, self.share.most
-                )
-            }),
-        );
+        let mut parts = if self.exact_prefill {
+            format!(
+                "exact steps, {} of {R_MAX} rows a tick while other lanes decode",
+                self.busy_exact_steps
+            )
+        } else {
+            format!(
+                "bulk chunks, {} rows a tick while other lanes decode, the decoders' share up \
+                 to {:.2}",
+                self.busy_chunk, self.share.most
+            )
+        };
+        if let Some(layer) = recurrent_decoder_block() {
+            parts.push_str(&format!(
+                "; every prompt row runs the decoder layers (Gated DeltaNet block {layer} sits \
+                 among them, so the decoder skip is off)"
+            ));
+        }
+        if self.device.has_recurrent() {
+            parts.push_str(
+                "; a prompt's recurrent state is saved at the last resume boundary before its end",
+            );
+        }
+        ledger.set(Strategy::PromptParts, Mode::native(parts));
         let depth = super::spec::depth_policy(self.k);
         ledger.drafting(
             Some(format!(
@@ -590,8 +704,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             if self.reuse {
                 Mode::native(format!(
                     "a lane keeps its sequence and a prompt resumes from the longest shared prefix \
-                     (cut to the compress ratios); lanes holding more than {} rows keep them from \
+                     (cut to the compress ratios{}); lanes holding more than {} rows keep them from \
                      shorter matches",
+                    if self.device.has_recurrent() {
+                        ", then to the lane's saved recurrent point"
+                    } else {
+                        ""
+                    },
                     self.prefix_reuse_min_rows
                 ))
             } else {
@@ -652,17 +771,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 self.room
             ));
         }
-        // The device embedding reads row `id` of the table unchecked: an id past the vocabulary
-        // would fault the context, so it is refused here by name.
-        if let Some(&id) = prompt
-            .iter()
-            .find(|&&id| id as usize >= crate::plan::vocab())
-        {
-            return Err(format!(
-                "token {id} is outside the {}-token vocabulary",
-                crate::plan::vocab()
-            ));
-        }
+        in_vocabulary(prompt)?;
         let mut tokens = prompt.to_vec();
         if !images.is_empty() {
             if !self.device.has_vision() || self.exchange.is_none() {
@@ -686,12 +795,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 next = span.end();
             }
         }
-        if !sampler.is_greedy() && self.exchange.is_none() {
-            return Err(
-                "sampling needs the device exchange (SPARKFLASH_DEVICE_GATHER=0 turns it off); only greedy requests are served"
-                    .to_owned(),
-            );
-        }
+        self.servable(&sampler)?;
         if self.seqs.iter().any(|seq| seq.id == id) {
             return Err(format!("sequence {id} is already on the device"));
         }
@@ -716,34 +820,30 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             ),
             None => None,
         };
-        self.seqs.push(Seq {
+        self.seqs.push(Seq::waiting(
             id,
             tokens,
-            images: images.to_vec(),
-            prompt_len: prompt.len(),
+            images,
+            prompt.len(),
             max_new,
             sampler,
             constraint,
-            refused: None,
-            stop_ids: stop_ids.to_vec(),
+            stop_ids,
             exact,
-            lane: None,
-            pos: 0,
-            phase: Phase::Waiting,
             policy,
-            done: false,
-            admitted: Instant::now(),
-            prefill_ms: 0.0,
-            decode_started: None,
-            steps: 0,
-            accepted: 0,
-            verified: 0,
-            draft_ms: 0.0,
-            verify_ms: 0.0,
-            phase_ms: [0.0; 4],
-            reused: None,
-        });
+        ));
         self.keep_awake();
+        Ok(())
+    }
+
+    /// Refuses a sampler this epoch cannot run: anything but greedy needs the device exchange.
+    fn servable(&self, sampler: &Sampler) -> Result<(), String> {
+        if !sampler.is_greedy() && self.exchange.is_none() {
+            return Err(
+                "sampling needs the device exchange (SPARKFLASH_DEVICE_GATHER=0 turns it off); only greedy requests are served"
+                    .to_owned(),
+            );
+        }
         Ok(())
     }
 
@@ -1204,12 +1304,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                     decoder_warm(),
                 ));
             }
+            // A recurrent state holds only the lane's last position and its saved point: the
+            // prompt resumes there or from the start.
+            if self.device.has_recurrent() {
+                start = recurrent_start(start, self.device.recurrent_point(lane));
+            }
             // A lane whose window rings slid past the resume point cannot resume there (the rows
             // start reads need both windows, the layers' and the drafter's, behind it).
-            let floor = self.device.lane_floor(lane);
-            if floor > 0
-                && start < floor + 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW
-            {
+            if slid_past(self.device.lane_floor(lane), start) {
                 self.forget(lane)?;
                 start = 0;
             }
@@ -1243,6 +1345,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
             self.enter(lane)?;
             self.device.rewind_rows(start);
+            self.device.recurrent_resume(lane, start)?;
             let id = self.seqs[index].id;
             let lane_state = &mut self.lanes[lane];
             lane_state.seq = Some(id);
@@ -1267,6 +1370,19 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 bulk,
             });
         }
+    }
+
+    /// Where a prefill to `target` saves a recurrent stack's state: the last resume boundary
+    /// ([DeviceLayer::resume_step]) before the prompt's end, the latest point a later prompt can
+    /// resume from (`None` for a stack with no recurrent block, or a prompt too short to hold
+    /// one). This is the base's "save at the prompt's end" at its resume granularity: the rows
+    /// resume only on a boundary, so a save past the last one could never be resumed from, and
+    /// the prompt's last row always runs for its first token's logits.
+    fn save_point(&self, target: usize) -> Option<usize> {
+        if !self.device.has_recurrent() {
+            return None;
+        }
+        save_point(target, self.device.resume_step())
     }
 
     /// Whether a prefill from `start` to `target` takes the bulk chunks.
@@ -1354,17 +1470,23 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 decoder_warm(),
             ));
         }
+        // A recurrent state is adopted only at the point `src` saved.
+        let recurrent = self.device.has_recurrent();
+        if recurrent {
+            start = recurrent_start(start, self.device.recurrent_point(src));
+        }
         if start < seq.pos + ADOPT_MIN {
             return Ok(());
         }
         let floor = self.device.lane_floor(src).max(self.device.lane_floor(own));
-        if floor > 0
-            && start < floor + 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW
-        {
+        if slid_past(floor, start) {
             return Ok(());
         }
         if !self.device.copy_lane_prefix(own, src, start)? {
             return Ok(());
+        }
+        if recurrent {
+            self.device.recurrent_adopt(own, src, start)?;
         }
         self.lanes[own].skip_end = skip_end;
         let bulk = self.bulk_from(target, start);
@@ -1579,13 +1701,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
         let lane = self.seqs[index].lane.ok_or("prefill: no lane")?;
         let steps = self.tick_rows(false, decoding).div_ceil(R_MAX);
+        let save = self.save_point(target);
         let mut first = None;
         for _ in 0..steps {
             let p = self.seqs[index].pos;
             if p == target {
                 break;
             }
-            let n = R_MAX.min(target - p);
+            let n = R_MAX.min(save_cut(p, target, save) - p);
             self.traced(Decision::Prefill {
                 seq: self.seqs[index].id,
                 from: p,
@@ -1658,6 +1781,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 first = Some(picks[last].0);
             }
             self.seqs[index].pos = p + n;
+            if save == Some(p + n) {
+                self.device.recurrent_save(lane, p + n)?;
+            }
         }
         Ok(first)
     }
@@ -1710,6 +1836,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             1
         };
         let split = self.decoder_skip.then_some(decoder_warm());
+        let save = self.save_point(target);
         let chunk = move |p: usize, slot: usize| {
             bulk_rows(
                 target - p,
@@ -1718,6 +1845,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 split.filter(|_| slot + 1 < ways),
                 R_MAX,
             )
+            .min(save_cut(p, target, save) - p)
         };
         let pending = match self.prefill_next.take() {
             Some(next) if next.seq == id && next.p == p => Some(next),
@@ -1818,13 +1946,23 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 self.device.draft_seed(state, draft, p, n)?;
             }
             self.seqs[index].pos = after;
+            if save == Some(after) {
+                self.device.recurrent_save(lane, after)?;
+            }
             if after < target || self.seqs[index].emitted() > 0 {
                 return Ok(None);
             }
             return self.bulk_first(index, state, n, target).map(Some);
         }
         // The chunks this tick runs together: the first, then one on each further rows state while
-        // another chunk of more than R_MAX rows follows.
+        // another chunk of more than R_MAX rows follows. A recurrent block runs alone (the plan
+        // gives it one prefill way), so it never comes here.
+        if self.device.has_recurrent() {
+            return Err(
+                "prefill: a recurrent stack's prompt reached the interleaved bulk chunks"
+                    .to_owned(),
+            );
+        }
         let more = inputs.bulk_more;
         if self.prefill_more.len() < more.len() {
             self.prefill_more.resize_with(more.len(), || None);
@@ -2362,6 +2500,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
         }
         let tl = Instant::now();
+        self.device.keep_recurrent = true;
         let waited = self.device.spec_layers_gathered(
             rows,
             inputs.staged,
@@ -2372,7 +2511,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             reads,
             pos,
             n,
-        )?;
+        );
+        self.device.keep_recurrent = false;
+        let waited = waited?;
         self.send_ahead(ahead)?;
         let constraint_refs: Vec<Option<&sparkflash_api::constrained::TokenConstraint>> =
             if row_constraints.is_empty() {
@@ -2437,6 +2578,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             self.finish(index, finish, pos, step, out)?;
             return Ok(n);
         }
+        // The recurrent state ran every verify row; it keeps the last accepted row's.
+        if m + 1 < n {
+            self.device.commit_recurrent(rows, lane, m)?;
+        }
         self.device.rewind_rows(pos + m + 1);
         self.device.draft_seed(rows, draft, pos, m + 1)?;
         self.seqs[index].pos = pos + m + 1;
@@ -2451,14 +2596,15 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         Ok(n)
     }
 
-    /// One plain rows step over the sequences `group` (up to R_MAX, each its own lane): each
-    /// sequence's anchor is one row at its own position, sampled under its own sampler.
-    fn plain_step(
+    /// The device rows of one plain step over the sequences `group` (each its own lane): each
+    /// sequence's anchor `tokens[pos]` is one row at its own position, headed under its own
+    /// sampler and constraint. Answers the rows run and each row's pick; the positions and tokens
+    /// are the caller's to advance.
+    fn token_rows(
         &mut self,
         group: &[usize],
-        out: &mut Vec<Emission>,
         ahead: Ahead<'_>,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, Vec<(u32, f32)>), String> {
         let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
         let exchange = self
             .exchange
@@ -2542,7 +2688,18 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             Ok::<_, String>(picks)
         })();
         self.device.clear_segments();
-        let picks = result?;
+        Ok((n, result?))
+    }
+
+    /// One plain rows step over the sequences `group` (up to R_MAX, each its own lane): each
+    /// sequence's anchor is one row at its own position, sampled under its own sampler.
+    fn plain_step(
+        &mut self,
+        group: &[usize],
+        out: &mut Vec<Emission>,
+        ahead: Ahead<'_>,
+    ) -> Result<usize, String> {
+        let (n, picks) = self.token_rows(group, ahead)?;
         for (row, &index) in group.iter().enumerate() {
             let seq = &mut self.seqs[index];
             let pos = seq.pos;
@@ -2594,14 +2751,81 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         out: &mut Vec<Emission>,
         ahead: Ahead<'_>,
     ) -> Result<usize, String> {
-        let (rows, inputs, draft, k) = (self.rows, self.inputs, self.draft, self.k);
-        let exchange = self
-            .exchange
-            .ok_or("decode: several sequences need the exchange")?;
+        let k = self.k;
+        if self.exchange.is_none() {
+            return Err("decode: several sequences need the exchange".to_owned());
+        }
         let floor = self.spec_floor.unwrap_or(0.0);
         // The step's reads land in the decode staging.
         self.wait_ahead()?;
         let t0 = Instant::now();
+        // No sequence can take more draft rows than the anchors leave, so none drafts deeper.
+        let drafted = self.draft_group(group, k.min(R_MAX - group.len()))?;
+        let t1 = Instant::now();
+        let chains: Vec<Vec<f64>> = group
+            .iter()
+            .zip(&drafted)
+            .map(|(&index, (_, probs))| self.seqs[index].policy.chain(probs))
+            .collect();
+        let model = super::spec::batch_step_cost();
+        let depths = share_rows(&chains, R_MAX - group.len(), floor, model);
+        for ((&index, (drafts, _)), &depth) in group.iter().zip(&drafted).zip(&depths) {
+            let seq = &mut self.seqs[index];
+            let pos = seq.pos;
+            seq.verified += depth;
+            seq.tokens.truncate(pos + 1);
+            seq.tokens.extend_from_slice(&drafts[..depth]);
+        }
+        let (n, segs, picks) = self.verify_segments(group, &depths, ahead)?;
+        let (draft_ms, verify_ms) = (
+            (t1 - t0).as_secs_f64() * 1e3,
+            t1.elapsed().as_secs_f64() * 1e3,
+        );
+        for ((&index, (drafts, probs)), seg) in group.iter().zip(&drafted).zip(&segs) {
+            let depth = seg.n - 1;
+            let seq = &mut self.seqs[index];
+            let pos = seq.pos;
+            let mut m = 0usize;
+            while m < depth && drafts[m] == picks[seg.row0 + m].0 {
+                m += 1;
+            }
+            seq.policy.observe(probs, depth, m);
+            seq.steps += 1;
+            seq.accepted += m;
+            seq.draft_ms += draft_ms;
+            seq.verify_ms += verify_ms;
+            let mut step = drafts[..m].to_vec();
+            step.push(picks[seg.row0 + m].0);
+            let emitted = seq.emitted() - depth;
+            let finish = cut_step(&mut step, emitted, seq.max_new, &seq.stop_ids, seq.exact);
+            if self.print {
+                println!(
+                    "spec multi step {}: seq {} pos {pos} drafts {drafts:?} probs {probs:.3?} depth {depth} accepted {m}",
+                    seq.steps, seq.id
+                );
+            }
+            seq.tokens.truncate(pos + 1);
+            seq.tokens.extend_from_slice(&step);
+            if let Some(finish) = finish {
+                self.finish(index, finish, pos, step, out)?;
+                continue;
+            }
+            let id = seq.id;
+            self.keep_verified(index, seg, m)?;
+            out.push(Emission {
+                seq: id,
+                tokens: step,
+                done: None,
+            });
+        }
+        Ok(n)
+    }
+
+    /// Each sequence of `group`'s draft block from its anchor `tokens[pos]`, `depth` deep, in
+    /// passes of up to [DraftState::pass_seqs] blocks ([DeviceLayer::draft_blocks]): the drafts
+    /// and the drafter's probability of each.
+    fn draft_group(&mut self, group: &[usize], depth: usize) -> Result<Vec<Drafted>, String> {
+        let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
         let blocks = group
             .iter()
             .map(|&index| {
@@ -2614,8 +2838,6 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        // No sequence can take more draft rows than the anchors leave, so none drafts deeper.
-        let depth = k.min(R_MAX - group.len());
         let mut drafted = Vec::with_capacity(blocks.len());
         for pass in blocks.chunks(draft.pass_seqs()) {
             drafted.extend(self.device.draft_blocks(
@@ -2627,24 +2849,30 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 depth,
             )?);
         }
-        let t1 = Instant::now();
-        let chains: Vec<Vec<f64>> = group
-            .iter()
-            .zip(&drafted)
-            .map(|(&index, (_, probs))| self.seqs[index].policy.chain(probs))
-            .collect();
-        let model = super::spec::batch_step_cost();
-        let depths = share_rows(&chains, R_MAX - group.len(), floor, model);
+        Ok(drafted)
+    }
+
+    /// One rows step verifying each sequence of `group` as its own segment: its anchor and the
+    /// `depths[j]` drafts after it, already in `tokens[pos..]`. Every row is headed under its
+    /// sequence's sampler and seeds its lane's drafter rings. Answers the rows, the segments
+    /// and each row's pick; the acceptance is the caller's.
+    fn verify_segments(
+        &mut self,
+        group: &[usize],
+        depths: &[usize],
+        ahead: Ahead<'_>,
+    ) -> Result<Verified, String> {
+        let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
+        let exchange = self
+            .exchange
+            .ok_or("decode: several sequences need the exchange")?;
         let mut segs = Vec::with_capacity(group.len());
         let mut ids = Vec::with_capacity(R_MAX * 4);
         let mut parts = Vec::new();
         let mut row0 = 0;
-        for ((&index, (drafts, _)), &depth) in group.iter().zip(&drafted).zip(&depths) {
-            let seq = &mut self.seqs[index];
+        for (&index, &depth) in group.iter().zip(depths) {
+            let seq = &self.seqs[index];
             let (pos, n) = (seq.pos, depth + 1);
-            seq.verified += depth;
-            seq.tokens.truncate(pos + 1);
-            seq.tokens.extend_from_slice(&drafts[..depth]);
             segs.push(Seg {
                 lane: seq.lane.ok_or("decode: no lane")?,
                 p0: pos,
@@ -2685,7 +2913,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         )?;
         let (room, hold) = (self.room(), self.hold_after());
         let result = (|| {
-            self.device.spec_layers_gathered(
+            self.device.keep_recurrent = true;
+            let layers = self.device.spec_layers_gathered(
                 rows,
                 inputs.staged,
                 &inputs.config.engram_layer_ids,
@@ -2695,7 +2924,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 None,
                 0,
                 n,
-            )?;
+            );
+            self.device.keep_recurrent = false;
+            layers?;
             ahead(room, hold)?;
             let samplers: Vec<(Sampler, usize)> = group
                 .iter()
@@ -2714,51 +2945,22 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             Ok::<_, String>(picks)
         })();
         self.device.clear_segments();
-        let picks = result?;
-        let (draft_ms, verify_ms) = (
-            (t1 - t0).as_secs_f64() * 1e3,
-            t1.elapsed().as_secs_f64() * 1e3,
-        );
-        for ((&index, (drafts, probs)), seg) in group.iter().zip(&drafted).zip(&segs) {
-            let depth = seg.n - 1;
-            let seq = &mut self.seqs[index];
-            let pos = seq.pos;
-            let mut m = 0usize;
-            while m < depth && drafts[m] == picks[seg.row0 + m].0 {
-                m += 1;
-            }
-            seq.policy.observe(probs, depth, m);
-            seq.steps += 1;
-            seq.accepted += m;
-            seq.draft_ms += draft_ms;
-            seq.verify_ms += verify_ms;
-            let mut step = drafts[..m].to_vec();
-            step.push(picks[seg.row0 + m].0);
-            let emitted = seq.emitted() - depth;
-            let finish = cut_step(&mut step, emitted, seq.max_new, &seq.stop_ids, seq.exact);
-            if self.print {
-                println!(
-                    "spec multi step {}: seq {} pos {pos} drafts {drafts:?} probs {probs:.3?} depth {depth} accepted {m}",
-                    seq.steps, seq.id
-                );
-            }
-            seq.tokens.truncate(pos + 1);
-            seq.tokens.extend_from_slice(&step);
-            if let Some(finish) = finish {
-                self.finish(index, finish, pos, step, out)?;
-                continue;
-            }
-            seq.pos = pos + m + 1;
-            let id = seq.id;
-            self.enter(seg.lane)?;
-            self.device.rewind_rows(pos + m + 1);
-            out.push(Emission {
-                seq: id,
-                tokens: step,
-                done: None,
-            });
+        Ok((n, segs, result?))
+    }
+
+    /// Keeps the anchor and the first `m` drafts of sequence `index`'s verify segment `seg`:
+    /// its position moves past them, and its lane's state goes back to there.
+    fn keep_verified(&mut self, index: usize, seg: &Seg, m: usize) -> Result<(), String> {
+        let pos = self.seqs[index].pos;
+        self.seqs[index].pos = pos + m + 1;
+        // The recurrent state ran every verify row; it keeps the last accepted row's.
+        if m + 1 < seg.n {
+            self.device
+                .commit_recurrent(self.rows, seg.lane, seg.row0 + m)?;
         }
-        Ok(n)
+        self.enter(seg.lane)?;
+        self.device.rewind_rows(pos + m + 1);
+        Ok(())
     }
 }
 

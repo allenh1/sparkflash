@@ -1601,6 +1601,14 @@ impl DeviceLayer<'_> {
                 let merge = merge && chunks.len() > 1 && !self.routed_format_serves(layer);
                 self.set_seam_weights(*weights);
                 let slot = engram_layers.iter().position(|&target| target == layer);
+                // A block that runs its parts one at a time takes each chunk through them whole.
+                if !Self::block_fused(layer) {
+                    for &(rows, lane, p0, n, _) in chunks {
+                        self.enter_lane(lane)?;
+                        self.run_layer_rows(rows, layer, p0, n)?;
+                    }
+                    continue;
+                }
                 for &(rows, lane, p0, n, task) in chunks {
                     self.enter_lane(lane)?;
                     if let (Some(reads), Some((task, pinned)), Some(slot)) = (reads, task, slot) {
@@ -1687,8 +1695,47 @@ impl DeviceLayer<'_> {
         }
         for (layer, weights) in staged.iter().enumerate() {
             self.set_seam_weights(*weights);
-            let Some(dir) = dump.as_deref() else {
+            let Some(dir) = dump.as_deref().filter(|_| Self::block_fused(layer)) else {
                 self.run_layer_rows(rows, layer, p0, n)?;
+                // A block that runs its parts one at a time: what its attention left (a
+                // grouped-query block's f32 rows too) and its stream out.
+                if let Some(dir) = dump.as_deref() {
+                    let name = format!("L{layer:02}");
+                    let mut buffers = vec![
+                        ("attn_normed", b.normed, n * dim * 4),
+                        ("attn_out", b.attn_out, n * dim * 2),
+                        ("attn_reduced", b.reduced, n * dim * 2),
+                        ("stream", b.stream, n * hc * dim * 4),
+                    ];
+                    if let Some(grouped) = rows.grouped.as_ref() {
+                        let (query, kv) = (grouped.shape.query_width(), grouped.shape.kv_width());
+                        let g = grouped.rows;
+                        buffers.extend([
+                            ("gqa_query", g.query.0, n * query * 4),
+                            ("gqa_key", g.key.0, n * kv * 4),
+                            ("gqa_value", g.value.0, n * kv * 4),
+                            ("gqa_attended", g.attended.0, n * query * 4),
+                        ]);
+                    }
+                    if let Some(recurrent) = rows
+                        .recurrent
+                        .as_ref()
+                        .filter(|_| super::rows::recurrent_block(layer).is_ok())
+                    {
+                        let (conv, value) = (
+                            recurrent.geometry.conv_width(),
+                            recurrent.geometry.value_width(),
+                        );
+                        let g = recurrent.rows;
+                        buffers.extend([
+                            ("gdn_raw", g.raw.0, n * conv * 4),
+                            ("gdn_z", g.z.0, n * value * 4),
+                            ("gdn_mixed", g.mixed.0, n * conv * 4),
+                            ("gdn_gated", g.attended.0, n * value * 4),
+                        ]);
+                    }
+                    self.rows_dump(dir, &name, &buffers, p0, n)?;
+                }
                 continue;
             };
             let name = format!("L{layer:02}");
@@ -1699,8 +1746,8 @@ impl DeviceLayer<'_> {
                 &[
                     ("attn_normed", b.normed, n * dim * 4),
                     ("attn_mix", b.attn_mix, n * super::rows::MIX_ROWS * 4),
-                    ("attn_out_bf16", b.attn_out, n * dim * 2),
-                    ("attn_reduced_bf16", b.reduced, n * dim * 2),
+                    ("attn_out", b.attn_out, n * dim * 2),
+                    ("attn_reduced", b.reduced, n * dim * 2),
                 ],
                 p0,
                 n,
@@ -1711,8 +1758,8 @@ impl DeviceLayer<'_> {
                 &name,
                 &[
                     ("ffn_mix", b.ffn_mix, n * super::rows::MIX_ROWS * 4),
-                    ("ffn_x_bf16", b.ffn_x, n * dim * 2),
-                    ("moe_reduced_bf16", b.moe_reduced, n * dim * 2),
+                    ("ffn_x", b.ffn_x, n * dim * 2),
+                    ("moe_reduced", b.moe_reduced, n * dim * 2),
                     ("stream", b.stream, n * hc * dim * 4),
                 ],
                 p0,
@@ -1723,7 +1770,8 @@ impl DeviceLayer<'_> {
         Ok(())
     }
 
-    /// Each `(suffix, buffer, bytes)` of the rows as `<dir>/<name>-<suffix>.bin`, after the device
+    /// Each `(suffix, buffer, bytes)` of the rows as `<dir>/<name>-<suffix>.bin` (a suffix names its
+    /// workspace span, whose dtype the span documents; the BF16 spans are half the f32 width), after the device
     /// has finished every launch queued so far. A diagnostic: it stalls the step at each call.
     fn rows_dump(
         &self,
@@ -2113,6 +2161,32 @@ pub(super) fn serve(
             link.fail(error);
         }
         served
+    })
+}
+
+/// The conformance fixture's walk ([crate::device_link::WalkCommand]) on the serving scheduler:
+/// each command runs on this thread, through the scheduler's own prefill and token-rows bodies,
+/// until every sender is gone. The runtime owns reuse and the chunks here, so the scheduler runs
+/// in its walk mode ([Batch::walk_mode]).
+pub(super) fn serve_walk(
+    device: &mut DeviceLayer<'_>,
+    rows: &RowsState,
+    draft: &DraftState,
+    inputs: &SpecInputs<'_>,
+    k: usize,
+    walk: &std::sync::mpsc::Receiver<crate::device_link::WalkRequest>,
+) -> Result<(), String> {
+    std::thread::scope(|scope| {
+        let pools = Pools::start(scope, inputs);
+        let mut batch = Batch::new(device, rows, draft, inputs, &pools, k)?;
+        batch.walk_mode();
+        println!("walk server: {}", batch.describe());
+        while let Ok(request) = walk.recv() {
+            let answer = batch.walk_command(request.command);
+            // A walk that left before its answer loses only that answer.
+            let _ = request.reply.send(answer);
+        }
+        Ok(())
     })
 }
 

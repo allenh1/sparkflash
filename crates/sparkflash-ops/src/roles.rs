@@ -218,6 +218,10 @@ pub struct SegmentRows<'a> {
     /// The part's regions in this sequence's lane, in the order the part declares them. A
     /// positional region is backed up to `position + rows` rows.
     pub regions: &'a [Deviceptr],
+    /// A verify pass's snapshot slabs, one for each of the part's recurrent regions in their
+    /// order: slab r holds `rows` copies of its region a region's bytes apart, copy t the region
+    /// as it stood after the segment's row t. Empty when the pass keeps none.
+    pub snapshots: &'a [Deviceptr],
 }
 
 /// The launch half of a body's host: every launch on the host's stream, in the order the body
@@ -1099,6 +1103,90 @@ impl SplitSwiGlu {
     }
 }
 
+/// The SwiGLU a [GatedMlp] runs between its projections: `out = silu(gate) * up` over `count`
+/// f32 elements, the gate clamped above and the up both ways at `limit` first when it is set.
+///
+/// The role's own body is [SplitSwiGlu]; a host that loads another kernel of the same
+/// arithmetic (DeepSeek's `opt_rows_shared_swiglu`) brings that instead.
+pub trait SwiGluBody {
+    /// The SwiGLU on `cx`'s stream.
+    ///
+    /// # Errors
+    /// A limit the body has no clamped form for, or the driver's refusal.
+    fn swiglu<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        io: (Deviceptr, Deviceptr, Deviceptr),
+        count: usize,
+        limit: Option<f32>,
+    ) -> Result<(), BackendError>;
+}
+
+impl SwiGluBody for SplitSwiGlu {
+    fn swiglu<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        io: (Deviceptr, Deviceptr, Deviceptr),
+        count: usize,
+        limit: Option<f32>,
+    ) -> Result<(), BackendError> {
+        self.run(cx, io, count, limit)
+    }
+}
+
+/// A gated MLP's three projections in the arm's own format, `width` the gate's (and the up's)
+/// rows as the rank holds them: `down(silu(gate(x)) * up(x))`.
+///
+/// The dense arm's MLPs and shared experts and DeepSeek's dense-MLP blocks and shared experts on
+/// its dense format route run this one body: each host brings its projection dispatch
+/// ([DeviceCx::project]) and its SwiGLU ([SwiGluBody]).
+#[derive(Debug, Clone, Copy)]
+pub struct GatedMlp<'a, L: ?Sized> {
+    /// The gate projection.
+    pub gate: &'a L,
+    /// The up projection.
+    pub up: &'a L,
+    /// The down projection.
+    pub down: &'a L,
+    /// The gate's rows as the rank holds them.
+    pub width: usize,
+}
+
+/// Where a [GatedMlp] pass reads and writes: the normed rows, the gate's and the up's scratch
+/// (the up's also takes the SwiGLU's product) and the down's output.
+#[derive(Debug, Clone, Copy)]
+pub struct MlpRows {
+    /// The normed rows the gate and the up read.
+    pub input: Deviceptr,
+    /// The gate's scratch, `[rows][width]` f32.
+    pub gate: Deviceptr,
+    /// The up's scratch, `[rows][width]` f32, then the SwiGLU's product the down reads.
+    pub up: Deviceptr,
+    /// The down's output.
+    pub output: Deviceptr,
+}
+
+impl<L: ?Sized> GatedMlp<'_, L> {
+    /// The MLP over `rows` rows on `cx`, the gate and up clamped to `limit` first when given.
+    ///
+    /// # Errors
+    /// A projection the arm does not run, a limit without the clamped body, or the driver's
+    /// refusal.
+    pub fn run<C: DeviceCx<Linear = L>, S: SwiGluBody + ?Sized>(
+        &self,
+        cx: &C,
+        swiglu: &S,
+        at: &MlpRows,
+        rows: usize,
+        limit: Option<f32>,
+    ) -> Result<(), BackendError> {
+        cx.project(self.gate, at.input, at.gate, rows)?;
+        cx.project(self.up, at.input, at.up, rows)?;
+        swiglu.swiglu(cx, (at.gate, at.up, at.up), rows * self.width, limit)?;
+        cx.project(self.down, at.up, at.output, rows)
+    }
+}
+
 /// SwiGLU over fused gate-up rows under a limit, `q4e_swiglu_limited` (GLM's MLPs and experts):
 /// each `[2 * width]` row's halves into a `[width]` row, a block a 256-float slice of a row.
 #[derive(Clone, Copy, Debug)]
@@ -1390,6 +1478,250 @@ impl GqaAttention {
                 Ok(())
             }
         }
+    }
+}
+
+/// A grouped-query attention layer's four projections in the arm's own format and its q/k
+/// RMSNorm gains (each where the layer has them): the query, key and value projections of the
+/// normed rows, [GqaAttention]'s heads over every row, then a segment at a time the rotary, the
+/// cache append and the attention over the segment's `[keys, values]` regions, and the output
+/// projection of the attended heads.
+///
+/// The dense arm's grouped-query layers and DeepSeek's grouped-query blocks on its dense format
+/// route run this one body: each host brings its projection dispatch ([DeviceCx::project]) and
+/// its segments' cache regions ([DeviceCx::segments]).
+#[derive(Debug, Clone, Copy)]
+pub struct GqaLayer<'a, L: ?Sized> {
+    /// The query projection (the interleaved query-and-gate one on a gated layer).
+    pub q: &'a L,
+    /// The key projection.
+    pub k: &'a L,
+    /// The value projection.
+    pub v: &'a L,
+    /// The output projection.
+    pub o: &'a L,
+    /// The query heads' and the key heads' RMSNorm gains.
+    pub norms: (Option<Deviceptr>, Option<Deviceptr>),
+}
+
+impl<L: ?Sized> GqaLayer<'_, L> {
+    /// The layer over the pass's rows on `cx`: `input`'s normed rows into `output`'s projected
+    /// ones, through `rows`' scratch, the norms at `eps` (zero-centred when `zero_centred`).
+    ///
+    /// # Errors
+    /// A segment whose regions are not one key and one value cache, a projection the arm does not
+    /// run, or the driver's refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run<C: DeviceCx<Linear = L>>(
+        &self,
+        cx: &C,
+        (attention, norm): (&GqaAttention, &Norm),
+        shape: GqaShape,
+        rows: &GqaRows,
+        (input, output): (Deviceptr, Deviceptr),
+        (eps, zero_centred): (f32, bool),
+    ) -> Result<(), BackendError> {
+        let count = cx.rows();
+        let projected = if shape.gated {
+            rows.interleaved
+        } else {
+            rows.query
+        };
+        cx.project(self.q, input, projected, count)?;
+        cx.project(self.k, input, rows.key, count)?;
+        cx.project(self.v, input, rows.value, count)?;
+        attention.heads(
+            cx,
+            norm,
+            shape,
+            rows,
+            self.norms,
+            (eps, zero_centred),
+            count,
+        )?;
+        for segment in cx.segments() {
+            let &[keys, values] = segment.regions else {
+                return Err(BackendError::new(
+                    ROLE,
+                    format!(
+                        "a grouped-query segment holds {} cache regions, not a key and a value one",
+                        segment.regions.len()
+                    ),
+                ));
+            };
+            let span = (segment.first, segment.rows);
+            attention.append(cx, shape, rows, (keys, values), segment.position, span)?;
+            // The partials are one segment's: the combine reads them before the next segment's
+            // attention writes them, both on the one stream.
+            attention.attend(
+                cx,
+                shape,
+                rows,
+                (keys, values),
+                segment.position,
+                span,
+                || Ok(()),
+            )?;
+        }
+        cx.project(self.o, rows.attended, output, count)
+    }
+}
+
+/// The f32 rows a Gated DeltaNet layer works in, a row a token, at the rank's share of its heads.
+#[derive(Clone, Copy, Debug)]
+pub struct GdnRows {
+    /// The fused q/k/v projection, `[rows][conv_width]`.
+    pub raw: Deviceptr,
+    /// The output gate's projection, `[rows][value_width]`.
+    pub z: Deviceptr,
+    /// The beta logits, `[rows][heads]`.
+    pub b: Deviceptr,
+    /// The decay logits, `[rows][heads]`.
+    pub a: Deviceptr,
+    /// The convolved rows, `[rows][conv_width]`.
+    pub mixed: Deviceptr,
+    /// The normalised q and k ([crate::gdn::GdnGeometry::qk_floats]).
+    pub qk: Deviceptr,
+    /// Each row's (decay, beta) per value head.
+    pub decay: Deviceptr,
+    /// The raw head outputs and, in place, their gated norm, `[rows][value_width]`.
+    pub attended: Deviceptr,
+}
+
+/// A Gated DeltaNet layer's projections in the arm's own format and its other weights: the
+/// fused q/k/v, output gate, beta and decay projections of the normed rows; then a segment at a
+/// time the conv over its rows from its history and the history advanced past them; the prep
+/// over every row; a segment at a time the scan from its state, in place; the gated norm over
+/// every row; and `out_proj` of the normed heads.
+///
+/// Every row count takes these kernels, so a row's bits do not depend on what it shares a pass
+/// with. A segment's regions are its conv history and its delta-rule state; a verify pass's
+/// segment hands a snapshot slab for each ([SegmentRows::snapshots]), and the conv and the scan
+/// leave the state after each of its rows there.
+///
+/// The dense arm's Gated DeltaNet layers and DeepSeek's recurrent blocks on its dense format
+/// route run this one body: each host brings its projection dispatch ([DeviceCx::project]) and
+/// its segments' state regions ([DeviceCx::segments]).
+#[derive(Debug, Clone, Copy)]
+pub struct GdnLayer<'a, L: ?Sized> {
+    /// The fused q/k/v projection.
+    pub qkv: &'a L,
+    /// The output gate's projection.
+    pub z: &'a L,
+    /// The beta logits' projection.
+    pub b: &'a L,
+    /// The decay logits' projection.
+    pub a: &'a L,
+    /// `out_proj`.
+    pub out: &'a L,
+    /// The conv weights, BF16 `[conv_width][taps]`.
+    pub conv: Deviceptr,
+    /// The decay vectors, `A_log` and `dt_bias`.
+    pub decay: (Deviceptr, Deviceptr),
+    /// The gated norm's gains, BF16 a value head's width.
+    pub norm: Deviceptr,
+}
+
+impl<L: ?Sized> GdnLayer<'_, L> {
+    /// The layer over the pass's rows on `cx`: `input`'s normed rows into `output`'s projected
+    /// ones, through `rows`' scratch, the scan on `scan` at its launch, the gated norm at `eps`
+    /// with a sigmoid gate when `sigmoid` (else SiLU).
+    ///
+    /// # Errors
+    /// A segment whose regions are not one conv history and one state, or whose snapshots are
+    /// neither none nor one for each; a projection the arm does not run; or the driver's refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run<C: DeviceCx<Linear = L>>(
+        &self,
+        cx: &C,
+        (chunk, scan): (&crate::gdn::GdnChunk, (Bound, Launch)),
+        geometry: &crate::gdn::GdnGeometry,
+        rows: &GdnRows,
+        (input, output): (Deviceptr, Deviceptr),
+        (eps, sigmoid): (f32, bool),
+    ) -> Result<(), BackendError> {
+        let count = cx.rows();
+        let width = geometry.conv_width();
+        let conv = (width, geometry.taps);
+        cx.project(self.qkv, input, rows.raw, count)?;
+        cx.project(self.z, input, rows.z, count)?;
+        cx.project(self.b, input, rows.b, count)?;
+        cx.project(self.a, input, rows.a, count)?;
+        let state = |segment: &SegmentRows<'_>| -> Result<_, BackendError> {
+            let &[history, state] = segment.regions else {
+                return Err(BackendError::new(
+                    ROLE,
+                    format!(
+                        "a Gated DeltaNet segment holds {} state regions, not a conv history and a state",
+                        segment.regions.len()
+                    ),
+                ));
+            };
+            let keep = |slab: Deviceptr, bytes: usize| (slab.0, segment.rows, (bytes / 4) as u64);
+            let snapshots = match *segment.snapshots {
+                [] => ((0, 0, 0), (0, 0, 0)),
+                [windows, states] => (
+                    keep(windows, geometry.conv_bytes()),
+                    keep(states, geometry.state_bytes()),
+                ),
+                ref other => {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!(
+                            "a Gated DeltaNet segment hands {} snapshot slabs, not none or one for each of its two regions",
+                            other.len()
+                        ),
+                    ));
+                }
+            };
+            Ok((history, state, snapshots))
+        };
+        for segment in cx.segments() {
+            let (history, _, (windows, _)) = state(&segment)?;
+            let at = segment.first * width * 4;
+            let rows_in = crate::gdn::ConvRows {
+                raw: rows.raw.offset(at),
+                history,
+                weight: self.conv,
+                out: rows.mixed.offset(at),
+            };
+            chunk.conv.run(cx, &rows_in, conv, segment.rows, windows)?;
+        }
+        chunk.prep(
+            cx,
+            geometry,
+            (rows.mixed, rows.a, rows.b),
+            self.decay,
+            (rows.qk, rows.decay),
+            count,
+        )?;
+        let qk_row = geometry.key_heads * crate::gdn::gdn_qk_row(geometry.key_dim) * 4;
+        for segment in cx.segments() {
+            let (_, state, (_, states)) = state(&segment)?;
+            let first = segment.first;
+            chunk.scan(
+                cx,
+                scan,
+                geometry,
+                (
+                    rows.qk.offset(first * qk_row),
+                    rows.decay.offset(first * geometry.heads * 8),
+                    rows.mixed.offset(first * width * 4),
+                ),
+                (state, state),
+                rows.attended.offset(first * geometry.value_width() * 4),
+                segment.rows,
+                states,
+            )?;
+        }
+        chunk.gate.run(
+            cx,
+            (rows.attended, rows.z, self.norm, rows.attended),
+            (geometry.heads, geometry.value_dim),
+            (eps, sigmoid),
+            count,
+        )?;
+        cx.project(self.out, rows.attended, output, count)
     }
 }
 

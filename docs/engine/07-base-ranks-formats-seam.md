@@ -144,7 +144,36 @@ which is the same single sum. World W is compared against the host arm's own out
 to that file exactly. Drift between a world's reference and the global one is printed with the
 prompts that differ and the top-2 logprob gap at the first divergence rather than tolerated,
 because a difference that moves a token is the failure the rule exists to attribute; token ids
-are never compared with a tolerance.
+are never compared with a tolerance, with one stated exception below.
+
+**The one exception: a measured tie band for the regrouping variants (owner-approved
+2026-11-24).** The two variants whose expert sum is not regrouping-invariant, `mx-fp8-row` and
+`joint-nvfp4-mxfp8-row` (the script's `REGROUPING_VARIANT`), may run with `--tie-band B`. Every
+other variant is refused the flag and stays on exact ids. Under the band every position is still
+compared in the reference's context. At a divergence the device's id must be one of the reference's
+eight recorded alternatives (`.tops.json`), at most `B` nats under the reference's choice; the
+device is then re-run from the reference's prefix through that position, and the next stretch is
+held to exact ids again. An id outside the alternatives, or a gap above `B`, fails. `B` is measured,
+not chosen. On the synthetic fixture with row-scaled E4M3 experts, regrouping the host arm's own sum
+(its world-2 and world-4 splits against world 1, 186 and 185 shared alternatives) moves a logprob by at
+most 0.0986 nats. Two orders can each drift that far in opposite directions, so `B = 0.2`. The limit
+is stated plainly: this fixture's logits are near-uniform (median top-1 to top-2 gap 0.089 nats over
+its 24 positions), so on it the band admits most alternatives and the check is mainly that the
+device's choice is a recorded alternative and that every stretch between ties is exact. A checkpoint
+with real margins makes the same rule much tighter.
+
+**The same band for the foreign-part variants (owner-approved 2026-11-24).** The owner widened the
+exception to the variants whose device part runs a kernel the host cannot reproduce:
+`gqa-dense` and `gdn-dense`, whose device kernels use the fast-math `__expf` and split partials,
+and `gdn-decoder` (the script's `TIE_BAND_VARIANTS`, each with its reason). The owner's rule is that
+"tie gates are a last resort, but expected in some cases". The flag is the same and so is the
+check. For these variants the band cannot be measured the way the regrouping band was. Their host
+references at worlds 1, 2 and 4 agree to the bit: zero drift over 512 shared alternatives. So they
+take the largest band measured among the tie variants, `B = 0.2`, and the doc says so rather than
+calling it measured. The ties they actually take are far inside it: 0.0039 nats (`gqa-dense`) and
+0.0022 nats (`gdn-dense`), one each. `gdn-decoder` needs no tie. A checkpoint with real margins, or
+a host that emulates the device's exponential, would let these bands be measured. Until then a
+tie above 0.01 nats on these variants is investigated before it is accepted.
 
 ### 3.1 Where the proof stands (review of `1ef7a6ca`, 2026-11-23)
 
@@ -716,7 +745,9 @@ from the host's (relative L2, with the normed input equal to 4.6e-6), the FFN 2.
 stream 4.2%. So the world-1 PASS shows the ids agree where the margins hold, not that the two
 arms' bits agree, and an exact-id bar between them at W > 1 is a property of the fixture's
 margins, not of the implementation. Worlds 2 and 4 are recorded as **not passed, no fault
-found**; the bar they are held to is the open decision.
+found**.
+
+**Decision (2026-11-24, the owner): there is no exact-id bar at W > 1 on the synthetic fixture.** Its near-uniform logits flip on the split's BF16 reduce, which is the served layout's arithmetic and not a fault, and the released models serve correctly at four ranks on this branch (DeepSeek's greedy answers equal production's; Inkling, GLM and Qwen3.8 answer correctly). World 1 keeps the exact-id bar against the host arm; worlds 2 and 4 are proved by opening, binding and serving the fixture, and by the released models.
 
 **The stored-format sweep at world 1 (2026-11-24).** The eight non-released variants were written
 and run on the device arm at world 1 (`fp8-f32`, `fp8-bf16`, `bf16`, `packed-bf16`, `nvfp4-qwen`,
@@ -753,6 +784,147 @@ order the sweep's refusals fall:
 3. **The dense projections** (attention, indexer, shared expert, MTP projections) for the FP8 tile
    and BF16 classes, and the layout's dense-class dtypes for the MLA tensors.
 4. **The catalogue claims** for each symbol, so the open resolves them.
+
+**The sweep after the served routes (2026-11-24, world 1, one GPU).** Every non-released
+variant now runs on the device arm at world 1 and agrees with `host-reference-w1.json`. Seven
+of them agree on exact ids. The two regrouping variants agree under the measured tie band
+(section 3, `B = 0.2`).
+
+| variant | build | result |
+|---|---|---|
+| nvfp4-qwen, nvfp4-inkling | sweep `e` | PASS, exact ids |
+| bf16, packed-bf16 | `0a9c8214` (binary `57f397d6`) | PASS, exact ids |
+| dense-mlp (a dense-FFN prefix in the dense class) | `0a9c8214` (binary `57f397d6`) | PASS, exact ids |
+| fp8-f32, fp8-bf16 | `8d8bf22` (binary `42759ebb`) | PASS, exact ids |
+| mx-fp8-row | `8d8bf22` (binary `42759ebb`) | PASS at 2 ties: prompt 0 position 4 (0.023 nats), prompt 2 position 1 (0.165) |
+| joint (`nvfp4-qwen@0-3`, `mx-fp8-row@4-7`) | `8d8bf22` (binary `42759ebb`) | PASS at 4 ties: prompt 0 positions 1 and 3 (0.061, 0.018), prompt 2 positions 2 and 7 (0.019, 0.023) |
+
+Before `e5a6755e` both FP8-tile variants failed with layer 0's attention output entirely zero.
+Embedding and normed rows matched the host (max difference 1.06e-5). The attention bind gave every
+non-B12x stored tensor its own weight pointer in the scale slot, so the dense format route read a
+128-wide FP8 class's codes as its scales. A scaled stored class now binds its `{stem}.scale` plane,
+and is refused by name when that plane is absent. `check_operand_bind` requires two buffers for such
+a class and still requires one for an unscaled tensor. The released classes are all B12x and take
+the unchanged branch. The nvfp4 rows come from an earlier build of the same day; the end-of-milestone
+battery reruns every variant on one build.
+
+### 3.2 The end battery (2026-11-25)
+
+The battery ran on one build of each side: the reference `da5f4d71` (the milestone's base,
+`onboard/sprint2`), the tip `80ea17e4`, and the fix `7a235451`. The fix restored the released
+drafter cubin and moved the format routes' loads into their own images' entries. The commits after
+it change tests, the layout plan's MXFP8 dense class, lint rewrites and cfg gates. Rule 1 was
+measured again at the final tip `8e40d743` (below).
+
+**Rule 1 (the released DeepSeek).** At `80ea17e4` the open manifest differed from production
+(record line 4, launch 5497): `opt_draft_sm121.cubin` had moved (`6b6fe79b` against production's
+`12743980`). The fix keeps the released drafter's norm entry in the released cubin, and puts the
+dense route's normed entry in `opt_draft_dense_sm121.cubin`. At `7a235451` the cubin is
+byte-identical to production. Production `prod6` against the fix, four alternating pairs:
+
+| measure | prod6 median | fix median | difference |
+|---|---|---|---|
+| prefill | 6,895.67 | 6,893.98 | -0.02% |
+| decode_1 | 100.58 | 100.14 | -0.4% |
+| decode_8 | 28.84 | 28.80 | -0.1% |
+
+All four pairs are identical on the manifest (93,386 records on ranks 0-2, 93,394 on rank 3),
+the launch trace (254,743 launches; 255,332 on rank 3) and the tick trace (253 decisions). The
+m2 baseline against the fix is identical on the same three.
+
+At the final tip `8e40d743` (binary `60bc8a2d`, 153 cubins, every cubin equal to the fix build's,
+`opt_draft_sm121.cubin` equal to production's), two more alternating pairs against `prod6` and
+one against the m2 baseline are identical on manifest, launch and tick on every rank. Speed:
+prod 100.54, 100.34 against the tip's 100.41, 100.68 (decode_1); prod 28.72, 28.73 against
+28.94, 28.78 (decode_8); prefill prod 6,448, 6,773 against 6,487, 7,118; draft accept 0.786 for
+all four. DeepSeek `269f7b99` was restored
+after the battery and answered `IDENTICAL to reference: 5 of 5`.
+
+**Second shape (item 2, `80ea17e4`, worlds 2 and 4).** PASS with exact ids: fp8-f32, fp8-bf16,
+bf16, packed-bf16, dense-mlp at world 2. PASS under the tie band `B = 0.2`: mx-fp8-row, joint
+(`nvfp4-qwen@0-3`, `mx-fp8-row@4-7`), gqa-dense, gdn-dense, gdn-decoder. The exact-id runs of
+released and both nvfp4 variants (worlds 2 and 4), and of dense-mlp at world 4, diverge. Released
+and nvfp4-qwen diverge at the same places (prompt 1 position 4, prompt 2 position 6). Every one of
+those partings is a host near-tie that goes to the host's second choice (gaps 0.005 to 0.036 at
+world 2 prompt 1 position 4, world 2 prompt 2 position 6, world 4 prompt 1 position 2, and dense-mlp
+world 4 prompt 2 position 0), and nothing parts outside the host's top eight. The nvfp4 variants'
+host reference is byte-identical to released's, so they part at the same places. Under the
+owner's decision of 2026-11-24 (§3.1) there is no exact-id bar at W > 1 on the synthetic
+fixture: worlds 2 and 4 are proved by opening, binding and serving it, and all four did. They
+pass that bar. The tie band stays where §3 puts it, on the regrouping and foreign-part variants;
+the script still refuses it for these four, and no rerun was needed.
+
+**Served gates (item 3), reference against tip, same cubins:**
+
+| arm | lanes (alone; four at once) | sampled lanes | interleave | turns |
+|---|---|---|---|---|
+| Qwen3.8 | ref 64.2; 80.9, 83.7. tip 64.8; 81.9, 83.8 | ref 40.2; 49.1, 47.1. tip 40.2; 48.1, 48.2 | FAIL on both (RDMA row length, below) | FAIL on both |
+| GLM-5.3-Flash | ref 27.2; 45.5, 46.0. tip 22.7; 37.0, 56.5 | ref 34.4; 40.5, 45.3. tip 32.9; 36.1, 46.7 | PASS on both | FAIL on both |
+| Inkling-2-Small | ref does not open (no reference) . tip 28.7; 29.1, 29.0 | tip 28.4; 28.0, 28.1 | PASS | FAIL |
+| Dory1.0-4B | ref 33.1; 110.9, 111.4. tip 33.3; 111.4, 110.9 | ref 28.2; 71.0, 70.9. tip 28.3; 70.6, 70.3 | d2 flaky on both (ref FAIL, PASS; tip FAIL, FAIL, PASS) | PASS on both |
+| dense TP4 | ref 252.2; 550.8, 554.5. tip 246.4; 541.0, 542.7 | ref 174.9; 278.2, 277.9. tip 173.0; 273.2, 272.4 | PASS | FAIL on both |
+
+GLM's tip number alone (22.7 against 27.2) was rerun as an A/B on the fix build, three
+alternating rounds on the same cubins:
+
+| GLM-5.3-Flash | lanes alone | four at once | sampled alone | sampled four at once |
+|---|---|---|---|---|
+| reference, round 1 | 44.4 | 56.0, 54.7 | 38.9 | 46.0, 46.9 |
+| fix, round 1 | 45.2 | 56.4, 56.3 | 38.7 | 46.6, 47.4 |
+| fix, round 2 | 44.9 | 55.5, 56.5 | 38.8 | 46.5, 47.0 |
+| fix, round 3 | 44.5 | 55.9, 55.9 | 38.6 | 46.2, 47.1 |
+
+GLM is level with the reference, and the battery's 22.7 and 27.2 were both noise. The reference's
+rounds 2 and 3 did not open: the lead ran out of memory at load, each time just after a fix-build
+GLM group had stopped. The restore of DeepSeek right after the last fix round hit the same
+out-of-memory and was relaunched once the memory was back. A group that loads straight after
+another one's stop can find the last one's memory still held.
+
+The turns failures are the same on both builds. Every turn reports `cached 0`. Rank 0 logs the
+reuse (`prefix reuse by text ... 25 to forward`), so the reuse happens and the count is not
+reported. The think-dropped turn also differs from cold on dense. The Qwen interleave failure is
+the same on both builds: `direct-RDMA exchange: protocol violation: rank N published a row length
+that is not the one this round sent`. A traced rerun (`SPARKFLASH_GROUP_TRACE`) shows every rank
+replaying the same frames in the same order up to the failing step (`[(3, 9664)]`, a lone
+member's round, exchange round 7489). Rank 1 alone sent a different row length. The frames carry
+each member's token only, and every rank decides the round's rows itself: whether a held answer
+covers the token, and the chain's depth from its own drafter confidence. So one rank's draft
+decision went its own way. The fold sums the ranks in rank order, so a reduced row is the same
+on every rank. The divergence therefore comes from a replicated computation or from state local
+to one rank.
+
+**The plan-manifest test against the real checkpoint** passes at the reference and fails at
+`7a235451` (the MXFP8 dense class planned as BF16, `layers.0.attn.wkv.weight` 5,242,880 bytes
+against 2,621,440) and at `18233320` (ten `routed_format_*` symbols the baseline does not list).
+`05f04f7f` fixes both: the layout splits an MXFP8 dense weight as its E4M3 codes, and the test
+leaves out the format routes' symbols. At `7f970c43` it passes, 2 of 2, against the real checkpoint.
+
+**Conformance (generated tests, lead, `80ea17e4`):** sparkflash-runtime 14, dense 9, Dory 9, GLM
+9, Qwen4-Exp 9, Inkling 9, all PASS.
+
+**Laptop (Qwen3.8 fixture and the workspace).** The Qwen3.8 fixture's `four` line moved against
+the 2026-11-21 record. The bisect names `70cff11` ("conformance: a decode run's every step is a
+token"), which touches `sparkflash-runtime/src/conformance.rs` only. Before it, the engine's run
+kept only each tick's last step; now it collects every step in order. The record moved because
+the harness now measures every step, not because lanes step differently. The tip is
+deterministic (two runs equal), and its record is the new reference. The tests that failed
+first on m3 and pass now: kernel_lookup (`7a235451`), sequence_fixture ×2, released_config,
+kernel_instances and the kernel baseline list (`0851f545`), layout_deepseek_v41 TP4 and
+deepseek_plan_manifest (`05f04f7f`: the layout's MXFP8 dense class was planned as BF16), and
+nine clippy lints in the forward crate (`c9e1605b`). The other failures are the same at the
+reference. They are listed in the pre-existing set: serve_http, cli plan_aware, the GLM and
+Qwen engine_builder tiny, Dory kv_plan, qwen35 BF16 refusal, and the laptop's CUDA 13.4
+baseline.
+
+Two more fixes came out of the laptop's standalone builds. The kernel baseline list now names the
+two format routes beside the NVFP4 prefill source as probed but not baselined, since their cubins
+are second-shape builds with no stem cubin to pin. `VERIFY_ROWS` and `released_dense` are now
+gated on the cuda build with the code that uses them, so the forward crate builds alone without
+the device (`7f970c43`, `8e40d743`). DeepSeek `269f7b99` was serving at the end, `5 of 5` identical
+to the reference.
+
+Left open, each its own task: turns prefix reuse reporting (`cached 0`) on every arm; the Qwen
+interleave RDMA row-length violation; Dory's interleave d2 flake; `SPARKFLASH_TICK_TRACE=1` treats the value as a file path.
 
 ## 4. The work
 
@@ -1179,7 +1351,7 @@ is pending the lead's window with:
 
 ```
 python3 scripts/second-shape.py run \
-  --released /home/allenh1/sparkflash/.agents/worktrees/f4-mxfp8/reference \
+  --released <released> \
   --out /tmp/f4-mxfp8 --device --released-cubins <cubins> \
   --binary target/release/sparkflash \
   --writer target/release/examples/write-synthetic-checkpoint \
@@ -1238,6 +1410,124 @@ stack.
 * **S4. The suite.** The base implements `ArmFixture` and passes `conformance!`.
 * Left for later: a frame that carries the pending result across a foreign boundary, so mixed
   stacks keep the fusion. It is a speed step for the models that move, and is measured then.
+
+**Where S stands (2026-11-24).**
+
+* **S1** (`7d7731e9`). The rows path runs each block by the steps the plan chose for it at open.
+  The released stack's blocks all get the four fused halves, unchanged. `dense-mlp`, a dense-FFN
+  prefix, runs its parts one at a time and passes on exact ids at world 1 (the F sweep above).
+* **S2** (`8f4ffe15` .. `8c596c1f`). `gqa-dense` makes the first block a grouped-query attention
+  over a dense MLP inside the MLA stack. It touches the layout, the writer and the geometry
+  (rotary, theta), and adds a host reference that shares the host rope and attend
+  (`sparkflash-weights` `gqa.rs`). The dense arm and the base now share one layer body,
+  `ops::roles::GqaLayer`. The dense arm moved onto it with unchanged bits: its tests pass with
+  `--include-ignored`, and its TP 1/2/4 bit records are equal. The base runs the block on the
+  rows path. It shards wq/wk/wv by rows and wo by its inner axis, and gives the block lane K/V
+  regions and scratch. The K/V cache and the output are BF16 on both sides.
+  * **Refused by name:** key/value heads that the world does not divide. The token stage loop
+    also refuses a grouped-query block.
+  * **Exact ids are not reachable.** The device GQA kernel uses the fast-math `__expf`, which
+    the host cannot reproduce. Layer 0's stream differs by 3.5e-4. The MLA layers after it
+    amplify that difference about 30x (layer 7's stream is 1.5e-2), as section 3 measured for
+    this fixture. Prompt 1 position 1 is a three-way tie within 0.004 nats, and the device takes
+    the third choice.
+  * **Under the tie band.** The owner approved the band for foreign-part variants on 2026-11-24.
+    `gqa-dense` runs under it at `B = 0.2` (section 3) and passes at world 1 with one tie:
+    prompt 1, position 1, gap 0.0039 nats.
+  * **Worlds 2 and 4** (the four-node group, 2026-11-25, binary `6c534be6`, band 0.2). PASS at
+    both. World 2 has one tie: prompt 2, position 7, gap 0.0095. World 4 has two: prompt 1,
+    position 1, gap 0.0019, and the same 0.0095 tie. So the row split of wq/wk/wv and the inner
+    split of wo serve.
+* **S3** (`917ef5f5` .. `ab87fd5f`). `gdn-dense` makes block 0 a Gated DeltaNet block over a
+  dense MLP. `gdn-decoder` makes block 7, above the encoder layers, a Gated DeltaNet block over
+  the MoE. The base runs the block on the rows path through the dense arm's body,
+  `ops::roles::GdnLayer`. Its projections are whole on every rank, so every rank runs every head.
+  * **Lanes.** Each lane carves every recurrent block's conv history and state as whole regions,
+    plus one checkpoint arena. A stack with no recurrent block carves nothing, so its lane stride,
+    scratch and copies are unchanged.
+  * **The save point.** A prefill cuts its chunks at the last resume boundary before the
+    prompt's end (`tick::save_point`) and saves the state there. This is the base's "save at the
+    prompt's end" at its resume granularity. The rows resume only on a boundary, and the
+    prompt's last row always runs for the first token's logits.
+  * **Resume and adopt.** Place and adopt resume only at a lane's saved point. Otherwise they
+    start from 0 with the state zeroed. The replay and the live tick make the same decisions.
+  * **Verify.** A verify pass leaves each row's state in a snapshot slab. The kept row's copy
+    is committed before the rewind.
+  * **The decoder skip.** A recurrent block among the decoder layers turns the skip off, and
+    the ledger says so. A profile that asks for the skip is refused.
+  * **The MoE half.** A block whose attention is a foreign part runs its MoE as the fused
+    block's FFN half.
+  * **Refused by name:** a split prompt chunk and the one-token stage loop.
+  * **Results at world 1.** `gdn-decoder` gives exact ids, including the prompt that resumes at
+    the first prompt's saved point (298 cached rows).
+    * `gdn-dense` runs under the band. The band is 0.2: the reference shows zero drift (512
+      shared alternatives) and 0.2 is the largest measured band.
+    * Its one tie is prompt 3, position 7, gap 0.0022 nats. That prompt resumes from prompt 2's
+      saved point (4 cached rows).
+    * With prefix reuse off, the device gives the same ids, so resuming changes no bits.
+    * Layer 0's output agrees with the host on 8083 of 8192 BF16 values (max |diff| 2.0e-3,
+      rms 0.19). The normed rows agree to 9e-6.
+  * **Worlds 2 and 4** (the four-node group, 2026-11-25). The first run, at `b7544349`, failed both
+    GDN variants from position 0. The block is whole on every rank, but the rank plan still split
+    its heads by the stack's world, and the scan sizes its grid from that plan. So each rank
+    scanned `value_heads / W` heads, and the other heads' rows were stale.
+    * A world-1 against world-2 dump located it. Layer 0's normed rows and all four projections
+      were bit-identical. The first difference was the scan's gated output, at a relative L2 of
+      0.714, which is close to the square root of 1/2. The NCCL exchange fails in the same way, so
+      the direct-RDMA exchange is not involved.
+    * `f18f04d0` names the whole block once (`whole_recurrent_block` in `engine_plan.rs`), for the
+      facts and for the scan's geometry. A test holds every head on every rank at worlds 1, 2
+      and 4. A recurrent layer outside an MLA stack keeps its split.
+    * With the fix (binary `6c534be6`, band 0.2), `gdn-decoder` passes at worlds 2 and 4 on exact
+      ids.
+    * `gdn-dense` passes at both worlds. World 2 has two ties: prompt 1, position 4, gap 0.0045,
+      and prompt 3, position 7, gap 0.0004. World 4 has the 0.0045 tie.
+    * `gqa-dense` passes unchanged.
+
+* **S4** (`075db3b7` .. `c7f4faad`). The base implements the runtime's walk contract and passes
+  `conformance!(DeepSeekBase)` and its profile form at world 1.
+  * **How it runs.** A walk link in the forward crate serves the walk's commands through the
+    serving scheduler (`spec::serve_walk`, `BaseWalk`). The walk's token step and the drafter's
+    draft/verify/keep steps are carved out of `plain_step` and `spec_multi_step`, and serving
+    calls the same carved functions. The fixture is in `sparkflash-cli` (`serve/device.rs`, one
+    chain per process).
+  * **The carve changed no launch.** Before and after it, a fixed workload (a 400-row prompt, a
+    short one, then two at once) gives the same launch manifest (3,526 records), the same launch
+    count (17,240), the same 86 tick decisions and the same answers, on both the shared plan and
+    the plain plan. One argument of `opt_rows_store_u32` moves between runs of the same binary,
+    because it depends on which concurrent request arrives first.
+  * **The suite reaches the bulk prefill.** It adds a 256-row prompt (`Fixture::with_long_prompt`),
+    so whole = chunked and continued = cold go through the bulk prefill (564 to 632 bulk
+    launches). On these checkpoints the warm-server resume break (D67) did not appear.
+  * **Recurrent stacks** (`9d100392`). The walk declares the Gated DeltaNet region (state kind
+    `Both`). A rewind resumes where placing a prompt resumes: the resume boundary, clamped to
+    the lane's saved point. From there it replays the rows to the rewind through the prompt's own
+    prefill, which saves at batch.rs's save point. continued = cold on the GDN checkpoints
+    resumes from a real saved point (126 rows for the long prompt) and replays after it.
+    rewound = cold falls back to a cold restart there, because the runtime keeps a checkpoint
+    only at the prompt's end.
+  * **The checks themselves were wrong for an accepted draft** (`70cff11c`). When a verify accepts
+    a draft, the engine answers with several steps. `engine_decode` kept only the first of them
+    and `engine_four` only the last. No arm had tested an accepted draft before; on run-11 every
+    draft is rejected. On gdn-dense prompt 3 accepts its first draft, so alone = four failed
+    there, while the serve path itself agreed. Both helpers now keep every step in order.
+    drafted = plain now runs all four conformance prompts (`435e7cee`). Every arm's generated
+    checks use these helpers, so the end battery reruns them.
+
+  | check (world 1, laptop) | run-11 | gdn-dense | gdn-decoder |
+  |---|---|---|---|
+  | whole = chunked = token, with the 256-row prompt | PASS | PASS | PASS |
+  | continued = cold, with 256 rows continued at 128 | PASS | PASS | PASS |
+  | rewound = cold | PASS | PASS | PASS |
+  | drafted = plain, four prompts | PASS | PASS | PASS |
+  | alone = four | PASS | PASS | PASS |
+  | no unrecorded widening | PASS | PASS | PASS |
+  | profile and rounds (no device) | 13 PASS | 13 PASS | 13 PASS |
+  | TP 1 = 2 = 4 | SKIP (`group`): worlds 2 and 4 are `second-shape.py run --device` | | |
+  | bits equal the record | SKIP: `SPARKFLASH_BITS_RECORD` unset | | |
+
+  The profile states the draft depth as 5, the released plan's block, because the profile cannot
+  read the plan without a device.
 
 ## 5. Order
 

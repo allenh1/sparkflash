@@ -469,6 +469,19 @@ impl Builder {
             ))
         })?;
         match tensor.dtype {
+            LayoutDtype::Dense if matches!(self.dense_format, WeightFormat::MxFp8 { .. }) => {
+                // An MXFP8 dense class is E4M3 codes beside an E8M0 block scale the layout
+                // names as a tensor of its own (DeepSeek's `.scale`), so the weight is the codes
+                // alone, split as the layout states.
+                self.layout_split(
+                    &tensor.name,
+                    DType::F8E4M3,
+                    &tensor.shape,
+                    tensor.split,
+                    tensor.tile,
+                    role,
+                )?;
+            }
             LayoutDtype::Dense => {
                 let [rows, columns] = two(&tensor.name, &tensor.shape)?;
                 let split = match tensor.split {
@@ -1792,10 +1805,7 @@ impl Builder {
                 "the Qwen MTP stage needs a full- or sparse-attention layer".to_owned(),
             ));
         };
-        let Some(moe) = arch.layers.iter().find_map(|layer| match &layer.ffn {
-            Ffn::Moe(moe) => Some(moe),
-            Ffn::Dense(_) => None,
-        }) else {
+        let Some(moe) = arch.first_moe() else {
             return Err(PlanError::Invalid(
                 "the Qwen MTP stage needs a MoE layer".to_owned(),
             ));
@@ -2505,10 +2515,7 @@ impl Builder {
             Role::Mtp,
             Role::Mtp,
         )?;
-        let Some(moe) = arch.layers.iter().find_map(|layer| match &layer.ffn {
-            Ffn::Moe(moe) => Some(moe),
-            Ffn::Dense(_) => None,
-        }) else {
+        let Some(moe) = arch.first_moe() else {
             return Err(PlanError::Invalid(
                 "the GLM MTP stage needs a MoE layer".to_owned(),
             ));

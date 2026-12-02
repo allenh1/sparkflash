@@ -45,13 +45,15 @@ pub mod attention_case;
 pub mod batch;
 pub mod boundary;
 pub mod engram;
+pub mod grouped;
 pub mod layer_zero;
 pub mod mhc;
 pub mod moe;
 pub mod mtp;
+pub mod recurrent;
 mod weight_view;
 
-use crate::config::ModelConfig;
+use crate::config::{Mixer, ModelConfig};
 use crate::dtype::DType;
 use crate::forward::boundary::{BoundaryTable, LayerBoundary};
 use crate::forward::layer_zero::{LayerZeroEntry, LayerZeroEntrySource, StageEvent};
@@ -69,6 +71,10 @@ use crate::weights::WeightSource;
 pub struct SequenceState {
     tokens: Vec<u32>,
     attention: Vec<attention::AttnState>,
+    /// Every backbone block's grouped-query cache; empty at an MLA block.
+    grouped: Vec<grouped::GroupedCache>,
+    /// Every backbone block's Gated DeltaNet state; empty at an attention block.
+    recurrent: Vec<recurrent::RecurrentState>,
 }
 
 impl SequenceState {
@@ -80,6 +86,8 @@ impl SequenceState {
             attention: (0..config.n_layers + config.n_mtp_layers)
                 .map(|_| attention::AttnState::for_config(config))
                 .collect(),
+            grouped: vec![grouped::GroupedCache::default(); config.n_layers],
+            recurrent: vec![recurrent::RecurrentState::default(); config.n_layers],
         }
     }
 
@@ -404,19 +412,6 @@ impl InferenceEngine {
         self.tp.as_ref()
     }
 
-    /// The exact f32 gather seam for a source that serves row-sharded attention/head weights.
-    ///
-    /// The source must answer `head.weight` (stages 1-2: `wq_b` and `wo_a` too; stage 3 adds
-    /// `wo_b`) with this rank's row slice, and the batch-18 shard plan must give every rank a
-    /// contiguous row block in rank order. The engine multiplies its local rows and gathers the
-    /// pieces in ascending rank order with [crate::parallel_tp::BitGather], which is a byte copy:
-    /// no value is rounded, so the result is bit-identical to the replicated computation. A source
-    /// that serves a shard with no seam configured is refused rather than silently multiplying a
-    /// partial weight.
-    ///
-    /// The MTP/DSpark stage (`prefill_with_taps`/`decode_with_taps` and the dspark block) reads its
-    /// own attention weights whole and is not wired to this seam, so a sharded source must not be
-    /// used on a path that runs those taps: the TP=4 host driver never does.
     /// Hashes raw tokenizer ids through `token_map` from now on, as the reference does
     /// (engram.py:166): the map comes from
     /// `sparkflash_engram::compress::compressed_token_map` over the checkpoint's tokenizer.
@@ -438,6 +433,19 @@ impl InferenceEngine {
         self.engram_token_map.as_deref()
     }
 
+    /// The exact f32 gather seam for a source that serves row-sharded attention/head weights.
+    ///
+    /// The source must answer `head.weight` (stages 1-2: `wq_b` and `wo_a` too; stage 3 adds
+    /// `wo_b`) with this rank's row slice, and the batch-18 shard plan must give every rank a
+    /// contiguous row block in rank order. The engine multiplies its local rows and gathers the
+    /// pieces in ascending rank order with [crate::parallel_tp::BitGather], which is a byte copy:
+    /// no value is rounded, so the result is bit-identical to the replicated computation. A source
+    /// that serves a shard with no seam configured is refused rather than silently multiplying a
+    /// partial weight.
+    ///
+    /// The MTP/DSpark stage (`prefill_with_taps`/`decode_with_taps` and the dspark block) reads its
+    /// own attention weights whole and is not wired to this seam, so a sharded source must not be
+    /// used on a path that runs those taps: the TP=4 host driver never does.
     #[must_use]
     pub fn with_bit_gather(mut self, gather: Box<dyn crate::parallel_tp::BitGather>) -> Self {
         self.gather = Some(crate::parallel_tp::BitGatherHandle::new(gather));
@@ -1670,48 +1678,79 @@ impl InferenceEngine {
             u64_bytes(wide),
             "reference attention arithmetic over the window KV",
         );
-        // Batch-18: an engine that has the exact gather seam and a rank-local attention source
-        // runs the Option-A body (one rank's head block, wo_a rows and o_lora slice). A
-        // whole-tensor source answers None and keeps the replicated path, which is also the
-        // default whenever no gather is installed.
-        let shard_geometry = match self.gather.as_ref() {
-            Some(gather) => {
-                attention::attention_shard_geometry(config, &prefix, source, gather.world())?
-            }
-            None => None,
-        };
-        if let Some((heads, groups)) = shard_geometry {
+        let mixer = config.mixer(layer).map_err(|detail| EngineError::Shape {
+            what: format!("layer {layer} attention"),
+            detail,
+        })?;
+        if matches!(mixer, Mixer::Gdn(_)) {
+            // A Gated DeltaNet block computes its mixer whole on every rank, as a grouped-query
+            // block does: the host path has no recurrent shard.
             if attention.is_some() {
                 return Err(EngineError::Shape {
                     what: format!("layer {layer} attention"),
-                    detail: "the batch-18 attention shard is host-only; a device projection backend cannot run it".to_owned(),
+                    detail: "a Gated DeltaNet block runs on the host; a device projection backend is MLA's and cannot run it".to_owned(),
                 });
             }
-            let gather = self
-                .gather
-                .as_ref()
-                .expect("a shard geometry implies the gather");
-            let shard = attention::AttentionShard {
-                gather,
-                rank: gather.rank(),
-                heads,
-                groups,
-            };
-            attention::attention_forward_sharded(
+            recurrent::recurrent_attention_forward(
                 config,
                 layer,
                 &prefix,
                 &scratch.attn_in,
                 start_pos,
-                &mut state.attention[layer],
+                &mut state.recurrent[layer],
                 source,
                 &mut scratch.attn_out,
                 self.limit,
-                &shard,
+            )?;
+        } else if matches!(mixer, Mixer::Gqa(_)) {
+            // A grouped-query block computes its attention whole on every rank: the host path
+            // has no grouped-query shard, and a device projection backend is MLA's.
+            if attention.is_some() {
+                return Err(EngineError::Shape {
+                    what: format!("layer {layer} attention"),
+                    detail: "a grouped-query block runs on the host; a device projection backend is MLA's and cannot run it".to_owned(),
+                });
+            }
+            grouped::grouped_attention_forward(
+                config,
+                layer,
+                &prefix,
+                &scratch.attn_in,
+                start_pos,
+                &mut state.grouped[layer],
+                source,
+                &mut scratch.attn_out,
+                self.limit,
             )?;
         } else {
-            match attention {
-                Some(backend) => attention::attention_forward_with_backend(
+            // Batch-18: an engine that has the exact gather seam and a rank-local attention source
+            // runs the Option-A body (one rank's head block, wo_a rows and o_lora slice). A
+            // whole-tensor source answers None and keeps the replicated path, which is also the
+            // default whenever no gather is installed.
+            let shard_geometry = match self.gather.as_ref() {
+                Some(gather) => {
+                    attention::attention_shard_geometry(config, &prefix, source, gather.world())?
+                }
+                None => None,
+            };
+            if let Some((heads, groups)) = shard_geometry {
+                if attention.is_some() {
+                    return Err(EngineError::Shape {
+                        what: format!("layer {layer} attention"),
+                        detail: "the batch-18 attention shard is host-only; a device projection backend cannot run it".to_owned(),
+                    });
+                }
+                let gather = self
+                    .gather
+                    .as_ref()
+                    .expect("a shard geometry implies the gather");
+                let shard = attention::AttentionShard {
+                    gather,
+                    rank: gather.rank(),
+                    heads,
+                    groups,
+                };
+                attention::attention_forward_sharded(
                     config,
                     layer,
                     &prefix,
@@ -1721,19 +1760,34 @@ impl InferenceEngine {
                     source,
                     &mut scratch.attn_out,
                     self.limit,
-                    backend,
-                )?,
-                None => attention::attention_forward(
-                    config,
-                    layer,
-                    &prefix,
-                    &scratch.attn_in,
-                    start_pos,
-                    &mut state.attention[layer],
-                    source,
-                    &mut scratch.attn_out,
-                    self.limit,
-                )?,
+                    &shard,
+                )?;
+            } else {
+                match attention {
+                    Some(backend) => attention::attention_forward_with_backend(
+                        config,
+                        layer,
+                        &prefix,
+                        &scratch.attn_in,
+                        start_pos,
+                        &mut state.attention[layer],
+                        source,
+                        &mut scratch.attn_out,
+                        self.limit,
+                        backend,
+                    )?,
+                    None => attention::attention_forward(
+                        config,
+                        layer,
+                        &prefix,
+                        &scratch.attn_in,
+                        start_pos,
+                        &mut state.attention[layer],
+                        source,
+                        &mut scratch.attn_out,
+                        self.limit,
+                    )?,
+                }
             }
         }
         // The projection left exactly one residual row per position; the head buffer beyond that is
@@ -1933,7 +1987,10 @@ impl InferenceEngine {
         // that returns `false` for a chunk is refused below rather than silently falling back to the
         // host block: on the sharded path that fallback would compute the global experts.
         let chunk_positions = scratch.ffn_in.len() / config.dim;
+        // A dense-FFN block runs its one gated MLP here; no backend seam stands for it.
+        let dense_ffn = config.dense_ffn_layers.contains(&layer);
         let device_moe = match moe.as_deref_mut() {
+            _ if dense_ffn => false,
             Some(backend) if chunk_positions > 1 => backend.ffn_chunk(
                 config,
                 layer,
@@ -1955,7 +2012,25 @@ impl InferenceEngine {
             )?,
             None => false,
         };
-        if let Some(tp) = &self.tp {
+        if dense_ffn {
+            let local = match &self.tp {
+                Some(tp) => Some(tp.local_width("intermediate_size", config.dense_inter_dim)?),
+                None => None,
+            };
+            moe::dense_mlp_forward(
+                config,
+                &prefix,
+                &scratch.ffn_in,
+                source,
+                self.limit,
+                &mut scratch.moe,
+                &mut scratch.ffn_out,
+                local,
+            )?;
+            if let Some(tp) = &self.tp {
+                tp.all_reduce(&mut scratch.ffn_out)?;
+            }
+        } else if let Some(tp) = &self.tp {
             // The one Phase-1 TP seam: the routed experts are this rank's shards, the shared
             // expert is replicated, and the routed sum crosses one all-reduce per layer.
             moe::routed_forward_sharded(

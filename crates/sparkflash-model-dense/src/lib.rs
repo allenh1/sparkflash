@@ -87,7 +87,7 @@ use sparkflash_ops::formats::{
     Bf16, F32 as F32Format, FormatKind, Fp8E4m3, Mat, NvFp4, PackedBf16, PackedOrder, Scales,
     Tensor, upload as upload_format,
 };
-use sparkflash_ops::gdn::{ChunkConv, ConvRows, GatedNorm, GdnChunk, GdnGeometry, gdn_qk_row};
+use sparkflash_ops::gdn::{ChunkConv, GatedNorm, GdnChunk, GdnGeometry};
 use sparkflash_ops::gemv::{
     CudaHandle, E4M3_TILE, GEMV_MAX_BATCH, GemvDevice, GpuMat, GpuMatE4m3Tile, TILED_GEMV_BLOCKS,
     TILED_GEMV_PARTIALS, gemv_e4m3_tile,
@@ -100,8 +100,8 @@ use sparkflash_ops::projection::{
     Fp8Tile, Route, WIDE_SHARED, WidePolicy, WideTile, route_bf16, route_fp8,
 };
 use sparkflash_ops::roles::{
-    Bound, Combine, ExpertRows, ExpertShape, GqaAttention, GqaRows, GqaShape, Injection, Launcher,
-    ManifoldMixer, Norm, Router, RouterRows, RouterRule, SplitSwiGlu, TokenExperts,
+    Bound, Combine, ExpertRows, ExpertShape, GatedMlp, GqaAttention, GqaShape, Injection, Launcher,
+    ManifoldMixer, MlpRows, Norm, Router, RouterRows, RouterRule, SplitSwiGlu, TokenExperts,
 };
 use sparkflash_ops::scan::{ScanKind, ScanPlan};
 use sparkflash_ops::tp::RowSums;
@@ -497,7 +497,7 @@ struct Gqa {
 #[derive(Debug, Clone)]
 struct Gdn {
     shape: Shape,
-    weights: GdnLayer,
+    weights: GdnWeights,
     o: Proj,
     /// The conv history and the delta-rule state.
     state: [Region; 2],
@@ -507,7 +507,7 @@ struct Gdn {
 /// decay logits', the conv (BF16 `[conv_width][taps]`), the decay vectors and the gated norm (BF16
 /// a value head's width).
 #[derive(Debug, Clone)]
-struct GdnLayer {
+struct GdnWeights {
     qkv: Proj,
     z: Proj,
     b: Proj,
@@ -584,6 +584,37 @@ struct Mlp {
     gate: Proj,
     up: Proj,
     down: Proj,
+}
+
+impl Mlp {
+    /// `output = down(silu(gate(normed)) * up(normed))` over the pass's rows on the shared
+    /// [GatedMlp] body, in the MLP scratch, the gate and up clamped first under `clamp`.
+    fn run(
+        &self,
+        cx: &PassCx<'_>,
+        clamp: Option<f32>,
+        output: Deviceptr,
+    ) -> Result<(), BackendError> {
+        let b = cx.b;
+        GatedMlp {
+            gate: &self.gate,
+            up: &self.up,
+            down: &self.down,
+            width: self.gate.rows(),
+        }
+        .run(
+            cx,
+            &cx.shared.kernels.swiglu,
+            &MlpRows {
+                input: b.normed,
+                gate: b.ffn_gate,
+                up: b.ffn_up,
+                output,
+            },
+            cx.rows,
+            clamp,
+        )
+    }
 }
 
 /// A layer's dense SwiGLU MLP on the device ([sparkflash_model::Part::DenseMlp]).
@@ -2117,7 +2148,7 @@ impl Uploads<'_> {
             geometry.value_width(),
         )];
         let value_heads = [Run::Rows(cut.value_heads, heads)];
-        let weights = GdnLayer {
+        let weights = GdnWeights {
             qkv: self.proj_runs(qkv, (all.conv_width(), hidden), &qkv_runs)?,
             z: self.proj_runs(z, (all.value_width(), hidden), &values)?,
             b: self.proj_runs(b, (all.heads, hidden), &value_heads)?,
@@ -2510,172 +2541,6 @@ impl Shared {
         }
     }
 
-    /// A grouped-query attention layer over the normed rows in `b.normed`, into `b.attended`: the
-    /// row-wise projections and norms over every row, the rotary, cache appends and attention a
-    /// segment at a time.
-    fn attend(&self, part: &Gqa, cx: &PassCx<'_>) -> Result<(), BackendError> {
-        let &PassCx {
-            b,
-            segments,
-            rows,
-            policy,
-            index,
-            slot,
-            ..
-        } = cx;
-        let Gqa {
-            q,
-            k,
-            v,
-            q_norm,
-            k_norm,
-            ..
-        } = part;
-        let gqa = &self.kernels.gqa;
-        let shape = part.shape.gqa();
-        let projected_query = if shape.gated { b.interleaved } else { b.query };
-        self.project(q, b, b.normed.0, projected_query.0, rows, policy)?;
-        self.project(k, b, b.normed.0, b.key.0, rows, policy)?;
-        self.project(v, b, b.normed.0, b.value.0, rows, policy)?;
-        let heads = GqaRows {
-            interleaved: b.interleaved,
-            query: b.query,
-            gate: b.gate,
-            key: b.key,
-            value: b.value,
-            partials: b.partials,
-            attended: b.attended,
-        };
-        gqa.heads(
-            self,
-            &self.kernels.norm,
-            shape,
-            &heads,
-            (*q_norm, *k_norm),
-            (self.eps, self.zero_centred),
-            rows,
-        )?;
-        let mut first = 0usize;
-        for (sequence, tokens) in segments.iter() {
-            let count = tokens.len();
-            let position = sequence.position();
-            let &[keys, values] = sequence.lane.regions[slot].as_slice() else {
-                return Err(BackendError::new(
-                    DEVICE,
-                    format!("layer {index}'s lane part holds no key/value cache"),
-                ));
-            };
-            gqa.append(
-                self,
-                shape,
-                &heads,
-                (keys, values),
-                position,
-                (first, count),
-            )?;
-            // The partials are one segment's: the combine reads them before the next segment's
-            // attention writes them, both on the one stream.
-            gqa.attend(
-                self,
-                shape,
-                &heads,
-                (keys, values),
-                position,
-                (first, count),
-                || Ok(()),
-            )?;
-            first += count;
-        }
-        Ok(())
-    }
-
-    /// A Gated DeltaNet layer over the normed rows in `b.normed`, into `b.attended`: the
-    /// projections over every row; a segment at a time, the conv over its rows from its history
-    /// and its history advanced past them; the prep over every row; a segment at a time, the scan
-    /// from its state, in place; and the gated norm over every row. Every row count takes these
-    /// kernels, so a row's bits do not depend on what it shares a walk with.
-    fn linear(&self, part: &Gdn, cx: &PassCx<'_>) -> Result<(), BackendError> {
-        let &PassCx {
-            b,
-            segments,
-            rows,
-            policy,
-            index,
-            slot,
-            ..
-        } = cx;
-        let gdn = &part.weights;
-        let refuse = |message: String| Err(BackendError::new(DEVICE, message));
-        let (Some(kernels), Some(linear)) = (self.kernels.gdn, part.shape.linear) else {
-            return refuse(format!("layer {index} has no Gated DeltaNet kernels"));
-        };
-        let geometry = linear.geometry;
-        let width = geometry.conv_width();
-        let conv = (width, geometry.taps);
-        self.project(&gdn.qkv, b, b.normed.0, b.gdn_raw.0, rows, policy)?;
-        self.project(&gdn.z, b, b.normed.0, b.gdn_z.0, rows, policy)?;
-        self.project(&gdn.b, b, b.normed.0, b.gdn_b.0, rows, policy)?;
-        self.project(&gdn.a, b, b.normed.0, b.gdn_a.0, rows, policy)?;
-        let chunk = &kernels.chunk;
-        let mut first = 0usize;
-        for (sequence, tokens) in segments {
-            let &[history, _] = sequence.lane.regions[slot].as_slice() else {
-                return refuse(format!(
-                    "layer {index}'s lane part holds no recurrent state"
-                ));
-            };
-            let count = tokens.len();
-            let at = first * width * 4;
-            let conv_rows = ConvRows {
-                raw: b.gdn_raw.offset(at),
-                history,
-                weight: gdn.conv,
-                out: b.gdn_mixed.offset(at),
-            };
-            chunk.conv.run(self, &conv_rows, conv, count, (0, 0, 0))?;
-            first += count;
-        }
-        chunk.prep(
-            self,
-            &geometry,
-            (b.gdn_mixed, b.gdn_a, b.gdn_b),
-            (gdn.a_log, gdn.dt_bias),
-            (b.gdn_qk, b.gdn_decay),
-            rows,
-        )?;
-        let qk_row = geometry.key_heads * gdn_qk_row(geometry.key_dim) * 4;
-        let mut first = 0usize;
-        for (sequence, tokens) in segments {
-            let &[_, state] = sequence.lane.regions[slot].as_slice() else {
-                return refuse(format!(
-                    "layer {index}'s lane part holds no recurrent state"
-                ));
-            };
-            let count = tokens.len();
-            chunk.scan(
-                self,
-                (kernels.scan, kernels.scan_launch),
-                &geometry,
-                (
-                    b.gdn_qk.offset(first * qk_row),
-                    b.gdn_decay.offset(first * geometry.heads * 8),
-                    b.gdn_mixed.offset(first * width * 4),
-                ),
-                (state, state),
-                b.attended.offset(first * geometry.value_width() * 4),
-                count,
-            )?;
-            first += count;
-        }
-        chunk.gate.run(
-            self,
-            (b.attended, b.gdn_z, gdn.norm, b.attended),
-            (geometry.heads, geometry.value_dim),
-            (self.eps, linear.sigmoid),
-            rows,
-        )
-    }
-
     /// `output[rows][proj.rows] = input[rows][proj.columns] x projᵀ` in the projection's format,
     /// on the kernel [route_bf16] or [route_fp8] picks under `policy` (`None` keeps the row GEMV);
     /// an FP8 GEMV splits its sums in `b`'s tiled scratch.
@@ -2865,33 +2730,11 @@ impl Shared {
             .run(self, plan.zero_centred(self.zero_centred), rows)
     }
 
-    /// `output = down(silu(gate(normed)) * up(normed))` over `rows`, in the MLP scratch, the gate
-    /// and up clamped first under the layer's `clamp`.
-    fn mlp(
-        &self,
-        mlp: &Mlp,
-        clamp: Option<f32>,
-        b: &Buffers,
-        output: Deviceptr,
-        rows: usize,
-        policy: Option<WidePolicy>,
-    ) -> Result<(), BackendError> {
-        self.project(&mlp.gate, b, b.normed.0, b.ffn_gate.0, rows, policy)?;
-        self.project(&mlp.up, b, b.normed.0, b.ffn_up.0, rows, policy)?;
-        let count = rows * mlp.gate.rows();
-        self.kernels
-            .swiglu
-            .run(self, (b.ffn_gate, b.ffn_up, b.ffn_up), count, clamp)?;
-        self.project(&mlp.down, b, b.ffn_up.0, output.0, rows, policy)
-    }
-
     /// A routed layer's MLP over `rows` into `b.projected`: the router on the row GEMV (so a
     /// prompt row picks the experts its decode row would), `q4e_route`, the shared plan's runs,
     /// the BF16 token passes, the shared expert and its gate, and the combine.
     fn routed(&self, part: &RoutedExperts, cx: &PassCx<'_>) -> Result<(), BackendError> {
-        let &PassCx {
-            b, rows, policy, ..
-        } = cx;
+        let &PassCx { b, rows, .. } = cx;
         let (
             Some(routed),
             RoutedExperts {
@@ -2956,7 +2799,7 @@ impl Shared {
             shape.clamp,
         )?;
         match shared {
-            Some(mlp) => self.mlp(mlp, shape.clamp, b, b.shared_out, rows, policy)?,
+            Some(mlp) => mlp.run(cx, shape.clamp, b.shared_out)?,
             // The combine always adds a shared row; a layer without one adds zeros.
             None => self
                 .cuda
@@ -3051,22 +2894,18 @@ impl LaneParts {
     fn plan(layout: &mut Layout, layers: &[Layer], capacity: usize, rewind: bool) -> Self {
         let regions = branches(layers)
             .map(|branch| {
-                branch
-                    .part
-                    .state()
-                    .iter()
-                    .map(|region| match *region {
-                        Region::Positional { bytes_per_row, .. } => {
-                            layout.part(capacity * bytes_per_row, bytes_per_row, 0)
-                        }
-                        Region::Recurrent { bytes, .. } => layout.part(bytes, 0, 0),
-                    })
-                    .collect()
+                sparkflash_runtime::carve(branch.part.state(), capacity, |bytes, row| {
+                    if row == 0 {
+                        layout.state(bytes)
+                    } else {
+                        layout.part(bytes, row, 0)
+                    }
+                })
             })
             .collect();
         let sizes = linear_sizes(layers);
-        let arena = (rewind && !sizes.is_empty())
-            .then(|| layout.part(Checkpoint::arena_bytes(&sizes), 0, 0));
+        let arena =
+            (rewind && !sizes.is_empty()).then(|| layout.state(Checkpoint::arena_bytes(&sizes)));
         Self { regions, arena }
     }
 }
