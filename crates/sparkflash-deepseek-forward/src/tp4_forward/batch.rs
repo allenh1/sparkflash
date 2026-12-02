@@ -1882,8 +1882,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                     self.device.begin_rows(rows, p, &hidden)?;
                 }
             }
-            self.device
-                .spec_layers(rows, &inputs.staged[..layers], p, n)?;
+            self.device.prompt_rows = true;
+            let walked = self
+                .device
+                .spec_layers(rows, &inputs.staged[..layers], p, n);
+            self.device.prompt_rows = false;
+            walked?;
             self.device.vision_end();
             // The drafter's taps are layers 37-39's.
             if layers == inputs.staged.len() {
@@ -2063,9 +2067,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             )?;
             let after = p + n;
             let mut next = None;
-            match reads {
-                Some(reads) => {
-                    let waited = self.device.prefill_layers_gathered(
+            // The chunk's rows are one prompt's positions, for the walk and the drafter's seed: a
+            // body with a chunk form takes it ([DeviceLayer::prompt_rows]).
+            self.device.prompt_rows = true;
+            let walked = match reads {
+                Some(reads) => self
+                    .device
+                    .prefill_layers_gathered(
                         state,
                         staged,
                         &inputs.config.engram_layer_ids,
@@ -2086,17 +2094,22 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                             }
                             Ok(())
                         },
-                    )?;
-                    self.read_wait_ms += waited;
+                    )
+                    .map(|waited| self.read_wait_ms += waited),
+                None => self.device.spec_layers(state, staged, p, n),
+            };
+            let seeded = walked.and_then(|()| {
+                self.device.vision_end();
+                // The drafter's taps are layers 37-39's.
+                if staged.len() == inputs.staged.len() {
+                    self.device.draft_seed(state, draft, p, n)
+                } else {
+                    Ok(())
                 }
-                None => self.device.spec_layers(state, staged, p, n)?,
-            }
-            self.device.vision_end();
+            });
+            self.device.prompt_rows = false;
+            seeded?;
             self.prefill_next = next;
-            // The drafter's taps are layers 37-39's.
-            if staged.len() == inputs.staged.len() {
-                self.device.draft_seed(state, draft, p, n)?;
-            }
             self.seqs[index].pos = after;
             if save == Some(after) {
                 self.device.recurrent_save(lane, after)?;

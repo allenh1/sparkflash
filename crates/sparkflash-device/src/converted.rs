@@ -82,7 +82,7 @@ pub struct ConvertedTensorEntry {
     pub bytes: usize,
     /// Unpadded rank shard bytes from the checkpoint plan.
     pub stored_bytes: u64,
-    /// Device tensor layout (`Stored`, `B12x`, or `MoePadded640`).
+    /// Device tensor layout (`Stored`, `B12x`, `MoePadded640` or `PaddedShare`).
     pub layout: TensorLayout,
     /// Safetensors dtype word.
     pub dtype: String,
@@ -277,26 +277,35 @@ pub struct ConvertedLoadReport {
     pub weights_verified: bool,
 }
 
-/// A description's stated rank splits, and its stored formats for the projections that state one
-/// (the attention path and the FFN), when it states them.
-type DescribedHeader = (
-    BTreeMap<String, crate::shard::ShardRule>,
-    Option<(
+/// What a checkpoint's description says about its stored tensors.
+#[derive(Default)]
+struct DescribedHeader {
+    /// The stated rank splits by base name, each with the runs a column split's rows stack when
+    /// it states several.
+    splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
+    /// The stored formats for the projections that state one (the attention path and the FFN),
+    /// dense then expert.
+    formats: Option<(
         sparkflash_model::format::StoredFormat,
         sparkflash_model::format::StoredFormat,
     )>,
-);
+    /// The tile each tiled expert share is stated in, by base name: an expert split that states
+    /// a `tile` gives it to its weight and the weight's block scale (`.scale`), over the split
+    /// axis's logical length; a tile run (`tiles`, `tile_rows`) gives it to its own tensor. The
+    /// scalars beside them are whole.
+    tiles: BTreeMap<String, crate::resident::SplitTile>,
+}
 
-/// The stated rank splits and stored formats from a checkpoint's description (`config.json` +
-/// layout), when `config.json` is present. A bare synthetic fixture without `config.json` gets
-/// empty maps and keeps its name rules.
+/// The stated rank splits, stored formats and share tiles from a checkpoint's description
+/// (`config.json` + layout), when `config.json` is present. A bare synthetic fixture without
+/// `config.json` gets empty maps and keeps its name rules.
 fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, String> {
     use sparkflash_model::architecture::WeightFormat;
     use sparkflash_model::format::{FormatLayout, StoredFormat};
     use sparkflash_model::layout::TensorSplit;
 
     if !checkpoint_dir.join("config.json").is_file() {
-        return Ok((BTreeMap::new(), None));
+        return Ok(DescribedHeader::default());
     }
     let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint_dir)
         .map_err(|error| format!("architecture {}: {error}", checkpoint_dir.display()))?;
@@ -310,11 +319,47 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
     };
     let dense_format = arrange(architecture.quantization.dense_format);
     let expert_format = arrange(architecture.quantization.expert_format);
-    let mut splits = BTreeMap::new();
+    let mut described = DescribedHeader {
+        formats: Some((dense_format, expert_format)),
+        ..DescribedHeader::default()
+    };
     if let Some(tensors) = sparkflash_model::layout::described_tensors(&architecture)
         .map_err(|error| format!("layout {}: {error}", checkpoint_dir.display()))?
     {
         for tensor in tensors {
+            let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
+            use crate::resident::ShareKind;
+            let axis = match tensor.split {
+                TensorSplit::ExpertRows => Some((0, ShareKind::Padded)),
+                TensorSplit::ExpertColumns => Some((1, ShareKind::Padded)),
+                TensorSplit::TileRows => Some((0, ShareKind::Run)),
+                TensorSplit::Tiles => Some((1, ShareKind::Run)),
+                _ => None,
+            };
+            if let (Some((axis, kind)), Some(tile)) = (axis, tensor.tile) {
+                let extent = *tensor.shape.get(axis).ok_or_else(|| {
+                    format!(
+                        "layout {}: {} splits axis {axis} and its shape is {:?}",
+                        checkpoint_dir.display(),
+                        tensor.name,
+                        tensor.shape
+                    )
+                })?;
+                let tile = crate::resident::SplitTile {
+                    axis,
+                    extent,
+                    tile,
+                    kind,
+                };
+                described.tiles.insert(base_name.to_owned(), tile);
+                // A padded share's block scale shares its weight's tile; a run's scale states
+                // its own (a tile of one block).
+                if kind == ShareKind::Padded
+                    && let Some(stem) = base_name.strip_suffix(".weight")
+                {
+                    described.tiles.insert(format!("{stem}.scale"), tile);
+                }
+            }
             let rule = match tensor.split {
                 TensorSplit::Whole => crate::shard::ShardRule::Replicated,
                 TensorSplit::Rows | TensorSplit::Conv | TensorSplit::Vector => {
@@ -323,11 +368,35 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
                 TensorSplit::Columns => crate::shard::ShardRule::Row,
                 _ => continue,
             };
-            let base_name = tensor.slot.as_deref().unwrap_or(&tensor.name);
-            splits.insert(base_name.to_owned(), rule);
+            described
+                .splits
+                .insert(base_name.to_owned(), (rule, tensor.sections.clone()));
         }
     }
-    Ok((splits, Some((dense_format, expert_format))))
+    Ok(described)
+}
+
+/// The rank splits and share tiles a checkpoint's description states, by layout slot: what the
+/// converter plans each tensor with, so a loader that builds its own header entries plans the
+/// shares the conversion wrote. Both maps are empty without `config.json`.
+///
+/// # Errors
+/// The description does not open, or a tiled tensor's split axis is past its shape.
+pub fn described_shares(checkpoint_dir: &Path) -> Result<DescribedShares, String> {
+    let described = described_header_metadata(checkpoint_dir)?;
+    Ok(DescribedShares {
+        splits: described.splits,
+        tiles: described.tiles,
+    })
+}
+
+/// The stated splits and tiles of [described_shares].
+#[derive(Debug, Default)]
+pub struct DescribedShares {
+    /// The stated rank split by slot, each with the runs a column split's rows stack.
+    pub splits: BTreeMap<String, (crate::shard::ShardRule, Vec<usize>)>,
+    /// The tile each tiled share is stated in (a padded expert share or a tile run).
+    pub tiles: BTreeMap<String, crate::resident::SplitTile>,
 }
 
 /// Loads all safetensors headers once from `checkpoint_dir` and returns `(SafeTensorsSource, Vec<HeaderEntry>)`.
@@ -343,7 +412,11 @@ pub fn load_checkpoint_headers_once(
     source
         .preload_headers()
         .map_err(|error| format!("preload headers in {}: {error}", checkpoint_dir.display()))?;
-    let (splits, formats) = described_header_metadata(checkpoint_dir)?;
+    let DescribedHeader {
+        splits,
+        formats,
+        tiles,
+    } = described_header_metadata(checkpoint_dir)?;
     let index = source.index();
     let mut entries = Vec::with_capacity(index.weight_map.len());
     for name in index.names() {
@@ -370,7 +443,14 @@ pub fn load_checkpoint_headers_once(
         entries.push(
             HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
                 .with_format(format)
-                .with_split(splits.get(name).copied()),
+                .with_split(splits.get(name).map(|(rule, _)| *rule))
+                .with_sections(
+                    splits
+                        .get(name)
+                        .map(|(_, runs)| runs.clone())
+                        .unwrap_or_default(),
+                )
+                .with_tile(tiles.get(name).copied()),
         );
     }
     Ok((source, entries))
@@ -439,6 +519,7 @@ pub fn convert_rank_with_source(
         layout: TensorLayout,
         b12x: Option<(usize, usize)>,
         moe_pad: Option<(usize, usize, usize)>,
+        fill: Option<crate::resident::ShareFill>,
         payload_bytes: usize,
         dtype: String,
         stored_shape: Vec<usize>,
@@ -457,7 +538,19 @@ pub fn convert_rank_with_source(
         } else {
             None
         };
-        let (layout, payload_bytes, shard_shape) = if let Some((cols, inner)) = b12x {
+        if planned.fill.is_some() && (b12x.is_some() || moe_pad.is_some()) {
+            return Err(format!(
+                "{}: a padded share is held in its stored order, and the plan also tiles or pads it",
+                planned.name
+            ));
+        }
+        let (layout, payload_bytes, shard_shape) = if let Some(fill) = planned.fill {
+            (
+                TensorLayout::PaddedShare,
+                fill.bytes(),
+                planned.shard_shape.clone(),
+            )
+        } else if let Some((cols, inner)) = b12x {
             (
                 TensorLayout::B12x,
                 b12x_buffer_bytes(cols, inner),
@@ -482,6 +575,7 @@ pub fn convert_rank_with_source(
             layout,
             b12x,
             moe_pad,
+            fill: planned.fill,
             payload_bytes,
             dtype: planned.dtype.clone(),
             stored_shape: planned.stored_shape.clone(),
@@ -619,6 +713,11 @@ pub fn convert_rank_with_source(
                 Some(
                     pad_moe_rows_640(raw, rows, unpadded_row, padded_row)
                         .map_err(|error| format!("convert pad {}: {error}", slot.name))?,
+                )
+            } else if let Some(fill) = slot.fill {
+                Some(
+                    fill.pad(raw)
+                        .map_err(|error| format!("convert fill {}: {error}", slot.name))?,
                 )
             } else {
                 None

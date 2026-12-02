@@ -816,8 +816,16 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
     let head_scale = 1.0 / (heads as f32).sqrt();
     let mut rng = Lcg(0x676c_6978);
     // A first chunk (the triangle, a partial row tile), a run starting off a pool boundary over
-    // a partial pool tile, and a short run behind a long context.
-    for (position, rows) in [(0usize, 77usize), (4093, 300), (1000, 33)] {
+    // a partial pool tile, and a short run behind a long context; each on f32 inputs and on the
+    // BF16 values a stated stack's projections return (`stated`).
+    for (position, rows, stated) in [
+        (0usize, 77usize, 0u64),
+        (4093, 300, 0),
+        (1000, 33, 0),
+        (0, 77, 1),
+        (4093, 300, 1),
+        (1000, 33, 1),
+    ] {
         let pools = (position + rows) / pool;
         // Past the last pool, keys the kernels must not read into a score.
         let mut keys = rng.values((pools + 70) * dim);
@@ -856,7 +864,7 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
                 u64::from(score_scale.to_bits()),
                 u64::from(head_scale.to_bits()),
                 score_stride as u64,
-                0,
+                stated,
             ],
         );
         launch(
@@ -879,7 +887,7 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
                 u64::from(head_scale.to_bits()),
                 score_stride as u64,
                 rows as u64,
-                0,
+                stated,
             ],
         );
         let expected = download::<f32>(&cuda, &decode, rows * score_stride);
@@ -891,7 +899,7 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
                 assert_eq!(
                     got[at].to_bits(),
                     expected[at].to_bits(),
-                    "position {position}: row {row} pool {p} (of {own}) is {} against {}",
+                    "position {position} stated {stated}: row {row} pool {p} (of {own}) is {} against {}",
                     got[at],
                     expected[at]
                 );

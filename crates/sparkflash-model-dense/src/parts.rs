@@ -484,6 +484,7 @@ impl PartExec<Dense> for Gqa {
             v: &self.v,
             o: &self.o,
             norms: (self.q_norm, self.k_norm),
+            index: None,
         };
         let rows = GqaRows {
             interleaved: b.interleaved,

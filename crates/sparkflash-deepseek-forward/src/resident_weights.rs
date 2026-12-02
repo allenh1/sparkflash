@@ -335,6 +335,14 @@ pub fn rank_attention_geometry(
                     .map_err(|error| format!("rank_attention_geometry: {error}"))?
             }
             Mixer::Mla => Vec::new(),
+            // Relative attention (doc 09 A) has no device body yet: refused by name rather
+            // than planned as DeepSeek's MLA.
+            Mixer::Relative { .. } => {
+                return Err(format!(
+                    "rank_attention_geometry: layer {layer} is a relative-attention block, which \
+                     the device walk does not run yet"
+                ));
+            }
         };
         if !stacked.is_empty() {
             for (tail, shape) in stacked {
@@ -1214,8 +1222,9 @@ pub struct TailBind {
     pub embed: Deviceptr,
     /// head.weight row shard [vocab / world, dim] BF16.
     pub head: Deviceptr,
-    /// norm.weight [dim] BF16 (replicated).
-    pub norm: Deviceptr,
+    /// norm.weight [dim] BF16 (replicated); none on a stack with no final norm (the low-rank
+    /// residual's head folds through its own connection, doc 09 H).
+    pub norm: Option<Deviceptr>,
 }
 
 /// The resident plan's tensors by the class the four-rank arm gives them, so no resident tensor is
@@ -1822,13 +1831,21 @@ pub fn bind_rank_tail(
         }
         Ok(slice.ptr)
     };
+    // A low-rank stack folds its streams through hc_head, the stack's last norm: it states no
+    // final norm, and every other stack's is required.
+    let final_norm = !crate::plan::description().values().stated().low_rank;
     let tail = TailBind {
         embed: point("embed.weight")?,
         head: point("head.weight")?,
-        norm: point("norm.weight")?,
+        norm: if final_norm {
+            Some(point("norm.weight")?)
+        } else {
+            None
+        },
     };
     let expected: BTreeSet<String> = ["embed.weight", "head.weight", "norm.weight"]
         .into_iter()
+        .filter(|name| final_norm || *name != "norm.weight")
         .map(str::to_string)
         .collect();
     let coverage = check_bind_coverage("tail", &expected, &expected, &BTreeSet::new())?;

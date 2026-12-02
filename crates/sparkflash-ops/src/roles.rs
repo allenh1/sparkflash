@@ -57,6 +57,8 @@ pub const MAX_POOL: usize = 16;
 pub const MAX_INDEX_HEADS: usize = 32;
 /// TOKEN_SPARSE_MAX_INDEX_DIM: the widest indexer head `token_sparse_index_scores` reads.
 pub const MAX_INDEX_DIM: usize = 128;
+/// TOKEN_QSA_MAX_HEADS: the most index heads `token_qsa_scores` scores.
+pub const MAX_MEAN_POOL_HEADS: usize = 8;
 
 /// One loaded kernel and the catalogue entry it was resolved from: the image's symbol list and
 /// the catalogue's precision mask are checked at load, so a launch site holds a handle rather
@@ -1527,15 +1529,31 @@ pub struct GqaLayer<'a, L: ?Sized> {
     pub o: &'a L,
     /// The query heads' and the key heads' RMSNorm gains.
     pub norms: (Option<Deviceptr>, Option<Deviceptr>),
+    /// A sparse layer's mean-pooled indexer: its projection runs with the others, and its pick
+    /// replaces the causal attention ([MeanPoolIndexer::attend]). `None`: every causal position.
+    pub index: Option<GqaIndex<'a, L>>,
+}
+
+/// The mean-pooled indexer a sparse [GqaLayer] carries: the shared body, its weights in the arm's
+/// format and the pass's scratch.
+#[derive(Debug, Clone, Copy)]
+pub struct GqaIndex<'a, L: ?Sized> {
+    /// The loaded indexer.
+    pub indexer: &'a MeanPoolIndexer,
+    /// Its projection and gains.
+    pub weights: MeanPoolWeights<'a, L>,
+    /// The pass's scratch.
+    pub rows: MeanPoolRows,
 }
 
 impl<L: ?Sized> GqaLayer<'_, L> {
     /// The layer over the pass's rows on `cx`: `input`'s normed rows into `output`'s projected
-    /// ones, through `rows`' scratch, the norms at `eps` (zero-centred when `zero_centred`).
+    /// ones, through `rows`' scratch, the norms at `eps` (zero-centred when `zero_centred`). A
+    /// sparse layer's segments hand its index-key cache after the key and value ones.
     ///
     /// # Errors
-    /// A segment whose regions are not one key and one value cache, a projection the arm does not
-    /// run, or the driver's refusal.
+    /// A segment whose regions are not one key and one value cache (and, on a sparse layer, one
+    /// index-key cache), a projection the arm does not run, or the driver's refusal.
     #[allow(clippy::too_many_arguments)]
     pub fn run<C: DeviceCx<Linear = L>>(
         &self,
@@ -1555,6 +1573,9 @@ impl<L: ?Sized> GqaLayer<'_, L> {
         cx.project(self.q, input, projected, count)?;
         cx.project(self.k, input, rows.key, count)?;
         cx.project(self.v, input, rows.value, count)?;
+        if let Some(index) = &self.index {
+            cx.project(index.weights.projection, input, index.rows.row, count)?;
+        }
         attention.heads(
             cx,
             norm,
@@ -1565,17 +1586,40 @@ impl<L: ?Sized> GqaLayer<'_, L> {
             count,
         )?;
         for segment in cx.segments() {
-            let &[keys, values] = segment.regions else {
-                return Err(BackendError::new(
-                    ROLE,
-                    format!(
-                        "a grouped-query segment holds {} cache regions, not a key and a value one",
-                        segment.regions.len()
-                    ),
-                ));
+            let (keys, values, index_keys) = match (segment.regions, &self.index) {
+                (&[keys, values], None) => (keys, values, None),
+                (&[keys, values, index_keys], Some(_)) => (keys, values, Some(index_keys)),
+                (regions, index) => {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!(
+                            "a grouped-query segment holds {} cache regions, not a key and a value \
+                             one{}",
+                            regions.len(),
+                            if index.is_some() {
+                                " and the sparse layer's index keys"
+                            } else {
+                                ""
+                            }
+                        ),
+                    ));
+                }
             };
             let span = (segment.first, segment.rows);
             attention.append(cx, shape, rows, (keys, values), segment.position, span)?;
+            if let (Some(index), Some(index_keys)) = (&self.index, index_keys) {
+                index.indexer.attend(
+                    cx,
+                    (attention, norm),
+                    (&index.weights, &index.rows),
+                    (shape, rows),
+                    (keys, values, index_keys),
+                    segment.position,
+                    span,
+                    (eps, zero_centred),
+                )?;
+                continue;
+            }
             // The partials are one segment's: the combine reads them before the next segment's
             // attention writes them, both on the one stream.
             attention.attend(
@@ -2785,7 +2829,7 @@ impl PooledIndexer {
     /// The picking half: the heads' queries projected from `query` (the normed query latent,
     /// f32 `[rows][q_lora]`), each row's scores over every whole pool it sees, and the picks it
     /// attends over into `rows.selected` and `rows.count`. A run longer than `token_rows` (the
-    /// host's token-path rows) takes the run body, which computes the tiled body's floats. The
+    /// host's token-path rows) takes the run body, which computes the token kernel's floats. The
     /// scores are `rows.scores`, `score_stride` floats a row ([Self::score_stride]).
     ///
     /// # Errors
@@ -2859,20 +2903,365 @@ impl PooledIndexer {
                     ],
                 )?;
             }
-            cx.launch(
+            pick_pools(
+                cx,
                 self.kernels[2],
-                pass.per_row(),
-                &[
+                pass,
+                (
                     scores,
                     rows.selected.offset(floats(row * MAX_SELECTED_TOKENS)).0,
                     rows.count.offset(floats(row)).0,
-                    position as u64,
+                ),
+                (topk / pool, score_stride),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// The pick both pooled indexers launch (GLM's `token_sparse_pick`, Qwen's `token_qsa_pick`, one
+/// `token_pick_pools` body): each of `pass`'s rows keeps its `budget` best whole pools from its
+/// `scores` (`score_stride` floats a row) and the tail, into `selected` ([MAX_SELECTED_TOKENS]
+/// i32 a row) and `count`.
+fn pick_pools<L: Launcher + ?Sized>(
+    cx: &L,
+    kernel: Bound,
+    pass: crate::indexer::IndexerPass,
+    (scores, selected, count): (u64, u64, u64),
+    (budget, score_stride): (usize, usize),
+) -> Result<(), BackendError> {
+    cx.launch(
+        kernel,
+        pass.per_row(),
+        &[
+            scores,
+            selected,
+            count,
+            pass.position as u64,
+            pass.ratio as u64,
+            budget as u64,
+            score_stride as u64,
+            MAX_SELECTED_TOKENS as u64,
+        ],
+    )
+}
+
+/// Qwen's sparse indexer (QSA) and the grouped-query attention over its pick: each index head's
+/// query normed by its gains and turned at its position; the raw index key narrowed to BF16 into
+/// the sequence's index-key cache; every whole pool of `pool` keys the pass's last row sees
+/// pooled (the f32 mean of its keys, normed, turned at its first position, `token_qsa_pool`);
+/// each row's pools scored (the sum over heads of `relu(q . k)` over `sqrt(head_dim)`,
+/// `token_qsa_scores`); the best `budget` pools and the tail picked ([pick_pools]); and the
+/// attention over the picked positions with the layer's output gate (`token_attn`, or a grouped
+/// body [crate::attention::GqaBody::choose] names).
+///
+/// Every row's pool, score, pick and attention reads only the cache and its own row, so a pass's
+/// bits do not depend on how it is cut. Before its first whole pool a row picks nothing (the
+/// body's `tail_alone` is off for this family).
+#[derive(Debug, Clone, Copy)]
+pub struct MeanPoolIndexer {
+    geometry: MeanPoolGeometry,
+    kernels: [Bound; 5],
+    groups: [Option<(usize, Bound)>; 2],
+}
+
+/// The shape of a [MeanPoolIndexer].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeanPoolGeometry {
+    /// The index query heads.
+    pub heads: usize,
+    /// Their width, the index key's too.
+    pub head_dim: usize,
+    /// Keys a pool holds.
+    pub pool: usize,
+    /// Pools a row keeps.
+    pub budget: usize,
+    /// The floats of an index head that rotate.
+    pub rotary: usize,
+    /// The rotary base.
+    pub theta: f32,
+}
+
+impl MeanPoolGeometry {
+    /// The index queries' floats a row.
+    #[must_use]
+    pub const fn query_width(&self) -> usize {
+        self.heads * self.head_dim
+    }
+
+    /// The projection's floats a row: the queries, then the one raw key.
+    #[must_use]
+    pub const fn row_width(&self) -> usize {
+        (self.heads + 1) * self.head_dim
+    }
+
+    /// The most positions a row picks: its budget's pools and the incomplete one it sits in.
+    #[must_use]
+    pub const fn selected(&self) -> usize {
+        self.budget * self.pool + self.pool - 1
+    }
+
+    /// The floats a row's pool scores take over `positions` positions.
+    #[must_use]
+    pub const fn score_stride(&self, positions: usize) -> usize {
+        positions.div_ceil(self.pool) + 1
+    }
+}
+
+/// A [MeanPoolIndexer]'s projection in the arm's format and its query and key gains (BF16, one
+/// index head wide).
+#[derive(Debug, Clone, Copy)]
+pub struct MeanPoolWeights<'a, L: ?Sized> {
+    /// The fused index projection: the heads' queries, then the raw key.
+    pub projection: &'a L,
+    /// The index queries' and the pooled keys' RMSNorm gains.
+    pub norms: (Deviceptr, Deviceptr),
+}
+
+/// A [MeanPoolIndexer]'s scratch for one pass.
+#[derive(Debug, Clone, Copy)]
+pub struct MeanPoolRows {
+    /// The projection, `[rows][row_width]` f32.
+    pub row: Deviceptr,
+    /// The normed and turned queries, `[rows][query_width]` f32.
+    pub query: Deviceptr,
+    /// One sequence's pooled keys, `[positions / pool][head_dim]` f32.
+    pub pooled: Deviceptr,
+    /// `chunk` rows' pool scores, [MeanPoolGeometry::score_stride] a row.
+    pub scores: Deviceptr,
+    /// `chunk` rows' picks, [MAX_SELECTED_TOKENS] i32 a row.
+    pub selected: Deviceptr,
+    /// `chunk` rows' pick counts (i32).
+    pub count: Deviceptr,
+    /// The rows a score, pick and attention launch takes.
+    pub chunk: usize,
+    /// The positions the scratch covers.
+    pub positions: usize,
+}
+
+impl MeanPoolIndexer {
+    /// The kernels in the order [Self::new] takes them, all in the token-attention image: the
+    /// cache, the pool, the score, the pick and the per-head attention. The queries' norm is the
+    /// host's [Norm], loaded with its strided body.
+    pub const SYMBOLS: [&'static str; 5] = [
+        "token_cache_rows_bf16",
+        "token_qsa_pool",
+        "token_qsa_scores",
+        "token_qsa_pick",
+        "token_attn",
+    ];
+
+    /// The indexer over `geometry` with the loaded [Self::SYMBOLS] and the grouped attention
+    /// bodies the device granted (`(heads, body)` of [crate::attention::GQA_GROUP_KERNELS]).
+    ///
+    /// # Errors
+    /// Another kernel in a place, or a shape past the kernels' bounds, each by name.
+    pub fn new(
+        geometry: MeanPoolGeometry,
+        kernels: [Bound; 5],
+        groups: [Option<(usize, Bound)>; 2],
+    ) -> Result<Self, String> {
+        for (kernel, symbol) in kernels.iter().zip(Self::SYMBOLS) {
+            runs(*kernel, symbol, "the mean-pooled indexer").map_err(|error| error.to_string())?;
+        }
+        for (heads, body) in groups.iter().flatten() {
+            let symbol = crate::attention::GQA_GROUP_KERNELS
+                .iter()
+                .find(|&&(group, _)| group == *heads)
+                .map(|&(_, symbol)| symbol)
+                .ok_or_else(|| format!("no grouped attention body computes {heads} heads"))?;
+            runs(*body, symbol, "the mean-pooled indexer's grouped attention")
+                .map_err(|error| error.to_string())?;
+        }
+        let checks: [(&str, usize, usize); 4] = [
+            ("the index heads", geometry.heads, MAX_MEAN_POOL_HEADS),
+            ("the index head width", geometry.head_dim, MAX_INDEX_DIM),
+            ("the pools a row keeps", geometry.budget, MAX_BUDGET_BLOCKS),
+            (
+                "the positions a row picks",
+                geometry.selected(),
+                MAX_SELECTED_TOKENS,
+            ),
+        ];
+        for (what, value, bound) in checks {
+            if value == 0 || value > bound {
+                return Err(format!(
+                    "{what} = {value} is outside the mean-pooled indexer's 1..={bound}"
+                ));
+            }
+        }
+        if geometry.pool < 2 {
+            return Err(format!(
+                "a mean pool of {} key pools nothing",
+                geometry.pool
+            ));
+        }
+        Ok(Self {
+            geometry,
+            kernels,
+            groups,
+        })
+    }
+
+    /// The indexer's geometry.
+    #[must_use]
+    pub const fn geometry(&self) -> MeanPoolGeometry {
+        self.geometry
+    }
+
+    /// One sequence's `count` rows from row `first` at `position` on, after [GqaAttention::append]
+    /// turned and cached its keys: the index queries normed and turned, the raw index keys cached
+    /// in `index_keys` (BF16 `[positions][head_dim]`), the sequence's pools, and `rows.chunk` rows
+    /// at a time the scores, the pick and the attention over `keys` and `values` into the
+    /// grouped rows' attended heads, gated on a gated layer.
+    ///
+    /// # Errors
+    /// A sequence past the scratch's positions, or the driver's refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend<L: Launcher + ?Sized, W: ?Sized>(
+        &self,
+        cx: &L,
+        (attention, norm): (&GqaAttention, &Norm),
+        (weights, scratch): (&MeanPoolWeights<'_, W>, &MeanPoolRows),
+        (shape, rows): (GqaShape, &GqaRows),
+        (keys, values, index_keys): (Deviceptr, Deviceptr, Deviceptr),
+        position: usize,
+        (first, count): (usize, usize),
+        (eps, zero_centred): (f32, bool),
+    ) -> Result<(), BackendError> {
+        let MeanPoolGeometry {
+            heads,
+            head_dim,
+            pool,
+            budget,
+            rotary,
+            theta,
+        } = self.geometry;
+        if position + count > scratch.positions || scratch.chunk == 0 {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the mean-pooled indexer's scratch covers {} positions {} rows a launch, and \
+                     a sequence reaches {}",
+                    scratch.positions,
+                    scratch.chunk,
+                    position + count
+                ),
+            ));
+        }
+        let [cache, pool_body, scores_body, pick, per_head] = self.kernels;
+        let (query_width, row_width) = (self.geometry.query_width(), self.geometry.row_width());
+        let floats = |values: usize| values * 4;
+        let float = |value: f32| u64::from(value.to_bits());
+        let source = scratch.row.offset(floats(first * row_width));
+        let queries = scratch.query.offset(floats(first * query_width));
+        let (q_gains, k_gains) = weights.norms;
+        norm.strided(
+            cx,
+            calls::RmsNorm::new(source.0, q_gains.0, queries.0, query_width, eps)
+                .zero_centred(zero_centred)
+                .groups(head_dim, true),
+            count,
+            (row_width, query_width),
+        )?;
+        if rotary >= 2 {
+            let rope = calls::Rope {
+                rows: queries.0,
+                heads,
+                head_dim,
+                rotary,
+                position,
+                theta,
+                row_stride: query_width,
+                tokens: count,
+            };
+            cx.call(attention.rope(), rope.call())?;
+        }
+        cx.call(
+            cache,
+            calls::cache_rows_bf16(
+                (index_keys.offset(position * head_dim * 2).0, head_dim),
+                (source.offset(floats(query_width)).0, row_width),
+                head_dim,
+                count,
+            ),
+        )?;
+        if let Some(launch) = crate::indexer::IndexerPass::new(position, count, pool).qsa_pool() {
+            cx.launch(
+                pool_body,
+                launch,
+                &[
+                    index_keys.0,
+                    k_gains.0,
+                    scratch.pooled.0,
+                    head_dim as u64,
                     pool as u64,
-                    (topk / pool) as u64,
+                    rotary as u64,
+                    float(theta),
+                    float(eps),
+                ],
+            )?;
+        }
+        let score_stride = self.geometry.score_stride(scratch.positions);
+        let groups = shape.heads / shape.kv_heads.max(1);
+        let body = crate::attention::GqaBody::choose(groups, self.geometry.selected(), |heads| {
+            self.groups
+                .iter()
+                .flatten()
+                .any(|&(group, _)| group == heads)
+        });
+        let attend = self
+            .groups
+            .iter()
+            .flatten()
+            .find(|&&(group, _)| group == body.heads)
+            .map_or(per_head, |&(_, kernel)| kernel);
+        let width = shape.query_width();
+        let mut base = 0usize;
+        while base < count {
+            let chunk = scratch.chunk.min(count - base);
+            let pass = crate::indexer::IndexerPass::new(position + base, chunk, pool);
+            cx.launch(
+                scores_body,
+                pass.scores(),
+                &[
+                    queries.offset(floats(base * query_width)).0,
+                    scratch.pooled.0,
+                    scratch.scores.0,
+                    pass.position as u64,
+                    heads as u64,
+                    head_dim as u64,
+                    pool as u64,
                     score_stride as u64,
+                ],
+            )?;
+            pick_pools(
+                cx,
+                pick,
+                pass,
+                (scratch.scores.0, scratch.selected.0, scratch.count.0),
+                (budget, score_stride),
+            )?;
+            let row = |base_ptr: Deviceptr| base_ptr.offset(floats((first + base) * width)).0;
+            cx.launch(
+                attend,
+                body.grid(shape.heads, chunk),
+                &[
+                    row(rows.query),
+                    if shape.gated { row(rows.gate) } else { 0 },
+                    keys.0,
+                    values.0,
+                    scratch.selected.0,
+                    scratch.count.0,
+                    row(rows.attended),
+                    shape.heads as u64,
+                    shape.kv_heads as u64,
+                    shape.head_dim as u64,
+                    groups as u64,
                     MAX_SELECTED_TOKENS as u64,
                 ],
             )?;
+            base += chunk;
         }
         Ok(())
     }
@@ -3149,10 +3538,31 @@ impl AbsorbedMla {
         Ok(())
     }
 
+    /// Whether [Self::attend] takes the bulk body over `rows` rows (A4): a multi-row E4M3 prompt
+    /// chunk on the 512-wide latent uses `sparse_mla_attend` (and `sparse_mla_heads_bf16_mma`
+    /// when BF16 `kv_b` is present), unless SPARKFLASH_ABSORBED_BULK=0 turns it off for A/B
+    /// timing. The bulk body needs no logits, so a caller may hand it more rows than the token
+    /// body's logits hold.
+    #[must_use]
+    pub fn bulk_attends(&self, quantise: bool, prompt: bool, rows: usize) -> bool {
+        quantise
+            && prompt
+            && rows > 1
+            && self.bulk.is_some()
+            && !matches!(
+                std::env::var("SPARKFLASH_ABSORBED_BULK").as_deref(),
+                Ok("0")
+            )
+    }
+
     /// The attending half: the heads' queries from `rows.q_latent`, each row's attention over
     /// the positions at `selection` (`selected`, [MAX_SELECTED_TOKENS] i32 a row, and `count`,
     /// one a row), and the head outputs through `o_proj` into `output` (the rank's partial).
     /// Every position a row reads is in its cache by then ([Self::cache]).
+    ///
+    /// `prompt` says the rows are one prompt chunk's positions: only then does a chunk of more
+    /// than one row take the bulk body (A4). A decode or verify step's rows take the token
+    /// kernels at any count, so a row's bits do not depend on how many lanes share its step.
     ///
     /// # Errors
     /// A segment with fewer than two regions, a projection the arm does not run, or the
@@ -3164,7 +3574,7 @@ impl AbsorbedMla {
         rows: &AbsorbedRows,
         (selected, count): (Deviceptr, Deviceptr),
         output: Deviceptr,
-        (quantise, stated): (bool, bool),
+        (quantise, stated, prompt): (bool, bool, bool),
     ) -> Result<(), BackendError> {
         let AbsorbedGeometry {
             heads,
@@ -3175,16 +3585,10 @@ impl AbsorbedMla {
         } = self.geometry;
         let total_rows = cx.rows();
         cx.project(weights.q_b, rows.q_latent, rows.query, total_rows)?;
-        // A4: multi-row E4M3 prefill on the 512-wide latent uses sparse_mla_attend (and
-        // sparse_mla_heads_bf16_mma when BF16 kv_b is present), unless disabled for A/B timing.
-        let use_bulk = quantise
-            && total_rows > 1
-            && self.bulk.is_some()
-            && !matches!(
-                std::env::var("SPARKFLASH_ABSORBED_BULK").as_deref(),
-                Ok("0")
-            );
-        if let Some(bulk) = self.bulk.filter(|_| use_bulk) {
+        if let Some(bulk) = self
+            .bulk
+            .filter(|_| self.bulk_attends(quantise, prompt, total_rows))
+        {
             let row_tiles = total_rows.div_ceil(128) as u32;
             match weights.kv_b_bf16 {
                 Some((_, key_t)) => cx.launch(
@@ -3501,6 +3905,25 @@ impl EngramSide {
 mod tests {
     use super::*;
     use sparkflash_model::architecture::{CompressedStage, KeyPooling};
+
+    #[test]
+    fn the_mean_pool_is_the_crates_selection_and_score_rows() {
+        // Qwen3.8's indexer: 8 heads of 128, pools of 4, 2,048 kept tokens (512 pools).
+        let geometry = MeanPoolGeometry {
+            heads: 8,
+            head_dim: 128,
+            pool: 4,
+            budget: 512,
+            rotary: 64,
+            theta: 1e7,
+        };
+        // The crate's max_selected_tokens and its score stride at a 262,144 window.
+        assert_eq!(geometry.selected(), 2_051);
+        assert!(geometry.selected() <= MAX_SELECTED_TOKENS);
+        assert_eq!(geometry.score_stride(262_144), 65_537);
+        assert_eq!(geometry.row_width(), 9 * 128);
+        assert_eq!(geometry.query_width(), 8 * 128);
+    }
 
     fn manifold() -> HyperConnection {
         HyperConnection {

@@ -530,11 +530,34 @@ impl TiledProjection {
         rows: usize,
         columns: usize,
     ) -> Result<(), BackendError> {
-        if !columns.is_multiple_of(FP8_BLOCK) || rows * columns > scratch.code_capacity {
+        self.quantise_into(
+            cx,
+            input,
+            (scratch.codes, scratch.code_scales, scratch.code_capacity),
+            rows,
+            columns,
+        )
+    }
+
+    /// [Self::quantise] into `codes` (one byte a value) and `scales` (one f32 a 128-column
+    /// block), which hold `capacity` values: the bulk bodies' activation for a reader of its
+    /// own, such as [GroupedExperts].
+    ///
+    /// # Errors
+    /// A row that is not whole 128-column blocks, more values than `capacity`, or the driver's
+    /// refusal.
+    pub fn quantise_into<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        input: Deviceptr,
+        (codes, scales, capacity): (Deviceptr, Deviceptr, usize),
+        rows: usize,
+        columns: usize,
+    ) -> Result<(), BackendError> {
+        if !columns.is_multiple_of(FP8_BLOCK) || rows * columns > capacity {
             return Err(refusal(format!(
-                "the prefill quantises whole 128-column blocks of at most {} values, not {rows} \
-                 x {columns}",
-                scratch.code_capacity
+                "the prefill quantises whole 128-column blocks of at most {capacity} values, not \
+                 {rows} x {columns}"
             )));
         }
         // One warp a 128-column block.
@@ -545,13 +568,7 @@ impl TiledProjection {
                 ((warps * 32).div_ceil(BLOCK as usize) as u32, 1, 1),
                 (BLOCK, 1, 1),
             ),
-            &[
-                input.0,
-                scratch.codes.0,
-                scratch.code_scales.0,
-                rows as u64,
-                columns as u64,
-            ],
+            &[input.0, codes.0, scales.0, rows as u64, columns as u64],
         )
     }
 
@@ -603,6 +620,116 @@ impl TiledProjection {
             self.gemv(cx, scratch, &part, (input, out), rows)?;
         }
         Ok(())
+    }
+}
+
+/// The slots one grouped expert item holds (`BLOCK_MOE_ROWS`): one expert's slots, one 128-row
+/// tile of the q8 body.
+pub const ITEM_ROWS: usize = 128;
+
+/// The most items `slots` routed slots over `experts` experts lay out: every expert's last item
+/// may be partial.
+#[must_use]
+pub const fn grouped_items(slots: usize, experts: usize) -> usize {
+    let owners = if experts < slots { experts } else { slots };
+    slots.div_ceil(ITEM_ROWS) + owners + 1
+}
+
+/// A chunk's routed experts grouped by expert, on the tiled projection's q8 tile: the shared
+/// plan (`moe_plan`) orders the slots by expert and cuts them into items of [ITEM_ROWS], and
+/// `block_experts_q8_mma` runs each item's expert over its slots' E4M3 rows, as
+/// `block_prefill_q8_mma` runs a dense FP8 projection. The expert table is `[experts][2]`
+/// (weight, scales) addresses, the stated walk's own.
+///
+/// The arithmetic is the bulk tile's, not the row GEMV's: a prompt chunk runs it, never a
+/// verified row.
+#[derive(Debug, Clone, Copy)]
+pub struct GroupedExperts {
+    plan: Bound,
+    mma: Bound,
+}
+
+impl GroupedExperts {
+    /// Loads the plan and the q8 expert tile.
+    ///
+    /// # Errors
+    /// An image this build does not embed, or the driver's refusal.
+    pub fn open(cuda: &Cuda) -> Result<Self, String> {
+        let [plan] = KernelTable {
+            image: Image::MoePlan,
+            symbols: [("moe_plan", Precision::Bf16)],
+        }
+        .load(cuda)?;
+        let image = Image::BlockRoutedExperts;
+        let mma = Bound::shared(
+            cuda,
+            image,
+            image.bytes(),
+            "block_experts_q8_mma",
+            Precision::Fp8E4M3,
+            Q8_SHARED,
+        )?;
+        Ok(Self { plan, mma })
+    }
+
+    /// Orders and cuts the slots `call` names.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn plan<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        call: &crate::moe::MoePlanCall,
+    ) -> Result<(), BackendError> {
+        let (grid, block) = crate::moe::MoePlanCall::launch();
+        cx.launch(self.plan, (grid, block), &call.args())
+    }
+
+    /// `out` = each item's expert from `table` over the E4M3 rows `(codes, scales)` (`inner`
+    /// columns a row, one f32 scale a 128-column block), `cols` outputs a row. Without `route`
+    /// a slot reads its token's row (slot / `top_k`) and writes its item's row; with it a slot
+    /// reads its item's row and writes its own slot's row, times its weight in `route`.
+    /// `items` and `sorted` are the plan's, `max_items` its bound.
+    ///
+    /// # Errors
+    /// Outputs that are not whole 32-column tiles, an inner the tile does not hold, or the
+    /// driver's refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        table: Deviceptr,
+        (items, sorted, max_items): (Deviceptr, Deviceptr, usize),
+        (codes, scales): (Deviceptr, Deviceptr),
+        out: Deviceptr,
+        (cols, inner, top_k): (usize, usize, usize),
+        route: Option<Deviceptr>,
+    ) -> Result<(), BackendError> {
+        if !cols.is_multiple_of(32) || !inner.is_multiple_of(FP8_BLOCK) || inner > Q8_MAX_INNER {
+            return Err(refusal(format!(
+                "a grouped expert tile of {cols} outputs over {inner} columns: the q8 tile takes \
+                 whole 32-column outputs over whole 128-column blocks up to {Q8_MAX_INNER}"
+            )));
+        }
+        cx.launch(
+            self.mma,
+            (
+                (cols.div_ceil(FP8_BLOCK) as u32, 1, max_items as u32),
+                (BLOCK, 1, 1),
+            ),
+            &[
+                table.0,
+                items.0,
+                codes.0,
+                scales.0,
+                out.0,
+                cols as u64,
+                inner as u64,
+                sorted.0,
+                top_k as u64,
+                route.map_or(0, |route| route.0),
+            ],
+        )
     }
 }
 

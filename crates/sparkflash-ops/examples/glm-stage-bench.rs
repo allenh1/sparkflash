@@ -238,7 +238,7 @@ fn main() -> Result<(), String> {
                     &ar,
                     (selected, selected_count),
                     out,
-                    (true, false),
+                    (true, false, false),
                 )
                 .map_err(|e| e.to_string())
             })?;
@@ -277,7 +277,7 @@ fn main() -> Result<(), String> {
                     &ar,
                     (selected, selected_count),
                     out,
-                    (true, false),
+                    (true, false, false),
                 )
                 .map_err(|e| e.to_string())
             })?;
@@ -288,7 +288,7 @@ fn main() -> Result<(), String> {
                     &ar,
                     (selected, selected_count),
                     out,
-                    (true, false),
+                    (true, false, true),
                 )
                 .map_err(|e| e.to_string())
             })?;

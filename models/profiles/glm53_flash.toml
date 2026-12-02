@@ -24,7 +24,13 @@ tensor_cores = true
 # default is the FP8 quantiser, and the `split` this file used to name was the other arithmetic.
 # It never applied while the profile was inert, which is why the reference was captured against
 # the default; naming `split` here would change the served prefill with no recapture.
-exact = true
+#
+# `exact` is off: on the base it means "no bulk chunk" (every prompt row takes the exact rows
+# step, 104 tok/s), which is not what the crate's `exact = true` meant. The crate ran its bulk
+# chunk with the router's and the indexer's projections on the row GEMV's bits, so a chunk routes
+# and selects as its tokens would. The stated walk's chunk always does that (doc 08, section 4's
+# M note), so the release's prefill is the crate's again.
+exact = false
 
 [attention]
 latent_cache = "auto"

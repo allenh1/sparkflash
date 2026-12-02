@@ -299,7 +299,22 @@ impl std::fmt::Debug for InklingTower {
     }
 }
 
+/// The tower's checkpoint prefix.
+const PREFIX: &str = "model.visual";
+
+/// The tower's patch projection, which only this tower's checkpoint names.
+fn patch_tensor() -> String {
+    format!("{PREFIX}.backbone.embeddings.patch_embedding.weight")
+}
+
 impl InklingTower {
+    /// Whether `source` stores this tower: its patch projection, a name no other tower uses, so
+    /// a caller picks the tower by the checkpoint's own index and spells none of its names.
+    #[must_use]
+    pub fn stored_in(source: &dyn WeightSource) -> bool {
+        source.spec(&patch_tensor()).is_ok()
+    }
+
     /// Loads the kernels from `cubin` (an image that exports the six `opt_vision_*` bodies at
     /// this geometry's instances) and uploads the tower's tensors from `source` (the checkpoint).
     ///
@@ -334,15 +349,11 @@ impl InklingTower {
             attention: kernel("opt_vision_attn")?,
         };
 
-        let prefix = "model.visual";
+        let prefix = PREFIX;
         let embeddings = format!("{prefix}.backbone.embeddings");
         let intermediate = MLP;
         let mut arena = Arena::default();
-        let patch = arena.place(
-            format!("{embeddings}.patch_embedding.weight"),
-            &[WIDTH, CELLS.patch_values()],
-            PATCH_STRIDE,
-        );
+        let patch = arena.place(patch_tensor(), &[WIDTH, CELLS.patch_values()], PATCH_STRIDE);
         let ln_pre = arena.norm(&format!("{prefix}.backbone.ln_pre"));
         let mut blocks = Vec::with_capacity(config.depth);
         for layer in 0..config.depth {

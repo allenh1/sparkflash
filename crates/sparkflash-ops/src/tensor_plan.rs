@@ -292,7 +292,9 @@ impl ArchitectureTensorPlan {
     /// The rank-local run at `index`, when the tensor is sharded along an axis.
     ///
     /// A replicated tensor returns `None`: every rank holds the whole axis, so there is no
-    /// slice to drive. The run is in elements of the tensor's sharded axis, not bytes.
+    /// slice to drive. A sectioned one (the layout's `sections`) returns `None` too: a rank holds
+    /// its share of each section, which no single run states (the device's shard plan reads it
+    /// section by section). The run is in elements of the tensor's sharded axis, not bytes.
     #[must_use]
     pub fn rank_run_at(&self, index: usize) -> Option<RankRun> {
         self.runs[index]
@@ -560,6 +562,15 @@ impl Builder {
                     LayoutDtype::I64 => DType::I64,
                     LayoutDtype::Dense | LayoutDtype::Expert => unreachable!(),
                 };
+                // A sectioned split takes its share of each run: every run must split evenly.
+                let world = self.tp.world();
+                if let Some(run) = tensor.sections.iter().find(|run| *run % world != 0) {
+                    return Err(PlanError::Invalid(format!(
+                        "tensor {} stacks a run of {run} rows that {world} ranks do not split \
+                         evenly",
+                        tensor.name
+                    )));
+                }
                 self.layout_split(
                     &tensor.name,
                     dtype,
@@ -568,6 +579,10 @@ impl Builder {
                     tensor.tile,
                     role,
                 )?;
+                // A rank holds one run of each section, which no single run states.
+                if !tensor.sections.is_empty() {
+                    self.sectioned(self.runs.len() - 1);
+                }
             }
         }
         Ok(())
@@ -729,6 +744,14 @@ impl Builder {
             shape: rank,
         });
         self.runs.push(run);
+    }
+
+    /// The tensors pushed from `from` on stack runs a rank takes its share of each of (a Gated
+    /// DeltaNet's fused q/k/v and its conv, the layout's `sections`): no single run states them.
+    fn sectioned(&mut self, from: usize) {
+        for run in &mut self.runs[from..] {
+            *run = None;
+        }
     }
 
     fn whole(&mut self, name: String, dtype: DType, shape: Vec<usize>, role: Role) {
@@ -1203,6 +1226,7 @@ impl Builder {
                     let value_width = gdn.value_heads * gdn.value_dim;
                     let conv_width = 2 * key_width + value_width;
                     let attention = Role::Attention;
+                    let fused = self.runs.len();
                     self.dense_linear(
                         stem(&named.qkv)?,
                         conv_width,
@@ -1211,6 +1235,7 @@ impl Builder {
                         attention,
                         LinearSplit::Rows,
                     )?;
+                    self.sectioned(fused);
                     self.dense_linear(
                         stem(&named.z)?,
                         value_width,
@@ -1235,6 +1260,7 @@ impl Builder {
                         attention,
                         LinearSplit::Columns,
                     )?;
+                    let fused = self.runs.len();
                     self.conv_rows(
                         named.conv.clone(),
                         DType::BF16,
@@ -1242,6 +1268,7 @@ impl Builder {
                         gdn.conv_kernel,
                         attention,
                     )?;
+                    self.sectioned(fused);
                     for name in [&named.a_log, &named.dt_bias] {
                         self.row_vector(name.clone(), DType::BF16, gdn.value_heads, attention)?;
                     }
@@ -1687,6 +1714,7 @@ impl Builder {
         let key_width = gdn.key_heads * gdn.key_dim;
         let value_width = gdn.value_heads * gdn.value_dim;
         let conv_width = 2 * key_width + value_width;
+        let fused = self.runs.len();
         self.dense_linear(
             &format!("{p}.in_proj_qkv"),
             conv_width,
@@ -1695,6 +1723,7 @@ impl Builder {
             Role::Attention,
             LinearSplit::Rows,
         )?;
+        self.sectioned(fused);
         self.dense_linear(
             &format!("{p}.in_proj_z"),
             value_width,
@@ -1719,6 +1748,7 @@ impl Builder {
             Role::Attention,
             LinearSplit::Columns,
         )?;
+        let fused = self.runs.len();
         self.conv_rows(
             format!("{p}.conv1d.weight"),
             DType::BF16,
@@ -1726,6 +1756,7 @@ impl Builder {
             gdn.conv_kernel,
             Role::Attention,
         )?;
+        self.sectioned(fused);
         for name in ["A_log", "dt_bias"] {
             self.row_vector(
                 format!("{p}.{name}"),

@@ -10,7 +10,7 @@
 use super::draft::{DraftBlock, Drafts};
 use super::rows::{LaneSegment, RowsCx, RowsState, TiledLinear, span};
 use super::stated::{
-    ACTIVATION_TILE, AbsorbedTensors, FfnTensors, IndexerTensors, Mlp, matrix, slice,
+    ACTIVATION_TILE, AbsorbedTensors, FfnTensors, IndexerTensors, Mlp, StatedRoute, matrix, slice,
 };
 use super::*;
 use sparkflash_kernels::cuda_driver::Kernel;
@@ -23,7 +23,7 @@ use sparkflash_ops::gemv::{
     GemvDevice, GpuMat, GpuMatE4m3, TILED_GEMV_BLOCKS, TILED_GEMV_PARTIALS, gemv_e4m3,
 };
 use sparkflash_ops::plan::Precision;
-use sparkflash_ops::roles::{AbsorbedGeometry, KernelTable, Launcher};
+use sparkflash_ops::roles::{AbsorbedGeometry, Bound, KernelTable, Launcher};
 use sparkflash_ops::tiled::TiledMatrix;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -57,6 +57,19 @@ fn quantize_lm_head_e4m3(
     allocations.push(head.weight);
     allocations.push(head.scales);
     Ok(head)
+}
+
+/// The first `k` drafts of a block and their confidences from the selector's `2 * block_size`
+/// words: q4d_select writes the block's `block_size - 1` drafts from word 0 and their
+/// confidences from word `block_size`. The anchor is not among them.
+fn selected_drafts(raw: &[u8], block_size: usize, k: usize) -> Drafts {
+    let word =
+        |i: usize| u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]]);
+    let ids = (0..k).map(word).collect();
+    let probs = (0..k)
+        .map(|i| f32::from_bits(word(block_size + i)))
+        .collect();
+    (ids, probs)
 }
 
 /// Resolves the full `[vocab, dim]` BF16 embedding table on device: either directly from the
@@ -505,14 +518,7 @@ impl DFlash2Draft {
             device.cuda.synchronize()?;
             let mut raw = vec![0u8; 2 * block_size * 4];
             device.cuda.copy_dtoh(&mut raw, &scratch.drafts())?;
-            let word = |i: usize| {
-                u32::from_le_bytes([raw[4 * i], raw[4 * i + 1], raw[4 * i + 2], raw[4 * i + 3]])
-            };
-            let ids: Vec<u32> = (1..=k).map(word).collect();
-            let probs: Vec<f32> = (1..=k)
-                .map(|i| f32::from_bits(word(block_size + i)))
-                .collect();
-            out.push((ids, probs));
+            out.push(selected_drafts(&raw, block_size, k));
         }
         Ok(out)
     }
@@ -578,6 +584,37 @@ pub(super) struct MtpDraft {
     lane_allocs: RefCell<Vec<Deviceptr>>,
     gather_seq: Cell<u64>,
     allocations: Vec<Deviceptr>,
+    /// `token_rmsnorm_rows`: the seed's norms over a pass's rows into strided halves.
+    rows_norm: Bound,
+    /// `token_embed`, bound: the seed's embeddings over a pass's rows.
+    embed: Bound,
+    /// The seed's rows, grown to the widest pass it has seeded.
+    seed_rows: RefCell<SeedRows>,
+}
+
+/// The MTP seed's per-pass rows, f32: each row's embedding, the hidden it follows, the two
+/// normed halves eh_proj reads (`[rows][2 * dim]`) and its output.
+#[derive(Clone, Copy)]
+struct SeedRows {
+    cap: usize,
+    embed: Deviceptr,
+    hidden: Deviceptr,
+    eh_in: Deviceptr,
+    mtp_x: Deviceptr,
+}
+
+impl Default for SeedRows {
+    /// No rows yet: the first pass grows them.
+    fn default() -> Self {
+        let none = Deviceptr(0);
+        Self {
+            cap: 0,
+            embed: none,
+            hidden: none,
+            eh_in: none,
+            mtp_x: none,
+        }
+    }
 }
 
 impl MtpDraft {
@@ -733,13 +770,15 @@ impl MtpDraft {
         };
         let ffn = FfnTensors::Moe {
             router: matrix(arena, "mtp.0.ffn.gate.weight", (experts, dim))?,
-            bias: device.stated_vector(
-                arena,
-                "mtp.0.ffn.gate.bias",
-                (experts, true),
-                &mut allocations,
-            )?,
-            tables,
+            route: StatedRoute::Noaux {
+                bias: device.stated_vector(
+                    arena,
+                    "mtp.0.ffn.gate.bias",
+                    (experts, true),
+                    &mut allocations,
+                )?,
+                tables,
+            },
             shared,
         };
         let [q_b, g_b, e_b, r_b, a_b, p_b] = KernelTable {
@@ -752,6 +791,11 @@ impl MtpDraft {
                 ("token_add", Precision::F32),
                 ("token_argmax_prob_slices", Precision::Fp8E4M3),
             ],
+        }
+        .load(cuda)?;
+        let [rows_norm] = KernelTable {
+            image: Image::Token,
+            symbols: [("token_rmsnorm_rows", Precision::Bf16)],
         }
         .load(cuda)?;
         let quantize_e4m3 = q_b.kernel();
@@ -822,7 +866,36 @@ impl MtpDraft {
             lane_allocs: RefCell::new(Vec::new()),
             gather_seq: Cell::new(0x6000_0000),
             allocations,
+            rows_norm,
+            embed: e_b,
+            seed_rows: RefCell::new(SeedRows::default()),
         })
+    }
+
+    /// The seed's rows for a pass of `rows` rows. A wider pass allocates wider rows; the narrower
+    /// ones stay with the lanes' allocations until the drafter is released, as work queued on
+    /// them may still be running.
+    fn seed_rows(&self, device: &DeviceLayer<'_>, rows: usize) -> Result<SeedRows, String> {
+        let mut seed = self.seed_rows.borrow_mut();
+        if seed.cap >= rows {
+            return Ok(*seed);
+        }
+        let cap = rows.max(super::rows::R_MAX);
+        let dim = device.dim;
+        let mut extra = self.lane_allocs.borrow_mut();
+        let mut alloc = |floats: usize| -> Result<Deviceptr, String> {
+            let ptr = device.cuda.alloc(floats * 4, &mut 0)?;
+            extra.push(ptr);
+            Ok(ptr)
+        };
+        *seed = SeedRows {
+            cap,
+            embed: alloc(cap * dim)?,
+            hidden: alloc(cap * dim)?,
+            eh_in: alloc(cap * 2 * dim)?,
+            mtp_x: alloc(cap * dim)?,
+        };
+        Ok(*seed)
     }
 
     fn ensure_lane(&self, device: &DeviceLayer<'_>, lane: usize) -> Result<MtpLane, String> {
@@ -1036,24 +1109,17 @@ impl MtpDraft {
         let eps = crate::plan::description().values().norm_eps as f32;
         let cx = RowsCx::<TiledLinear<'_>>::new(device.cuda, n, None);
         stated
-            .mixer
+            .residual
+            .manifold("stated mtp seed head")?
             .head(
                 &cx,
                 (Deviceptr(rows.b.stream), norm_weight, state.head),
                 (eps, true),
             )
             .map_err(|error| format!("stated mtp seed head: {error}"))?;
-        // Read back the pass's token IDs so MTP can populate its own KV cache for positions < last.
-        let mut tok_bytes = vec![0u8; n * 4];
-        device
-            .cuda
-            .copy_dtoh(&mut tok_bytes, &Deviceptr(rows.b.row_ids))?;
-        let toks: Vec<u32> = tok_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
+        // Every position after the first caches its MTP latents: its token's embedding and the
+        // hidden it follows, through eh_proj and the attention's caching half, the whole pass at
+        // once (a prompt chunk on the chunk bodies, a step's rows on the row GEMV's bits).
         for seg in device.step_segs(p0, n) {
             let lane_id = if seg.lane == super::lanes::NO_LANE {
                 device.lanes.as_ref().map_or(0, |l| l.selected)
@@ -1061,23 +1127,82 @@ impl MtpDraft {
                 seg.lane
             };
             let lane = self.ensure_lane(device, lane_id)?;
-            for t in 0..seg.n {
-                let abs_pos = seg.p0 + t;
-                if abs_pos == 0 {
-                    continue;
+            let first = usize::from(seg.p0 == 0);
+            let rows_n = seg.n - first;
+            if rows_n > 0 {
+                let seed = self.seed_rows(device, rows_n)?;
+                let cuda = device.cuda;
+                // Row t follows the hidden at the position before its own: the lane's last one for
+                // the segment's first row, else the pass's previous row.
+                let mut placed = 0;
+                if first == 0 {
+                    cuda.copy_dtod_async(&seed.hidden, &lane.last_hidden, dim * 4)?;
+                    placed = 1;
                 }
-                let prev_h = if t == 0 {
-                    lane.last_hidden
-                } else {
-                    state.head.offset((seg.row0 + t - 1) * dim * 4)
+                if rows_n > placed {
+                    let from = seg.row0 + first + placed - 1;
+                    cuda.copy_dtod_async(
+                        &seed.hidden.offset(placed * dim * 4),
+                        &state.head.offset(from * dim * 4),
+                        (rows_n - placed) * dim * 4,
+                    )?;
+                }
+                let cx = RowsCx::<TiledLinear<'_>>::new(cuda, rows_n, None);
+                let tokens = rows.b.row_ids + ((seg.row0 + first) * 4) as u64;
+                cx.call(
+                    self.embed,
+                    calls::embed_rows(self.embed_table.0, seed.embed.0, tokens, (dim, dim), rows_n),
+                )
+                .map_err(|error| format!("stated mtp seed embed: {error}"))?;
+                let norm = |(x, w, out): (Deviceptr, Deviceptr, Deviceptr), stride: usize| {
+                    cx.call(
+                        self.rows_norm,
+                        calls::RmsNorm::new(x.0, w.0, out.0, dim, eps)
+                            .rows_call(rows_n, dim, stride),
+                    )
+                    .map_err(|error| format!("stated mtp seed norm: {error}"))
                 };
-                self.run_eh_and_attn(
-                    device,
-                    rows,
-                    lane,
-                    toks[seg.row0 + t],
-                    prev_h,
-                    abs_pos - 1,
+                norm((seed.embed, self.enorm, seed.eh_in), 2 * dim)?;
+                norm(
+                    (seed.hidden, self.hnorm, seed.eh_in.offset(dim * 4)),
+                    2 * dim,
+                )?;
+                let bulk = device.stated_bulk(state, rows_n);
+                stated
+                    .tiled
+                    .project(
+                        &cx,
+                        &state.scratch,
+                        &self.eh_proj,
+                        (seed.eh_in, seed.mtp_x),
+                        rows_n,
+                        (!bulk, true),
+                    )
+                    .map_err(|error| format!("stated mtp seed eh_proj: {error}"))?;
+                let normed = Deviceptr(rows.b.normed);
+                norm((seed.mtp_x, self.attn_norm, normed), dim)?;
+                let position = seg.p0 + first - 1;
+                let attn_seg = vec![LaneSegment {
+                    first: 0,
+                    rows: rows_n,
+                    position,
+                    regions: vec![lane.latent, lane.latent_scales],
+                    snapshots: Vec::new(),
+                }];
+                let idx_seg = vec![LaneSegment {
+                    first: 0,
+                    rows: rows_n,
+                    position,
+                    regions: vec![lane.idx_keys, lane.idx_gates, lane.idx_pooled],
+                    snapshots: Vec::new(),
+                }];
+                device.stated_absorbed_exec(
+                    (stated, state),
+                    &self.absorbed,
+                    (&attn_seg, &idx_seg),
+                    normed,
+                    rows_n,
+                    "stated mtp seed",
                     false,
                 )?;
             }
@@ -1415,5 +1540,28 @@ impl StatedDraftState {
             StatedDraftKind::DFlash2(d) => d.release(cuda),
             StatedDraftKind::Mtp(m) => m.release(cuda),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::selected_drafts;
+
+    /// A block of eight writes seven drafts from word 0 and their confidences from word 8: the
+    /// first draft is word 0's, never the word after it.
+    #[test]
+    fn drafts_are_read_from_the_selectors_first_word() {
+        let block_size = 8;
+        let mut words = vec![0u32; 2 * block_size];
+        for edge in 0..block_size - 1 {
+            words[edge] = 100 + edge as u32;
+            words[block_size + edge] = (0.5 + edge as f32 / 16.0).to_bits();
+        }
+        let raw: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (ids, probs) = selected_drafts(&raw, block_size, 3);
+        assert_eq!(ids, [100, 101, 102]);
+        assert_eq!(probs, [0.5, 0.5625, 0.625]);
+        let (ids, _) = selected_drafts(&raw, block_size, block_size - 1);
+        assert_eq!(ids, (100..107).collect::<Vec<_>>());
     }
 }

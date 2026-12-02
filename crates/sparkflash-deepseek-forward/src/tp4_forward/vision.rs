@@ -60,9 +60,6 @@ enum TowerKind {
     Axial,
 }
 
-/// The axial tower's patch projection, which only that tower stores.
-const AXIAL_PATCH: &str = "model.visual.backbone.embeddings.patch_embedding.weight";
-
 /// The axial tower's geometry from the description's vision summary, every value the checkpoint's
 /// own: a fact the description does not state is refused by name, not defaulted.
 fn axial_geometry() -> Result<TowerGeometry, String> {
@@ -255,13 +252,15 @@ impl DeviceLayer<'_> {
         // tower stores its patch kernel as a matrix ([width, 3 * patch * patch]) and GLM's as a 3-D
         // convolution ([width, 3, 2, 14, 14]), and a plan flattens the convolution to two
         // dimensions, so a plan-level check cannot tell them apart. The checkpoint's own index can.
-        // The axial tower stores its patch projection under its backbone's own name.
+        // The axial tower knows its own patch projection's name ([InklingTower::stored_in]).
         let spec = |name: &str| {
-            source.and_then(|source| sparkflash_weights::weights::WeightSource::spec(source, name).ok())
+            source.and_then(|source| {
+                sparkflash_weights::weights::WeightSource::spec(source, name).ok()
+            })
         };
         let kind = if self.tp_rank != tower_rank() {
             TowerKind::Deepseek
-        } else if spec(AXIAL_PATCH).is_some() {
+        } else if source.is_some_and(|source| InklingTower::stored_in(source)) {
             TowerKind::Axial
         } else if [
             "vision.patch_embed.proj.weight",

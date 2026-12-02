@@ -102,6 +102,9 @@ struct Offsets {
     /// Per layer, a grouped-query block's BF16 (keys, values) cache, position-addressed; `None`
     /// at every other block.
     grouped: Vec<Option<(usize, usize)>>,
+    /// Per layer, a sparse grouped-query block's BF16 index-key cache, position-addressed; `None`
+    /// at every other block.
+    grouped_index: Vec<Option<usize>>,
     /// Per layer, a Gated DeltaNet block's (conv history, state), each touched whole; `None` at
     /// every other block.
     recurrent: Vec<Option<(usize, usize)>>,
@@ -127,6 +130,7 @@ pub(super) struct LanePointers {
     pub(super) index_keys: u64,
     pub(super) draft: Vec<(u64, u64)>,
     pub(super) grouped: Vec<Option<(u64, u64)>>,
+    pub(super) grouped_index: Vec<Option<u64>>,
     pub(super) recurrent: Vec<Option<(u64, u64)>>,
     pub(super) absorbed: Vec<Option<[u64; ABSORBED_REGIONS]>>,
 }
@@ -208,6 +212,7 @@ impl Lanes<'_> {
                 .iter()
                 .map(|part| part.map(|(keys, values)| (at(keys), at(values))))
                 .collect(),
+            grouped_index: o.grouped_index.iter().map(|part| part.map(at)).collect(),
             recurrent: o
                 .recurrent
                 .iter()
@@ -443,6 +448,18 @@ impl<'a> DeviceLayer<'a> {
                 ));
             }
         }
+        // A sparse grouped-query block's raw index keys, BF16 one index head a position (doc 09
+        // Q3): the pool reads every whole pool a pass's rows see from them.
+        let mut grouped_index = vec![None; layers];
+        if let Some(geometry) = super::rows::mean_pool_geometry()? {
+            let row_bytes = geometry.head_dim * 2;
+            for layer in super::rows::sparse_grouped_layers() {
+                let slot = grouped_index.get_mut(layer).ok_or_else(|| {
+                    format!("lanes: sparse grouped-query block {layer} of {layers} layers")
+                })?;
+                *slot = Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
+            }
+        }
         // A stated absorbed MLA block's latent cache (E4M3 codes + f32 block scales by default, or
         // f32 latent when attention.latent_cache = "f32"), plus the pooled indexer's caches on
         // layers that own an indexer. The raw indexer keys and gates are only read while pooling
@@ -484,6 +501,7 @@ impl<'a> DeviceLayer<'a> {
             index_keys,
             draft,
             grouped,
+            grouped_index,
             recurrent,
             absorbed,
         };

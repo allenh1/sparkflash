@@ -174,6 +174,60 @@ quantizer and the layout's stated facts.
   slot, the checkpoint opener keeps only the pairs the index holds, and `plan_tensors` reads the
   scale slot through the same table. `the_qwen_nvfp4_scale_planes_take_the_base_names` holds it
   on the first MoE layer's expert. Still open in W: the converter and the load.
+* **Status (2026-11-28, W1 plan).** The base's resident plan now plans the whole Qwen3.8 NVFP4
+  checkpoint (299,545 header entries, the real release's headers) at worlds 1, 2 and 4, and
+  GLM-5.3's plan is byte-for-byte unchanged at all three. What it took:
+  * The tower takes `vision.*` slots, as GLM's does, so the plan leaves the unserved tower out
+    the same way (S2: the device keeps refusing images).
+  * The MTP stage takes the base's `mtp.{stage}.*` slots, mirroring the language block's (the
+    attention, its QSA indexer, the MoE, the low-rank hyper pair and its own `hc_head` mixer;
+    `fc_embedding`/`fc_hidden` as `e_proj`/`h_proj`, the pre-norms as `enorm`/`hnorm`;
+    Qwen3.6's single `fc` as `eh_proj`). The MTP experts are stated whole, not `tile_rows`: D129
+    holds the stage whole on every rank, and the crate never ran it sharded.
+  * Inside a block (`layers.N`, `mtp.N`) the layout's stated split governs the name's default.
+    The embedding and head keep the base's vocabulary split, which computes each logit whole on
+    one rank. On GLM the two agree everywhere but the embedding, so nothing of GLM's moves.
+  * New base tails: `hc_head_{norm,down,up}` (the low-rank head mixer), the per-head
+    `attn.{q,k}_head_norm`, `ffn.shared_gate`, `e_proj`/`h_proj`, and `ple.*`. The PLE table
+    shards page from disk on the Engram table's placement (P2's one reader), and its projections,
+    norms, convolution, scale and hash constants are whole.
+  * A rank-0 tensor (the NVFP4 `input_scale`) is one row of one element, and I64/U64 have a width.
+  * Left for the FP8 release: its language experts are `tile_rows`/`tiles` on 128-row tiles of a
+    640-wide intermediate (5 tiles, uneven over 2 or 4 ranks), which needs the shared plan's
+    padded tile split (`TpPlan::split_tiles`) in the resident plan and the converter.
+* **Status (2026-11-28, W1 converter).** `sparkflash convert --base` sends a Qwen checkpoint
+  through the base's converter (`353d6ee9`); without it the crate's pack converts, which the crate
+  still serves from until S1. DeepSeek and GLM already convert through the base; Inkling, a novel
+  architecture and `--inspect` refuse the flag by name. The expert share is now held the way the
+  launch reads it (`8b1302dd`): the description gives each tiled expert weight and its block
+  scale the layout's tile over the split axis's logical length (`SplitTile`), and past one rank
+  the resident plan holds the even share rounded up to the tile in the tensor's own units —
+  w1/w3 `[192, 1280]` with scales `[192, 160]`, w2 `[2560, 96]` with its scale `[2560, 12]` at
+  TP 4 — reading the even 160 columns and zero filling the rest (`ShareFill`,
+  `TensorLayout::PaddedShare`), the crate's `Shard::expert_width` placement. The converter and
+  the streaming load pad through the one `ShareFill::pad`. An unpadded plan hashes as before, so
+  GLM's plan is byte-identical at worlds 1, 2 and 4 and DeepSeek's converted files are
+  untouched. Decision (overnight): the fill is a property of the planned share, not a converter
+  layout chosen by name. The FP8 release's experts take the other kind beside it, a run of whole
+  tiles (`ShareKind::Run`): `tile_rows` and `tiles` give each tensor its own tile (128 for the
+  weights, one block for the `weight_scale_inv` planes), `TpPlan::split_tiles` cuts the five
+  128-row blocks of a 640-wide intermediate 2/1/1/1 at TP 4 (3/2 at TP 2), the crate's
+  `expert_tiles`, nothing padded, and `ShardPlan` reads the run by the same geometry
+  (`insert_run`). The layout's stated axis travels with the tile, so a plan that splits the other
+  axis is refused by name. Proved on a patterned container at every rank, the header-only plan
+  and the verified read byte for byte; no FP8 release is on the cluster, so its load proof waits
+  for a download.
+* **Status (2026-11-28, W2 on the lead).** `convert --base` writes the real Qwen3.8 NVFP4
+  release at TP 4 (381 s, 100 GB) and TP 2 (326 s, 80 GB). The first resident loads of those files
+  (`tp4-resident --upload`) were refused at the plan: the stage builds its own header entries from
+  the open plan, and they carried neither the share tiles nor, for a tensor the plan does not
+  claim, the layout's stated split. The MTP experts (the release keeps them FP8 at 128-blocks,
+  scales `[5, 20]`, stated whole by D129) fell to the expert name rule and split five blocks over
+  four ranks, and the NVFP4 experts would have planned the even share the conversion did not
+  write. The stage now takes the converter's description (`converted::described_shares`): the
+  tiles always, the stated split where the plan claims none (`007db554`, `4215ce42`). The plan's
+  own splits are unchanged, and the window diffs the released DeepSeek's resident plan against
+  the build before. The loads at both worlds rerun in that window.
 
 ### H. The low-rank hyper-connection
 
@@ -210,6 +264,45 @@ quantizer and the layout's stated facts.
   BF16 stream is refused by name, so the device keeps refusing it until its stated walk has the
   mixer. Zero-centred norm gains are a stated fact as well (`11829361`, `rms_norm.weight =
   zero_centred` multiplying by `1 + w` in f32 on an f32 stream).
+* **Status (2026-11-28, the device walk).** The stated walk's residual is now
+  `StatedResidual::{Manifold, LowRank}`. A low-rank stack attaches `LowRankMixer` with each
+  sublayer's `hc_attn`/`hc_ffn` connection (gains, down, up, inject; the bottleneck's width read
+  from `down`'s rows and held equal across the stack) and the head's `hc_head` (no injection).
+  Each sublayer enters through the connection (its own norm is the sublayer's, so no
+  `attn_norm`/`ffn_norm` is read), runs the mixer or FFN, reduces on the base's wire and leaves
+  through the per-stream injection; the head folds through `hc_head` into the rows the LM head
+  reads, with no final norm (the tail binds no `norm.weight` on a low-rank stack, and the paths
+  that norm under it refuse by name). The projections are the tiled body's, f32 out (`held =
+  false`), as the manifold mix's are. The MTP seed's manifold fold refuses a low-rank stack by
+  name until D.
+  * Decision (overnight, recorded for the owner): the low-rank leave reads the sum on the BF16
+    wire (D128's wire half) while the stream stays f32 (`bf16_stream` is refused beside
+    `low_rank`; the stream's type moves with N3). The walk has one reduce, so a second f32 wire
+    for the crate's bits is not built; the seam gate's bars carry the wire's rounding.
+  * Qwen3.6's plain residual (one stream, no hyper part) is not on the walk yet: its layout states
+    no `hyper_connection`, so the attach still refuses it by name (`own_mix`).
+* **Status (2026-11-28, H2).** The plain residual is the mixer's one-stream case on both walks.
+  * The description sets `StatedWiring::plain_residual` when every layer keeps
+    `Residual::Plain` and the gains are zero-centred (Qwen3.6), and gives such a stack one
+    stream (`hc_mult = 1`, was 0). A plain stack with plain gains keeps its own path and states
+    no wiring, so no other model's manifest moves. A low-rank form stated on plain layers is
+    refused by name.
+  * `StatedWiring::low_rank_mixer` (low rank or plain) routes the host walk's entries, leaves and
+    head through the low-rank helpers. On a plain stack the connection is the sublayer's own norm
+    (`attn_norm`, `ffn_norm`, the final `norm` at the head) with no bottleneck, which the shared
+    body (`lowrank_hyper::mix`) already runs as the plain residual: the zero-centred norm, and the
+    branch added back with weight one. This is the crate's own arithmetic (its plain residual is
+    `lowrank_hyper` at one stream).
+  * The device's `LowRankMix` holds an optional bottleneck. A plain stack opens `LowRankMixer`
+    at one stream and no bottleneck, enters through the sublayer's norm, leaves with no
+    injection (weight one) and folds at the head through the final norm. The walk refuses a
+    low-rank mixer whose gains are plain, by name.
+  * Decision (overnight): the plain residual is not its own residual kind. It is the low-rank
+    kind's degenerate geometry, so the walk has one more branch of data, not a third mixer.
+  * Left for Qwen3.6 on the device: the rows image's embedding gather writes four streams
+    (`OR_S_HC`), and `RowsState` refuses any other count by name. That moves with Qwen3.6's
+    device instances (M4), since its shapes have no rows cubin yet and no FP8 Qwen release is on
+    the cluster.
 
 ### G. GDN split by heads
 
@@ -231,6 +324,23 @@ quantizer and the layout's stated facts.
   `gdn_scan.*` facts stay refused on the host: `beta` and `output_norm_weight_multiply` are
   stream-typed (`input`), which is N3's move, and the rest are held there with them so the part's
   facts open together.
+* **Status (2026-11-28, G1 and G2 on the device).** The fused `in_proj_qkv` stacks three runs (q,
+  k, v), and a contiguous `rows` split would hand rank 0 all of q and half of k. The layout now
+  states them: `sections = ["gdn_key_width", "gdn_key_width", "gdn_value_width"]` on the fused
+  projection and its conv (Qwen3.6's block scale states them in 128-row blocks). Decision: a
+  stated `sections` fact, not a stored view. A rank's slice is its share of each run, in order, so
+  its rows keep the fused layout the shared `GdnLayer` body reads, and its shape is the even
+  split's; only the read ranges differ. The fact travels layout → claim → plan tensor → the
+  resident header → the shard plan, which reads one range a run (`ShardPlan::insert_sections`);
+  the plan refuses runs that do not add up to the axis or that the world does not split, and a
+  sectioned tensor states no single rank run. `GdnScan` joins `STATED_PARTS` as
+  `StatedMixer::Gdn`: the shared body at this rank's heads (`gdn_split`, a fused projection split
+  as one run refused by name), its gate the stack's (`gdn_sigmoid_gate`), its partial summed by
+  the walk's reduce. A GDN stated whole at a world above one is refused on the stated walk (its
+  reduce would sum the copies); the rows path sums a split GDN and copies a whole one, so the
+  base's own `gdn-*` variants (stated whole) keep their bits. Proved so far by unit tests (the
+  sectioned read on two ranks, the layout's refusals, the mixer choice); the device gate is
+  Qwen's stage seam once H puts its blocks on the stated walk.
 
 ### Q. Gated GQA and QSA
 
@@ -264,6 +374,16 @@ quantizer and the layout's stated facts.
   * The host is held to the crate's arithmetic, written out in
     `a_gated_normed_block_is_the_oracle_s_arithmetic` (bar written before the run: 2e-3
     relative L2 on the BF16 output).
+* **Status (2026-11-28, Q2).** `GqaAttention` joins `STATED_PARTS` as `StatedMixer::Gqa
+  { indexed }`. The stated walk attaches the layer's q (twice the query rows on a gated layer),
+  k, v and o at this rank's heads (the rows path's `grouped_shape`) and the head norms where
+  `qk_norm` is stated, and runs the shared `GqaLayer` on the rows state's grouped rows into the
+  walk's f32 branch, each projection held in BF16 as the walk's others are, with each sequence's
+  key/value cache from its lane (`grouped_segments`, now the rows path's helper too). A layer
+  that carries Qwen's sparse indexer is refused at attach by name until Q3's device half.
+  * GQA interleaves: `interleaves` no longer excludes `GqaAttention`. A grouped-query layer's
+    chunks write and read their lane's cache in layer order, as the MLA's do. A Gated DeltaNet
+    stack (Qwen3.8) still keeps one prefill way through `GdnScan`.
 * **Status (2026-11-28, Q3 on the host).** The host's grouped body runs QSA from the description.
   * `sparse_indexer.pool = mean` becomes `StatedWiring::index_mean_pool`, and the recipe's other
     facts must be the ones the host runs, each refused by name otherwise: `pool_accumulate = f32`,
@@ -286,6 +406,28 @@ quantizer and the layout's stated facts.
   * Decided overnight: the score stays Qwen's own and does not reuse GLM's DSA score. GLM weights
     each head and scales before the rectifier, which is a different calculus (D124). Only the pick
     is shared.
+* **Status (2026-11-28, Q3 on the device).** The stated walk runs a sparse grouped-query block.
+  * `GqaLayer` grows an optional `GqaIndex`: the shared `MeanPoolIndexer` (ops `roles`), its
+    weights and the pass's scratch. The index projection runs with q, k and v. After each
+    sequence's append, the indexer runs in place of the causal attention, using the crate's
+    kernels in the crate's order:
+    * the strided zero-centred norm and the rotary of the index queries;
+    * `token_cache_rows_bf16` of the raw key into the lane's index-key cache;
+    * `token_qsa_pool` over every whole pool the pass sees;
+    * then 128 rows at a time, `token_qsa_scores`, `token_qsa_pick` and `token_attn` (or the
+      grouped body `GqaBody::choose` names) over the pick, with the gate.
+  * The pick launch is one helper (`pick_pools`), shared with GLM's `PooledIndexer`. The
+    arguments are the same, so GLM's launches are unchanged.
+  * A lane carries one BF16 index-key region per sparse block (`grouped_index`), and a segment
+    hands it after the key and value caches. The projection and both gains are whole on every
+    rank, as planned, so every rank picks the same positions and attends its own heads.
+  * The dense format route refuses a sparse block by name. It attends every position.
+  * Open, recorded overnight: before a sequence's first whole pool, the crate's device pick
+    (`tail_alone` off, which the kernel says is Qwen's reference) attends no position. The
+    crate's host and the base's host attend the tail there. Positions 0 to pool-2 therefore
+    differ between the hosts and the device. The device keeps the crate's bits. Which one is the
+    producer's is N3's question, against the reference.
+  * Not yet run on the device. The gate is Qwen's stage seam with M3 and P2.
   * Held by `a_mean_pooled_indexed_block_is_the_oracle_s_arithmetic`. Its bar, written before the
     run, is Q1's 2e-3 relative L2 on each BF16 row. It uses ten rows over pools of two with a
     two-pool budget, so the pick drops positions, and a run split into chunks equals the whole run
@@ -363,6 +505,18 @@ quantizer and the layout's stated facts.
   padded share is still reported as none (W's loader decides how the fill is written). No other
   layout states the tile, so DeepSeek, GLM and Inkling plan as before. The BF16-wire sum (D128)
   is device work and moves with M3.
+* **Status (2026-11-28, M3 on the device, `89164c54`).** A routed layer picks its route from the
+  description's score. The softmax top-k (Qwen's) runs the shared token router, the NVFP4 token
+  expert passes from one `[experts][6]` pointer table with `[experts][3]` folded weight globals,
+  the BF16 shared expert under its sigmoid gate and the f32 MoE combine, at the crate's arithmetic
+  (W4A16 until N3). Any other score keeps the noaux choice and the block-scaled expert GEMV, so
+  GLM's route is unchanged. Past one rank a padded expert share launches at the plan's padded width
+  (`layout::expert_tile`), and the factor read for the folded global is one helper shared with the
+  routed-format attach. Decided overnight, each refused by name on the softmax route: a selection
+  bias, no top-k renormalisation, a route scale other than one, an ungated shared expert,
+  quantised expert input and a SwiGLU clamp; the noaux route refuses a gated shared expert. The
+  softmax route is held at the crate's arithmetic by the stage seam; no numerics probe is
+  registered for it until N2 registers Qwen's configurations.
 
 ### D. Drafting
 
@@ -643,6 +797,11 @@ world 4 only.
   * The tiny (`tests/fixtures/inkling-tiny`) keeps the release's 48 layers at small widths, so the
     release's own `hf_quant_config.json` names every tensor the tiny stores: both expert formats,
     both relative kinds and the six-layer block are the release's, not a tiny's guess.
+  * The tinies (`InklingConfig::tiny`, `tiny_world`) are 64 wide in the hidden and intermediate
+    axes, the MMA tiles' smallest (`a47961ae`): a row of NVFP4 block scales is a whole four-byte
+    word and an MXFP8 row whole 64-column stages, which the crate's device table requires. The
+    fixture writes the NVFP4 block scales as E4M3 codes, the release's dtype, where it had written
+    BF16 ones; the host reads the raw scale bytes, so both arms read the same values.
   Held by `described_inkling`: the classes, formats and files are the release's, and the base
   opens the written checkpoint through the target's description alone and keeps one pass's bits
   whole, token by token and in chunks across the window, with every scored logit inside the cap,

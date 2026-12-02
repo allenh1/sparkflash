@@ -24,8 +24,9 @@
 //!   (`name -> offset, length`), `header_hash`, and `file_digest`.
 //!
 //! A checkpoint whose `config.json` names Qwen4-Exp's model type is converted by its pack
-//! instead ([sparkflash_model_qwen4_exp::convert]); GLM-5.3's converts through the base's
-//! converter (W1), the same walk over the description's stated splits.
+//! instead ([sparkflash_model_qwen4_exp::convert]), or through the base's converter with `--base`
+//! (W1, until its arms take the base); GLM-5.3's converts through the base's converter, the same
+//! walk over the description's stated splits. Inkling-2 and a novel architecture convert
 //! into the same container, one walk-ordered file a rank of the `--tp-world-size` world holding
 //! that rank's share ([sparkflash_weights::rank_file::SlotIndex]); one path converts and inspects
 //! both. `--inspect` tells the three apart by the model a file's index names.
@@ -72,7 +73,7 @@ fn emit_progress(done: u64, total: u64, detail: &str) {
 }
 
 /// Usage string for `sparkflash convert`.
-pub const USAGE: &str = "sparkflash convert (--checkpoint DIR | --model ORG/REPO) [--output-dir DIR] [--tp-world-size W] [--tp-rank R | --ranks 0,1,2,3] [--no-pad-moe-640] [--expert-split experts|intermediate|rows] [--no-verify] | sparkflash convert --inspect FILE [--verify-weights]";
+pub const USAGE: &str = "sparkflash convert (--checkpoint DIR | --model ORG/REPO) [--output-dir DIR] [--tp-world-size W] [--tp-rank R | --ranks 0,1,2,3] [--no-pad-moe-640] [--expert-split experts|intermediate|rows] [--base] [--no-verify] | sparkflash convert --inspect FILE [--verify-weights]";
 
 /// Entry point called by `main.rs`.
 pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
@@ -105,6 +106,9 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     // Inkling-2 only: how its rank files divide the routed experts (None is the default split).
     let mut expert_split: Option<sparkflash_model_inkling2::ExpertSplit> = None;
     let mut verify = true;
+    // Qwen only, until its arms take the base (S1): convert through the base's converter (W1)
+    // instead of the crate's pack. The crate still serves from its own conversion meanwhile.
+    let mut base = false;
     let mut inspect: Option<PathBuf> = None;
     let mut verify_weights = false;
 
@@ -159,6 +163,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                 );
             }
             "--no-verify" => verify = false,
+            "--base" => base = true,
             "--verify-weights" | "--verify" => {
                 verify = true;
                 verify_weights = true;
@@ -177,8 +182,16 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                     .to_owned(),
             );
         }
+        if base {
+            return Err(
+                "--base names a conversion's converter; --inspect reads the file's own".to_owned(),
+            );
+        }
         return inspect_file(&path, verify_weights);
     }
+    // The world a Qwen checkpoint's base conversion writes (its registration's, or the flag's).
+    let mut base_world: Option<usize> = None;
+    let mut described = false;
 
     let checkpoint_dir = match (checkpoint, model.as_deref()) {
         (Some(path), _) => path,
@@ -191,6 +204,7 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
     };
     let out_dir = output_dir.unwrap_or_else(|| default_output_dir(&checkpoint_dir));
     if let Some(text) = checkpoint_config(&checkpoint_dir)? {
+        described = true;
         let unparsed =
             |error: String| format!("{}: {error}", checkpoint_dir.join("config.json").display());
         // The plan is the dispatch: the checkpoint's own architecture names its family, and the
@@ -229,8 +243,12 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             allows_no_pad: conversion.takes_no_pad,
         };
         match conversion.converter {
-            // DeepSeek keeps its resident converter and manifest, below.
-            Converter::DeepSeek => {}
+            // DeepSeek and GLM convert through the base's converter, below, with or without
+            // --base: the flag states what they already do.
+            Converter::DeepSeek | Converter::Glm => {}
+            // W1: Qwen's ranks in the base's converted format, planned from the layout's stated
+            // splits; the PLE table shards stay on disk (the Engram table's placement).
+            Converter::Qwen if base => base_world = Some(world),
             Converter::Qwen => {
                 let config = Qwen4ExpConfig::from_json(&text)
                     .map_err(|error| unparsed(error.to_string()))?;
@@ -241,10 +259,11 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                     },
                 );
             }
-            Converter::Glm => {
-                // W1: GLM's ranks in the base's converted format (stated splits + stored
-                // formats from the description), opened by load_converted_rank_arena. The
-                // family serves on the base, so this is the only GLM conversion there is.
+            Converter::Inkling | Converter::Walk if base => {
+                return Err(format!(
+                    "--base converts a Qwen checkpoint through the base's converter; {:?} has no base conversion yet",
+                    architecture.family
+                ));
             }
             Converter::Inkling => {
                 // Inkling-2's plan already names every rank's bytes, so its converter is a walk
@@ -312,7 +331,13 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             checkpoint_dir.display()
         ));
     }
-    let world_size = world_size.unwrap_or(4);
+    if base && !described {
+        return Err(format!(
+            "--base converts a Qwen checkpoint through the base's converter, and {} has no config.json naming one",
+            checkpoint_dir.display()
+        ));
+    }
+    let world_size = base_world.or(world_size).unwrap_or(4);
     let options = ConvertOptions {
         checkpoint_dir,
         output_dir: out_dir.clone(),
@@ -698,6 +723,56 @@ mod tests {
         let inspect_lines = run_lines(&["--inspect", rank0.to_str().unwrap(), "--verify-weights"])
             .expect("inspect rank 0");
         assert!(inspect_lines[0].contains("weights_verified=true"));
+    }
+
+    /// `--base` sends a Qwen checkpoint through the base's converter (W1): the base's rank files
+    /// and manifest, planned from the layout's stated splits, at the world the flag names. It
+    /// names a conversion's converter, so `--inspect` refuses it.
+    #[test]
+    fn base_converts_a_qwen_checkpoint_through_the_base_converter() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let config = sparkflash_model_qwen4_exp::Qwen4ExpConfig {
+            num_key_value_heads: 4,
+            linear_num_key_heads: 4,
+            linear_num_value_heads: 4,
+            moe_intermediate_size: 128,
+            ..sparkflash_model_qwen4_exp::Qwen4ExpConfig::tiny()
+        };
+        sparkflash_model_qwen4_exp::write_synthetic_checkpoint(directory.path(), &config, 7)
+            .expect("the fixture writes");
+        let output = tempfile::tempdir().expect("an output directory");
+        let lines = run_lines(&[
+            "--checkpoint",
+            directory.path().to_str().unwrap(),
+            "--output-dir",
+            output.path().to_str().unwrap(),
+            "--tp-world-size",
+            "2",
+            "--base",
+        ])
+        .expect("the Qwen fixture converts through the base");
+        assert!(lines[0].contains("rank 0/2"), "{}", lines[0]);
+        assert!(
+            lines.iter().any(|line| line.contains("manifest")),
+            "{lines:?}"
+        );
+        assert!(output.path().join("rank-1-of-2.bin").is_file());
+        assert!(
+            output
+                .path()
+                .join(sparkflash_device::converted::CONVERTED_MANIFEST_NAME)
+                .is_file()
+        );
+        let error = run_lines(&[
+            "--inspect",
+            output.path().join("rank-0-of-2.bin").to_str().unwrap(),
+            "--base",
+        ])
+        .expect_err("--inspect reads the file's own converter");
+        assert!(
+            error.contains("--base names a conversion's converter"),
+            "{error}"
+        );
     }
 
     /// A checkpoint whose `config.json` names Qwen4-Exp is the Qwen pack's to convert: TP=1 by

@@ -858,6 +858,10 @@ impl Qwen4ExpConfig {
         // states its gated attention output; render that schema, not zeros the shared parser
         // would read as a one-stream hyper-connection or an empty indexer.
         if let Some(fields) = text.as_object_mut() {
+            // Every release states its stream dtype; the shared layout reads the low-rank
+            // connection's coefficient type from it (and refuses a document without it), so a
+            // rendered fixture states the releases' own.
+            fields.insert("dtype".to_owned(), "bfloat16".into());
             if self.plain_residual() {
                 fields.remove("hc_count");
                 fields.remove("hc_lowrank");
@@ -966,6 +970,18 @@ impl Qwen4ExpConfig {
                         serde_json::json!({ "quant_algo": mtp.name() }),
                     );
                 }
+                // The release's expert group states its activation quantizer (static NVFP4,
+                // sixteen to a group), which the shared layout reads as the activation recipe
+                // and refuses a document without; a rendered fixture states the release's.
+                quant.insert(
+                    "config_groups".to_owned(),
+                    serde_json::json!({ "group_0": { "input_activations": {
+                        "dynamic": false,
+                        "num_bits": 4,
+                        "type": "float",
+                        "group_size": 16,
+                    } } }),
+                );
             }
             ExpertQuant::Fp8Block => {
                 quant.insert("quant_method".to_owned(), serde_json::json!("fp8"));
@@ -2059,10 +2075,13 @@ mod tests {
             let mut parsed = Qwen4ExpConfig::from_json(&rendered).unwrap_or_else(|error| {
                 panic!("rendered config does not parse: {error}\n{rendered}")
             });
-            // The layout vars are derived from the document, not part of it; the rendered
-            // document can take a different path to the same architecture.
-            parsed.architecture.layout_vars.clear();
-            config.architecture.layout_vars.clear();
+            // The layout vars and facts are derived from the document through its layout, not
+            // part of it; the rendered document can take a different path to the same
+            // architecture, and a config built in code (the tiny one) holds no layout's facts.
+            for architecture in [&mut parsed.architecture, &mut config.architecture] {
+                architecture.layout_vars.clear();
+                architecture.layout_facts.clear();
+            }
             assert_eq!(parsed, config);
         }
     }

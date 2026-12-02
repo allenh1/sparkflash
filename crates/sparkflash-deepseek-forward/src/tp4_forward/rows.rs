@@ -366,20 +366,88 @@ pub(super) struct GroupedRows {
     pub(super) norm: sparkflash_ops::roles::Norm,
     pub(super) shape: sparkflash_ops::roles::GqaShape,
     pub(super) rows: sparkflash_ops::roles::GqaRows,
+    /// A stack with a sparse grouped-query block: the mean-pooled indexer and its scratch.
+    pub(super) index: Option<(
+        sparkflash_ops::roles::MeanPoolIndexer,
+        sparkflash_ops::roles::MeanPoolRows,
+    )>,
+}
+
+/// The rows a mean-pooled indexer's score, pick and attention launch takes: a row's pool scores
+/// are a window's worth of floats, so the scratch holds this many rows, not a pass's. Every row's
+/// pick reads only its own scores, so the cut moves no bits.
+const MEAN_POOL_CHUNK: usize = 128;
+
+/// The sparse grouped-query blocks: the grouped-query layers that run an indexer.
+pub(super) fn sparse_grouped_layers() -> Vec<usize> {
+    let values = crate::plan::description().values();
+    values
+        .gqa_layers
+        .iter()
+        .copied()
+        .filter(|layer| values.index_source_layers.contains(layer))
+        .collect()
+}
+
+/// The mean-pooled indexer's shape, for a stack with a sparse grouped-query block (doc 09 Q3).
+///
+/// # Errors
+/// A sparse block in a stack whose layout states no mean pool, or an indexer of no heads, no
+/// width or no budget, each by name.
+pub(super) fn mean_pool_geometry() -> Result<Option<sparkflash_ops::roles::MeanPoolGeometry>, String>
+{
+    let values = crate::plan::description().values();
+    let Some(&layer) = sparse_grouped_layers().first() else {
+        return Ok(None);
+    };
+    let what = "rows sparse grouped-query attention";
+    if !values.stated().index_mean_pool {
+        return Err(format!(
+            "{what}: grouped-query block {layer} runs an indexer and the layout states no pool \
+             arithmetic (sparse_indexer.pool)"
+        ));
+    }
+    let geometry = values
+        .gqa
+        .ok_or_else(|| format!("{what}: the stack states no grouped-query geometry"))?;
+    let (heads, head_dim, pool) = (
+        values.index_n_heads,
+        values.index_head_dim,
+        values.stated().index_pool,
+    );
+    let budget = values.index_topk.checked_div(pool).unwrap_or(0);
+    if heads == 0 || head_dim == 0 || budget == 0 {
+        return Err(format!(
+            "{what}: {heads} index heads of {head_dim} floats keep {} keys in pools of {pool}",
+            values.index_topk
+        ));
+    }
+    Ok(Some(sparkflash_ops::roles::MeanPoolGeometry {
+        heads,
+        head_dim,
+        pool,
+        budget,
+        rotary: geometry.rotary.min(head_dim),
+        theta: geometry.theta.max(1.0) as f32,
+    }))
 }
 
 impl GroupedRows {
     /// Loads the shared grouped-query kernels from the images this build embeds and carves `rows`
     /// rows of `shape` with `alloc`.
+    /// A stack with a sparse block also opens the mean-pooled indexer, its scratch covering
+    /// `positions` positions.
     fn open(
         cuda: &Cuda,
         shape: sparkflash_ops::roles::GqaShape,
-        rows: usize,
+        (rows, positions): (usize, usize),
         alloc: &mut impl FnMut(usize) -> Result<u64, String>,
     ) -> Result<Self, String> {
         use sparkflash_ops::images::{Image, token_attention_cubin, token_cubin};
         use sparkflash_ops::plan::Precision;
-        use sparkflash_ops::roles::{Bound, GqaAttention, GqaRows, Norm};
+        use sparkflash_ops::roles::{
+            Bound, GqaAttention, GqaRows, MeanPoolIndexer, MeanPoolRows, Norm,
+        };
         let token = |symbol: &'static str| {
             Bound::new(cuda, Image::Token, token_cubin(), symbol, Precision::Bf16)
         };
@@ -404,7 +472,13 @@ impl GroupedRows {
             Some(R_MAX),
         )
         .map_err(what)?;
-        let norm = Norm::new(token("token_rmsnorm").map_err(what)?, None).map_err(what)?;
+        let index_geometry = mean_pool_geometry()?;
+        // The index queries' norm reads them out of the wider projection row: the strided body.
+        let strided = match index_geometry {
+            Some(_) => Some(token("token_rmsnorm_rows").map_err(what)?),
+            None => None,
+        };
+        let norm = Norm::new(token("token_rmsnorm").map_err(what)?, strided).map_err(what)?;
         let (query, kv) = (shape.query_width(), shape.kv_width());
         let partials = sparkflash_ops::calls::FullAttention::partial_floats(
             R_MAX,
@@ -412,7 +486,56 @@ impl GroupedRows {
             shape.head_dim,
         );
         let mut carve = |floats: usize| alloc(floats * 4).map(Deviceptr);
+        let index = match index_geometry {
+            None => None,
+            Some(geometry) => {
+                let [cache, pool, scores, pick, per_head] =
+                    MeanPoolIndexer::SYMBOLS.map(|symbol| attention(symbol).map_err(what));
+                // A grouped body the device refuses its shared memory leaves token_attn, as the
+                // crate's boot does.
+                let groups = sparkflash_ops::attention::GQA_GROUP_KERNELS.map(|(heads, symbol)| {
+                    let bytes = sparkflash_ops::attention::gqa_group_shared_bytes(heads);
+                    Bound::shared(
+                        cuda,
+                        Image::TokenAttention,
+                        token_attention_cubin(),
+                        symbol,
+                        Precision::Bf16,
+                        bytes,
+                    )
+                    .map_err(|error| {
+                        eprintln!(
+                            "{symbol}: {bytes} bytes of shared memory refused ({error}); token_attn"
+                        );
+                    })
+                    .ok()
+                    .map(|bound| (heads, bound))
+                });
+                let indexer = MeanPoolIndexer::new(
+                    geometry,
+                    [cache?, pool?, scores?, pick?, per_head?],
+                    groups,
+                )
+                .map_err(what)?;
+                let chunk = rows.clamp(1, MEAN_POOL_CHUNK);
+                let selected = sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
+                Some((
+                    indexer,
+                    MeanPoolRows {
+                        row: carve(rows * geometry.row_width())?,
+                        query: carve(rows * geometry.query_width())?,
+                        pooled: carve(positions.div_ceil(geometry.pool) * geometry.head_dim)?,
+                        scores: carve(chunk * geometry.score_stride(positions))?,
+                        selected: carve(chunk * selected)?,
+                        count: carve(chunk)?,
+                        chunk,
+                        positions,
+                    },
+                ))
+            }
+        };
         Ok(Self {
+            index,
             attention: body,
             norm,
             shape,
@@ -494,9 +617,39 @@ pub(super) fn recurrent_kind() -> &'static str {
     }
 }
 
+/// Whether the plan splits the stack's Gated DeltaNet blocks by heads: its layout states the fused
+/// q/k/v projection `rows` with its three runs, a rank taking its share of each (doc 09 G2), and
+/// its other tensors split with it. `false` for a stack that states them whole (every rank runs
+/// every head) or holds no Gated DeltaNet block.
+///
+/// # Errors
+/// A fused projection split as one run (a rank's rows would cut across q, k and v) or by any rule
+/// other than whole or sectioned rows.
+pub(super) fn gdn_split() -> Result<bool, String> {
+    let description = crate::plan::description();
+    let Some(&layer) = description.values().gdn_layers.first() else {
+        return Ok(false);
+    };
+    let name = crate::plan::layer_claim(layer, sparkflash_engine::tensor::GDN_TENSORS.qkv);
+    let tensor = description
+        .plan()
+        .tensors()
+        .iter()
+        .find(|tensor| tensor.base_name() == name)
+        .ok_or_else(|| format!("rows Gated DeltaNet: the plan holds no {name}"))?;
+    match (tensor.split.as_str(), tensor.sections.len()) {
+        ("whole", _) => Ok(false),
+        ("rows", 3) => Ok(true),
+        (split, sections) => Err(format!(
+            "rows Gated DeltaNet: {name} is split {split:?} in {sections} runs; the base runs the fused q/k/v whole or as its three runs split by heads"
+        )),
+    }
+}
+
 /// The stack's recurrent geometry as the chunk kernels take it, or `None` for a stack with no
-/// recurrent block: a Gated DeltaNet's whole (every rank runs every head), Kimi Delta
-/// Attention's at this rank's heads (its layout splits it by heads).
+/// recurrent block: a Gated DeltaNet's at this rank's heads where the plan splits it ([gdn_split]),
+/// else whole (every rank runs every head); Kimi Delta Attention's at this rank's heads (its
+/// layout splits it by heads).
 ///
 /// # Errors
 /// Recurrent blocks and no geometry, both kinds in one stack, or heads that do not divide by the
@@ -532,9 +685,21 @@ pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeom
     let gdn = values
         .gdn
         .ok_or("rows Gated DeltaNet: the stack has recurrent blocks and no geometry")?;
+    let world = if gdn_split()? {
+        crate::plan::description().plan().tp().world()
+    } else {
+        1
+    };
+    if world == 0 || !gdn.key_heads.is_multiple_of(world) || !gdn.value_heads.is_multiple_of(world)
+    {
+        return Err(format!(
+            "rows Gated DeltaNet: {} key heads and {} value heads do not split over {world} ranks",
+            gdn.key_heads, gdn.value_heads
+        ));
+    }
     Ok(Some(sparkflash_ops::gdn::GdnGeometry {
-        key_heads: gdn.key_heads,
-        heads: gdn.value_heads,
+        key_heads: gdn.key_heads / world,
+        heads: gdn.value_heads / world,
         key_dim: gdn.key_dim,
         value_dim: gdn.value_dim,
         taps: gdn.conv,
@@ -1047,7 +1212,12 @@ impl RowsState {
             embed_gather: alloc(GATHER_WORLD * r * dim * 2)?,
         };
         let grouped = match device.grouped_shape()? {
-            Some(shape) => Some(GroupedRows::open(cuda, shape, d, &mut alloc)?),
+            Some(shape) => Some(GroupedRows::open(
+                cuda,
+                shape,
+                (d, device.max_positions),
+                &mut alloc,
+            )?),
             None => None,
         };
         // A stack with no recurrent block carves nothing here.
@@ -1061,8 +1231,13 @@ impl RowsState {
             )?),
             None => None,
         };
-        let stated = if stated {
-            Some(super::stated::StatedRows::open(device, d, &mut alloc)?)
+        let stated_stack = stated;
+        let stated = if stated_stack {
+            Some(super::stated::StatedRows::open(
+                device,
+                (d, r > R_MAX),
+                &mut alloc,
+            )?)
         } else {
             None
         };
@@ -1101,7 +1276,9 @@ impl RowsState {
                 None
             },
             cap: r,
-            bulk: if r > R_MAX {
+            // A stated stack's chunk runs its own bodies over the stated rows: DeepSeek's chunk
+            // state (its routed rows, compressor and Engram staging) would be carved unread.
+            bulk: if r > R_MAX && !stated_stack {
                 Some(super::bulk::BulkState::open(
                     device,
                     kernel_dir,
@@ -2010,6 +2187,55 @@ impl DeviceLayer<'_> {
         }))
     }
 
+    /// The pass's segments over rows p0..p0+n, each with its sequence's grouped-query key/value
+    /// cache for `layer` in its lane.
+    ///
+    /// # Errors
+    /// No lanes are attached, or a lane holds no grouped-query cache for the layer.
+    pub(super) fn grouped_segments(
+        &self,
+        layer: usize,
+        (p0, n): (usize, usize),
+    ) -> Result<Vec<LaneSegment>, String> {
+        let lanes = self.lanes.as_ref().ok_or_else(|| {
+            format!(
+                "rows layer {layer}: a grouped-query block keeps its key/value cache in the lanes, and none are attached"
+            )
+        })?;
+        self.step_segs(p0, n)
+            .iter()
+            .map(|seg| {
+                let lane = if seg.lane == super::lanes::NO_LANE {
+                    lanes.selected
+                } else {
+                    seg.lane
+                };
+                let pointers = lanes.pointers(lane);
+                let (keys, values) =
+                    pointers
+                        .grouped
+                        .get(layer)
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| {
+                            format!("rows layer {layer}: lane {lane} holds no grouped-query cache")
+                        })?;
+                let mut regions = vec![Deviceptr(keys), Deviceptr(values)];
+                // A sparse block's index keys follow (doc 09 Q3).
+                if let Some(index_keys) = pointers.grouped_index.get(layer).copied().flatten() {
+                    regions.push(Deviceptr(index_keys));
+                }
+                Ok(LaneSegment {
+                    first: seg.row0,
+                    rows: seg.n,
+                    position: seg.p0,
+                    regions,
+                    snapshots: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
     /// A grouped-query block's attention: the previous layer's post and the entry seam
     /// ([Self::run_layer_attn_seam]), the shared grouped-query body
     /// ([sparkflash_ops::roles::GqaLayer]) over the seam's f32 rows with its four projections on
@@ -2029,6 +2255,12 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: a split chunk reached a grouped-query block; the body projects whole rows (enable_prefill_sp)"
             ));
         }
+        if sparse_grouped_layers().contains(&layer) {
+            return Err(format!(
+                "rows layer {layer}: the grouped-query block carries a sparse indexer, which the \
+                 stated walk runs (doc 09 Q3); the dense format route attends every position"
+            ));
+        }
         let grouped = rows.grouped.ok_or_else(|| {
             format!("rows layer {layer}: the rows state carved no grouped-query rows")
         })?;
@@ -2037,38 +2269,7 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: the grouped-query block has no dense format route (attach_dense_format)"
             )
         })?;
-        let lanes = self.lanes.as_ref().ok_or_else(|| {
-            format!(
-                "rows layer {layer}: a grouped-query block keeps its key/value cache in the lanes, and none are attached"
-            )
-        })?;
-        let segments = self
-            .step_segs(p0, n)
-            .iter()
-            .map(|seg| {
-                let lane = if seg.lane == super::lanes::NO_LANE {
-                    lanes.selected
-                } else {
-                    seg.lane
-                };
-                let (keys, values) = lanes
-                    .pointers(lane)
-                    .grouped
-                    .get(layer)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| {
-                        format!("rows layer {layer}: lane {lane} holds no grouped-query cache")
-                    })?;
-                Ok(LaneSegment {
-                    first: seg.row0,
-                    rows: seg.n,
-                    position: seg.p0,
-                    regions: vec![Deviceptr(keys), Deviceptr(values)],
-                    snapshots: Vec::new(),
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let segments = self.grouped_segments(layer, (p0, n))?;
         let bind = self
             .attention
             .ok_or_else(|| format!("rows layer {layer}: no attention bind"))?;
@@ -2126,6 +2327,7 @@ impl DeviceLayer<'_> {
             v: &v,
             o: &o,
             norms,
+            index: None,
         }
         .run(
             &RowsCx::new(self.cuda, n, share).with_segments(&segments),
@@ -2252,8 +2454,9 @@ impl DeviceLayer<'_> {
     /// ([Self::run_layer_attn_seam]), the shared recurrent body ([sparkflash_ops::roles::GdnLayer])
     /// over the seam's f32 rows with its five projections on the dense format route and each
     /// sequence's conv history and state in its lane, then the block's BF16 rows as the attention's
-    /// sum: the projections are whole on every rank, so every rank runs every head and one rank's
-    /// rows are the sum, copied into the reduced rows at every world. A verify pass (`keep_recurrent`) leaves each region's state after
+    /// sum: stated whole, every rank runs every head and one rank's rows are the sum, copied into
+    /// the reduced rows at every world; split by heads ([gdn_split]), the base's reduce sums the
+    /// ranks' partials. A verify pass (`keep_recurrent`) leaves each region's state after
     /// each row in the snapshot slab, for the kept row's commit ([Self::commit_recurrent]). A
     /// split chunk is refused: the body projects whole rows.
     fn run_layer_gdn(
@@ -2332,6 +2535,17 @@ impl DeviceLayer<'_> {
             (crate::plan::description().values().norm_eps as f32, false),
         )
         .map_err(|error| format!("rows layer {layer}: {error}"))?;
+        // Split by heads, each rank's rows are a partial and the base's reduce sums them; whole,
+        // one rank's rows are the sum.
+        if gdn_split()? {
+            return self.reduce_layer_rows(
+                rows,
+                "all_reduce",
+                span(b.attn_out, n * dim * 2),
+                span(b.reduced, n * dim * 2),
+                n,
+            );
+        }
         self.cuda
             .copy_dtod_async(&Deviceptr(b.reduced), &Deviceptr(b.attn_out), n * dim * 2)
     }
@@ -5923,7 +6137,9 @@ impl DeviceLayer<'_> {
             )?;
             let norm = sparkflash_kernels::rmsnorm_launch::RmsNormLaunchParams {
                 x: Deviceptr(b.lm_hidden),
-                weight: tail.norm_weight,
+                weight: tail
+                    .norm_weight
+                    .ok_or("rows head: a stack with no final norm reached the manifold collapse")?,
                 out: Deviceptr(b.lm_normed),
                 rows: n as u32,
                 cols: dim as u32,
