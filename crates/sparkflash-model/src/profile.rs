@@ -316,6 +316,10 @@ pub struct SpeculationProfile {
     /// long sequence's drafter state stops growing; the drafter only proposes, so the window
     /// moves acceptance past it, never an emitted token.
     pub draft_window: Option<usize>,
+    /// Offer the token that followed a reply's first token last time as the first draft of a
+    /// reply's first step, when the drafter's own first draft missed there last time (unset: on).
+    /// A draft is verified whoever offers it, so this moves acceptance, never an emitted token.
+    pub opening_memo: Option<bool>,
 }
 
 /// Which kernel the drafter's head logits take.
@@ -777,6 +781,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_DRAFT", "speculation.enabled"),
     ("SPARKFLASH_DRAFTER", "speculation.drafter"),
     ("SPARKFLASH_DRAFT_WINDOW", "speculation.draft_window"),
+    ("SPARKFLASH_SPEC_OPENING", "speculation.opening_memo"),
     ("SPARKFLASH_PROF", "diagnostics.profile"),
     ("SPARKFLASH_SEQUENCE_PARALLEL", "sequence.parallel"),
     ("SPARKFLASH_PLAN_THREADS", "plan.threads"),
@@ -1030,6 +1035,9 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     ("decode.tensor_cores", |p| &mut p.decode.tensor_cores),
     ("speculation.enabled", |p| &mut p.speculation.enabled),
     ("speculation.batch_spec", |p| &mut p.speculation.batch_spec),
+    ("speculation.opening_memo", |p| {
+        &mut p.speculation.opening_memo
+    }),
     ("sequence.parallel", |p| &mut p.sequence.parallel),
     ("sequence.overlap", |p| &mut p.sequence.overlap),
     ("diagnostics.profile", |p| &mut p.diagnostics.profile),
