@@ -25,7 +25,7 @@
 //! counters back and the next step overwrites it. The Engram entries of the verify rows are written
 //! from the step's own token history before it runs.
 
-use super::batch::{Batch, Emission, Pools};
+use super::batch::{Batch, Emission, Pools, Under};
 use super::draft::DraftState;
 use super::rows::{R_MAX, RowsState};
 use super::sample::Sampler;
@@ -2537,14 +2537,11 @@ fn serve_ticks(
                 link.finish(*id, Err(&error))?;
             }
         }
-        let mut ahead = |room, hold| {
-            if send_ahead {
-                link.ahead(room, hold)
-            } else {
-                Ok(())
-            }
+        let mut under = Linked {
+            link: &mut *link,
+            send_ahead,
         };
-        let emissions = match batch.tick(tick.hold_prefill, &mut ahead) {
+        let emissions = match batch.tick(tick.hold_prefill, &mut under) {
             Ok(emissions) => emissions,
             Err(error) => {
                 // A failure inside a step may have left the ranks at different collectives.
@@ -2571,6 +2568,28 @@ fn serve_ticks(
         }
     }
     Ok(())
+}
+
+/// A serving tick's link to rank 0: the next tick sent ahead (unless the profile turns that off)
+/// and a prompt's first token sent before the tick's decode step.
+struct Linked<'a> {
+    link: &'a mut dyn DeviceLink,
+    send_ahead: bool,
+}
+
+impl Under for Linked<'_> {
+    fn ahead(&mut self, room: usize, hold: bool) -> Result<(), String> {
+        if self.send_ahead {
+            self.link.ahead(room, hold)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn first(&mut self, seq: u64, tokens: &[u32], scores: &[Vec<f32>]) -> bool {
+        self.link.emit(seq, tokens, scores, false);
+        true
+    }
 }
 
 #[cfg(test)]
