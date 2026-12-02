@@ -894,6 +894,10 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
     let open_plan = tp4_resident::plan_for_chain(&refs)?;
     let description =
         crate::plan::install(open_plan).map_err(|error| format!("forward open: {error}"))?;
+    // The plan names the width; the width names every cubin this epoch loads. Installing it here —
+    // the first moment the plan exists — is what makes every later loader agree, including the
+    // ones the setup opens (the tail's head and norm, the seams, the shared expert's gather).
+    sparkflash_kernels::rows_family::install(description.values().dim);
     sparkflash_deepseek_forward::open_manifest::record_model_config(
         description.values(),
         args.rank,
@@ -981,9 +985,9 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
         // and census) from inside the arena epoch, so the evidence is on disk before the walk
         // and a later failure cannot erase a completed bind stage. A forward pass runs in the
         // same epoch: the arena's device pointers die with it, so bind-and-run is one call.
-        let (bind, arena_evidence, _arena_lines, forward_outcome) = match forward_ready.take() {
+        let (bind, arena_evidence, arena_lines, forward_outcome) = match forward_ready.take() {
             None => {
-                let (bind, arena_evidence, _arena_lines) = tp4_resident::bind_device_sets_in_arena(
+                let (bind, arena_evidence, arena_lines) = tp4_resident::bind_device_sets_in_arena(
                     &setup,
                     source,
                     &table,
@@ -992,10 +996,10 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                     args.world,
                     &args.evidence_dir,
                 )?;
-                (bind, arena_evidence, _arena_lines, None)
+                (bind, arena_evidence, arena_lines, None)
             }
             Some((request, plan)) => {
-                let (bind, arena_evidence, _arena_lines, outcome) =
+                let (bind, arena_evidence, arena_lines, outcome) =
                     tp4_resident::bind_device_sets_in_arena_with(
                         &setup,
                         source,
@@ -1118,9 +1122,16 @@ fn run_loop(args: &ChainArgs) -> Result<Vec<String>, String> {
                             Ok(outcome)
                         },
                     )?;
-                (bind, arena_evidence, _arena_lines, Some(outcome))
+                (bind, arena_evidence, arena_lines, Some(outcome))
             }
         };
+        // The arena's own evidence line, including whether the rank read a pre-converted file
+        // ("arena (converted)") or streamed the checkpoint ("arena (streaming)"): the loop path
+        // used to drop it, so a run that loaded a converted rank looked identical to one that did
+        // not. It is init-time evidence, printed once per rank before the first token.
+        for line in &arena_lines {
+            eprintln!("tp4-chain r{}: {line}", args.rank);
+        }
         let bind_path = args
             .evidence_dir
             .join(format!("tp4-bind-r{}.json", args.rank));

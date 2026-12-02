@@ -535,8 +535,9 @@ fn the_ops_crate_is_a_workspace_member() {
 /// zero-code dynamic HF seam (`serve/dynamic_host.rs`, `serve/dynamic.rs` and `dynamic.rs`,
 /// about 2.4k lines) landed inside `sparkflash-cli/src` because it reads `ServeOptions`, the
 /// pack registry and the shared architecture directly. Phase 6's first fold moved the packed
-/// arms' group-rank openers into the arm crates (`sparkflash-model-glm5-next/src/rank.rs`,
-/// `sparkflash-model-qwen4-exp/src/rank.rs`) and the rank seam into `sparkflash-serve::tp4`:
+/// arms' group-rank openers into the arm crates (the GLM and Qwen arm crates at the time;
+/// GLM's has since been deleted, its family serving on the base) and the rank seam into
+/// `sparkflash-serve::tp4`:
 /// 36,987 -> 36,566 measured. The second fold moved the seam's step contract (`Tp4RankApi` and
 /// the step shapes) into `sparkflash-serve::tp4` and the GLM and Qwen step adapters into their
 /// arms: 36,566 -> 35,972 measured, so the gate is one above it. The one-serve-entry fold moved
@@ -554,7 +555,13 @@ fn the_ops_crate_is_a_workspace_member() {
 /// Milestone 3 (2026-11-25) left 35,939 measured, formatted, with the DeepSeek base's conformance
 /// fixture beside the serving chain it boots (`serve/device.rs`) reading the architecture's one
 /// first-MoE lookup, so the gate is one above it.
-const CLI_SOURCE_LINE_LIMIT: usize = 35_940;
+/// Milestone 4 (2026-11-26) took 1,220 lines out with GLM's move onto the base: `glm_tp4.rs`
+/// (782), the GLM pack arm and its tests (352), and the two GLM rank openers (63). The tree
+/// measured 34,719 after the crate was deleted, so the gate is one above that. It rose by 25 with
+/// the stop token: the device path now takes the tokenizer's own stop token when the engine's name
+/// is absent, and the refusal that used to be a list of candidates became the choice between them.
+/// The tree measured 34,725 then, so the gate is one above that.
+const CLI_SOURCE_LINE_LIMIT: usize = 34_726;
 
 #[test]
 fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {

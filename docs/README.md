@@ -20,7 +20,7 @@
 | [models/inkling2-small-tp4.md](models/inkling2-small-tp4.md) | Inkling 2 Small (NVFP4): the 594B/17B-active hybrid, four-Spark memory feasibility, and the parts, kernels and arm it needs |
 | [models/hy4-flash-onboarding.md](models/hy4-flash-onboarding.md) | Tencent Hy4-Flash (FP8): the onboarding proof of concept; what `sparkflash onboard --emit` wrote, the four outside edits, and the roles the shared walk still refuses |
 | [../crates/sparkflash-model-inkling2/](../crates/sparkflash-model-inkling2/) | Inkling-2-Small: the typed config, exact 390 GB tensor plan and TP4 slices, the f32 host reference, the released prompt template, and the device kernel catalogue |
-| [../crates/sparkflash-model-glm5-next/](../crates/sparkflash-model-glm5-next/) | GLM-5.3-Flash: the pack's tensor plan, host reference, device arm and rank-file converter, documented in its crate root |
+| [models/glm53-flash.md](models/glm53-flash.md), [engine/08-glm-on-the-base.md](engine/08-glm-on-the-base.md) | GLM-5.3-Flash: the family runs on the base's engine from its own description; the crate that used to carry it was deleted, and doc 08 is the record of the move |
 | [../crates/sparkflash-deepseek-forward/](../crates/sparkflash-deepseek-forward/) | The V4.1 device forward, moved out of sparkflash-cli and composed from the model pack and the shared kernel stack |
 | [architecture/](architecture/) | The model: CSA2 attention, mHC, MoE, Engram, DSpark, vision, prompt encoding, KV footprint |
 | [engine/01-forward-order.md](engine/01-forward-order.md) | The reference forward pass in execution order, with the tensor map |

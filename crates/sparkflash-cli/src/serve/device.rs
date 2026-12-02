@@ -1359,7 +1359,12 @@ pub(super) fn run(
             return ExitCode::from(EXIT_REFUSED);
         }
     };
-    let control = SocketAddr::new(tp4.peers[0], tp4.control_port);
+    let control_host = tp4
+        .peers
+        .first()
+        .copied()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let control = SocketAddr::new(control_host, tp4.control_port);
     if tp4.rank != 0 {
         let started = (|| -> Result<(), String> {
             // Before the control channel: an admit frame may carry a constraint schema on the
@@ -1458,12 +1463,43 @@ fn start_leader(
     let id = |name: &str| tokenizer.tokenizer().token_to_id(name);
     let think_start = id(THINK_START);
     let think_end = id(THINK_END);
-    let end_of_sequence = id(END_OF_SEQUENCE).ok_or_else(|| {
-        format!(
-            "--tokenizer {}: no {END_OF_SEQUENCE} token to stop on",
-            tokenizer_path.display()
-        )
-    })?;
+    // The stop token is the file's, not this build's: a tokenizer from another family stops on its
+    // own token (GLM's release ends on `<|endoftext|>`, not `</s>`). The engine's own name is
+    // tried first, so a family that has it is unchanged; else the first candidate the file does
+    // carry is taken and said out loud, and only a file with none of them is refused - naming
+    // every candidate costs a reader one line instead of a four-rank window that dies before its
+    // first bind.
+    const END_OF_SEQUENCE_CANDIDATES: &[&str] = &[
+        "<|endoftext|>",
+        "</s>",
+        "<|end_of_text|>",
+        "<|eot_id|>",
+        "<|im_end|>",
+        "<|end|>",
+    ];
+    let end_of_sequence = match id(END_OF_SEQUENCE) {
+        Some(id) => id,
+        None => {
+            let chosen = END_OF_SEQUENCE_CANDIDATES
+                .iter()
+                .find_map(|name| tokenizer.tokenizer().token_to_id(name).map(|id| (*name, id)));
+            match chosen {
+                Some((name, id)) => {
+                    println!(
+                        "sparkflash serve: this tokenizer has no {END_OF_SEQUENCE}; it stops on {name} (id {id})"
+                    );
+                    id
+                }
+                None => {
+                    return Err(format!(
+                        "--tokenizer {}: no stop token: it has none of {END_OF_SEQUENCE} or {}",
+                        tokenizer_path.display(),
+                        END_OF_SEQUENCE_CANDIDATES.join(", ")
+                    ));
+                }
+            }
+        }
+    };
     println!(
         "sparkflash serve: TP=4 device rank 0/{}: waiting for the workers on control {control}",
         tp4.world_size

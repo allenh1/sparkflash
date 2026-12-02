@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The numerics dumps' GLM plumbing (docs/NUMERICS.md section 5).
+//! The numerics dumps' device plumbing (docs/NUMERICS.md section 5): the switches a rank reads
+//! once, the recorders one forward opens, and the calls a device path makes with the router's
+//! chosen ids and the rows it read back.
 //!
-//! The writers are [sparkflash_model::numerics_coverage] and
-//! [sparkflash_model::numerics_monitors], the same ones Qwen3.8's device arm uses. This module is
-//! the GLM arm's side of them: the switches are read once when the rank loads, each forward opens
+//! The writers are [crate::numerics_coverage] and
+//! [crate::numerics_monitors], the same ones Qwen3.8's device arm uses. This module is
+//! a device arm's side of them: the switches are read once when the rank loads, each forward opens
 //! its coverage input (and, when it is a decode step and this is rank 0, the monitor probe), and
 //! [record_routing] and [record_probe] turn the router's chosen expert ids and the sampled rows
 //! the device read back into the calls the recorders take.
@@ -30,15 +32,15 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Once;
 
-use sparkflash_model::numerics_coverage::{
+use crate::numerics_coverage::{
     ENV as COVERAGE_ENV, MODEL_ENV, Recorder as CoverageRecorder,
 };
-use sparkflash_model::numerics_monitors::{
+use crate::numerics_monitors::{
     ENV as MONITOR_ENV, Probe, Recorder, SAMPLE_ENV, probe_eligible,
 };
 
 /// The numerics switches a rank reads once, when it loads; both unset is the default.
-pub(super) struct Switches {
+pub struct Switches {
     coverage: Option<CoverageSwitch>,
     monitors: Option<MonitorSwitch>,
 }
@@ -63,7 +65,7 @@ struct MonitorSwitch {
 impl Switches {
     /// Read the switches from the process environment once, for a model with `experts` routed
     /// experts per decoder layer and a `width`-wide hidden state.
-    pub(super) fn from_env(model: &str, experts: Vec<usize>, width: usize) -> Self {
+    pub fn from_env(model: &str, experts: Vec<usize>, width: usize) -> Self {
         Self::from_lookup(|name| std::env::var(name).ok(), model, experts, width)
     }
 
@@ -95,17 +97,17 @@ impl Switches {
     }
 
     /// Whether both switches are unset.
-    pub(super) fn is_off(&self) -> bool {
+    pub fn is_off(&self) -> bool {
         !self.coverage_enabled() && !self.monitors_enabled()
     }
 
     /// Whether `SPARKFLASH_NUMERICS_COVERAGE` names a path.
-    pub(super) fn coverage_enabled(&self) -> bool {
+    pub fn coverage_enabled(&self) -> bool {
         self.coverage.is_some()
     }
 
     /// Whether `SPARKFLASH_NUMERICS_MONITORS` names a path.
-    pub(super) fn monitors_enabled(&self) -> bool {
+    pub fn monitors_enabled(&self) -> bool {
         self.monitors.is_some()
     }
 
@@ -123,7 +125,7 @@ impl Switches {
     /// the first decode step after it becomes the probe. A later decode step is a different probe,
     /// which the recorder reports as `AlreadyExists`. That is logged once and this forward serves
     /// on without a monitor dump.
-    pub(super) fn begin(
+    pub fn begin(
         &self,
         tokens: &[u32],
         position: usize,
@@ -187,28 +189,124 @@ impl Switches {
     }
 }
 
+/// The recorder as one device path holds it: the switches read once, and the forward in flight.
+///
+/// A path keeps one of these and calls [`State::begin`] when a forward starts, [`State::routing`]
+/// and [`State::probe`] as its layers run, and [`State::end`] when the forward's logits are out.
+/// Both switches unset is the default and costs one `Option` check a call: no environment read, no
+/// formatting, no allocation.
+#[derive(Default)]
+pub struct State {
+    switches: Option<Switches>,
+    forward: Option<Forward>,
+}
+
+impl State {
+    /// A recorder for a rank that has not begun a forward.
+    #[must_use]
+    pub const fn off() -> Self {
+        Self {
+            switches: None,
+            forward: None,
+        }
+    }
+
+    /// Whether a switch named a dump path, so the path pays a read-back a layer.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.forward
+            .as_ref()
+            .is_some_and(numerics_forward_enabled)
+    }
+
+    /// Begin a forward: the switches are read on the first call and kept for the process.
+    ///
+    /// `experts` is the description's per-layer routed-expert count and `width` its hidden width;
+    /// `rank0` is whether this rank owns the dump's tensor-parallel share.
+    ///
+    /// Eight arguments is one more than clippy's default: the description's geometry, the step's
+    /// three coordinates and the rank's role are what a dump needs, and bundling them into a
+    /// struct here would only move the same fields behind a name the caller has to build.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(
+        &mut self,
+        model: &str,
+        experts: Vec<usize>,
+        width: usize,
+        tokens: &[u32],
+        position: usize,
+        rows: usize,
+        rank0: bool,
+    ) {
+        if self.switches.is_none() {
+            let switches = Switches::from_env(model, experts, width);
+            if switches.is_off() {
+                return;
+            }
+            self.switches = Some(switches);
+        }
+        let Some(switches) = self.switches.as_ref() else {
+            return;
+        };
+        self.forward = switches.begin(tokens, position, rows, rank0);
+    }
+
+    /// Count one layer's chosen experts; `None` is a draft pass with no decoder layer.
+    pub fn routing(&mut self, layer: Option<usize>, selected: &[usize]) {
+        record_routing(&mut self.forward, layer, selected);
+    }
+
+    /// Record one layer's probe rows.
+    pub fn probe(
+        &mut self,
+        layer: usize,
+        routed: &[(usize, f32)],
+        values: &[f32],
+        experts: &[Vec<f32>],
+    ) {
+        record_probe(&mut self.forward, layer, routed, values, experts);
+    }
+
+    /// Finish the forward: both dumps are written, and a failure is logged once.
+    pub fn end(&mut self) {
+        if let Some(forward) = self.forward.take() {
+            forward.finish();
+        }
+    }
+}
+
+/// Whether an opened forward records anything.
+fn numerics_forward_enabled(forward: &Forward) -> bool {
+    forward.coverage_enabled() || forward.monitors_enabled()
+}
+
 /// One layer's read-back for the monitor dump: the router's routed ids and weights, the layer's
 /// combined row and each slot's row as its down projection wrote it.
-pub(super) struct ProbeRow {
-    pub(super) routed: Vec<(usize, f32)>,
-    pub(super) values: Vec<f32>,
-    pub(super) experts: Vec<Vec<f32>>,
+pub struct ProbeRow {
+    pub routed: Vec<(usize, f32)>,
+    pub values: Vec<f32>,
+    pub experts: Vec<Vec<f32>>,
 }
 
 /// The recorders of one forward, opened by [Switches::begin] and written when the step ends.
-pub(super) struct Forward {
+pub struct Forward {
     coverage: Option<CoverageRecorder>,
     monitors: Option<Recorder>,
 }
 
 impl Forward {
     /// Whether this forward counts routing decisions.
-    pub(super) fn coverage_enabled(&self) -> bool {
+    pub fn coverage_enabled(&self) -> bool {
         self.coverage.is_some()
     }
 
+    /// Whether this forward probes a decode step.
+    pub fn monitors_enabled(&self) -> bool {
+        self.monitors.is_some()
+    }
+
     /// Count one layer's chosen experts.
-    pub(super) fn routing(&mut self, layer: usize, selected: &[usize]) {
+    pub fn routing(&mut self, layer: usize, selected: &[usize]) {
         if let Some(recorder) = self.coverage.as_mut() {
             for expert in selected {
                 recorder.hit(layer, *expert);
@@ -218,7 +316,7 @@ impl Forward {
 
     /// Write the dumps this forward filled. A write that fails is logged once and serving goes
     /// on; the dumps are diagnostics, not part of the answer.
-    pub(super) fn finish(self) {
+    pub fn finish(self) {
         if let Some(recorder) = self.coverage
             && let Err(error) = recorder.write()
         {
@@ -235,7 +333,7 @@ impl Forward {
 /// Count one layer's routing decisions in the coverage dump: one [CoverageRecorder::hit] a selected
 /// expert. `layer` is the decoder layer; `None` is the MTP layer's draft pass, which has no
 /// decoder layer and records nothing. With no recorder this is one `Option` check.
-pub(super) fn record_routing(
+pub fn record_routing(
     coverage: &mut Option<Forward>,
     layer: Option<usize>,
     selected: &[usize],
@@ -254,7 +352,7 @@ pub(super) fn record_routing(
 /// row divided by its weight. A slot with a zero or non-finite weight, or with no sampled row, is
 /// not recorded. With no recorder this is one `Option` check; the divisions and the recorder's
 /// allocation only run when the switch names a path.
-pub(super) fn record_probe(
+pub fn record_probe(
     monitors: &mut Option<Forward>,
     layer: usize,
     routed: &[(usize, f32)],
@@ -281,7 +379,7 @@ pub(super) fn record_probe(
 }
 
 /// Decode little-endian f32 values, as a device read-back gives them.
-pub(super) fn floats(bytes: &[u8]) -> Vec<f32> {
+pub fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
         .0
@@ -291,7 +389,7 @@ pub(super) fn floats(bytes: &[u8]) -> Vec<f32> {
 }
 
 /// Decode little-endian i32 expert ids, dropping the -1 a slot no expert owns.
-pub(super) fn experts(bytes: &[u8]) -> Vec<usize> {
+pub fn experts(bytes: &[u8]) -> Vec<usize> {
     bytes
         .as_chunks::<4>()
         .0
@@ -318,12 +416,12 @@ fn warn_read_back(once: &Once, dump: &'static str, error: &str) {
 }
 
 /// Log the monitor read-back's first failure.
-pub(super) fn warn_monitor_read_back(error: &str) {
+pub fn warn_monitor_read_back(error: &str) {
     warn_read_back(&MONITOR_READ_BACK_WARNED, "monitor", error);
 }
 
 /// Log the coverage read-back's first failure.
-pub(super) fn warn_coverage_read_back(error: &str) {
+pub fn warn_coverage_read_back(error: &str) {
     warn_read_back(&COVERAGE_READ_BACK_WARNED, "coverage", error);
 }
 
@@ -335,8 +433,41 @@ static MONITOR_READ_BACK_WARNED: Once = Once::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The state is one `Option` check when off, and a begun forward reaches the writers when on.
+    #[test]
+    fn the_state_is_off_until_a_switch_names_a_path() {
+        let mut state = State::off();
+        assert!(!state.is_recording());
+        // Off: no recorder, but the calls are still safe.
+        state.begin("glm", vec![4, 4], 16, &[1, 2], 0, 1, true);
+        assert!(!state.is_recording());
+        state.routing(Some(0), &[1]);
+        state.probe(0, &[(1, 0.5)], &values(16), &[values(16)]);
+        state.end();
+
+        // On: the coverage switch opens a forward and the hit lands in the dump.
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let path = directory.path().join("coverage.json");
+        let mut state = State::off();
+        state.switches = Some(Switches::from_lookup(
+            |name| match name {
+                crate::numerics_coverage::ENV => Some(path.to_string_lossy().into_owned()),
+                _ => None,
+            },
+            "glm",
+            vec![4, 4],
+            16,
+        ));
+        state.begin("glm", vec![4, 4], 16, &[3, 5], 0, 1, true);
+        assert!(state.is_recording());
+        state.routing(Some(1), &[2, 3]);
+        state.end();
+        let text = std::fs::read_to_string(&path).expect("the coverage dump");
+        assert!(text.contains("glm"), "{text}");
+    }
     use serde_json::{Value, json};
-    use sparkflash_model::numerics_coverage::input_name;
+    use crate::numerics_coverage::input_name;
     use std::path::Path;
 
     fn read(path: &Path) -> Value {
@@ -402,15 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn the_token_band_is_the_arm_s_decode_band() {
-        assert_eq!(
-            sparkflash_model::numerics_monitors::TOKEN_BAND,
-            crate::device::MAX_ROWS,
-            "the shared probe rule's band is the arm's widest decode step"
-        );
-    }
-
-    #[test]
     fn a_prefill_forward_does_not_consume_the_probe() {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let path = directory.path().join("monitors.json");
@@ -473,7 +595,7 @@ mod tests {
         let document = read(&path);
         assert_eq!(
             document["schema"],
-            sparkflash_model::numerics_monitors::SCHEMA
+            crate::numerics_monitors::SCHEMA
         );
         assert_eq!(document["model"], "toy/glm");
         assert_eq!(document["probe"]["name"], "decode-position-3");
@@ -623,7 +745,7 @@ mod tests {
         let document = read(&path);
         assert_eq!(
             document["schema"],
-            sparkflash_model::numerics_coverage::SCHEMA
+            crate::numerics_coverage::SCHEMA
         );
         assert_eq!(document["model"], "toy/glm");
         assert_eq!(document["inputs"].as_array().map(Vec::len), Some(2));

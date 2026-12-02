@@ -701,7 +701,7 @@ run, not merged.
 | Model | Coverage emission site | Monitor emission site |
 | :-- | :-- | :-- |
 | Qwen3.8-Flash-Next | `crates/sparkflash-model-qwen4-exp/src/forward.rs`, `moe_forward` (the host reference forward; **wired**, test `the_reference_forward_can_record_routing_for_a_coverage_dump`), and the world-1 device arm's `crates/sparkflash-model-qwen4-exp/src/device/blocks.rs`, `DeviceSequence::mlp_branch` after the router launch (**wired**, `DeviceSequence::record_routing`) | the same host reference `moe_forward` (**wired**, test `the_reference_forward_can_record_a_monitor_dump`), and the world-1 device arm's `DeviceSequence::record_probe` after `moe_combine` (**wired**, sampling `branch` and each slot of `expert_accumulator`); the TP arm is named |
-| GLM-5.3-Flash | the device arm's `crates/sparkflash-model-glm5-next/src/device.rs`, `DeviceRank::combine_experts` after its combine kernel (**wired**, `DeviceRank::record_routing` reads the router's `expert_indices` back into `crates/sparkflash-model-glm5-next/src/device/numerics.rs`, `record_routing`; the MTP draft passes `None` and records nothing); the host reference's `crates/sparkflash-model-glm5-next/src/forward.rs`, `Moe::apply` — **named** | the device arm's `crates/sparkflash-model-glm5-next/src/device.rs`, `combine_experts` after its combine kernel (**wired**, `DeviceRank::record_layer` and `crates/sparkflash-model-glm5-next/src/device/numerics.rs`, sampling `partial` and each slot of `expert_out` on rank 0); the host reference's `Moe::apply` — **named** |
+| GLM-5.3-Flash (**the crate was deleted 2026-11-26; the recorder adapter now lives in the shared `sparkflash_model::numerics_recorder`, and the base's step does not call it yet — that call site is S4's open work**) | the device arm's `the (deleted) GLM crate's src/device.rs`, `DeviceRank::combine_experts` after its combine kernel (**wired**, `DeviceRank::record_routing` reads the router's `expert_indices` back into `the (deleted) GLM crate's src/device/numerics.rs`, `record_routing`; the MTP draft passes `None` and records nothing); the host reference's `the (deleted) GLM crate's src/forward.rs`, `Moe::apply` — **named** | the device arm's `the (deleted) GLM crate's src/device.rs`, `combine_experts` after its combine kernel (**wired**, `DeviceRank::record_layer` and `the (deleted) GLM crate's src/device/numerics.rs`, sampling `partial` and each slot of `expert_out` on rank 0); the host reference's `Moe::apply` — **named** |
 | DeepSeek-V4.1-Flash | `crates/sparkflash-deepseek-forward/src/moe_device.rs`, `MoeDeviceBackendImpl::ffn` (the selected ids are already copied to the host at `moe_device.rs:643`) — **named** | `crates/sparkflash-deepseek-forward/src/moe_device.rs`, `MoeDeviceBackendImpl::ffn`'s routed combine — **named** |
 
 The Qwen host reference is wired for **both** dumps and is covered by the two CPU tests named
@@ -724,7 +724,8 @@ arm — the path the cluster window exercised — is wired for both as well:
 GLM's device arm is wired for both dumps:
 
 - `DeviceRank::begin_numerics` opens the recorders once a step from the step's first run
-  (`crates/sparkflash-model-glm5-next/src/device/numerics.rs`, `Switches::begin`). Coverage opens
+  (the GLM crate's `src/device/numerics.rs`, deleted with that crate on 2026-11-26 — see the
+  note above the table: re-homing these recorders on the base is S4's open work). Coverage opens
   one content-addressed input on every forward, the prompt's prefill included, and on every rank:
   the router's chosen ids are the same view of the layer on every rank and the coverage format has
   no rank field. The monitor recorder takes only a decode step, and `DeviceRank` passes its rank
@@ -752,8 +753,8 @@ environment read, no formatting, no allocation. A recorder that cannot open or w
 serving continues; a request never fails for a diagnostic. The rules — the document shapes, the
 input naming and accumulation, and the one-probe rule — are unit-tested with a synthetic table in
 each wired device arm's `device/numerics.rs`
-(`crates/sparkflash-model-qwen4-exp/src/device/numerics.rs` and
-`crates/sparkflash-model-glm5-next/src/device/numerics.rs`), so they need no GPU. The GLM
+(`crates/sparkflash-model-qwen4-exp/src/device/numerics.rs`; the GLM crate's was deleted with the
+crate on 2026-11-26), so they need no GPU. The GLM
 coverage recorder is seeded from `mlp_layer_types`: a dense decoder layer has no routed experts,
 so it is listed with an empty hit list, as `numerics/layouts/glm53.json` declares it.
 

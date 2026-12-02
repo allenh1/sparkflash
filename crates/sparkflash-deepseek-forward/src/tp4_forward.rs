@@ -169,9 +169,12 @@ pub enum ReduceSwitch {
     Tcp,
     /// The host arm's canonical RoCE one-shot: the same schedule driver and the same reduction rule.
     Roce,
-    /// The device arm: both per-layer collectives enqueue on the run's NCCL communicator. This host
-    /// slot then counts zero calls, except under the `SPARKFLASH_DEVICE_DIFF` debug twin, whose host
-    /// stages reduce over the reference TCP exchange and are counted in `tcp_calls`.
+    /// The device arm: the per-layer collectives `SPARK_COMM_REDUCE` governs enqueue on the run's
+    /// NCCL communicator. This host slot then counts zero calls, except under the
+    /// `SPARKFLASH_DEVICE_DIFF` debug twin, whose host stages reduce over the reference TCP
+    /// exchange and are counted in `tcp_calls`. It does not describe the direct-RDMA exchange:
+    /// with `SPARKFLASH_EXCHANGE=rdma` the exchange carries the per-layer one-shot reduce and the
+    /// step's slot exchanges, and the report says so.
     Nccl,
 }
 
@@ -346,9 +349,22 @@ impl<'a> ForwardReduce<'a> {
                 None
             }
             ReduceSwitch::Nccl => {
+                // The switch governs the reduce path this report names, and says nothing about
+                // the direct-RDMA exchange: an open exchange still carries the per-layer
+                // one-shot reduce and the step's slot exchanges (tp4_forward.rs, the one-shot
+                // arm's `reduce_rows_through_exchange`). Saying "both per-layer collectives"
+                // unconditionally made a run with the exchange open report an arm it had not
+                // taken, so the line states which one it did.
                 report.push_str(
-                    "path=nccl (device arm: both per-layer collectives enqueue on the run's NCCL communicator; this host slot makes no reduce call outside the SPARKFLASH_DEVICE_DIFF debug twin, whose host stages use the tcp exchange)",
+                    "path=nccl (device arm: the per-layer collectives SPARK_COMM_REDUCE governs stay on the run's NCCL communicator; this host slot makes no reduce call outside the SPARKFLASH_DEVICE_DIFF debug twin, whose host stages use the tcp exchange",
                 );
+                #[cfg(all(feature = "cuda", feature = "rdma"))]
+                if crate::rdma_exchange::is_open() {
+                    report.push_str(
+                        "; the direct-RDMA exchange is open, so the per-layer one-shot reduce and the step's slot exchanges go over it instead",
+                    );
+                }
+                report.push(')');
                 None
             }
             ReduceSwitch::Roce => {
@@ -12436,7 +12452,7 @@ impl<'a> DeviceLayer<'a> {
                 .opt_gemv
                 .unwrap_or(true)
         {
-            let (cubin, _sha) = cached_cubin(&dir.join("opt_gemv_sm121.cubin"))
+            let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&dir, "opt_gemv_sm121"))
                 .map_err(|error| format!("layer device opt gemv: {error}"))?;
             let _ = sparkflash_kernels::mxfp8_gemv_launch::install_opt(cuda, &cubin)?;
             let _ = sparkflash_kernels::bf16a_mxfp8w_wo_a_launch::install_opt(cuda, &cubin)?;
@@ -12457,7 +12473,7 @@ impl<'a> DeviceLayer<'a> {
                     .opt_misc
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&dir.join("opt_misc_sm121.cubin"))
+                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&dir, "opt_misc_sm121"))
                     .map_err(|error| format!("layer device opt misc: {error}"))?;
                 let _ = sparkflash_kernels::rmsnorm_launch::install_opt(cuda, &cubin)?;
                 let _ = sparkflash_kernels::engram_wkv_launch::install_opt(cuda, &cubin)?;
@@ -12523,7 +12539,7 @@ impl<'a> DeviceLayer<'a> {
                     .oneshot
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&dir.join("opt_misc_sm121.cubin"))
+                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(&dir, "opt_misc_sm121"))
                     .map_err(|error| format!("layer device opt oneshot: {error}"))?;
                 let (module, kernel) = cuda.load_named(&cubin, "opt_sum_ranks_bf16")?;
                 let mut total = 0usize;
@@ -18720,6 +18736,24 @@ fn run_forward_loop(
         if device.embed_table.is_none() {
             device.replicate_embedding(bind.tail.embed.0)?;
         }
+        // The rows engine's bodies index a row with a compiled-in stride (OR_ROWS_HIDDEN, which
+        // the instance list compiles at 5,120), so a plan of another width cannot run on them:
+        // the first launch reads past its tensors and the driver reports an illegal address.
+        // Refuse by name instead, before a weight is read. A second width needs its own
+        // instances, not a wider catalogue rule.
+        if config.dim != crate::rows_family::RELEASED_WIDTH && config.dim != crate::rows_family::TWIN_WIDTH
+        {
+            return Err(format!(
+                "the rows engine is built at hidden {} and hidden {} only, and this plan is {}: its \
+                 bodies index a row at the built width, so a plan of another width needs its own \
+                 instance set",
+                crate::rows_family::RELEASED_WIDTH,
+                crate::rows_family::TWIN_WIDTH,
+                config.dim
+            ));
+        }
+        // Every cubin this epoch loads resolves at the plan's width from here on.
+        crate::rows_family::install(config.dim);
         let lane_count = planned_lanes(link.is_some() || walk.is_some())?;
         if lane_count > 0 {
             device.attach_lanes(&lanes::LaneGeometry {

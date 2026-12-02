@@ -91,7 +91,12 @@
     !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_UNFOLD_HIDDEN) && \
     !defined(SPARK_INSTANCE_OPT_VISION_SPAN_ROWS_HIDDEN) && \
-    !defined(SPARK_INSTANCE_OPT_VISION_ROUTE_HIDDEN)
+    !defined(SPARK_INSTANCE_OPT_VISION_ROUTE_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN) && \
+    !defined(SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN)
 #error "opt_vision_sm121.cu: no instance macros; every shape is an argument from kernels/instances.toml"
 #endif
 
@@ -302,12 +307,26 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_gemm(
 }
 #endif
 
+// Either norm entry may be the only one an instance names: the released one for DeepSeek's tower,
+// the epsilon-taking one for a description that states another (GLM's 1e-5). They share this body,
+// so a build that names both must name the same width.
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
+static_assert(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN == SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN,
+              "the two norm entries share one body, so they share one width");
+#endif
 #if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN)
 #define OV_DIM SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN
+#elif defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN
+#endif
+#if defined(OV_DIM)
 static_assert(OV_DIM % 256u == 0u, "a lane's share of the row is whole uint4 words");
-extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
+// The body, with the epsilon as an argument: DeepSeek's tower passes the 1e-6 this entry used to
+// hardcode, and a model whose description states another (GLM's 1e-5) passes its own. The two
+// entries below share this body so the two epilons cannot drift apart.
+__device__ __forceinline__ void ov_rmsnorm_body(
     const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
-    __nv_bfloat16 *__restrict__ out, const uint32_t m) {
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
     OPT_PDL_ENTRY();
     const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
     const uint32_t lane = threadIdx.x & 31u;
@@ -330,7 +349,7 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) squares += __shfl_xor_sync(0xffffffffu, squares, offset);
-    const float r = rsqrtf(squares / (float)OV_DIM + 1e-6f);
+    const float r = rsqrtf(squares / (float)OV_DIM + eps);
     const uint4 *wsrc = reinterpret_cast<const uint4 *>(weight);
     uint4 *dst = reinterpret_cast<uint4 *>(out + (uint64_t)row * OV_DIM);
 #pragma unroll
@@ -348,7 +367,166 @@ extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
     }
 }
 
+// The released entry: DeepSeek's tower words, whose epsilon the body keeps.
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out, const uint32_t m) {
+    ov_rmsnorm_body(x, weight, out, m, 1e-6f);
+}
+#endif
+
+// The same body with the epsilon the caller states: a model whose description sets
+// `rms_norm_eps` to anything else (GLM's vision tower is 1e-5) names this entry instead.
+#if defined(SPARK_INSTANCE_OPT_VISION_RMSNORM_EPS_HIDDEN)
+extern "C" __global__ void __launch_bounds__(256) opt_vision_rmsnorm_eps(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
+    ov_rmsnorm_body(x, weight, out, m, eps);
+}
+#endif
+
 #undef OV_DIM
+#endif
+
+// GLM's image patch embedding: the canvas to the two-frame patches its reference's torch
+// processor makes (Glm5NextImageProcessor.patchify over an image expanded across the temporal
+// axis). Three differences from the released patchify above, each of which is why this is its own
+// entry rather than a flag:
+//   * a token carries channel, frame, patch row, patch column — 3 * 2 * 14 * 14 = 1,176 values,
+//     where the released body carries channel, patch row, patch column (588);
+//   * a sample is normalised with the processor's CLIP mean and std (`(v / 255 - mean[c]) /
+//     std[c]`), not the released body's `(v / 255 - 0.5) / 0.5`;
+//   * tokens are in the reference's block-major order: the merge block's column varies outside its
+//     row, so a block's four tokens are not consecutive patches.
+// A sample past the right or bottom edge is zero, which is the processor's `fill=0` pad after its
+// normalisation. Both temporal slots of an image token carry the same frame.
+#if defined(SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_HIDDEN)
+#define OV_PATCH SPARK_INSTANCE_OPT_VISION_PATCHIFY_GLM_PATCH
+#define OV_CH 3u
+#define OV_TF 2u
+#define OV_P2 (OV_PATCH * OV_PATCH)
+#define OV_FRAME (OV_CH * OV_P2)
+#define OV_KP (OV_TF * OV_FRAME)
+__device__ __forceinline__ float ov_glm_normalise(uint32_t v, uint32_t c) {
+    // OPENAI_CLIP_MEAN / OPENAI_CLIP_STD, per channel, as the processor carries them.
+    const float mean[OV_CH] = {0.48145466f, 0.4578275f, 0.40821073f};
+    const float std[OV_CH] = {0.26862954f, 0.2613026f, 0.2757771f};
+    return __fdiv_rn(__fsub_rn(__fmul_rn((float)v, 0.00392156862745098f), mean[c]), std[c]);
+}
+extern "C" __global__ void __launch_bounds__(256) opt_vision_patchify_glm(
+    const uint8_t *__restrict__ canvas, __nv_bfloat16 *__restrict__ out, const uint32_t height,
+    const uint32_t width, const uint32_t cells_w, const uint32_t patches) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t token = t / OV_KP;
+    const uint32_t f = (uint32_t)(t % OV_KP);
+    if (token >= patches) return;
+    const uint32_t px = f % OV_PATCH;
+    const uint32_t py = (f / OV_PATCH) % OV_PATCH;
+    const uint32_t frame = (f / OV_P2) % OV_TF;
+    const uint32_t channel = f / OV_FRAME;
+    (void)frame;  // one image frame fills both temporal slots
+    const uint32_t block = (uint32_t)(token / 4u);
+    const uint32_t inner = (uint32_t)(token % 4u);
+    const uint32_t patch_h = (block / cells_w) * 2u + (inner >> 1);
+    const uint32_t patch_w = (block % cells_w) * 2u + (inner & 1u);
+    const uint32_t row = patch_h * OV_PATCH + py;
+    const uint32_t col = patch_w * OV_PATCH + px;
+    float value = 0.0f;
+    if (row < height && col < width) {
+        value = ov_glm_normalise(canvas[((uint64_t)row * width + col) * OV_CH + channel], channel);
+    }
+    out[token * OV_KP + f] = __float2bfloat16_rn(value);
+}
+#undef OV_PATCH
+#undef OV_CH
+#undef OV_TF
+#undef OV_P2
+#undef OV_FRAME
+#undef OV_KP
+#endif
+
+// GLM's 2 x 2 spatial merge: the ViT rows to the aligner's input, [groups][4 * hidden] with a
+// group's feature at (c, ky, kx) = c * 4 + ky * 2 + kx holding token 4 * group + ky * 2 + kx. The
+// released unfold above is the same idea at 3 x 3 for another family's merge; this one is 2 x 2 and
+// has no edge padding, because the merge grid divides the token grid exactly.
+#if defined(SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN)
+#define OV_DIM SPARK_INSTANCE_OPT_VISION_MERGE_HIDDEN
+extern "C" __global__ void __launch_bounds__(256) opt_vision_merge_2x2(
+    const __nv_bfloat16 *__restrict__ x, __nv_bfloat16 *__restrict__ out, const uint32_t groups) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t group = t / (4u * OV_DIM);
+    const uint32_t f = (uint32_t)(t % (4u * OV_DIM));
+    if (group >= groups) return;
+    const uint32_t c = f >> 2;
+    const uint32_t inner = f & 3u;
+    out[group * (4u * OV_DIM) + f] = x[(4u * group + inner) * OV_DIM + c];
+}
+#undef OV_DIM
+#endif
+
+// The per-head norm a vision tower applies to q and k before its rotary embedding (GLM's
+// reference: Glm5NextRMSNorm(head_dim, eps=rms_norm_eps) on each head's slice). One warp a row of
+// head_dim, the row being one head of one patch; the statistics are a warp sum in f32, and the
+// output is weight * (x * rsqrt(mean + eps)) rounded once.
+#if defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN) && \
+    defined(SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HEADS)
+#define OV_HEADS SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HEADS
+#define OV_QK_DIM (SPARK_INSTANCE_OPT_VISION_HEAD_RMSNORM_HIDDEN / OV_HEADS)
+static_assert(OV_QK_DIM == 64u, "a lane holds two values of a 64-wide head");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_head_rmsnorm(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ weight,
+    __nv_bfloat16 *__restrict__ out, const uint32_t m, const float eps) {
+    OPT_PDL_ENTRY();
+    const uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (row >= m) return;
+    const uint64_t at = (uint64_t)row * OV_QK_DIM + 2u * lane;
+    const float2 f = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(x + at));
+    float squares = __fadd_rn(__fmul_rn(f.x, f.x), __fmul_rn(f.y, f.y));
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        squares = __fadd_rn(squares, __shfl_xor_sync(0xffffffffu, squares, offset));
+    }
+    const float r = rsqrtf(__fdiv_rn(squares, (float)OV_QK_DIM) + eps);
+    const float2 wf = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162 *>(weight + 2u * lane));
+    *reinterpret_cast<uint32_t *>(out + at) =
+        ov_pack(__fmul_rn(wf.x, __fmul_rn(f.x, r)), __fmul_rn(wf.y, __fmul_rn(f.y, r)));
+}
+#undef OV_QK_DIM
+#undef OV_HEADS
+#endif
+
+// The same SwiGLU with the reference's clamps (GLM's vision MLP: gate clamped above at the
+// description's swiglu limit, up clamped to its two sides, then silu(gate) * up). The released
+// entry keeps no clamps, so a model that states a limit names this one.
+#if defined(SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_HIDDEN)
+#define OV_INTER SPARK_INSTANCE_OPT_VISION_SWIGLU_CLAMPED_INTERMEDIATE
+static_assert(OV_INTER % 2u == 0u, "the gate and up halves are whole pairs");
+extern "C" __global__ void __launch_bounds__(256) opt_vision_swiglu_clamped(
+    const __nv_bfloat16 *__restrict__ g, __nv_bfloat16 *__restrict__ out, const uint32_t m,
+    const float limit) {
+    OPT_PDL_ENTRY();
+    const uint64_t t = (uint64_t)blockIdx.x * 256u + threadIdx.x;
+    const uint64_t row = t / (OV_INTER / 2u);
+    if (row >= m) return;
+    const uint32_t j = (uint32_t)(t % (OV_INTER / 2u)) * 2u;
+    const __nv_bfloat16 *src = g + row * (2u * OV_INTER) + j;
+    const float2 gate = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src));
+    const float2 up = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(src + OV_INTER));
+    const float gx = fminf(gate.x, limit);
+    const float gy = fminf(gate.y, limit);
+    const float2 act = __bfloat1622float2(__floats2bfloat162_rn(ov_silu(gx), ov_silu(gy)));
+    const float ux = fminf(fmaxf(up.x, -limit), limit);
+    const float uy = fminf(fmaxf(up.y, -limit), limit);
+    *reinterpret_cast<__nv_bfloat162 *>(out + row * OV_INTER + j) =
+        __floats2bfloat162_rn(__fmul_rn(act.x, ux), __fmul_rn(act.y, uy));
+}
+#undef OV_INTER
 #endif
 
 #if defined(SPARK_INSTANCE_OPT_VISION_ROPE_HIDDEN) && defined(SPARK_INSTANCE_OPT_VISION_ROPE_HEADS)

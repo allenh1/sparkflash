@@ -1266,6 +1266,104 @@ fn glm_prefill_row_bodies_resolve_in_the_prefill_pass() {
     assert_eq!(plan.kernel().image, Image::GlmDecode);
 }
 
+#[test]
+fn the_glm_plan_sizes_the_head_from_the_checkpoint_s_vocabulary() {
+    let glm = arm(GLM, 4);
+    let head = glm
+        .tensors()
+        .iter()
+        .find(|tensor| tensor.name == "lm_head.weight")
+        .expect("the plan holds the head");
+    assert_eq!(head.rank_shape.len(), 2, "a head is a matrix");
+    assert!(head.rank_shape[0] > 0, "the head has rows: {head:?}");
+    assert!(head.shard_bytes > 0, "the head has bytes: {head:?}");
+    let embed = glm
+        .tensors()
+        .iter()
+        .find(|tensor| tensor.name.ends_with("embed_tokens.weight"))
+        .expect("the plan holds the embedding");
+    assert_eq!(head.rank_shape[0] * 4, embed.rank_shape[0], "the head's rows are the vocabulary split four ways");
+}
+
+/// The rows engine's head bodies index a row with a compiled-in stride, so a plan of another
+/// width must be refused by name rather than launched: the released GLM checkpoint is 4,096 wide
+/// and the family is built at 5,120, which is what the first four-rank serve hit as CUDA 700 on
+/// `opt_rows_lm_head`.
+#[test]
+fn a_head_of_another_width_is_refused_by_the_rows_family() {
+    let glm = arm(GLM, 4);
+    // The DeepSeek entries refuse it. Another family's head body may still answer — the point of
+    // the rule is that no 5,120-compiled row body is handed a 4,096-wide plan, and the engine
+    // refuses the epoch itself when no family can serve it (`check_rows_width` in the forward).
+    let resolved = CTX
+        .resolver()
+        .resolve_for(&requirement(&glm, Part::LmHead), KernelPhase::Prefill);
+    if let Ok(kernel) = resolved {
+        assert_ne!(kernel.image, Image::Deepseek, "a 5,120 body answered a 4,096 plan");
+    }
+}
+
+/// The GLM tower's parts resolve to bodies of GLM's own image, not to DeepSeek's: the family
+/// rule keeps a plan from being handed a body because its widths happen to fit, and GLM's
+/// description states constants the shared rows refuse (two temporal frames, a q/k norm the
+/// caller applies, the clamped SwiGLU, and a 2 x 2 merge).
+#[test]
+fn the_glm_tower_resolves_to_glm_bodies() {
+    let glm = arm(GLM, 4);
+    let expected = [
+        (Part::VisionPatchEmbed, "opt_vision_patchify_glm"),
+        (Part::VisionPosition, "opt_vision_rope"),
+        (Part::VisionNorm, "opt_vision_rmsnorm_eps"),
+        (Part::VisionAttention, "opt_vision_attn"),
+        // The MLP is two launches: the GEMM resolves first and the clamped SwiGLU follows it on
+        // the same rows. The entry must carry both.
+        (Part::VisionMlp, "opt_vision_gemm"),
+        (Part::VisionDownsample, "opt_vision_merge_2x2"),
+        (Part::VisionMerger, "opt_vision_gemm"),
+    ];
+    for (part, symbol) in expected {
+        let resolved = CTX
+            .resolver()
+            .resolve_for(&requirement(&glm, part), KernelPhase::Prefill)
+            .unwrap_or_else(|error| panic!("{part:?}: {error}"));
+        assert_eq!(resolved.image, Image::GlmVision, "{part:?}");
+        assert_eq!(resolved.symbol.name, symbol, "{part:?}");
+    }
+    let mlp: Vec<&str> = sparkflash_ops::parts::kernels(Part::VisionMlp, Target::Sm121)
+        .filter(|entry| entry.image == Image::GlmVision)
+        .flat_map(|entry| entry.symbols.iter().map(|symbol| symbol.name))
+        .collect();
+    assert!(
+        mlp.contains(&"opt_vision_swiglu_clamped"),
+        "the MLP's clamped body is missing: {mlp:?}"
+    );
+}
+
+/// A run-time cubin directory makes the GLM tower's image loadable, the same way it does
+/// DeepSeek's: both are staged as cubins rather than embedded, and the boot check must not refuse
+/// the released GLM checkpoint for a tower this build can in fact load.
+#[test]
+fn the_glm_tower_image_is_loadable_with_a_cubin_directory() {
+    use sparkflash_ops::parts::{image_loadable, loadable};
+    assert!(!image_loadable(Image::GlmVision, false));
+    assert!(image_loadable(Image::GlmVision, true));
+    let parts = loadable(
+        Target::Sm121,
+        |name| (name == sparkflash_ops::parts::CUBIN_DIR_ENV).then(|| "/nonexistent".to_owned()),
+    );
+    for part in [
+        Part::VisionPatchEmbed,
+        Part::VisionPosition,
+        Part::VisionNorm,
+        Part::VisionAttention,
+        Part::VisionMlp,
+        Part::VisionDownsample,
+        Part::VisionMerger,
+    ] {
+        assert!(parts.contains(part), "{part} is not loadable with a cubin dir");
+    }
+}
+
 /// The 16-patch kernel exists: `opt_vision_sm121.cu` exports `opt_vision_patchify_16` and
 /// the generated DeepSeek rule claims both compiled patch sides (D.2). Qwen's release still asks
 /// for a 1,152-wide tower, which the shared image does not compile, so it is refused by width even

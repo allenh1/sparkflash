@@ -112,6 +112,7 @@ pub mod router_abi;
 pub mod router_launch;
 pub mod router_ref;
 pub mod sequence_chain;
+pub mod rows_family;
 pub mod swiglu_ref;
 pub mod test_io;
 mod trace_path;

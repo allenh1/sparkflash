@@ -167,6 +167,19 @@ const INKLING_VISION_DIM: usize = 1024;
 const INKLING_VISION_HEADS: usize = 16;
 const INKLING_VISION_HEAD_DIM: usize = 64;
 
+/// GLM's vision tower: 1,024 wide, 16 query heads of 64, and a 4,096-wide merger input. The
+/// reference's own numbers (its `vision_config`), named once here so the catalogue rows and the
+/// instance list cannot drift apart.
+/// The width every `opt_rows_*` body is compiled at (`kernels/instances.toml`, family `rows`):
+/// the rows engine reads a row with this stride, so a plan of another width is refused by name.
+const DEEPSEEK_ROWS_HIDDEN: usize = 5120;
+
+const GLM_VISION_DIM: usize = 1024;
+const GLM_VISION_HEADS: usize = 16;
+const GLM_VISION_HEAD_DIM: usize = 64;
+const GLM_VISION_OUT_HIDDEN: usize = 4096;
+const GLM_VISION_MERGER_INTERMEDIATE: usize = 10_240;
+
 /// The epsilon `opt_vision_rmsnorm` hardcodes.
 const VISION_EPSILON_BITS: u64 = 1e-6f64.to_bits();
 
@@ -234,7 +247,8 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::RmsNorm, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_multiple(2),
         // The certified head and its device reduction are compiled at the instance's hidden
         // width and vocabulary shard, so the generated rule names that exact pair.
-        (Part::LmHead, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD,
+        // The head family is built at one width (see the entry's note), so the rule states it.
+        (Part::LmHead, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD.hidden_equals(DEEPSEEK_ROWS_HIDDEN),
         // q4e_argmax_slices and q4e_argmax_prob_slices take the rank-local vocabulary width
         // as a runtime argument (`kernels/qwen4_exp_sm121.cu:336-397`); neither rounds it to
         // 128. The head screen is not the matrix projection, which is Part::DenseGemm.
@@ -471,6 +485,45 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::VisionNorm, Image::Deepseek) => CATALOGUE_DEEPSEEK_VISION_NORM
             .vision_norm(VisionNorm::Rms.code())
             .norm_epsilon_bits(VISION_EPSILON_BITS),
+        // GLM's tower, from its own image: the constants its description states, each of which the
+        // shared DeepSeek and Inkling rows refuse (patch 14 is theirs, temporally two frames is
+        // not, q/k norm on is not, and the activation clamps at the description's limit).
+        (Part::VisionPatchEmbed, Image::GlmVision) => CATALOGUE_GLM_VISION_PATCH_EMBED
+            .in_channels_equals(3)
+            .temporal_patch_equals(2),
+        (Part::VisionPosition, Image::GlmVision) => ShapeConstraint::ANY
+            .hidden_equals(GLM_VISION_DIM)
+            .head_dim_equals(GLM_VISION_HEAD_DIM)
+            .vision_position(VisionPosition::Rotary.code()),
+        (Part::VisionNorm, Image::GlmVision) => ShapeConstraint::ANY
+            .hidden_equals(GLM_VISION_DIM)
+            .vision_norm(VisionNorm::Rms.code()),
+        // The q/k norm is a step before this body, not inside it: GLM's description sets
+        // `qk_norm`, and the tower runs `opt_vision_head_rmsnorm` over q and k between the
+        // projection and this launch (`glm-vision-qk-norm`'s instance). The body therefore
+        // declares the arrangement rather than refusing the plan.
+        (Part::VisionAttention, Image::GlmVision) => ShapeConstraint::ANY
+            .hidden_equals(GLM_VISION_DIM)
+            .heads_multiple(GLM_VISION_HEADS)
+            .head_dim_equals(GLM_VISION_HEAD_DIM)
+            .attention_bias(true)
+            .qk_norm_by_caller()
+            .vision_position(VisionPosition::Rotary.code()),
+        (Part::VisionMlp, Image::GlmVision) => CATALOGUE_GLM_VISION_MLP_CLAMPED
+            .vision_activation(VisionActivation::SwiGlu.code()),
+        // GLM's description says `conv`, not `unfold`: the merge is a learned 2 x 2 convolution,
+        // and this image's body is the data movement it reads (`opt_vision_merge_2x2`) with the
+        // projection left to the merger's GEMM.
+        (Part::VisionDownsample, Image::GlmVision) => CATALOGUE_GLM_VISION_DOWNSAMPLE
+            .spatial_merge_equals(2)
+            .vision_downsample(VisionDownsample::Conv(2).code()),
+        // The merger reads the merge cell's 4,096 values, not the tower's 1,024: the plan carries
+        // the two widths separately, and the activation the plan names is the tower's (GLM's
+        // SwiGLU), so the merger states only its widths and leaves the activation to its own body
+        // (the projection, a LayerNorm, an erf GELU, then the gated SwiGLU).
+        (Part::VisionMerger, Image::GlmVision) => ShapeConstraint::ANY
+            .out_hidden_equals(GLM_VISION_OUT_HIDDEN)
+            .merger_intermediate_equals(GLM_VISION_MERGER_INTERMEDIATE),
         (Part::VisionNorm, Image::Inkling) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .vision_norm(VisionNorm::Layer.code()),
@@ -744,6 +797,12 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[sym("q4e_layer_norm", &[Precision::Bf16, Precision::F32])],
         true,
     ),
+    // The head's bodies index a row with OR_LM_HIDDEN, which the instance list compiles at 5,120:
+    // `opt_rows_lm_head` reads `w + entry * OR_LM_HIDDEN` and stages `hidden_all` rows at the same
+    // stride (kernels/opt_rows_sm121.cu:1828-1840). A plan whose hidden is another width therefore
+    // must not resolve these bodies — before this rule a 4,096-wide plan resolved them and the
+    // first launch read past the head shard (CUDA 700). The rule is the width the family is built
+    // at, not a preference: a second width needs its own instances.
     sm121(
         Part::LmHead,
         Image::Deepseek,
@@ -2305,6 +2364,55 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         true,
     ),
+    // GLM's tower, from its own image: the four bodies only it carries and the shared ones its
+    // tower also runs, all exported from `glm_vision_sm121`. Not canonical: a canonical body is
+    // the one a family with no entry of its own falls back to, and GLM's tower must never be
+    // handed DeepSeek's.
+    sm121(
+        Part::VisionPatchEmbed,
+        Image::GlmVision,
+        &[sym("opt_vision_patchify_glm", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionPosition,
+        Image::GlmVision,
+        &[sym("opt_vision_rope", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionNorm,
+        Image::GlmVision,
+        &[sym("opt_vision_rmsnorm_eps", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionAttention,
+        Image::GlmVision,
+        &[sym("opt_vision_attn", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMlp,
+        Image::GlmVision,
+        &[
+            sym("opt_vision_gemm", &[Precision::Bf16]),
+            sym("opt_vision_swiglu_clamped", &[Precision::Bf16]),
+        ],
+        false,
+    ),
+    sm121(
+        Part::VisionDownsample,
+        Image::GlmVision,
+        &[sym("opt_vision_merge_2x2", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMerger,
+        Image::GlmVision,
+        &[sym("opt_vision_gemm", &[Precision::Bf16])],
+        false,
+    ),
     sm121(
         Part::VisionPosition,
         Image::Deepseek,
@@ -3034,11 +3142,15 @@ pub const CUBIN_DIR_ENV: &str = "SPARKFLASH_CUBINS";
 /// * an embedded image answers for itself;
 /// * [Image::Deepseek] is the shared PTX/cubin set loaded at run time, so it is loadable only
 ///   when the cubin directory is configured;
+/// * [Image::GlmVision] is built as its own cubin by the same run-time directory (`glm_vision_sm121`
+///   is staged beside `opt_vision_sm121`), so it follows the same rule;
 /// * [Image::Rocenante] compiles its own image at run time, so it is loadable whenever the
 ///   collective is built.
 #[must_use]
 pub fn image_loadable(image: Image, cubin_dir: bool) -> bool {
-    image.available() || (image == Image::Deepseek && cubin_dir) || image == Image::Rocenante
+    image.available()
+        || (matches!(image, Image::Deepseek | Image::GlmVision) && cubin_dir)
+        || image == Image::Rocenante
 }
 
 /// The parts the catalogue can load for target, using lookup for the environment.

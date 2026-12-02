@@ -1130,6 +1130,15 @@ pub struct ShapeConstraint {
     pub attention_bias: Option<bool>,
     /// Whether the vision attention must carry q/k norms, when named.
     pub qk_norm: Option<bool>,
+    /// Whether this body serves a plan whose q/k norm is applied *before* it rather than inside it.
+    ///
+    /// A tower can state a q/k norm the way GLM's does (its description sets `qk_norm`) while the
+    /// body only attends: the norm is then a separate step the caller runs, over the same rows,
+    /// with its own kernel (`opt_vision_head_rmsnorm`). Such a body accepts a plan whose
+    /// `qk_norm` is set; a body that normalises says `qk_norm(true)` and one that neither
+    /// normalises nor is preceded by a norm says `qk_norm(false)`.
+    pub qk_norm_by_caller: bool,
+
     /// The vision position code this implementation carries, when named.
     pub vision_position: Option<u8>,
     /// The vision downsample code this implementation carries, when named.
@@ -1200,6 +1209,7 @@ impl ShapeConstraint {
         vision_activation: None,
         attention_bias: None,
         qk_norm: None,
+        qk_norm_by_caller: false,
         vision_position: None,
         vision_downsample: None,
         merger_intermediate_equals: None,
@@ -1528,6 +1538,13 @@ impl ShapeConstraint {
 
     /// Require a vision q/k norm.
     #[must_use]
+    /// Whether the plan's q/k norm runs before this body rather than inside it.
+    #[must_use]
+    pub const fn qk_norm_by_caller(mut self) -> Self {
+        self.qk_norm_by_caller = true;
+        self
+    }
+
     pub const fn qk_norm(mut self, norm: bool) -> Self {
         self.qk_norm = Some(norm);
         self
@@ -1760,7 +1777,8 @@ impl ShapeConstraint {
                 geometry.attention_bias
             ));
         }
-        if let Some(norm) = self.qk_norm
+        if !self.qk_norm_by_caller
+            && let Some(norm) = self.qk_norm
             && geometry.qk_norm != Some(norm)
         {
             return Err(format!(

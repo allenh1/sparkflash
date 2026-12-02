@@ -752,7 +752,11 @@ impl RowsState {
             );
         }
         let cuda = device.cuda;
-        let (cubin, _sha) = cached_cubin(&kernel_dir.join("opt_rows_sm121.cubin"))
+        let rows_cubin_path = crate::rows_family::path(&kernel_dir, "opt_rows_sm121");
+        if std::env::var_os("SPARKFLASH_SETUP_TRACE").is_some() {
+            eprintln!("rows: loading {}", rows_cubin_path.display());
+        }
+        let (cubin, _sha) = cached_cubin(&rows_cubin_path)
             .map_err(|error| format!("rows: {error}"))?;
         let mut modules = Vec::new();
         let mut load = |name: &'static str| -> Result<Kernel, String> {
@@ -833,7 +837,7 @@ impl RowsState {
         let prologue = load("opt_rows_prologue_bf16")?;
         let swiglu = load("opt_rows_shared_swiglu")?;
         let hc_collapse = load("opt_rows_hc_pre_collapse")?;
-        let (misc, _sha) = cached_cubin(&kernel_dir.join("opt_misc_sm121.cubin"))
+        let (misc, _sha) = cached_cubin(&crate::rows_family::path(&kernel_dir, "opt_misc_sm121"))
             .map_err(|error| format!("rows: {error}"))?;
         let mut load_misc = |name: &'static str| -> Result<Kernel, String> {
             let (module, kernel) = cuda.load_named(&misc, name)?;
@@ -5936,8 +5940,25 @@ impl DeviceLayer<'_> {
                 .collect();
             for (row, (sampler, index)) in samplers.iter().enumerate() {
                 if truncated[row] {
-                    picked[row] =
-                        Some(sampler.pick_truncated(&slots, n, row, world, *index as u32));
+                    // A slot list with no candidate is a head that wrote nothing (or an exchange
+                    // over no peer): refuse with the shape, rather than sample from an empty list.
+                    picked[row] = Some(
+                        sampler
+                            .pick_truncated(&slots, n, row, world, *index as u32)
+                            .ok_or_else(|| {
+                                let at = row * words;
+                                let m = slots.get(at).copied().map(f32::from_bits);
+                                let z = slots.get(at + 1).copied().map(f32::from_bits);
+                                let first_l = slots.get(at + 2).copied().map(f32::from_bits);
+                                let first_id = slots.get(at + 3).copied();
+                                format!(
+                                    "rows head: the top-c slots hold no candidate for row {row} \
+                                     of {n} over {world} rank(s); the head wrote no {} word slot \
+                                     (rank0 m={m:?} z={z:?} slot0=({first_l:?}, {first_id:?}))",
+                                    super::sample::TOPC_WORDS
+                                )
+                            })?,
+                    );
                 }
             }
             if truncated.iter().all(|&cut| cut) {

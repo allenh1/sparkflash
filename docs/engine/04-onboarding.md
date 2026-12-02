@@ -68,7 +68,7 @@ the other rows.
 | `sparkflash-model-deepseek-v41` | 31,703 |
 | `sparkflash-model-inkling2` | 24,269 |
 | `sparkflash-model-qwen4-exp` | 20,372 |
-| `sparkflash-model-glm5-next` | 14,002 |
+| `the (deleted) GLM crate` | 14,002 |
 | `sparkflash-model-dory` | 9,934 |
 | `sparkflash-model-dense` | 3,095 |
 
@@ -752,7 +752,7 @@ lines.
 
 Step 6 is "the CLI path folds into the common entry", and its first slice is the one phase 2
 named and could not take: the rank openers. The packed arms' group-rank construction moved into
-their own crates (`sparkflash-model-glm5-next/src/rank.rs`, `sparkflash-model-qwen4-exp/src/rank.rs`)
+their own crates (`the (deleted) GLM crate/src/rank.rs`, `sparkflash-model-qwen4-exp/src/rank.rs`)
 and the rank seam into `sparkflash-serve::tp4`. Measured: `crates/sparkflash-cli/src` 36,987 ->
 36,566 lines, `serve.rs` 11,771 -> 11,449, and the `one_stack` gate lowered to 36,567. Phase 2's
 note ("the rank openers did not leave `serve.rs` in this commit; that is phase 6") stands for

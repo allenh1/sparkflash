@@ -49,6 +49,9 @@ pub enum Image {
     GlmMoe,
     /// The GLM-5.3 decode/token kernels: hyper-connection mixers, router, indexer and absorbed MLA.
     GlmDecode,
+    /// The GLM-5.3 vision tower: its patch embed, per-head norm, clamped SwiGLU and 2 x 2 merge,
+    /// with the shared gemm, rope, attention and norm bodies exported from the same image.
+    GlmVision,
     /// The routed-expert plan every arm shares.
     MoePlan,
     /// The Inkling-2 relative attention, short convolution and softcapped epilogues.
@@ -374,6 +377,16 @@ impl Image {
                 "glm_moe_q8_mma",
                 "glm_moe_swiglu",
                 "glm_moe_swiglu_q8",
+            ],
+            Self::GlmVision => &[
+                "opt_vision_attn",
+                "opt_vision_gemm",
+                "opt_vision_head_rmsnorm",
+                "opt_vision_merge_2x2",
+                "opt_vision_patchify_glm",
+                "opt_vision_rmsnorm_eps",
+                "opt_vision_rope",
+                "opt_vision_swiglu_clamped",
             ],
             Self::GlmDecode => &[
                 "glm_decode_fp8b128_rows",
@@ -789,9 +802,10 @@ impl Image {
             Self::MoePlan => moe_plan_cubin(),
             Self::Inkling => inkling_cubin(),
             Self::Dory => dory_cubin(),
-            // DeepSeek loads its kernels through the shared driver from the PTX set, and the
-            // RoCEnante path compiles its own image at run time.
-            Self::Deepseek | Self::Rocenante => &[],
+            // DeepSeek loads its kernels through the shared driver from the PTX set; the GLM
+            // vision tower's image is built beside it by scripts/build-cubins.sh and loaded from
+            // the same run-time directory; the RoCEnante path compiles its own image at run time.
+            Self::Deepseek | Self::GlmVision | Self::Rocenante => &[],
         }
     }
 
@@ -815,6 +829,7 @@ impl Image {
             Self::GlmAttention => "glm_attention_sm121",
             Self::GlmMoe => "glm_moe_sm121",
             Self::GlmDecode => "glm_decode_sm121",
+            Self::GlmVision => "glm_vision_sm121",
             Self::MoePlan => "moe_plan_sm121",
             Self::Inkling => "inkling_sm121",
             Self::Dory => "dory_sm121",

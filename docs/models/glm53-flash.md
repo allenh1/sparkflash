@@ -1,8 +1,10 @@
 # GLM-5.3-Flash (FP8, TP=4)
 
-zai-org/GLM-5.3-Flash is a 321B-parameter (18B active) hybrid-attention MoE. The pack is
-`crates/sparkflash-model-glm5-next`; this page covers the serving frontend that turns the rank
-into an OpenAI-shaped endpoint.
+zai-org/GLM-5.3-Flash is a 321B-parameter (18B active) hybrid-attention MoE. It has no model
+crate: the family serves on the base's engine from its own `config.json`, and
+`docs/engine/08-glm-on-the-base.md` is the record of that move. This page covers the serving
+frontend that turns the rank into an OpenAI-shaped endpoint. **The crate this page names below
+was deleted on 2026-11-26**; those paragraphs describe the pack as it was.
 
 ## The model
 
@@ -17,7 +19,7 @@ into an OpenAI-shaped endpoint.
 | Release | BF16 642.6 GB; FP8 328.3 GB (82 GB a rank over four 128 GB nodes) |
 
 The architecture, tensor plan, host reference and device rank are documented in the crate root
-([crate](../../crates/sparkflash-model-glm5-next/)); the device arm runs the Qwen4-Exp pack's
+(the crate that carried it is deleted); the device arm runs the Qwen4-Exp pack's
 cubin.
 
 ## The serving frontend
@@ -65,8 +67,9 @@ curl -s localhost:8000/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 The fixture runs with a byte codec: it proves the dispatch, driver, backend, session and router,
-not the released tokenizer or the model's quality. The gate is
-`crates/sparkflash-model-glm5-next/tests/serve_tiny.rs`, which skips on a build without the cubin.
+not the released tokenizer or the model's quality. The gate was the crate's `tests/serve_tiny.rs`
+(deleted with it); the hosted proof is
+`crates/sparkflash-model-deepseek-v41/tests/described_glm.rs`.
 
 ### The released model at TP=4
 

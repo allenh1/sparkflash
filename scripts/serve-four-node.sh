@@ -229,7 +229,7 @@ rank_env() {
     [ -n "${SPARKFLASH_EXCHANGE:-}" ] && printf ' SPARKFLASH_EXCHANGE=%q' "$SPARKFLASH_EXCHANGE"
     # V4.1 reads the generic name; GLM reads its own. Setting both lets the same plan start
     # either model without the launcher having to guess which arm will read it.
-    [ -n "$CONVERTED_DIR" ] && printf ' SPARKFLASH_CONVERTED_DIR=%s SPARKFLASH_GLM_CONVERTED_DIR=%s' "$CONVERTED_DIR" "$CONVERTED_DIR"
+    [ -n "$CONVERTED_DIR" ] && printf ' SPARKFLASH_CONVERTED_DIR=%s' "$CONVERTED_DIR"
     # The scheduler's knobs: every rank runs the same ticks, so a prefill or batching setting
     # that only a local rank 0 inherited would split the group's collectives. Every rank reads
     # its own Engram tables, so their knobs go to every rank too.
@@ -237,7 +237,8 @@ rank_env() {
     # The model's own knobs belong here for the same reason, and their absence was a real hang: a
     # drafter one rank loads and its peers do not makes every rank a different program, and the
     # group's first collective blocks with no error instead of disagreeing out loud
-    # (`SPARKFLASH_GLM_DFLASH2` was set for rank 0 only, and a request never produced a step).
+    # (a per-model drafter switch was set for rank 0 only, and a request never produced a step).
+    # GLM's per-model names are refused now: each has a shared name (profile.rs's REFUSED_ENV).
     local knob
     #
     # The collective topology belongs here too: SPARKFLASH_RAIL_DEVICES picks the devices the

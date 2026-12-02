@@ -20,7 +20,12 @@ reference ran; the two logit files are compared inside the tolerance the model d
 either ran. The tolerance is an argument here, never a constant the script can raise.
 
   scripts/producer-capture.py --checkpoint DIR --host host-logits.json \
-      --out DIR [--revision SHA] [--rel-l2 1e-2] [--nll 0.02]
+      --out DIR [--revision SHA] [--rel-l2 1e-2] [--nll 0.02] [--device cpu|cuda]
+
+  --device is the device the producer runs on. A checkpoint that declares the release's fp8
+  quantization is dequantized to bfloat16 when it loads on a CPU, so a capture of the release's
+  dynamic scheme must name cuda: on a CPU the comparison would be the host's quantized arithmetic
+  against an unquantized one, and the report says which the run actually got.
 
 The host file is `dump-host-logits`'s `sparkflash-host-logits/1` document. The producer file is
 written beside it as `producer-logits.json` with the same shape, and `capture.json` holds the
@@ -30,8 +35,10 @@ per-position distances, the verdict and the versions that produced it. Exit 0 on
 import argparse
 import json
 import math
+import os
 import statistics
 import sys
+import sysconfig
 from pathlib import Path
 
 
@@ -59,6 +66,15 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="optional dump-host-logits --boundaries directory for same-input per-sublayer checks",
     )
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help=(
+            "where the producer runs (cpu or cuda). A checkpoint that declares the release's fp8 "
+            "quantization is dequantized to bfloat16 on a CPU, so a run of the release's dynamic "
+            "scheme needs cuda: it is the device that makes transformers keep the quantizer"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -79,15 +95,89 @@ def log_softmax(row: list[float]) -> list[float]:
     return [value - math.log(total) for value in shifted]
 
 
-def producer_logits(checkpoint: Path, host: dict, dtype_name: str):
+def python_headers_on_the_compile_path() -> None:
+    """Make this interpreter's headers findable by the C compiler.
+
+    The Hub's fine-grained FP8 kernel arrives as Triton source that is compiled on first use,
+    and the compile shells out to gcc with `-I<sysconfig include>`. On a host whose system
+    python ships no development headers (this cluster's `/usr/bin/python3.12`), gcc stops at
+    `Python.h: No such file or directory` and triton raises, which reads as a broken kernels
+    wheel and is a header path. The interpreter running this script does have its headers, so
+    the compiler's include path is pointed at them. Nothing is installed and nothing is
+    downloaded.
+    """
+    include = sysconfig.get_paths().get("include")
+    if not include or not (Path(include) / "Python.h").is_file():
+        return
+    for name in ("C_INCLUDE_PATH", "CPATH"):
+        parts = [p for p in os.environ.get(name, "").split(os.pathsep) if p]
+        if include not in parts:
+            os.environ[name] = os.pathsep.join([include, *parts])
+
+def stored_bf16_modules(checkpoint: Path) -> list[str]:
+    """The modules this checkpoint stores without an FP8 scale, from its own index.
+
+    `transformers` builds a fine-grained FP8 model from the quantization config's
+    `modules_to_not_convert` list alone: it decides which linears become FP8 modules by name, and
+    never reads the checkpoint's stored dtypes. This release stores its KDA projections, `kv_b`,
+    the sparse indexer and the whole vision tower in BF16, with no `weight_scale_inv` beside them,
+    and its config names none of them. Built as FP8 modules those weights carry a zero inverse
+    scale, so every value the producer computes from them is NaN, and the capture measures
+    nothing at all.
+
+    The index is the authority, and this reads it rather than a hand-written list: a module whose
+    `.weight_scale_inv` is absent is stored unquantised, and its name goes to
+    `modules_to_not_convert`. The same reading applies to the real checkpoint, which stores the
+    same modules the same way.
+    """
+    index = checkpoint / "model.safetensors.index.json"
+    if not index.is_file():
+        return []
+    weight_map = json.loads(index.read_text())["weight_map"]
+    scales = {name for name in weight_map if name.endswith(".weight_scale_inv")}
+    # A norm, an embedding, the head and a bias are not linears a quantizer would take; naming
+    # them would be noise in the report. Everything else the index stores without a scale is a
+    # BF16 linear.
+    not_a_linear = ("norm", "embed_tokens", "ape", "bias")
+    bare = {
+        name[: -len(".weight")]
+        for name in weight_map
+        if name.endswith(".weight")
+        and name[: -len(".weight")] + ".weight_scale_inv" not in scales
+        and not any(part in name for part in not_a_linear)
+    }
+    return sorted(bare)
+
+def producer_logits(checkpoint: Path, host: dict, dtype_name: str, device: str = "cpu"):
     """The producer's rows for the host's token prompt, from the checkpoint alone."""
     import torch
     from transformers import AutoConfig, Glm5NextForConditionalGeneration
 
+    python_headers_on_the_compile_path()
     config = AutoConfig.from_pretrained(str(checkpoint), trust_remote_code=False)
     if getattr(config, "model_type", None) != "glm5_next":
         fail(f"{checkpoint} opens as {getattr(config, 'model_type', None)}, not the producer's glm5_next")
     dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[dtype_name]
+    # The modules the checkpoint stores unquantised, told to the quantizer by name: without them
+    # its FP8 modules carry a zero inverse scale and every value derived from them is NaN.
+    stored_bf16 = stored_bf16_modules(checkpoint)
+    quantized = False
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            fail("--device cuda was asked for and torch reports no CUDA device")
+        device_map = {"": "cuda"}
+    elif device == "cpu":
+        device_map = None
+    else:
+        fail(f"--device must be cpu or cuda, got {device!r}")
+    if stored_bf16:
+        quantization = getattr(config, "quantization_config", None)
+        if isinstance(quantization, dict):
+            named = list(quantization.get("modules_to_not_convert") or [])
+            quantization["modules_to_not_convert"] = sorted(set(named) | set(stored_bf16))
+        elif quantization is not None:
+            named = list(getattr(quantization, "modules_to_not_convert", None) or [])
+            quantization.modules_to_not_convert = sorted(set(named) | set(stored_bf16))
     model = Glm5NextForConditionalGeneration.from_pretrained(
         str(checkpoint),
         config=config,
@@ -95,11 +185,22 @@ def producer_logits(checkpoint: Path, host: dict, dtype_name: str):
         attn_implementation="eager",
         ignore_mismatched_sizes=True,
         low_cpu_mem_usage=True,
+        **({"device_map": device_map} if device_map else {}),
     )
+    quantized = bool(getattr(model, "is_quantized", False))
+    if device == "cuda" and getattr(config, "quantization_config", None) and not quantized:
+        fail(
+            "the checkpoint declares a quantization this producer loaded unquantized: the run "
+            "would compare the host's quantized arithmetic with an unquantized one"
+        )
     model.eval()
+    # The model's own device, which is the GPU under --device cuda: a CPU id tensor against a
+    # CUDA model fails inside the first index_select with `Expected all tensors to be on the same
+    # device`, which reads as a producer fault and is the caller's.
+    where = next(model.parameters()).device
     tokens = host["tokens"]
     with torch.no_grad():
-        ids = torch.tensor([tokens], dtype=torch.long)
+        ids = torch.tensor([tokens], dtype=torch.long, device=where)
         out = model(input_ids=ids, use_cache=False).logits
     rows = out[0].to(torch.float32).tolist()
     if len(rows) != len(tokens):
@@ -114,8 +215,9 @@ def check_boundaries(model, host: dict, boundaries: Path) -> list[dict]:
 
     shapes = json.loads((boundaries / "shapes.json").read_text())
     seq_len = len(host["tokens"])
-    mask = torch.ones((1, seq_len), dtype=torch.bool)
-    pos = torch.arange(seq_len).unsqueeze(0)
+    where = next(model.parameters()).device
+    mask = torch.ones((1, seq_len), dtype=torch.bool, device=where)
+    pos = torch.arange(seq_len, device=where).unsqueeze(0)
     results = []
     shared_topk = None
     with torch.no_grad():
@@ -126,7 +228,7 @@ def check_boundaries(model, host: dict, boundaries: Path) -> list[dict]:
             ):
                 x = torch.from_numpy(
                     np.fromfile(boundaries / in_key, dtype="<f4").reshape(1, *shapes[in_key])
-                ).to(torch.bfloat16)
+                ).to(device=where, dtype=torch.bfloat16)
                 host_out = np.fromfile(boundaries / out_key, dtype="<f4").reshape(shapes[out_key])
                 if kind == "attn":
                     if hasattr(layer.self_attn, "conv1d"):
@@ -173,7 +275,7 @@ def check_boundaries(model, host: dict, boundaries: Path) -> list[dict]:
         r_key = f"L{last}-residual_out.f32"
         r_last = torch.from_numpy(
             np.fromfile(boundaries / r_key, dtype="<f4").reshape(1, *shapes[r_key])
-        ).to(torch.bfloat16)
+        ).to(device=where, dtype=torch.bfloat16)
         h = model.model.language_model.norm(model.model.language_model.hc_head(r_last))
         prod_f32_logits = (h.float() @ model.lm_head.weight.float().T)[0].cpu().numpy()
         host_logits = np.array(host["logits"], dtype=np.float32)
@@ -202,7 +304,7 @@ def main() -> int:
     config_text = (args.checkpoint / "config.json").read_text()
     config = json.loads(config_text)
     dtype_name = config.get("text_config", config).get("dtype", "bfloat16")
-    rows, loaded, model = producer_logits(args.checkpoint, host, dtype_name)
+    rows, loaded, model = producer_logits(args.checkpoint, host, dtype_name, args.device)
     sublayers = check_boundaries(model, host, args.boundaries) if args.boundaries else None
     (args.out / "producer-logits.json").write_text(
         json.dumps(
@@ -251,6 +353,9 @@ def main() -> int:
         "revision": args.revision,
         "config_model_type": loaded.model_type,
         "dtype": dtype_name,
+        "device": args.device,
+        "producer_quantized": bool(getattr(model, "is_quantized", False)),
+        "stored_unquantised_modules": len(stored_bf16_modules(args.checkpoint)),
         "positions": len(table),
         "top1_agreement": agreement,
         "top1_same": same,

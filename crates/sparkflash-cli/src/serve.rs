@@ -173,7 +173,6 @@ use sparkflash_scheduler::prefill::ChunkedPrefillPlan;
 #[cfg(feature = "tp4-serve")]
 use sparkflash_engine::parallel_tp::{BitGatherHandle, TpLayout, TpRuntime, Wire};
 #[cfg(feature = "tp4-serve")]
-use sparkflash_model_glm5_next::device::LatentCache;
 #[cfg(feature = "tp4-serve")]
 use sparkflash_model_inkling2::GroupOptions;
 
@@ -838,6 +837,7 @@ impl ServeOptions {
                 // plan check (`check_checkpoint_plan`) and not to detection: a DeepSeek
                 // checkpoint with no SPARKFLASH_CUBINS still serves on the host.
                 if pack.is_reference()
+                    || pack.is_base()
                     || sparkflash_model::peek_profile().runtime.on_base == Some(true)
                 {
                     // Keep `cli.model` unset so `run` takes the V4.1 reference/TP4 path.
@@ -887,6 +887,23 @@ impl ServeOptions {
         // A registry model name selects a pack; the default DeepSeek arm is a pack identity but
         // not a PackArm, so the packed-model flag checks below are keyed on `is_arm`.
         let pack = cli.model.as_deref().and_then(pack::Pack::named);
+        // A family served by the base's engine is selected by its checkpoint, not by a pack:
+        // its name still resolves (so `--model` keeps working), and the run takes the base's
+        // path with the checkpoint's own description. Without a checkpoint there is nothing to
+        // describe, so the name is refused rather than served as the wrong family.
+        let pack = match pack {
+            Some(base) if base.is_base() => {
+                if cli.checkpoint.is_none() {
+                    return Err(format!(
+                        "--model {}: this family serves on the base from its own checkpoint; pass --checkpoint <dir>",
+                        cli.model.as_deref().unwrap_or_default()
+                    ));
+                }
+                cli.model = None;
+                None
+            }
+            other => other,
+        };
         // A `--tp4-rank` group whose arm opens its ranks as lanes steps the lanes its registration
         // states ([sparkflash_model::GroupDefaults::lanes]) unless the operator gives
         // --concurrency (1 serves one request at a time). A pack group's real width is its arm's
@@ -4273,69 +4290,6 @@ fn with_group_doorbell(
             )),
         }
     }
-}
-
-/// The latent cache the GLM window needs: E4M3 by default (vLLM's `fp8_ds_mla` trade), or f32
-/// for the expansion's exact arithmetic at a smaller window.
-///
-/// `attention.latent_cache` is the file's setting and `SPARKFLASH_GLM_LATENT_CACHE` its alias
-/// (the typed profile raises the latter to one of the three modes). `auto` is the release's own
-/// choice, which is the E4M3 latent, and the older `SPARKFLASH_GLM_KV_CACHE` spelling still
-/// selects f32 when the profile leaves the arms of `auto` open. The mode is resolved here, in the
-/// process that reads the environment, and handed to the arm's rank opener.
-#[cfg(feature = "tp4-serve")]
-fn glm_latent_cache() -> Result<LatentCache, String> {
-    match sparkflash_model::active_profile().attention.latent_cache {
-        Some(sparkflash_model::profile::LatentCacheMode::F32) => Ok(LatentCache::F32),
-        Some(sparkflash_model::profile::LatentCacheMode::Fp8) => Ok(LatentCache::Fp8),
-        Some(sparkflash_model::profile::LatentCacheMode::Auto) | None => {
-            match std::env::var("SPARKFLASH_GLM_KV_CACHE").as_deref() {
-                Ok("f32") => Ok(LatentCache::F32),
-                Ok("fp8") | Err(_) => Ok(LatentCache::Fp8),
-                Ok(other) => Err(format!(
-                    "SPARKFLASH_GLM_KV_CACHE={other} is neither fp8 nor f32"
-                )),
-            }
-        }
-    }
-}
-
-/// Opens one GLM-5.3-Flash rank of the serve-owned group serving one request at a time.
-///
-/// The construction is the arm's ([sparkflash_model_glm5_next::rank::open_serve_rank]), which
-/// opens the rank and holds the step adapter that maps it onto the serve seam. The CLI supplies
-/// the collective's opener ([open_pack_collective]); the arithmetic and the step shape stay with
-/// the arm.
-#[cfg(feature = "tp4-serve")]
-fn open_glm_tp4_rank(config: &Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, String> {
-    let latent_cache = glm_latent_cache()?;
-    let open =
-        |cuda: &sparkflash_kernels::cuda_driver::Cuda, model: &str, hidden: usize, run: &str| {
-            open_pack_collective(config, cuda, model, hidden, run)
-        };
-    sparkflash_model_glm5_next::rank::open_serve_rank(config, latent_cache, open)
-}
-
-/// Opens one GLM-5.3-Flash rank of the serve-owned group stepping `lanes` fused lanes
-/// ([Glm5NextDeviceBackend::enable_group_fusion]).
-///
-/// The rank drafts as [open_glm_tp4_rank]'s does, so the two shapes serve the same tokens. Rank 0
-/// answers its backend, which broadcasts every lane's frames through the control hub before it
-/// runs them; a worker mirrors those frames over its own `lanes` lanes and answers `None` only if
-/// the channel's end is clean, which it never is: rank 0's exit ends it with an error.
-///
-/// [Glm5NextDeviceBackend::enable_group_fusion]: sparkflash_model_glm5_next::Glm5NextDeviceBackend::enable_group_fusion
-#[cfg(feature = "tp4-serve")]
-fn open_glm_lanes(
-    config: &Tp4RankConfig,
-    lanes: Option<usize>,
-) -> Result<(Option<Box<dyn sparkflash_model::ModelBackend>>, usize), String> {
-    let latent_cache = glm_latent_cache()?;
-    let open =
-        |cuda: &sparkflash_kernels::cuda_driver::Cuda, model: &str, hidden: usize, run: &str| {
-            open_pack_collective(config, cuda, model, hidden, run)
-        };
-    sparkflash_model_glm5_next::rank::open_lanes(config, lanes, latent_cache, open)
 }
 
 /// Opens one Qwen3.8-Flash-Next rank of a serve-owned tensor-parallel group of 2 or 4: its share
@@ -9013,36 +8967,18 @@ mod tests {
         .expect("the Qwen host arm applies both knobs");
         assert!(qwen.fuse_batch);
         assert_eq!(qwen.kv_budget_gib, Some(24));
-        // The GLM-5.3-Flash host arm applies both too: it fuses its sessions and sizes them
-        // against the budget.
-        let glm = parse(
-            sparkflash_model_glm5_next::MODEL_ID,
-            &[
-                "--concurrency",
-                "2",
-                "--fuse-batch",
-                "--kv-budget-gib",
-                "24",
-            ],
-        )
-        .expect("the GLM host arm applies both knobs");
-        assert!(glm.fuse_batch);
-        assert_eq!(glm.kv_budget_gib, Some(24));
-        // Concurrency itself is the host driver's, which every pack serves behind.
-        assert!(
-            parse(
-                sparkflash_model_glm5_next::MODEL_ID,
-                &["--concurrency", "2"]
-            )
-            .is_ok()
-        );
-        // A pack is named by its model id or its weights id, in any case.
+        // A family that serves on the base is named by its checkpoint, not by a pack: its model
+        // name still resolves to its registry entry, and naming it without a checkpoint is
+        // refused rather than served as the wrong family.
         let arm_id = |pack: pack::Pack| pack.arm().id();
         assert_eq!(
-            pack::Pack::named(&sparkflash_model_glm5_next::MODEL_ID.to_ascii_lowercase())
+            pack::Pack::named(&sparkflash_model::descriptor::GLM53_FLASH_ID.to_ascii_lowercase())
                 .map(arm_id),
             Some("GLM")
         );
+        let error = parse(sparkflash_model::descriptor::GLM53_FLASH_ID, &[])
+            .expect_err("a base-served family has no pack to serve");
+        assert!(error.contains("serves on the base"), "{error}");
         assert_eq!(
             pack::Pack::named(sparkflash_model_qwen4_exp::WEIGHTS_ID).map(arm_id),
             Some("Qwen")
@@ -9065,12 +9001,21 @@ mod tests {
     fn every_registry_model_id_and_weights_id_is_accepted_by_the_cli() {
         for model in sparkflash_model::MODELS.iter() {
             for id in [model.id.as_str(), model.weights_id.as_str()] {
-                let options = ServeOptions::parse(vec![
+                let parsed = ServeOptions::parse(vec![
                     "--model".to_owned(),
                     id.to_owned(),
                     "--synthetic".to_owned(),
-                ])
-                .unwrap_or_else(|error| panic!("--model {id}: {error}"));
+                ]);
+                // A family served on the base has no synthetic pack of its own: its name
+                // resolves, and the refusal says which path serves it.
+                if sparkflash_model::arm_for_weights(model.weights_id.as_str())
+                    .is_some_and(|arm| arm.source().route == sparkflash_model::Route::Base)
+                {
+                    let error = parsed.expect_err("a base-served family has no pack");
+                    assert!(error.contains("serves on the base"), "--model {id}: {error}");
+                    continue;
+                }
+                let options = parsed.unwrap_or_else(|error| panic!("--model {id}: {error}"));
                 assert_eq!(options.model.as_deref(), Some(id));
             }
         }

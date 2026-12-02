@@ -289,10 +289,10 @@ fn codec(
         .map_err(|error| format!("cannot read {}: {error}", tokenizer.display()))?;
     let declared = sparkflash_model::arm_for_family(&architecture.family)
         .and_then(|arm| arm.tokenizer().dialect);
-    if text.contains(sparkflash_model_glm5_next::codec::GMASK)
-        && text.contains(sparkflash_model_glm5_next::codec::SOP)
+    if text.contains(sparkflash_api::glm_codec::GMASK)
+        && text.contains(sparkflash_api::glm_codec::SOP)
     {
-        let codec = sparkflash_model_glm5_next::GlmCodec::from_path_with_architecture(
+        let codec = sparkflash_api::glm_codec::GlmCodec::from_path_with_architecture(
             &tokenizer,
             architecture,
         )?;
@@ -1145,7 +1145,8 @@ mod tests {
         let nowhere = std::path::Path::new("/nonexistent/checkpoint");
         assert!(device_family("qwen4_exp", nowhere));
         assert!(device_family("qwen4_exp_text", nowhere));
-        assert!(device_family("glm5_next", nowhere));
+        // GLM is the base path's, not the dynamic device arm's: it is a Route::Base family.
+        assert!(!device_family("glm5_next", nowhere));
         assert!(!device_family("acme_custom_flash", nowhere));
         // A Qwen3.5-MoE checkpoint is the device arm's only when its formats are.
         assert!(!device_family("qwen3_5_moe", nowhere));

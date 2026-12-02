@@ -23,8 +23,9 @@
 //! - A 4096-byte-aligned header block at the start of the file holds the tensor index
 //!   (`name -> offset, length`), `header_hash`, and `file_digest`.
 //!
-//! A checkpoint whose `config.json` names GLM-5.3's or Qwen4-Exp's model type is converted by
-//! its pack instead ([sparkflash_model_glm5_next::convert], [sparkflash_model_qwen4_exp::convert])
+//! A checkpoint whose `config.json` names Qwen4-Exp's model type is converted by its pack
+//! instead ([sparkflash_model_qwen4_exp::convert]); GLM-5.3's converts through the base's
+//! converter (W1), the same walk over the description's stated splits.
 //! into the same container, one walk-ordered file a rank of the `--tp-world-size` world holding
 //! that rank's share ([sparkflash_weights::rank_file::SlotIndex]); one path converts and inspects
 //! both. `--inspect` tells the three apart by the model a file's index names.
@@ -50,8 +51,6 @@ use sparkflash_device::converted::{
 use sparkflash_engine::parallel_tp::TpLayout;
 use sparkflash_engine::safetensors::SafeTensorsSource;
 use sparkflash_model::{Architecture, Arm as _, Converter, Target};
-use sparkflash_model_glm5_next::Glm5NextConfig;
-use sparkflash_model_glm5_next::convert::{WalkSpecs, convert_rank as glm_convert_rank};
 use sparkflash_model_inkling2::config::Inkling2Config;
 use sparkflash_model_inkling2::convert::{
     InklingRecords, convert_rank as inkling_convert_rank, verify_rank as inkling_verify_rank,
@@ -242,17 +241,10 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                     },
                 );
             }
-            Converter::Glm if std::env::var_os("SPARKFLASH_ON_BASE").is_some() => {
-                // W1: GLM's ranks in the base's converted format (stated splits + stored
-                // formats from the description), opened by load_converted_rank_arena.
-            }
             Converter::Glm => {
-                let config = Glm5NextConfig::from_json(&text)
-                    .map_err(|error| unparsed(error.to_string()))?;
-                return slot_pack.convert::<WalkSpecs>(&checkpoint_dir, |source, layout, label| {
-                    glm_convert_rank(source, &config, layout, &out_dir, label)
-                        .map_err(|error| error.to_string())
-                });
+                // W1: GLM's ranks in the base's converted format (stated splits + stored
+                // formats from the description), opened by load_converted_rank_arena. The
+                // family serves on the base, so this is the only GLM conversion there is.
             }
             Converter::Inkling => {
                 // Inkling-2's plan already names every rank's bytes, so its converter is a walk
@@ -486,12 +478,6 @@ impl ShownRecords for Nvfp4Scalars {
     }
 }
 
-impl ShownRecords for WalkSpecs {
-    fn shown(&self) -> String {
-        String::new()
-    }
-}
-
 /// A conversion by a pack that writes walk-ordered rank files (Qwen4-Exp and GLM-5.3).
 struct SlotPack<'a> {
     /// The model, as an error names it.
@@ -595,9 +581,9 @@ fn inspect_slot_file<X: ShownRecords>(
 fn inspect_file(path: &Path, verify_weights: bool) -> Result<Vec<String>, String> {
     let (preamble, index): (_, Value) = read_index(path)?;
     let model = index.get("model").and_then(Value::as_str);
-    if model == Some(WalkSpecs::MODEL) {
-        return inspect_slot_file::<WalkSpecs>(path, preamble, verify_weights);
-    }
+    // The crystal's walk format (`WalkSpecs`) has no writer in this build: GLM converts on the
+    // base now, so a file from that format is refused by name rather than read with its
+    // selftest type from a crate that is on its way out.
     if model == Some(Nvfp4Scalars::MODEL) {
         return inspect_slot_file::<Nvfp4Scalars>(path, preamble, verify_weights);
     }
@@ -810,52 +796,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_glm_checkpoint_and_rank_file_go_to_the_glm_pack() {
-        let ckpt = tempfile::tempdir().expect("ckpt");
-        fs::write(
-            ckpt.path().join("config.json"),
-            include_str!("../../../models/configs/glm53_flash.hf.json"),
-        )
-        .expect("write config");
-        let error = run_lines(&[
-            "--checkpoint",
-            ckpt.path().to_str().unwrap(),
-            "--no-pad-moe-640",
-        ])
-        .expect_err("GLM has no 640-wide padding");
-        assert!(error.contains("GLM-5.3"), "{error}");
-
-        let config = Glm5NextConfig::small();
-        let fixture = tempfile::tempdir().expect("fixture");
-        sparkflash_model_glm5_next::checkpoint::write_synthetic_checkpoint(
-            fixture.path(),
-            &config,
-            7,
-            2,
-        )
-        .expect("the fixture writes");
-        let source = SafeTensorsSource::open(
-            fixture.path(),
-            &fixture
-                .path()
-                .join(sparkflash_weights::safetensors::INDEX_NAME),
-        )
-        .expect("the fixture opens");
-        let out = tempfile::tempdir().expect("out");
-        let layout = TpLayout {
-            rank: 1,
-            world_size: 2,
-        };
-        let converted = glm_convert_rank(&source, &config, layout, out.path(), "fixture")
-            .expect("rank 1 converts");
-        let lines = run_lines(&[
-            "--inspect",
-            converted.path.to_str().unwrap(),
-            "--verify-weights",
-        ])
-        .expect("inspect rank 1");
-        assert!(lines[0].contains("glm5-next rank 1/2"), "{}", lines[0]);
-        assert!(lines[0].contains("weights_verified=true"), "{}", lines[0]);
-    }
 }

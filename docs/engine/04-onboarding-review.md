@@ -532,7 +532,7 @@ ring - were taken on the same binary, `ef3d022e...`, and all three recorded `com
 "the tree named by --repo is not a git work tree with a HEAD". The captures ran from
 `/home/allenh1/rsp-0611`, a staged source tree with no `.git`, so `--repo` could not name a
 revision. The source tree was staged from commit `a6ef32e4`: `Cargo.toml`,
-`crates/sparkflash-model-glm5-next/src/lib.rs` and `crates/sparkflash-cli/src/serve.rs` in the
+`the (deleted) GLM crate's src/lib.rs` and `crates/sparkflash-cli/src/serve.rs` in the
 staged tree match that commit byte for byte. The registry file was restaged afterwards, so it is
 the source tree's identity that is recorded, not a hash of the whole tree.
 
@@ -847,11 +847,11 @@ member) before it may replace `Fusion::local` for that operator.
   the rejected draft and the stale ahead plan.
 * `cargo test -p sparkflash-runtime`: 87 passed, 7 ignored (77 library tests including the
   existing committed engine trace, 2 sealed, 5 drafter, 2 engine-trace, 1 tick-trace).
-* `cargo test -p sparkflash-model-glm5-next`: 93 passed, 8 ignored (71 library tests, 11
+* `cargo test -p the (deleted) GLM crate`: 93 passed, 8 ignored (71 library tests, 11
   `device_forward`, 4 `engine_builder`, 7 `serve_tiny`). The new CPU tests are
   `the_tick_config_is_the_glm_profile`, `the_tick_engine_hands_glm_4096_row_chunks`,
   `the_tick_engine_keeps_glms_joint_round` and `the_generated_checks_drive_the_tick_engine`.
-* `cargo clippy -p sparkflash-runtime -p sparkflash-model-glm5-next --all-targets --
+* `cargo clippy -p sparkflash-runtime -p the (deleted) GLM crate --all-targets --
   -D warnings` and `cargo fmt --all -- --check` are clean.
 
 **Unverified without a cluster.**
@@ -922,7 +922,7 @@ worker mirror and the CPU gate) and `f2497776` (GLM's group on it).
 `TickGroup` and `mirror_tick_lanes` (`crates/sparkflash-runtime/src/group.rs`),
 `TickEngine::with_group` and `TickServe::start_group` (`engine.rs`), the request's start and
 the two new frames (`crates/sparkflash-comm/src/control.rs`), and GLM's
-`enable_group_fusion`/`mirror_group` (`crates/sparkflash-model-glm5-next/src/serve.rs`) put
+`enable_group_fusion`/`mirror_group` (`the (deleted) GLM crate's src/serve.rs`) put
 GLM's TP>1 path on the tick engine. GLM is the first arm whose group is the tick engine; Qwen,
 Inkling, Dory and dense's TP>1 still serve through `Fusion::group`/`GroupLanes`, so neither is
 deleted.
@@ -982,12 +982,12 @@ the ranks are out of step"` - both positions named, and nothing run.
 * `cargo test -p sparkflash-runtime --test tick_engine_group`: 2 passed.
 * `cargo test -p sparkflash-runtime`: 89 passed, 7 ignored (77 library tests, 2 sealed, 5
   drafter, 2 group, 2 engine-trace, 1 tick-trace) and 2 doc-tests (1 ignored).
-* `cargo test -p sparkflash-model-glm5-next`: 93 passed, 8 ignored (71 library tests, 11
+* `cargo test -p the (deleted) GLM crate`: 93 passed, 8 ignored (71 library tests, 11
   `device_forward`, 4 `engine_builder`, 7 `serve_tiny`). The group path itself compiles for
   `GlmWalk` (`TickServe::start_group`'s `Send + Sync`/`Seq: Send` bounds), but no GLM rank runs
   on this host.
 * `cargo test --workspace`: 4,305 passed, 81 ignored, 0 failed (220 test binaries), exit 0.
-* `cargo clippy -p sparkflash-runtime -p sparkflash-model-glm5-next -p sparkflash-model-dense
+* `cargo clippy -p sparkflash-runtime -p the (deleted) GLM crate -p sparkflash-model-dense
   --all-targets -- -D warnings` and `cargo fmt --all -- --check`: clean at this tip.
 
 **What the tokens can and cannot be claimed to be.** GLM's token path is unchanged in shape: the
@@ -1715,7 +1715,7 @@ slices of step 6 fold. What the runtime already owns is the strategies: `sparkfl
 
 **What moved.** Opening a rank is arm construction, so the arms hold it:
 
-* `sparkflash-model-glm5-next/src/rank.rs` (new, 456 lines): `load_rank` (the checkpoint's
+* `the (deleted) GLM crate/src/rank.rs` (new, 456 lines): `load_rank` (the checkpoint's
   `config.json`, the CUDA handle, the plan-agreement line, the collective call, the latent
   cache, the converted rank file or the checkpoint's tensors, the block drafter, the drafting
   rule), `open_rank` (the window allocation and the load line), `open_lanes` (the fused lanes,
@@ -1743,7 +1743,7 @@ environment, not a rank's (a model crate reads no environment here, which the ar
 | `crates/sparkflash-cli/src` (the ratchet's measure) | 36,987 | **36,566** |
 | `serve.rs` | 11,771 | **11,449** |
 | `serve/pack.rs` | 2,325 | **2,226** |
-| `sparkflash-model-glm5-next/src/rank.rs` | — | 456 |
+| `the (deleted) GLM crate/src/rank.rs` | — | 456 |
 | `sparkflash-model-qwen4-exp/src/rank.rs` | — | 168 |
 | `sparkflash-serve/src/tp4.rs` | — | 73 |
 | `sparkflash-weights/src/rank_file.rs` | 1,046 | 1,073 |
@@ -1831,7 +1831,7 @@ This slice removes both blockers and moves the adapters.
   `Tp4RankMetrics` and `PROMPT_LOGPROBS_REFUSED_PREFIX`. The CLI re-exports the four types from
   `serve::` and the constant from `tp4_host::`, so the driver, the pack registry and the loopback
   tests are unchanged.
-* `crates/sparkflash-model-glm5-next/src/rank.rs` (456 -> 833 lines): `GlmTp4Rank` (the struct,
+* `the (deleted) GLM crate's src/rank.rs` (456 -> 833 lines): `GlmTp4Rank` (the struct,
   `step`, `speculate` and the trait impl), `reusable_prefix` with its test, and the public
   `open_serve_rank` that boxes the adapter.
 * `crates/sparkflash-model-qwen4-exp/src/rank.rs` (168 -> 372 lines): `QwenTp4Rank` (the struct, the
@@ -1851,7 +1851,7 @@ This slice removes both blockers and moves the adapters.
 | `serve.rs` | 11,449 | **10,853** |
 | `sparkflash-cli/src/tp4_host.rs` | 5,245 | 5,247 |
 | `sparkflash-serve/src/tp4.rs` | 73 | 256 |
-| `sparkflash-model-glm5-next/src/rank.rs` | 456 | 833 |
+| `the (deleted) GLM crate/src/rank.rs` | 456 | 833 |
 | `sparkflash-model-qwen4-exp/src/rank.rs` | 168 | 372 |
 | `sparkflash-model/src/sampler.rs` | — | 604 |
 | `sparkflash-model/src/prompt_ranks.rs` | — | 45 |

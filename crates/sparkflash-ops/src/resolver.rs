@@ -523,7 +523,11 @@ impl KernelResolver {
         // family and is answered by shape alone.
         if matches!(
             entry.image,
-            Image::GlmAttention | Image::GlmDecode | Image::GlmPrefill | Image::GlmMoe
+            Image::GlmAttention
+                | Image::GlmVision
+                | Image::GlmDecode
+                | Image::GlmPrefill
+                | Image::GlmMoe
         ) && requirement
             .geometry
             .model

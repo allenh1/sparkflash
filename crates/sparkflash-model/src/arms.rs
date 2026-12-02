@@ -186,6 +186,11 @@ pub enum Route {
     Pack,
     /// The dynamic path: the checkpoint's own arm, opened from its configuration.
     Dynamic,
+    /// The base's engine, serving the checkpoint from its own description: the V4.1 path,
+    /// with no arm crate of its own. The checkpoint's `config.json` is the description, so the
+    /// weights, the plan and the prompt are read from one document ([`Route::Reference`] is the
+    /// base's own family, this is another family on it).
+    Base,
 }
 
 /// Where an arm's code lives and how the scripts name it.
@@ -605,9 +610,13 @@ impl Arm for Glm {
     }
     fn source(&self) -> Source {
         Source {
-            crate_name: "sparkflash-model-glm5-next",
-            route: Route::Pack,
-            switches: &["SPARKFLASH_GLM_"],
+            // The base crate carries this family's hosted proof (its described_glm
+            // test); the family has no arm crate of its own.
+            crate_name: "sparkflash-model-deepseek-v41",
+            route: Route::Base,
+            // Its per-model names are refused (profile.rs's REFUSED_ENV): the shared prefixes at
+            // the top of the launcher's list cover every setting it reads.
+            switches: &[],
         }
     }
 }
@@ -877,7 +886,7 @@ mod tests {
                 assert_eq!(found, Some(krate), "{name} resolves to {found:?}");
             }
         }
-        assert_eq!(crate_for("glm"), Some("sparkflash-model-glm5-next"));
+        assert_eq!(crate_for("glm"), Some("sparkflash-model-deepseek-v41"));
         assert_eq!(crate_for("no-such-arm"), None);
     }
 
