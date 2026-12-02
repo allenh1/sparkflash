@@ -519,7 +519,7 @@ pub enum Draft {
 ///
 /// The three policies a moved arm used to decide in its fusion are stated here, once:
 ///
-/// * A lone member verifies the drafter's own depth with no row share ([crate::Runtime::step]
+/// * A lone member verifies the drafter's own depth with no row share (`Runtime::step`
 ///   does not call `share_rows` for one member), so a single request keeps exactly the chain it
 ///   drafted.
 /// * [`crate::JOINT_ROUNDS_ENV`] `=off` runs each lane's round alone, one after another; an
@@ -677,7 +677,7 @@ where
         &NO_WALL
     }
 
-    /// An absent drafter has no round: [`crate::Runtime::step`] branches on
+    /// An absent drafter has no round: `Runtime::step` branches on
     /// [`Drafter::PRESENT`] before calling any of these.
     fn open_round(&self, _seq: &mut W::Seq, _token: u32) -> Result<Draft, BackendError> {
         Err(BackendError::new(

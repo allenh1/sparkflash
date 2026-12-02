@@ -571,8 +571,8 @@ impl Glm5NextConfig {
     }
 
     /// The synthetic fixture at the serving catalogue's geometry, for the generated conformance
-    /// checks and the shared `EngineBuilder` boot: [Self::small]'s four layers at the widths
-    /// the catalogue's GLM entries are compiled for.
+    /// checks and the shared `EngineBuilder` boot: one decoder layer at the widths the
+    /// catalogue's GLM entries are compiled for.
     ///
     /// [Self::small] is the smallest geometry the arm's own kernels take, but the shared boot
     /// check is stricter: GLM's dense and expert entries are the released 4,096-wide bodies.

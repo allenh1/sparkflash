@@ -543,6 +543,16 @@ fn no_unrecorded_widening<W: WalkFixture>() -> Result<CheckOutcome, BackendError
 /// token runs must be equal, which is the property a rejected draft can break.
 fn drafted_equals_plain<W: WalkFixture>() -> Result<CheckOutcome, BackendError> {
     let drafted = W::fixture(1)?;
+    if !W::Drafter::PRESENT {
+        return Ok(CheckOutcome::Skipped(
+            "the arm declares no drafter".to_owned(),
+        ));
+    }
+    if !drafted.walk.drafter().drafts() {
+        return Ok(CheckOutcome::Skipped(
+            "the arm's drafter is configured off".to_owned(),
+        ));
+    }
     let plain = W::fixture(1)?;
     let expected = plain_run(&plain.walk, &CONFORMANCE_PROMPT, CONFORMANCE_TOKENS)?;
     let runtime = Runtime::new(drafted.walk, 0)?;

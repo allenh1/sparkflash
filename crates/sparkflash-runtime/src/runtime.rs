@@ -260,7 +260,7 @@ impl<W: Walk> Runtime<W> {
 
     /// One real verify over the anchor and drafts of several members.
     ///
-    /// One [`Pass::Verify`] walks every member's anchor and drafts, under the caller's output
+    /// One [`PassKind::Verify`] walks every member's anchor and drafts, under the caller's output
     /// constraint. The members' rows are then headed in order: at each row the head answers the
     /// token the model chose, the runtime compares it with the draft after it, and the member's
     /// run stops at the first mismatch. Only the rows up to that stop (and within

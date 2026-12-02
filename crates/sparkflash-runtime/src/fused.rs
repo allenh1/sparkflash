@@ -195,7 +195,7 @@ pub(crate) mod sealed {
 ///
 /// **Sealed.** The runtime owns every strategy; an arm is a [`crate::Walk`]. Only
 /// [`crate::Runtime`] and [`crate::GroupLanes`] implement this trait, and the compiler enforces
-/// it: a crate outside `sparkflash-runtime` cannot name [`sealed::Sealed`], so it cannot write a
+/// it: a crate outside `sparkflash-runtime` cannot name `sealed::Sealed`, so it cannot write a
 /// second strategy. A new model supplies its walk, not a serving loop.
 pub trait FusedArm: sealed::Sealed + Send + Sync + 'static {
     /// One request's state.

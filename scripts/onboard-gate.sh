@@ -37,8 +37,8 @@
 # A check with no fixture on this host prints NEEDS-FIXTURE and fails the gate; it never passes
 # silently. TP 1 = TP 2 = TP 4 prints SKIP with the reason when there is no group.
 #
-# This host has no GPU, so the default is --dry-run: the script prints the exact commands it would
-# run and touches nothing. Pass --apply on the serving host to execute them.
+# The default is --dry-run on every host: the script prints the exact commands it would run and
+# touches nothing. Pass --apply on the serving host to execute them.
 #
 # Device-test recipe on the CUDA host (this is what made the one real device test runnable):
 #
@@ -78,7 +78,7 @@ CRATE=""
 FIXTURE=""
 
 usage() {
-    sed -n '15,62p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    awk '/^# The first-reference gate/ { on = 1 } on && /^#/ { sub(/^# ?/, ""); print; next } on { exit }' "${BASH_SOURCE[0]}"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -154,6 +154,10 @@ if [ -z "$CRATE" ]; then
         inkling|inkling2|inkling-2-small|inkling2-small)
             CRATE="sparkflash-model-inkling2" ;;
         runtime) CRATE="sparkflash-runtime" ;;
+        dory|dory1|dory-1)
+            echo "onboard-gate: the Dory arm has no generated conformance checks yet; nothing to gate and no first reference to capture" >&2
+            exit 2
+            ;;
         *)
             echo "onboard-gate: no conformance crate for arm \"$ARM\"; pass --crate" >&2
             exit 2
@@ -235,6 +239,9 @@ fi
 echo "onboard-gate: device tests need SPARKFLASH_KERNEL_DIR pointed at a scratch cubin dir assembled with ptxas -arch=sm_121a from the build's .ptx (see --help)"
 if [ -e "$REFERENCE" ] && [ "$FORCE" -ne 1 ]; then
     echo "onboard-gate: $REFERENCE exists; a first reference would be a recapture (pass --force)" >&2
+    if [ "$APPLY" -eq 1 ]; then
+        exit 1
+    fi
 fi
 echo "onboard-gate: conformance checks:"
 printf '  '; printf '%q ' "${CONFORMANCE[@]}"; printf '\n'
@@ -289,7 +296,8 @@ else
     fi
 fi
 if [ "$conformance_exit" -ne 0 ]; then
-    echo "onboard-gate: conformance checks failed or need a fixture" >&2
+    echo "onboard-gate: conformance checks failed or need a fixture; the first reference was not captured" >&2
+    exit "$conformance_exit"
 fi
 
 echo

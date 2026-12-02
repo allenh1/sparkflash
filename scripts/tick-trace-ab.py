@@ -199,6 +199,9 @@ def launch(binary, args, trace_path, log_path, timeout):
         ready = wait_ready("http://" + args[args.index("--bind") + 1], process, timeout)
         if not ready:
             tail(log_path)
+            process.kill()
+            process.wait(timeout=30)
+            log.close()
             return None
         return process, log
     except Exception:

@@ -410,6 +410,7 @@ pub struct WallClock {
 }
 
 impl WallClock {
+    /// A clock whose elapsed milliseconds are measured from now.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -589,6 +590,7 @@ pub struct TraceSink {
 }
 
 impl TraceSink {
+    /// A sink that writes `path` from [Clock]'s readings.
     #[must_use]
     pub fn new(path: impl Into<std::path::PathBuf>, clock: Box<dyn Clock>) -> Self {
         Self {
@@ -606,6 +608,7 @@ impl TraceSink {
         self.trace.record(tick, clock_ms, decision);
     }
 
+    /// The trace recorded so far.
     #[must_use]
     pub fn trace(&self) -> &TickTrace {
         &self.trace
@@ -837,6 +840,21 @@ pub mod replay {
         /// Runs one tick whose whole cost is `cost_ms` (the injected clock advances by it).
         pub fn tick(&mut self, cost_ms: u64) {
             self.tick += 1;
+            // Rank 0 answers the hold before the tick, from the scheduler's state and the clock
+            // as they stand: the live path computes Batch::hold_prefill before its tick, so the
+            // replay must not read the post-advance clock or the newly admitted sequences.
+            let now = self.clock.now_ms();
+            let decoding = self.decoding();
+            let order = self.prefill_order();
+            let hold = hold_prefill(
+                &self.cfg.share,
+                &order,
+                |index| (now - self.seqs[index].admitted_ms) as f64,
+                decoding,
+                self.row_ms,
+                self.chunk_ms,
+                self.since_chunk_ms,
+            );
             self.clock.advance(cost_ms);
             while let Some((id, prompt_len, tokens)) = self.pending.pop_front() {
                 self.seqs.push(Seq {
@@ -851,18 +869,6 @@ pub mod replay {
                 });
             }
             self.place();
-            let decoding = self.decoding();
-            let order = self.prefill_order();
-            let now = self.clock.now_ms();
-            let hold = hold_prefill(
-                &self.cfg.share,
-                &order,
-                |index| (now - self.seqs[index].admitted_ms) as f64,
-                decoding,
-                self.row_ms,
-                self.chunk_ms,
-                self.since_chunk_ms,
-            );
             self.trace
                 .record(self.tick, self.clock.now_ms(), Decision::Hold { hold });
             let mut long_chunk = None;

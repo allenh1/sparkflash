@@ -344,7 +344,7 @@ a model crate cannot implement a strategy, and `Pack` no longer names a family.
   rank 0's backend and the resolved count, and `serve_group_lanes` passes that count to the host
   driver. The `Option` that remains is rank 0 against a worker whose mirror ends, so the group's
   refusal is "rank 0 opened no lanes", never "this arm has no lanes". Qwen and GLM read
-  `Runtime::limits().members` (4 and 8 at their own widths); `runtime.rs:2422` boots a world-2
+  `Runtime::limits().members` (4 and 8 at their own widths); `runtime.rs:2469` boots a world-2
   `GroupLanes` over a toy arm and asserts the lane width comes from `Limits`.
 * **`Pack` is an identity, not a family list.** `Pack` is `{ descriptor, route }` (`pack.rs:769`)
   and the routes are serving shapes: `Reference` (DeepSeek's V4.1 engine), `Typed` (a
@@ -398,8 +398,9 @@ the catalogue's widths and routed shapes. A separate test pins the tiny refusal,
 cannot quietly relax.
 
 All five fixtures pass on the aarch64 device (details in
-[04-onboarding-device-gate.md](04-onboarding-device-gate.md)). TP 2 and TP 4 still skip on that
-host, which is one checkpoint-backed host's job.
+[04-onboarding-device-gate.md](04-onboarding-device-gate.md)). TP 2 and TP 4 skip in every
+fixture: each arm's `fixture(world)` returns the `group` code for `world > 1`, so the check needs a
+multi-rank fixture implementation, not a host with more GPUs.
 
 ### Phase 7, first arm: dense
 

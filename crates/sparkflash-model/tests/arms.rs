@@ -31,6 +31,9 @@ use sparkflash_model::{ARMS, ModelProfile, Strategy, arm_for_weights};
 /// plus the one `env::var_os` in Qwen's test helper) and are asserted exactly so a new read
 /// cannot hide behind the exception.
 const ENV_READ_EXCEPTIONS: &[(&str, usize)] = &[
+    // The dense walk's conformance fixture path (SPARKFLASH_CONFORMANCE_CHECKPOINT), read by
+    // the arm's generated checks.
+    ("sparkflash-model-dense", 1),
     ("sparkflash-model-glm5-next", 2),
     ("sparkflash-model-inkling2", 20),
     ("sparkflash-model-qwen4-exp", 2),

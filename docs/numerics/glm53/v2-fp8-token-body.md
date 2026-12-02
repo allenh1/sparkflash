@@ -93,11 +93,10 @@ python3 scripts/numerics.py compare --anchor numerics/references/glm53-anchor.js
 `scripts/numerics.py check` is the command that decides whether the server's bits are the
 declared version's.
 
-The declaration check itself (`python3 scripts/numerics.py ci`) reports two findings until that
-capture exists: version 2 names version 1's fingerprint, so it is a declared non-change, and the
-`anchor`, `coverage` and `monitors` prerequisites are still false. Both are expected here - the
-first clears with the recapture, the second with the prerequisite work - and neither can pass
-without the cluster.
+The declaration check itself (`python3 scripts/numerics.py ci`) passes: no entry is version 2 yet,
+so there is no bumped fingerprint to compare, and the `anchor`, `coverage` and `monitors`
+prerequisites are printed as a summary line, not findings. Both clear with the recapture and the
+prerequisite work.
 
 ## Reading
 
