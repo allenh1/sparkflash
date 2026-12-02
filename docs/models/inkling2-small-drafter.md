@@ -1,7 +1,8 @@
 # Inkling 2 Small's drafter (`mtp.safetensors`): the forward a port has to reproduce
 
-Status: **the reference the device drafter follows** (`SPARKFLASH_INKLING_DRAFT=dspark`,
-`crates/sparkflash-model-inkling2/src/device/draft.rs` and `kernels/draft_round_sm121.cu`;
+Status: **the reference the device drafter follows** (`SPARKFLASH_DRAFT`, on by default for this
+family; `crates/sparkflash-ops/src/dflare.rs` and `kernels/draft_round_sm121.cu` on the base,
+formerly the Inkling crate's `device/draft.rs`, deleted 2026-11-30;
 measurements in [the TP4 note, "DSpark drafting"](inkling2-small-tp4.md)). Written 2026-11-14
 from the public sources in §14. The equations are restated, not copied; the one Python excerpt (§3, the
 tap capture) quotes SGLang, Apache License 2.0, Copyright 2023-2024 SGLang Team. The engine's own

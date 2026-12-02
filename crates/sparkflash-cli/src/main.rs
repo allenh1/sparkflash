@@ -31,7 +31,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use sparkflash_cli::{arms, convert, device_chain, doctor, inkling_tp4, models, onboard, serve};
+use sparkflash_cli::{arms, convert, device_chain, doctor, models, onboard, serve};
 use sparkflash_engram::packer::{CliArgs, run_cli};
 
 /// `pack-engram` options, shared verbatim with the standalone binary.
@@ -64,13 +64,20 @@ fn main() -> ExitCode {
         Some("arms") => arms::run(args),
         Some("serve") => serve::run(args),
         Some("device-chain") => device_chain::run(args),
-        Some("inkling-tp4") => inkling_tp4::run(args),
+        // The Inkling device seam's command went with its crate: Inkling serves on the base. The
+        // name is refused rather than shown the usage line, which would exit as a success.
+        Some("inkling-tp4") => {
+            eprintln!(
+                "sparkflash inkling-tp4 is retired: Inkling serves on the base as a four-rank group (sparkflash serve --tp4-rank; see scripts/serve-four-node.sh)"
+            );
+            ExitCode::from(2)
+        }
         // `sparkflash --web` is the requested spelling; `sparkflash web` is the same entry point
         // with a conventional subcommand. Both hand the remaining arguments to the web crate.
         Some("--web") | Some("web") => sparkflash_web::run(args),
         _ => {
             println!(
-                "sparkflash: usage: sparkflash <models|onboard|arms|--web|doctor|trace|pack-engram|convert|serve|device-chain|inkling-tp4>"
+                "sparkflash: usage: sparkflash <models|onboard|arms|--web|doctor|trace|pack-engram|convert|serve|device-chain>"
             );
             ExitCode::SUCCESS
         }

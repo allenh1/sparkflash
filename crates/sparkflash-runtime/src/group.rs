@@ -22,7 +22,7 @@
 //! [mirror_tick_lanes] over its own lanes and replays the frames in the order they came, so lane
 //! `n` is the same sequence on every rank and the collectives line up.
 //!
-//! This came from Inkling's group (`sparkflash-model-inkling2/src/group.rs`); what stays with an
+//! This came from the Inkling crate's group (deleted 2026-11-30); what stays with an
 //! arm is its [GroupWire]: what rank 0 refuses before it broadcasts, how a request's sampler
 //! crosses the wire, and how a worker reads a prompt's image spans.
 //!

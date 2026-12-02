@@ -25,8 +25,8 @@
 //! on a full layer. The projected output goes back through `attn.wo` in f32. Every sublayer's
 //! output then passes its static convolution ([branch_conv]) before the leave.
 //!
-//! The arithmetic is f32 throughout, as the Inkling crate's host forward is: no product narrows
-//! to BF16 on the way.
+//! The arithmetic is f32 throughout, as the deleted Inkling crate's host forward was: no product
+//! narrows to BF16 on the way.
 
 use super::stated;
 use super::weight_view::WeightView;

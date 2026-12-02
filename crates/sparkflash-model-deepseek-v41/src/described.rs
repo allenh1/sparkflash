@@ -211,12 +211,16 @@ pub const HOST_RUNS: [(&str, &str); 54] = [
 /// input-typed beta, f32 decay, recurrence and state, its output norm's plain gain multiplied in
 /// the input type behind an f32 gate, its L2 q/k norm; the grouped-query body's query-typed
 /// rotation and probabilities; the low-rank residual's BF16 coefficients and stream; the router's
-/// logit weights; the head's BF16 logits; and the static NVFP4 activations. The host runs them the producer's way
+/// logit weights; the head's BF16 logits; the static NVFP4 activations; and an FP8 tile
+/// release's dynamic activations, each 128-wide input tile quantised at run time, which the
+/// dense crate kept f32 (W8A16). The host runs them the producer's way
 /// ([host_typed_runs]), and so does the device's stated walk; the named opt-out
 /// `diagnostics.crate_arithmetic` (`SPARKFLASH_CRATE_ARITHMETIC=1`) runs them the crate's way on
 /// both. Under the opt-out the description keeps the crate's f32 stream
-/// and wide expert inputs on host and device alike ([crate_arithmetic]).
-pub const CRATE_ARITHMETIC: [(&str, &str); 15] = [
+/// and wide expert inputs on host and device alike ([crate_arithmetic]). A stack that states one
+/// beside no stream type is refused by name ([refuse_unstreamed_types]): the dynamic tile is the
+/// stated stream's (`StatedWiring::activation_tile`).
+pub const CRATE_ARITHMETIC: [(&str, &str); 16] = [
     ("language.gdn_scan.beta", "input"),
     ("language.gdn_scan.decay", "f32"),
     ("language.gdn_scan.output_norm_gate", "f32"),
@@ -232,6 +236,7 @@ pub const CRATE_ARITHMETIC: [(&str, &str); 15] = [
     ("language.lm_head.logits", "bfloat16"),
     ("language.moe.router_weights", "logits"),
     ("language.quantize.activations", "nvfp4_static"),
+    ("language.quantize.activations", "dynamic"),
 ];
 
 /// What the host forward runs: [HOST_RUNS] and, in the producer's types, [CRATE_ARITHMETIC].

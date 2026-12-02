@@ -1018,7 +1018,7 @@ struct BulkSiluSwigluHeld {
 // a_piece wide, the remainder plane a_plane on. `a_piece` is a whole number of stages, so a stage
 // never straddles two runs and each stage copies the elements the joined row holds there.
 //
-// PLANES 1 is the head-only form (Inkling-2-Small's opt-in SPARKFLASH_INKLING_PLANES=head): A is
+// PLANES 1 is the head-only form, an opt-in no served walk launches today: A is
 // its bf16 head plane alone, a_plane unread, and gate_up writes only the head of its SwiGLU rows
 // (out_plane unwritten). Half the MMAs and half the activation bytes, and a different sum: the
 // activation keeps 8 significant bits where the two planes keep 16.
@@ -1480,8 +1480,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_runs_mx8(
         a_piece_stride);
 }
 
-// The head-only forms of Inkling-2-Small's six passes (bulk_moe_body's PLANES 1, the opt-in
-// SPARKFLASH_INKLING_PLANES=head): the same arguments, the activation's head plane alone. Each
+// The head-only forms of the six capped passes (bulk_moe_body's PLANES 1, an opt-in no served
+// walk launches today): the same arguments, the activation's head plane alone. Each
 // gate_up writes the head of its SwiGLU rows and leaves `activated_plane` unwritten; each down
 // pass reads the head and leaves `activated_plane` unread.
 extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_head(

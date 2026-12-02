@@ -25,13 +25,11 @@
 //!
 //! An arm supplies [`WalkFixture`]: `fixture(world)` boots a walk the checks can drive with no
 //! served server. A CPU arm returns the toy walk it already has. A device arm returns its
-//! synthetic checkpoint: GLM and Qwen write their tiny fixture, Inkling uses [`TinySource`],
-//! dense reads the path `scripts/dense-synthetic-checkpoint.py` writes. A fixture the host
-//! cannot supply is an error whose code is `fixture` and whose message names what is missing;
-//! it never silently passes. A world with no group is an error whose code is `group`, which the
-//! TP check reports as a named skip.
-//!
-//! [`TinySource`]: https://docs.rs/sparkflash-model-inkling2
+//! synthetic checkpoint: GLM and Qwen write their tiny fixture, dense reads the path
+//! `scripts/dense-synthetic-checkpoint.py` writes. A fixture the host cannot supply is an error
+//! whose code is `fixture` and whose message names what is missing; it never silently passes. A
+//! world with no group is an error whose code is `group`, which the TP check reports as a named
+//! skip.
 //!
 //! Every check in [`ConformanceCheck::ALL`] must be supported by the arm's declared
 //! [`WalkCapabilities`]; [`check_claims`] enforces that without booting anything.

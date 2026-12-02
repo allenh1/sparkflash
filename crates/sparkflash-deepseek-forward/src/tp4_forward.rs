@@ -14264,7 +14264,7 @@ impl<'a> DeviceLayer<'a> {
             self.prefill_sp = Some(world);
             if stated_splits {
                 eprintln!(
-                    "layer device: a stated manifold stack's bulk chunks split by rows over the {world} ranks (SPARKFLASH_PREFILL_SP=0 keeps them whole)"
+                    "layer device: a stated stack's bulk chunks split by rows over the {world} ranks (SPARKFLASH_PREFILL_SP=0 keeps them whole)"
                 );
             }
         }
@@ -18978,7 +18978,7 @@ fn run_forward_loop(
         // Serving with the vision cubin staged takes images (DECISIONS.md D59): every rank opens the
         // routing kernel, the tower rank the tower too.
         if link.is_some()
-            && crate::device_link::vision_enabled(dir, crate::plan::description().values().gqa)
+            && crate::device_link::vision_enabled(dir, crate::plan::description().values())
         {
             device.open_vision(dir, request.weights, chunk.max(rows::R_MAX))?;
         }
@@ -19107,10 +19107,12 @@ fn run_forward_loop(
                 sparkflash_kernels::cuda_driver::mem_available_kb().map_or(0, |kb| kb >> 10)
             );
         }
-        // A stated stack walks one chunk at a time; its chunk still splits over the ranks by rows
-        // when its residual does (as the crate's GLM did; SPARKFLASH_PREFILL_SP=0 keeps it whole).
+        // A stated stack walking one chunk at a time (its absorbed attention's, or a part with
+        // no interleaved body, such as a recurrent scan) still splits its chunk over the ranks by
+        // rows when its residual does, as the crates' GLM and Qwen did (SPARKFLASH_PREFILL_SP=0
+        // keeps it whole).
         if let Some(whole) = bulk_rows.as_ref().filter(|_| {
-            stated_alone
+            stated_stack
                 && ways == 1
                 && request.world > 1
                 && device.stated_splits_rows()

@@ -28,10 +28,10 @@
 //!
 //! Neither is the exact walk's bits: the MMA's scores and value sum are tensor-core products (q
 //! and the softmax weights carried as a BF16 head and the BF16 of its remainder), and the
-//! split-key walk adds a row's terms in run order. They are the walks the Inkling crate serves
-//! by default (DECISIONS.md D119: the exact walk was unusable at long context, the fast walks
+//! split-key walk adds a row's terms in run order. They are the walks the base serves by
+//! default (DECISIONS.md D119: the exact walk was unusable at long context, the fast walks
 //! within one BF16 step of it a layer); [RelativeWalk::Check] prints each layer's distance on a
-//! real prompt. The geometry constants below are the kernels' and the crate's.
+//! real prompt. The geometry constants below are the kernels', which assert them.
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
 use sparkflash_kernels::images::Image;

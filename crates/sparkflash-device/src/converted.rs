@@ -367,18 +367,25 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
             }
             // A key/value split's rows are whole heads (a scale plane's, whole heads of blocks):
             // a rank reads the heads its query heads read, a count under the world shared.
+            // A block-scale plane's rows are blocks the heads' rows may share (doc 09 D142).
             if let (TensorSplit::KvRows, Some(heads), Some(&extent)) =
                 (tensor.split, tensor.kv_heads, tensor.shape.first())
             {
-                described.tiles.insert(
-                    base_name.to_owned(),
-                    crate::resident::SplitTile {
+                let tile = match (tensor.tile, tensor.kv_head_rows) {
+                    (Some(block), Some(head_rows)) => crate::resident::SplitTile {
+                        axis: 0,
+                        extent,
+                        tile: block,
+                        kind: ShareKind::HeadBlocks { heads, head_rows },
+                    },
+                    _ => crate::resident::SplitTile {
                         axis: 0,
                         extent,
                         tile: extent / heads,
                         kind: ShareKind::Heads,
                     },
-                );
+                };
+                described.tiles.insert(base_name.to_owned(), tile);
             }
             let rule = match tensor.split {
                 TensorSplit::Whole => crate::shard::ShardRule::Replicated,

@@ -51,8 +51,6 @@ use super::{
 
 /// The variable naming a directory of Qwen3.8-Flash-Next rank files (`sparkflash convert`).
 pub(super) use sparkflash_model_qwen4_exp::rank::CONVERTED_DIR_ENV as QWEN_CONVERTED_DIR_ENV;
-/// Where an Inkling run reads its converted rank file, when one is staged.
-pub(super) const INKLING_CONVERTED_DIR_ENV: &str = "SPARKFLASH_INKLING_CONVERTED_DIR";
 
 /// The default DeepSeek arm's carried profile. The arm has no [PackArm] (the reference path
 /// serves it), but its boot still reads the same typed profile as the packed arms.
@@ -585,13 +583,6 @@ impl Pack {
             {
                 return Vec::new();
             }
-            // The Inkling pack's host reference is the initial serving path; its device arm is
-            // gated by the same catalogue once it lands.
-            Some(pack)
-                if pack.has_weights(sparkflash_model::descriptor::INKLING2_SMALL_WEIGHTS_ID) =>
-            {
-                return Vec::new();
-            }
             Some(pack) if pack.route == Route::Pack || pack.route == Route::Base => {
                 sparkflash_ops::parts::serving_language(sparkflash_model::Target::Sm121)
             }
@@ -617,11 +608,6 @@ impl Pack {
     /// description, with no arm crate and no typed pack of its own.
     pub(super) const fn is_base(self) -> bool {
         matches!(self.route, Route::Base)
-    }
-
-    /// Whether this pack is Inkling-2-Small, whose `--rank` device group is its own path.
-    pub(super) fn is_inkling(self) -> bool {
-        self.has_weights(sparkflash_model::descriptor::INKLING2_SMALL_WEIGHTS_ID)
     }
 
     /// Whether this pack is Dory1.0-4B, whose `--recurrence-rank` ring is its own path.
@@ -668,24 +654,21 @@ impl Pack {
     /// knobs its host arm lacks; in a group, which serves one request at a time over a window
     /// every rank allocates, `--concurrency` above 1, `--fuse-batch` and `--kv-budget-gib`.
     ///
-    /// `device_group` is the `--rank` group of the Inkling device arm, which steps concurrent
-    /// requests as fused lanes on every rank, as GLM's `--tp4-rank` group does: they take
-    /// `--concurrency` with `--fuse-batch`, and still refuse `--concurrency` alone, which would
-    /// interleave sequences in their lockstep.
+    /// A `--tp4-rank` group whose arm opens its ranks as lanes steps concurrent requests as fused
+    /// lanes on every rank: it takes `--concurrency` with `--fuse-batch`, and still refuses
+    /// `--concurrency` alone, which would interleave sequences in its lockstep.
     pub(super) fn unapplied(
         self,
         group: bool,
-        device_group: bool,
         concurrency: usize,
         fuse_batch: bool,
         kv_budget: bool,
     ) -> Vec<&'static str> {
         let (fuses, budgets) = typed_pack(self.descriptor.weights_id.as_str())
             .map_or((false, false), |pack| (pack.fused_batch, pack.kv_budget));
-        // The groups that step concurrent requests as fused lanes: the Inkling device group, and a
-        // `--tp4-rank` group whose arm opens its ranks as lanes ([PackArm::open_lanes]).
-        let tp4_lanes = !device_group && self.opens_group_lanes();
-        let lanes = tp4_lanes || (device_group && self.is_inkling());
+        // The groups that step concurrent requests as fused lanes: a `--tp4-rank` group whose arm
+        // opens its ranks as lanes ([PackArm::open_lanes]).
+        let lanes = self.opens_group_lanes();
         let mut unapplied = Vec::new();
         if group && concurrency != 1 && !(lanes && fuse_batch) {
             unapplied.push("--concurrency");
@@ -1311,6 +1294,14 @@ mod tests {
     /// GLM's carried profile. The arm's [Release] impl is gone (it serves on the base), so the
     /// tests that read its settings read the document the arm itself carries.
     const GLM_PROFILE_TOML: &str = include_str!("../../../../models/profiles/glm53_flash.toml");
+    /// Inkling's carried profile, read from the document its arm carries for the same reason
+    /// (its crate is gone; the family serves on the base).
+    const INKLING_PROFILE_TOML: &str =
+        include_str!("../../../../models/profiles/inkling2_small.toml");
+    /// Inkling's released description and its quantization groups.
+    const INKLING_CONFIG: &str = include_str!("../../../../models/configs/inkling2_small.hf.json");
+    const INKLING_QUANT: &str =
+        include_str!("../../../../models/configs/inkling2_small.hf_quant.json");
 
     fn toml<R: Release>() -> &'static str {
         R::ARM.profile_toml().expect("a release carries a profile")
@@ -1390,7 +1381,7 @@ mod tests {
             ("qwen3_5_moe", toml::<Qwen36>()),
             ("glm5_next", GLM_PROFILE_TOML),
             ("dory", DORY_PROFILE_TOML),
-            ("inkling2", sparkflash_model_inkling2::PROFILE_TOML),
+            ("inkling2", INKLING_PROFILE_TOML),
         ] {
             assert_eq!(
                 profile_toml_for_family(family),
@@ -1559,29 +1550,27 @@ mod tests {
         assert!(Pack::missing_parts(directory.path()).is_empty());
     }
 
+    /// An Inkling checkpoint detects as its family, which serves on the base: no typed pack,
+    /// so `ServeOptions::parse` keeps `--model` unset and the run takes the base's path with the
+    /// checkpoint's own description (the base's boot plan check gates its parts).
     #[test]
-    fn an_inkling_checkpoint_detects_as_the_inkling_pack() {
+    fn an_inkling_checkpoint_detects_as_a_base_family() {
         let directory = tempfile::tempdir().expect("a temporary checkpoint");
         std::fs::write(
             directory.path().join(CHECKPOINT_CONFIG_NAME),
-            sparkflash_model_inkling2::carried_config(),
+            INKLING_CONFIG,
         )
         .expect("the released config is written");
-        std::fs::write(
-            directory.path().join("hf_quant_config.json"),
-            sparkflash_model_inkling2::carried_quant(),
-        )
-        .expect("the quant groups are written");
+        std::fs::write(directory.path().join("hf_quant_config.json"), INKLING_QUANT)
+            .expect("the quant groups are written");
+        let pack = Pack::detect(directory.path()).expect("Inkling is detected");
         assert_eq!(
-            Pack::detect(directory.path()).map(Pack::model_id),
-            Some(sparkflash_model::descriptor::INKLING2_SMALL_ID)
+            pack.model_id(),
+            sparkflash_model::descriptor::INKLING2_SMALL_ID
         );
-        assert!(
-            !Pack::named(sparkflash_model::descriptor::INKLING2_SMALL_ID)
-                .expect("Inkling is a pack")
-                .has_pack_arm()
-        );
-        assert!(Pack::missing_parts(directory.path()).is_empty());
+        assert!(pack.is_base());
+        assert!(!pack.has_pack_arm());
+        assert!(typed_pack(&pack.descriptor.weights_id).is_none());
     }
 
     #[test]
@@ -1623,9 +1612,7 @@ mod tests {
                 "Qwen3.6 (FP8)" => sparkflash_model::Architecture::from_json(QWEN36_FP8),
                 "GLM" => sparkflash_model::Architecture::from_json(GLM_CONFIG),
                 "Dory" => sparkflash_model::Architecture::from_json(DORY),
-                "Inkling" => sparkflash_model::Architecture::from_json(
-                    sparkflash_model_inkling2::carried_config(),
-                ),
+                "Inkling" => sparkflash_model::Architecture::from_json(INKLING_CONFIG),
                 other => panic!("{other} has a carried profile but no config in this test"),
             }
             .unwrap_or_else(|error| panic!("{}: {error}", arm.id()));

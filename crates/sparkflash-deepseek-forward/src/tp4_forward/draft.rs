@@ -949,6 +949,35 @@ impl DeviceLayer<'_> {
     /// Writes rows p0..p0+n's window KV into every stage's ring: main_x = main_norm(main_proj(taps))
     /// (model.py:1128-1135), then each stage's wkv, kv_norm, rope and window round trip at the
     /// rows' own positions (dspark_seed_ring).
+    /// The resume point a lane adopting `src`'s prefix (`shared` positions) at `start` can take
+    /// with its drafter (D145): DSpark's rings are the lane's memory, which the lane copy carries.
+    pub(super) fn draft_adopt_start(
+        &self,
+        draft: &DraftState,
+        src: usize,
+        start: usize,
+        shared: usize,
+    ) -> usize {
+        match draft {
+            DraftState::DSpark(_) => start,
+            DraftState::Stated(s) => s.adopt_start(src, start, shared),
+        }
+    }
+
+    /// Carries the drafter's lane state from `src` to `own` for an adoption at `start` (D145).
+    pub(super) fn draft_adopt(
+        &self,
+        draft: &DraftState,
+        own: usize,
+        src: usize,
+        start: usize,
+    ) -> Result<(), String> {
+        match draft {
+            DraftState::DSpark(_) => Ok(()),
+            DraftState::Stated(s) => s.adopt(self, own, src, start),
+        }
+    }
+
     pub(super) fn draft_seed(
         &self,
         rows: &RowsState,

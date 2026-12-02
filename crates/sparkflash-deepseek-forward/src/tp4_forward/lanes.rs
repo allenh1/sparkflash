@@ -337,12 +337,17 @@ impl Lanes<'_> {
         self.spans.get(lane).map_or(0, LaneSpan::floor)
     }
 
-    /// Whether one sequence of `rows` positions fits the budget with every other lane empty: its
-    /// stores for every row, and its window rings from the floor of row `rows - ahead` (a tick
-    /// backs up to `ahead` rows before its lane's floor slides).
+    /// Whether one sequence of `rows` positions fits the budget with every other lane empty, at
+    /// [the most it holds on its way there](Self::peak_chunks).
     pub(super) fn fits(&self, rows: usize, ahead: usize) -> bool {
-        let floor = slide_floor(self.shape.quantized(rows).saturating_sub(ahead));
-        self.shape.chunks_for(rows, floor) <= self.pool.budget()
+        self.peak_chunks(rows, ahead) <= self.pool.budget()
+    }
+
+    /// The most chunks one sequence of `rows` positions holds on its way there, a tick at position
+    /// `p` backing up to `p + ahead` rows ([LaneShape::peak_chunks] at [slide_floor]'s steps). A
+    /// 1M sequence held ~300 MiB more a few ticks before its end than its last row costs.
+    pub(super) fn peak_chunks(&self, rows: usize, ahead: usize) -> usize {
+        self.shape.peak_chunks(rows, ahead, SLIDE_KEEP, SLIDE_STEP)
     }
 
     /// Backs lane `lane` for sequences of up to `rows` positions. Returns false, mapping nothing
@@ -782,6 +787,21 @@ impl<'a> DeviceLayer<'a> {
             budget_bytes >> 20,
             granularity >> 10
         );
+        // What a sequence costs, from the layout itself rather than an estimate: the bytes each
+        // position adds past the window rings and what a 1K one holds (the scheduler logs the
+        // longest sequence the budget backs, [Self::lane_reach], once it knows its tick rows).
+        let growing: usize = lanes
+            .shape
+            .regions
+            .iter()
+            .filter(|region| !region.slides && !region.state)
+            .map(|region| region.row_bytes)
+            .sum();
+        let short = 1024.min(self.max_positions);
+        eprintln!(
+            "lanes: a sequence adds {growing} bytes a position past its windows; one of 1K holds {} MiB",
+            (lanes.shape.chunks_for(short, 0) * lanes.shape.granularity) >> 20,
+        );
         self.lanes = Some(Box::new(lanes));
         self.positions_begun = 0;
         self.appended_rows.iter_mut().for_each(|count| *count = 0);
@@ -1001,6 +1021,24 @@ impl<'a> DeviceLayer<'a> {
         self.lanes
             .as_ref()
             .is_none_or(|lanes| lanes.fits(rows, ahead))
+    }
+
+    /// What the longest context holds at its peak ([`Lanes::peak_chunks`], in bytes) and the
+    /// longest sequence the budget backs alone, a tick backing `ahead` rows past its position;
+    /// None without lanes.
+    pub(super) fn lane_reach(&self, ahead: usize) -> Option<(usize, usize)> {
+        let lanes = self.lanes.as_ref()?;
+        let peak = lanes.peak_chunks(self.max_positions, ahead) * lanes.shape.granularity;
+        let (mut held, mut over) = (0, self.max_positions + 1);
+        while held + 1 < over {
+            let mid = held + (over - held) / 2;
+            if lanes.fits(mid, ahead) {
+                held = mid;
+            } else {
+                over = mid;
+            }
+        }
+        Some((peak, held))
     }
 
     /// One lane's bytes over its positions, rounded up (0 without lanes).

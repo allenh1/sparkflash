@@ -865,6 +865,10 @@ pub struct DraftScratch {
     candidate_ids: Deviceptr,
     /// [block] The selected chain, then [block] each draft's confidence (f32).
     drafts: Deviceptr,
+    /// The first position the rings hold for the sequence this scratch drafts: 0 for one committed
+    /// from its start, later for one resumed past positions the rings hold for another
+    /// ([Self::with_floor]); the block's attention reads none before it.
+    floor: usize,
 }
 
 impl DraftScratch {
@@ -910,7 +914,15 @@ impl DraftScratch {
             candidate_values: floats(block * config.selector_top_k)?,
             candidate_ids: floats(block * config.selector_top_k)?,
             drafts: floats(2 * block)?,
+            floor: 0,
         })
+    }
+
+    /// This scratch with its block's attention reading the rings from position `floor` on: a
+    /// sequence resumed where the rings do not hold its earlier positions.
+    #[must_use]
+    pub fn with_floor(&self, floor: usize) -> Self {
+        Self { floor, ..*self }
     }
 
     /// This scratch with its captured target rows at `features` instead: a prompt chunk's, which
@@ -1092,7 +1104,8 @@ impl GpuDflash2 {
     }
 
     /// Commit `rows` captured rows of the last forward, from row `first_row` on, which sit at
-    /// `position` onward: the drafter's context path, then every layer's ring.
+    /// `position` onward: the drafter's context path, then every layer's ring. A pass longer than
+    /// the rings commits only what they keep ([`Dflash2Config::ring_commit`]).
     ///
     /// # Errors
     /// When a GEMV has no kernel for the rows or the device refuses a launch.
@@ -1108,6 +1121,7 @@ impl GpuDflash2 {
             return Ok(());
         }
         let config = &self.config;
+        let (first_row, rows, position) = config.ring_commit(first_row, rows, position);
         let hidden = config.hidden_size;
         let kv_width = config.kv_width();
         let features = scratch
@@ -1437,6 +1451,7 @@ impl GpuDflash2 {
                 config.ring_positions() as u64,
                 block as u64,
                 u64::from(scale.to_bits()),
+                scratch.floor as u64,
             ],
         )?;
         self.gemv_e4m3(

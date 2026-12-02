@@ -258,6 +258,26 @@ impl LaneShape {
             .filter(|&&want| want)
             .count()
     }
+
+    /// The most chunks one sequence of `rows` positions holds on its way there, when a tick at
+    /// position `p` backs up to `p + ahead` rows while its window rings still start at
+    /// `p.saturating_sub(keep) / step * step` (a floor that moves after the tick, `step` rows at a
+    /// time). The peak can come before the last row: each floor step's last position backs the
+    /// most rows over that floor, and the window rings then hold up to `keep + step + ahead` rows
+    /// against the last row's fewer.
+    #[must_use]
+    pub fn peak_chunks(&self, rows: usize, ahead: usize, keep: usize, step: usize) -> usize {
+        let step = step.max(1);
+        let last = rows.saturating_sub(1);
+        (0..=last.saturating_sub(keep) / step * step)
+            .step_by(step)
+            .map(|floor| {
+                let pos = (floor + keep + step - 1).min(last);
+                self.chunks_for((pos + ahead).min(rows), floor)
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// The physical chunks every lane of a pool may hold together.
@@ -959,6 +979,33 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+
+    /// A sequence's peak is the most any tick on its way holds, which a ring a floor step behind
+    /// its last row makes larger than what the last row costs.
+    #[test]
+    fn the_peak_is_the_most_any_tick_holds() {
+        let mut layout = Layout::default();
+        layout.part(4096 * 16, 16, 0);
+        let ring = layout.reserve(4096 * 64);
+        layout.window(ring, 4096 * 64, 64);
+        let shape = layout.finish(256, 8);
+        let (keep, step, ahead) = (64, 16, 8);
+        let floor = |pos: usize| pos.saturating_sub(keep) / step * step;
+        for rows in [1, 7, 80, 95, 96, 97, 300, 1000, 4096] {
+            let every = (0..rows)
+                .map(|pos| shape.chunks_for((pos + ahead).min(rows), floor(pos)))
+                .max()
+                .unwrap_or(0);
+            assert_eq!(
+                shape.peak_chunks(rows, ahead, keep, step),
+                every,
+                "{rows} rows"
+            );
+        }
+        // The last row alone undercounts: what admission read before.
+        let last = shape.chunks_for(1000, floor(shape.quantized(1000) - ahead));
+        assert!(shape.peak_chunks(1000, ahead, keep, step) > last);
+    }
 
     /// A device that records what is mapped where and zeroes nothing it need not.
     #[derive(Default)]

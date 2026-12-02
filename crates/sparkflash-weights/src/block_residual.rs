@@ -28,7 +28,8 @@
 //!
 //! The arithmetic is f32 throughout, each dot product summed in index order from zero and the
 //! softmax over the entries in stack order, the summaries' then the partial's. The base's host
-//! walk runs it, and the Inkling crate's host forward is the twin it is held bit-equal to.
+//! walk runs it; the Inkling crate's host forward was its bit-equal twin until the crate was
+//! deleted on 2026-11-30.
 
 /// The block-attention residual's inputs for one position: `queries.len() / hidden` rows of
 /// `hidden`, each a softmax mix over `summaries` and `partial` under one query row.

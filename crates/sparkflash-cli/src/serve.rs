@@ -176,17 +176,12 @@ use sparkflash_scheduler::prefill::ChunkedPrefillPlan;
 
 #[cfg(feature = "tp4-serve")]
 use sparkflash_engine::parallel_tp::{BitGatherHandle, TpLayout, TpRuntime, Wire};
-#[cfg(feature = "tp4-serve")]
-#[cfg(feature = "tp4-serve")]
-use sparkflash_model_inkling2::GroupOptions;
 
 #[cfg(feature = "tp4-serve")]
 use crate::run_header::{COMM_REDUCE_ENV, ReducePath};
 
 #[cfg(feature = "tp4-serve")]
 mod device;
-#[cfg(feature = "tp4-serve")]
-mod inkling_group;
 #[cfg(feature = "tp4-serve")]
 pub use device::DeviceServeOptions;
 #[cfg(feature = "tp4-serve")]
@@ -558,98 +553,6 @@ pub(crate) fn announce_numerics(key: ConfigKey) -> Result<NumericsIdentity, Stri
     Ok(identity)
 }
 
-/// The default control port of the device-arm group: rank 0 binds it at its own peer address,
-/// and every worker dials it. It sits above the 29600 + rank collective ports the converted run
-/// uses, so one process can hold both.
-pub const GROUP_DEFAULT_CONTROL_PORT: u16 = 29700;
-
-/// Parses the device-arm group's flags into the arm's [GroupOptions].
-///
-/// # Errors
-/// A flag without `--rank`, a world that is not the peer list's length, a rank outside the world,
-/// a peer that is not an address, or a group without a converted directory.
-fn group_from_cli(
-    rank: Option<usize>,
-    world: Option<usize>,
-    peers: Option<&str>,
-    control_port: Option<u16>,
-    converted: Option<PathBuf>,
-) -> Result<Option<GroupOptions>, String> {
-    if rank.is_none()
-        && world.is_none()
-        && peers.is_none()
-        && control_port.is_none()
-        && converted.is_none()
-    {
-        return Ok(None);
-    }
-    let rank = rank.ok_or_else(|| {
-        "--rank is required when any group flag is given: one process serves one rank of the device arm"
-            .to_owned()
-    })?;
-    let raw = peers.ok_or_else(|| {
-        "--peer is required with --rank: every rank's collective address in rank order, comma separated"
-            .to_owned()
-    })?;
-    let peers = parse_group_peers(raw)?;
-    let world = world.unwrap_or(peers.len());
-    if world == 0 {
-        return Err("--world needs at least one rank".to_owned());
-    }
-    if peers.len() != world {
-        return Err(format!(
-            "--peer lists {} address(es) but --world is {world}",
-            peers.len()
-        ));
-    }
-    if rank >= world {
-        return Err(format!("--rank {rank} is outside a world of {world}"));
-    }
-    let control = SocketAddr::new(
-        peers[0].ip(),
-        control_port.unwrap_or(GROUP_DEFAULT_CONTROL_PORT),
-    );
-    let converted = match converted {
-        Some(directory) => directory,
-        None => match std::env::var_os(pack::INKLING_CONVERTED_DIR_ENV) {
-            Some(value) if !value.is_empty() => PathBuf::from(value),
-            _ => {
-                return Err(format!(
-                    "--converted DIR is required with --rank: it holds the four rank files the group loads (or set {})",
-                    pack::INKLING_CONVERTED_DIR_ENV
-                ));
-            }
-        },
-    };
-    Ok(Some(GroupOptions {
-        rank,
-        world,
-        peers,
-        control,
-        converted,
-        lanes: 1,
-    }))
-}
-
-/// Parses the comma-separated address list a group flag names, in rank order.
-///
-/// Unlike [parse_peers], each entry carries its port: a device arm's ranks bind the addresses the
-/// group was given, so the port is part of the identity rather than derived from a base.
-fn parse_group_peers(raw: &str) -> Result<Vec<SocketAddr>, String> {
-    let mut peers = Vec::new();
-    for item in raw.split(',') {
-        let item = item.trim();
-        if item.is_empty() {
-            return Err("--peer contains an empty address".to_owned());
-        }
-        let address = item
-            .parse::<SocketAddr>()
-            .map_err(|error| format!("--peer: {item}: {error}"))?;
-        peers.push(address);
-    }
-    Ok(peers)
-}
-
 /// Parses the comma-separated peer list a group flag (`flag`) names, in rank order.
 fn parse_peers(flag: &str, raw: &str) -> Result<Vec<IpAddr>, String> {
     let mut peers = Vec::new();
@@ -776,13 +679,6 @@ pub struct ServeOptions {
     /// control channel. See [ServeEngine].
     #[cfg(feature = "tp4-serve")]
     pub tp4: Option<Tp4ServeOptions>,
-    /// The device-arm group this process is one rank of, when `--rank` was given.
-    ///
-    /// `None` is a single-process run. `Some` means this process is one rank of the Inkling-2-Small
-    /// device arm: rank 0 owns HTTP, the tokenizer and the control channel, and every rank holds
-    /// its own device state and mirrors the token ids rank 0 admits. The device arm's rank file
-    /// comes from [GroupOptions::converted].
-    pub group: Option<GroupOptions>,
     /// Dory's latent-recurrence group, when `--recurrence-rank` was given.
     ///
     /// `None` is one process serving the whole model. `Some` means this process runs its share
@@ -826,6 +722,11 @@ impl ServeOptions {
         let mut cli =
             ServeArgs::try_parse_from(std::iter::once("sparkflash serve".to_owned()).chain(args))
                 .map_err(|error| error.to_string())?;
+        if let Some(flag) = cli.retired_group_flag() {
+            return Err(format!(
+                "{flag} is retired: it formed the Inkling device group, and Inkling serves as a --tp4-rank group on the base; see scripts/serve-four-node.sh"
+            ));
+        }
         // A packed model's released config names its architecture. When the operator passed a
         // checkpoint and no --model, read that document before the flag checks below, so a
         // checkpoint whose parts this build carries is served by its own arm rather than being
@@ -872,22 +773,68 @@ impl ServeOptions {
                         config.display()
                     )
                 })?;
-                let plan = EnginePlan::from_path(&config, Target::Sm121, 1, 0)
-                    .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
-                let parts = crate::dynamic::unsupported_parts(&architecture);
-                if !parts.is_empty() {
-                    let names: Vec<String> = parts.iter().map(ToString::to_string).collect();
-                    return Err(format!(
-                        "--checkpoint {} (model_type {:?}) names parts the dynamic host path does not execute: {}",
-                        directory.display(),
-                        architecture.family,
-                        names.join(", ")
-                    ));
+                // A `--tp4-rank` group serves it on the base when its layout (derived from the
+                // shared naming when no file describes it) opens there (doc 09 D139): `cli.model`
+                // stays unset, as a base pack's does. Every rank parses these arguments, so each
+                // registers the same derived layout before it reads a weight.
+                #[cfg(feature = "tp4-serve")]
+                let on_base = match cli.tp4_rank {
+                    Some(rank) => match dynamic::base_route(
+                        &directory,
+                        &text,
+                        &architecture,
+                        cli.tp4_world_size.unwrap_or(4),
+                        rank,
+                    )? {
+                        None => true,
+                        Some(reason) => {
+                            eprintln!(
+                                "sparkflash serve: {} is not served on the base: {reason}",
+                                directory.display()
+                            );
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                #[cfg(not(feature = "tp4-serve"))]
+                let on_base = false;
+                if !on_base {
+                    Self::novel_model(&mut cli, &directory, &config, &architecture)?;
                 }
-                let _ = plan;
-                cli.model = Some(dynamic::directory_id(&directory));
             }
         }
+        Self::with_model(cli)
+    }
+
+    /// A checkpoint no pack detects and the base does not serve: its plan, the host path's
+    /// parts, and the dynamic path's id.
+    fn novel_model(
+        cli: &mut ServeArgs,
+        directory: &Path,
+        config: &Path,
+        architecture: &Architecture,
+    ) -> Result<(), String> {
+        let plan = EnginePlan::from_path(config, Target::Sm121, 1, 0)
+            .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
+        let parts = crate::dynamic::unsupported_parts(architecture);
+        if !parts.is_empty() {
+            let names: Vec<String> = parts.iter().map(ToString::to_string).collect();
+            return Err(format!(
+                "--checkpoint {} (model_type {:?}) names parts the dynamic host path does not execute: {}",
+                directory.display(),
+                architecture.family,
+                names.join(", ")
+            ));
+        }
+        let _ = plan;
+        cli.model = Some(dynamic::directory_id(directory));
+        Ok(())
+    }
+
+    /// The options from parsed arguments whose model (a pack, the dynamic path's id, or the
+    /// base's `None`) is settled.
+    fn with_model(mut cli: ServeArgs) -> Result<Self, String> {
         // A registry model name selects a pack; the default DeepSeek arm is a pack identity but
         // not a PackArm, so the packed-model flag checks below are keyed on `is_arm`.
         let pack = cli.model.as_deref().and_then(pack::Pack::named);
@@ -926,13 +873,6 @@ impl ServeOptions {
         // A model no pack names resolves through the dynamic path, whose shared dense device arm
         // steps lanes; the dynamic path refuses the lane knobs for every other family it serves.
         let dynamic_model = pack.is_none() && cli.model.is_some() && !cli.synthetic;
-        let group = group_from_cli(
-            cli.rank,
-            cli.world,
-            cli.peer.as_deref(),
-            cli.control_port,
-            cli.converted.clone(),
-        )?;
         let tokenizer = cli.tokenizer;
         let mut checkpoint = cli.checkpoint;
         // A model id names its snapshot through the hub cache. Resolve it before the
@@ -961,55 +901,6 @@ impl ServeOptions {
                         });
                     }
                 }
-            }
-        }
-        if let Some(group) = group.as_ref() {
-            if cli.synthetic {
-                return Err(
-                    "--rank cannot be combined with --synthetic: the device arm serves the converted ranks of a released checkpoint, and the synthetic tiny plan is a single-process path"
-                        .to_owned(),
-                );
-            }
-            if checkpoint.is_none() {
-                return Err(
-                    "--rank requires --checkpoint DIR: every rank reads the released checkpoint's configuration"
-                        .to_owned(),
-                );
-            }
-            if !pack.is_some_and(pack::Pack::is_inkling) {
-                return Err(format!(
-                    "--rank serves the Inkling-2-Small device arm; {} names another model. Its four-rank group reads converted rank files with --converted and its collective with --peer",
-                    cli.model.as_deref().unwrap_or("this checkpoint")
-                ));
-            }
-            if cli.recurrence_rank.is_some() {
-                return Err(
-                    "--rank and --recurrence-rank are different groups: choose one".to_owned(),
-                );
-            }
-            #[cfg(feature = "tp4-serve")]
-            if cli.tp4_rank.is_some() {
-                return Err(
-                    "--rank (the device arm's group) and --tp4-rank (the DeepSeek host group) are different groups: choose one"
-                        .to_owned(),
-                );
-            }
-            if cli.continuous_batching {
-                return Err(
-                    "--continuous-batching cannot be combined with --rank: the group runs one request at a time so every rank sees the same token sequence, and batching a different request into the group would desync it"
-                        .to_owned(),
-                );
-            }
-            // Fused lanes are the one way a group serves several requests: rank 0 sends each lane's
-            // prompt and every step's members, so the ranks step the same rows in the same order.
-            if concurrency != 1 && !fuse_batch {
-                return Err(
-                    "--concurrency cannot be combined with --rank unless --fuse-batch steps the requests as lanes: the group runs one sequence across every rank, so a second worker would interleave two different token sequences"
-                        .to_owned(),
-                );
-            }
-            if group.control.port() == 0 {
-                return Err("--control-port needs a non-zero port".to_owned());
             }
         }
         // An empty key would authenticate only an empty bearer token; refuse it at parse time
@@ -1110,10 +1001,7 @@ impl ServeOptions {
                 sparkflash_serve::host::DEFAULT_QUEUE
             ));
         }
-        // The Inkling device group fuses its own lanes: rank 0's engine steps every waiting
-        // request's row in one walk and broadcasts each step, so the group takes both knobs.
-        let fused_group = fuse_batch && group.is_some();
-        if fuse_batch && !packed && !fused_group && !dynamic_model {
+        if fuse_batch && !packed && !dynamic_model {
             return Err("--fuse-batch is the packed model\u{27}s knob; the V4.1 engine batches with --continuous-batching".to_owned());
         }
         if fuse_batch && concurrency < 2 {
@@ -1130,12 +1018,7 @@ impl ServeOptions {
         }
         // Dory's latent-recurrence group holds one sequence lane a concurrent request on every
         // rank; one Dory process stays serial.
-        if !packed
-            && concurrency != 1
-            && cli.recurrence_rank.is_none()
-            && !fused_group
-            && !dynamic_model
-        {
+        if !packed && concurrency != 1 && cli.recurrence_rank.is_none() && !dynamic_model {
             return Err(
                 "--concurrency is the packed-model host driver's knob; the V4.1 engine uses --continuous-batching/--max-batch"
                     .to_owned(),
@@ -1255,9 +1138,9 @@ impl ServeOptions {
             // shared dense device arm and refuses it by name for every other family.
             let pack = pack::Pack::named(model);
             #[cfg(feature = "tp4-serve")]
-            let in_group = cli.tp4_rank.is_some() || group.is_some();
+            let in_group = cli.tp4_rank.is_some();
             #[cfg(not(feature = "tp4-serve"))]
-            let in_group = group.is_some();
+            let in_group = false;
             if !unsupported.is_empty() {
                 return Err(format!(
                     "--model {model} serves its own pack: {} cannot be combined with it",
@@ -1268,7 +1151,6 @@ impl ServeOptions {
             if let Some(pack) = pack {
                 let unapplied = pack.unapplied(
                     in_group,
-                    group.is_some(),
                     concurrency,
                     fuse_batch,
                     cli.kv_budget_gib.is_some(),
@@ -1278,8 +1160,7 @@ impl ServeOptions {
                         "--model {model} {} does not apply {}; it is refused rather than ignored",
                         if in_group {
                             "in a tensor-parallel group, which serves one request at a time \
-                             unless it is the Inkling device group or the GLM group stepping \
-                             --fuse-batch lanes,"
+                             unless its arm steps --fuse-batch lanes,"
                         } else {
                             "at TP=1"
                         },
@@ -1288,13 +1169,6 @@ impl ServeOptions {
                 }
             }
         }
-        // A fused group opens one lane a concurrent request on every rank.
-        let group = group.map(|mut group| {
-            if fuse_batch {
-                group.lanes = concurrency;
-            }
-            group
-        });
         match (cli.synthetic, checkpoint) {
             (true, Some(_)) => Err(
                 "--synthetic and --checkpoint cannot both be given: --synthetic serves the tiny synthetic plan and --checkpoint serves a real sharded checkpoint, so choose one"
@@ -1323,7 +1197,6 @@ impl ServeOptions {
                 engram_dir: cli.engram_dir,
                 #[cfg(feature = "tp4-serve")]
                 tp4,
-                group,
                 recurrence,
                 api_key: cli.api_key,
                 cors,
@@ -1630,24 +1503,22 @@ struct ServeArgs {
     #[cfg(feature = "tp4-serve")]
     #[arg(long, value_name = "DIR", requires = "tp4_device")]
     tp4_evidence_dir: Option<PathBuf>,
-    /// This process's rank in a device-arm group (the Inkling-2-Small four-rank server).
-    ///
-    /// One process serves one rank: rank 0 binds HTTP and the control channel, ranks 1-3 mirror
-    /// its prefill and decode on their own resident device state. --peer lists every rank's
-    /// collective address in rank order; --converted names the directory of converted rank files.
-    #[arg(long, value_name = "N")]
+    /// Retired with the Inkling device group: Inkling serves as a `--tp4-rank` group on the
+    /// base. Parsed only so its use is refused by name ([ServeArgs::retired_group_flag]) rather
+    /// than reported as an unknown flag with no pointer to its replacement.
+    #[arg(long, value_name = "N", hide = true)]
     rank: Option<usize>,
-    /// The number of ranks in the group; default the --peer list's length.
-    #[arg(long, value_name = "N")]
+    /// Retired with the Inkling device group (see `rank`).
+    #[arg(long, value_name = "N", hide = true)]
     world: Option<usize>,
-    /// Every rank's collective address, in rank order, comma separated (host:port each).
-    #[arg(long, value_name = "ADDR,ADDR")]
+    /// Retired with the Inkling device group (see `rank`).
+    #[arg(long, value_name = "ADDR,ADDR", hide = true)]
     peer: Option<String>,
-    /// The control port rank 0 binds at its own peer address; default 29700.
-    #[arg(long, value_name = "PORT")]
+    /// Retired with the Inkling device group (see `rank`).
+    #[arg(long, value_name = "PORT", hide = true)]
     control_port: Option<u16>,
-    /// The directory holding the converted rank files (rank-R-of-W.bin).
-    #[arg(long, value_name = "DIR")]
+    /// Retired with the Inkling device group (see `rank`).
+    #[arg(long, value_name = "DIR", hide = true)]
     converted: Option<PathBuf>,
     /// This process's rank in Dory's latent-recurrence group (Dory checkpoints only).
     ///
@@ -1672,6 +1543,23 @@ struct ServeArgs {
     /// drafts. Default 16 from three ranks, else 0.
     #[arg(long, value_name = "N")]
     recurrence_draft_lanes: Option<usize>,
+}
+
+impl ServeArgs {
+    /// The first retired Inkling device-group flag given, if any. Each is refused by name: the
+    /// group they formed went with the Inkling crate, and accepting one without forming it would
+    /// serve something other than what was asked.
+    fn retired_group_flag(&self) -> Option<&'static str> {
+        [
+            ("--rank", self.rank.is_some()),
+            ("--world", self.world.is_some()),
+            ("--peer", self.peer.is_some()),
+            ("--control-port", self.control_port.is_some()),
+            ("--converted", self.converted.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(flag, given)| given.then_some(flag))
+    }
 }
 
 /// What the engine thread builds: a configuration, where its weights come from, and the tokenizer.
@@ -5300,7 +5188,7 @@ pub(super) fn check_checkpoint_plan(
     // by name, so its set is the language parts alone.
     let towerless = sparkflash_deepseek_forward::plan::values_from_plan(&plan)
         .ok()
-        .and_then(|values| crate::device_link::tower_refusal(values.gqa));
+        .and_then(|values| crate::device_link::tower_refusal(&values));
     let parts = match &towerless {
         Some(refusal) => {
             eprintln!("sparkflash serve: text only, images are refused: {refusal}");
@@ -10238,9 +10126,9 @@ mod engram_packed_store {
     }
 }
 
-#[cfg(all(test, feature = "tp4-serve"))]
-#[path = "../tests/unit/inkling_group_tests.rs"]
-mod inkling_group_tests;
+#[cfg(test)]
+#[path = "../tests/unit/retired_group_tests.rs"]
+mod retired_group_tests;
 
 #[cfg(all(test, feature = "tp4-serve"))]
 #[path = "../tests/unit/tp4_serve_tests.rs"]
@@ -10384,7 +10272,7 @@ mod device_token_serve_tests {
         let config = dir.path().join(CHECKPOINT_CONFIG_NAME);
         let plan = EnginePlan::from_path(&config, Target::Sm121, 4, 0).expect("Qwen plans");
         let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan).expect("values");
-        let refusal = crate::device_link::tower_refusal(values.gqa).expect("the tower is refused");
+        let refusal = crate::device_link::tower_refusal(&values).expect("the tower is refused");
         assert!(refusal.contains("multimodal rotary"), "{refusal}");
         check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
             .expect("Qwen3.8 NVFP4's language parts resolve at TP4");
@@ -10399,7 +10287,7 @@ mod device_token_serve_tests {
         .expect("DeepSeek plans");
         let values =
             sparkflash_deepseek_forward::plan::values_from_plan(&released).expect("values");
-        assert_eq!(crate::device_link::tower_refusal(values.gqa), None);
+        assert_eq!(crate::device_link::tower_refusal(&values), None);
     }
 
     /// Rewrite every model_type in the document, including the nested text and vision configs.

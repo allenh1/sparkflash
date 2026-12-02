@@ -66,7 +66,7 @@ the other rows.
 |---|---|
 | `sparkflash-deepseek-forward` | 66,757 |
 | `sparkflash-model-deepseek-v41` | 31,703 |
-| `sparkflash-model-inkling2` | 24,269 |
+| `the (deleted) Inkling crate` | 24,269 |
 | `sparkflash-model-qwen4-exp` | 20,372 |
 | `the (deleted) GLM crate` | 14,002 |
 | `sparkflash-model-dory` | 9,934 |

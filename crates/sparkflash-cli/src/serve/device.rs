@@ -1701,34 +1701,37 @@ fn start_leader(
         // The plan is not installed here (the epoch installs it): the checkpoint's own values.
         vision: crate::device_link::vision_enabled(
             &device.cubins,
-            super::checkpoint_values(checkpoint, tp4.world_size)?.gqa,
+            &super::checkpoint_values(checkpoint, tp4.world_size)?,
         ),
         health,
     };
-    let state = AppState::new(Arc::new(driver))
-        .with_metrics(metrics)
-        // The card's id is the served weights', not the released default. Without this the device
-        // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
-        // coverage sweep refuses to record a dump whose model disagrees with the card — which is
-        // what three windows measured before this line existed.
-        .with_model_descriptor(descriptor)
-        .with_max_logprobs(options.max_logprobs)
-        // The checkpoint's own codec: its template, its vision front end and its tokenizer.
-        .with_tokenizer(codec.0)
-        .with_api_key(options.api_key.clone())
-        .with_cors(options.cors.clone())
-        .with_model_aliases(crate::serve::model_aliases())
-        // This is the path a `--tp4-device` launch takes, so it is the one the model card is
-        // actually served from: without these two the card reports the released id for a served
-        // finetune and no build identifier (DECISIONS.md D38, D61).
-        .with_served_checkpoint(
-            options
-                .checkpoint
-                .as_ref()
-                .map(|path| path.display().to_string()),
-        )
-        .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
-        .with_numerics(numerics);
+    let state = AppState::new(crate::serve::dynamic::respond_device(
+        codec.1,
+        Arc::new(driver),
+    ))
+    .with_metrics(metrics)
+    // The card's id is the served weights', not the released default. Without this the device
+    // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
+    // coverage sweep refuses to record a dump whose model disagrees with the card — which is
+    // what three windows measured before this line existed.
+    .with_model_descriptor(descriptor)
+    .with_max_logprobs(options.max_logprobs)
+    // The checkpoint's own codec: its template, its vision front end and its tokenizer.
+    .with_tokenizer(codec.0)
+    .with_api_key(options.api_key.clone())
+    .with_cors(options.cors.clone())
+    .with_model_aliases(crate::serve::model_aliases())
+    // This is the path a `--tp4-device` launch takes, so it is the one the model card is
+    // actually served from: without these two the card reports the released id for a served
+    // finetune and no build identifier (DECISIONS.md D38, D61).
+    .with_served_checkpoint(
+        options
+            .checkpoint
+            .as_ref()
+            .map(|path| path.display().to_string()),
+    )
+    .with_build_id(std::env::var("SPARKFLASH_BUILD_ID").ok())
+    .with_numerics(numerics);
     let bind = options.bind;
     let boot = Instant::now();
     std::thread::Builder::new()

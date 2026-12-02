@@ -19,8 +19,8 @@
 //! The arithmetic is f32 throughout: each head's scores over the cache in position order (the
 //! query-key dot over `sqrt(head_dim)`, plus the relative bias at the key's distance back when it
 //! is inside the bank), the softmax with the sink in its denominator, and the value mix in
-//! position order. The base's host walk runs it, and the Inkling crate's oracle
-//! (`reference::attention`) is the twin it is held bit-equal to.
+//! position order. The base's host walk runs it; the Inkling crate's oracle
+//! (`reference::attention`) was its bit-equal twin until the crate was deleted on 2026-11-30.
 
 /// Everything one attention call needs beyond its tensors.
 #[derive(Debug, Clone, Copy)]

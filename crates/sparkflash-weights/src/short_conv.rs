@@ -20,9 +20,9 @@
 //! The dynamic form adds a per-row, per-head tap row to a static table, both in backward-distance
 //! order (index 0 weights the current row), and is `(conv(x) + x) / sqrt(2 * taps + 1)`; its sum
 //! runs from one row back to the oldest, then the current row, which is the order the Inkling
-//! crate's decode oracle sums in. Rows before the history read zeros. The Inkling crate's
-//! `reference::short_conv_decode` and `short_conv_dynamic_decode` are the twins these are held
-//! bit-equal to.
+//! crate's decode oracle summed in. Rows before the history read zeros. The Inkling crate's
+//! `reference::short_conv_decode` and `short_conv_dynamic_decode` were the bit-equal twins of
+//! these until the crate was deleted on 2026-11-30; the base's host walk runs them now.
 
 use crate::linear_attention::causal_conv_with;
 

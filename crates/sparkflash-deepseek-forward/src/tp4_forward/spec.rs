@@ -1948,6 +1948,26 @@ impl DeviceLayer<'_> {
                             ("gqa_attended", g.attended.0, n * query * 4),
                         ]);
                     }
+                    // A stated stack's FFN rows: the router's picks and weights, the routed
+                    // experts' outputs ([rows][top_k][hidden]), the shared expert's and the
+                    // sublayer's f32 branch.
+                    if let (Some(state), Some(stated)) =
+                        (rows.stated.as_ref(), self.stated.as_ref())
+                    {
+                        let top_k = stated.widths.top_k.max(1);
+                        buffers.extend([
+                            (
+                                "moe_logits",
+                                state.router.logits.0,
+                                n * stated.widths.experts.max(1) * 4,
+                            ),
+                            ("moe_indices", state.router.indices.0, n * top_k * 4),
+                            ("moe_weights", state.router.weights.0, n * top_k * 4),
+                            ("moe_expert_out", state.expert_out.0, n * top_k * dim * 4),
+                            ("moe_shared", state.shared.0, n * dim * 4),
+                            ("moe_branch", state.branch.0, n * dim * 4),
+                        ]);
+                    }
                     if let Some(recurrent) = rows
                         .recurrent
                         .as_ref()

@@ -467,6 +467,7 @@ fn the_ring_attention_matches_the_host_across_a_wrapped_ring() {
                 ring as u64,
                 rows as u64,
                 u64::from(scale.to_bits()),
+                0,
             ],
         )
         .expect("attention launch");

@@ -3,7 +3,12 @@
 Status: **the device arm serves HTTP as a four-rank group on four Sparks: text and images,
 chunked tensor-core prefill to a million positions, and concurrent requests through fused lanes
 (§15), which draft with DSpark and keep their conversations. The numerics entry for the TP4
-configuration is not registered.**
+configuration is not registered.** Since 2026-11-30 the family serves on the base's engine
+(`Route::Base`, a `--tp4-rank` group), and the crate this note describes,
+`crates/sparkflash-model-inkling2`, is deleted. Every `SPARKFLASH_INKLING_*` switch below is
+refused by name, naming its shared replacement where the base has one (`REFUSED_ENV` in
+`crates/sparkflash-model/src/profile.rs`). The sections below are the record of the crate's arm;
+[doc 09](../engine/09-qwen-inkling-dense-on-the-base.md) is the record of the move.
 
 
 This note answers two questions about `thinkingmachines/Inkling-2-Small`:

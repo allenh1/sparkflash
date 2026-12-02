@@ -33,7 +33,9 @@
 //! Shipped layouts live in models/layouts/ and are embedded at build time. This node's
 //! ~/.cache/sparkflash/layouts/*.toml files are read as well; a cache file replaces a shipped
 //! layout only by naming it in replaces. Two files that match one checkpoint are a refusal
-//! that names both, never a silent precedence rule.
+//! that names both, never a silent precedence rule. A layout this process derived from a
+//! checkpoint no file describes ([register_derived], doc 09 D137) is read after both, under the
+//! same rule.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -298,6 +300,10 @@ pub struct LayoutTensor {
     /// rank reads whole heads: a count under the world is shared, `world / heads` ranks holding
     /// the head their query heads read. `None` on every other split.
     pub kv_heads: Option<usize>,
+    /// The rows one key/value head holds, on a `kv_rows` block-scale plane that states a `tile`
+    /// (the projection rows one of its rows covers): the heads' rows may share a block, so a
+    /// rank's share is the blocks its heads' rows fall in (doc 09 D142). `None` otherwise.
+    pub kv_head_rows: Option<usize>,
 }
 
 /// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
@@ -775,15 +781,26 @@ impl Layout {
                     format!("tensor {:?}: a stacked split's tile is zero", tensor.name),
                 ));
             }
+            // On a key/value split the tile marks a block-scale plane: the projection rows one of
+            // its rows covers (doc 09 D142).
+            let kv_split = split == TensorSplit::KvRows;
+            if kv_split && tensor.tile == Some(0) {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!("tensor {:?}: a key/value split's tile is zero", tensor.name),
+                ));
+            }
             if !matches!(split, TensorSplit::Tiles | TensorSplit::TileRows)
                 && !expert_split
                 && !stacked_split
+                && !kv_split
                 && tensor.tile.is_some()
             {
                 return Err(LayoutError::invalid(
                     origin,
                     format!(
-                        "tensor {:?}: tile is only meaningful on a tile, expert or stacked split",
+                        "tensor {:?}: tile is only meaningful on a tile, expert, stacked or \
+                         key/value split",
                         tensor.name
                     ),
                 ));
@@ -2315,19 +2332,51 @@ impl Layout {
                         ),
                     )
                 })?;
-            if !shape.first().is_some_and(|rows| rows.is_multiple_of(heads)) {
-                return Err(LayoutError::refused(
-                    &self.id,
-                    format!(
-                        "tensor {name:?}: its first axis {:?} is not whole rows of its {heads} key/value heads",
-                        shape.first()
-                    ),
-                ));
+            match declaration.tile {
+                // A block-scale plane: its rows are blocks of `block` projection rows, which
+                // the heads' rows may share (doc 09 D142).
+                Some(block) => {
+                    let head_rows = vars
+                        .get("head_dim")
+                        .and_then(|rows| usize::try_from(*rows).ok())
+                        .filter(|rows| *rows > 0)
+                        .ok_or_else(|| {
+                            LayoutError::refused(
+                                &self.id,
+                                format!(
+                                    "tensor {name:?} is a key/value block-scale plane, and its binding states no head_dim"
+                                ),
+                            )
+                        })?;
+                    let blocks = (heads * head_rows).div_ceil(block);
+                    if shape.first() != Some(&blocks) {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!(
+                                "tensor {name:?}: its first axis {:?} is not the {blocks} {block}-row blocks of its {heads} key/value heads of {head_rows} rows",
+                                shape.first()
+                            ),
+                        ));
+                    }
+                    (Some(heads), Some(head_rows))
+                }
+                None => {
+                    if !shape.first().is_some_and(|rows| rows.is_multiple_of(heads)) {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!(
+                                "tensor {name:?}: its first axis {:?} is not whole rows of its {heads} key/value heads",
+                                shape.first()
+                            ),
+                        ));
+                    }
+                    (Some(heads), None)
+                }
             }
-            Some(heads)
         } else {
-            None
+            (None, None)
         };
+        let (kv_heads, kv_head_rows) = kv_heads;
         let slot_experts = if per_expert {
             let experts = vars
                 .get("routed")
@@ -2365,6 +2414,7 @@ impl Layout {
             reads_as: declaration.reads_as.clone(),
             sections,
             kv_heads,
+            kv_head_rows,
         });
         Ok(())
     }
@@ -3280,6 +3330,16 @@ impl LayoutSet {
             }
             layouts.push(layout);
         }
+        for (origin, text) in derived_sources() {
+            let layout = Layout::parse(&origin, &text)?;
+            if !ids.insert(layout.id.clone()) {
+                return Err(LayoutError::invalid(
+                    &origin,
+                    format!("duplicate layout id {:?}", layout.id),
+                ));
+            }
+            layouts.push(layout);
+        }
         Ok(Self { layouts })
     }
 
@@ -3558,7 +3618,9 @@ fn checkpoint_reads(architecture: &Architecture) -> Result<CheckpointReads, Layo
 /// Opens a checkpoint directory under the names the base forward reads it by: the layout's
 /// slots (see [checkpoint_names]), read from the directory's own `config.json`. A drop-in for
 /// [sparkflash_weights::safetensors::SafeTensorsSource::open]: a directory without a config, or
-/// whose layout gives no slot, opens exactly as that does.
+/// whose layout gives no slot, opens exactly as that does. A directory holding a lone
+/// `model.safetensors` and no index, the layout Hugging Face writes for a small release, opens
+/// from that file's header ([sparkflash_weights::safetensors::open_checkpoint]).
 ///
 /// # Errors
 /// As the plain open; [WeightError::Malformed] when the config does not parse, the layout does
@@ -3567,9 +3629,14 @@ pub fn open_checkpoint(
     directory: impl Into<PathBuf>,
     index_path: &Path,
 ) -> Result<sparkflash_weights::safetensors::SafeTensorsSource, sparkflash_weights::WeightError> {
+    use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
     let directory = directory.into();
     let config = directory.join("config.json");
-    let source = sparkflash_weights::safetensors::SafeTensorsSource::open(directory, index_path)?;
+    let source = if !index_path.is_file() && index_path == directory.join(INDEX_NAME) {
+        sparkflash_weights::safetensors::open_checkpoint(&directory)?
+    } else {
+        SafeTensorsSource::open(directory, index_path)?
+    };
     if !config.is_file() {
         return Ok(source);
     }
@@ -3599,6 +3666,48 @@ pub fn open_checkpoint(
 #[must_use]
 pub fn cache_dir() -> PathBuf {
     sparkflash_weights::home::expand_home(CACHE_DIR)
+}
+
+/// The layouts this process derived from checkpoints no shipped or cached file describes, each
+/// with its origin ([register_derived]).
+static DERIVED: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+
+/// Register `text`, a layout derived from a checkpoint's own headers (doc 09 D137), as a source
+/// every later [LayoutSet::load] in this process reads after the shipped and cached files. A
+/// shipped or cached layout that also matches the checkpoint is then an ambiguity refusal, as
+/// two files are. Registering the same text again is a no-op.
+///
+/// # Errors
+/// A layout that does not parse, or a different layout under an id already registered.
+pub fn register_derived(origin: &str, text: &str) -> Result<(), LayoutError> {
+    let layout = Layout::parse(origin, text)?;
+    let mut derived = DERIVED
+        .write()
+        .map_err(|_| LayoutError::invalid(origin, "the derived layouts' lock is poisoned"))?;
+    for (held_origin, held) in derived.iter() {
+        let other = Layout::parse(held_origin, held)?;
+        if other.id == layout.id {
+            return if held == text {
+                Ok(())
+            } else {
+                Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "layout id {:?} is already derived differently ({held_origin})",
+                        layout.id
+                    ),
+                ))
+            };
+        }
+    }
+    derived.push((origin.to_owned(), text.to_owned()));
+    Ok(())
+}
+
+/// The registered derived layouts ([register_derived]); none when the lock is poisoned, which
+/// only a panic inside [register_derived] leaves behind.
+fn derived_sources() -> Vec<(String, String)> {
+    DERIVED.read().map(|held| held.clone()).unwrap_or_default()
 }
 
 fn cache_paths() -> Result<Vec<PathBuf>, LayoutError> {
@@ -3634,6 +3743,25 @@ id = "one"
 [match]
 model_types = ["synthetic"]
 "#;
+
+    /// A small Hugging Face release ships a lone `model.safetensors` and no index; the base's
+    /// open reads it from the file's own header, as conversion does.
+    #[test]
+    fn a_single_file_checkpoint_opens_without_an_index() {
+        use sparkflash_weights::WeightSource;
+        let dir = tempfile::tempdir().expect("a directory");
+        let header = br#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header);
+        file.extend_from_slice(&[0u8; 8]);
+        std::fs::write(dir.path().join("model.safetensors"), file).expect("a shard");
+        let index = dir.path().join("model.safetensors.index.json");
+        let source = open_checkpoint(dir.path(), &index).expect("a single-file checkpoint");
+        assert!(source.index().weight_map.contains_key("w"));
+        assert!(source.contains("w"));
+        // An index named elsewhere is the caller's, and still must exist.
+        assert!(open_checkpoint(dir.path(), &dir.path().join("other.json")).is_err());
+    }
 
     #[test]
     fn a_file_is_parsed_and_matched_by_model_type() {

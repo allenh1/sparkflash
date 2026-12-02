@@ -281,11 +281,9 @@ Rules for a new switch:
 
 `diagnostics.vision` is the neutral vision switch. Its alias `SPARKFLASH_VISION` is on unless
 it is `off` (or the profile's other off spellings, `0` and `false`); the profile's parser
-refuses anything else. Inkling's group reads the same variable at open as well as through the
-profile, because every rank must choose the same engine: a rank 0 with the tower keeps the fused
-group, and a text-only rank 0 takes the tick group and refuses an image before any frame. The
-per-model `SPARKFLASH_INKLING_VISION` is refused by `REFUSED_ENV` with `SPARKFLASH_VISION` in
-the message. The deployed site file that still sets the old name changes in the deploy that
+refuses anything else. The per-model `SPARKFLASH_INKLING_VISION` is refused by `REFUSED_ENV`
+with `SPARKFLASH_VISION` in the message; since 2026-11-30 Inkling serves on the base, and every
+other name its deleted crate read is refused the same way. The deployed site file that still sets the old name changes in the deploy that
 carries this rename, and that deploy waits for the owner's go-ahead; the repository does not edit
 the deployed file.
 
@@ -382,10 +380,10 @@ canonical preset for a released family or `ModelProfile::default()` plus the dec
 overrides for a novel one. `MODELS` remains the canonical preset list, not a closed gate.
 
 `sparkflash convert --model ORG/REPO` dispatches from the same plan: the family's `ARMS`
-entry names the converter its checkpoint goes through (the Qwen pack's own, Inkling's
-plan-ordered writer, DeepSeek's B12x converter; GLM's ranks take the base's converted format
-since the GLM crate was deleted on 2026-11-26), and a family with no entry goes to the generic
-dynamic writer.
+entry names the converter its checkpoint goes through (the Qwen pack's own, DeepSeek's B12x
+converter; GLM's ranks take the base's converted format since the GLM crate was deleted on
+2026-11-26, and Inkling's since its crate was deleted on 2026-11-30, when its plan-ordered writer
+went too), and a family with no entry goes to the generic dynamic writer.
 
 **Phase-4 status.** `EngineBuilder`, `ArchitectureTensorPlan` and `SlotPack` are merged. The
 released Qwen and GLM arms implement `EngineBuilder` (`PartsDeviceBackend`; GLM's went with its

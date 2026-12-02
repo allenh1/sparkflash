@@ -17,8 +17,8 @@
 // Apache License 2.0), as the host plan in sparkflash_vision::plan::inkling does. No Transformers
 // source is copied; see NOTICE.
 
-//! Inkling-2-Small's vision tower on one device, as launches of the shared vision bodies: the one
-//! driver the Inkling crate and the base both run (doc 09 I).
+//! Inkling-2-Small's vision tower on one device, as launches of the shared vision bodies: the
+//! driver the base runs (doc 09 I).
 //!
 //! The ViT is 1024 wide with 16 heads of 64, DeepSeek's geometry, so its GEMM and attention are
 //! DeepSeek's tower kernels (kernels/opt_vision_sm121.cu) unchanged, and the weight arena is laid

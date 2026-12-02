@@ -892,8 +892,8 @@ function familyFor(weights) {
 }
 
 // Moving to another family resets the knobs only the old one read, and starts the new one at its
-// own lane count: four fused lanes for a lane group, the scheduler's 32 for V4.1. Inkling starts
-// at 4,096-row prefill chunks, which a 1M window leaves room for.
+// own lane count: four lanes for a lane group, the scheduler's 32 for V4.1. The prefill chunk
+// starts empty, which keeps the family profile's own chunk.
 function resetRuntimeFor(weights) {
   const family = familyFor(weights);
   const limits = S.state?.limits || {};
@@ -901,7 +901,7 @@ function resetRuntimeFor(weights) {
   $("drafting").value = "default";
   $("lane-memory").value = "";
   $("joint-rounds").checked = true;
-  $("prefill-chunk").value = family?.prefill_chunk ? 4096 : "";
+  $("prefill-chunk").value = "";
 }
 
 // The lane knobs, the concurrency hint and the context presets follow the selected family.

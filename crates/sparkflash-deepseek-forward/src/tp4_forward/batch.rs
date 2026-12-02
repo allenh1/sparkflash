@@ -277,6 +277,10 @@ struct Seq {
     verify_ms: f64,
     phase_ms: [f64; 4],
     reused: Option<usize>,
+    /// The position at which this sequence outgrew the lane memory while it ran alone: no other
+    /// sequence's memory could come back, so placing it again would recompute it to the same
+    /// wall. Its next placement refuses it instead.
+    outgrew: Option<usize>,
     /// The end of the walk's last bulk chunk of this sequence, while nothing else has run on it
     /// since ([Batch::walk_mode]): a chunk that starts there appends to the packed-key store.
     walk_bulk_end: Option<usize>,
@@ -325,6 +329,7 @@ impl Seq {
             verify_ms: 0.0,
             phase_ms: [0.0; 4],
             reused: None,
+            outgrew: None,
             walk_bulk_end: None,
         }
     }
@@ -681,7 +686,31 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// declares it. A GLM serve used to print "ledger DeepSeek", then DeepSeek's kernel rows.
     /// [DeviceLayer::refuse_unbackable_lanes] on this scheduler's device.
     pub(super) fn refuse_unbackable_lanes(&self, rank: usize) -> Result<(), String> {
-        self.device.refuse_unbackable_lanes(rank)
+        self.device.refuse_unbackable_lanes(rank)?;
+        if rank == 0
+            && let Some((peak, held)) = self
+                .device
+                .lane_reach(self.lane_ahead(self.bulk_cap().is_some()))
+        {
+            eprintln!(
+                "lanes: one sequence of {} positions holds up to {} MiB on its way; the budget \
+                 backs one of up to {held} positions",
+                self.device.max_positions(),
+                peak >> 20,
+            );
+        }
+        Ok(())
+    }
+
+    /// The rows a lone prompt's tick backs past its position: a tick's (a bulk one's paired
+    /// chunks included) and the draft and verify rows behind the last.
+    fn lane_ahead(&self, bulk: bool) -> usize {
+        let paired = if bulk && self.states_pair() {
+            1 + self.inputs.bulk_more.len()
+        } else {
+            1
+        };
+        self.tick_rows(bulk, false) * paired + draft::draft_block() + self.k + 2
     }
 
     pub(super) fn ledger(&self) -> sparkflash_runtime::Ledger {
@@ -1467,7 +1496,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             // fit even alone is refused now, not at the end of its prefill.
             let end = target + draft::draft_block() + self.k + 2;
             let ahead = self.tick_rows(bulk, false);
-            let fits = self.device.lane_fits(end, ahead);
+            let outgrew = self.seqs[index].outgrew;
+            let fits = outgrew.is_none() && self.device.lane_fits(end, self.lane_ahead(bulk));
             if !fits
                 || !self.grow(
                     lane,
@@ -1480,12 +1510,23 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 }
                 let id = self.seqs[index].id;
                 self.seqs[index].done = true;
+                let error = match outgrew {
+                    Some(rows) => format!(
+                        "a sequence of {target} tokens outgrew the device's lane memory at {rows} \
+                         positions while it ran alone (runtime.lane_memory_mb, \
+                         SPARKFLASH_LANE_MEMORY_MB)"
+                    ),
+                    None => format!(
+                        "a sequence of {target} tokens does not fit the device's lane memory (SPARKFLASH_LANE_MEMORY_MB)"
+                    ),
+                };
+                if self.inputs.rank == 0 {
+                    eprintln!("batch: refused sequence {id}: {error}");
+                }
                 out.push(Emission {
                     seq: id,
                     tokens: Vec::new(),
-                    done: Some(Err(format!(
-                        "a sequence of {target} tokens does not fit the device's lane memory (SPARKFLASH_LANE_MEMORY_MB)"
-                    ))),
+                    done: Some(Err(error)),
                 });
                 continue;
             }
@@ -1621,6 +1662,17 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         if recurrent {
             start = recurrent_start(start, self.device.recurrent_point(src));
         }
+        // A drafter whose lane state lives beside the lane's memory resumes only where that state
+        // can be carried (D145); a recurrent state stays at the point `src` saved.
+        if let Some(draft) = self.draft {
+            let carried = self
+                .device
+                .resume_boundary(self.device.draft_adopt_start(draft, src, start, shared));
+            if recurrent && carried != start {
+                return Ok(());
+            }
+            start = carried;
+        }
         if start < seq.pos + ADOPT_MIN {
             return Ok(());
         }
@@ -1633,6 +1685,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         if recurrent {
             self.device.recurrent_adopt(own, src, start)?;
+        }
+        if let Some(draft) = self.draft {
+            self.device.draft_adopt(draft, own, src, start)?;
         }
         self.lanes[own].skip_end = skip_end;
         let bulk = self.bulk_from(target, start);
@@ -1712,6 +1767,16 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             else {
                 return Ok(false);
             };
+            if victim == index
+                && self
+                    .seqs
+                    .iter()
+                    .filter(|seq| !seq.done && seq.lane.is_some())
+                    .count()
+                    == 1
+            {
+                self.seqs[index].outgrew = Some(rows);
+            }
             self.preempt(victim)?;
             if victim == index {
                 return Ok(false);

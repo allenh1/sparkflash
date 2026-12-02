@@ -805,9 +805,17 @@ fn stored_formats(
             if let Some(range) = declared {
                 Some(range.format)
             } else {
+                // An E4M3 tile expert's scale is read in the dtype its plane is stored in, as a
+                // dense tensor's is ([stored_scale]): a declaration that names no scale dtype
+                // would otherwise state a BF16 plane as f32 words.
+                let expert_format = stored_scale(
+                    architecture.quantization.expert_format,
+                    &tensor.name,
+                    &scale_dtypes,
+                );
                 match tensor.dtype {
                     LayoutDtype::Expert | LayoutDtype::U8 | LayoutDtype::F4E2M1 => {
-                        Some(architecture.quantization.expert_format.stored_format())
+                        Some(expert_format.stored_format())
                     }
                     LayoutDtype::F8E4M3 => {
                         let row_scaled = layout_scale_name(&tensor.name)
@@ -816,7 +824,7 @@ fn stored_formats(
                         Some(if row_scaled {
                             StoredFormat::MXFP8_ROW_32
                         } else {
-                            match architecture.quantization.expert_format {
+                            match expert_format {
                                 format @ WeightFormat::Fp8Tile { .. } => format.stored_format(),
                                 _ => StoredFormat::MXFP8_32,
                             }
@@ -838,10 +846,13 @@ fn stored_formats(
         // `ffn.shared_experts.*` and the layout claims them under [Part::Moe], but their
         // arithmetic is the class their own dtype declares, not the routed experts' packed class
         // beside them. Tally those tensors by block so the forward can state the shared expert's
-        // format without borrowing a dense-MLP part the layer does not carry.
+        // format without borrowing a dense-MLP part the layer does not carry. Its tile scale is
+        // read in the dtype its plane is stored in, as a dense tensor's is ([stored_scale]).
         if tensor.role == "shared_expert"
             && let Some(block) = tensor.block
-            && let Some(format) = layout_format(tensor.dtype, architecture).map(stored_arrangement)
+            && let Some(format) = layout_format(tensor.dtype, architecture)
+                .map(|format| stored_scale(format, &tensor.name, &scale_dtypes))
+                .map(stored_arrangement)
         {
             add_format(
                 shared_expert_totals.entry(block).or_default(),

@@ -239,6 +239,31 @@ impl DraftDevice for StatedDraftDevice<'_, '_> {
 }
 
 /// D2: DFlash 2 drafter state on the base.
+/// What a lane's DFlash 2 rings hold for the sequence it runs (D145): every position in
+/// `[floor.max(end - ring), end)`, `ring` the rings' positions. A ring slot holds the last position
+/// committed to it, and a lane that resumes a sequence (its own earlier one, or a prefix adopted
+/// from another lane) may find slots holding positions of a different turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RingSpan {
+    floor: usize,
+    end: usize,
+}
+
+impl RingSpan {
+    /// The span after committing `n` positions at `p0` to rings holding `span`. Positions before
+    /// `p0` stay this sequence's (a resume shares them), but only those the rings still hold: from
+    /// the old span's start, and none when the rings hold nothing up to `p0`. A commit from 0
+    /// resets the rings.
+    fn committed(span: Option<Self>, p0: usize, n: usize, ring: usize) -> Self {
+        let floor = match span {
+            _ if p0 == 0 => 0,
+            Some(span) if span.end >= p0 => span.floor.max(span.end.saturating_sub(ring)).min(p0),
+            _ => p0,
+        };
+        Self { floor, end: p0 + n }
+    }
+}
+
 pub(super) struct DFlash2Draft {
     dflash: GpuDflash2,
     embed_table: Deviceptr,
@@ -257,6 +282,8 @@ pub(super) struct DFlash2Draft {
     embed_kernel: Kernel,
     add_kernel: Kernel,
     scratches: RefCell<BTreeMap<usize, DraftScratch>>,
+    /// Per lane, what its rings hold ([RingSpan]).
+    spans: RefCell<BTreeMap<usize, RingSpan>>,
     scratch_allocs: RefCell<Vec<Deviceptr>>,
     gather_seq: Cell<u64>,
     allocations: Vec<Deviceptr>,
@@ -346,6 +373,7 @@ impl DFlash2Draft {
             embed_kernel,
             add_kernel,
             scratches: RefCell::new(BTreeMap::new()),
+            spans: RefCell::new(BTreeMap::new()),
             scratch_allocs: RefCell::new(Vec::new()),
             gather_seq: Cell::new(0x5000_0000),
             allocations,
@@ -426,7 +454,29 @@ impl DFlash2Draft {
             self.dflash
                 .commit(&dev, &bound, seg.row0, seg.n, seg.p0)
                 .map_err(|error| format!("stated dflash2 commit: {error}"))?;
+            let ring = self.dflash.config.ring_positions();
+            let mut spans = self.spans.borrow_mut();
+            let span = spans.get(&lane).copied();
+            spans.insert(lane, RingSpan::committed(span, seg.p0, seg.n, ring));
         }
+        Ok(())
+    }
+
+    /// Carries `src`'s rings to `own`, which adopts `src`'s prefix (D145). The rings are this
+    /// drafter's, beside the lane's memory, so the lane copy does not carry them; `own`'s next
+    /// commit reads what they hold from the span ([RingSpan::committed]).
+    fn adopt(&self, cuda: &Cuda, own: usize, src: usize) -> Result<(), String> {
+        let Some(span) = self.spans.borrow().get(&src).copied() else {
+            self.spans.borrow_mut().remove(&own);
+            return Ok(());
+        };
+        let config = &self.dflash.config;
+        let from = self.ensure_scratch(cuda, src, false)?;
+        let to = self.ensure_scratch(cuda, own, false)?;
+        let (source, floats) = from.rings_region(config);
+        let (target, _) = to.rings_region(config);
+        cuda.copy_dtod_async(&target, &source, floats * 4)?;
+        self.spans.borrow_mut().insert(own, span);
         Ok(())
     }
 
@@ -458,7 +508,14 @@ impl DFlash2Draft {
         };
         let mut out = Vec::with_capacity(blocks.len());
         for block in blocks {
-            let scratch = self.ensure_scratch(device.cuda, block.lane, false)?;
+            let floor = self
+                .spans
+                .borrow()
+                .get(&block.lane)
+                .map_or(block.d, |span| span.floor);
+            let scratch = self
+                .ensure_scratch(device.cuda, block.lane, false)?
+                .with_floor(floor);
             self.dflash
                 .score(
                     &dev,
@@ -552,6 +609,18 @@ struct MtpLane {
     idx_keys: Deviceptr,
     idx_gates: Deviceptr,
     idx_pooled: Deviceptr,
+    /// The position an adoption carried this lane's latents to (D145): a seed starting there
+    /// enters as at position 0, its first row's latent (the position before) already in place.
+    adopted: Option<usize>,
+}
+
+/// The bytes a position takes in each of an [MtpLane]'s caches.
+#[derive(Clone, Copy)]
+struct MtpRows {
+    latent: usize,
+    scale: usize,
+    key: usize,
+    pool: usize,
 }
 
 /// D1 + D3: GLM's MTP layer (`mtp.0.*`) run as a stated draft stack on the base.
@@ -585,6 +654,8 @@ pub(super) struct MtpDraft {
     partials: Deviceptr,
     counters: Deviceptr,
     lanes: RefCell<BTreeMap<usize, MtpLane>>,
+    /// Per lane, the end of its last seed: its latents hold every position before `end - 1`.
+    ends: RefCell<BTreeMap<usize, usize>>,
     lane_allocs: RefCell<Vec<Deviceptr>>,
     gather_seq: Cell<u64>,
     allocations: Vec<Deviceptr>,
@@ -867,6 +938,7 @@ impl MtpDraft {
             partials,
             counters,
             lanes: RefCell::new(BTreeMap::new()),
+            ends: RefCell::new(BTreeMap::new()),
             lane_allocs: RefCell::new(Vec::new()),
             gather_seq: Cell::new(0x6000_0000),
             allocations,
@@ -902,17 +974,40 @@ impl MtpDraft {
         Ok(*seed)
     }
 
-    fn ensure_lane(&self, device: &DeviceLayer<'_>, lane: usize) -> Result<MtpLane, String> {
-        let mut lanes = self.lanes.borrow_mut();
-        if let Some(&entry) = lanes.get(&lane) {
-            return Ok(entry);
-        }
+    /// The bytes a position takes in each of a lane's caches.
+    fn lane_rows(&self, device: &DeviceLayer<'_>) -> Result<MtpRows, String> {
         let stated = device
             .stated
             .as_ref()
             .ok_or("stated mtp: no stated device")?;
         let values = crate::plan::description().values();
         let latent = values.absorbed_latent.map_or(512, |cfg| cfg.kv_lora_rank);
+        Ok(MtpRows {
+            latent: if stated.e4m3_latent {
+                latent
+            } else {
+                latent * 4
+            },
+            scale: if stated.e4m3_latent {
+                latent.div_ceil(ACTIVATION_TILE) * 4
+            } else {
+                0
+            },
+            key: if self.absorbed.indexer.is_some() {
+                values.index_head_dim * 4
+            } else {
+                0
+            },
+            pool: values.stated().index_pool.max(1),
+        })
+    }
+
+    fn ensure_lane(&self, device: &DeviceLayer<'_>, lane: usize) -> Result<MtpLane, String> {
+        let mut lanes = self.lanes.borrow_mut();
+        if let Some(&entry) = lanes.get(&lane) {
+            return Ok(entry);
+        }
+        let sizes = self.lane_rows(device)?;
         let cap = device.max_positions;
         let mut extra = self.lane_allocs.borrow_mut();
         let mut alloc = |bytes: usize| -> Result<Deviceptr, String> {
@@ -928,30 +1023,18 @@ impl MtpDraft {
         device
             .cuda
             .memset_d8_async(last_hidden, 0, device.dim * 4)?;
-        let latent_row = if stated.e4m3_latent {
-            latent
-        } else {
-            latent * 4
-        };
-        let latent_buf = alloc(cap * latent_row)?;
-        let scale_row = if stated.e4m3_latent {
-            latent.div_ceil(ACTIVATION_TILE) * 4
-        } else {
-            0
-        };
-        let latent_scales = if scale_row > 0 {
-            alloc(cap * scale_row)?
+        let latent_buf = alloc(cap * sizes.latent)?;
+        let latent_scales = if sizes.scale > 0 {
+            alloc(cap * sizes.scale)?
         } else {
             Deviceptr(0)
         };
-        let (idx_keys, idx_gates, idx_pooled) = if self.absorbed.indexer.is_some() {
-            let key_row = values.index_head_dim * 4;
-            let pool = values.stated().index_pool.max(1);
-            let pooled_rows = cap.div_ceil(pool);
+        let (idx_keys, idx_gates, idx_pooled) = if sizes.key > 0 {
+            let pooled_rows = cap.div_ceil(sizes.pool);
             (
-                alloc(cap * key_row)?,
-                alloc(cap * key_row)?,
-                alloc(pooled_rows * key_row)?,
+                alloc(cap * sizes.key)?,
+                alloc(cap * sizes.key)?,
+                alloc(pooled_rows * sizes.key)?,
             )
         } else {
             (Deviceptr(0), Deviceptr(0), Deviceptr(0))
@@ -966,9 +1049,60 @@ impl MtpDraft {
             idx_keys,
             idx_gates,
             idx_pooled,
+            adopted: None,
         };
         lanes.insert(lane, entry);
         Ok(entry)
+    }
+
+    /// The resume point a lane adopting `src`'s prefix (`shared` positions) at `start` can take
+    /// (D145). The latents are this layer's, beside the lane's memory: `src` holds every position
+    /// before its last seed's end less one, the adopted lane needs every position before `start`,
+    /// and the latent before `start` reads the token at `start`, which must be a shared one.
+    fn adopt_start(&self, src: usize, start: usize, shared: usize) -> usize {
+        self.ends.borrow().get(&src).map_or(0, |&end| {
+            start
+                .min(end.saturating_sub(1))
+                .min(shared.saturating_sub(1))
+        })
+    }
+
+    /// Carries `src`'s latents and index rows before `start` to `own`, and has `own`'s next seed
+    /// enter at `start` without rewriting the latent before it ([MtpLane::adopted]).
+    fn adopt(
+        &self,
+        device: &DeviceLayer<'_>,
+        own: usize,
+        src: usize,
+        start: usize,
+    ) -> Result<(), String> {
+        if start == 0 || !self.ends.borrow().contains_key(&src) {
+            return Ok(());
+        }
+        let sizes = self.lane_rows(device)?;
+        let from = self.ensure_lane(device, src)?;
+        let to = self.ensure_lane(device, own)?;
+        let cuda = device.cuda;
+        let copy = |to: Deviceptr, from: Deviceptr, bytes: usize| -> Result<(), String> {
+            if bytes == 0 || to.0 == 0 {
+                return Ok(());
+            }
+            cuda.copy_dtod_async(&to, &from, bytes)
+        };
+        copy(to.latent, from.latent, start * sizes.latent)?;
+        copy(to.latent_scales, from.latent_scales, start * sizes.scale)?;
+        copy(to.idx_keys, from.idx_keys, start * sizes.key)?;
+        copy(to.idx_gates, from.idx_gates, start * sizes.key)?;
+        copy(
+            to.idx_pooled,
+            from.idx_pooled,
+            start.div_ceil(sizes.pool) * sizes.key,
+        )?;
+        if let Some(entry) = self.lanes.borrow_mut().get_mut(&own) {
+            entry.adopted = Some(start);
+        }
+        self.ends.borrow_mut().insert(own, start);
+        Ok(())
     }
 
     fn rmsnorm(
@@ -1131,7 +1265,8 @@ impl MtpDraft {
                 seg.lane
             };
             let lane = self.ensure_lane(device, lane_id)?;
-            let first = usize::from(seg.p0 == 0);
+            // A seed entering where an adoption carried the latents writes none before it.
+            let first = usize::from(seg.p0 == 0 || lane.adopted == Some(seg.p0));
             let rows_n = seg.n - first;
             if rows_n > 0 {
                 let seed = self.seed_rows(device, rows_n)?;
@@ -1223,7 +1358,9 @@ impl MtpDraft {
             if let Some(entry) = self.lanes.borrow_mut().get_mut(&lane_id) {
                 entry.recent_p0 = seg.p0 + skip;
                 entry.recent_n = keep;
+                entry.adopted = None;
             }
+            self.ends.borrow_mut().insert(lane_id, seg.p0 + seg.n);
         }
         Ok(())
     }
@@ -1982,6 +2119,32 @@ impl StatedDraftState {
         }
     }
 
+    /// The resume point a lane adopting `src`'s prefix (`shared` positions) at `start` can take,
+    /// for a drafter whose lane state lives beside the lane's memory (D145). The DFlare drafter's
+    /// and the draft stage's lane state is the lane copy's, or enters on zero.
+    pub(super) fn adopt_start(&self, src: usize, start: usize, shared: usize) -> usize {
+        match &self.kind {
+            StatedDraftKind::DFlash2(_) => start,
+            StatedDraftKind::Mtp(m) => m.adopt_start(src, start, shared),
+            StatedDraftKind::Dflare(_) | StatedDraftKind::Stage(_) => start,
+        }
+    }
+
+    /// Carries `src`'s drafter lane state to `own` for an adoption at `start` (D145).
+    pub(super) fn adopt(
+        &self,
+        device: &DeviceLayer<'_>,
+        own: usize,
+        src: usize,
+        start: usize,
+    ) -> Result<(), String> {
+        match &self.kind {
+            StatedDraftKind::DFlash2(d) => d.adopt(device.cuda, own, src),
+            StatedDraftKind::Mtp(m) => m.adopt(device, own, src, start),
+            StatedDraftKind::Dflare(_) | StatedDraftKind::Stage(_) => Ok(()),
+        }
+    }
+
     pub(super) fn seed(
         &self,
         device: &DeviceLayer<'_>,
@@ -2036,7 +2199,7 @@ impl StatedDraftState {
 
 #[cfg(test)]
 mod tests {
-    use super::selected_drafts;
+    use super::{RingSpan, selected_drafts};
 
     /// A block of eight writes seven drafts from word 0 and their confidences from word 8: the
     /// first draft is word 0's, never the word after it.
@@ -2096,5 +2259,41 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn a_resumed_lane_reads_only_the_ring_positions_of_its_own_sequence() {
+        // D145, at DFlash 2's ring (2047 + 1 + 8).
+        let ring = 2056;
+        let fresh = RingSpan::committed(None, 0, 100, ring);
+        assert_eq!(fresh, RingSpan { floor: 0, end: 100 });
+        // A step after a rejected verify resumes inside the span: nothing changes.
+        let step = RingSpan::committed(Some(fresh), 96, 4, ring);
+        assert_eq!(step, RingSpan { floor: 0, end: 100 });
+        // A 22k-token turn wraps the ring; a later turn resuming its 36-token prefix finds those
+        // slots holding the long turn's positions, so it reads from 36 on.
+        let long = RingSpan::committed(Some(fresh), 0, 22_131, ring);
+        let resumed = RingSpan::committed(Some(long), 36, 64, ring);
+        assert_eq!(
+            resumed,
+            RingSpan {
+                floor: 36,
+                end: 100
+            }
+        );
+        // A resume inside the window the ring still holds keeps it.
+        let near = RingSpan::committed(Some(long), 22_000, 10, ring);
+        assert_eq!(
+            near,
+            RingSpan {
+                floor: 22_131 - ring,
+                end: 22_010
+            }
+        );
+        // A lane whose rings stop short of the resume point (or hold nothing) reads from it.
+        assert_eq!(RingSpan::committed(Some(fresh), 500, 8, ring).floor, 500);
+        assert_eq!(RingSpan::committed(None, 500, 8, ring).floor, 500);
+        // A commit from 0 resets the rings.
+        assert_eq!(RingSpan::committed(Some(resumed), 0, 8, ring).floor, 0);
     }
 }
