@@ -342,7 +342,8 @@ impl TiledProjection {
     /// `output[rows][matrix.rows] = input[rows][matrix.columns] x matrixᵀ`, both f32, through
     /// `scratch`: the row GEMV up to [GEMV_MAX_BATCH] rows, the bulk tiles past that (the row
     /// GEMV's bits when `exact`), then rounded to BF16 in place when `held`: by the bulk kernel
-    /// on its store, or by the rounding pass after a row GEMV (the same bits).
+    /// or the tensor-core row GEMV on its store, or by the rounding pass after the other row
+    /// GEMVs (the same bits).
     ///
     /// # Errors
     /// An input that is not 16-byte aligned, a bulk input the scratch cannot quantise, or the
@@ -363,11 +364,7 @@ impl TiledProjection {
             ));
         }
         if rows <= GEMV_MAX_BATCH {
-            self.gemv(cx, scratch, matrix, (input, output), rows)?;
-            if held {
-                self.hold(cx, output, rows * matrix.rows)?;
-            }
-            Ok(())
+            self.gemv_held(cx, scratch, matrix, (input, output), rows, held)
         } else if exact {
             self.exact(cx, scratch, matrix, (input, output), rows, held)
         } else {
@@ -388,8 +385,8 @@ impl TiledProjection {
         crate::roles::round_bf16(cx, self.hold, values, count)
     }
 
-    /// [Self::gemv] over one part's `rows` rows, its outputs then rounded by the pass when
-    /// `held`: the part a bulk route leaves on the row GEMV.
+    /// [Self::gemv] over one part's `rows` rows, its outputs rounded when `held`: on the
+    /// tensor-core kernel's store, or by the pass after the other row GEMVs (the same bits).
     fn gemv_held<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -399,8 +396,8 @@ impl TiledProjection {
         rows: usize,
         held: bool,
     ) -> Result<(), BackendError> {
-        self.gemv(cx, scratch, part, (input, out), rows)?;
-        if held {
+        let rounded = self.gemv(cx, scratch, part, (input, out), rows, held)?;
+        if held && !rounded {
             self.hold(cx, out, rows * part.rows)?;
         }
         Ok(())
@@ -413,7 +410,8 @@ impl TiledProjection {
     }
 
     /// The tiled GEMV over up to [GEMV_GROUP_ROWS] rows a launch, a group of [GEMV_MAX_BATCH]
-    /// rows a z-block, each the small launch's arithmetic.
+    /// rows a z-block, each the small launch's arithmetic. Returns whether the launches rounded
+    /// their outputs to BF16 ([Self::gemv_launch]).
     fn gemv<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -421,11 +419,13 @@ impl TiledProjection {
         matrix: &TiledMatrix,
         (input, output): (Deviceptr, Deviceptr),
         rows: usize,
-    ) -> Result<(), BackendError> {
+        held: bool,
+    ) -> Result<bool, BackendError> {
         let mut done = 0;
+        let mut rounded = held;
         while done < rows {
             let count = GEMV_GROUP_ROWS.min(rows - done);
-            self.gemv_launch(
+            rounded &= self.gemv_launch(
                 cx,
                 scratch,
                 matrix,
@@ -434,12 +434,16 @@ impl TiledProjection {
                     output.offset(done * matrix.rows * 4),
                 ),
                 count,
+                held,
             )?;
             done += count;
         }
-        Ok(())
+        Ok(rounded)
     }
 
+    /// One launch of the row GEMV. Returns whether it rounded its outputs to BF16: the
+    /// tensor-core kernel does on its store when `held`; the others leave a held output to the
+    /// rounding pass ([Self::hold]).
     fn gemv_launch<L: Launcher + ?Sized>(
         &self,
         cx: &L,
@@ -447,7 +451,8 @@ impl TiledProjection {
         matrix: &TiledMatrix,
         (input, output): (Deviceptr, Deviceptr),
         rows: usize,
-    ) -> Result<(), BackendError> {
+        held: bool,
+    ) -> Result<bool, BackendError> {
         let tiles = matrix.rows.div_ceil(TILE_ROWS);
         if let Some(kernel) = self.mma_kernel(matrix, rows) {
             let mut args = vec![
@@ -461,7 +466,8 @@ impl TiledProjection {
                 scratch.counters.0,
             ];
             args.extend(matrix.parts.map(|start| start as u64));
-            return cx.launch(
+            args.push(u64::from(held));
+            cx.launch(
                 kernel,
                 (
                     (
@@ -472,7 +478,8 @@ impl TiledProjection {
                     (BLOCK, 1, 1),
                 ),
                 &args,
-            );
+            )?;
+            return Ok(held);
         }
         let (kernel, splits, mut args) = match (matrix.scales, matrix.packed) {
             (None, Some(planes)) => (
@@ -512,7 +519,8 @@ impl TiledProjection {
             kernel,
             ((tiles as u32, splits as u32, groups), (BLOCK, 1, 1)),
             &args,
-        )
+        )?;
+        Ok(false)
     }
 
     /// The tensor-core row GEMV for `rows` rows of `matrix`, when it takes them: a plain BF16
@@ -700,8 +708,8 @@ impl TiledProjection {
         held: bool,
     ) -> Result<(), BackendError> {
         if rows <= GEMV_GROUP_ROWS {
-            self.gemv_launch(cx, scratch, matrix, (input, output), rows)?;
-            if held {
+            let rounded = self.gemv_launch(cx, scratch, matrix, (input, output), rows, held)?;
+            if held && !rounded {
                 self.hold(cx, output, rows * matrix.rows)?;
             }
             return Ok(());

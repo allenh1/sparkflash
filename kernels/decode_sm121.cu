@@ -1530,8 +1530,10 @@ extern "C" __global__ void __launch_bounds__(TOKEN_TG_THREADS, 2)
 // token_gemv_tiled_bf16_mma_n{1,2,4}: token_gemv_tiled_bf16_parts on the tensor cores.
 // ---------------------------------------------------------------------------------------------
 //
-// The same operands, argument list, splits (one split a run of 256-column rounds, the host's
-// tiled_gemv_splits), scratch and TokenTgPartStore layout as the FMA kernel, with each 32-column
+// The same operands, splits (one split a run of 256-column rounds, the host's tiled_gemv_splits),
+// scratch and TokenTgPartStore layout as the FMA kernel, and its argument list with `hold` after
+// it (nonzero: each output rounded to BF16 on its store, as a held projection keeps it, in place
+// of the rounding pass that would follow), with each 32-column
 // step's products on mma.sync m16n8k16 (BF16 x BF16, f32 sums): the weight's rows are the MMA's
 // A rows, the tokens its B columns. Grid (ceil(rows / 32), splits, ceil(batch / 32)), 256 threads:
 // blockIdx.z is a group of 32 tokens with its own partials (`splits * tiles * 32 * 32` floats) and
@@ -1588,11 +1590,18 @@ __device__ __forceinline__ unsigned long long tgm_part_index(int row, int token,
            start;
 }
 
+// A held output: the sum rounded to BF16, the bits the separate rounding pass (draft_round)
+// leaves on it.
+__device__ __forceinline__ float tgm_held(const float value) {
+    return __bfloat162float(__float2bfloat16(value));
+}
+
 template <int N>
 __device__ __forceinline__ void token_tiled_gemv_mma(
     const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
     const int rows, const int columns, const int batch, float* __restrict__ partials,
-    unsigned int* __restrict__ counters, const int second, const int third, const int fourth) {
+    unsigned int* __restrict__ counters, const int second, const int third, const int fourth,
+    const int hold) {
     // The round's weights (32 rows of TGM_ROW_BYTES), then the warp partials,
     // [warp][accumulator][lane]: 2 m16 tiles x N n8 tiles x 4.
     constexpr int kStage = TGM_TILE * TGM_ROW_BYTES;
@@ -1751,7 +1760,7 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
         for (int q = 0; q < TGM_WARPS; ++q) s += red[q][e][l];
         if (splits == 1) {
             y[tgm_part_index(tile * TGM_TILE + row, first + token, rows, batch, second, third,
-                             fourth)] = s;
+                             fourth)] = hold ? tgm_held(s) : s;
         } else {
             mine[token * TGM_TILE + row] = s;
         }
@@ -1773,7 +1782,7 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
         for (int q = 1; q < splits; ++q)
             s += __ldcg(p + (unsigned long long)q * tiles * TGM_TILE * TGM_GROUP);
         y[tgm_part_index(tile * TGM_TILE + row, first + token, rows, batch, second, third,
-                         fourth)] = s;
+                         fourth)] = hold ? tgm_held(s) : s;
     }
     if (threadIdx.x == 0) counters[tile] = 0u;
 }
@@ -1782,13 +1791,13 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
     extern "C" __global__ void __launch_bounds__(TGM_WARPS * 32) name(                             \
         const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,  \
         int rows, int columns, int batch, float* __restrict__ partials,                           \
-        unsigned int* __restrict__ counters, int second, int third, int fourth) {                 \
+        unsigned int* __restrict__ counters, int second, int third, int fourth, int hold) {       \
         if (columns % 8 != 0 || first_group_past(batch)) {                                        \
             OPT_PDL_ENTRY();                                                                       \
             return;                                                                                \
         }                                                                                          \
         token_tiled_gemv_mma<N>(w, x, y, rows, columns, batch, partials, counters, second, third, \
-                                fourth);                                                           \
+                                fourth, hold);                                                     \
     }
 
 __device__ __forceinline__ bool first_group_past(const int batch) {
