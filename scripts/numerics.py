@@ -671,8 +671,19 @@ def declaration_findings(
     retired = {entry_key(entry): entry for entry in head["retired"]}
     for key, entry in head_configs.items():
         name = key_text(dict(zip(KEY_FIELDS, key)))
+        approval = entry.get("approved")
+        problem = approval_problem(entry)
         old = base_configs.get(key)
         if old is None:
+            # A new configuration's first capture declares no change; an approval records one
+            # bump it lets land, so neither a malformed nor a well-formed one rides along here.
+            if problem:
+                findings.append(f"{name}: {problem}")
+            elif approval is not None:
+                findings.append(
+                    f"{name}: a new entry carries an approval at version {entry['version']} with "
+                    "no bump to record; an approval records the bump it lets land"
+                )
             continue
         bumped = entry["version"] > old["version"]
         if entry["version"] < old["version"]:
@@ -684,9 +695,7 @@ def declaration_findings(
             findings.append(f"{name}: evidence {old['evidence']} -> {entry['evidence']} without a version bump")
         # An approval is part of the record, like a version: it is well formed, its report exists,
         # and it is neither removed nor added without the bump it records.
-        approval = entry.get("approved")
         old_approval = old.get("approved")
-        problem = approval_problem(entry)
         if problem:
             findings.append(f"{name}: {problem}")
         if old_approval is not None and approval is None:
@@ -1375,6 +1384,31 @@ def self_test() -> int:
         base = synthetic_registry([synthetic_entry(1, old)], False)
         head = synthetic_registry([entry], False, anchored=anchor_present)
         findings = declaration_findings(base, head, files(old), files(reference, extra), changed)
+        ok = bool(findings) == refused
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {'refused' if findings else 'passed'}")
+        for finding in findings:
+            print(f"       {finding}")
+
+    # A configuration the base does not have is a first capture, not a bump: an approval has no
+    # bump to record, and a malformed one is refused like any other.
+    new_entry_cases = [
+        ("a plain new entry", synthetic_entry(1, old), False),
+        (
+            "a malformed approval on a new entry",
+            synthetic_entry(1, old, approved=dict(approval, decision="")),
+            True,
+        ),
+        (
+            "a well-formed approval on a new entry",
+            synthetic_entry(1, old, approved=approval),
+            True,
+        ),
+    ]
+    for name, entry, refused in new_entry_cases:
+        base = synthetic_registry([], False)
+        head = synthetic_registry([entry], False, anchored=True)
+        findings = declaration_findings(base, head, files(old), files(old), {})
         ok = bool(findings) == refused
         failed += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {'refused' if findings else 'passed'}")

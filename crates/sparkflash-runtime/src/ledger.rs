@@ -198,18 +198,26 @@ impl Ledger {
 
     /// The drafting strategies a drafting arm states together: drafting itself, whether its
     /// lanes' rounds share one walk (`joint`, as [crate::joint_rounds] and the arm decided) and
-    /// whether a round's run reaches the request in one reply (`runs`, the drafter instance's own
-    /// [`crate::Drafter::drafts`]). `drafter` is `None` for an arm with no drafter configured;
-    /// some for a drafter the arm compiled in, whose text is its own description; and `runs`
-    /// false turns all three off with that description as the reason.
-    pub fn drafting(&mut self, drafter: Option<String>, joint: bool, runs: bool) -> &mut Self {
+    /// whether a round's run reaches the request in one reply (`runs`). `drafter` is `None` for
+    /// an arm with no drafter configured, and some for one the arm compiled in, whose text is its
+    /// own description. `drafts` is the instance's own answer ([`crate::Drafter::drafts`]): when
+    /// it is false the arm's draft switch is off and all three rows state that reason. `runs` is
+    /// a separate question - a ring arm drafts while it hands back one token a lane - and is read
+    /// only while `drafts` is true.
+    pub fn drafting(
+        &mut self,
+        drafter: Option<String>,
+        joint: bool,
+        runs: bool,
+        drafts: bool,
+    ) -> &mut Self {
         let Some(drafter) = drafter else {
             let none = "no drafter configured";
             self.set(Strategy::Drafting, Mode::off(none));
             self.set(Strategy::JointRounds, Mode::off(none));
             return self.set(Strategy::Runs, Mode::off(none));
         };
-        if !runs {
+        if !drafts {
             self.set(Strategy::Drafting, Mode::off(drafter.clone()));
             self.set(Strategy::JointRounds, Mode::off(drafter));
             return self.set(
@@ -298,7 +306,7 @@ mod tests {
     #[test]
     fn drafting_states_its_three_strategies_together() {
         let mut ledger = Ledger::new("toy");
-        ledger.drafting(Some("MTP, depth 3".into()), false, true);
+        ledger.drafting(Some("MTP, depth 3".into()), false, true, true);
         assert_eq!(
             ledger.mode(Strategy::Drafting),
             Mode::native("MTP, depth 3")
@@ -308,12 +316,17 @@ mod tests {
             Mode::Looped(_)
         ));
         assert_eq!(ledger.mode(Strategy::Runs), Mode::native(""));
-        ledger.drafting(None, true, true);
+        ledger.drafting(None, true, true, false);
         for strategy in [Strategy::Drafting, Strategy::JointRounds, Strategy::Runs] {
             assert_eq!(ledger.mode(strategy), Mode::off("no drafter configured"));
         }
         // A drafter compiled in but configured off: the type is present, the instance is not.
-        ledger.drafting(Some("SPARKFLASH_INKLING_DRAFT is off".into()), true, false);
+        ledger.drafting(
+            Some("SPARKFLASH_INKLING_DRAFT is off".into()),
+            true,
+            false,
+            false,
+        );
         assert_eq!(
             ledger.mode(Strategy::Drafting),
             Mode::off("SPARKFLASH_INKLING_DRAFT is off")
@@ -322,6 +335,22 @@ mod tests {
             ledger.mode(Strategy::JointRounds),
             Mode::off("SPARKFLASH_INKLING_DRAFT is off")
         );
+        assert_eq!(
+            ledger.mode(Strategy::Runs),
+            Mode::off("the arm holds no answers past a step")
+        );
+        // A ring arm drafts while it hands back one token a lane: `runs` false, `drafts` true.
+        ledger.drafting(
+            Some("loop-1 exit on the drafter rank".into()),
+            true,
+            false,
+            true,
+        );
+        assert!(matches!(ledger.mode(Strategy::Drafting), Mode::Native(_)));
+        assert!(matches!(
+            ledger.mode(Strategy::JointRounds),
+            Mode::Native(_)
+        ));
         assert_eq!(
             ledger.mode(Strategy::Runs),
             Mode::off("the arm holds no answers past a step")

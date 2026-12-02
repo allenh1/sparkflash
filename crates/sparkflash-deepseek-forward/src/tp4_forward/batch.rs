@@ -576,6 +576,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             )),
             true,
             true,
+            true,
         );
         ledger.set(
             Strategy::JointRounds,

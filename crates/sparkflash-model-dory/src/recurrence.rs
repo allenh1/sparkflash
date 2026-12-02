@@ -1316,6 +1316,7 @@ impl DoryRecurrenceBackend {
                 }),
                 true,
                 false,
+                drafting,
             )
             .set(
                 Strategy::PrefixReuse,

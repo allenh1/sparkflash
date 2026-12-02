@@ -51,8 +51,8 @@ injected clock is deliberately left out of the comparison, but the hold decision
 measured time (`Batch::hold_since` reads the tick's wall time), so two runs of the same binary can
 differ. The harness therefore compares each build's repetitions with each other as a control: when
 the control differs, the workload is timing-bound and an old/new difference there is reported as
-inconclusive, not as the new build's decision change. The host-independent gate for the decisions
-the clock does not drive is the replay test (sparkflash-runtime/tests/tick_trace.rs, plus the
+inconclusive, not as the new build's decision change; both exit non-zero, and the summary counts
+them apart. The host-independent gate for the decisions the clock does not drive is the replay test (sparkflash-runtime/tests/tick_trace.rs, plus the
 forward crate's CPU mirror).
 """
 
@@ -258,6 +258,17 @@ def server_args(args):
     return out
 
 
+def summary_line(pairs, differed, inconclusive):
+    """The run's last line: PASS only when every pair was read and none differed."""
+    passed = differed == 0 and inconclusive == 0
+    return "tick-trace-ab: %d pair(s), %d differ, %d inconclusive, %s" % (
+        pairs,
+        differed,
+        inconclusive,
+        "PASS" if passed else "FAIL",
+    )
+
+
 def run(args):
     os.makedirs(args.out, exist_ok=True)
     streams = [int(value) for value in args.streams.split(",")]
@@ -266,6 +277,8 @@ def run(args):
     url = "http://%s:%s" % (bind_host, bind_port)
     ok = True
     pairs = 0
+    differed = 0
+    inconclusive = 0
     for tokens in prompts:
         text = prompt_text(tokens)
         for count in streams:
@@ -334,12 +347,15 @@ def run(args):
                     continue
                 ok = False
                 if control is not None or args.reps < 2:
+                    inconclusive += 1
                     print(
                         "RESULT %s: INCONCLUSIVE, not a decision change: the same build's traces "
                         "are not reproducible"
                         % label
                     )
-    print("tick-trace-ab: %d pair(s), %s" % (pairs, "PASS" if ok else "FAIL"))
+                else:
+                    differed += 1
+    print(summary_line(pairs, differed, inconclusive))
     return 0 if ok else 1
 
 

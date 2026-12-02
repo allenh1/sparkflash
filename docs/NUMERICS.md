@@ -130,7 +130,7 @@ An entry may also carry the owner's approval of one declared change, as a nested
 approved = { decision = "tensor-core decode is an approved arithmetic change", date = "2026-11-18", report = "docs/numerics/qwen38/v2-approval.md" }
 ```
 
-The approval replaces only the three global prerequisites (§5). The declared change, the entry's own
+The approval replaces only the global `[prerequisites]` flags (§5). The declared change, the entry's own
 `report` and the model's own `[[anchor]]` still apply. It is part of the record, like a version: the
 declaration check refuses its removal, and refuses an empty `decision` or `date`, a `report` that
 does not exist, and an approved bump that changes nothing.
@@ -179,7 +179,7 @@ the push's previous tip, or the merge base with `main`). It fails:
   fingerprint is a rename, which needs no bump);
 - a bump by more than one, or a version that went down;
 - a bump while any prerequisite below is false, at the base or at the head, unless the entry
-  carries a usable `approved` record (which replaces the three global flags, not the model's own
+  carries a usable `approved` record (which replaces the global flags, not the model's own
   `[[anchor]]`);
 - an `approved` record that is not a table, whose `decision` or `date` is empty, whose `date` is
   not `YYYY-MM-DD`, or whose `report` is not under `docs/numerics/`;
@@ -215,9 +215,8 @@ kernel or a default set in Rust, is the bit gate's to catch.
 
 No version may be bumped, which is to say no arithmetic change may land, until all four are true
 in the registry's `[prerequisites]` — or the entry carries an `approved` record, the owner's
-decision that one declared change is expected, which replaces the three global flags
-(`anchor`, `coverage`, `monitors`) but nothing else; the bumping model's own `[[anchor]]` must
-still be present:
+decision that one declared change is expected, which replaces the global `[prerequisites]`
+flags but nothing else; the bumping model's own `[[anchor]]` must still be present:
 
 | Prerequisite | State |
 | :-- | :-- |
@@ -280,7 +279,9 @@ ignored where they cannot be honoured:
 ## 7. Where it stands
 
 Measured 2026-11-03 on sm_121a from the official checkpoints. Every served configuration below is
-registered at version 1.
+registered at the version its entry names. GLM-5.3-Flash's row is version 1's distance from its
+anchor; the entry is now at version 2, whose anchor comparison is owed (tracked in
+[its report](numerics/glm53/v2-fp8-token-body.md)).
 
 | Configuration | Evidence | Anchor | Distance from the anchor |
 | :-- | :-- | :-- | :-- |

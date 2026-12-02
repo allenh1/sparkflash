@@ -125,8 +125,9 @@ Every arm also picks its own chunk size: Inkling 4096, 8192 or 65,535; GLM 4096;
   (`crates/sparkflash-ops/src/projection.rs:95-117`).
 * Tensor-core decode exists twice and separately: DeepSeek's `opt_gemv_mma_*` and Qwen's
   `q4p_dense_rows` with `q4p_moe_rows_gate_up/_down`.
-* `decode.tensor_cores=true` is refused by dense and Dory. GLM and Inkling never read it, so the
-  switch is ignored there.
+* `decode.tensor_cores=true` is refused by dense and Dory. GLM reads it: on (the default) runs
+  its one-to-eight-row FP8 decode parts on the tile's few-row body, off on the tiled GEMV.
+  Inkling never reads it, so the switch is ignored there.
 * `KernelSymbol` (`crates/sparkflash-ops/src/plan.rs:508`) records a name, the precisions it
   accepts and a phase. It has no notion of "runs on the tensor cores", so nothing can ask whether
   a part has such a body.
@@ -524,7 +525,8 @@ The order puts speed for the next model first (phases 1, 3, 4), then the approve
 * Run the `sparkflash-ops`, `-runtime`, `-model-dense`, `-model-inkling2`, `-model-dory` and
   `-deepseek-forward` tests in CI. State the CLI's real line count in `one_stack` until phases 2
   and 6 bring it down.
-* GLM and Inkling refuse `decode.tensor_cores=true` instead of ignoring it.
+* GLM and Inkling refuse `decode.tensor_cores=true` instead of ignoring it at this phase; GLM
+  reads it now (the ledger table above is the current state).
 * The ledger gains rows for chunked prefill, tensor-core prompt pass, tensor-core decode,
   stored-format arithmetic and rewind. An arm that states nothing is refused at boot.
 * `sparkflash arms --ledger` prints the gap table for every arm, DeepSeek included. It goes into
@@ -750,7 +752,9 @@ binaries, alternating the launch order, and diffs the decisions (ignoring the in
 which differs between two live builds); it reports the first differing decision with its tick
 index and exits non-zero. It also diffs each build's own repetitions: the hold decision is a
 function of measured time, so when the same build's runs differ the workload is timing-bound and
-the harness reports the old/new difference as inconclusive, not as a decision change. `--dry-run` prints the exact commands. It needs a release binary per
+the harness reports the old/new difference as inconclusive, not as a decision change. The run
+exits non-zero for either, and its summary counts a decision change apart from an inconclusive
+pair. `--dry-run` prints the exact commands. It needs a release binary per
 build that emits the trace (the frozen pre-move build with this emission commit cherry-picked;
 trace only, no decision change) and a DeepSeek-V4.1 checkpoint:
 

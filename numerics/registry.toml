@@ -24,7 +24,7 @@
 # entry it serves at boot and on /v1/models.
 #
 # A bump usually waits for the [prerequisites] below. The owner may instead record an approval
-# beside the entry, which replaces only those three global prerequisites for that one bump:
+# beside the entry, which replaces the global prerequisites for that one bump:
 #
 #     approved = { decision = "<one line>", date = "YYYY-MM-DD", report = "docs/numerics/..." }
 #
@@ -39,8 +39,9 @@
 schema = 1
 
 # The four prerequisites docs/NUMERICS.md §5 names. Until every one is true, no configuration may
-# bump its version, which is to say no arithmetic change may land; `scripts/numerics.py ci`
-# enforces that. Turning one on is a reviewed edit with the tool or data it names in the same diff.
+# bump its version, which is to say no arithmetic change may land, unless its entry records the
+# owner's approval above; `scripts/numerics.py ci` enforces both. Turning one on is a reviewed edit
+# with the tool or data it names in the same diff.
 [prerequisites]
 # The frozen anchors below, plus the teacher-forced comparison (`scripts/numerics.py compare`).
 anchor = false
@@ -136,7 +137,7 @@ fingerprint = "451be41bb5fbe34db4646d2167647fad282be34b2f144523fe4549d101be30fa"
 report = "docs/numerics/glm53/v2-fp8-token-body.md"
 captured = "2026-11-19"
 approved = { decision = "tensor-core decode on every arm is an approved arithmetic change", date = "2026-11-18", report = "docs/numerics/glm53/v2-fp8-token-body.md" }
-note = "Version 2: the one-to-eight-row FP8 projections run the shared tile's few-row body (glm_decode_fp8b128_rows) instead of the tiled row GEMV (q4e_gemv_tiled_e4m3_block). The separation capture settles attribution: the same build with SPARKFLASH_DECODE_MMA=off, which runs the GEMV, reproduces version 1's reference exactly (0 of 997 positions differ, top-1 100%), so the whole +1.373e-01 mean NLL and 93.38% top-1 agreement is the body's. Decode takes f32 activations where the bulk prefill takes the q8 path, so a continued turn is not a cold one; known and accepted, not a defect. The tail is recorded in the report: 11 positions above 5 nats, worst 1.446e+01 at translation position 80, spread across six of the eight prompts with no shape or position pattern. Approved by the owner on 2026-11-18 (decision above); the coverage and monitor prerequisites are not yet on."
+note = "Version 2: the one-to-eight-row FP8 projections run the shared tile's few-row body (glm_decode_fp8b128_rows) instead of the tiled row GEMV (q4e_gemv_tiled_e4m3_block). The report's separation capture attributes the delta (the off-switch pair is recorded, not committed): the same build with SPARKFLASH_DECODE_MMA=off, which runs the GEMV, reproduces version 1's reference exactly (0 of 997 positions differ, top-1 100%), so the whole +1.373e-01 mean NLL and 93.38% top-1 agreement is the body's. Decode takes f32 activations where the bulk prefill takes the q8 path; the two paths' operands differ, known and accepted. The tail is in the report: 8 positions above 5 nats on the positive NLL delta, worst 1.446e+01 at translation position 80, spread across six of the eight prompts with no shape or position pattern. The evidence is version 1's reference; version 2's distance from the frozen anchor is owed. Approved by the owner on 2026-11-18 (decision above); the coverage and monitor prerequisites are not yet on."
 
 # Inkling-2-Small and Dory1.0-4B are registered before their first capture: both entries name the
 # configuration, version and evidence, and leave `reference` and `fingerprint` out. That is the

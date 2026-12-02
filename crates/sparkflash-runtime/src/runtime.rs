@@ -873,9 +873,9 @@ fn runtime_ledger<W: Walk>(
         let name = drafter
             .map(str::to_owned)
             .unwrap_or_else(|| std::any::type_name::<W::Drafter>().to_owned());
-        ledger.drafting(Some(name), joint, runs);
+        ledger.drafting(Some(name), joint, runs, runs);
     } else {
-        ledger.drafting(None, joint, false);
+        ledger.drafting(None, joint, false, false);
     }
     ledger.set(
         Strategy::PrefixReuse,

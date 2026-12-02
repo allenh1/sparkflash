@@ -94,5 +94,13 @@ class TickTraceAbTest(unittest.TestCase):
         self.assertIn("hold 1", difference[2])
 
 
+    def test_the_summary_counts_a_change_apart_from_an_unreadable_pair(self):
+        self.assertIn("PASS", ab.summary_line(3, 0, 0))
+        text = ab.summary_line(3, 0, 1)
+        self.assertIn("0 differ, 1 inconclusive", text)
+        self.assertIn("FAIL", text)
+        self.assertIn("2 differ, 0 inconclusive", ab.summary_line(3, 2, 0))
+
+
 if __name__ == "__main__":
     unittest.main()
