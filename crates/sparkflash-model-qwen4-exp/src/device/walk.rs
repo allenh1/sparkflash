@@ -28,8 +28,9 @@
 //! The walk is kept for when the shared runtime can drive a drafting arm; Qwen serves on its own
 //! fused arm ([super::fusion::QwenFusion]) until then, so much of this module is not constructed
 //! on the serving path yet.
-// The walk is exercised by its conformance tests and by the later stated-walk slices; the
-// serving path is still [super::fusion::QwenFusion] until the runtime has a draft round.
+// The walk is exercised by its conformance tests; the serving path is still
+// [super::fusion::QwenFusion] until the runtime has a draft round, which a later PR of stack
+// #100 lands.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;

@@ -2056,4 +2056,16 @@ mod tests {
         assert_eq!(backend.descriptor().context_tokens, context);
         assert_eq!(backend.context_limit(), context);
     }
+
+    /// The entry, not the builder, proves a plan's served parts: the builder no longer repeats
+    /// the boot check, so `serve_host`'s `check_plan` must keep refusing a plan with a gap.
+    #[test]
+    fn the_serve_entry_boot_checks_a_plan_before_the_builder_opens_it() {
+        let directory = tempfile::tempdir().expect("a temporary Qwen checkpoint");
+        let config =
+            <QwenArm as PackArm>::write_fixture(directory.path()).expect("the Qwen fixture writes");
+        let error = check_plan::<QwenArm>(directory.path(), &config, 1)
+            .expect_err("the tiny fixture's parts have no catalogue body");
+        assert!(error.contains("cannot execute"), "{error}");
+    }
 }

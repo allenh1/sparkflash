@@ -2121,15 +2121,17 @@ impl sparkflash_ops::EngineBuilder for Qwen4ExpDeviceBackend {
 
     /// Open the Qwen arm from the shared execution plan.
     ///
-    /// The plan's own target and world gate the open ([EnginePlan::single_rank_context]), the
-    /// shared rank view then validates the checkpoint and proves both passes before a weight is
-    /// uploaded, and the arm opens the same plan for its numeric forward. A plan at another
-    /// target, at TP>1, or describing a different checkpoint never reaches a kernel launch; the
-    /// TP4 group opens its ranks through the pack's `OPEN_RANK` instead.
+    /// The plan's own target and world gate the open ([EnginePlan::single_rank_context]). The
+    /// caller has already run the plan's serving boot check — the serve path's `check_plan`
+    /// does so before any single-node arm opens — so the shared rank view validates the
+    /// checkpoint's tensors and kernels and records any unresolved part; the arm then opens the
+    /// same plan for its numeric forward. A plan at another target, at TP>1, or describing a
+    /// different checkpoint never reaches a kernel launch; the TP4 group opens its ranks through
+    /// the pack's `OPEN_RANK` instead.
     ///
     /// # Errors
     /// A plan this build's single-rank arm cannot open, a weight the plan names and the source
-    /// lacks, a part no catalogue kernel serves in either pass, or an arm-open refusal.
+    /// lacks, or an arm-open refusal.
     fn open(
         plan: &EnginePlan,
         weights: &dyn WeightSource,

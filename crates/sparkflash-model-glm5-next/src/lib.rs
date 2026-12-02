@@ -108,6 +108,8 @@ pub mod device;
 pub mod forward;
 pub mod serve;
 pub mod tensor;
+// The walk is the arm's runtime form; it joins the serving path when the runtime has a draft
+// round, in a later PR of stack #100.
 #[allow(dead_code)]
 mod walk;
 

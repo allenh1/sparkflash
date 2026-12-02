@@ -69,6 +69,11 @@ pub struct Defaults {
 
 /// DeepSeek's scheduler and serving defaults, read from `sparkflash-deepseek-forward`, or from
 /// `sparkflash-runtime` where the shared scheduler moved the constant.
+///
+/// Three entries (`speculation.step_ms`, `speculation.seq_ms` and
+/// `speculation.band_rows`) name engine constants with no profile field of their own; the field
+/// that moves them is `speculation.batch_spec_cost`, and [check_profile] requires the same
+/// citation for it.
 pub const DEFAULTS: &[Defaults] = &[
     Defaults {
         key: "prefill.chunk",
@@ -164,6 +169,36 @@ impl DefaultValue {
 pub fn check_profile(_profile: &ModelProfile, text: &str) -> Result<(), ProfileError> {
     let document: toml::Value = toml::from_str(text)
         .map_err(|error| ProfileError::Parse(format!("the profile's TOML: {error}")))?;
+    // The cost model is the field that moves the three `speculation` constants the table
+    // records (`band_rows`, `step_ms` and `seq_ms`), so setting it is a departure from a
+    // measured default even though it is not a column of its own.
+    if let Some(value) = document
+        .get("speculation")
+        .and_then(|section| section.get("batch_spec_cost"))
+    {
+        let citation = document
+            .get("speculation")
+            .and_then(|section| section.get("measured"))
+            .or_else(|| document.get("measured"));
+        match citation {
+            Some(toml::Value::String(citation)) if citation.starts_with("docs/") => {}
+            Some(toml::Value::String(citation)) => {
+                return Err(ProfileError::Invalid(format!(
+                    "speculation.batch_spec_cost = {value} overrides DeepSeek's measured cost model; its measured = {citation:?} is not a docs/… path"
+                )));
+            }
+            Some(_) => {
+                return Err(ProfileError::Invalid(
+                    "speculation.batch_spec_cost overrides DeepSeek's measured cost model; measured must be a \"docs/…\" string".to_owned(),
+                ));
+            }
+            None => {
+                return Err(ProfileError::Invalid(
+                    "speculation.batch_spec_cost overrides DeepSeek's measured cost model; add measured = \"docs/…\" under [speculation] naming the measurement".to_owned(),
+                ));
+            }
+        }
+    }
     for default in DEFAULTS {
         let Some((section, field)) = default.key.split_once('.') else {
             continue;
@@ -203,7 +238,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_table_states_the_five_deepseek_values_and_their_sites() {
+    fn the_table_states_the_eight_deepseek_values_and_their_sites() {
         let get = |key: &str| {
             DEFAULTS
                 .iter()
@@ -227,14 +262,18 @@ mod tests {
             let cited = std::fs::read_to_string(root.join(file))
                 .unwrap_or_else(|error| panic!("{} cites {file}: {error}", default.key));
             let lines = cited.lines().count();
-            let end = range
-                .rsplit_once('-')
-                .map_or(range, |(_, end)| end)
+            let (start, end) = range
+                .split_once('-')
+                .map_or((range, range), |(start, end)| (start, end));
+            let start = start
+                .parse::<usize>()
+                .unwrap_or_else(|error| panic!("{} cites {file}:{range}: {error}", default.key));
+            let end = end
                 .parse::<usize>()
                 .unwrap_or_else(|error| panic!("{} cites {file}:{range}: {error}", default.key));
             assert!(
-                (1..=lines).contains(&end),
-                "{} cites {file}:{range}, past the file's {lines} lines",
+                start >= 1 && start <= end && end <= lines,
+                "{} cites {file}:{range}, outside the file's {lines} lines",
                 default.key
             );
             assert!(
@@ -301,5 +340,36 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("speculation.row_ms"), "{text}");
         assert!(text.contains("measured"), "{text}");
+    }
+
+    #[test]
+    fn a_speculation_override_takes_its_citation_under_the_section() {
+        // The refusal names `[speculation]`, so the section must accept the field it asks for.
+        let profile = ModelProfile::from_toml(
+            "[speculation]\nrow_ms = \"0.75\"\nmeasured = \"docs/performance.md#row\"\n",
+        )
+        .expect("the section's own citation parses");
+        assert_eq!(profile.speculation.row_ms.as_deref(), Some("0.75"));
+        assert_eq!(
+            profile.speculation.measured.as_deref(),
+            Some("docs/performance.md#row")
+        );
+    }
+
+    #[test]
+    fn a_speculation_cost_model_needs_its_own_citation() {
+        let error = ModelProfile::from_toml("[speculation]\nbatch_spec_cost = \"27,4,0,0,2.3\"\n")
+            .expect_err("an uncited cost model");
+        let text = error.to_string();
+        assert!(text.contains("batch_spec_cost"), "{text}");
+        assert!(text.contains("[speculation]"), "{text}");
+        let profile = ModelProfile::from_toml(
+            "[speculation]\nbatch_spec_cost = \"27,4,0,0,2.3\"\nmeasured = \"docs/performance.md#cost\"\n",
+        )
+        .expect("a cited cost model");
+        assert_eq!(
+            profile.speculation.batch_spec_cost.as_deref(),
+            Some("27,4,0,0,2.3")
+        );
     }
 }

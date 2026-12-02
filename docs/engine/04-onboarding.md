@@ -94,7 +94,7 @@ default body. Each default is a correct but degraded server:
 | `give_back` (`:374`) | drafting past the accepted row is refused |
 | `ledger` (`:398`) | boot prints "the arm does not state it" |
 
-`PackArm::OPEN_LANES` defaults to `None` (`crates/sparkflash-cli/src/serve/pack.rs:121`), and a
+`PackArm::OPEN_LANES` defaults to `None` (`crates/sparkflash-cli/src/serve/pack.rs:116`), and a
 group without it serves one request at a time. `ModelSession` has the same shape: no reusable
 prefix and zero cached tokens unless overridden.
 
@@ -134,7 +134,7 @@ Every arm also picks its own chunk size: Inkling 4096, 8192 or 65,535; GLM 4096;
 
 The arm a new family lands on is the dense arm, and it is the furthest behind. Its decode step
 passes no tile policy (`lib.rs:2799`), copies the full logits to the host every step (`:2778`),
-and states no drafter (`:3043`).
+and states no drafter (`crates/sparkflash-model-dense/src/walk.rs:216`, `type Drafter = Absent`).
 
 ### D. Format is a run-time value
 
@@ -145,7 +145,7 @@ passes because the formats agree again by then.
 
 ### E. Registration is by hand
 
-* `Pack::is_arm` is a negative match (`pack.rs:748`), so a new variant is an arm without anyone
+* `Pack::is_arm` is a negative match (`pack.rs:776`), so a new variant is an arm without anyone
   deciding it.
 * `profile_toml_for_family` (`pack.rs:73`) is a string match that ends in `None`.
 * Model names leak into shared paths. Every `--tp4-rank` group falls back to GLM's context
@@ -157,7 +157,7 @@ passes because the formats agree again by then.
 
   *(Both leak lines above describe `1e3cb3a9`. The shared-runtime stack closed them: the group
   now selects `Pack::default_context`, and the web console writes `SPARKFLASH_DRAFT`.)*
-* `numerics/registry.toml` has entries for Qwen3.8, GLM and DeepSeek. Inkling and Dory have none.
+* `numerics/registry.toml` has captured entries for Qwen3.8, GLM and DeepSeek; Inkling and Dory are registered but uncaptured (their gap-table rows say so).
 
 ### F. The gates are a checklist, and some do not run
 
@@ -170,7 +170,7 @@ Its 34,000-line cap on the CLI is already exceeded (35,657).
 waives the cap — see [#101](https://github.com/allenh1/sparkflash/issues/101).)*
 
 The checks every arm should have exist once, in one arm: Qwen's `batch_exactness.rs`,
-`few_rows.rs` and `checkpoint_roundtrip.rs`. The runtime and the dense arm have no test directory.
+`few_rows.rs` and `checkpoint_roundtrip.rs`. The dense arm has no test directory; the runtime gained crates/sparkflash-runtime/tests/tick_trace.rs with this stack.
 
 ### G. The most optimized model is a separate program
 

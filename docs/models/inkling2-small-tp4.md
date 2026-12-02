@@ -729,7 +729,7 @@ broadcasts before each step, and the worker mirror. The control frames and the h
 forced by the CLI's source-line ratchet (`sparkflash-ops/tests/one_stack.rs`, 34,000 lines):
 the CLI was already at 34,245 before this work, and the server would have taken it to 35,274. It is
 33,964 at that point. The gate is waived for the m5/qwen-m4 stack
-([#101](https://github.com/allenh1/sparkflash/issues/101)) and the CLI is 36,684 lines at the
+([#101](https://github.com/allenh1/sparkflash/issues/101)) and the CLI is 36,659 lines at the
 stack's first slice, so the number is history, not a live ceiling.
 
 A group that names no `--context` admits 256K, not the released 1M window: every rank allocates

@@ -255,6 +255,9 @@ pub struct SpeculationProfile {
     /// else that is not a number is refused; the measured A/B found the decision unchanged, so
     /// this is an instrument, not a default.
     pub row_ms: Option<String>,
+    /// Where the section's departure from a [crate::DEFAULTS] entry was measured. Required
+    /// when a field above overrides one, refused by name otherwise.
+    pub measured: Option<String>,
     /// The drafter directory or repository id.
     pub drafter: Option<String>,
 }

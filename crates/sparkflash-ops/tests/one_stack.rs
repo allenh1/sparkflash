@@ -122,7 +122,7 @@ fn the_ops_crate_is_a_workspace_member() {
 ///
 /// The gate counts every line under `crates/sparkflash-cli/src` and may only fall from the base's
 /// 34,000. The stack's base measures 34,284, already over it, and this slice takes the tree to
-/// 36,684: the onboarding contract and the dynamic HF seam land before the later slices pay the
+/// 36,659: the onboarding contract and the dynamic HF seam land before the later slices pay the
 /// debt back by folding DeepSeek's serving path into the common entry. Counting only "product"
 /// lines would hide that debt, so the gate is disabled rather than redefined. The owner decision,
 /// the size of the debt and the exit criteria are in

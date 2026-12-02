@@ -2163,13 +2163,13 @@ const fn gemm_part_has_bodies(part: Part) -> bool {
 /// Whether one part is allowed by the catalogue assertion.
 ///
 /// The match is exhaustive on purpose: adding a [Part] variant makes this module fail to compile
-/// until the new part is called GEMM-class or elementwise here. A GEMM-class part is then held to
-/// [gemm_part_has_bodies], while a non-GEMM part must also disagree with [is_gemm_class], so the
-/// two statements of the classification cannot drift apart.
+/// until the new part is called GEMM-class or elementwise here. A GEMM-class part must agree with
+/// [is_gemm_class] and is then held to [gemm_part_has_bodies], while a non-GEMM part must disagree
+/// with [is_gemm_class], so the two statements of the classification cannot drift apart.
 const fn part_bodies_ok(part: Part) -> bool {
     match part {
         Part::DenseGemm | Part::DenseMlp | Part::Moe | Part::GroupedMoeGemm | Part::LmHead => {
-            gemm_part_has_bodies(part)
+            is_gemm_class(part) && gemm_part_has_bodies(part)
         }
         Part::Embedding
         | Part::RmsNorm
