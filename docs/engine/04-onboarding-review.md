@@ -418,6 +418,467 @@ The ban is a test, not a convention: `crates/sparkflash-ops/tests/kernel_lookup.
 `sparkflash-model-*` crate and the DeepSeek forward for `load_named`, `load_named_shared` and
 `load_function`, and holds each file to a recorded count with a reason. A converted arm must
 tighten its line; an unconverted one records "not converted yet: phase 7 runs by arm".
+
+The second arm is Qwen, and it is the shape the rest followed: 11 string lookups became 2
+(the two loaders inside `Bound`), the prefill and drafter files lost theirs entirely, and the
+table went from 15 lines to 13 with no other crate's line touched. GLM (14 to 2), Inkling
+(6 to 2, across the device, tower and drafter files) and Dory (4 to 2) then took the same shape,
+each with its own local `Bound`, its typed uploads (`Mat<Bf16>`/`Mat<Fp8E4m3>` for GLM,
+`Mat<Bf16>`/`Mat<MxFp8>`/`Mat<NvFp4>` for Inkling, `Mat<Bf16>` for Dory) and its own boot
+ledger; GLM and Inkling record their widenings (BF16 bias read at f32, the L2-clip gains).
+Every model crate is now two loaders plus typed matrices; DeepSeek's forward is the last arm and
+phase 6 folds it anyway. The packed copies in these three arms still flow through the shared
+`PackedSet` handles rather than as their own ledger rows - a deliberate gap the report states. Six symbols Qwen already
+launched were missing from the catalogue and were added to its existing entries, which is the
+cost a conversion pays when the catalogue was written from the launches it could see. Weights load
+as `Mat<Bf16>`, `Mat<Fp8E4m3>` and `Mat<NvFp4>` through `upload`, vectors stay `Deviceptr` with
+the reason at `Uploader::vector`, and the boot builds a `FormatLedger` whose widen log is empty
+because this arm reads every weight at its stored format. Device parity is unmeasured on this
+host; the report names the thirteen device targets a CUDA host should run rather than implying
+they passed.
+### The GLM capture, and what a four-rank boot needs
+
+The arm does boot at world 4 on the branch. Three windows on the cluster (head `sg1-oneill`, four
+DGX Sparks, GLM-5.3-Flash over 1,048,576 tokens) established it, and the third measured it:
+
+* Window one failed in 8 s with `the bootstrap gather's plan digest differs by rank (rank 0 sent
+  0xb067407, rank(s) [1, 2, 3] differ)`. The cause was the window, not the code: the binary had
+  been installed on the head node only, and the console's swap began copying it to the three peers
+  while the ranks were already starting. Rank 0 ran the branch (whose `Glm5NextConfig` Debug
+  string gained fields in the phase-1 merge) and the workers ran the old build, so the agreement
+  word differed. The arm never loaded weights; the window cost 4 m 07 s and restored.
+* Window two printed the agreement word from all four ranks and booted: every rank reported
+  `5b3e9a9f0b067407`, context `1048576`, configuration `bc832624869ede08`, 35808 bytes. The trace
+  that made the component nameable is now part of the boot output (`serve.rs`, one line a rank).
+* Window three installed the binary on **all four** ranks, verified the four hashes, waited for no
+  sync job, and only then swapped: `/readyz` in 21 s, two bit-identical captures, a forced
+  capture, a compare, and the served gate's lanes check PASS (41.4 tok/s alone, 54.7/54.8 with
+  four at once). Restored on `435179d6` with four ranks in 4 m 30 s.
+
+The measured delta is in [the GLM report](../numerics/glm53/v2-fp8-token-body.md): +1.373e-01
+mean NLL per token against version 1, 93.38 % top-1 agreement over 997 positions, and a per-prompt
+spread that runs from retrieval at +4.2e-03 to raw continuation at +4.1e-01. It is the tip's
+delta, not the decode body's share, because version 1's reference predates the move and the body
+both. Qwen's decode move was +7.0e-04 with 99.39 % agreement, so this is a large served change
+and the page says so rather than calling it a rounding note.
+
+Two operational facts the plan's gate should carry:
+
+1. **A four-rank boot needs the same binary on every rank, verified before the swap.** The
+   console deploys a changed binary to the peers as part of the launch, so an operator who installs
+   on rank 0 alone races that copy. The check is four `sha256sum`s and one wait;
+   `scripts/onboard-gate.sh` and the served gate should make it, because the failure mode reads
+   like an arithmetic disagreement and is not one.
+2. **A failed swap rolls the selection back and leaves the cluster stopped.** The restore is
+   `/api/actions/launch` (the selected model is already the production one), not a second swap;
+   a swap to the selected model is refused with `already the selected model`.
+
+Both windows' reports and artifacts are under `/home/allenh1/cluster-tests/2026111*` on the head
+node. The cluster was over its window for 4 m 07 s, 5 m 23 s and 4 m 30 s respectively, and was
+verified serving the production model card, build and four ranks after each.
+### Inkling's first reference
+
+The fourth window pinned Inkling-2-Small's version 1 instead of moving it. The arm was launched
+by its site's own `scripts/inkling-serve-group.sh` with `BIN` at the branch tip (`5a092d5a`),
+`LANES=4`, over 1,048,576 tokens; the group answered `/readyz` in 22 s and reported
+`world=4 profile=reference plan=tp arch=sm_121a`, which is the configuration the registry had
+registered but left uncaptured. Two captures are bit-identical (`387647bc…`), so the served
+arithmetic is deterministic, and `served-gate.py lanes` passed twice on the same boot.
+
+Because there was no earlier reference, the capture declares no change: it fills the entry at
+version 1 and pins the arithmetic the decode change lands. The report says exactly that, and keeps
+the two things it cannot show - the distance from the row-GEMV decode and the speed - in an
+explicit list rather than implying them. `numerics.py ci` now reports Dory as the only uncaptured
+configuration.
+### Dory, and a registration that could not be served
+
+The fifth window captured Dory1.0-4B's first reference as a single process at world 1: `/readyz`
+in 3 s, two bit-identical captures (`99715d00…`), and `check --reference` passing on two separate
+boots. Restore took 18 s after a 9 m 56 s window.
+
+It also found that the phase-0 registration was unservable. The release carries **two** recurrent
+loops, and `DoryStage::of_rank` refuses a group whose width does not divide them, so the ring's
+legal widths are 1 and 2 - the world-4 entry could only have been served by rewriting
+`n_recurrent_loops` in a host-side config view, which changes the model rather than measuring it.
+The window deliberately did not do that. The registry now holds a world-1 reference and a
+`[[retired]]` entry for world 4 that says why.
+
+The ring also reports a **world-1** numerics key by design: `recurrence.rs` serves rank 0
+through `serve_backend`, whose comment claims each rank runs the same kernels on the latent rows
+so the arithmetic is the TP=1 arm's bit for bit. That comment cites `tests/recurrence.rs`, and
+there is no such file - the claim is untested. Until it is, the world-1 reference is the only
+measured Dory configuration, and a world-2 capture plus a ring-versus-single-process test are the
+named follow-up rather than a second reference invented to match a broken registration.
+
+Phase 5's three arms are now measured: GLM's declared change with a delta, Inkling's and Dory's
+first references with their speed gaps stated. `numerics.py ci` reports no uncaptured
+configuration.
+### The served A/B: what the harness got wrong
+
+`scripts/tick-trace-ab.py` was written against "the server", but it launched a single serve
+process. That process takes the reference engine, which never constructs `Batch`, and
+`SPARKFLASH_TICK_TRACE` is only read in `Batch` on the four-rank device path - so the committed
+harness would have produced empty traces and reported nothing. It now takes `--site-script`,
+launches the site's group through `serve-four-node.sh` with `SPARKFLASH_BIN` naming the build,
+and the launcher forwards `SPARKFLASH_TICK_TRACE` to the ranks (only rank 0 writes it).
+
+The two builds for the A/B are staged on the head node: the frozen pre-move build with the trace
+emission cherry-picked (`512c9910`; the emission commit `de642922` changes `tick.rs`, which the
+move `4d144208` introduces, so the literal pre-move tree cannot take it as a cherry-pick) and the
+branch head. Their `tick.rs` and `batch.rs` are identical, which is what makes the comparison a
+decision comparison rather than a source comparison.
+### The first served A/B: three pairs identical, one admission tick apart
+
+The harness finally ran on the four-rank group at `d126c66c` (old build `512c9910`, new
+`d126c66c`; both staged on all four ranks, all four boots at 26.5 s). Four pairs, one rep, eight
+launches in 4 m 23 s:
+
+| pair | decisions | verdict |
+| :-- | --: | :-- |
+| 1 stream, 2,048 prompt | 33 | identical |
+| 8 streams, 2,048 prompt | 61 | identical |
+| 1 stream, 16,384 prompt | 38 | identical |
+| 8 streams, 16,384 prompt | 87 | **different** |
+
+The difference is at the admission boundary and nothing else diverges: at tick 9, decision 21,
+the old build places seq 1 (`place seq=1 lane=3 shared=0 start=0 target=16414 path=bulk:22`) and
+the new one holds (`hold 0:22`). Old admits sequences 0, 1 and 2 before the tick's prefill; new
+admits only 0 and defers 1-7 to tick 10, and the remaining 86 lines are the same sequence shifted
+by that one tick.
+
+By the plan's rule - "a pair that differs only in an admission tick is reported, not excused" -
+the A/B **fails**. What the rule cannot say is whether the deferral is policy or arrival timing:
+concurrent admissions depend on when rank 0's stream receives the requests, and one rep cannot
+separate the two. So the pair was repeated three times, and the same-build traces were compared
+with each other - the comparison the first run had not made.
+
+| same-build pair | verdict |
+| :-- | :-- |
+| old r0 / r1 | different at decision 21 (r0 places, r1 holds) |
+| old r0 / r2 | different at decision 21 |
+| old r1 / r2 | different at decision 42 (`hold 1` vs `hold 0`) |
+| new r0 / r1 | different at decision 42 |
+| new r0 / r2 | different at decision 42 |
+| new r1 / r2 | identical |
+
+Every cross-build difference in the three reps falls at decision 21 or 42, which are exactly the
+decisions where two launches of the *same* binary also differ. At decision 21 the old r0 launch
+places and all other five traces hold (its clock at tick 9 was 1144 against 1373-1660); at
+decision 42 the split is by launcher and rep, not by build. The cross-build pairs reproduce the
+first run's shape at r0 and then disagree at r1, which is what arrival timing looks like.
+
+A third run staggered the requests (`--stagger 0.25`, one every quarter second) so each tick's
+admission set stops being a race. All three cross-build pairs still differ, and the same-build
+control still differs in the same place (old r0/r1 and r0/r2, new r0/r1 and r0/r2), at the
+admission of the seventh request: tick 10's batch, or deferred one tick. Both builds emit both
+variants across their own launches.
+
+The harness can now say what that is. `--diff --unordered` compares the traces as multisets of
+decisions, and on this run every cross-build pair is **identical as a multiset: 87 decisions,
+none added, none removed** - only the tick at which one admission lands differs, and the same
+build differs from itself in exactly that way. `--ignore-tick` (order kept, ticks dropped) still
+reports a difference, which is what makes the distinction visible: the two traces are a `place`
+and a `hold` swapped, not a different set of decisions.
+
+**Conclusion, stated at the strength the evidence supports:** across four pairs, three staggered
+repetitions and same-build controls, the two builds run the same 87 decisions; the only
+difference is the tick boundary at which one admission is placed, which is not stable for either
+build on its own. Phase 6 step 4's claim is therefore "the moved engine makes the same
+decisions as the frozen one, up to tick-boundary admission jitter", not "identical traces". A
+strictly identical trace would need admissions that no real-time scheduler decides by arrival,
+which is a property of the workload, not of the engine.
+
+Two build facts this run exposed, both now checked before any window stops the cluster: the
+binary embeds `numerics/registry.toml`, so a stale build can ship a registry that disagrees with
+the tree - here an invalid `[[retired]]` field stopped the binary at boot - and the launcher `cd`s
+into the repo tree on every rank, so the tree must exist on all four.
+### The tick engine: dense on DeepSeek's scheduler
+
+Commits `ededb08b` and `0807eed5` (the engine and the runtime primitives it drives),
+`27328381` (the tick-ahead hook), `ee722ef6` (dense's move) and `5d9a0d01` (its fixes) land
+phase 6 step 4's remaining part and step 5's first arm. `crates/sparkflash-runtime/src/engine.rs` is the engine; dense's
+single-process serving path is the first arm on it. `FusedEngine` and `GroupLanes` are not
+deleted: every other arm still serves through them, and so does dense's tensor-parallel group.
+
+**Shape.** `TickEngine<W: Walk>` owns the scheduler's state:
+
+* the pool's `RuntimeSlot`s, one a lane, and the list of free lanes; a lane given back keeps its
+  history for the next prompt;
+* each lane's bookkeeping - the prompt tokens it holds, the image spans those rows carry, the
+  request it serves, when it was last given up, and where its decoder-layer skip ends;
+* the admission queue (prompts waiting for a lane), the decode rows callers have fed, the clock,
+  the cost model (`chunk_ms`, `row_ms`, `since_chunk_ms`) and the tick counter;
+* the trace sink (`SPARKFLASH_TICK_TRACE`; one flush a tick; nothing recorded when unset) and
+  the tick-ahead plan.
+
+`Runtime<W>` stays the executor. The engine drives it with `start_prompt_slot` (resume and
+prompt bookkeeping, no rows), `run_part_rows_hooked` (one chunk of exactly the rows the engine
+decided), `step_mode_slots` (plain rows or the drafter's round, with the rows it walked),
+`give_back_slot` and `release_slot`. `Walk`, `Drafter` and `Pass` are unchanged: no arm has a
+new item to supply. `TickServe`/`TickSession` are the serving thread and the handle: the host
+driver still opens one session a request, a session posts a prompt or a decode row and blocks,
+and the thread turns each wave of jobs into one tick.
+
+**What is shared with `tick.rs`.** Every decision is the function's, called with the same
+inputs the old scheduler passed; none is restated in `engine.rs`:
+
+| Decision | Function |
+| :-- | :-- |
+| which free lane, and its shared prefix | `pick_lane`, `common_prefix`, `reusable_shared` |
+| the prompt order and the decoders' share | `prefill_order`, `hold_prefill`, `DecodeShare` |
+| the prompt path and the chunk boundary | `bulk_from`, `tick_rows`, `bulk_budget`, `whole_chunk_fits`, `bulk_rows` |
+| the decoder-layer skip | `runs_decoder`, `skip_end_after`, `decoder_resume` (DeepSeek's config only; dense has no decoder stack) |
+| the step's shape | `decode_plan`, and `share_rows` through `Runtime`'s round |
+| the cost model | `StepModel`, `band` |
+| the trace | `Decision`, `TickTrace`, `TraceSink`, `Clock` |
+
+`TickConfig` carries the values. `TickConfig::deepseek` is the replay's profile;
+`TickConfig::for_walk` narrows it to an arm - the arm's `ChunkPolicy` chunk and
+`Limits::rows`, no decoder skip (only DeepSeek has the layers), no row exchange. Dense's chunk
+is still 256 rows because `for_walk` reads the same `ChunkPolicy` its runtime read, and
+`run_part_rows` is given that number; a CPU test holds a 600-row prompt to the 256/256/88
+chunks the old runtime ran.
+
+**Tick-ahead.** The decode plan is decided in a `WalkHook` between the last layer and the head
+of the tick's prefill chunk (`Ahead`), then used by that tick's decode. This is the first user
+of `Pass::hook`, and the CPU walking test asserts the hook is reached. When no chunk runs in a
+tick, the plan is decided at the decode point instead. It is the host decision DeepSeek overlaps
+with device work; it is not DeepSeek's device-link `Ahead` (reading ahead of the device link),
+which stays in its forward crate.
+
+**What moved for dense.** `DenseDeviceBackend::enable_fusion` starts a `TickServe` over
+`DenseWalk` instead of a `FusedEngine` over `Runtime<DenseWalk>`. The walk, its kernels, its
+256-row chunk, its profile switches and its ledger rows are unchanged. Its generated checks
+drive the tick engine: `WalkFixture::tick_engine` says so for dense, so
+`whole = chunked = token`, `alone = four`, `continued = cold`, `rewound = cold` and the TP check
+run the engine (and the token-by-token comparison still checks the engine against the arm's
+direct chunks).
+
+**Named deviations**, rather than implied:
+
+1. **The grouped path is not on the tick engine.** `enable_group_fusion` and `mirror_group`
+   still build `Fusion::group` over `Runtime`, so dense at TP>1 has the old schedule. The
+   worker frames carry a prompt and a part, not the rows the engine decided, and
+   `mirror_lanes` runs `begin_prompt`'s `ChunkPolicy` chunk on every worker. A frame that
+   carries a chunk's rows (or a part that carries a row count) is the next slice. TP=1 is the
+   path this branch actually moved.
+2. **The resume position is `resume`'s, not `pick_lane`'s arbitrary prefix.** DeepSeek can
+   restart a lane at any shared prefix because its state is positional; a walk with a recurrent
+   region can only go back to a checkpoint. The engine chooses the *lane* by `pick_lane`'s
+   shared prefix and records the *start* `start_prompt_slot` chose (history end, rewind point,
+   or zero). The committed engine trace shows this: seq 4 shares 16,384 rows with seq 1's lane
+   and still starts at 0, because the lane's checkpoint is at its prompt's end. Making that
+   arbitrary start work is a device decision, and it is not claimed.
+3. **A decode row runs only when its caller fed it.** `tick::replay` decodes every sequence in
+   its decode phase each tick because the device scheduler owns the token. The engine's plan
+   counts the rows that can run. This is the one structural difference from the replay, and it
+   is why the engine has its own committed trace rather than the replay's: a prompt that
+   finishes its prefill is headed in that tick and decoded in the next.
+4. **A `Spec` plan on a non-drafting arm runs one plain row and is traced `plain`.** There is no
+   speculative row to take; calling it `spec` would name a row the arm never walked.
+5. **Adoption, lane growth, paired prompt chunks and preemption are not implemented.** Dense's
+   pool is its concurrency, and the runtime has no way to copy another lane's cache. They are
+   DeepSeek device decisions in the same list as the unverified items.
+
+**Measured on this host (CPU; it has no GPU).**
+
+* `crates/sparkflash-runtime/tests/tick_engine_trace.rs`: the engine's fixed 30-tick workload
+  produces **73 decisions**, pinned in `tests/data/tick_engine_trace.txt`: 4 `place`, 30
+  `hold`, 19 `prefill` and 20 `decode`. It exercises the bulk path (30,000- and 25,000-row
+  prompts at 2,048/4,096 rows a chunk), the exact path (the 80-row prompt at 64 + 16), the hold
+  (9 `hold 1`), prefix reuse across lanes (16,384 shared rows) and the chunk sizes the scripted
+  costs select. A second test drives `TickServe` with two sessions: each answers, a parked
+  lane's four tokens are resumed by the next prompt, and the walk was asked for the tick-ahead
+  plan.
+* The generated checks, forced onto the tick engine through a CPU fixture
+  (`conformance::tests::the_generated_checks_drive_the_tick_engine`): whole = chunked = token,
+  alone = four, continued = cold, rewound = cold and no unrecorded widening **pass**; TP is a
+  named skip (the fixture is one rank).
+* Dense's chunk test: `the_tick_engine_hands_dense_256_row_chunks` holds a 600-row prompt to
+  `256/256/88` and the config's chunk to `CHUNK_ROWS`.
+* `cargo test -p sparkflash-runtime -p sparkflash-model-dense`: runtime, 77 library tests (7
+  conformance stubs ignored) plus 2 engine-trace, 2 sealed and 1 tick-trace integration tests;
+  dense, 24 library tests (7 conformance stubs ignored); 0 failed. `cargo clippy
+  -p sparkflash-runtime -p sparkflash-model-dense --all-targets -- -D warnings` and
+  `cargo fmt --all -- --check` are clean.
+
+**Unverified without a cluster.**
+
+* The device walk: dense's kernels, its bits, and prompt = chunked = token on the GPU.
+* Lane memory on the device: `room_slot`, eviction of an idle lane, and dense's lane mapper.
+* Prefix reuse and rewind on a device sequence: `Sequence::rewind`/`checkpoint` and the resumed
+  start; only the CPU walk exercised it here.
+* The live trace: `WallClock` readings, the per-tick flush and the rank-0 rule; the engine is
+  constructed only on the single-process path, so no live trace was produced.
+* Speed: no tokens/s, no time to first token, no step time. Nothing here is a measurement of
+  whether the tick engine is faster than `FusedEngine`; that is the A/B the regression clause
+  asks for.
+* The group: no TP2/TP4 boot ran, and the group is not on the engine anyway.
+
+**The gate a window must run.**
+
+1. `scripts/onboard-gate.sh dense` on the GPU host: writes the synthetic checkpoint, runs the
+   six generated checks through the tick engine, and reports PASS/SKIP/FAIL/NEEDS-FIXTURE.
+2. Dense's served gate at one and four lanes (`served-gate.py lanes`), then a numerics check on
+   a freshly booted server as `NUMERICS.md` requires.
+3. Alternated launches of the pre-move dense build and this one at 1 and 8 streams and at 2K and
+   16K prompts, several reps each, comparing token streams and each request's reported
+   `cached_tokens`; a live `SPARKFLASH_TICK_TRACE` from each launch, diffed as decisions. A pair
+   that differs only in an admission tick is reported, not excused.
+4. Only if the group is to be claimed: a TP2 or TP4 boot. That needs the rows frame first.
+
+**What the next arm (GLM) needs.**
+
+1. The grouped path's rows: a frame (or a `next_part_rows`) that carries the rows rank 0's tick
+   decided, so `mirror_lanes` runs the same chunk on every rank; otherwise GLM's group stays on
+   `FusedEngine` and only TP=1 moves.
+2. `TickConfig` from GLM's profile: its 4,096-row prompt chunks, `rows_max` as its verify
+   width, `decoder_skip = false`, `exchange = true` for a group, and `batch_spec` from its MTP
+   or DFlash drafter.
+3. The drafter plan: the engine already calls `decode_plan` and records the rows
+   `Runtime::step_mode_slots` walked; GLM needs a fixture that pins `Spec`/`Shared`/`Plain`
+   selection and the held-run drain, and its `Drafter::wall` feeds `share_rows`.
+4. A group mirror for the tick engine: rank 0 broadcasts `LaneRequest`, `LanePart`,
+   `LaneStep`, `LaneGiveBack` and `LaneRelease` (plus the rows frame) before running; the
+   workers already replay through `Runtime`.
+5. Its own A/B. Under the regression clause, an arm that measures slower stays on
+   `FusedEngine`, and the plan records why.
+
+Items 2 and 3 are done in the section below; item 1's frame and item 4's mirror are still
+missing, and item 5 has not run.
+
+### The drafting arm and GLM on the tick engine
+
+Commits `d49dc2ba` (the engine's drafting profile and its CPU gate) and `f92bbe05` (GLM's
+single-process move). `TickConfig::for_walk` no longer narrows DeepSeek's profile to a plain
+arm: a drafting arm's config carries the profile's chunk and rows, its verify width as the
+member cap (`TickConfig::members`, read from `Limits::members`), its drafter's depth (`k`) and
+floor, and the `shared_rounds` switch. `for_runtime` sets that switch from
+`Runtime::joint_rounds()`, so the engine's plan is the runtime's own rule, not a second one.
+
+**The three shapes.** A drafting arm's decode plan is one of three, and each is pinned by
+`crates/sparkflash-runtime/tests/tick_engine_drafter.rs` on a CPU walk with a drafter:
+
+* `Plain`: a batch wider than the verify width, or a rank whose joint rounds are off, steps
+  one row a member in groups no wider than `members`. `a_plain_batch_steps_one_row_a_member`
+  feeds two rows, sees one `TokenRows(2)` pass and no verify, and the trace says
+  `plan=plain`.
+* `Shared`: several decoding rows whose anchors fit the verify width run one joint round.
+  `a_fitting_batch_verifies_in_one_shared_round` feeds three rows, sees exactly one `Verify`
+  pass of three members (not one a lane), and the trace says `plan=shared`.
+* `Spec`: one decoding row runs its own round.
+  `a_speculative_round_keeps_its_accepted_rows_only` hands the drafter a chain whose second
+  draft is deliberately wrong: the round keeps the anchor and the first draft, the request
+  receives two steps, the history ends at the accepted draft, and the rejected token never
+  reaches the history. The trace says `plan=spec`.
+* The tick-ahead plan is not an execution. `a_stale_tick_ahead_plan_does_not_skip_a_round`
+  injects a plan for one row that names no round; the engine re-decides and the verify runs.
+  The decode path filters `DecodePlan::None` for a nonempty row set, and `with_ahead` is the
+  gate seam that makes the case reachable.
+
+**GLM.** `Glm5NextDeviceBackend::enable_fusion` now opens `TickServe` over `GlmWalk` instead of
+`Fusion::local` over `Runtime<GlmWalk>`. The executor is the same `Runtime`: a prompt is still
+`run_part_rows` in the `ChunkPolicy` chunk, a decode is still `step_mode_slots` with the
+runtime's `Round`, and the round is the same `GlmDrafter` verify and settle. `TickConfig` is
+GLM's profile: `DEFAULT_PREFILL_ROWS` **4,096** rows a prompt chunk; `MAX_ROWS`
+(`GEMV_MAX_BATCH`) **8** as the verify width, anchors plus drafts a step;
+`decoder_skip = false` (only DeepSeek has decoder layers); `exchange = false` at TP=1 (no row
+exchange); the
+MTP/DFlash depth in `k`. The CPU shape tests pin the config and the chunks: a 5,000-row prompt
+runs **4,096 then 904** rows, the same split the runtime's `ChunkPolicy` chose before, and
+three decoding lanes take **one shared verify of at most 8 rows**. GLM's generated checks now
+have `tick_engine() == true`, so `whole = chunked = token`, `alone = four`,
+`continued = cold`, `rewound = cold`, `drafted = plain` and `no unrecorded widening` run
+through the engine's protocol exactly as dense's do.
+
+**Which path changed, and why the tokens cannot move on paper.** GLM's TP=1 path is the only
+released arm's path this branch changed. Dense's `for_walk` config gains `members`, but
+`Limits::new` makes members equal rows, so its plans and its committed trace are unchanged;
+DeepSeek's `TickConfig::deepseek` sets `members = 64` to match its row width. GLM's tokens
+cannot move on paper because the walk and the runtime calls are the same: the engine chooses
+*when*, not *what* - the same 4,096-row chunks, the same one-row plain step, the same `Round`
+with the drafter's own depth and the same `verdict` settlement. The scheduler is different
+(tick boundaries, the hold, the decode share), and a greedy token does not depend on when its
+chunk ran. The one arm-level property this leans on is `drafted = plain`, which the generated
+check measures on the device; it is **unverified here**, so the paper argument is not a
+measurement.
+
+One non-default path is named rather than implied: with `JOINT_ROUNDS=off` the engine plans
+`Plain` for a batch of decoding lanes - one plain row a member, no draft - where the fused
+runtime ran one round a lane. The switch is off only when an operator sets it; the default
+is joint, and the A/B above runs the default. The emitted tokens are still the
+`drafted = plain` property's, but the drafting itself is off on that path, so if the off
+setting must keep drafting the engine needs a fourth execution shape (a lone round a
+member) before it may replace `Fusion::local` for that operator.
+
+**Measured on this host (CPU; it has no GPU).**
+
+* `cargo test -p sparkflash-runtime --test tick_engine_drafter`: 5 passed - the three shapes,
+  the rejected draft and the stale ahead plan.
+* `cargo test -p sparkflash-runtime`: 87 passed, 7 ignored (77 library tests including the
+  existing committed engine trace, 2 sealed, 5 drafter, 2 engine-trace, 1 tick-trace).
+* `cargo test -p sparkflash-model-glm5-next`: 93 passed, 8 ignored (71 library tests, 11
+  `device_forward`, 4 `engine_builder`, 7 `serve_tiny`). The new CPU tests are
+  `the_tick_config_is_the_glm_profile`, `the_tick_engine_hands_glm_4096_row_chunks`,
+  `the_tick_engine_keeps_glms_joint_round` and `the_generated_checks_drive_the_tick_engine`.
+* `cargo clippy -p sparkflash-runtime -p sparkflash-model-glm5-next --all-targets --
+  -D warnings` and `cargo fmt --all -- --check` are clean.
+
+**Unverified without a cluster.**
+
+* GLM's device conformance through the engine: `scripts/onboard-gate.sh GLM` (the seven
+  checks), a served gate at one and four lanes, and a numerics check on a freshly booted
+  server as `NUMERICS.md` requires.
+* The live trace on GLM: `WallClock` readings, the per-tick flush and the rank-0 rule.
+* Speed: no step time, tokens/s or time to first token. The regression clause's A/B has not
+  run, so nothing here says the tick engine is as fast as the fused one.
+* The group: no TP2/TP4 boot ran, and GLM's group is not on the engine (below).
+
+**What a cluster window must measure.**
+
+1. `scripts/onboard-gate.sh GLM`: the seven generated checks through the engine,
+   PASS/FAIL/SKIP/NEEDS-FIXTURE.
+2. A served gate at one and four lanes, then a numerics check per `NUMERICS.md`; the same
+   prompts through the pre-move `Fusion::local` build and this one, comparing token ids for
+   greedy and sampled requests.
+3. Alternated launches of the old and new builds at 1, 4, 8 and 16 streams and at 2K and 16K
+   prompts, several reps each; compare token streams and each request's `cached_tokens`, and
+   diff a live `SPARKFLASH_TICK_TRACE` from each launch as decisions. A pair that differs only
+   in an admission tick is reported, not excused.
+4. Chunk sizes from the trace: every prompt chunk is 4,096 rows except its tail, and no decode
+   batch exceeds 8 members.
+5. Speed, and this is the one thing the A/B must measure first: TP=1 at one request and at
+   four lanes, the old fused path against the tick engine - mean step time and tokens/s with
+   the token stream beside them. Under the regression clause, if the tick engine is slower,
+   GLM returns to `Fusion::local` and this section records the measurement and why.
+
+**The group did not move.** `enable_group_fusion` and `mirror_group` still build
+`Fusion::group` over `Runtime<GlmWalk>`, so GLM at TP>1 keeps the old schedule. The
+rows-carrying frame alone is not enough; the tick group needs both halves, and neither is
+written here:
+
+* **Frames.** a `LaneRows { lane, rows }` that says "run exactly these rows of the prompt",
+  so a worker calls `Runtime::run_part_rows` instead of `next_part`; and a `LaneStepMode` that
+  carries the engine's mode (`Plain`, `Round { joint: false }` or `Round { joint: true }`) with
+  the `(lane, token)` members, so a worker runs `step_mode_slots` with the same shape. The
+  existing `LaneRequest` must also carry the start `start_prompt_slot` chose, or the worker
+  must refuse a start that differs, because every row count is a position from that start.
+* **Rank 0.** `TickServe`/`TickEngine` needs a group form that broadcasts those frames before
+  `start_prompt_slot`, each `run_part_rows_hooked` and each `step_mode_slots`, and before
+  `give_back`/`release`. Its `TickConfig` is `for_walk` with `exchange = true`, and only the
+  prompt chunks and steps are broadcast: the lane choice, the hold and the tick-ahead plan
+  stay rank 0's, as they are for `Fusion::group`.
+* **The worker.** a mirror over `Runtime<W>` replaying those frames in order; the existing
+  `FusedArm` mirror cannot express the tick's rows because its `LaneRequest` runs a prompt and
+  its `LanePart` runs the next `ChunkPolicy` chunk, neither of which is a row count rank 0
+  decided.
+
+The frame can be added later without touching another arm: only GLM's group would open the
+tick form, and the existing `Fusion::group` path for Qwen, Inkling, Dory and dense's TP>1
+stays as it is. It was not added here because it is a new wire protocol and a second mirror,
+and its TP>1 bits cannot be checked on this host; moving it without the cluster gate would
+make an unverified bit claim for a released arm, which phase 6 forbids.
+
 ## Order and ownership
 
 The plan's phase order is kept. Two changes are made to how it is executed:

@@ -106,6 +106,43 @@ impl<W: Walk> RuntimeSlot<W> {
     pub fn history(&self) -> &[u32] {
         &self.history
     }
+
+    /// Whether a prompt is still running a part at a time.
+    #[must_use]
+    pub fn prompt_pending(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    /// The end of the last prompt, when the slot keeps one to go back to.
+    #[must_use]
+    pub fn rewind_point(&self) -> Option<usize> {
+        self.point
+    }
+
+    /// How many of the last prompt's tokens the sequence already held.
+    #[must_use]
+    pub fn cached(&self) -> usize {
+        self.cached
+    }
+
+    /// The image spans the reusable history holds.
+    #[must_use]
+    pub fn held_image_spans(&self) -> &[ImageSpan] {
+        &self.held_images
+    }
+}
+
+/// Which shape a step takes over its members ([Runtime::step_mode_slots]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepMode {
+    /// One row a member: a plain token pass.
+    Plain,
+    /// The arm's round path: held answers cost no row, and the opened chains are verified with
+    /// or without the joint row share.
+    Round {
+        /// Whether the members' chains verify in one pass ([crate::share_rows]) or one at a time.
+        joint: bool,
+    },
 }
 
 /// Every strategy over one [`Walk`].
@@ -214,11 +251,43 @@ impl<W: Walk> Runtime<W> {
 
     /// Runs the next chunk of `slot`'s prompt, then its head when the prompt ends.
     fn run_part(&self, slot: &mut RuntimeSlot<W>) -> Result<Part, BackendError> {
+        self.run_part_rows(slot, self.chunk.rows())
+    }
+
+    /// Runs the next `rows` rows of `slot`'s prompt, then its head when the prompt ends.
+    ///
+    /// The tick engine decides a chunk's size itself ([crate::tick::bulk_rows],
+    /// [crate::tick::tick_rows]) and calls this with that number, so the runtime keeps the
+    /// execution and the engine keeps the decision. [Self::run_part] is this with the
+    /// [ChunkPolicy]'s size.
+    ///
+    /// # Errors
+    /// A backend failure, or a slot with no prompt in parts.
+    pub fn run_part_rows(
+        &self,
+        slot: &mut RuntimeSlot<W>,
+        rows: usize,
+    ) -> Result<Part, BackendError> {
+        self.run_part_rows_hooked(slot, rows, None)
+    }
+
+    /// [Self::run_part_rows] with `hook` between the last layer and the head
+    /// ([crate::walk::WalkHook]). The tick engine computes the next tick's decode plan there,
+    /// under the walk, which is where DeepSeek's tick-ahead decision lives.
+    ///
+    /// # Errors
+    /// A backend failure, a slot with no prompt in parts, or the hook's own failure.
+    pub fn run_part_rows_hooked(
+        &self,
+        slot: &mut RuntimeSlot<W>,
+        rows: usize,
+        hook: Option<&mut dyn crate::walk::WalkHook>,
+    ) -> Result<Part, BackendError> {
         let prompt = slot
             .prompt
             .take()
             .ok_or_else(|| BackendError::new("runtime", "the sequence has no prompt in parts"))?;
-        let end = (prompt.next + self.chunk.rows()).min(prompt.tokens.len());
+        let end = (prompt.next + rows).min(prompt.tokens.len());
         let rows = &prompt.tokens[prompt.next..end];
         if !W::CAPABILITIES.accepts(PassKind::Bulk { rows: rows.len() }) {
             return Err(BackendError::new(
@@ -232,7 +301,10 @@ impl<W: Walk> Runtime<W> {
         }
         let hidden = {
             let mut segments = [Segment::with_images(&mut slot.seq, rows, &prompt.fresh)];
-            let pass = Pass::bulk(rows.len()).with_prompt_end(prompt.tokens.len() - end);
+            let mut pass = Pass::bulk(rows.len()).with_prompt_end(prompt.tokens.len() - end);
+            if let Some(hook) = hook {
+                pass = pass.with_hook(hook);
+            }
             self.walk.walk(&mut segments, pass)?
         };
         slot.history.extend_from_slice(rows);
@@ -374,11 +446,13 @@ impl<W: Walk> Runtime<W> {
 
     /// One step with the arm's drafter: held answers are handed back with no device work; the
     /// opened chains are verified in one pass (a joint round) or one lane at a time (a lone
-    /// member, or [`crate::JOINT_ROUNDS_ENV`] off), and settled.
+    /// member, or [`crate::JOINT_ROUNDS_ENV`] off), and settled. The second half of the answer is
+    /// the rows the round walked, for the tick engine's trace.
     fn draft_step(
         &self,
         members: &mut [(RuntimeSlot<W>, u32)],
-    ) -> Result<Vec<StepOutput>, BackendError> {
+        joint_round: bool,
+    ) -> Result<(Vec<StepOutput>, usize), BackendError> {
         struct Chain {
             confidence: Vec<f64>,
             drafts: Vec<u32>,
@@ -403,12 +477,15 @@ impl<W: Walk> Runtime<W> {
         // A lone member keeps the drafter's own depth: there is no other chain to share with,
         // and trimming it through the row share would hand back a shorter run than the request
         // drafted for.
-        let joint = self.joint && opened.len() > 1;
+        let joint = joint_round && opened.len() > 1;
         let groups: Vec<Vec<usize>> = if joint {
             vec![opened]
         } else {
             opened.iter().map(|index| vec![*index]).collect()
         };
+        // The rows the round actually walked: held answers cost none, and each opened chain's
+        // anchor plus its share of the depth is one row. The tick engine's trace records this.
+        let mut walked = 0usize;
         for group in groups {
             let depths: Vec<usize> = if joint {
                 let probabilities: Vec<Vec<f64>> = group
@@ -432,6 +509,7 @@ impl<W: Walk> Runtime<W> {
                     .map(|&index| chains[index].as_ref().map_or(0, |chain| chain.drafts.len()))
                     .collect()
             };
+            walked += depths.iter().map(|depth| depth + 1).sum::<usize>();
             let rows: Vec<Vec<u32>> = group
                 .iter()
                 .zip(&depths)
@@ -476,7 +554,7 @@ impl<W: Walk> Runtime<W> {
                 BackendError::new("runtime", "a round left a member without a step")
             })?);
         }
-        Ok(steps)
+        Ok((steps, walked))
     }
 
     /// A fresh slot, with no `Send` bound: [`FusedArm::open_slot`] delegates here, and so
@@ -528,6 +606,25 @@ impl<W: Walk> Runtime<W> {
         tokens: &[u32],
         images: &[VisionImage],
     ) -> Result<Part, BackendError> {
+        self.start_prompt_slot(slot, tokens, images)?;
+        self.run_part(slot)
+    }
+
+    /// Starts a prompt on `slot` without running any of its rows: the resume or rewind, the
+    /// history and image bookkeeping, and the prompt in parts. Returns the position the prompt
+    /// resumes from, which the tick engine records as its placement.
+    ///
+    /// The tick engine calls this when it places a sequence on a lane and runs its chunks later,
+    /// in [crate::tick::prefill_order]; [Self::begin_prompt_slot] is this plus the first chunk.
+    ///
+    /// # Errors
+    /// An empty prompt, an image the arm does not take, or a backend failure.
+    pub fn start_prompt_slot(
+        &self,
+        slot: &mut RuntimeSlot<W>,
+        tokens: &[u32],
+        images: &[VisionImage],
+    ) -> Result<usize, BackendError> {
         if tokens.is_empty() {
             return Err(BackendError::new("runtime", "the prompt has no tokens"));
         }
@@ -608,7 +705,7 @@ impl<W: Walk> Runtime<W> {
             images: images.to_vec(),
             fresh,
         });
-        self.run_part(slot)
+        Ok(start)
     }
 
     /// The next part of a prompt ([FusedArm::next_part], without the join bounds).
@@ -628,19 +725,43 @@ impl<W: Walk> Runtime<W> {
         &self,
         members: &mut [(RuntimeSlot<W>, u32)],
     ) -> Result<Vec<StepOutput>, BackendError> {
+        let mode = if W::Drafter::PRESENT && self.walk.drafter().drafts() {
+            StepMode::Round { joint: self.joint }
+        } else {
+            StepMode::Plain
+        };
+        self.step_mode_slots(members, mode).map(|(steps, _)| steps)
+    }
+
+    /// One step over the members in `mode`, answering the steps and the rows they walked.
+    ///
+    /// The tick engine decides the step's shape ([crate::tick::decode_plan]) and calls this with
+    /// it, so the plan is the engine's and the round's execution is the runtime's.
+    ///
+    /// # Errors
+    /// A step before a prompt in parts finished, or a backend failure.
+    pub fn step_mode_slots(
+        &self,
+        members: &mut [(RuntimeSlot<W>, u32)],
+        mode: StepMode,
+    ) -> Result<(Vec<StepOutput>, usize), BackendError> {
         if members.iter().any(|(slot, _)| slot.prompt.is_some()) {
             return Err(BackendError::new(
                 "runtime",
                 "a prompt in parts was stepped before it finished",
             ));
         }
-        if W::Drafter::PRESENT && self.walk.drafter().drafts() {
-            self.draft_step(members)
-        } else {
-            // No round drafts: one plain token pass over every member, the old fused
-            // `Rows::Lanes` step. Taking this branch for a rank whose drafter is compiled in but
-            // configured off is what keeps a held decode from becoming one per lane.
-            self.plain_step(members)
+        match mode {
+            StepMode::Round { joint } if W::Drafter::PRESENT && self.walk.drafter().drafts() => {
+                self.draft_step(members, joint)
+            }
+            _ => {
+                // No round drafts: one plain token pass over every member, the old fused
+                // `Rows::Lanes` step. Taking this branch for a rank whose drafter is compiled in
+                // but configured off is what keeps a held decode from becoming one per lane.
+                let rows = members.len();
+                self.plain_step(members).map(|steps| (steps, rows))
+            }
         }
     }
 
@@ -696,6 +817,96 @@ impl<W: Walk> Runtime<W> {
             slot.history.push(*token);
         }
         Ok(steps)
+    }
+
+    /// Clears `slot` for another request, keeping the request's sampler ([FusedArm::release]).
+    ///
+    /// # Errors
+    /// An exhausted lane pool, or a sequence the arm cannot open.
+    pub fn release_slot(&self, slot: &mut RuntimeSlot<W>) -> Result<(), BackendError> {
+        let fresh = self.open_slot()?;
+        let sampling = slot.sampling;
+        let old = std::mem::replace(slot, fresh);
+        slot.sampling = sampling;
+        self.walk.set_sampling(&mut slot.seq, sampling);
+        self.release_lane(old.lane);
+        Ok(())
+    }
+
+    /// Whether `slot` can take a prompt (or, for `None`, its next step) with the memory the arm
+    /// has spare now ([FusedArm::room]).
+    #[must_use]
+    pub fn room_slot(&self, slot: &RuntimeSlot<W>, prompt: Option<&[u32]>) -> bool {
+        // A prompt's final position is its own length: it either extends the history or rewinds
+        // to the point and forwards the rest. A step adds its anchor and, for a drafting walk,
+        // the widest chain it may verify, so the reservation is the verify's rows and not one.
+        let step_rows = if W::Drafter::PRESENT && self.walk.drafter().drafts() {
+            1 + self.walk.drafter().budget(1)
+        } else {
+            1
+        };
+        let positions = match prompt {
+            Some(prompt) => prompt.len(),
+            None => slot.history.len().saturating_add(step_rows),
+        };
+        if positions > self.limits.context {
+            return false;
+        }
+        // The arm answers the physical question: its lane memory may be narrower than the
+        // context, and a prompt that starts over uses the chunks a fresh lane needs.
+        match prompt {
+            Some(prompt) => {
+                let point = slot
+                    .point
+                    .filter(|point| *point <= slot.history.len())
+                    .map(|point| &slot.history[..point]);
+                let continues = crate::fused::extends(&slot.history, prompt)
+                    || point.is_some_and(|point| crate::fused::extends(point, prompt));
+                slot.seq.room(prompt.len(), !continues)
+            }
+            None => slot.seq.room(positions, false),
+        }
+    }
+
+    /// Rolls back `count` answers the caller never used ([FusedArm::give_back]).
+    ///
+    /// # Errors
+    /// A count past the history, or an arm that cannot give the rows back.
+    pub fn give_back_slot(
+        &self,
+        slot: &mut RuntimeSlot<W>,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let to = slot.history.len().checked_sub(count).ok_or_else(|| {
+            BackendError::new(
+                "runtime",
+                format!(
+                    "the slot holds {} tokens and was asked to give {count} back",
+                    slot.history.len()
+                ),
+            )
+        })?;
+        self.walk.drafter().give_back(&mut slot.seq, to)?;
+        slot.history.truncate(to);
+        slot.point = slot.point.filter(|point| *point <= to);
+        slot.cached = slot.cached.min(to);
+        slot.held_images.retain(|span| span.end() <= to);
+        Ok(())
+    }
+
+    /// Whether `slot` already holds the answer to a step fed `token` ([FusedArm::ready]).
+    #[must_use]
+    pub fn ready_slot(&self, slot: &RuntimeSlot<W>, token: u32) -> bool {
+        self.walk.drafter().ready(&slot.seq, token)
+    }
+
+    /// A slot's speculative counters for the request it serves ([FusedArm::speculation]).
+    #[must_use]
+    pub fn speculation_slot(&self, slot: &RuntimeSlot<W>) -> Speculation {
+        self.walk.drafter().speculation(&slot.seq)
     }
 }
 
@@ -916,13 +1127,7 @@ where
     }
 
     fn renew(&self, slot: &mut Self::Slot) -> Result<(), BackendError> {
-        let fresh = self.open_slot()?;
-        let sampling = slot.sampling;
-        let old = std::mem::replace(slot, fresh);
-        slot.sampling = sampling;
-        self.walk.set_sampling(&mut slot.seq, sampling);
-        self.release_lane(old.lane);
-        Ok(())
+        self.release_slot(slot)
     }
 
     fn set_sampling(&self, slot: &mut Self::Slot, sampling: Sampling) {
@@ -952,11 +1157,11 @@ where
     }
 
     fn ready(&self, slot: &Self::Slot, token: u32) -> bool {
-        self.walk.drafter().ready(&slot.seq, token)
+        self.ready_slot(slot, token)
     }
 
     fn speculation(&self, slot: &Self::Slot) -> Speculation {
-        self.walk.drafter().speculation(&slot.seq)
+        self.speculation_slot(slot)
     }
 
     fn history<'s>(&self, slot: &'s Self::Slot) -> Option<&'s [u32]> {
@@ -981,60 +1186,15 @@ where
     }
 
     fn room(&self, slot: &Self::Slot, prompt: Option<&[u32]>) -> bool {
-        // A prompt's final position is its own length: it either extends the history or rewinds
-        // to the point and forwards the rest. A step adds its anchor and, for a drafting walk,
-        // the widest chain it may verify, so the reservation is the verify's rows and not one.
-        let step_rows = if W::Drafter::PRESENT && self.walk.drafter().drafts() {
-            1 + self.walk.drafter().budget(1)
-        } else {
-            1
-        };
-        let positions = match prompt {
-            Some(prompt) => prompt.len(),
-            None => slot.history.len().saturating_add(step_rows),
-        };
-        if positions > self.limits.context {
-            return false;
-        }
-        // The arm answers the physical question: its lane memory may be narrower than the
-        // context, and a prompt that starts over uses the chunks a fresh lane needs.
-        match prompt {
-            Some(prompt) => {
-                let point = slot
-                    .point
-                    .filter(|point| *point <= slot.history.len())
-                    .map(|point| &slot.history[..point]);
-                let continues = crate::fused::extends(&slot.history, prompt)
-                    || point.is_some_and(|point| crate::fused::extends(point, prompt));
-                slot.seq.room(prompt.len(), !continues)
-            }
-            None => slot.seq.room(positions, false),
-        }
+        self.room_slot(slot, prompt)
     }
 
     fn release(&self, slot: &mut Self::Slot) -> Result<(), BackendError> {
-        self.renew(slot)
+        self.release_slot(slot)
     }
 
     fn give_back(&self, slot: &mut Self::Slot, count: usize) -> Result<(), BackendError> {
-        if count == 0 {
-            return Ok(());
-        }
-        let to = slot.history.len().checked_sub(count).ok_or_else(|| {
-            BackendError::new(
-                "runtime",
-                format!(
-                    "the slot holds {} tokens and was asked to give {count} back",
-                    slot.history.len()
-                ),
-            )
-        })?;
-        self.walk.drafter().give_back(&mut slot.seq, to)?;
-        slot.history.truncate(to);
-        slot.point = slot.point.filter(|point| *point <= to);
-        slot.cached = slot.cached.min(to);
-        slot.held_images.retain(|span| span.end() <= to);
-        Ok(())
+        self.give_back_slot(slot, count)
     }
 
     fn max_batch(&self) -> usize {

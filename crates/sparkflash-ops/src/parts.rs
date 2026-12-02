@@ -105,6 +105,14 @@ const KDA_SCAN_HEAD_PAIRS: &[(usize, usize)] = &[(128, 128)];
 /// that asks for one is refused rather than booted against a 14-patch tower.
 const VISION_PATCH_SIZES: &[usize] = &[14];
 
+/// The vision patch side Inkling-2-Small's tower is released at.
+///
+/// Inkling runs its own patchify, rope and scale-add on the shared `opt_vision_*` gemm and
+/// attention bodies, so its entry must claim its own patch: without this constraint the vision
+/// part falls to `ShapeConstraint::ANY` and a Qwen 16-patch plan would resolve against
+/// Inkling's entry, which is the refusal D84 relies on.
+const INKLING_VISION_PATCH_SIZES: &[usize] = &[20];
+
 /// The routed-expert `(hidden, experts, top-k)` shapes the Qwen MoE images are published at.
 ///
 /// The token and grouped expert bodies are runtime-shaped (up to Q4E_MAX_TOPK = 64 active of
@@ -353,6 +361,9 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::Mtp, Image::Dflash2) => ShapeConstraint::ANY.hidden_multiple(256),
         // The shared vision tower's 16-patch kernel exists, but no orchestrated 16-patch tower.
         (Part::Vision, Image::Deepseek) => ShapeConstraint::ANY.patch_sizes(VISION_PATCH_SIZES),
+        (Part::Vision, Image::Inkling) => {
+            ShapeConstraint::ANY.patch_sizes(INKLING_VISION_PATCH_SIZES)
+        }
         _ => ShapeConstraint::ANY,
     }
 }
@@ -672,6 +683,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             pre("glm_prefill_heads_bf16_mma", &[Precision::Bf16]),
             pre("glm_prefill_heads_fp8b128_mma", &[Precision::Fp8E4M3]),
+            // The chunk indexer's scores over f32 queries and pooled keys.
+            pre("glm_prefill_index_scores", &[Precision::F32]),
         ],
         false,
     ),
@@ -835,8 +848,10 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "q4e_attn_full_combine",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
-            // The BF16 cache a boundary row appends to its lane.
+            // The BF16 cache a boundary row appends to its lane, and the row-at-a-time form
+            // the sparse indexer writes its keys through.
             sym("q4e_cache_bf16", &[Precision::Bf16]),
+            sym("q4e_cache_rows_bf16", &[Precision::Bf16]),
         ],
         true,
     ),
@@ -890,6 +905,9 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "q4e_gdn_recur",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
+            // The same recurrence split over a head's value columns, for a KDA head whose
+            // whole state does not fit one block.
+            dec("q4e_gdn_recur_columns", &[Precision::Bf16]),
         ],
         false,
     ),
@@ -1056,6 +1074,38 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("glm_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
             tc_tile("glm_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
             tc_tile("glm_prefill_q8_mma", &[Precision::Fp8E4M3]),
+            // The exact router and indexer parts, and the skinny BF16 part of at most four
+            // rows a block: f32 activations, BF16 weights, the prefill pass.
+            KernelSymbol::prefill(
+                "glm_prefill_exact_bf16",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "glm_prefill_skinny_bf16_1",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "glm_prefill_skinny_bf16_2",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "glm_prefill_skinny_bf16_3",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
+            KernelSymbol::prefill(
+                "glm_prefill_skinny_bf16_4",
+                &[Precision::Bf16],
+                ComputeClass::Row,
+                RowBand::ALL,
+            ),
         ],
         false,
     ),
@@ -1076,6 +1126,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             row_dec("q4e_gemv4_packed", &[Precision::Bf16]),
             sym("q4e_pack_bf16", &[Precision::Bf16]),
             sym("q4e_unpack_bf16", &[Precision::Bf16]),
+            // The K-split fold of the token GEMM: an elementwise reduction of f32 partials to
+            // the BF16 epilogue, launched beside q4e_gemm_bf16.
+            sym("q4e_gemm_reduce", &[Precision::Bf16, Precision::F32]),
         ],
         false,
     ),
@@ -1096,6 +1149,9 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::Bf16, Precision::F32],
             ),
             row_dec("q4e_gemv_tiled_e4m3_block", &[Precision::Fp8E4M3]),
+            // SLM's L2 prefetch hint over the next kernels' weights: no arithmetic, and it
+            // reads the same spans the projections do.
+            dec("q4e_prefetch_l2", &[Precision::F32]),
         ],
         false,
     ),
@@ -1122,6 +1178,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("q4e_add", &[Precision::Bf16, Precision::F32]),
             sym("q4e_deinterleave", &[Precision::Bf16, Precision::F32]),
             sym("q4e_zero", &[Precision::Bf16, Precision::F32]),
+            // A flat copy of an f32 state or widened-stream region.
+            sym("q4e_copy_flat", &[Precision::F32]),
         ],
         false,
     ),
@@ -1181,6 +1239,19 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             dec("inkling_attn_decode", &[Precision::Bf16]),
             pre("inkling_attn_prefill", &[Precision::Bf16]),
+            // The split walks, the clustered window, the tensor-core body and the cache rows.
+            sym("inkling_attn_key_scales", &[Precision::Bf16]),
+            sym("inkling_attn_scores", &[Precision::Bf16]),
+            sym("inkling_attn_mix", &[Precision::Bf16]),
+            sym("inkling_attn_part", &[Precision::Bf16]),
+            sym("inkling_attn_scored_part", &[Precision::Bf16]),
+            sym("inkling_attn_merge", &[Precision::Bf16]),
+            sym("inkling_attn_prepare", &[Precision::Bf16]),
+            sym("inkling_attn_mma", &[Precision::Bf16]),
+            sym("inkling_attn_window", &[Precision::Bf16]),
+            sym("inkling_kv_store", &[Precision::Bf16]),
+            sym("inkling_summary_push", &[Precision::Bf16]),
+            sym("inkling_widen_f32", &[Precision::F32]),
         ],
         true,
     ),
@@ -1201,16 +1272,25 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "inkling_short_conv_dynamic_decode",
                 &[Precision::Bf16, Precision::F32],
             ),
+            // The convolution history's two moves between the decode and chunk layouts.
+            sym("inkling_conv_history_copy", &[Precision::F32]),
+            sym("inkling_conv_history_restore", &[Precision::F32]),
         ],
         true,
     ),
     sm121(
         Part::BlockAttentionResidual,
         Image::Inkling,
-        &[sym(
-            "inkling_block_residual",
-            &[Precision::Bf16, Precision::F32],
-        )],
+        &[
+            sym("inkling_block_residual", &[Precision::Bf16, Precision::F32]),
+            // The two-launch form, the chained form's statistics and mix, the plain residual
+            // add, the row-split join and the exact f32 widening.
+            sym("inkling_block_residual_stats", &[Precision::Bf16]),
+            sym("inkling_block_residual_mix", &[Precision::Bf16]),
+            sym("inkling_residual_add", &[Precision::Bf16]),
+            sym("inkling_join_pieces", &[Precision::F32]),
+            sym("inkling_widen_f32", &[Precision::F32]),
+        ],
         true,
     ),
     sm121(
@@ -1222,6 +1302,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::Bf16, Precision::F32],
             ),
             sym("inkling_logit_softcap", &[Precision::Bf16, Precision::F32]),
+            sym("inkling_band_shares", &[Precision::F32]),
         ],
         true,
     ),
@@ -1301,6 +1382,31 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::MxFp8, Precision::F32],
             ),
             sym("inkling_router_topk", &[Precision::F32]),
+            // The band, pair and item walks over the same stored experts.
+            row_all(
+                "inkling_nvfp4_expert_band",
+                &[Precision::NvFp4, Precision::F32],
+            ),
+            row_all(
+                "inkling_mxfp8_expert_band",
+                &[Precision::MxFp8, Precision::F32],
+            ),
+            row_all(
+                "inkling_nvfp4_expert_pairs",
+                &[Precision::NvFp4, Precision::F32],
+            ),
+            row_all(
+                "inkling_mxfp8_expert_pairs",
+                &[Precision::MxFp8, Precision::F32],
+            ),
+            row_all(
+                "inkling_nvfp4_expert_items",
+                &[Precision::NvFp4, Precision::F32],
+            ),
+            row_all(
+                "inkling_mxfp8_expert_items",
+                &[Precision::MxFp8, Precision::F32],
+            ),
         ],
         false,
     ),
@@ -1330,6 +1436,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("q4p_moe_gate_up", &[Precision::NvFp4]),
             tc_tile("q4p_moe_down", &[Precision::NvFp4]),
             tc_rows("q4p_moe_rows_gate_up", &[Precision::NvFp4]),
+            // Inkling's interleaved w13 and softcapped SwiGLU, the same body's arguments.
+            tc_rows("q4p_moe_rows_gate_up_capped", &[Precision::NvFp4]),
             tc_rows("q4p_moe_rows_down", &[Precision::NvFp4]),
             tc_tile("q4p_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
             pre("q4p_moe_swiglu_fp8", &[Precision::Fp8E4M3]),
@@ -1338,8 +1446,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             // softcapped SwiGLU; its down pass is q4p_moe_down.
             tc_tile("q4p_moe_gate_up_capped", &[Precision::NvFp4]),
             // The same two passes over Inkling's MXFP8 layers (E4M3 bytes, a ue8m0 code a 32).
-            tc_tile("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
-            tc_tile("q4p_moe_down_mx8", &[Precision::MxFp8]),
+            // The MXFP8 grouped tile is also the decode rows' body (Inkling's one-to-eight-row
+            // band takes it as it stands; the catalogue has no MXFP8 few-row form).
+            tc("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
+            tc("q4p_moe_down_mx8", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("q4p_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("q4p_moe_down_runs_mx8", &[Precision::MxFp8]),
@@ -1435,7 +1545,10 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::MoeCombine,
         Image::Inkling,
-        &[sym("inkling_expert_mix", &[Precision::F32])],
+        &[
+            sym("inkling_expert_mix", &[Precision::F32]),
+            sym("inkling_sum_slots", &[Precision::Bf16]),
+        ],
         false,
     ),
     sm121(
@@ -1487,6 +1600,8 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("q4p_moe_gate_up", &[Precision::NvFp4]),
             tc_tile("q4p_moe_down", &[Precision::NvFp4]),
             tc_rows("q4p_moe_rows_gate_up", &[Precision::NvFp4]),
+            // Inkling's interleaved w13 and softcapped SwiGLU, the same body's arguments.
+            tc_rows("q4p_moe_rows_gate_up_capped", &[Precision::NvFp4]),
             tc_rows("q4p_moe_rows_down", &[Precision::NvFp4]),
             tc_tile("q4p_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
             pre("q4p_moe_swiglu_fp8", &[Precision::Fp8E4M3]),
@@ -1495,8 +1610,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             // softcapped SwiGLU; its down pass is q4p_moe_down.
             tc_tile("q4p_moe_gate_up_capped", &[Precision::NvFp4]),
             // The same two passes over Inkling's MXFP8 layers (E4M3 bytes, a ue8m0 code a 32).
-            tc_tile("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
-            tc_tile("q4p_moe_down_mx8", &[Precision::MxFp8]),
+            // The MXFP8 grouped tile is also the decode rows' body (Inkling's one-to-eight-row
+            // band takes it as it stands; the catalogue has no MXFP8 few-row form).
+            tc("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
+            tc("q4p_moe_down_mx8", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("q4p_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("q4p_moe_down_runs_mx8", &[Precision::MxFp8]),
@@ -1681,6 +1798,11 @@ pub const CATALOGUE: &[PartKernel] = &[
                     Precision::F32,
                 ],
             ),
+            // The widened streams themselves are f32: the fold to the branch's width, the
+            // widen back out, and the injection the residual takes.
+            sym("q4e_fold_streams", &[Precision::F32]),
+            sym("q4e_widen_streams", &[Precision::F32]),
+            sym("q4e_inject", &[Precision::F32]),
         ],
         false,
     ),
@@ -1811,6 +1933,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("q4d_topk_partial", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym("q4d_topk_final", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym("q4d_select", &[Precision::Bf16, Precision::Fp8E4M3]),
+            // The Inkling drafter's block attention reuses DFlash's span pair.
+            sym("q4d_attn_span_chunk", &[Precision::Bf16]),
+            sym("q4d_attn_span_merge", &[Precision::Bf16]),
         ],
         false,
     ),
@@ -1860,6 +1985,43 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
         ],
         true,
+    ),
+    // Inkling's drafter: a DFlash block drafter over its own fused taps.
+    sm121(
+        Part::Mtp,
+        Image::Inkling,
+        &[
+            sym("inkling_draft_capture", &[Precision::F32]),
+            sym("inkling_draft_mix_norm", &[Precision::Bf16]),
+            sym("inkling_draft_masks", &[Precision::Bf16]),
+            sym("inkling_draft_round", &[Precision::F32]),
+            sym("inkling_draft_norm", &[Precision::F32]),
+            sym("inkling_draft_add_round", &[Precision::F32]),
+            sym("inkling_draft_swiglu", &[Precision::F32]),
+            sym("inkling_draft_rope", &[Precision::F32]),
+            sym("inkling_draft_context", &[Precision::F32]),
+            sym("inkling_draft_markov_input", &[Precision::F32]),
+            sym("inkling_draft_markov_gates", &[Precision::F32]),
+            sym("inkling_draft_markov_logits", &[Precision::F32]),
+            sym("inkling_draft_markov_local", &[Precision::F32]),
+            sym("inkling_draft_markov_last", &[Precision::F32]),
+        ],
+        false,
+    ),
+    // The Inkling vision tower's kernels, from the Inkling image.
+    sm121(
+        Part::Vision,
+        Image::Inkling,
+        &[
+            sym("inkling_vision_patchify", &[Precision::F32]),
+            sym("inkling_vision_layernorm", &[Precision::F32]),
+            sym("inkling_vision_rope", &[Precision::F32]),
+            sym("inkling_vision_scale_add", &[Precision::F32]),
+            sym("opt_vision_gemm", &[Precision::Bf16]),
+            sym("opt_vision_attn", &[Precision::Bf16]),
+            sym("inkling_widen_f32", &[Precision::F32]),
+        ],
+        false,
     ),
     sm121(
         Part::RmsNorm,
@@ -1952,42 +2114,32 @@ pub const WAIVERS: &[Waiver] = &[
         measurement: "Qwen's FP8 head is the row body q4e_argmax_prob_slices; no tensor-core \
                       head body and no measurement recorded",
     },
-    // GLM's block-scaled FP8 decode rows take the tile's few-row body
-    // (glm_decode_fp8b128_rows, the Image::DECODE entry above); its BF16 parts have no few-row
-    // body yet and keep the row GEMV, as Inkling's do. Their prompt tiles start at nine rows
-    // (MAX_ROWS/BATCH_ROWS = 8), so the token band is the gap that remains. The numbers are the
-    // row-count thresholds, not a speed measurement; none is recorded.
+    // The BF16 decode rows now split three ways. GLM's BF16 parts keep their row GEMV (its
+    // FP8 rows take glm_decode_fp8b128_rows), and Inkling's non-head dense projections keep
+    // BATCH_ROWS (8) row GEMV rows before its tile. Dory's projections and Inkling's head take
+    // the wide tile's few-row body (q4p_dense_rows), whose row is dory_mma_wide's and
+    // glm_prefill_bf16_wide's; the numbers are the row-count thresholds, not a speed
+    // measurement, and none is recorded.
     Waiver {
         part: Some(Part::DenseGemm),
         precision: Some(Precision::Bf16),
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
         measurement: "GLM's BF16 parts keep MAX_ROWS (8) row GEMV rows before \
-                      glm_prefill_bf16_*, now that its FP8 rows take the tile's few-row body \
-                      (glm_decode_fp8b128_rows); Inkling keeps BATCH_ROWS (8) before its tile. \
-                      Row band from the released constants; no one-row measurement recorded",
+                      glm_prefill_bf16_*, and Inkling's non-head dense projections keep \
+                      BATCH_ROWS (8); Dory's projections and Inkling's head take the wide \
+                      tile's few-row body (q4p_dense_rows). Row band from the released \
+                      constants; no one-row measurement recorded",
     },
     Waiver {
         part: Some(Part::DenseMlp),
         precision: None,
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "Inkling (BATCH_ROWS = 8) and Dory (TOKEN_ROWS = 8) keep the row GEMV \
-                      on this band; GLM's MLP rows are FP8 and now take the tile's few-row body \
-                      (glm_decode_fp8b128_rows). Dory's dory_mma_wide starts at nine rows \
-                      (crates/sparkflash-model-dory/src/device.rs:60-62). No one-row \
-                      measurement recorded",
-    },
-    // Dory's attention and head are outside this assertion's GEMM parts; its MLP gap is the
-    // DenseMlp line above. Its projections take q4e_gemv_bf16 on the same band.
-    Waiver {
-        part: Some(Part::DenseGemm),
-        precision: Some(Precision::Bf16),
-        phase: KernelPhase::Decode,
-        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "Dory's projections keep q4e_gemv_bf16 on at most TOKEN_ROWS = 8 rows \
-                      (crates/sparkflash-model-dory/src/device.rs:1910, 2265-2296); no \
-                      tensor-core few-row body and no one-row measurement recorded",
+        measurement: "Inkling's MLP rows keep BATCH_ROWS (8) row GEMV rows; Dory's take the \
+                      wide tile's few-row body (q4p_dense_rows, whose row is dory_mma_wide's), \
+                      and GLM's MLP rows are FP8 and take the tile's few-row body \
+                      (glm_decode_fp8b128_rows). No one-row measurement recorded",
     },
     // DeepSeek's row-GEMV decode bodies are the shared token bodies phase 3b will make common;
     // today the catalogue has the m1 bodies beside the tile bodies.
@@ -2021,13 +2173,19 @@ pub const WAIVERS: &[Waiver] = &[
                       (crates/sparkflash-ops/src/parts.rs:1035-1038). No one-row measurement \
                       recorded",
     },
+    // Inkling's one-to-eight-row MXFP8 experts take the grouped tile itself
+    // (q4p_moe_gate_up_capped_mx8 / q4p_moe_down_mx8, now catalogued on both passes); the
+    // steered band above that, up to its 64-row limit, still walks the row matvecs.
     Waiver {
         part: Some(Part::GroupedMoeGemm),
         precision: Some(Precision::MxFp8),
         phase: KernelPhase::Decode,
-        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "Inkling's MXFP8 experts are row matvecs; the grouped MXFP8 bodies \
-                      (q4p_moe_*_mx8) are prefill-only. No one-row measurement recorded",
+        // Inkling's steered band covers a decode step, a verify and up to 64 fused rows.
+        rows: RowBand::new(crate::gemv::GEMV_MAX_BATCH + 1, 64),
+        measurement: "Inkling's nine-to-64-row steered band keeps the row matvecs \
+                      (inkling_mxfp8_expert_band / _items); its one-to-eight-row band takes \
+                      the grouped MXFP8 tile body (q4p_moe_gate_up_capped_mx8 / \
+                      q4p_moe_down_mx8). No one-row measurement recorded",
     },
     Waiver {
         part: Some(Part::Moe),
@@ -2042,9 +2200,11 @@ pub const WAIVERS: &[Waiver] = &[
         part: Some(Part::Moe),
         precision: Some(Precision::MxFp8),
         phase: KernelPhase::Decode,
-        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "Inkling's MXFP8 experts are row matvecs; the grouped MXFP8 bodies are \
-                      prefill-only. No one-row measurement recorded",
+        rows: RowBand::new(crate::gemv::GEMV_MAX_BATCH + 1, 64),
+        measurement: "Inkling's nine-to-64-row steered band keeps the row matvecs \
+                      (inkling_mxfp8_expert_band / _items); its one-to-eight-row band takes \
+                      the grouped MXFP8 tile body (q4p_moe_gate_up_capped_mx8 / \
+                      q4p_moe_down_mx8). No one-row measurement recorded",
     },
     // DeepSeek's three bit dependences: documented properties of its paths, not missing bodies.
     Waiver {
@@ -4349,11 +4509,9 @@ mod tests {
         assert!(has(Part::DenseGemm, KernelPhase::Decode));
         assert!(has(Part::DenseMlp, KernelPhase::Decode));
         assert!(has(Part::Moe, KernelPhase::Decode));
-        // Dory's decode is the DenseMlp/DenseGemm row band above.
+        // Dory's decode rows take q4p_dense_rows, the wide tile's few-row body.
         assert!(WAIVERS.iter().any(|waiver| {
-            waiver
-                .measurement
-                .contains("dory_mma_wide starts at nine rows")
+            waiver.part == Some(Part::DenseGemm) && waiver.measurement.contains("q4p_dense_rows")
         }));
         // The heads on row GEMVs.
         assert!(has(Part::LmHead, KernelPhase::Both));
