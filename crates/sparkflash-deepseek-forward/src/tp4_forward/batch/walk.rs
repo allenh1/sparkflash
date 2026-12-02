@@ -167,7 +167,7 @@ impl Batch<'_, '_, '_> {
         }
         let mut start = self.device.resume_boundary(to);
         if self.device.has_recurrent() {
-            start = recurrent_start(start, self.device.recurrent_point(lane));
+            start = recurrent_start(start, self.device.recurrent_point(lane), None);
         }
         if slid_past(self.device.lane_floor(lane), start) {
             start = 0;
