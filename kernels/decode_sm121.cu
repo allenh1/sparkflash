@@ -1548,12 +1548,16 @@ extern "C" __global__ void __launch_bounds__(TOKEN_TG_THREADS, 2)
 // split order; an MMA's output element depends only on its A row, its B column and its own
 // accumulator. So neither the batch, N, nor the token's slot in its group enters it, and tokens
 // past the batch (zero operands) change nothing. The steps' K order: lane (g = lane / 4,
-// t = lane % 4) reads columns 8t..8t+7 of a step with one 16-byte load, the first four into the
-// first k16 MMA's slots 2t, 2t+1, 2t+8, 2t+9, the last four into the second's; A and B use the same
-// map, so the products are the step's 32.
+// t = lane % 4) holds columns 8t..8t+7 of a step in one 16-byte word, the first four in the
+// first k16 MMA's slots 2t, 2t+1, 2t+8, 2t+9, the last four in the second's; A and B use the same
+// map, so the products are the step's 32. How the words reach the lanes (staged through shared
+// memory, below) is not part of a row's bits.
 #define TGM_WARPS 8
 #define TGM_TILE 32
 #define TGM_GROUP 32
+// A staged weight row: a round's 512 bytes and 64 of padding, so the eight rows a quarter-warp
+// reads together fall in different banks.
+#define TGM_ROW_BYTES 576
 
 __device__ __forceinline__ void tgm_mma(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -1562,12 +1566,6 @@ __device__ __forceinline__ void tgm_mma(float d[4], const uint32_t a[4], uint32_
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-
-// A register slot as a compile-time index.
-template <int S>
-struct tgm_slot {
-    static constexpr int value = S;
-};
 
 // Two f32 as a BF16 pair (low half the first), and their remainders' pair.
 __device__ __forceinline__ void tgm_split2(const float x0, const float x1, uint32_t& head,
@@ -1595,8 +1593,11 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
     const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
     const int rows, const int columns, const int batch, float* __restrict__ partials,
     unsigned int* __restrict__ counters, const int second, const int third, const int fourth) {
-    // One step's warp partials, [warp][accumulator][lane]: 2 m16 tiles x N n8 tiles x 4.
-    __shared__ float red[TGM_WARPS][2 * N * 4][32];
+    // The round's weights (32 rows of TGM_ROW_BYTES), then the warp partials,
+    // [warp][accumulator][lane]: 2 m16 tiles x N n8 tiles x 4.
+    constexpr int kStage = TGM_TILE * TGM_ROW_BYTES;
+    constexpr int kRed = TGM_WARPS * 2 * N * 4 * 32 * (int)sizeof(float);
+    __shared__ __align__(16) unsigned char staged[kStage > kRed ? kStage : kRed];
     __shared__ unsigned int last;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -1618,17 +1619,7 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
     const int k1 = min(columns, (split + 1) * share * 256);
     const int steps = (k1 - k0 + 31) / 32;
 
-    // The lane's weight rows (g, g + 8 of each m16 tile) and token rows (g of each n8 tile).
-    const __nv_bfloat16* wrow[2][2];
-    bool wok[2][2];
-#pragma unroll
-    for (int mt = 0; mt < 2; ++mt)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int r = tile * TGM_TILE + mt * 16 + g + 8 * h;
-            wok[mt][h] = r < rows;
-            wrow[mt][h] = w + (unsigned long long)(wok[mt][h] ? r : 0) * columns + t * 8;
-        }
+    // The lane's token rows (g of each n8 tile).
     const float* xrow[N];
     bool xok[N];
 #pragma unroll
@@ -1646,89 +1637,95 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[mt][j][c] = 0.0f;
 
-    // Two steps in flight: the next step's weights and activations load before this one's MMAs.
-    // The slot is a compile-time index (tgm_slot) at every use, so both register sets stay in
-    // registers; a run-time slot would put them in local memory.
-    uint4 wq[2][2][2];
-    float4 xq[2][N][2];
-    auto fetch = [&](auto slot_of, const int step) {
-        constexpr int slot = decltype(slot_of)::value;
+    // A round is 256 columns, one 32-column step a warp. Its weights come in as the FMA kernel
+    // reads them - warp w loads rows 4w..4w+3, 512 contiguous bytes an instruction, which streams
+    // at the memory's rate where a load that touched the MMA's eight rows at once did not - and
+    // cross to the lanes that multiply them through shared memory: lane (g, t) of warp w reads
+    // rows g, g + 8 of each m16 tile at the round's 16-byte chunk 4w + t. The next round's loads
+    // are in flight while this one multiplies.
+    const int here = (steps + TGM_WARPS - 1) / TGM_WARPS;
+    uint4 wv[4];
+    float4 xc[N][2];
+    float4 xn[N][2];
+    auto fetch_w = [&](const int round) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = tile * TGM_TILE + warp * 4 + i;
+            const int k = k0 + round * 256 + lane * 8;
+            wv[i] = round < here && r < rows && k + 8 <= k1
+                        ? token_ldg(reinterpret_cast<const uint4*>(
+                              w + (unsigned long long)r * columns + k))
+                        : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto fetch_x = [&](float4 (&xq)[N][2], const int round) {
+        const int step = round * TGM_WARPS + warp;
         const int k = k0 + step * 32 + t * 8;
-        const bool in = k + 8 <= k1;
-#pragma unroll
-        for (int mt = 0; mt < 2; ++mt)
-#pragma unroll
-            for (int h = 0; h < 2; ++h)
-                wq[slot][mt][h] = in && wok[mt][h]
-                                      ? __ldcs(reinterpret_cast<const uint4*>(wrow[mt][h] + k0 +
-                                                                              step * 32))
-                                      : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
         for (int j = 0; j < N; ++j) {
             const float4* p = reinterpret_cast<const float4*>(xrow[j] + k0 + step * 32);
-            const bool ok = in && xok[j];
-            xq[slot][j][0] = ok ? __ldg(p) : make_float4(0.f, 0.f, 0.f, 0.f);
-            xq[slot][j][1] = ok ? __ldg(p + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const bool ok = step < steps && k + 8 <= k1 && xok[j];
+            xq[j][0] = ok ? __ldg(p) : make_float4(0.f, 0.f, 0.f, 0.f);
+            xq[j][1] = ok ? __ldg(p + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     };
-    auto multiply = [&](auto slot_of) {
-        constexpr int slot = decltype(slot_of)::value;
-        uint32_t head[N][4];
-        uint32_t rest[N][4];
+    // The weights do not depend on the previous kernel: the first round's load before the wait.
+    fetch_w(0);
+    OPT_PDL_WAIT();
+    fetch_x(xc, 0);
+    for (int round = 0; round < here; ++round) {
+        // Every warp has read the last round's fragments.
+        __syncthreads();
 #pragma unroll
-        for (int j = 0; j < N; ++j) {
-            tgm_split2(xq[slot][j][0].x, xq[slot][j][0].y, head[j][0], rest[j][0]);
-            tgm_split2(xq[slot][j][0].z, xq[slot][j][0].w, head[j][1], rest[j][1]);
-            tgm_split2(xq[slot][j][1].x, xq[slot][j][1].y, head[j][2], rest[j][2]);
-            tgm_split2(xq[slot][j][1].z, xq[slot][j][1].w, head[j][3], rest[j][3]);
-        }
-#pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-            const uint4 lo = wq[slot][mt][0];
-            const uint4 hi = wq[slot][mt][1];
-            const uint32_t a0[4] = {lo.x, hi.x, lo.y, hi.y};
-            const uint32_t a1[4] = {lo.z, hi.z, lo.w, hi.w};
-#pragma unroll
-            for (int j = 0; j < N; ++j) {
-                tgm_mma(acc[mt][j], a0, head[j][0], head[j][1]);
-                tgm_mma(acc[mt][j], a0, rest[j][0], rest[j][1]);
-                tgm_mma(acc[mt][j], a1, head[j][2], head[j][3]);
-                tgm_mma(acc[mt][j], a1, rest[j][2], rest[j][3]);
-            }
-        }
-    };
-    // The weights do not depend on the previous kernel: the first step's load before the wait.
-    if (warp < steps) {
-        const int k = k0 + warp * 32 + t * 8;
+        for (int i = 0; i < 4; ++i)
+            *reinterpret_cast<uint4*>(staged + (warp * 4 + i) * TGM_ROW_BYTES + lane * 16) = wv[i];
+        __syncthreads();
+        uint4 wq[2][2];
+        const unsigned char* const mine_w = staged + (warp * 4 + t) * 16;
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
             for (int h = 0; h < 2; ++h)
-                wq[0][mt][h] = k + 8 <= k1 && wok[mt][h]
-                                   ? __ldcs(reinterpret_cast<const uint4*>(wrow[mt][h] + k0 +
-                                                                           warp * 32))
-                                   : make_uint4(0u, 0u, 0u, 0u);
-    }
-    OPT_PDL_WAIT();
-    if (warp < steps) {
-        const int k = k0 + warp * 32 + t * 8;
+                wq[mt][h] = *reinterpret_cast<const uint4*>(
+                    mine_w + (mt * 16 + g + 8 * h) * TGM_ROW_BYTES);
+        fetch_w(round + 1);
+        if (round + 1 < here) fetch_x(xn, round + 1);
+        if (round * TGM_WARPS + warp < steps) {
+            uint32_t head[N][4];
+            uint32_t rest[N][4];
 #pragma unroll
-        for (int j = 0; j < N; ++j) {
-            const float4* p = reinterpret_cast<const float4*>(xrow[j] + k0 + warp * 32);
-            const bool ok = k + 8 <= k1 && xok[j];
-            xq[0][j][0] = ok ? __ldg(p) : make_float4(0.f, 0.f, 0.f, 0.f);
-            xq[0][j][1] = ok ? __ldg(p + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
+            for (int j = 0; j < N; ++j) {
+                tgm_split2(xc[j][0].x, xc[j][0].y, head[j][0], rest[j][0]);
+                tgm_split2(xc[j][0].z, xc[j][0].w, head[j][1], rest[j][1]);
+                tgm_split2(xc[j][1].x, xc[j][1].y, head[j][2], rest[j][2]);
+                tgm_split2(xc[j][1].z, xc[j][1].w, head[j][3], rest[j][3]);
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const uint4 lo = wq[mt][0];
+                const uint4 hi = wq[mt][1];
+                const uint32_t a0[4] = {lo.x, hi.x, lo.y, hi.y};
+                const uint32_t a1[4] = {lo.z, hi.z, lo.w, hi.w};
+#pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    tgm_mma(acc[mt][j], a0, head[j][0], head[j][1]);
+                    tgm_mma(acc[mt][j], a0, rest[j][0], rest[j][1]);
+                    tgm_mma(acc[mt][j], a1, head[j][2], head[j][3]);
+                    tgm_mma(acc[mt][j], a1, rest[j][2], rest[j][3]);
+                }
+            }
+        }
+        if (round + 1 < here) {
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                xc[j][0] = xn[j][0];
+                xc[j][1] = xn[j][1];
+            }
         }
     }
-    // The warp's steps in ascending order, two a trip: slot 0 holds the even ones, slot 1 the odd.
-    for (int step = warp; step < steps; step += 2 * TGM_WARPS) {
-        if (step + TGM_WARPS < steps) fetch(tgm_slot<1>{}, step + TGM_WARPS);
-        multiply(tgm_slot<0>{});
-        if (step + TGM_WARPS >= steps) break;
-        if (step + 2 * TGM_WARPS < steps) fetch(tgm_slot<0>{}, step + 2 * TGM_WARPS);
-        multiply(tgm_slot<1>{});
-    }
     OPT_PDL_LAUNCH();
+    __syncthreads();
+    float(*const red)[2 * N * 4][32] = reinterpret_cast<float(*)[2 * N * 4][32]>(staged);
 
     // Accumulator c of (mt, j) holds weight row mt * 16 + g + 8 (c / 2), token 8j + 2t + c % 2.
 #pragma unroll
