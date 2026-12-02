@@ -525,8 +525,7 @@ The order puts speed for the next model first (phases 1, 3, 4), then the approve
 * Run the `sparkflash-ops`, `-runtime`, `-model-dense`, `-model-inkling2`, `-model-dory` and
   `-deepseek-forward` tests in CI. State the CLI's real line count in `one_stack` until phases 2
   and 6 bring it down.
-* GLM and Inkling refuse `decode.tensor_cores=true` instead of ignoring it at this phase; GLM
-  reads it now (the ledger table above is the current state).
+* GLM and Inkling refuse `decode.tensor_cores=true` instead of ignoring it.
 * The ledger gains rows for chunked prefill, tensor-core prompt pass, tensor-core decode,
   stored-format arithmetic and rewind. An arm that states nothing is refused at boot.
 * `sparkflash arms --ledger` prints the gap table for every arm, DeepSeek included. It goes into

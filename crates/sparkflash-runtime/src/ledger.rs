@@ -200,8 +200,9 @@ impl Ledger {
     /// lanes' rounds share one walk (`joint`, as [crate::joint_rounds] and the arm decided) and
     /// whether a round's run reaches the request in one reply (`runs`). `drafter` is `None` for
     /// an arm with no drafter configured, and some for one the arm compiled in, whose text is its
-    /// own description. `drafts` is the instance's own answer ([`crate::Drafter::drafts`]): when
-    /// it is false the arm's draft switch is off and all three rows state that reason. `runs` is
+    /// own description. `drafts` is the arm's own answer (the runtime passes
+    /// [`crate::Drafter::drafts`], Dory its `draft_lanes > 0`): when it is false the arm's draft
+    /// switch is off and the three rows state that reason. `runs` is
     /// a separate question - a ring arm drafts while it hands back one token a lane - and is read
     /// only while `drafts` is true.
     pub fn drafting(

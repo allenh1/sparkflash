@@ -258,9 +258,9 @@ def server_args(args):
     return out
 
 
-def summary_line(pairs, differed, inconclusive):
-    """The run's last line: PASS only when every pair was read and none differed."""
-    passed = differed == 0 and inconclusive == 0
+def summary_line(pairs, differed, inconclusive, ok):
+    """The run's last line: PASS only when every launch and request succeeded and no pair differed."""
+    passed = ok and differed == 0 and inconclusive == 0
     return "tick-trace-ab: %d pair(s), %d differ, %d inconclusive, %s" % (
         pairs,
         differed,
@@ -341,6 +341,8 @@ def run(args):
                 if not old_trace or not new_trace:
                     print("RESULT %s: a trace is missing" % label)
                     ok = False
+                    pairs += 1
+                    inconclusive += 1
                     continue
                 pairs += 1
                 if report_diff(label, old_trace, new_trace):
@@ -355,7 +357,7 @@ def run(args):
                     )
                 else:
                     differed += 1
-    print(summary_line(pairs, differed, inconclusive))
+    print(summary_line(pairs, differed, inconclusive, ok))
     return 0 if ok else 1
 
 

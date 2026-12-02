@@ -103,8 +103,9 @@ declared change for a report against the frozen anchor, and section 4 measures e
 against it rather than its predecessor. This version's measured evidence is the delta against
 version 1 above; no capture teacher-forced from `numerics/references/glm53-anchor.json` exists for
 it, and the anchor's own tokens differ from version 1's, so the anchor comparison is not in this
-report. The owner's recorded approval of 2026-11-18 is the decision that accepts this change on
-this evidence; the version-2 anchor comparison is owed with the next cluster window.
+report. The owner's recorded approval of 2026-11-18 approved this arithmetic change; the capture
+above was taken the next day, and the approval does not supply the anchor comparison this report
+lacks. The version-2 anchor comparison is owed with the next cluster window.
 
 The served gate's lanes check also passed on the same boot: 41.4 tok/s for a prompt alone, 54.7
 and 54.8 tok/s with four at once, and every together answer equal to its alone answer.
@@ -167,8 +168,8 @@ activations on the tile, where the release's bulk prefill takes `glm_prefill_q8_
 E4M3 activations; the two paths therefore compute the same projection over different operands.
 That is a property of the shipped release's two paths, not a defect of this change. The generated
 `ContinuedEqualsCold` check is the arm's gate for a continued turn against a cold one, claimed on
-the arm's conformance fixture; the released world-4 configuration's comparison is not re-measured
-here, and this note does not waive it.
+the arm's conformance fixture; the released world-4 configuration's comparison is not measured here,
+and this note does not waive it.
 
 ## What is still not measured
 
@@ -181,9 +182,11 @@ here, and this note does not waive it.
   several-row step is faster are both **unmeasured**. The expected shape from the plan is flat or
   slightly slower at one row and faster at several, as on DeepSeek and Qwen; that expectation is
   not evidence. The lanes check above is a functional gate, not a speed comparison.
-- **Greedy-text flips.** `numerics.py` at this tip reports top-1 agreement, not a flipped-token
-  count; 93.38 % agreement over 997 positions is about 66 changed argmaxes, which is derived and
-  not the tool's own count.
+- **Greedy-text flips.** The committed free capture differs from version 1's at 644 of 997
+  tokens, and its greedy text parts from version 1's on 7 of 8 prompts (retrieval is identical;
+  first divergence at raw continuation position 5, code 12, arithmetic 25, tool-json 32, summary
+  43, logic 47 and translation 75). The table's 93.3801 % is the teacher-forced top-1 agreement, a
+  per-position score, not the count of changed greedy tokens.
 
 ## Reading
 

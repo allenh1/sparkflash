@@ -95,11 +95,14 @@ class TickTraceAbTest(unittest.TestCase):
 
 
     def test_the_summary_counts_a_change_apart_from_an_unreadable_pair(self):
-        self.assertIn("PASS", ab.summary_line(3, 0, 0))
-        text = ab.summary_line(3, 0, 1)
+        self.assertIn("PASS", ab.summary_line(3, 0, 0, True))
+        text = ab.summary_line(3, 0, 1, True)
         self.assertIn("0 differ, 1 inconclusive", text)
         self.assertIn("FAIL", text)
-        self.assertIn("2 differ, 0 inconclusive", ab.summary_line(3, 2, 0))
+        self.assertIn("2 differ, 0 inconclusive", ab.summary_line(3, 2, 0, True))
+        # A launch or request failed: no pair may be read as passing.
+        self.assertIn("FAIL", ab.summary_line(0, 0, 0, False))
+        self.assertIn("FAIL", ab.summary_line(1, 0, 0, False))
 
 
 if __name__ == "__main__":

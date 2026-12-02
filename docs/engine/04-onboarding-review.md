@@ -356,7 +356,7 @@ a model crate cannot implement a strategy, and `Pack` no longer names a family.
   `is_dory` (its `--recurrence-rank` ring, `pack.rs:912`).
 
 The evidence in the branch: `cargo test -p sparkflash-runtime` (74 + 2 + 1 + 2, 7 pre-existing
-conformance stubs ignored), `cargo test -p sparkflash-cli --lib` (277 tests; 248 pass and 29 fail
+conformance stubs ignored), `cargo test -p sparkflash-cli --lib` (278 tests; 248 pass, 29 fail and 1 ignored
 on the RTX 5080 host: 27 `dense_parity` tests and the two plan-aware opens, all by the named
 environmental causes - the card is sm_120 while the cubins are sm_121a, and GLM's fixture has no
 `config.json`), `cargo check
