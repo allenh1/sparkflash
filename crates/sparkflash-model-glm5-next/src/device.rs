@@ -2670,7 +2670,7 @@ impl DeviceRank {
     /// own rows) and the linear-attention state a session.
     ///
     /// This is [Glm5NextConfig::architecture]'s plan at this rank's world size and the latent
-    /// representation the layers were built with, so a serving walk's [crate::walk::GlmWalk]
+    /// representation the layers were built with, so a serving walk's `GlmWalk`
     /// layout describes the caches the rank actually holds rather than a compiled-in guess.
     ///
     /// # Errors

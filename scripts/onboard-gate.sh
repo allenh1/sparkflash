@@ -19,6 +19,10 @@
 # is captured with scripts/numerics.py. The numerics tool writes the reference the registry expects
 # from the server's numerics identity; this script does not duplicate the registry rules.
 #
+# The served gate takes a port and the numerics capture takes a URL. --port N and
+# --url http://127.0.0.1:N name the same server; passing two that disagree is refused, so the
+# verdict and the written reference always describe one process.
+#
 # An arm with an unwaived PartExec gap is NOT refused here yet: neither this script nor
 # scripts/numerics.py reads the arm's catalogue, so a capture succeeds for such an arm.
 # docs/engine/04-onboarding.md mechanism 6 describes the refusal as planned, not built.
@@ -27,9 +31,10 @@
 # run and touches nothing. Pass --apply on the serving host to execute them.
 #
 # The generated conformance tests are not run by this script yet. As of this commit
-# sparkflash_runtime::conformance::run_check is a stub: every generated #[ignore]d test panics with
-# "needs <Arm>'s device fixture; run scripts/onboard-gate.sh <arm>". The script says so in its
-# output instead of pretending they pass; wiring the runner to a fixture is the next half of
+# sparkflash_runtime::conformance::run_check is a stub: every #[ignore]d test the arm claims panics
+# with "needs <Arm>'s device fixture; run scripts/onboard-gate.sh <arm>". A check the arm does not
+# claim (drafted-equals-plain without a drafter) returns without a device. The script says so in
+# its output instead of pretending they pass; wiring the runner to a fixture is the next half of
 # phase 8.
 #
 # Device-test recipe on the CUDA host (this is what made the one real device test runnable):
@@ -52,9 +57,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# The served gate takes a port (it is loopback-only); the numerics capture takes a URL. Both are
+# derived after the flags are read, so the two halves always name one server.
 ARM=""
-URL="http://127.0.0.1:8000"
-PORT="8000"
+URL=""
+PORT=""
 LONG="$ROOT/docs/engine/04-onboarding.md"
 REFERENCE=""
 MODEL=""
@@ -93,6 +100,33 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+# The served gate addresses this host by port; the numerics capture addresses a URL. Derive each
+# from the other so the verdict and the written reference describe the same server.
+if [ -n "$URL" ]; then
+    host_port="$(printf '%s' "$URL" | sed -n 's#^[A-Za-z][A-Za-z0-9+.-]*://\([^/:]*\):\([0-9]\{1,\}\)/\{0,1\}$#\1 \2#p')"
+    if [ -z "$host_port" ]; then
+        echo "onboard-gate: --url must be http://HOST:PORT with an explicit port" >&2
+        exit 2
+    fi
+    url_host="${host_port% *}"
+    url_port="${host_port#* }"
+    case "$url_host" in
+        127.0.0.1|localhost) ;;
+        *)
+            echo "onboard-gate: --url host $url_host is not loopback; served-gate.py reaches only this host" >&2
+            exit 2
+            ;;
+    esac
+    if [ -n "$PORT" ] && [ "$PORT" != "$url_port" ]; then
+        echo "onboard-gate: --url $URL and --port $PORT name different servers" >&2
+        exit 2
+    fi
+    PORT="$url_port"
+else
+    PORT="${PORT:-8000}"
+    URL="http://127.0.0.1:$PORT"
+fi
 
 if [ -z "$ARM" ]; then
     usage >&2
@@ -146,7 +180,7 @@ fi
 NUMERICS=(python3 "$ROOT/scripts/numerics.py" capture --url "$URL" --out "$REFERENCE" --evidence "$EVIDENCE")
 
 echo "onboard-gate: arm $ARM, model $MODEL, world $WORLD"
-echo "onboard-gate: conformance runner NOT IMPLEMENTED: sparkflash_runtime::conformance::run_check is a stub, so the generated #[ignore] tests panic with \"needs <Arm>'s device fixture\"; this gate does not report them as passing."
+echo "onboard-gate: conformance runner NOT IMPLEMENTED: sparkflash_runtime::conformance::run_check is a stub, so each #[ignore]d check the arm claims panics with \"needs <Arm>'s device fixture\"; this gate does not report them as passing."
 echo "onboard-gate: device tests need SPARKFLASH_KERNEL_DIR pointed at a scratch cubin dir assembled with ptxas -arch=sm_121a from the build's .ptx (see --help)"
 if [ -e "$REFERENCE" ] && [ "$FORCE" -ne 1 ]; then
     echo "onboard-gate: $REFERENCE exists; a first reference would be a recapture (pass --force)" >&2

@@ -136,9 +136,16 @@ pub fn check_claims<W: Walk>(claims: &[ConformanceCheck]) -> Result<(), String> 
 /// Runs one generated check. Until the fixture runner lands, this says what the check needs;
 /// the generated tests are `#[ignore]`d so a GPU-less host still compiles and passes.
 ///
+/// The macro emits a test for every check, so a check the arm does not claim — drafted-equals-plain
+/// on a walk with no drafter — returns `Ok` without touching a device. The arm's published const
+/// list decides what it claims; nothing is silently skipped from that list.
+///
 /// # Errors
 /// The check needs the arm's device fixture; the message names it.
 pub fn run_check<W: Walk>(check: ConformanceCheck) -> Result<(), BackendError> {
+    if !checks_for::<W>().contains(&check) {
+        return Ok(());
+    }
     check_claims::<W>(&[check]).map_err(|why| BackendError::new("conformance", why))?;
     Err(BackendError::new(
         "conformance",

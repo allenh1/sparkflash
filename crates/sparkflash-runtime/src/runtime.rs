@@ -57,7 +57,6 @@ pub struct RuntimeSlot<W: Walk> {
     cached: usize,
     prompt: Option<PromptState>,
     sampling: Sampling,
-    speculation: Speculation,
 }
 
 impl<W: Walk> RuntimeSlot<W> {
@@ -453,7 +452,6 @@ where
             cached: 0,
             prompt: None,
             sampling: Sampling::default(),
-            speculation: Speculation::default(),
         })
     }
 
@@ -557,14 +555,8 @@ where
     }
 
     fn speculation(&self, slot: &Self::Slot) -> Speculation {
-        // The counters are the drafter's, which only the arm can read; the slot's own field is
-        // the fallback for a walk that states nothing.
-        let measured = self.walk.speculation(&slot.seq);
-        if measured == Speculation::default() {
-            slot.speculation
-        } else {
-            measured
-        }
+        // The counters are the drafter's, which only the arm can read.
+        self.walk.speculation(&slot.seq)
     }
 
     fn history<'s>(&self, slot: &'s Self::Slot) -> Option<&'s [u32]> {

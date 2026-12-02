@@ -93,7 +93,7 @@ pub const MAX_OUTPUT_TOKENS: usize = sparkflash_model::descriptor::GLM53_MAX_OUT
 ///
 /// The release decodes on the row GEMV, not on the tensor-core tile, so a profile that asks for
 /// `decode.tensor_cores = true` is refused. The refusal and the boot ledger's tensor-core
-/// decode row are the same constant ([crate::walk::GlmWalk]'s
+/// decode row are the same constant (`GlmWalk`'s
 /// [sparkflash_runtime::WalkCapabilities] and the CLI's GLM profile check), so a GLM that ever
 /// decodes on the tile stops refusing the switch by the same edit.
 pub const TOKEN_DECODE: sparkflash_model::ledger::State =
