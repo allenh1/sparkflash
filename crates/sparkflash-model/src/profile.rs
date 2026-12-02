@@ -617,7 +617,13 @@ pub fn install_active(profile: ModelProfile) {
 pub fn active() -> &'static ModelProfile {
     ACTIVE.get_or_init(|| {
         let mut profile = ModelProfile::default();
-        let _ = profile.apply_process_env();
+        if let Err(error) = profile.apply_process_env() {
+            // A process that did not install a profile still reads this one.  The refusal is
+            // loud here instead of being dropped: the overrides were applied before the error
+            // was returned, so the process keeps the operator's settings and sees the name it
+            // must change.
+            eprintln!("sparkflash: {error}");
+        }
         profile
     })
 }
@@ -1275,9 +1281,12 @@ impl ModelProfile {
         &mut self,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<(), ProfileError> {
+        let mut refused = None;
         for (name, replacement) in REFUSED_ENV {
-            if let Some(value) = lookup(name) {
-                return Err(ProfileError::Refused {
+            if let Some(value) = lookup(name)
+                && refused.is_none()
+            {
+                refused = Some(ProfileError::Refused {
                     name,
                     value,
                     replacement,
@@ -1289,7 +1298,11 @@ impl ModelProfile {
                 self.apply_one(name, &value)?;
             }
         }
-        self.validate()
+        self.validate()?;
+        match refused {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Apply the process environment.
