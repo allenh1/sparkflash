@@ -1,7 +1,9 @@
 # 04 — Onboarding a model: the common patterns by construction
 
-This page is a plan. Nothing in it is built. It reads the tree at `1e3cb3a9`. The decisions taken
-on 2026-11-18 are folded in and listed under [Decisions](#decisions).
+This page is a plan, read against the tree at `1e3cb3a9`. Parts of it have since landed (the
+`Walk`/`Runtime` pair, `ARMS`, `sparkflash onboard`, `conformance!` and
+`scripts/onboard-gate.sh`); where this page and the tree disagree, the tree wins. The decisions
+taken on 2026-11-18 are folded in and listed under [Decisions](#decisions).
 
 [04-onboarding-review.md](04-onboarding-review.md) reviews it and
 [04-onboarding-audit.md](04-onboarding-audit.md) measures it. Where a *(survey)* count below was
@@ -152,6 +154,9 @@ passes because the formats agree again by then.
 * Settings have per-model names: 19 `SPARKFLASH_GLM_*`, 22 `SPARKFLASH_QWEN4_*` and 19
   `SPARKFLASH_INKLING_*` *(survey)*. Inkling reads the environment directly in 20 places, GLM in
   2, Qwen in 1.
+
+  *(Both leak lines above describe `1e3cb3a9`. The shared-runtime stack closed them: the group
+  now selects `Pack::default_context`, and the web console writes `SPARKFLASH_DRAFT`.)*
 * `numerics/registry.toml` has entries for Qwen3.8, GLM and DeepSeek. Inkling and Dory have none.
 
 ### F. The gates are a checklist, and some do not run

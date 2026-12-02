@@ -389,6 +389,10 @@ pub trait EngineBuilder {
     /// this window, not at the plan's full architecture window: the plan describes the
     /// checkpoint, while the operator chose how much of it to allocate.
     ///
+    /// The caller has already run the plan's serving boot check: the serve path's `check_plan`
+    /// does so before any single-node arm opens, and a `--synthetic` checkpoint opens no plan at
+    /// all. A builder must not repeat the aggregate check, which a synthetic fixture cannot pass.
+    ///
     /// # Errors
     /// A shape, weight or device refusal, or a zero context.
     fn open(

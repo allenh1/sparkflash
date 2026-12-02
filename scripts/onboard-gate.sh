@@ -149,6 +149,9 @@ if [ -z "$MODEL" ] && [ -n "$BIN" ] && [ -x "$BIN" ]; then
         { for (i = 1; i <= NF; i++) { gsub(/^ +| +$/, "", $i) } if ($2 == want) print $3 }')"
     if [ -n "$row" ]; then
         MODEL="$row"
+    else
+        echo "onboard-gate: no registered arm named $ARM; pass --model ORG/REPO" >&2
+        exit 2
     fi
 fi
 MODEL="${MODEL:-$ARM}"

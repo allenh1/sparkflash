@@ -2165,7 +2165,10 @@ impl Qwen4ExpDeviceBackend {
         // `plan.architecture().max_position_embeddings` silently served the full window whenever
         // the plan-aware path ran.
         let context = plan.admitted_context(requested_context)?;
-        let rank = sparkflash_ops::PartsDeviceRank::open(plan, weights, plan_context)?;
+        // The serve path's `check_plan` already ran the serving boot check over this plan, so
+        // the rank view does not repeat it (a synthetic fixture cannot pass a real-geometry gate).
+        let rank =
+            sparkflash_ops::PartsDeviceRank::open_after_boot_check(plan, weights, plan_context)?;
         let directory = weights.directory().ok_or_else(|| {
             sparkflash_ops::PlanError::Invalid(
                 "the Qwen arm needs the checkpoint directory beside its weight source".to_owned(),

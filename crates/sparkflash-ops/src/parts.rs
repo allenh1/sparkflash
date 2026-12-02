@@ -1909,8 +1909,10 @@ pub const WAIVERS: &[Waiver] = &[
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
         measurement: "GLM keeps MAX_ROWS (8) row GEMV rows before glm_prefill_bf16_*; Inkling \
-                      keeps BATCH_ROWS (8) before its tile. Row band from the released \
-                      constants; no one-row measurement recorded",
+                      keeps BATCH_ROWS (8) before its tile; Dory's projections keep \
+                      q4e_gemv_bf16 on the same band \
+                      (crates/sparkflash-model-dory/src/device.rs:1910, 2265-2296). Row band \
+                      from the released constants; no one-row measurement recorded",
     },
     Waiver {
         part: Some(Part::DenseMlp),
@@ -1921,17 +1923,6 @@ pub const WAIVERS: &[Waiver] = &[
                       keep the row GEMV on this band; Dory's dory_mma_wide starts at nine rows \
                       (crates/sparkflash-model-dory/src/device.rs:60-62). No tensor-core \
                       few-row body and no one-row measurement recorded",
-    },
-    // Dory's attention and head are outside this assertion's GEMM parts; its MLP gap is the
-    // DenseMlp line above. Its projections take q4e_gemv_bf16 on the same band.
-    Waiver {
-        part: Some(Part::DenseGemm),
-        precision: Some(Precision::Bf16),
-        phase: KernelPhase::Decode,
-        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "Dory's projections keep q4e_gemv_bf16 on at most TOKEN_ROWS = 8 rows \
-                      (crates/sparkflash-model-dory/src/device.rs:1910, 2265-2296); no \
-                      tensor-core few-row body and no one-row measurement recorded",
     },
     // DeepSeek's row-GEMV decode bodies are the shared token bodies phase 3b will make common;
     // today the catalogue has the m1 bodies beside the tile bodies.
@@ -2021,7 +2012,7 @@ pub const WAIVERS: &[Waiver] = &[
 ///
 /// A part is GEMM-class when its arithmetic is a matrix product of weights: the dense projection,
 /// the dense MLP, the routed experts, the grouped expert GEMM and the vocabulary head.
-const fn is_gemm_class(part: Part) -> bool {
+pub const fn is_gemm_class(part: Part) -> bool {
     matches!(
         part,
         Part::DenseGemm | Part::DenseMlp | Part::Moe | Part::GroupedMoeGemm | Part::LmHead
@@ -2038,10 +2029,10 @@ const PRECISIONS: [Precision; 5] = [
 ];
 
 /// The row-count probe for the prompt pass (Qwen's chunk threshold, one bulk row count).
-const PROMPT_PROBE_ROWS: usize = crate::projection::QWEN_GEMM_MIN_BATCH;
+pub const PROMPT_PROBE_ROWS: usize = crate::projection::QWEN_GEMM_MIN_BATCH;
 
 /// The row-count probe for the token pass.
-const TOKEN_PROBE_ROWS: usize = 1;
+pub const TOKEN_PROBE_ROWS: usize = 1;
 
 const fn same_part(left: Part, right: Part) -> bool {
     left as u8 == right as u8
@@ -2056,7 +2047,7 @@ const fn same_class(left: ComputeClass, right: ComputeClass) -> bool {
 }
 
 /// Whether a catalogue entry of `part` has a tensor-core body serving the probe.
-const fn has_tensor_body(
+pub const fn has_tensor_body(
     part: Part,
     precision: Precision,
     phase: KernelPhase,
@@ -2125,6 +2116,25 @@ const fn waived(part: Part, precision: Precision, phase: KernelPhase, rows: usiz
         index += 1;
     }
     false
+}
+
+/// The waiver line covering a probe, when the catalogue has one.
+///
+/// This is `waived` as a value rather than a boolean: the onboarding preview prints a gap's
+/// measurement, so it must read the same first matching line the compile-time assertion accepts.
+#[must_use]
+pub fn waiver_for(
+    part: Part,
+    precision: Precision,
+    phase: KernelPhase,
+    rows: usize,
+) -> Option<&'static Waiver> {
+    WAIVERS.iter().find(|waiver| {
+        waiver.part == Some(part)
+            && waiver.precision.is_none_or(|waived| waived == precision)
+            && waiver.phase.serves(phase)
+            && waiver.rows.contains(rows)
+    })
 }
 
 /// Whether one GEMM-class part has a tensor-core body in both passes, at or below its accepted

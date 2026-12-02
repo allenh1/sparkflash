@@ -168,12 +168,15 @@ impl<'a> Pass<'a> {
     }
 
     /// The number of rows the pass says it holds, when the kind names one.
+    ///
+    /// [PassKind::Paired] names its chunks, not their rows, so it returns `None`: the row total
+    /// is the sum of each [Segment]'s rows, which the kind alone does not carry.
     #[must_use]
     pub const fn rows(&self) -> Option<usize> {
         match self.kind {
             PassKind::TokenRows => None,
             PassKind::Bulk { rows } | PassKind::Verify { rows } => Some(rows),
-            PassKind::Paired { chunks } => Some(chunks),
+            PassKind::Paired { .. } => None,
         }
     }
 }

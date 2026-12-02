@@ -818,7 +818,10 @@ impl sparkflash_ops::EngineBuilder for Glm5NextDeviceBackend {
         // must allocate its caches and advertise its descriptor at this width; the plan's
         // `max_position_embeddings` is the checkpoint ceiling, not the operator's request.
         let context = plan.admitted_context(context)?;
-        let rank = sparkflash_ops::PartsDeviceRank::open(plan, weights, plan_context)?;
+        // The serve path's `check_plan` already ran the serving boot check over this plan, so
+        // the rank view does not repeat it (a synthetic fixture cannot pass a real-geometry gate).
+        let rank =
+            sparkflash_ops::PartsDeviceRank::open_after_boot_check(plan, weights, plan_context)?;
         let directory = weights.directory().ok_or_else(|| {
             sparkflash_ops::PlanError::Invalid(
                 "the GLM arm needs the checkpoint directory beside its weight source".to_owned(),
