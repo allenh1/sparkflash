@@ -173,6 +173,23 @@ pub fn hold_prefill(
     share > 0.0 && since_ms < chunk_ms * share / (1.0 - share)
 }
 
+/// Whether a tick ends after its prompt half, with no decode step: nothing decoded when the tick
+/// began (`decoding_before`) and its prompt half ended a prompt (`decoding_after`). The prompt's
+/// first token was sampled by its last row; a decode step in the same tick would hold that token
+/// back for the step's whole time with no other sequence to serve, so the tick ends and the next
+/// one decodes.
+///
+/// ```
+/// use sparkflash_runtime::tick::first_token_tick;
+/// assert!(first_token_tick(false, true));
+/// assert!(!first_token_tick(true, true));
+/// assert!(!first_token_tick(false, false));
+/// ```
+#[must_use]
+pub fn first_token_tick(decoding_before: bool, decoding_after: bool) -> bool {
+    !decoding_before && decoding_after
+}
+
 /// The rows that restart the decoders' share clock, when a tick's prefill of a prompt with
 /// `left` rows to go ran `ran` of them: a long prompt's chunk only. A short rest (a turn that
 /// reuses a cached prefix, a prompt that ends in one chunk) leaves the last long chunk's cost
@@ -1019,7 +1036,8 @@ pub mod replay {
     use super::{
         Clock, Decision, DecodePlan, DecodeShare, InjectedClock, LaneCandidate, ShareClock,
         StepModel, TickHost, TickRows, TickTrace, TogetherHost, band, bulk_budget, bulk_from,
-        common_prefix, decode_plan, decoder_resume, pick_lane, prefill_order, recurrent_start,
+        common_prefix, decode_plan, decoder_resume, first_token_tick, pick_lane, prefill_order,
+        recurrent_start,
         reusable_shared, runs_decoder, save_cut, save_point, skip_end_after, tick_chunks,
         tick_prefill, tick_rows, whole_chunk_fits,
     };
@@ -1328,11 +1346,14 @@ pub mod replay {
             );
             self.trace
                 .record(self.tick, self.clock.now_ms(), Decision::Hold { hold });
+            let decoding_before = self.decoding();
             let long_chunk = match tick_prefill(self, hold) {
                 Ok(long_chunk) => long_chunk,
                 Err(never) => match never {},
             };
-            self.decode();
+            if !first_token_tick(decoding_before, self.decoding()) {
+                self.decode();
+            }
             self.share_clock.settle(long_chunk, cost_ms as f64);
             self.seqs.retain(|seq| !seq.done);
         }

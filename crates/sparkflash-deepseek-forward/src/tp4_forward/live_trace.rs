@@ -41,7 +41,8 @@ use sparkflash_runtime::tick::{
     Clock, Decision, DecodePlan, InjectedClock, LaneCandidate, ShareClock, TickHost, TickRows,
     TickTrace, TogetherHost, band, bulk_budget, bulk_from, common_prefix, decode_plan,
     decoder_resume, pick_lane, prefill_order, recurrent_start, reusable_shared, runs_decoder,
-    save_cut, save_point, skip_end_after, tick_chunks, tick_prefill, tick_rows, whole_chunk_fits,
+    first_token_tick, save_cut, save_point, skip_end_after, tick_chunks, tick_prefill, tick_rows,
+    whole_chunk_fits,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,11 +587,14 @@ impl LiveBatch {
         self.place();
         self.record(Decision::Hold { hold });
         // The prompt half is the function `Batch::tick` runs.
+        let decoding_before = self.decoding();
         let long_chunk = match tick_prefill(self, hold) {
             Ok(long_chunk) => long_chunk,
             Err(never) => match never {},
         };
-        self.decode();
+        if !first_token_tick(decoding_before, self.decoding()) {
+            self.decode();
+        }
         self.share_clock.settle(long_chunk, cost_ms as f64);
         self.seqs.retain(|seq| !seq.done);
     }
