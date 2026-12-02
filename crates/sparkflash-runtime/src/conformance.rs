@@ -14,7 +14,7 @@
 
 //! The generated arm checks, and the token that says an arm has them.
 //!
-//! [`conformance!`] expands to the checks every arm must have, lifted from Qwen's device tests:
+//! `conformance!` expands to the checks every arm must have, lifted from Qwen's device tests:
 //! whole prompt = chunked = token by token, alone = four at once, a continued turn = cold, a
 //! rewound turn = cold, TP 1 = TP 2 = TP 4 within the arm's declared exactness, and no
 //! unrecorded widening. The macro emits them `#[ignore]`d, because they need the arm's fixture
@@ -22,7 +22,7 @@
 //! an arm that invokes it is on the conformance path; the list is checkable on a GPU-less host.
 //!
 //! Every check in [`ConformanceCheck::ALL`] must be supported by the arm's declared
-//! [`WalkCapabilities`]; [`check_claims`] enforces that without booting anything. A check that
+//! [`crate::walk::WalkCapabilities`]; [`check_claims`] enforces that without booting anything. A check that
 //! needs a device returns an operator-facing error from [`run_check`] until it is run under
 //! `scripts/onboard-gate.sh`.
 
@@ -52,7 +52,7 @@ pub enum ConformanceCheck {
 }
 
 impl ConformanceCheck {
-    /// Every check [`conformance!`] emits, in the order it emits them.
+    /// Every check `conformance!` emits, in the order it emits them.
     pub const ALL: [Self; 7] = [
         Self::WholePromptEqualsChunked,
         Self::AloneEqualsFour,

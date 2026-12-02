@@ -67,7 +67,8 @@ pub struct Defaults {
     pub note: &'static str,
 }
 
-/// DeepSeek's scheduler and serving defaults, read from `sparkflash-deepseek-forward`.
+/// DeepSeek's scheduler and serving defaults, read from `sparkflash-deepseek-forward`, or from
+/// `sparkflash-runtime` where the shared scheduler moved the constant.
 pub const DEFAULTS: &[Defaults] = &[
     Defaults {
         key: "prefill.chunk",
@@ -79,7 +80,7 @@ pub const DEFAULTS: &[Defaults] = &[
     Defaults {
         key: "prefill.chunk_busy",
         value: DefaultValue::Count(2048),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/batch.rs:84-91",
+        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/batch.rs:84-92",
         section: "prefill",
         note: "The rows one prompt chunk takes while another sequence decodes.",
     },
@@ -93,14 +94,14 @@ pub const DEFAULTS: &[Defaults] = &[
     Defaults {
         key: "runtime.queue_depth",
         value: DefaultValue::Count(64),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/batch.rs:79-80",
+        site: "crates/sparkflash-runtime/src/tick.rs:42",
         section: "runtime",
         note: "The sequences that may wait for a lane past the lanes themselves (QUEUE).",
     },
     Defaults {
         key: "speculation.band_rows",
         value: DefaultValue::Count(16),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/spec.rs:1679-1681",
+        site: "crates/sparkflash-runtime/src/tick.rs:54",
         section: "speculation",
         note: "The rows at which the shared step's cost model bends (BAND_ROWS).",
     },
@@ -121,7 +122,7 @@ pub const DEFAULTS: &[Defaults] = &[
     Defaults {
         key: "speculation.seq_ms",
         value: DefaultValue::Milliseconds(2.3),
-        site: "crates/sparkflash-deepseek-forward/src/tp4_forward/spec.rs:1683-1687",
+        site: "crates/sparkflash-runtime/src/tick.rs:56",
         section: "speculation",
         note: "Each sequence past the first in a shared step (SEQ_MS).",
     },
@@ -214,14 +215,27 @@ mod tests {
         assert_eq!(get("runtime.rows").value, DefaultValue::Count(64));
         assert_eq!(get("runtime.queue_depth").value, DefaultValue::Count(64));
         assert_eq!(get("speculation.band_rows").value, DefaultValue::Count(16));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("the workspace root");
         for default in DEFAULTS {
+            let (file, range) = default
+                .site
+                .split_once(':')
+                .unwrap_or_else(|| panic!("{} has no cited line", default.key));
+            let cited = std::fs::read_to_string(root.join(file))
+                .unwrap_or_else(|error| panic!("{} cites {file}: {error}", default.key));
+            let lines = cited.lines().count();
+            let end = range
+                .rsplit_once('-')
+                .map_or(range, |(_, end)| end)
+                .parse::<usize>()
+                .unwrap_or_else(|error| panic!("{} cites {file}:{range}: {error}", default.key));
             assert!(
-                default
-                    .site
-                    .starts_with("crates/sparkflash-deepseek-forward/"),
-                "{} cites {}",
-                default.key,
-                default.site
+                (1..=lines).contains(&end),
+                "{} cites {file}:{range}, past the file's {lines} lines",
+                default.key
             );
             assert!(
                 !default.note.trim().is_empty(),

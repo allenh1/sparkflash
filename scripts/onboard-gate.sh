@@ -16,10 +16,12 @@
 # The first-reference gate for one serving arm.
 #
 # The arm's served checks run first (scripts/served-gate.py all), then the first numerics reference
-# is captured with scripts/numerics.py. The numerics tool is the registry's authority: it reads the
-# server's numerics identity and writes the entry the registry expects, so this script does not
-# duplicate the registry rules. An arm with an unwaived PartExec gap is refused there / by its
-# registered entry, exactly as docs/engine/04-onboarding.md mechanism 6 says.
+# is captured with scripts/numerics.py. The numerics tool writes the reference the registry expects
+# from the server's numerics identity; this script does not duplicate the registry rules.
+#
+# An arm with an unwaived PartExec gap is NOT refused here yet: neither this script nor
+# scripts/numerics.py reads the arm's catalogue, so a capture succeeds for such an arm.
+# docs/engine/04-onboarding.md mechanism 6 describes the refusal as planned, not built.
 #
 # This host has no GPU, so the default is --dry-run: the script prints the exact commands it would
 # run and touches nothing. Pass --apply on the serving host to execute them.
@@ -63,7 +65,7 @@ APPLY=0
 FORCE=0
 
 usage() {
-    sed -n '16,56p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    awk 'NR < 16 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
 }
 
 while [ "$#" -gt 0 ]; do

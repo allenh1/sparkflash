@@ -195,7 +195,7 @@ fn a_model_crate_reads_no_environment_beyond_the_recorded_table() {
         let expected = allowed.get(name).copied().unwrap_or(0);
         assert_eq!(
             measured, expected,
-            "{name} has {measured} direct environment reads; {expected} are in the exception              table (move the rest through profile.rs, or record them here)"
+            "{name} has {measured} direct environment reads; {expected} are in the exception table (move the rest through profile.rs, or record them here)"
         );
     }
 }

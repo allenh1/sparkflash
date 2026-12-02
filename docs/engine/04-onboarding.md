@@ -161,6 +161,9 @@ Neither CI file lists `sparkflash-ops`, `sparkflash-runtime`, `sparkflash-model-
 `sparkflash-ops/tests/one_stack.rs`, which holds the "one stack" rules, does not run per commit.
 Its 34,000-line cap on the CLI is already exceeded (35,657).
 
+*(Snapshot at `1e3cb3a9`. The stack that lands this page adds those crates to both CI files and
+waives the cap — see [#101](https://github.com/allenh1/sparkflash/issues/101).)*
+
 The checks every arm should have exist once, in one arm: Qwen's `batch_exactness.rs`,
 `few_rows.rs` and `checkpoint_roundtrip.rs`. The runtime and the dense arm have no test directory.
 
@@ -393,10 +396,11 @@ later (phase 7), because that is churn without new behaviour.
   * continued turn = cold; rewound turn = cold;
   * TP 1 = TP 2 = TP 4 within the arm's declared exactness;
   * no unrecorded widening; bytes per token within the floor.
-* An `ARMS` entry needs a token that only the macro can construct. An arm without the tests does
-  not compile.
+* An `ARMS` entry should need a token that only the macro can construct, so an arm without the
+  tests does not compile (planned: the `Arm` trait has no token yet).
 * `scripts/onboard-gate.sh <arm>` runs `served-gate.py all` and writes the first numerics
-  reference. The registry refuses a first reference for an arm with an unwaived gap.
+  reference. The registry refusal for an arm with an unwaived gap is planned, not built: neither
+  the script nor `numerics.py` reads the catalogue today.
 * `sparkflash onboard <hf-id>` prints, before any code is written: which parts the catalogue
   already has, which need a `PartExec`, the stored formats, the fit per TP, and the expected
   bytes-per-token floor.

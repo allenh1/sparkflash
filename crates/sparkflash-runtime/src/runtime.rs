@@ -107,7 +107,7 @@ impl<W: Walk> Runtime<W> {
             return Err(BackendError::new(
                 "runtime",
                 format!(
-                    "{} declares a drafter ({}), and the runtime's step has no round path for it;                      serve this arm on its own fused arm until the runtime drafts, or remove the                      drafter",
+                    "{} declares a drafter ({}), and the runtime's step has no round path for it; serve this arm on its own fused arm until the runtime drafts, or remove the drafter",
                     std::any::type_name::<W>(),
                     std::any::type_name::<W::Drafter>()
                 ),
@@ -225,7 +225,7 @@ impl<W: Walk> Runtime<W> {
 
     /// One verify pass over the anchor and drafts of several members: the row-level half of
     /// the joint-round glue. The round loop decides each member's depth ([crate::run_round]);
-    /// this turns every member's anchor plus its drafts into one [`Pass::Verify`], under the
+    /// this turns every member's anchor plus its drafts into one [`PassKind::Verify`], under the
     /// caller's output constraint, and heads each member's anchor row.
     ///
     /// # Errors

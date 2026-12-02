@@ -86,8 +86,10 @@ the rule that no model crate depends on another model crate.
 
 DeepSeek's device forward is model code and lives in crates/sparkflash-deepseek-forward, not in
 sparkflash-cli. The move kept the module names and crate:: paths, so it is numerically inert; the
-CLI is a dispatcher over the forward crate and is under the 34k-line gate. The forward crate
-depends on the V4.1 model pack and the shared kernel stack, never on the CLI.
+CLI is a dispatcher over the forward crate. Its 34k-line gate is waived for the m5/qwen-m4 stack
+([#101](https://github.com/allenh1/sparkflash/issues/101)) until the DeepSeek serving path folds
+into the common entry. The forward crate depends on the V4.1 model pack and the shared kernel
+stack, never on the CLI.
 
 ## 2. Typed ops
 

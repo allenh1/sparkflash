@@ -14,7 +14,7 @@
 
 //! What each serving arm states of the runtime's strategies: the gap table.
 //!
-//! The runtime prints a ledger when an engine starts ([sparkflash_runtime::Ledger]) and refuses
+//! The runtime prints a ledger when an engine starts (`sparkflash_runtime::Ledger`) and refuses
 //! an arm that leaves a strategy unstated. The facts come from here, beside [MODELS](crate::MODELS),
 //! so the boot path and `sparkflash arms --ledger` read one declaration and a missing row is a
 //! boot error rather than a log line.
@@ -29,7 +29,7 @@ use std::fmt;
 /// One strategy the runtime offers an arm, in the order the ledger prints it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Strategy {
-    /// Several requests' rows in one walk ([sparkflash_runtime::FusedEngine]).
+    /// Several requests' rows in one walk (`sparkflash_runtime::FusedEngine`).
     Lanes,
     /// A long prompt a chunk at a time between the decoders' steps.
     PromptParts,
