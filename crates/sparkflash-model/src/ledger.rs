@@ -313,7 +313,9 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::TensorCoreDecode,
-                State::Off("row token GEMV; decode.tensor_cores=true is refused"),
+                State::Native(
+                    "BF16 projections on the row GEMV's MMA form, the experts on the grouped MMA",
+                ),
             ),
             (
                 Strategy::Drafting,

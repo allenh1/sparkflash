@@ -1027,23 +1027,18 @@ mod tests {
     use sparkflash_ops::engine_plan::EnginePlan;
 
     #[test]
-    fn inkling_refuses_tensor_core_decode_where_its_profile_is_read() {
+    fn inkling_takes_tensor_core_decode_either_way() {
         let architecture = sparkflash_model::Architecture::from_json(include_str!(
             "../../../../models/configs/inkling2_small.hf.json"
         ))
         .expect("the carried Inkling config parses");
-        let error = profile_with(&architecture, |name| match name {
-            "SPARKFLASH_DECODE_MMA" => Some("on".to_owned()),
-            _ => None,
-        })
-        .expect_err("Inkling reads decode.tensor_cores and cannot honour it");
-        assert!(error.contains("Inkling"), "{error}");
-        assert!(error.contains("SPARKFLASH_DECODE_MMA"), "{error}");
-        assert!(error.contains("row GEMV"), "{error}");
-        assert!(
-            error.contains("docs/numerics/inkling2/v2-clean-head.md"),
-            "{error}"
-        );
+        for value in ["on", "off"] {
+            profile_with(&architecture, |name| match name {
+                "SPARKFLASH_DECODE_MMA" => Some(value.to_owned()),
+                _ => None,
+            })
+            .unwrap_or_else(|error| panic!("SPARKFLASH_DECODE_MMA={value}: {error}"));
+        }
         profile_with(&architecture, |_| None).expect("the carried Inkling profile boots");
     }
 

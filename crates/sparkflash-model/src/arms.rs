@@ -742,7 +742,8 @@ impl Arm for Inkling {
         }
     }
     fn row_decode_report(&self) -> Option<&'static str> {
-        Some("docs/numerics/inkling2/v2-clean-head.md")
+        // Decode and verify rows take the tensor cores (D160).
+        None
     }
     fn deployment(&self) -> Option<Deployment> {
         Some(Deployment {
