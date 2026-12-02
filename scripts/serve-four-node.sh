@@ -268,13 +268,15 @@ rank_env() {
     # not the bytes the baseline pins. It must reach every rank (a rank that refused the staged
     # cubin while its peers loaded it is the same split as a rank that stood down).
     # RUST_BACKTRACE is a diagnostic: a rank's open refusal that panics names its frames.
+    # SPARKFLASH_ACTIVATIONS (the experts' activation rule, doc 09 D127) changes a rank's bits, so a
+    # value one rank alone took would split the group's sums.
     # SPARKFLASH_ROWS_DUMP (the first prefill pass's per-layer rows) and SPARKFLASH_WARMUP are a
     # seam check's pair: warm-up is a collective walk, so a rank that skipped it while its peers
     # ran it would hang the group, and the dump is only the client's pass with warm-up off.
     # SPARKFLASH_VISION decides whether an epoch opens the vision path, and the tower rank binds
     # the tower's weights when it does: a value that reached rank 0 alone left the tower rank
     # binding a tower the synthetic second-shape checkpoint does not store.
-    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|GLM|QWEN4|INKLING|DENSE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ON_BASE|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
+    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|GLM|QWEN4|INKLING|DENSE|SPEC|DRAFT|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|GROUP_TRACE|LAUNCH_TRACE|OPEN_MANIFEST|SETUP_TRACE|NUMERICS|UNPINNED_SECOND_SHAPE|ON_BASE|ACTIVATIONS|ROWS_DUMP|WARMUP|VISION)' || true) $(compgen -e | grep -x RUST_BACKTRACE || true); do
         printf ' %s=%q' "$knob" "${!knob}"
     done
     return 0
@@ -344,12 +346,15 @@ remote() {
 
 # The detached start for one rank. `exec` replaces the backgrounded shell with the rank, so
 # nothing keeps the caller's stdout open: without it ssh (and a web job) waits until the rank
-# exits, and `$!` is the rank's own pid.
+# exits, and `$!` is the rank's own pid. A rank starts in this checkout where its node has one and
+# in its log directory where it does not: a worker needs only the binary and the files its
+# arguments name, and a checkout under /tmp (a window's worktree) is gone from every worker after
+# a reboot (window m5qs22: ranks 1-3 exited on the cd).
 start_line() {
     local rank="$1"
-    printf "mkdir -p '%s/%s' && cd '%s' && exec nohup env %s %s > '%s/%s/rank%s.log' 2>&1 &" \
-        "$LOG_ROOT" "$RUN_ID" "$REPO_ROOT" "$(rank_env)" "$(rank_command "$rank")" \
-        "$LOG_ROOT" "$RUN_ID" "$rank"
+    printf "mkdir -p '%s/%s' && { cd '%s' 2>/dev/null || cd '%s/%s'; } && exec nohup env %s %s > '%s/%s/rank%s.log' 2>&1 &" \
+        "$LOG_ROOT" "$RUN_ID" "$REPO_ROOT" "$LOG_ROOT" "$RUN_ID" "$(rank_env)" \
+        "$(rank_command "$rank")" "$LOG_ROOT" "$RUN_ID" "$rank"
 }
 
 print_plan() {

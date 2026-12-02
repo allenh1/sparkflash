@@ -1590,8 +1590,8 @@ mod tests {
     use super::*;
     use sparkflash_model::Target;
 
-    const CONFIG: &str = include_str!("../config/inkling2_small.hf.json");
-    const QUANT: &str = include_str!("../config/inkling2_small.hf_quant.json");
+    const CONFIG: &str = include_str!("../../../models/configs/inkling2_small.hf.json");
+    const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
 
     fn released() -> Inkling2Config {
         Inkling2Config::from_json(CONFIG, Some(QUANT)).expect("the release parses")

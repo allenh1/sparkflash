@@ -917,6 +917,7 @@ fn gdn_attention(
             gate: &gate,
             softplus: &softplus,
             sigmoid: &sigmoid,
+            narrow: &|value| value,
         },
     )?;
     let (_, _, projected) = matrix(source, out, &normed)?;

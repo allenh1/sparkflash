@@ -114,6 +114,7 @@ fn grouped_matches_per_head(shape: &Shape, counts: &[usize]) {
                 head_dim as u64,
                 groups as u64,
                 MAX_SELECTED_TOKENS as u64,
+                0,
             ],
         )
         .expect("launch");
@@ -299,6 +300,7 @@ fn bench_the_attention_kernels() {
                         head_dim as u64,
                         groups as u64,
                         MAX_SELECTED_TOKENS as u64,
+                        0,
                     ],
                 )
                 .expect("launch")

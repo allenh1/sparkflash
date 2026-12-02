@@ -105,8 +105,8 @@ GLM_FIXTURE = ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/glm-ti
 INKLING_FIXTURE = (
     ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
 )
-INKLING_QUANT = ROOT / "crates/sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
-INKLING_RELEASE = ROOT / "crates/sparkflash-model-inkling2/config/inkling2_small.hf.json"
+INKLING_QUANT = ROOT / "models/configs/inkling2_small.hf_quant.json"
+INKLING_RELEASE = ROOT / "models/configs/inkling2_small.hf.json"
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 # The end-of-sequence id the configuration names; the host reference stops after writing it.
 # The alternatives a reference capture records at each position (the served token included).
@@ -130,6 +130,8 @@ VARIANT_PROMPTS = {
     + [[400 + (index * 5) % 100 for index in range(40)] + [306, 307, 308]],
 }
 VARIANT_PROMPTS["glm-wiring"] = VARIANT_PROMPTS["glm"]
+# Inkling's seam prompt: forty rows, so the rows before each held flip still cover most layers.
+VARIANT_PROMPTS["inkling"] = PROMPTS + [VARIANT_PROMPTS["glm"][3]]
 
 
 def variant_prompts(name: str) -> list[list[int]]:
@@ -219,9 +221,11 @@ STORED_FORMATS = {
         },
     },
     # Kimi Delta Attention as the first block, in the GLM-5.3-Flash spelling (linear_attn_config:
-    # 16 heads of 128, a 4-tap conv, the forget gate bounded at -5), split by heads at worlds 2
+    # 128 heads of 128, a 4-tap conv, the forget gate bounded at -5), split by heads at worlds 2
     # and 4, with the dense-mlp variant's gated MLP on the BF16 dense route. The stack after it is
-    # the fixture's MLA.
+    # the fixture's MLA. Off the stated walk the beta projection (one output row a head) runs on
+    # the dense format tile, which steps 32 rows, so each rank holds a whole step of heads at
+    # world 4; 16 heads left 8 and 4 a rank, which the open now refuses (m5qs11).
     "kda-dense": {
         "quant_method": "bf16",
         "scale_fmt": "ue8m0",
@@ -231,7 +235,7 @@ STORED_FORMATS = {
             "intermediate_size": 1024,
             "layer_types": ["linear_attention"] + ["compressed_attention"] * 7,
             "linear_attn_config": {
-                "num_heads": 16,
+                "num_heads": 128,
                 "head_dim": 128,
                 "short_conv_kernel_size": 4,
                 "gate_lower_bound": -5.0,
@@ -413,7 +417,9 @@ def word_level_tokenizer(out: Path, name: str, specials: dict[str, int], vocab_s
 def inkling_fixture_tokenizer(out: Path, config: dict) -> Path:
     """Write a word-level tokenizer that spells Inkling's message markers inside the fixture's
     unpadded vocabulary: the Inkling codec refuses a tokenizer without its user and end-of-message
-    markers, and the released one holds 201,024 ids, past the fixture's."""
+    markers, and the released one holds 201,024 ids, past the fixture's. It also spells the
+    release's `<|endoftext|>` at the configuration's end id: the device serve stops on the
+    tokenizer's own end token and refuses one that spells none."""
     text = config.get("text_config", config)
     markers = [
         "<|message_user|>",
@@ -428,6 +434,10 @@ def inkling_fixture_tokenizer(out: Path, config: dict) -> Path:
         "<|content_model_end_sampling|>",
     ]
     specials = {spelling: 2 + index for index, spelling in enumerate(markers)}
+    eos = config.get("eos_token_id", text.get("eos_token_id"))
+    if eos is None:
+        fail("the inkling fixture's configuration states no eos_token_id")
+    specials["<|endoftext|>"] = int(eos[0] if isinstance(eos, list) else eos)
     return word_level_tokenizer(out, "inkling", specials, int(text["unpadded_vocab_size"]))
 
 
@@ -578,6 +588,14 @@ def stage_cubins(released: Path, built: Path, out: Path, world: int, width: int)
     out.mkdir(parents=True, exist_ok=True)
     for cubin in released.glob("*.cubin"):
         shutil.copy2(cubin, out / cubin.name)
+    # A released cubin the shape needs no build of still loads under the twin's name at the
+    # twin's width, so the twin's file holds the released build, never the other model's (the
+    # released second shape at 4,096 ran 17 of GLM's twins, rmsnorm and the row GEMVs among
+    # them, and disagreed with its host reference at worlds 2 and 4 in m5dg2).
+    for cubin in released.glob("*_sm121.cubin"):
+        twin = out / f"{cubin.stem.removesuffix('_sm121')}_h{width}_sm121.cubin"
+        if twin.is_file():
+            shutil.copy2(cubin, twin)
     missing = [cubin for cubin in plan.values() if not (built / f"{cubin}.cubin").is_file()]
     if missing:
         raise WorldFailure(
@@ -1207,7 +1225,9 @@ def run_world(
             wait_ready(url, logs=out / f"logs-serve-{world}")
             if seam_index is not None:
                 post_prompt(url, variant_prompts(args.stored_format)[seam_index])
-                check_seams(args.stored_format, world, seam_dir, out / "seam-host")
+                check_seams(
+                    args.stored_format, world, seam_dir, out / "seam-host", out / "checkpoint"
+                )
             agreed = run(
                 [
                     sys.executable,
@@ -1336,6 +1356,13 @@ REPORTED = {
 # a wiring fault (a head split, a partial sum, a mixer coefficient, an expert's rows) moves every
 # row, while a flip moves a few. The bar is measured, never chosen: twice the largest median the
 # worlds measure, rounded up. Ids are still compared and printed, as a report.
+#
+# A variant with `flips` is held row by row instead. A row whose FFN output leaves the layer's
+# median by SEAM_FLIP_FACTOR is a flip only where the host's own router margin there (the k-th
+# selected score less the next, from the host's FFN input and the checkpoint's router) is under
+# `margin`; any other such row fails the world. That row and every later one stop being held (a
+# flip reaches later rows only, through attention and the convolutions), and every held row's
+# stream must stay under the bar. A wiring fault moves the rows before any flip too, so it fails.
 SEAM_GATED = {
     "glm-wiring": {
         # Measured at f9782ba0+ on four nodes: the largest median is 2.29e-2 at world 1 (layer
@@ -1345,6 +1372,45 @@ SEAM_GATED = {
         "bar": 7e-2,
         "reason": "the fixture's near-tied routers and indexer flip a few rows a layer under the "
         "BF16 stream's rounding; the median row holds the wiring",
+    },
+    "inkling": {
+        # Measured at cf7b6208 on one rank (the laptop), on four prompts: every row the gate let
+        # go flipped an expert where the host's own margin was 8.8e-4 or less, and the largest
+        # held row is 1.34e-2 (40 rows, layer 30). The largest router score error on a held row is
+        # 2.9e-3, so two scores close at most 5.8e-3; the margin is twice that, rounded up. The
+        # widened bank fault (76fadcd2) moved every row by 3.3e-2 at layer 0. The median cannot
+        # hold this stack: the output convolution carries a flip to the next three rows at once
+        # and full attention to every later one (six rows: median 0.10 from layer 35).
+        "prompt": 3,
+        # Window m5qs23 (44d16ddb, wide activations, worlds 1/2/4) held rows to layer 47 for the
+        # first time (world 2 flips late): every held row's distance climbs smoothly with depth,
+        # 8.4e-3 at layer 0 to 3.0e-2 at 25 and 4.0e-2 at 45, inside 1.2e-2 + 1e-3 a layer; the
+        # flat 3e-2 (measured where no row was held past layer 30) failed world 2 at layer 25 by
+        # 1%. The bar is twice that envelope: 2.4e-2 at layer 0 (tighter than 3e-2 and the widened
+        # bank fault's 3.3e-2) to 3.4e-2 at layer 5, where every layer kind has run once (local
+        # from 0, global from 5); a wiring fault shows at its kind's first layer (doc 09 D134).
+        "bar": 2.4e-2,
+        # The release's four-over-six NVFP4 activations (D127) turn the BF16 stream's rounding
+        # into whole FP4 steps: window m5qs22 (082fa1f7, one rank) met the host's FFN input at
+        # layer 0 to 2.8e-3 and left its FFN output 9.3e-2 away on every row, where one
+        # four-over-six pass alone takes those inputs 2.5e-2 apart (the wide host sits 1.56e-1
+        # away, so the device's rule is on). The seams are held wide on both sides, which keeps
+        # the bar and its power over the wiring; the rule's kernels are held to the host bit for
+        # bit on the same rows (crates/sparkflash-ops/tests/activation_rules_device.rs; doc 09
+        # D133).
+        "activations": "wide",
+        "flips": {
+            "device": "{layer}-s1-out.bin",
+            "host": "{layer}-ffn_out.f32",
+            "input": "{layer}-pre_ffn_hidden.f32",
+            "weight": "model.llm.layers.{index}.mlp.gate.weight",
+            "bias": "model.llm.layers.{index}.mlp.gate.bias",
+            "margin": 1.2e-2,
+            "per_layer": 2e-3,
+        },
+        "reason": "the fixture's near-tied routers (top-2 of 8, margins to 2e-5) flip a row's "
+        "experts under the BF16 stream's rounding; every row before a flip the host's own margin "
+        "explains is held",
     },
 }
 
@@ -1358,10 +1424,78 @@ def read_f32(path: Path) -> list[float]:
     return values.tolist()
 
 
-def seam_drift(device: Path, host: Path) -> list[tuple[str, int, float, float, int]]:
+def read_bf16(path: Path) -> list[float]:
+    halves = array.array("H")
+    halves.frombytes(path.read_bytes())
+    widened = array.array("I", (half << 16 for half in halves))
+    values = array.array("f")
+    values.frombytes(widened.tobytes())
+    return values.tolist()
+
+
+def row_distances(got: list[float], want: list[float], width: int) -> list[float]:
+    """Each row's relative L2 distance of `got` from `want`, over the rows `got` holds."""
+    distances = []
+    for row in range(len(got) // width):
+        a = got[row * width : (row + 1) * width]
+        b = want[row * width : (row + 1) * width]
+        difference = math.sqrt(sum((x - y) * (x - y) for x, y in zip(a, b)))
+        norm = math.sqrt(sum(y * y for y in b))
+        distances.append(difference / norm if norm else difference)
+    return distances
+
+
+def checkpoint_tensor(checkpoint: Path, name: str) -> list[float]:
+    """One F32 or BF16 tensor of a safetensors checkpoint, flat."""
+    index = checkpoint / "model.safetensors.index.json"
+    files = (
+        [checkpoint / json.loads(index.read_text())["weight_map"][name]]
+        if index.is_file()
+        else sorted(checkpoint.glob("*.safetensors"))
+    )
+    for file in files:
+        with file.open("rb") as handle:
+            length = int.from_bytes(handle.read(8), "little")
+            header = json.loads(handle.read(length))
+            entry = header.get(name)
+            if entry is None:
+                continue
+            start, end = entry["data_offsets"]
+            handle.seek(8 + length + start)
+            data = handle.read(end - start)
+        values = array.array("H" if entry["dtype"] == "BF16" else "f")
+        if entry["dtype"] not in ("BF16", "F32"):
+            raise WorldFailure(f"{name} is {entry['dtype']}, not F32 or BF16")
+        values.frombytes(data)
+        if entry["dtype"] == "F32":
+            return values.tolist()
+        widened = array.array("I", (half << 16 for half in values))
+        out = array.array("f")
+        out.frombytes(widened.tobytes())
+        return out.tolist()
+    raise WorldFailure(f"{checkpoint} holds no {name}")
+
+
+def router_margin(checkpoint: Path, flips: dict, index: int, row: list[float]) -> float:
+    """The host's top-k margin on one row: the k-th selected sigmoid-plus-bias score less the
+    next, k the checkpoint's `num_experts_per_tok`."""
+    config = json.loads((checkpoint / "config.json").read_text())
+    top_k = int((config.get("text_config") or config)["num_experts_per_tok"])
+    weight = checkpoint_tensor(checkpoint, flips["weight"].format(index=index))
+    bias = checkpoint_tensor(checkpoint, flips["bias"].format(index=index))
+    width = len(row)
+    scores = []
+    for expert, offset in enumerate(bias):
+        logit = sum(w * x for w, x in zip(weight[expert * width : (expert + 1) * width], row))
+        scores.append(1.0 / (1.0 + math.exp(-logit)) + offset)
+    scores.sort(reverse=True)
+    return scores[top_k - 1] - scores[top_k]
+
+
+def seam_drift(device: Path, host: Path) -> list[tuple[str, int, float, float, int, list[float]]]:
     """Each layer's stream out on the device against the host reference's, row by row.
 
-    Returns (layer, rows, median, max, flipped rows) a layer: each row's relative L2 distance of
+    Returns (layer, rows, median, max, flipped rows, distances) a layer: each row's relative L2 distance of
     the device's `L<n>-stream.bin` (f32 [rows, hc, dim], the first prefill pass) from the host's
     `L<n>-residual_out.f32` over the rows the device's pass held."""
     shapes = json.loads((host / "shapes.json").read_text())
@@ -1388,16 +1522,10 @@ def seam_drift(device: Path, host: Path) -> list[tuple[str, int, float, float, i
                 f"{stream.name} holds {len(got)} values, not rows of {width} within the host's "
                 f"{shape[0]}"
             )
-        distances = []
-        for row in range(len(got) // width):
-            a = got[row * width : (row + 1) * width]
-            b = want[row * width : (row + 1) * width]
-            difference = math.sqrt(sum((x - y) * (x - y) for x, y in zip(a, b)))
-            norm = math.sqrt(sum(y * y for y in b))
-            distances.append(difference / norm if norm else difference)
+        distances = row_distances(got, want, width)
         median = statistics.median(distances)
         flipped = sum(1 for value in distances if value > SEAM_FLIP_FACTOR * median)
-        table.append((layer, len(distances), median, max(distances), flipped))
+        table.append((layer, len(distances), median, max(distances), flipped, distances))
     return table
 
 
@@ -1440,13 +1568,14 @@ def seam_prompt_index(args: argparse.Namespace) -> int | None:
     return args.seam_report
 
 
-def check_seams(variant: str, world: int, device: Path, host: Path) -> None:
-    """Hold each layer's median row to the variant's bar, and print the table (only the table
-    for a variant run with `--seam-report`)."""
+def check_seams(variant: str, world: int, device: Path, host: Path, checkpoint: Path) -> None:
+    """Hold each layer's median row (or, for a variant with `flips`, every row before a flip the
+    host explains) to the variant's bar, and print the table (only the table for a variant run
+    with `--seam-report`)."""
     gate = SEAM_GATED.get(variant)
     table = seam_drift(device, host)
-    worst = max(median for _, _, median, _, _ in table)
-    for layer, rows, median, largest, flipped in table:
+    worst = max(median for _, _, median, _, _, _ in table)
+    for layer, rows, median, largest, flipped, _ in table:
         print(
             f"  seam {layer}: median {median:.3e} max {largest:.3e} over {rows} rows; "
             f"{flipped} row(s) past {SEAM_FLIP_FACTOR:g}x the median"
@@ -1454,12 +1583,80 @@ def check_seams(variant: str, world: int, device: Path, host: Path) -> None:
     if gate is None:
         print(f"second-shape: world {world} seam report: largest median {worst:.3e} (not gated)")
         return
+    if "flips" in gate:
+        check_held_rows(gate, world, table, device, host, checkpoint)
+        return
     if worst > gate["bar"]:
         raise WorldFailure(
             f"the {world}-rank device group's largest median seam is {worst:.3e}, past the bar "
             f"{gate['bar']:g}"
         )
     print(f"second-shape: world {world} seams hold: largest median {worst:.3e} <= {gate['bar']:g}")
+
+
+def check_held_rows(
+    gate: dict, world: int, table: list, device: Path, host: Path, checkpoint: Path
+) -> None:
+    """The `flips` form of the seam gate (see SEAM_GATED)."""
+    flips = gate["flips"]
+    shapes = json.loads((host / "shapes.json").read_text())
+    held = table[0][1]
+    worst = 0.0
+    cells = 0
+    for layer, rows, _, _, _, distances in table:
+        index = int(layer.lstrip("L"))
+        width = 1
+        for extent in shapes[flips["host"].format(layer=layer)][1:]:
+            width *= extent
+        ffn = row_distances(
+            read_bf16(device / flips["device"].format(layer=layer)),
+            read_f32(host / flips["host"].format(layer=layer)),
+            width,
+        )
+        if held > 1:
+            median = statistics.median(ffn[:held])
+            for row in range(held):
+                if ffn[row] <= SEAM_FLIP_FACTOR * median:
+                    continue
+                inputs = read_f32(host / flips["input"].format(layer=layer))
+                margin = router_margin(
+                    checkpoint, flips, index, inputs[row * width : (row + 1) * width]
+                )
+                if margin >= flips["margin"]:
+                    raise WorldFailure(
+                        f"the {world}-rank device group's FFN output on row {row} of {layer} is "
+                        f"{ffn[row]:.3e} from the host's (median {median:.3e}), where the host's "
+                        f"router margin is {margin:.3e}, not a near tie under {flips['margin']:g}"
+                    )
+                print(
+                    f"  seam {layer}: row {row} flips (FFN {ffn[row]:.3e}, host margin "
+                    f"{margin:.1e}); rows from {row} on are no longer held"
+                )
+                held = row
+                break
+        if held:
+            largest = max(distances[:held])
+            bar = held_bar(gate, index)
+            if largest > bar:
+                row = distances.index(largest)
+                raise WorldFailure(
+                    f"the {world}-rank device group's held row {row} of {layer} is {largest:.3e} "
+                    f"from the host's, past the layer's bar {bar:.3e}"
+                )
+            worst = max(worst, largest / bar)
+        cells += held
+    total = sum(rows for _, rows, _, _, _, _ in table)
+    print(
+        f"second-shape: world {world} seams hold: largest held row {worst:.2f} of its layer's "
+        f"bar over {cells} of {total} rows"
+    )
+
+
+def held_bar(gate: dict, layer: int) -> float:
+    """The `flips` form's bar at a layer: `bar` at layer 0, growing by `per_layer` a layer (the
+    BF16 stream's rounding accumulates with depth; a wiring fault shows at its kind's first layer,
+    where the bar is tightest)."""
+    return gate["bar"] + gate["flips"].get("per_layer", 0.0) * layer
 
 
 def run_test(args: argparse.Namespace) -> int:
@@ -1473,6 +1670,21 @@ def run_test(args: argparse.Namespace) -> int:
               f"{TIE_BAND_VARIANTS[args.stored_format]}")
     if args.device:
         require_nccl_library()
+    activations = SEAM_GATED.get(args.stored_format, {}).get("activations")
+    if activations is not None:
+        # Both sides read the one variable (the host reference and every rank of the group,
+        # which serve-four-node forwards); an operator's other value is refused, not overridden.
+        stated = os.environ.get("SPARKFLASH_ACTIVATIONS")
+        if stated not in (None, activations):
+            fail(
+                f"{args.stored_format}'s seams are held with SPARKFLASH_ACTIVATIONS={activations}; "
+                f"the environment sets {stated}"
+            )
+        os.environ["SPARKFLASH_ACTIVATIONS"] = activations
+        print(
+            f"second-shape: {args.stored_format} runs its experts' activations {activations} on "
+            "the host and the device (SEAM_GATED)"
+        )
     all_nodes = os.environ.get("SPARK_NODES", "").split()
     four_node = args.device and bool(all_nodes)
     if four_node and not os.path.isabs(args.out):

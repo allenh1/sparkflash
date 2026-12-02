@@ -268,6 +268,10 @@ pub(super) enum StatedRoute {
         /// stage's 128-tile FP8 run (2/1/1/1 tiles of 640 rows at TP 4) is not the language
         /// layers' NVFP4 share.
         inter: usize,
+        /// The layer's static activation rule (doc 09 N3): its gate/up and down input scales,
+        /// one f32 each on the device, which every expert of the layer shares; `None` reads the
+        /// experts' inputs wide (W4A16).
+        inputs: Option<(Deviceptr, Deviceptr)>,
     },
     /// The noaux choice over the selection bias, each expert in its release's scaled form
     /// (NVFP4 under the outer factor, or MXFP8 on 32-column rows) on the scaled bodies, its
@@ -307,6 +311,14 @@ pub(super) struct StatedExperts {
     pub(super) nvfp4: Option<TokenExperts>,
     pub(super) fp8: Option<TokenExperts>,
     pub(super) combine: Combine,
+    /// The static activation rule's kernel (`epilogue_quantize_nvfp4_static_rows`), when a
+    /// layer states the rule (doc 09 N3).
+    pub(super) static_rule: Option<Bound>,
+    /// A prompt chunk's held NVFP4 experts on the grouped MMA and the ones its down pass reads
+    /// as every slot's routing weight, opened on the typed walk when a layer states the static
+    /// rule and the profile's chunk takes bulk rows (`SPARKFLASH_EXPERT_WALK=items` keeps the
+    /// token passes).
+    pub(super) grouped: Option<(sparkflash_ops::roles::HeldGroupedExperts, Deviceptr)>,
 }
 
 impl StatedExperts {
@@ -455,7 +467,7 @@ impl WidthFree {
         let [widen, scores] = KernelTable {
             image: Image::RelativeStack,
             symbols: [
-                ("epilogue_widen_f32", Precision::F32),
+                sparkflash_ops::roles::RelativeAttention::WIDEN,
                 ("epilogue_logit_softcap_scores", Precision::F32),
             ],
         }
@@ -781,6 +793,29 @@ impl DeviceLayer<'_> {
                 "the softmax route sums a gated shared expert, and this layer has none".to_owned(),
             );
         }
+        // The release's activation rule on the experts' inputs: the static NVFP4 rule (N3) runs
+        // on the typed walk, with each projection's calibrated input scale, the second of the
+        // folded pair (NvFp4Wide::leaves).
+        let typed = crate::plan::description().values().stated().bf16_stream;
+        let rule = crate::plan::description()
+            .values()
+            .expert_activation_at(layer);
+        let static_rule = match rule {
+            None => false,
+            Some(sparkflash_model::format::ActivationRule::Nvfp4Static) if nvfp4 && typed => true,
+            Some(rule) => {
+                return Err(format!(
+                    "the softmax route's experts read the {} activation rule on the typed walk \
+                     over NVFP4 experts under the folded global; this layer's experts are {} on \
+                     a {} walk",
+                    rule.name(),
+                    format.describe(),
+                    if typed { "typed" } else { "crate-arithmetic" }
+                ));
+            }
+        };
+        // Each matrix's input scale over the layer's experts (gate, up, down), and its pointer.
+        let mut input_scales: [Option<(u32, Deviceptr)>; 3] = [None; 3];
         let mut table = Vec::with_capacity(experts.len() * 6 * 8);
         let mut globals = Vec::with_capacity(experts.len() * 3 * 4);
         for (expert, matrices) in experts.iter().enumerate() {
@@ -794,16 +829,52 @@ impl DeviceLayer<'_> {
                 if !nvfp4 {
                     continue;
                 }
-                let global = super::routed_wide_factor(
+                let (values, pair) = super::routed_wide_pair(
                     self.cuda,
                     &bind.moe,
                     (layer, expert, matrix),
                     format.tensor_wide(),
                 )?
                 .ok_or("the folded convention stores its weight global")?;
-                globals.extend(global.to_le_bytes());
+                globals.extend(
+                    format
+                        .tensor_wide()
+                        .factor(values[0], values[1])
+                        .to_le_bytes(),
+                );
+                if static_rule {
+                    let slot = &mut input_scales[matrix as usize];
+                    match *slot {
+                        None => *slot = Some((values[1].to_bits(), pair[1])),
+                        Some((bits, _)) if bits == values[1].to_bits() => {}
+                        Some((bits, _)) => {
+                            return Err(format!(
+                                "the static activation rule quantises a row once for every \
+                                 expert of a layer under one input scale a projection; expert \
+                                 {expert}'s {matrix:?} input scale is {}, expert 0's {}",
+                                values[1],
+                                f32::from_bits(bits)
+                            ));
+                        }
+                    }
+                }
             }
         }
+        let inputs = match input_scales {
+            _ if !static_rule => None,
+            [Some((gate, gate_ptr)), Some((up, _)), Some((_, down_ptr))] => {
+                if gate != up {
+                    return Err(format!(
+                        "the static activation rule quantises the gate's and the up's shared \
+                         input once, and this layer calibrates them apart ({} and {})",
+                        f32::from_bits(gate),
+                        f32::from_bits(up)
+                    ));
+                }
+                Some((gate_ptr, down_ptr))
+            }
+            _ => return Err("the static activation rule found a layer with no experts".to_owned()),
+        };
         let form = if nvfp4 {
             ExpertForm::Nvfp4 {
                 globals: self.stated_upload(&globals, allocations)?,
@@ -820,7 +891,65 @@ impl DeviceLayer<'_> {
                 (1, self.dim),
             )?,
             inter,
+            inputs,
         })
+    }
+
+    /// The held grouped experts a typed softmax route's prompt chunks take (doc 09 N3), when
+    /// `wanted` (the typed walk, a layer under the static rule, NVFP4 experts) and the profile's
+    /// chunk takes bulk rows: `None` under `SPARKFLASH_EXPERT_WALK=items`, refused by name under
+    /// `check` (the route has no item walk to compare with; `token-experts-typed-gate` holds both
+    /// walks to the host) and where a layer's experts are a shape the tiles do not cover.
+    fn open_held_grouped(
+        &self,
+        cuda: &Cuda,
+        layers: &[StatedLayer],
+        wanted: bool,
+        allocations: &mut Vec<Deviceptr>,
+    ) -> Result<Option<(sparkflash_ops::roles::HeldGroupedExperts, Deviceptr)>, String> {
+        use sparkflash_ops::roles::{EXPERT_WALK_ENV, ExpertWalk, HeldGroupedExperts};
+        if !wanted || prefill_chunk() <= super::rows::R_MAX {
+            return Ok(None);
+        }
+        match ExpertWalk::from_env()? {
+            ExpertWalk::Items => return Ok(None),
+            ExpertWalk::Check => {
+                return Err(format!(
+                    "{EXPERT_WALK_ENV}=check compares the scaled experts' two walks; the softmax \
+                     route's prompt walk is held to the host by token-experts-typed-gate (take mma \
+                     or items)"
+                ));
+            }
+            ExpertWalk::Mma => {}
+        }
+        let geometry = self.routed_geometry;
+        for (layer, stated) in layers.iter().enumerate() {
+            if let FfnTensors::Moe {
+                route:
+                    StatedRoute::Softmax {
+                        form: ExpertForm::Nvfp4 { .. },
+                        inter,
+                        ..
+                    },
+                ..
+            } = stated.ffn
+                && !HeldGroupedExperts::fits(self.dim, inter, geometry.experts)
+            {
+                return Err(format!(
+                    "stated layer {layer}: the held grouped experts' tiles do not cover hidden \
+                     {}, intermediate {inter} and {} experts; {EXPERT_WALK_ENV}=items walks a \
+                     prompt on the token passes",
+                    self.dim, geometry.experts
+                ));
+            }
+        }
+        let ones: Vec<u8> = std::iter::repeat_n(1.0f32.to_le_bytes(), geometry.top_k.max(1))
+            .flatten()
+            .collect();
+        Ok(Some((
+            HeldGroupedExperts::open(cuda)?,
+            self.stated_upload(&ones, allocations)?,
+        )))
     }
 
     /// The draft stage's routed experts on this rank, bound from the arena by the stage's own
@@ -991,7 +1120,9 @@ impl DeviceLayer<'_> {
         // The block-attention residual (Inkling's) keeps its own f32 stream and folds through
         // its own entry; its attach refuses what it does not run ([Self::attach_block_stack]).
         let block_stack = values.block_residual.is_some();
-        if low_rank && !wiring.zero_centred {
+        // A plain residual norms each sublayer's input with the stack's own gains; the mix
+        // through a bottleneck keeps its zero-centred ones ([LowRankMixer::with_gains]).
+        if wiring.low_rank && !wiring.zero_centred {
             return Err(
                 "stated: the low-rank mixer norms with zero-centred gains (`1 + w`), and this \
                  layout states plain ones"
@@ -1056,8 +1187,8 @@ impl DeviceLayer<'_> {
                 ),
                 (
                     !quantise,
-                    "reads its experts' input unquantised (W4A16, the crate's arithmetic until \
-                     doc 09 N3)",
+                    "quantises its experts' input by the layer's activation rule, not on \
+                     activation tiles (quantize.activations)",
                 ),
                 (
                     values.swiglu_limit == 0.0,
@@ -1176,6 +1307,14 @@ impl DeviceLayer<'_> {
                             lowrank: head.lowrank,
                             norm_eps: values.norm_eps as f32,
                         },
+                        // A stated BF16 stream (N3) holds the producer's types in the mix.
+                        wiring.bf16_stream,
+                    )?
+                    // The stack's gains, and on a BF16 stream whose norm multiplies the
+                    // input-typed row the normalised row rounded before its gain.
+                    .with_gains(
+                        wiring.zero_centred,
+                        wiring.bf16_stream && !wiring.wide_norm_product,
                     )?,
                     head,
                 }
@@ -1590,8 +1729,13 @@ impl DeviceLayer<'_> {
                                     .to_owned(),
                             ));
                         }
-                        self.attach_scaled_route(arena, bind, (layer, experts), &mut allocations)
-                            .map_err(what)?
+                        self.attach_scaled_route(
+                            arena,
+                            bind,
+                            (layer, experts, inter),
+                            &mut allocations,
+                        )
+                        .map_err(what)?
                     } else {
                         let mut tables = [Deviceptr(0); 3];
                         for (index, table) in tables.iter_mut().enumerate() {
@@ -1702,12 +1846,31 @@ impl DeviceLayer<'_> {
                     )
                 })
             };
-            // The forms' bodies are the token experts' own table (NVFP4's, then FP8's).
-            let [nvfp4_form, fp8_form, _] = TokenExperts::FORMS;
-            let passes = |(gate_up, _, down, _): (
+            // The forms' bodies are the token experts' own table (NVFP4's, then FP8's); a typed
+            // walk's are the held forms (doc 09 N3), the draft stage's FP8 experts included.
+            let [nvfp4_plain, fp8_plain, _, nvfp4_held, fp8_held] = TokenExperts::FORMS;
+            let (nvfp4_form, fp8_form) = if values.stated().bf16_stream {
+                (nvfp4_held, fp8_held)
+            } else {
+                (nvfp4_plain, fp8_plain)
+            };
+            let any_static = layers.iter().any(|layer| {
+                matches!(
+                    layer.ffn,
+                    FfnTensors::Moe {
+                        route: StatedRoute::Softmax {
+                            inputs: Some(_),
+                            ..
+                        },
+                        ..
+                    }
+                )
+            });
+            let passes = |(gate_up, _, down, _, _): (
                 &'static str,
                 Option<&'static str>,
                 &'static str,
+                bool,
                 bool,
             ),
                           precision: Precision| {
@@ -1730,6 +1893,18 @@ impl DeviceLayer<'_> {
                     None
                 },
                 combine: Combine::new(combine)?,
+                static_rule: if any_static {
+                    let [kernel] = sparkflash_ops::roles::StaticInputs::TABLE.load(cuda)?;
+                    Some(kernel)
+                } else {
+                    None
+                },
+                grouped: self.open_held_grouped(
+                    cuda,
+                    &layers,
+                    values.stated().bf16_stream && any_static && stores(true),
+                    &mut allocations,
+                )?,
             })
         } else {
             None
@@ -1804,6 +1979,16 @@ impl DeviceLayer<'_> {
         let scaled = super::stated_block::open_scaled(cuda, layers.iter().map(|layer| &layer.ffn))?;
         let head_cap = super::stated_block::open_head_cap(cuda)?;
         let width_free = WidthFree::open(cuda, self.dim)?;
+        // A head stated in BF16 (`lm_head.logits`, N3) holds its linear's output: the width-free
+        // head's tiled projection does; the rows family's fused head-and-maxima body does not.
+        if width_free.is_none() && values.stated().bf16_logits {
+            return Err(format!(
+                "stated: the head returns BF16 logits (lm_head.logits), which the width-free \
+                 head holds; this stack's hidden width {} takes the rows family's fused head, \
+                 which returns f32 ones",
+                self.dim
+            ));
+        }
         self.stated = Some(StatedDevice {
             residual,
             tiled,
@@ -1919,7 +2104,7 @@ impl StatedRows {
                     .scaled
                     .as_ref()
                     .map(|_| (widths.experts, widths.top_k, widths.routed_inter)),
-                (d, dim, verify),
+                (d, dim, verify, bulk),
                 alloc,
             )?),
             _ => None,
@@ -1988,7 +2173,9 @@ impl StatedRows {
                     keys: f32s(whole * head_dim)?,
                     gates: f32s(whole * head_dim)?,
                     head_weights: f32s(whole * heads)?,
-                    queries: f32s(chunk * heads * head_dim)?,
+                    // A prompt chunk projects every row's queries at once; the scores stay a
+                    // CHUNK's.
+                    queries: f32s(whole * heads * head_dim)?,
                     scores: f32s(chunk * body.score_stride(device.max_positions))?,
                     // The selection outlives the chunk: the next block without an indexer reads
                     // every row's.
@@ -1998,7 +2185,13 @@ impl StatedRows {
             }
             None => None,
         };
-        let grouped = bulk && widths.experts > 0 && stated.grouped.is_some();
+        let grouped = bulk
+            && widths.experts > 0
+            && (stated.grouped.is_some()
+                || stated
+                    .experts
+                    .as_ref()
+                    .is_some_and(|experts| experts.grouped.is_some()));
         let item_rows = if grouped {
             grouped_items(d * widths.top_k, widths.experts) * ITEM_ROWS
         } else {
@@ -2296,7 +2489,12 @@ impl DeviceLayer<'_> {
                 &TiledMatrix::whole(head_weight, None, vocab, self.dim),
                 (state.head, Deviceptr(b.logits)),
                 n,
-                (true, false),
+                // Exact, and held when the head returns BF16 logits (N3): the maxima, the cap
+                // and the sampled distribution are then the BF16 logits'.
+                (
+                    true,
+                    crate::plan::description().values().stated().bf16_logits,
+                ),
             )
             .map_err(|error| format!("width-free head: {error}"))?;
         cx.call(
@@ -2692,8 +2890,9 @@ impl DeviceLayer<'_> {
             let staged = ple.staged.borrow();
             let mut covered = vec![false; n];
             for &(_, row0, count) in staged.iter().filter(|entry| entry.0 == ple_rows.codes.0) {
-                for row in row0..(row0 + count).min(n) {
-                    covered[row] = true;
+                let end = (row0 + count).min(n);
+                if row0 < end {
+                    covered[row0..end].fill(true);
                 }
             }
             if let Some(row) = covered.iter().position(|&on| !on) {
@@ -2711,13 +2910,17 @@ impl DeviceLayer<'_> {
         }
         let segments = self.ple_segments(rows, layer, (p0, n))?;
         let share = self.stated_share()?;
-        let eps = crate::plan::description().values().norm_eps as f32;
+        let values = crate::plan::description().values();
+        let eps = values.norm_eps as f32;
+        // A stated BF16 stream runs the branch in the producer's types (doc 09 N3): the
+        // projections held, the rest in PleLayer's typed kernels.
+        let typed = values.stated().bf16_stream;
         let linear = |matrix: TiledMatrix| TiledLinear {
             body: &stated.tiled,
             scratch: &state.scratch,
             matrix,
             exact: false,
-            held: false,
+            held: typed,
             stage: None,
         };
         let (key, value) = (linear(tensors.key), linear(tensors.value));
@@ -2728,6 +2931,7 @@ impl DeviceLayer<'_> {
             norm_query: tensors.norm_query,
             norm_conv: tensors.norm_conv,
             conv: tensors.conv,
+            typed,
         };
         let (embed, width) = (ple.geometry.embed, ple.geometry.width());
         let mut first = 0;
@@ -2836,7 +3040,7 @@ impl DeviceLayer<'_> {
                     conv: *joined,
                     decay: kda.decay,
                     norm: kda.norm,
-                    hold: Some(stated.tiled.rounding()),
+                    held: true,
                 }
                 .run(
                     &RowsCx::new(self.cuda, n, share).with_segments(&segments),
@@ -3067,11 +3271,24 @@ impl DeviceLayer<'_> {
                     )
                     .map_err(what)?;
                 if attend {
-                    let heads = picker.geometry_of().heads;
+                    let PooledGeometry {
+                        heads, head_dim, ..
+                    } = picker.geometry_of();
+                    // Every row's queries in one projection (the bulk tile past the row GEMV's
+                    // group, at the row GEMV's bits); the scores and picks a CHUNK at a time.
+                    picker
+                        .project_queries(
+                            &RowsCx::new(self.cuda, n, share).with_segments(index),
+                            &pooled_weights,
+                            &selection,
+                            scratch.q_latent,
+                        )
+                        .map_err(what)?;
                     for first in (0..n).step_by(CHUNK) {
                         let count = CHUNK.min(n - first);
                         let index = chunk_segments(index, first, count);
                         let pooled_rows = PooledRows {
+                            queries: selection.queries.offset(first * heads * head_dim * 4),
                             head_weights: selection.head_weights.offset(first * heads * 4),
                             selected: selection.selected.offset(first * MAX_SELECTED_TOKENS * 4),
                             count: selection.count.offset(first * 4),
@@ -3082,7 +3299,7 @@ impl DeviceLayer<'_> {
                                 &RowsCx::new(self.cuda, count, share).with_segments(&index),
                                 &pooled_weights,
                                 &pooled_rows,
-                                scratch.q_latent.offset(first * q_lora * 4),
+                                None,
                                 // A prompt chunk's run past the row GEMV's batch scores on the
                                 // run body, which keeps a tile of pooled keys while it walks
                                 // the rows and computes the token kernel's floats bit for bit
@@ -3177,7 +3394,7 @@ impl DeviceLayer<'_> {
                             &cx,
                             &pooled_weights,
                             &pooled_rows,
-                            scratch.q_latent,
+                            Some(scratch.q_latent),
                             (picker.score_stride(self.max_positions), usize::MAX, true),
                         )
                         .map_err(what)?;
@@ -3281,12 +3498,16 @@ impl DeviceLayer<'_> {
                 let (experts, top_k, inter) = (widths.experts, widths.top_k, widths.routed_inter);
                 let values = crate::plan::description().values();
                 let cx = RowsCx::new(self.cuda, n, share);
+                // A softmax route on the typed walk takes its router's logits as the producer's
+                // BF16 linear returns them (doc 09 N3, `typed_router`).
+                let typed_route =
+                    matches!(route, StatedRoute::Softmax { .. }) && values.stated().bf16_stream;
                 {
                     use sparkflash_ops::roles::DeviceCx;
                     // The router keeps the row GEMV's bits in a chunk: it chooses the experts.
                     let router = TiledLinear {
                         exact: true,
-                        ..linear(*router, false)
+                        ..linear(*router, typed_route)
                     };
                     cx.project(&router, normed, state.router.logits, n)
                         .map_err(what)?;
@@ -3319,6 +3540,7 @@ impl DeviceLayer<'_> {
                         form,
                         shared_gate,
                         inter,
+                        inputs,
                     } => {
                         // The crate's order (doc 09 M3, before N3's bit change): the softmax top-k
                         // over every expert in f32, its renormalised weights over the first slots
@@ -3366,6 +3588,81 @@ impl DeviceLayer<'_> {
                             intermediate: inter,
                             weight_stride: experts,
                         };
+                        // The typed walk (doc 09 N3): the held passes (each slot's down row BF16
+                        // and unweighted), the static rule on their inputs where the layer
+                        // states it (the gate/up input staged in the shared row, which the shared
+                        // expert writes only after), and the held combine, which weighs each slot
+                        // in BF16, sums them in ascending expert order, gates the shared row in
+                        // BF16 and writes the BF16 wire itself.
+                        let held = passes.held();
+                        let rule = match (inputs, bodies.static_rule) {
+                            (None, _) => None,
+                            (Some((gate_up, down)), Some(kernel)) if held => {
+                                Some(sparkflash_ops::roles::StaticInputs {
+                                    kernel,
+                                    gate_up,
+                                    down,
+                                    staged: state.shared,
+                                })
+                            }
+                            (Some(_), _) => {
+                                return Err(format!(
+                                    "rows layer {layer}: the static activation rule runs on the \
+                                     held passes with its kernel opened"
+                                ));
+                            }
+                        };
+                        // A prompt chunk on the grouped MMA (doc 09 N3): each expert's weights
+                        // read once for the chunk's slots, the same held types, the static rule
+                        // on both inputs, then the shared expert, its gate's logit and the held
+                        // combine over every row at once.
+                        if let (true, Some(plan), Some((grouped, ones)), Some(rule), true) = (
+                            bulk,
+                            state.bulk,
+                            bodies.grouped,
+                            rule.as_ref(),
+                            matches!(form, ExpertForm::Nvfp4 { .. }),
+                        ) {
+                            use sparkflash_ops::roles::DeviceCx;
+                            let run = || -> Result<(), sparkflash_model::backend::BackendError> {
+                                grouped.run(
+                                    &cx,
+                                    (table, form.globals()),
+                                    &sparkflash_ops::roles::HeldGroupedRows {
+                                        indices: state.router.indices,
+                                        input: normed,
+                                        staged: rule.staged,
+                                        sorted: plan.sorted,
+                                        items: plan.items,
+                                        item_count: plan.item_count,
+                                        activated: state.act,
+                                        partials: state.expert_out,
+                                        ones,
+                                    },
+                                    shape,
+                                    n,
+                                    rule,
+                                )?;
+                                // The staged input is read; the shared expert's row takes its
+                                // place.
+                                mlp(&cx, body, normed, state.shared, n)?;
+                                let gate_row = TiledLinear {
+                                    exact: true,
+                                    ..linear(shared_gate, false)
+                                };
+                                cx.project(&gate_row, normed, gate_logit, n)?;
+                                cx.call(
+                                    combine,
+                                    calls::combine_held_gated(
+                                        (state.expert_out.0, state.router.logits.0, state.shared.0),
+                                        (gate_logit.0, state.router.indices.0, experts),
+                                        b.attn_out,
+                                        (n, top_k, dim),
+                                    ),
+                                )
+                            };
+                            return run().map_err(what);
+                        }
                         for first in (0..n).step_by(CHUNK) {
                             use sparkflash_ops::roles::DeviceCx;
                             let count = CHUNK.min(n - first);
@@ -3387,7 +3684,7 @@ impl DeviceLayer<'_> {
                                     },
                                     shape,
                                     count,
-                                    None,
+                                    (None, rule.as_ref()),
                                 )
                                 .map_err(what)?;
                             mlp(&cx, body, input, state.shared, count).map_err(what)?;
@@ -3397,6 +3694,27 @@ impl DeviceLayer<'_> {
                                 ..linear(shared_gate, false)
                             };
                             cx.project(&gate_row, input, gate, count).map_err(what)?;
+                            if held {
+                                cx.call(
+                                    combine,
+                                    calls::combine_held_gated(
+                                        (
+                                            state.expert_out.0,
+                                            state.router.logits.offset(first * experts * 4).0,
+                                            state.shared.0,
+                                        ),
+                                        (
+                                            gate.0,
+                                            state.router.indices.offset(first * top_k * 4).0,
+                                            experts,
+                                        ),
+                                        b.attn_out + (first * dim * 2) as u64,
+                                        (count, top_k, dim),
+                                    ),
+                                )
+                                .map_err(what)?;
+                                continue;
+                            }
                             bodies
                                 .combine
                                 .run(
@@ -3408,6 +3726,9 @@ impl DeviceLayer<'_> {
                                     count,
                                 )
                                 .map_err(what)?;
+                        }
+                        if held {
+                            return Ok(());
                         }
                         return RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share)
                             .call(narrow, calls::narrow(b.attn_out, state.branch.0, n * dim))

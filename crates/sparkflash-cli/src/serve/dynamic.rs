@@ -299,22 +299,12 @@ pub(super) fn codec(
         return Ok((Arc::new(codec), Dialect::Glm));
     }
     if declared == Some(Dialect::Inkling) {
-        let codec = sparkflash_model_inkling2::InklingCodec::from_path(
+        // The tower's geometry plans the image spans; a checkpoint without one serves text.
+        let codec = sparkflash_api::inkling_codec::InklingCodec::from_path_with_architecture(
             &tokenizer,
-            architecture.tokens.bos_token_id,
-            architecture.tokens.eos_token_ids.clone(),
+            architecture,
         )
         .map_err(|error| format!("{}: {error}", tokenizer.display()))?;
-        // The tower's geometry plans the image spans; a checkpoint without one serves text.
-        let config =
-            sparkflash_model_inkling2::config::Inkling2Config::from_checkpoint_dir(directory)
-                .map_err(|error| format!("{}: {error}", directory.display()))?;
-        let codec = match config.vision {
-            Some(vision) => codec
-                .with_vision(vision)
-                .map_err(|error| format!("{}: {error}", tokenizer.display()))?,
-            None => codec,
-        };
         return Ok((Arc::new(codec), Dialect::Inkling));
     }
     if text.contains(sparkflash_api::qwen_codec::IM_START)

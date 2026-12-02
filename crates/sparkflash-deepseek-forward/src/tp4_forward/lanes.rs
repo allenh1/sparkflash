@@ -136,8 +136,10 @@ struct DflareOffsets {
 }
 
 /// A relative-attention block's lane regions: the key and value caches, then the key, value,
-/// attention-output and FFN-output convolution histories.
-pub(super) const RELATIVE_REGIONS: usize = 6;
+/// attention-output and FFN-output convolution histories, then a full layer's key gains and value
+/// scales under the fast walks ([sparkflash_ops::relative_walk::KeyTables], each kv head's
+/// positions a part of their own; the base offset on a layer that keeps none).
+pub(super) const RELATIVE_REGIONS: usize = 8;
 
 /// A stated absorbed MLA block's lane regions, in the bodies' order: the latent cache and its
 /// block scales ([sparkflash_ops::roles::AbsorbedMla]), then the pooled indexer's keys, gates and
@@ -293,7 +295,9 @@ impl Lanes<'_> {
                     .relative
                     .into_iter()
                     .flatten()
-                    .flat_map(|regions| regions[2..].to_vec())
+                    // The four convolution histories; the key tables after them are stores a
+                    // position addresses, like the caches.
+                    .flat_map(|regions| regions[2..6].to_vec())
                     .map(Deviceptr),
             )
             .collect()
@@ -545,9 +549,8 @@ impl<'a> DeviceLayer<'a> {
         // D1): its cache is the copied block's, at the stage's own index.
         if let Some((at, block)) = super::stated_draft::grouped_draft_stage() {
             let shape = self.grouped_shape()?.ok_or_else(|| {
-                format!(
-                    "lanes: the draft stage copies a grouped-query block, and the stack has none"
-                )
+                "lanes: the draft stage copies a grouped-query block, and the stack has none"
+                    .to_owned()
             })?;
             let row_bytes = shape.kv_width() * 2;
             let bytes = self.max_positions * row_bytes;
@@ -610,13 +613,17 @@ impl<'a> DeviceLayer<'a> {
             }
         }
         // A relative-attention block's BF16 key and value caches, one row of the rank's key/value
-        // heads a position, backed as far as the lane's positions reach (a windowed layer's too:
-        // its slide is a speed lever, doc 09 S), then its convolution histories after the PLE
-        // layers' in the checkpoint's order.
+        // heads a position: a full layer's backed as far as the lane's positions reach, a
+        // windowed layer's a window ring that slides (its attend reads the last window, far
+        // above the floor), then its convolution histories after the PLE layers' in the
+        // checkpoint's order.
         let mut relative = vec![None; layers];
         if let Some((rank, _)) = super::stated_block::relative_rank()? {
             let row_bytes = rank.kv_width() * 2;
             let histories = super::stated_block::relative_history_sizes()?;
+            let tables = super::stated_block::relative_table_layers()?;
+            let full = super::stated_block::relative_full_layers()?;
+            let table_heads = rank.body.kv_heads.max(1);
             let relative_layers = &crate::plan::description().values().relative_layers;
             for (place, &layer) in relative_layers.iter().enumerate() {
                 let slot = relative
@@ -624,10 +631,27 @@ impl<'a> DeviceLayer<'a> {
                     .ok_or_else(|| format!("lanes: relative block {layer} of {layers} layers"))?;
                 let bytes = self.max_positions * row_bytes;
                 let mut regions = [0usize; RELATIVE_REGIONS];
-                regions[0] = layout.part(bytes, row_bytes, 0);
-                regions[1] = layout.part(bytes, row_bytes, 0);
+                for side in &mut regions[..2] {
+                    *side = if full.contains(&layer) {
+                        layout.part(bytes, row_bytes, 0)
+                    } else {
+                        let first = layout.reserve(bytes);
+                        layout.window(first, bytes, row_bytes);
+                        first
+                    };
+                }
                 for (at, &size) in histories[4 * place..4 * place + 4].iter().enumerate() {
                     regions[2 + at] = layout.state(size);
+                }
+                if tables.contains(&layer) {
+                    let head_bytes = self.max_positions * 4;
+                    for side in &mut regions[6..8] {
+                        let first = layout.reserve(table_heads * head_bytes);
+                        for head in 0..table_heads {
+                            layout.region(first + head * head_bytes, head_bytes, 4, 0);
+                        }
+                        *side = first;
+                    }
                 }
                 *slot = Some(regions);
             }
@@ -762,6 +786,44 @@ impl<'a> DeviceLayer<'a> {
         self.positions_begun = 0;
         self.appended_rows.iter_mut().for_each(|count| *count = 0);
         self.select_lane(0)
+    }
+
+    /// Refuses a lane budget this rank could not back. The pool maps its chunks as sequences
+    /// grow, so a budget past the memory left after setup is not a refusal later but a node
+    /// out of memory (the device loop stalls under reclaim). Called once setup is done.
+    ///
+    /// # Errors
+    /// The budget's unmapped part exceeds MemAvailable; runtime.lane_memory_mb
+    /// (SPARKFLASH_LANE_MEMORY_MB) sets a smaller one.
+    pub(super) fn refuse_unbackable_lanes(&self, rank: usize) -> Result<(), String> {
+        let (Some(lanes), Some(available)) = (
+            self.lanes.as_ref(),
+            sparkflash_kernels::cuda_driver::mem_available_kb().map(|kb| (kb as usize) << 10),
+        ) else {
+            return Ok(());
+        };
+        let chunk = lanes.pool.granularity();
+        let (budget, to_map) = (lanes.pool.budget() * chunk, lanes.pool.creatable() * chunk);
+        if rank == 0 {
+            eprintln!(
+                "memory: lanes may still map {} MiB of their {} MiB budget; MemAvailable {} MiB after setup",
+                to_map >> 20,
+                budget >> 20,
+                available >> 20
+            );
+        }
+        if to_map > available {
+            return Err(format!(
+                "lanes: rank {rank}'s {} MiB lane budget leaves {} MiB to map as sequences grow and \
+                 the rank has {} MiB available after setup; set runtime.lane_memory_mb \
+                 (SPARKFLASH_LANE_MEMORY_MB) to at most {} MiB",
+                budget >> 20,
+                to_map >> 20,
+                available >> 20,
+                (budget - (to_map - available)) >> 20
+            ));
+        }
+        Ok(())
     }
 
     /// Points the run's sequence state at lane `lane`: its window ring, compressor rings, stores,

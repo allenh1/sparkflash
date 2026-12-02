@@ -496,7 +496,7 @@ mod tests {
         ),
         (
             "Inkling-2-Small",
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+            include_str!("../../../models/configs/inkling2_small.hf.json"),
         ),
         (
             "Dory1.0-4B-BF16",

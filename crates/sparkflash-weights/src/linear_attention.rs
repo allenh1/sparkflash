@@ -224,6 +224,26 @@ pub fn rms_norm_gated(
     eps: f32,
     activation: impl Fn(f32) -> f32,
 ) -> Vec<f32> {
+    rms_norm_gated_rounded(input, weight, gate, eps, activation, |value| value)
+}
+
+/// [rms_norm_gated] with the producer's typed values passed through `round`: the normalised
+/// value cast back to the input's type, its product with the weight in that type, and the f32
+/// product with the gate's activation cast back once (`modeling_qwen4_exp.py` 195-204). The
+/// identity is [rms_norm_gated]'s arithmetic, bit for bit.
+///
+/// # Panics
+///
+/// As [rms_norm_gated].
+#[must_use]
+pub fn rms_norm_gated_rounded(
+    input: &[f32],
+    weight: &[f32],
+    gate: &[f32],
+    eps: f32,
+    activation: impl Fn(f32) -> f32,
+    round: impl Fn(f32) -> f32,
+) -> Vec<f32> {
     let width = input.len();
     assert!(
         weight.len() == width && gate.len() == width,
@@ -234,7 +254,9 @@ pub fn rms_norm_gated(
     let mean_square: f32 = input.iter().map(|value| value * value).sum::<f32>() / width as f32;
     let scale = 1.0 / (mean_square + eps).sqrt();
     (0..width)
-        .map(|index| input[index] * scale * weight[index] * activation(gate[index]))
+        .map(|index| {
+            round(round(round(input[index] * scale) * weight[index]) * activation(gate[index]))
+        })
         .collect()
 }
 
@@ -311,6 +333,10 @@ pub struct GdnActivations<'a> {
     pub softplus: &'a dyn Fn(f32) -> f32,
     /// `sigmoid`, of beta.
     pub sigmoid: &'a dyn Fn(f32) -> f32,
+    /// The stream type's cast of each value the producer returns typed: beta, the delta rule's
+    /// output and the gated norm's products (`modeling_qwen4_exp.py` 195-204, 408, 476 and
+    /// 598); the identity on an f32 stream.
+    pub narrow: &'a dyn Fn(f32) -> f32,
 }
 
 /// One token through a Gated DeltaNet layer after its projections: the fused row `raw` convolved
@@ -398,7 +424,7 @@ pub fn gdn_token(
         let decay = (-tensors.a_log[head].exp()
             * (activations.softplus)(a[head] + tensors.dt_bias[head]))
         .exp();
-        let beta = (activations.sigmoid)(b[head]);
+        let beta = (activations.narrow)((activations.sigmoid)(b[head]));
         let (keys, values_at) = (
             head * key_dim..(head + 1) * key_dim,
             head * value_dim..(head + 1) * value_dim,
@@ -413,15 +439,19 @@ pub fn gdn_token(
             &mut core[values_at],
         );
     }
+    for value in &mut core {
+        *value = (activations.narrow)(*value);
+    }
     let mut normed = vec![0.0f32; value_width];
     for head in 0..value_heads {
         let span = head * value_dim..(head + 1) * value_dim;
-        let gated = rms_norm_gated(
+        let gated = rms_norm_gated_rounded(
             &core[span.clone()],
             tensors.norm,
             &z[span.clone()],
             epsilon,
             activations.gate,
+            activations.narrow,
         );
         normed[span].copy_from_slice(&gated);
     }
@@ -628,6 +658,7 @@ mod tests {
             gate: &identity,
             softplus: &softplus,
             sigmoid: &sigmoid,
+            narrow: &identity,
         };
         let raw: Vec<f32> = (0..width).map(|i| i as f32 * 0.25 - 0.5).collect();
         let mut state = GdnState::default();

@@ -1,16 +1,160 @@
 # Milestone 4: GLM runs on the base, and its crate is deleted
 
-Status: **C, I1-I3, S3 and the served gate landed; S4, the sweep and the end battery open**,
-2026-11-28 (`51fac273`); see *Progress* below. The released GLM-5.3-Flash serves from the base at
-four ranks, answers greedy, sampled and image turns coherently and stops on its own ends, and the
-coverage half of its numerics evidence is captured and passes the declared bar
+Status: **closed (2026-11-29).** Every item landed, the end battery ran (windows `m4battC` and
+`m4battD2` at `c43a061a`), and rule 4 holds at the 109k prefill (window `m5qs11`'s probe). The
+released GLM-5.3-Flash serves from the base at four ranks, answers
+greedy, sampled and image turns coherently and stops on its own ends. The coverage half of its
+numerics evidence is captured and passes the declared bar
 ([v4-coverage.md](../numerics/glm53/v4-coverage.md)). The tower is held stage by stage from the
-producer's own inputs (every block within 5e-3, the tail within the original bar, the end-to-end
-cosine), which replaced an end-to-end relative-L2 leg the tower's own conditioning cannot meet
-(section 4's I note, ruled 2026-11-28). GLM's device FP8 activation scale is the producer's
-`amax * (1/448)` (`0601a1a7`). Still open: S4's identity (the serve's numerics line and ledger name
-DeepSeek), its monitor pair and version 4's registration, the historical-document sweep, and the
-end battery (E) — each with its next step in section 4.
+producer's own inputs: every block within 5e-3, the tail within the original bar, and the
+end-to-end cosine. That replaced an end-to-end relative-L2 leg the tower's own conditioning cannot
+meet (section 4's I note, ruled 2026-11-28). GLM's device FP8 activation scale is the producer's
+`amax * (1/448)` (`0601a1a7`). What closed on 2026-11-28 and 29:
+
+* **Rule 4.** GLM on the base is no slower than on the crate: about 9% faster at 100k and level at
+  6.6k (*Rule 4 and the split default*, below).
+* **Rule 1.** The released DeepSeek is no slower on alternated rounds (window dpab4, same section).
+* **S4.**
+  * *The identity.* A base serve's numerics line and ledger name GLM: `zai-org/GLM-5.3-Flash ...
+    status=registered`, `ledger GLM`, and "Kimi Delta Attention block 22" for the KDA stack.
+  * *Registration.* Numerics version 5 is registered (D132,
+    [v5-bulk-prefill.md](../numerics/glm53/v5-bulk-prefill.md)), and version 4 is retired.
+  * *The monitor pair.* It is decided, not ported. The fused body has no per-slot expert row for
+    the monitor format to compare. The committed version 1 against version 2 pair stays. A reorder
+    bump needs no monitors row (docs/NUMERICS.md section 5).
+* **The sweep.** No code, build file or script names the crate. Every living document that does
+  says it was deleted on 2026-11-26. What else names it is history: NOTICE's attributions,
+  recorded captures and the onboarding records, which say what was true when they were written.
+
+The end battery's results are in *The end battery*, below.
+
+## The end battery (2026-11-29)
+
+Two windows at `c43a061a` (build `f42d44e7c244`): `m4battC` (rule 1, determinism, the DeepSeek
+card, cubins, the second shape, conformance, the workspace tests) and `m4battD2` (the served
+gates, rule 4, DFlash2, the v5 card, the OPT refusal, the console launch and the 1M probe).
+`m4battD2` does not restore DeepSeek (2026-11-29, the user: finish the migration first).
+
+**`m4battC`.**
+
+* *Rule 1, alternated rounds against production:* decode at one row 1.001, at eight rows 1.058,
+  prefill 1.101, and draft rows equal. Production's records leg exits 1, as before.
+* *Determinism:* three tip runs give identical bits.
+* *The DeepSeek card:* production and the tip both PASS (`4e513949...`).
+* *Cubins:* 45 equal, 1 different and 16 missing, as expected.
+* *The second shape:*
+  * released and nvfp4-outer pass at one rank. At two and four ranks they are the known near-ties
+    of section 3.1.
+  * dense-mlp passes at two ranks and is the known near-tie at four.
+  * fp8-f32, fp8-bf16, bf16, mx-fp8-row, joint, gqa-dense, gdn-dense and gdn-decoder pass at two
+    and four ranks.
+  * glm-wiring's seams hold at one, two and four ranks (6.6e-3, 7.5e-3 and 7.8e-3, bar 0.07). glm
+    passes at two and four ranks; at one rank its ids differ, the known single-rank tie.
+  * Three variants did not run, and run again in milestone 5's window `m5qs11`:
+    * packed-bf16: the run filled the disk.
+    * nvfp4-qwen and nvfp4-inkling: the window used names that are not variants. The real ones are
+      nvfp4-folded and packed-bf16.
+    * kda-dense: refused at two and four ranks, because no `dense_format_*` symbol was claimed for
+      a KDA scan. The fix, `c07779c4`, adds KdaScan to the foreign parts' dense-format routes. The
+      release open gate now checks those symbols for every foreign part, and its kda-dense skeleton
+      went from 28 such refusals to 0.
+  * In `m5qs11` (at `d13c9c14`): packed-bf16 passes exactly at two and four ranks. nvfp4-folded
+    is the known near-tie of section 3.1 at two and four ranks: each first difference is the
+    host's second choice, within 0.0052, 0.0154 and 0.0359 of its first (it passed exactly at one
+    rank in the sweep, as nvfp4-qwen). kda-dense refused at the device's first prefill: its
+    fixture's 16 heads give a rank 8 or 4, and off the stated walk a recurrent block's per-head
+    projections (`beta`, 8 x 4096 and 4 x 4096) run on the dense format tile, which steps 32
+    output rows. `a9ad4c4e` refuses such a block at the open by name
+    (`sparkflash_kernels::dense_format::STEP`) and widens the fixture to 128 heads, rather than
+    loosening the tile. kda-dense runs again in the next window.
+* *Conformance:*
+  * base: 6 PASS, 1 SKIP. runtime: 5 PASS, 2 SKIP. dense: 6 PASS, 1 SKIP. dory: 5 PASS, 2 SKIP.
+    Inkling: 7 PASS.
+  * Qwen: 7 NEEDS-FIXTURE. Its tiny FP8 fixture broke two layout checks that run at evaluation
+    (`bf6e903f`, `fc4c9bce`): its sections did not add up to the first axis, and its key and value
+    rows were not whole heads. `c07779c4` widens the fixture (128-wide heads, four linear key
+    heads) and keeps the checks strict. The crate's lib tests pass (114).
+* *The workspace tests:* 23 failures, all accounted for.
+  * 15 are known (memory's list): serve_http 8, plan_aware 1, the engine_builder serving fixture
+    1, the CLI line count 1, the kernel baseline 1, and kernel_instances 3.
+  * 4 are the Qwen3.5 fixture, fixed by `c07779c4`: device_parity 3 and engine_builder 1.
+  * The source inventory grew since its starting point. `d13c9c14` brings every count back under
+    its pin; the new DFlare file gets its own stated budget.
+  * The BF16 Qwen3.5 refusal test now meets the refusal earlier, when the fixture is written. It
+    accepts that refusal (`d13c9c14`).
+  * Two web tests (`a_scan_with_a_gap_offers_neither_convert_nor_serve`,
+    `an_unresolved_custom_kernel_is_named_in_the_fit`) assume that a 2,560-wide MLA does not
+    resolve. It resolves now, so their premise is stale. They are a follow-up, not a regression
+    in serving.
+  * The branch gate exits 1 only on a stray untracked capture (`tp4-token-r0.json`) in the window's
+    worktree.
+
+**`m4battD2`** (17:51-20:25Z, the tip `f42d44e7c244` and the reference `cf91afd399f6` on all
+four nodes, 186 cubins).
+
+* *Rule 4, alternated rounds (crate, base, crate, base), the speed script:*
+
+  | round | 109k prefill | 9k prefill (twice) | decode alone |
+  |---|---|---|---|
+  | crate a | 84.99 s (1286 tok/s) | 1129 / 1111 tok/s | 30.7 / 33.5 tok/s |
+  | base a | 91.60 s (1193.5 tok/s) | 1255 / 1212 tok/s | 32.1 / 37.4 tok/s |
+  | crate b | 85.28 s (1282 tok/s) | 1123 / 1012 tok/s | |
+  | base b | 98.95 s (1104.8 tok/s) | 1154 / 1087 tok/s | |
+
+  The base is ahead on the 9k prefill, decode and the short prompt's first token (0.04-0.10 s
+  against 0.18-0.25 s). It is behind on the 109k prefill, by 8% and 16%. Window `r4h2` measured the
+  same split prefill at 104k ahead of the crate (78.5 s against 86.1 s) on a fresh boot with the
+  long prompt first. In the speed script the long prompt follows two 9k prompts on the same server.
+  So the open question was whether the earlier prompts slow the base's long prefill. Window
+  `m5qs11` (2026-11-29 20:32-20:39Z, the tip `d13c9c14`) led with a probe on the base alone:
+
+  | boot | prompts in order | 109k prefill |
+  |---|---|---|
+  | r4p-1 | 84k, then 109k | 84.56 s (1293 tok/s) |
+  | r4p-2 | 109k first | 82.28 s (1329 tok/s) |
+  | r4p-2 | then 9k twice (1535, 1553 tok/s), then 109k | 82.94 s (1318 tok/s) |
+
+  The earlier prompts cost nothing, so the base's 91.6 and 98.95 s in battD2 were run-to-run spread
+  on the cluster, not a slow path. The base's 109k prefill is 82.3-84.6 s against the crate's
+  85.0-85.3 s, so rule 4 holds at 100k, and milestone 4 is closed.
+* *DFlash 2:* the base decodes at 40.0 tok/s against the crate's 33.8 (three prompts each) and
+  prefills 9k at 1356 against 1136 tok/s.
+* *Prompts:* France is "Paris", 2+2 is "4", and the ready check is "READY", each with `stop`.
+* *The v5 card:* the numerics check passes against `glm53-tp4-sm121a-v5` (fingerprint
+  `b01c4c97...`).
+* *The OPT refusal:* refused by name on ranks 1 and 3. The window greps rank 0 only.
+* *The console's launch* (the launcher with cubins and lanes, as the web console sends it): boots
+  at registered version 5 and answers "Paris". Its lanes gate passes (38.0 tok/s alone, 50-65
+  four at once).
+* *The 1M probe* (served defaults, the split prefill, one split notice): finds the number placed
+  at the start of the prompt at 84k, 333k and 836k tokens.
+* *The served gates:*
+
+  | model | side | lanes | lanes sampled | interleave | turns |
+  |---|---|---|---|---|---|
+  | GLM | crate | PASS 44.2 | PASS | PASS 5.24 s | FAIL |
+  | GLM | base | FAIL (bits) | FAIL (bits) | PASS 1.60 s | FAIL |
+  | Qwen | crate | PASS 63.7 | PASS | FAIL 5.49 s | crashed |
+  | Qwen | tip | PASS 65.2 | PASS 39.7 | FAIL 5.80 s | FAIL |
+  | Inkling | crate | PASS 28.7 | PASS | PASS 0.13 s | FAIL |
+  | Inkling | tip | PASS 28.6 | PASS 28.1 | PASS 0.13 s | FAIL |
+  | Dory | crate | PASS 32.9 | PASS 27.6 | FAIL 0.76 s | PASS |
+  | Dory | tip | PASS 32.3 | PASS 27.5 | FAIL 0.78 s | PASS |
+  | dense | crate | PASS 238.5 | PASS 171.0 | PASS 0.10 s | FAIL |
+  | dense | tip | PASS 242.6 | PASS 169.5 | PASS 0.10 s | FAIL |
+
+  (tok/s alone; interleave is the other lanes' pause while a long prompt loads.)
+
+  Every failure is the same as on the crate or is a known one. GLM's lanes compare the base's
+  hashes with the crate's, and the base carries the declared bit change. Its four-at-once rate is
+  55-65 tok/s against the crate's 45-55. Turns (prefix reuse) fail on every model but Dory since
+  `m4battB7`. Qwen and Dory fail interleave on both sides, as in `m4battB7` (Dory: 0.75 and
+  0.58 s). The Qwen crate's turns script lost its connection, and in `m4battB7` its verdicts
+  were empty.
+* *Inkling:* its converted directory is missing on the three workers. The crate's legs do not read
+  it.
+* *DeepSeek:* not restored (no-restore rule). The trap launched the released build's card check
+  through the console, and it passes.
 
 **The branch gate is green (2026-11-27, `86c65ccb`).** `scripts/branch-gate.sh` exits 0: fmt, both
 clippy steps under `-D warnings`, the workspace's rustdoc job under `-D missing_docs`, and
@@ -37,6 +181,74 @@ which say what was true when they were written. The paragraphs below that descri
 describe what it was.
 
 Line numbers are the tree's at `m3/finish` `bdeb563a`.
+
+## Rule 4 and the split default (2026-11-29, overnight)
+
+**Fixes.** Rule 4's first rounds (window r4f, 2026-11-29) found the base behind the crate on decode
+and on long prefill. Four changes, each bit-neutral for GLM except where stated, and none moving
+another model's kernels:
+
+* `e0d6341c`: the MTP layer drafted one token a step, where the carried profile states depth 3
+  and the crate drafted up to three (decode 36.8 against 42.0 tok/s). The chain now reads
+  `dspark_k`, then `speculation.drafts`, then `speculation.depth`, and stops early under the
+  verify's adaptive rule, as the crate's `draft_while` did.
+* `20a74c35`: the exact BF16 projection covered only the shapes the tiled GEMV splits once, and
+  every other exact part fell back to the row GEMV in 512-row groups (3.07 s of a 104k prefill).
+  It now takes any split count, bit-equal to the tiled GEMV at the same count.
+* `2f398be9`: a held projection wrote f32 and then ran a separate `draft_round` pass over its
+  output (18,063 passes, 3.9 s of a 104k prefill). The shared tile bodies take a held switch that
+  rounds on the store, bit-equal to the pass.
+* `5a514cde`: KDA's four held values (the conv's SiLU, beta, the delta rule's output and the
+  gated norm's output) each took the same extra pass. They now round on their stores, bit-equal.
+
+**The split default.** A stated manifold stack's prompt chunks split by rows over the ranks
+(`bca75277`, `ad53e883`; `SPARKFLASH_PREFILL_SP=0` keeps them whole). Decision (overnight,
+recorded for the owner): **split stays the default.** Teacher-forced on the same prompts
+(window gd7c), split against whole agrees on 99.90% of top-1 picks with KL 8.35e-5, and both sit
+at the same distance from version 4, so the split moves no more than the reorder already
+registered. It is faster at 9k (window gd7c) and at 100k (window r4h2, `c12e6785`): r4f's
+104,184-token prompt, uncached, on fresh boots in two alternated rounds (split, crate, whole):
+
+| prefill at 104k | round 1 | round 2 | mean |
+| :-- | --: | --: | --: |
+| base, split (the default) | 78.66 s (1,324.5 tok/s) | 78.33 s (1,330.1 tok/s) | 78.5 s |
+| crate (`sf-m4-base`) | 87.96 s (1,184.5 tok/s) | 84.20 s (1,237.3 tok/s) | 86.1 s |
+| base, whole (`SPARKFLASH_PREFILL_SP=0`) | 92.34 s (1,128.3 tok/s) | 91.18 s (1,142.6 tok/s) | 91.8 s |
+
+The default is 9% faster than the crate at 100k, so rule 4 holds there. Whole chunks on the base
+are 7% slower than the crate, which split its chunks by rows too; the opt-out keeps whole chunks
+for the comparison only.
+
+**Drafting.** At the stated depth of 3, drafted equals plain: 4 of 4 greedy turns identical
+(window gd7c), and equal to the drafted-at-1 run of window r4f.
+
+**Rule 4's table (window gd7c, `8b2ba89b`).** Three base boots against three crate boots
+(`sf-m4-base`, the pre-move build), alternated, each fresh. The two values per cell are the
+script's two prompts.
+
+| row | base | crate |
+|---|---|---|
+| 9k prefill (tok/s) | 1570 / 1549, 1533 / 1335, 1371 / 1394 | 971 / 1002, 1362 / 1277, 1248 / 1033 |
+| decode (tok/s) | 36.8 / 36.5, 33.7 / 37.5, 34.4 / 37.7 | 21.5 / 29.2, 36.6 / 33.3, 41.0 / 33.3 |
+| 100k prefill (s) | 82.4, 90.7, 89.8 | 84.3, 82.2, 83.5 |
+
+The base is faster at 9k prefill in every round and level on decode. The 100k prefill here is
+about 5% slower on the mean, though its fastest boot beats every crate boot; window r4h2 (the
+table above, timing off, the crate and the base on the same nodes in the same hour) measures the
+base 9% faster at 100k and supersedes this row. The stage ledger of one base
+boot at 104,184 tokens (84.5 s with timing on) holds 70.1 s of kernels in 27 bulk chunks of up to
+4,096 rows (the crate's chunk). The largest are the q8 expert MMA (16.2 s), the pooled index
+scores (16.1 s, the crate's kernel and launch), the wide BF16 tile (7.5 s) and the sparse
+attention (5.9 s). The crate's path records no ledger, so the comparison is by wall time only.
+
+**Rule 1, alternated (window dpab4, tip `8b2ba89b` binary `b233dfe3` against production
+`5a299b15`).** The repetitions section 5 still owed. Two ledger boots on the same 16K prompt: the
+production build 6,361.8 ms and the tip 6,302.0 ms to the first token, with 13.697 s of prefill
+kernels on both (0.2 ms apart) over the same 152 of 152 kernel rows. Then three alternated rounds
+of six prompts each (ABBA): the tip 6,721.0 / 6,331.8 / 6,861.3 ms a round (mean 6,638.0, median
+of the 18 prompts 6,809.3) against production 6,725.0 / 6,915.1 / 6,719.0 (mean 6,786.4, median
+6,812.3). The released DeepSeek is no slower. Window dpab2's 2.5-6% gap was the boot order: it ran
+each build once, in one order, and the alternation removes it.
 
 ## Progress (2026-11-26, `11cf56b0`)
 

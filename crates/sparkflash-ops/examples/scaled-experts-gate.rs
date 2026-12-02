@@ -298,6 +298,10 @@ fn gate(cuda: &Cuda, body: &ScaledExperts, case: Case) -> Result<usize, String> 
         form,
         gate_up: matrix(&gate_up)?,
         down: matrix(&down)?,
+        // The gate holds the band and item walks; the MMA walk's check is the serve's
+        // SPARKFLASH_EXPERT_WALK=check.
+        mma: None,
+        activation: None,
     };
     let slots = MAX_ROWS * top_k;
     let buffers = ScaledRows {
@@ -313,6 +317,7 @@ fn gate(cuda: &Cuda, body: &ScaledExperts, case: Case) -> Result<usize, String> 
         activated: device.zeros(slots * intermediate)?,
         down: device.zeros(slots * hidden)?,
         mix: device.zeros(MAX_ROWS * hidden)?,
+        amax: device.zeros(slots)?,
     };
     let shape = ScaledShape {
         experts,
@@ -393,7 +398,7 @@ fn gate(cuda: &Cuda, body: &ScaledExperts, case: Case) -> Result<usize, String> 
         )?;
         device.write(buffers.indices, &i32_bytes(&indices[span.clone()]))?;
         device.write(buffers.shares, &f32_bytes(&shares[span.clone()]))?;
-        body.run(&cx, &layer, &buffers, shape, rows)
+        body.run(&cx, &layer, &buffers, shape, rows, None)
             .map_err(|error| error.to_string())?;
         let count = rows * top_k;
         Ok([

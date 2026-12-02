@@ -31,6 +31,13 @@ pub fn set_wide_types(on: bool) {
     WIDE_TYPES.store(on, Ordering::Relaxed);
 }
 
+/// Whether the wide-type parity mode is on ([set_wide_types]), for a body in another crate that
+/// rounds with its own [sparkflash_weights::quant::bf16_round].
+#[must_use]
+pub fn wide_types() -> bool {
+    WIDE_TYPES.load(Ordering::Relaxed)
+}
+
 /// Rounds an f32 to the nearest BF16 value, ties to even, as a bf16 tensor assignment does; the
 /// value itself under [set_wide_types].
 #[must_use]

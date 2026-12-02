@@ -365,6 +365,21 @@ fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, S
                     described.tiles.insert(format!("{stem}.scale"), tile);
                 }
             }
+            // A key/value split's rows are whole heads (a scale plane's, whole heads of blocks):
+            // a rank reads the heads its query heads read, a count under the world shared.
+            if let (TensorSplit::KvRows, Some(heads), Some(&extent)) =
+                (tensor.split, tensor.kv_heads, tensor.shape.first())
+            {
+                described.tiles.insert(
+                    base_name.to_owned(),
+                    crate::resident::SplitTile {
+                        axis: 0,
+                        extent,
+                        tile: extent / heads,
+                        kind: ShareKind::Heads,
+                    },
+                );
+            }
             let rule = match tensor.split {
                 TensorSplit::Whole => crate::shard::ShardRule::Replicated,
                 TensorSplit::Rows | TensorSplit::Conv | TensorSplit::Vector => {
@@ -404,12 +419,38 @@ pub struct DescribedShares {
     pub tiles: BTreeMap<String, crate::resident::SplitTile>,
 }
 
+/// The stored format a checkpoint tensor binds as, from its safetensors dtype word: `routed` is
+/// the format the plan states for a routed expert tensor (`None` for every other tensor) and
+/// `dense` the plan's dense format. A dtype the plan states no format for answers `None`, and the
+/// tensor binds as stored bytes.
+///
+/// Packed E2M1 codes arrive under three words: `F4_E2M1` and `I8` (the released checkpoints), and
+/// `U8`, which ModelOpt writes for the same bytes ([sparkflash_weights::nvfp4::NVFP4_STORED_DTYPE]).
+/// A `U8` tensor is those codes only when it is routed and its format's values are E2M1; any
+/// other `U8` tensor states no format, as before.
+#[must_use]
+pub fn stored_format(
+    dtype: &str,
+    routed: Option<sparkflash_model::format::StoredFormat>,
+    dense: sparkflash_model::format::StoredFormat,
+) -> Option<sparkflash_model::format::StoredFormat> {
+    use sparkflash_model::format::{FormatValues, StoredFormat};
+    match dtype {
+        "F8_E4M3" => Some(routed.unwrap_or(dense)),
+        "F4_E2M1" | "I8" => Some(routed.unwrap_or(StoredFormat::MXFP4_ROW_32)),
+        word if word == sparkflash_weights::nvfp4::NVFP4_STORED_DTYPE.name() => {
+            routed.filter(|format| format.values() == FormatValues::Fp4E2M1)
+        }
+        "BF16" => Some(StoredFormat::BF16),
+        "F32" => Some(StoredFormat::F32),
+        _ => None,
+    }
+}
+
 /// Loads all safetensors headers once from `checkpoint_dir` and returns `(SafeTensorsSource, Vec<HeaderEntry>)`.
 pub fn load_checkpoint_headers_once(
     checkpoint_dir: &Path,
 ) -> Result<(SafeTensorsSource, Vec<HeaderEntry>), String> {
-    use sparkflash_model::format::StoredFormat;
-
     let index_path = checkpoint_dir.join("model.safetensors.index.json");
     // The source answers to the layout's slots, so its own index is the one to walk.
     let source = sparkflash_model::layout::open_checkpoint(checkpoint_dir, &index_path)
@@ -425,12 +466,8 @@ pub fn load_checkpoint_headers_once(
     } = described_header_metadata(checkpoint_dir)?;
     let index = source.index();
     // A stacked tensor is planned by its views' per-expert names; its own name is no slot.
-    let viewed = source.viewed();
     let mut entries = Vec::with_capacity(index.weight_map.len());
-    for name in index.names() {
-        if viewed.contains(name) {
-            continue;
-        }
+    for name in source.planned_names() {
         let header = source
             .header(name)
             .map_err(|error| format!("{name}: {error}"))?;
@@ -444,17 +481,7 @@ pub fn load_checkpoint_headers_once(
                 .and_then(|weight| weight.block)
                 .and_then(|block| expert_ranges.iter().find(|range| range.covers(block)))
                 .map_or(expert, |range| range.format);
-            match tensor.dtype.as_str() {
-                "F8_E4M3" => Some(if is_routed { expert } else { dense }),
-                "F4_E2M1" | "I8" => Some(if is_routed {
-                    expert
-                } else {
-                    StoredFormat::MXFP4_ROW_32
-                }),
-                "BF16" => Some(StoredFormat::BF16),
-                "F32" => Some(StoredFormat::F32),
-                _ => None,
-            }
+            stored_format(&tensor.dtype, is_routed.then_some(expert), dense)
         });
         entries.push(
             HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
@@ -466,7 +493,12 @@ pub fn load_checkpoint_headers_once(
                         .map(|(_, runs)| runs.clone())
                         .unwrap_or_default(),
                 )
-                .with_tile(tiles.get(name).copied()),
+                .with_tile(tiles.get(name).copied())
+                .with_stacked(
+                    source
+                        .stacked_run(name)
+                        .map(|(stored, run)| (stored.to_owned(), run)),
+                ),
         );
     }
     Ok((source, entries))
@@ -543,16 +575,29 @@ pub fn convert_rank_with_source(
     }
 
     let planned_shards = plan.shards();
-    // A down projection's scale plane pads only beside a weight that pads: the scale row alone
-    // (18 ue8m0 bytes) is also an MXFP8 expert's at 2304 columns over four ranks, whose E4M3
-    // codes the 640-wide MXFP4 kernel never reads.
+    // The 640-wide MXFP4 kernel reads a down projection's codes and its ue8m0 plane together, so
+    // the pair pads together or not at all. The scale row alone (18 ue8m0 bytes) is also an MXFP8
+    // expert's at 2304 columns over four ranks, whose E4M3 codes that kernel never reads; the code
+    // row alone (288 bytes) is also an NVFP4 expert's at 2304 columns over four ranks, whose E4M3
+    // plane (36 bytes a row) it never reads either.
+    let resident_pads = |planned: &crate::resident::ResidentShard| {
+        pad_moe_640
+            && planned.placement == Placement::Resident
+            && moe_padded_640_layout(planned).is_some()
+    };
+    let padded_scales: std::collections::BTreeSet<&str> = planned_shards
+        .iter()
+        .filter(|planned| resident_pads(planned))
+        .filter_map(|planned| planned.name.strip_suffix(".scale"))
+        .collect();
     let padded_weights: std::collections::BTreeSet<&str> = planned_shards
         .iter()
         .filter(|planned| {
-            pad_moe_640
-                && planned.placement == Placement::Resident
-                && planned.name.ends_with(".weight")
-                && moe_padded_640_layout(planned).is_some()
+            resident_pads(planned)
+                && planned
+                    .name
+                    .strip_suffix(".weight")
+                    .is_some_and(|stem| padded_scales.contains(stem))
         })
         .map(|planned| planned.name.as_str())
         .collect();
@@ -979,6 +1024,33 @@ pub fn load_converted_rank_arena(
 
 #[cfg(test)]
 mod tests {
+    /// ModelOpt's `U8` codes bind in their routed E2M1 format, as `F4_E2M1` and `I8` do; a `U8`
+    /// tensor that is not routed E2M1 codes states no format, and the released words keep theirs.
+    #[test]
+    fn modelopt_u8_codes_bind_in_their_routed_format() {
+        use sparkflash_model::format::StoredFormat;
+        let nvfp4 = Some(StoredFormat::NVFP4_FOLDED_16);
+        let dense = StoredFormat::FP8_E4M3_TILE_128;
+        for word in ["U8", "F4_E2M1", "I8"] {
+            assert_eq!(super::stored_format(word, nvfp4, dense), nvfp4, "{word}");
+        }
+        assert_eq!(super::stored_format("U8", None, dense), None);
+        assert_eq!(
+            super::stored_format("U8", Some(StoredFormat::FP8_E4M3_TILE_128), dense),
+            None
+        );
+        assert_eq!(
+            super::stored_format("I8", None, dense),
+            Some(StoredFormat::MXFP4_ROW_32)
+        );
+        assert_eq!(super::stored_format("F8_E4M3", None, dense), Some(dense));
+        assert_eq!(super::stored_format("F8_E4M3", nvfp4, dense), nvfp4);
+        assert_eq!(
+            super::stored_format("BF16", nvfp4, dense),
+            Some(StoredFormat::BF16)
+        );
+    }
+
     use super::*;
     use sparkflash_kernels::cuda_driver::Deviceptr;
 
@@ -1011,6 +1083,12 @@ mod tests {
     }
 
     fn write_synthetic_checkpoint(dir: &Path) {
+        write_synthetic_checkpoint_with(dir, ("F8_E8M0", 72));
+    }
+
+    /// The synthetic checkpoint with the down projection's scale plane in `scale` (its dtype and
+    /// its stored columns).
+    fn write_synthetic_checkpoint_with(dir: &Path, scale: (&str, usize)) {
         // Build a synthetic safetensors shard with:
         // - B12x attention projection (`layers.0.attn.wq_a.weight` [32, 32] F8_E4M3 + `.scale` [1, 1] F8_E8M0)
         // - Routed MoE down projection (`layers.0.ffn.experts.0.w2.weight` [4, 1152] I8 -> [4, 288] per rank -> padded to [4, 320])
@@ -1031,9 +1109,9 @@ mod tests {
             ),
             (
                 "layers.0.ffn.experts.0.w2.scale",
-                "F8_E8M0",
-                vec![4, 72],
-                (0..4 * 72).map(|i| ((i % 120) + 1) as u8).collect(),
+                scale.0,
+                vec![4, scale.1],
+                (0..4 * scale.1).map(|i| ((i % 120) + 1) as u8).collect(),
             ),
             (
                 "layers.0.ffn.experts.0.w2.weight",
@@ -1113,6 +1191,43 @@ mod tests {
         assert_eq!(
             PROGRESS_DONE.load(std::sync::atomic::Ordering::Relaxed),
             manifest.ranks[0].payload_bytes
+        );
+    }
+
+    /// An NVFP4 down projection at 2304 columns over four ranks holds the same 288 code bytes a
+    /// row as MXFP4's, beside an E4M3 plane of 36 bytes a row: the 640-wide MXFP4 kernel reads
+    /// neither, so the pair is stored as read (the scaled experts read 288-byte rows).
+    #[test]
+    fn an_nvfp4_down_projection_is_not_padded_to_the_mxfp4_row() {
+        let ckpt_dir = tempfile::tempdir().expect("ckpt_dir");
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        write_synthetic_checkpoint_with(ckpt_dir.path(), ("F8_E4M3", 144));
+        let mut options = ConvertOptions::new(ckpt_dir.path(), out_dir.path());
+        options.ranks = vec![0];
+        let manifest = convert_checkpoint(&options).expect("convert_checkpoint");
+        assert_eq!(manifest.ranks[0].padded_moe_tensors, 0);
+        let (_preamble, header) =
+            inspect_converted_rank(&out_dir.path().join("rank-0-of-4.bin")).expect("inspect");
+        let moe: Vec<(&str, TensorLayout, &[usize])> = header
+            .tensors
+            .iter()
+            .filter(|t| t.group == ResidentGroup::ExpertsRow)
+            .map(|t| (t.name.as_str(), t.layout, t.shard_shape.as_slice()))
+            .collect();
+        assert_eq!(
+            moe,
+            vec![
+                (
+                    "layers.0.ffn.experts.0.w2.weight",
+                    TensorLayout::Stored,
+                    &[4, 288][..]
+                ),
+                (
+                    "layers.0.ffn.experts.0.w2.scale",
+                    TensorLayout::Stored,
+                    &[4, 36][..]
+                ),
+            ]
         );
     }
 

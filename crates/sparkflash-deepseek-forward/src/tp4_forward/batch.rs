@@ -679,6 +679,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// served arm's ([declared_rows]). The line is named for the weights it serves: the arm whose
     /// family is the installed description's, or the description's own family when no arm
     /// declares it. A GLM serve used to print "ledger DeepSeek", then DeepSeek's kernel rows.
+    /// [DeviceLayer::refuse_unbackable_lanes] on this scheduler's device.
+    pub(super) fn refuse_unbackable_lanes(&self, rank: usize) -> Result<(), String> {
+        self.device.refuse_unbackable_lanes(rank)
+    }
+
     pub(super) fn ledger(&self) -> sparkflash_runtime::Ledger {
         use sparkflash_runtime::{Ledger, Mode, Strategy};
         let (_, budget) = self.device.lane_memory();
@@ -1336,10 +1341,22 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// one short chunk), and without images (their tower rows are a single chunk's). Every rank
     /// answers alike.
     fn pairs(&self, index: usize, decoding: bool) -> bool {
-        !decoding
-            && !self.inputs.bulk_more.is_empty()
+        !decoding && self.states_pair() && self.seqs[index].images.is_empty()
+    }
+
+    /// Whether the bulk rows states can run chunks together at all
+    /// ([`DeviceLayer::prefill_layers_paired`]): more than one, the collective stream open, and
+    /// each with its bulk buffers (a stated stack's states open none, so its prompts run a chunk
+    /// a tick). Every rank answers alike.
+    fn states_pair(&self) -> bool {
+        !self.inputs.bulk_more.is_empty()
             && self.device.bulk_comm_open()
-            && self.seqs[index].images.is_empty()
+            && self
+                .inputs
+                .bulk
+                .into_iter()
+                .chain(self.inputs.bulk_more)
+                .all(|state| state.bulk.is_some())
     }
 
     /// Sequence `index` ends here with `finish` and the state of `..valid`: its emission.
@@ -2281,7 +2298,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// tick are staged. Every rank answers alike.
     fn together_ways(&self) -> usize {
         if !self.attached
-            || !self.device.bulk_comm_open()
+            || !self.states_pair()
             || self.prefill_next.is_some()
             || self.prefill_more.iter().any(Option::is_some)
         {
@@ -2601,6 +2618,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             self.device.check_begin(pos, queued, rows.cap)?;
         }
         let t0 = Instant::now();
+        // An adaptive depth queues no verify rows, so a drafter that drafts a token a pass stops
+        // once the drafts so far are all the depth rule would verify (the rule over the same
+        // probabilities picks the depth below, so it never asks past the chain).
+        let policy = &self.seqs[index].policy;
+        let keep = |probs: &[f32]| policy.depth(probs) >= probs.len();
+        let more: super::draft::KeepDrafting<'_> =
+            (queued == 0 && policy.is_adaptive()).then_some(&keep as &dyn Fn(&[f32]) -> bool);
         let (drafted, probs) = self.device.draft_block(
             rows,
             draft,
@@ -2618,6 +2642,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             k,
             queued,
             &sampler,
+            more,
         )?;
         let t1 = Instant::now();
         let seq = &mut self.seqs[index];
@@ -3263,7 +3288,10 @@ fn upload_ids(tokens: &[u32]) -> Vec<u8> {
     let image_token = crate::device_link::image_token_id();
     tokens
         .iter()
-        .map(|&id| if id == HASH_SENTINEL { image_token } else { id })
+        .map(|&id| match image_token {
+            Some(image_token) if id == HASH_SENTINEL => image_token,
+            _ => id,
+        })
         .flat_map(u32::to_le_bytes)
         .collect()
 }

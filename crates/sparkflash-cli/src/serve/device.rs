@@ -92,8 +92,8 @@ const SAMPLING_EPS: f32 = 1e-5;
 /// The fabric the device path reports: NCCL over the RoCE rail, plus the TCP control channel.
 const DEVICE_FABRIC: &str = "nccl roce tp4 device";
 
-/// The template's reasoning delimiters and the end of sequence, resolved by name from the tokenizer.
-const THINK_START: &str = "<think>";
+/// The template's reasoning close and the end of sequence, resolved by name from the tokenizer
+/// (the open is the codec's: [`sparkflash_model::prompt::PromptCodec::opens_thinking`]).
 const THINK_END: &str = "</think>";
 const END_OF_SEQUENCE: &str = "<｜end▁of▁sentence｜>";
 
@@ -266,7 +266,8 @@ pub struct DeviceDriver {
     max_tokens: usize,
     max_model_len: usize,
     vocab_size: usize,
-    think_start: Option<u32>,
+    /// The checkpoint's prompt codec: whether a prompt left its thinking block open.
+    codec: Arc<dyn sparkflash_model::prompt::PromptCodec>,
     end_of_sequence: u32,
     /// The end-of-sequence id, then the checkpoint's other turn ends (`Tokens::turn_ends`).
     stop_ids: Vec<u32>,
@@ -316,7 +317,13 @@ fn unsupported(request: &EngineRequest) -> Option<&'static str> {
 /// its token width is packed, so only the positions between its two delimiters hold the
 /// placeholder; a wider stride has a row for every position. That is the difference between GLM's
 /// span and the released tower's, and it is the span that states which one it is.
-fn bad_spans(prompt: &[u32], images: &[VisionImage], image_token: u32) -> Option<String> {
+///
+/// A stack with no placeholder (`image_token` None) takes any id in a prompt and no image span.
+fn bad_spans(prompt: &[u32], images: &[VisionImage], image_token: Option<u32>) -> Option<String> {
+    let Some(image_token) = image_token else {
+        return (!images.is_empty())
+            .then(|| "the model names no image placeholder, so it takes no image span".to_owned());
+    };
     let mut next = 0usize;
     for (index, image) in images.iter().enumerate() {
         let span = &image.span;
@@ -439,9 +446,7 @@ impl ApiInferenceEngine for DeviceDriver {
         };
         let greedy = request.temperature < SAMPLING_EPS;
         let seed = request.seed.unwrap_or_else(|| self.random_seed());
-        let reasoning = request.thinking
-            && self.think_start.is_some()
-            && request.prompt_tokens.last().copied() == self.think_start;
+        let reasoning = request.thinking && self.codec.opens_thinking(&request.prompt_tokens);
         // A teacher-forced request generates exactly its forced tokens, so no stop id cuts it
         // short; the router has already checked that it is greedy and asks for logprobs.
         let forced = !request.forced_tokens.is_empty();
@@ -1451,14 +1456,23 @@ fn chain_args(
     Ok(args)
 }
 
-/// The environment an epoch reads: its DSpark branch from SPARKFLASH_DSPARK, and the router
+/// The environment an epoch reads: drafting on unless the caller said otherwise, and the router
 /// bounds max_tokens by the context SPARK_MAX_SEQ_LEN names.
+///
+/// Drafting is the epoch's default, so SPARKFLASH_DSPARK is set only when the caller named
+/// neither switch for `speculation.enabled` (SPARKFLASH_DSPARK or SPARKFLASH_DRAFT). Setting it
+/// unconditionally overwrote a caller's `SPARKFLASH_DSPARK=0`, so a "plain" leg drafted with
+/// the stack's own drafter and reported its drafted rate as plain (laptop runs l3 and l7).
 ///
 /// # Safety
 /// No other thread may read or write the environment while this runs.
 unsafe fn epoch_env(device: &DeviceServeOptions) {
     unsafe {
-        std::env::set_var("SPARKFLASH_DSPARK", "1");
+        if std::env::var_os("SPARKFLASH_DSPARK").is_none()
+            && std::env::var_os("SPARKFLASH_DRAFT").is_none()
+        {
+            std::env::set_var("SPARKFLASH_DSPARK", "1");
+        }
         std::env::set_var(MAX_SEQ_LEN_ENV, device.max_model_len.to_string());
     }
 }
@@ -1599,7 +1613,6 @@ fn start_leader(
         ),
     ));
     let id = |name: &str| tokenizer.tokenizer().token_to_id(name);
-    let think_start = id(THINK_START);
     let think_end = id(THINK_END);
     // The stop token is the file's, not this build's: a tokenizer from another family stops on its
     // own token (GLM's release ends on `<|endoftext|>`, not `</s>`). The engine's own name is
@@ -1678,7 +1691,7 @@ fn start_leader(
         max_model_len: device.max_model_len,
         // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
         vocab_size: architecture.vocab_size,
-        think_start,
+        codec: Arc::clone(&codec.0),
         end_of_sequence,
         stop_ids: architecture.tokens.turn_ends(end_of_sequence),
         cluster,
@@ -1688,7 +1701,7 @@ fn start_leader(
         // The plan is not installed here (the epoch installs it): the checkpoint's own values.
         vision: crate::device_link::vision_enabled(
             &device.cubins,
-            &super::checkpoint_values(checkpoint, tp4.world_size)?,
+            super::checkpoint_values(checkpoint, tp4.world_size)?.gqa,
         ),
         health,
     };
@@ -1932,7 +1945,7 @@ mod tests {
             forced_tokens: Vec::new(),
             scored: false,
         };
-        assert_eq!(bad_spans(&job.prompt, &job.images, PLACEHOLDER), None);
+        assert_eq!(bad_spans(&job.prompt, &job.images, Some(PLACEHOLDER)), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
         let admit: Tp4DeviceAdmit = serde_json::from_slice(&wire).unwrap();
         // The tower rank: its canvas came ahead of the admission.
@@ -1955,37 +1968,51 @@ mod tests {
         prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
         assert!(
-            bad_spans(&prompt, &[image(4)], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[image(4)], Some(PLACEHOLDER)).is_some(),
             "past the prompt"
         );
         assert!(
-            bad_spans(&prompt, &[image(1)], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[image(1)], Some(PLACEHOLDER)).is_some(),
             "a text position"
         );
         assert!(
-            bad_spans(&prompt, &[], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[], Some(PLACEHOLDER)).is_some(),
             "a stray placeholder"
         );
         let mut short = image(2);
         short.pixels = vec![0u8; 3].into();
         assert!(
-            bad_spans(&prompt, &[short], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[short], Some(PLACEHOLDER)).is_some(),
             "the canvas size"
         );
         // A grid whose span length is not the grid's own is refused before any position is read.
         let mut straggle = image(2);
         straggle.span.grid.n_llm_h = 2;
         assert!(
-            bad_spans(&prompt, &[straggle], PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[straggle], Some(PLACEHOLDER)).is_some(),
             "a span that is not its grid's length"
         );
         let mut two = prompt.clone();
         two.extend([PLACEHOLDER; 5]);
-        assert_eq!(bad_spans(&two, &[image(2), image(8)], PLACEHOLDER), None);
+        assert_eq!(
+            bad_spans(&two, &[image(2), image(8)], Some(PLACEHOLDER)),
+            None
+        );
         assert!(
-            bad_spans(&two, &[image(8), image(2)], PLACEHOLDER).is_some(),
+            bad_spans(&two, &[image(8), image(2)], Some(PLACEHOLDER)).is_some(),
             "out of order"
         );
+    }
+
+    /// A stack whose description names no placeholder takes every id, 0 included, in a prompt
+    /// (the base once read the missing id as 0 and refused a generated 0 fed back), and refuses
+    /// an image span by name.
+    #[test]
+    fn a_stack_with_no_placeholder_takes_every_id() {
+        assert_eq!(bad_spans(&[0, 5, 0, 129_264], &[], None), None);
+        let mut prompt = vec![0, 5];
+        prompt.extend([PLACEHOLDER; 5]);
+        assert!(bad_spans(&prompt, &[image(2)], None).is_some());
     }
 
     /// A packed span is admitted with its delimiters in place, and only its interior is read as
@@ -1999,18 +2026,27 @@ mod tests {
         prompt.extend(span);
         prompt.push(9);
         assert_eq!(
-            bad_spans(&prompt, std::slice::from_ref(&packed), GLM_PLACEHOLDER),
+            bad_spans(
+                &prompt,
+                std::slice::from_ref(&packed),
+                Some(GLM_PLACEHOLDER)
+            ),
             None
         );
         let mut interior = prompt.clone();
         interior[3] = 7;
         assert!(
-            bad_spans(&interior, std::slice::from_ref(&packed), GLM_PLACEHOLDER).is_some(),
+            bad_spans(
+                &interior,
+                std::slice::from_ref(&packed),
+                Some(GLM_PLACEHOLDER)
+            )
+            .is_some(),
             "an interior position that is not the placeholder"
         );
         // The released layout is not this span, and this one is not the released tower's.
         assert!(
-            bad_spans(&prompt, &[image(2)], GLM_PLACEHOLDER).is_some(),
+            bad_spans(&prompt, &[image(2)], Some(GLM_PLACEHOLDER)).is_some(),
             "a packed span is not the released tower's"
         );
     }

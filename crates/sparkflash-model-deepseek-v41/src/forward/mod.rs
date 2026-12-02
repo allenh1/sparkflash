@@ -580,6 +580,10 @@ impl InferenceEngine {
     /// past the unpadded vocabulary, so rows stay vocab-long and the sampled distribution is the
     /// cut one (Inkling's `logit_softcap`, doc 09 M). A stack stating neither is untouched.
     fn finish_logits(&self, logits: &mut [f32]) {
+        // A head stated in BF16 rounds its linear's output first (N3).
+        if self.config.stated().bf16_logits {
+            stated::round_bf16(logits);
+        }
         let vocab = self.config.vocab_size;
         let scored = match self.config.unpadded_vocab {
             0 => vocab,
@@ -2211,6 +2215,15 @@ impl InferenceEngine {
                 &ffn_norm,
                 config.norm_eps as f32,
             )?;
+            if let Some(row) = boundary.as_deref_mut() {
+                row.push_block_input(
+                    config,
+                    boundary::PRE_FFN_HIDDEN,
+                    boundary::PRE_FFN_XHAT,
+                    boundary::PRE_FFN_SCALES,
+                    &scratch.ffn_in,
+                )?;
+            }
         } else if post.is_none() && config.stated().low_rank_mixer() {
             scratch.ffn_mixes.post = stated::low_rank_enter(
                 config,
@@ -2499,6 +2512,9 @@ impl InferenceEngine {
                 hidden,
                 false,
             )?;
+            // The layer returns the stream's type: `(residual + h).to(dtype)` (D128,
+            // `modeling_inkling2.py` 792 and 855); inside the layer the residual stays f32.
+            stated::hold(config, hidden);
             if let Some(row) = boundary {
                 row.push_stream(config, boundary::RESIDUAL_OUT, hidden.to_vec())?;
             }

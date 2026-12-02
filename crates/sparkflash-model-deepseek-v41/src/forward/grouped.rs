@@ -145,8 +145,14 @@ pub(crate) fn grouped_attention_forward(
         let count = input.len() / inputs;
         let mut projected = vec![0.0f32; count * outputs];
         view.matmul(&mut projected, input, outputs, inputs, count)?;
+        // A stated BF16 stream holds each projection in it (the producer's BF16 linears).
+        super::stated::hold(config, &mut projected);
         Ok::<_, EngineError>(projected)
     };
+    // The producer's casts on a stated BF16 stream (`modeling_qwen4_exp.py` 146, 175-180,
+    // 669-685, 823-825, 912); the identity, and today's bits, otherwise.
+    let typed = config.stated().bf16_stream;
+    let round = super::stated::stream_round(config);
     let names = crate::tensor::GQA_TENSORS;
     let short = |name: &'static str| {
         name.strip_prefix("attn.")
@@ -184,8 +190,11 @@ pub(crate) fn grouped_attention_forward(
             }
             if geometry.zero_centred {
                 let wide: Vec<f32> = gains.iter().copied().cycle().take(heads_of.len()).collect();
-                *heads_of =
-                    sparkflash_weights::lowrank_hyper::grouped_norm(heads_of, &wide, head_dim, eps);
+                *heads_of = sparkflash_weights::lowrank_hyper::grouped_norm_rounded(
+                    heads_of, &wide, head_dim, eps, round,
+                );
+            } else if typed {
+                super::stated::rms_norm(config, heads_of, &gains, eps)?;
             } else {
                 crate::linalg::rms_norm(heads_of, &gains, head_dim, eps)?;
             }
@@ -199,19 +208,21 @@ pub(crate) fn grouped_attention_forward(
         let position = start_pos + row;
         let query = &mut queries[row * query_width..(row + 1) * query_width];
         let key = &mut keys[row * kv_width..(row + 1) * kv_width];
-        sparkflash_weights::gqa::rotate_half(
+        sparkflash_weights::gqa::rotate_half_rounded(
             query,
             (heads, head_dim),
             geometry.rotary,
             (theta, 1.0),
             position,
+            round,
         );
-        sparkflash_weights::gqa::rotate_half(
+        sparkflash_weights::gqa::rotate_half_rounded(
             key,
             (kv_heads, head_dim),
             geometry.rotary,
             (theta, 1.0),
             position,
+            round,
         );
         // The cache holds BF16 keys and values, as the device's does (and a BF16 reference's
         // cache): the turned key and the value narrow once on the way in.
@@ -226,24 +237,27 @@ pub(crate) fn grouped_attention_forward(
         let heads_out = match indexer.as_ref() {
             Some(indexer) => {
                 indexer.select(row, position, cache, &mut selected);
-                sparkflash_weights::gqa::attend_selected(
+                sparkflash_weights::gqa::attend_rounded(
                     query,
                     (&cache.keys, &cache.values),
                     (heads, kv_heads, head_dim),
-                    &selected,
+                    Some(&selected),
+                    round,
                 )
             }
-            None => sparkflash_weights::gqa::attend(
+            None => sparkflash_weights::gqa::attend_rounded(
                 query,
                 (&cache.keys, &cache.values),
                 (heads, kv_heads, head_dim),
+                None,
+                round,
             ),
         };
         attended[row * query_width..(row + 1) * query_width].copy_from_slice(&heads_out);
     }
     if let Some(gates) = gates {
         for (value, gate) in attended.iter_mut().zip(&gates) {
-            *value *= sparkflash_weights::lowrank_hyper::sigmoid(*gate);
+            *value = round(*value * round(sparkflash_weights::lowrank_hyper::sigmoid(*gate)));
         }
     }
     let projected = project(short(names.o), dim, query_width, &attended)?;
@@ -267,6 +281,9 @@ struct MeanPoolIndexer {
     theta: f32,
     eps: f32,
     zero_centred: bool,
+    /// Whether the stream is stated BF16: the producer's casts (`modeling_qwen4_exp.py`
+    /// 724-765).
+    typed: bool,
     /// The chunk's index queries then raw key, `[rows][(heads + 1) * width]`.
     projected: Vec<f32>,
     query_gains: Vec<f32>,
@@ -302,6 +319,13 @@ impl MeanPoolIndexer {
             .gqa
             .as_ref()
             .ok_or_else(|| shape(&what, "the stack states no gqa_attn_config".to_owned()))?;
+        if wiring.bf16_stream && !geometry.zero_centred {
+            return Err(shape(
+                &what,
+                "a BF16 stream's indexer norms with plain gains, which the typed indexer has not built"
+                    .to_owned(),
+            ));
+        }
         let (heads, width, pool) = (
             config.index_n_heads,
             config.index_head_dim,
@@ -344,6 +368,7 @@ impl MeanPoolIndexer {
         let rows = x.len() / dim;
         let mut projected = vec![0.0f32; rows * outputs];
         view.matmul(&mut projected, x, outputs, dim, rows)?;
+        super::stated::hold(config, &mut projected);
         let gains = |name: &str| -> Result<Vec<f32>, EngineError> {
             let gains = crate::linalg::decode_by_name(source, &format!("{prefix}.{name}"), limit)?;
             if gains.len() != width {
@@ -364,19 +389,38 @@ impl MeanPoolIndexer {
             theta: geometry.theta.max(1.0) as f32,
             eps: config.norm_eps as f32,
             zero_centred: geometry.zero_centred,
+            typed: wiring.bf16_stream,
             query_gains: gains(names.index_q_norm)?,
             key_gains: gains(names.index_k_norm)?,
             projected,
         }))
     }
 
+    /// The stream type's cast: BF16 on a stated BF16 stream, the identity otherwise.
+    fn round(&self) -> impl Fn(f32) -> f32 + Copy {
+        let typed = self.typed;
+        move |value: f32| {
+            if typed {
+                quant::bf16_round(value)
+            } else {
+                value
+            }
+        }
+    }
+
     /// The norm the stack's q/k heads take, over `width`-wide heads.
     fn norm(&self, values: &mut Vec<f32>, gains: &[f32]) {
         if self.zero_centred {
             let wide: Vec<f32> = gains.iter().copied().cycle().take(values.len()).collect();
-            *values = sparkflash_weights::lowrank_hyper::grouped_norm(
-                values, &wide, self.width, self.eps,
+            *values = sparkflash_weights::lowrank_hyper::grouped_norm_rounded(
+                values,
+                &wide,
+                self.width,
+                self.eps,
+                self.round(),
             );
+        } else if self.typed {
+            panic!("a typed indexer norm takes zero-centred gains; open refuses the others");
         } else {
             crate::linalg::rms_norm(values, gains, self.width, self.eps)
                 .expect("the gains are one head wide");
@@ -403,12 +447,13 @@ impl MeanPoolIndexer {
                 .map(|value| quant::bf16_round(*value)),
         );
         self.norm(&mut queries, &self.query_gains);
-        sparkflash_weights::gqa::rotate_half(
+        sparkflash_weights::gqa::rotate_half_rounded(
             &mut queries,
             (heads, width),
             self.rotary,
             (self.theta, 1.0),
             position,
+            self.round(),
         );
         if (position + 1).is_multiple_of(pool) {
             let start = position + 1 - pool;
@@ -418,16 +463,18 @@ impl MeanPoolIndexer {
                     *slot += value;
                 }
             }
+            let round = self.round();
             for value in &mut mean {
-                *value /= pool as f32;
+                *value = round(*value / pool as f32);
             }
             self.norm(&mut mean, &self.key_gains);
-            sparkflash_weights::gqa::rotate_half(
+            sparkflash_weights::gqa::rotate_half_rounded(
                 &mut mean,
                 (1, width),
                 self.rotary,
                 (self.theta, 1.0),
                 start,
+                round,
             );
             cache.index_pools.extend(mean);
         }

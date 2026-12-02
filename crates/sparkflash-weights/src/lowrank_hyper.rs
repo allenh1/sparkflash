@@ -47,6 +47,23 @@ pub struct LowRankWeights<'a> {
 /// When `weight` is not as wide as `input`, or `group` does not divide it.
 #[must_use]
 pub fn grouped_norm(input: &[f32], weight: &[f32], group: usize, eps: f32) -> Vec<f32> {
+    grouped_norm_rounded(input, weight, group, eps, |value| value)
+}
+
+/// [grouped_norm] with each normed value passed through `round`: the producer's RMSNorm, whose
+/// f32 product with the widened `1 + weight` is cast back once (`modeling_qwen4_exp.py`
+/// 175-180). The identity is [grouped_norm]'s arithmetic, bit for bit.
+///
+/// # Panics
+/// As [grouped_norm].
+#[must_use]
+pub fn grouped_norm_rounded(
+    input: &[f32],
+    weight: &[f32],
+    group: usize,
+    eps: f32,
+    round: impl Fn(f32) -> f32,
+) -> Vec<f32> {
     assert_eq!(input.len(), weight.len(), "norm width");
     assert!(group > 0 && input.len().is_multiple_of(group));
     let mut out = vec![0.0; input.len()];
@@ -55,7 +72,7 @@ pub fn grouped_norm(input: &[f32], weight: &[f32], group: usize, eps: f32) -> Ve
         let mean_square: f32 = block.iter().map(|value| value * value).sum::<f32>() / group as f32;
         let scale = 1.0 / (mean_square + eps).sqrt();
         for offset in 0..group {
-            out[start + offset] = block[offset] * scale * (1.0 + weight[start + offset]);
+            out[start + offset] = round(block[offset] * scale * (1.0 + weight[start + offset]));
         }
     }
     out
@@ -107,26 +124,51 @@ pub fn mix(
     eps: f32,
     inject: bool,
 ) -> (Vec<f32>, Vec<f32>) {
+    mix_rounded(weights, streams, (count, hidden), eps, inject, |value| {
+        value
+    })
+}
+
+/// [mix] with every value the producer's gated residual returns passed through `round`
+/// (`modeling_qwen4_exp.py` 1017-1048, each module output in the stream's type): the normed
+/// streams, the bottleneck's projection, its scale and SiLU, the up projection and its sigmoid,
+/// each gated stream, the mean over the streams (accumulated in f32, cast once), and the
+/// injection's projection, scale, sigmoid and doubling. The identity is [mix]'s arithmetic, bit
+/// for bit.
+///
+/// # Panics
+/// As [mix].
+#[must_use]
+pub fn mix_rounded(
+    weights: &LowRankWeights<'_>,
+    streams: &[f32],
+    (count, hidden): (usize, usize),
+    eps: f32,
+    inject: bool,
+    round: impl Fn(f32) -> f32 + Copy,
+) -> (Vec<f32>, Vec<f32>) {
     assert_eq!(streams.len(), count * hidden, "hyper row width");
-    let normed = grouped_norm(streams, weights.norm, hidden, eps);
+    let normed = grouped_norm_rounded(streams, weights.norm, hidden, eps, round);
     let Some((down, up)) = weights.mix else {
         return (normed, if inject { vec![1.0] } else { Vec::new() });
     };
     let scale = count as f32;
     let low: Vec<f32> = matvec(down, &normed)
         .into_iter()
-        .map(|value| silu(value / scale))
+        .map(|value| round(silu(round(round(value) / scale))))
         .collect();
     let raw = matvec(up, &low);
     let mut mixed = vec![0.0f32; hidden];
     for stream in 0..count {
         for column in 0..hidden {
-            mixed[column] +=
-                sigmoid(raw[stream * hidden + column]) * normed[stream * hidden + column];
+            mixed[column] += round(
+                round(sigmoid(round(raw[stream * hidden + column])))
+                    * normed[stream * hidden + column],
+            );
         }
     }
     for value in &mut mixed {
-        *value /= scale;
+        *value = round(*value / scale);
     }
     let injection = if inject {
         let rows = weights
@@ -134,7 +176,7 @@ pub fn mix(
             .expect("an injecting hyper-connection has its injection rows");
         matvec(rows, &normed)
             .into_iter()
-            .map(|value| 2.0 * sigmoid(value / scale))
+            .map(|value| round(2.0 * round(sigmoid(round(round(value) / scale)))))
             .collect()
     } else {
         Vec::new()
@@ -146,10 +188,24 @@ pub fn mix(
 /// that stream's injection weight.
 #[must_use]
 pub fn inject(streams: &[f32], branch: &[f32], injection: &[f32], hidden: usize) -> Vec<f32> {
+    inject_rounded(streams, branch, injection, hidden, |value| value)
+}
+
+/// [inject] with the producer's typed values passed through `round`: each scaled branch row and
+/// each stream's sum (`modeling_qwen4_exp.py` 1314-1315). The identity is [inject]'s arithmetic,
+/// bit for bit.
+#[must_use]
+pub fn inject_rounded(
+    streams: &[f32],
+    branch: &[f32],
+    injection: &[f32],
+    hidden: usize,
+    round: impl Fn(f32) -> f32,
+) -> Vec<f32> {
     let mut out = streams.to_vec();
-    for (stream, weight) in injection.iter().enumerate() {
-        for column in 0..hidden {
-            out[stream * hidden + column] += branch[column] * weight;
+    for (row, weight) in out.chunks_mut(hidden).zip(injection) {
+        for (value, &b) in row.iter_mut().zip(&branch[..hidden]) {
+            *value = round(*value + round(b * weight));
         }
     }
     out

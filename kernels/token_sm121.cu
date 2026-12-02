@@ -1428,9 +1428,20 @@ extern "C" __global__ void token_shared_gate_up(
 // held), so per-head and indexer-width groups keep the unheld walk; hidden-width rows (Inkling's
 // 4608, Qwen's 5120, GLM's 7168) measured as fast or faster held. Both walks give the same bits.
 #define TOKEN_NORM_ROWS_HELD_MIN 2048
+// token_rmsnorm_group's zero_centred bit that rounds each normed value to BF16.
+#define TOKEN_NORM_ROUNDED 2
+// token_rmsnorm_group's zero_centred bit that rounds the normalised row to BF16 before the gain
+// multiplies it (with TOKEN_NORM_ROUNDED, the product rounded again).
+#define TOKEN_NORM_TYPED_INPUT 4
+
+// token_bf16_round (token_gemv_sm121.cuh) is a producer's BF16 value in f32.
 
 // One group's RMSNorm: dst[i] = src[i] * rsqrt(mean(src^2) + eps) * (zero_centred ? 1 + w : w)
-// for i < group, the gain w = weight[weight_per_group ? i : (weight_start + i) % width]. The
+// for i < group, the gain w = weight[weight_per_group ? i : (weight_start + i) % width].
+// zero_centred is a mask: bit 0 takes the zero-centred gain, bit 1 (TOKEN_NORM_ROUNDED) rounds each
+// product to BF16 once, as a producer whose norm returns its input's BF16 type casts it, and bit 2
+// (TOKEN_NORM_TYPED_INPUT) rounds the normalised value to BF16 before the gain multiplies it, as a
+// producer whose gain multiplies the input-typed row (`weight * hidden.to(input_dtype)`). The
 // caller has run OPT_PDL_LAUNCH; this waits on the previous grid once it has what it can read
 // before it.
 //
@@ -1457,7 +1468,11 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
         for (int offset = threadIdx.x; offset < group; offset += blockDim.x) {
             float gain =
                 __bfloat162float(weight[weight_per_group ? offset : ((weight_start + offset) % width)]);
-            dst[offset] = src[offset] * scale * (zero_centred ? (1.0f + gain) : gain);
+            const float normed = src[offset] * scale;
+            const float value =
+                ((zero_centred & TOKEN_NORM_TYPED_INPUT) ? token_bf16_round(normed) : normed) *
+                ((zero_centred & 1) ? (1.0f + gain) : gain);
+            dst[offset] = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
         }
         return;
     }
@@ -1468,7 +1483,7 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
         if (offset < group) {
             const float gain =
                 __bfloat162float(weight[weight_per_group ? offset : ((weight_start + offset) % width)]);
-            gains[k] = zero_centred ? (1.0f + gain) : gain;
+            gains[k] = (zero_centred & 1) ? (1.0f + gain) : gain;
         }
     }
     OPT_PDL_WAIT();
@@ -1494,7 +1509,10 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
     for (int k = 0; k < TOKEN_NORM_HELD; ++k) {
         const int offset = threadIdx.x + k * blockDim.x;
         if (offset < group) {
-            dst[offset] = held[k] * scale * gains[k];
+            const float normed = held[k] * scale;
+            const float value =
+                ((zero_centred & TOKEN_NORM_TYPED_INPUT) ? token_bf16_round(normed) : normed) * gains[k];
+            dst[offset] = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
         }
     }
 }
@@ -1548,6 +1566,18 @@ extern "C" __global__ void token_add(float* __restrict__ destination,
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < width;
          index += blockDim.x * gridDim.x) {
         destination[index] += source[index];
+    }
+}
+
+// destination = bf16(destination + source), widened back: a BF16 producer's sum of two BF16
+// tensors (a typed branch's sum and its add into the stream, sparkflash_weights::ple's
+// ple_branch_rounded).
+extern "C" __global__ void token_add_held(float* __restrict__ destination,
+                                        const float* __restrict__ source, int width) {
+    OPT_PDL_ENTRY();
+    for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < width;
+         index += blockDim.x * gridDim.x) {
+        destination[index] = token_bf16_round(destination[index] + source[index]);
     }
 }
 
@@ -1702,9 +1732,14 @@ extern "C" __global__ void token_hyper_up(const float* __restrict__ normed,
 
 // The mixing half of hyper_up, after the GEMM has produced every stream's raw dot product:
 // mixed[t][column] = mean over streams of sigmoid(raw[t][s][column]) * normed[t][s][column].
+//
+// typed takes the producer's BF16 module outputs (modeling_qwen4_exp.py 1017-1048): the raw
+// projection, its sigmoid and each gated stream rounded to BF16, the mean summed in f32 from zero
+// in stream order and rounded once (sparkflash_weights::lowrank_hyper::mix_rounded).
 extern "C" __global__ void token_hyper_mix(const float* __restrict__ raw,
                                           const float* __restrict__ normed,
-                                          float* __restrict__ mixed, int hidden, int hc, int batch) {
+                                          float* __restrict__ mixed, int hidden, int hc, int batch,
+                                          int typed) {
     OPT_PDL_ENTRY();
     const int total = batch * hidden;
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < total;
@@ -1715,9 +1750,15 @@ extern "C" __global__ void token_hyper_mix(const float* __restrict__ raw,
         float accumulator = 0.0f;
         for (int stream = 0; stream < hc; ++stream) {
             const unsigned long long at = base + (unsigned long long)stream * hidden;
-            accumulator += (1.0f / (1.0f + __expf(-raw[at]))) * normed[at];
+            if (typed) {
+                const float gate = token_bf16_round(1.0f / (1.0f + __expf(-token_bf16_round(raw[at]))));
+                accumulator += token_bf16_round(gate * normed[at]);
+            } else {
+                accumulator += (1.0f / (1.0f + __expf(-raw[at]))) * normed[at];
+            }
         }
-        mixed[index] = accumulator / (float)hc;
+        const float mean = accumulator / (float)hc;
+        mixed[index] = typed ? token_bf16_round(mean) : mean;
     }
 }
 
@@ -1725,14 +1766,23 @@ extern "C" __global__ void token_hyper_mix(const float* __restrict__ raw,
 // low_count floats at low becomes silu(raw / hc), and each of the injection_count floats at
 // injection becomes 2 * sigmoid(raw / hc) - token_hyper_down's expressions, for a host whose
 // projection takes no epilogue.
+//
+// typed rounds each value the producer returns in BF16 (modeling_qwen4_exp.py 1017-1048): the
+// projection, its scale, and the SiLU or the sigmoid (whose doubling is exact).
 extern "C" __global__ void token_hyper_gates(float* __restrict__ low, int low_count,
                                            float* __restrict__ injection, int injection_count,
-                                           int hc) {
+                                           int hc, int typed) {
     OPT_PDL_ENTRY();
     const int total = low_count + injection_count;
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < total;
          index += blockDim.x * gridDim.x) {
-        if (index < low_count) {
+        if (typed) {
+            float* at = index < low_count ? low + index : injection + (index - low_count);
+            const float scaled = token_bf16_round(token_bf16_round(*at) / (float)hc);
+            *at = index < low_count
+                      ? token_bf16_round(token_silu(scaled))
+                      : 2.0f * token_bf16_round(1.0f / (1.0f + __expf(-scaled)));
+        } else if (index < low_count) {
             low[index] = token_silu(low[index] / (float)hc);
         } else {
             float* at = injection + (index - low_count);
@@ -1769,10 +1819,13 @@ extern "C" __global__ void token_hyper_inject(const float* __restrict__ normed,
 //
 // branch_bf16 reads the branch as BF16 words (a sum the group already took on its BF16 wire, at
 // world 1 here), widened exactly. A null injection is the plain residual's weight of one.
+//
+// typed holds a BF16 stream (modeling_qwen4_exp.py 1314-1315): each scaled branch and each
+// stream's sum rounded to BF16 (sparkflash_weights::lowrank_hyper::inject_rounded).
 extern "C" __global__ void token_inject(float* __restrict__ hyper, const float* __restrict__ branch,
                                       const float* __restrict__ injection, int hc, int hidden,
                                       const float* __restrict__ slots, int rank, int world,
-                                      int branch_bf16) {
+                                      int branch_bf16, int typed) {
     OPT_PDL_ENTRY();
     const int b = blockIdx.y;
     float* hyper_b = hyper + (unsigned long long)b * hc * hidden;
@@ -1792,8 +1845,9 @@ extern "C" __global__ void token_inject(float* __restrict__ hyper, const float* 
             y = sum;
         }
         for (int stream = 0; stream < hc; ++stream) {
-            hyper_b[(unsigned long long)stream * hidden + column] +=
-                injection != nullptr ? y * injection_b[stream] : y;
+            float* at = hyper_b + (unsigned long long)stream * hidden + column;
+            const float added = injection != nullptr ? y * injection_b[stream] : y;
+            *at = typed ? token_bf16_round(*at + token_bf16_round(added)) : *at + added;
         }
     }
 }
@@ -1822,13 +1876,15 @@ extern "C" __global__ void token_swiglu_clamped(const float* __restrict__ gate,
 
 
 // E4M3 codes widened to f32 times one scale, unrounded: a PLE table row's decode (the host's
-// f8e4m3_to_f32(code) * scale), and at scale 1 the test seam over all 256 codes.
+// f8e4m3_to_f32(code) * scale), and at scale 1 the test seam over all 256 codes. `typed` rounds
+// each to BF16: the table's rows as a BF16 producer's module weights (doc 09 N3).
 extern "C" __global__ void token_decode_f8e4m3(const unsigned char* codes, float* out, int count,
-                                               float scale) {
+                                               float scale, int typed) {
     OPT_PDL_ENTRY();
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
          index += blockDim.x * gridDim.x) {
-        out[index] = token_e4m3(codes[index]) * scale;
+        const float value = token_e4m3(codes[index]) * scale;
+        out[index] = typed ? token_bf16_round(value) : value;
     }
 }
 
@@ -2284,9 +2340,9 @@ extern "C" __global__ void token_gdn_recur_columns(
 // token. A row is token_stride floats apart, so the same kernel rotates a [tokens][heads][dim]
 // projection, a [tokens][kv_heads][dim] KV staging row, or a [tokens][kv_width] slice of the KV
 // cache itself (where successive tokens are exactly one kv_width apart). The absolute position of
-// token t is position + t.
+// token t is position + t. `typed` turns in a BF16 producer's types (token_rope_pair_rounded).
 extern "C" __global__ void token_rope(float* rows, int head_dim, int rotary, int position, float theta,
-                                    int token_stride, int tokens) {
+                                    int token_stride, int tokens, int typed) {
     OPT_PDL_ENTRY();
     int head = blockIdx.x;
     int token = blockIdx.y;
@@ -2299,17 +2355,24 @@ extern "C" __global__ void token_rope(float* rows, int head_dim, int rotary, int
     // to the head so the upper half never names the next head's first element.
     const int half = (rotary < head_dim ? rotary : head_dim) / 2;
     for (int index = threadIdx.x; index < half; index += blockDim.x) {
-        token_rope_pair(base, base, index, half, rotary, position_f, theta);
+        if (typed) {
+            token_rope_pair_rounded(base, base, index, half, rotary, position_f, theta);
+        } else {
+            token_rope_pair(base, base, index, half, rotary, position_f, theta);
+        }
     }
 }
 
-// The PLE gate and its post-gate norm (blockIdx.y = batch token).
+// The PLE gate and its post-gate norm (blockIdx.y = batch token). `typed` runs a BF16
+// producer's types (sparkflash_weights::ple::ple_branch_rounded): each key-query product
+// rounded and summed in f32, the sum, quotient, floor, root and (accurate) sigmoid each rounded,
+// the gated value and the normed one rounded.
 extern "C" __global__ void token_ple_gate(const float* __restrict__ key,
                                         const float* __restrict__ value,
                                         const float* __restrict__ query,
                                         const __nv_bfloat16* __restrict__ conv_weight,
                                         float* __restrict__ gated, float* __restrict__ normed,
-                                        int hc, int hidden, float eps) {
+                                        int hc, int hidden, float eps, int typed) {
     OPT_PDL_ENTRY();
     int width = hc * hidden;
     int b = blockIdx.y;
@@ -2321,17 +2384,19 @@ extern "C" __global__ void token_ple_gate(const float* __restrict__ key,
     __shared__ float scratch[TOKEN_BLOCK];
     for (int group = blockIdx.x; group < hc; group += gridDim.x) {
         int base = group * hidden;
+        const auto held = [typed](float x) { return typed ? token_bf16_round(x) : x; };
         float dot = 0.0f;
         for (int column = threadIdx.x; column < hidden; column += blockDim.x) {
-            dot += key_b[base + column] * query_b[base + column];
+            dot += held(key_b[base + column] * query_b[base + column]);
         }
-        float gate = token_block_sum(dot, scratch) / sqrtf((float)hidden);
-        float magnitude = sqrtf(fmaxf(fabsf(gate), 1e-6f));
+        float gate = held(held(token_block_sum(dot, scratch)) / sqrtf((float)hidden));
+        float magnitude = held(sqrtf(held(fmaxf(fabsf(gate), 1e-6f))));
         float gain = copysignf(magnitude, gate);
-        float g = 1.0f / (1.0f + __expf(-gain));
+        float g = typed ? token_bf16_round(1.0f / (1.0f + expf(-gain)))
+                        : 1.0f / (1.0f + __expf(-gain));
         float sum = 0.0f;
         for (int column = threadIdx.x; column < hidden; column += blockDim.x) {
-            float v = g * value_b[column];
+            float v = held(g * value_b[column]);
             gated_b[base + column] = v;
             sum += v * v;
         }
@@ -2339,17 +2404,18 @@ extern "C" __global__ void token_ple_gate(const float* __restrict__ key,
         for (int column = threadIdx.x; column < hidden; column += blockDim.x) {
             int index = base + column;
             normed_b[index] =
-                gated_b[index] * scale * (1.0f + __bfloat162float(conv_weight[index]));
+                held(gated_b[index] * scale * (1.0f + __bfloat162float(conv_weight[index])));
         }
     }
 }
 
 // Dilated depthwise convolution with SiLU, the PLE short convolution, across batch token steps.
+// `typed` rounds the f32 sum and its SiLU to BF16; the history holds the normed rows as written.
 extern "C" __global__ void token_ple_conv(const float* __restrict__ normed, float* __restrict__ state,
                                         const __nv_bfloat16* __restrict__ weight,
                                         float* __restrict__ out, int width, int taps, int dilation,
                                         int batch, float* __restrict__ snapshot,
-                                        int snapshot_rows, long long region_stride) {
+                                        int snapshot_rows, long long region_stride, int typed) {
     OPT_PDL_ENTRY();
     int state_len = (taps - 1) * dilation;
     int last = state_len - 1;
@@ -2363,7 +2429,14 @@ extern "C" __global__ void token_ple_conv(const float* __restrict__ normed, floa
                 float source = (back == 0) ? src : state[(state_len - back) * width + column];
                 accumulator += __bfloat162float(weight[column * taps + tap]) * source;
             }
-            out[(unsigned long long)t * width + column] = token_silu(accumulator);
+            // Typed: the f32 sum rounded, its (accurate) SiLU rounded.
+            if (typed) {
+                const float x = token_bf16_round(accumulator);
+                out[(unsigned long long)t * width + column] =
+                    token_bf16_round(x / (1.0f + expf(-x)));
+            } else {
+                out[(unsigned long long)t * width + column] = token_silu(accumulator);
+            }
             for (int row = 0; row < last; ++row) {
                 state[row * width + column] = state[(row + 1) * width + column];
             }
@@ -2468,29 +2541,58 @@ extern "C" __global__ void token_swiglu_held(const float* __restrict__ gate,
 
 // A token's routed choices and its shared expert in the producer's BF16 types: each choice's
 // output held (rounded here on the read, as token_swiglu_held rounds its gate and up) times its
-// BF16 weight, rounded (bf16(bf16(y) bf16(w))), summed in f32 in slot order (the
-// router writes a token's slots in ascending expert order, the host's order), the sum rounded
-// once and the shared expert's held output added in BF16. y is [rows][topk][dim], weights
-// [rows][topk], shared [rows][dim]; out [rows][dim] BF16 words. The host twin is forward/moe.rs
-// stated_ffn_forward. grid (ceil(dim / 256), rows), 256 threads.
+// BF16 weight, rounded (bf16(bf16(y) bf16(w))), summed in f32 in ascending expert order (the
+// host's order: GLM's router writes a token's slots in that order, so a null `indices` takes the
+// slots as they stand; a softmax router writes them by score, and `indices` [rows][topk] orders
+// them), the sum rounded once and the shared expert's held output added in BF16. A non-null
+// `shared_gate` ([rows] f32 logits) first scales the shared row by the BF16 sigmoid of the BF16
+// logit, in BF16 (bf16(shared * bf16(1 / (1 + e^-bf16(logit)))), Qwen's gated shared expert).
+// y is [rows][topk][dim], weights [rows][weight_stride] (the first topk read), shared
+// [rows][dim]; out [rows][dim] BF16 words. The host twin is forward/moe.rs stated_ffn_forward.
+// grid (ceil(dim / 256), rows), 256 threads.
 extern "C" __global__ void token_combine_held(const float* __restrict__ y,
                                             const float* __restrict__ weights,
                                             const float* __restrict__ shared,
-                                            __nv_bfloat16* __restrict__ out, int dim, int topk) {
+                                            const float* __restrict__ shared_gate,
+                                            const int* __restrict__ indices,
+                                            __nv_bfloat16* __restrict__ out, int dim, int topk,
+                                            int weight_stride) {
     OPT_PDL_ENTRY();
     const int row = blockIdx.y;
     const int column = blockIdx.x * blockDim.x + threadIdx.x;
     if (column >= dim) {
         return;
     }
+    const int* picks = indices != nullptr ? indices + (unsigned long long)row * topk : nullptr;
     float sum = 0.0f;
-    for (int slot = 0; slot < topk; ++slot) {
+    // The (expert, slot) pair last summed; each step takes the smallest pair past it.
+    long long last = -1;
+    for (int step = 0; step < topk; ++step) {
+        int slot = step;
+        if (picks != nullptr) {
+            long long best = -1;
+            for (int candidate = 0; candidate < topk; ++candidate) {
+                const long long key =
+                    ((long long)(picks[candidate] + 1) << 32) | (long long)candidate;
+                if (key > last && (best < 0 || key < best)) {
+                    best = key;
+                }
+            }
+            last = best;
+            slot = (int)(best & 0xFFFFFFFFll);
+        }
         const unsigned long long pair = (unsigned long long)row * topk + slot;
-        const float weight = token_held(weights[pair]);
+        const float weight = token_held(weights[(unsigned long long)row * weight_stride + slot]);
         sum = __fadd_rn(sum, token_held(__fmul_rn(token_held(y[pair * dim + column]), weight)));
     }
     const unsigned long long at = (unsigned long long)row * dim + column;
-    out[at] = __float2bfloat16_rn(__fadd_rn(token_held(sum), shared[at]));
+    float added = shared[at];
+    if (shared_gate != nullptr) {
+        const float logit = token_held(shared_gate[row]);
+        const float scale = token_held(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-logit))));
+        added = token_held(__fmul_rn(added, scale));
+    }
+    out[at] = __float2bfloat16_rn(__fadd_rn(token_held(sum), added));
 }
 
 // ---------------------------------------------------------------------------------------------

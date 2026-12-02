@@ -49,6 +49,7 @@ fn every_e4m3_code_decodes_the_way_the_host_decodes_it() {
             device_out.0,
             codes.len() as u64,
             u64::from(1.0f32.to_bits()),
+            0,
         ],
     )
     .expect("decode launch");

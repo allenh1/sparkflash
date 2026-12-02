@@ -354,8 +354,9 @@ fn the_qwen35_moe_fp8_prefill_on_the_tensor_cores_matches_the_host_oracle() {
     tensor_core_parity(config, "qwen3.5-moe fp8 tensor cores", 73);
 }
 
-/// BF16 routed experts have no device kernel yet, so the arm refuses the BF16 release at open
-/// rather than serving it some other way.
+/// BF16 routed experts have no device kernel yet, so the BF16 release is refused rather than
+/// served some other way: by its plan, which no layout of the tree describes, or by the arm at
+/// open.
 #[test]
 fn the_qwen35_moe_bf16_release_is_refused_at_open() {
     if !cubin_available() {
@@ -365,7 +366,14 @@ fn the_qwen35_moe_bf16_release_is_refused_at_open() {
     pin_hub_cache();
     let config = Qwen4ExpConfig::tiny_qwen35_moe(DenseQuant::Bf16);
     let temp = tempfile::tempdir().expect("a temporary directory");
-    write_synthetic_checkpoint(temp.path(), &config, 7).expect("the fixture writes");
+    if let Err(error) = write_synthetic_checkpoint(temp.path(), &config, 7) {
+        let error = error.to_string();
+        assert!(
+            error.contains("none matches this release's"),
+            "the BF16 release is refused by its plan, by name: {error}"
+        );
+        return;
+    }
     match Qwen4ExpDeviceBackend::open_with_prefill(temp.path(), 32, PrefillPlan::new(CHUNK, false))
     {
         Ok(_) => panic!("the device arm accepted BF16 routed experts"),

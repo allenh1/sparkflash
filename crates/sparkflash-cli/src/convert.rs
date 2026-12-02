@@ -788,7 +788,7 @@ mod tests {
             "../../sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
         );
         const QUANT: &str =
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json");
+            include_str!("../../../models/configs/inkling2_small.hf_quant.json");
         let directory = tempfile::tempdir().expect("a temporary directory");
         // The tiny's 32-wide experts hold one MXFP8 scale column a down row, which no split
         // past one rank divides; 128 gives four ranks one each.

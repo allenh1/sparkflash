@@ -212,6 +212,13 @@ value = 1
 [[stacks.language.parts.facts]]
 name = "normalize"
 value = { key = "text_config.attn_res_normalize_values" }
+# The producer's types (transformers 5.24 modeling_inkling2.py, D128): a layer's input and
+# output are the model dtype (792, 855: `(residual + hidden_states).to(dtype)`), the residual
+# inside the layer f32 (783-787), the summaries the layer inputs (785, 1290), the mix over them
+# f32 throughout (728-737; `attention_input`, `mlp_input`, `final_input` keep_in_fp32, 1157-1167).
+[[stacks.language.parts.facts]]
+name = "stream_update"
+value = { key = "text_config.torch_dtype" }
 
 [[stacks.language.parts]]
 part = "relative_attention"
@@ -316,6 +323,15 @@ value = { key = "text_config.mlp_up_softcap" }
 [[stacks.language.parts.facts]]
 name = "sigmoid_input"
 value = "uncapped_gate"
+
+# modeling_inkling2.py 105-110: the norm takes its mean square in f32, multiplies the
+# normalised f32 row by the gain in f32, and casts the product once to the input dtype; every
+# sublayer norm is then cast to the model dtype (775, 790, 836-838, 853, 1294).
+[[stacks.language.parts]]
+part = "rms_norm"
+[[stacks.language.parts.facts]]
+name = "weight_multiply"
+value = "f32"
 
 # src/forward.rs:347-349: the embedding row passes an RMSNorm with the stored
 # model.llm.embed_norm.weight gain before the first layer.
@@ -1266,6 +1282,7 @@ when = { ffn = "moe", expert_format = "mxfp8-row" }
 
 [[tensor]]
 name = "model.visual.backbone.embeddings.patch_embedding.weight"
+slot = "vision.backbone.embeddings.patch_embedding.weight"
 part = "vision_patch_embed"
 role = "vision"
 dtype = "bf16"
@@ -1276,6 +1293,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.backbone.embeddings.position_embedding"
+slot = "vision.backbone.embeddings.position_embedding"
 part = "vision_position"
 role = "vision"
 dtype = "bf16"
@@ -1284,6 +1302,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.backbone.embeddings.class_embedding"
+slot = "vision.backbone.embeddings.class_embedding"
 part = "vision_position"
 role = "vision"
 dtype = "bf16"
@@ -1292,6 +1311,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.backbone.embeddings.cls_position_embedding"
+slot = "vision.backbone.embeddings.cls_position_embedding"
 part = "vision_position"
 role = "vision"
 dtype = "bf16"
@@ -1302,6 +1322,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.backbone.ln_pre.weight"
+slot = "vision.backbone.ln_pre.weight"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1310,6 +1331,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.backbone.ln_pre.bias"
+slot = "vision.backbone.ln_pre.bias"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1320,6 +1342,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.ln_1.weight"
+slot = "vision.backbone.layers.{block}.ln_1.weight"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1329,6 +1352,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.ln_1.bias"
+slot = "vision.backbone.layers.{block}.ln_1.bias"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1340,6 +1364,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.ln_2.weight"
+slot = "vision.backbone.layers.{block}.ln_2.weight"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1349,6 +1374,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.ln_2.bias"
+slot = "vision.backbone.layers.{block}.ln_2.bias"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1360,6 +1386,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.ls_1.gamma"
+slot = "vision.backbone.layers.{block}.ls_1.gamma"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1371,6 +1398,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.ls_2.gamma"
+slot = "vision.backbone.layers.{block}.ls_2.gamma"
 part = "vision_norm"
 role = "vision"
 dtype = "bf16"
@@ -1382,6 +1410,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.self_attn.q_proj.weight"
+slot = "vision.backbone.layers.{block}.self_attn.q_proj.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1391,6 +1420,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.self_attn.q_proj.bias"
+slot = "vision.backbone.layers.{block}.self_attn.q_proj.bias"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1402,6 +1432,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.self_attn.k_proj.weight"
+slot = "vision.backbone.layers.{block}.self_attn.k_proj.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1411,6 +1442,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.self_attn.k_proj.bias"
+slot = "vision.backbone.layers.{block}.self_attn.k_proj.bias"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1422,6 +1454,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.self_attn.v_proj.weight"
+slot = "vision.backbone.layers.{block}.self_attn.v_proj.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1431,6 +1464,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.self_attn.v_proj.bias"
+slot = "vision.backbone.layers.{block}.self_attn.v_proj.bias"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1442,6 +1476,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.self_attn.out_proj.weight"
+slot = "vision.backbone.layers.{block}.self_attn.out_proj.weight"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1451,6 +1486,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.self_attn.out_proj.bias"
+slot = "vision.backbone.layers.{block}.self_attn.out_proj.bias"
 part = "vision_attention"
 role = "vision"
 dtype = "bf16"
@@ -1462,6 +1498,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.mlp.c_fc.weight"
+slot = "vision.backbone.layers.{block}.mlp.c_fc.weight"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1471,6 +1508,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.mlp.c_fc.bias"
+slot = "vision.backbone.layers.{block}.mlp.c_fc.bias"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1480,6 +1518,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.mlp.c_proj.weight"
+slot = "vision.backbone.layers.{block}.mlp.c_proj.weight"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1489,6 +1528,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.backbone.layers.{block}.mlp.c_proj.bias"
+slot = "vision.backbone.layers.{block}.mlp.c_proj.bias"
 part = "vision_mlp"
 role = "vision"
 dtype = "bf16"
@@ -1500,6 +1540,7 @@ repeat = "vision_blocks"
 
 [[tensor]]
 name = "model.visual.proj_in.weight"
+slot = "vision.proj_in.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"
@@ -1508,6 +1549,7 @@ split = "whole"
 
 [[tensor]]
 name = "model.visual.proj_out.weight"
+slot = "vision.proj_out.weight"
 part = "vision_merger"
 role = "vision"
 dtype = "bf16"

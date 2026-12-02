@@ -767,6 +767,81 @@ impl From<WeightFormat> for StoredFormat {
     }
 }
 
+/// A release's rule for a projection's input activations, read from a parameter group's
+/// `required_activation_quantization` (doc 09 D127). Each names one fake quantization the expert
+/// walks apply to their inputs (`sparkflash_weights::quant` holds the definitions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivationRule {
+    /// NVFP4 E2M1 in 16-element blocks under E4M3 scales, a per-row (`per_token`) global and the
+    /// block scale chosen between the /6 and /4 candidates by summed error (`fouroversix_mae`).
+    Nvfp4FourOverSix,
+    /// MXFP8 E4M3 in 32-element blocks under ue8m0 scales, rounded to nearest.
+    Mxfp8,
+    /// ModelOpt's static NVFP4 (W4A4): E2M1 in 16-element blocks under E4M3 block scales over
+    /// each projection's calibrated `input_scale` (`input_activations` `dynamic = false`,
+    /// `num_bits = 4`, `group_size = 16`; doc 09 N3). The scales are the projection's tensors,
+    /// read beside its weights.
+    Nvfp4Static,
+}
+
+impl ActivationRule {
+    /// The rule's name in a refusal or a report.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Nvfp4FourOverSix => "nvfp4 four-over-six",
+            Self::Mxfp8 => "mxfp8",
+            Self::Nvfp4Static => "nvfp4 static",
+        }
+    }
+
+    /// The rule a group's `required_activation_quantization` states: `null` is none, and an
+    /// object must spell one rule's every key exactly.
+    ///
+    /// # Errors
+    /// An object that is not one of the rules, by its keys.
+    pub fn read(value: &serde_json::Value) -> Result<Option<Self>, String> {
+        use serde_json::json;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let rules = [
+            (
+                Self::Nvfp4FourOverSix,
+                json!({
+                    "amax_type": "per_token",
+                    "block_size": 16,
+                    "format": "nvfp4_e2m1",
+                    "rounding": "nearest",
+                    "scale_dtype": "float8_e4m3fn",
+                    "scale_selection_rule": "fouroversix_mae",
+                }),
+            ),
+            (
+                Self::Mxfp8,
+                json!({
+                    "block_size": 32,
+                    "format": "mxfp8_e4m3",
+                    "rounding": "nearest",
+                    "scale_dtype": "ue8m0",
+                }),
+            ),
+        ];
+        rules
+            .into_iter()
+            .find(|(_, keys)| keys == value)
+            .map(|(rule, _)| Some(rule))
+            .ok_or_else(|| {
+                format!(
+                    "required_activation_quantization {value} is no activation rule the experts \
+                     run (nvfp4_e2m1 per_token fouroversix_mae in blocks of 16, or mxfp8_e4m3 \
+                     ue8m0 in blocks of 32)"
+                )
+            })
+    }
+}
+
 impl WeightFormat {
     /// The format this declaration describes, with its block, scale kinds and layout.
     #[must_use]

@@ -30,6 +30,9 @@
 
 use crate::cuda_driver::{Cuda, Kernel};
 
+/// The tile's step: a projection's output columns and inner width are whole multiples of it.
+pub const STEP: usize = 32;
+
 /// The tile's rows and columns, and its threads.
 const TILE_ROWS: usize = 128;
 const TILE_COLS: usize = 128;
@@ -218,9 +221,9 @@ impl DenseFormat {
             return Ok(());
         }
         if matrix.cols == 0
-            || !matrix.cols.is_multiple_of(32)
+            || !matrix.cols.is_multiple_of(STEP)
             || matrix.inner == 0
-            || !matrix.inner.is_multiple_of(32)
+            || !matrix.inner.is_multiple_of(STEP)
         {
             return Err(format!(
                 "dense format: a {}x{} matrix is not cut by the tile's 32-wide steps",

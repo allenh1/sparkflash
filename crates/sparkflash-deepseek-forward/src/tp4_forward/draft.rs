@@ -182,6 +182,11 @@ pub(super) enum AnchorRow<'a> {
 /// A block's drafts and the draft's softmax probability of each.
 pub(super) type Drafts = (Vec<u32>, Vec<f32>);
 
+/// Whether a drafter that drafts a token a pass drafts another after the chain's probabilities
+/// so far: the verify's depth rule, asking for a draft only while it would verify every draft
+/// drafted. `None` drafts the whole chain.
+pub(super) type KeepDrafting<'a> = Option<&'a dyn Fn(&[f32]) -> bool>;
+
 /// One sequence's block in a several-sequence pass ([DeviceLayer::draft_blocks]).
 pub(super) struct DraftBlock {
     /// The sequence's lane: its rings.
@@ -1237,7 +1242,9 @@ impl DeviceLayer<'_> {
     /// With `verify` rows (on the device path) the stream also embeds the verify's first `verify`
     /// rows, [anchor, drafts], right after the chain and before the host reads the drafts, so
     /// that exchange runs while the ranks are still in step rather than after the host's planning
-    /// gap; the caller begins those rows with [Self::begin_rows_queued].
+    /// gap; the caller begins those rows with [Self::begin_rows_queued]. A drafter that drafts a
+    /// token a pass stops early once `more` asks for no further draft ([KeepDrafting]); such a
+    /// chain's length is known only after it ends, so it queues no verify rows.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draft_block(
         &self,
@@ -1251,6 +1258,7 @@ impl DeviceLayer<'_> {
         k: usize,
         verify: usize,
         sampler: &super::sample::Sampler,
+        more: KeepDrafting<'_>,
     ) -> Result<Drafts, String> {
         let b = rows.b;
         let dim = self.dim;
@@ -1259,6 +1267,11 @@ impl DeviceLayer<'_> {
         if d + n > self.max_positions || k == 0 || k > draft_block() {
             return Err(format!(
                 "draft: block at {d} with {k} drafts is outside the run"
+            ));
+        }
+        if more.is_some() && verify > 0 {
+            return Err(format!(
+                "draft: a chain that may stop early queues no verify rows, not {verify}"
             ));
         }
         let verify_pair = match anchor_row {
@@ -1275,7 +1288,7 @@ impl DeviceLayer<'_> {
                     anchor,
                     sampler: *sampler,
                 };
-                let mut res = s.draft_blocks(self, rows, tail, transport, &[block], k)?;
+                let mut res = s.draft_blocks(self, rows, tail, transport, &[block], k, more)?;
                 let (ids, probs) = res.pop().ok_or("stated draft: empty block result")?;
                 // The verify reads [anchor, drafts] from DraftState::ids whether its rows are
                 // queued here or begun by the step after the depth is chosen (an adaptive depth
@@ -1396,7 +1409,7 @@ impl DeviceLayer<'_> {
                         s.block_size()
                     ));
                 }
-                return s.draft_blocks(self, rows, tail, transport, blocks, k);
+                return s.draft_blocks(self, rows, tail, transport, blocks, k, None);
             }
         };
         let b = rows.b;

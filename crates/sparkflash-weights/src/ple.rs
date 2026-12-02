@@ -37,7 +37,7 @@
 //! (`Qwen4ExpTextNGramEmbedding` and its PLE block; Alibaba Cloud Qwen Team, Apache-2.0), read for
 //! the arithmetic; no source is copied. See the root NOTICE file.
 
-use crate::lowrank_hyper::{grouped_norm, matvec, sigmoid, silu};
+use crate::lowrank_hyper::{grouped_norm_rounded, matvec, sigmoid, silu};
 use crate::rng::{SPLITMIX_GAMMA, is_prime, splitmix64};
 
 /// The factor in a PLE layer's multiplier seed: `seed + 10007 * ple_layer`.
@@ -250,7 +250,8 @@ impl PleBranch<'_> {
 ///    `(taps - 1 - k) * dilation` back, a fresh sequence's history being zeros;
 /// 5. the row gains the gated row plus its convolution.
 ///
-/// The norms are zero-centred RMSNorms over each stream's `dim` floats ([grouped_norm]).
+/// The norms are zero-centred RMSNorms over each stream's `dim` floats
+/// ([crate::lowrank_hyper::grouped_norm]).
 ///
 /// # Panics
 /// When a weight or row is not the geometry's shape.
@@ -261,6 +262,26 @@ pub fn ple_branch(
     embeddings: &[f32],
     history: &mut Vec<Vec<f32>>,
 ) -> Vec<f32> {
+    ple_branch_rounded(branch, rows, embeddings, history, |value| value)
+}
+
+/// [ple_branch] with the producer's typed values passed through `round`
+/// (`modeling_qwen4_exp.py` 1251-1272 on a BF16 model): each projection, norm and product, the
+/// gate's sum (accumulated in f32 and rounded once), its quotient, floor, root and sigmoid, the
+/// convolution (accumulated in f32) and its SiLU, and the branch's sum. The identity is
+/// [ple_branch]'s arithmetic, bit for bit.
+///
+/// # Panics
+/// As [ple_branch].
+#[must_use]
+pub fn ple_branch_rounded(
+    branch: &PleBranch<'_>,
+    rows: &[f32],
+    embeddings: &[f32],
+    history: &mut Vec<Vec<f32>>,
+    round: impl Fn(f32) -> f32 + Copy,
+) -> Vec<f32> {
+    let rounded = |values: Vec<f32>| -> Vec<f32> { values.into_iter().map(round).collect() };
     let (streams, dim, eps) = (branch.streams, branch.dim, branch.eps);
     let width = streams * dim;
     assert!(
@@ -286,29 +307,31 @@ pub fn ple_branch(
         .chunks_exact(width)
         .zip(embeddings.chunks_exact(embed.max(1)))
     {
-        let key = grouped_norm(
-            &matvec(branch.key_proj, embedding),
+        let key = grouped_norm_rounded(
+            &rounded(matvec(branch.key_proj, embedding)),
             branch.norm_key,
             dim,
             eps,
+            round,
         );
-        let value = matvec(branch.value_proj, embedding);
+        let value = rounded(matvec(branch.value_proj, embedding));
         assert_eq!(value.len(), dim, "the shared value");
-        let query = grouped_norm(row, branch.norm_query, dim, eps);
+        let query = grouped_norm_rounded(row, branch.norm_query, dim, eps, round);
         let mut gated = vec![0.0f32; width];
         for stream in 0..streams {
             let at = stream * dim;
             let mut dot = 0.0f32;
             for column in 0..dim {
-                dot += key[at + column] * query[at + column];
+                dot += round(key[at + column] * query[at + column]);
             }
-            let gate = dot / root;
-            let gate = sigmoid(gate.abs().max(GATE_FLOOR).sqrt().copysign(gate));
+            let gate = round(round(dot) / root);
+            let magnitude = round(round(gate.abs().max(GATE_FLOOR)).sqrt());
+            let gate = round(sigmoid(magnitude.copysign(gate)));
             for column in 0..dim {
-                gated[at + column] = gate * value[column];
+                gated[at + column] = round(gate * value[column]);
             }
         }
-        let normed = grouped_norm(&gated, branch.norm_conv, dim, eps);
+        let normed = grouped_norm_rounded(&gated, branch.norm_conv, dim, eps, round);
         history.push(normed);
         let frames = history.len();
         for channel in 0..width {
@@ -318,7 +341,7 @@ pub fn ple_branch(
                 accumulator +=
                     branch.conv[channel * branch.taps + tap] * history[frames - 1 - back][channel];
             }
-            out.push(gated[channel] + silu(accumulator));
+            out.push(round(gated[channel] + round(silu(round(accumulator)))));
         }
         if history.len() > keep {
             history.drain(..history.len() - keep);

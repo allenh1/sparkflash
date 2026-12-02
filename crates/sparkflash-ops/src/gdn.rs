@@ -349,6 +349,13 @@ impl ChunkConv {
     /// The kernels in the order [Self::new] takes them.
     pub const SYMBOLS: [&'static str; 2] = ["bulk_gdn_conv", "bulk_gdn_conv_state"];
 
+    /// The SiLU body with each value held to BF16 on its store, which [Self::held] takes.
+    pub const HELD: &'static str = "bulk_gdn_conv_held";
+
+    /// The SiLU body in the producer's types, its sum and its SiLU each rounded to BF16, which
+    /// [Self::typed] takes (Gated DeltaNet's on a BF16 stream).
+    pub const TYPED: &'static str = "bulk_gdn_conv_typed";
+
     /// The residual forms' bodies, either of which [Self::new] takes in `SYMBOLS[0]`'s place.
     pub const RESIDUAL_SYMBOLS: [&'static str; 2] =
         ["bulk_residual_conv", "bulk_residual_conv_dynamic"];
@@ -364,6 +371,33 @@ impl ChunkConv {
         }
         runs(history, Self::SYMBOLS[1], "the chunk conv").map_err(|error| error.to_string())?;
         Ok(Self { rows, history })
+    }
+
+    /// The SiLU conv whose values are held to BF16 on their store: `rows` the loaded
+    /// [Self::HELD], `history` `SYMBOLS[1]`. The same values as [Self::new]'s SiLU body followed
+    /// by a separate rounding pass, bit for bit.
+    ///
+    /// # Errors
+    /// Another kernel in a place, by name.
+    pub fn held(rows: Bound, history: Bound) -> Result<Self, String> {
+        runs(rows, Self::HELD, "the held chunk conv").map_err(|error| error.to_string())?;
+        runs(history, Self::SYMBOLS[1], "the chunk conv").map_err(|error| error.to_string())?;
+        Ok(Self { rows, history })
+    }
+
+    /// The SiLU conv in the producer's types: `rows` the loaded [Self::TYPED], `history`
+    /// `SYMBOLS[1]`.
+    ///
+    /// # Errors
+    /// Another kernel in a place, by name.
+    pub fn typed(rows: Bound, history: Bound) -> Result<Self, String> {
+        runs(rows, Self::TYPED, "the typed chunk conv").map_err(|error| error.to_string())?;
+        runs(history, Self::SYMBOLS[1], "the chunk conv").map_err(|error| error.to_string())?;
+        Ok(Self { rows, history })
+    }
+
+    fn name(&self) -> &'static str {
+        self.rows.kernel().name()
     }
 
     fn dynamic(&self) -> bool {
@@ -519,6 +553,11 @@ pub struct GatedNorm {
 impl GatedNorm {
     /// The kernel.
     pub const SYMBOL: &'static str = "bulk_gdn_gate";
+    /// The kernel that reads the scan's output and stores the norm's as BF16 ([Self::held]).
+    pub const HELD: &'static str = "bulk_gdn_gate_held";
+    /// [Self::HELD] with the normed value and its product with the gain also rounded to BF16
+    /// ([Self::typed]).
+    pub const TYPED: &'static str = "bulk_gdn_gate_typed";
 
     /// The loaded [Self::SYMBOL].
     ///
@@ -526,6 +565,26 @@ impl GatedNorm {
     /// Another kernel, by name.
     pub fn new(kernel: Bound) -> Result<Self, String> {
         runs(kernel, Self::SYMBOL, "the gated norm").map_err(|error| error.to_string())?;
+        Ok(Self { kernel })
+    }
+
+    /// The loaded [Self::HELD]: [Self::new]'s norm with its input and its output each rounded
+    /// to BF16, the same bits as separate rounding passes before and after it.
+    ///
+    /// # Errors
+    /// Another kernel, by name.
+    pub fn held(kernel: Bound) -> Result<Self, String> {
+        runs(kernel, Self::HELD, "the held gated norm").map_err(|error| error.to_string())?;
+        Ok(Self { kernel })
+    }
+
+    /// The loaded [Self::TYPED]: the producer's gated RMSNorm on a BF16 stream, every value it
+    /// returns rounded to BF16 (`sparkflash_weights::linear_attention::rms_norm_gated_rounded`).
+    ///
+    /// # Errors
+    /// Another kernel, by name.
+    pub fn typed(kernel: Bound) -> Result<Self, String> {
+        runs(kernel, Self::TYPED, "the typed gated norm").map_err(|error| error.to_string())?;
         Ok(Self { kernel })
     }
 
@@ -578,6 +637,8 @@ pub struct GdnChunk {
 impl GdnChunk {
     /// The prep's kernel.
     pub const PREP: &'static str = "bulk_gdn_prep";
+    /// The prep with beta held to BF16 on its store ([Self::typed]).
+    pub const PREP_HELD: &'static str = "bulk_gdn_prep_held";
 
     /// The steps, `prep` the loaded [Self::PREP].
     ///
@@ -585,6 +646,32 @@ impl GdnChunk {
     /// Another prep kernel, by name.
     pub fn new(conv: ChunkConv, prep: Bound, gate: GatedNorm) -> Result<Self, String> {
         runs(prep, Self::PREP, "the Gated DeltaNet prep").map_err(|error| error.to_string())?;
+        Ok(Self { conv, prep, gate })
+    }
+
+    /// The steps in the producer's types on a BF16 stream (doc 09 N3): the typed conv
+    /// ([ChunkConv::typed]), the prep with beta held (the loaded [Self::PREP_HELD]) and the typed
+    /// gated norm ([GatedNorm::typed]); the decay, the rule and the state stay f32.
+    ///
+    /// # Errors
+    /// A conv, prep or norm not in its typed form, by name.
+    pub fn typed(conv: ChunkConv, prep: Bound, gate: GatedNorm) -> Result<Self, String> {
+        if conv.name() != ChunkConv::TYPED {
+            return Err(format!(
+                "the typed Gated DeltaNet conv is {}, not {}",
+                conv.name(),
+                ChunkConv::TYPED
+            ));
+        }
+        runs(prep, Self::PREP_HELD, "the typed Gated DeltaNet prep")
+            .map_err(|error| error.to_string())?;
+        if gate.kernel.kernel().name() != GatedNorm::TYPED {
+            return Err(format!(
+                "the typed Gated DeltaNet gated norm is {}, not {}",
+                gate.kernel.kernel().name(),
+                GatedNorm::TYPED
+            ));
+        }
         Ok(Self { conv, prep, gate })
     }
 
@@ -780,6 +867,7 @@ pub struct KdaChunk {
     prep: Bound,
     /// The gated norm after the scan.
     pub gate: GatedNorm,
+    held: Option<(ChunkConv, Bound, GatedNorm)>,
 }
 
 impl KdaChunk {
@@ -787,6 +875,8 @@ impl KdaChunk {
     pub const DECAY: &'static str = "token_kda_decay";
     /// The prep's kernel, in the scan image.
     pub const PREP: &'static str = "bulk_kda_prep";
+    /// The prep with beta held to BF16 on its store, in the scan image ([Self::with_held]).
+    pub const PREP_HELD: &'static str = "bulk_kda_prep_held";
 
     /// The steps, `decay` the loaded [Self::DECAY] and `prep` the loaded [Self::PREP].
     ///
@@ -800,11 +890,74 @@ impl KdaChunk {
     ) -> Result<Self, String> {
         runs(decay, Self::DECAY, "the KDA decay").map_err(|error| error.to_string())?;
         runs(prep, Self::PREP, "the KDA prep").map_err(|error| error.to_string())?;
+        if conv.name() != ChunkConv::SYMBOLS[0] {
+            return Err(format!(
+                "the KDA conv is {}, not {}",
+                conv.name(),
+                ChunkConv::SYMBOLS[0]
+            ));
+        }
         Ok(Self {
             conv,
             decay,
             prep,
             gate,
+            held: None,
+        })
+    }
+
+    /// The chunk with its held forms beside it: the conv ([ChunkConv::held]), the prep (the
+    /// loaded [Self::PREP_HELD]) and the gated norm ([GatedNorm::held]), which [Self::form]
+    /// returns for a layer whose producer holds its values in BF16.
+    ///
+    /// # Errors
+    /// A conv, prep or norm not in its held form, by name.
+    pub fn with_held(self, conv: ChunkConv, prep: Bound, gate: GatedNorm) -> Result<Self, String> {
+        if conv.name() != ChunkConv::HELD {
+            return Err(format!(
+                "the held KDA conv is {}, not {}",
+                conv.name(),
+                ChunkConv::HELD
+            ));
+        }
+        runs(prep, Self::PREP_HELD, "the held KDA prep").map_err(|error| error.to_string())?;
+        if gate.kernel.kernel().name() != GatedNorm::HELD {
+            return Err(format!(
+                "the held KDA gated norm is {}, not {}",
+                gate.kernel.kernel().name(),
+                GatedNorm::HELD
+            ));
+        }
+        Ok(Self {
+            held: Some((conv, prep, gate)),
+            ..self
+        })
+    }
+
+    /// The chunk a layer runs: this one, or with `held` its held forms ([Self::with_held]), whose
+    /// conv, beta and gated norm (input and output) store the producer's BF16 values.
+    ///
+    /// # Errors
+    /// A held layer on a chunk opened without its held forms.
+    pub fn form(&self, held: bool) -> Result<Self, BackendError> {
+        if !held {
+            return Ok(Self {
+                held: None,
+                ..*self
+            });
+        }
+        let Some((conv, prep, gate)) = self.held else {
+            return Err(BackendError::new(
+                "KDA chunk",
+                "a held layer needs the chunk's held conv, prep and gated norm (with_held)",
+            ));
+        };
+        Ok(Self {
+            conv,
+            decay: self.decay,
+            prep,
+            gate,
+            held: None,
         })
     }
 

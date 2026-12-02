@@ -242,7 +242,7 @@ fn the_released_values_are_the_ones_the_engine_was_verified_against() {
         "the linear format, not the bfloat16 storage"
     );
     assert_eq!(config.expert_dtype, "fp4");
-    assert_eq!(config.image_token_id, 129_264);
+    assert_eq!(config.image_token_id, Some(129_264));
     assert_eq!(config.vision_n_layers, Some(32));
     assert_eq!(config.vision_dim, Some(1_024));
 }

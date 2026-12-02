@@ -906,6 +906,7 @@ fn the_hyper_up_launch_is_the_bits_of_the_projection_and_the_mix() {
                     hidden as u64,
                     hc as u64,
                     count as u64,
+                    0,
                 ],
             )
             .expect("token_hyper_mix");

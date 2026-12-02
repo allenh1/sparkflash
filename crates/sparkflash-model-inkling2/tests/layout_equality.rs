@@ -32,8 +32,8 @@ use sparkflash_model_inkling2::config::Inkling2Config;
 use sparkflash_model_inkling2::tensor::{ExpertSplit, InklingTensorPlan};
 use sparkflash_ops::ArchitectureTensorPlan;
 
-const CONFIG: &str = include_str!("../config/inkling2_small.hf.json");
-const QUANT: &str = include_str!("../config/inkling2_small.hf_quant.json");
+const CONFIG: &str = include_str!("../../../models/configs/inkling2_small.hf.json");
+const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
 
 type Row = (
     sparkflash_weights::DType,

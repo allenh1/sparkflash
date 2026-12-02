@@ -32,6 +32,22 @@
 use crate::cuda_driver::{Cuda, Deviceptr, Kernel, Module};
 use sparkflash_engine::{DType, WeightSource};
 
+/// The prefix a released checkpoint spells a `model.visual` tower with (GLM's and Inkling's).
+pub const RELEASED_PREFIX: &str = "model.visual.";
+/// The prefix the base's layouts give the same tensors: their slots strip `model.visual.` to
+/// `vision.`, and the base converter writes every tensor under its slot.
+pub const BASE_PREFIX: &str = "vision.";
+
+/// Which of the two spellings `source` stores a tower under, read off one tensor's name after the
+/// prefix; `None` when it stores that tensor under neither. A released checkpoint and the base's
+/// converted ranks both open, so a tower reads the names its source holds rather than one spelling.
+#[must_use]
+pub fn stored_prefix(source: &dyn WeightSource, suffix: &str) -> Option<&'static str> {
+    [RELEASED_PREFIX, BASE_PREFIX]
+        .into_iter()
+        .find(|prefix| source.spec(&format!("{prefix}{suffix}")).is_ok())
+}
+
 /// ViT width (`vision_dim`).
 pub const DIM: usize = 1024;
 /// ViT blocks (`vision_n_layers`).
@@ -768,6 +784,51 @@ fn blocks_for(threads: usize, block: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source that holds the names it is given, every one an empty BF16 vector.
+    struct Named(Vec<&'static str>);
+
+    impl WeightSource for Named {
+        fn names(&self) -> Vec<String> {
+            self.0.iter().map(|name| (*name).to_owned()).collect()
+        }
+
+        fn spec(
+            &self,
+            name: &str,
+        ) -> Result<sparkflash_engine::TensorSpec, sparkflash_engine::WeightError> {
+            if self.0.contains(&name) {
+                Ok(sparkflash_engine::TensorSpec {
+                    name: name.to_owned(),
+                    dtype: DType::BF16,
+                    shape: vec![0],
+                })
+            } else {
+                Err(sparkflash_engine::WeightError::Missing {
+                    name: name.to_owned(),
+                })
+            }
+        }
+
+        fn read(&self, name: &str) -> Result<Vec<u8>, sparkflash_engine::WeightError> {
+            self.spec(name).map(|_| Vec::new())
+        }
+    }
+
+    /// A released checkpoint and the base's converted ranks each answer their own spelling, and a
+    /// source that holds the tensor under neither answers none (the caller refuses it by name).
+    #[test]
+    fn a_tower_reads_the_spelling_its_source_holds() {
+        let suffix = "backbone.embeddings.patch_embedding.weight";
+        let released = Named(vec![
+            "model.visual.backbone.embeddings.patch_embedding.weight",
+        ]);
+        let converted = Named(vec!["vision.backbone.embeddings.patch_embedding.weight"]);
+        let neither = Named(vec!["visual.backbone.embeddings.patch_embedding.weight"]);
+        assert_eq!(stored_prefix(&released, suffix), Some(RELEASED_PREFIX));
+        assert_eq!(stored_prefix(&converted, suffix), Some(BASE_PREFIX));
+        assert_eq!(stored_prefix(&neither, suffix), None);
+    }
 
     /// A patch's stride is its three channels of patch x patch features padded to the GEMM's
     /// 32-wide K step; the tower reads and the patchify kernel writes that one stride.

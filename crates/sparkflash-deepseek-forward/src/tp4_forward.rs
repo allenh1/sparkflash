@@ -309,6 +309,14 @@ impl sparkflash_comm::transport::Transport for SingleRankTransport {
 static SINGLE_RANK_TRANSPORT: SingleRankTransport = SingleRankTransport::new();
 
 #[cfg(feature = "cuda")]
+/// The world-1 transport the forward's slots fall back to, for a caller that opens the run's
+/// communicator at one rank (its rendezvous gathers only its own words).
+#[must_use]
+pub fn single_rank_transport() -> &'static SingleRankTransport {
+    &SINGLE_RANK_TRANSPORT
+}
+
+#[cfg(feature = "cuda")]
 /// The forward's reduce transport slot for the two per-layer collectives (attention output and the
 /// routed MoE combine).
 ///
@@ -5198,8 +5206,7 @@ const ROUTED_FORMAT_TOKENS: usize = 256;
 #[cfg(feature = "cuda")]
 fn routed_expert_format(layer: usize) -> Result<sparkflash_model::format::StoredFormat, String> {
     crate::plan::description()
-        .operand(Some(layer), sparkflash_model::Part::Moe)
-        .map(|operand| operand.stored)
+        .routed_expert_format(layer)
         .ok_or_else(|| {
             format!("layer device routed MoE: the plan states no expert format for layer {layer}")
         })
@@ -5257,6 +5264,26 @@ fn routed_wide_factor(
     (layer, expert, matrix): (usize, usize, crate::resident_weights::Matrix),
     wide: sparkflash_model::format::NvFp4Wide,
 ) -> Result<Option<f32>, String> {
+    Ok(routed_wide_pair(cuda, moe, (layer, expert, matrix), wide)?
+        .map(|(values, _)| wide.factor(values[0], values[1])))
+}
+
+/// A routed matrix's two stored factor values and their device pointers ([routed_wide_pair]).
+#[cfg(feature = "cuda")]
+type WidePair = ([f32; 2], [Deviceptr; 2]);
+
+/// One routed matrix's two stored factor values under `wide` ([NvFp4Wide::leaves]' order) and
+/// their device pointers; `None` for no convention. The folded convention's second value is the
+/// activation's calibrated input scale, which a static activation rule reads.
+///
+/// [NvFp4Wide::leaves]: sparkflash_model::format::NvFp4Wide::leaves
+#[cfg(feature = "cuda")]
+fn routed_wide_pair(
+    cuda: &Cuda,
+    moe: &crate::resident_weights::MoeBind,
+    (layer, expert, matrix): (usize, usize, crate::resident_weights::Matrix),
+    wide: sparkflash_model::format::NvFp4Wide,
+) -> Result<Option<WidePair>, String> {
     if wide.leaves().is_none() {
         return Ok(None);
     }
@@ -5276,7 +5303,7 @@ fn routed_wide_factor(
             .map_err(|error| format!("layer device routed format: factor read: {error}"))?;
         *value = f32::from_le_bytes(word);
     }
-    Ok(Some(wide.factor(values[0], values[1])))
+    Ok(Some((values, *pair)))
 }
 
 /// The per-rank slice base pointers of one routed-expert matrix, accepting either the plan's sharded
@@ -12380,9 +12407,17 @@ impl<'a> DeviceLayer<'a> {
         // an F32 row would stride it as BF16 - half the row read, garbage after - and say nothing,
         // so the dtype is refused here the way the host seam refuses it before position 0
         // (read_layer_seam_raw). Every layer is checked, and the refusal names the tensor and both
-        // encodings.
+        // encodings. A stated stack runs no seam kernel over a block norm: the stated walk reads
+        // each sublayer's norm under its own claim (a low-rank stack's `hc_attn_norm`, which
+        // claims no `attn_norm`) and refuses one that is not BF16 (`stated_vector`), as the seam
+        // cache below decodes no layer for it.
         let norm_dtype = if SEAM_NORM_BF16 == 1 { "BF16" } else { "F32" };
-        for layer in 0..config.n_layers {
+        let seam_norm_layers = if crate::plan::stated_stack() {
+            0
+        } else {
+            config.n_layers
+        };
+        for layer in 0..seam_norm_layers {
             for name in [
                 crate::plan::layer_claim(layer, "attn_norm.weight"),
                 crate::plan::layer_claim(layer, "ffn_norm.weight"),
@@ -12937,12 +12972,17 @@ impl<'a> DeviceLayer<'a> {
             .map_err(|_| format!("layer device: head_dim {} does not fit", config.head_dim))?;
         let q_cols_u32 = u32::try_from(q_cols)
             .map_err(|_| format!("layer device: q cols {q_cols} do not fit"))?;
+        // These are the release walk's MLA projections. A stated stack runs its own attention,
+        // and grouped-query or relative attention states no low-rank query (q_lora_rank is zero);
+        // it never launches the first, and a zero shape that reached `launch_projection` is still
+        // refused by its launcher. The head widths size the stated walk too, so they stay refused.
+        let no_low_rank_query = crate::plan::stated_stack();
         for (name, cols) in [
             ("q_lora_rank", q_lora_cols),
             ("head_dim", kv_cols),
             ("q cols", q_cols_u32),
         ] {
-            if cols == 0 {
+            if cols == 0 && !(no_low_rank_query && name == "q_lora_rank") {
                 return Err(format!(
                     "layer device: {name} is zero, so the GEMV has no output"
                 ));
@@ -13102,7 +13142,16 @@ impl<'a> DeviceLayer<'a> {
         cuda.copy_htod(&sink_pool, &sink_bytes)
             .map_err(|error| format!("layer device: sink pool upload: {error}"))?;
         let weights = LayerWeights::resolve(attention, mhc_seam)?;
-        let seam_weights = SeamLayerWeights::resolve(&weights, n_layers)?;
+        // The release seam's per-layer mix weights. A stated stack's walk reads its residual's
+        // tensors under its own claims (a plain or low-rank stack claims no `hc_attn_fn`), so it
+        // resolves none here, as the seam cache resolves none, and a release stage that reached
+        // one refuses by name (`seam_layer`).
+        let seam_layers = if crate::plan::stated_stack() {
+            0
+        } else {
+            n_layers
+        };
+        let seam_weights = SeamLayerWeights::resolve(&weights, seam_layers)?;
         let hc_eps = config.hc_eps as f32;
         // The stage timing ring: one host-mapped allocation the seam kernels write their 32-byte
         // trace events into. Host-mapped because the host reads it later with no copy and no
@@ -14352,6 +14401,7 @@ impl<'a> DeviceLayer<'a> {
         if self.router.is_some() {
             return Err("layer device router: attached twice".to_owned());
         }
+        let unbiased = crate::plan::description().values().stated().unbiased_router;
         let mut layers = Vec::with_capacity(self.compress_ratio.len());
         let mut biases_vl = Vec::with_capacity(self.compress_ratio.len());
         for layer in 0..self.compress_ratio.len() {
@@ -14369,14 +14419,22 @@ impl<'a> DeviceLayer<'a> {
                 .ok_or_else(|| {
                     format!("layer device router: the bind has no gate weight for layer {layer}")
                 })?;
-            let bias = bind
+            // A router that selects on its scores alone stores no bias: a null entry, which a
+            // biased route refuses by name.
+            let bias = match bind
                 .moe
                 .router
                 .get(&(layer, crate::resident_weights::RouterPart::Bias))
                 .copied()
-                .ok_or_else(|| {
-                    format!("layer device router: the bind has no gate bias for layer {layer}")
-                })?;
+            {
+                Some(pointer) => pointer,
+                None if unbiased => Deviceptr(0),
+                None => {
+                    return Err(format!(
+                        "layer device router: the bind has no gate bias for layer {layer}"
+                    ));
+                }
+            };
             // The image-span bias where the layer claims one; a stack without it keeps a null
             // entry, which the vision route refuses by name.
             let claims_vl = crate::plan::layer_claim_if(layer, "ffn.gate.bias_vl").is_some();
@@ -14394,7 +14452,7 @@ impl<'a> DeviceLayer<'a> {
                     ));
                 }
             };
-            if gate.0 == 0 || bias.0 == 0 || (claims_vl && bias_vl.0 == 0) {
+            if gate.0 == 0 || (!unbiased && bias.0 == 0) || (claims_vl && bias_vl.0 == 0) {
                 return Err(format!(
                     "layer device router: layer {layer} bound a null router pointer; refusing to launch"
                 ));
@@ -18333,11 +18391,15 @@ fn run_forward_loop(
     let shared_started = std::time::Instant::now();
     // Same rule as head_total: the counters must be read before the prewarm moves them.
     let shared_prewarm_timer = BlockTimer::start(probe_on);
+    // A stack with no shared expert (Inkling's) gathers none, as the device staging below stages
+    // none; the release seam's per-layer read refuses such a layer by name.
     let mut shared_gathers: Vec<SharedExpertGather> = Vec::with_capacity(n_layers);
-    for layer in 0..n_layers {
-        shared_gathers.push(gather_shared_expert_source(
-            &cuda, arena, request, layer, transport,
-        )?);
+    if config.n_shared_experts >= 1 {
+        for layer in 0..n_layers {
+            shared_gathers.push(gather_shared_expert_source(
+                &cuda, arena, request, layer, transport,
+            )?);
+        }
     }
     // WS-D: the same full-width bytes stay on the device from here on. The B12x repack of w1/w3/w2
     // and their scale grids is warmup work inside shared_prewarm, so it is outside the step timer;
@@ -18399,7 +18461,12 @@ fn run_forward_loop(
     // cubins; w_block_max and head_shard_sha256 derived once from the same arena head shard; same
     // norm encoding), so the default row's head record shas and logits bin sha stay unchanged.
     let timer = BlockTimer::start(probe_on);
-    let final_norm: Option<Vec<f32>> = if head_count == 0 {
+    // A low-rank stack folds its streams through hc_head and states no final norm (the tail binds
+    // none, `bind_rank_tail`); its head runs on the stated walk, and the release seam's head refuses
+    // below when it finds no norm cached.
+    let final_norm: Option<Vec<f32>> = if head_count == 0
+        || crate::plan::description().values().stated().low_rank
+    {
         None
     } else {
         let final_norm_name = "norm.weight";
@@ -18911,7 +18978,7 @@ fn run_forward_loop(
         // Serving with the vision cubin staged takes images (DECISIONS.md D59): every rank opens the
         // routing kernel, the tower rank the tower too.
         if link.is_some()
-            && crate::device_link::vision_enabled(dir, crate::plan::description().values())
+            && crate::device_link::vision_enabled(dir, crate::plan::description().values().gqa)
         {
             device.open_vision(dir, request.weights, chunk.max(rows::R_MAX))?;
         }
@@ -18979,8 +19046,13 @@ fn run_forward_loop(
             (None, Some(0)) => 1,
             (None, _) => prefill.ways.unwrap_or(3),
         };
+        // A stated stack's chunks never pair (its rows states hold no bulk chunk state,
+        // Batch::states_pair): the other ways' rows states and the shared routed rows would be
+        // allocated and never read, so only the one chunk's state opens.
+        let stated_stack = device.stated.is_some();
         let moe_share = if chunk > rows::R_MAX
             && ways > 1
+            && !stated_stack
             && ways <= sparkflash_kernels::moe_routed_device::MAX_BULK_SEGMENTS
         {
             // A way holds a bulk state's rows (the drafter's floor included).
@@ -19005,7 +19077,7 @@ fn run_forward_loop(
             {
                 device.enable_prefill_sp(request.world)?;
             }
-            for way in 1..ways {
+            for way in (1..ways).filter(|_| !stated_stack) {
                 more_rows.push(rows::RowsState::open_shared(
                     device,
                     dir,
@@ -19013,11 +19085,27 @@ fn run_forward_loop(
                     way_of(way),
                 )?);
             }
-            let pair = &more_rows[0];
-            device.warm_bulk_comm(crate::layer_device::DeviceSpan {
-                device: pair.b.attn_out,
-                len: pair.cap * crate::plan::hidden() * 2,
-            })?;
+            let warm = more_rows
+                .first()
+                .or(bulk_rows.as_ref())
+                .ok_or("prefill: no bulk rows state to warm the bulk communicator on")?;
+            let span = crate::layer_device::DeviceSpan {
+                device: warm.b.attn_out,
+                len: warm.cap * crate::plan::hidden() * 2,
+            };
+            device.warm_bulk_comm(span)?;
+        }
+        if request.rank == 0 {
+            eprintln!(
+                "memory: {} prefill rows state(s) of {chunk} rows{}; MemAvailable {} MiB",
+                usize::from(bulk_rows.is_some()) + more_rows.len(),
+                if moe_share.is_some() {
+                    " sharing routed rows"
+                } else {
+                    ""
+                },
+                sparkflash_kernels::cuda_driver::mem_available_kb().map_or(0, |kb| kb >> 10)
+            );
         }
         // A stated stack walks one chunk at a time; its chunk still splits over the ranks by rows
         // when its residual does (as the crate's GLM did; SPARKFLASH_PREFILL_SP=0 keeps it whole).
@@ -20133,7 +20221,7 @@ fn run_forward_loop(
                 transport,
                 config,
                 final_norm.as_deref().ok_or_else(|| {
-                    "forward loop: head position but the final norm is not cached".to_string()
+                    "forward loop: head position but the final norm is not cached (a low-rank stack states none; its head runs on the stated walk)".to_string()
                 })?,
                 &stream,
                 &attn_pre_mix,

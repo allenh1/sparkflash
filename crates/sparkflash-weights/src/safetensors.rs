@@ -844,9 +844,47 @@ impl SafeTensorsSource {
 
     /// The stored tensors this source answers to through views ([SafeTensorsSource::with_views]):
     /// a layer's stacked experts, which a plan walks by the views' names, one expert a name.
-    /// The index still names each, so a walk over [CheckpointIndex::names] skips these.
+    /// The index still names each, so a walk over [CheckpointIndex::names] skips these. Each is
+    /// spelled as the index spells it: a stored tensor [SafeTensorsSource::with_names] renamed
+    /// answers to its new name there.
     pub fn viewed(&self) -> BTreeSet<&str> {
-        self.views.values().map(StoredView::stored).collect()
+        self.views
+            .values()
+            .map(|view| {
+                let stored = view.stored();
+                self.names.get(stored).map_or(stored, String::as_str)
+            })
+            .collect()
+    }
+
+    /// The stacked tensor and run a name reads when it is one run of a stored tensor's first
+    /// axis ([StoredView::Slice], through any [StoredView::Reads]): a stacked expert tensor's
+    /// view. `None` for a stored tensor and a whole view.
+    #[must_use]
+    pub fn stacked_run(&self, name: &str) -> Option<(&str, usize)> {
+        let mut view = self.views.get(name)?;
+        loop {
+            match view {
+                StoredView::Slice { stored, index, .. } => {
+                    return Some((
+                        self.names.get(stored).map_or(stored, String::as_str),
+                        *index,
+                    ));
+                }
+                StoredView::Whole { .. } => return None,
+                StoredView::Reads { view: inner, .. } => view = inner,
+            }
+        }
+    }
+
+    /// The names a plan walks: the index's, less the stored tensors it reads through views
+    /// ([SafeTensorsSource::viewed]), so a stacked expert tensor is planned once an expert by its
+    /// views' names and never under its own.
+    pub fn planned_names(&self) -> impl Iterator<Item = &str> {
+        let viewed = self.viewed();
+        self.index
+            .names()
+            .filter(move |name| !viewed.contains(name))
     }
 
     /// The largest tensor this source will read.

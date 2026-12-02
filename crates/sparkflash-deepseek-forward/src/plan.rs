@@ -221,7 +221,7 @@ pub fn tiny_values() -> ModelConfig {
         weight_scale: "ue8m0".to_owned(),
         compress_rope_theta: 160_000.0,
         compress_ratios: vec![2, 2, 0],
-        image_token_id: 127,
+        image_token_id: Some(127),
         gate_temp: 1.0,
         norm_topk_prob: true,
         vision_n_layers: None,
@@ -234,6 +234,7 @@ pub fn tiny_values() -> ModelConfig {
         vision_min_pixels: None,
         vision_max_wh_ratio: None,
         vision_rope_theta: None,
+        expert_activations: Vec::new(),
     }
 }
 
@@ -287,12 +288,12 @@ impl Description {
 
     fn opened(plan: EnginePlan, crate_arithmetic: bool) -> Result<Self, ConfigError> {
         // The per-rank widths read the plan's world while the index is built. Indexing a plan is
-        // not installing it: the installed plan's world comes back after, so a description built
-        // beside the installed one (a test's second model) leaves every per-rank width alone.
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let installed = AtomicUsize::swap(&WORLD_VALUE, plan.tp().world(), Ordering::Relaxed);
+        // not installing it: the world is this thread's while it indexes, so a description built
+        // beside the installed one (a test's second model) leaves every per-rank width another
+        // thread reads alone, even while it indexes.
+        let outer = INDEXING_WORLD.with(|world| world.replace(plan.tp().world()));
         let opened = Self::indexed(plan, crate_arithmetic);
-        AtomicUsize::store(&WORLD_VALUE, installed, Ordering::Relaxed);
+        INDEXING_WORLD.with(|world| world.set(outer));
         opened
     }
 
@@ -310,7 +311,18 @@ impl Description {
                 for instance in &block.parts {
                     let entry = claims.entry((block.index, instance.part)).or_default();
                     for claim in &instance.claims {
-                        entry.push(claim.base_name().to_owned());
+                        let name = claim.base_name();
+                        // A stacked expert tensor's slot keeps `{expert}`: the opener serves each
+                        // expert as a view of the one stored tensor, under the slot with the
+                        // expert's index (layout `SlotExperts::Stacked`). The forward asks for
+                        // those names, so the claim stands for every view.
+                        if name.contains("{expert}") {
+                            for expert in 0..values.n_routed_experts {
+                                entry.push(name.replace("{expert}", &expert.to_string()));
+                            }
+                        } else {
+                            entry.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -450,6 +462,64 @@ impl Description {
             .get_key_value(name)
             .map(|(name, _)| name.as_str())
             .ok_or_else(|| format!("the plan claims no tensor `{name}`"))
+    }
+
+    /// Every tensor name the plan holds, claimed by a part or slotted by the layout.
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// Every part instance's claims, by (block, part).
+    pub fn claimed(&self) -> impl Iterator<Item = ((usize, Part), &[String])> {
+        self.claims
+            .iter()
+            .map(|(key, names)| (*key, names.as_slice()))
+    }
+
+    /// The tensor of block `block` whose name ends with `.{tail}`: a part's claim, else a tensor
+    /// the layout slots into the block that no part claims (window m5qs3: Inkling's block
+    /// residual banks are top-level checkpoint tensors, `model.llm.attn_res.attn_queries.0`,
+    /// slotted as `layers.1.attn_res_query`). The block's prefix is cut from one of its claims,
+    /// never spelled here.
+    #[must_use]
+    pub fn block_tensor(&self, block: usize, tail: &str) -> Option<&str> {
+        let suffix = format!(".{tail}");
+        let mut prefix = None;
+        let marker = format!(".{block}.");
+        for ((candidate, _), names) in &self.claims {
+            if *candidate != block {
+                continue;
+            }
+            if let Some(name) = names.iter().find(|name| name.ends_with(&suffix)) {
+                return Some(name.as_str());
+            }
+            prefix = prefix.or_else(|| {
+                names
+                    .iter()
+                    .find_map(|name| name.find(&marker).map(|at| &name[..at + marker.len()]))
+            });
+        }
+        let slot = format!("{}{tail}", prefix?);
+        self.tensors
+            .get_key_value(&slot)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The stored format of block `block`'s routed experts: a language block's MoE part's, or
+    /// the stated draft stage's own (doc 09 D1), whose experts its draft part claims and stores
+    /// as that part states (window m5qs3: Qwen's MTP stage, E4M3 under a BF16 128-row tile scale
+    /// beside NVFP4 language experts).
+    #[must_use]
+    pub fn routed_expert_format(
+        &self,
+        block: usize,
+    ) -> Option<sparkflash_model::format::StoredFormat> {
+        let part = match self.stage {
+            Some((at, _)) if at == block => Part::Mtp,
+            _ => Part::Moe,
+        };
+        self.operand(Some(block), part)
+            .map(|operand| operand.stored)
     }
 
     /// One layer part's tensor, by the tail its checkpoint name carries.
@@ -821,6 +891,12 @@ static DSPARK_MARKOV_RANK_VALUE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static WORLD_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+std::thread_local! {
+    /// The world of the plan this thread is indexing ([Description::new]), 0 when it indexes
+    /// none: [world] reads it first, so indexing a second plan never moves the installed world.
+    static INDEXING_WORLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn publish_geometry(values: &ModelConfig) {
     use std::sync::atomic::Ordering;
     DIM.store(values.dim, Ordering::Relaxed);
@@ -856,6 +932,10 @@ fn publish_geometry(values: &ModelConfig) {
 /// scan resolves, and a world the kernels were not built for is a row the scan shows.
 #[must_use]
 pub fn world() -> usize {
+    let indexing = INDEXING_WORLD.with(std::cell::Cell::get);
+    if indexing > 0 {
+        return indexing;
+    }
     ensure_geometry();
     std::sync::atomic::AtomicUsize::load(&WORLD_VALUE, std::sync::atomic::Ordering::Relaxed).max(1)
 }
@@ -1269,17 +1349,7 @@ pub fn layer_scale_claim(block: usize, weight_tail: &str) -> &'static str {
 }
 
 fn layer_claim_any(block: usize, tail: &str) -> Option<&'static str> {
-    let description = description();
-    let suffix = format!(".{tail}");
-    for ((candidate, _), names) in &description.claims {
-        if *candidate != block {
-            continue;
-        }
-        if let Some(name) = names.iter().find(|name| name.ends_with(&suffix)) {
-            return Some(name.as_str());
-        }
-    }
-    None
+    description().block_tensor(block, tail)
 }
 
 /// The layer prefix a claim under `segment` lives at, e.g. `layers.7.attn`.
@@ -1306,13 +1376,23 @@ pub fn layer_prefix(block: usize, segment: &str) -> &'static str {
 
 /// The layer root a claim lives under, e.g. `layers.7`.
 ///
-/// The root is cut from a claimed name, never spelled here.
+/// The root is cut from a claimed name, never spelled here: any of the block's claims, since
+/// every claim of a block lives under its root and not every block claims the same tensors (a
+/// low-rank stack's sublayer norms are `hc_attn_norm`, and it claims no `attn_norm`).
 ///
 /// # Panics
 /// The block claims no tensor.
 #[must_use]
 pub fn layer_root(block: usize) -> &'static str {
-    let name = layer_claim(block, "attn_norm.weight");
+    let description = description();
+    let name = description
+        .claims
+        .iter()
+        .filter(|((candidate, _), _)| *candidate == block)
+        .flat_map(|(_, names)| names.iter())
+        .map(String::as_str)
+        .find(|name| name.match_indices('.').nth(1).is_some())
+        .unwrap_or_else(|| panic!("forward open: block {block} claims no tensor"));
     let at = name
         .match_indices('.')
         .nth(1)
@@ -1910,12 +1990,10 @@ const fn absorbed(part: Part) -> bool {
     )
 }
 
-/// Whether the profile names the opt-out `diagnostics.crate_arithmetic`.
+/// Whether the profile names the opt-out `diagnostics.crate_arithmetic`, as the description's
+/// values read it ([sparkflash_engine::described::crate_arithmetic]).
 fn crate_arithmetic() -> bool {
-    sparkflash_model::active_profile()
-        .diagnostics
-        .crate_arithmetic
-        .unwrap_or(false)
+    sparkflash_engine::described::crate_arithmetic()
 }
 
 /// Each language block's steps, in block order. With the opt-out `diagnostics.crate_arithmetic`
@@ -1935,28 +2013,18 @@ pub fn language_steps(
     // A stack that states its producer's types runs the stated walk, whose forms are the
     // host's; any other runs the base's own.
     let stated = !values.stated().is_release();
-    let runs: Vec<(&str, &str)> = if !stated {
-        BASE_RUNS.to_vec()
-    } else if crate_arithmetic {
+    // A stated stack runs its crate's arithmetic facts in the producer's types (doc 09 N3), or
+    // the crate's way under the opt-out; either way the device has a body for each.
+    let runs: Vec<(&str, &str)> = if stated {
         HOST_RUNS.iter().chain(&CRATE_ARITHMETIC).copied().collect()
     } else {
-        HOST_RUNS.to_vec()
+        BASE_RUNS.to_vec()
     };
     sparkflash_engine::described::refuse_unrun_wiring(
         plan.model_facts(),
         "forward open: the device forward",
         &runs,
-    )
-    .map_err(|refusal| {
-        if stated && !crate_arithmetic {
-            format!(
-                "{refusal} (SPARKFLASH_CRATE_ARITHMETIC=1, diagnostics.crate_arithmetic, runs \
-                 the facts a crate ran its own way the crate's way until doc 09 N3)"
-            )
-        } else {
-            refusal
-        }
-    })?;
+    )?;
     if stated && crate_arithmetic {
         let facts = plan.model_facts();
         let crate_run: Vec<&str> = CRATE_ARITHMETIC
@@ -2450,6 +2518,141 @@ mod tests {
         }
     }
 
+    /// Inkling as its release is read: `config.json` and the parameter groups beside it, where its
+    /// experts' activation rules are written (doc 09 D127; a config-only parse is refused).
+    fn inkling_release() -> sparkflash_model::Architecture {
+        let mut architecture = sparkflash_model::Architecture::from_json(include_str!(
+            "../../../models/configs/inkling2_small.hf.json"
+        ))
+        .expect("Inkling");
+        let quant: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../models/configs/inkling2_small.hf_quant.json"
+        ))
+        .expect("the quant document");
+        architecture
+            .apply_quant_config(&quant)
+            .expect("the parameter groups");
+        architecture
+    }
+
+    /// A tensor no block claims (the final norm, the head mixer) is read by its layout slot, as
+    /// the checkpoint opener serves it: window m5qs2 refused Inkling on `head_res_query` and Qwen
+    /// on `hc_head_down.weight`, which the plan held under their stored names.
+    #[test]
+    fn a_top_level_tensor_is_named_by_its_slot() {
+        const INKLING: &str = include_str!("../../../models/configs/inkling2_small.hf.json");
+        const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+        const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        for (model, config, slots) in [
+            (
+                "Inkling",
+                INKLING,
+                &["head_res_query", "norm.weight", "embed_norm.weight"][..],
+            ),
+            ("Qwen", QWEN, &["hc_head_down.weight", "head.weight"][..]),
+            (
+                "GLM",
+                GLM,
+                &["norm.weight", "head.weight", "embed.weight"][..],
+            ),
+        ] {
+            let architecture = sparkflash_model::layout::walked(if model == "Inkling" {
+                inkling_release()
+            } else {
+                sparkflash_model::Architecture::from_json(config).expect(model)
+            })
+            .expect("the layout");
+            let plan =
+                EnginePlan::for_architecture(architecture, Target::Sm121, 4, 0).expect("plan");
+            let description = Description::at_crate_arithmetic(plan).expect("the description");
+            for slot in slots {
+                assert_eq!(
+                    description
+                        .named_tensor(slot)
+                        .map_err(|error| error.to_string()),
+                    Ok(*slot),
+                    "{model}"
+                );
+            }
+        }
+    }
+
+    /// Inkling's block residual banks are top-level checkpoint tensors the layout slots into the
+    /// block after each (`layers.{b+1}.attn_res_query`), and no part claims them: a block names
+    /// its bank by the slot under its own prefix (window m5qs3 refused layer 1's).
+    #[test]
+    fn a_block_names_a_slotted_tensor_no_part_claims() {
+        let architecture = sparkflash_model::layout::walked(inkling_release()).expect("the layout");
+        for world in [1, 4] {
+            let plan = EnginePlan::for_architecture(architecture.clone(), Target::Sm121, world, 0)
+                .expect("plan");
+            let description = Description::at_crate_arithmetic(plan).expect("the description");
+            assert_eq!(
+                description.block_tensor(1, "attn_res_query"),
+                Some("layers.1.attn_res_query"),
+                "TP{world}"
+            );
+            // A tail neither claimed nor slotted stays unnamed.
+            assert_eq!(description.block_tensor(1, "no_such_tensor"), None);
+        }
+    }
+
+    /// Inkling stores each layer's experts stacked (`experts.w13_weight`), and its slot keeps
+    /// `{expert}`: the opener serves one view an expert. The description claims every view by the
+    /// name the forward asks for, and no claim keeps the placeholder (window m5dpab2: the second
+    /// shape panicked at the open on `experts.0.w13.weight`).
+    #[test]
+    fn a_stacked_expert_claim_stands_for_every_view() {
+        let architecture = sparkflash_model::layout::walked(inkling_release()).expect("the layout");
+        let plan = EnginePlan::for_architecture(architecture, Target::Sm121, 4, 0).expect("plan");
+        let description = Description::at_crate_arithmetic(plan).expect("the description");
+        let experts = description.values.n_routed_experts;
+        assert!(experts > 1);
+        let names = description
+            .claims
+            .iter()
+            .filter(|((block, part), _)| *block == 0 && *part == Part::Moe)
+            .flat_map(|(_, names)| names)
+            .collect::<Vec<_>>();
+        assert!(
+            names.iter().all(|name| !name.contains("{expert}")),
+            "{names:?}"
+        );
+        for expert in [0, experts - 1] {
+            for leaf in ["w13", "w2"] {
+                let tail = format!(".ffn.experts.{expert}.{leaf}.weight");
+                assert!(
+                    names.iter().any(|name| name.ends_with(&tail)),
+                    "block 0 claims no {tail}"
+                );
+            }
+        }
+    }
+
+    /// A stack of grouped-query layers with dense FFNs (a family no pack transcribes, doc 09
+    /// section 6.1 step 1) states its own geometry for every layer and needs no routed fact.
+    #[test]
+    fn a_grouped_query_stack_states_its_own_geometry() {
+        const DENSE: &str = r#"{"model_type":"acme_dense","architectures":["AcmeDenseForCausalLM"],
+            "hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,
+            "num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":256,
+            "max_position_embeddings":512,"rms_norm_eps":1e-6,"rope_theta":10000.0,
+            "hidden_act":"silu","tie_word_embeddings":false}"#;
+        for world in [1, 4] {
+            let plan = EnginePlan::from_json(DENSE, Target::Sm121, world, 0).expect("the plan");
+            let description = Description::new(plan)
+                .unwrap_or_else(|refusal| panic!("dense TP{world}: {refusal}"));
+            let values = description.values();
+            assert_eq!(values.gqa_layers, [0, 1], "dense TP{world}");
+            assert_eq!(values.dense_ffn_layers, [0, 1], "dense TP{world}");
+            assert_eq!(
+                (values.n_heads, values.head_dim, values.q_lora_rank),
+                (4, 64, 0),
+                "dense TP{world}"
+            );
+        }
+    }
+
     /// Qwen3.8's MTP stage copies a sparse grouped-query block with routed experts and runs as
     /// it at the stage's own index; GLM's stage copies an absorbed MLA block and the released
     /// stack is not stated, so neither has one (doc 09 D1).
@@ -2465,15 +2668,12 @@ mod tests {
                 EnginePlan::from_json(json, Target::Sm121, world, 0).expect("the plan")
             };
             let open = |json: &str| Description::new(plan(json)).expect("the description");
-            // Qwen opens on the device only at its crate's arithmetic before N3; the stated open
-            // names the opt-out.
-            let qwen = Description::at_crate_arithmetic(plan(QWEN))
-                .unwrap_or_else(|refusal| panic!("Qwen TP{world}: {refusal}"));
-            assert!(
-                Description::new(plan(QWEN))
-                    .is_err_and(|refusal| refusal.contains("SPARKFLASH_CRATE_ARITHMETIC")),
-                "Qwen TP{world}: the stated refusal names the opt-out"
-            );
+            // Qwen opens on the device in its producer's types (doc 09 N3) and at its crate's
+            // arithmetic under the opt-out.
+            let qwen = open(QWEN);
+            Description::at_crate_arithmetic(plan(QWEN)).unwrap_or_else(|refusal| {
+                panic!("Qwen TP{world} at the crate's arithmetic: {refusal}")
+            });
             assert_eq!(
                 qwen.stage_block(),
                 Some((
@@ -2484,6 +2684,23 @@ mod tests {
                     }
                 )),
                 "Qwen TP{world}"
+            );
+            // The stage's experts are its own claims, E4M3 under a BF16 128-row tile scale,
+            // beside the language blocks' NVFP4 (window m5qs3 refused the stage's format).
+            use sparkflash_model::format::StoredFormat;
+            let stage = qwen.values().n_layers;
+            assert!(
+                qwen.routed_expert_format(stage).is_some_and(
+                    |format| format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16)
+                ),
+                "Qwen TP{world}: the stage stores {:?}",
+                qwen.routed_expert_format(stage)
+            );
+            assert!(
+                qwen.routed_expert_format(0)
+                    .is_some_and(|format| format.same_arithmetic(StoredFormat::NVFP4_FOLDED_16)),
+                "Qwen TP{world}: block 0 stores {:?}",
+                qwen.routed_expert_format(0)
             );
             assert_eq!(open(GLM).stage_block(), None, "GLM TP{world}");
             assert_eq!(open(RELEASED).stage_block(), None, "released TP{world}");

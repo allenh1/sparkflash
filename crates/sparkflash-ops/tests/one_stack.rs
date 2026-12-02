@@ -182,7 +182,7 @@ fn the_vision_stack_parts_match_the_plan_and_the_declared_set() {
         ),
         (
             "inkling",
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+            include_str!("../../../models/configs/inkling2_small.hf.json"),
         ),
         (
             "qwen",
@@ -407,7 +407,7 @@ fn an_inkling_row_uses_the_format_and_shape_its_claimed_tensors_state() {
     use sparkflash_model::{Architecture, Part, Target};
     use sparkflash_ops::{ScanInputs, ScanStatus, scan};
 
-    let config = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+    let config = include_str!("../../../models/configs/inkling2_small.hf.json");
     let report = scan(ScanInputs {
         config,
         tensors: None,
@@ -613,7 +613,7 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
     const DEEPSEEK: &str =
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
     const INKLING: &str =
-        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        include_str!("../../../models/configs/inkling2_small.hf.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
     const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 

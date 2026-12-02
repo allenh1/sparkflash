@@ -54,6 +54,10 @@ include!(concat!(env!("OUT_DIR"), "/layouts.rs"));
 /// The directory this node's own layouts are read from.
 pub const CACHE_DIR: &str = "~/.cache/sparkflash/layouts";
 
+/// The name prefixes a tower tensor is planned under (its slot, else its name): the language
+/// model's resident plan holds none of them, so it skips every name that starts with one.
+pub const TOWER_PREFIXES: [&str; 2] = ["vision.", "aligner."];
+
 /// A layout file, parsed and checked.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
@@ -290,6 +294,10 @@ pub struct LayoutTensor {
     /// The first axis's runs a rank takes its share of one at a time ([TensorDecl::sections]),
     /// evaluated; empty when the axis splits as one run.
     pub sections: Vec<usize>,
+    /// The key/value heads a `kv_rows` split's first axis holds (its binding's `kv_heads`), so a
+    /// rank reads whole heads: a count under the world is shared, `world / heads` ranks holding
+    /// the head their query heads read. `None` on every other split.
+    pub kv_heads: Option<usize>,
 }
 
 /// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
@@ -2292,6 +2300,34 @@ impl Layout {
                 sections
             }
         };
+        // A key/value split's rows are whole heads; a binding that states none would leave a
+        // loader cutting a head where the world is wider than the heads.
+        let kv_heads = if split == TensorSplit::KvRows {
+            let heads = vars
+                .get("kv_heads")
+                .and_then(|heads| usize::try_from(*heads).ok())
+                .filter(|heads| *heads > 0)
+                .ok_or_else(|| {
+                    LayoutError::refused(
+                        &self.id,
+                        format!(
+                            "tensor {name:?} splits by key/value heads, and its binding states no kv_heads"
+                        ),
+                    )
+                })?;
+            if !shape.first().is_some_and(|rows| rows.is_multiple_of(heads)) {
+                return Err(LayoutError::refused(
+                    &self.id,
+                    format!(
+                        "tensor {name:?}: its first axis {:?} is not whole rows of its {heads} key/value heads",
+                        shape.first()
+                    ),
+                ));
+            }
+            Some(heads)
+        } else {
+            None
+        };
         let slot_experts = if per_expert {
             let experts = vars
                 .get("routed")
@@ -2328,6 +2364,7 @@ impl Layout {
             slot_experts,
             reads_as: declaration.reads_as.clone(),
             sections,
+            kv_heads,
         });
         Ok(())
     }
@@ -4018,5 +4055,33 @@ split = "whole"
         let architecture = Architecture::from_json(&root.to_string())
             .expect("a tower-free GLM checkpoint opens without vision_config keys");
         assert!(architecture.vision.is_none());
+    }
+
+    /// The resident plan skips a tower by the name it plans the tensor by ([TOWER_PREFIXES]), so
+    /// every shipped layout's tower tensor is planned under one: a tower tensor planned by another
+    /// checkpoint spelling would be refused by the plan as an unknown name at convert.
+    #[test]
+    fn every_shipped_tower_tensor_is_planned_under_a_tower_name() {
+        let mut bare = Vec::new();
+        for (name, text) in SHIPPED {
+            let layout = Layout::parse(name, text).expect("a shipped layout");
+            for tensor in layout
+                .tensors
+                .iter()
+                .filter(|tensor| tensor.role == "vision")
+            {
+                let planned = tensor.slot.as_deref().unwrap_or(&tensor.name);
+                if !TOWER_PREFIXES
+                    .iter()
+                    .any(|prefix| planned.starts_with(prefix))
+                {
+                    bare.push(format!("{name}: {}", tensor.name));
+                }
+            }
+        }
+        assert!(
+            bare.is_empty(),
+            "tower tensors planned under no tower name: {bare:?}"
+        );
     }
 }

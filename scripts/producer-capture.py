@@ -22,6 +22,20 @@ either ran. The tolerance is an argument here, never a constant the script can r
   scripts/producer-capture.py --checkpoint DIR --host host-logits.json \
       --out DIR [--revision SHA] [--rel-l2 1e-2] [--nll 0.02] [--device cpu|cuda]
 
+  --modelopt w4a4|w4a16 runs a ModelOpt NVFP4 release (Qwen3.8-Flash-Next NVFP4) through
+  `modelopt_stream`: the producer's own model with its routed experts and n-gram table streamed
+  from the checkpoint, the experts' inputs under the release's activation recipe (w4a4, doc 09
+  D127) or unquantized (w4a16). A ModelOpt checkpoint without the flag is refused: transformers
+  has no NVFP4 loader for its class, and a silent widen would compare a different model.
+
+  --host may also be a `sparkflash-served-tokens/1` document (a served greedy turn's prompt and
+  completion ids, written by --capture-served): the producer then runs the whole turn and the
+  verdict is its argmax at every completion position against the served id. Only top-1 is
+  measured there, and the report says so; the L2 and NLL bars need the device's logit rows.
+
+  --capture-served URL --model ID [--max-tokens N] sends --prompt-ids (a JSON list of token ids)
+  to URL's /v1/completions at temperature 0 and writes that document to --host, then exits.
+
   --device is the device the producer runs on. A checkpoint that declares the release's fp8
   quantization is dequantized to bfloat16 when it loads on a CPU, so a capture of the release's
   dynamic scheme must name cuda: on a CPU the comparison would be the host's quantized arithmetic
@@ -49,7 +63,7 @@ def fail(message: str) -> "NoReturn":
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--host", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument(
@@ -75,6 +89,16 @@ def parse_args() -> argparse.Namespace:
             "scheme needs cuda: it is the device that makes transformers keep the quantizer"
         ),
     )
+    parser.add_argument(
+        "--modelopt",
+        choices=("w4a4", "w4a16"),
+        default=None,
+        help="run a ModelOpt NVFP4 release streamed, with (w4a4) or without (w4a16) its activation recipe",
+    )
+    parser.add_argument("--capture-served", default=None, help="a serve's base URL: write --host from it and exit")
+    parser.add_argument("--model", default=None, help="the served model id for --capture-served")
+    parser.add_argument("--prompt-ids", type=Path, default=None, help="a JSON list of prompt token ids")
+    parser.add_argument("--max-tokens", type=int, default=32)
     return parser.parse_args()
 
 
@@ -148,15 +172,75 @@ def stored_bf16_modules(checkpoint: Path) -> list[str]:
     }
     return sorted(bare)
 
-def producer_logits(checkpoint: Path, host: dict, dtype_name: str, device: str = "cpu"):
+# The producers this script runs: the model type a checkpoint's config states, and the class the
+# producer's own `transformers` builds it with. A model type outside it is refused by name rather
+# than opened through an auto class that might pick another architecture's module.
+PRODUCERS = {
+    "glm5_next": "Glm5NextForConditionalGeneration",
+    "qwen4_exp": "Qwen4ExpForConditionalGeneration",
+}
+
+
+def producer_class(model_type):
+    """The producer's class for `model_type`, or a refusal naming the ones this script runs."""
+    import transformers
+
+    name = PRODUCERS.get(model_type)
+    if name is None:
+        fail(
+            f"the checkpoint opens as {model_type!r}; this script runs the producers of "
+            f"{', '.join(sorted(PRODUCERS))}"
+        )
+    found = getattr(transformers, name, None)
+    if found is None:
+        fail(f"transformers {transformers.__version__} has no {name} for {model_type}")
+    return found
+
+
+def quant_method(config) -> str | None:
+    """The quantization method a config declares, or None."""
+    quantization = getattr(config, "quantization_config", None)
+    if quantization is None:
+        return None
+    if isinstance(quantization, dict):
+        return quantization.get("quant_method")
+    return getattr(quantization, "quant_method", None)
+
+
+def producer_logits(checkpoint: Path, host: dict, dtype_name: str, device: str = "cpu", modelopt=None):
     """The producer's rows for the host's token prompt, from the checkpoint alone."""
     import torch
-    from transformers import AutoConfig, Glm5NextForConditionalGeneration
+    from transformers import AutoConfig
 
     python_headers_on_the_compile_path()
     config = AutoConfig.from_pretrained(str(checkpoint), trust_remote_code=False)
-    if getattr(config, "model_type", None) != "glm5_next":
-        fail(f"{checkpoint} opens as {getattr(config, 'model_type', None)}, not the producer's glm5_next")
+    model_class = producer_class(getattr(config, "model_type", None))
+    method = quant_method(config)
+    if method == "modelopt" and modelopt is None:
+        fail(
+            "the checkpoint is a ModelOpt release; name --modelopt w4a4 (the release's activation "
+            "recipe) or w4a16 (its weights alone): transformers has no NVFP4 loader for this class"
+        )
+    if modelopt is not None:
+        if method != "modelopt":
+            fail(f"--modelopt {modelopt} names a ModelOpt release and the checkpoint declares {method!r}")
+        if device != "cpu":
+            fail("--modelopt streams the experts from the memory-mapped checkpoint on the CPU; name --device cpu")
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import modelopt_stream
+
+        try:
+            model, counters, loaded = modelopt_stream.build(checkpoint, model_class, config, modelopt)
+        except modelopt_stream.StreamError as error:
+            fail(str(error))
+        model.streamed = {"mode": modelopt, "loaded_as_stored": loaded, "counters": counters}
+        with torch.no_grad():
+            ids = torch.tensor([host["tokens"]], dtype=torch.long)
+            out = model(input_ids=ids, use_cache=False).logits
+        rows = out[0].to(torch.float32).tolist()
+        if len(rows) != len(host["tokens"]):
+            fail(f"the producer returned {len(rows)} positions for {len(host['tokens'])} tokens")
+        return rows, config, model
     dtype = {"bfloat16": torch.bfloat16, "float32": torch.float32}[dtype_name]
     # The modules the checkpoint stores unquantised, told to the quantizer by name: without them
     # its FP8 modules carry a zero inverse scale and every value derived from them is NaN.
@@ -178,7 +262,7 @@ def producer_logits(checkpoint: Path, host: dict, dtype_name: str, device: str =
         elif quantization is not None:
             named = list(getattr(quantization, "modules_to_not_convert", None) or [])
             quantization.modules_to_not_convert = sorted(set(named) | set(stored_bf16))
-    model = Glm5NextForConditionalGeneration.from_pretrained(
+    model = model_class.from_pretrained(
         str(checkpoint),
         config=config,
         torch_dtype=dtype,
@@ -295,16 +379,130 @@ def check_boundaries(model, host: dict, boundaries: Path) -> list[dict]:
     return results
 
 
+SERVED_SCHEMA = "sparkflash-served-tokens/1"
+
+
+def capture_served(args: argparse.Namespace) -> int:
+    """A served greedy turn's ids, written to --host as a sparkflash-served-tokens/1 document."""
+    import urllib.request
+
+    if not args.model or not args.prompt_ids:
+        fail("--capture-served needs --model and --prompt-ids")
+    prompt = json.loads(args.prompt_ids.read_text())
+    if not isinstance(prompt, list) or not all(isinstance(t, int) for t in prompt):
+        fail(f"{args.prompt_ids} is not a JSON list of token ids")
+    body = {
+        "model": args.model,
+        "prompt": prompt,
+        "max_tokens": args.max_tokens,
+        "temperature": 0,
+        "return_token_ids": True,
+    }
+    request = urllib.request.Request(
+        args.capture_served.rstrip("/") + "/v1/completions",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=600) as response:
+        reply = json.loads(response.read())
+    choice = reply["choices"][0]
+    completion = choice.get("token_ids")
+    if not completion:
+        fail("the serve returned no token_ids: it must honour return_token_ids")
+    args.host.write_text(
+        json.dumps(
+            {
+                "schema": SERVED_SCHEMA,
+                "source": args.capture_served,
+                "model": args.model,
+                "prompt_len": len(prompt),
+                "tokens": prompt + list(completion),
+                "finish_reason": choice.get("finish_reason"),
+                "text": choice.get("text"),
+            }
+        )
+    )
+    print(f"producer-capture: {len(completion)} served ids after a {len(prompt)}-token prompt -> {args.host}")
+    return 0
+
+
+def served_verdict(args, host: dict, rows: list, loaded, model, dtype_name: str) -> int:
+    """The producer's argmax at each completion position against the id the serve chose."""
+    prompt_len = host["prompt_len"]
+    tokens = host["tokens"]
+    table = []
+    for position in range(prompt_len - 1, len(tokens) - 1):
+        row = rows[position]
+        served = tokens[position + 1]
+        mine = argmax(row)
+        logp = log_softmax(row)
+        table.append(
+            {
+                "position": position,
+                "served_id": served,
+                "producer_id": mine,
+                "same_id": mine == served,
+                "served_gap_nats": logp[mine] - logp[served],
+            }
+        )
+    same = sum(1 for row in table if row["same_id"])
+    top1_bar = len(table) if args.top1 is None else min(args.top1, len(table))
+    passed = bool(table) and same >= top1_bar
+    streamed = getattr(model, "streamed", None)
+    report = {
+        "schema": "sparkflash-producer-capture/1",
+        "checkpoint": str(args.checkpoint),
+        "host": str(args.host),
+        "host_schema": SERVED_SCHEMA,
+        "revision": args.revision,
+        "config_model_type": loaded.model_type,
+        "dtype": dtype_name,
+        "device": args.device,
+        "producer_mode": f"modelopt-{streamed['mode']}" if streamed else "from_pretrained",
+        **(
+            {"streamed": {"loaded_as_stored": streamed["loaded_as_stored"], **streamed["counters"].as_dict()}}
+            if streamed
+            else {}
+        ),
+        "measured": ["top1"],
+        "not_measured": ["relative_l2", "nll_delta"],
+        "positions": len(table),
+        "top1_same": same,
+        "top1_bar": top1_bar,
+        "largest_served_gap_nats": max((row["served_gap_nats"] for row in table), default=0.0),
+        "verdict": "PASS" if passed else "FAIL",
+        "positions_table": table,
+    }
+    (args.out / "capture.json").write_text(json.dumps(report, indent=2))
+    print(
+        f"producer-capture: {same}/{len(table)} served ids are the producer's argmax "
+        f"(bar {top1_bar}; L2 and NLL not measured on a served turn): {'PASS' if passed else 'FAIL'}"
+    )
+    return 0 if passed else 1
+
+
 def main() -> int:
     args = parse_args()
+    if args.capture_served:
+        return capture_served(args)
+    if args.checkpoint is None:
+        fail("--checkpoint is required")
     host = json.loads(args.host.read_text())
-    if host.get("schema") != "sparkflash-host-logits/1":
-        fail(f"{args.host} is not a sparkflash-host-logits/1 document")
+    if host.get("schema") not in ("sparkflash-host-logits/1", SERVED_SCHEMA):
+        fail(f"{args.host} is neither a sparkflash-host-logits/1 nor a {SERVED_SCHEMA} document")
     args.out.mkdir(parents=True, exist_ok=True)
     config_text = (args.checkpoint / "config.json").read_text()
     config = json.loads(config_text)
     dtype_name = config.get("text_config", config).get("dtype", "bfloat16")
-    rows, loaded, model = producer_logits(args.checkpoint, host, dtype_name, args.device)
+    # The same-input sublayer check walks GLM's own modules (its KDA and indexer hooks, the
+    # manifold head); another producer has no such walk yet, so it is refused, never skipped.
+    if args.boundaries and config.get("model_type") != "glm5_next":
+        fail(f"--boundaries walks GLM-5.3-Flash's modules; {config.get('model_type')} has no sublayer walk")
+    if host["schema"] == SERVED_SCHEMA and args.boundaries:
+        fail("--boundaries needs the host's sublayer tensors; a served turn has none")
+    rows, loaded, model = producer_logits(args.checkpoint, host, dtype_name, args.device, args.modelopt)
+    if host["schema"] == SERVED_SCHEMA:
+        return served_verdict(args, host, rows, loaded, model, dtype_name)
     sublayers = check_boundaries(model, host, args.boundaries) if args.boundaries else None
     (args.out / "producer-logits.json").write_text(
         json.dumps(
@@ -355,6 +553,7 @@ def main() -> int:
         "dtype": dtype_name,
         "device": args.device,
         "producer_quantized": bool(getattr(model, "is_quantized", False)),
+        "producer_mode": f"modelopt-{args.modelopt}" if args.modelopt else "from_pretrained",
         "stored_unquantised_modules": len(stored_bf16_modules(args.checkpoint)),
         "positions": len(table),
         "top1_agreement": agreement,

@@ -72,6 +72,20 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide
     shared_prefill_wide_body<false>(w, a, out, cols, inner, tokens);
 }
 
+// A held projection's outputs rounded to BF16 on the wide tile's store (spm_held): the two above's
+// sums, each written as the separate rounding pass would leave it.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_held(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
+    shared_prefill_wide_body<true, true>(w, a, out, cols, inner, tokens);
+}
+
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_bf16a_held(
+    const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
+    float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
+    shared_prefill_wide_body<false, true>(w, a, out, cols, inner, tokens);
+}
+
 extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma(
     const uint8_t *__restrict__ w, const float *__restrict__ ws,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
@@ -86,6 +100,23 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_m
     uint32_t tokens) {
     block_mma_body<true, false, false>(a, w, ws, nullptr, nullptr, out, cols, inner, tokens, inner,
                                      cols, 0, 0);
+}
+
+// The two above with their outputs rounded to BF16 on the store, as a held projection keeps them.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma_held(
+    const uint8_t *__restrict__ w, const float *__restrict__ ws,
+    const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
+    uint32_t tokens) {
+    block_mma_body<true, false, true, float, true>(a, w, ws, nullptr, nullptr, out, cols, inner,
+                                                   tokens, inner, cols, 0, 0);
+}
+
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma_bf16a_held(
+    const uint8_t *__restrict__ w, const float *__restrict__ ws,
+    const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
+    uint32_t tokens) {
+    block_mma_body<true, false, false, float, true>(a, w, ws, nullptr, nullptr, out, cols, inner,
+                                                    tokens, inner, cols, 0, 0);
 }
 
 // ---- FP8 x FP8: the checkpoint's own dynamic activation scheme ----
@@ -120,6 +151,15 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_q8_mma(
                        nullptr);
 }
 
+// The same with its outputs rounded to BF16 on the store, as a held projection keeps them.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_q8_mma_held(
+    const uint8_t *__restrict__ w, const float *__restrict__ ws, const uint8_t *__restrict__ a,
+    const float *__restrict__ as, float *__restrict__ out, uint32_t cols, uint32_t inner,
+    uint32_t tokens) {
+    block_q8_body<false, float, true>(a, as, w, ws, nullptr, nullptr, out, cols, inner, tokens,
+                                      nullptr, 1u, nullptr);
+}
+
 // ---- Skinny projections ----
 
 // out = W x for a BF16 W of `outs` <= 8 JT rows (a 24-row mixer, a 16-row gate: shapes a 128-column
@@ -135,7 +175,7 @@ template <uint32_t JT>
 __device__ __forceinline__ void block_skinny_body(const __nv_bfloat16 *__restrict__ w,
                                                 const float *__restrict__ x,
                                                 float *__restrict__ out, uint32_t outs,
-                                                uint32_t columns, uint32_t rows) {
+                                                uint32_t columns, uint32_t rows, bool held) {
     constexpr uint32_t J = JT * 8u;
     // [j][lane]: row j's eight columns of lane `lane` in the round, one 16-byte word.
     __shared__ __align__(16) uint4 staged[J * 32u];
@@ -208,18 +248,22 @@ __device__ __forceinline__ void block_skinny_body(const __nv_bfloat16 *__restric
 #pragma unroll
     for (uint32_t j = 0; j < J; ++j) {
         if (lane == j && j < outs) {
-            out[(uint64_t)row0 * outs + j] = acc[0][j];
-            if (second) out[(uint64_t)(row0 + 1u) * outs + j] = acc[1][j];
+            out[(uint64_t)row0 * outs + j] = held ? spm_held(acc[0][j]) : acc[0][j];
+            if (second) {
+                out[(uint64_t)(row0 + 1u) * outs + j] = held ? spm_held(acc[1][j]) : acc[1][j];
+            }
         }
     }
 }
 
-// grid (ceil(rows / 16)), 256 threads; the entry is the one whose 8 JT covers `outs`.
+// grid (ceil(rows / 16)), 256 threads; the entry is the one whose 8 JT covers `outs`. A nonzero
+// `held` rounds each output to BF16 on its store (spm_held), as a held projection keeps it.
 #define BLOCK_SKINNY_ENTRY(JT)                                                                     \
     extern "C" __global__ __launch_bounds__(256) void block_prefill_skinny_bf16_##JT(              \
         const __nv_bfloat16 *__restrict__ w, const float *__restrict__ x,                          \
-        float *__restrict__ out, uint32_t outs, uint32_t columns, uint32_t rows) {                 \
-        block_skinny_body<JT>(w, x, out, outs, columns, rows);                                     \
+        float *__restrict__ out, uint32_t outs, uint32_t columns, uint32_t rows,                   \
+        uint32_t held) {                                                                           \
+        block_skinny_body<JT>(w, x, out, outs, columns, rows, held != 0u);                         \
     }
 BLOCK_SKINNY_ENTRY(1)
 BLOCK_SKINNY_ENTRY(2)
@@ -229,24 +273,28 @@ BLOCK_SKINNY_ENTRY(4)
 // ---- Exact projections ----
 
 // out = W x for a BF16 W ([outs][columns], columns a multiple of 256) over `rows` f32 rows, as the
-// tiled GEMV (token_gemv_tiled_bf16_parts) computes it when its split count is the matrix's round
-// count, one 256-column round a split: GLM's router and the indexer's parts, whose decode-step
-// floats a verified row is defined by. There a token's sum is
+// tiled GEMV (token_gemv_tiled_bf16_parts) computes it over `splits` splits of the matrix's rounds:
+// GLM's router, the indexer's parts and its other fused BF16 parts, whose decode-step floats a
+// verified row is defined by. There split s takes rounds s share .. min(rounds, (s + 1) share),
+// share = ceil(rounds / splits), and a token's sum is
 //
-//   split s's partial = the xor butterfly over lanes l of fma8(W[s 256 + 8 l ..), x[..), 0)
-//   sum               = (0 + partial_0) + partial_1 + ...     (partial_0 alone for one round)
+//   lane l's chain    = fma8 over the split's rounds r of (W[r 256 + 8 l ..), x[..)), from 0.0
+//   split s's partial = the xor butterfly over the 32 lane chains (0.0 for a split with no round)
+//   sum               = (0 + partial_0) + partial_1 + ...     (partial_0 alone for one split)
 //
-// and the tiled GEMV reaches it with five shuffles for every eight multiplies over 512-row
+// and the tiled GEMV reaches it with five shuffles for every eight multiplies a round over 512-row
 // groups: 3.46 ms for the router's 288 rows over a 4,096-row chunk. Here a thread holds whole
 // sums instead. Thread (rg = lane & 7, kg = (lane >> 3) + 4 warp) owns outputs rg + 8 i of the
 // block's 32 and rows kg + 16 k of its 32. The butterfly is the balanced pairwise sum of the lanes
 // in bit-reversed order (leaf j is lane rev5(j)), so the thread evaluates the 32 lane chains
-// leaf by leaf and folds them with a carry over five levels: leaf j adds the pending subtree at
-// each set low bit of j, as the butterfly adds its halves. The block stages eight leaves of a round
-// at a time (its weights and activations, 12 KiB) by cp.async into one of two buffers while the
-// other is multiplied: 1.37 ms for the router, 0.64 for a 128-row indexer part.
+// eight leaves at a time, each group's chains carried over the split's rounds, and folds them with
+// a carry over five levels: leaf j adds the pending subtree at each set low bit of j, as the
+// butterfly adds its halves. The block stages eight leaves of a round at a time (their weights and
+// activations, 12 KiB) by cp.async into one of two buffers while the other is multiplied: 1.37 ms
+// for the router, 0.64 for a 128-row indexer part, at one round a split.
 //
-// grid (ceil(outs / 32), ceil(rows / 32)), 128 threads; out is [rows][outs].
+// grid (ceil(outs / 32), ceil(rows / 32)), 128 threads; out is [rows][outs]; 1 <= splits <= rounds.
+// A nonzero `held` rounds each sum to BF16 on its store (spm_held), as a held projection keeps it.
 #define GPE_OUTS 32
 #define GPE_ROWS 32
 #define GPE_LEAVES 8
@@ -258,7 +306,7 @@ __device__ __forceinline__ constexpr uint32_t gpe_lane(uint32_t j) {
 
 extern "C" __global__ __launch_bounds__(GPE_THREADS) void block_prefill_exact_bf16(
     const __nv_bfloat16 *__restrict__ w, const float *__restrict__ x, float *__restrict__ out,
-    uint32_t outs, uint32_t columns, uint32_t rows) {
+    uint32_t outs, uint32_t columns, uint32_t rows, uint32_t splits, uint32_t held) {
     constexpr uint32_t kOuts = GPE_OUTS / 8u;
     constexpr uint32_t kRows = GPE_ROWS / 16u;
     constexpr uint32_t kStages = 32u / GPE_LEAVES;
@@ -269,6 +317,7 @@ extern "C" __global__ __launch_bounds__(GPE_THREADS) void block_prefill_exact_bf
     const uint32_t out0 = blockIdx.x * GPE_OUTS;
     const uint32_t row0 = blockIdx.y * GPE_ROWS;
     const uint32_t rounds = columns >> 8;
+    const uint32_t share = (rounds + splits - 1u) / splits;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t rg = lane & 7u;
     const uint32_t kg = (lane >> 3) + 4u * (threadIdx.x >> 5);
@@ -299,40 +348,71 @@ extern "C" __global__ __launch_bounds__(GPE_THREADS) void block_prefill_exact_bf
         for (uint32_t k = 0; k < kRows; ++k) total[i][k] = 0.0f;
     stage(0u, 0u, 0u);
     uint32_t buffer = 0u;
-    for (uint32_t round = 0; round < rounds; ++round) {
+    for (uint32_t split = 0; split < splits; ++split) {
+        const uint32_t begin = split * share;
+        const uint32_t end = min(rounds, begin + share);
         float pending[5][kOuts][kRows];
         float sum[kOuts][kRows];
 #pragma unroll
+        for (uint32_t i = 0; i < kOuts; ++i)
+#pragma unroll
+            for (uint32_t k = 0; k < kRows; ++k) sum[i][k] = 0.0f;
+#pragma unroll
         for (uint32_t g = 0; g < kStages; ++g) {
-            if (g + 1u < kStages) {
-                stage(round, g + 1u, buffer ^ 1u);
-            } else if (round + 1u < rounds) {
-                stage(round + 1u, 0u, buffer ^ 1u);
-            } else {
-                om_commit();
+            if (begin >= end) break;
+            float chain[GPE_LEAVES][kOuts][kRows];
+#pragma unroll
+            for (uint32_t leaf = 0; leaf < GPE_LEAVES; ++leaf)
+#pragma unroll
+                for (uint32_t i = 0; i < kOuts; ++i)
+#pragma unroll
+                    for (uint32_t k = 0; k < kRows; ++k) chain[leaf][i][k] = 0.0f;
+            for (uint32_t round = begin; round < end; ++round) {
+                // The next stage: this group's next round, the next group's first round, then the
+                // next split's (its first round is this split's end).
+                if (round + 1u < end) {
+                    stage(round + 1u, g, buffer ^ 1u);
+                } else if (g + 1u < kStages) {
+                    stage(begin, g + 1u, buffer ^ 1u);
+                } else if (end < rounds) {
+                    stage(end, 0u, buffer ^ 1u);
+                } else {
+                    om_commit();
+                }
+                om_wait<1>();
+                __syncthreads();
+#pragma unroll
+                for (uint32_t leaf = 0; leaf < GPE_LEAVES; ++leaf) {
+                    uint4 wv[kOuts];
+                    float4 xv[kRows][2];
+#pragma unroll
+                    for (uint32_t i = 0; i < kOuts; ++i)
+                        wv[i] = ws[buffer][(rg + 8u * i) * GPE_LEAVES + (leaf ^ rg)];
+#pragma unroll
+                    for (uint32_t k = 0; k < kRows; ++k) {
+                        const uint32_t r = kg + 16u * k;
+                        const uint32_t at = (r * GPE_LEAVES + (leaf ^ (r & 7u))) * 2u;
+                        xv[k][0] = xs[buffer][at];
+                        xv[k][1] = xs[buffer][at + 1u];
+                    }
+#pragma unroll
+                    for (uint32_t i = 0; i < kOuts; ++i)
+#pragma unroll
+                        for (uint32_t k = 0; k < kRows; ++k)
+                            chain[leaf][i][k] =
+                                token_tg_fma8(wv[i], xv[k][0], xv[k][1], chain[leaf][i][k]);
+                }
+                __syncthreads();
+                buffer ^= 1u;
             }
-            om_wait<1>();
-            __syncthreads();
 #pragma unroll
             for (uint32_t leaf = 0; leaf < GPE_LEAVES; ++leaf) {
                 const uint32_t j = g * GPE_LEAVES + leaf;
-                uint4 wv[kOuts];
-                float4 xv[kRows][2];
-#pragma unroll
-                for (uint32_t i = 0; i < kOuts; ++i)
-                    wv[i] = ws[buffer][(rg + 8u * i) * GPE_LEAVES + (leaf ^ rg)];
-#pragma unroll
-                for (uint32_t k = 0; k < kRows; ++k) {
-                    const uint32_t r = kg + 16u * k;
-                    const uint32_t at = (r * GPE_LEAVES + (leaf ^ (r & 7u))) * 2u;
-                    xv[k][0] = xs[buffer][at];
-                    xv[k][1] = xs[buffer][at + 1u];
-                }
 #pragma unroll
                 for (uint32_t i = 0; i < kOuts; ++i) {
 #pragma unroll
                     for (uint32_t k = 0; k < kRows; ++k) {
-                        float v = token_tg_fma8(wv[i], xv[k][0], xv[k][1], 0.0f);
+                        float v = chain[leaf][i][k];
                         uint32_t level = 0;
 #pragma unroll
                         for (; level < 5u; ++level) {
@@ -347,14 +427,12 @@ extern "C" __global__ __launch_bounds__(GPE_THREADS) void block_prefill_exact_bf
                     }
                 }
             }
-            __syncthreads();
-            buffer ^= 1u;
         }
 #pragma unroll
         for (uint32_t i = 0; i < kOuts; ++i)
 #pragma unroll
             for (uint32_t k = 0; k < kRows; ++k)
-                total[i][k] = rounds > 1u ? total[i][k] + sum[i][k] : sum[i][k];
+                total[i][k] = splits > 1u ? total[i][k] + sum[i][k] : sum[i][k];
     }
 #pragma unroll
     for (uint32_t i = 0; i < kOuts; ++i) {
@@ -362,7 +440,9 @@ extern "C" __global__ __launch_bounds__(GPE_THREADS) void block_prefill_exact_bf
 #pragma unroll
         for (uint32_t k = 0; k < kRows; ++k) {
             const uint32_t r = row0 + kg + 16u * k;
-            if (o < outs && r < rows) out[(uint64_t)r * outs + o] = total[i][k];
+            if (o < outs && r < rows) {
+                out[(uint64_t)r * outs + o] = held != 0u ? spm_held(total[i][k]) : total[i][k];
+            }
         }
     }
 }

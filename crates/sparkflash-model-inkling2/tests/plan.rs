@@ -22,8 +22,8 @@ use sparkflash_model_inkling2::tensor::InklingTensorPlan;
 
 fn released() -> Inkling2Config {
     Inkling2Config::from_json(
-        include_str!("../config/inkling2_small.hf.json"),
-        Some(include_str!("../config/inkling2_small.hf_quant.json")),
+        include_str!("../../../models/configs/inkling2_small.hf.json"),
+        Some(include_str!("../../../models/configs/inkling2_small.hf_quant.json")),
     )
     .expect("the released Inkling document parses")
 }

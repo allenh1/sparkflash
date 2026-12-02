@@ -145,6 +145,12 @@ __device__ __forceinline__ uint32_t block_wide_a_off(uint32_t row, uint32_t chun
 
 // The block scale of a tile as f32, whatever dtype the release stores it in: GLM's E4M3
 // release keeps one f32 a 128 x 128 tile, Qwen's FP8 release one __nv_bfloat16 (D88).
+// An output a held projection keeps: rounded to BF16 as the separate rounding pass (draft_round)
+// rounds it, so a body that rounds on its store writes that pass's bits.
+__device__ __forceinline__ float spm_held(float value) {
+    return __bfloat162float(__float2bfloat16_rn(value));
+}
+
 template <typename ScaleT>
 __device__ __forceinline__ float spm_scale(const ScaleT value) {
     if constexpr (sizeof(ScaleT) == 2) {
@@ -171,7 +177,7 @@ __device__ __forceinline__ float spm_scale(const ScaleT value) {
 template <int kFormat, bool kRoutedMoe, bool kLow, typename ScaleT = float,
           int kTableStride = 2, int kTableOffset = 0, bool kSlotRows = false,
           bool kOutSlotRows = false, int kWide = 0, typename AT = float,
-          typename OutT = float>
+          typename OutT = float, bool kHeld = false>
 __device__ __forceinline__ void shared_prefill_mma_body(
     const AT *__restrict__ a, const uint8_t *__restrict__ w, const void *__restrict__ ws,
     const unsigned long long *__restrict__ table, const int4 *__restrict__ items,
@@ -500,6 +506,7 @@ __device__ __forceinline__ void shared_prefill_mma_body(
                 if constexpr (kOutWide) {
                     v = make_float2(__fmul_rn(v.x, wide), __fmul_rn(v.y, wide));
                 }
+                if constexpr (kHeld) v = make_float2(spm_held(v.x), spm_held(v.y));
                 if constexpr (kBf16Out) {
                     *reinterpret_cast<__nv_bfloat162 *>(out + o) = __floats2bfloat162_rn(v.x, v.y);
                 } else {
@@ -734,7 +741,7 @@ __device__ __forceinline__ float block_bf16_hi(uint32_t v) {
 // shared_prefill_wide_tile is one block's tile at output column n0 and token row m0, so a caller
 // whose grid covers several matrices (dory_mma_wide4) places each block itself; an output's
 // chain does not depend on which grid computed it.
-template <bool kLow>
+template <bool kLow, bool kHeld = false>
 __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__restrict__ w,
                                                          const float *__restrict__ a,
                                                          float *__restrict__ out, uint32_t cols,
@@ -863,18 +870,20 @@ __device__ __forceinline__ void shared_prefill_wide_tile(const __nv_bfloat16 *__
             for (uint32_t nt = 0; nt < 8u; ++nt)
                 if (nt < nt_live)
                     *reinterpret_cast<float2 *>(out + base + nt * 8u) =
-                        make_float2(acc[mt][nt][2u * half], acc[mt][nt][2u * half + 1u]);
+                        kHeld ? make_float2(spm_held(acc[mt][nt][2u * half]),
+                                            spm_held(acc[mt][nt][2u * half + 1u]))
+                              : make_float2(acc[mt][nt][2u * half], acc[mt][nt][2u * half + 1u]);
         }
     }
 }
 
-template <bool kLow>
+template <bool kLow, bool kHeld = false>
 __device__ __forceinline__ void shared_prefill_wide_body(const __nv_bfloat16 *__restrict__ w,
                                                          const float *__restrict__ a,
                                                          float *__restrict__ out, uint32_t cols,
                                                          uint32_t inner, uint32_t tokens) {
     const uint2 place = block_raster();
-    shared_prefill_wide_tile<kLow>(w, a, out, cols, inner, tokens, place.x * BLOCK_WIDE_BN,
+    shared_prefill_wide_tile<kLow, kHeld>(w, a, out, cols, inner, tokens, place.x * BLOCK_WIDE_BN,
                                    place.y * BLOCK_BM);
 }
 
@@ -883,7 +892,8 @@ __device__ __forceinline__ void shared_prefill_wide_body(const __nv_bfloat16 *__
 // block 128 rows x 128 output columns over E4M3 activation codes, 64 K a stage through
 // BLOCK_Q8_STAGES cp.async stages. The FP8 weight scale is f32 (GLM) or bf16 (a caller that has
 // one); the activation scale is f32.
-template <bool MOE, typename ScaleT = float, int kTableStride = 2, int kTableOffset = 0>
+template <bool MOE, typename ScaleT = float, int kTableStride = 2, int kTableOffset = 0,
+          bool kHeld = false>
 __device__ __forceinline__ void shared_prefill_q8_body(
     const uint8_t *__restrict__ a, const float *__restrict__ as, const uint8_t *__restrict__ w,
     const void *__restrict__ ws, const unsigned long long *__restrict__ table,
@@ -1075,6 +1085,7 @@ __device__ __forceinline__ void shared_prefill_q8_body(
             for (uint32_t nt = 0; nt < 4u; ++nt) {
                 float2 v = make_float2(acc[mt][nt][2u * half], acc[mt][nt][2u * half + 1u]);
                 if (scaled) v = make_float2(__fmul_rn(v.x, weight), __fmul_rn(v.y, weight));
+                if constexpr (kHeld) v = make_float2(spm_held(v.x), spm_held(v.y));
                 *reinterpret_cast<float2 *>(out + base + nt * 8u) = v;
             }
         }

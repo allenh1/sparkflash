@@ -106,7 +106,7 @@ fn launch(cuda: &Cuda, name: &'static str, grid: (u32, u32, u32), threads: u32, 
     } else {
         Image::BlockPrefill.bytes()
     };
-    let loaded = if name.ends_with("_q8_mma") {
+    let loaded = if name.ends_with("_q8_mma") || name.ends_with("_q8_mma_held") {
         cuda.load_named_shared(image, name, Q8_SHARED)
     } else if name.starts_with("block_prefill_bf16_wide") {
         cuda.load_named_shared(image, name, WIDE_SHARED)
@@ -116,6 +116,89 @@ fn launch(cuda: &Cuda, name: &'static str, grid: (u32, u32, u32), threads: u32, 
     let (_module, kernel) = loaded.unwrap_or_else(|error| panic!("{name}: {error}"));
     cuda.launch(kernel, grid, (threads, 1, 1), args)
         .unwrap_or_else(|error| panic!("{name}: {error}"));
+}
+
+/// The rounding pass's (draft_round's) BF16 of `value`: round to nearest even, NaN kept quiet.
+fn bf16_held(value: f32) -> f32 {
+    let bits = value.to_bits();
+    if value.is_nan() {
+        return f32::from_bits((bits | 0x0040_0000) & 0xFFFF_0000);
+    }
+    let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1));
+    f32::from_bits(rounded & 0xFFFF_0000)
+}
+
+/// Each bulk body's `_held` entry stores its plain entry's sums rounded to BF16, bit for bit: the
+/// rounding pass a held projection ran after the tile, folded into the tile's store. Over a
+/// partial row tile (200 rows) and two column tiles of the wide body.
+#[test]
+fn the_held_bulk_bodies_store_their_sums_rounded_to_bf16() {
+    let Some(cuda) = open() else { return };
+    let (cols, inner, tokens) = (512usize, 512usize, 200usize);
+    let mut rng = Lcg(0x686c_6431);
+    let x = rng.values(tokens * inner);
+    let bf16: Vec<u8> = (0..cols * inner)
+        .flat_map(|_| (((rng.next() * 0.05).to_bits() >> 16) as u16).to_le_bytes())
+        .collect();
+    let codes: Vec<u8> = (0..cols * inner).map(|_| rng.code()).collect();
+    let scales: Vec<f32> = (0..(cols / 128) * (inner / 128))
+        .map(|_| (0.5 + rng.next().abs()) * 1e-3)
+        .collect();
+    let (x_codes, x_scales) = quantised(&x);
+    let w16 = upload::<u8>(&cuda, &bf16);
+    let w8 = upload::<u8>(&cuda, &codes);
+    let ws = upload::<f32>(&cuda, &scales);
+    let a = upload::<f32>(&cuda, &x);
+    let q = upload::<u8>(&cuda, &x_codes);
+    let qs = upload::<f32>(&cuda, &x_scales);
+    let shape = [cols as u64, inner as u64, tokens as u64];
+    let wide_grid = ((cols / 256) as u32, tokens.div_ceil(128) as u32, 1);
+    let tile_grid = ((cols / 128) as u32, tokens.div_ceil(128) as u32, 1);
+    let cases: [(&str, (u32, u32, u32), Vec<u64>); 5] = [
+        ("block_prefill_bf16_wide", wide_grid, vec![w16.0, a.0]),
+        ("block_prefill_bf16_wide_bf16a", wide_grid, vec![w16.0, a.0]),
+        (
+            "block_prefill_fp8b128_mma",
+            tile_grid,
+            vec![w8.0, ws.0, a.0],
+        ),
+        (
+            "block_prefill_fp8b128_mma_bf16a",
+            tile_grid,
+            vec![w8.0, ws.0, a.0],
+        ),
+        (
+            "block_prefill_q8_mma",
+            tile_grid,
+            vec![w8.0, ws.0, q.0, qs.0],
+        ),
+    ];
+    for (name, grid, inputs) in cases {
+        let held_name: &'static str = Box::leak(format!("{name}_held").into_boxed_str());
+        let plain = upload::<f32>(&cuda, &vec![f32::NAN; tokens * cols]);
+        let held = upload::<f32>(&cuda, &vec![f32::NAN; tokens * cols]);
+        for (kernel, out) in [(name, &plain), (held_name, &held)] {
+            let mut args = inputs.clone();
+            args.push(out.0);
+            args.extend(shape);
+            launch(&cuda, kernel, grid, 256, &args);
+        }
+        let plain = download::<f32>(&cuda, &plain, tokens * cols);
+        let held = download::<f32>(&cuda, &held, tokens * cols);
+        assert!(
+            plain.iter().all(|v| v.is_finite()) && plain.iter().any(|v| *v != 0.0),
+            "{name}: an output it did not write"
+        );
+        for (at, (plain, held)) in plain.iter().zip(&held).enumerate() {
+            assert_eq!(
+                held.to_bits(),
+                bf16_held(*plain).to_bits(),
+                "{held_name}: row {} output {} is {held} against {plain} rounded",
+                at / cols,
+                at % cols
+            );
+        }
+    }
 }
 
 #[test]
@@ -372,22 +455,37 @@ fn the_skinny_bf16_projection_matches_the_host() {
             3 => "block_prefill_skinny_bf16_3",
             _ => "block_prefill_skinny_bf16_4",
         };
-        launch(
-            &cuda,
-            name,
-            (rows.div_ceil(16) as u32, 1, 1),
-            256,
-            &[
-                w.0,
-                input.0,
-                out.0,
-                outs as u64,
-                columns as u64,
-                rows as u64,
-            ],
-        );
+        let held = upload::<f32>(&cuda, &vec![f32::NAN; rows * outs]);
+        for (out, round) in [(&out, 0u64), (&held, 1)] {
+            launch(
+                &cuda,
+                name,
+                (rows.div_ceil(16) as u32, 1, 1),
+                256,
+                &[
+                    w.0,
+                    input.0,
+                    out.0,
+                    outs as u64,
+                    columns as u64,
+                    rows as u64,
+                    round,
+                ],
+            );
+        }
         let got = download::<f32>(&cuda, &out, rows * outs);
         assert_close(&format!("skinny bf16, {outs} outputs"), &host, &got, 1e-5);
+        // Held, each sum is the rounding pass's BF16 of the same sum.
+        for (at, held) in download::<f32>(&cuda, &held, rows * outs)
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                held.to_bits(),
+                bf16_held(got[at]).to_bits(),
+                "skinny bf16, {outs} outputs, held: value {at}"
+            );
+        }
         // And the kernel's own chain to the bit: lane l's fmaf over its eight columns of each
         // 256-column round in column order from 0.0, then the xor butterfly, output j from lane j.
         for r in 0..rows {
@@ -1050,19 +1148,27 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
         return;
     }
     use sparkflash_ops::gemv::{TILED_GEMV_ROUND, tiled_gemv_splits};
-    // The router's shape, a partial output tile over four rounds, and one round (no split sum).
-    // Each is a shape the tiled GEMV splits one round a block, the only one the kernel takes;
-    // 600 rows run the tiled GEMV as a 512-row group and a partial one, as gemv_chunked does.
+    // The router's shape, a partial output tile over four rounds, and one round (no split sum),
+    // each at the tiled GEMV's own split count (one round a split); then shapes it splits fewer
+    // ways (eight of 16 rounds, three of 24) and the router's over one split, three, and five
+    // (the last of which holds no round). 600 rows run the tiled GEMV as a 512-row group and a
+    // partial one, as gemv_chunked does.
     let rows = 600usize;
     let mut rng = Lcg(0x676c_6578);
-    for (outs, columns) in [(288usize, 4096usize), (40, 1024), (32, 256)] {
+    for (outs, columns, splits) in [
+        (288usize, 4096usize, None),
+        (40, 1024, None),
+        (32, 256, None),
+        (512, 4096, None),
+        (2048, 6144, None),
+        (288, 4096, Some(1usize)),
+        (288, 4096, Some(3)),
+        (288, 4096, Some(5)),
+    ] {
         let tiles = outs.div_ceil(32);
         let rounds = columns / TILED_GEMV_ROUND;
-        assert_eq!(
-            tiled_gemv_splits(tiles, columns),
-            rounds,
-            "{outs} x {columns}"
-        );
+        let splits = splits.unwrap_or_else(|| tiled_gemv_splits(tiles, columns));
+        let share = rounds.div_ceil(splits);
         let mut x = rng.values(rows * columns);
         for (i, value) in x.iter_mut().enumerate().step_by(101) {
             *value = if i % 2 == 0 { 0.0 } else { -0.0 };
@@ -1097,7 +1203,7 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
             launch(
                 &cuda,
                 "token_gemv_tiled_bf16_parts",
-                (tiles as u32, rounds as u32, count.div_ceil(8) as u32),
+                (tiles as u32, splits as u32, count.div_ceil(8) as u32),
                 256,
                 &[
                     w.0,
@@ -1126,15 +1232,36 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
                 outs as u64,
                 columns as u64,
                 rows as u64,
+                splits as u64,
+                0,
             ],
         );
+        let held = upload::<f32>(&cuda, &vec![sentinel; (rows + 1) * outs]);
+        launch(
+            &cuda,
+            "block_prefill_exact_bf16",
+            (tiles as u32, rows.div_ceil(32) as u32, 1),
+            128,
+            &[
+                w.0,
+                input.0,
+                held.0,
+                outs as u64,
+                columns as u64,
+                rows as u64,
+                splits as u64,
+                1,
+            ],
+        );
+        let held = download::<f32>(&cuda, &held, (rows + 1) * outs);
         let expected = download::<f32>(&cuda, &tiled, (rows + 1) * outs);
         let got = download::<f32>(&cuda, &exact, (rows + 1) * outs);
         for (at, (got, expected)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(
                 got.to_bits(),
                 expected.to_bits(),
-                "{outs} x {columns}: row {} output {} is {got} against {expected}",
+                "{outs} x {columns} over {splits} splits: row {} output {} is {got} against \
+                 {expected}",
                 at / outs,
                 at % outs
             );
@@ -1142,19 +1269,30 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
         assert!(
             got[rows * outs..]
                 .iter()
+                .chain(&held[rows * outs..])
                 .all(|v| v.to_bits() == sentinel.to_bits()),
             "{outs} x {columns}: a write past the last row"
         );
-        // And the tiled GEMV's own chain on a sample: lane l's fmaf over its eight columns of a
-        // round from 0.0, the xor butterfly, and the rounds' partials added in order from 0.0.
+        for (at, held) in held[..rows * outs].iter().enumerate() {
+            assert_eq!(
+                held.to_bits(),
+                bf16_held(got[at]).to_bits(),
+                "{outs} x {columns} over {splits} splits, held: value {at}"
+            );
+        }
+        // And the tiled GEMV's own chain on a sample: lane l's fmaf over its eight columns of
+        // each of a split's rounds from 0.0, the xor butterfly, and the splits' partials added in
+        // order from 0.0.
         for at in (0..rows * outs).step_by(173) {
             let (r, j) = (at / outs, at % outs);
             let mut sum = 0.0f32;
-            for round in 0..rounds {
+            for split in 0..splits {
                 let mut lanes = [0.0f32; 32];
-                for (l, lane) in lanes.iter_mut().enumerate() {
-                    for c in round * 256 + l * 8..round * 256 + l * 8 + 8 {
-                        *lane = widened(j * columns + c).mul_add(x[r * columns + c], *lane);
+                for round in split * share..rounds.min((split + 1) * share) {
+                    for (l, lane) in lanes.iter_mut().enumerate() {
+                        for c in round * 256 + l * 8..round * 256 + l * 8 + 8 {
+                            *lane = widened(j * columns + c).mul_add(x[r * columns + c], *lane);
+                        }
                     }
                 }
                 for offset in [16, 8, 4, 2, 1] {
@@ -1163,12 +1301,13 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
                         *lane = before[l] + before[l ^ offset];
                     }
                 }
-                sum = if rounds > 1 { sum + lanes[0] } else { lanes[0] };
+                sum = if splits > 1 { sum + lanes[0] } else { lanes[0] };
             }
             assert_eq!(
                 got[at].to_bits(),
                 sum.to_bits(),
-                "{outs} x {columns}: row {r} output {j} is not the tiled chain"
+                "{outs} x {columns} over {splits} splits: row {r} output {j} is not the tiled \
+                 chain"
             );
         }
     }

@@ -24,6 +24,7 @@ Run with:
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import tempfile
 import types
@@ -262,6 +263,27 @@ class StageTest(unittest.TestCase):
                 (out / "opt_mma_sm121.cubin").read_bytes(), plan["opt_mma_sm121"].encode()
             )
 
+    def test_a_twin_the_shape_builds_nothing_for_holds_the_released_build(self):
+        # A released cubin the shape needs no build of loads under the twin's name at the twin's
+        # width; the twin's file must be that released build, not the other model's twin.
+        for world in (1, 2, 4):
+            root = Path(tempfile.mkdtemp())
+            released, built, out = root / "released", root / "built", root / "out"
+            released.mkdir()
+            built.mkdir()
+            plan = self.plan(world)
+            for stem in plan:
+                (released / f"{stem}.cubin").write_bytes(b"released")
+            (released / "uncovered_sm121.cubin").write_bytes(b"released uncovered")
+            (released / "uncovered_h4096_sm121.cubin").write_bytes(b"other model's twin")
+            for name in plan.values():
+                (built / f"{name}.cubin").write_bytes(name.encode())
+            with contextlib.redirect_stdout(io.StringIO()):
+                second_shape.stage_cubins(released, built, out, world, 4096)
+            self.assertEqual(
+                (out / "uncovered_h4096_sm121.cubin").read_bytes(), b"released uncovered"
+            )
+
     def test_every_covered_name_holds_a_shape_build_at_every_world(self):
         for world in (1, 2, 4):
             plan, out = self.stage(world, lambda plan: plan.values())
@@ -336,3 +358,16 @@ class DeviceEnvTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FixtureTokenizerTest(unittest.TestCase):
+    """A fixture tokenizer carries what the device serve needs to start on it."""
+
+    def test_the_inkling_fixture_spells_an_end_token_at_the_configurations_end_id(self):
+        out = Path(tempfile.mkdtemp())
+        config = {"eos_token_id": 249, "text_config": {"unpadded_vocab_size": 32000}}
+        path = second_shape.inkling_fixture_tokenizer(out, config)
+        document = json.loads(path.read_text())
+        added = {token["content"]: token["id"] for token in document["added_tokens"]}
+        self.assertEqual(added["<|endoftext|>"], 249)
+        self.assertEqual(added["<|end_message|>"], 10)

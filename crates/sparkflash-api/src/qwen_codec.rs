@@ -663,9 +663,18 @@ impl PromptCodec for QwenCodec {
         self.tokenizer.id_to_token(id)
     }
 
+    /// The template opens the reasoning block as `<think>\n` (the render above), so a prompt that
+    /// ends on that spelling's ids starts in the reasoning channel. A closed block
+    /// (`<think>\n\n</think>\n\n`) ends on other ids and does not.
+    fn opens_thinking(&self, ids: &[u32]) -> bool {
+        match self.encode_text("<think>\n", false) {
+            Ok(open) if !open.is_empty() => ids.ends_with(&open),
+            _ => false,
+        }
+    }
+
     fn vision_codec(&self) -> Option<Arc<dyn sparkflash_model::vision::VisionCodec>> {
         self.vision
-            .clone()
             .map(|vision| Arc::new(vision) as Arc<dyn sparkflash_model::vision::VisionCodec>)
     }
 }
@@ -850,6 +859,33 @@ mod tests {
         let error = QwenCodec::new_with_architecture(remapped, &architecture)
             .expect_err("the checkpoint does not stop at the remapped id");
         assert!(error.contains("im_end"), "{error}");
+    }
+
+    /// The device path starts a reply in the reasoning channel when the codec says the prompt
+    /// left the block open. The template opens it as `<think>\n`, so the prompt's last id is the
+    /// newline's, not the marker's: read as "ends on `<think>`", every Qwen reply streamed its
+    /// reasoning and `</think>` as answer text (laptop run l3).
+    #[test]
+    fn a_thinking_prompt_opens_the_reasoning_channel_and_a_closed_one_does_not() {
+        let mut tokenizer = tiny_tokenizer();
+        tokenizer.add_special_tokens([
+            tokenizers::AddedToken::from("<think>", true),
+            tokenizers::AddedToken::from("</think>", true),
+        ]);
+        tokenizer.add_tokens([tokenizers::AddedToken::from("\n", false)]);
+        let codec = QwenCodec::new_with_architecture(tokenizer, &architecture())
+            .expect("the toy tokenizer carries the specials");
+        let thinking = json!({"messages": [{"role": "user", "content": "hello"}]});
+        let ids = codec
+            .encode_chat(&thinking)
+            .expect("the template tokenizes");
+        assert!(codec.opens_thinking(&ids), "{ids:?}");
+        let closed = json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        let ids = codec.encode_chat(&closed).expect("the template tokenizes");
+        assert!(!codec.opens_thinking(&ids), "{ids:?}");
     }
 
     #[test]

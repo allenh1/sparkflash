@@ -112,7 +112,7 @@ fn main() -> Result<(), String> {
     let mut config = host_config(&text).map_err(|error| format!("the description: {error}"))?;
     if let Some(expanded) = mla_form {
         let latent = config.absorbed_latent.as_mut().ok_or_else(|| {
-            format!("--mla-form: the description states no absorbed latent to run either way")
+            "--mla-form: the description states no absorbed latent to run either way".to_owned()
         })?;
         latent.expanded = expanded;
     }

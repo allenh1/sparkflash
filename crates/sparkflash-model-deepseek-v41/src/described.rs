@@ -136,8 +136,12 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// (the value table's `score_func`, `norm_topk_prob` and `route_scale`, each checked against the
 /// fact), interleaved gate and up rows, the softcapped SwiGLU's sigmoid over the uncapped gate,
 /// and the embedding's RMSNorm (doc 09 M). A draft stage's mean stream fold at its entry (doc 09
-/// D1): the host drafts nothing through a stage, and the device's stage drafter runs it.
-pub const HOST_RUNS: [(&str, &str); 51] = [
+/// D1): the host drafts nothing through a stage, and the device's stage drafter runs it. The
+/// block-attention residual's BF16 layer boundary, with the producer's types inside the layer
+/// (D128: f32 mixes and residual, BF16 module outputs, the norm's f32 product rounded once).
+/// A plain norm gain, and on a BF16 stream the gain multiplying the input-typed normalised row
+/// (the Hugging Face decoders' RMSNorm, D138).
+pub const HOST_RUNS: [(&str, &str); 54] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -158,6 +162,10 @@ pub const HOST_RUNS: [(&str, &str); 51] = [
         "language.manifold_hyper_connection.stream_update",
         "bfloat16",
     ),
+    (
+        "language.block_attention_residual.stream_update",
+        "bfloat16",
+    ),
     ("language.sparse_indexer.scores", "f32"),
     ("language.sparse_indexer.pool_softmax", "f32"),
     ("language.indexer.pool_compress", "true"),
@@ -172,7 +180,9 @@ pub const HOST_RUNS: [(&str, &str); 51] = [
     ("language.hyper_connection.head_fold", "mixer"),
     ("language.hyper_connection.draft_fold", "mean"),
     ("language.rms_norm.weight", "zero_centred"),
+    ("language.rms_norm.weight", "plain"),
     ("language.rms_norm.weight_multiply", "f32"),
+    ("language.rms_norm.weight_multiply", "input"),
     ("language.moe.router", "softmax"),
     ("language.moe.router_softmax", "f32"),
     ("language.moe.shared_gate", "sigmoid"),
@@ -197,15 +207,16 @@ pub const HOST_RUNS: [(&str, &str); 51] = [
     ("language.embedding.norm", "rms"),
 ];
 
-/// The stated facts a stack's crate ran at its own arithmetic, which the device's stated walk
-/// runs the crate's way until the one bit change (doc 09 N3): the gated delta scan's input-typed
-/// beta, f32 decay, recurrence and state, its output norm's plain gain multiplied in the input
-/// type behind an f32 gate, its L2 q/k norm; the grouped-query body's query-typed rotation and
-/// probabilities; the low-rank residual's BF16 coefficients; the router's logit weights; and the
-/// static NVFP4 activations. They are accepted only under the named opt-out
-/// `diagnostics.crate_arithmetic` (`SPARKFLASH_CRATE_ARITHMETIC=1`), which measures the base
-/// against its crate before N3; no default accepts them.
-pub const CRATE_ARITHMETIC: [(&str, &str); 13] = [
+/// The stated facts a stack's crate ran at its own arithmetic (doc 09 N3): the gated delta scan's
+/// input-typed beta, f32 decay, recurrence and state, its output norm's plain gain multiplied in
+/// the input type behind an f32 gate, its L2 q/k norm; the grouped-query body's query-typed
+/// rotation and probabilities; the low-rank residual's BF16 coefficients and stream; the router's
+/// logit weights; the head's BF16 logits; and the static NVFP4 activations. The host runs them the producer's way
+/// ([host_typed_runs]), and so does the device's stated walk; the named opt-out
+/// `diagnostics.crate_arithmetic` (`SPARKFLASH_CRATE_ARITHMETIC=1`) runs them the crate's way on
+/// both. Under the opt-out the description keeps the crate's f32 stream
+/// and wide expert inputs on host and device alike ([crate_arithmetic]).
+pub const CRATE_ARITHMETIC: [(&str, &str); 15] = [
     ("language.gdn_scan.beta", "input"),
     ("language.gdn_scan.decay", "f32"),
     ("language.gdn_scan.output_norm_gate", "f32"),
@@ -217,9 +228,108 @@ pub const CRATE_ARITHMETIC: [(&str, &str); 13] = [
     ("language.gqa_attention.probabilities", "query"),
     ("language.gqa_attention.rotation", "query"),
     ("language.hyper_connection.coefficients", "bfloat16"),
+    ("language.hyper_connection.stream_update", "bfloat16"),
+    ("language.lm_head.logits", "bfloat16"),
     ("language.moe.router_weights", "logits"),
     ("language.quantize.activations", "nvfp4_static"),
 ];
+
+/// What the host forward runs: [HOST_RUNS] and, in the producer's types, [CRATE_ARITHMETIC].
+#[must_use]
+pub fn host_typed_runs() -> Vec<(&'static str, &'static str)> {
+    HOST_RUNS.iter().chain(&CRATE_ARITHMETIC).copied().collect()
+}
+
+/// The host runs [CRATE_ARITHMETIC] in the producer's types, which are a BF16 stream's: a stack
+/// that states them and no stream type (`config` has none) would have them accepted and run
+/// wide, so it is refused by name, unless the opt-out `diagnostics.crate_arithmetic` asks for the
+/// crate's arithmetic.
+///
+/// # Errors
+/// The typed facts stated beside no stream type.
+fn refuse_unstreamed_types(
+    facts: &BTreeMap<String, FactValue>,
+    config: &ModelConfig,
+) -> Result<(), ConfigError> {
+    if config.stated().bf16_stream || crate_arithmetic() {
+        return Ok(());
+    }
+    let typed: Vec<String> = CRATE_ARITHMETIC
+        .iter()
+        .filter(|(name, value)| facts.get(*name).and_then(FactValue::as_text) == Some(*value))
+        .map(|(name, value)| format!("{name} = {value}"))
+        .collect();
+    if typed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the host forward runs the producer's types ({}) on a BF16 stream, and the layout \
+             states no stream type for them (language.hyper_connection.stream_update)",
+            typed.join(", ")
+        ))
+    }
+}
+
+/// Whether the profile names the opt-out `diagnostics.crate_arithmetic`: the stated facts a
+/// crate ran its own way run the crate's way ([CRATE_ARITHMETIC]).
+#[must_use]
+pub fn crate_arithmetic() -> bool {
+    sparkflash_model::profile::peek()
+        .diagnostics
+        .crate_arithmetic
+        .unwrap_or(false)
+}
+
+/// The static NVFP4 rule each backbone layer's routed experts take when the layout states it
+/// (`quantize.activations = nvfp4_static`, doc 09 N3): the release's group must state
+/// `dynamic = false`, `num_bits = 4` and `group_size = 16`, and the backbone's experts must be
+/// stored NVFP4; the draft stage's experts are another group's and take none. Under the opt-out
+/// `diagnostics.crate_arithmetic` the experts read wide inputs, as the crate's did.
+///
+/// # Errors
+/// A stated static rule whose group or expert format is not the one the rule runs, by name.
+fn stated_static_rules(
+    facts: &BTreeMap<String, FactValue>,
+    architecture: &Architecture,
+) -> Result<Vec<Option<sparkflash_model::format::ActivationRule>>, ConfigError> {
+    let stated = facts
+        .get("language.quantize.activations")
+        .and_then(FactValue::as_text);
+    if stated != Some("nvfp4_static") || crate_arithmetic() {
+        return Ok(Vec::new());
+    }
+    let dynamic = match facts.get("language.quantize.activation_dynamic") {
+        Some(FactValue::Bool(dynamic)) => Some(*dynamic),
+        _ => None,
+    };
+    let bits = opt_int(facts, "language.quantize.activation_bits");
+    let group = opt_int(facts, "language.quantize.activation_group");
+    if dynamic != Some(false) || bits != Some(4) || group != Some(16) {
+        return Err(format!(
+            "the layout states language.quantize.activations = nvfp4_static over a group of \
+             dynamic {dynamic:?}, {bits:?} bits and blocks of {group:?}; the static rule is \
+             calibrated (dynamic false), 4 bits in blocks of 16"
+        ));
+    }
+    if !matches!(
+        architecture.quantization.expert_format,
+        sparkflash_model::architecture::WeightFormat::NvFp4 { .. }
+    ) {
+        return Err(format!(
+            "the layout states language.quantize.activations = nvfp4_static and the experts are \
+             stored {:?}; the static rule's scales are an NVFP4 expert's",
+            architecture.quantization.expert_format
+        ));
+    }
+    Ok(architecture
+        .layers
+        .iter()
+        .map(|layer| {
+            matches!(layer.ffn, sparkflash_model::architecture::Ffn::Moe(_))
+                .then_some(sparkflash_model::format::ActivationRule::Nvfp4Static)
+        })
+        .collect())
+}
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
 /// `language.<part>.<name>` fact, and the pooled indexer's and the shared draft selection's flags
@@ -320,6 +430,8 @@ pub fn from_facts(
             .as_ref()
             .is_some_and(|scaling| scaling.kind == "yarn")
     });
+    // The routed experts' facts are required only where a layer routes.
+    let routed = architecture.first_moe().is_some();
     let indexed = !integers(facts, "index_source_layers")?.is_empty();
     let compress_ratios = integers(facts, "compress_ratios")?;
     let compressed = compress_ratios.iter().any(|ratio| *ratio > 0);
@@ -338,10 +450,12 @@ pub fn from_facts(
         }
     };
     // The SwiGLU clamp sits inside the reference's `if swiglu_limit > 0`: a description that
-    // states no limit (a null) clamps nothing, which the base spells as zero. A missing fact is
-    // still refused.
+    // states no limit (a null) clamps nothing, which the base spells as zero. The clamp is the
+    // routed experts' (`Moe::clamp`), so a stack without them carries zero; a routed stack's
+    // missing fact is still refused.
     let swiglu_limit = match facts.get("swiglu_limit") {
         Some(FactValue::Null) => 0.0,
+        None if architecture.first_moe().is_none() => 0.0,
         _ => float(facts, "swiglu_limit")?,
     };
     let absorbed_latent = match facts
@@ -416,6 +530,36 @@ pub fn from_facts(
                 .to_owned(),
         );
     }
+    // The experts' activation rules (doc 09 D127): the release's groups state one a layer and
+    // the profile may run them wide. A stack whose release states its rules in groups that were
+    // not read (a config-only parse) is refused, not run wide.
+    let expert_activations = match inkling {
+        Some(inkling) if inkling.layer_expert_activations.is_empty() => {
+            if sparkflash_model::profile::peek().numerics.activations
+                != Some(sparkflash_model::profile::ActivationsMode::Wide)
+            {
+                return Err(
+                    "the release states its experts' activation rules in its parameter groups \
+                     (hf_quant_config.json), which were not read; read them, or set \
+                     numerics.activations = \"wide\" (SPARKFLASH_ACTIVATIONS=wide) to run the \
+                     experts wide"
+                        .to_owned(),
+                );
+            }
+            Vec::new()
+        }
+        Some(inkling) => sparkflash_model::profile::ActivationsMode::resolve(
+            sparkflash_model::profile::peek().numerics.activations,
+            &inkling.layer_expert_activations,
+        )?,
+        // A release whose layout states the static rule (Qwen, N3) takes it on every backbone
+        // layer's experts; one with no rules has nothing for `wide` to opt out of, and the
+        // profile's `wide` is refused by name.
+        None => sparkflash_model::profile::ActivationsMode::resolve(
+            sparkflash_model::profile::peek().numerics.activations,
+            &stated_static_rules(facts, architecture)?,
+        )?,
+    };
     let logit_softcap = inkling.and_then(|inkling| inkling.final_logit_softcap);
     let vocab = int(facts, "vocab_size")?;
     let unpadded_vocab = match inkling.map(|inkling| inkling.unpadded_vocab_size) {
@@ -428,12 +572,6 @@ pub fn from_facts(
         }
         None => 0,
     };
-    if (softcaps.is_some() || logit_softcap.is_some() || unpadded_vocab > 0) && wiring.bf16_stream {
-        return Err(
-            "the stack states softcaps or an unpadded cut on a BF16 stream, whose types the base has not built"
-                .to_owned(),
-        );
-    }
     // The image-span routing bias is a tensor the layout declares (DeepSeek's), not a
     // consequence of a tower: a described stack whose layout declares none routes images on its
     // one bias.
@@ -449,13 +587,11 @@ pub fn from_facts(
         }),
         None => false,
     };
-    if block_residual.is_some() && (widened || wiring.bf16_stream || n_mtp_layers > 0) {
+    if block_residual.is_some() && (widened || n_mtp_layers > 0) {
         return Err(format!(
-            "the stack states a block-attention residual beside {}; the base runs it on an f32 stream of one row a position with no draft stage",
+            "the stack states a block-attention residual beside {}; the base runs it on one row a position with no draft stage",
             if widened {
                 "a widened (hyper) residual".to_owned()
-            } else if wiring.bf16_stream {
-                "a BF16 stream".to_owned()
             } else {
                 format!(
                     "{n_mtp_layers} draft stages (a target-only caller describes the stack through target_from_config)"
@@ -472,7 +608,7 @@ pub fn from_facts(
     Ok(ModelConfig {
         vocab_size: int(facts, "vocab_size")?,
         dim: int(facts, "dim")?,
-        moe_inter_dim: int(facts, "moe_inter_dim")?,
+        moe_inter_dim: by_part_int(routed, "moe_inter_dim")?,
         dense_ffn_layers: match facts.get("dense_ffn_layers") {
             Some(_) => integers(facts, "dense_ffn_layers")?,
             None => Vec::new(),
@@ -545,6 +681,7 @@ pub fn from_facts(
         relative,
         short_conv,
         softcaps,
+        expert_activations,
         logit_softcap,
         unpadded_vocab,
         no_image_routing_bias,
@@ -576,11 +713,24 @@ pub fn from_facts(
         dspark_n_activated_experts: opt_int(facts, "dspark_n_activated_experts")
             .unwrap_or_default(),
         n_heads: int(facts, "n_heads")?,
-        n_routed_experts: int(facts, "n_routed_experts")?,
-        n_shared_experts: int(facts, "n_shared_experts")?,
-        n_activated_experts: int(facts, "n_activated_experts")?,
-        score_func: text(facts, "score_func")?,
-        route_scale: float(facts, "route_scale")?,
+        n_routed_experts: by_part_int(routed, "n_routed_experts")?,
+        n_shared_experts: by_part_int(routed, "n_shared_experts")?,
+        n_activated_experts: by_part_int(routed, "n_activated_experts")?,
+        // A stack without routed experts routes nothing; the router's facts are the experts'.
+        score_func: if routed {
+            text(facts, "score_func")?
+        } else {
+            facts
+                .get("score_func")
+                .and_then(FactValue::as_text)
+                .unwrap_or_default()
+                .to_owned()
+        },
+        route_scale: if routed {
+            float(facts, "route_scale")?
+        } else {
+            opt_float(facts, "route_scale").unwrap_or(1.0)
+        },
         swiglu_limit,
         q_lora_rank: by_part_int(latent, "q_lora_rank")?,
         head_dim: int(facts, "head_dim")?,
@@ -637,7 +787,10 @@ pub fn from_facts(
         ),
         compress_rope_theta: by_part_float(compressed, "compress_rope_theta")?,
         compress_ratios,
-        image_token_id: u32::try_from(opt_int(facts, "image_token_id").unwrap_or(0))
+        // A description that names no placeholder has none: no id stands for an image.
+        image_token_id: opt_int(facts, "image_token_id")
+            .map(u32::try_from)
+            .transpose()
             .map_err(|_| "the plan's image token does not fit u32".to_owned())?,
         gate_temp: float(facts, "gate_temp")?,
         norm_topk_prob: boolean(facts, "norm_topk_prob", true),
@@ -683,15 +836,45 @@ fn stated_wiring(
         "last_pre_mix",
         "mean",
     )?;
-    let bf16_stream = match fact("language.manifold_hyper_connection.stream_update") {
-        None => false,
-        Some("bfloat16" | "bf16") => true,
-        Some(other) => {
-            return Err(format!(
-                "the layout states the mHC stream update in {other}; the base runs a BF16 stream"
-            ));
+    // The stream's type is the residual's: the mHC stream update (GLM), the block-attention
+    // residual's layer boundary (Inkling, D128) or the low-rank residual's stream (Qwen, N3),
+    // whose one-stream case is the plain residual (a Hugging Face decoder's, D138). A stack
+    // states it on one of them.
+    let mut bf16_stream = false;
+    for (name, residual) in [
+        (
+            "language.manifold_hyper_connection.stream_update",
+            "the mHC stream update",
+        ),
+        (
+            "language.block_attention_residual.stream_update",
+            "the block-attention residual's stream",
+        ),
+        (
+            "language.hyper_connection.stream_update",
+            "the low-rank residual's stream",
+        ),
+    ] {
+        match fact(name) {
+            None => {}
+            Some("bfloat16" | "bf16") if !bf16_stream => bf16_stream = true,
+            Some("bfloat16" | "bf16") => {
+                return Err(
+                    "the layout states the stream's type on more than one residual".to_owned(),
+                );
+            }
+            Some(other) => {
+                return Err(format!(
+                    "the layout states {residual} in {other}; the base runs a BF16 stream"
+                ));
+            }
         }
-    };
+    }
+    // Under the opt-out the low-rank stream is the crate's f32 one (N3); every other stream
+    // fact is a released model's own and stands.
+    if crate_arithmetic() && fact("language.hyper_connection.stream_update").is_some() {
+        bf16_stream = false;
+    }
     // The dynamic recipe is part of the producer's type map: a description that states its
     // stream type runs its FP8 linears on the quantised input. The release's f32 reference path,
     // and the synthetic variants on it, keep their own activation handling.
@@ -763,10 +946,9 @@ fn stated_wiring(
                 ));
             }
         }
-        if pooled || bf16_stream {
+        if pooled {
             return Err(
-                "the layout states a mean-pooled indexer beside the compressed pool or a BF16 stream"
-                    .to_owned(),
+                "the layout states a mean-pooled indexer beside the compressed pool".to_owned(),
             );
         }
         let mut indexers = architecture
@@ -808,10 +990,9 @@ fn stated_wiring(
             ));
         }
     };
-    if low_rank && (bf16_stream || mean_fold) {
+    if low_rank && mean_fold {
         return Err(
-            "the layout states a low-rank hyper residual beside the manifold one's stream or fold"
-                .to_owned(),
+            "the layout states a low-rank hyper residual beside the manifold one's fold".to_owned(),
         );
     }
     // A draft stage entering the low-rank residual folds the streams it reads by their mean or
@@ -824,11 +1005,10 @@ fn stated_wiring(
         );
     }
     let zero_centred = choose("language.rms_norm.weight", "plain", "zero_centred")?;
-    // A stack of plain residuals with zero-centred gains is the low-rank mixer's one-stream case
-    // (doc 09 H2, Qwen3.6): the mixer's norm is the `1 + w` one. A plain stack with plain gains
-    // keeps its own path.
-    let plain_residual = zero_centred
-        && !architecture.layers.is_empty()
+    // A stack of plain residuals is the low-rank mixer's one-stream case (doc 09 H2): each
+    // sublayer reads the stream through its own norm, `1 + w` on zero-centred gains (Qwen3.6) and
+    // `w` on plain ones (the Hugging Face decoders, D138).
+    let plain_residual = !architecture.layers.is_empty()
         && architecture.layers.iter().all(|layer| {
             matches!(
                 layer.residual,
@@ -841,16 +1021,19 @@ fn stated_wiring(
                 .to_owned(),
         );
     }
-    match fact("language.rms_norm.weight_multiply") {
-        None => {}
-        Some("f32") if !bf16_stream => {}
+    // On an f32 stream the gain is multiplied in f32 already; on a BF16 one the stated f32
+    // product is rounded once (Inkling's RMSNorm, D128), where the input-typed multiply rounds
+    // the normalised row before its BF16 multiply (`weight * hidden.to(input_dtype)`, the
+    // Hugging Face decoders', D138). GLM's layout states nothing, which is the input-typed form.
+    let wide_norm_product = match fact("language.rms_norm.weight_multiply") {
+        None | Some("input") => false,
+        Some("f32") => bf16_stream,
         Some(other) => {
             return Err(format!(
-                "the layout states language.rms_norm.weight_multiply = {other}{}; the base multiplies an f32 stream's gains in f32",
-                if bf16_stream { " on a BF16 stream" } else { "" }
+                "the layout states language.rms_norm.weight_multiply = {other}; the base multiplies a gain in f32 or the input's type"
             ));
         }
-    }
+    };
     let shared_gate = match fact("language.moe.shared_gate") {
         None => false,
         Some("sigmoid") => true,
@@ -860,12 +1043,6 @@ fn stated_wiring(
             ));
         }
     };
-    if shared_gate && bf16_stream {
-        return Err(
-            "the layout states a gated shared expert on a BF16 stream, whose gate types the base has not built"
-                .to_owned(),
-        );
-    }
     // The selection bias is the architecture's (noaux_tc routing states one, a plain top-k
     // none); a stack that biases some routers and not others is one the base has not built.
     let biases: Vec<bool> = architecture
@@ -883,12 +1060,6 @@ fn stated_wiring(
         );
     }
     let unbiased_router = biases.first() == Some(&false);
-    if unbiased_router && bf16_stream {
-        return Err(
-            "the architecture states an unbiased router on a BF16 stream, whose selection the device walk has not built"
-                .to_owned(),
-        );
-    }
     // The Gated DeltaNet's output gate is the architecture's: SiLU (the release form) or a
     // sigmoid; a stack whose recurrent blocks disagree, or that names another, is refused.
     use sparkflash_model::architecture::{Activation, AttentionKind};
@@ -949,14 +1120,20 @@ fn stated_wiring(
                 .to_owned(),
         );
     }
+    // On a BF16 stream a router whose weights take its logits' type runs its linear in BF16
+    // (`moe.router_weights = logits`, N3); on the f32 reference the logits are f32 already.
+    let typed_router = bf16_stream && fact("language.moe.router_weights") == Some("logits");
+    let bf16_logits = match fact("language.lm_head.logits") {
+        None => false,
+        Some("bfloat16" | "bf16") => bf16_stream,
+        Some(other) => {
+            return Err(format!(
+                "the layout states language.lm_head.logits = {other}; the base's head returns f32 logits or BF16 ones"
+            ));
+        }
+    };
     let interleaved_gate_up = choose("language.moe.gate_up", "split", "interleaved")?;
     let embedding_norm = choose("language.embedding.norm", "none", "rms")?;
-    if (interleaved_gate_up || embedding_norm) && bf16_stream {
-        return Err(
-            "the layout states interleaved expert rows or an embedding norm on a BF16 stream, whose types the base has not built"
-                .to_owned(),
-        );
-    }
     Ok(crate::config::StatedWiring {
         own_mix: own_mix || low_rank,
         mean_fold,
@@ -968,12 +1145,15 @@ fn stated_wiring(
         plain_residual,
         zero_centred,
         shared_gate,
+        typed_router,
+        bf16_logits,
         unbiased_router,
         gdn_sigmoid_gate,
         index_mean_pool,
         interleaved_gate_up,
         embedding_norm,
         draft_sum_fold,
+        wide_norm_product,
     })
 }
 
@@ -1288,8 +1468,11 @@ pub fn checkpoint_config(text: &str) -> Result<(ModelConfig, bool), ConfigError>
 /// As [from_config], and the wiring the host has not built, by name.
 pub fn host_config(text: &str) -> Result<ModelConfig, ConfigError> {
     let architecture = Architecture::from_json(text).map_err(|error| error.to_string())?;
-    refuse_unrun_wiring(&architecture.model_facts(), "the host forward", &HOST_RUNS)?;
-    from_config(text)
+    let facts = architecture.model_facts();
+    refuse_unrun_wiring(&facts, "the host forward", &host_typed_runs())?;
+    let config = from_config(text)?;
+    refuse_unstreamed_types(&facts, &config)?;
+    Ok(config)
 }
 
 /// [host_config] over a checkpoint directory: its `config.json` with the documents beside it
@@ -1308,12 +1491,14 @@ pub fn host_config_dir(dir: &std::path::Path) -> Result<ModelConfig, ConfigError
     let architecture =
         sparkflash_model::layout::walked(architecture).map_err(|error| error.to_string())?;
     let facts = architecture.model_facts();
-    refuse_unrun_wiring(&facts, "the host forward", &HOST_RUNS)?;
-    from_facts(
+    refuse_unrun_wiring(&facts, "the host forward", &host_typed_runs())?;
+    let config = from_facts(
         &facts,
         &architecture,
         architecture
             .stored_format(sparkflash_model::Part::DenseMlp)
             .map(sparkflash_model::architecture::WeightFormat::stored_format),
-    )
+    )?;
+    refuse_unstreamed_types(&facts, &config)?;
+    Ok(config)
 }

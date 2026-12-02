@@ -28,6 +28,7 @@
 //! The arithmetic is f32 throughout, as the Inkling crate's host forward is: no product narrows
 //! to BF16 on the way.
 
+use super::stated;
 use super::weight_view::WeightView;
 use crate::config::{ModelConfig, RelativeGeometry};
 use crate::linalg::{self, EngineError, ScaleGrid};
@@ -157,7 +158,17 @@ pub(crate) fn relative_attention_forward(
         let count = input.len() / inputs;
         let mut projected = vec![0.0f32; count * outputs];
         view.matmul(&mut projected, input, outputs, inputs, count)?;
+        // Every projection returns the stated stream type (BF16 under D128).
+        stated::hold(config, &mut projected);
         Ok::<_, EngineError>(projected)
+    };
+    // The convolutions are f32 modules on BF16 inputs: they compute in f32 and return the
+    // input's type (`modeling_inkling2.py` 290-291, 339-340).
+    let held = |mut rows: Vec<Vec<f32>>| {
+        for row in &mut rows {
+            stated::hold(config, row);
+        }
+        rows
     };
     let vector = |name: &str, len: usize| {
         let values = linalg::decode_by_name(source, &format!("{prefix}.{name}"), limit)?;
@@ -183,20 +194,20 @@ pub(crate) fn relative_attention_forward(
         let k_taps = vector(names.conv[0], kv_width * kernel)?;
         let v_taps = vector(names.conv[1], kv_width * kernel)?;
         (
-            sparkflash_weights::short_conv::static_conv(
+            held(sparkflash_weights::short_conv::static_conv(
                 &raw_keys,
                 &state.key_history,
                 &k_taps,
                 kv_width,
                 kernel,
-            ),
-            sparkflash_weights::short_conv::static_conv(
+            )),
+            held(sparkflash_weights::short_conv::static_conv(
                 &raw_values,
                 &state.value_history,
                 &v_taps,
                 kv_width,
                 kernel,
-            ),
+            )),
         )
     } else {
         let mut convolved = Vec::with_capacity(2);
@@ -212,9 +223,9 @@ pub(crate) fn relative_attention_forward(
                 &project(names.conv_proj[side], kv_heads * kernel, dim, input)?,
                 kv_heads * kernel,
             );
-            convolved.push(sparkflash_weights::short_conv::dynamic_conv(
+            convolved.push(held(sparkflash_weights::short_conv::dynamic_conv(
                 rows_of, history, &table, &taps, kv_width, kernel, head_dim,
-            ));
+            )));
         }
         let values = convolved.pop().unwrap_or_default();
         let keys = convolved.pop().unwrap_or_default();
@@ -260,7 +271,7 @@ pub(crate) fn relative_attention_forward(
             _ => 1.0,
         };
         let at = row * query_width;
-        let heads_out = sparkflash_weights::relative_attention::attention(
+        let heads_out = sparkflash_weights::relative_attention::attention_typed(
             &queries[at..at + query_width],
             &gates[at..at + query_width],
             &state.keys,
@@ -283,6 +294,8 @@ pub(crate) fn relative_attention_forward(
                 value_norm: geometry.value_norm,
                 eps: config.norm_eps,
             },
+            // The weights crate rounds with its own bf16_round, so the wide parity mode is passed.
+            config.stated().bf16_stream && !crate::quant::wide_types(),
         )
         .map_err(|detail| shape(&what, detail))?;
         attended[at..at + query_width].copy_from_slice(&heads_out);
@@ -329,5 +342,7 @@ pub(crate) fn branch_conv(
     for (slot, row) in output.chunks_exact_mut(dim).zip(convolved) {
         slot.copy_from_slice(&row);
     }
+    // An f32 module returning its BF16 input's type (`modeling_inkling2.py` 290-291).
+    stated::hold(config, output);
     Ok(())
 }

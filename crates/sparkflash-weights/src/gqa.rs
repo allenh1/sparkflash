@@ -34,20 +34,43 @@ pub fn rotate_half(
     (theta, scaling): (f32, f32),
     position: usize,
 ) {
+    rotate_half_rounded(
+        values,
+        (heads, head_dim),
+        rotated,
+        (theta, scaling),
+        position,
+        |value| value,
+    );
+}
+
+/// [rotate_half] with every value the producer's typed expression returns passed through
+/// `round`: the cosine and sine as the rotary embedding casts them, each product
+/// (`q * cos`, `rotate_half(q) * sin`) and their sum (`modeling_qwen4_exp.py` 146 and 669-685).
+/// The identity is [rotate_half]'s arithmetic, bit for bit.
+pub fn rotate_half_rounded(
+    values: &mut [f32],
+    (heads, head_dim): (usize, usize),
+    rotated: usize,
+    (theta, scaling): (f32, f32),
+    position: usize,
+    round: impl Fn(f32) -> f32,
+) {
     if rotated < 2 {
         return;
     }
     let half = rotated / 2;
-    for head in 0..heads {
-        let base = head * head_dim;
-        for pair in 0..half {
-            let frequency = 1.0 / theta.powf((2 * pair) as f32 / rotated as f32) / scaling;
-            let angle = position as f32 * frequency;
-            let (sin, cos) = angle.sin_cos();
+    for pair in 0..half {
+        let frequency = 1.0 / theta.powf((2 * pair) as f32 / rotated as f32) / scaling;
+        let angle = position as f32 * frequency;
+        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = (round(sin), round(cos));
+        for head in 0..heads {
+            let base = head * head_dim;
             let left = values[base + pair];
             let right = values[base + pair + half];
-            values[base + pair] = left * cos - right * sin;
-            values[base + pair + half] = left * sin + right * cos;
+            values[base + pair] = round(round(left * cos) + round(-(right * sin)));
+            values[base + pair + half] = round(round(right * cos) + round(left * sin));
         }
     }
 }
@@ -67,6 +90,7 @@ pub fn attend(
         (keys, values),
         (heads, kv_heads, head_dim),
         0..positions,
+        |value| value,
     )
 }
 
@@ -88,7 +112,41 @@ pub fn attend_selected(
         (keys, values),
         (heads, kv_heads, head_dim),
         selected.iter().copied(),
+        |value| value,
     )
+}
+
+/// [attend] (over `selected` alone when given) with the producer's typed values passed through
+/// `round`: the f32 softmax's probabilities cast to the query's type and the attended heads as
+/// the probability-value product returns them (`modeling_qwen4_exp.py` 823-825); the scores
+/// stay f32. The identity is [attend]'s arithmetic, bit for bit.
+#[must_use]
+pub fn attend_rounded(
+    queries: &[f32],
+    (keys, values): (&[f32], &[f32]),
+    (heads, kv_heads, head_dim): (usize, usize, usize),
+    selected: Option<&[usize]>,
+    round: impl Fn(f32) -> f32 + Copy,
+) -> Vec<f32> {
+    match selected {
+        Some(selected) => attend_positions(
+            queries,
+            (keys, values),
+            (heads, kv_heads, head_dim),
+            selected.iter().copied(),
+            round,
+        ),
+        None => {
+            let positions = keys.len().checked_div(kv_heads * head_dim).unwrap_or(0);
+            attend_positions(
+                queries,
+                (keys, values),
+                (heads, kv_heads, head_dim),
+                0..positions,
+                round,
+            )
+        }
+    }
 }
 
 fn attend_positions(
@@ -96,6 +154,7 @@ fn attend_positions(
     (keys, values): (&[f32], &[f32]),
     (heads, kv_heads, head_dim): (usize, usize, usize),
     positions: impl Iterator<Item = usize> + Clone,
+    round: impl Fn(f32) -> f32 + Copy,
 ) -> Vec<f32> {
     let kv_width = kv_heads * head_dim;
     let groups = heads / kv_heads.max(1);
@@ -120,11 +179,15 @@ fn attend_positions(
         softmax(&mut scores);
         let target = &mut out[head * head_dim..(head + 1) * head_dim];
         for (position, probability) in positions.clone().zip(&scores) {
+            let probability = round(*probability);
             let value = &values[position * kv_width + kv_head * head_dim
                 ..position * kv_width + (kv_head + 1) * head_dim];
             for (slot, value) in target.iter_mut().zip(value) {
                 *slot += probability * value;
             }
+        }
+        for slot in target.iter_mut() {
+            *slot = round(*slot);
         }
     }
     out

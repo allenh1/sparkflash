@@ -291,7 +291,8 @@ fn load_entries(
     // The source's index, not the file's: it answers to the layout's slots.
     let index = source.index();
     let mut entries = Vec::with_capacity(index.weight_map.len());
-    for name in index.names() {
+    // A stacked expert tensor is planned by its views' per-expert names.
+    for name in source.planned_names() {
         let header = source
             .header(name)
             .map_err(|error| format!("{name}: {error}"))?;

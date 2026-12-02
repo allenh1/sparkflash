@@ -322,6 +322,35 @@ pub const KDA_TENSORS: KdaTensors = KdaTensors {
     out: "attn.o_proj.weight",
 };
 
+/// The stack's own tensors around its blocks (the embedding, its norm, the final norm and the
+/// head) and the norms each block's attention and FFN read their input through, below its
+/// `layers.N.` prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackTensors {
+    /// The token embedding, `[vocab, dim]`.
+    pub embed: &'static str,
+    /// The output head, `[vocab, dim]`.
+    pub head: &'static str,
+    /// The final norm's gain, `[dim]`.
+    pub norm: &'static str,
+    /// The embedding row's RMSNorm gain, `[dim]`, when the stack states one.
+    pub embed_norm: &'static str,
+    /// A block's attention input norm, `[dim]`.
+    pub attn_norm: &'static str,
+    /// A block's FFN input norm, `[dim]`.
+    pub ffn_norm: &'static str,
+}
+
+/// The stack's own tensor names.
+pub const STACK_TENSORS: StackTensors = StackTensors {
+    embed: "embed.weight",
+    head: "head.weight",
+    norm: "norm.weight",
+    embed_norm: "embed_norm.weight",
+    attn_norm: "attn_norm.weight",
+    ffn_norm: "ffn_norm.weight",
+};
+
 /// The first next-token stage's entry norm: the tensor a stated stack's next-token layer is known
 /// by (GLM-style MTP layers carry `enorm`, `hnorm` and `eh_proj`; the release's DSpark stage
 /// carries none of them).
@@ -385,6 +414,9 @@ pub const POOLED_INDEXER_TENSORS: PooledIndexerTensors = PooledIndexerTensors {
     pool_ape: "attn.indexer.kpool_ape",
 };
 
+/// A tensor's name suffix and its rank's `(rows, columns)`.
+pub type NamedShape = (&'static str, (usize, usize));
+
 /// One rank's shapes of a stated stack's absorbed MLA at `layer`, with its pooled indexer when the
 /// layer is an index source: q_a, the kv_a latent and their norms whole, the query's and kv_b's
 /// rows by the rank's `heads`, o_proj's inner axis (a partial the base sums), and the pooled
@@ -396,7 +428,7 @@ pub fn absorbed_mla_rank_shapes(
     values: &ModelConfig,
     layer: usize,
     heads: usize,
-) -> Result<Vec<(&'static str, (usize, usize))>, String> {
+) -> Result<Vec<NamedShape>, String> {
     let latent = values
         .absorbed_latent
         .ok_or_else(|| format!("layer {layer} is a stated MLA without the absorbed latent"))?;
@@ -643,20 +675,17 @@ impl TensorPlan {
     }
 
     fn push_globals(&mut self, config: &ModelConfig) {
+        let names = STACK_TENSORS;
         self.plain(
-            "embed.weight",
+            names.embed,
             DType::BF16,
             vec![config.vocab_size, config.dim],
         );
-        self.plain(
-            "head.weight",
-            DType::BF16,
-            vec![config.vocab_size, config.dim],
-        );
-        self.plain("norm.weight", DType::BF16, vec![config.dim]);
+        self.plain(names.head, DType::BF16, vec![config.vocab_size, config.dim]);
+        self.plain(names.norm, DType::BF16, vec![config.dim]);
         // The embedding row's RMSNorm gain (`embedding.norm = rms`).
         if config.stated().embedding_norm {
-            self.plain("embed_norm.weight", DType::BF16, vec![config.dim]);
+            self.plain(names.embed_norm, DType::BF16, vec![config.dim]);
         }
         // The block residual's head entry reads one query row before the final norm.
         if config.block_residual.is_some() {

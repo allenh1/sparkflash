@@ -32,6 +32,9 @@
 //! A fourth argument, `DUMP_DIR`, also writes the first prompt's prefill boundary table there:
 //! one little-endian f32 file a layer and tensor (`L<layer>-<name>.f32`) and `shapes.json`
 //! naming each file's shape, for a layer-by-layer comparison with a device arm's dump.
+//!
+//! `--tensor-limit ELEMENTS` raises the largest single tensor the pass materialises, for a
+//! release whose embedding or head is past the default (Inkling-2-Small's embedding is 926M).
 
 use std::path::Path;
 
@@ -39,11 +42,12 @@ use sparkflash_model_deepseek_v41::config::ModelConfig;
 use sparkflash_model_deepseek_v41::forward::boundary::BoundaryData;
 use sparkflash_model_deepseek_v41::forward::{InferenceEngine, SequenceState};
 
-/// The largest single tensor the reference will materialise.
+/// The largest single tensor the reference will materialise unless `--tensor-limit` says more.
 const TENSOR_LIMIT: usize = 512 * 1024 * 1024;
 
 const USAGE: &str = "usage: host-reference CHECKPOINT PROMPTS.json MAX_TOKENS [DUMP_DIR] \
-                     [--tokenizer FILE | --ids-compressed] [--tops FILE]";
+                     [--tokenizer FILE | --ids-compressed] [--tops FILE] \
+                     [--tensor-limit ELEMENTS]";
 
 /// How many alternatives `--tops` records a position, as many as the served comparison asks for.
 const TOPS: usize = 8;
@@ -53,12 +57,20 @@ fn main() -> Result<(), String> {
     let mut tokenizer = None;
     let mut ids_compressed = false;
     let mut tops_file = None;
+    let mut tensor_limit = TENSOR_LIMIT;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--tokenizer" => tokenizer = Some(args.next().ok_or(USAGE)?),
             "--ids-compressed" => ids_compressed = true,
             "--tops" => tops_file = Some(args.next().ok_or(USAGE)?),
+            "--tensor-limit" => {
+                tensor_limit = args
+                    .next()
+                    .ok_or(USAGE)?
+                    .parse()
+                    .map_err(|error| format!("--tensor-limit: {error}"))?;
+            }
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}; {USAGE}")),
             _ => positional.push(arg),
         }
@@ -84,7 +96,7 @@ fn main() -> Result<(), String> {
     let source =
         sparkflash_model::layout::open_checkpoint(dir, &dir.join("model.safetensors.index.json"))
             .map_err(|error| format!("checkpoint: {error}"))?;
-    let mut engine = InferenceEngine::new(config.clone(), Box::new(source), TENSOR_LIMIT)
+    let mut engine = InferenceEngine::new(config.clone(), Box::new(source), tensor_limit)
         .map_err(|error| format!("engine: {error}"))?;
     match (tokenizer, ids_compressed) {
         (Some(_), true) => return Err("--tokenizer and --ids-compressed disagree".to_owned()),

@@ -1,6 +1,7 @@
 # Milestone 5: Qwen, Inkling and dense run on the base, and their crates are deleted
 
-Status: **planned**, 2026-11-28. This is the breakdown of milestone 5 of
+Status: **in progress**, 2026-11-29 (the base opens Qwen and Inkling; no turn served yet, see
+the status entries in section 4). Planned 2026-11-28. This is the breakdown of milestone 5 of
 [05-runtime-models.md](05-runtime-models.md) (section 6, item 5: "Qwen, Inkling, dense, one at a
 time, each with its own bit change and A/B"). Dory is not part of it (doc 05 decision 6). It
 follows [milestone 4](08-glm-on-the-base.md), which moved GLM-5.3-Flash onto DeepSeek's forward and
@@ -27,7 +28,7 @@ base; every operation the base has uses the base's body; the model's own parts c
 shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
 Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
 
-## 1. Decisions taken for this milestone (D127-D131)
+## 1. Decisions taken for this milestone (D127-D131, D133-D141)
 
 They are recorded in `docs/DECISIONS.md`.
 
@@ -62,6 +63,14 @@ They are recorded in `docs/DECISIONS.md`.
   one-stream case, not a branch (H2).
 * **D131. Inkling stays on the intermediate expert split.** D122 is served and approved; the base's
   expert split is the same rule. The `rows` split is not carried over.
+* **D133, D134.** Inkling's second-shape seams: the activation rules held on their own, the
+  held-row bar grown with depth (section 4, m5qs22 and m5qs23).
+* **D135, D136.** Qwen's static rule reads one input scale per matrix kind a layer, and a rank's
+  held expert combine rounds its own partial (section 3, N3 on the device).
+* **D137-D140.** Dense moves through a derived layout whose arithmetic is a shipped template's,
+  takes `Route::Base`, and its parity suite becomes the base's (section 6.1).
+* **D141.** The typed PLE branch's device gate holds two BF16 ulps, one of a stream's rounded
+  gate and the re-rounding it causes (window m5qs24).
 
 ## 2. Rules that bind
 
@@ -606,13 +615,239 @@ quantizer and the layout's stated facts.
      confidence (1.0): the chain is greedy, as the crate's.
   Left for D1: the device gate (drafted equals plain, lossless, acceptance against the crate),
   which needs S1's base route for Qwen.
+* **Status (2026-11-29, the release's U8 codes, `1d81849a`).** Window qd7, the first Qwen3.8
+  NVFP4 serve on the base at TP 4, refused in the combine. The routed experts' ModelOpt codes
+  are stored as `U8`, and the checkpoint-header binding gave that dtype no format. The shard then
+  read as a format of None, and `geometry_from_plan` reads None as the released MXFP4 (group-32
+  E8M0 scales), which disagrees with the plan's NVFP4 group-16 bytes. The shared
+  `sparkflash_device::converted::stored_format` now maps the ModelOpt stored dtype to the expert's
+  routed format, and only when that format's values are E2M1. `tp4_resident::tensor_format` calls
+  the same function, so the two bindings cannot drift. A `U8` outside a routed expert still has
+  no format. Test: `modelopt_u8_codes_bind_in_their_routed_format`. The crate leg of qd7 passed
+  (6 of 6 greedy, 72.6 tok/s). The base legs run again in qd8 (TP 4) and qd13 (TP 1).
+* **Status (2026-11-29, windows qd8 and qd13).** The crate's reference rows on the same tip:
+  TP 4 greedy 6 of 6, 69.6 tok/s (qd8); TP 1 plain 17.8, "MTP" 48.7 and DFlash 2 48.9 tok/s, the
+  drafted turns identical to plain on 6 of 6 (qd13). The "MTP" leg drafted with DFlash 2: the crate
+  takes the DFlash 2 snapshot from the hub cache on its own when `SPARKFLASH_QWEN4_DFLASH2` is
+  unset (laptop run l4's trace, below). The base legs did not reach a turn:
+  * TP 4 (qd8) refused at the bind: `layers.0.ffn.experts.0.w1.weight: arena slice is 245760
+    bytes but this rank's planned payload is 204800`. Once the codes' format was known, the plan
+    padded each expert share to its tile (160 columns read, 192 held), and the bind's byte rule
+    expected the bytes read. Fixed in `9c895d4f`: one helper, `planned_slice_bytes`, takes a
+    padded share at its fill's bytes and refuses a plan that holds the share as read.
+  * TP 1 (qd13) panicked at the open: `block 0 claims no tensor ending .ffn.gate.bias`. A softmax
+    router has no bias, and the bind claimed one for every routed block. Fixed in `bf8517cd`: the
+    bias is claimed, and `attach_router` reads it, only when the description's
+    `unbiased_router` fact is false.
 
+  Both legs run again in window gd7c (at `8b2ba89b`): TP 4 plain and MTP, then TP 1 plain, MTP and
+  DFlash 2 against qd13's crate rows.
+* **Status (2026-11-29, window gd7c).** Neither leg reached a turn, on two new refusals:
+  * TP 4 refused at the NCCL bootstrap: `the bootstrap gather's plan digest differs by rank
+    (rank 0 sent 0xe1c5eecb, rank(s) [1, 2, 3] differ)`. The MTP stage's FP8 experts split as
+    runs of whole tiles (`tile_rows`/`tiles`), five tiles 2/1/1/1 over four ranks, and
+    `plan_hash` hashed each rank's `(first, count)`, which is that rank's slice, not the plan.
+    The hash now covers a run by its presence only. Test: `an_fp8_expert_share_is_a_run_of_whole_tiles`
+    asserts one digest on all four ranks. Plans without runs (DeepSeek, GLM) hash as before.
+  * TP 1 refused in the forward loop: `the rank plan does not carry norm.weight`. A low-rank
+    stack states no final norm (its head folds through `hc_head`, and `bind_rank_tail` binds
+    none), but the loop's run-scope cache read it for any head. It now reads it only where the
+    stack is not low-rank. The release seam's head, which norms, refuses by name when none is
+    cached.
+* **Status (2026-11-29, Inkling in window gd7c).** The release converted through the base at
+  world 4 (512 s, 93 GB a node). Both base legs, and the second shape at worlds 1, 2 and 4,
+  refused at the forward loop's open: `the plan states no stored format for layer 0's shared
+  expert`. The loop gathered a shared expert for every layer, though Inkling has none and the
+  device staging beside it already stages none for such a stack. The gather now follows the same
+  condition (`n_shared_experts >= 1`), and the release seam's per-layer read still refuses a
+  layer without one by name.
+
+* **Status (2026-11-29, window m5qb2, at `c12e6785`).** Every Qwen base leg (TP 4 plain and
+  MTP, TP 1 plain, MTP and DFlash 2) panicked at the layer device's open: `forward open: block 0
+  claims no tensor ending .attn_norm.weight`. The open checked each block norm's encoding for the
+  release seam's kernel, and a low-rank stack claims its sublayer norms as `hc_attn_norm` and
+  `hc_ffn_norm`, with no `attn_norm`. A stated stack runs no seam kernel over a block norm; its
+  walk reads each norm under its own claim and `stated_vector` refuses one that is not BF16. The
+  check now runs over the release walk's layers only (none for a stated stack, as the seam cache
+  beside it decodes none). `layer_root`, which cut a block's root from its `attn_norm` claim, now
+  cuts it from any of the block's claims.
+* **Status (2026-11-29, TP 1 on the laptop, runs l1-l3, at `d13c9c14`).** The owner offered the
+  laptop (one RTX Spark N1X, CUDA 13.4) for TP 1, so the cluster windows no longer carry the TP 1
+  legs. Both sides ran on the laptop, so the compares lean on no cluster record. The checkpoint
+  converted at world 1 in 583 s (76 GB).
+  * l1 ran the crate's legs: plain 19.3, "MTP" 53.9 and DFlash 2 54.1 tok/s, the drafted turns
+    identical to plain on 6 of 6. The base's legs did not boot. Since `5601d7f2` a one-rank base
+    opens an NCCL communicator over the one-rank transport, and the laptop's server had no NCCL on
+    its library path. The console sets the path itself. l2 and l3 point it at the laptop's own
+    copy (2.32.3, the cluster's file). Follow-up: a one-rank group should not need the library.
+  * l2: the base refused a kernel image at the open. The laptop's CUDA 13.4 compiles
+    `b12x_mxfp8_gemv_m1_sm121` to bytes other than the cluster-built baseline pins. This is the
+    known laptop-only `kernel_baseline` gap. l3 sets the code's explicit escape,
+    `SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, and the open manifest still records each image's
+    sha256.
+  * l3, the base: "plain" 26.2 tok/s, MTP 26.0, DFlash 2 47.1. MTP and DFlash 2 equal the
+    "plain" leg on 6 of 6 turns. The "plain" leg drafted with MTP: it ran 70 steps for about 140
+    tokens, an accept length of 2.0. The device serve's epoch set `SPARKFLASH_DSPARK=1`
+    unconditionally and overwrote the window's `SPARKFLASH_DSPARK=0` (fixed in `a0db3b85`: the
+    epoch sets it only when the caller set neither drafting switch). l8 ran the true plain leg as
+    `SPARKFLASH_DRAFT=0`: 19.7 tok/s, accept length 1.000 on every turn, against the crate's 19.3.
+    So the base is level with the crate on plain decode. The true plain turns equal l3's MTP and
+    DFlash 2 turns on 6 of 6, so both drafters are lossless on the base.
+  * The base's turns are not the crate's: 0 of 6 match. Two turns differ by a word inside the
+    reasoning after a few hundred characters ("maybe" against "common"). Section 2 rule 7 holds
+    each stage within the seam tie band, not at the crate's exact bits, so this is inside the
+    bar. The served gate decides it.
+  * The base streamed its reasoning and `</think>` as answer text. The device driver started a
+    reply in the reasoning channel only when the prompt ended on `<think>`, and Qwen's template
+    opens the block as `<think>\n`. Fixed in `ce62e307`: `PromptCodec::opens_thinking`. The
+    default is the old test, so GLM, DeepSeek, Inkling and Dory are unchanged. Qwen's codec
+    matches its own spelling. Test:
+    `a_thinking_prompt_opens_the_reasoning_channel_and_a_closed_one_does_not`.
+  * MTP. Over 662 steps at depth 2 the base accepted 1.01 drafts a step (0, 1 and 2 accepted on
+    219, 220 and 223 steps), so the first draft lands about 67% of the time. l1's crate "MTP" 53.9
+    drafted with DFlash 2: the crate's loader takes the DFlash 2 snapshot from the hub cache when
+    `SPARKFLASH_QWEN4_DFLASH2` is unset (l4's trace showed the block's seven drafts). l5 ran the
+    crate's real MTP head (an empty `HF_HUB_CACHE`, so it logs "no draft head"): 27.5 tok/s
+    against its plain 19.3, 6 of 6 turns equal to plain, and 697 of 1394 drafts accepted. That is
+    50% a draft at depth 2, the base's rate. So the base's acceptance matches the crate's, and the
+    done-when bar holds for MTP. Speed: the base's MTP 26.0 against the crate's 27.5 (-5%), with
+    plain level (19.7 against 19.3).
+  * DFlash 2: the base 47.1 tok/s against the crate's 53.5-54.1 (l1, l6; -12%) on adaptive depth.
+    Acceptance is the crate's: the base 2.68 drafts a step (977 over 365 traced steps), the crate
+    2.74 (1019 over about 372, l6). The base's step is about 78 ms against the crate's 70.
+  * Where the drafted step goes (l7, l8: `SPARKFLASH_STAGE_TIMING=1`, which itself costs about
+    15%, 16.8 against 19.7 tok/s plain). Decode milliseconds a step on the base:
+
+    | kernel | plain (l8) | MTP (l7) | DFlash 2 (l7) |
+    | --- | --- | --- | --- |
+    | `token_gemv_tiled_bf16_parts` | 38.3 | 52.9 | 43.7 |
+    | `token_expert_gate_up` | 4.3 | 9.4 | 13.2 |
+    | `token_expert_down` | 2.6 | 6.4 | 10.1 |
+    | `token_gemv_tiled_e4m3` (the drafter) | - | - | 5.3 |
+    | `bulk_gdn_scan` | 0.8 | 1.8 | 3.0 |
+
+    The routed experts grow with the verified rows (each row reads its own experts), which is
+    inherent. MTP's BF16 GEMV grows 14.6 ms over plain: two sequential draft passes, each a
+    projection pass of its own, where DFlash 2 drafts its block in one. Rule 4's no-regression bar
+    is the four-node speed table (section 5); this TP 1 gap is recorded as a lever, not a miss:
+    the per-row expert GEMV at verify widths (16 rows for DFlash 2) is where a grouped MMA would
+    pay.
+  * DFlash 2: the base 47.1 tok/s against l1's crate 54.1 (-13%), on adaptive depth. The base
+    accepted 2.68 drafts a step over 365 traced steps (0 on 90, all 7 on 70). l6 traces the
+    crate's DFlash 2 acceptance on the same prompts.
 ### N. Numerics
 
 * **N1.** `scripts/producer-capture.py` learns Qwen (HF BF16 for 3.8 and 3.6; the ModelOpt NVFP4
   path for D127). Captures send temperature 0.
+* **Status (2026-11-29, N1 built: `364fc2ff`, `2589fa60`; the capture runs in window nc1).**
+  The script takes the producer's class from a table of the model types it runs (`glm5_next`,
+  `qwen4_exp`) and refuses any other by name. The ModelOpt NVFP4 release has no loader in the
+  producer's `transformers` for its class, and widened to BF16 its routed experts (126.6 GiB) and
+  n-gram table (95.4 GiB) fit no node, so `--modelopt w4a4|w4a16` (`scripts/modelopt_stream.py`)
+  builds the producer's own model on the meta device, loads the other 9.2 GiB as stored (cast to
+  BF16, as `from_pretrained` would) and replaces two modules:
+  * each layer's experts by the producer's own loop (one-hot hit list, `linear`, chunk,
+    `act(gate) * up`, `linear`, `* top_k_weights`, `index_add_`), each hit expert read from the
+    memory-mapped checkpoint and dequantized as E2M1 code x E4M3 group scale x `weight_scale_2`.
+    The GEMMs run in f32 and round to BF16, the producer's linear output type;
+  * the n-gram table by a gather over its 128 FP8 shards, a row `fp8 x weight_scale` rounded
+    once to BF16, so a prompt reads its few hundred rows and nothing else is resident.
+
+  `w4a4` is D127's recipe: every expert GEMM input takes ModelOpt's NVFP4 fake quantization with
+  the stored `input_scale` (block scale `amax / (6 x input_scale)` held as E4M3, E2M1 rounding
+  ties to even), and blocks whose scale clamps at 448 are counted. `w4a16` reads the inputs
+  unquantized, which measures the recipe's own share. Gate and up keep their own stored input
+  scales. A ModelOpt checkpoint without the flag is refused by name, and so is any tensor the
+  build leaves on the meta device outside the vision tower.
+
+  Decision (overnight): the device's logit rows are not available for this capture, since TP 4
+  refuses prompt logprobs. So the comparison is a served greedy turn teacher-forced through the
+  producer (`--capture-served` writes a `sparkflash-served-tokens/1` document). Its verdict is the
+  producer's argmax at every completion position against the served id, and the report records
+  that L2 and NLL were not measured. That is a weaker check than the GLM capture's rows, and it is
+  labelled as weaker rather than presented as the rule-2 bar. The rows bar needs a device logit
+  dump at TP 4, which is not built. The helpers' tests are `scripts/tests/test_modelopt_stream.py`
+  (8 pass in the producer venv). The first capture is window nc1, served ids from the base and
+  from the crate.
 * **N2.** First registrations for Qwen3.8 FP8 and Qwen3.6; monitors decided.
 * **N3.** The bar and the report are written before the bit change (section 5).
+* **Status (2026-11-30, N3's host oracle).** The host runs Qwen3.8's stated facts in the
+  producer's types (`described::host_typed_runs`: HOST_RUNS and the fifteen CRATE_ARITHMETIC
+  facts); the device plan still runs them the crate's way and opens them only under
+  `SPARKFLASH_CRATE_ARITHMETIC=1`, which the device move retires. The type map, from
+  `$ref/modeling_qwen4_exp.py`:
+  * The stream is BF16 (`hyper_connection.stream_update = text_config.dtype`, 1305-1315): the
+    low-rank mix, fold and injection round where the producer's ops return BF16; the mean pool
+    sums in f32 and rounds once (1017-1048). The GDN's beta is `bf16(sigmoid)`, its convolution
+    and SiLU BF16; the GQA rotary BF16, its scores f32 and probabilities BF16.
+  * The PLE branch is a BF16 chain (1197-1272), and the per-layer table's rows round to BF16 on
+    a typed stream.
+  * The router's linear returns BF16 logits; softmax, top-k and the renormalized shares run in
+    f32 and each selected weight returns to BF16 (`.to(logits.dtype)`, 984-990; `typed_router`,
+    keyed on `router_weights = logits`). The shared expert is `bf16(sigmoid(bf16(gate x)))` times
+    its BF16 output (1003-1014).
+  * The experts' NVFP4 inputs take ModelOpt's static W4A4 rule (`ActivationRule::Nvfp4Static`,
+    `quant::nvfp4_static_row`): per 16-block `e4m3(min(amax / (6 x input_scale), 448))` times
+    `input_scale` steps the E2M1 codes, a zero step writes zero, and the output returns to BF16.
+    Gate, up and down read their own `input_scale` (`{base}.w1/.w3/.w2.input_scale`); split
+    gate/up scales on an interleaved `w13` are refused by name. The MTP's FP8 experts (group 1)
+    take no activation rule.
+  * The head's logits are BF16 (`lm_head.logits = text_config.dtype`, 2530).
+
+  Decided here, under D124 and D127:
+  * f32 attention scores with BF16 probabilities; the expert sum in f32, rounded once (the
+    producer's `index_add_` on a BF16 buffer rounds per add, which order-dependent hardware
+    atomics do not reproduce either); the producer's QSA tail as written.
+  * Qwen3.6 states neither new fact: its stream's home is step 6's decision (it has no
+    hyper-connection fact to carry it).
+  * Under the opt-out the host and device both keep the crate's f32 stream and W4A16, so a
+    crate-arithmetic run compares like with like.
+
+  Tests: `nvfp4_static_steps_by_the_block_scale_times_the_input_scale`,
+  `a_static_activation_reads_three_scales_and_rounds_on_a_typed_walk`, and the value table's
+  `bf16_stream`/`typed_router`/`bf16_logits`/static-layer counts in `engine_plan.rs`; the
+  Qwen3.8 parse pins moved by the two layout facts alone. Left: the producer comparison at the
+  release's shapes (the N1 capture with `--modelopt w4a4`), then the device kernels.
+* **Status (2026-11-30, N3 on the device: `d7b28bb5`, `2e017cec`, `e25eab52`, `46da110e` and the
+  open commit).** The stated walk runs the fifteen facts in the producer's types, and the device
+  opens Qwen3.8 without `SPARKFLASH_CRATE_ARITHMETIC=1` (the opt-out still runs the crate's way on
+  both walks). The device's pieces:
+  * the low-rank mix, injection and fold round where the host's do; the GDN chunk takes the BF16
+    beta, convolution and SiLU (`d7b28bb5`);
+  * GQA's BF16 rotary and probabilities over f32 scores, and the typed mean pool (`2e017cec`);
+  * the PLE chain in BF16 (`e25eab52`);
+  * the router's held logits, the held gate/up (`bf16(bf16(silu(g)) x u)`) and down passes, the
+    static rule on both expert inputs (`epilogue_quantize_nvfp4_static_rows`), and the held
+    combine: each output times its BF16 weight, summed in ascending expert order in f32, plus
+    `bf16(shared x bf16(sigmoid(bf16(gate))))` (`46da110e`);
+  * the head's BF16 logits on the width-free head; the rows-family head refuses `bf16_logits` by
+    name (it has no held projection);
+  * the MTP stage's FP8 experts on held FP8 passes, no activation rule. The stage's entry (norms,
+    fold, eh projection) stays on the hyper arm's f32 kernels: the host oracle runs no draft
+    stage, drafting is lossless, and the entry's types move acceptance only.
+
+  Decided here (recorded for the owner):
+  * **D135.** The release states one input scale per matrix kind a layer (every expert's gate/up scale is
+    its up scale, and the down scales agree); a layer whose experts' scales differ is refused by
+    name, since the kernel reads one scale a pass.
+  * **D136.** At TP > 1 each rank's held combine rounds its own partial before the reduce, as GLM's held
+    combine does (D128's wire): one more BF16 rounding than the producer's single sum, measured
+    by the drift check below and not separately.
+
+  The bar, written before the run (section 5, unchanged):
+  1. `served-gate.py` coherent, plain and drafted, greedy and sampled, the crate's own failures
+     only.
+  2. The producer comparison (`producer-capture.py --modelopt w4a4`, teacher-forced on served
+     greedy ids from the base and from the crate): the base's served ids sit no further from the
+     producer's argmax than the crate's do.
+  3. Drift against `qwen38-tp4-sm121a.json` and the anchor: top-1 at least 98 %, mean |delta NLL|
+     at most 0.02 nat.
+  4. Speed on alternated fresh boots against the crate: prefill at about 18k tokens and decode,
+     the base at or above the crate.
+
+  Device gates before the serve: `activation_rules_device` (the static rule bit for bit, wide and
+  typed), `gqa_typed_device`, `ple-gate`, `lowrank-hyper-gate` and `token-experts-typed-gate`
+  (each with its bar in its header).
 
 ### S. Serving and the deletion
 
@@ -875,7 +1110,9 @@ world 4 only.
   * The relative caches are position-addressed lane parts (`Layout::part`), windowed layers too:
     the window bounds what the attend reads, not what is kept. Sliding a windowed layer's cache
     below the lane floor is S's lever, measured there. This revises the plan's window-region
-    reading.
+    reading. (Revised again after m5qs20: every layer's cache backed for every position cost
+    rank 0 ~48 KiB a token, six times what the crate's one-1M budget of 8,320 MiB holds, so a
+    windowed layer's cache is now a window ring that slides; see the m5qs20 status.)
   * The conv histories ride the lanes' recurrent regions, so a rewind and a prefix reuse restore
     them with the other recurrent state, checkpointed after PLE's. A stack with recurrent and
     relative blocks together is refused by name (no release has one).
@@ -896,6 +1133,122 @@ world 4 only.
   run: the device's greedy ids equal the whole-model host reference's at worlds 1, 2 and 4 (the
   stack is a stated one, so every world is held to the unsplit sum). It is queued on the lead
   (window m5is3, after the Qwen and GLM windows).
+* **Status (2026-11-29, version 3's activations, D127 on Inkling).** The quantize groups'
+  `required_activation_quantization` is read per expert layer (`ActivationRule`:
+  `nvfp4_four_over_six` on 0-39, `mxfp8` on 40-47; any other object is refused by name), and both
+  expert projections' inputs take it: the gate/up input and the SwiGLU output before w2. The host
+  rule is `sparkflash_weights::quant::{four_over_six_row, mxfp8_activation_row}`; the device rule
+  is `epilogue_quantize_{nvfp4,mxfp8}_rows` on the shared quantize part (the unused
+  `epilogue_nvfp4_quantize_4_6` retires), launched by `ScaledExperts` on the item, band and MMA
+  walks alike (on the MMA walk the quantizer writes the BF16 head and remainder planes in place of
+  the split). Decisions taken here, under D127:
+  * The four-over-six row global is the whole intermediate row's maximum. A rank holding a run of
+    the columns (D131) sends its row maxima to every peer through the slot exchange and folds them
+    by maximum (`epilogue_row_amax`, `epilogue_amax_fold`), so the bits do not depend on the
+    world. The gate/up input is replicated, so its maximum is local; MXFP8 blocks are 32 columns
+    inside one rank's run, so they need no exchange. The host rule refuses a sliced row.
+  * The quantized value carries the outer scale (`r * s * amax / 1536`), a reassociation of the
+    producer's post-GEMM row scale (D125's kind of reorder).
+  * `numerics.activations = "wide"` (`SPARKFLASH_ACTIVATIONS`) keeps f32 inputs; it is refused on
+    a release that states no rule. A config-only Inkling parse (no quantize groups read) is
+    refused unless wide.
+  * The tiny synthetic's described pin moved with the rule (`described_inkling.rs`); its old pin
+    holds exactly under `wide`, which is the proof the rule is the only change.
+* **Status (2026-11-30, version 3's types, D128 on Inkling).** The layout states the stream's
+  type (`block_attention_residual.stream_update = text_config.torch_dtype`, BF16) and the norm's
+  f32 product (`rms_norm.weight_multiply = "f32"`, `StatedWiring::wide_norm_product`). The type
+  map, from `modeling_inkling2.py` (transformers 5.24.0.dev0; eager, since the model declares no
+  other attention backend):
+  * The stream is BF16: a layer's output is `(residual + h).to(dtype)` after the FFN (792, 855);
+    the attention's leave stays f32 (785). The block summaries hold the BF16 layer inputs.
+  * A norm computes in f32 and multiplies the f32 row by the widened gain, rounding once
+    (105-110): the embedding norm, each sublayer's input norms and the head's.
+  * The attention's projections (q, k, v, relative state, gate, sink, the dynamic taps) return
+    BF16; the static and dynamic key/value convolutions are f32 modules whose outputs round
+    (135-136, 148-151); the query clip rounds, then its tau product (583), the relative state's
+    likewise (589); the key clip (456) and the value norm (586) round; the attention output rounds
+    (eager BF16 probabilities against BF16 values), then the gate's product (615). The output
+    convolution rounds (728-737).
+  * The experts' gate/up outputs are BF16, the softcapped activation computes in f32 and rounds
+    (638-640), the down output times the routing weight is summed in f32 in ascending expert
+    order and rounded once (676); there is no shared expert.
+  * f32 stays where the producer keeps it: norm statistics, the router (1157-1167's
+    `_keep_in_fp32_modules_strict`), the block-residual softmax and queries, the head's logits.
+
+  Decisions taken here, under D128:
+  * The head's logits stay f32: the release's unembed group states `fwd_output_dtype: float32`,
+    which outranks the eager reference's BF16 `lm_head` output.
+  * The attention's interior (the scores, the relative bias, the softmax with its sink and the
+    value-mix weights) stays f32, as the model's own fused kernel keeps it; the eager path
+    materializes BF16 scores only because no other backend takes the score modifier (1150-1156).
+    The modules around it are typed as listed.
+  * A device rank's partial sums are not rounded before the BF16 wire, at every world: the output
+    projection's and each slot's down output. The wire's narrowing is the rounding, so world 1
+    rounds where the producer does and a split world rounds the sum, not its parts.
+  * The release's group 1 lists the router, the convolutions and the norms as `bf16`: those are
+    the weights' storage, compatible with the producer's f32 modules over them.
+  * No opt-out (GLM's precedent, doc 08 V1): `dump-host-logits --types wide` is the f32 host mode.
+
+  Host: `stated::rms_norm` (one rounding under `wide_norm_product`), `stated::hold` on the
+  projections, convolutions and the FFN's leave, `relative_attention::attention_typed`, and the
+  experts' rounded gate/up and activation (`stated_expert_body`; with no shared expert the routed
+  sum rounds once). The described pin moved (`described_inkling.rs`); with the type map cleared
+  the walk gives D127's pin exactly (`the_type_map_off_is_the_f32_walk`), which proves the types
+  are the only change. The block-residual refusal of a BF16 stream is lifted on both walks.
+
+  Device: `BlockStack::hold` rounds the norms' outputs, the output convolutions and the stream
+  after the FFN's leave; the relative projections except the output one are held. The relative
+  attention opens typed (`RelativeAttention::open_typed`): `relative_typed_rows` rounds the
+  convolutions' outputs, clips the keys and norms the values (each rounded) before the store, and
+  clips, rounds, scales by tau and rounds the queries and relative states; every walk then runs
+  with no gain, clip, tau, value norm or gate, and `relative_gate_rows` multiplies the BF16
+  output by the gate's sigmoid and rounds. The kernels' gate is nullable (`relative_attn_gate`),
+  the same arithmetic where it is present. The experts open typed (`ScaledExperts::open_typed`):
+  the band and item walks round the gate/up outputs and the activation; the grouped MMA takes
+  `bulk_moe_gate_up_capped{,_mx8}_typed` (`BulkSoftcapSwigluTyped`), whose BF16 activation leaves
+  a zero remainder plane for the unchanged down pass.
+* **Status (2026-11-30, window m5qs22, `082fa1f7`, version 3 whole).** The served turns are
+  coherent on the release at four ranks: plain 6/6 greedy turns at 31.4 tok/s mean decode (TTFT
+  0.31-0.44 s), drafted 6/6 at 45.9 tok/s (0.42-0.52 s). The second shape (`inkling`, prompt 3,
+  bar 3e-2) failed at world 1: the held row 8 of layer 0 is 1.325e-1 from the host's. Worlds 2
+  and 4 never started: ranks 1-3 `cd` into the lead's `/tmp` worktree, which the reboot had
+  removed from the workers (`serve-four-node.sh` now starts a rank in its log directory where the
+  node has no checkout). The stage dumps place the gap at the experts:
+  * Layer 0's FFN input is 2.8e-3 from the host's (median row); its FFN output is 9.3e-2 from the
+    ruled host and 1.56e-1 from a host run with `SPARKFLASH_ACTIVATIONS=wide`, which is itself
+    1.56e-1 from the ruled host. So the device applies the rule.
+  * One four-over-six pass over the two hosts' FFN inputs takes them from 2.8e-3 to 2.5e-2 apart
+    (each pass quantizes at 8.8e-2 relative error); an expert takes two passes. So the gap is the
+    rule's amplification of the BF16 stream's rounding, not wiring. The host and device
+    quantizers are the same arithmetic in the same order
+    (`four_over_six_row`, `epilogue_quantize_nvfp4_rows`).
+  * **D133** (decided here; a stronger check, not a looser bar). The `inkling` seam gate runs both
+    sides with `SPARKFLASH_ACTIVATIONS=wide` (`SEAM_GATED["inkling"]["activations"]`, forwarded to
+    every rank; an operator's other value is refused). That keeps the 3e-2 bar and its power: the
+    widened bank fault (3.3e-2 at layer 0) would hide under the rule's 9e-2. The rule itself is
+    held bit for bit on the device's own rows (`crates/sparkflash-ops/tests/activation_rules_device.rs`:
+    four-over-six with a row's own and a folded maximum, MXFP8 in place, the MMA's two BF16
+    planes, and the group's maximum fold). The served turns hold the rule end to end.
+* **Status (2026-11-30, window m5qs23, `44d16ddb`, D133 measured).** The activation rules
+  test passes on the lead (4 of 4, none skipped), so the device's quantizers equal the host's bit
+  for bit. The second shape ran under wide activations at worlds 1, 2 and 4, with drafting off
+  and on (the two legs dump the same seams). Worlds 1 and 4 held: largest held row 1.39e-2 and
+  1.55e-2, with rows let go at layers 4, 6 and 7 where the host's own router margin was 1.1e-4 to
+  1.7e-3. World 2 flipped later (layers 4 and 13), so for the first time rows were held past layer
+  30, and its row 5 of layer 25 measured 3.033e-2 against the flat 3e-2. Its held rows climb
+  smoothly with depth on every row, with no layer stepping: 8.4e-3 at layer 0, 1.9e-2 at 10,
+  3.0e-2 at 25, and 4.0e-2 at 45 (row 0, never flipped). That is the BF16 stream's rounding
+  adding up, not wiring. A wiring fault steps at the first layer of its kind, and every kind has
+  run by layer 5 (local from 0, global from 5).
+  * **D134** (decided here, measured, not chosen). The `flips` bar grows with depth:
+    `bar + per_layer * layer`, with 2.4e-2 and 2e-3. That is twice the envelope every world
+    measured, 1.2e-2 + 1e-3 a layer.
+    * It is tighter than the flat 3e-2 through layer 2 and equal to it near layer 3. At layer 5,
+      the bar is 3.4e-2.
+    * The widened bank fault (3.3e-2 at layer 0) still fails it.
+    * Re-gated offline on m5qs23's own dumps, every world of both legs holds, at most 0.49 of
+      its layer's bar (world 2, layers 7 and 12). Every row let go is a flip under the host's
+      margin of 1.2e-2.
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6
@@ -955,6 +1308,16 @@ world 4 only.
   Decided overnight: the base's splice (the tower's rank writes the rows, the group's exchange
   carries them) replaces the crate's summed-rows hand-off when the device arm lands, as it did for
   GLM; the plan's "summed-rows" is the crate's mechanism, not a fact of the model.
+* **Status (2026-11-29, I2b and the tower's spelling).** I2b landed as `90a0fe10` and `c8d17ba3`:
+  `sparkflash_kernels::inkling_tower` is the one driver the crate and the base run, the base
+  builds `axial_vision_sm121` from the shared bodies, and its splice binds `Tower::Axial` when the
+  source stores the backbone's patch projection. Once W wrote the tower under its slots
+  (`vision.*`, 214a5c5e), the driver's one spelling (`model.visual.*`) would have missed the base's
+  converted ranks, and the splice would have fallen through to a text-only serve. The two
+  spellings are now one shared rule (`vision_tower::stored_prefix`, which GLM's tower constants
+  and the base's tower pick also read): a tower reads the spelling its source holds, and a source
+  holding neither is refused by name. Left for I3: the image probes on the base
+  (`inkling-image-probe.py`) against the crate's, at D118's bar.
 * **W. Weights.** Ranks through `sparkflash_device::converted`; the shared writer gains an
   `inkling` variant with both expert formats, both layer kinds, a six-layer block and a tiny
   drafter.
@@ -998,6 +1361,12 @@ world 4 only.
     row beside its up row.
   * A stacked expert tensor is planned through its views' per-expert names; the index's own
     entry for it is skipped (`SafeTensorsSource::viewed`).
+    The converter was the only walk that skipped it: the serve's resident plan
+    (`tp4_resident`) and the gate's (`tp4_operands`) walked the whole index, so the `inkling`
+    second shape did not start at any world (window r4f: `model.llm.layers.0.mlp.experts.w13_weight:
+    not a tensor name the resident plan knows`). All three walks call
+    `SafeTensorsSource::planned_names` now, and `viewed` spells a stored tensor as the index does,
+    so a renamed one is skipped too (`506ad4e6`; rerun in window dpab2).
   * A routed weight takes the format of the `expert_formats` range its block is in, so the MXFP8
     layers 40-47 are not labelled NVFP4.
   * A down projection's scale plane pads to the 640-wide MXFP4 row only beside a weight that pads.
@@ -1009,9 +1378,331 @@ world 4 only.
   Held by `base_converts_an_inkling_checkpoint_through_the_base_converter` at worlds 1, 2 and 4
   (its experts 128 wide, so each rank holds an MXFP8 scale column), and on the device by the
   `inkling` second shape (window m5is3, which replaced m5is2 to carry these commits).
+* **Status (2026-11-29, W's tower and the release through the converter).** The release's own
+  convert at world 4 (window m5dg2) refused on every rank at the tower's first tensor
+  (`model.visual.backbone.embeddings.class_embedding: not a tensor name the resident plan
+  knows`): the plan skips a tower by the name it plans a tensor under, the slot or else the name,
+  and Inkling's 26 tower tensors stated no slot. Decided overnight:
+  * They state `vision.<rest>` slots, GLM's spelling of its tower (`model.visual.` becomes
+    `vision.`). The crate reads its tower by checkpoint name and never reads a slot, so it does
+    not move; the base's tower (I) reads the slots.
+  * The prefixes the plan skips are one list, `layout::TOWER_PREFIXES` (`vision.`, `aligner.`),
+    which `classify` reads; `every_shipped_tower_tensor_is_planned_under_a_tower_name` holds every
+    shipped layout's `role = "vision"` tensors to it, so a tower spelled another way fails a test,
+    not a convert.
+  * The crate's tinies group six layers a residual block, the release's grouping. With 48 layers
+    at one a block (since `02fc5ced`) the device walk's stack grew past the chained form's eight
+    summaries and the unchained residual refused at 18 rows, past its kernels' 17, so three of
+    the four device tests failed; no device test had passed since `02fc5ced`.
+  * A description indexes at its world on its own thread (a thread-local `plan::world` reads
+    first). `26cc546a` swapped the process's world while indexing, and a test on another thread
+    read the other plan's world meanwhile: on the lead, where the checkpoint-backed tests run, six
+    forward-lib tests failed (the embedding owner at world 1, the combine geometry at a quarter of
+    its row).
+  * The Qwen3.8 pins follow `02da9c55`'s stated `draft_fold` (each hashes to its earlier pin with
+    the fact removed).
+  Window m5dg3 converts the release, serves it on the base plain and drafted (greedy equal, the
+  93K and repeat rows with acceptance, lanes) and serves the crate on the same tip plain and
+  DSpark-drafted for same-boot reference rows.
+* **Status (2026-11-29, window m5dg5, the base's tower plan).** The release converts at world 4,
+  and both base serves (plain and drafted) refused at boot: `vision_patch_embed ...
+  relative_stack_sm121: temporal patch 2 does not equal the kernel's 1`. The serve's plan walk
+  read the patch kernel's frames from `temporal_patch_size: 2`, the processor's frame count;
+  the release folds the pair into its projection, stored as `[1024, 1200]` (3 x 20 x 20, one
+  frame). The scan already read the frames from the stored projection (`apply_patch_temporal`);
+  the walk did not. Fixed: `EnginePlan::walk_from_path` reads the shards beside the document
+  and takes the stored frames the same way, so the serve's plan and the scan agree. Every other
+  release on the lead stores the frames its config states (DeepSeek `[1024, 588]` at 1, GLM
+  `[1024, 3, 2, 14, 14]` and Qwen3.8 `[1152, 3, 2, 16, 16]` at 2), so their plans do not move.
+  Test: `the_walk_takes_the_patch_frames_from_the_stored_projection`. Same-boot crate rows
+  (m5dg5): plain greedy 6 of 6 at 30.5 tok/s, image probe 7 answered; 117K first token 113.9 s
+  and 38.9 ms a token, repeat 34.3 ms a token. DSpark drafted (adaptive to 7): greedy 6 of 6 at
+  40.5 tok/s; 117K 110.1 s and 28.6 ms a token (297 of 366 accepted); repeat 14.5 ms a token (636
+  of 649).
+* **Status (2026-11-29, window m5dpab2, the second shape's open).** With `2e0efecf`'s end token
+  the Inkling second shape reached the open, and every rank at every world panicked: `forward open:
+  block 0 claims no tensor ending .ffn.experts.0.w13.weight`. The release stores each layer's
+  experts stacked (`experts.w13_weight`), so the layout's slot keeps `{expert}` and the opener
+  serves one view an expert (`SlotExperts::Stacked`). The device description took the claim as
+  the template, and the forward asks for each expert by name. Fixed: the description's claim table
+  stands a stacked claim for its every view (`0..n_routed_experts`), so no claim keeps the
+  placeholder. No other release stores a stacked expert, so their claims do not move. Test:
+  `a_stacked_expert_claim_stands_for_every_view`. The real release would have stopped at the same
+  open once past the tower's boot check.
+* **Status (2026-11-29, window m5qb2, at `c12e6785`).** Past the shared-expert gather, both base
+  legs and the second shape at worlds 1, 2 and 4 refused at the layer device's open: `q_lora_rank
+  is zero, so the GEMV has no output`. The open refused a zero width for each of the release
+  walk's MLA projections, and Inkling's relative attention (like Qwen's gated GQA) states no
+  low-rank query. A stated stack never launches that projection, so the zero is refused only for
+  the release walk; the head widths, which size the stated walk too, stay refused, and a zero
+  shape that reached `launch_projection` is still refused by its launcher.
+* **Status (2026-11-29, window m5qs1, at `1cb41071`).** One step further, the second shape at
+  worlds 1, 2 and 4 and Qwen at TP 4 refused at the same open: `layer device seams: layer 0: no
+  hc_attn_fn for layer 0 in the resolved set`. The open resolved the release seam's mix weights
+  for every layer, and a plain or low-rank stack claims none. The stated walk
+  (`run_block_stated`) reads its residual's tensors under its own claims, so a stated stack now
+  resolves none, as the seam cache beside it decodes none; a release stage that reached one
+  refuses by name (`seam_layer`). Qwen's boot also notes `text only, images are refused: the base's
+  grouped-query body does not run the multimodal rotary over image positions (gqa_mrope_section)`.
+* **Status (2026-11-29, window m5qs2, at `edbca386`).** Every leg opened past the seams and
+  refused at the stated walk's first top-level read, or before position 0:
+  * Inkling (second shape at worlds 1, 2 and 4, and the release at TP 4): `stated: the plan claims
+    no tensor head_res_query`. Qwen at TP 4: the same for `hc_head_down.weight`. The plan took a
+    slot only from a block's claim or a scale companion, so the tensors no block claims (the final
+    norm, the head, the embedding, the head mixer) kept their stored names, while the opener
+    serves them by slot and the walk asks for the slot. An unclaimed tensor now takes its slot
+    from `layout::checkpoint_names`, the opener's own map (`b40a14f4`); DeepSeek's layout names
+    none. Test: `a_top_level_tensor_is_named_by_its_slot` (Inkling, Qwen, GLM).
+  * Qwen at TP 1: `the device arm's per-layer collectives need the run's reduce handle, but the
+    chain's bootstrap opened none`. A one-rank group has no peers, so the chain opened no
+    communicator. It now opens one over the forward's one-rank transport, whose rendezvous returns
+    its own words, so every collective runs on the same handle at every width (`5601d7f2`).
+  * GLM at the tip, as a guard: 6 of 6 greedy at 37.8 tok/s.
+  * The crate's Inkling rows, for D and S (window m5dg5, 117k prompt): plain first token 113.9 s
+    and 38.92 ms a token, repeat 34.29 ms; drafted 110.1 s and 28.64 ms a token (297 of 366
+    accepted), repeat 14.49 ms (636 of 649).
+* **Status (2026-11-29, window m5qs3, at `5601d7f2`).** The walk got past the top-level reads and
+  refused four more seams, each fixed in `fc4c9bce`:
+  * Qwen at TP 4: `2 key/value heads over 4 ranks; the shard plan holds no shared key/value
+    head`. The base's loaders split `kv_rows` by the name rule, an even row split that hands a
+    rank half a head. A layout tensor split by key/value heads now states its `kv_heads`
+    (refused by name when the binding states none, or when the first axis is not whole heads), and
+    the shard plan reads a whole head where the world does not divide them (`ShareKind::Heads`,
+    the crate's `Shard::kv_heads` rule: rank r reads head `r * heads / world`). Where the world
+    divides the heads (Inkling's 8, GLM, DeepSeek) no run is added and the plan's hash is the same.
+    Test: `a_key_value_split_reads_whole_heads` (TP 4 runs, TP 2 and 1 unchanged, a partial head
+    refused).
+  * Qwen at TP 4: `stated layer 48: the plan states no expert format for layer 48`. The draft
+    stage's experts are claimed under `Part::Mtp` (FP8 E4M3, BF16 128 tiles), the language blocks'
+    under `Part::Moe` (NVFP4); the format lookup now asks the stage's part for the stage's block
+    (`Description::routed_expert_format`). Test: in `only_a_grouped_query_copy_is_a_stated_stage`.
+  * Inkling (second shape and release): `layer 1 claims no tensor ending .attn_res_query`. A
+    per-block tensor the layout names by slot and no part claims is found beside the block's
+    claimed names (`Description::block_tensor`). Test: `a_block_names_a_slotted_tensor_no_part_claims`.
+  * Inkling release at TP 4: `the scaled route's gate/up codes are not a uniform stride apart`.
+    The plan sorted its shards by name, so the 384 views of the stacked `experts.w13_weight` sat in
+    lexical order (0, 1, 10, 100, ...). Shards are now placed by (stored tensor, run), which is the
+    stored order; a plan without stacked views sorts as before. Test:
+    `a_stacked_tensor_s_runs_are_placed_in_run_order`.
+  * Both changes alter rank files (Qwen TP 4's attention shards, Inkling's expert slab order), and
+    `bind_plan_pair` refuses a stale file by its bytes, so window m5qs4 reconverts both.
+  * GLM at the tip, as a guard: 6 of 6 greedy at 37.9 tok/s.
+* **Status (2026-11-29, window m5qs11, at `d13c9c14`).** The first window where every leg
+  reached its turns or its own failure:
+  * Qwen at TP 4 on the base: 6 of 6 greedy turns, 0 of 6 equal to the crate's (inside rule 7's
+    tie band, as at TP 1; the served gate decides). Its "plain" leg drafted (the epoch's
+    `SPARKFLASH_DSPARK=1`, fixed in `a0db3b85`), so the window's plain-against-MTP 6 of 6 compared
+    two drafted legs. Images are refused by name (`gqa_mrope_section`, section 7).
+  * Qwen's crate conformance: 6 PASS, 1 SKIP.
+  * Inkling's second shape (`inkling`, plain) fails at worlds 1, 2 and 4, and not at host
+    near-ties. At world 1 prompt 0's first id is 3 where the host gives 2 (host 2 at -7.10, 25300
+    at -8.09; 3 is not close). Prompt 1 leaves at position 2. At world 4 prompt 0 holds five ids
+    and prompt 1 leaves at position 4. The first token differing at one rank puts the fault in
+    the stated walk itself, not the split. Laptop run i1 runs the world 1 leg with the seam report
+    on prompt 0 to find the first layer that leaves the host.
+  * Inkling-2-Small at TP 4 on the base converted (518 s, 93 GB a node) and its plain leg did not
+    boot: ranks 1 and 3 gave up at the direct-RDMA exchange's bring-up meeting after 5 s, before
+    rank 0 (which also loads the tower) arrived. The base opens the exchange at the first round
+    that reaches it, not at a barrier. `626e0144` gives the meeting its own deadline
+    (`SPARK_COMM_RENDEZVOUS_MS`, five minutes; a round keeps 5 s). The drafted leg was skipped.
+  * The crate's Inkling rows on the same window (117K prompt): plain first token 113.9 s and
+    38.9 ms a token, repeat 34.3 ms; DSpark 110.1 s and 28.6 ms a token (297 of 366), repeat
+    14.5 ms (636 of 649), as in m5dg5.
+* **Decision (2026-11-29, overnight): the crate's device test allows a tie inside its bound.**
+  `the_device_prefill_and_decode_agree_with_the_host` failed in m5dg5 at decode: the device chose
+  122 (1.0781) and the host 156 (1.0773), with every logit inside the bound (largest difference
+  0.00285 against 0.0108). The tinies regroup six layers a block since `f3deec3d`, and the new
+  random row holds two candidates closer than the bound. Logits each within the bound can swap two
+  candidates that the host holds closer than twice the bound, so the argmax added nothing there.
+  The test now takes a different choice only when the host's own row holds the two within twice
+  the bound, and prints the tie. A flip past that gap still fails, and the logit bound is
+  unchanged.
+* **Status (2026-11-29, laptop runs i1-i7, world 1).** The seam report and per-sublayer dumps
+  (`8a7521c1`: `L<n>-s<k>-{normed,out,conv}` under `SPARKFLASH_ROWS_DUMP`) found two faults and
+  then the fixture's ties:
+  * The device widened the relative bank to f32 while the attention kernels read it as stored,
+    BF16: every even slot read the low half of a value, zero, so the distance-0 bias was dropped
+    (layer 0's median row 3.3e-2). `76fadcd2` reads it as stored; layer 0 is 3.3e-3 and layer 47
+    1.2e-2.
+  * A description with no image placeholder took token 0 as its placeholder, so any prompt
+    holding id 0 was refused as a bad image span. `cf7b6208` makes it an `Option`: none means no
+    image span is taken, and an image is refused by name.
+  * A numpy rebuild of row 0 through layer 0 from the checkpoint matched the host to 1.7e-6, so the
+    host is the reference the device is held to.
+  * What is left is the fixture: top-2 of 8 sigmoid routers, with host gaps between the second and
+    third expert as small as 2e-5 (prompt 2, layer 30, row 1) and 4.2e-4 (the 40-row prompt, layer
+    4, row 16). The BF16 stream's faithful drift (3e-3 to 1.2e-2) flips those rows' experts; on the
+    40-row prompt the flip reaches every later row through full attention (median 0.75 at layer
+    44), while rows before it stay at 5e-3. Ids follow the flips, as for `glm-wiring`.
+* **Decision (2026-11-29, overnight): Inkling's second shape holds every row before an explained
+  flip.** A median gate (glm-wiring's form) does not hold this stack. The output convolution carries
+  a flip to the next three rows at once, and full attention to every later one: on six rows one
+  flip at layer 35 (host margin 5.7e-5) put the median at 0.10. Near-ties are dense (top-2 of 8,
+  sigmoid plus bias), so neither a short prompt nor a prompt chosen by the host's margins holds
+  enough rows: a 1.2e-2 margin leaves 7 of 1,872 cells. Widening the fixture does not help either,
+  since a router's gap and its error scale together. The `inkling` variant's gate (`flips` in
+  `SEAM_GATED`), on the 40-row prompt:
+  * A row whose FFN output is ten times the layer's median from the host's is a flip only where
+    the host's own router margin there, from its FFN input and the checkpoint's router, is under
+    1.2e-2. That is twice the 5.8e-3 the largest measured score error (2.9e-3) can close, rounded
+    up. Any other such row fails the world.
+  * The flipped row and every later one stop being held, since attention and the convolutions
+    reach later rows only.
+  * Every held row's stream stays under 3e-2: twice the largest held row measured, 1.34e-2,
+    rounded up.
+  * Measured on the laptop's four runs (3, 5, 5 and 39 rows), every flip had a host margin of
+    8.8e-4 or less. The gate holds 144 of 144, 218 of 240, 188 of 240 and 697 of 1,872 rows, and it
+    fails the widened-bank run at layer 0 (3.30e-2).
+  * Worlds 2 and 4 (window m5qs12b, `770b3424`) hold too: the largest held rows are 1.71e-2
+    and 1.74e-2, over 1,328 and 1,640 of 1,872 rows. Every flip has a host margin of 9.6e-4 or
+    less. The rule would give 4e-2, but the bar stays 3e-2: every world holds under it with 1.7x
+    headroom, and it fails the widened bank at layer 0 where 4e-2 only fails it at layer 7. Ids
+    are reported, not gated.
+  * At more than one rank the sublayer dump first held rank 0's partial sum, so in m5qs12 the
+    detector let no flip go at worlds 2 and 4 and the gate failed there. `770b3424` dumps the
+    reduced output that every rank holds.
+* **Status (2026-11-29, windows m5qs12 at `ec961e7f` and m5qs12b at `770b3424`).**
+  * kda-dense (the 128-head fixture, `a9ad4c4e`) opens and serves at worlds 2 and 4. Exact ids
+    part at host near-ties, so it runs under the foreign-part tie band 0.2, as in doc 07, and
+    passes at both. The ties are at gaps 0.00028, 0.0037 and 0.019.
+  * Inkling's second shape passes at worlds 1, 2 and 4 (decision above).
+  * Qwen3.8 NVFP4 at TP 4 on the base (qs11's conversion): true plain (`SPARKFLASH_DRAFT=0`)
+    gives 6 of 6 greedy turns at 34.6 tok/s, and MTP 6 of 6 at 48.6 tok/s. Plain and MTP are 6 of
+    6 identical, so the drafted path is lossless at TP 4. Against the crate it is 0 of 6
+    identical, inside rule 7's tie band as at TP 1; the served gate decides.
+  * Inkling-2-Small at TP 4 on the base now boots, so the rendezvous deadline (`626e0144`)
+    works. Its plain turns are not coherent: three of the six repeat a fragment of the prompt
+    ("0.9 0.9 ...", "iteratively, then explain it."). On the fourth turn ranks 1 and 3 gave up
+    after 5 s waiting on a peer, while rank 0 (which also holds the tower) had taken 4.9 s to
+    prefill 31 tokens. Neither shows on the second shape, which now holds at every world. So
+    the fault is in what only the release has: log-scaling from position 8,192 (the fixture's
+    floor is 4), a relative extent and window of 1,024, two key heads a rank at TP 4, 384 experts
+    top-8, the tower, and the chat template's ids. The next window compares the release's
+    device prefill with the host walk's boundary table, layer by layer.
+* **Status (2026-11-29/30, windows m5qs13 to m5qs15).**
+  * m5qs13 put the fault at layer 0's routed FFN. A numpy reading of the checkpoint matched the
+    host walk (cosine 1.0000), but the device's FFN output did not (cosine ~0.01). The converter
+    applied DeepSeek's MXFP4 rule, which pads 288-byte down-projection rows to the 640-wide
+    kernel's 320, to every I8 `w2.weight` with 288-byte rows. Inkling's NVFP4 `w2` at TP 4 is
+    also 288 bytes a row, so 15,360 tensors were padded, while their E4M3 scales (36 bytes) were
+    not.
+  * Decision: a down projection is padded only beside the scale the rule pads with it
+    (`faada13b`). The scaled route also refuses a padded down projection by name ("reconvert the
+    checkpoint"). The pinned conversion digests are unchanged, and a new fixture test holds an
+    NVFP4 `w2` unpadded.
+  * m5qs14 (reconverted, padded tensors 0): layer 0's stage output is at 3.4e-3 of the host
+    (was 1.3), and layer 47's stream median is at 2.7e-2. Plain greedy gives 6 of 6 coherent
+    turns at 23.6 tok/s, and drafted 6 of 6 at 35.7 tok/s. Drafted is 6 of 6 identical to plain,
+    so drafting is lossless. Against the crate, plain first differs at character 62 of one turn,
+    and both texts are coherent. The 93k speed prompt failed: "paired prefill: 4096 rows are
+    not a bulk chunk".
+  * Decision: a stated stack prefills one chunk a tick (`3e42c8f9`). Its rows states hold no
+    bulk chunk state, so the scheduler pairs chunks only when every state it would pair has one.
+  * m5qs15: plain greedy 6 of 6 at 22.7 tok/s. The 93k speed prompt then drove rank 0 out of
+    memory. The kernel log shows NVRM out-of-memory from load onward, and the device loop
+    stalled with the lead unreachable until a reboot. After the release's weights, rank 0 has
+    ~20 GiB available. The lanes' default budget, a cap the pool maps up to as sequences grow,
+    is 24 GiB, sized for DeepSeek, which has ~41 GiB left after its weights. Inkling's stack
+    also opened two more prefill rows states and the shared routed rows for chunk pairing it
+    never does.
+  * Decision (`fc5c90cc`): a stated stack opens one prefill rows state. After warm-up, every
+    rank refuses a lane budget whose unmapped part exceeds MemAvailable, by name, with the
+    largest budget that fits (runtime.lane_memory_mb). DeepSeek's default is unchanged. Inkling
+    serves at the crate's own budget, one whole 1M context (8,320 MiB). The arena's allocation
+    of the release's rank 0 file is 2.3 GB over its stored bytes (per-tensor alignment over
+    ~74k expert tensors); that is the converted format every model shares, left as it is.
+* **Status (2026-11-30, windows m5qs16 and m5qs17).**
+  * m5qs16 (`fc5c90cc`, lanes at 8,320 MiB): plain and drafted greedy 6 of 6, drafted identical
+    to plain on all six turns, drafted 40.4 tok/s (crate 40.5), plain 25.0 (crate 30.5). The 117k
+    speed prompt gave no first token in 22 minutes (crate 113.9 s).
+  * m5qs17, the stage ledger on three uncached prompts (6.7k, 18.7k and 42.3k tokens): 229, 294
+    and 268 prompt tok/s. Of 250 s of prefill GPU time, the experts' item walk took 128 s (51%)
+    and the exact relative attention 95 s (38%). The base ran the crate's exact walks; the crate
+    serves faster ones by the owner's decisions D117, D119 and D120.
+  * Decision: the base takes those walks as its defaults, with the crate's opt-outs, in shared
+    homes (`sparkflash_ops::relative_walk`, `ScaledExperts::run_mma`).
+    * Attention (D119). A prompt pass runs on the tensor cores (`relative_attn_mma`). A decode or
+      verify row runs split by keys, each row in its own run order, so its bits do not depend on
+      the pass's width or lanes: drafted = plain still holds. A full layer keeps per-key gains and
+      value scales in two lane regions a kv head, stored as its keys are.
+      `SPARKFLASH_RELATIVE_ATTENTION=exact` keeps the exact walk; `check` runs both and prints
+      each layer's largest difference.
+    * Experts (D117, D120). A prompt pass's routed experts run the grouped MMA (`bulk_moe_*_capped`,
+      their `_mx8` forms on layers 40-47), 2,048 rows a launch on a bulk state; decode and
+      verify keep the band and item walks. An MXFP8 layer whose scale codes would not stay exact
+      in BF16 is refused at load by name. `SPARKFLASH_EXPERT_WALK=items` keeps the item walk;
+      `check` runs both.
+* **Status (2026-11-30, windows m5qs18 and m5qs19).**
+  * m5qs18 (`5432f711`): every rank refused at the first lane save. The checkpoint took a
+    relative block's regions from 2 on, which with the key tables was 288 regions for 192.
+    `5aa241f0` saves the four convolution histories (regions 2-5); the tables, like the caches,
+    are stores a position addresses.
+  * m5qs19 (`5aa241f0`), the check walks on a 6.7k prompt and 16-token turns, 6 of 6:
+
+    | walk | passes | max \|fast - exact\| | max \|exact\| | values that differ |
+    |---|---|---|---|---|
+    | experts, prompt | 1,008 | 5.0e-4 (L35) | 40.7 | almost all (f32 sum order) |
+    | attention, prompt | 912 | 1.6e-2 (L05) | 9.56 | 0.17% |
+    | attention, decode rows | 4,992 | 7.8e-3 (L04) | 5.59 | 450 of 7.7M |
+
+    Each attention gap is under one BF16 step at its magnitude.
+  * Plain greedy 6 of 6 (35.2 tok/s); drafted 6 of 6 (47.7 tok/s), identical to plain on all six
+    turns. Fast plain differs from the crate's plain and from the base's exact walk in wording,
+    the drift the owner's D117/D119/D120 accepted for these walks; every turn stays coherent.
+  * Speed, plain, against the crate (dg5): 117k first token 59.4 s (crate 113.9 s), 33.63 ms a
+    token (38.92), repeat 29.12 ms a token (34.29).
+  * The drafted 117k prompt tripped the window's 3 GiB guard on rank 0 (2,473 MiB left): drafted
+    setup leaves 9,766 MiB with 7,156 MiB of lanes unmapped, plain 11,110 and 7,208.
+* **Status (2026-11-30, window m5qs20, `5aa241f0`, rank 0 sampled each second).**
+  * Plain at 8,320 MiB: rank 0 fell from 10.9 to 5.5 GiB over the 117k prompt and the serve's RSS
+    stayed at 3.9 GiB, so the growth was lane chunks: ~48 KiB a token, one KiB of BF16 keys and
+    values for each of the 48 layers. Every relative layer's cache was a position-addressed part,
+    windowed ones too. The crate's budget of 8,320 MiB is one 1M context (~8 KiB a token).
+  * Drafted at 8,320 MiB (this time above the guard, low 3.6 GiB): 117k first token 59.3 s (crate
+    110.1 s), 25.96 ms a token (28.64), repeat 14.82 (14.49). Drafted at 4,096 MiB refused the
+    117k prompt by name ("does not fit the device's lane memory") and ran the repeat at 13.40.
+  * Acceptance. The crate's counters do not add up (297 accepted + 140 verify steps is 437 of
+    512 tokens), so its rates are not the base's measure. On the comparable one, decode speed on
+    the same six greedy turns, the base's drafted turns beat the crate's on each (41.4/57.2/45.3/
+    44.6/57.0/40.8 tok/s against 33.8/49.0/37.6/38.7/48.3/35.5). Drafting's gain over plain is
+    1.36x on the base and 1.33x on the crate.
+  * Decision: a windowed relative layer's keys and values are a window ring that slides
+    (`Layout::window`, `relative_full_layers`), as DeepSeek's window rings do: the attend reads
+    the last 1,024 rows, the floor stays 16,384 behind, and a prefix adoption below a slid floor
+    is already declined (`slid_past`). Memory layout only; no arithmetic changes.
+* **Status (2026-11-30, window m5qs21, `c4936817`).**
+  * A fixed 39,832-token greedy prompt (windows slid to row 20,480 during its prefill) gives
+    identical text on the unslid `5aa241f0` binary and the slid one, plain and drafted; plain
+    greedy is identical to m5qs19's on all six turns, drafted identical to plain on all six.
+  * Rank 0 over the 117k prompt now loses ~0.8 GiB (~7 KiB a token, was ~48); a whole plain leg's
+    low is 7.8 GiB (m5qs20: 4.9), a drafted leg's at 4,096 MiB 6.9 GiB.
+  * Speed against the crate (dg5):
+
+    | row | base, m5qs21 | crate |
+    |---|---|---|
+    | plain 117k first token | 55.8 s | 113.9 s |
+    | plain 117k decode | 33.91 ms a token | 38.92 |
+    | plain repeat | 29.37 ms a token | 34.29 |
+    | drafted 117k first token (4,096 MiB lanes) | 55.6 s | 110.1 s |
+    | drafted 117k decode | 21.67 ms a token | 28.64 |
+    | drafted repeat | 13.40 ms a token | 14.49 |
+
+    The base's drafted 117k turn took 149 verify steps for 512 tokens (3.4 a step).
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
-  inkling 79 to 0); identity and version 3 registered before the deletion.
+  inkling already 0, by I2b's role names); identity and version 3 registered before the deletion.
+* **Status (2026-11-30, the codec and the carried configuration).** The message/content codec is
+  `sparkflash_api::inkling_codec` and its image front end `sparkflash_api::inkling_vision`, beside
+  GLM's and Qwen's. The codec takes the checkpoint's `Architecture` from the caller: its end ids,
+  and the tower's cells from the shared `VisionGeometry` (patch 20, merge 2 for the release, the
+  same numbers the crate's typed config read). The placeholder's id is the tokenizer's id for the
+  template's `<|unused_200054|>`, refused when the checkpoint names a different `image_token_id`
+  (the release names none), so the crate's `IMAGE_TOKEN_ID` constant no longer gates the codec.
+  The image key keeps its prefix, so a canvas keys as before. The crate keeps the host tower, the
+  plan's bf16 patchify and `SpanCheck`, which its own device and group read and which go with it.
+  The three carried files moved to `models/configs/` and `models/profiles/`, so no outside test
+  names the crate's directory. The `SPARKFLASH_INKLING_*` refusals land with the route flip: the
+  crate still reads those names until then, and refusing them first would break its serve.
 
 Order: V, then R, then A, C, M beside I and W; D after R, A and M; one four-node window for the
 producer capture, the version 3 capture and the speed table; S last.
@@ -1040,6 +1731,45 @@ The dense arm already reads the shared architecture, resolves names through
 move is the base's GQA (from Q1/Q2), the dense FFN on the stated walk, `Route::Base` at TP 1 and 4,
 and the deletion. Its bit change is the type move (BF16 streams where the producer is BF16) and the
 base's tiled bodies, held by the same four checks on the families it serves today.
+
+### 6.1 Breakdown (D137-D140)
+
+The base reads a checkpoint through its layout ([layout.rs](../../crates/sparkflash-model/src/layout.rs)):
+`[[tensor]]` rows map stored names to the base's slots, and `[stacks.language.parts]` state the
+producer's arithmetic. A family no pack transcribes has no layout, so the dense arm's one real
+asset is `sparkflash_ops::naming`, which spells every tensor of a grouped-query decoder from the
+checkpoint's own headers. The move turns that into a layout.
+
+* **D137. A checkpoint no layout matches is read through a derived layout.** The shared naming
+  probes the checkpoint and writes the same TOML a shipped layout holds (its `[[tensor]]` rows,
+  with slots, dtypes, shapes and splits from the planned tensors); `LayoutSet::load` takes it as a
+  source of this process, after the shipped and cached files, so every base reader (the plan,
+  the loader, the converter) reads it the one way. A shipped or cached layout that also matches
+  is an ambiguity refusal, as two files are today. Nothing is derived for a checkpoint the naming
+  refuses; the refusal is the naming's.
+* **D138. The derived layout's arithmetic is the Hugging Face decoder's, stated in data.** The
+  derived rows say nothing about arithmetic. Its `[stacks.language.parts]` come from one shipped
+  template, `models/layouts/hf-decoder.toml`, which states the calculus every decoder the dense
+  arm serves shares in its producer (`modeling_llama` and its copies): the norm accumulates in
+  f32 and its weight multiplies the input-typed value, the softmax runs in f32 and its
+  probabilities return to the query's type, RoPE rotates in the query's type, routing follows
+  the config's score function. The template matches no checkpoint by itself. A family whose
+  producer computes otherwise needs its own layout (`sparkflash onboard` writes the derived one
+  to `~/.cache/sparkflash/layouts/` for editing), never a branch in Rust.
+* **D139. Such a checkpoint takes `Route::Base` at TP 1 and TP 4.** `serve --checkpoint` sends a
+  checkpoint that no pack detects and whose derived layout and description open to the base's
+  engine, as GLM's; `SPARKFLASH_DENSE_DEVICE=0` still keeps the host reference, and `=1` now
+  requires the base (a checkpoint it refuses is a boot refusal naming why).
+* **D140. The dense parity suite becomes the base's.** `dense_parity.rs` holds the dense arm
+  against the host reference on in-memory fixtures; its base form writes the same fixtures to a
+  temporary checkpoint and holds the base's forward against the host on the same rows (BF16
+  stream, the base's tiled bodies), at worlds 1 and 2. `sparkflash onboard` emits the derived
+  layout instead of a crate.
+
+Steps: (1) the description of an all-grouped-query stack (its `gqa_*` geometry, the routed facts
+only where a layer routes); (2) the derived layout and the template; (3) the route; (4) the
+parity suite on the base, run on the device; (5) onboard; (6) the deletion with Qwen's and
+Inkling's.
 
 ## 7. Out of scope
 

@@ -27,7 +27,7 @@
 // The GLM images instantiate the shared body through the name they have always used: the
 // template's first three parameters are the FP8 weight, routed-expert and low-plane switches,
 // and the scale type defaults to GLM's f32 128 x 128 tile scale.
-template <bool FP8, bool MOE, bool LOW, typename ScaleT = float>
+template <bool FP8, bool MOE, bool LOW, typename ScaleT = float, bool HELD = false>
 __device__ __forceinline__ void block_mma_body(
     const float *__restrict__ a, const uint8_t *__restrict__ w, const void *__restrict__ ws,
     const unsigned long long *__restrict__ table, const int4 *__restrict__ items,
@@ -36,20 +36,21 @@ __device__ __forceinline__ void block_mma_body(
     uint64_t out_grp_stride, uint64_t w_grp_stride = 0, uint64_t ws_grp_stride = 0,
     const int *__restrict__ sorted = nullptr, uint32_t topk = 1,
     const float *__restrict__ route = nullptr) {
-    shared_prefill_mma_body<FP8 ? SPM_W_FP8 : SPM_W_BF16, MOE, LOW, ScaleT>(
+    shared_prefill_mma_body<FP8 ? SPM_W_FP8 : SPM_W_BF16, MOE, LOW, ScaleT, 2, 0, false, false, 0,
+                            float, float, HELD>(
         a, w, ws, table, items, out, cols, inner, tokens, a_tok_stride, out_tok_stride,
         a_grp_stride, out_grp_stride, w_grp_stride, ws_grp_stride, sorted, topk, route);
 }
 
 // The q8 body (dynamic E4M3 activation, one block scale a 128 x 128 weight tile) is the same
 // 128 x 128 tile over a cp.async pipeline; the shared header states it once.
-template <bool MOE, typename ScaleT = float>
+template <bool MOE, typename ScaleT = float, bool HELD = false>
 __device__ __forceinline__ void block_q8_body(
     const uint8_t *__restrict__ a, const float *__restrict__ as, const uint8_t *__restrict__ w,
     const void *__restrict__ ws, const unsigned long long *__restrict__ table,
     const int4 *__restrict__ items, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens, const int *__restrict__ sorted, uint32_t topk,
     const float *__restrict__ route) {
-    shared_prefill_q8_body<MOE, ScaleT>(a, as, w, ws, table, items, out, cols, inner, tokens,
-                                        sorted, topk, route);
+    shared_prefill_q8_body<MOE, ScaleT, 2, 0, HELD>(a, as, w, ws, table, items, out, cols, inner,
+                                                    tokens, sorted, topk, route);
 }

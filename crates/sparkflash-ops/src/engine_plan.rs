@@ -331,7 +331,26 @@ impl EnginePlan {
     ) -> Result<Self, PlanError> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| PlanError::Io(format!("{}: {error}", path.display())))?;
-        let architecture = sparkflash_model::layout::walked(Architecture::from_json(&text)?)
+        let mut architecture = Architecture::from_json(&text)?;
+        // The release's quantization groups beside the document are the checkpoint's word too
+        // (Inkling's per-layer formats and activation rules, D127).
+        if let Some(directory) = path.parent() {
+            architecture.apply_sibling_quant_config(directory)?;
+        }
+        // The patch kernel's frame count is the stored projection's, as the scan reads it: a
+        // config states the processor's frames, and a tower may fold a temporal pair into its
+        // weight (Inkling's [1024, 3 x 20 x 20] under `temporal_patch_size: 2`). Shards beside
+        // the document are the checkpoint's word; without them the document's statement stands.
+        if architecture.vision.is_some()
+            && let Some(directory) = path.parent()
+            && let Ok(index) = sparkflash_weights::tensor_index::read_local(directory)
+        {
+            crate::scan_report::apply_patch_temporal(
+                &mut architecture,
+                &crate::TensorIndex::from_reader(&index),
+            );
+        }
+        let architecture = sparkflash_model::layout::walked(architecture)
             .map_err(|error| PlanError::Invalid(error.to_string()))?;
         Self::for_architecture(architecture, target, world, rank)
     }
@@ -449,7 +468,7 @@ impl EnginePlan {
             });
         }
         let model_facts = architecture.model_facts();
-        let tensors = plan_tensors(&architecture, &tp, &stacks);
+        let tensors = plan_tensors(&architecture, &tp, &stacks)?;
         let symbols = part_symbols(&architecture);
         Ok(Self {
             architecture,
@@ -942,11 +961,25 @@ fn device_bound(name: &str, part: Part) -> bool {
 /// Every tensor the description claims at this rank, with the layout's split and the device
 /// placement the baseline names. The MTP stage is planned at every world: the base runs it on
 /// every rank, split as the layout states (doc 09 D129), and only the base reads this list.
-fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> Vec<PlanTensor> {
+///
+/// # Errors
+/// The layout's slot names do not resolve (two tensors taking one slot, say): the checkpoint
+/// opener would refuse the same layout, and a top-level tensor would otherwise keep a name the
+/// base forward never asks for.
+fn plan_tensors(
+    architecture: &Architecture,
+    tp: &TpPlan,
+    stacks: &[Stack],
+) -> Result<Vec<PlanTensor>, PlanError> {
     use crate::tensor_plan::ArchitectureTensorPlan;
     let Ok(plan) = ArchitectureTensorPlan::served_and_stages(architecture, *tp) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    // The slots of the tensors no block claims: the final norm, the head, the embedding and a
+    // stack's head mixer (`hc_head_*`, `head_res_query`). The checkpoint opener serves those by
+    // the same names, so the base reads them as DeepSeek's (whose names the layout leaves alone).
+    let names = sparkflash_model::layout::checkpoint_names(architecture)
+        .map_err(|error| PlanError::Invalid(format!("the layout's slot names: {error}")))?;
     let mut claims = BTreeMap::new();
     for stack in stacks {
         for block in &stack.blocks {
@@ -984,7 +1017,8 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
                         let weight = claims.get(&format!("{stem}.weight"))?.3.as_deref()?;
                         Some(format!("{}.{read}", weight.strip_suffix(".weight")?))
                     })
-            });
+            })
+            .or_else(|| names.get(&spec.name).cloned());
         let base = slot.as_deref().unwrap_or(&spec.name);
         let global = match base {
             "embed.weight" => Some(Part::Embedding),
@@ -1048,7 +1082,7 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
             sections,
         });
     }
-    out
+    Ok(out)
 }
 
 /// The base image's symbols for each part instance the plan executes, grouped by part.
@@ -1084,10 +1118,11 @@ fn part_symbols(architecture: &Architecture) -> Vec<PartSymbols> {
         .collect()
 }
 
-/// A grouped-query or Gated DeltaNet block inside the DeepSeek stack: the base runs the shared
-/// body ([crate::roles::GqaLayer], [crate::roles::GdnLayer]) with the block's projections on the
-/// dense format route, so the part claims the route's entries, as the DeepSeek image's dense-FFN
-/// part catalogues them. A stack with neither block claims nothing more.
+/// A grouped-query, Gated DeltaNet or Kimi Delta Attention block inside the DeepSeek stack: the
+/// base runs the shared body ([crate::roles::GqaLayer], [crate::roles::GdnLayer]) with the
+/// block's projections on the dense format route, so the part claims the route's entries, as the
+/// DeepSeek image's dense-FFN part catalogues them. A stack with none of these blocks claims
+/// nothing more.
 fn foreign_part_routes(architecture: &Architecture) -> Vec<PartSymbols> {
     let parts = architecture.parts();
     let Some(mlp) = crate::parts::CATALOGUE.iter().find(|entry| {
@@ -1095,7 +1130,7 @@ fn foreign_part_routes(architecture: &Architecture) -> Vec<PartSymbols> {
     }) else {
         return Vec::new();
     };
-    [Part::GqaAttention, Part::GdnScan]
+    [Part::GqaAttention, Part::GdnScan, Part::KdaScan]
         .into_iter()
         .filter(|part| parts.contains(*part))
         .map(|part| PartSymbols {

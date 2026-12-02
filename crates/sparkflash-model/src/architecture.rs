@@ -113,6 +113,9 @@ pub struct Inkling {
     pub unpadded_vocab_size: usize,
     /// One stored expert format per decoder layer.
     pub layer_expert_formats: Vec<WeightFormat>,
+    /// One activation rule per decoder layer, as the release's parameter groups state it
+    /// (`required_activation_quantization`); empty when no groups were read.
+    pub layer_expert_activations: Vec<Option<crate::format::ActivationRule>>,
 }
 
 /// The log scaling full-attention layers apply to queries and relative states.
@@ -1491,25 +1494,7 @@ impl Architecture {
     /// A read error, a malformed document, or a shape [Self::from_json] refuses.
     pub fn from_checkpoint_dir(dir: &std::path::Path) -> Result<Self, ConfigError> {
         let mut architecture = Self::from_path(&dir.join("config.json"))?;
-        let quant = dir.join("hf_quant_config.json");
-        if quant.is_file() {
-            let text = std::fs::read_to_string(&quant)
-                .map_err(|error| ConfigError::Json(format!("{}: {error}", quant.display())))?;
-            let value: Value = serde_json::from_str(&text)
-                .map_err(|error| ConfigError::Json(error.to_string()))?;
-            // Two documents share the name. Inkling's lists parameter groups, the only place its
-            // per-layer split is written, so it is applied. ModelOpt's export (Qwen3.8's NVFP4
-            // release) restates the quantization_config that config.json carries and this parse
-            // has already read, so that reading stands. Any other document is refused.
-            let model = object(&value, "model").unwrap_or(&value);
-            let export = object(&value, "quantization")
-                .is_some_and(|quantization| read_key(quantization, "quant_algo").is_some());
-            let read = architecture.quantization.dense_format != WeightFormat::Bf16
-                || architecture.quantization.expert_format != WeightFormat::Bf16;
-            if read_key(model, "parameter_groups").is_some() || !(export && read) {
-                architecture.apply_quant_config(&value)?;
-            }
-        }
+        architecture.apply_sibling_quant_config(dir)?;
         let generation = dir.join("generation_config.json");
         if generation.is_file() {
             let text = std::fs::read_to_string(&generation)
@@ -1535,6 +1520,37 @@ impl Architecture {
         Ok(architecture)
     }
 
+    /// Apply the `hf_quant_config.json` beside a checkpoint's `config.json`, when there is one.
+    ///
+    /// Two documents share the name. Inkling's lists parameter groups, the only place its
+    /// per-layer split (and its experts' activation rules) is written, so it is applied.
+    /// ModelOpt's export (Qwen3.8's NVFP4 release) restates the quantization_config that
+    /// config.json carries and the parse has already read, so that reading stands. Any other
+    /// document is refused by [Self::apply_quant_config]. Every reader of a checkpoint directory
+    /// (the serve's plan walk too) takes the document this way.
+    ///
+    /// # Errors
+    /// A read error, a malformed document, or one [Self::apply_quant_config] refuses.
+    pub fn apply_sibling_quant_config(&mut self, dir: &std::path::Path) -> Result<(), ConfigError> {
+        let quant = dir.join("hf_quant_config.json");
+        if !quant.is_file() {
+            return Ok(());
+        }
+        let text = std::fs::read_to_string(&quant)
+            .map_err(|error| ConfigError::Json(format!("{}: {error}", quant.display())))?;
+        let value: Value =
+            serde_json::from_str(&text).map_err(|error| ConfigError::Json(error.to_string()))?;
+        let model = object(&value, "model").unwrap_or(&value);
+        let export = object(&value, "quantization")
+            .is_some_and(|quantization| read_key(quantization, "quant_algo").is_some());
+        let read = self.quantization.dense_format != WeightFormat::Bf16
+            || self.quantization.expert_format != WeightFormat::Bf16;
+        if read_key(model, "parameter_groups").is_some() || !(export && read) {
+            self.apply_quant_config(&value)?;
+        }
+        Ok(())
+    }
+
     /// Apply a released `hf_quant_config.json` to the parsed architecture.
     ///
     /// The document names parameter groups, not a flat format: Inkling stores layers 0-39
@@ -1556,6 +1572,7 @@ impl Architecture {
             ));
         };
         let mut formats = vec![self.quantization.expert_format; self.layers.len()];
+        let mut activations = vec![None; self.layers.len()];
         // A group's tensor names a layer's routed experts when the layout describes that name as
         // the language stack's `experts` role: the layout's own templates, not a name prefix.
         let expert_layers: std::collections::BTreeMap<String, usize> =
@@ -1623,10 +1640,18 @@ impl Architecture {
                 _ => WeightFormat::Bf16,
             };
             let tensors = string_list(read_key(group, "tensors"))?;
+            let activation = read_key(group, "required_activation_quantization")
+                .map(crate::format::ActivationRule::read)
+                .transpose()
+                .map_err(invalid)?
+                .flatten();
             for name in tensors {
                 if let Some(&layer) = expert_layers.get(&name) {
                     if let Some(slot) = formats.get_mut(layer) {
                         *slot = format;
+                    }
+                    if let Some(slot) = activations.get_mut(layer) {
+                        *slot = activation;
                     }
                     // A layout that states the per-range formats (doc 09 V) is checked against
                     // the release's own groups: a disagreement is refused, not resolved.
@@ -1676,6 +1701,7 @@ impl Architecture {
             .get_or_insert_with(|| "mixed".to_owned());
         if let Some(inkling) = &mut self.inkling {
             inkling.layer_expert_formats = formats;
+            inkling.layer_expert_activations = activations;
         }
         Ok(())
     }
@@ -3096,6 +3122,7 @@ fn inkling(text: &Value, root: &Value, vocab_size: usize) -> Result<Option<Inkli
         final_logit_softcap: optional_f64(text, "final_logit_softcapping")?,
         unpadded_vocab_size: optional_usize(text, "unpadded_vocab_size")?.unwrap_or(vocab_size),
         layer_expert_formats: vec![quantization.expert_format; layers],
+        layer_expert_activations: Vec::new(),
     }))
 }
 
@@ -5059,7 +5086,7 @@ mod tests {
         ),
         (
             "inkling",
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+            include_str!("../../../models/configs/inkling2_small.hf.json"),
         ),
         (
             "qwen36",
@@ -5080,7 +5107,7 @@ mod tests {
     /// interleave, softcapped SiLU input and embedding norm (carried as wiring).
     #[test]
     fn the_inkling_layout_states_its_values_and_wiring() {
-        let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        let text = include_str!("../../../models/configs/inkling2_small.hf.json");
         let architecture = Architecture::from_json(text).expect("the released Inkling config");
         let inkling = architecture.inkling.as_ref().expect("an Inkling stack");
         assert!(inkling.value_norm);
@@ -5135,9 +5162,8 @@ mod tests {
     /// parameter groups must agree with it, and a malformed statement is refused by name.
     #[test]
     fn the_inkling_layout_states_its_expert_format_ranges() {
-        let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
-        let quant_text =
-            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json");
+        let text = include_str!("../../../models/configs/inkling2_small.hf.json");
+        let quant_text = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
         let architecture = Architecture::from_json(text).expect("the released Inkling config");
         let nvfp4 = WeightFormat::NvFp4 {
             group_size: 16,
@@ -5283,7 +5309,13 @@ mod tests {
             // (`NvFp4Wide::Inkling` -> `Outer`, `nvfp4-inkling` -> `nvfp4-outer`): with
             // `wide: Outer`, `nvfp4-outer` and `NVFP4-OUTER` spelled by their old names again the
             // {:#?} text hashes to 0x952e_7ef4_2e24_a1b7.
-            0xc47d_4406_53ba_3e51,
+            // It moved again (2026-11-30, doc 09 D127) by the per-layer activation rules alone
+            // (`layer_expert_activations`, empty on a config-only parse): with that line removed
+            // the {:#?} text hashes to 0xc47d_4406_53ba_3e51.
+            // It moved again (2026-11-30, doc 09 D128) by the two stated type facts alone
+            // (`block_attention_residual.stream_update`, `rms_norm.weight_multiply`): with them
+            // removed from the layout the {:#?} text hashes to 0x8a10_b9bc_0abc_9f1d.
+            0x7f08_826e_be05_a253,
             // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
             // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
             // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
@@ -5292,9 +5324,15 @@ mod tests {
             // They moved again (2026-11-28, fffe8510, doc 09 Q1) by the one carried fact
             // `gqa_attention.qk_norm = rms` and nothing else (from 0x5826_58fc_ba2a_5c62,
             // 0xe4ed_e1f8_79b0_3956, 0x28d7_0fb8_9996_ff0c).
+            // Both Qwen3.8 parses moved again (2026-11-28, 02da9c55, doc 09 D1) by the one stated
+            // fact `draft_fold = "mean"` and nothing else: with it removed from both layouts each
+            // {:#?} text hashes to its earlier pin (0x4621_cd7b_1133_ed53, 0x38f5_f9b3_a06b_dbe1).
+            // Both moved again (2026-11-30, doc 09 N3) by the two stated facts
+            // `hyper_connection.stream_update` and `lm_head.logits` (the model dtype) and nothing
+            // else (from 0x1f70_c893_5745_e096, 0xc6ec_82da_2e53_7df4).
             0x40e3_f930_9220_43c5,
-            0x4621_cd7b_1133_ed53,
-            0x38f5_f9b3_a06b_dbe1,
+            0x8744_3656_abc5_bfd3,
+            0x5974_5f3b_6d0f_7cbd,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {

@@ -77,6 +77,36 @@ fn the_released_document_parses_its_hybrid_schedule_and_geometry() {
         inkling.layer_expert_formats[40],
         WeightFormat::MxFp8Row { block: 32 }
     );
+    // The groups' activation rules are read as values (doc 09 D127), one a layer the groups name.
+    use sparkflash_model::format::ActivationRule;
+    assert_eq!(
+        inkling.layer_expert_activations[0],
+        Some(ActivationRule::Nvfp4FourOverSix)
+    );
+    assert_eq!(
+        inkling.layer_expert_activations[40],
+        Some(ActivationRule::Mxfp8)
+    );
+    assert_eq!(inkling.layer_expert_activations.len(), 48);
+}
+
+/// A group whose activation rule is not one the experts run is refused by its keys, not run wide.
+#[test]
+fn an_activation_rule_the_experts_do_not_run_is_refused() {
+    let mut architecture = Architecture::from_json(CONFIG).expect("the released document parses");
+    let mut quant: serde_json::Value =
+        serde_json::from_str(QUANT).expect("the quant fixture parses");
+    quant["model"]["parameter_groups"][1]["required_activation_quantization"]["scale_selection_rule"] =
+        "amax".into();
+    let refusal = architecture
+        .apply_quant_config(&quant)
+        .expect_err("an unknown rule is refused");
+    assert!(
+        refusal
+            .to_string()
+            .contains("no activation rule the experts run"),
+        "{refusal}"
+    );
 }
 
 #[test]

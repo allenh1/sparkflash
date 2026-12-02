@@ -118,6 +118,19 @@ impl ModelConfig {
     /// rather than reading the nearest arithmetic.
     #[must_use]
     pub fn expert_format_at(&self, layer: usize) -> Option<StoredFormat> {
+        self.expert_format_at_layer(layer)
+    }
+
+    /// The activation rule `layer`'s routed experts apply to their inputs, `None` for wide ones.
+    #[must_use]
+    pub fn expert_activation_at(
+        &self,
+        layer: usize,
+    ) -> Option<sparkflash_model::format::ActivationRule> {
+        self.expert_activations.get(layer).copied().flatten()
+    }
+
+    fn expert_format_at_layer(&self, layer: usize) -> Option<StoredFormat> {
         match self.expert_formats() {
             Some(formats) => formats
                 .into_iter()
@@ -483,6 +496,15 @@ pub struct StatedWiring {
     /// sum (`moe.shared_gate = sigmoid`), the gate one `[1, dim]` row (`ffn.shared_gate`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub shared_gate: bool,
+    /// On a stated BF16 stream, the router's weights take its logits' type
+    /// (`moe.router_weights = logits`): the gate's linear returns BF16 logits, the softmax and
+    /// shares run in f32 over them, the selected weights are cast back to BF16 and each routed
+    /// output is multiplied by its weight in BF16 (doc 09 N3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub typed_router: bool,
+    /// On a stated BF16 stream, the head's linear returns BF16 logits (`lm_head.logits`, N3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bf16_logits: bool,
     /// The router selects on its scores alone: the architecture states no selection bias, so
     /// the checkpoint holds no `ffn.gate.bias` and the noaux selection runs over a zero bias,
     /// which is the plain top-k of the scores.
@@ -511,6 +533,12 @@ pub struct StatedWiring {
     /// (`hyper_connection.draft_fold = sum`), not their mean.
     #[serde(default, skip_serializing_if = "is_false")]
     pub draft_sum_fold: bool,
+    /// On a BF16 stream, an RMSNorm multiplies the normalised f32 row by its gain widened to f32
+    /// and rounds the product once (`rms_norm.weight_multiply = f32`, Inkling's RMSNorm), not
+    /// GLM's normalise-round-multiply-round. The f32 stream multiplies in f32 already and never
+    /// sets it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wide_norm_product: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -620,6 +648,11 @@ pub struct ModelConfig {
     /// The routed experts' softcapped SwiGLU; `None` for the plain (or clamped) one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub softcaps: Option<ActivationSoftcaps>,
+    /// Each backbone layer's expert activation rule (doc 09 D127): the release's
+    /// `required_activation_quantization` under the profile's `numerics.activations`; empty when
+    /// the release states none or the profile runs them wide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_activations: Vec<Option<sparkflash_model::format::ActivationRule>>,
     /// The head's logit softcap `c * tanh(x / c)`; `None` for uncapped logits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logit_softcap: Option<f64>,
@@ -755,8 +788,10 @@ pub struct ModelConfig {
     pub compress_rope_theta: f64,
     /// Per-layer compression ratio, over `n_layers + n_mtp_layers` entries.
     pub compress_ratios: Vec<usize>,
-    /// The image placeholder token.
-    pub image_token_id: u32,
+    /// The image placeholder token, or None when the checkpoint names none: then no id is a
+    /// placeholder, and a prompt may hold any of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_token_id: Option<u32>,
     /// Routing temperature. Absent from the released config; the reference default is 1.0.
     #[serde(default = "default_gate_temp")]
     pub gate_temp: f64,
@@ -905,6 +940,7 @@ impl ModelConfig {
             relative: None,
             short_conv: None,
             softcaps: None,
+            expert_activations: Vec::new(),
             logit_softcap: None,
             unpadded_vocab: 0,
             no_image_routing_bias: false,
@@ -968,7 +1004,7 @@ impl ModelConfig {
             weight_scale: "ue8m0".to_string(),
             compress_rope_theta: 160_000.0,
             compress_ratios: vec![2, 2, 0],
-            image_token_id: 127,
+            image_token_id: Some(127),
             gate_temp: 1.0,
             norm_topk_prob: true,
             vision_n_layers: None,
@@ -1994,6 +2030,7 @@ mod released {
             relative: None,
             short_conv: None,
             softcaps: None,
+            expert_activations: Vec::new(),
             logit_softcap: None,
             unpadded_vocab: 0,
             no_image_routing_bias: false,
@@ -2054,7 +2091,7 @@ mod released {
             weight_scale: quant.scale_fmt.clone(),
             compress_rope_theta: text.compress_rope_theta,
             compress_ratios: text.compress_ratios,
-            image_token_id,
+            image_token_id: Some(image_token_id),
             gate_temp: default_gate_temp(),
             norm_topk_prob: text.norm_topk_prob,
             vision_n_layers: Some(vision.num_hidden_layers),

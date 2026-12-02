@@ -111,6 +111,7 @@ fn the_block_scores_sum_in_the_block_trees_order() {
             ROTARY as u64,
             10_000_000f32.to_bits() as u64,
             1e-6f32.to_bits() as u64,
+            0,
         ],
     )
     .expect("pool");

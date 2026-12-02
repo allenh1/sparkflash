@@ -768,11 +768,10 @@ mod tests {
 
     fn bf16_values(bytes: &[u8]) -> Vec<f32> {
         bytes
-            .chunks_exact(2)
-            .map(|pair| {
-                let bits = u16::from_le_bytes([pair[0], pair[1]]);
-                f32::from_bits(u32::from(bits) << 16)
-            })
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16))
             .collect()
     }
 

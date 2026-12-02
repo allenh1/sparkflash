@@ -989,6 +989,7 @@ registered at version 1.
 | Qwen3.8-Flash-Next, world 4 | logprobs | world 1, token-kernel decode | mean KL 2.4e-04, top-1 99.60% ([report](numerics/qwen38/v1-tc-decode.md)) |
 | GLM-5.3-Flash, world 4 | logprobs | world 4, f32 latent cache | mean KL 1.7e-02, top-1 96.70% ([report](numerics/glm53/v1-e4m3-window.md)) |
 | GLM-5.3-Flash, world 4, version 4 (2026-11-28, on the base) | logprobs | world 4, f32 latent cache | mean KL 2.0e-02, top-1 96.60%; 97.89% and 2.85e-02 nat from version 3, rule 2's drift bar missed and recorded (D126; [report](numerics/glm53/v4-producer-types.md)) |
+| GLM-5.3-Flash, world 4, version 5 (2026-11-29, bulk prefill) | logprobs | world 4, f32 latent cache | top-1 97.01%, mean abs NLL 4.52e-02; 97.50% and 3.14e-02 nat from version 4, rule 2's drift bar missed and recorded (D132; [report](numerics/glm53/v5-bulk-prefill.md)) |
 | DeepSeek-V4.1-Flash, world 4 | text | none | not measurable: the path serves no logprobs |
 
 What the round established:

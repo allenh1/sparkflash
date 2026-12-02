@@ -55,43 +55,45 @@ pub const AXIAL_VISION_CUBIN: &str = "axial_vision_sm121.cubin";
 /// question of the same staged directory, so every rank gives the same answer.
 #[must_use]
 ///
-/// `values` are the served model's: the serve's front reads them from the checkpoint it planned,
-/// before an epoch installs the plan; the epoch reads the installed description's.
-pub fn vision_enabled(cubins: &Path, values: &sparkflash_engine::config::ModelConfig) -> bool {
+/// `gqa` is the served model's grouped-query geometry: the serve's front reads it from the
+/// checkpoint it planned, before an epoch installs the plan; the epoch reads the installed
+/// description's.
+pub fn vision_enabled(cubins: &Path, gqa: Option<sparkflash_engine::config::GqaGeometry>) -> bool {
     sparkflash_model::active_profile()
         .diagnostics
         .vision
         .unwrap_or(true)
         && cubins.join(VISION_CUBIN).is_file()
-        && tower_refusal(values).is_none()
+        && tower_refusal(gqa).is_none()
 }
 
-/// Why the base cannot open the tower of the model `values` describe, if it cannot. Such a serve
+/// Why the base cannot open the tower of a model whose grouped-query geometry is `gqa`, if it
+/// cannot. Such a serve
 /// takes text only: a request carrying an image is refused by name, and the boot check judges the
 /// language parts alone.
 ///
 /// A grouped-query stack with a multimodal rotary is one (Qwen3.8's): the base turns a text
 /// token's rotary with its three positions equal, and an image's positions differ by axis.
 #[must_use]
-pub fn tower_refusal(values: &sparkflash_engine::config::ModelConfig) -> Option<String> {
-    values
-        .gqa
-        .and_then(|geometry| geometry.refuse_unbuilt("vision", false).err())
+pub fn tower_refusal(gqa: Option<sparkflash_engine::config::GqaGeometry>) -> Option<String> {
+    gqa.and_then(|geometry| geometry.refuse_unbuilt("vision", false).err())
 }
 
 /// The image placeholder's id, from the plan's own description.
 ///
 /// It is a fact of the checkpoint, not of this crate: V4.1's is 129,264 and GLM-5.3-Flash's is
 /// 154,854, and the plan reads whichever the served description names.
+/// None when the description names no placeholder: then no id stands for an image.
 #[must_use]
-pub fn image_token_id() -> u32 {
+pub fn image_token_id() -> Option<u32> {
     crate::plan::cached_values().image_token_id
 }
 
 /// The rank that runs the vision tower: the owner of the image placeholder's embedding row.
+/// A stack with no placeholder has no tower and no image to send it; rank 0 then.
 #[must_use]
 pub fn tower_rank() -> usize {
-    image_token_id() as usize / crate::plan::vocab_per_rank()
+    image_token_id().map_or(0, |id| id as usize / crate::plan::vocab_per_rank())
 }
 
 /// A structured-output constraint a request carries: the schema, and the table that turns it into

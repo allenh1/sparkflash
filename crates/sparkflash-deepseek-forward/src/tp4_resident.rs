@@ -1386,8 +1386,10 @@ impl ResidentArgs {
 /// The file's dtype word selects which class format to ask the plan for, and the plan answers it:
 /// a routed expert's weight is read in its own block's expert format (two blocks of one stack
 /// may store different ones, and an E4M3 expert is not the dense class), any other E4M3 tensor
-/// in the dense class's arrangement ([EnginePlan::dense_stored_format]), an E2M1 tensor in its
-/// block's expert format, and a bf16 or f32 tensor in the one unscaled format its word names. A
+/// in the dense class's arrangement ([EnginePlan::dense_stored_format]), an E2M1 tensor (and
+/// ModelOpt's `U8` codes of a routed E2M1 expert) in its block's expert format, and a bf16 or f32
+/// tensor in the one unscaled format its word names
+/// ([sparkflash_device::converted::stored_format], which the converted reader shares). A
 /// scale plane's dtype carries no arithmetic of its own (its weight's format sizes it), so it
 /// states none.
 ///
@@ -1399,15 +1401,11 @@ pub fn tensor_format(
     name: &str,
     dtype: &str,
 ) -> Option<sparkflash_model::format::StoredFormat> {
-    use sparkflash_model::format::StoredFormat;
-    let routed = routed_expert_format(plan, name);
-    match dtype {
-        "F8_E4M3" => Some(routed.unwrap_or_else(|| plan.dense_stored_format())),
-        "F4_E2M1" | "I8" => routed.or(Some(StoredFormat::MXFP4_ROW_32)),
-        "BF16" => Some(StoredFormat::BF16),
-        "F32" => Some(StoredFormat::F32),
-        _ => None,
-    }
+    sparkflash_device::converted::stored_format(
+        dtype,
+        routed_expert_format(plan, name),
+        plan.dense_stored_format(),
+    )
 }
 
 /// The rank split the layout states for each tensor the plan claims, by the name the base reads
@@ -1490,7 +1488,8 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
             // the even share the conversion did not write.
             let described = sparkflash_device::converted::described_shares(path)?;
             let mut entries = Vec::with_capacity(index.weight_map.len());
-            for name in index.names() {
+            // A stacked expert tensor is planned by its views' per-expert names.
+            for name in source.planned_names() {
                 let header = source
                     .header(name)
                     .map_err(|error| format!("{name}: {error}"))?;
@@ -1509,7 +1508,12 @@ fn load_entries(args: &ResidentArgs) -> Result<(Vec<HeaderEntry>, String, usize)
                         .with_format(format)
                         .with_split(split)
                         .with_sections(sections)
-                        .with_tile(described.tiles.get(name).copied()),
+                        .with_tile(described.tiles.get(name).copied())
+                        .with_stacked(
+                            source
+                                .stacked_run(name)
+                                .map(|(stored, run)| (stored.to_owned(), run)),
+                        ),
                 );
             }
             let seen = entries.len();

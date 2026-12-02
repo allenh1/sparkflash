@@ -831,11 +831,11 @@ fn the_qwen_nvfp4_expert_share_rounds_to_the_layout_tile() {
 #[test]
 fn the_inkling_layout_states_the_intermediate_expert_split() {
     let mut architecture = Architecture::from_json(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+        "../../../models/configs/inkling2_small.hf.json"
     ))
     .expect("Inkling");
     let quant: serde_json::Value = serde_json::from_str(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+        "../../../models/configs/inkling2_small.hf_quant.json"
     ))
     .expect("the quant document");
     architecture
@@ -1848,7 +1848,25 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
         );
         assert_eq!(wiring.low_rank_mixer(), name != "Qwen BF16", "{name}");
         assert_eq!(wiring.own_mix, stated, "{name}: its own mix");
-        assert!(!wiring.bf16_stream && !wiring.mean_fold, "{name}");
+        // Qwen3.8 states its stream's type on the low-rank residual, and its router and head in
+        // the model dtype (doc 09 N3); Qwen3.6's plain residual states none yet.
+        assert_eq!(wiring.bf16_stream, stated, "{name}: the BF16 stream");
+        assert_eq!(wiring.typed_router, stated, "{name}: the BF16 router");
+        assert_eq!(wiring.bf16_logits, stated, "{name}: the BF16 head");
+        assert!(!wiring.mean_fold, "{name}");
+        // Only the NVFP4 release states the static rule, on every backbone layer's experts.
+        let rule = sparkflash_model::format::ActivationRule::Nvfp4Static;
+        assert_eq!(
+            (0..config.n_layers)
+                .filter(|&layer| config.expert_activation_at(layer) == Some(rule))
+                .count(),
+            if name == "Qwen NVFP4" {
+                config.n_layers
+            } else {
+                0
+            },
+            "{name}: the static NVFP4 rule"
+        );
         assert_eq!(
             wiring.zero_centred,
             name != "Qwen BF16",
@@ -1910,7 +1928,7 @@ fn the_qwen_layouts_open_on_the_base_value_table() {
 #[test]
 fn the_inkling_relative_layers_take_the_base_slots() {
     let architecture = Architecture::from_json(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+        "../../../models/configs/inkling2_small.hf.json"
     ))
     .expect("Inkling");
     let layout = sparkflash_model::layout::matching(&architecture)
@@ -1971,7 +1989,7 @@ fn the_inkling_relative_layers_take_the_base_slots() {
 #[test]
 fn the_inkling_block_residual_takes_the_base_slots() {
     let architecture = Architecture::from_json(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+        "../../../models/configs/inkling2_small.hf.json"
     ))
     .expect("Inkling");
     let layout = sparkflash_model::layout::matching(&architecture)
@@ -2027,12 +2045,14 @@ fn the_inkling_block_residual_takes_the_base_slots() {
 #[test]
 fn the_inkling_target_opens_on_the_base_value_table() {
     use sparkflash_model_deepseek_v41::described;
-    let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
-    let refusal = described::from_config(text).expect_err("the drafter beside the block residual");
-    assert!(refusal.contains("target_from_config"), "{refusal}");
+    let text = include_str!("../../../models/configs/inkling2_small.hf.json");
+    // A config-only parse is refused: the release states its experts' activation rules in its
+    // parameter groups (D127), which such a parse does not read.
+    let refusal = described::from_config(text).expect_err("the release's unread groups");
+    assert!(refusal.contains("hf_quant_config.json"), "{refusal}");
     let mut architecture = Architecture::from_json(text).expect("Inkling");
     let quant: serde_json::Value = serde_json::from_str(include_str!(
-        "../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+        "../../../models/configs/inkling2_small.hf_quant.json"
     ))
     .expect("the quant document");
     architecture
@@ -2083,7 +2103,9 @@ fn the_inkling_target_opens_on_the_base_value_table() {
         (201_024, 200_058)
     );
     let wiring = config.stated();
-    assert!(wiring.interleaved_gate_up && wiring.embedding_norm && !wiring.bf16_stream);
+    assert!(wiring.interleaved_gate_up && wiring.embedding_norm);
+    // D128: the stream is BF16 and the norm rounds once (modeling_inkling2.py 105-110, 792).
+    assert!(wiring.bf16_stream && wiring.wide_norm_product);
     assert_eq!(config.hc_mult, 1);
     assert!(config.block_residual.is_some() && config.relative.is_some());
 
@@ -2111,9 +2133,11 @@ fn the_inkling_target_opens_on_the_base_value_table() {
     let missing_kinds: std::collections::BTreeSet<String> =
         missing.iter().map(|name| pattern(name)).collect();
     let planned: std::collections::BTreeSet<&str> = plan.names().collect();
+    // The tower's slots (`vision.*`) are the layout's too, and the language model's plan holds
+    // none of them: the tower plans its own (sparkflash_ops::tower).
     let unplanned: std::collections::BTreeSet<String> = slots
         .iter()
-        .filter(|slot| !planned.contains(*slot))
+        .filter(|slot| !slot.starts_with("vision.") && !planned.contains(*slot))
         .map(|slot| pattern(slot))
         .collect();
     assert!(
@@ -2130,20 +2154,92 @@ fn the_inkling_target_opens_on_the_base_value_table() {
 /// value table opens beside the block residual; a checkpoint whose drafter is draft stages (the
 /// released DeepSeek's MTP) still plans them.
 #[test]
+fn the_walk_takes_the_patch_frames_from_the_stored_projection() {
+    // Inkling's config states the processor's two frames, and its patch projection stores one:
+    // [width, 3 x 20 x 20]. The walk reads the shard beside the document, as the scan does, so the
+    // plan's patch kernel is the stored one-frame kernel; without a shard the document stands.
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let inkling = directory.path().join("config.json");
+    std::fs::write(
+        &inkling,
+        include_str!("../../../models/configs/inkling2_small.hf.json"),
+    )
+    .expect("write the Inkling config");
+    let frames = |plan: &EnginePlan| {
+        plan.architecture()
+            .vision
+            .as_ref()
+            .expect("Inkling states a tower")
+            .patch_temporal
+    };
+    let unsharded = EnginePlan::walk_from_path(&inkling, Target::Sm121, 4, 0).expect("the walk");
+    assert_eq!(
+        frames(&unsharded),
+        None,
+        "no shard: the config's statement stands"
+    );
+    let bytes = 4 * 1200 * 2;
+    let mut header = format!(
+        r#"{{"model.visual.backbone.embeddings.patch_embedding.weight":{{"dtype":"BF16","shape":[4,1200],"data_offsets":[0,{bytes}]}}}}"#
+    )
+    .into_bytes();
+    while header.len() % 8 != 0 {
+        header.push(b' ');
+    }
+    let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+    shard.extend_from_slice(&header);
+    shard.resize(shard.len() + bytes, 0);
+    std::fs::write(directory.path().join("model.safetensors"), shard).expect("write the shard");
+    let stored = EnginePlan::walk_from_path(&inkling, Target::Sm121, 4, 0).expect("the walk");
+    assert_eq!(
+        frames(&stored),
+        Some(1),
+        "the stored projection embeds one frame"
+    );
+    // The serve's boot check (tower and language) judges the stored kernel: the document's two
+    // frames name no tower body, the stored one frame names the axial tower's patchify.
+    let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
+    let served = sparkflash_ops::parts::serving(Target::Sm121);
+    let refused = resolver
+        .boot_check_serving(&unsharded, &served)
+        .expect_err("two frames have no patch body");
+    assert!(
+        refused
+            .iter()
+            .all(|error| error.part == Part::VisionPatchEmbed),
+        "{refused:?}"
+    );
+    resolver
+        .boot_check_serving(&stored, &served)
+        .unwrap_or_else(|errors| panic!("the stored tower boots: {errors:?}"));
+}
+
+#[test]
 fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
     use sparkflash_model_deepseek_v41::described;
     let directory = tempfile::tempdir().expect("a scratch directory");
     let inkling = directory.path().join("inkling.json");
     std::fs::write(
         &inkling,
-        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+        include_str!("../../../models/configs/inkling2_small.hf.json"),
     )
     .expect("write the Inkling config");
     let architecture =
         Architecture::from_json(&std::fs::read_to_string(&inkling).unwrap()).expect("Inkling");
     assert!(architecture.mtp.is_some(), "the release states its drafter");
     assert!(sparkflash_model::layout::drafter_in_own_file(&architecture).expect("the layout"));
-    let plan = EnginePlan::walk_from_path(&inkling, Target::Sm121, 4, 0).expect("the walk plans");
+    // The release's parameter groups state the experts' activation rules (D127); the plan reads
+    // them as a serving path does.
+    let mut grouped = architecture.clone();
+    let quant: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../models/configs/inkling2_small.hf_quant.json"
+    ))
+    .expect("the quant document");
+    grouped
+        .apply_quant_config(&quant)
+        .expect("the release's groups");
+    let grouped = sparkflash_model::layout::walked(grouped).expect("the walked layout");
+    let plan = EnginePlan::for_architecture(grouped, Target::Sm121, 4, 0).expect("the walk plans");
     assert!(plan.architecture().mtp.is_none());
     let config = described::from_facts(
         plan.model_facts(),

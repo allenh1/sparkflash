@@ -5,13 +5,20 @@
 // You may obtain a copy of the License at
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-//! Inkling's prompt seam.
+//! The message/content prompt dialect (Inkling-2-Small's released template).
 //!
 //! The released template is a message/content pair, not ChatML:
 //! `<|message_user|><|content_text|>...<|end_message|>`. It emits a thinking-effort system
 //! message before the first non-system turn, and an assistant turn ends with
-//! `<|content_model_end_sampling|>`.
+//! `<|content_model_end_sampling|>`. The tokenizer, the end ids and the tower's cells come from
+//! the checkpoint; the codec carries only the template's text.
 
 use std::path::Path;
 
@@ -22,8 +29,9 @@ use sparkflash_model::prompt::message_role;
 use sparkflash_model::{PromptCodec, PromptError};
 use tokenizers::Tokenizer;
 
-use crate::config::InklingVisionConfig;
-use crate::vision::InklingVisionCodec;
+use sparkflash_vision::plan::inkling::Cells;
+
+use crate::inkling_vision::InklingVisionCodec;
 
 const MESSAGE_USER: &str = "<|message_user|>";
 const MESSAGE_MODEL: &str = "<|message_model|>";
@@ -83,12 +91,36 @@ impl InklingCodec {
         Ok(codec)
     }
 
-    /// The codec with the image front end for `config`'s tower: the template's
+    /// The codec a checkpoint's tokenizer at `path` and shared architecture name: its
+    /// beginning and end ids, and the image front end when the checkpoint carries a tower.
+    ///
+    /// # Errors
+    /// As [Self::from_path] and [Self::with_vision].
+    pub fn from_path_with_architecture(
+        path: &Path,
+        architecture: &sparkflash_model::Architecture,
+    ) -> Result<Self, String> {
+        let tokens = &architecture.tokens;
+        let codec = Self::from_path(path, tokens.bos_token_id, tokens.eos_token_ids.clone())?;
+        match architecture.vision_geometry() {
+            Some(geometry) => codec.with_vision(
+                Cells {
+                    patch: geometry.patch_size,
+                    merge: geometry.spatial_merge_size,
+                },
+                tokens.image_token_id,
+            ),
+            None => Ok(codec),
+        }
+    }
+
+    /// The codec with the image front end for a tower of `cells`: the template's
     /// `<|content_image|>`, placeholder and `<|end_message|>` ids come from this tokenizer.
     ///
     /// # Errors
-    /// A tokenizer without one of the three, or whose placeholder is not the config's image token.
-    pub fn with_vision(mut self, config: InklingVisionConfig) -> Result<Self, String> {
+    /// A tokenizer without one of the three, or whose placeholder is not the image token the
+    /// checkpoint names (`image_token`, when it names one).
+    pub fn with_vision(mut self, cells: Cells, image_token: Option<u32>) -> Result<Self, String> {
         let id = |token: &str| {
             self.tokenizer
                 .token_to_id(token)
@@ -96,13 +128,15 @@ impl InklingCodec {
         };
         let (open, placeholder, close) =
             (id(CONTENT_IMAGE)?, id(IMAGE_PLACEHOLDER)?, id(END_MESSAGE)?);
-        if placeholder != crate::vision::IMAGE_TOKEN_ID {
+        if let Some(named) = image_token
+            && named != placeholder
+        {
             return Err(format!(
-                "the tokenizer's {IMAGE_PLACEHOLDER} is id {placeholder}, not the image token {}",
-                crate::vision::IMAGE_TOKEN_ID
+                "the tokenizer's {IMAGE_PLACEHOLDER} is id {placeholder}, and the checkpoint \
+                 names image token {named}"
             ));
         }
-        self.vision = Some(InklingVisionCodec::new(config, placeholder, open, close));
+        self.vision = Some(InklingVisionCodec::new(cells, placeholder, open, close));
         Ok(self)
     }
 

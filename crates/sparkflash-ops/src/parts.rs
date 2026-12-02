@@ -1062,6 +1062,11 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "token_attn_full_combine",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
+            // The same causal attention in a BF16 producer's types: the split stats, the
+            // rounded probabilities' value sums and their typed combine.
+            sym("token_attn_full_stats", &[Precision::Bf16]),
+            sym("token_attn_full_typed", &[Precision::Bf16]),
+            sym("token_attn_full_typed_combine", &[Precision::Bf16]),
             // The BF16 cache a boundary row appends to its lane, and the row-at-a-time form
             // the sparse indexer writes its keys through.
             sym("token_cache_bf16", &[Precision::Bf16]),
@@ -1133,6 +1138,35 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "bulk_kda_prep",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
             ),
+            // The held forms a layer whose producer holds its values in BF16 runs
+            // (KdaChunk::with_held): the conv, beta and the gated norm round on their stores.
+            pre(
+                "bulk_kda_prep_held",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
+            pre(
+                "bulk_gdn_conv_held",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
+            pre(
+                "bulk_gdn_gate_held",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
+            // The typed forms a Gated DeltaNet on a BF16 stream runs (GdnChunk::typed): the conv's
+            // sum and SiLU, beta, and every value of the gated norm round as the producer returns
+            // them (doc 09 N3).
+            pre(
+                "bulk_gdn_conv_typed",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
+            pre(
+                "bulk_gdn_prep_held",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
+            pre(
+                "bulk_gdn_gate_typed",
+                &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
+            ),
             pre(
                 "bulk_kda_scan",
                 &[Precision::Bf16, Precision::F32, Precision::Fp8E4M3],
@@ -1185,9 +1219,17 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("block_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_held", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a_held", &[Precision::Bf16]),
             tc_tile("block_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
             tc_tile("block_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_fp8b128_mma_held", &[Precision::Fp8E4M3]),
+            tc_tile(
+                "block_prefill_fp8b128_mma_bf16a_held",
+                &[Precision::Fp8E4M3],
+            ),
             tc_tile("block_prefill_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_q8_mma_held", &[Precision::Fp8E4M3]),
             pre("block_quantise_rows", &[Precision::F32]),
         ],
         false,
@@ -1322,9 +1364,17 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("block_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide", &[Precision::Bf16]),
             tc_tile("block_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_held", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a_held", &[Precision::Bf16]),
             tc_tile("block_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
             tc_tile("block_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_fp8b128_mma_held", &[Precision::Fp8E4M3]),
+            tc_tile(
+                "block_prefill_fp8b128_mma_bf16a_held",
+                &[Precision::Fp8E4M3],
+            ),
             tc_tile("block_prefill_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_q8_mma_held", &[Precision::Fp8E4M3]),
             // The exact router and indexer parts, and the skinny BF16 part of at most four
             // rows a block: f32 activations, BF16 weights, the prefill pass.
             KernelSymbol::prefill(
@@ -1531,6 +1581,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("relative_attn_prepare", &[Precision::Bf16]),
             sym("relative_attn_mma", &[Precision::Bf16]),
             sym("relative_attn_window", &[Precision::Bf16]),
+            // The typed walk's inputs and gate (a stack whose modules return BF16).
+            sym("relative_typed_rows", &[Precision::Bf16]),
+            sym("relative_gate_rows", &[Precision::Bf16]),
             sym("epilogue_kv_store", &[Precision::Bf16]),
             sym("epilogue_summary_push", &[Precision::Bf16]),
             sym("epilogue_widen_f32", &[Precision::F32]),
@@ -1649,16 +1702,29 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         true,
     ),
-    // Inkling's routed-expert activation quantiser: the same packed-E2M1/E4M3-scale storage
-    // as the shared NVFP4 path, but with the released four-over-six block-scale choice. It sits
-    // beside the canonical DeepSeek quantisers rather than replacing them.
+    // The release's expert activation rules (doc 09 D127) as fake quantization: four-over-six
+    // NVFP4 under a per-row global, static NVFP4 under a calibrated one and ceiled-ue8m0 MXFP8, with the row maxima a group folds
+    // when a rank holds a run of the row. They sit beside the canonical DeepSeek quantisers.
     sm121(
         Part::Quantize,
         Image::RelativeStack,
-        &[sym(
-            "epilogue_nvfp4_quantize_4_6",
-            &[Precision::Bf16, Precision::NvFp4],
-        )],
+        &[
+            sym(
+                "epilogue_quantize_nvfp4_rows",
+                &[Precision::F32, Precision::Bf16, Precision::NvFp4],
+            ),
+            sym(
+                "epilogue_quantize_mxfp8_rows",
+                &[Precision::F32, Precision::Bf16, Precision::MxFp8],
+            ),
+            sym("epilogue_row_amax", &[Precision::F32, Precision::Bf16]),
+            sym("epilogue_amax_fold", &[Precision::F32]),
+            // The static NVFP4 rule under a projection's calibrated input scale (doc 09 N3).
+            sym(
+                "epilogue_quantize_nvfp4_static_rows",
+                &[Precision::F32, Precision::Bf16, Precision::NvFp4],
+            ),
+        ],
         false,
     ),
     sm121(
@@ -1757,10 +1823,15 @@ pub const CATALOGUE: &[PartKernel] = &[
             // A BF16 or F32 document has no routed-expert body here.
             row_dec("token_expert_gate_up", &[Precision::NvFp4]),
             row_dec("token_expert_down", &[Precision::NvFp4]),
+            // The NVFP4 passes in a BF16 producer's types (doc 09 N3).
+            row_dec("token_expert_gate_up_held", &[Precision::NvFp4]),
+            row_dec("token_expert_down_held", &[Precision::NvFp4]),
             // The token FP8 experts are the short-batch path (a decode step and a chunk below
             // GEMM_MIN_BATCH); the grouped FP8 tile in the PREFILL entry below is the chunk path.
             row("token_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
             row("token_expert_down_fp8", &[Precision::Fp8E4M3]),
+            row("token_expert_gate_up_fp8_held", &[Precision::Fp8E4M3]),
+            row("token_expert_down_fp8_held", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -1789,6 +1860,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             // band takes it as it stands; the catalogue has no MXFP8 few-row form).
             tc("bulk_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
             tc("bulk_moe_down_mx8", &[Precision::MxFp8]),
+            // Their typed forms: the sums and the activation each rounded to BF16.
+            tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
+            tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),
@@ -1799,6 +1873,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("bulk_moe_down_mx8_head", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_runs_head", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8_head", &[Precision::MxFp8]),
+            // The held pair over BF16 activations (a BF16 producer's types, doc 09 N3), in the
+            // tail form an intermediate of whole 32-column halves takes.
+            tc_tile("bulk_moe_gate_up_held_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_head_tail", &[Precision::NvFp4]),
         ],
         false,
     ),
@@ -1958,6 +2036,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             // band takes it as it stands; the catalogue has no MXFP8 few-row form).
             tc("bulk_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
             tc("bulk_moe_down_mx8", &[Precision::MxFp8]),
+            // Their typed forms: the sums and the activation each rounded to BF16.
+            tc_tile("bulk_moe_gate_up_capped_typed", &[Precision::NvFp4]),
+            tc("bulk_moe_gate_up_capped_mx8_typed", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
             tc_tile("bulk_moe_down_runs", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8", &[Precision::MxFp8]),
@@ -1968,6 +2049,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             tc_tile("bulk_moe_down_mx8_head", &[Precision::MxFp8]),
             tc_tile("bulk_moe_down_runs_head", &[Precision::NvFp4]),
             tc_tile("bulk_moe_down_runs_mx8_head", &[Precision::MxFp8]),
+            // The held pair over BF16 activations (a BF16 producer's types, doc 09 N3), in the
+            // tail form an intermediate of whole 32-column halves takes.
+            tc_tile("bulk_moe_gate_up_held_head", &[Precision::NvFp4]),
+            tc_tile("bulk_moe_down_head_tail", &[Precision::NvFp4]),
         ],
         false,
     ),
@@ -2302,6 +2387,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                 ],
             ),
             sym("token_decode_f8e4m3", &[Precision::F32]),
+            // A typed branch's sums (doc 09 N3).
+            sym("token_add_held", &[Precision::F32]),
             sym("token_rope", &[Precision::Bf16]),
         ],
         true,

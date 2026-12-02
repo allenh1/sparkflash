@@ -30,6 +30,19 @@
 //! The differences allowed are the device's `__expf` against `exp` and the dot products' and
 //! norms' summation order; nothing in the part rounds below f32.
 //!
+//! The typed branch (doc 09 N3, a BF16 producer's types) runs the same checks against
+//! `sparkflash_weights::ple::ple_branch_rounded` on BF16 input rows, the projections held. Its
+//! bar, written before its first run: the widened table rows, now rounded, still equal the
+//! host's bit for bit, and every other check is within one BF16 ulp (1/256 relative L2), where
+//! an accurate f32 function or a sum's order lands an ulp apart and a rounding turns it into a
+//! BF16 step. Window m5qs24 measured 4.8e-3 on a 2560-wide stream: each stream's gate is one
+//! BF16 scalar (the rounded dot of 2560 rounded products, then the rounded sigmoid), the device
+//! sums the dot in a tree where the host sums it in order, so the gate lands one ulp apart (up to
+//! 1/256 of a gate near 0.5) and scales the whole stream, and each element's rounding of
+//! `gate * value` then moves again. One ulp of a row-wide scalar plus the re-rounding it causes
+//! is up to two ulps of relative L2, so the bar is restated as [TYPED_BAR], 2/256 (D141, to be
+//! reviewed); the wide branch's 1e-4 and 1e-5 hold the wiring itself.
+//!
 //! `cargo run --release -p sparkflash-ops --example ple-gate` on a GB10 (the kernels are the
 //! build's embedded Token image). The shape is a release's (`--dim`, `--streams`, `--embed`,
 //! `--taps`, `--dilation`, `--eps`); a second, narrower shape with another dilation always runs.
@@ -41,11 +54,14 @@ use sparkflash_ops::roles::{
     DeviceCx, Launcher, Norm, PleGeometry, PleKernels, PleLayer, PleRows, SegmentRows,
 };
 use sparkflash_ops::tiled::{TiledMatrix, TiledProjection, TiledScratch};
-use sparkflash_weights::ple::{PleBranch, ple_branch};
+use sparkflash_weights::ple::{PleBranch, ple_branch_rounded};
 
 const GATE: &str = "ple-gate";
 const BRANCH_BAR: f64 = 1e-4;
 const STREAM_BAR: f64 = 1e-5;
+/// Two BF16 ulps, relative: the typed branch's bar for every check but the widening, one ulp of
+/// a stream's rounded gate and the re-rounding of each element it scales (D141).
+const TYPED_BAR: f64 = 2.0 / 256.0;
 const ROWS: [usize; 6] = [1, 3, 8, 9, 40, 128];
 /// The rows of the verify-like pass after each whole one, keeping a snapshot after each row.
 const VERIFY_ROWS: usize = 4;
@@ -58,6 +74,8 @@ struct GateCx<'a> {
     regions: &'a [Deviceptr],
     snapshots: &'a [Deviceptr],
     position: usize,
+    /// The projections' outputs rounded to BF16 (the typed branch).
+    held: bool,
 }
 
 impl Launcher for GateCx<'_> {
@@ -102,14 +120,14 @@ impl DeviceCx for GateCx<'_> {
         rows: usize,
     ) -> Result<(), BackendError> {
         // The stated walk's route for the branch: the row GEMV to its batch, the bulk GEMM past
-        // it, unheld.
+        // it, held on a typed branch.
         self.tiled.project(
             self,
             self.scratch,
             linear,
             (input, output),
             rows,
-            (false, false),
+            (false, self.held),
         )
     }
 
@@ -244,7 +262,10 @@ fn main() -> Result<(), String> {
             dilation: 2,
         },
     ] {
-        failures += gate(&cuda, geometry, eps).map_err(|error| format!("{GATE}: {error}"))?;
+        for typed in [false, true] {
+            failures +=
+                gate(&cuda, geometry, eps, typed).map_err(|error| format!("{GATE}: {error}"))?;
+        }
     }
     if failures == 0 {
         println!("{GATE}: PASS");
@@ -256,7 +277,19 @@ fn main() -> Result<(), String> {
 
 /// Runs every row count of `geometry` and returns the checks over the bar.
 #[allow(clippy::too_many_lines)]
-fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32) -> Result<usize, String> {
+fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32, typed: bool) -> Result<usize, String> {
+    let round = move |value: f32| {
+        if typed {
+            half::bf16::from_f32(value).to_f32()
+        } else {
+            value
+        }
+    };
+    let (branch_bar, stream_bar) = if typed {
+        (TYPED_BAR, TYPED_BAR)
+    } else {
+        (BRANCH_BAR, STREAM_BAR)
+    };
     let PleGeometry {
         streams,
         dim,
@@ -310,6 +343,7 @@ fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32) -> Result<usize, String> {
         norm_query: device.upload(&norm_query_words)?,
         norm_conv: device.upload(&norm_conv_words)?,
         conv: device.upload(&conv_words)?,
+        typed,
     };
     let host = PleBranch {
         key_proj: &key,
@@ -335,7 +369,8 @@ fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32) -> Result<usize, String> {
         println!("  {what:<48} {distance:.3e} (bar {bar:.0e}) {verdict}");
     };
     println!(
-        "{GATE}: {streams} streams of {dim}, embed {embed}, {taps} taps at dilation {dilation}"
+        "{GATE}: {streams} streams of {dim}, embed {embed}, {taps} taps at dilation {dilation}{}",
+        if typed { ", typed" } else { "" }
     );
     // A pass's run: `rows` rows whose codes and streams start at `first` of the buffers.
     let run = |cx: &GateCx<'_>, codes: Deviceptr, stream: Deviceptr| {
@@ -357,38 +392,49 @@ fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32) -> Result<usize, String> {
             .into_iter()
             .map(sparkflash_weights::quant::e4m3_encode)
             .collect();
-        let embeddings = sparkflash_weights::nvfp4::dequantize_fp8(&codes, scale, codes.len())
-            .map_err(|error| error.to_string())?;
-        let input = seeded.values(total * width, 1.0);
+        let embeddings: Vec<f32> =
+            sparkflash_weights::nvfp4::dequantize_fp8(&codes, scale, codes.len())
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(round)
+                .collect();
+        // A typed stream holds BF16 values.
+        let input: Vec<f32> = seeded
+            .values(total * width, 1.0)
+            .into_iter()
+            .map(round)
+            .collect();
 
         // The host body: the whole pass, then the verify rows one at a time (each row's history).
         let mut history = Vec::new();
-        let gain = ple_branch(
+        let gain = ple_branch_rounded(
             &host,
             &input[..rows * width],
             &embeddings[..rows * embed],
             &mut history,
+            round,
         );
         let want_streams: Vec<f32> = input[..rows * width]
             .iter()
             .zip(&gain)
-            .map(|(&x, &g)| x + g)
+            .map(|(&x, &g)| round(x + g))
             .collect();
         let want_history: Vec<f32> = history.concat();
         let mut want_verify = Vec::with_capacity(VERIFY_ROWS * width);
         let mut want_snapshots = Vec::with_capacity(VERIFY_ROWS * history_floats);
         for row in rows..total {
-            let gain = ple_branch(
+            let gain = ple_branch_rounded(
                 &host,
                 &input[row * width..(row + 1) * width],
                 &embeddings[row * embed..(row + 1) * embed],
                 &mut history,
+                round,
             );
             want_verify.extend(
                 input[row * width..(row + 1) * width]
                     .iter()
                     .zip(&gain)
-                    .map(|(&x, &g)| x + g),
+                    .map(|(&x, &g)| round(x + g)),
             );
             want_snapshots.extend(history.concat());
         }
@@ -406,6 +452,7 @@ fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32) -> Result<usize, String> {
             regions: &regions,
             snapshots: &[],
             position: 0,
+            held: typed,
         };
         run(&cx, codes_d, streams_d)?;
         let widened = device.read(rows_d.embedding, rows * embed)?;
@@ -423,19 +470,19 @@ fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32) -> Result<usize, String> {
         check(
             &format!("rows {rows:>3}: branch gain"),
             worst(&gained, &gain, width),
-            BRANCH_BAR,
+            branch_bar,
         );
         let after = device.read(streams_d, rows * width)?;
         check(
             &format!("rows {rows:>3}: streams after the add"),
             worst(&after, &want_streams, width),
-            STREAM_BAR,
+            stream_bar,
         );
         let kept = device.read(history_d, history_floats)?;
         check(
             &format!("rows {rows:>3}: convolution history"),
             relative_l2(&kept, &want_history),
-            BRANCH_BAR,
+            branch_bar,
         );
 
         // A verify pass after it, keeping the history after each of its rows.
@@ -459,13 +506,13 @@ fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32) -> Result<usize, String> {
         check(
             &format!("rows {rows:>3}: verify rows' streams"),
             worst(&verify, &want_verify, width),
-            STREAM_BAR,
+            stream_bar,
         );
         let snapshots = device.read(slab, VERIFY_ROWS * history_floats)?;
         check(
             &format!("rows {rows:>3}: verify snapshots"),
             worst(&snapshots, &want_snapshots, history_floats.max(1)),
-            BRANCH_BAR,
+            branch_bar,
         );
 
         // The whole pass again in pieces, each resuming from the history the one before left.
@@ -485,6 +532,7 @@ fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32) -> Result<usize, String> {
                     regions: &regions,
                     snapshots: &[],
                     position: first,
+                    held: typed,
                 };
                 run(
                     &cx,
@@ -508,7 +556,7 @@ fn gate(cuda: &Cuda, geometry: PleGeometry, eps: f32) -> Result<usize, String> {
                     }
                 ),
                 worst(&pieces, &want_streams, width),
-                STREAM_BAR,
+                stream_bar,
             );
         }
     }

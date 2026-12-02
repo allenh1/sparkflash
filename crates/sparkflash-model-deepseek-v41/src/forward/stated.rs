@@ -132,7 +132,9 @@ pub(crate) fn project_view(
 
 /// A sublayer's RMSNorm in the stated type: on a BF16 stream the producer's, which normalises in
 /// f32, rounds to BF16, then multiplies by the BF16 weight and rounds again
-/// (`modeling_glm5_next.py` 74-79); the release's f32 norm otherwise.
+/// (`modeling_glm5_next.py` 74-79), or, where the layout states an f32 product
+/// ([crate::config::StatedWiring::wide_norm_product]), multiplies the f32 row by the widened gain
+/// and rounds once (`modeling_inkling2.py` 105-110); the release's f32 norm otherwise.
 ///
 /// # Errors
 /// [linalg::rms_norm]'s shape refusals.
@@ -161,11 +163,20 @@ pub(crate) fn rms_norm(
             detail: format!("{} values are not whole {dim}-wide rows", rows.len()),
         });
     }
+    let once = config.stated().wide_norm_product;
     for row in rows.chunks_mut(dim) {
         let mean = row.iter().map(|value| value * value).sum::<f32>() / dim as f32;
         let inverse = 1.0 / (mean + eps).sqrt();
         for (value, scale) in row.iter_mut().zip(weight) {
-            *value = quant::bf16_round(*scale * quant::bf16_round(*value * inverse));
+            let normed = *value * inverse;
+            *value = quant::bf16_round(
+                *scale
+                    * if once {
+                        normed
+                    } else {
+                        quant::bf16_round(normed)
+                    },
+            );
         }
     }
     Ok(())
@@ -323,6 +334,19 @@ impl LowRank {
     }
 }
 
+/// The rounding a stack's stream values take: BF16 on a stated BF16 stream (the producer's
+/// typed module outputs, doc 09 N3), none on the f32 reference stream.
+pub(crate) fn stream_round(config: &ModelConfig) -> impl Fn(f32) -> f32 + Copy {
+    let typed = config.stated().bf16_stream;
+    move |value| {
+        if typed {
+            crate::quant::bf16_round(value)
+        } else {
+            value
+        }
+    }
+}
+
 /// The shapes a low-rank connection's tensors must have for `hc` streams of `dim`: the norm one
 /// gain a stream value, the bottleneck `[low, hc dim]` and `[hc dim, low]`, the injection one
 /// row a stream.
@@ -399,18 +423,26 @@ pub(crate) fn low_rank_enter(
             ),
         });
     }
+    // The plain residual's entry is the sublayer's own norm in the stack's form ([rms_norm]:
+    // the gains, and on a BF16 stream the producer's product), its injection weight one.
+    if config.stated().plain_residual {
+        input.copy_from_slice(streams);
+        rms_norm(config, input, &connection.norm, config.norm_eps as f32)?;
+        return Ok(vec![1.0; input.len() / dim.max(1)]);
+    }
     let weights = connection.weights();
     let mut injection = Vec::with_capacity(input.len() / dim.max(1) * hc);
     for (row, out) in streams
         .chunks_exact(hc * dim)
         .zip(input.chunks_exact_mut(dim))
     {
-        let (mixed, weights) = sparkflash_weights::lowrank_hyper::mix(
+        let (mixed, weights) = sparkflash_weights::lowrank_hyper::mix_rounded(
             &weights,
             row,
             (hc, dim),
             config.norm_eps as f32,
             true,
+            stream_round(config),
         );
         out.copy_from_slice(&mixed);
         injection.extend_from_slice(&weights);
@@ -445,11 +477,12 @@ pub(crate) fn low_rank_leave(
     }
     for position in 0..positions {
         let row = &mut streams[position * hc * dim..][..hc * dim];
-        let added = sparkflash_weights::lowrank_hyper::inject(
+        let added = sparkflash_weights::lowrank_hyper::inject_rounded(
             row,
             &output[position * dim..][..dim],
             &injection[position * hc..][..hc],
             dim,
+            stream_round(config),
         );
         row.copy_from_slice(&added);
     }
@@ -481,17 +514,23 @@ pub(crate) fn low_rank_fold(
             ),
         });
     }
+    // The plain residual's head fold is the final norm in the stack's form ([rms_norm]).
+    if config.stated().plain_residual {
+        out.copy_from_slice(streams);
+        return rms_norm(config, out, &connection.norm, config.norm_eps as f32);
+    }
     let weights = connection.weights();
     for (row, folded) in streams
         .chunks_exact(hc * dim)
         .zip(out.chunks_exact_mut(dim))
     {
-        let (mixed, _) = sparkflash_weights::lowrank_hyper::mix(
+        let (mixed, _) = sparkflash_weights::lowrank_hyper::mix_rounded(
             &weights,
             row,
             (hc, dim),
             config.norm_eps as f32,
             false,
+            stream_round(config),
         );
         folded.copy_from_slice(&mixed);
     }

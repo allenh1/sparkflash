@@ -56,7 +56,7 @@ fn execute(args: &Tp4Args) -> Result<(), String> {
     let codec = args
         .tokenizer
         .as_ref()
-        .map(|path| sparkflash_model_inkling2::InklingCodec::from_path(path, None, Vec::new()))
+        .map(|path| sparkflash_api::inkling_codec::InklingCodec::from_path(path, None, Vec::new()))
         .transpose()?;
     // A sentence is tokenized here and only here: the four ranks must forward the same ids, so the
     // prompt is resolved before the rank opens anything.
@@ -69,7 +69,7 @@ fn execute(args: &Tp4Args) -> Result<(), String> {
                 let request = serde_json::json!({
                     "messages": [{"role": "user", "content": text}],
                 });
-                sparkflash_model_inkling2::InklingCodec::render_chat(&request)
+                sparkflash_api::inkling_codec::InklingCodec::render_chat(&request)
                     .map_err(|error| format!("--chat: {error}"))?
             } else {
                 text.clone()

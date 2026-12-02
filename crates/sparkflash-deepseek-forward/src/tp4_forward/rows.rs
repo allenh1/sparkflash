@@ -464,6 +464,10 @@ impl GroupedRows {
             )
         };
         let what = |error: String| format!("rows grouped-query attention: {error}");
+        // A stated BF16 stream (Qwen's N3) holds the producer's types in the heads, the rotaries,
+        // the pool and the selected attention.
+        let wiring = crate::plan::description().values().stated();
+        let typed = wiring.bf16_stream;
         let body = GqaAttention::new(
             [
                 token("token_deinterleave").map_err(what)?,
@@ -474,7 +478,24 @@ impl GroupedRows {
             ],
             Some(R_MAX),
         )
-        .map_err(what)?;
+        .map_err(what)?
+        .typed(typed)
+        // A norm whose gain multiplies the input-typed row (no `rms_norm.weight_multiply = f32`)
+        // rounds the normalised row first on a BF16 stream.
+        .norm_typed_input(typed && !wiring.wide_norm_product);
+        // A typed stack's causal layers attend in the producer's types (the indexed ones through
+        // the mean-pooled indexer).
+        let body = if typed {
+            let [stats, values, combine] = GqaAttention::TYPED_FULL_SYMBOLS.map(attention);
+            body.with_typed_full([
+                stats.map_err(what)?,
+                values.map_err(what)?,
+                combine.map_err(what)?,
+            ])
+            .map_err(what)?
+        } else {
+            body
+        };
         let index_geometry = mean_pool_geometry()?;
         // The index queries' norm reads them out of the wider projection row: the strided body.
         let strided = match index_geometry {
@@ -519,7 +540,8 @@ impl GroupedRows {
                     [cache?, pool?, scores?, pick?, per_head?],
                     groups,
                 )
-                .map_err(what)?;
+                .map_err(what)?
+                .typed(typed);
                 let chunk = rows.clamp(1, MEAN_POOL_CHUNK);
                 let selected = sparkflash_ops::indexer::MAX_SELECTED_TOKENS;
                 Some((
@@ -676,11 +698,12 @@ pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeom
                 kda.heads
             ));
         }
-        return Ok(Some(sparkflash_ops::gdn::GdnGeometry::kda(
+        return off_walk_heads(sparkflash_ops::gdn::GdnGeometry::kda(
             kda.heads / world,
             kda.head_dim,
             kda.conv,
-        )));
+        ))
+        .map(Some);
     }
     if values.gdn_layers.is_empty() {
         return Ok(None);
@@ -700,13 +723,35 @@ pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeom
             gdn.key_heads, gdn.value_heads
         ));
     }
-    Ok(Some(sparkflash_ops::gdn::GdnGeometry {
+    off_walk_heads(sparkflash_ops::gdn::GdnGeometry {
         key_heads: gdn.key_heads / world,
         heads: gdn.value_heads / world,
         key_dim: gdn.key_dim,
         value_dim: gdn.value_dim,
         taps: gdn.conv,
-    }))
+    })
+    .map(Some)
+}
+
+/// A rank's recurrent geometry, refused at the open when its per-head projections cannot run.
+///
+/// Off the stated walk a recurrent block's projections run on the dense format route, and the
+/// beta (and Gated DeltaNet's decay) projection has one output row a head. The route's tile steps
+/// [sparkflash_kernels::dense_format::STEP] rows, so a rank's heads must be a whole number of
+/// steps; otherwise the first step failed at that projection (window m5qs11's kda-dense: 16 heads
+/// left 8 a rank at world 2, 4 at world 4). The stated walk's tiled projections take any width.
+fn off_walk_heads(
+    geometry: sparkflash_ops::gdn::GdnGeometry,
+) -> Result<sparkflash_ops::gdn::GdnGeometry, String> {
+    let step = sparkflash_kernels::dense_format::STEP;
+    if !crate::plan::stated_stack() && !geometry.heads.is_multiple_of(step) {
+        return Err(format!(
+            "rows {}: {} heads a rank, and off the stated walk the per-head projections run on the dense format tile, which steps {step} output rows; the block needs a multiple of {step} heads on each rank",
+            recurrent_kind(),
+            geometry.heads
+        ));
+    }
+    Ok(geometry)
 }
 
 /// Each recurrent block's two regions' bytes in block order, its conv history and then its
@@ -841,8 +886,19 @@ impl RecurrentRows {
         let mut carve = |floats: usize| alloc(floats * 4).map(Deviceptr);
         let body = match kda {
             None => RecurrentBody::Gdn {
-                chunk: GdnChunk::new(conv_kernels()?, scan("bulk_gdn_prep")?, gate()?)
-                    .map_err(what)?,
+                // A stated BF16 stream (doc 09 N3) runs the producer's types; any other stack the
+                // f32 chunk.
+                chunk: if values.stated().bf16_stream {
+                    GdnChunk::typed(
+                        ChunkConv::typed(scan(ChunkConv::TYPED)?, scan("bulk_gdn_conv_state")?)
+                            .map_err(what)?,
+                        scan(GdnChunk::PREP_HELD)?,
+                        GatedNorm::typed(scan(GatedNorm::TYPED)?).map_err(what)?,
+                    )
+                } else {
+                    GdnChunk::new(conv_kernels()?, scan("bulk_gdn_prep")?, gate()?)
+                }
+                .map_err(what)?,
                 rows: GdnRows {
                     raw: carve(rows * conv)?,
                     z: carve(rows * value)?,
@@ -863,7 +919,16 @@ impl RecurrentRows {
                     Precision::Bf16,
                 )
                 .map_err(what)?;
+                // Beside each step its held form, which a layer whose producer holds its values
+                // in BF16 runs (GLM's stated walk).
+                let held_conv =
+                    ChunkConv::held(scan(ChunkConv::HELD)?, scan("bulk_gdn_conv_state")?)
+                        .map_err(what)?;
+                let held_gate = GatedNorm::held(scan(GatedNorm::HELD)?).map_err(what)?;
                 let chunk = KdaChunk::new(conv_kernels()?, decay, scan(KdaChunk::PREP)?, gate()?)
+                    .and_then(|chunk| {
+                        chunk.with_held(held_conv, scan(KdaChunk::PREP_HELD)?, held_gate)
+                    })
                     .map_err(what)?;
                 // f_a and g_a are whole: one head's width a row.
                 let low = kda.head_dim;
@@ -2231,14 +2296,11 @@ impl DeviceLayer<'_> {
         // does not feeds text positions alone.
         geometry.refuse_unbuilt("rows grouped-query attention", !self.has_vision())?;
         let world = self.routed_geometry.world;
-        // The shard plan splits the key and value projections' rows evenly (ShardRule::Column),
-        // so a rank holds whole heads only where the world divides them.
-        if geometry.kv_heads % world != 0 {
-            return Err(format!(
-                "rows grouped-query attention: {} key/value heads over {world} ranks; the shard plan holds no shared key/value head",
-                geometry.kv_heads
-            ));
-        }
+        // The shard plan reads the key and value projections' rows as whole heads (the layout's
+        // `kv_rows`, sparkflash_device::resident::ShareKind::Heads): the even share where the
+        // world divides them, else the one head this rank's query heads read. The split below
+        // takes the same rule and refuses a count that neither divides nor is divided by the
+        // world; the bind refuses a rank file whose slices hold another share.
         let plan = sparkflash_model::TpPlan::new(world, self.tp_rank)
             .map_err(|error| error.to_string())?;
         let split = |total: usize, axis: sparkflash_model::TpAxis| {
@@ -2776,7 +2838,7 @@ impl DeviceLayer<'_> {
             conv: *joined,
             decay: (vector(names.a_log)?, vector(names.dt_bias)?),
             norm: vector(names.norm)?,
-            hold: None,
+            held: false,
         };
         self.run_layer_attn_seam(rows, layer, p0, n)?;
         let b = rows.b;

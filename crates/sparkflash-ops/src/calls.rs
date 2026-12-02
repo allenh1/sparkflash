@@ -64,6 +64,13 @@ pub const fn add(into: u64, from: u64, count: usize) -> Call<3> {
     flat(count, [into, from, count as u64])
 }
 
+/// `token_add_held`: `into[i] = bf16(into[i] + from[i])` over `count` floats, a BF16 producer's
+/// sum of two BF16 tensors.
+#[must_use]
+pub const fn add_held(into: u64, from: u64, count: usize) -> Call<3> {
+    flat(count, [into, from, count as u64])
+}
+
 /// `token_swiglu`: `out[i] = silu(gate[i]) * up[i]` over `count` floats (`out` may be `up`).
 #[must_use]
 pub const fn swiglu(gate: u64, up: u64, out: u64, count: usize) -> Call<4> {
@@ -77,11 +84,20 @@ pub const fn swiglu_clamped(gate: u64, up: u64, out: u64, count: usize, limit: f
     flat(count, [gate, up, out, count as u64, limit.to_bits() as u64])
 }
 
-/// `token_decode_f8e4m3`: `count` E4M3 codes widened to f32 times `scale`, unrounded (a PLE
-/// table row's decode, the host's `f8e4m3_to_f32(code) * scale`).
+/// `token_decode_f8e4m3`: `count` E4M3 codes widened to f32 times `scale` (a PLE table row's
+/// decode, the host's `f8e4m3_to_f32(code) * scale`), unrounded or (`typed`) rounded to BF16.
 #[must_use]
-pub const fn decode_e4m3(codes: u64, out: u64, count: usize, scale: f32) -> Call<4> {
-    flat(count, [codes, out, count as u64, scale.to_bits() as u64])
+pub const fn decode_e4m3(codes: u64, out: u64, count: usize, scale: f32, typed: bool) -> Call<5> {
+    flat(
+        count,
+        [
+            codes,
+            out,
+            count as u64,
+            scale.to_bits() as u64,
+            typed as u64,
+        ],
+    )
 }
 
 /// `token_copy_flat`: `count` floats from `src` to `dst`.
@@ -127,18 +143,42 @@ pub const fn swiglu_held(gate: u64, up: u64, out: u64, count: usize, limit: f32)
 }
 
 /// `token_combine_held`: `rows` tokens' `topk` held expert outputs `y` ([rows][topk][dim]) times
-/// their BF16 weights, summed in slot order, rounded and added to the held `shared` output, as
-/// BF16 words at `out`.
+/// their BF16 weights ([rows][topk]), summed in slot order, rounded and added to the held `shared`
+/// output, as BF16 words at `out` ([combine_held_gated] with no gate and no order).
 #[must_use]
 pub const fn combine_held(
     (y, weights, shared): (u64, u64, u64),
     out: u64,
     (rows, topk, dim): (usize, usize, usize),
-) -> Call<6> {
+) -> Call<9> {
+    combine_held_gated((y, weights, shared), (0, 0, topk), out, (rows, topk, dim))
+}
+
+/// `token_combine_held` with a gated shared expert: [combine_held] over `weights` `weight_stride`
+/// floats a row, the choices summed in ascending expert order by `indices` ([rows][topk] i32;
+/// 0 takes slot order), and the shared row scaled by the BF16 sigmoid of `shared_gate`'s BF16
+/// logit ([rows] f32; 0 adds it ungated).
+#[must_use]
+pub const fn combine_held_gated(
+    (y, weights, shared): (u64, u64, u64),
+    (shared_gate, indices, weight_stride): (u64, u64, usize),
+    out: u64,
+    (rows, topk, dim): (usize, usize, usize),
+) -> Call<9> {
     Call {
         grid: (flat_blocks(dim), rows as u32, 1),
         block: (BLOCK, 1, 1),
-        args: [y, weights, shared, out, dim as u64, topk as u64],
+        args: [
+            y,
+            weights,
+            shared,
+            shared_gate,
+            indices,
+            out,
+            dim as u64,
+            topk as u64,
+            weight_stride as u64,
+        ],
     }
 }
 
@@ -237,6 +277,12 @@ pub struct RmsNorm {
     /// Whether each group takes the same `group` gains (a per-head norm) rather than its
     /// columns of a row's.
     pub weight_per_group: bool,
+    /// Whether each normed value is rounded to BF16 (a BF16 producer's norm, the kernels'
+    /// `TOKEN_NORM_ROUNDED` bit).
+    pub rounded: bool,
+    /// Whether the normalised row is rounded to BF16 before its gain multiplies it (a producer
+    /// whose gain multiplies the input-typed row, the kernels' `TOKEN_NORM_TYPED_INPUT` bit).
+    pub typed_input: bool,
 }
 
 impl RmsNorm {
@@ -252,6 +298,23 @@ impl RmsNorm {
             eps,
             zero_centred: false,
             weight_per_group: false,
+            rounded: false,
+            typed_input: false,
+        }
+    }
+
+    /// The same norm, each normed value rounded to BF16 or not.
+    #[must_use]
+    pub const fn rounded(self, rounded: bool) -> Self {
+        Self { rounded, ..self }
+    }
+
+    /// The same norm, its normalised row rounded to BF16 before the gain multiplies it or not.
+    #[must_use]
+    pub const fn typed_input(self, typed_input: bool) -> Self {
+        Self {
+            typed_input,
+            ..self
         }
     }
 
@@ -283,7 +346,9 @@ impl RmsNorm {
             self.width as u64,
             self.group as u64,
             self.eps.to_bits() as u64,
-            self.zero_centred as u64,
+            self.zero_centred as u64
+                | ((self.rounded as u64) << 1)
+                | ((self.typed_input as u64) << 2),
             self.weight_per_group as u64,
         ]
     }
@@ -351,9 +416,16 @@ pub struct Rope {
 }
 
 impl Rope {
-    /// A block a (head, row).
+    /// A block a (head, row), in f32.
     #[must_use]
-    pub const fn call(&self) -> Call<7> {
+    pub const fn call(&self) -> Call<8> {
+        self.typed_call(false)
+    }
+
+    /// A block a (head, row), in a BF16 producer's types when `typed` (the kernel's
+    /// `token_rope_pair_rounded`: rounded cosine and sine, products and sums).
+    #[must_use]
+    pub const fn typed_call(&self, typed: bool) -> Call<8> {
         Call {
             grid: (self.heads as u32, self.tokens as u32, 1),
             block: (ROPE_BLOCK, 1, 1),
@@ -365,6 +437,7 @@ impl Rope {
                 self.theta.to_bits() as u64,
                 self.row_stride as u64,
                 self.tokens as u64,
+                typed as u64,
             ],
         }
     }
@@ -427,6 +500,7 @@ pub const fn deinterleave(
 /// `gated` is the gate times the shared value, and `normed` is `gated` under a zero-centred RMSNorm
 /// with the BF16 `conv_norm` gains. A block a group, `blockIdx.y` a row. `key`, `query`, `gated`
 /// and `normed` are `[rows][streams * dim]`, `value` `[rows][dim]`, all f32 and none aliased.
+/// `typed` runs it in a BF16 producer's types (`sparkflash_weights::ple::ple_branch_rounded`).
 #[must_use]
 pub const fn ple_gate(
     (key, value, query): (u64, u64, u64),
@@ -434,8 +508,8 @@ pub const fn ple_gate(
     (gated, normed): (u64, u64),
     (streams, dim): (usize, usize),
     rows: usize,
-    eps: f32,
-) -> Call<9> {
+    (eps, typed): (f32, bool),
+) -> Call<10> {
     Call {
         grid: (streams as u32, rows as u32, 1),
         block: (BLOCK, 1, 1),
@@ -449,6 +523,7 @@ pub const fn ple_gate(
             streams as u64,
             dim as u64,
             eps.to_bits() as u64,
+            typed as u64,
         ],
     }
 }
@@ -458,14 +533,16 @@ pub const fn ple_gate(
 /// `(taps - 1) * dilation` normed rows (oldest first, f32) and is left holding the pass's last
 /// ones; `weight` is BF16 `[width][taps]`. With a snapshot `(slab, rows, stride)` the history as it
 /// stood after row t is copied to `slab + t * stride` floats for t below `rows`; `(0, 0, 0)` keeps
-/// none. `normed` and `out` are `[rows][width]` f32, not aliased.
+/// none. `normed` and `out` are `[rows][width]` f32, not aliased. `typed` rounds the sum and its
+/// SiLU to BF16.
 #[must_use]
 pub const fn ple_conv(
     (normed, history, weight, out): (u64, u64, u64, u64),
     (width, taps, dilation): (usize, usize, usize),
     rows: usize,
     (slab, kept, stride): (u64, usize, u64),
-) -> Call<11> {
+    typed: bool,
+) -> Call<12> {
     Call {
         grid: (flat_blocks(width), 1, 1),
         block: (BLOCK, 1, 1),
@@ -481,6 +558,7 @@ pub const fn ple_conv(
             slab,
             kept as u64,
             stride,
+            typed as u64,
         ],
     }
 }
@@ -565,8 +643,22 @@ impl FullAttention {
         }
     }
 
+    /// The typed form's stats pass (`token_attn_full_stats`): each split's maximum and sum, a
+    /// block a (head, row, split) as [Self::call].
+    #[must_use]
+    pub const fn stats(&self) -> Call<8> {
+        let full = self.call();
+        let a = full.args;
+        Call {
+            grid: full.grid,
+            block: full.block,
+            args: [a[0], a[1], a[3], a[4], a[5], a[6], a[7], a[8]],
+        }
+    }
+
     /// The combine into `out` (`[rows][heads][head_dim]`), times `sigmoid(gate)` when `gate`
-    /// is not null: a block a (head, row).
+    /// is not null: a block a (head, row). The typed form's value pass (`token_attn_full_typed`)
+    /// takes [Self::call]'s arguments and its combine (`token_attn_full_typed_combine`) these.
     #[must_use]
     pub const fn combine(&self, gate: u64, out: u64) -> Call<6> {
         Call {
@@ -859,6 +951,48 @@ pub const fn widen_f32(src: u64, dst: u64, count: usize) -> Call<3> {
     }
 }
 
+/// `relative_typed_rows`: `rows` x `heads` runs of `width` f32 values at `data`
+/// (`[rows][heads][width]`), typed in place: rounded to BF16 first when `round_in`, times the
+/// learned gains `scale` (`[heads][width]`, 0 for none), then an unweighted RMSNorm at `eps`
+/// (`norm`) or the L2 clip at `clip` and the row's tau (`taus` `[rows]`, 0 for `tau` on every
+/// row), each result rounded to BF16.
+#[must_use]
+pub const fn relative_typed_rows(
+    (data, scale, taus): (u64, u64, u64),
+    (rows, heads, width): (usize, usize, usize),
+    (tau, clip, eps): (f32, f32, f32),
+    (round_in, norm): (bool, bool),
+) -> Call<11> {
+    Call {
+        grid: (heads as u32, rows as u32, 1),
+        block: (32, 1, 1),
+        args: [
+            data,
+            scale,
+            taus,
+            tau.to_bits() as u64,
+            clip.to_bits() as u64,
+            eps.to_bits() as u64,
+            rows as u64,
+            heads as u64,
+            width as u64,
+            round_in as u64,
+            norm as u64,
+        ],
+    }
+}
+
+/// `relative_gate_rows`: `count` BF16 attention outputs at `attended` times the sigmoid of their
+/// f32 `gate`, rounded to BF16 and widened into `out` (f32).
+#[must_use]
+pub const fn relative_gate_rows(attended: u64, gate: u64, out: u64, count: usize) -> Call<4> {
+    Call {
+        grid: (flat_blocks(count), 1, 1),
+        block: (BLOCK, 1, 1),
+        args: [attended, gate, out, count as u64],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,8 +1094,13 @@ mod tests {
             Call {
                 grid: (16, 3, 1),
                 block: (128, 1, 1),
-                args: [7, 256, 64, 40, u64::from(1e7f32.to_bits()), 4096, 3],
+                args: [7, 256, 64, 40, u64::from(1e7f32.to_bits()), 4096, 3, 0],
             }
+        );
+        assert_eq!(
+            rope.typed_call(true).args[7],
+            1,
+            "a typed rotary says so last"
         );
         assert_eq!(add(1, 2, 513).grid, (3, 1, 1));
         assert_eq!(add(1, 2, 0).grid, (1, 1, 1), "an empty launch is one block");

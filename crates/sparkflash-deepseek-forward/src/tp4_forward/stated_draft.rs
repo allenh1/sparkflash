@@ -7,7 +7,7 @@
 //! - D3: E4M3 copy of this rank's BF16 LM head slice (`GpuMatE4m3::quantize`) shared by DFlash 2
 //!   and (when `drafter.head_fp8()` is on) GLM's MTP layer.
 
-use super::draft::{DraftBlock, Drafts};
+use super::draft::{DraftBlock, Drafts, KeepDrafting};
 use super::rows::{LaneSegment, RowsCx, RowsState, TiledLinear, span};
 use super::stated::{
     ACTIVATION_TILE, AbsorbedTensors, FfnTensors, IndexerTensors, LowRankMix, Mlp, StatedRoute,
@@ -1228,6 +1228,11 @@ impl MtpDraft {
         Ok(())
     }
 
+    /// Each block's chain of up to `k` drafts, one MTP pass a draft. After each draft short of
+    /// `k`, `more` sees the chain's probabilities so far and the layer drafts another only while
+    /// it asks for one (the crate's `draft_while`): each pass is the same whatever `more` answers,
+    /// so a draft it lets run is the token the full chain would have drafted.
+    #[allow(clippy::too_many_arguments)]
     fn draft_blocks(
         &self,
         device: &DeviceLayer<'_>,
@@ -1236,6 +1241,7 @@ impl MtpDraft {
         transport: &dyn sparkflash_comm::transport::Transport,
         blocks: &[DraftBlock],
         k: usize,
+        more: KeepDrafting<'_>,
     ) -> Result<Vec<Drafts>, String> {
         let stated = device
             .stated
@@ -1433,6 +1439,9 @@ impl MtpDraft {
                 ids.push(tok);
                 probs.push(prob);
                 cur_tok = tok;
+                if ids.len() < k && more.is_some_and(|more| !more(&probs)) {
+                    break;
+                }
             }
             out.push((ids, probs));
         }
@@ -1858,6 +1867,33 @@ pub(super) enum StatedDraftKind {
     Dflare(Box<super::stated_dflare::DflareDraft>),
 }
 
+/// The MTP layer's chain, the most drafts a step proposes: the run's `speculation.dspark_k`
+/// (`SPARKFLASH_DSPARK_K`), else `speculation.drafts` (`SPARKFLASH_DRAFT_DRAFTS`), else
+/// `speculation.depth` (`SPARKFLASH_DRAFT_DEPTH`; GLM-5.3-Flash's carried profile says 3, the
+/// chain its crate drafted), else one draft. The layer drafts one token a pass, so the chain is
+/// that layer stepped over its own output.
+///
+/// # Errors
+/// A chain of no drafts, or one past the drafts a pass verifies after its token.
+pub(super) fn mtp_chain(
+    spec: &sparkflash_model::profile::SpeculationProfile,
+) -> Result<usize, String> {
+    let (name, chain) = match (spec.dspark_k, spec.drafts, spec.depth) {
+        (Some(chain), _, _) => ("speculation.dspark_k", chain),
+        (None, Some(chain), _) => ("speculation.drafts", chain),
+        (None, None, Some(chain)) => ("speculation.depth", chain),
+        (None, None, None) => return Ok(1),
+    };
+    let most = super::rows::R_MAX - 1;
+    if chain == 0 || chain > most {
+        return Err(format!(
+            "{name}={chain}: the MTP layer drafts 1..={most} a step (a pass holds {} rows)",
+            super::rows::R_MAX
+        ));
+    }
+    Ok(chain)
+}
+
 /// Stated-stack drafter state held inside `DraftState`.
 pub(super) struct StatedDraftState {
     kind: StatedDraftKind,
@@ -1901,12 +1937,7 @@ impl StatedDraftState {
             (StatedDraftKind::Stage(Box::new(draft)), block)
         } else {
             let mtp = MtpDraft::open(device, arena)?;
-            // MTP runs 1-step (or up to stated k <= 4) autoregressively; default block = 1.
-            let block = sparkflash_model::active_profile()
-                .speculation
-                .dspark_k
-                .unwrap_or(1)
-                .clamp(1, super::rows::R_MAX - 1);
+            let block = mtp_chain(&sparkflash_model::active_profile().speculation)?;
             (StatedDraftKind::Mtp(Box::new(mtp)), block)
         };
         crate::plan::set_stated_draft_block(block_size);
@@ -1966,6 +1997,10 @@ impl StatedDraftState {
         }
     }
 
+    /// Each block's drafts, up to `k`. The MTP layer drafts one token a pass, so it stops early
+    /// once `more` (the verify's depth rule over the probabilities so far) asks for no further
+    /// draft; a block drafter proposes its whole block in one pass and ignores it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draft_blocks(
         &self,
         device: &DeviceLayer<'_>,
@@ -1974,11 +2009,14 @@ impl StatedDraftState {
         transport: &dyn sparkflash_comm::transport::Transport,
         blocks: &[DraftBlock],
         k: usize,
+        more: KeepDrafting<'_>,
     ) -> Result<Vec<Drafts>, String> {
         match &self.kind {
             StatedDraftKind::DFlash2(d) => d.draft_blocks(device, rows, transport, blocks, k),
             StatedDraftKind::Dflare(d) => d.draft_blocks(device, rows, blocks, k),
-            StatedDraftKind::Mtp(m) => m.draft_blocks(device, rows, tail, transport, blocks, k),
+            StatedDraftKind::Mtp(m) => {
+                m.draft_blocks(device, rows, tail, transport, blocks, k, more)
+            }
             StatedDraftKind::Stage(stage) => {
                 stage.draft_blocks(device, rows, tail, transport, blocks, k)
             }
@@ -2016,5 +2054,47 @@ mod tests {
         assert_eq!(probs, [0.5, 0.5625, 0.625]);
         let (ids, _) = selected_drafts(&raw, block_size, block_size - 1);
         assert_eq!(ids, (100..107).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_mtp_chain_is_the_stated_depth_and_refuses_one_past_a_pass() {
+        use super::mtp_chain;
+        use sparkflash_model::profile::SpeculationProfile;
+        let most = super::super::rows::R_MAX - 1;
+        assert_eq!(mtp_chain(&SpeculationProfile::default()), Ok(1));
+        let glm = SpeculationProfile {
+            depth: Some(3),
+            ..SpeculationProfile::default()
+        };
+        assert_eq!(
+            mtp_chain(&glm),
+            Ok(3),
+            "the carried GLM profile chains three"
+        );
+        let drafts = SpeculationProfile {
+            drafts: Some(2),
+            ..glm.clone()
+        };
+        assert_eq!(
+            mtp_chain(&drafts),
+            Ok(2),
+            "speculation.drafts wins over depth"
+        );
+        let run = SpeculationProfile {
+            dspark_k: Some(1),
+            ..drafts.clone()
+        };
+        assert_eq!(mtp_chain(&run), Ok(1), "the run's dspark_k wins");
+        for chain in [0, most + 1] {
+            let error = mtp_chain(&SpeculationProfile {
+                depth: Some(chain),
+                ..SpeculationProfile::default()
+            })
+            .expect_err("refused");
+            assert!(
+                error.starts_with(&format!("speculation.depth={chain}")),
+                "{error}"
+            );
+        }
     }
 }
