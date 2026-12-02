@@ -86,6 +86,9 @@ struct Lane {
     /// The position the lane's recurrent state was saved at (`Batch` asks the device's
     /// checkpoint).
     point: Option<usize>,
+    /// The position the lane's live recurrent state was left at by the sequence that ended on
+    /// it, when that is a resume boundary.
+    live: Option<usize>,
 }
 
 /// The CPU mirror of `Batch::tick`: token and lane state, the shared decision functions and an
@@ -194,9 +197,16 @@ impl LiveBatch {
     fn finish(&mut self, id: u64) {
         if let Some(index) = self.seqs.iter().position(|seq| seq.id == id) {
             self.seqs[index].done = true;
+            let decoding = self.seqs[index].phase == Phase::Decode;
             if let Some(lane) = self.seqs[index].lane.take() {
                 self.lanes[lane].seq = None;
                 self.lanes[lane].used = self.ticks;
+                let held = self.lanes[lane].resident.len();
+                self.lanes[lane].live = self
+                    .cfg
+                    .save_step
+                    .filter(|&step| decoding && step > 0 && held % step == 0)
+                    .map(|_| held);
             }
         }
     }
@@ -299,11 +309,12 @@ impl LiveBatch {
                 );
             }
             if self.cfg.save_step.is_some() {
-                start = recurrent_start(start, self.lanes[lane].point);
+                start = recurrent_start(start, self.lanes[lane].point, self.lanes[lane].live);
                 if start == 0 {
                     self.lanes[lane].point = None;
                 }
             }
+            self.lanes[lane].live = None;
             let bulk = bulk_from(
                 target,
                 start,
@@ -344,7 +355,10 @@ impl LiveBatch {
         let from = self.seqs[index].pos;
         let lane = self.seqs[index].lane?;
         let id = self.seqs[index].id;
-        let save = self.cfg.save_step.and_then(|step| save_point(target, step));
+        let save = self
+            .cfg
+            .save_step
+            .and_then(|step| save_point(target, step, self.cfg.rows_max));
         let mut ran = 0;
         if bulk {
             let cap = self.cfg.bulk_cap;
@@ -654,9 +668,10 @@ fn the_live_tick_makes_the_replay_s_decisions() {
     );
 }
 
-/// A recurrent stack's decisions: every prefill is cut at its save point, and a turn that
-/// continues an ended prompt resumes at that point, not at the shared prefix's end; the mirror and
-/// the replay agree on both.
+/// A recurrent stack's decisions: every prefill is cut at its save point, a turn that continues
+/// a sequence that ended while decoding resumes where its live state was left, and a prompt that
+/// shares less than that goes back to the saved point; the mirror and the replay agree on all
+/// three.
 #[test]
 fn the_live_tick_makes_the_replay_s_decisions_over_a_recurrent_stack() {
     let config = Config {
@@ -708,11 +723,37 @@ fn the_live_tick_makes_the_replay_s_decisions_over_a_recurrent_stack() {
             **decision,
             Decision::Place {
                 seq: 2,
-                start: 4_998,
+                start: 5_000,
                 ..
             }
         )),
-        "the continued turn resumes at the saved point: {}",
+        "the continued turn resumes where the ended sequence left its state: {}",
+        live.trace().render()
+    );
+    // A third prompt that shares the second's prompt less its last rows cannot use the live
+    // state (it stands past the shared rows): it goes back to the second prompt's saved point.
+    let mut third = second[..5_299].to_vec();
+    third.extend(tokens(7, 100));
+    live.finish(2);
+    replay.finish(2);
+    live.admit(3, third.clone(), 5_399);
+    replay.admit(3, third, 5_399);
+    for _ in 0..4 {
+        let hold = live.hold_prefill();
+        live.tick(hold, 40);
+        replay.tick(40);
+    }
+    assert_eq!(live.trace().render(), replay.trace().render());
+    assert!(
+        live.trace().entries().iter().any(|entry| matches!(
+            entry.decision,
+            Decision::Place {
+                seq: 3,
+                start: 5_298,
+                ..
+            }
+        )),
+        "a prompt that shares less than the live point resumes at the saved point: {}",
         live.trace().render()
     );
 }

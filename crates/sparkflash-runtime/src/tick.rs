@@ -578,20 +578,27 @@ pub fn decoder_resume(skip_end: usize, start: usize, target: usize, warm: usize)
 /// Where a prefill to `target` saves a recurrent stack's state, the state its cache rows do not
 /// hold: the last multiple of `step` (the rows' resume granularity) at or below the prompt's last
 /// row, so a later prompt that shares the prompt resumes there. `None` when that is row 0 (a
-/// prompt that resumes at 0 starts over anyway) or `step` is 0.
+/// prompt that resumes at 0 starts over anyway), when `step` is 0, or when the whole prompt is at
+/// most `single` rows, the rows one forward runs: cutting such a prompt at its save point would
+/// spend a second forward to save what one forward from row 0 gives back.
 ///
 /// The point is the base's "save at the prompt's end" at its resume granularity: a prefill is cut
 /// there ([save_cut]), the state copied out, and the rest of the prompt runs on.
 ///
 /// ```
 /// use sparkflash_runtime::tick::save_point;
-/// assert_eq!(save_point(300, 2), Some(298));
-/// assert_eq!(save_point(301, 2), Some(300));
-/// assert_eq!(save_point(2, 2), None);
-/// assert_eq!(save_point(300, 0), None);
+/// assert_eq!(save_point(300, 2, 64), Some(298));
+/// assert_eq!(save_point(301, 2, 64), Some(300));
+/// assert_eq!(save_point(2, 2, 0), None);
+/// assert_eq!(save_point(300, 0, 64), None);
+/// assert_eq!(save_point(64, 1, 64), None);
+/// assert_eq!(save_point(65, 1, 64), Some(64));
 /// ```
 #[must_use]
-pub fn save_point(target: usize, step: usize) -> Option<usize> {
+pub fn save_point(target: usize, step: usize, single: usize) -> Option<usize> {
+    if target <= single {
+        return None;
+    }
     let last = target.saturating_sub(1);
     let point = last.checked_div(step)? * step;
     (point > 0).then_some(point)
@@ -612,19 +619,29 @@ pub fn save_cut(p: usize, target: usize, save: Option<usize>) -> usize {
 }
 
 /// Where a prompt sharing a lane's prefix up to `start` resumes a recurrent stack whose lane
-/// saved its state at `point`: there, when the point is at or below `start` (the state is put back
-/// to it), else row 0 (the state starts over). A recurrent state resumes only where it was saved.
+/// saved its state at `point` and whose live state stands at `live` (the position its last
+/// sequence ended on, when the state was left there): the later of the two that is at or below
+/// `start` (the saved state is put back, the live one is used as it stands), else row 0 (the
+/// state starts over). A recurrent state resumes only where it was saved or left.
 ///
 /// ```
 /// use sparkflash_runtime::tick::recurrent_start;
-/// assert_eq!(recurrent_start(500, Some(298)), 298);
-/// assert_eq!(recurrent_start(298, Some(298)), 298);
-/// assert_eq!(recurrent_start(200, Some(298)), 0);
-/// assert_eq!(recurrent_start(200, None), 0);
+/// assert_eq!(recurrent_start(500, Some(298), None), 298);
+/// assert_eq!(recurrent_start(298, Some(298), None), 298);
+/// assert_eq!(recurrent_start(200, Some(298), None), 0);
+/// assert_eq!(recurrent_start(200, None, None), 0);
+/// assert_eq!(recurrent_start(500, Some(298), Some(450)), 450);
+/// assert_eq!(recurrent_start(400, Some(298), Some(450)), 298);
+/// assert_eq!(recurrent_start(450, None, Some(450)), 450);
 /// ```
 #[must_use]
-pub fn recurrent_start(start: usize, point: Option<usize>) -> usize {
-    point.filter(|&point| point <= start).unwrap_or(0)
+pub fn recurrent_start(start: usize, point: Option<usize>, live: Option<usize>) -> usize {
+    [point, live]
+        .into_iter()
+        .flatten()
+        .filter(|&at| at <= start)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Whether a prefill from `start` to `target` takes the bulk chunks.
@@ -1129,6 +1146,9 @@ pub mod replay {
         skip_end: usize,
         /// The position the lane's recurrent state was saved at ([Config::save_step]).
         point: Option<usize>,
+        /// The position the lane's live recurrent state was left at by the sequence that ended
+        /// on it, when that is a resume boundary.
+        live: Option<usize>,
     }
 
     /// A replayable scheduler state.
@@ -1241,9 +1261,16 @@ pub mod replay {
         pub fn finish(&mut self, id: u64) {
             if let Some(index) = self.seqs.iter().position(|seq| seq.id == id) {
                 self.seqs[index].done = true;
+                let decoding = self.seqs[index].phase == Phase::Decode;
                 if let Some(lane) = self.seqs[index].lane.take() {
                     self.lanes[lane].seq = None;
                     self.lanes[lane].used = self.tick;
+                    let held = self.lanes[lane].resident.len();
+                    self.lanes[lane].live = self
+                        .cfg
+                        .save_step
+                        .filter(|&step| decoding && step > 0 && held % step == 0)
+                        .map(|_| held);
                 }
             }
         }
@@ -1359,11 +1386,16 @@ pub mod replay {
                     );
                 }
                 if self.cfg.save_step.is_some() {
-                    start = recurrent_start(start, self.lanes[lane].point);
+                    start = recurrent_start(
+                        start,
+                        self.lanes[lane].point,
+                        self.lanes[lane].live,
+                    );
                     if start == 0 {
                         self.lanes[lane].point = None;
                     }
                 }
+                self.lanes[lane].live = None;
                 let bulk = bulk_from(
                     target,
                     start,
@@ -1409,7 +1441,10 @@ pub mod replay {
             let from = self.seqs[index].pos;
             let lane = self.seqs[index].lane?;
             let id = self.seqs[index].id;
-            let save = self.cfg.save_step.and_then(|step| save_point(target, step));
+            let save = self
+                .cfg
+                .save_step
+                .and_then(|step| save_point(target, step, self.cfg.rows_max));
             let mut ran = 0;
             if bulk {
                 let cap = self.cfg.bulk_cap;

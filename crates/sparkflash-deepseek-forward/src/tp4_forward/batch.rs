@@ -495,6 +495,11 @@ struct Lane {
     /// The end of the last rows whose decoder layers a prefill skipped, 0 when none: the lane's
     /// decoder windows are the full run's from [`decoder_warm`] rows past it.
     skip_end: usize,
+    /// The position the lane's live recurrent state stands at, when the sequence that ended on
+    /// the lane left it on a resume boundary: a prompt that shares the lane's positions that far
+    /// resumes there with the state as it stands ([recurrent_start]), so a continued turn does
+    /// not run the reply's rows again from the prompt's saved point.
+    live: Option<usize>,
 }
 
 /// What one sequence did in a tick.
@@ -853,7 +858,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                      (cut to the compress ratios{}); lanes holding more than {} rows keep them from \
                      shorter matches",
                     if self.device.has_recurrent() {
-                        ", then to the lane's saved recurrent point"
+                        ", then to where the lane's recurrent state was left or saved"
                     } else {
                         ""
                     },
@@ -1064,11 +1069,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let Some(index) = self.seqs.iter().position(|seq| seq.id == id) else {
             return Ok(None);
         };
-        let valid = match self.seqs[index].phase {
-            Phase::Waiting => 0,
-            Phase::Prefill { .. } | Phase::Decode => self.seqs[index].pos,
+        // Between ticks a decoding sequence's state stands at its position; a prefilling one's
+        // chunks may have run ahead of it.
+        let (valid, settled) = match self.seqs[index].phase {
+            Phase::Waiting => (0, false),
+            Phase::Prefill { .. } => (self.seqs[index].pos, false),
+            Phase::Decode => (self.seqs[index].pos, true),
         };
-        let outcome = self.end(index, DeviceFinish::Aborted, valid)?;
+        let outcome = self.end(index, DeviceFinish::Aborted, valid, settled)?;
         self.seqs.remove(index);
         self.keep_awake();
         Ok(Some(outcome))
@@ -1300,6 +1308,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.lanes[lane].resident.clear();
         self.lanes[lane].spans.clear();
         self.lanes[lane].skip_end = 0;
+        self.lanes[lane].live = None;
         if self.attached {
             self.device.release_lane(lane)?;
         }
@@ -1316,13 +1325,21 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     }
 
     /// Ends sequence `index` (it stays in `seqs`, marked done) and gives its lane up with the
-    /// state of positions `..valid`.
+    /// state of positions `..valid`. `settled` says the lane's recurrent state stands at `valid`
+    /// (a step's rows ended there and nothing ran past it): the lane then keeps it as its live
+    /// point when `valid` is a resume boundary.
     fn end(
         &mut self,
         index: usize,
         finish: DeviceFinish,
         valid: usize,
+        settled: bool,
     ) -> Result<SpecOutcome, String> {
+        let live = (settled
+            && self.device.has_recurrent()
+            && valid > 0
+            && self.device.resume_boundary(valid) == valid)
+            .then_some(valid);
         let id = self.seqs[index].id;
         self.drop_reads(id)?;
         self.device.vision_release(id);
@@ -1354,6 +1371,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             lane.seq = None;
             lane.used = self.ticks;
             lane.resident.clear();
+            lane.live = live.filter(|&at| at <= seq.tokens.len());
             let valid = valid.min(seq.tokens.len());
             lane.resident.extend_from_slice(&seq.tokens[..valid]);
             lane.spans.clear();
@@ -1461,10 +1479,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         index: usize,
         finish: DeviceFinish,
         valid: usize,
+        settled: bool,
         tokens: Vec<u32>,
         out: &mut Vec<Emission>,
     ) -> Result<(), String> {
-        let outcome = self.end(index, finish, valid)?;
+        let outcome = self.end(index, finish, valid, settled)?;
         out.push(Emission {
             seq: self.seqs[index].id,
             tokens,
@@ -1482,7 +1501,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         out: &mut Vec<Emission>,
     ) -> Result<(), String> {
         let error = self.seqs[index].refused.take().unwrap_or_default();
-        self.end(index, DeviceFinish::Aborted, valid)?;
+        self.end(index, DeviceFinish::Aborted, valid, false)?;
         out.push(Emission {
             seq: self.seqs[index].id,
             tokens: Vec::new(),
@@ -1549,7 +1568,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             // A recurrent state holds only the lane's last position and its saved point: the
             // prompt resumes there or from the start.
             if self.device.has_recurrent() {
-                start = recurrent_start(start, self.device.recurrent_point(lane));
+                start = recurrent_start(
+                    start,
+                    self.device.recurrent_point(lane),
+                    self.lanes[lane].live,
+                );
             }
             // A lane whose window rings slid past the resume point cannot resume there (the rows
             // start reads need both windows, the layers' and the drafter's, behind it).
@@ -1599,9 +1622,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
             self.enter(lane)?;
             self.device.rewind_rows(start);
-            self.device.recurrent_resume(lane, start)?;
+            // The live state already stands at a live point; a saved one is put back.
+            if start == 0 || self.lanes[lane].live != Some(start) {
+                self.device.recurrent_resume(lane, start)?;
+            }
             let id = self.seqs[index].id;
             let lane_state = &mut self.lanes[lane];
+            lane_state.live = None;
             lane_state.seq = Some(id);
             lane_state.resident.truncate(start);
             lane_state.spans.retain(|span| span.start < start);
@@ -1631,12 +1658,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// resume from (`None` for a stack with no recurrent block, or a prompt too short to hold
     /// one). This is the base's "save at the prompt's end" at its resume granularity: the rows
     /// resume only on a boundary, so a save past the last one could never be resumed from, and
-    /// the prompt's last row always runs for its first token's logits.
+    /// the prompt's last row always runs for its first token's logits. A prompt one rows forward
+    /// covers saves nothing: a prompt that shares it runs that forward again.
     fn save_point(&self, target: usize) -> Option<usize> {
         if !self.device.has_recurrent() {
             return None;
         }
-        save_point(target, self.device.resume_step())
+        save_point(target, self.device.resume_step(), R_MAX)
     }
 
     /// Whether a prefill from `start` to `target` takes the bulk chunks.
@@ -1727,7 +1755,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         // A recurrent state is adopted only at the point `src` saved.
         let recurrent = self.device.has_recurrent();
         if recurrent {
-            start = recurrent_start(start, self.device.recurrent_point(src));
+            start = recurrent_start(start, self.device.recurrent_point(src), None);
         }
         // A drafter whose lane state lives beside the lane's memory resumes only where that state
         // can be carried (D145); a recurrent state stays at the point `src` saved.
@@ -1957,7 +1985,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             finish
         };
         match finish {
-            Some(finish) => self.finish(index, finish, target, step, out),
+            Some(finish) => self.finish(index, finish, target, true, step, out),
             None => {
                 out.push(Emission {
                     seq: seq.id,
@@ -2624,7 +2652,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         for index in decoding(&self.seqs) {
             let pos = self.seqs[index].pos;
             if pos + self.k + draft::draft_block() + 1 >= limit {
-                self.finish(index, DeviceFinish::Length, pos, Vec::new(), out)?;
+                self.finish(index, DeviceFinish::Length, pos, true, Vec::new(), out)?;
                 continue;
             }
             // Older sequences get memory first: a step short of it preempts the newest.
@@ -2941,7 +2969,18 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         seq.tokens.extend_from_slice(&step);
         if let Some(finish) = finish {
             seq.verify_ms += t1.elapsed().as_secs_f64() * 1e3;
-            self.finish(index, finish, pos, step, out)?;
+            // A recurrent stack keeps the anchor's row, as a step that accepted no draft does:
+            // its live state then stands one past the anchor for the next turn to resume from.
+            let mut valid = pos;
+            if self.device.has_recurrent() {
+                if n > 1 {
+                    self.device.commit_recurrent(rows, lane, 0)?;
+                }
+                self.device.rewind_rows(pos + 1);
+                self.device.draft_seed(rows, Some(draft), pos, 1)?;
+                valid = pos + 1;
+            }
+            self.finish(index, finish, valid, true, step, out)?;
             return Ok(n);
         }
         // The recurrent state ran every verify row; it keeps the last accepted row's.
@@ -3119,7 +3158,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 finish
             };
             match finish {
-                Some(finish) => self.finish(index, finish, pos + 1, step, out)?,
+                Some(finish) => self.finish(index, finish, pos + 1, true, step, out)?,
                 None => {
                     seq.pos = pos + 1;
                     out.push(Emission {
@@ -3210,7 +3249,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             seq.tokens.truncate(pos + 1);
             seq.tokens.extend_from_slice(&step);
             if let Some(finish) = finish {
-                self.finish(index, finish, pos, step, out)?;
+                // A recurrent stack keeps the anchor's row, as a step that accepted no draft
+                // does: its live state then stands one past the anchor for the next turn.
+                let mut valid = pos;
+                if self.device.has_recurrent() {
+                    self.keep_verified(index, seg, 0)?;
+                    valid = pos + 1;
+                }
+                self.finish(index, finish, valid, true, step, out)?;
                 continue;
             }
             let id = seq.id;
