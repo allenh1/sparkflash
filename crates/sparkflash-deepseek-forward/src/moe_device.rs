@@ -2096,12 +2096,13 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             ));
         }
         // The screen's per-block row maxima are a load-time precompute: one exact BF16 maximum per
-        // [entry][40] block, 2.58 MB per rank. They are cached with the head weight because they are
-        // a function of it, and the kernel's bound is then the same arithmetic the scan produced.
+        // [entry][blocks] block, 40 blocks and 2.58 MB per rank at the released width. They are
+        // cached with the head weight because they are a function of it, and the kernel's bound is
+        // then the same arithmetic the scan produced.
         let head_block_max = if let Some(maxima) = &self.head_block_max {
             Arc::clone(maxima)
         } else {
-            let maxima = Arc::new(lm_head_ref::block_maxima_bf16(&head));
+            let maxima = Arc::new(lm_head_ref::block_maxima_bf16(&head, dim));
             self.head_block_max = Some(Arc::clone(&maxima));
             maxima
         };
@@ -2183,7 +2184,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             reduce_count_d,
         ]);
         let rank_stride = per_rank * dim * 2;
-        let rank_max_stride = per_rank * lm_head_ref::LM_BLOCKS * 2;
+        let rank_max_stride = per_rank * lm_head_ref::blocks_per_row(dim) * 2;
         let mut best_value = f32::NEG_INFINITY;
         let mut best_index = 0u32;
         let mut certified_total = 0usize;
@@ -2624,14 +2625,13 @@ fn shared_format() -> Result<StoredFormat, EngineError> {
 
 /// The one f32 an NVFP4 convention multiplies a matrix by.
 ///
-/// Qwen's weight global is `weight_scale_2`; `input_scale` is the activation's static global
-/// and is read but not applied to the weight. Inkling's is `amax / outer_scale_denominator`.
+/// Both leaves the convention names are read (a missing one is refused); which of them reach the
+/// weight is [sparkflash_model::format::NvFp4Wide::factor]'s rule.
 fn nvfp4_wide(
     source: &dyn WeightSource,
     name: &str,
     format: StoredFormat,
 ) -> Result<f32, EngineError> {
-    use sparkflash_model::format::NvFp4Wide;
     let scalar = |suffix: &str| -> Result<f32, EngineError> {
         let tensor = format!("{name}.{suffix}");
         let bytes = source
@@ -2645,19 +2645,11 @@ fn nvfp4_wide(
         })?;
         Ok(f32::from_le_bytes(word))
     };
-    match format.tensor_wide() {
-        NvFp4Wide::None => Ok(1.0),
-        NvFp4Wide::Qwen => {
-            let weight = scalar("weight_scale_2")?;
-            let _activation = scalar("input_scale")?;
-            Ok(weight)
-        }
-        NvFp4Wide::Inkling => {
-            let amax = scalar("weight_amax")?;
-            let denominator = scalar("weight_outer_scale_denominator")?;
-            Ok(amax / denominator)
-        }
-    }
+    let wide = format.tensor_wide();
+    let Some([first, second]) = wide.leaves() else {
+        return Ok(1.0);
+    };
+    Ok(wide.factor(scalar(first)?, scalar(second)?))
 }
 
 /// The storage dtype a format's block scale plane needs in the file.

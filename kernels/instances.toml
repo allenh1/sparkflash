@@ -2484,6 +2484,33 @@ padded = 640
 experts = 384
 top_k = 6
 
+# The routed stage/combine pair the device-layer routed path launches. One cubin holds both entry
+# symbols, so both rows state the released geometry; the stage copies an expert slice and the
+# combine orders the token's routed slots by global expert id.
+[[instance]]
+source = "moe_routed_device_sm121.cu"
+entry = "moe_expert_stage_sm121"
+cubin = "moe_routed_device_sm121"
+family = "routed"
+format = "mx-fp4"
+hidden = 5120
+intermediate = 576
+padded = 640
+experts = 384
+top_k = 6
+
+[[instance]]
+source = "moe_routed_device_sm121.cu"
+entry = "moe_routed_combine_sm121"
+cubin = "moe_routed_device_sm121"
+family = "routed"
+format = "bf16"
+hidden = 5120
+intermediate = 576
+padded = 640
+experts = 384
+top_k = 6
+
 [[instance]]
 source = "b12x_mxfp8_wo_a_sm121.cu"
 entry = "b12x_mxfp8_wo_a_sm121"
@@ -2997,7 +3024,7 @@ family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
 hidden = 4096
-hc = 2
+hc = 4
 
 [[instance]]
 source = "opt_seams_sm121.cu"
@@ -3007,7 +3034,7 @@ family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
 hidden = 4096
-hc = 2
+hc = 4
 
 [[instance]]
 source = "layer_seams_sm121.cu"
@@ -3017,7 +3044,7 @@ family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
 hidden = 4096
-hc = 2
+hc = 4
 
 [[instance]]
 source = "layer_seams_sm121.cu"
@@ -3027,7 +3054,7 @@ family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
 hidden = 4096
-hc = 2
+hc = 4
 
 [[instance]]
 source = "layer_seams_sm121.cu"
@@ -3057,7 +3084,7 @@ family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
 hidden = 4096
-hc = 2
+hc = 4
 
 [[instance]]
 source = "layer_seams_sm121.cu"
@@ -3067,7 +3094,7 @@ family = "seams"
 format = "bf16"
 catalogue = "deepseek-hyperconnection"
 hidden = 4096
-hc = 2
+hc = 4
 
 [[instance]]
 source = "layer_seams_sm121.cu"
@@ -3139,7 +3166,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3153,7 +3180,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3167,7 +3194,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3181,7 +3208,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3195,7 +3222,7 @@ family = "drafter"
 format = "mx-fp8-row"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3209,7 +3236,7 @@ family = "drafter"
 format = "mx-fp8-row"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3223,7 +3250,7 @@ family = "drafter"
     format = "mx-fp8-row"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3237,7 +3264,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3251,7 +3278,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3265,7 +3292,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3279,7 +3306,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3293,7 +3320,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3307,7 +3334,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3321,7 +3348,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3335,20 +3362,7 @@ family = "drafter"
 format = "bf16"
 catalogue = "deepseek-mtp"
 hidden = 4096
-hc = 2
-taps = 2
-latent = 512
-window = 128
-markov_rank = 256
-
-[[instance]]
-source = "opt_draft_sm121.cu"
-entry = "opt_draft_taps_4096h2c2t_sm121"
-cubin = "opt_draft_taps_4096h2c2t_sm121_s2"
-family = "drafter"
-format = "bf16"
-hidden = 4096
-hc = 2
+hc = 4
 taps = 2
 latent = 512
 window = 128
@@ -3660,15 +3674,6 @@ format = "bf16"
 hidden = 4096
 experts = 64
 top_k = 4
-
-[[instance]]
-source = "opt_seams_sm121.cu"
-entry = "opt_mhc_seam_4096h2_sm121"
-cubin = "opt_mhc_seam_4096h2_sm121_s2"
-family = "seams"
-format = "bf16"
-hidden = 4096
-hc = 2
 
 [[instance]]
 source = "opt_rows_sm121.cu"
@@ -9049,3 +9054,534 @@ hidden = 4608
 intermediate = 2304
 experts = 384
 top_k = 8
+
+# --- The routed device at the second shape's four, one and two ranks ---------------------------
+# The four-rank copy is here because the routed stage/combine pair had no instance at any
+# geometry: the released build compiled them from the shared header's constants. The one- and
+# two-rank copies widen the per-rank expert intermediate (512 and 256) while hidden, experts and
+# top-k stay 4096, 64 and 4. A cubin is one compiled shape, so each rank count needs its own copy;
+# the run stages it under the released file name. The router and the two MXFP4 bodies are
+# world-independent in shape, but the staging still needs a cubin a rank count, because it copies
+# the released file name and refuses a missing build.
+
+[[instance]]
+source = "moe_routed_device_sm121.cu"
+entry = "moe_expert_stage_sm121"
+cubin = "moe_routed_device_sm121_s2"
+family = "routed"
+format = "mx-fp4"
+hidden = 4096
+intermediate = 128
+padded = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "moe_routed_device_sm121.cu"
+entry = "moe_routed_combine_sm121"
+cubin = "moe_routed_device_sm121_s2"
+family = "routed"
+format = "bf16"
+hidden = 4096
+intermediate = 128
+padded = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "moe_routed_device_sm121.cu"
+entry = "moe_expert_stage_sm121"
+cubin = "moe_routed_device_sm121_s2w1"
+family = "routed"
+format = "mx-fp4"
+hidden = 4096
+intermediate = 512
+padded = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "moe_routed_device_sm121.cu"
+entry = "moe_routed_combine_sm121"
+cubin = "moe_routed_device_sm121_s2w1"
+family = "routed"
+format = "bf16"
+hidden = 4096
+intermediate = 512
+padded = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "b12x_mxfp4_moe_sm121.cu"
+entry = "b12x_mxfp4_moe_sm121"
+cubin = "b12x_mxfp4_moe_sm121_s2w1"
+family = "routed"
+format = "mx-fp4"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+padded = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "b12x_mxfp4_moe_stored_sm121.cu"
+entry = "b12x_mxfp4_moe_stored_sm121"
+cubin = "b12x_mxfp4_moe_stored_sm121_s2w1"
+family = "routed"
+format = "mx-fp4"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+padded = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "moe_routed_device_sm121.cu"
+entry = "moe_expert_stage_sm121"
+cubin = "moe_routed_device_sm121_s2w2"
+family = "routed"
+format = "mx-fp4"
+hidden = 4096
+intermediate = 256
+padded = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "moe_routed_device_sm121.cu"
+entry = "moe_routed_combine_sm121"
+cubin = "moe_routed_device_sm121_s2w2"
+family = "routed"
+format = "bf16"
+hidden = 4096
+intermediate = 256
+padded = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "b12x_mxfp4_moe_sm121.cu"
+entry = "b12x_mxfp4_moe_sm121"
+cubin = "b12x_mxfp4_moe_sm121_s2w2"
+family = "routed"
+format = "mx-fp4"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+padded = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "b12x_mxfp4_moe_stored_sm121.cu"
+entry = "b12x_mxfp4_moe_stored_sm121"
+cubin = "b12x_mxfp4_moe_stored_sm121_s2w2"
+family = "routed"
+format = "mx-fp4"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+padded = 256
+experts = 64
+top_k = 4
+
+# --- DeepSeek routed experts in every non-released stored format -----------------------------
+# kernels/routed_format_sm121.cu: gate/up and down on the shared tile's routed mode, one pair a
+# format. The matrix shapes are runtime launch words; the rows pin the second shape's builds,
+# one a world (the rank's intermediate is the per-rank field).
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_fp8_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "fp8"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_fp8_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "fp8"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_fp8_bf16_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "fp8-bf16"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_fp8_bf16_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "fp8-bf16"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_nvfp4_qwen_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "nvfp4-qwen"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_nvfp4_qwen_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "nvfp4-qwen"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_nvfp4_inkling_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "nvfp4-inkling"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_nvfp4_inkling_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "nvfp4-inkling"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_mxfp8_row_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "mx-fp8-row"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_mxfp8_row_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "mx-fp8-row"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_widen_sm121"
+cubin = "routed_format_sm121_s2"
+family = "rows"
+format = "bf16"
+hidden = 4096
+intermediate = 128
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_fp8_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "fp8"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_fp8_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "fp8"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_fp8_bf16_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "fp8-bf16"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_fp8_bf16_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "fp8-bf16"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_nvfp4_qwen_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "nvfp4-qwen"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_nvfp4_qwen_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "nvfp4-qwen"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_nvfp4_inkling_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "nvfp4-inkling"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_nvfp4_inkling_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "nvfp4-inkling"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_mxfp8_row_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "mx-fp8-row"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_mxfp8_row_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "mx-fp8-row"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_widen_sm121"
+cubin = "routed_format_sm121_s2w1"
+family = "rows"
+format = "bf16"
+hidden = 4096
+intermediate = 512
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_fp8_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "fp8"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_fp8_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "fp8"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_fp8_bf16_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "fp8-bf16"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_fp8_bf16_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "fp8-bf16"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_nvfp4_qwen_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "nvfp4-qwen"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_nvfp4_qwen_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "nvfp4-qwen"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_nvfp4_inkling_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "nvfp4-inkling"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_nvfp4_inkling_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "nvfp4-inkling"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_gate_up_mxfp8_row_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "mx-fp8-row"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_down_mxfp8_row_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "mx-fp8-row"
+catalogue = "deepseek-moe"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4
+
+[[instance]]
+source = "routed_format_sm121.cu"
+entry = "routed_format_widen_sm121"
+cubin = "routed_format_sm121_s2w2"
+family = "rows"
+format = "bf16"
+hidden = 4096
+intermediate = 256
+experts = 64
+top_k = 4

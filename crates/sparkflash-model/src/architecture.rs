@@ -2978,6 +2978,9 @@ struct DeclaredFormat {
     group_size: Option<usize>,
 }
 
+/// The values one NVFP4 group scale covers.
+const NVFP4_GROUP: usize = 16;
+
 impl DeclaredFormat {
     fn named(name: String) -> Self {
         Self {
@@ -2987,12 +2990,22 @@ impl DeclaredFormat {
     }
 
     /// The format this declaration describes, with its own group width when it has one.
+    ///
+    /// `block` is the release's `weight_block_size`, which is the dense class's block. An NVFP4
+    /// expert's group is its own: the declaration's group when it states one, else NVFP4's
+    /// 16 values. Taking the dense block made a DeepSeek-layout checkpoint with 32 x 32 dense
+    /// scales and `expert_dtype: nvfp4-*` plan its experts at a 32-value group that no NVFP4
+    /// body reads, while the reference read them at 16.
     fn format(&self, block: Option<usize>, scale: Option<&str>) -> WeightFormat {
         let format = WeightFormat::from_name(Some(&self.name), block, scale);
         match (format, self.group_size) {
             (WeightFormat::NvFp4 { wide, .. }, Some(group_size)) => {
                 WeightFormat::NvFp4 { group_size, wide }
             }
+            (WeightFormat::NvFp4 { wide, .. }, None) => WeightFormat::NvFp4 {
+                group_size: NVFP4_GROUP,
+                wide,
+            },
             (format, _) => format,
         }
     }
@@ -4667,19 +4680,24 @@ mod tests {
         let pinned = [
             // DeepSeek's layout resolves the Engram, compressor, indexer, target, scale-grid,
             // draft-noise and vision-token arrays into layout_vars, so its parse carries those
-            // entries.
-            0x4632_a934_d263_eaa1,
+            // entries; the joint declaration adds the per-block expert formats, which is the one
+            // field that moved this digest from 0x4632_a934_d263_eaa1 (measured 2026-11-24, and
+            // the only difference in the {:#?} text).
+            0xcf23_f963_2748_5934,
             // Dory's layout supplies layout_vars (the attention and MLP widths), so its
-            // parse carries those four facts and does not hash at the field's default.
-            0xd4f9_c4d2_70fa_cf05,
-            0x0d35_642d_b843_4b20,
+            // parse carries those four facts and does not hash at the field's default. Its
+            // digest moved with the DeepSeek one, by the same joint expert-format field.
+            0xd96e_8b8c_c35c_0cd0,
+            // GLM, Inkling and the two Qwen releases carry the same joint expert-format field, so
+            // all four digests moved with DeepSeek's on the same measurement.
+            0xf412_f70b_154f_43b3,
             // Inkling's layout learns the tower's rotary-plus-grid position, LayerNorm and
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
             // and convolution shape facts.
-            0xb805_2c12_749f_d1bf,
-            0xe179_2f8b_9972_febb,
-            0x6989_36fa_e0f3_fa07,
-            0x2c46_752a_34ed_5194,
+            0xbd42_c066_93ef_621a,
+            0xaa4c_55d5_0a90_dc5e,
+            0xf1eb_7c37_44b7_d05a,
+            0x9440_176c_7d30_7627,
         ];
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
             let architecture = Architecture::from_json(text).expect("the released document parses");
@@ -4947,6 +4965,36 @@ mod tests {
         let without_patch = without_out.replace("\"patch_size\": 16,", "");
         let error = Architecture::from_json(&without_patch).expect_err("a missing patch side");
         assert!(error.to_string().contains("patch_size"), "{error}");
+    }
+
+    /// A release whose dense class is a 32 x 32 grid and whose experts are NVFP4 keeps NVFP4's own
+    /// 16-value group for the experts: `weight_block_size` is the dense class's block.
+    #[test]
+    fn an_nvfp4_expert_keeps_its_own_group_beside_a_32_block_dense_class() {
+        for (name, wide) in [
+            ("nvfp4-qwen", crate::format::NvFp4Wide::Qwen),
+            ("nvfp4-inkling", crate::format::NvFp4Wide::Inkling),
+        ] {
+            let text = format!(
+                r#"{{
+                "model_type": "made_up_moe", "architectures": ["MadeUpForCausalLM"],
+                "hidden_size": 256, "vocab_size": 512, "num_hidden_layers": 2,
+                "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 64,
+                "intermediate_size": 512, "max_position_embeddings": 1024,
+                "quantization_config": {{
+                    "quant_method": "fp8", "activation_scheme": "dynamic",
+                    "weight_block_size": [32, 32], "scale_fmt": "ue8m0",
+                    "expert_dtype": "{name}"
+                }}
+            }}"#
+            );
+            let architecture = Architecture::from_json(&text).expect("the release parses");
+            assert_eq!(
+                architecture.quantization.expert_format,
+                WeightFormat::NvFp4 { group_size: 16, wide },
+                "{name}"
+            );
+        }
     }
 
     /// A multimodal release that nests its language model (Hy4-flash's shape, with made-up small

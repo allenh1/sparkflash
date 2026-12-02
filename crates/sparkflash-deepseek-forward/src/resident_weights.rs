@@ -36,7 +36,7 @@ use crate::plan::ModelConfig;
 use sparkflash_device::arena::{
     ArenaAllocator, ArenaTensor, ResidentArena, TensorLayout, tile_b12x,
 };
-use sparkflash_device::resident::{ResidentGroup, ResidentPlan};
+use sparkflash_device::resident::{OperandLayout, ResidentGroup, ResidentPlan};
 use sparkflash_engine::weights::WeightSource;
 use sparkflash_kernels::cuda_driver::Deviceptr;
 use sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes;
@@ -382,7 +382,8 @@ pub fn rank_attention_plan_shapes(
 /// The ten stored per-layer tensors the whole-layer device seam bodies read and the attention
 /// projection bind cannot carry: the six mHC tensors, the two block norms and the q/kv norms. Every
 /// one is planned as a stored operand (no B12x payload, no scale grid), which is why it is not in
-/// the attention projection table and why this class binds it by stored_bytes instead of a geometry.
+/// the attention projection table and why this class binds it by this rank's stored slice instead
+/// of a B12x geometry.
 ///
 /// The list is (plan-name suffix, planned format), in the order a reader meets them: the two block
 /// norms the seam bodies take as norm_w, then the q/kv norms the attention body reads, then the mHC
@@ -540,7 +541,9 @@ pub fn bind_rank_mhc_seam(
                 shard.name
             )
         })?;
-        let expected_bytes = shard.stored_bytes as usize;
+        // This rank's slice, not the whole tensor: the seam class is replicated today, so the two
+        // agree, and a future split seam cannot pass a world-blind comparison here.
+        let expected_bytes = usize::try_from(shard.shard_bytes).unwrap_or(usize::MAX);
         if slice.bytes != expected_bytes {
             return Err(format!(
                 "{}: arena slice is {} bytes but the stored {} layout expects {expected_bytes} bytes (no B12x, no scale)",
@@ -864,11 +867,14 @@ pub struct RankBind {
 /// `RankBind`: the (weight, scales) pointers the kernels must be launched with plus the named
 /// coverage report of this pass.
 ///
-/// This is the bind-time byte check the seam relies on: the weight slice must be exactly the B12x
-/// payload for the (cols, inner) the kernel will read, and the scale slice exactly the 32x32 grid,
-/// or the bind fails naming the tensor rather than launching on the wrong bytes. Every table key
-/// that is resident in this rank's plan must be bound: a missing entry means the arena and the
-/// expected-shape table disagree, which is a bug, not a fallback.
+/// This is the bind-time byte check the seam relies on: the weight slice must be exactly the
+/// operand the plan records for this rank - the B12x payload for the (cols, inner) the kernel will
+/// read, or the stored slice's own bytes - and a B12x scale slice exactly the 32x32 grid, or the
+/// bind fails naming the tensor rather than launching on the wrong bytes. Both sides are the
+/// per-rank plan: the expectation is `shard.operand_layout()`, never the whole tensor's stored
+/// length, so a row-split tensor is checked against the slice the arena actually holds. Every
+/// table key that is resident in this rank's plan must be bound: a missing entry means the arena
+/// and the expected-shape table disagree, which is a bug, not a fallback.
 ///
 /// # Errors
 /// A missing arena slice, a payload whose bytes do not match the geometry, or a table key the plan
@@ -900,9 +906,18 @@ pub fn bind_rank_attention(
                 shard.name
             )
         })?;
-        match sparkflash_device::arena::b12x_layout(shard) {
-            Some((cols, inner, _block)) => {
-                let expected_weight = b12x_buffer_bytes(cols, inner);
+        // The expected bytes are this rank's planned operand, never the whole tensor: a row-split
+        // tensor's arena slice is `shard_bytes`, so an expectation read from `stored_bytes` would
+        // hold at world 1 and refuse every wider world by a factor of the world.
+        match shard.operand_layout() {
+            OperandLayout::B12x {
+                cols,
+                inner,
+                weight_bytes,
+                scale_bytes,
+                ..
+            } => {
+                let expected_weight = usize::try_from(weight_bytes).unwrap_or(usize::MAX);
                 if weight.bytes != expected_weight {
                     return Err(format!(
                         "{}: arena slice is {} bytes but the {cols}x{inner} B12x payload is {expected_weight}",
@@ -910,7 +925,7 @@ pub fn bind_rank_attention(
                     ));
                 }
                 let scale_name = format!("{}.scale", shard.name.trim_end_matches(".weight"));
-                let expected_scale = cols.div_ceil(32) * inner.div_ceil(32);
+                let expected_scale = usize::try_from(scale_bytes).unwrap_or(usize::MAX);
                 let scales = arena.slice(&scale_name).ok_or_else(|| {
                     format!("{scale_name}: no arena slice for the weight's scale grid")
                 })?;
@@ -922,11 +937,11 @@ pub fn bind_rank_attention(
                 }
                 bound.insert(shard.name.clone(), (weight.ptr, scales.ptr));
             }
-            None => {
-                let expected = shard.stored_bytes as usize;
+            OperandLayout::Stored { bytes, .. } => {
+                let expected = usize::try_from(bytes).unwrap_or(usize::MAX);
                 if weight.bytes != expected {
                     return Err(format!(
-                        "{}: arena slice is {} bytes but the stored {} layout expects {expected} bytes (no B12x, no scale)",
+                        "{}: arena slice is {} bytes but this rank's stored {} slice is {expected} bytes (no B12x, no scale)",
                         shard.name, weight.bytes, shard.dtype
                     ));
                 }
@@ -1021,6 +1036,11 @@ pub struct MatrixBind {
 pub struct MoeBind {
     /// (layer, expert, matrix) -> arena pointers.
     pub routed: BTreeMap<(usize, usize, Matrix), MatrixBind>,
+    /// (layer, expert, matrix) -> the two tensor-wide factor leaves of a layer whose expert
+    /// format carries an NVFP4 convention ([NvFp4Wide::leaves] order); absent elsewhere.
+    ///
+    /// [NvFp4Wide::leaves]: sparkflash_model::format::NvFp4Wide::leaves
+    pub routed_wide: BTreeMap<(usize, usize, Matrix), [Deviceptr; 2]>,
     /// (layer, matrix) -> arena pointers.
     pub shared: BTreeMap<(usize, Matrix), MatrixBind>,
     /// (layer, router part) -> arena pointer.
@@ -1340,6 +1360,13 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
     let mut shared: BTreeSet<String> = BTreeSet::new();
     let mut router: BTreeSet<String> = BTreeSet::new();
     for layer in 0..config.n_layers {
+        // A layer whose expert format carries an NVFP4 convention stores its two factors beside
+        // every matrix; the set names them so a plan that dropped one is refused here.
+        let wide = config
+            .expert_format_at(layer)
+            .map_or(sparkflash_model::format::NvFp4Wide::None, |format| {
+                format.tensor_wide()
+            });
         for expert in 0..config.n_routed_experts {
             for matrix in [Matrix::Gate, Matrix::Up] {
                 let base = crate::plan::layer_claim(
@@ -1349,11 +1376,13 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
                 .to_owned();
                 gate_up.insert(base.clone());
                 gate_up.insert(format!("{}.scale", base.trim_end_matches(".weight")));
+                gate_up.extend(wide_leaf_names(&base, wide));
             }
             let base = crate::plan::layer_claim(layer, &format!("ffn.experts.{expert}.w2.weight"))
                 .to_owned();
             down.insert(base.clone());
             down.insert(format!("{}.scale", base.trim_end_matches(".weight")));
+            down.extend(wide_leaf_names(&base, wide));
         }
         for matrix in [Matrix::Gate, Matrix::Up, Matrix::Down] {
             let base = crate::plan::layer_claim(
@@ -1378,6 +1407,28 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
     }
 }
 
+/// The factor leaves an NVFP4 convention stores beside the weight `base` (`<matrix>.weight`).
+fn wide_leaf_names(base: &str, wide: sparkflash_model::format::NvFp4Wide) -> Vec<String> {
+    let matrix = base.trim_end_matches(".weight");
+    wide.leaves()
+        .into_iter()
+        .flatten()
+        .map(|leaf| format!("{matrix}.{leaf}"))
+        .collect()
+}
+
+/// The (matrix, factor index) a routed expert's tensor-wide factor leaf names, for any NVFP4
+/// convention's spelling.
+fn wide_leaf(name: &str) -> Option<(Matrix, usize)> {
+    use sparkflash_model::format::NvFp4Wide;
+    let (matrix_name, leaf) = name.rsplit_once('.')?;
+    let index = [NvFp4Wide::Qwen, NvFp4Wide::Inkling]
+        .into_iter()
+        .find_map(|wide| wide.leaves()?.iter().position(|known| *known == leaf))?;
+    let (matrix, _) = matrix_and_scale(&format!("{matrix_name}.weight"))?;
+    Some((matrix, index))
+}
+
 /// Binds the routed experts, shared experts and routers of one rank to its arena, with one set
 /// check per device class and launch-compatibility rows for the current kernel ABIs.
 ///
@@ -1396,6 +1447,7 @@ pub fn bind_rank_moe(
         .collect();
     let empty_table: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut routed: BTreeMap<(usize, usize, Matrix), MatrixBind> = BTreeMap::new();
+    let mut routed_wide: BTreeMap<(usize, usize, Matrix), [Option<Deviceptr>; 2]> = BTreeMap::new();
     let mut shared: BTreeMap<(usize, Matrix), MatrixBind> = BTreeMap::new();
     let mut router: BTreeMap<(usize, RouterPart), Deviceptr> = BTreeMap::new();
     let mut routed_gate_up: BTreeSet<String> = BTreeSet::new();
@@ -1416,6 +1468,25 @@ pub fn bind_rank_moe(
                     .ok_or_else(|| format!("{}: no layer index", shard.name))?;
                 let expert = plan_expert(&shard.name)
                     .ok_or_else(|| format!("{}: no expert index", shard.name))?;
+                if let Some((matrix, index)) = wide_leaf(&shard.name) {
+                    let slice = arena.slice(&shard.name).ok_or_else(|| {
+                        format!("{}: no arena slice for the tensor-wide factor", shard.name)
+                    })?;
+                    if slice.bytes != 4 {
+                        return Err(format!(
+                            "{}: a tensor-wide factor is one f32, the arena slice is {} bytes",
+                            shard.name, slice.bytes
+                        ));
+                    }
+                    routed_wide.entry((layer, expert, matrix)).or_default()[index] =
+                        Some(slice.ptr);
+                    match matrix {
+                        Matrix::Down => &mut routed_down,
+                        Matrix::Gate | Matrix::Up => &mut routed_gate_up,
+                    }
+                    .insert(shard.name.clone());
+                    continue;
+                }
                 let Some((matrix, false)) = matrix_and_scale(&shard.name) else {
                     return Err(format!(
                         "{}: a routed expert leaf is not a w1/w3/w2 weight",
@@ -1567,7 +1638,14 @@ pub fn bind_rank_moe(
             ),
         }),
     ];
+    // A factor pair the plan carried only half of is refused by the coverage sets above; the
+    // pairs left are whole.
+    let routed_wide = routed_wide
+        .into_iter()
+        .filter_map(|(key, [first, second])| Some((key, [first?, second?])))
+        .collect();
     Ok(MoeBind {
+        routed_wide,
         routed,
         shared,
         router,

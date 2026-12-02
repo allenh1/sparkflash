@@ -62,6 +62,17 @@ mod draft;
 mod lanes;
 #[cfg(feature = "cuda")]
 pub(crate) mod rows;
+
+/// The number of hidden streams the row kernels are built for (kernels/opt_rows_sm121.cu's
+/// `OR_S_HC`). A plan that states another count is refused before a row is written: the gather
+/// writes this many streams per row, and the checkpoint's own stream count has to be the same one.
+pub const ROWS_STREAMS: usize = 4;
+
+/// The streams per row the device path is built for.
+#[must_use]
+pub fn rows_streams() -> usize {
+    ROWS_STREAMS
+}
 // Pure host code, built (and tested) without the device too; only the device path uses it.
 #[cfg(test)]
 mod live_trace;
@@ -2878,6 +2889,16 @@ pub fn token_stage(request: &TokenStageRequest<'_>) -> TokenStageOutcome {
     }
 }
 
+/// Whether the run was asked for its setup milestone lines (SPARKFLASH_SETUP_TRACE=1).
+///
+/// A second shape spends its first minutes in setup phases a released run never shows at this
+/// width, and a stuck run prints nothing after the run header. The lines are opt-in, go to stderr,
+/// and change no arithmetic, launch, allocation or ordering.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn setup_trace_on() -> bool {
+    std::env::var_os("SPARKFLASH_SETUP_TRACE").is_some()
+}
+
 /// Runs the forward loop with the live arena and bind: the only place the arena pointers are used.
 ///
 /// The caller must hold the arena epoch open; [crate::tp4_resident::bind_device_sets_in_arena_with]
@@ -5127,8 +5148,27 @@ impl Layer0MoeRouted {
     }
 }
 
+/// The tokens one format-route piece holds; a longer step runs in pieces of this many.
+#[cfg(feature = "cuda")]
+const ROUTED_FORMAT_TOKENS: usize = 256;
+
+/// The stored format the plan states for one decoder block's routed experts.
+#[cfg(feature = "cuda")]
+fn routed_expert_format(layer: usize) -> Result<sparkflash_model::format::StoredFormat, String> {
+    crate::plan::description()
+        .operand(Some(layer), sparkflash_model::Part::Moe)
+        .map(|operand| operand.stored)
+        .ok_or_else(|| {
+            format!("layer device routed MoE: the plan states no expert format for layer {layer}")
+        })
+}
+
 /// The per-rank slice base pointers of one routed-expert matrix, accepting either the plan's sharded
 /// slice shape or the released full shape (in which case the rank's slice offset is added).
+///
+/// `values` is the slice's logical `[rows, cols]`; the stored shape and the scale plane's length
+/// follow from `format` (two E2M1 codes a byte, one E4M3 code a byte, the format's own scale
+/// arrangement), so one rule serves every expert format.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn routed_slice_base(
@@ -5139,8 +5179,10 @@ fn routed_slice_base(
     matrix: crate::resident_weights::Matrix,
     leaf: &str,
     rank: usize,
-    slice_shape: [usize; 2],
+    format: sparkflash_model::format::StoredFormat,
+    values: [usize; 2],
 ) -> Result<(Deviceptr, Deviceptr), String> {
+    let slice_shape = [values[0], values[1] / format.values().values_per_byte()];
     let pair = bind.routed.get(&(layer, expert, matrix)).ok_or_else(|| {
         format!("MoE: the bind has no routed expert {expert} {leaf} (layer {layer})")
     })?;
@@ -5148,7 +5190,7 @@ fn routed_slice_base(
         crate::plan::layer_claim(layer, &format!("ffn.experts.{expert}.{leaf}.weight"));
     let scale_name = crate::plan::layer_claim(layer, &format!("ffn.experts.{expert}.{leaf}.scale"));
     let slice_values = slice_shape[0] * slice_shape[1];
-    let scale_slice = slice_shape[0] * (slice_shape[1] / 16);
+    let scale_slice = format.scale_count(values[0], values[1]);
     let weight_shape = plan_index
         .shard_shape(weight_name)
         .ok_or_else(|| format!("MoE: the rank plan does not carry {weight_name}"))?;
@@ -5362,7 +5404,8 @@ fn run_layer_moe_routed(
                 crate::resident_weights::Matrix::Gate,
                 "w1",
                 rank,
-                [local_inter, dim / 2],
+                sparkflash_model::format::StoredFormat::MXFP4_ROW_32,
+                [local_inter, dim],
             )?;
             let (w3, s3) = routed_slice_base(
                 &bind.moe,
@@ -5372,7 +5415,8 @@ fn run_layer_moe_routed(
                 crate::resident_weights::Matrix::Up,
                 "w3",
                 rank,
-                [local_inter, dim / 2],
+                sparkflash_model::format::StoredFormat::MXFP4_ROW_32,
+                [local_inter, dim],
             )?;
             let (w2, s2) = routed_slice_base(
                 &bind.moe,
@@ -5382,7 +5426,8 @@ fn run_layer_moe_routed(
                 crate::resident_weights::Matrix::Down,
                 "w2",
                 rank,
-                [dim, inter / 2 / world],
+                sparkflash_model::format::StoredFormat::MXFP4_ROW_32,
+                [dim, inter / world],
             )?;
             cuda.copy_dtod(&gate_stage.offset(slot * w_slice), &w1, w_slice)
                 .map_err(|error| format!("MoE: w1 stage copy: {error}"))?;
@@ -7451,6 +7496,14 @@ fn gather_shared_expert_source(
                 .saturating_mul(8)
                 .saturating_add(index as u64),
         );
+        if setup_trace_on() {
+            eprintln!(
+                "setup trace r{} shared layer {layer} {what}: gather start, {} words",
+                request.rank,
+                words.len()
+            );
+        }
+        let started = std::time::Instant::now();
         transport
             .all_gather_bf16(&words, &mut gathered, sequence)
             .map_err(|error| {
@@ -7459,6 +7512,13 @@ fn gather_shared_expert_source(
                 )
             })?;
         gather_calls += 1;
+        if setup_trace_on() {
+            eprintln!(
+                "setup trace r{} shared layer {layer} {what}: done in {} ms",
+                request.rank,
+                started.elapsed().as_millis()
+            );
+        }
         let mut shards = Vec::with_capacity(world);
         for rank in 0..world {
             let start = rank * words.len();
@@ -7636,10 +7696,12 @@ struct SharedExpertDeviceLayer {
 
 /// The routed MoE geometry the arm asserts at open.
 ///
-/// The released four-rank shape is the only one the routed kernels are launched for (world 4, 384
-/// experts, top-6, 576 rows per rank), so a config that disagrees refuses at open rather than stage
-/// a weight whose slice shape is wrong. The routed expert slices are arena pointers, not copies:
-/// the arm holds them and every token's six experts index into them.
+/// This is the config's split of `moe_inter_dim` over the world; whether a kernel build exists for
+/// the resulting shape is the instance question `MoeRoutedGeometry::new` answers, not this one.
+/// The released shape (world 4, 384 experts, top-6, 576 rows per rank) and the second shape (worlds
+/// 1, 2 and 4, 64 experts, top-4, 128/256/512 rows per rank) both pass here, and any other shape
+/// refuses at open naming how it fails to split. The routed expert slices are arena pointers, not
+/// copies: the arm holds them and every routed row indexes into them.
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RoutedGeometry {
@@ -7659,11 +7721,12 @@ struct RoutedGeometry {
 
 #[cfg(feature = "cuda")]
 impl RoutedGeometry {
-    /// The released routed shape, refused by name for any other config.
+    /// The config's routed split, refused by name when it cannot be staged at all.
     ///
     /// # Errors
-    /// A world other than four, a routed/activated expert count or width that is not the released
-    /// one, or an intermediate width that does not split into whole 32-value blocks.
+    /// A zero world, an intermediate width that does not split over the world, a dim/inter/local
+    /// width that is not a whole number of 32-value blocks, or a top-k that does not fit the routed
+    /// expert count.
     fn new(config: &crate::plan::ModelConfig, world: usize) -> Result<Self, String> {
         let dim = config.dim;
         let inter = config.moe_inter_dim;
@@ -11382,6 +11445,10 @@ struct DeviceLayer<'a> {
     /// The routed stage's run-scope state: the expert pointer table and the staging buffers.
     /// `attach_moe_routed` builds it once, after `attach_routed` has resolved the arena pointers.
     moe_routed_device: Option<sparkflash_kernels::moe_routed_device::MoeRoutedDevice>,
+    /// The routed experts of the blocks whose stored format the released MXFP4 bodies do not
+    /// read, on the format route ([Self::attach_routed_format]); `None` when every block is the
+    /// released format.
+    routed_format: Option<sparkflash_kernels::routed_format::RoutedFormatDevice>,
     /// The `moe_router` probe count the last `moe_routed` call consumed, so a stale id row is
     /// refused instead of combined.
     moe_router_seen: u64,
@@ -12626,6 +12693,7 @@ impl<'a> DeviceLayer<'a> {
             cubin_dir: kernel_cubin_dir.map(std::path::Path::to_path_buf),
             opt_select,
             moe_routed_device: None,
+            routed_format: None,
             moe_router_seen: 0,
             engram: None,
             seam_staged: None,
@@ -12967,9 +13035,12 @@ impl<'a> DeviceLayer<'a> {
             return Ok(false);
         }
         let base = opt.scratch.0;
+        // One block a 256 / hc column slice (OPT_S_COLS): 80 at the released 5120 and hc 4, 64
+        // at 4096. A wider grid has the blocks past the hidden size write past the partials.
+        let blocks = self.dim / (256 / self.hc_mult);
         self.cuda.launch(
             opt.seam,
-            (80, 1, 1),
+            (blocks as u32, 1, 1),
             (256, 1, 1),
             &[
                 stream,
@@ -13815,6 +13886,179 @@ impl<'a> DeviceLayer<'a> {
         Ok(())
     }
 
+    /// Opens the format route for the blocks whose expert format the released MXFP4 bodies do not
+    /// read: the catalogue entries that decode each such block's format, its expert table (with
+    /// each matrix's NVFP4 factor, read once from the arena) and the route's planes.
+    ///
+    /// Called once, after `attach_moe_routed`. A run whose every block is the released format
+    /// opens nothing and needs no new cubin; one that has such a block refuses by name if the
+    /// staged directory lacks `routed_format_sm121.cubin` or the plan claims no entry decoding
+    /// the block's format.
+    fn attach_routed_format(
+        &mut self,
+        bind: &crate::tp4_resident::DeviceBind,
+        kernel_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        use sparkflash_kernels::routed_format::{
+            FormatEntries, RoutedFormatDevice, RoutedFormatGeometry, SharedKernels, TABLE_STRIDE,
+            matrix_words,
+        };
+        use sparkflash_model::format::StoredFormat;
+        if self.routed_format.is_some() {
+            return Err("layer device routed format: attached twice".to_owned());
+        }
+        let Some(routed) = self.routed.as_ref() else {
+            return Err("layer device routed format: no routed shard was attached".to_owned());
+        };
+        let formats = (0..routed.len())
+            .map(routed_expert_format)
+            .collect::<Result<Vec<_>, _>>()?;
+        let released = |format: &StoredFormat| format.same_arithmetic(StoredFormat::MXFP4_ROW_32);
+        if formats.iter().all(released) {
+            return Ok(());
+        }
+        let what = |layer: usize| {
+            format!(
+                "layer device routed format: layer {layer} stores its experts as {}",
+                formats[layer].describe()
+            )
+        };
+        let first = formats
+            .iter()
+            .position(|format| !released(format))
+            .unwrap_or(0);
+        let (cubin, _sha) =
+            cached_cubin(&kernel_dir.join("routed_format_sm121.cubin")).map_err(|error| {
+                format!(
+                    "{}, which only the format route reads: {error}",
+                    what(first)
+                )
+            })?;
+        let load = |name: &'static str| -> Result<sparkflash_kernels::cuda_driver::Kernel, String> {
+            // The modules stay loaded for the process, as every by-name load here does.
+            self.cuda
+                .load_named(&cubin, name)
+                .map(|(_module, kernel)| kernel)
+                .map_err(|error| format!("layer device routed format: load {name}: {error}"))
+        };
+        let description = crate::plan::description();
+        let mut layers = Vec::with_capacity(formats.len());
+        for (layer, format) in formats.iter().enumerate() {
+            if released(format) {
+                layers.push(None);
+                continue;
+            }
+            let entry = |prefix: &str| {
+                description
+                    .symbol_decoding(Some(layer), sparkflash_model::Part::Moe, prefix, *format)
+                    .map_err(|error| format!("{}: {error}", what(layer)))
+            };
+            layers.push(Some(FormatEntries {
+                gate_up: load(entry("routed_format_gate_up_")?)?,
+                down: load(entry("routed_format_down_")?)?,
+            }));
+        }
+        let opt = self.moe_opt_kernels.as_ref().ok_or_else(|| {
+            format!(
+                "{}: the format route sums its slots with the opt MoE combine, and the run loaded                  no opt_moe_sm121 (diagnostics.opt_moe is off)",
+                what(first)
+            )
+        })?;
+        let plan_image = sparkflash_kernels::images::moe_plan_cubin();
+        if plan_image.is_empty() {
+            return Err(format!(
+                "{}: this build embeds no routed-expert plan cubin",
+                what(first)
+            ));
+        }
+        let (_plan_module, plan) = self
+            .cuda
+            .load_named(plan_image, "moe_plan")
+            .map_err(|error| format!("layer device routed format: load moe_plan: {error}"))?;
+        let (rows_cubin, _sha) = cached_cubin(&kernel_dir.join("opt_rows_sm121.cubin"))
+            .map_err(|error| format!("layer device routed format: {error}"))?;
+        let (_swiglu_module, swiglu) = self
+            .cuda
+            .load_named(&rows_cubin, "opt_rows_shared_swiglu")
+            .map_err(|error| format!("layer device routed format: load SwiGLU: {error}"))?;
+        let shared = SharedKernels {
+            plan,
+            plan_threads: sparkflash_model::active_profile().plan.block_threads(),
+            swiglu,
+            combine: opt.dedup[2].1,
+            widen: load("routed_format_widen_sm121")?,
+        };
+        // The table: every layer's rows, the released layers' too (the route never reads them),
+        // so a layer's base is its index times the layer stride.
+        let geometry = self.routed_geometry;
+        let mut table = Vec::with_capacity(routed.len() * geometry.experts * TABLE_STRIDE);
+        let factor = |layer: usize, expert: usize, matrix| -> Result<f32, String> {
+            let wide = formats[layer].tensor_wide();
+            if wide.leaves().is_none() {
+                return Ok(0.0);
+            }
+            let pair = bind
+                .moe
+                .routed_wide
+                .get(&(layer, expert, matrix))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: expert {expert} {matrix:?} has no bound {} factor pair",
+                        what(layer),
+                        wide.name()
+                    )
+                })?;
+            let mut values = [0f32; 2];
+            for (value, ptr) in values.iter_mut().zip(pair) {
+                let mut word = [0u8; 4];
+                self.cuda
+                    .copy_dtoh(&mut word, ptr)
+                    .map_err(|error| format!("layer device routed format: factor read: {error}"))?;
+                *value = f32::from_le_bytes(word);
+            }
+            Ok(wide.factor(values[0], values[1]))
+        };
+        for (layer, experts) in routed.iter().enumerate() {
+            for (expert, matrices) in experts.iter().enumerate() {
+                for (bound, matrix) in matrices.iter().zip([
+                    crate::resident_weights::Matrix::Gate,
+                    crate::resident_weights::Matrix::Up,
+                    crate::resident_weights::Matrix::Down,
+                ]) {
+                    let wide = if released(&formats[layer]) {
+                        0.0
+                    } else {
+                        factor(layer, expert, matrix)?
+                    };
+                    table.extend(matrix_words(bound.weight, bound.scales, wide));
+                }
+            }
+        }
+        let device = RoutedFormatDevice::open(
+            self.cuda,
+            RoutedFormatGeometry {
+                dim: geometry.dim,
+                local_inter: geometry.local_inter,
+                experts: geometry.experts,
+                top_k: geometry.top_k,
+            },
+            shared,
+            layers,
+            &table,
+            ROUTED_FORMAT_TOKENS,
+            self.swiglu_limit,
+        )?;
+        self.routed_format = Some(device);
+        Ok(())
+    }
+
+    /// Whether the format route serves `layer`'s routed experts.
+    pub(crate) fn routed_format_serves(&self, layer: usize) -> bool {
+        self.routed_format
+            .as_ref()
+            .is_some_and(|route| route.serves(layer))
+    }
+
     /// The routed data path's device bytes, as `attach_moe_routed` allocated them.
     fn moe_routed_device_bytes(&self) -> usize {
         self.moe_routed_device.as_ref().map_or(
@@ -14466,6 +14710,7 @@ impl<'a> DeviceLayer<'a> {
         let n_layers = self.compress_ratio.len();
         let mut layers = Vec::with_capacity(n_layers);
         for layer in 0..n_layers {
+            let format = routed_expert_format(layer)?;
             let mut experts = Vec::with_capacity(geometry.experts);
             for expert in 0..geometry.experts {
                 let mut pair = [crate::resident_weights::MatrixBind {
@@ -14476,17 +14721,17 @@ impl<'a> DeviceLayer<'a> {
                     (
                         crate::resident_weights::Matrix::Gate,
                         "w1",
-                        [geometry.local_inter, geometry.dim / 2],
+                        [geometry.local_inter, geometry.dim],
                     ),
                     (
                         crate::resident_weights::Matrix::Up,
                         "w3",
-                        [geometry.local_inter, geometry.dim / 2],
+                        [geometry.local_inter, geometry.dim],
                     ),
                     (
                         crate::resident_weights::Matrix::Down,
                         "w2",
-                        [geometry.dim, geometry.inter / 2 / geometry.world],
+                        [geometry.dim, geometry.inter / geometry.world],
                     ),
                 ];
                 for (index, (matrix, leaf, shape)) in wanted.into_iter().enumerate() {
@@ -14498,6 +14743,7 @@ impl<'a> DeviceLayer<'a> {
                         matrix,
                         leaf,
                         rank,
+                        format,
                         shape,
                     )
                     .map_err(|error| format!("layer device routed MoE: {error}"))?;
@@ -14736,6 +14982,9 @@ impl Drop for DeviceLayer<'_> {
         // and its five module handles (a cached module's free is a documented no-op).
         if let Some(routed) = self.moe_routed_device.take() {
             routed.release(self.cuda);
+        }
+        if let Some(route) = self.routed_format.take() {
+            route.release(self.cuda);
         }
         // The Engram stage's arena, constant matrices, scratch and six module handles.
         if let Some(engram) = self.engram.take() {
@@ -16443,9 +16692,21 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
             step_seq,
         };
         if let Some((_, kernel, ticket)) = self.opt_router {
+            // One block a group of OPT_ROUTER_EXPERTS_PER_BLOCK experts: 48 blocks at the released
+            // 384, eight at the second shape's 64. A released grid here would have every block past
+            // the expert count score a gate row that is not in the expert's weight and write a
+            // score column past the row.
+            let blocks = u32::try_from(
+                experts / sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK,
+            )
+            .map_err(|_| {
+                format!(
+                    "layer device stage moe_router: {experts} experts do not fit the router grid"
+                )
+            })?;
             self.cuda.launch(
                 kernel,
-                (48, 1, 1),
+                (blocks, 1, 1),
                 (256, 1, 1),
                 &[
                     x.device,
@@ -16459,7 +16720,12 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                 ],
             )?;
         } else {
-            sparkflash_kernels::router_launch::launch(self.cuda, kernels.1, kernels.3, &params)?;
+            let n_routed = u32::try_from(experts).map_err(|_| {
+                format!("layer device stage moe_router: {experts} experts do not fit a launch word")
+            })?;
+            sparkflash_kernels::router_launch::launch_at(
+                self.cuda, kernels.1, kernels.3, &params, n_routed,
+            )?;
         }
         // Measurement only (SPARKFLASH_ROUTE_DUMP=<file>, rank 0): one line per (position, layer)
         // with the routed ids, for the expert-overlap estimate of a multi-row verify.
@@ -16538,6 +16804,28 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
         } else {
             0
         };
+        if let Some(route) = self
+            .routed_format
+            .as_ref()
+            .filter(|route| route.serves(layer))
+        {
+            // The format route reads the f32 normed row `ffn_seams` wrote at seam_row's base.
+            route.run(
+                self.cuda,
+                layer,
+                1,
+                &sparkflash_kernels::routed_format::RoutedFormatRows {
+                    x: workspace.seam_row.device,
+                    ids: workspace.moe_ids.device,
+                    weights: workspace.moe_weights.device,
+                    delta_f32: workspace.moe_delta.device,
+                    delta_bf16: workspace.moe_delta_bf16.device,
+                    addend,
+                },
+            )?;
+            probe::count("moe_routed");
+            return Ok(());
+        }
         device.set_addend(addend);
         device.run(self.cuda, layer, position, 1, &operands)?;
         probe::count("moe_routed");
@@ -16970,6 +17258,19 @@ fn run_forward_loop(
         },
         if evidence { "recording" } else { "off" }
     );
+    // Cumulative setup milestones, default off: the next line names the phase the run is in, so a
+    // window that never reaches the serving loop still says where its minutes went.
+    let setup_started = std::time::Instant::now();
+    let setup_trace = |stage: &str| {
+        if setup_trace_on() {
+            eprintln!(
+                "setup trace r{} {stage}: {} ms",
+                request.rank,
+                setup_started.elapsed().as_millis()
+            );
+        }
+    };
+    setup_trace("begin");
     if request.forward_perf.probe_nosync && !async_launches {
         // The no-sync meter queues its launches to keep the device wait off the host wall, so a row
         // that opted back into the pre-M2 drain would still measure a host-only wall for launches
@@ -17061,6 +17362,13 @@ fn run_forward_loop(
             .map_err(|error| {
                 format!("embedding all-gather (position {position}, token {prompt_token}): {error}")
             })?;
+        if setup_trace_on() {
+            eprintln!(
+                "setup trace r{} embedding position {position}/{gathered_positions}: {} ms",
+                request.rank,
+                setup_started.elapsed().as_millis()
+            );
+        }
         let hidden_row: Vec<u8> = gathered
             [owner * crate::plan::hidden()..(owner + 1) * crate::plan::hidden()]
             .iter()
@@ -17080,6 +17388,7 @@ fn run_forward_loop(
         }
     }
     probe::run(&cuda, "embedding_gathers", timer);
+    setup_trace("embeddings");
     let prompt_hidden_sha256 = sha256_hex(&prefill_hidden[..prompt_len * row_bytes]);
     let forward_hidden_sha256 = sha256_hex(&prefill_hidden);
     let hidden_sha256 = prompt_hidden_sha256.clone();
@@ -17260,6 +17569,7 @@ fn run_forward_loop(
     // replicated. A prefill reads the same replicated views for every position, so the six
     // all-gathers are paid once per layer here and every position of the layer borrows them: the
     // bytes are identical to the per-position gathers the earlier single-position loop issued.
+    setup_trace("attention body and kv");
     let shared_started = std::time::Instant::now();
     // Same rule as head_total: the counters must be read before the prewarm moves them.
     let shared_prewarm_timer = BlockTimer::start(probe_on);
@@ -17292,6 +17602,7 @@ fn run_forward_loop(
         .iter()
         .map(|gather| gather.gather_calls)
         .sum();
+    setup_trace("shared expert");
 
     // M3/C1: the boundary projection pair re-reads and re-loads the same two cubins on every layer.
     // One cache, warmed here before the step timer and freed after the loop, keeps those modules
@@ -17315,6 +17626,7 @@ fn run_forward_loop(
     // and the recorded predictor/base/norm digests are the same bytes the per-call read path
     // produced; only the per-layer mhc_entry.arena_reads drops from 4 to 0.
     let layer_seams = build_layer_seam_cache(&cuda, arena, request, n_layers)?;
+    setup_trace("layer seams");
     // M2 Phase 2A: the tail stage and the final-norm weight are position-independent, so they are
     // opened/read ONCE at run scope and borrowed by every head position. Bytes are identical (same
     // cubins; w_block_max and head_shard_sha256 derived once from the same arena head shard; same
@@ -17361,6 +17673,7 @@ fn run_forward_loop(
     // The run-scope tail open: the final-norm weight DTOH is inside this block (the arena_reads
     // counter carries its bytes/time); the head path no longer repeats it.
     probe::run(&cuda, "tail_open", timer);
+    setup_trace("tail");
     // Debug hook for the phase1-boundary v1 cross-check: when SPARKFLASH_BOUNDARY_TRACE names a
     // directory (relative names live under the evidence dir), rank 0 writes the same per-layer
     // tensor set the engine capture holds for every position listed in SPARKFLASH_TRACE_POSITIONS
@@ -17501,6 +17814,7 @@ fn run_forward_loop(
     } else {
         None
     };
+    setup_trace("layer device open");
     // The run's single shared-expert gather is attached here, before the first position: prewarm
     // work, one per run, and `moe_shared` refuses by name if it is missing.
     if let Some(device) = layer_device.as_mut() {
@@ -17526,6 +17840,10 @@ fn run_forward_loop(
             // kernels for the launches. It allocates its 9.8 MiB staging state once, here, before
             // the first clock.
             device.attach_moe_routed()?;
+            let format_dir = request.kernel_cubin_dir.ok_or_else(|| {
+                "layer device: the routed format route needs the staged cubin directory".to_owned()
+            })?;
+            device.attach_routed_format(bind, format_dir)?;
             device.attach_seam_ring()?;
             if let Some(seam) = seam_wq_b.as_ref() {
                 device.set_seam_kernels(seam.hostw_symbols());
@@ -17544,6 +17862,7 @@ fn run_forward_loop(
             device.attach_engram(kernel_dir, host)?;
         }
     }
+    setup_trace("attachments");
     // The multi-row verify step, teacher-forced (SPARKFLASH_ROWS=n): from SPARKFLASH_ROWS_FROM
     // (default the prompt length) every n positions run as one rows step, rank 0 prints each
     // row's argmax and the step's wall, and the run ends after the last row.
@@ -17662,6 +17981,7 @@ fn run_forward_loop(
                 .collect(),
         )
     };
+    setup_trace("setup done");
     if dspark {
         let (Some(device), Some(rows), Some(dir)) = (
             layer_device.as_mut(),
@@ -17670,14 +17990,15 @@ fn run_forward_loop(
         ) else {
             return Err("SPARKFLASH_DSPARK: needs the device arm and the cubins".to_owned());
         };
-        let k: usize = sparkflash_model::active_profile()
-            .speculation
-            .dspark_k
-            .unwrap_or(5);
-        if k == 0 || k > draft::draft_block() || k + 1 > rows::R_MAX {
+        // An unset depth is the plan's draft block, never a released literal: the block is the
+        // plan's own fact (5 on the released model, 2 on the synthetic second shape), and a
+        // second shape that declares no depth used to inherit the released 5 and be refused by
+        // its own plan.
+        let k = crate::plan::draft_depth(sparkflash_model::active_profile().speculation.dspark_k)?;
+        if k + 1 > rows::R_MAX {
             return Err(format!(
-                "SPARKFLASH_DSPARK_K={k}: needs 1..={}",
-                draft::draft_block()
+                "SPARKFLASH_DSPARK_K={k}: a pass holds {rows} rows",
+                rows = rows::R_MAX
             ));
         }
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)

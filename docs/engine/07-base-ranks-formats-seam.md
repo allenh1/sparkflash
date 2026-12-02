@@ -244,6 +244,516 @@ confirms them. A worker's own log is written on the worker's node, so a group-le
 head node sees only rank 0 and hides the cause; the harness now collects every node's log, and a
 window that reads only `rank0.log` is not a window.
 
+**Result (2026-11-24, the device arm at one, two and four ranks, two windows).** Both windows
+ran the synthetic second-shape checkpoint (2.8 GB; the released `mx-fp4` row-scaled expert
+format; hidden 4096; 64 experts, top-4; intermediate 512; vocabulary 32,768) through
+`scripts/second-shape.py run --device`, which drives `scripts/serve-four-node.sh`, on the
+four-node group: worlds 1, 2 and 4, one at a time. Each world's reference is the host arm's own
+output at that world. The host reference was identical to the global file at all three worlds
+and gave
+
+```
+[[6653, 20427, 12813, 422, 9389, 6388, 16395, 6405],
+ [25425, 11040, 11559, 23442, 29453, 17940, 5192, 25888],
+ [30169, 105, 2323, 11724, 1353, 885, 3013, 30683]]
+```
+
+The first window did not reach a rank. The harness's copy step counted the command list instead
+of the hosts it had collected, so the four-node run reported every rank local and skipped the
+copy; it then handed `sync-nodes.py` no `--host` and died at world 1. With the distribution in
+place, the workers had no work tree to `cd` into - the launcher makes every rank run from the
+checkout - so no rank started. Both defects were in the harness and the operator's path, not in
+the arm, and both are fixed (`b9583ff`, `335fd7c`); the operator brief now stages the binary to
+each worker and checks its sha256 before a rank starts.
+
+The second window built `97544a5c` (binary `7245ee9c`) and staged 72 second-shape cubins (39
+`_s2`, 14 `_s2w2`, 14 `_s2w1`, 5 `nvfp4_prefill_sm121_*`), the same binary at the same absolute
+path on every node. No rank reached a launch:
+
+* **World 1: no verdict.** Rank 0 printed `TP=4 device rank 0/1: waiting for the workers` and
+  then spun at full CPU for over two minutes without binding its port; the thread dumps are in
+  `run-r3/w1-hang/`. The harness was in its ready wait, so the window killed it rather than
+  wait out the timeout.
+* **Worlds 2 and 4: refused at the loader's byte check.** Two ranks at each of those worlds
+  printed `tp4-chain: layers.0.attn.wo_a.weight: arena slice is 2097152 bytes but the stored
+  F8_E4M3 layout expects 4194304 bytes (no B12x, no scale)` (2 MiB at two ranks, 1 MiB at four)
+  and the chain exited.
+
+**Cause (2026-11-24, on the source and in the plan, no window).** The shared-expert refusal the
+first window would have hit is one defect and the `wo_a` byte check is another.
+
+* **The shared expert borrowed a format no layer carries.** The gather read
+  `plan::operand(Some(block), Part::DenseMlp)` for `ffn.shared_experts.*`, but every layer of
+  both the released model and the second shape is MoE: the layout claims those tensors under
+  `Part::Moe`, so the description holds no dense-MLP operand at any block and the plan panicked
+  `the plan states no format for DenseMlp at Some(0)`. The released four-rank record predates the
+  plan-format lookup, which is why the group serves while the tip would not. The plan now states
+  the shared expert's format from the tensors whose layout role is `shared_expert`, per block,
+  and answers only when the block's MoE geometry splits a shared width; a layer with no shared
+  expert refuses by name (`bd23e64`, with a regression test over the released plan and the
+  second shape at every rank).
+* **`wo_a`'s stored bytes are stated without the world.** At the second shape one layer's `wo_a`
+  is (o_groups x o_lora_rank) x dim = 1024 x 4096 E4M3 values, 4 MiB, and the arena holds 2 MiB
+  at two ranks and 1 MiB at four: the rows split over the world exactly as the arena does. The
+  expectation compared against is the unsharded 4 MiB, so the check is world-blind on one side.
+  The instance list has a released row and a `_s2` row for `b12x_mxfp8_wo_a_sm121` and no
+  `_s2w1` or `_s2w2` row, so worlds 1 and 2 stage the released cubin, compiled for a geometry
+  this shape does not have; world 1 passes the byte check (its arena is the whole tensor) and
+  then hangs, which is consistent with that body running against the wrong geometry but is not
+  yet proven from the staged cubin's compiled shape. Both halves are open.
+
+So the bar this section sets is still unmet for the second shape at any world: what has run on a
+device is the plan builder at four ranks and nothing beyond it. The next window is gated on the
+`wo_a` fix.
+
+**Result (2026-11-24, the third window, `wo_a` fixed).** The same checkpoint, arm, worlds and host,
+tip `2d4d45de` (binary `cb316937`), 74 cubins staged in 17 s (39 `_s2`, 15 `_s2w1`, 15 `_s2w2`,
+5 `nvfp4_prefill_sm121_*`), the same binary at the same path on every node, down 14m33s. The
+`wo_a` refusal is gone: no world printed the byte check. Every world then failed at open on one
+assertion, before any port bound:
+
+```
+thread 'main' panicked at crates/sparkflash-kernels/src/lm_head_ref.rs:128:5:
+assertion `left == right` failed: the weight image is a whole number of HIDDEN-wide rows
+  left: 2048 (world 1) / 1024 (world 2) / 3072 (world 4), right: 0
+```
+
+The host reference was again identical to the global file at all three worlds, and no device id
+was produced, so no world reached the compare. The head shard the tail reads is exactly
+`vocab_per_rank * hidden * 2` bytes - 32,768 x 4096 x 2 at one rank, halved at two, quartered at
+four - and those lengths are the remainders above modulo 5,120. The row width divided by is the
+`lm_head_ref::HIDDEN` constant, a released-model fact, while the shard is the plan's. So the
+second shape cannot reach a launch until the head's block maxima take their width from the plan,
+and that is a defect of the same kind as the last two: a released constant standing where the
+plan's answer belongs. World 1 did not hang this time, which is evidence - not proof - that the
+hang was the released `wo_a` body running against a geometry this shape does not have.
+
+**Result (2026-11-24, the fourth window, the head width from the plan).** Tip `c4fd7d4d` (binary
+`3a6fdf66`), the same checkpoint and group, 74 cubins, down 28m53s. The head assertion is gone and
+the host arm passed at all three worlds with the same ids. The device arm then showed what the
+previous three failures had hidden:
+
+* **World 1 refused at open, deterministically.** `moe_routed device: the pinned routed launches
+  run the released four-rank shape (dim 5120, inter 2304, world 4, 384 experts, top-6); got dim
+  4096, inter 512, world 1, 64 experts, top-4`. The routed device path is released-only by
+  construction: `MoeRoutedGeometry::new` compares against `released()` and nothing else, and the
+  instance plan has no `moe_routed_device` row at any world, so there is no second-shape build to
+  resolve.
+* **Worlds 2 and 4 did not refuse and did not bind.** They ran at roughly 2.5 to 3 minutes a layer
+  (world 2 reached layer 6 of 8 in about 3 minutes, world 4 reached layer 2 in about 6), with
+  three workers waiting in an all-reduce. That is consistent with the released routed body running
+  against a 64-expert, 512-intermediate shape, which is a hypothesis the next window tests, not a
+  measurement this one made.
+
+Two things the window used that are not the shape's: `SPARKFLASH_HEAD_SCREEN=0`, because the rows
+head's screen is compiled for the released 5,120-wide row (160 code blocks) and has no 4,096 build,
+so running it on this shape would read past its own table rather than fail; and, for the first
+time, per-world invocations, because the harness stops a run at its first failing world and waits
+600 s per world. The screen is a diagnostic over the head, not the head: what this run measures,
+the certified head and its reduction, is unchanged. Giving the screen a 4,096 build remains a
+separate item; the harness now declares the screen off and carries on to the next world after a
+refusal (#70).
+
+**Result (2026-11-24, the fifth window, the routed builds and the DSpark depth).** Tip
+`1646b7c4` (binary `9b7a060b`), the same checkpoint and group, 85 second-shape cubins (40
+`_s2`, 20 `_s2w1`, 20 `_s2w2`, 5 `nvfp4_prefill_sm121_*`), the cluster down 35m24s and
+production restored to the same sha256 and serving.
+
+* **World 1 opens the routed device path.** Window 4's `moe_routed device` refusal is gone: the
+  plan names `moe_routed_device_sm121_s2`, `_s2w1` and `_s2w2`, the 11 new cubin rows are
+  exactly the routed set, and the run proceeds. It then refuses 165 s after the device-rank line
+  at the DSpark draft depth
+
+      tp4-chain: forward refused on rank 0: SPARKFLASH_DSPARK_K=5: needs 1..=2
+
+  The fixture declares no `speculation.dspark_k`, so the loop fell back to the literal 5 that
+  the released plan states, while `draft::draft_block()` reads this plan's `dspark_block_size`
+  of 2. Fixed at `ef8643b`: an unset depth is the plan's block, not a released literal. The
+  released plan states 5, so the released arm reads the same depth as before.
+* **Worlds 2 and 4 did not refuse, did not bind and did not token.** `:8131` never answered
+  `/readyz`, no rank wrote an error, and the host was active on one thread; the workers were
+  still in the device loop when the window stopped them. The rank log has no line between the
+  run header and the serving loop, so this window cannot say which setup phase held them. It
+  does retire window 4's hypothesis: the routed body is no longer the suspect, because the
+  second-shape routed builds exist and are selected at every world. Window 4's reading of
+  "2.5 to 3 minutes a layer" was the host reference arm's collective walk, not the device path,
+  and is corrected here.
+* **The trace that will answer it** (`ef8643b`, default off): `SPARKFLASH_SETUP_TRACE=1` writes
+  cumulative milliseconds for each setup phase (begin, embeddings, attention body, shared
+  expert, layer seams, tail, layer device, attachments, setup done) and one start/done pair per
+  shared-expert all-gather and per embedding gather, naming the layer and tensor. Stderr only,
+  no arithmetic and no launch change, forwarded to every rank by `serve-four-node.sh`.
+
+The arm line is the same text on every rank that reached it,
+`arm=device reduce=nccl evidence=false`; the host arm passed at all three worlds and the three
+per-world references are identical and equal the global one. Deviations, recorded: the head
+screen ran off (`SPARKFLASH_HEAD_SCREEN=0`; the screen's 160-block table has no 4,096 build),
+each world ran as its own invocation with caps of 900/780/660 s rather than 15 minutes because
+the restore deadline cannot absorb three 15-minute windows and the harness's own 600 s ready
+wait ended world 2 first, and the 120 s grace was 107 s because the step-1 recording took 35 s
+and the control plane's drain was the path. The driver reports 0% GPU utilisation for every
+process including the production server, so the window claims no GPU number. What the next
+window owes: world 1 with the DSpark depth from the plan, then worlds 4 and 2 with the trace on,
+and the device ids against each world's own reference.
+
+**Result (2026-11-24, the sixth window, the draft stage).** Tip `359233a3` (binary `92485301`), the
+same checkpoint and group, the same 85 second-shape cubins, `SPARKFLASH_SETUP_TRACE=1` and
+`SPARKFLASH_HEAD_SCREEN=0`, worlds 1, 4 and 2 in that order, each its own invocation. The arm line
+is `arm=device reduce=nccl evidence=false`; the host arm passed at every world and the three
+per-world references are identical and equal the global reference
+
+```
+[[6653, 20427, 12813, 422, 9389, 6388, 16395, 6405],
+ [25425, 11040, 11559, 23442, 29453, 17940, 5192, 25888],
+ [30169, 105, 2323, 11724, 1353, 885, 3013, 30683]]
+```
+
+* **Every world opened and every world died at the same plan check.** Setup is healthy and fast:
+  every rank reached `setup done` in 2.0 to 4.3 s (world 1 rank 0: layer seams 203 ms, tail
+  3104 ms, layer device open 3890 ms, attachments 3908 ms), the shared-expert gathers are 0 ms
+  each, and then rank 0 and every worker panicked at `plan.rs:1224`
+
+      forward open: no MTP stage 2 claims a tensor ending .markov_head.head.weight
+
+  The depth fix moved the failure one layer later: the draft block then opened, and asked the
+  plan for the released model's stage two. The synthetic second shape states two DSpark stages
+  (`num_nextn_predict_layers: 2`), and the checkpoint writes the Markov head, the head norm and
+  the Markov embedding only on the last stage (`tensor.rs`, `stage + 1 == n_mtp_layers`), exactly
+  as the host reference derives them from `n_stages - 1` (`forward/mtp.rs`). The device path
+  spelled `2` in four places. `draft.rs` now takes the stage from `plan::mtp_last_stage()`;
+  `mtp_claim_result` is the reportable form of the name lookup. The released three-stage plan
+  still reads stage two. Regressions: `tests/second_shape.rs`
+  (`the_draft_blocks_last_stage_is_the_plans`) and the device-open gate below.
+* **The silence in window 5 was this panic.** Worlds 2 and 4 printed nothing that window because
+  their ranks died at the same check after the last trace line; with the trace on, all three
+  worlds print it. No world produced a device id, a first token or a `VERDICT` line.
+* **The window is recorded, not repeated.** Per the lead's freeze, no cluster window is dispatched
+  until the host gate and the harness change below are merged; the next window is world 1 only,
+  and worlds 4 and 2 run only after world 1 produces its ids.
+
+Deviations: the grace period was 31 s, not 120; the harnesses were stopped at the panic, so no
+world issued a `VERDICT`; nvcc ran beside the cargo build. The cluster was down 9m14s including
+the restore, production came back on the same release binary (`5a299b15`) through the control
+plane, and `/readyz` answered 200 25 s after the launch.
+
+**Result (2026-11-24, the ninth window, world 1, the embedding gather's streams).** Tip `4caf7b4`
+(binary `880c8e1`), world 1 only. The checkpoint and the world-1 reference were reused from the
+seventh window, so the run went straight to the group; 85 cubins, `SPARKFLASH_NCCL_LIB` exported,
+trace on. Setup completed for the first time: `setup done` 4,488 ms after the run header (layer
+seams 214 ms, tail 3,322 ms, layer device open 4,103 ms, attachments 4,121 ms), and the first
+prefill then refused:
+
+```
+sparkflash serve: device_failure epoch_ms=... the device loop failed, exiting: rows: the device
+embedding gather takes 1..=64 rows of 4096 x 4, not 40 of 40 rows of 4096 x 2
+```
+
+The checkpoint states `hc_mult: 2` (the fixture took the model config's default), the row kernels
+`OR_S_HC 4u`, and the guard at `rows.rs` compared the two only when the first gather ran. The
+stream count is a model fact, not a format: the second shape had taken a count no rows build
+states. The shape now states 4, the released model's count and the only one the row kernels are
+built for; the guard compares against one named constant (`ROWS_STREAMS`), and the device-open
+gate asks the plan for its stream count at every world (`embedding gather streams`, sensitivity
+above). The shape's host reference was regenerated on the dev box and now reads
+
+```
+[[24319, 14482, 27568, 20871, 10699, 19197, 5245, 24450],
+ [2230, 19981, 7902, 23487, 13332, 10093, 23350, 20839],
+ [18661, 1217, 25908, 3469, 27591, 27897, 27916, 23008]]
+```
+
+The ids in the sixth and seventh window records belong to the two-stream shape and stay as
+history. Restore: `readyz` 200 at 14:21:29Z, 4/4 ranks, the production binary unchanged, one
+4-token completion; downtime 6m34s (stop 14:14:55Z, launch 14:20:21Z). Deviations: the NCCL
+directory holds `libnccl.so.2`, not `libnccl.so` (the loader's first name, present on all four
+nodes), so step 0's literal check was satisfied by the `.so.2`; the harness was SIGTERMed at the
+refusal, so no world issued a `VERDICT`; no worker ran.
+
+**Result (2026-11-24, the tenth window, world 1, the dedup down block).** Tip `204a256` (binary
+`3dcd68a3`), world 1 only, a fresh checkpoint and a fresh world-1 reference (the shape's config
+changed), the same 85 cubins. Setup completed at 4,597 ms (layer seams 248, tail 3,398, layer
+device open 4,200, attachments 4,222), the head's host arm produced
+
+```
+[[24319, 14482, 27568, 20871, 10699, 19197, 5245, 24450],
+ [2230, 19981, 7902, 23487, 13332, 10093, 23350, 20839],
+ [18661, 1217, 25908, 3469, 27591, 27897, 27916, 23008]]
+```
+
+which equals the dev-box reference, and the first prefill then died at the routed dedup down
+launch:
+
+```
+sparkflash serve: device_failure epoch_ms=... the device loop failed, exiting: moe_routed dedup:
+down: cuLaunchKernel failed: 1
+```
+
+The gate/up dedup launch before it succeeded, so the plan, the cubin and the readers were all
+right up to that point. The down body's thread count is half one rank's intermediate columns
+(`OPT_MOE_DD_THREADS = OPT_MOE_INTER / 2`), the instance compiles its launch bounds from the same
+number, and the launch passed the released literal 288 - correct for the released 576, refused by
+the driver for this shape's 512 (its cubin is built for 256 threads). The block is now the plan's:
+`MoeRoutedGeometry::dedup_down_threads()`, half `local_inter()`. The other launches in that path
+state constants the instances do not vary (`OPT_MOE_GU_THREADS` 128, `OPT_MOE_D_THREADS` 256), so
+this was the one instance-dependent block in the file.
+
+Deviations: the worker check by address failed on the head's stale known-hosts entry and was made
+by the nodes' own names, which is what the launcher uses; the harness hung past its 150 s window
+after the refusal and was SIGTERMed, so its collect and stop were run by hand; the cluster's
+`/v1/cluster/stats` reports an empty node list before and after (a pre-existing fault), so the 4/4
+restore is proven by the process list and the launcher's own status. Downtime 7m16s (stop
+14:59:59Z, launch 15:06:44Z, `readyz` 200 at 15:07:15Z), production back on the same release
+binary (`5a299b15`) and serving.
+
+**Result (2026-11-24, the eleventh window, world 1, the prefill fault).** Tip `e201479` (binary
+`1ff96cea`), world 1 only, the checkpoint and the world-1 reference reused from the tenth window
+(the global reference was rewritten and matched), the same 85 cubins. The routed dedup down launch
+that refused the tenth window with `cuLaunchKernel failed: 1` now runs: the gate/up and down
+dedup launches pass and setup completes at 4,177 ms (layer seams 254, tail 3,019, layer device
+open 3,805, attachments 3,825). The first prefill then reports
+
+```
+sparkflash serve: device_failure epoch_ms=... the device loop failed, exiting: compressor latent:
+the forward rope launch: cuLaunchKernel failed: 700
+```
+
+700 is `CUDA_ERROR_ILLEGAL_ADDRESS`, not a launch-configuration refusal: it is raised by this
+launch whether the fault is its own or an earlier asynchronous kernel's, so the window cannot say
+which launch touched the bad address. What the host can already say: the rope's row span, its
+norm weight and its two tables are checked before the launch and the checks are satisfied at this
+shape (the pair holds two `mla_latent`-wide bf16 rows, the weight is its width, and
+`rope_table_span_bytes` is `2 x max_positions x pairs x 4`), and the layer's own refusal for a
+position past the tables did not fire. The class is therefore "an asynchronous fault whose first
+launch is not named", which no host check of the plan can see; naming it needs the run to make
+every launch synchronous. No token was generated and no device id exists; the arm line is the same
+`arm=device reduce=nccl evidence=false`.
+
+Restore: stop 15:17:52Z, launch 15:22:54Z, `readyz` 200 at 15:23:24Z, downtime 5m32s (the cap
+held), production back on `5a299b15` with four serve processes and `/v1/models` serving. The
+harness was stopped 150 s after the rank died, so no `VERDICT` was issued. Deviations: the
+one-address stop form the brief suggested is refused by the launcher (it wants four addresses in
+rank order), so the stop was the harness's own; `/v1/cluster/stats` again reported an empty node
+list beside a serving group.
+
+**Diagnosis on a one-GPU workstation (2026-11-24, not a cluster window).** Windows 7 to 11 each
+spent cluster time to find one released literal, so the next round moved off the cluster to a
+workstation whose GPU is the same compute capability (12.1) as the Spark's: the same tip, the
+same cubins (rebuilt locally with its nvcc), world 1, `SPARK_LOCAL_RANKS=0` so rank 0 runs
+without ssh, and `CUDA_LAUNCH_BLOCKING=1` so a fault is attributed to the launch that caused it
+instead of surfacing at a later one. The cluster stayed up throughout; production was never
+stopped.
+
+* **The launch error now names its kernel.** `cuda_driver`'s `launch_async` reported the driver
+  code alone, which is why windows 10 and 11 blamed the launch after the fault. It now names the
+  kernel, its grid and its block, so `cuLaunchKernel failed: 700` became
+  `... on opt_rows_lm_head (grid 10x32x1, block 512x1x1, 0 B shared)`.
+* **The rows LM head read past every row.** `opt_rows_lm_head`'s weight loop was unrolled for the
+  released width (a warp takes a row 32 uint4 - 256 bf16 values - a step, so 20 steps for 5,120)
+  regardless of the width it was compiled for. On a 4,096-wide shape it read 128 uint4 past each
+  row and past the tensor on the last one, which is the illegal address both windows 10 and 11
+  reported one launch late. Both copies of the loop (the whole head and the screen's exact arm)
+  now state `OR_LM_STEPS = OR_LM_HIDDEN / 256`, with a `static_assert` that the width is whole.
+* **The drafter's routed down block was the released 288.** `draft.rs` launched
+  `opt_moe_down_dedup_sm121` with a literal 288 while the backbone's launch had already been
+  fixed to half the plan's per-rank intermediate; the drafter's is the same instance bound, so it
+  takes the same function (`dedup_down_threads_for`). The gate's `drafter routed block` reads the
+  drafter's source and refuses a literal there.
+* **The rows head refuses a step wider than its state.** The buffers hold `cap` rows while the
+  head's only guard was the global `R_MAX`; a step between the two is now a named refusal.
+* **What is still open, by name: the second shape has no one-rank drafter build.**
+  `kernels/instances.toml` states `opt_draft_sm121_s2` and `_s2w2` rows and none with `_s2w1`, so
+  world 1 stages the released drafter cubin (compiled for a 5,120-value row) and its head
+  quantiser reads a 4,096-wide weight with a 5,120 stride:
+
+```
+the device loop failed, exiting: cuLaunchKernel failed: 700 on opt_draft_head_fp8t
+(grid 32768x1x1, block 256x1x1, 0 B shared)
+```
+
+  Those rows also state `hc = 2` while the shape now states 4, so they need regenerating, not just
+  copying to a world-1 name. Until they exist, world 1 of this shape cannot open the drafter, and
+  the plan gate has no table of drafter geometries to refuse it by name.
+
+**The device-open gate (2026-11-24).** `crates/sparkflash-deepseek-forward/tests/device_open_gate.rs`
+builds the second shape's plan at worlds 1, 2 and 4 and walks every part the device opens: the
+stored format each part states and the kernel symbols the plan names for it, the shared expert's
+own format, one rank's `wo_a` rows in the B12x operand the body reads, the routed geometry an
+instance was built for, the head's block-maxima buffer at the plan's width, the screen's certified
+width and the setting that turns it off, the hidden-stream count the rows kernels are built for, the routed dedup body's block against
+the intermediate its cubin was compiled for,
+every DSpark stage's tensors including the last stage's Markov head, the depth authority, and the
+NVFP4 prefill candidate and its pin. It collects every
+refusal and reports them in one run, naming the part. The gate is plan-driven: it does not list
+the recorded defects, it asks each part the question they answered wrongly. Sensitivity was checked by
+reverting each fix's behaviour in turn on the gate's tip; each revert produced exactly its own
+named case at all three worlds, and the passing tree produces none:
+
+| reverted behaviour | gate case |
+|---|---|
+| head buffer at the released 5,120 width | `head block maxima` |
+| E4M3 dense class read from the empty `DenseMlp` aggregate | `wo_a per-rank stored bytes` |
+| the plan states no shared-expert format | `shared expert format` |
+| the geometry accepts only the released shape | `routed device geometry` |
+| an unstated depth falls back to 5 | `DSpark depth` |
+| the Markov head reads the released stage two | `drafter stage claims` |
+| the plan states 2 hidden streams, the rows kernels are built for 4 | `embedding gather streams` |
+| the dedup down block is the released 288 | `routed dedup block` |
+| the drafter's dedup down block is the released 288 | `drafter routed block` |
+
+The gate cannot be compiled on the pre-fix tree `1ef7a6ca` verbatim: the plan answers it asks for
+(`shared_expert_format`, `dense_stored_format`, `blocks_per_row`, `mtp_last_stage`, `draft_depth`)
+did not exist there, and a version of the gate that compiled on both trees could only compare
+constants, not plan answers. The six reverts are the pre-fix evidence: each is the defect as it
+stood, restored in the one place the fix moved, and each is caught by name.
+
+**The harness runs every world in one invocation (2026-11-24).** `scripts/second-shape.py` no
+longer stops at the first failing world: it records the world's refusal, tears the group down and
+goes on, then prints one PASS or FAIL line per requested world and returns 1 if any failed. Each
+world keeps its own `host-reference-w{W}.json` and `.top2.json`, and the comparison is still the
+exact id list against that world's own file, with world 1 checked against the global reference
+including on a reused file. `host-reference-w{W}.json.plan` hashes the variant config, the world,
+the prompt list and the token budget; the host arm is skipped when the reference, its sidecar and
+its top-2 file exist and the hash matches. `checkpoint.plan` does the same for the checkpoint.
+`SPARKFLASH_HEAD_SCREEN=0` is now part of the device environment, beside
+`SPARKFLASH_UNPINNED_SECOND_SHAPE=1`, so the 4,096-wide shape does not run a screen built for
+5,120. Unit tests are in `scripts/tests/test_second_shape.py`.
+
+**Result (2026-11-24, the seventh window, world 1, no device execution).** Tip `12ae67b` (binary
+`be85d598`), world 1 only, the same checkpoint and the 85 cubins from the sixth window. The host
+arm passed in 6 s and the world-1 reference equals the global one. The device group then refused
+at the bootstrap before setup began:
+
+```
+tp4-chain: forward reduce bootstrap r0: NCCL bootstrap failed before any communicator was
+opened: rank(s) [0] could not load the NCCL library before the bootstrap gather; refusing on
+every rank before any communicator is opened (a peer that entered NCCL init here would wait
+for a rank that never joins); aborting this rank before any layer - a bootstrap failure must
+not reach a layer
+```
+
+The launch environment carried no `SPARKFLASH_NCCL_LIB`, and the test tree's own
+`target/deps/nccl` does not exist; the production install's `target/deps/nccl` does. The plan
+gate could not catch this: it walks the plan and never resolves a library, and the brief for the
+window did not export the variable. The harness now refuses a device run that cannot name its
+NCCL directory before it writes the checkpoint or starts a rank, with tests in
+`scripts/tests/test_second_shape.py`; the next brief exports the production path. No device id
+and no token were produced, the group was never started, and production was restored in the same
+5m13s the group was down (`/readyz` 200, four ranks, the release binary unchanged).
+
+**Result (2026-11-24, world 1 on one GPU: PASS).** Tip `8b2787d5` (binary built on the one-GPU
+host from that tip), the released stored format, a fresh checkpoint and a fresh world-1 reference:
+
+```
+second-shape: host reference [[6653,32022,10645,30694,10417,1244,26249,25845],
+                              [24615,28321,20995,5303,18514,31436,24024,27836],
+                              [27251,21027,27746,10720,3156,14751,31482,15660]]
+second-shape: world 1: expected host-reference-w1.json; equals global reference: yes
+second-shape: prompt 0 ok (8 tokens) / prompt 1 ok / prompt 2 ok
+second-shape: VERDICT PASS
+second-shape: world 1 PASS: the device group agreed with host-reference-w1.json
+```
+
+The device arm at one rank produces the host reference's eight ids on every prompt, through the
+served path: bulk prompt chunks, the rows decode, the drafter (`accept_length` 1.0 on random
+weights) and the one-rank group. It was rerun at `9ecd80e2` with the same ids. What made it agree
+was the Engram hash, not a device kernel: the host reference hashed n-grams over raw token ids,
+and the device over the tokenizer's compressed map, so both arms were self-consistent and
+different. There is now one configuration-driven hash and one token map
+(`sparkflash_engram::compress::compressed_token_map`, `forward::engram::ngram_hashes_mapped`), read
+by the host reference (`--tokenizer`), the one-rank host arm (`tp4_host.rs`) and the device
+(`tp4_forward/spec.rs`). The released Engram rows are unchanged: the configuration hash equals the
+released constant tables on the goldens and on 64 random histories
+(`sparkflash-engram/tests/engram_hash.rs`, 17 pass). A token map whose class count is not
+`engram_compressed_vocab_size`, or that misses the pad id, is refused at open, and a bucket past
+the table is refused by name rather than skipped (`9ecd80e2`). The fixture's
+`engram_compressed_vocab_size` is now the map's 99,092 classes.
+
+Worlds 2 and 4 cannot be proved on one GPU. The device arm's collectives are NCCL with one
+process a GPU, so a 2- or 4-rank device group needs that many nodes (`SPARK_NODES`), and the run
+records `a 4-rank device group needs 4 SPARK_NODES and SPARK_PEERS addresses`. The 4-rank host arm
+on the same host passed and equals the global reference. The 2-rank host arm lost its port to the
+world-1 group that was still stopping; the harness now waits for the port before every group
+(`wait_port_free`). Worlds 2 and 4 of the device arm are the cluster's.
+
+**Result (2026-11-24, worlds 2 and 4 on the four-node group: the groups serve, the ids part at
+host near-ties).** Tip `e660e4bc` (binary `4ecb4f85` on every node), the released stored format,
+the same checkpoint bytes as the world-1 PASS (the shard set hashes alike on node0 and the one-GPU
+host), production stopped 17m18s for the build and the first runs and 2m01s for the dump window,
+restored to the same binary both times. Both worlds open, bind and serve (boot 8.7 s at two ranks,
+6.7 s at four), and both per-world host references equal the global one. The device ids:
+
+```
+world 2: prompt 0 ok; prompt 1 parts at position 4 (18514 -> 7464, host top-2 gap 0.0052);
+         prompt 2 parts at position 6 (31482 -> 9663, gap 0.0154)
+world 4: prompt 0 ok; prompt 1 parts at position 2 (20995 -> 10378, gap 0.0359); prompt 2 ok
+```
+
+Every divergence is to the host's own second choice. `SPARKFLASH_EXCHANGE=nccl` gives the same
+world-2 ids, so the direct-RDMA exchange is not the cause. The argmax gather carries full f32 bits
+on both paths, so the pick is not the cause either. Rank 0's rows dump of the warm-up pass
+(`SPARKFLASH_ROWS_DUMP`, 40 rows) against the one-GPU host's world-1 dump of the same pass:
+
+| boundary | world 2 vs world 1 (rel L2) | world 4 vs world 1 |
+|---|---|---|
+| layer 0 normed input | 0 (bit-identical) | 0 |
+| layer 0 attention after the reduce | 2.9e-3, max one BF16 ulp of the operand | 2.7e-3 |
+| layer 0 MoE after the reduce | 3.0e-3, max one ulp | 2.8e-3 |
+| layer 1 normed input / attention | 9.3e-4 / 3.5e-2 | 8.9e-4 / 3.6e-2 |
+| layer 7 stream | 2.5e-2 | 2.6e-2 |
+
+Layer 0 is the reduce's rounding and nothing else: the largest difference is 3.9e-3 on values
+near 0.5 (one ulp), and the elements past nine ulps are cancelling sums of 1.3% of the RMS. From
+layer 1 the attention turns a 1e-3 input difference into a 3.5e-2 output difference at both
+worlds alike, and the stream ends 2.5% from world 1. So there is no world-specific device fault.
+The split's BF16 reduce is the only difference, the attention amplifies it, and this fixture's
+near-uniform logits (top-2 gaps of 0.005 to 0.04 at a logprob near -8.2) flip on it.
+
+The host arm cannot follow: at world W it splits only the routed experts and reduces them once
+(`parallel_tp.rs`, "only the routed experts are split"), while the served layout splits attention
+by head and the shared expert by intermediate and reduces twice a layer. The two arms also
+differ at world 1, systematically: on prompt 1's prefill the layer-0 attention output is 5.3%
+from the host's (relative L2, with the normed input equal to 4.6e-6), the FFN 2.3%, and the final
+stream 4.2%. So the world-1 PASS shows the ids agree where the margins hold, not that the two
+arms' bits agree, and an exact-id bar between them at W > 1 is a property of the fixture's
+margins, not of the implementation. Worlds 2 and 4 are recorded as **not passed, no fault
+found**; the bar they are held to is the open decision.
+
+**The stored-format sweep at world 1 (2026-11-24).** The eight non-released variants were written
+and run on the device arm at world 1 (`fp8-f32`, `fp8-bf16`, `bf16`, `packed-bf16`, `nvfp4-qwen`,
+`nvfp4-inkling`, `mx-fp8-row`, `nvfp4-qwen@0-3,mx-fp8-row@4-7`). Every one is refused at open, by
+name, before a launch; none produced a wrong id:
+
+| variant | first refusal |
+|---|---|
+| fp8-f32, fp8-bf16 | `mla_attention ... FP8 (tile scale, one scale per 128 values)`: `deepseek_ptx exports no symbol decoding` it, prefill and decode passes; `moe` likewise |
+| bf16, packed-bf16 | `mla_attention ... FP8-BF16 (tile scale, 128)`: the layout states the MLA projections as `f8e4m3`, and with no FP8 class in the checkpoint `layout_format` falls back to a 128 tile |
+| nvfp4-qwen, nvfp4-inkling | `mtp` and `moe ... NVFP4`: no DeepSeek symbol decodes it, and the other images refuse the shape (`qwen4_prefill_sm121: routed shape (4096, 64, 4) is not one of ...`) |
+| mx-fp8-row | `mtp ... MXFP8 (power-of-two grid, 32-tile)`: the MTP part is read as the grid, not the row form (`is_row_scale` is checked for `Part::Moe` only) |
+| joint | the NVFP4 refusal |
+
+What the sweep showed about the F4 device paths recorded below: every F4 family's device launch
+is in `moe_device.rs` (`MoeDeviceBackendImpl::ffn_nvfp4`, `ffn_mxfp8_row`), and that backend is
+used only by the CLI's `device-chain` stage (`sparkflash-cli/src/device_chain.rs`), which uploads
+weights per call and runs the SwiGLU on the host. The served arm (`serve` at any world) runs the
+routed experts through `rows_moe_routed` -> `MoeRoutedDevice` (MXFP4 only), prompt chunks and decode
+rows alike, and the MTP stage through the drafter. No served launch reads a non-released format,
+so F3 and every F4 family are still open on the device arm. The served route they need, in the
+order the sweep's refusals fall:
+
+1. **Routed experts.** One served route at `rows_moe_routed` for any non-released block format:
+   the shared plan (`moe_plan`, already loaded by the base) groups the step's slots by expert;
+   the shared tile's routed mode (`shared_prefill_mma_body<FMT, true, ...>`, the mode Qwen's FP8
+   experts and GLM's serve on) runs gate and up into slot rows, `rows.swiglu` applies the base's
+   clamp, down applies the routing weight into slot partials, and one combine adds the top-k
+   partials and the shared expert's addend into the delta. Weight modes: FP8 tiles (f32 and bf16
+   scales, existing), NVFP4 (existing `SPM_W_FP4`; the routed mode must read the group plane and
+   the per-matrix tensor-wide factor from the expert table), row-scaled MXFP8 (a new decode of the
+   same body: E4M3 times one power of two a row per 32, exact in the BF16 tile) and BF16.
+2. **The MTP stage's experts**, the same route from the drafter.
+3. **The dense projections** (attention, indexer, shared expert, MTP projections) for the FP8 tile
+   and BF16 classes, and the layout's dense-class dtypes for the MLA tensors.
+4. **The catalogue claims** for each symbol, so the open resolves them.
+
 ## 4. The work
 
 ### R. Ranks
@@ -271,6 +781,19 @@ launches none, so an unbuilt world is a device-scan row rather than a host refus
 checkpoint agrees with the host reference at one, two and four ranks (`scripts/second-shape.py
 run --world 1,2,4`). The device arm at one and two ranks still needs R3's rank-count instances;
 its scan shows those rows.
+
+**Result (2026-11-24, R3, no device).** The instance list is the one statement of what a kernel is
+built for: 730 instances over 32 sources in 111 compile groups, and `scripts/instances.py --check`
+holds it together. The head and its reduction take the rank count as an instance argument, the
+routed expert's padding is an instance, and every family carries the world-suffixed copies the
+launcher stages: for the second shape 39 `_s2`, 14 `_s2w1` and 14 `_s2w2` cubins, built from the
+same plan the run reads. The check that the relaxation moved nothing released is the one this
+section's ladder already asks for: the world-four lanes reproduce production's cubins byte for
+byte, 31 of 31. The routed device path then needed its own second-shape builds (`3db0ce5`):
+18 rows in 12 compile groups for the routed expert stage, the combine, the router, the opt
+router and both MXFP4 expert bodies, taking the list to 758 instances in 125 groups, of which
+the harness selects 85 for the second shape. What R3 still owes is the device run at one rank;
+the window above could not give it, because `wo_a`'s stored bytes and world rows are open.
 
 ### F. Formats
 

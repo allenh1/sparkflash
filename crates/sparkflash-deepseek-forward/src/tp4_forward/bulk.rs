@@ -430,7 +430,13 @@ impl MoeShare {
             ids: alloc(tokens * top_k * 4, true)?.0,
             weights: alloc(tokens * top_k * 4, true)?.0,
         };
-        let [sorted, items, items_count, codes, scales, slot] = MoeBulk::buffer_bytes(tokens);
+        let [sorted, items, items_count, codes, scales, slot] = MoeBulk::buffer_bytes(
+            device.routed_geometry.experts,
+            device.routed_geometry.top_k,
+            device.routed_geometry.local_inter,
+            device.routed_geometry.dim,
+            tokens,
+        );
         Ok(Self {
             stride,
             ways,
@@ -650,7 +656,13 @@ impl BulkState {
                 plan_threads: sparkflash_model::active_profile().plan.block_threads(),
             },
             None => {
-                let [sorted, items, items_count, codes, scales, slot] = MoeBulk::buffer_bytes(cap);
+                let [sorted, items, items_count, codes, scales, slot] = MoeBulk::buffer_bytes(
+                    device.routed_geometry.experts,
+                    device.routed_geometry.top_k,
+                    device.routed_geometry.local_inter,
+                    device.routed_geometry.dim,
+                    cap,
+                );
                 MoeBulk {
                     plan: moe_kernels[0],
                     gate_up: moe_kernels[1],
@@ -1544,9 +1556,17 @@ impl DeviceLayer<'_> {
         // The expert count and top-k are the open plan's routed geometry; the resolved router
         // entries enforce the compiled shape at open.
         let experts = self.routed_geometry.experts;
+        // The body's column tiles are 128 wide and it bounds a partial tile at 32 columns
+        // (opt_mma_bf16_body's col_tiles), so a count under 128 (the second shape's 64) is one
+        // tile, not none.
+        if experts % 32 != 0 {
+            return Err(format!(
+                "bulk router: {experts} experts are not whole 32-column tiles"
+            ));
+        }
         self.cuda.launch(
             bulk.k.router_dots,
-            ((experts / 128) as u32, (n as u32).div_ceil(128), 1),
+            ((experts as u32).div_ceil(128), (n as u32).div_ceil(128), 1),
             (256, 1, 1),
             &[
                 b.ffn_x,
