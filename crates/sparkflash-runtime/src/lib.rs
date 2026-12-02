@@ -47,7 +47,10 @@ pub mod tick;
 pub mod walk;
 
 pub use chunk::{CHUNK_SIZES, ChunkPolicy, quantise};
-pub use conformance::{CONFORMANCE_CHECKS, ConformanceCheck, check_claims, checks_for, run_check};
+pub use conformance::{
+    CONFORMANCE_CHECKS, CheckOutcome, ConformanceCheck, Fixture, FormatRule, WalkFixture,
+    check_claims, checks_for, run_check, run_generated,
+};
 pub use fused::{
     FusedArm, FusedEngine, FusedSession, PREFILL_BYPASS_MAX_TOKENS, PREFILL_DECODE_INTERVAL,
     PROMPT_PARTS_ENV, Part, REWIND_ENV, Resume, extends, prompt_parts, resume, rewind,
@@ -62,9 +65,10 @@ pub use ledger::{Ledger, Mode, Strategy};
 pub use pool::{LaneMemory, LanePool};
 pub use resume::{Restore, Rewind, checkpoint_after, rewind_plan};
 pub use rounds::{JOINT_ROUNDS_ENV, Opened, RoundArm, joint_rounds, run_round};
-pub use runtime::{Runtime, RuntimeSlot, ledger_for};
+pub use runtime::{Runtime, RuntimeSession, RuntimeSlot, ledger_for};
 pub use share::{BandWall, ExpertUnionWall, StepWall, share_rows};
 pub use walk::{
-    Absent, ComputeDeclaration, Drafter, HeadInput, HeadRow, Hidden, NoVision, OutputConstraint,
-    Pass, PassKind, PassMask, Segment, Segments, Vision, Walk, WalkCapabilities, WalkHook,
+    Absent, ComputeDeclaration, Draft, Drafter, HeadInput, HeadRow, Hidden, NoVision,
+    OutputConstraint, Pass, PassKind, PassMask, Segment, Segments, Vision, Walk, WalkCapabilities,
+    WalkHook,
 };

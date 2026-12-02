@@ -180,6 +180,35 @@ drafts**, and `Runtime<W>` refuses a walk that has a `Drafter` but no round path
 impossible by construction. This follows the plan's regression clause (an arm that measures slower
 stays where it is) and keeps phase 1's guarantee honest while the drafting phase is still ahead.
 
+**Superseded by the contract.** `Drafter<W>` now carries the round (`open_round`, `verify`,
+`settle`, `budget`, `ready`, `give_back`, `speculation`, the wall and an arm-owned `Rows`),
+`HeadInput::Verify` heads rows in order and stops at the first mismatch, `Pass::prompt_end`
+carries what a bulk chunk could not, `Limits` separates rows a pass from members a batch, and the
+ledger derives its drafting rows from the drafter and the joint switch. A drafting walk that does
+not declare the verify pass is refused at boot. GLM and Qwen now serve on `Runtime<Walk>` with
+their own drafters and their fusion code deleted (960 and 561 lines out). Inkling followed, and
+with it the last arm on its own shape: its `InklingLanes`, the serial group session and mirror,
+the `Prompting` part machine, the resume preamble and the rewind trio are gone.
+
+The device-only differences left for the cluster gate, reported by the two moves rather than
+measured:
+
+* GLM with no spec configured now takes a one-row `verify_batch` + `settle` where the frozen path
+  used `forward_batch_greedy` + a host choose. The documentation says a one-row verify is the same
+  bits; that is the thing to confirm on a GPU.
+* GLM's ledger row for drafting is type-derived, so an instance with no drafts configured prints
+  "the round path with no drafts configured" rather than off. The path does run the round.
+* A profile prompt chunk outside `ChunkPolicy`'s documented set (for example 5000) now runs
+  4096-row chunks, which can move block-drafter bits; a chunk below `MIN_PREFILL_ROWS` takes the
+  token path per runtime chunk.
+* After a give-back the runtime reports a reusable history and rewinds to the point, where the old
+  session reported no reusable prefix: same tokens expected, different reuse decision.
+* Qwen's joint-off now walks each lane's round alone, as the contract says, where its fusion
+  stepped one plain N-row batch over all members. Same tokens expected, one one-row batch a lane.
+* `Runtime::room` reserves `1 + budget(1)` = depth + 2 positions a step, not the fusion's
+  `verify_rows` = depth + 1, and counts history rather than the arm's position while verified
+  drafts are queued. It matters at the context boundary.
+
 What the runtime must gain before GLM, Inkling or Qwen can leave their fusion — the next phase-1
 commit, shared by all three arms rather than designed from one:
 
@@ -238,6 +267,157 @@ per-chunk cost can be a collective and not only a GEMM; and `Pass::bulk(rows)` c
 end, where the old code limited drafter commits to a window before the prompt's end
 (`device.rs:6394-6400`), which the drafting contract must carry.
 
+### The third move: Inkling, and the image path
+
+Inkling moved onto `Runtime<InklingWalk>` in the same shape as GLM and Qwen. Its serving
+construction is the runtime on every rank, whether the group steps one request or four: the serial
+`GroupSession` + `mirror` path and the fused `InklingLanes` are replaced by one `GroupLanes` over
+`Runtime<InklingWalk>`, and a single `ModelSession` is the runtime's one-slot adapter
+(`RuntimeSession`). The kernels, the three chunk widths (4,096, 8,192 and 65,535) and the vision
+tower are unchanged.
+
+The image path is now the runtime's, and it is a contract rather than a marker:
+
+* `Segment` carries the prompt's fresh images to `Walk::walk`; the runtime keeps them for the
+  whole prompt and passes them with every chunk, so a chunk that holds part of an image still
+  sees it.
+* `Vision<W>` gains `encode` and `clear`. The runtime calls `encode` once, before a prompt's
+  first chunk, with the whole prompt and its images, and every chunk after it injects their rows.
+  `NoVision` is a text-only implementation with no bits of its own; the other arms keep naming
+  it.
+* A resumed prefix is accepted only when the images it holds are fed again at the same spans,
+  grids and content keys, and no new image lands inside it. A changed image starts the sequence
+  over, as the arm's own prompt path did.
+* `held_images` reports the runtime slot's spans, so the host driver's prefix reuse sees what the
+  arm holds.
+* `Walk::rewind_slack` states how far past the rewind point a sliding cache can still go back
+  (Inkling: its widest prompt chunk less the drafter's depth). A reply longer than that starts a
+  changed turn cold instead of reading overwritten ring rows.
+
+The no-drafter multi-lane step is resolved in the runtime, not deferred. `Drafter::drafts` is the
+instance's answer (`PRESENT` remains the type's): a rank whose DSpark or lookup drafter is
+configured off takes one plain token pass over every member — the old fused `Rows::Lanes` walk —
+rather than a held decode a lane. The ledger, `room` and `max_batch` read the same predicate.
+
+The device-only differences this move leaves for the cluster gate:
+
+* Inkling's no-drafter step now runs the walk's `Rows::Lanes` path (through `Walk::walk` with
+  `Pass::token_rows`) where the serial session's `decode` ran one row through `session.step`. The
+  arm's docs say a one-lane `Rows::Lanes` walk is the decode step; confirm the logits are
+  bit-equal on both the tiny fixture and the released checkpoint.
+* With a drafter configured, a lane's round now goes through `Drafter::open_round` /
+  `verify` / `settle` and the runtime's row share. A lone request keeps the drafter's own depth
+  and a verify's rows are the same `Rows::Segments` walk; confirm the tokens and the speculative
+  counters.
+* With `SPARKFLASH_JOINT_ROUNDS=off`, each lane runs its round alone, one walk a lane. This is
+  the contract's rule, not Inkling's old fused batch; confirm the tokens.
+* A rank whose drafter is off reports the runtime's drafting ledger rows (type-derived) while
+  `describe` says the switch is off; the boot line's ledger is the thing to read on the device.
+* The image path encodes a prompt's fresh images once through `Vision::encode` and frees them at
+  the prompt's end (or when the next prompt starts). Rank 0 runs the tower and every rank sums
+  the rows exactly as before; confirm an image prompt, a text continuation of one, a changed
+  image and a two-chunk image prompt (one whose span crosses the runtime's chunk width).
+* The rewind point is the runtime's `point` plus `rewind_slack`, and the resume preamble is the
+  runtime's. A continued turn, a changed turn after a long reply, and a turn that rewinds into
+  the previous prompt all need the tokens compared with the frozen arm.
+* After a drafted run whose last answer was not fed, the runtime reports a reusable history but
+  takes the rewind point (the old session gave the drafts back and extended the whole history):
+  same tokens expected, one more forward pass of the reply tokens, and only when the reply is
+  longer than `rewind_slack` does it start over.
+
+### The sealing pass: an arm supplies a walk, not a strategy
+
+Three commits after Inkling's move close the last way an arm could supply its own strategy
+(`6b07a1ff`, `20dd08b3`, `6261935f`; 9 files, +669 / -149, 148 of the deletions the per-arm
+lane and pack dispatch). Phase 1's guarantee is now a property of the compiler and of two tests:
+a model crate cannot implement a strategy, and `Pack` no longer names a family.
+
+* **`FusedArm` is sealed.** `fused.rs:186` adds a crate-private `sealed` module and `fused.rs:200`
+  makes `Sealed` the supertrait, so a crate outside `sparkflash-runtime` cannot implement it. The
+  only implementors are `Runtime<W>` and `GroupLanes<A, W>`; every arm is a `Walk`.
+  `tests/sealed.rs:53` scans every `.rs` under `crates/` and fails if a model crate implements
+  `FusedArm`, and `tests/sealed.rs:93` names the walks as the arms' only strategy-facing trait.
+  Cost: one line in the sealed module's doc says why ("the runtime owns every strategy; an arm is
+  a `Walk`").
+* **`OPEN_LANES` is gone.** `PackArm::open_lanes` (`pack.rs:124`) is required and takes the
+  operator's lane count: `--concurrency` when set, otherwise the arm's own `Limits`. It returns
+  rank 0's backend and the resolved count, and `serve_group_lanes` passes that count to the host
+  driver. The `Option` that remains is rank 0 against a worker whose mirror ends, so the group's
+  refusal is "rank 0 opened no lanes", never "this arm has no lanes". Qwen and GLM read
+  `Runtime::limits().members` (4 and 8 at their own widths); `runtime.rs:2422` boots a world-2
+  `GroupLanes` over a toy arm and asserts the lane width comes from `Limits`.
+* **`Pack` is an identity, not a family list.** `Pack` is `{ descriptor, route }` (`pack.rs:769`)
+  and the routes are serving shapes: `Reference` (DeepSeek's V4.1 engine), `Typed` (a
+  `PackArm` behind the host driver) and `Dynamic` (Dory, Inkling, and a novel checkpoint). One
+  table keyed by the registry's weights selector picks the typed arm (`pack.rs:714`), with one
+  `PackArm` implementation an arithmetic; Qwen's FP8 release is a selector there, not a variant.
+  `Pack::is_arm` is deleted. Two family checks are kept deliberately because their serving paths
+  are distinct rather than selected: `is_inkling` (its `--rank` device group, `pack.rs:907`) and
+  `is_dory` (its `--recurrence-rank` ring, `pack.rs:912`).
+
+The evidence in the branch: `cargo test -p sparkflash-runtime` (74 + 2 + 1 + 2, 7 pre-existing
+conformance stubs ignored), `cargo test -p sparkflash-cli` (exit 0, 275 lib plus the integration
+suites), `cargo check --workspace`, clippy with `-D warnings` on both crates, and `cargo fmt
+--check`. A new CPU test (`pack.rs:1892`) walks every registry id to a `Pack` and lays out an
+`EnginePlan` at world 2, and `pack.rs:1966` boots each Qwen `PackArm`'s group lane width on the
+device. The arm the device run could not measure is GLM: its tiny fixture's 32-wide hidden is
+refused by the mixer's 256-column threads (a pre-existing fixture limit), so GLM's device lane
+boot is covered only by the CPU world-2 plan.
+
+What remains separate, and why it is not a defect:
+
+* DeepSeek, Dory and Inkling still serve on their own group shapes; only the `PackArm` families
+  (Qwen, Qwen FP8, Qwen3.6, GLM) take `open_lanes` into `GroupLanes`/`Runtime`. DeepSeek's move
+  is phase 6; Dory and Inkling are `Dynamic` by decision, and their device groups
+  (`--recurrence-rank`, `--rank`) are the reason their checks stay.
+* No real two-process TP2 group was booted: the device host has one GPU. World-2 evidence is
+  plan construction (CPU), the CPU `GroupLanes` over a world-2 runtime, and TP1 device runs of
+  each `PackArm`.
+### The generated checks now run
+
+`sparkflash_runtime::conformance::run_check` was a stub at the moves' tip: every generated
+`#[ignore]`d test panicked with "needs the arm's device fixture". It now has a fixture contract
+(`WalkFixture::fixture(world)` returning a `Fixture` with the walk, its source, its
+bytes-per-token and floor, its formats and its keep set) and the six checks are real: whole
+prompt = chunked = token by token, alone = four at once, continued = cold, rewound = cold,
+TP 1 = TP 2 = TP 4 within exactness (a named skip without a group), no unrecorded widening + the
+bytes-per-token floor, and drafted = plain (a named skip for an arm that declares no drafter,
+never a pass). A missing fixture is an error with code `fixture`, not a pass.
+
+Each arm supplies its own: GLM's and Qwen's are their existing synthetic checkpoints opened
+through the arm's TP=1 constructor (Qwen's is the 3.5-MoE spelling, because the hub cache's
+2,560-wide DFlash-2 drafter is refused by the 128-wide fixture), Inkling's is `TinySource`, and
+dense's is the checkpoint `scripts/dense-synthetic-checkpoint.py` writes, named by
+`SPARKFLASH_CONFORMANCE_CHECKPOINT`. `scripts/onboard-gate.sh` writes that fixture when absent,
+runs the checks, and reports PASS / SKIP / FAIL / NEEDS-FIXTURE, exiting non-zero on the last two.
+
+The `engine_builder` device failure was the fixture, not the check. `hidden 256` and `vocab 64`
+are correctly refused by the released-image boot check, so the fix is
+`Glm5NextConfig::serving_fixture()` and `Qwen4ExpConfig::serving_fixture()`: one decoder layer at
+the catalogue's widths and routed shapes. A separate test pins the tiny refusal, so the check
+cannot quietly relax.
+
+All five fixtures pass on the aarch64 device (details in
+[04-onboarding-device-gate.md](04-onboarding-device-gate.md)). TP 2 and TP 4 still skip on that
+host, which is one checkpoint-backed host's job.
+
+### Phase 7, first arm: dense
+
+The dense arm is the first arm on the typed weight API. `Proj` is
+`Bf16(Mat<Bf16>) | Fp8(Mat<Fp8E4m3>) | NvFp4(Mat<NvFp4>)`, embed and head are `Mat<Bf16>`, and
+every upload goes through `upload::<F>`, which checks the stored dtype and the scale count.
+Vectors stay `Deviceptr` with the reason written at the type: `Mat<F>` is a strided matrix with a
+format scale plane and a norm is neither. Each kernel is loaded once through `Bound`, which checks
+the image's exported symbols and the catalogue's precision mask, so no launch site looks a symbol
+up; `Kernels::load` no longer takes a name. The boot ledger names every part's stored and
+arithmetic format, every vector and every packed copy, and refuses an arithmetic format that
+differs from the stored one without a `widen` record (dense has one, the BF16 router bias read at
+f32).
+
+The ban is a test, not a convention: `crates/sparkflash-ops/tests/kernel_lookup.rs` scans every
+`sparkflash-model-*` crate and the DeepSeek forward for `load_named`, `load_named_shared` and
+`load_function`, and holds each file to a recorded count with a reason. A converted arm must
+tighten its line; an unconverted one records "not converted yet: phase 7 runs by arm".
 ## Order and ownership
 
 The plan's phase order is kept. Two changes are made to how it is executed:
