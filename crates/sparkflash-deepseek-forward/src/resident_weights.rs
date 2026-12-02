@@ -45,7 +45,15 @@ use sparkflash_kernels::mxfp8_ref::b12x_buffer_bytes;
 use sparkflash_model::format::StoredFormat;
 /// Host seams are row-major BF16 weights with no scale grid and no device kernel; they are
 /// computed on the host (CompressorCache / IndexerWeights) and must never enter the device bind.
+///
+/// A stated stack has no host seam: its pooled indexer's keys and head weights are device
+/// operands of the stated walk.
 fn is_host_seam_weight(name: &str) -> bool {
+    !crate::plan::stated_stack() && is_release_host_seam(name)
+}
+
+/// The release's host-seam names ([is_host_seam_weight]).
+fn is_release_host_seam(name: &str) -> bool {
     name.contains(".compressor.wgate.")
         || name.contains(".compressor.wkv.")
         || name.contains("indexer.weights_proj.")
@@ -282,6 +290,81 @@ pub fn rank_attention_geometry(
                     (names.dt_bias, (gdn.value_heads, 1)),
                     (names.norm, (gdn.value_dim, 1)),
                 ]
+            }
+            // A Kimi Delta Attention block split by heads, as its layout states: q, k, v, their
+            // convs, the second halves of the gates, the write strength and the decay vectors
+            // take the rank's heads; f_a, g_a and the norm stay whole, and o_proj splits its
+            // inner axis (a partial the base sums).
+            Mixer::Kda(kda) => {
+                let heads = split(kda.heads, "heads", "Kimi Delta Attention")?;
+                let width = heads * kda.head_dim;
+                let low = kda.head_dim;
+                let names = tensor::KDA_TENSORS;
+                let mut shapes = Vec::new();
+                for name in names.qkv {
+                    shapes.push((name, (width, dim)));
+                }
+                for name in names.conv {
+                    shapes.push((name, (width, kda.conv)));
+                }
+                for [first, second] in [names.forget, names.gate] {
+                    shapes.push((first, (low, dim)));
+                    shapes.push((second, (width, low)));
+                }
+                shapes.extend([
+                    (names.b, (heads, dim)),
+                    (names.a_log, (heads, 1)),
+                    (names.dt_bias, (width, 1)),
+                    (names.norm, (kda.head_dim, 1)),
+                    (names.out, (dim, width)),
+                ]);
+                shapes
+            }
+            // A stated stack's absorbed MLA: q_a, the kv_a latent and their norms whole, the
+            // query's and kv_b's rows by the rank's heads, o_proj's inner axis (a partial the
+            // base sums); its pooled indexer whole on every rank.
+            Mixer::Mla if crate::plan::stated_stack() => {
+                let latent = config.absorbed_latent.ok_or_else(|| {
+                    format!(
+                        "rank_attention_geometry: layer {layer} is a stated MLA without the absorbed latent"
+                    )
+                })?;
+                let heads = split(config.n_heads, "heads", "the absorbed MLA")?;
+                let query = heads * config.head_dim;
+                let mut shapes: Vec<(&str, (usize, usize))> = vec![
+                    ("attn.wq_a.weight", (config.q_lora_rank, dim)),
+                    ("attn.q_norm.weight", (config.q_lora_rank, 1)),
+                    ("attn.wq_b.weight", (query, config.q_lora_rank)),
+                    ("attn.wkv.weight", (latent.kv_lora_rank, dim)),
+                    ("attn.kv_norm.weight", (latent.kv_lora_rank, 1)),
+                    (
+                        "attn.wkv_b.weight",
+                        (
+                            heads * (config.head_dim + latent.v_head_dim),
+                            latent.kv_lora_rank,
+                        ),
+                    ),
+                    ("attn.wo.weight", (dim, heads * latent.v_head_dim)),
+                ];
+                if config.index_source_layers.contains(&layer) {
+                    let (index_heads, index_dim) = (config.index_n_heads, config.index_head_dim);
+                    shapes.extend([
+                        (
+                            "attn.indexer.wq_b.weight",
+                            (index_heads * index_dim, config.q_lora_rank),
+                        ),
+                        ("attn.indexer.wk.weight", (index_dim, dim)),
+                        ("attn.indexer.k_norm.weight", (index_dim, 1)),
+                        ("attn.indexer.k_norm.bias", (index_dim, 1)),
+                        ("attn.indexer.weights_proj.weight", (index_heads, dim)),
+                        ("attn.indexer.kpool_gate", (index_dim, dim)),
+                        (
+                            "attn.indexer.kpool_ape",
+                            (config.stated().index_pool, index_dim),
+                        ),
+                    ]);
+                }
+                shapes
             }
             Mixer::Mla => Vec::new(),
         };
@@ -532,6 +615,13 @@ fn mhc_seam_bound_shards<'a>(
                 continue;
             };
             if let Some(shard) = by_name.get(name) {
+                // A stated stack's mix weight is the type its layout states (the producer's: BF16
+                // or F32, unscaled), which its stated walk reads as it is.
+                let stated_mix = crate::plan::stated_stack() && suffix.ends_with("_fn");
+                let format = match shard.format {
+                    Some(stated @ (StoredFormat::BF16 | StoredFormat::F32)) if stated_mix => stated,
+                    _ => format,
+                };
                 selected.push((*shard, format));
             }
         }
@@ -1465,10 +1555,14 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
             shared.insert(base.clone());
             shared.insert(scale_of(&base));
         }
-        for part in [RouterPart::Weight, RouterPart::Bias, RouterPart::BiasVl] {
+        for part in [RouterPart::Weight, RouterPart::Bias] {
             router.insert(
                 crate::plan::layer_claim(layer, &format!("ffn.gate.{}", part.as_str())).to_owned(),
             );
+        }
+        // The image-span bias is a vision stack's: a stack whose gate has none claims none.
+        if let Some(name) = crate::plan::layer_claim_if(layer, "ffn.gate.bias_vl") {
+            router.insert(name.to_owned());
         }
     }
     MoeExpectedSets {

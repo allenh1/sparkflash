@@ -985,7 +985,7 @@ impl Tp4Rank {
         };
         let index_path = input.source_dir.join("model.safetensors.index.json");
         let source = Arc::new(
-            SafeTensorsSource::open(&input.source_dir, &index_path)
+            sparkflash_model::layout::open_checkpoint(&input.source_dir, &index_path)
                 .map_err(|error| Tp4Error::new(format!("open checkpoint: {error}")))?,
         );
         let attention_shard = attention_shard_enabled(&config, input.world);
@@ -1834,8 +1834,8 @@ fn checkpoint_config(directory: &std::path::Path) -> Result<ModelConfig, String>
     let path = directory.join("config.json");
     let text =
         std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let config =
-        ModelConfig::from_json(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let (config, _) = sparkflash_engine::described::checkpoint_config(&text)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     config
         .validate()
         .map_err(|error| format!("config: {error}"))?;

@@ -98,6 +98,9 @@ pub struct RuntimeProfile {
     pub arena_hostmapped: Option<bool>,
     /// Verify every weight after loading.
     pub verify_weights: Option<bool>,
+    /// Serve a checkpoint whose family has a typed pack on the base forward from its description
+    /// instead (docs/engine/08-glm-on-the-base.md, S1).
+    pub on_base: Option<bool>,
     /// Directory holding converted rank files.
     pub converted_dir: Option<String>,
     /// Harness multi-row verify width.
@@ -628,6 +631,18 @@ pub fn active() -> &'static ModelProfile {
     })
 }
 
+/// The installed profile, or the environment-resolved default, without installing it: a read
+/// made before a boot has set its own environment (the serve's flag checks, ahead of the device
+/// epoch's speculation switch) must not freeze the process's profile without that switch.
+#[must_use]
+pub fn peek() -> ModelProfile {
+    ACTIVE.get().cloned().unwrap_or_else(|| {
+        let mut profile = ModelProfile::default();
+        let _ = profile.apply_process_env();
+        profile
+    })
+}
+
 /// The environment overrides this module owns, with the typed field each sets.
 ///
 /// A value the field does not accept is refused rather than silently ignored. These names are
@@ -642,6 +657,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_ARENA_MMAP", "runtime.arena_mmap"),
     ("SPARKFLASH_ARENA_HOSTMAPPED", "runtime.arena_hostmapped"),
     ("SPARKFLASH_VERIFY_WEIGHTS", "runtime.verify_weights"),
+    ("SPARKFLASH_ON_BASE", "runtime.on_base"),
     ("SPARKFLASH_CONVERTED_DIR", "runtime.converted_dir"),
     ("SPARKFLASH_ROWS", "runtime.rows"),
     ("SPARKFLASH_ROWS_FROM", "runtime.rows_from"),
@@ -1009,6 +1025,7 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
         &mut p.runtime.arena_hostmapped
     }),
     ("runtime.verify_weights", |p| &mut p.runtime.verify_weights),
+    ("runtime.on_base", |p| &mut p.runtime.on_base),
     ("drafter.head_tiled", |p| &mut p.drafter.head_tiled),
     ("drafter.markov_mma", |p| &mut p.drafter.markov_mma),
     ("drafter.moe_dedup", |p| &mut p.drafter.moe_dedup),
@@ -1570,6 +1587,21 @@ probe = "hash"
             }
             profiles.extend(
                 config
+                    .map(|file| file.expect("a profile").path())
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "toml")
+                    }),
+            );
+        }
+        // The profiles that left their crates for `models/profiles`.
+        let moved = crates
+            .parent()
+            .expect("the workspace")
+            .join("models/profiles");
+        if let Ok(files) = std::fs::read_dir(moved) {
+            profiles.extend(
+                files
                     .map(|file| file.expect("a profile").path())
                     .filter(|path| {
                         path.extension()

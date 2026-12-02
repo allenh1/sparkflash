@@ -20,14 +20,14 @@ use sparkflash_ops::OpPlan;
 use sparkflash_ops::engine_plan::{EnginePlan, PartRequirement, PrecisionPolicy};
 use sparkflash_ops::gemm::GroupedMoeGemmPlan;
 use sparkflash_ops::plan::{
-    GroupedFp8Body, KernelId, KernelPhase, PartGeometry, Precision, StreamId,
+    GroupedFp8Body, KernelId, KernelPhase, ModelFamily, PartGeometry, Precision, StreamId,
 };
 use sparkflash_ops::resolver::{Availability, KernelResolver, PlanContext, ResolvedKernel};
 use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};
 
 const DEEPSEEK: &str =
     include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
-const GLM: &str = include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json");
+const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
 const QWEN_NVFP4: &str =
     include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
 const QWEN_FP8: &str =
@@ -390,6 +390,9 @@ fn both_qwen_arms_resolve_their_own_dense_prefill_body() {
                 positions: plan.architecture().max_position_embeddings,
                 world: 1,
                 rank: 0,
+                // The arm's requirement names its family: a GLM body that fits the widths is
+                // not Qwen's.
+                model: Some(ModelFamily::Qwen),
                 ..PartGeometry::new()
             },
             format: sparkflash_ops::engine_plan::format_of_precision(plan.precision().dense),
@@ -479,6 +482,7 @@ fn the_qwen_fp8_arm_boot_checks_both_passes_at_tp4() {
                 positions: plan.architecture().max_position_embeddings,
                 world,
                 rank: 0,
+                model: Some(ModelFamily::Qwen),
                 ..PartGeometry::new()
             },
             format: sparkflash_ops::engine_plan::format_of_precision(plan.precision().dense),
@@ -1185,9 +1189,9 @@ fn a_non_replicated_qwen_mtp_is_not_a_tp4_global() {
         .expect("the GLM TP4 boot plan carries its replicated MTP stage");
 }
 
-/// A Gated DeltaNet block inside the DeepSeek stack runs whole on every rank (its tensors are
-/// replicated), so its scan is planned over every head at any world. A scan planned over the
-/// stack's per-rank share would launch on only that share of the heads.
+/// A Gated DeltaNet block inside the DeepSeek stack runs whole on every rank: the layout states
+/// every one of its tensors whole, so its scan is planned over every head at any world. A scan
+/// planned over the stack's per-rank share would launch on only that share of the heads.
 #[test]
 fn a_gated_deltanet_block_in_an_mla_stack_scans_every_head_at_any_world() {
     let mut root: serde_json::Value = serde_json::from_str(DEEPSEEK).expect("DeepSeek config");
@@ -1229,4 +1233,239 @@ fn a_gated_deltanet_block_in_an_mla_stack_scans_every_head_at_any_world() {
             );
         }
     }
+}
+
+/// A Kimi Delta Attention block inside the DeepSeek stack (GLM's `linear_attn_config`
+/// spelling) splits by heads as the DeepSeek layout states it: each rank scans its share, and
+/// the plan carries the block's GLM-named tensors and none of MLA's.
+#[test]
+fn a_kda_block_in_the_deepseek_stack_scans_its_ranks_share_of_the_heads() {
+    let mut root: serde_json::Value = serde_json::from_str(DEEPSEEK).expect("DeepSeek config");
+    let text = root["text_config"].as_object_mut().expect("text_config");
+    let layers = text["num_hidden_layers"].as_u64().expect("layers") as usize;
+    let mut types = vec![serde_json::Value::from("compressed_attention"); layers];
+    types[0] = serde_json::Value::from(sparkflash_model::architecture::GDN_LAYER_TYPE);
+    text.insert("layer_types".into(), serde_json::Value::from(types));
+    text.insert(
+        "linear_attn_config".into(),
+        serde_json::json!({
+            "num_heads": 16,
+            "head_dim": 128,
+            "short_conv_kernel_size": 4,
+            "gate_lower_bound": -5.0,
+            "kda_layers": [0],
+        }),
+    );
+    text["compress_ratios"][0] = serde_json::Value::from(0);
+    let architecture = Architecture::from_json(&root.to_string()).expect("one KDA block");
+    for world in [1, 2, 4] {
+        for rank in 0..world {
+            let plan =
+                EnginePlan::for_architecture(architecture.clone(), Target::Sm121, world, rank)
+                    .unwrap_or_else(|error| panic!("TP{world}/{rank}: {error}"));
+            let share = 16 / world;
+            let scan = plan
+                .requirements()
+                .find(|requirement| requirement.part == Part::KdaScan)
+                .expect("the KDA block's scan");
+            assert_eq!(
+                (scan.geometry.heads, scan.geometry.head_offset),
+                (share, rank * share),
+                "TP{world}/{rank}"
+            );
+            assert!(
+                !plan
+                    .requirements()
+                    .any(|requirement| requirement.part == Part::GdnScan),
+                "TP{world}/{rank}: a KDA block is not a Gated DeltaNet"
+            );
+        }
+    }
+}
+
+/// GLM's KDA blocks sit in an MLA stack too, but the layout states their projections split by
+/// rows, so each rank scans its share of the 64 heads. The split is the layout's statement, not
+/// a rule about recurrent blocks in an MLA stack. The stack-wide attention facts are the sparse
+/// MLA layers', and the KDA blocks carry their own.
+#[test]
+fn glm_kda_blocks_scan_their_ranks_share_of_the_heads() {
+    for world in [1, 2, 4] {
+        for rank in 0..world {
+            let plan = EnginePlan::from_json(GLM, Target::Sm121, world, rank)
+                .unwrap_or_else(|error| panic!("GLM TP{world}/{rank}: {error}"));
+            let share = 64 / world;
+            let scans: Vec<_> = plan
+                .requirements()
+                .filter(|requirement| requirement.part == Part::KdaScan)
+                .collect();
+            assert_eq!(scans.len(), 34, "TP{world}/{rank}: one scan a KDA block");
+            for scan in scans {
+                assert_eq!(
+                    (scan.geometry.heads, scan.geometry.head_offset),
+                    (share, rank * share),
+                    "TP{world}/{rank}"
+                );
+            }
+            let facts = plan.model_facts();
+            let int = |name: &str| match facts.get(name) {
+                Some(sparkflash_model::stack::FactValue::Integer(value)) => *value,
+                other => panic!("TP{world}/{rank}: {name} is {other:?}"),
+            };
+            assert_eq!(int("kda_heads"), 64);
+            assert_eq!(int("kda_head_dim"), 128);
+            assert_eq!(int("kda_conv"), 4);
+            assert_eq!(int("n_heads"), 64, "the sparse MLA layers' heads");
+            assert_eq!(int("head_dim"), 256, "the sparse MLA layers' query width");
+            match facts.get("kda_layers") {
+                Some(sparkflash_model::stack::FactValue::Integers(layers)) => {
+                    assert_eq!(layers.len(), 34);
+                    assert!(!layers.contains(&3) && layers.contains(&0));
+                }
+                other => panic!("kda_layers is {other:?}"),
+            }
+        }
+    }
+}
+
+/// The base forward reads a checkpoint by its own spelling: GLM's layout gives every tensor a
+/// slot in DeepSeek's names, so the forward reads it with no GLM name in its code, and the plan
+/// claims each by that slot. DeepSeek's names are the base's, so its layout gives none.
+#[test]
+fn the_glm_layout_names_every_tensor_by_a_base_slot() {
+    let glm = Architecture::from_json(GLM).expect("GLM");
+    let names = sparkflash_model::layout::checkpoint_names(&glm).expect("the GLM names");
+    let layout = sparkflash_model::layout::matching(&glm)
+        .expect("layouts")
+        .expect("the GLM layout");
+    let tensors = layout.tensors(&glm).expect("the GLM tensors");
+    let missing: Vec<&str> = tensors
+        .iter()
+        .filter(|tensor| tensor.slot.is_none())
+        .map(|tensor| tensor.name.as_str())
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "GLM tensors without a slot: {missing:?}"
+    );
+    let dense = tensors
+        .iter()
+        .filter(|tensor| {
+            matches!(
+                tensor.dtype,
+                sparkflash_model::layout::LayoutDtype::Dense
+                    | sparkflash_model::layout::LayoutDtype::Expert
+            )
+        })
+        .count();
+    assert_eq!(names.len(), tensors.len() + dense);
+    assert_eq!(
+        names.get("model.language_model.layers.3.self_attn.q_a_proj.weight_scale_inv"),
+        Some(&"layers.3.attn.wq_a.scale".to_owned())
+    );
+    let mtp = glm.layers.len();
+    for (stored, base) in [
+        ("lm_head.weight".to_owned(), "head.weight".to_owned()),
+        (
+            "model.language_model.layers.3.self_attn.kv_b_proj.weight".to_owned(),
+            "layers.3.attn.wkv_b.weight".to_owned(),
+        ),
+        (
+            "model.language_model.layers.3.mlp.experts.7.down_proj.weight".to_owned(),
+            "layers.3.ffn.experts.7.w2.weight".to_owned(),
+        ),
+        (
+            format!("model.language_model.layers.{mtp}.self_attn.q_a_proj.weight"),
+            "mtp.0.attn.wq_a.weight".to_owned(),
+        ),
+        (
+            format!("model.language_model.layers.{mtp}.eh_proj.weight"),
+            "mtp.0.eh_proj.weight".to_owned(),
+        ),
+    ] {
+        assert_eq!(names.get(&stored), Some(&base), "{stored}");
+    }
+
+    let plan = EnginePlan::from_json(GLM, Target::Sm121, 4, 0).expect("GLM TP4 rank 0");
+    {
+        for stack in plan.stacks() {
+            for block in &stack.blocks {
+                for instance in &block.parts {
+                    for claim in instance.claims.iter().filter(|claim| claim.slot.is_some()) {
+                        assert_eq!(
+                            Some(claim.base_name()),
+                            names.get(&claim.name).map(String::as_str),
+                            "{}",
+                            claim.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let deepseek = Architecture::from_json(DEEPSEEK).expect("DeepSeek");
+    assert!(
+        sparkflash_model::layout::checkpoint_names(&deepseek)
+            .expect("the DeepSeek names")
+            .is_empty()
+    );
+}
+
+/// The host reference and the device forward fill one value table from one description: the
+/// host from the config text (sparkflash_model_deepseek_v41::described::from_config), the device
+/// from its plan's facts and resolved dense format. Both routes agree, and for the released
+/// DeepSeek both are the table the DeepSeek config parser reads.
+#[test]
+fn the_host_and_the_plan_fill_one_value_table() {
+    use sparkflash_model_deepseek_v41::config::ModelConfig;
+    use sparkflash_model_deepseek_v41::described;
+    let route = |text: &str| {
+        let plan = EnginePlan::from_json(text, Target::Sm121, 4, 0).expect("plan");
+        described::from_facts(
+            plan.model_facts(),
+            plan.architecture(),
+            plan.stored_format(sparkflash_model::Part::DenseMlp, None),
+        )
+    };
+    let released = ModelConfig::from_json(DEEPSEEK).expect("the DeepSeek parser");
+    assert_eq!(described::from_config(DEEPSEEK).expect("host"), released);
+    assert_eq!(route(DEEPSEEK).expect("plan"), released);
+    let glm = glm_bf16();
+    for text in [GLM, glm.as_str()] {
+        assert_eq!(
+            described::from_config(text).map_err(|error| error.to_string()),
+            route(text).map_err(|error| error.to_string()),
+        );
+    }
+}
+
+/// Each arm refuses the wiring it has not built, by name: the host runs GLM's described wiring on
+/// its whole-model path, the device's base walk names GLM's absorbed latent and pooled indexer,
+/// the released DeepSeek opens on both, and the KDA facts the shared body runs are not named.
+#[test]
+fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
+    use sparkflash_model_deepseek_v41::described;
+    described::host_config(DEEPSEEK).expect("the released DeepSeek opens on the host");
+    described::host_config(GLM).expect("GLM's described wiring opens on the host");
+    let facts = |text: &str| {
+        EnginePlan::from_json(text, Target::Sm121, 1, 0)
+            .expect("plan")
+            .model_facts()
+            .clone()
+    };
+    described::refuse_unrun_wiring(&facts(DEEPSEEK), "the device", &described::BASE_RUNS)
+        .expect("the released DeepSeek's wiring is the base's");
+    let refusal =
+        described::refuse_unrun_wiring(&facts(GLM), "the device", &described::BASE_RUNS)
+            .expect_err("GLM's stated wiring on the base walk");
+    for unrun in [
+        "language.mla_attention.form = absorbed",
+        "language.sparse_indexer.scores = f32",
+        "language.indexer.pool_compress = true",
+        "language.draft.indexer_shared = true",
+        "language.manifold_hyper_connection.mix_input = f32",
+    ] {
+        assert!(refusal.contains(unrun), "{unrun}: {refusal}");
+    }
+    assert!(!refusal.contains("kda_scan") && !refusal.contains("router_dtype"), "{refusal}");
 }

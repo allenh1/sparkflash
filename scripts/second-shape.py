@@ -47,6 +47,11 @@ fails the run. Token ids are compared with a tolerance only under `--tie-band`, 
 variant in TIE_BAND_VARIANTS (each with its reason) at a band measured from the reference's own
 drift between worlds.
 
+A variant in SEAM_GATED is held on its prefill seams instead: the host reference writes one
+prompt's boundary table, every world's device group dumps that prompt's first prefill pass
+(SPARKFLASH_ROWS_DUMP, warm-up off), and each layer's median row distance must stay under the
+variant's measured bar. Its ids are still compared and printed, but only reported.
+
 Every requested world runs in one invocation. A world that fails is recorded and the run goes on
 to the next one; the closing summary gives each world's verdict, and the exit code is 1 when any
 world failed. The checkpoint and each world's reference carry a `.plan` sidecar holding a hash of
@@ -69,12 +74,15 @@ rank logs under `<out>/logs-{world}/` before the ranks stop.
 from __future__ import annotations
 
 import argparse
+import array
 import hashlib
 import json
+import math
 import os
 import shlex
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -85,6 +93,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / "crates/sparkflash-deepseek-forward/tests/fixtures/second-shape/config.json"
+# GLM-5.3-Flash's architecture at small widths (the base host's described-GLM fixture): KDA
+# blocks split by heads, absorbed NoPE MLA with the pooled indexer, a dense prefix, the
+# noaux_tc router, FP8 128 x 128 tiles with f32 scales on dynamic activations, and the MTP layer.
+GLM_FIXTURE = ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json"
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 # The end-of-sequence id the configuration names; the host reference stops after writing it.
 # The alternatives a reference capture records at each position (the served token included).
@@ -100,7 +112,14 @@ _LONG_B = [2000 + index for index in range(270)]
 VARIANT_PROMPTS = {
     "gdn-dense": PROMPTS + [PROMPTS[2] + [306, 307, 308]],
     "gdn-decoder": [_LONG_A, _LONG_B, _LONG_A + [6000 + index for index in range(20)]],
+    "kda-dense": PROMPTS + [PROMPTS[2] + [306, 307, 308]],
+    # Past the indexer's budget (top 8 of pools of 4) so the selection drops pools, and one that
+    # extends the last so the group serves it from the kept KDA state.
+    "glm": PROMPTS
+    + [[400 + (index * 5) % 100 for index in range(40)]]
+    + [[400 + (index * 5) % 100 for index in range(40)] + [306, 307, 308]],
 }
+VARIANT_PROMPTS["glm-wiring"] = VARIANT_PROMPTS["glm"]
 
 
 def variant_prompts(name: str) -> list[list[int]]:
@@ -189,9 +208,37 @@ STORED_FORMATS = {
             **GDN_GEOMETRY,
         },
     },
+    # Kimi Delta Attention as the first block, in the GLM-5.3-Flash spelling (linear_attn_config:
+    # 16 heads of 128, a 4-tap conv, the forget gate bounded at -5), split by heads at worlds 2
+    # and 4, with the dense-mlp variant's gated MLP on the BF16 dense route. The stack after it is
+    # the fixture's MLA.
+    "kda-dense": {
+        "quant_method": "bf16",
+        "scale_fmt": "ue8m0",
+        "expert_dtype": "fp4",
+        "text_config": {
+            "first_k_dense_replace": 1,
+            "intermediate_size": 1024,
+            "layer_types": ["linear_attention"] + ["compressed_attention"] * 7,
+            "linear_attn_config": {
+                "num_heads": 16,
+                "head_dim": 128,
+                "short_conv_kernel_size": 4,
+                "gate_lower_bound": -5.0,
+                "kda_layers": [0],
+                "full_attn_layers": [1, 2, 3, 4, 5, 6, 7],
+            },
+        },
+    },
     # The same Gated DeltaNet as the last block, above the encoder layers, with its compress
     # ratio 0 (a recurrent block compresses nothing) and the fixture's MoE; the stack below it is
     # the fixture's.
+    # GLM-5.3-Flash's own fixture, as its release stores it (GLM_FIXTURE).
+    "glm": {"fixture": "glm", "host": "whole"},
+    # The same stack with its FP8 weights' inputs unquantised on both arms (`activation_scheme:
+    # none`): nothing between the device and the host is discontinuous, so it holds the wiring to
+    # the reference where the release's dynamic scheme can only report its drift (REPORTED).
+    "glm-wiring": {"fixture": "glm", "host": "whole", "activation_scheme": "none"},
     "gdn-decoder": {
         "quant_method": "bf16",
         "scale_fmt": "ue8m0",
@@ -319,8 +366,29 @@ def summarise(outcomes: list[tuple[int, bool, str]]) -> int:
 
 def variant_config(name: str, out: Path) -> Path:
     """Write the fixture's configuration with the variant's stored format, and return its path."""
-    document = json.loads(FIXTURE.read_text())
     declared = STORED_FORMATS[name]
+    if declared is not None and declared.get("fixture") == "glm":
+        # The base's own kernels a stated stack still runs (the rows embedding, the head, the
+        # sampler) are compiled at the second shape's width and vocabulary, so the GLM stack is
+        # written at those two; every other width stays the fixture's.
+        document = json.loads(GLM_FIXTURE.read_text())
+        shape = json.loads(FIXTURE.read_text())["text_config"]
+        for key in ("hidden_size", "vocab_size"):
+            document["text_config"][key] = shape[key]
+        # Four ranks split each attention's output projection and each FFN's intermediate on
+        # 128-wide FP8 scale tiles, so every split width must hold four tiles: eight heads of
+        # 64 on both attentions, and the second shape's expert intermediate. The fixture's
+        # narrower widths stay its own world-1 tests'.
+        document["text_config"]["num_attention_heads"] = 8
+        document["text_config"]["num_key_value_heads"] = 8
+        document["text_config"]["linear_attn_config"]["num_heads"] = 8
+        document["text_config"]["moe_intermediate_size"] = shape["moe_intermediate_size"]
+        if "activation_scheme" in declared:
+            document["quantization_config"]["activation_scheme"] = declared["activation_scheme"]
+        path = out / f"config-{name}.json"
+        path.write_text(json.dumps(document, indent=2) + "\n")
+        return path
+    document = json.loads(FIXTURE.read_text())
     if declared is not None:
         declared = dict(declared)
         block = declared.pop("block", None)
@@ -809,6 +877,12 @@ def env_for_world(
         # The certified head screen is built for the released 5,120-value rows (160 blocks of
         # 32); this shape serves its full 4,096-value rows (128 blocks) through that head.
         "SPARKFLASH_HEAD_SCREEN": "0",
+        # Every variant is the base's: a family that still has its own typed pack (GLM's) is
+        # served by the base from its description, which is what the variant proves.
+        "SPARKFLASH_ON_BASE": "1",
+        # Parity against the host reference compares f32 latents; an operator may override this
+        # to fp8 to exercise the serving default (E4M3 latent cache).
+        "SPARKFLASH_GLM_LATENT_CACHE": os.environ.get("SPARKFLASH_GLM_LATENT_CACHE", "f32"),
         # The second shape's cubins are built from the instance list, not pinned in the
         # released baseline; the open manifest records their hashes.
         "SPARKFLASH_UNPINNED_SECOND_SHAPE": "1",
@@ -840,7 +914,22 @@ def run_world(
     tops_file = Path(str(expected_file) + ".tops.json")
     plan_file = Path(str(expected_file) + ".plan")
     plan = reference_plan(config, world, variant_prompts(args.stored_format), args.max_tokens)
-    if reference_reusable(expected_file, plan_file, plan) and tops_file.is_file():
+    # A stack that states its own wiring runs on the host's whole-model path only: the served
+    # host arm's sharded seams are the release's arithmetic and refuse it. Its every world is
+    # held to the whole-model reference, the unsplit sum the producer computes.
+    whole_only = (STORED_FORMATS.get(args.stored_format) or {}).get("host") == "whole"
+    if whole_only:
+        if not args.device:
+            raise WorldFailure(
+                f"{args.stored_format} states its own wiring, which the host runs whole only; "
+                "its arms are the device's (--device)"
+            )
+        print(
+            f"second-shape: {args.stored_format} is held to the whole-model reference at "
+            f"world {world}; the host has no sharded arm for a stated stack"
+        )
+        expected_file = global_file
+    elif reference_reusable(expected_file, plan_file, plan) and tops_file.is_file():
         print(
             f"second-shape: reusing {expected_file.name}; "
             "the plan covers the same checkpoint, world, prompts and max-tokens"
@@ -872,9 +961,11 @@ def run_world(
         if result.returncode != 0:
             raise WorldFailure(f"the {world}-rank host arm could not write its reference")
         write_plan(plan_file, plan)
-    expected = json.loads(expected_file.read_text())
-    tops = json.loads(tops_file.read_text())
-    differing = report_world(world, expected_file, expected, global_ids, tops)
+    differing = []
+    if not whole_only:
+        expected = json.loads(expected_file.read_text())
+        tops = json.loads(tops_file.read_text())
+        differing = report_world(world, expected_file, expected, global_ids, tops)
     if world == 1 and differing:
         prompts = ", ".join(str(index) for index in differing)
         raise WorldFailure(
@@ -926,6 +1017,14 @@ def run_world(
         group_env = env_for_world(
             args, out, checkpoint, tokenizer, staged, world, node_list, peer_list
         )
+        seam_gated = args.stored_format in SEAM_GATED
+        seam_dir = out / f"seam-w{world}"
+        if seam_gated:
+            # Rank 0's dump is the stream every rank holds after its reduce; warm-up off so the
+            # first pass is the seam prompt's, on every rank (warm-up is a collective walk).
+            shutil.rmtree(seam_dir, ignore_errors=True)
+            group_env["SPARKFLASH_ROWS_DUMP"] = str(seam_dir)
+            group_env["SPARKFLASH_WARMUP"] = "0"
         launcher = str(ROOT / "scripts/serve-four-node.sh")
         started = False
         agreed = 1
@@ -936,6 +1035,10 @@ def run_world(
             if result.returncode != 0:
                 raise WorldFailure(f"the {world}-rank device group did not start")
             wait_ready(url, logs=out / f"logs-serve-{world}")
+            if seam_gated:
+                prompt = variant_prompts(args.stored_format)[SEAM_GATED[args.stored_format]["prompt"]]
+                post_prompt(url, prompt)
+                check_seams(args.stored_format, world, seam_dir, out / "seam-host")
             agreed = run(
                 [
                     sys.executable,
@@ -962,11 +1065,19 @@ def run_world(
                 # rank 0's file and has already hidden a worker failure.
                 run([launcher, "collect"], env=group_env)
                 run([launcher, "stop"], env=group_env)
+        if agreed != 0 and seam_gated:
+            print(
+                f"second-shape: world {world} ids differ from {expected_for_check.name}, "
+                f"reported: {SEAM_GATED[args.stored_format]['reason']}"
+            )
+            return "the device group's seams held; its ids are reported"
         if agreed != 0:
             raise WorldFailure(
                 f"the {world}-rank device group did not agree with "
                 f"{expected_for_check.name}"
             )
+        if seam_gated:
+            return f"the device group's seams held and it agreed with {expected_for_check.name}"
         return f"the device group agreed with {expected_for_check.name}"
 
     # One host: the host arm itself is the check when no device arm is asked for. World 1 is
@@ -1010,6 +1121,10 @@ def run_world(
 # the largest |logprob| difference of shared alternatives between the host reference at one rank
 # and at two and four, rounded up (the drift the reference's own regrouping shows). Every other
 # variant is held to exact ids.
+_MIXER = (
+    "the device mixer's CUDA expf and tiled projection order, which the host reference cannot "
+    "reproduce, move the mix coefficients in their last bits"
+)
 _FAST_MATH = (
     "the foreign part's device kernels use fast-math __expf and split partials the host "
     "reference cannot reproduce"
@@ -1023,7 +1138,134 @@ TIE_BAND_VARIANTS = {
     "gqa-dense": _FAST_MATH,
     "gdn-dense": _FAST_MATH,
     "gdn-decoder": _FAST_MATH,
+    # The device splits KDA's heads and sums o_proj's BF16 partials; the host runs every head and
+    # rounds the whole sum once.
+    "kda-dense": _FAST_MATH + "; the device sums the split heads' BF16 partials",
+    # The stated GLM stack: the device mixer's CUDA expf and tiled projection order move layer 0's
+    # mix coefficients by ~1e-7, and the BF16 stream turns that into flipped ulps. With the inputs
+    # unquantised the flips stay small (glm-wiring); with the release's dynamic scheme a flipped
+    # ulp can move an E4M3 code or a tile's scale, about 12x a dense FFN, to a 6% stream difference
+    # by layer 7 on the near-uniform fixture, so glm is reported, not gated (REPORTED).
+    "glm-wiring": _MIXER,
+    "glm": _MIXER + "; the release's dynamic FP8 activations amplify each flipped BF16 ulp",
 }
+
+# The variants whose verdict is printed but does not fail the run, each with its reason. Their
+# wiring is held by a gating twin; what they add is the drift of an arithmetic the device cannot
+# match bit for bit on this fixture.
+REPORTED = {
+    "glm": "the release's dynamic FP8 activations amplify the mixer's rounding past any tie on the "
+    "near-uniform fixture; glm-wiring gates the same stack, the producer capture its numerics",
+}
+
+
+# The variants whose wiring is gated on the prefill seams instead of on ids, each with the prompt
+# whose first pass both sides dump, the bar, and the reason. On a fixture with random weights the
+# routers and the sparse indexer carry near-ties (a top-2 margin down to 5e-5), so the BF16 stream's
+# rounding flips an expert or a pool on a few rows a layer and those rows move by 1e-1 to 3e-1,
+# then spread through attention; ids follow them past any tie. The median row is held instead:
+# a wiring fault (a head split, a partial sum, a mixer coefficient, an expert's rows) moves every
+# row, while a flip moves a few. The bar is measured, never chosen: twice the largest median the
+# worlds measure, rounded up. Ids are still compared and printed, as a report.
+SEAM_GATED = {
+    "glm-wiring": {
+        # Measured at f9782ba0+ on four nodes: the largest median is 2.29e-2 at world 1 (layer
+        # 7), 1.87e-2 at world 2 and 3.07e-2 at world 4; one sublayer moves the stream's median
+        # row by 0.12 to 0.36, so a fault in any one of them clears the bar.
+        "prompt": 3,
+        "bar": 7e-2,
+        "reason": "the fixture's near-tied routers and indexer flip a few rows a layer under the "
+        "BF16 stream's rounding; the median row holds the wiring",
+    },
+}
+
+# A row this many times its layer's median is counted as a discrete flip in the report.
+SEAM_FLIP_FACTOR = 10.0
+
+
+def read_f32(path: Path) -> list[float]:
+    values = array.array("f")
+    values.frombytes(path.read_bytes())
+    return values.tolist()
+
+
+def seam_drift(device: Path, host: Path) -> list[tuple[str, int, float, float, int]]:
+    """Each layer's stream out on the device against the host reference's, row by row.
+
+    Returns (layer, rows, median, max, flipped rows) a layer: each row's relative L2 distance of
+    the device's `L<n>-stream.bin` (f32 [rows, hc, dim], the first prefill pass) from the host's
+    `L<n>-residual_out.f32` over the rows the device's pass held."""
+    shapes = json.loads((host / "shapes.json").read_text())
+    layers = sorted(
+        name[: -len("-residual_out.f32")]
+        for name in shapes
+        if name.endswith("-residual_out.f32")
+    )
+    if not layers:
+        raise WorldFailure(f"{host} holds no layer's residual_out")
+    table = []
+    for layer in layers:
+        shape = shapes[f"{layer}-residual_out.f32"]
+        width = 1
+        for extent in shape[1:]:
+            width *= extent
+        stream = device / f"{layer}-stream.bin"
+        if not stream.is_file():
+            raise WorldFailure(f"the device group dumped no {stream.name} in {device}")
+        got = read_f32(stream)
+        want = read_f32(host / f"{layer}-residual_out.f32")
+        if len(got) % width or len(got) // width > shape[0]:
+            raise WorldFailure(
+                f"{stream.name} holds {len(got)} values, not rows of {width} within the host's "
+                f"{shape[0]}"
+            )
+        distances = []
+        for row in range(len(got) // width):
+            a = got[row * width : (row + 1) * width]
+            b = want[row * width : (row + 1) * width]
+            difference = math.sqrt(sum((x - y) * (x - y) for x, y in zip(a, b)))
+            norm = math.sqrt(sum(y * y for y in b))
+            distances.append(difference / norm if norm else difference)
+        median = statistics.median(distances)
+        flipped = sum(1 for value in distances if value > SEAM_FLIP_FACTOR * median)
+        table.append((layer, len(distances), median, max(distances), flipped))
+    return table
+
+
+def post_prompt(url: str, prompt: list[int]) -> None:
+    """One greedy token for `prompt`, so the group's first prefill pass is that prompt's."""
+    body = json.dumps(
+        {"model": MODEL, "prompt": prompt, "max_tokens": 1, "temperature": 0.0}
+    ).encode()
+    request = urllib.request.Request(
+        url + "/v1/completions", data=body, headers={"content-type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=600) as answer:
+            answer.read()
+    except urllib.error.HTTPError as error:
+        raise WorldFailure(
+            f"the server refused the seam prompt ({error.code}): "
+            f"{error.read().decode(errors='replace')}"
+        ) from error
+
+
+def check_seams(variant: str, world: int, device: Path, host: Path) -> None:
+    """Hold each layer's median row to the variant's bar, and print the table."""
+    gate = SEAM_GATED[variant]
+    table = seam_drift(device, host)
+    worst = max(median for _, _, median, _, _ in table)
+    for layer, rows, median, largest, flipped in table:
+        print(
+            f"  seam {layer}: median {median:.3e} max {largest:.3e} over {rows} rows; "
+            f"{flipped} row(s) past {SEAM_FLIP_FACTOR:g}x the median"
+        )
+    if worst > gate["bar"]:
+        raise WorldFailure(
+            f"the {world}-rank device group's largest median seam is {worst:.3e}, past the bar "
+            f"{gate['bar']:g}"
+        )
+    print(f"second-shape: world {world} seams hold: largest median {worst:.3e} <= {gate['bar']:g}")
 
 
 def run_test(args: argparse.Namespace) -> int:
@@ -1083,16 +1325,21 @@ def run_test(args: argparse.Namespace) -> int:
     prompts_file = out / "prompts.json"
     global_file = out / "host-reference.json"
     prompts_file.write_text(json.dumps(variant_prompts(args.stored_format)))
-    # The reference hashes Engram n-grams over the tokenizer's compressed map, as the device does.
+    # The reference hashes Engram n-grams over the tokenizer's compressed map, as the device does;
+    # a stack with no Engram layer reads no map, so the reference is given none.
     tokenizer = args.tokenizer or str(Path(args.released) / "tokenizer.json")
+    engram = bool(json.loads(config_bytes).get("engram_layer_ids"))
     result = run(
         [
             args.reference,
             str(checkpoint),
             str(prompts_file),
             str(args.max_tokens),
-            "--tokenizer",
-            tokenizer,
+            *(("--tokenizer", tokenizer) if engram else ()),
+            # The reference's own alternatives, which a stated stack's tie band reads (its every
+            # world is held to this whole-model file).
+            "--tops",
+            str(global_file) + ".tops.json",
         ],
         stdout=subprocess.PIPE,
         text=True,
@@ -1102,6 +1349,29 @@ def run_test(args: argparse.Namespace) -> int:
     global_file.write_text(result.stdout)
     global_ids = json.loads(global_file.read_text())
     print(f"second-shape: host reference {result.stdout.strip()}")
+    if args.stored_format in SEAM_GATED:
+        if not args.device:
+            fail(f"{args.stored_format} is gated on the device's seams; it runs with --device")
+        # The reference's boundary table for the seam prompt's prefill, which every world's
+        # device dump is held to.
+        seam_host = out / "seam-host"
+        shutil.rmtree(seam_host, ignore_errors=True)
+        seam_prompts = out / "seam-prompt.json"
+        index = SEAM_GATED[args.stored_format]["prompt"]
+        seam_prompts.write_text(json.dumps([variant_prompts(args.stored_format)[index]]))
+        result = run(
+            [
+                args.reference,
+                str(checkpoint),
+                str(seam_prompts),
+                "1",
+                str(seam_host),
+                *(("--tokenizer", tokenizer) if engram else ()),
+            ],
+            stdout=subprocess.DEVNULL,
+        )
+        if result.returncode != 0:
+            fail("the host reference did not write the seam table")
 
     worlds = [int(world) for world in args.world.split(",") if world.strip()]
     if not worlds:
@@ -1125,7 +1395,14 @@ def run_test(args: argparse.Namespace) -> int:
             outcomes.append((world, False, str(error)))
         else:
             outcomes.append((world, True, reason))
-    return summarise(outcomes)
+    verdict = summarise(outcomes)
+    if verdict != 0 and args.stored_format in REPORTED:
+        print(
+            f"second-shape: {args.stored_format} is reported, not gated: "
+            f"{REPORTED[args.stored_format]}"
+        )
+        return 0
+    return verdict
 
 
 def main() -> int:

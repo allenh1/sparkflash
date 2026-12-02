@@ -16,11 +16,12 @@ limitations under the License.
 
 # Arm reference
 
-The reference behind [adding-a-model.md](adding-a-model.md): the kernel stack, the typed ops and
-execution plan, the serving contract and what an arm inherits from it, the profile and its
-switches, the parity harness, the shared homes, and the dynamic Hugging Face path. A new family
-reads [adding-a-model.md](adding-a-model.md) first; it needs this page only for a part of its
-own or a released arm's internals.
+The internals of the released arms: the kernel stack, the typed ops and execution plan, the
+serving contract and what an arm inherits from it, the profile and its switches, the parity
+harness, the shared homes, and the dynamic Hugging Face path. A new model is added from its
+checkpoint, without an arm: read [adding-a-model.md](adding-a-model.md). This page is for a
+released arm's internals while the arms are being retired
+([engine/05-runtime-models.md](engine/05-runtime-models.md)).
 
 ## 1. The one stack
 
@@ -210,7 +211,7 @@ Every arm has one typed TOML profile:
 | model | profile |
 | :-- | :-- |
 | Qwen3.8-Flash-Next (NVFP4 and FP8) | `crates/sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.toml` |
-| GLM-5.3-Flash | `crates/sparkflash-model-glm5-next/config/glm53_flash.toml` |
+| GLM-5.3-Flash | `models/profiles/glm53_flash.toml` |
 | DeepSeek-V4.1-Flash | `crates/sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml` |
 | NVIDIA Nemotron Labs Dory1.0-4B (BF16) | `crates/sparkflash-model-dory/config/dory1_0_4b_bf16.toml` |
 | thinkingmachines/Inkling-2-Small (NVFP4) | `crates/sparkflash-model-inkling2/config/inkling2_small.toml` |

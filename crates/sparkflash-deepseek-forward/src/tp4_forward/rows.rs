@@ -322,6 +322,8 @@ pub(super) struct RowsState {
     /// and the target layers in tap order. Before each target layer the rows' streams are
     /// hc-averaged into their tap slot.
     pub(super) taps: Option<(Kernel, u64, Vec<usize>)>,
+    /// DFlash 2 target-layer capture for a stated stack: `(q4d_capture, features, target_layers, feature_width)`.
+    pub(super) dflash_tap: Option<(Kernel, Deviceptr, Vec<usize>, usize)>,
     /// The side stream the all-reduce windows' L2 prefetches run on (SPARKFLASH_L2_PREFETCH=0: none).
     side: Option<sparkflash_kernels::cuda_driver::SideStream>,
     /// The most rows a step takes: R_MAX, or a bulk prefill chunk's capacity.
@@ -346,6 +348,8 @@ pub(super) struct RowsState {
     pub(super) grouped: Option<GroupedRows>,
     /// A stack with a Gated DeltaNet block: the shared body's kernels and rows (None without one).
     pub(super) recurrent: Option<RecurrentRows>,
+    /// A stack whose layout states its wiring: the stated walk's rows (None for the release).
+    pub(super) stated: Option<super::stated::StatedRows>,
 }
 
 /// A grouped-query block's body on the rows path ([sparkflash_ops::roles::GqaLayer]): the shared
@@ -438,20 +442,72 @@ pub(super) type ScanDims = ((u32, u32, u32), (u32, u32, u32));
 /// its rows in, one region pair per recurrent block in block order.
 #[derive(Debug, Clone)]
 pub(super) struct RecurrentRows {
-    pub(super) chunk: sparkflash_ops::gdn::GdnChunk,
+    pub(super) body: RecurrentBody,
     pub(super) scan: (sparkflash_ops::roles::Bound, ScanDims),
     pub(super) geometry: sparkflash_ops::gdn::GdnGeometry,
-    pub(super) rows: sparkflash_ops::roles::GdnRows,
     pub(super) snapshots: Option<sparkflash_kernels::checkpoint::VerifySnapshots>,
 }
 
-/// The stack's Gated DeltaNet geometry as the chunk kernels take it, whole, or `None` for a stack
-/// with no recurrent block.
+/// A recurrent stack's chunk kernels and f32 rows: a Gated DeltaNet's, or Kimi Delta
+/// Attention's with the scratch its three convs join in (`[3 width][taps]` BF16, the order the
+/// conv reads them).
+#[derive(Debug, Clone)]
+pub(super) enum RecurrentBody {
+    Gdn {
+        chunk: sparkflash_ops::gdn::GdnChunk,
+        rows: sparkflash_ops::roles::GdnRows,
+    },
+    Kda {
+        chunk: sparkflash_ops::gdn::KdaChunk,
+        rows: sparkflash_ops::roles::KdaRows,
+        conv: Deviceptr,
+        lower_bound: f32,
+    },
+}
+
+/// The stack's recurrent blocks in block order: its Gated DeltaNet blocks, or its Kimi Delta
+/// Attention blocks. A stack holds one kind (the open refuses both).
+pub(super) fn recurrent_layers() -> &'static [usize] {
+    let values = crate::plan::description().values();
+    if values.gdn_layers.is_empty() {
+        &values.kda_layers
+    } else {
+        &values.gdn_layers
+    }
+}
+
+/// The stack's recurrent geometry as the chunk kernels take it, or `None` for a stack with no
+/// recurrent block: a Gated DeltaNet's whole (every rank runs every head), Kimi Delta
+/// Attention's at this rank's heads (its layout splits it by heads).
 ///
 /// # Errors
-/// Recurrent blocks and no geometry.
+/// Recurrent blocks and no geometry, both kinds in one stack, or heads that do not divide by the
+/// world.
 pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeometry>, String> {
     let values = crate::plan::description().values();
+    if !values.kda_layers.is_empty() {
+        if !values.gdn_layers.is_empty() {
+            return Err(format!(
+                "rows recurrent blocks: the stack holds Gated DeltaNet blocks {:?} and Kimi Delta Attention blocks {:?}; the rows path runs one kind",
+                values.gdn_layers, values.kda_layers
+            ));
+        }
+        let kda = values
+            .kda
+            .ok_or("rows Kimi Delta Attention: the stack has KDA blocks and no geometry")?;
+        let world = crate::plan::description().plan().tp().world();
+        if world == 0 || !kda.heads.is_multiple_of(world) {
+            return Err(format!(
+                "rows Kimi Delta Attention: {} heads do not split over {world} ranks",
+                kda.heads
+            ));
+        }
+        return Ok(Some(sparkflash_ops::gdn::GdnGeometry::kda(
+            kda.heads / world,
+            kda.head_dim,
+            kda.conv,
+        )));
+    }
     if values.gdn_layers.is_empty() {
         return Ok(None);
     }
@@ -471,7 +527,7 @@ pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeom
 /// delta-rule state: the order a lane lays them out, its checkpoint copies them and a verify pass
 /// snapshots them.
 pub(super) fn recurrent_sizes(geometry: &sparkflash_ops::gdn::GdnGeometry) -> Vec<usize> {
-    let blocks = crate::plan::description().values().gdn_layers.len();
+    let blocks = recurrent_layers().len();
     (0..blocks)
         .flat_map(|_| [geometry.conv_bytes(), geometry.state_bytes()])
         .collect()
@@ -483,12 +539,10 @@ pub(super) fn recurrent_sizes(geometry: &sparkflash_ops::gdn::GdnGeometry) -> Ve
 /// # Errors
 /// A block that is not recurrent.
 pub(super) fn recurrent_block(layer: usize) -> Result<usize, String> {
-    crate::plan::description()
-        .values()
-        .gdn_layers
+    recurrent_layers()
         .iter()
         .position(|&block| block == layer)
-        .ok_or_else(|| format!("rows layer {layer}: the block is not a Gated DeltaNet"))
+        .ok_or_else(|| format!("rows layer {layer}: the block is not recurrent"))
 }
 
 impl RecurrentRows {
@@ -504,21 +558,27 @@ impl RecurrentRows {
     ) -> Result<Self, String> {
         use sparkflash_model::Target;
         use sparkflash_ops::OpPlan;
-        use sparkflash_ops::gdn::{ChunkConv, GatedNorm, GdnChunk};
-        use sparkflash_ops::images::{Image, qwen4_scan_cubin};
+        use sparkflash_ops::gdn::{ChunkConv, GatedNorm, GdnChunk, KdaChunk};
+        use sparkflash_ops::images::{Image, qwen4_exp_cubin, qwen4_scan_cubin};
         use sparkflash_ops::plan::Precision;
         use sparkflash_ops::resolver::{Availability, PlanContext};
-        use sparkflash_ops::roles::{Bound, GdnRows};
+        use sparkflash_ops::roles::{Bound, GdnRows, KdaRows};
         use sparkflash_ops::scan::{ScanKind, ScanPlan};
-        let what = |error: String| format!("rows Gated DeltaNet: {error}");
+        let values = crate::plan::description().values();
+        let kda = values.kda.filter(|_| !values.kda_layers.is_empty());
+        let (kind, name) = match kda {
+            Some(_) => (ScanKind::Kda, "Kimi Delta Attention"),
+            None => (ScanKind::Gdn, "Gated DeltaNet"),
+        };
+        let what = |error: String| format!("rows {name}: {error}");
         let plan = ScanPlan::for_rank(
             PlanContext::new(Target::Sm121, Availability::Embedded),
             crate::plan::description().plan(),
-            ScanKind::Gdn,
+            kind,
             R_MAX,
         )
         .map_err(|error| what(error.to_string()))?
-        .ok_or_else(|| what("the plan resolves no Gated DeltaNet scan".to_owned()))?;
+        .ok_or_else(|| what(format!("the plan resolves no {name} scan")))?;
         let launch = plan.launch();
         let scan = |symbol: &'static str| {
             Bound::new(
@@ -530,27 +590,65 @@ impl RecurrentRows {
             )
             .map_err(what)
         };
-        let chunk = GdnChunk::new(
-            ChunkConv::new(scan("q4p_gdn_conv")?, scan("q4p_gdn_conv_state")?).map_err(what)?,
-            scan("q4p_gdn_prep")?,
-            GatedNorm::new(scan("q4p_gdn_gate")?).map_err(what)?,
-        )
-        .map_err(what)?;
+        let conv_kernels =
+            || ChunkConv::new(scan("q4p_gdn_conv")?, scan("q4p_gdn_conv_state")?).map_err(what);
+        let gate = || GatedNorm::new(scan("q4p_gdn_gate")?).map_err(what);
         let (conv, value, heads) = (
             geometry.conv_width(),
             geometry.value_width(),
             geometry.heads,
         );
         let mut carve = |floats: usize| alloc(floats * 4).map(Deviceptr);
-        let body = GdnRows {
-            raw: carve(rows * conv)?,
-            z: carve(rows * value)?,
-            b: carve(rows * heads)?,
-            a: carve(rows * heads)?,
-            mixed: carve(rows * conv)?,
-            qk: carve(geometry.qk_floats(rows))?,
-            decay: carve(rows * 2 * heads)?,
-            attended: carve(rows * value)?,
+        let body = match kda {
+            None => RecurrentBody::Gdn {
+                chunk: GdnChunk::new(conv_kernels()?, scan("q4p_gdn_prep")?, gate()?)
+                    .map_err(what)?,
+                rows: GdnRows {
+                    raw: carve(rows * conv)?,
+                    z: carve(rows * value)?,
+                    b: carve(rows * heads)?,
+                    a: carve(rows * heads)?,
+                    mixed: carve(rows * conv)?,
+                    qk: carve(geometry.qk_floats(rows))?,
+                    decay: carve(rows * 2 * heads)?,
+                    attended: carve(rows * value)?,
+                },
+            },
+            Some(kda) => {
+                let decay = Bound::new(
+                    cuda,
+                    Image::Qwen4Exp,
+                    qwen4_exp_cubin(),
+                    KdaChunk::DECAY,
+                    Precision::Bf16,
+                )
+                .map_err(what)?;
+                let chunk = KdaChunk::new(conv_kernels()?, decay, scan(KdaChunk::PREP)?, gate()?)
+                    .map_err(what)?;
+                // f_a and g_a are whole: one head's width a row.
+                let low = kda.head_dim;
+                let rows = KdaRows {
+                    raw: carve(rows * conv)?,
+                    f_a: carve(rows * low)?,
+                    g_a: carve(rows * low)?,
+                    b: carve(rows * heads)?,
+                    mixed: carve(rows * conv)?,
+                    forget: carve(rows * value)?,
+                    gate: carve(rows * value)?,
+                    decay: carve(rows * value)?,
+                    qk: carve(geometry.qk_floats(rows))?,
+                    decay_beta: carve(rows * 2 * heads)?,
+                    attended: carve(rows * value)?,
+                };
+                // The joined convs, BF16: half a float a weight, rounded up.
+                let joined = carve((conv * geometry.taps).div_ceil(2))?;
+                RecurrentBody::Kda {
+                    chunk,
+                    rows,
+                    conv: joined,
+                    lower_bound: kda.lower_bound as f32,
+                }
+            }
         };
         let snapshots = if verify {
             let sizes = recurrent_sizes(&geometry);
@@ -563,10 +661,9 @@ impl RecurrentRows {
             None
         };
         Ok(Self {
-            chunk,
+            body,
             scan: (scan(launch.kernel.symbol)?, (launch.grid, launch.block)),
             geometry,
-            rows: body,
             snapshots,
         })
     }
@@ -627,11 +724,14 @@ impl RowsState {
         if device.dim != crate::plan::hidden() || device.hc_mult != crate::plan::hc_mult() {
             return refuse("the row kernels hold the plan dim and hc only");
         }
+        // A stated stack walks its own bodies (super::stated): the release's routed router, opt
+        // seams and rank-split shared expert are never opened for it.
+        let stated = crate::plan::stated_stack();
         if !device.dim.is_multiple_of(128)
-            || !device
-                .routed_geometry
-                .experts
-                .is_multiple_of(sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK)
+            || (!stated
+                && !device.routed_geometry.experts.is_multiple_of(
+                    sparkflash_kernels::moe_routed_device::OPT_ROUTER_EXPERTS_PER_BLOCK,
+                ))
         {
             return Err(format!(
                 "rows: hidden {} is not whole 128-column blocks or {} experts are not whole \
@@ -639,12 +739,12 @@ impl RowsState {
                 device.dim, device.routed_geometry.experts
             ));
         }
-        if !device.opt_seams_active()
-            || device.opt_rope.is_none()
-            || device.opt_router.is_none()
-            || device.opt_attn.is_none()
-            || !device.shared_tp_active()
-            || !sparkflash_kernels::mxfp8_gemv_launch::opt_installed()
+        if !stated && !device.opt_seams_active()
+            || !stated && device.opt_rope.is_none()
+            || !stated && device.opt_router.is_none()
+            || !stated && device.opt_attn.is_none()
+            || !stated && !device.shared_tp_active()
+            || !stated && !sparkflash_kernels::mxfp8_gemv_launch::opt_installed()
         {
             return refuse(
                 "the multi-row step needs the opt seams, rope, router, attention, GEMV and the \
@@ -796,11 +896,11 @@ impl RowsState {
         let kv_cols = device.projections[1].cols as usize;
         let q_cols = device.projections[2].cols as usize;
         let lo_cols = device.out_geometry.groups * device.out_geometry.o_lora_rank;
-        let shared = device
-            .shared
-            .as_ref()
-            .ok_or("rows: no shared expert operands")?;
-        let shared_local = shared.inter / device.routed_geometry.world;
+        let shared_local = match device.shared.as_ref() {
+            Some(shared) => shared.inter / device.routed_geometry.world,
+            None if stated => 0,
+            None => return refuse("no shared expert operands"),
+        };
         // The MLP scratch holds the widest gated MLP's slice: the shared experts', or a dense-FFN
         // block's when it is wider.
         let mlp_local =
@@ -936,6 +1036,11 @@ impl RowsState {
             )?),
             None => None,
         };
+        let stated = if stated {
+            Some(super::stated::StatedRows::open(device, d, &mut alloc)?)
+        } else {
+            None
+        };
         let head_params = cuda.alloc_host_mapped(R_MAX * 8 * 4, &mut 0)?;
         Ok(Self {
             kernels,
@@ -944,6 +1049,7 @@ impl RowsState {
             head_params,
             grouped,
             recurrent,
+            stated,
             q_cols,
             lora_cols,
             kv_cols,
@@ -957,6 +1063,7 @@ impl RowsState {
             row_tab_for: std::cell::RefCell::new(Vec::new()),
             group_ratios: Cell::new([0; GROUP_SLOTS]),
             taps: None,
+            dflash_tap: None,
             // A bulk chunk's stages read far more than the L2 holds, so it prefetches nothing.
             side: if sparkflash_model::active_profile()
                 .diagnostics
@@ -1035,7 +1142,7 @@ impl RowsState {
         use sparkflash_ops::roles::SwiGluBody;
         RowsSwiGlu(self.kernels.swiglu)
             .swiglu(
-                &RowsCx::new(cuda, inter, None),
+                &RowsCx::<RouteLinear>::new(cuda, inter, None),
                 (Deviceptr(gate), Deviceptr(up), Deviceptr(out)),
                 inter,
                 (limit > 0.0).then_some(limit),
@@ -1093,22 +1200,140 @@ pub(super) struct RouteLinear {
     pub(super) io: sparkflash_kernels::dense_format::DenseIo,
 }
 
+/// A projection the rows path runs ([sparkflash_ops::roles::DeviceCx::Linear]): the dense
+/// format route ([RouteLinear]) or the tiled projection ([TiledLinear]).
+pub(super) trait RowsLinear {
+    /// `output` rows `stride` floats apart from `rows` input rows, on `cx`'s stream.
+    ///
+    /// # Errors
+    /// A stride the projection does not write, or the driver's refusal.
+    fn project_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        input: Deviceptr,
+        output: (Deviceptr, usize),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError>
+    where
+        Self: Sized;
+
+    /// The output row's floats, the stride [sparkflash_ops::roles::DeviceCx::project] writes.
+    fn outputs(&self) -> usize;
+}
+
+impl RowsLinear for RouteLinear {
+    fn project_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        input: Deviceptr,
+        (output, stride): (Deviceptr, usize),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        use sparkflash_kernels::dense_format::{DenseGroups, DenseRows};
+        self.route
+            .project(
+                cx.cuda,
+                self.io,
+                &self.matrix,
+                &DenseRows {
+                    a: input.0,
+                    a_stride: self.matrix.inner,
+                    out: output.0,
+                    out_stride: stride,
+                    tokens: rows,
+                },
+                DenseGroups::ONE,
+            )
+            .map_err(|error| {
+                sparkflash_model::backend::BackendError::new(ROWS_CX, error.to_string())
+            })
+    }
+
+    fn outputs(&self) -> usize {
+        self.matrix.cols
+    }
+}
+
+/// One of this rank's projections on the tiled projection ([sparkflash_ops::tiled]): the body
+/// a release with dynamic FP8 activations runs, the rank's matrix, and whether the outputs are
+/// rounded to BF16 (`held`) and keep the row GEMV's bits past its batch (`exact`). f32 rows in
+/// and out, packed; a body that lays it beside others in a wider row (KDA's q, k and v) has it
+/// written packed into `stage` and placed by its row copy (`q4e_copy_rows`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TiledLinear<'a> {
+    pub(super) body: &'a sparkflash_ops::tiled::TiledProjection,
+    pub(super) scratch: &'a sparkflash_ops::tiled::TiledScratch,
+    pub(super) matrix: sparkflash_ops::tiled::TiledMatrix,
+    pub(super) exact: bool,
+    pub(super) held: bool,
+    pub(super) stage: Option<(sparkflash_ops::roles::Bound, Deviceptr)>,
+}
+
+impl RowsLinear for TiledLinear<'_> {
+    fn project_rows(
+        &self,
+        cx: &RowsCx<'_, Self>,
+        input: Deviceptr,
+        (output, stride): (Deviceptr, usize),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        let width = self.matrix.rows;
+        let packed = match (stride == width, self.stage) {
+            (true, _) => output,
+            (false, Some((_, stage))) => stage,
+            (false, None) => {
+                return Err(sparkflash_model::backend::BackendError::new(
+                    ROWS_CX,
+                    format!(
+                        "a body asked for {width} tiled outputs {stride} floats apart and the projection has no stage to place them from"
+                    ),
+                ));
+            }
+        };
+        self.body.project(
+            cx,
+            self.scratch,
+            &self.matrix,
+            (input, packed),
+            rows,
+            (self.exact, self.held),
+        )?;
+        match self.stage {
+            Some((copy, stage)) if stride != width => {
+                let call = sparkflash_ops::calls::copy_rows(
+                    (output.0, stride),
+                    (stage.0, width),
+                    width,
+                    rows,
+                );
+                sparkflash_ops::roles::Launcher::launch(cx, copy, (call.grid, call.block), &call.args)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn outputs(&self) -> usize {
+        self.matrix.rows
+    }
+}
+
 /// The rows path as a role body's device ([sparkflash_ops::roles::DeviceCx]): the run's stream,
-/// the pass's rows, this rank's share, and the dense format route as its projection
-/// ([RouteLinear]).
+/// the pass's rows, this rank's share, and its projection (`L`, a [RowsLinear]: the dense
+/// format route for the release).
 ///
 /// The base sums a part's partials itself, through its own reduce on the BF16 wire, so
 /// [sparkflash_ops::roles::DeviceCx::sum] refuses by name. A pass's segments are the step's
 /// sequences with the part's regions in each one's lane ([LaneSegment]); a stateless body's pass
 /// has none.
-pub(super) struct RowsCx<'c> {
+pub(super) struct RowsCx<'c, L = RouteLinear> {
     cuda: &'c Cuda,
     rows: usize,
     share: Option<sparkflash_model::TpPlan>,
     segments: &'c [LaneSegment],
+    linear: std::marker::PhantomData<fn(&L)>,
 }
 
-impl<'c> RowsCx<'c> {
+impl<'c, L> RowsCx<'c, L> {
     pub(super) fn new(
         cuda: &'c Cuda,
         rows: usize,
@@ -1119,6 +1344,7 @@ impl<'c> RowsCx<'c> {
             rows,
             share,
             segments: &[],
+            linear: std::marker::PhantomData,
         }
     }
 
@@ -1140,7 +1366,7 @@ pub(super) struct LaneSegment {
     pub(super) snapshots: Vec<Deviceptr>,
 }
 
-impl sparkflash_ops::roles::Launcher for RowsCx<'_> {
+impl<L> sparkflash_ops::roles::Launcher for RowsCx<'_, L> {
     fn launch(
         &self,
         kernel: impl Into<Kernel>,
@@ -1154,8 +1380,8 @@ impl sparkflash_ops::roles::Launcher for RowsCx<'_> {
     }
 }
 
-impl sparkflash_ops::roles::DeviceCx for RowsCx<'_> {
-    type Linear = RouteLinear;
+impl<L: RowsLinear> sparkflash_ops::roles::DeviceCx for RowsCx<'_, L> {
+    type Linear = L;
 
     fn rows(&self) -> usize {
         self.rows
@@ -1179,30 +1405,22 @@ impl sparkflash_ops::roles::DeviceCx for RowsCx<'_> {
 
     fn project(
         &self,
-        linear: &RouteLinear,
+        linear: &L,
         input: Deviceptr,
         output: Deviceptr,
         rows: usize,
     ) -> Result<(), sparkflash_model::backend::BackendError> {
-        use sparkflash_kernels::dense_format::{DenseGroups, DenseRows};
-        linear
-            .route
-            .project(
-                self.cuda,
-                linear.io,
-                &linear.matrix,
-                &DenseRows {
-                    a: input.0,
-                    a_stride: linear.matrix.inner,
-                    out: output.0,
-                    out_stride: linear.matrix.cols,
-                    tokens: rows,
-                },
-                DenseGroups::ONE,
-            )
-            .map_err(|error| {
-                sparkflash_model::backend::BackendError::new(ROWS_CX, error.to_string())
-            })
+        linear.project_rows(self, input, (output, linear.outputs()), rows)
+    }
+
+    fn project_strided(
+        &self,
+        linear: &L,
+        input: Deviceptr,
+        (output, stride): (Deviceptr, usize),
+        rows: usize,
+    ) -> Result<(), sparkflash_model::backend::BackendError> {
+        linear.project_rows(self, input, (output, stride), rows)
     }
 
     fn sum(
@@ -1283,7 +1501,7 @@ fn seg_blocks() -> usize {
         .max(1)
 }
 
-fn span(device: u64, len: usize) -> DeviceSpan {
+pub(super) fn span(device: u64, len: usize) -> DeviceSpan {
     DeviceSpan::new(device, len)
 }
 
@@ -1543,10 +1761,13 @@ impl DeviceLayer<'_> {
         fn gcd(a: usize, b: usize) -> usize {
             if b == 0 { a } else { gcd(b, a % b) }
         }
+        let pool = crate::plan::description().values().stated().index_pool;
         self.compress_ratio
             .iter()
-            .filter(|&&ratio| ratio > 0)
-            .fold(1, |step, &ratio| step / gcd(step, ratio) * ratio)
+            .copied()
+            .chain(std::iter::once(pool))
+            .filter(|&ratio| ratio > 0)
+            .fold(1, |step, ratio| step / gcd(step, ratio) * ratio)
     }
 
     /// One layer over rows p0..p0+n.
@@ -1564,6 +1785,9 @@ impl DeviceLayer<'_> {
             }
             crate::plan::BlockSteps::Parts(parts) => {
                 self.run_block_parts(rows, layer, parts, p0, n)
+            }
+            crate::plan::BlockSteps::Stated(block) => {
+                self.run_block_stated(rows, layer, *block, p0, n)
             }
         }
     }
@@ -1619,6 +1843,10 @@ impl DeviceLayer<'_> {
                 }
                 Part::GdnScan if !attention_pending => {
                     self.run_layer_gdn(rows, layer, p0, n)?;
+                    attention_pending = true;
+                }
+                Part::KdaScan if !attention_pending => {
+                    self.run_layer_kda(rows, layer, p0, n)?;
                     attention_pending = true;
                 }
                 Part::DenseMlp if attention_pending => {
@@ -1822,35 +2050,52 @@ impl DeviceLayer<'_> {
         )
     }
 
-    /// A Gated DeltaNet block: the previous layer's post and the entry seam
-    /// ([Self::run_layer_attn_seam]), the shared recurrent body ([sparkflash_ops::roles::GdnLayer])
-    /// over the seam's f32 rows with its five projections on the dense format route and each
-    /// sequence's conv history and state in its lane, then the block's BF16 rows as the attention's
-    /// sum: the projections are whole on every rank, so every rank runs every head and one rank's
-    /// rows are the sum, copied into the reduced rows at every world. A verify pass (`keep_recurrent`) leaves each region's state after
-    /// each row in the snapshot slab, for the kept row's commit ([Self::commit_recurrent]). A
-    /// split chunk is refused: the body projects whole rows.
-    fn run_layer_gdn(
-        &mut self,
-        rows: &RowsState,
+    /// A recurrent block's pass setup, shared by both kinds: the refusal of a split chunk (the
+    /// body projects whole rows), the rows state's recurrent rows, the block's dense format route,
+    /// and each segment's conv history and state in its lane, with the verify slab's slots on a
+    /// verify pass (`keep_recurrent`).
+    fn recurrent_pass<'r>(
+        &self,
+        rows: &'r RowsState,
         layer: usize,
-        p0: usize,
-        n: usize,
-    ) -> Result<(), String> {
-        use sparkflash_kernels::dense_format::{DenseIo, DenseMatrix, RowForm};
+        (p0, n): (usize, usize),
+        name: &str,
+    ) -> Result<
+        (
+            &'r RecurrentRows,
+            sparkflash_kernels::dense_format::DenseFormat,
+            Vec<LaneSegment>,
+        ),
+        String,
+    > {
         if self.sp_rows(rows, n).is_some() {
             return Err(format!(
-                "rows layer {layer}: a split chunk reached a Gated DeltaNet block; the body projects whole rows (enable_prefill_sp)"
+                "rows layer {layer}: a split chunk reached a {name} block; the body projects whole rows (enable_prefill_sp)"
             ));
         }
-        let recurrent = rows.recurrent.as_ref().ok_or_else(|| {
-            format!("rows layer {layer}: the rows state carved no Gated DeltaNet rows")
-        })?;
         let route = self.layer_dense(layer).recurrent.ok_or_else(|| {
             format!(
-                "rows layer {layer}: the Gated DeltaNet block has no dense format route (attach_dense_format)"
+                "rows layer {layer}: the {name} block has no dense format route (attach_dense_format)"
             )
         })?;
+        let (recurrent, segments) = self.recurrent_segments(rows, layer, (p0, n), name)?;
+        Ok((recurrent, route, segments))
+    }
+
+    /// The recurrent rows of `rows` and the pass's segments for layer `layer`'s recurrent block
+    /// over rows p0..p0+n: each sequence's conv history and state in its lane, and its snapshot
+    /// slots on a verify pass.
+    pub(super) fn recurrent_segments<'r>(
+        &self,
+        rows: &'r RowsState,
+        layer: usize,
+        (p0, n): (usize, usize),
+        name: &str,
+    ) -> Result<(&'r RecurrentRows, Vec<LaneSegment>), String> {
+        let recurrent = rows
+            .recurrent
+            .as_ref()
+            .ok_or_else(|| format!("rows layer {layer}: the rows state carved no {name} rows"))?;
         let block = recurrent_block(layer)?;
         let snapshots = match (self.keep_recurrent, recurrent.snapshots.as_ref()) {
             (false, _) => None,
@@ -1863,7 +2108,7 @@ impl DeviceLayer<'_> {
         };
         let lanes = self.lanes.as_ref().ok_or_else(|| {
             format!(
-                "rows layer {layer}: a Gated DeltaNet block keeps its state in the lanes, and none are attached"
+                "rows layer {layer}: a {name} block keeps its state in the lanes, and none are attached"
             )
         })?;
         let segments = self
@@ -1882,7 +2127,7 @@ impl DeviceLayer<'_> {
                     .copied()
                     .flatten()
                     .ok_or_else(|| {
-                        format!("rows layer {layer}: lane {lane} holds no Gated DeltaNet state")
+                        format!("rows layer {layer}: lane {lane} holds no {name} state")
                     })?;
                 let snapshots = match snapshots {
                     Some(slab) => vec![
@@ -1902,6 +2147,36 @@ impl DeviceLayer<'_> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        Ok((recurrent, segments))
+    }
+
+    /// A Gated DeltaNet block: the previous layer's post and the entry seam
+    /// ([Self::run_layer_attn_seam]), the shared recurrent body ([sparkflash_ops::roles::GdnLayer])
+    /// over the seam's f32 rows with its five projections on the dense format route and each
+    /// sequence's conv history and state in its lane, then the block's BF16 rows as the attention's
+    /// sum: the projections are whole on every rank, so every rank runs every head and one rank's
+    /// rows are the sum, copied into the reduced rows at every world. A verify pass (`keep_recurrent`) leaves each region's state after
+    /// each row in the snapshot slab, for the kept row's commit ([Self::commit_recurrent]). A
+    /// split chunk is refused: the body projects whole rows.
+    fn run_layer_gdn(
+        &mut self,
+        rows: &RowsState,
+        layer: usize,
+        p0: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        use sparkflash_kernels::dense_format::{DenseIo, DenseMatrix, RowForm};
+        let (recurrent, route, segments) =
+            self.recurrent_pass(rows, layer, (p0, n), "Gated DeltaNet")?;
+        let RecurrentBody::Gdn {
+            chunk,
+            rows: scratch,
+        } = &recurrent.body
+        else {
+            return Err(format!(
+                "rows layer {layer}: a Gated DeltaNet block in a stack whose recurrent rows are Kimi Delta Attention's"
+            ));
+        };
         let bind = self
             .attention
             .ok_or_else(|| format!("rows layer {layer}: no attention bind"))?;
@@ -1952,15 +2227,138 @@ impl DeviceLayer<'_> {
         let b = rows.b;
         body.run(
             &RowsCx::new(self.cuda, n, None).with_segments(&segments),
-            (&recurrent.chunk, recurrent.scan),
+            (chunk, recurrent.scan),
             &geometry,
-            &recurrent.rows,
+            scratch,
             (Deviceptr(b.normed), Deviceptr(b.attn_out)),
             (crate::plan::description().values().norm_eps as f32, false),
         )
         .map_err(|error| format!("rows layer {layer}: {error}"))?;
         self.cuda
             .copy_dtod_async(&Deviceptr(b.reduced), &Deviceptr(b.attn_out), n * dim * 2)
+    }
+
+    /// A Kimi Delta Attention block (GLM-5.3-Flash's linear attention), split by heads as its
+    /// layout states: the previous layer's post and the entry seam ([Self::run_layer_attn_seam]),
+    /// the shared body ([sparkflash_ops::roles::KdaLayer]) over the seam's f32 rows with this
+    /// rank's heads, its projections on the dense format route and each sequence's conv history
+    /// and state in its lane, then `o_proj`'s BF16 partial through the base's reduce. The three
+    /// convs are joined into one `[3 width][taps]` buffer for the conv each pass. A verify pass
+    /// (`keep_recurrent`) leaves each region's state after each row in the snapshot slab, as a
+    /// Gated DeltaNet's does.
+    fn run_layer_kda(
+        &mut self,
+        rows: &RowsState,
+        layer: usize,
+        p0: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        use sparkflash_kernels::dense_format::{DenseIo, DenseMatrix, RowForm};
+        let (recurrent, route, segments) =
+            self.recurrent_pass(rows, layer, (p0, n), "Kimi Delta Attention")?;
+        let RecurrentBody::Kda {
+            chunk,
+            rows: scratch,
+            conv: joined,
+            lower_bound,
+        } = &recurrent.body
+        else {
+            return Err(format!(
+                "rows layer {layer}: a Kimi Delta Attention block in a stack whose recurrent rows are a Gated DeltaNet's"
+            ));
+        };
+        let bind = self
+            .attention
+            .ok_or_else(|| format!("rows layer {layer}: no attention bind"))?;
+        let lookup = |tail: &str| -> Result<(Deviceptr, Deviceptr), String> {
+            let name = crate::plan::layer_claim(layer, tail);
+            bind.pointers
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("rows layer {layer}: the bind has no {name}"))
+        };
+        let dim = self.dim;
+        let geometry = recurrent.geometry;
+        let (width, heads, low, taps) = (
+            geometry.value_width(),
+            geometry.heads,
+            geometry.key_dim,
+            geometry.taps,
+        );
+        let linear = |tail: &str, (cols, inner): (usize, usize), output: RowForm| {
+            lookup(tail).map(|(weight, scales)| RouteLinear {
+                route,
+                matrix: DenseMatrix {
+                    weight: weight.0,
+                    scales: scales.0,
+                    cols,
+                    inner,
+                },
+                io: DenseIo::new(RowForm::F32, output),
+            })
+        };
+        let names = sparkflash_engine::tensor::KDA_TENSORS;
+        let qkv = [
+            linear(names.qkv[0], (width, dim), RowForm::F32)?,
+            linear(names.qkv[1], (width, dim), RowForm::F32)?,
+            linear(names.qkv[2], (width, dim), RowForm::F32)?,
+        ];
+        let forget = (
+            linear(names.forget[0], (low, dim), RowForm::F32)?,
+            linear(names.forget[1], (width, low), RowForm::F32)?,
+        );
+        let gate = (
+            linear(names.gate[0], (low, dim), RowForm::F32)?,
+            linear(names.gate[1], (width, low), RowForm::F32)?,
+        );
+        let write = linear(names.b, (heads, dim), RowForm::F32)?;
+        let out = linear(names.out, (dim, width), RowForm::Bf16)?;
+        let vector = |tail: &str| lookup(tail).map(|(weight, _)| weight);
+        let conv_bytes = width * taps * 2;
+        for (index, tail) in names.conv.iter().enumerate() {
+            self.cuda.copy_dtod_async(
+                &joined.offset(index * conv_bytes),
+                &vector(tail)?,
+                conv_bytes,
+            )?;
+        }
+        let body = sparkflash_ops::roles::KdaLayer {
+            qkv: [&qkv[0], &qkv[1], &qkv[2]],
+            forget: (&forget.0, &forget.1),
+            gate: (&gate.0, &gate.1),
+            b: &write,
+            out: &out,
+            conv: *joined,
+            decay: (vector(names.a_log)?, vector(names.dt_bias)?),
+            norm: vector(names.norm)?,
+            hold: None,
+        };
+        self.run_layer_attn_seam(rows, layer, p0, n)?;
+        let b = rows.b;
+        let world = self.routed_geometry.world;
+        let share = (world > 1)
+            .then(|| sparkflash_model::TpPlan::new(world, self.tp_rank))
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        body.run(
+            &RowsCx::new(self.cuda, n, share).with_segments(&segments),
+            (chunk, recurrent.scan),
+            &geometry,
+            scratch,
+            (Deviceptr(b.normed), Deviceptr(b.attn_out)),
+            (
+                crate::plan::description().values().norm_eps as f32,
+                *lower_bound,
+            ),
+        )
+        .map_err(|error| format!("rows layer {layer}: {error}"))?;
+        self.reduce_layer_rows(
+            rows,
+            "all_reduce",
+            span(b.attn_out, n * dim * 2),
+            span(b.reduced, n * dim * 2),
+            n,
+        )
     }
 
     /// A dense-FFN block's MLP: the attention's post and the FFN seam (the fused block's
@@ -2579,7 +2977,7 @@ impl DeviceLayer<'_> {
 
     /// A layer's all-reduce of `n` rows: on the collective stream when `rows` is a paired bulk
     /// chunk ([RowsState::overlap]), else on the run's stream.
-    fn reduce_layer_rows(
+    pub(super) fn reduce_layer_rows(
         &self,
         rows: &RowsState,
         stage: &'static str,
@@ -5281,26 +5679,31 @@ impl DeviceLayer<'_> {
             || samplers.iter().all(|(other, _)| other.is_greedy());
         let b = rows.b;
         let dim = self.dim;
-        rows.hc_collapse(
-            self.cuda,
-            b.pre_mix,
-            b.stream,
-            b.lm_hidden,
-            tail.buffers.certified_count.0,
-            (1, n, 0),
-        )?;
-        let norm = sparkflash_kernels::rmsnorm_launch::RmsNormLaunchParams {
-            x: Deviceptr(b.lm_hidden),
-            weight: tail.norm_weight,
-            out: Deviceptr(b.lm_normed),
-            rows: n as u32,
-            cols: dim as u32,
-            eps: tail.eps,
-            trace_ring: 0,
-            layer_id: 0,
-            step_seq: 0,
-        };
-        sparkflash_kernels::rmsnorm_launch::launch(self.cuda, self.row_norm.1, &norm)?;
+        if rows.stated.is_some() {
+            // A stated stack folds its streams and norms them in its producer's types.
+            self.stated_head(rows, tail.norm_weight, tail.eps, n)?;
+        } else {
+            rows.hc_collapse(
+                self.cuda,
+                b.pre_mix,
+                b.stream,
+                b.lm_hidden,
+                tail.buffers.certified_count.0,
+                (1, n, 0),
+            )?;
+            let norm = sparkflash_kernels::rmsnorm_launch::RmsNormLaunchParams {
+                x: Deviceptr(b.lm_hidden),
+                weight: tail.norm_weight,
+                out: Deviceptr(b.lm_normed),
+                rows: n as u32,
+                cols: dim as u32,
+                eps: tail.eps,
+                trace_ring: 0,
+                layer_id: 0,
+                step_seq: 0,
+            };
+            sparkflash_kernels::rmsnorm_launch::launch(self.cuda, self.row_norm.1, &norm)?;
+        }
         let chunks = crate::tp4_tail::chunks_per_rank();
         let vocab = crate::plan::vocab_per_rank();
         let truncated: Vec<bool> = samplers.iter().map(|(s, _)| s.truncated()).collect();

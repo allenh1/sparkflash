@@ -1726,13 +1726,23 @@ impl DeviceLayer<'_> {
                             recurrent.geometry.conv_width(),
                             recurrent.geometry.value_width(),
                         );
-                        let g = recurrent.rows;
-                        buffers.extend([
-                            ("gdn_raw", g.raw.0, n * conv * 4),
-                            ("gdn_z", g.z.0, n * value * 4),
-                            ("gdn_mixed", g.mixed.0, n * conv * 4),
-                            ("gdn_gated", g.attended.0, n * value * 4),
-                        ]);
+                        match &recurrent.body {
+                            super::rows::RecurrentBody::Gdn { rows: g, .. } => {
+                                buffers.extend([
+                                    ("gdn_raw", g.raw.0, n * conv * 4),
+                                    ("gdn_z", g.z.0, n * value * 4),
+                                    ("gdn_mixed", g.mixed.0, n * conv * 4),
+                                    ("gdn_gated", g.attended.0, n * value * 4),
+                                ]);
+                            }
+                            super::rows::RecurrentBody::Kda { rows: g, .. } => {
+                                buffers.extend([
+                                    ("kda_raw", g.raw.0, n * conv * 4),
+                                    ("kda_mixed", g.mixed.0, n * conv * 4),
+                                    ("kda_attended", g.attended.0, n * value * 4),
+                                ]);
+                            }
+                        }
                     }
                     self.rows_dump(dir, &name, &buffers, p0, n)?;
                 }
@@ -2037,7 +2047,7 @@ pub(super) fn cut_step(
 pub(super) fn generate(
     device: &mut DeviceLayer<'_>,
     rows: &RowsState,
-    draft: &DraftState,
+    draft: Option<&DraftState>,
     inputs: &SpecInputs<'_>,
     k: usize,
     request: &SpecRequest<'_>,
@@ -2055,7 +2065,7 @@ pub(super) fn generate(
 pub(super) fn run_spec(
     device: &mut DeviceLayer<'_>,
     rows: &RowsState,
-    draft: &DraftState,
+    draft: Option<&DraftState>,
     inputs: &SpecInputs<'_>,
     k: usize,
     max_new: usize,
@@ -2146,7 +2156,7 @@ fn sampler_from_env() -> Result<Sampler, String> {
 pub(super) fn serve(
     device: &mut DeviceLayer<'_>,
     rows: &RowsState,
-    draft: &DraftState,
+    draft: Option<&DraftState>,
     inputs: &SpecInputs<'_>,
     k: usize,
     link: &mut dyn DeviceLink,
@@ -2171,7 +2181,7 @@ pub(super) fn serve(
 pub(super) fn serve_walk(
     device: &mut DeviceLayer<'_>,
     rows: &RowsState,
-    draft: &DraftState,
+    draft: Option<&DraftState>,
     inputs: &SpecInputs<'_>,
     k: usize,
     walk: &std::sync::mpsc::Receiver<crate::device_link::WalkRequest>,

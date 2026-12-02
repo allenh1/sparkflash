@@ -226,10 +226,77 @@ pub struct GdnGeometry {
     pub conv: usize,
 }
 
+/// A Kimi Delta Attention layer's geometry in a DeepSeek-shaped stack
+/// (`text_config.linear_attn_config`, the GLM-5.3-Flash spelling).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct KdaGeometry {
+    /// Heads (`num_heads`); the query, key and value share them.
+    pub heads: usize,
+    /// One head's width (`head_dim`).
+    pub head_dim: usize,
+    /// The short convolution's taps (`short_conv_kernel_size`).
+    pub conv: usize,
+    /// The forget gate's lower bound (`gate_lower_bound`).
+    pub lower_bound: f64,
+}
+
+/// The absorbed (V3-form) MLA's latent: the queries read the key/value latent through `kv_b`'s
+/// key rows, and the mixed latent leaves through its value rows. A stack whose layout states
+/// the single-latent form has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbsorbedLatent {
+    /// The key/value latent's width (`kv_lora_rank`).
+    pub kv_lora_rank: usize,
+    /// One head's value width (`v_head_dim`).
+    pub v_head_dim: usize,
+}
+
+/// The wiring a description states beside the release's, each from a layout fact cited to the
+/// producer's line (`models/layouts/*.toml`). The release states its own schedule (the previous
+/// sublayer's mix, the last pre-mix at the head, f32 values, no pooled keys) and carries `None`,
+/// so its open manifest records no field for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StatedWiring {
+    /// Each sublayer collapses the copies with the pre-mix its own connection computed
+    /// (`manifold_hyper_connection.collapse = own_mix`), not the sublayer's before it.
+    pub own_mix: bool,
+    /// The head folds the copies by their unweighted mean (`head_fold = mean`), not through the
+    /// last pre-mix.
+    pub mean_fold: bool,
+    /// The producer's type map (`manifold_hyper_connection.stream_update = bfloat16`): the
+    /// streams, every module output and every norm's output are BF16, and the values stay f32
+    /// only where the producer casts them (the norms' mean square, the mix coefficients and
+    /// Sinkhorn, the router, the indexer's scores and pool softmax, the attention's softmax and
+    /// the KDA decay, recurrence and state).
+    pub bf16_stream: bool,
+    /// An FP8 linear's input is quantised at run time on tiles this wide, E4M3 codes at
+    /// `amax / 448` in f32 (`quantization_config.activation_scheme = dynamic`); zero when the
+    /// stored format reads its input unquantised.
+    pub activation_tile: usize,
+    /// The indexer's keys are pooled by this many positions (`index_kpool` under
+    /// `indexer.pool_compress`); zero for an indexer over single keys.
+    pub index_pool: usize,
+    /// The selection appends the incomplete pool's visible positions
+    /// (`index_kpool_always_select_tail`).
+    pub index_tail: bool,
+}
+
+impl StatedWiring {
+    /// Whether every field is the release's, so a description states nothing beside it.
+    #[must_use]
+    pub fn is_release(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Whether a width is zero: a stack without the block it sizes, whose field the open manifest
 /// leaves out so the released configuration records the fields it always has.
 fn is_zero(value: &usize) -> bool {
     *value == 0
+}
+
+fn is_unset(value: &f64) -> bool {
+    *value == 0.0
 }
 
 /// A backbone block's token mixer, as [ModelConfig::mixer] answers it.
@@ -241,6 +308,8 @@ pub enum Mixer {
     Gqa(GqaGeometry),
     /// A Gated DeltaNet, with the stack's geometry.
     Gdn(GdnGeometry),
+    /// Kimi Delta Attention, with the stack's geometry.
+    Kda(KdaGeometry),
 }
 
 /// The hyperparameters of one DeepSeek-V4.1-Flash-shaped model.
@@ -273,6 +342,24 @@ pub struct ModelConfig {
     /// The Gated DeltaNet layers' geometry; `None` without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gdn: Option<GdnGeometry>,
+    /// The backbone blocks whose token mixer is Kimi Delta Attention instead of MLA
+    /// (`linear_attn_config.kda_layers`), ascending. The released stack has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kda_layers: Vec<usize>,
+    /// The Kimi Delta Attention layers' geometry; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kda: Option<KdaGeometry>,
+    /// The absorbed MLA's latent, when the layout states that form; `None` for the released
+    /// single-latent form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absorbed_latent: Option<AbsorbedLatent>,
+    /// The pooled indexer's key LayerNorm epsilon (`sparse_indexer.key_norm_eps`), zero for a
+    /// stack whose indexer has no key norm of its own.
+    #[serde(default, skip_serializing_if = "is_unset")]
+    pub index_key_norm_eps: f64,
+    /// The wiring the description states beside the release's; `None` for the release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiring: Option<StatedWiring>,
     /// Backbone blocks.
     pub n_layers: usize,
     /// DSpark MTP stages, which the checkpoint names `mtp.{0..n_mtp_layers-1}`.
@@ -526,6 +613,11 @@ impl ModelConfig {
             gqa: None,
             gdn_layers: Vec::new(),
             gdn: None,
+            kda_layers: Vec::new(),
+            kda: None,
+            absorbed_latent: None,
+            index_key_norm_eps: 0.0,
+            wiring: None,
             n_layers: 2,
             n_mtp_layers: 1,
             dspark_block_size: 2,
@@ -623,7 +715,11 @@ impl ModelConfig {
                 "RoPE rotates pairs, so this must be even".into(),
             );
         }
-        if self.o_groups == 0 || self.o_lora_rank == 0 || self.q_lora_rank == 0 {
+        // The absorbed form leaves through `wo` whole; only the grouped output has groups.
+        let grouped_output = self.absorbed_latent.is_none();
+        if (grouped_output && (self.o_groups == 0 || self.o_lora_rank == 0))
+            || self.q_lora_rank == 0
+        {
             return bad(
                 "o_groups",
                 "the attention projections must be non-zero".into(),
@@ -644,8 +740,12 @@ impl ModelConfig {
                 "top-k must be in 1..=n_routed_experts".into(),
             );
         }
-        if self.dspark_n_activated_experts == 0
-            || self.dspark_n_activated_experts > self.dspark_n_routed_experts
+        // A stack whose draft taps no target layers runs no DSpark stage, so it routes no
+        // draft experts.
+        let drafts = !self.dspark_target_layer_ids.is_empty();
+        if drafts
+            && (self.dspark_n_activated_experts == 0
+                || self.dspark_n_activated_experts > self.dspark_n_routed_experts)
         {
             return bad(
                 "dspark_n_activated_experts",
@@ -718,13 +818,15 @@ impl ModelConfig {
                 format!("layer {id} is not a backbone layer"),
             );
         }
-        if self.engram_n_heads == 0 || self.engram_head_dim == 0 {
+        if !self.engram_layer_ids.is_empty()
+            && (self.engram_n_heads == 0 || self.engram_head_dim == 0)
+        {
             return bad(
                 "engram_head_dim",
                 "the Engram heads must be non-zero".into(),
             );
         }
-        if self.dspark_target_layer_ids.len() != self.n_mtp_layers {
+        if drafts && self.dspark_target_layer_ids.len() != self.n_mtp_layers {
             return bad(
                 "dspark_target_layer_ids",
                 format!(
@@ -749,7 +851,11 @@ impl ModelConfig {
                 );
             }
         }
-        if self.window_size == 0 || self.hc_mult == 0 || self.hc_sinkhorn_iters == 0 {
+        // The window is the single-latent MLA's ring; the absorbed form keeps every position.
+        if (grouped_output && self.window_size == 0)
+            || self.hc_mult == 0
+            || self.hc_sinkhorn_iters == 0
+        {
             return bad(
                 "window_size",
                 "the attention and mHC widths must be non-zero".into(),
@@ -772,8 +878,15 @@ impl ModelConfig {
         self.vision_n_layers.is_some_and(|layers| layers > 0)
     }
 
-    /// The token mixer of backbone block `layer`: grouped-query attention or a Gated DeltaNet
-    /// where [Self::gqa_layers] or [Self::gdn_layers] lists it, with the stack's geometry, and MLA
+    /// The wiring the description states beside the release's (the release's own when none).
+    #[must_use]
+    pub fn stated(&self) -> StatedWiring {
+        self.wiring.unwrap_or_default()
+    }
+
+    /// The token mixer of backbone block `layer`: grouped-query attention, a Gated DeltaNet or
+    /// Kimi Delta Attention where [Self::gqa_layers], [Self::gdn_layers] or [Self::kda_layers]
+    /// lists it, with the stack's geometry, and MLA
     /// otherwise. Every reader of a block's mixer asks here, so a stacked block has one answer.
     ///
     /// # Errors
@@ -783,6 +896,11 @@ impl ModelConfig {
         if self.gdn_layers.contains(&layer) {
             return self.gdn.map(Mixer::Gdn).ok_or_else(|| {
                 format!("block {layer} is a Gated DeltaNet and the stack has no geometry")
+            });
+        }
+        if self.kda_layers.contains(&layer) {
+            return self.kda.map(Mixer::Kda).ok_or_else(|| {
+                format!("block {layer} is Kimi Delta Attention and the stack has no geometry")
             });
         }
         if self.gqa_layers.contains(&layer) {
@@ -846,7 +964,9 @@ impl ModelConfig {
 mod released {
     use serde::Deserialize;
 
-    use super::{ConfigError, GdnGeometry, GqaGeometry, ModelConfig, default_gate_temp};
+    use super::{
+        ConfigError, GdnGeometry, GqaGeometry, KdaGeometry, ModelConfig, default_gate_temp,
+    };
 
     use sparkflash_model::architecture::GDN_LAYER_TYPE;
 
@@ -941,6 +1061,10 @@ mod released {
         /// The conv's taps.
         #[serde(default)]
         linear_conv_kernel_dim: Option<usize>,
+        /// The Kimi Delta Attention geometry (the GLM-5.3-Flash spelling). Beside it the
+        /// `linear_attention` blocks are KDA, not a Gated DeltaNet.
+        #[serde(default)]
+        linear_attn_config: Option<LinearAttnConfig>,
         /// The Gated DeltaNet's output gate; SiLU, the Qwen3-Next default, is the only one a
         /// DeepSeek-shaped stack runs.
         #[serde(default)]
@@ -1071,6 +1195,21 @@ mod released {
         num_attention_heads: usize,
         num_key_value_heads: usize,
         head_dim: usize,
+    }
+
+    /// `text_config.linear_attn_config`: the Kimi Delta Attention blocks' geometry. Every width
+    /// is required; the block lists, when stated, must name the `layer_types` blocks.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LinearAttnConfig {
+        num_heads: usize,
+        head_dim: usize,
+        short_conv_kernel_size: usize,
+        gate_lower_bound: f64,
+        #[serde(default)]
+        kda_layers: Option<Vec<usize>>,
+        #[serde(default)]
+        full_attn_layers: Option<Vec<usize>>,
     }
 
     /// `vision_config`: the tower the released checkpoint carries.
@@ -1289,6 +1428,7 @@ mod released {
 
         let mut gqa_layers = Vec::new();
         let mut gdn_layers = Vec::new();
+        let mut kda_layers = Vec::new();
         if let Some(types) = text.layer_types.as_ref() {
             if types.len() != text.num_hidden_layers {
                 return Err(ConfigError::Invalid {
@@ -1304,6 +1444,9 @@ mod released {
                 match kind.as_str() {
                     "compressed_attention" => {}
                     sparkflash_model::architecture::GQA_LAYER_TYPE => gqa_layers.push(layer),
+                    GDN_LAYER_TYPE if text.linear_attn_config.is_some() => {
+                        kda_layers.push(layer);
+                    }
                     GDN_LAYER_TYPE => gdn_layers.push(layer),
                     other => {
                         return Err(ConfigError::Invalid {
@@ -1342,6 +1485,60 @@ mod released {
                 });
             }
             (None, true) => None,
+        };
+        let kda = match (&text.linear_attn_config, kda_layers.is_empty()) {
+            (Some(linear), false) => {
+                if let Some(stated) = linear.kda_layers.as_ref().filter(|s| **s != kda_layers) {
+                    return Err(ConfigError::Invalid {
+                        field: "text_config.linear_attn_config.kda_layers",
+                        detail: format!(
+                            "names {stated:?} and layer_types makes {kda_layers:?} linear_attention"
+                        ),
+                    });
+                }
+                if let Some(full) = linear.full_attn_layers.as_ref() {
+                    let others: Vec<usize> = (0..text.num_hidden_layers)
+                        .filter(|layer| !kda_layers.contains(layer))
+                        .collect();
+                    if *full != others {
+                        return Err(ConfigError::Invalid {
+                            field: "text_config.linear_attn_config.full_attn_layers",
+                            detail: format!(
+                                "names {full:?} and layer_types leaves {others:?} as attention"
+                            ),
+                        });
+                    }
+                }
+                if linear.num_heads == 0
+                    || linear.head_dim == 0
+                    || linear.short_conv_kernel_size == 0
+                    || !linear.gate_lower_bound.is_finite()
+                {
+                    return Err(ConfigError::Invalid {
+                        field: "text_config.linear_attn_config",
+                        detail: format!(
+                            "{} heads of {} with a {}-tap conv and lower bound {}; Kimi Delta Attention needs nonzero widths, one tap or more and a finite bound",
+                            linear.num_heads,
+                            linear.head_dim,
+                            linear.short_conv_kernel_size,
+                            linear.gate_lower_bound
+                        ),
+                    });
+                }
+                Some(KdaGeometry {
+                    heads: linear.num_heads,
+                    head_dim: linear.head_dim,
+                    conv: linear.short_conv_kernel_size,
+                    lower_bound: linear.gate_lower_bound,
+                })
+            }
+            (Some(_), true) => {
+                return Err(ConfigError::Invalid {
+                    field: "text_config.linear_attn_config",
+                    detail: "the document states Kimi Delta Attention geometry and no block is linear_attention".to_owned(),
+                });
+            }
+            (None, _) => None,
         };
         let linear = [
             text.linear_num_key_heads,
@@ -1434,6 +1631,11 @@ mod released {
             gqa,
             gdn_layers,
             gdn,
+            kda_layers,
+            kda,
+            absorbed_latent: None,
+            index_key_norm_eps: 0.0,
+            wiring: None,
             n_layers: text.num_hidden_layers,
             n_mtp_layers: text.num_nextn_predict_layers,
             dspark_block_size: text.dspark_block_size,

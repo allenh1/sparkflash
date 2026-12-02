@@ -242,6 +242,10 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
                     },
                 );
             }
+            Converter::Glm if std::env::var_os("SPARKFLASH_ON_BASE").is_some() => {
+                // W1: GLM's ranks in the base's converted format (stated splits + stored
+                // formats from the description), opened by load_converted_rank_arena.
+            }
             Converter::Glm => {
                 let config = Glm5NextConfig::from_json(&text)
                     .map_err(|error| unparsed(error.to_string()))?;
@@ -811,7 +815,7 @@ mod tests {
         let ckpt = tempfile::tempdir().expect("ckpt");
         fs::write(
             ckpt.path().join("config.json"),
-            include_str!("../../sparkflash-model-glm5-next/config/glm53_flash.hf.json"),
+            include_str!("../../../models/configs/glm53_flash.hf.json"),
         )
         .expect("write config");
         let error = run_lines(&[

@@ -55,6 +55,39 @@ pub(super) fn slide_floor(pos: usize) -> usize {
     pos.saturating_sub(SLIDE_KEEP) / SLIDE_STEP * SLIDE_STEP
 }
 
+/// Reserves one absorbed MLA block's lane regions in [ABSORBED_REGIONS]'s order:
+/// `[latent, scales, index_keys, index_gates, pooled_keys]`.
+pub(super) fn plan_absorbed_regions(
+    layout: &mut Layout,
+    max_positions: usize,
+    plan: super::stated::AbsorbedRegionPlan,
+) -> [Option<usize>; ABSORBED_REGIONS] {
+    let latent = Some(layout.part(
+        max_positions * plan.latent_row_bytes,
+        plan.latent_row_bytes,
+        0,
+    ));
+    let scales = plan
+        .scale_row_bytes
+        .map(|row| layout.part(max_positions * row, row, 0));
+    let [keys, gates, pooled] = match plan.indexer {
+        Some((key_row, pool)) => {
+            let keys_off = layout.reserve(max_positions * key_row);
+            layout.window(keys_off, max_positions * key_row, key_row);
+            let gates_off = layout.reserve(max_positions * key_row);
+            layout.window(gates_off, max_positions * key_row, key_row);
+            let pooled_off = layout.part(
+                max_positions.div_ceil(pool) * key_row,
+                key_row.div_ceil(pool),
+                0,
+            );
+            [Some(keys_off), Some(gates_off), Some(pooled_off)]
+        }
+        None => [None, None, None],
+    };
+    [latent, scales, keys, gates, pooled]
+}
+
 /// Where each part of a lane starts, relative to the lane's base.
 #[derive(Clone, Debug)]
 struct Offsets {
@@ -72,7 +105,16 @@ struct Offsets {
     /// Per layer, a Gated DeltaNet block's (conv history, state), each touched whole; `None` at
     /// every other block.
     recurrent: Vec<Option<(usize, usize)>>,
+    /// Per layer, a stated absorbed MLA block's regions ([ABSORBED_REGIONS]), position-addressed;
+    /// `None` at every other block, and `None` inside the array for regions a mode or shared
+    /// indexer does not carry (E4M3 scales in f32 mode; indexer caches on shared-indexer layers).
+    absorbed: Vec<Option<[Option<usize>; ABSORBED_REGIONS]>>,
 }
+
+/// A stated absorbed MLA block's lane regions, in the bodies' order: the latent cache and its
+/// block scales ([sparkflash_ops::roles::AbsorbedMla]), then the pooled indexer's keys, gates and
+/// pooled keys ([sparkflash_ops::roles::PooledIndexer]).
+pub(super) const ABSORBED_REGIONS: usize = 5;
 
 /// One lane's device pointers, as the DeviceLayer fields hold them.
 #[derive(Clone, Debug)]
@@ -86,6 +128,7 @@ pub(super) struct LanePointers {
     pub(super) draft: Vec<(u64, u64)>,
     pub(super) grouped: Vec<Option<(u64, u64)>>,
     pub(super) recurrent: Vec<Option<(u64, u64)>>,
+    pub(super) absorbed: Vec<Option<[u64; ABSORBED_REGIONS]>>,
 }
 
 /// The host counters of a lane's device state, swapped in and out with its pointers.
@@ -169,6 +212,11 @@ impl Lanes<'_> {
                 .recurrent
                 .iter()
                 .map(|part| part.map(|(history, state)| (at(history), at(state))))
+                .collect(),
+            absorbed: o
+                .absorbed
+                .iter()
+                .map(|part| part.map(|regions| regions.map(|offset| offset.map_or(0, at))))
                 .collect(),
         }
     }
@@ -322,9 +370,10 @@ impl<'a> DeviceLayer<'a> {
         if count == 0 {
             return Err("lanes: zero lanes".to_owned());
         }
-        let Some(ring) = self.seam_ring else {
-            return Err("lanes: the run has no compressor ring".to_owned());
-        };
+        // A stack with no compressed layer has no compressor ring (attach_seam_ring), and its
+        // lanes carry no ring, store or index keys.
+        let ring = self.seam_ring;
+        let compressed = ring.is_some();
         let cuda = self.cuda;
         let granularity = cuda
             .vmm_granularity()
@@ -344,10 +393,14 @@ impl<'a> DeviceLayer<'a> {
             );
         }
         let owners = self.kv_source_layers.len().max(1);
-        let ring_span = owners * ring.rows * ring.head_dim * 4;
+        let ring_span = ring.map_or(0, |ring| owners * ring.rows * ring.head_dim * 4);
         let wkv = layout.part(ring_span, 0, 0);
         let wgate = layout.part(ring_span, 0, 0);
-        let (code_bytes, scale_bytes) = seam_store_owner_bytes(self.max_positions)?;
+        let (code_bytes, scale_bytes) = if compressed {
+            seam_store_owner_bytes(self.max_positions)?
+        } else {
+            (0, 0)
+        };
         let min_rows = sparkflash_kernels::attention_operands::EXPANDED_ROWS;
         // The owners of a store are contiguous (owner o at o * the owner's bytes).
         let mut owner_parts = |bytes: usize, row_bytes: usize, min_rows: usize| {
@@ -359,8 +412,12 @@ impl<'a> DeviceLayer<'a> {
         };
         let store_codes = owner_parts(code_bytes, CODE_BYTES, min_rows);
         let store_scales = owner_parts(scale_bytes, SCALE_BYTES, min_rows);
-        let key_bytes = self.max_positions * self.index_head_dim * 4;
-        let index_keys = owner_parts(key_bytes.max(4), self.index_head_dim * 4, 0);
+        let key_bytes = if compressed {
+            (self.max_positions * self.index_head_dim * 4).max(4)
+        } else {
+            0
+        };
+        let index_keys = owner_parts(key_bytes, self.index_head_dim * 4, 0);
         let mut draft = vec![(0usize, 0usize); crate::plan::n_mtp_layers()];
         let draft_rows = geometry.draft_ring_rows.max(1);
         let latent = self.head_width as usize;
@@ -386,6 +443,18 @@ impl<'a> DeviceLayer<'a> {
                 ));
             }
         }
+        // A stated absorbed MLA block's latent cache (E4M3 codes + f32 block scales by default, or
+        // f32 latent when attention.latent_cache = "f32"), plus the pooled indexer's caches on
+        // layers that own an indexer. The raw indexer keys and gates are only read while pooling
+        // the incomplete tail of kpool tokens, so they slide behind SLIDE_KEEP; pooled keys hold
+        // one row per kpool positions.
+        let mut absorbed = vec![None; layers];
+        for plan in super::stated::absorbed_regions()? {
+            let slot = absorbed
+                .get_mut(plan.layer)
+                .ok_or_else(|| format!("lanes: absorbed block {} of {layers} layers", plan.layer))?;
+            *slot = Some(plan_absorbed_regions(&mut layout, self.max_positions, plan));
+        }
         // A Gated DeltaNet block's conv history and state, each a sequence's whole, then one
         // checkpoint arena for them all: nothing at all for a stack with no recurrent block.
         let mut recurrent = vec![None; layers];
@@ -393,15 +462,10 @@ impl<'a> DeviceLayer<'a> {
         let mut recurrent_sizes = Vec::new();
         if let Some(geometry) = super::rows::recurrent_geometry()? {
             recurrent_sizes = super::rows::recurrent_sizes(&geometry);
-            for (block, &layer) in crate::plan::description()
-                .values()
-                .gdn_layers
-                .iter()
-                .enumerate()
-            {
-                let slot = recurrent.get_mut(layer).ok_or_else(|| {
-                    format!("lanes: Gated DeltaNet block {layer} of {layers} layers")
-                })?;
+            for (block, &layer) in super::rows::recurrent_layers().iter().enumerate() {
+                let slot = recurrent
+                    .get_mut(layer)
+                    .ok_or_else(|| format!("lanes: recurrent block {layer} of {layers} layers"))?;
                 *slot = Some((
                     layout.state(recurrent_sizes[2 * block]),
                     layout.state(recurrent_sizes[2 * block + 1]),
@@ -421,6 +485,7 @@ impl<'a> DeviceLayer<'a> {
             draft,
             grouped,
             recurrent,
+            absorbed,
         };
 
         // The single sequence's state goes before the lanes take memory.
@@ -428,12 +493,16 @@ impl<'a> DeviceLayer<'a> {
         let mut freed = vec![
             Deviceptr(self.kv_cache.device),
             Deviceptr(self.kv_ring_base),
-            ring.wkv,
-            ring.wgate,
-            ring.store_codes,
-            ring.store_scales,
-            ring.index_keys,
         ];
+        if let Some(ring) = ring {
+            freed.extend([
+                ring.wkv,
+                ring.wgate,
+                ring.store_codes,
+                ring.store_scales,
+                ring.index_keys,
+            ]);
+        }
         freed.retain(|ptr| ptr.0 != 0);
         cuda.free_buffers(&freed.iter().collect::<Vec<_>>());
         self.kv_cache_off = true;

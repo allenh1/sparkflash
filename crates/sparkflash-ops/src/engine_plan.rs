@@ -233,6 +233,17 @@ pub struct PlanTensor {
     pub split: String,
     /// Whether this rank binds it on the device (`resident`) or a host seam reads it.
     pub placement: String,
+    /// The base forward's name for it, when the checkpoint spells it otherwise (the layout's
+    /// `slot`); the forward reads every tensor by [PlanTensor::base_name].
+    pub slot: Option<String>,
+}
+
+impl PlanTensor {
+    /// The name the base forward reads this tensor by: its slot, else its stored name.
+    #[must_use]
+    pub fn base_name(&self) -> &str {
+        self.slot.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// The catalogue's DeepSeek symbols, grouped by the part that launches them.
@@ -343,6 +354,8 @@ impl EnginePlan {
         for requirement in &mut globals {
             requirement.geometry.model = Some(model);
         }
+        let stacks = plan_stacks(&architecture);
+        let whole = whole_recurrent_blocks(&architecture, &stacks);
         let steps = architecture.steps();
         if steps.len() != architecture.layers.len() {
             return Err(PlanError::Invalid(format!(
@@ -365,7 +378,7 @@ impl EnginePlan {
                 );
                 requirements.push(PartRequirement {
                     part: *part,
-                    geometry: geometry_for(*part, layer, &architecture, &tp)?,
+                    geometry: geometry_for(*part, layer, &architecture, &tp, &whole)?,
                     format: format.unwrap_or_else(|| format_of_precision(precision.dense)),
                 });
             }
@@ -378,7 +391,7 @@ impl EnginePlan {
                 }
                 // A layout also claims the layer's norms, which are shared global parts rather
                 // than steps of the block walk. Only a part the walk can place gets a row here.
-                let Ok(geometry) = geometry_for(*part, layer, &architecture, &tp) else {
+                let Ok(geometry) = geometry_for(*part, layer, &architecture, &tp, &whole) else {
                     continue;
                 };
                 let role = if *part == Part::ShortConv {
@@ -409,8 +422,7 @@ impl EnginePlan {
                 requirements,
             });
         }
-        let model_facts = model_facts(&architecture);
-        let stacks = plan_stacks(&architecture);
+        let model_facts = architecture.model_facts();
         let tensors = plan_tensors(&architecture, &tp, &stacks);
         let symbols = part_symbols(&architecture);
         Ok(Self {
@@ -855,448 +867,6 @@ fn winning_format(entries: Vec<(StoredFormat, usize)>) -> Option<StoredFormat> {
         .map(|(format, _)| format)
 }
 
-/// The model-wide facts the open manifest names, read from the typed architecture and the
-/// layout's config vars.
-///
-/// The names are the baseline manifest's names, not a second vocabulary: a value the forward
-/// reads at open is carried here once, on the plan, so a backend never re-parses the checkpoint.
-fn model_facts(architecture: &Architecture) -> BTreeMap<String, FactValue> {
-    let mut facts = BTreeMap::new();
-    use sparkflash_model::architecture::AttentionKind;
-    // A grouped-query layer inside an MLA stack carries its own geometry (the `gqa_*` facts
-    // below); the stack-wide attention facts are the MLA layers'. No other stack mixes the two.
-    let mla_stack = architecture
-        .layers
-        .iter()
-        .any(|layer| matches!(layer.attention.kind, AttentionKind::Mla { .. }));
-    // A Gated DeltaNet layer in an MLA stack likewise carries its own geometry (`gdn_*`).
-    let foreign_gqa = |layer: &sparkflash_model::architecture::Layer| {
-        mla_stack && matches!(layer.attention.kind, AttentionKind::Gqa { .. })
-    };
-    let foreign_gdn =
-        |layer: &sparkflash_model::architecture::Layer| whole_recurrent_block(architecture, layer);
-    let first = architecture
-        .layers
-        .iter()
-        .find(|layer| !foreign_gqa(layer) && !foreign_gdn(layer));
-    let first_moe = architecture.first_moe();
-    let first_hyper = architecture
-        .layers
-        .iter()
-        .find_map(|layer| match &layer.residual {
-            sparkflash_model::architecture::Residual::Hyper(hyper) => Some(hyper),
-            _ => None,
-        });
-    let first_mla = architecture
-        .layers
-        .iter()
-        .find_map(|layer| match &layer.attention.kind {
-            sparkflash_model::architecture::AttentionKind::Mla {
-                q_lora_rank,
-                groups,
-                ..
-            } => Some((*q_lora_rank, *groups)),
-            _ => None,
-        });
-    let mut put = |name: &str, value: FactValue| {
-        facts.insert(name.to_owned(), value);
-    };
-    put(
-        "vocab_size",
-        FactValue::Integer(architecture.vocab_size as i64),
-    );
-    put("dim", FactValue::Integer(architecture.hidden_size as i64));
-    put(
-        "n_layers",
-        FactValue::Integer(architecture.layers.len() as i64),
-    );
-    put("norm_eps", FactValue::Float(architecture.norm_epsilon));
-    put(
-        "image_token_id",
-        architecture
-            .tokens
-            .image_token_id
-            .map_or(FactValue::Null, |id| FactValue::Integer(i64::from(id))),
-    );
-    put(
-        "dtype",
-        FactValue::Text(
-            architecture
-                .quantization
-                .method
-                .clone()
-                .unwrap_or_else(|| "bf16".to_owned()),
-        ),
-    );
-    put(
-        "expert_dtype",
-        FactValue::Text(
-            architecture
-                .quantization
-                .expert
-                .clone()
-                .unwrap_or_else(|| "bf16".to_owned()),
-        ),
-    );
-    if let Some(attention) = first.map(|layer| &layer.attention) {
-        put("n_heads", FactValue::Integer(attention.heads as i64));
-        put("head_dim", FactValue::Integer(attention.head_dim as i64));
-        put(
-            "rope_head_dim",
-            FactValue::Integer(attention.rope.rotated_dims as i64),
-        );
-        put("rope_theta", FactValue::Float(attention.rope.theta));
-        put(
-            "window_size",
-            attention
-                .window
-                .map_or(FactValue::Null, |window| FactValue::Integer(window as i64)),
-        );
-    }
-    if let Some(scaling) = architecture
-        .layers
-        .iter()
-        .find_map(|layer| layer.attention.rope.scaling.as_ref())
-    {
-        put(
-            "original_seq_len",
-            FactValue::Integer(scaling.original_seq_len as i64),
-        );
-        put("rope_factor", FactValue::Float(scaling.factor));
-        put("beta_fast", FactValue::Float(scaling.beta_fast));
-        put("beta_slow", FactValue::Float(scaling.beta_slow));
-    }
-    if let Some((q_lora, groups)) = first_mla {
-        put(
-            "q_lora_rank",
-            q_lora.map_or(FactValue::Null, |rank| FactValue::Integer(rank as i64)),
-        );
-        if let Some(groups) = groups {
-            put("o_groups", FactValue::Integer(groups.groups as i64));
-            put("o_lora_rank", FactValue::Integer(groups.rank as i64));
-        }
-    }
-    // The layers whose FFN is one dense gated MLP, and its width: a stack that mixes them with
-    // MoE layers (`first_k_dense_replace`) runs them as their own part.
-    let dense_layers: Vec<i64> = architecture
-        .layers
-        .iter()
-        .enumerate()
-        .filter(|(_, layer)| matches!(layer.ffn, sparkflash_model::architecture::Ffn::Dense(_)))
-        .map(|(index, _)| index as i64)
-        .collect();
-    if let Some(dense) = architecture
-        .layers
-        .iter()
-        .find_map(|layer| match &layer.ffn {
-            sparkflash_model::architecture::Ffn::Dense(dense) => Some(dense),
-            sparkflash_model::architecture::Ffn::Moe(_) => None,
-        })
-    {
-        put("dense_ffn_layers", FactValue::Integers(dense_layers));
-        put(
-            "dense_inter_dim",
-            FactValue::Integer(dense.intermediate as i64),
-        );
-    }
-    // The grouped-query layers of an MLA stack, and their one geometry.
-    let gqa_layers: Vec<&sparkflash_model::architecture::Layer> = architecture
-        .layers
-        .iter()
-        .filter(|layer| foreign_gqa(layer))
-        .collect();
-    if let Some(gqa) = gqa_layers.first() {
-        let indices = gqa_layers.iter().map(|layer| layer.index as i64).collect();
-        put("gqa_layers", FactValue::Integers(indices));
-        put("gqa_heads", FactValue::Integer(gqa.attention.heads as i64));
-        if let AttentionKind::Gqa { kv_heads, .. } = gqa.attention.kind {
-            put("gqa_kv_heads", FactValue::Integer(kv_heads as i64));
-        }
-        put(
-            "gqa_head_dim",
-            FactValue::Integer(gqa.attention.head_dim as i64),
-        );
-        put(
-            "gqa_rotary",
-            FactValue::Integer(gqa.attention.rope.rotated_dims as i64),
-        );
-        put("gqa_rope_theta", FactValue::Float(gqa.attention.rope.theta));
-    }
-    let gdn_layers: Vec<&sparkflash_model::architecture::Layer> = architecture
-        .layers
-        .iter()
-        .filter(|layer| foreign_gdn(layer))
-        .collect();
-    if let Some(AttentionKind::Gdn(gdn)) = gdn_layers.first().map(|layer| &layer.attention.kind) {
-        let indices = gdn_layers.iter().map(|layer| layer.index as i64).collect();
-        put("gdn_layers", FactValue::Integers(indices));
-        put("gdn_key_heads", FactValue::Integer(gdn.key_heads as i64));
-        put(
-            "gdn_value_heads",
-            FactValue::Integer(gdn.value_heads as i64),
-        );
-        put("gdn_key_dim", FactValue::Integer(gdn.key_dim as i64));
-        put("gdn_value_dim", FactValue::Integer(gdn.value_dim as i64));
-        put("gdn_conv", FactValue::Integer(gdn.conv_kernel as i64));
-    }
-    if let Some(moe) = first_moe {
-        put("moe_inter_dim", FactValue::Integer(moe.intermediate as i64));
-        put(
-            "n_routed_experts",
-            FactValue::Integer(moe.routed_experts as i64),
-        );
-        put(
-            "n_shared_experts",
-            FactValue::Integer(moe.shared_experts as i64),
-        );
-        put(
-            "n_activated_experts",
-            FactValue::Integer(moe.active_experts as i64),
-        );
-        put(
-            "score_func",
-            FactValue::Text(
-                match moe.score {
-                    sparkflash_model::architecture::Score::Softmax => "softmax",
-                    sparkflash_model::architecture::Score::Sigmoid => "sigmoid",
-                    sparkflash_model::architecture::Score::SqrtSoftPlus => "sqrtsoftplus",
-                }
-                .to_owned(),
-            ),
-        );
-        put("route_scale", FactValue::Float(moe.routed_scaling));
-        put("norm_topk_prob", FactValue::Bool(moe.norm_topk));
-        put(
-            "swiglu_limit",
-            moe.clamp.map_or(FactValue::Null, FactValue::Float),
-        );
-    }
-    if let Some(hyper) = first_hyper {
-        put("hc_mult", FactValue::Integer(hyper.streams as i64));
-        put(
-            "hc_sinkhorn_iters",
-            FactValue::Integer(hyper.sinkhorn_iters as i64),
-        );
-        put("hc_eps", FactValue::Float(hyper.epsilon));
-    }
-    let kv_sources: Vec<i64> = architecture
-        .layers
-        .iter()
-        .filter(|layer| {
-            layer
-                .attention
-                .compression
-                .as_ref()
-                .is_some_and(|compression| compression.owns_keys)
-        })
-        .map(|layer| layer.index as i64)
-        .collect();
-    let index_sources: Vec<i64> = architecture
-        .layers
-        .iter()
-        .filter(|layer| layer.attention.indexer.is_some())
-        .map(|layer| layer.index as i64)
-        .collect();
-    put("kv_source_layers", FactValue::Integers(kv_sources));
-    put("index_source_layers", FactValue::Integers(index_sources));
-    let pool = architecture
-        .layers
-        .iter()
-        .find_map(|layer| layer.attention.indexer.as_ref()?.candidate_pool.as_ref());
-    put(
-        "candidate_source_layer",
-        pool.map_or(FactValue::Integer(0), |pool| {
-            FactValue::Integer(pool.source_layer as i64)
-        }),
-    );
-    put(
-        "candidate_topk_blocks",
-        pool.map_or(FactValue::Integer(0), |pool| {
-            FactValue::Integer(pool.blocks as i64)
-        }),
-    );
-    put(
-        "candidate_block_size",
-        pool.map_or(FactValue::Integer(0), |pool| {
-            FactValue::Integer(pool.block_size as i64)
-        }),
-    );
-    let indexer = architecture
-        .layers
-        .iter()
-        .find_map(|layer| layer.attention.indexer.as_ref());
-    if let Some(indexer) = indexer {
-        put("index_n_heads", FactValue::Integer(indexer.heads as i64));
-        put(
-            "index_head_dim",
-            FactValue::Integer(indexer.head_dim as i64),
-        );
-        put("index_topk", FactValue::Integer(indexer.topk as i64));
-    }
-    let compressed = architecture.layers.iter().find_map(|layer| {
-        layer
-            .attention
-            .compression
-            .as_ref()
-            .filter(|compression| compression.ratio > 0)
-            .map(|_| layer.attention.rope.theta)
-    });
-    put(
-        "compress_rope_theta",
-        compressed.map_or(FactValue::Null, FactValue::Float),
-    );
-    let mut ratios = Vec::with_capacity(architecture.layers.len());
-    for layer in &architecture.layers {
-        ratios.push(
-            layer
-                .attention
-                .compression
-                .as_ref()
-                .map_or(0, |compression| compression.ratio) as i64,
-        );
-    }
-    if let Some(mtp) = &architecture.mtp {
-        ratios.extend(std::iter::repeat_n(0, mtp.stages));
-        put("n_mtp_layers", FactValue::Integer(mtp.stages as i64));
-        put(
-            "dspark_block_size",
-            mtp.block_size
-                .map_or(FactValue::Null, |size| FactValue::Integer(size as i64)),
-        );
-        put(
-            "dspark_target_layer_ids",
-            FactValue::Integers(
-                mtp.target_layers
-                    .iter()
-                    .map(|layer| *layer as i64)
-                    .collect(),
-            ),
-        );
-        put(
-            "dspark_n_routed_experts",
-            mtp.routed_experts
-                .map_or(FactValue::Null, |count| FactValue::Integer(count as i64)),
-        );
-        put(
-            "dspark_n_activated_experts",
-            mtp.active_experts
-                .map_or(FactValue::Null, |count| FactValue::Integer(count as i64)),
-        );
-    }
-    put("compress_ratios", FactValue::Integers(ratios));
-    let engram_layers: Vec<i64> = architecture
-        .layers
-        .iter()
-        .filter(|layer| {
-            layer
-                .sides
-                .iter()
-                .any(|side| matches!(side, sparkflash_model::architecture::Side::Engram(_)))
-        })
-        .map(|layer| layer.index as i64)
-        .collect();
-    put("engram_layer_ids", FactValue::Integers(engram_layers));
-    if let Some(engram) = architecture.layers.iter().find_map(|layer| {
-        layer.sides.iter().find_map(|side| match side {
-            sparkflash_model::architecture::Side::Engram(engram) => Some(engram),
-            sparkflash_model::architecture::Side::Ple(_) => None,
-        })
-    }) {
-        put(
-            "engram_num_embeddings",
-            FactValue::Integers(engram.tables.iter().map(|rows| *rows as i64).collect()),
-        );
-        put(
-            "engram_max_ngram_size",
-            FactValue::Integer(engram.max_ngram as i64),
-        );
-        put(
-            "engram_pad_id",
-            FactValue::Integer(i64::from(engram.pad_id)),
-        );
-        put(
-            "engram_compressed_vocab_size",
-            FactValue::Integer(engram.compressed_vocab as i64),
-        );
-        put("engram_n_heads", FactValue::Integer(engram.heads as i64));
-        put(
-            "engram_head_dim",
-            FactValue::Integer(engram.head_dim as i64),
-        );
-        put(
-            "engram_vocab_size",
-            FactValue::Integer(engram.vocab_size as i64),
-        );
-    }
-    put(
-        "dspark_markov_rank",
-        FactValue::Integer(
-            architecture
-                .layout_vars
-                .get("markov_rank")
-                .copied()
-                .unwrap_or(0),
-        ),
-    );
-    put(
-        "dspark_noise_token_id",
-        FactValue::Integer(
-            architecture
-                .layout_vars
-                .get("noise_token")
-                .copied()
-                .unwrap_or(0),
-        ),
-    );
-    // The layout states the producer's ModelArgs default (model.py:67-68); the release stores
-    // no key for it, so the fallback is the one the reference constructor uses.
-    put(
-        "gate_temp",
-        FactValue::Float(
-            architecture
-                .layout_vars
-                .get("gate_temp")
-                .copied()
-                .unwrap_or(1) as f64,
-        ),
-    );
-    if let Some(vision) = &architecture.vision {
-        put("vision_n_layers", FactValue::Integer(vision.depth as i64));
-        put("vision_dim", FactValue::Integer(vision.hidden_size as i64));
-        put("vision_n_heads", FactValue::Integer(vision.heads as i64));
-        put(
-            "vision_inter_dim",
-            FactValue::Integer(vision.intermediate as i64),
-        );
-        put(
-            "vision_patch_size",
-            FactValue::Integer(vision.patch_size as i64),
-        );
-        put(
-            "vision_downsample_ratio",
-            FactValue::Integer(vision.spatial_merge as i64),
-        );
-        put(
-            "vision_max_n_token",
-            FactValue::Integer(
-                architecture
-                    .layout_vars
-                    .get("vision_max_tokens")
-                    .copied()
-                    .unwrap_or(0),
-            ),
-        );
-        put(
-            "vision_min_pixels",
-            FactValue::Integer(vision.min_pixels as i64),
-        );
-        // The released document stores `null`; the plan says so rather than inventing a cap.
-        put("vision_max_wh_ratio", FactValue::Null);
-        put("vision_rope_theta", FactValue::Float(vision.rope_theta));
-    }
-    facts
-}
-
 /// The description's stacks, preferring the layout's expanded claims when a layout matches.
 fn plan_stacks(architecture: &Architecture) -> Vec<Stack> {
     if let Ok(Some(layout)) = sparkflash_model::layout::matching(architecture)
@@ -1349,7 +919,12 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
                 for claim in &instance.claims {
                     claims.insert(
                         claim.name.clone(),
-                        (instance.part, Some(block.index), claim.split.clone()),
+                        (
+                            instance.part,
+                            Some(block.index),
+                            claim.split.clone(),
+                            claim.slot.clone(),
+                        ),
                     );
                 }
             }
@@ -1359,16 +934,28 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
     for index in 0..plan.len() {
         let spec = plan.spec_at(index);
         let rank = plan.rank_spec_at(index);
-        let global = match spec.name.as_str() {
+        // A block-scaled weight's inverse scale is claimed with its weight: it takes the
+        // weight's slot under the base's `.scale` spelling, the name the checkpoint opener reads
+        // it by (sparkflash_model::layout::checkpoint_names).
+        let slot = claims
+            .get(&spec.name)
+            .and_then(|claim| claim.3.clone())
+            .or_else(|| {
+                let stem = spec.name.strip_suffix(".weight_scale_inv")?;
+                let weight = claims.get(&format!("{stem}.weight"))?.3.as_deref()?;
+                Some(format!("{}.scale", weight.strip_suffix(".weight")?))
+            });
+        let base = slot.as_deref().unwrap_or(&spec.name);
+        let global = match base {
             "embed.weight" => Some(Part::Embedding),
             "head.weight" => Some(Part::LmHead),
             "norm.weight" => Some(Part::RmsNorm),
             _ => None,
         };
-        let (part, block, split) = claims
-            .get(&spec.name)
-            .cloned()
-            .unwrap_or_else(|| (global.unwrap_or(Part::Collective), None, "whole".to_owned()));
+        let (part, block, split) = claims.get(&spec.name).map_or_else(
+            || (global.unwrap_or(Part::Collective), None, "whole".to_owned()),
+            |claim| (claim.0, claim.1, claim.2.clone()),
+        );
         let elements = rank
             .shape
             .iter()
@@ -1402,21 +989,24 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
             part,
             block,
             split,
-            placement: if device_bound(&spec.name, part) {
+            placement: if device_bound(base, part) {
                 "resident".to_owned()
             } else {
                 "host".to_owned()
             },
+            slot,
         });
     }
     out
 }
 
-/// The DeepSeek image's symbols for each part instance the plan executes, grouped by part.
+/// The base image's symbols for each part instance the plan executes, grouped by part.
+///
+/// The base forward is the engine every description runs on (docs/engine/05-runtime-models.md),
+/// so its symbols are planned for any family: a description that states its own arithmetic
+/// launches the base's engine kernels (the norm, the head, the routed staging) beside its own
+/// part kinds, and an arm that still runs its own crate reads none of them.
 fn part_symbols(architecture: &Architecture) -> Vec<PartSymbols> {
-    if !architecture.family.starts_with("deepseek") {
-        return Vec::new();
-    }
     crate::parts::CATALOGUE
         .iter()
         .filter(|entry| {
@@ -1704,21 +1294,39 @@ fn global_requirements(
     Ok(globals)
 }
 
-/// Whether `layer` is a Gated DeltaNet block inside an MLA stack. The DeepSeek base runs such a
-/// block through the shared body, whole on every rank: its tensors are replicated
-/// (`sparkflash-device` `resident.rs`) and no sum follows it. So the block states its own facts
-/// (`gdn_*`), and its scan is planned over the block's whole heads at any world, never the
-/// stack's per-rank share.
-fn whole_recurrent_block(
+/// The recurrent blocks the layout states whole: every tensor the block's scan claims is
+/// `split = "whole"`, so every rank holds and runs every head and no sum follows the block. A
+/// block whose scan claims any split tensor runs its rank's share of the heads; a whole tensor
+/// in it (GLM's low-rank `f_a` and `g_a`) is whole on every rank by its own statement.
+fn whole_recurrent_blocks(
     architecture: &Architecture,
-    layer: &sparkflash_model::architecture::Layer,
-) -> bool {
+    stacks: &[Stack],
+) -> std::collections::BTreeSet<usize> {
     use sparkflash_model::architecture::AttentionKind;
-    matches!(layer.attention.kind, AttentionKind::Gdn(_))
-        && architecture
-            .layers
-            .iter()
-            .any(|layer| matches!(layer.attention.kind, AttentionKind::Mla { .. }))
+    let recurrent: std::collections::BTreeSet<usize> = architecture
+        .layers
+        .iter()
+        .filter(|layer| {
+            matches!(
+                layer.attention.kind,
+                AttentionKind::Gdn(_) | AttentionKind::Kda(_)
+            )
+        })
+        .map(|layer| layer.index)
+        .collect();
+    stacks
+        .iter()
+        .flat_map(|stack| &stack.blocks)
+        .filter(|block| recurrent.contains(&block.index))
+        .filter(|block| {
+            block.parts.iter().any(|instance| {
+                matches!(instance.part, Part::GdnScan | Part::KdaScan)
+                    && !instance.claims.is_empty()
+                    && instance.claims.iter().all(|claim| claim.split == "whole")
+            })
+        })
+        .map(|block| block.index)
+        .collect()
 }
 
 fn geometry_for(
@@ -1726,7 +1334,15 @@ fn geometry_for(
     layer: &sparkflash_model::architecture::Layer,
     architecture: &Architecture,
     tp: &TpPlan,
+    whole_blocks: &std::collections::BTreeSet<usize>,
 ) -> Result<PartGeometry, PlanError> {
+    // A recurrent block the layout states whole scans every head at any world.
+    let whole_plan = TpPlan::new(1, 0)?;
+    let recurrent_tp = if whole_blocks.contains(&layer.index) {
+        &whole_plan
+    } else {
+        tp
+    };
     let hidden = architecture.hidden_size;
     let positions = architecture.max_position_embeddings;
     let mut geometry = PartGeometry {
@@ -1793,16 +1409,8 @@ fn geometry_for(
         },
         Part::GdnScan => match &attention.kind {
             AttentionKind::Gdn(gdn) => {
-                // A block the stack runs whole on every rank scans every head at any world.
-                let whole;
-                let tp = if whole_recurrent_block(architecture, layer) {
-                    whole = TpPlan::new(1, 0)?;
-                    &whole
-                } else {
-                    tp
-                };
-                let key = split(tp, gdn.key_heads, TpAxis::Heads, 1)?;
-                let value = split(tp, gdn.value_heads, TpAxis::KvHeads, 1)?;
+                let key = split(recurrent_tp, gdn.key_heads, TpAxis::Heads, 1)?;
+                let value = split(recurrent_tp, gdn.value_heads, TpAxis::KvHeads, 1)?;
                 geometry.heads = key.padded;
                 geometry.head_offset = key.offset;
                 geometry.kv_heads = value.padded;
@@ -1819,7 +1427,7 @@ fn geometry_for(
         },
         Part::KdaScan => match &attention.kind {
             AttentionKind::Kda(kda) => {
-                let heads = split(tp, kda.heads, TpAxis::Heads, 1)?;
+                let heads = split(recurrent_tp, kda.heads, TpAxis::Heads, 1)?;
                 geometry.heads = heads.padded;
                 geometry.head_offset = heads.offset;
                 geometry.head_dim = kda.head_dim;

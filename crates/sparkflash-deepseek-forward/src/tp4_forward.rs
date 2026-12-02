@@ -62,6 +62,9 @@ mod draft;
 mod lanes;
 #[cfg(feature = "cuda")]
 pub(crate) mod rows;
+#[cfg(feature = "cuda")]
+mod stated;
+mod stated_draft;
 
 /// The number of hidden streams the row kernels are built for (kernels/opt_rows_sm121.cu's
 /// `OR_S_HC`). A plan that states another count is refused before a row is written: the gather
@@ -3547,7 +3550,7 @@ impl AttentionBody {
         for layer in 0..config.n_layers {
             // A block without the MLA part (a grouped-query one) has no sink row; its slot stays
             // empty and the MLA body never runs it.
-            if !crate::plan::block_has_part(layer, sparkflash_model::Part::MlaAttention) {
+            if !crate::plan::release_mla(layer) {
                 body.sinks.push(Vec::new());
                 continue;
             }
@@ -5206,7 +5209,8 @@ fn routed_slice_base(
     })?;
     let weight_name =
         crate::plan::layer_claim(layer, &format!("ffn.experts.{expert}.{leaf}.weight"));
-    let scale_name = crate::plan::layer_claim(layer, &format!("ffn.experts.{expert}.{leaf}.scale"));
+    let scale_name =
+        crate::plan::layer_scale_claim(layer, &format!("ffn.experts.{expert}.{leaf}.weight"));
     let slice_values = slice_shape[0] * slice_shape[1];
     let scale_slice = format.scale_count(values[0], values[1]);
     let weight_shape = plan_index
@@ -11838,6 +11842,9 @@ struct DeviceLayer<'a> {
     /// uploaded once at open by `attach_engram`. `None` on a run with no Engram layer, and
     /// `engram_write` then no-ops for every layer (there is no row to write).
     engram: Option<EngramDevice>,
+    /// A stated stack's device state (shared bodies and block tensors), set by `attach_stated`;
+    /// `None` for the release.
+    stated: Option<stated::StatedDevice>,
     /// This layer's staged ratio>0 seam weights, set by the loop before `run_layer` (the run scope's
     /// `SeamDevice` owns them; the device arm only borrows the pointers). `None` on ratio-0 layers and
     /// on layers the source did not serve. Distinct from `seam_weights` above, which is the host
@@ -12223,7 +12230,10 @@ impl<'a> DeviceLayer<'a> {
         // reference seam hands it `min(position + 1, window_size)` rows. A config whose window is
         // not the pinned 128 is refused here, at open, rather than producing a launch whose window
         // the kernel would truncate silently.
-        if config.window_size != sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW {
+        // A stated stack runs no CSA2 attention (its absorbed MLA has no window).
+        if !crate::plan::stated_stack()
+            && config.window_size != sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW
+        {
             return Err(format!(
                 "layer device: the config's window is {} rows but the pinned CSA2 sequence entry attends the released {}",
                 config.window_size,
@@ -12747,7 +12757,14 @@ impl<'a> DeviceLayer<'a> {
                 .and_then(|slot| slot.get_or_insert(layer).into());
         }
         let mut rope_pairs = 0usize;
-        for (class, representative) in representatives.iter().enumerate() {
+        // A stated stack rotates nothing (its absorbed MLA states no rotated dimensions), so it
+        // builds no table.
+        let rope_classes = if crate::plan::stated_stack() {
+            &representatives[..0]
+        } else {
+            &representatives[..]
+        };
+        for (class, representative) in rope_classes.iter().enumerate() {
             let span = match class {
                 0 => buffers.workspace.rope_tables_plain,
                 _ => buffers.workspace.rope_tables_compressed,
@@ -12872,21 +12889,35 @@ impl<'a> DeviceLayer<'a> {
         // The per-rank wo_a/wo_b geometry: config-derived, then checked against every layer's plan
         // B12x shard, so a transposed or world-mismatched plan is an open refusal and not a launch
         // that reads the wrong bytes.
-        let out_geometry = sparkflash_kernels::attention_operands::OutputGeometry::new(
-            config.o_groups,
-            world,
-            usize::try_from(q_cols_u32 / kv_cols).map_err(|_| {
-                "layer device: the per-rank head count does not fit a usize".to_owned()
-            })?,
-            config.head_dim,
-            config.o_lora_rank,
-            dim,
-        )
-        .map_err(|error| format!("layer device: attention output geometry: {error}"))?;
+        let heads_per_rank = usize::try_from(q_cols_u32 / kv_cols)
+            .map_err(|_| "layer device: the per-rank head count does not fit a usize".to_owned())?;
+        // A stated stack's absorbed MLA has a plain output projection and no groups: a geometry
+        // with no group sizes no grouped-output span, and no release launch reads it.
+        let out_geometry = if crate::plan::stated_stack() {
+            sparkflash_kernels::attention_operands::OutputGeometry {
+                o_groups: 0,
+                world,
+                groups: 0,
+                heads_per_rank,
+                head_width: config.head_dim,
+                heads_per_group: 0,
+                group_inner: 0,
+                o_lora_rank: 0,
+                hidden: dim,
+            }
+        } else {
+            sparkflash_kernels::attention_operands::OutputGeometry::new(
+                config.o_groups,
+                world,
+                heads_per_rank,
+                config.head_dim,
+                config.o_lora_rank,
+                dim,
+            )
+            .map_err(|error| format!("layer device: attention output geometry: {error}"))?
+        };
         if let Some(plan) = plan {
-            for layer in (0..config.n_layers).filter(|&layer| {
-                crate::plan::block_has_part(layer, sparkflash_model::Part::MlaAttention)
-            }) {
+            for layer in (0..config.n_layers).filter(|&layer| crate::plan::release_mla(layer)) {
                 for (name, want) in [
                     (
                         crate::plan::layer_claim(layer, "attn.wo_a.weight"),
@@ -12931,7 +12962,7 @@ impl<'a> DeviceLayer<'a> {
         let mut sink_bytes = Vec::with_capacity(sink_pool_bytes);
         for layer in 0..config.n_layers {
             // A block without the MLA part keeps a zero row: the pool is indexed by layer.
-            if !crate::plan::block_has_part(layer, sparkflash_model::Part::MlaAttention) {
+            if !crate::plan::release_mla(layer) {
                 sink_bytes.resize(sink_bytes.len() + sink_stride, 0);
                 continue;
             }
@@ -13089,6 +13120,7 @@ impl<'a> DeviceLayer<'a> {
             dense_format: Vec::new(),
             moe_router_seen: 0,
             engram: None,
+            stated: None,
             seam_staged: None,
             seam_ring: None,
             index_verify_last: std::cell::Cell::new(None),
@@ -14205,15 +14237,24 @@ impl<'a> DeviceLayer<'a> {
                 .ok_or_else(|| {
                     format!("layer device router: the bind has no gate bias for layer {layer}")
                 })?;
-            let bias_vl = bind
+            // The image-span bias where the layer claims one; a stack without it keeps a null
+            // entry, which the vision route refuses by name.
+            let claims_vl = crate::plan::layer_claim_if(layer, "ffn.gate.bias_vl").is_some();
+            let bias_vl = match bind
                 .moe
                 .router
                 .get(&(layer, crate::resident_weights::RouterPart::BiasVl))
                 .copied()
-                .ok_or_else(|| {
-                    format!("layer device router: the bind has no gate bias_vl for layer {layer}")
-                })?;
-            if gate.0 == 0 || bias.0 == 0 || bias_vl.0 == 0 {
+            {
+                Some(pointer) => pointer,
+                None if !claims_vl => Deviceptr(0),
+                None => {
+                    return Err(format!(
+                        "layer device router: the bind has no gate bias_vl for layer {layer}"
+                    ));
+                }
+            };
+            if gate.0 == 0 || bias.0 == 0 || (claims_vl && bias_vl.0 == 0) {
                 return Err(format!(
                     "layer device router: layer {layer} bound a null router pointer; refusing to launch"
                 ));
@@ -14345,7 +14386,7 @@ impl<'a> DeviceLayer<'a> {
                     .map(Some),
                     _ => Ok(None),
                 };
-            // A grouped-query or Gated DeltaNet block's projections have no released body: the
+            // A grouped-query or recurrent block's projections have no released body: the
             // route opens for whatever class they are stored in, and refuses by name one it has
             // no entry for.
             let foreign = |part: Part| match description.operand(Some(layer), part) {
@@ -14361,7 +14402,11 @@ impl<'a> DeviceLayer<'a> {
                 None => Ok(None),
             };
             let grouped = foreign(Part::GqaAttention)?;
-            let recurrent = foreign(Part::GdnScan)?;
+            // A recurrent block is a Gated DeltaNet or Kimi Delta Attention; a stack holds one.
+            let recurrent = match foreign(Part::GdnScan)? {
+                Some(route) => Some(route),
+                None => foreign(Part::KdaScan)?,
+            };
             routes.push(LayerDense {
                 attention: open(Part::MlaAttention, attention)?,
                 indexer: open(Part::SparseIndexer, indexer)?,
@@ -15495,6 +15540,9 @@ impl Drop for DeviceLayer<'_> {
         if let Some(engram) = self.engram.take() {
             engram.release(self.cuda);
         }
+        if let Some(stated) = self.stated.take() {
+            stated.release(self.cuda);
+        }
         if let Some(mut ring) = self.seam_ring.take() {
             // With lanes the rings, stores and keys are the selected lane's, inside the lanes'
             // reservation (they drop with it); the single sequence's were freed at attach.
@@ -15577,10 +15625,16 @@ impl crate::layer_device::LayerStages for DeviceLayer<'_> {
                 "layer device: layer {layer} is a grouped-query attention block, which the one-token stage loop has no stage for; it runs on the rows path"
             ));
         }
-        // Nor a recurrent stage: a Gated DeltaNet block runs on the rows path.
+        // Nor a recurrent stage: a Gated DeltaNet or Kimi Delta Attention block runs on the rows
+        // path.
         if crate::plan::block_has_part(layer, sparkflash_model::Part::GdnScan) {
             return Err(format!(
                 "layer device: layer {layer} is a Gated DeltaNet block, which the one-token stage loop has no stage for; it runs on the rows path"
+            ));
+        }
+        if crate::plan::block_has_part(layer, sparkflash_model::Part::KdaScan) {
+            return Err(format!(
+                "layer device: layer {layer} is a Kimi Delta Attention block, which the one-token stage loop has no stage for; it runs on the rows path"
             ));
         }
         // The one-token loop has no dense MLP stage: a dense-FFN block runs on the rows path.
@@ -18040,10 +18094,13 @@ fn run_forward_loop(
     // on the host (the A/B arm). A decline at call time - a layer whose source does not serve the
     // released F8-E4M3 + E8-E8M0 pair - falls back to the engine's host native rule for that layer,
     // never to a third arithmetic.
-    let mut seam_wq_b: Option<SeamDevice<'_>> = if sparkflash_model::active_profile()
-        .diagnostics
-        .seam_ref_host
-        .unwrap_or(false)
+    // A stated stack runs no release seam: its absorbed MLA and pooled indexer are the stated
+    // walk's device operands.
+    let mut seam_wq_b: Option<SeamDevice<'_>> = if crate::plan::stated_stack()
+        || sparkflash_model::active_profile()
+            .diagnostics
+            .seam_ref_host
+            .unwrap_or(false)
     {
         None
     } else {
@@ -18075,13 +18132,19 @@ fn run_forward_loop(
             warm_engram_rows(config, request.prompt_tokens, engram_positions, source)?;
         }
     }
-    let body = AttentionBody::open(
-        &cuda,
-        request,
-        arena,
-        config.n_heads / request.world.max(1),
-        config.head_dim,
-    )?;
+    // The release's attention body (the V4 latent with its window and sink); a stated stack's
+    // absorbed MLA runs on the stated walk and opens none.
+    let body = (!crate::plan::stated_stack())
+        .then(|| {
+            AttentionBody::open(
+                &cuda,
+                request,
+                arena,
+                config.n_heads / request.world.max(1),
+                config.head_dim,
+            )
+        })
+        .transpose()?;
     let mut kv_cache: Vec<Vec<(Vec<u8>, Vec<u8>)>> = (0..n_layers)
         .map(|_| Vec::with_capacity(total_positions))
         .collect();
@@ -18174,7 +18237,14 @@ fn run_forward_loop(
     // are read, decoded and hashed ONCE here and borrowed by every position. The seam arithmetic
     // and the recorded predictor/base/norm digests are the same bytes the per-call read path
     // produced; only the per-layer mhc_entry.arena_reads drops from 4 to 0.
-    let layer_seams = build_layer_seam_cache(&cuda, arena, request, n_layers)?;
+    // The release seam's host-decoded mix tensors; a stated stack's mix runs on the device from
+    // its own types (the stated walk), so it decodes none and a host seam that reached it refuses.
+    let seam_layers = if crate::plan::stated_stack() {
+        0
+    } else {
+        n_layers
+    };
+    let layer_seams = build_layer_seam_cache(&cuda, arena, request, seam_layers)?;
     setup_trace("layer seams");
     // M2 Phase 2A: the tail stage and the final-norm weight are position-independent, so they are
     // opened/read ONCE at run scope and borrowed by every head position. Bytes are identical (same
@@ -18388,12 +18458,18 @@ fn run_forward_loop(
             // The routed data path needs both: `attach_routed` for the arena pointers and the
             // kernels for the launches. It allocates its 9.8 MiB staging state once, here, before
             // the first clock.
-            device.attach_moe_routed()?;
             let format_dir = request.kernel_cubin_dir.ok_or_else(|| {
                 "layer device: the routed format route needs the staged cubin directory".to_owned()
             })?;
-            device.attach_routed_format(bind, format_dir)?;
-            device.attach_dense_format(format_dir)?;
+            // A stated stack runs every linear on the stated walk's tiled projection (BF16 rows
+            // and block-scaled E4M3, its experts on the block-scaled expert GEMV), never the
+            // released routed device, whose launches are compiled per released shape, nor the
+            // dense format route.
+            if !crate::plan::stated_stack() {
+                device.attach_moe_routed()?;
+                device.attach_routed_format(bind, format_dir)?;
+                device.attach_dense_format(format_dir)?;
+            }
             device.attach_seam_ring()?;
             if let Some(seam) = seam_wq_b.as_ref() {
                 device.set_seam_kernels(seam.hostw_symbols());
@@ -18402,6 +18478,14 @@ fn run_forward_loop(
                 "layer device: the pool kernel needs the staged cubin directory".to_owned()
             })?;
             device.attach_seam_pool(pool_dir)?;
+        }
+        // A stated stack's walk reads its tensors from the arena and the routed slices just
+        // attached.
+        if crate::plan::stated_stack() {
+            let (arena, _) = bound
+                .as_ref()
+                .ok_or("layer device: a stated stack's walk needs the bound arena")?;
+            device.attach_stated(arena)?;
         }
         // The Engram write stage's run-scope state: the arena, the constant matrices and the six
         // symbols, all uploaded/loaded here so the first position's clock sees no setup work.
@@ -18544,13 +18628,19 @@ fn run_forward_loop(
         // plan's own fact (5 on the released model, 2 on the synthetic second shape), and a
         // second shape that declares no depth used to inherit the released 5 and be refused by
         // its own plan.
-        let k = crate::plan::draft_depth(sparkflash_model::active_profile().speculation.dspark_k)?;
-        if k + 1 > rows::R_MAX {
-            return Err(format!(
-                "SPARKFLASH_DSPARK_K={k}: a pass holds {rows} rows",
-                rows = rows::R_MAX
-            ));
-        }
+        // A release whose plan declares no draft block (GLM-5.3-Flash) serves with no drafter:
+        // every decode step is plain, and a profile that asks for a draft depth is refused.
+        let chunk = prefill_chunk();
+        let stated_k = sparkflash_model::active_profile().speculation.dspark_k;
+        let stated_drafter = crate::plan::stated_stack()
+            && stated_k != Some(0)
+            && (sparkflash_model::active_profile()
+                .speculation
+                .drafter
+                .is_some()
+                || (crate::plan::has_stated_mtp()
+                    && arena.slice("mtp.0.enorm.weight").is_some()));
+        let dspark_drafter = crate::plan::dspark_block_size() > 0;
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)
             .map(|layer| seam_wq_b.as_ref().and_then(|seam| seam.staged_for(layer)))
             .collect();
@@ -18570,12 +18660,44 @@ fn run_forward_loop(
             bulk_more: &[],
         };
         let counter = Cell::new(0u64);
-        let noise = spec::gather_rows(&cuda, &inputs, &counter, &[config.dspark_noise_token_id])?;
-        let drafter = draft::DraftState::open(device, arena, dir, noise)?;
-        let (tap_kernel, sink) = drafter.tap_sink();
-        rows.taps = Some((tap_kernel, sink, config.dspark_target_layer_ids.clone()));
-        // The bulk prefill's rows state, [prefill_chunk] rows per chunk.
-        let chunk = prefill_chunk();
+        let drafter = if dspark_drafter {
+            let noise =
+                spec::gather_rows(&cuda, &inputs, &counter, &[config.dspark_noise_token_id])?;
+            Some(draft::DraftState::open(device, arena, dir, noise)?)
+        } else if stated_drafter {
+            device.replicate_embedding(bind.tail.embed.0)?;
+            Some(draft::DraftState::open_stated(
+                device,
+                arena,
+                chunk.max(rows::R_MAX),
+            )?)
+        } else {
+            None
+        };
+        let k = match (drafter.is_some(), stated_k) {
+            (true, _) => crate::plan::draft_depth(stated_k)?,
+            (false, None | Some(0)) => 0,
+            (false, Some(asked)) => {
+                return Err(format!(
+                    "SPARKFLASH_DSPARK_K={asked}: this release declares no drafter"
+                ));
+            }
+        };
+        if k + 1 > rows::R_MAX {
+            return Err(format!(
+                "SPARKFLASH_DSPARK_K={k}: a pass holds {rows} rows",
+                rows = rows::R_MAX
+            ));
+        }
+        let tap_kernel = drafter.as_ref().and_then(|drafter| {
+            let (tap_kernel, sink) = drafter.tap_sink()?;
+            rows.taps = Some((tap_kernel, sink, config.dspark_target_layer_ids.clone()));
+            Some(tap_kernel)
+        });
+        let dflash_tap = drafter.as_ref().and_then(draft::DraftState::dflash_tap);
+        if let Some(ref tap) = dflash_tap {
+            rows.dflash_tap = Some(tap.clone());
+        }
         // `sparkflash serve --tp4-device` installs a link before the epoch: serve its requests
         // instead of the one-shot generation.
         let link = crate::device_link::take();
@@ -18595,12 +18717,14 @@ fn run_forward_loop(
         if link.is_some() && crate::device_link::vision_enabled(dir) {
             device.open_vision(dir, request.weights, chunk.max(rows::R_MAX))?;
         }
-        device.replicate_embedding(bind.tail.embed.0)?;
+        if device.embed_table.is_none() {
+            device.replicate_embedding(bind.tail.embed.0)?;
+        }
         let lane_count = planned_lanes(link.is_some() || walk.is_some())?;
         if lane_count > 0 {
             device.attach_lanes(&lanes::LaneGeometry {
                 count: lane_count,
-                draft_ring_rows: drafter.ring_rows(),
+                draft_ring_rows: drafter.as_ref().map_or(0, draft::DraftState::ring_rows),
                 engram_rows: chunk.max(rows::R_MAX),
             })?;
         }
@@ -18665,8 +18789,13 @@ fn run_forward_loop(
             })?;
         }
         for state in bulk_rows.iter_mut().chain(more_rows.iter_mut()) {
-            let taps = state.bulk.as_ref().map_or(0, |bulk| bulk.taps);
-            state.taps = Some((tap_kernel, taps, config.dspark_target_layer_ids.clone()));
+            if let Some(tap_kernel) = tap_kernel {
+                let taps = state.bulk.as_ref().map_or(0, |bulk| bulk.taps);
+                state.taps = Some((tap_kernel, taps, config.dspark_target_layer_ids.clone()));
+            }
+            if let Some(ref tap) = dflash_tap {
+                state.dflash_tap = Some(tap.clone());
+            }
         }
         let inputs = spec::SpecInputs {
             bulk: bulk_rows.as_ref(),
@@ -18679,16 +18808,20 @@ fn run_forward_loop(
             .unwrap_or(usize::MAX);
         match (link, walk) {
             (Some(mut link), _) => {
-                spec::serve(device, rows, &drafter, &inputs, k, link.as_mut())?;
+                spec::serve(device, rows, drafter.as_ref(), &inputs, k, link.as_mut())?;
             }
-            (None, Some(walk)) => spec::serve_walk(device, rows, &drafter, &inputs, k, &walk)?,
-            (None, None) => spec::run_spec(device, rows, &drafter, &inputs, k, max_new)?,
+            (None, Some(walk)) => {
+                spec::serve_walk(device, rows, drafter.as_ref(), &inputs, k, &walk)?;
+            }
+            (None, None) => spec::run_spec(device, rows, drafter.as_ref(), &inputs, k, max_new)?,
         }
         device.release_vision();
         if let Some(table) = device.embed_table.take() {
             cuda.free_buffers(&[&Deviceptr(table)]);
         }
-        drafter.release(&cuda);
+        if let Some(drafter) = drafter {
+            drafter.release(&cuda);
+        }
         if let Some(state) = bulk_rows.take() {
             state.release(&cuda);
         }
@@ -19144,7 +19277,14 @@ fn run_forward_loop(
                 let staged = attention_staging.stage(layer, &window_rows, &seam)?;
                 probe::count("stage_attention");
                 let twin_requested = request.forward_perf.twin_requested(is_head, position);
-                let attention_step = body.run(
+                let attention_step = body
+                    .as_ref()
+                    .ok_or_else(|| {
+                        format!(
+                            "forward loop: layer {layer}: a stated stack has no release attention body; its blocks run on the rows path"
+                        )
+                    })?
+                    .run(
                     &cuda,
                     request,
                     layer,

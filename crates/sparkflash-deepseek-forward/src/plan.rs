@@ -38,194 +38,18 @@ use sparkflash_ops::engine_plan::EnginePlan;
 /// A plan-construction failure, as the forward's callers spell it.
 pub type ConfigError = String;
 
-fn int(facts: &BTreeMap<String, FactValue>, name: &str) -> Result<usize, ConfigError> {
-    facts
-        .get(name)
-        .and_then(FactValue::as_integer)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| format!("the plan carries no non-negative integer fact `{name}`"))
-}
-
-fn opt_int(facts: &BTreeMap<String, FactValue>, name: &str) -> Option<usize> {
-    facts
-        .get(name)
-        .and_then(FactValue::as_integer)
-        .and_then(|value| usize::try_from(value).ok())
-}
-
-fn float(facts: &BTreeMap<String, FactValue>, name: &str) -> Result<f64, ConfigError> {
-    facts
-        .get(name)
-        .and_then(FactValue::as_float)
-        .ok_or_else(|| format!("the plan carries no numeric fact `{name}`"))
-}
-
-fn opt_float(facts: &BTreeMap<String, FactValue>, name: &str) -> Option<f64> {
-    facts.get(name).and_then(FactValue::as_float)
-}
-
-fn text(facts: &BTreeMap<String, FactValue>, name: &str) -> Result<String, ConfigError> {
-    facts
-        .get(name)
-        .and_then(FactValue::as_text)
-        .map(str::to_owned)
-        .ok_or_else(|| format!("the plan carries no text fact `{name}`"))
-}
-
-fn integers(facts: &BTreeMap<String, FactValue>, name: &str) -> Result<Vec<usize>, ConfigError> {
-    match facts.get(name) {
-        Some(FactValue::Integers(values)) => values
-            .iter()
-            .map(|value| {
-                usize::try_from(*value)
-                    .map_err(|_| format!("the fact `{name}` carries a negative value"))
-            })
-            .collect(),
-        _ => Err(format!("the plan carries no integer-list fact `{name}`")),
-    }
-}
-
-fn boolean(facts: &BTreeMap<String, FactValue>, name: &str, default: bool) -> bool {
-    match facts.get(name) {
-        Some(FactValue::Bool(value)) => *value,
-        _ => default,
-    }
-}
-
-/// Fill the forward's model-wide value object from the plan's facts.
-///
-/// Every field is read from [EnginePlan::model_facts]; no literal model value survives here.
+/// Fill the forward's model-wide value object from the plan's facts
+/// ([sparkflash_engine::described::from_facts], the host reference's reading too).
 ///
 /// # Errors
 /// A fact the plan does not carry, or one of the wrong type. The forward refuses to open rather
 /// than inventing a value for a field the description left out.
 pub fn values_from_plan(plan: &EnginePlan) -> Result<ModelConfig, ConfigError> {
-    let facts = plan.model_facts();
-    let compress_ratios = integers(facts, "compress_ratios")?;
-    let n_layers = int(facts, "n_layers")?;
-    let n_mtp_layers = opt_int(facts, "n_mtp_layers").unwrap_or(0);
-    if compress_ratios.len() != n_layers + n_mtp_layers {
-        return Err(format!(
-            "the plan's compress ratios have {} entries for {n_layers}+{n_mtp_layers} layers",
-            compress_ratios.len()
-        ));
-    }
-    Ok(ModelConfig {
-        vocab_size: int(facts, "vocab_size")?,
-        dim: int(facts, "dim")?,
-        moe_inter_dim: int(facts, "moe_inter_dim")?,
-        dense_ffn_layers: match facts.get("dense_ffn_layers") {
-            Some(_) => integers(facts, "dense_ffn_layers")?,
-            None => Vec::new(),
-        },
-        dense_inter_dim: opt_int(facts, "dense_inter_dim").unwrap_or(0),
-        gqa_layers: match facts.get("gqa_layers") {
-            Some(_) => integers(facts, "gqa_layers")?,
-            None => Vec::new(),
-        },
-        gqa: match facts.get("gqa_layers") {
-            Some(_) => Some(sparkflash_engine::config::GqaGeometry {
-                heads: int(facts, "gqa_heads")?,
-                kv_heads: int(facts, "gqa_kv_heads")?,
-                head_dim: int(facts, "gqa_head_dim")?,
-                rotary: int(facts, "gqa_rotary")?,
-                theta: float(facts, "gqa_rope_theta")?,
-            }),
-            None => None,
-        },
-        gdn_layers: match facts.get("gdn_layers") {
-            Some(_) => integers(facts, "gdn_layers")?,
-            None => Vec::new(),
-        },
-        gdn: match facts.get("gdn_layers") {
-            Some(_) => Some(sparkflash_engine::config::GdnGeometry {
-                key_heads: int(facts, "gdn_key_heads")?,
-                value_heads: int(facts, "gdn_value_heads")?,
-                key_dim: int(facts, "gdn_key_dim")?,
-                value_dim: int(facts, "gdn_value_dim")?,
-                conv: int(facts, "gdn_conv")?,
-            }),
-            None => None,
-        },
-        n_layers,
-        n_mtp_layers,
-        dspark_block_size: opt_int(facts, "dspark_block_size").unwrap_or(0),
-        dspark_noise_token_id: u32::try_from(opt_int(facts, "dspark_noise_token_id").unwrap_or(0))
-            .map_err(|_| "the plan's noise token does not fit u32".to_owned())?,
-        dspark_target_layer_ids: integers(facts, "dspark_target_layer_ids").unwrap_or_default(),
-        dspark_markov_rank: int(facts, "dspark_markov_rank")?,
-        dspark_n_routed_experts: opt_int(facts, "dspark_n_routed_experts").unwrap_or_default(),
-        dspark_n_activated_experts: opt_int(facts, "dspark_n_activated_experts")
-            .unwrap_or_default(),
-        n_heads: int(facts, "n_heads")?,
-        n_routed_experts: int(facts, "n_routed_experts")?,
-        n_shared_experts: int(facts, "n_shared_experts")?,
-        n_activated_experts: int(facts, "n_activated_experts")?,
-        score_func: text(facts, "score_func")?,
-        route_scale: float(facts, "route_scale")?,
-        swiglu_limit: float(facts, "swiglu_limit")?,
-        q_lora_rank: int(facts, "q_lora_rank")?,
-        head_dim: int(facts, "head_dim")?,
-        rope_head_dim: int(facts, "rope_head_dim")?,
-        norm_eps: float(facts, "norm_eps")?,
-        o_groups: int(facts, "o_groups")?,
-        o_lora_rank: int(facts, "o_lora_rank")?,
-        window_size: opt_int(facts, "window_size").unwrap_or(0),
-        kv_source_layers: integers(facts, "kv_source_layers")?,
-        index_source_layers: integers(facts, "index_source_layers")?,
-        original_seq_len: int(facts, "original_seq_len")?,
-        rope_theta: float(facts, "rope_theta")?,
-        rope_factor: float(facts, "rope_factor")?,
-        beta_fast: float(facts, "beta_fast")?,
-        beta_slow: float(facts, "beta_slow")?,
-        index_n_heads: int(facts, "index_n_heads")?,
-        index_head_dim: int(facts, "index_head_dim")?,
-        index_topk: int(facts, "index_topk")?,
-        candidate_source_layer: int(facts, "candidate_source_layer")?,
-        candidate_topk_blocks: int(facts, "candidate_topk_blocks")?,
-        candidate_block_size: int(facts, "candidate_block_size")?,
-        hc_mult: int(facts, "hc_mult")?,
-        hc_sinkhorn_iters: int(facts, "hc_sinkhorn_iters")?,
-        hc_eps: float(facts, "hc_eps")?,
-        engram_layer_ids: integers(facts, "engram_layer_ids")?,
-        engram_vocab_size: opt_int(facts, "engram_vocab_size").unwrap_or(0),
-        engram_num_embeddings: integers(facts, "engram_num_embeddings").unwrap_or_default(),
-        engram_max_ngram_size: opt_int(facts, "engram_max_ngram_size").unwrap_or(0),
-        engram_pad_id: u32::try_from(opt_int(facts, "engram_pad_id").unwrap_or(0))
-            .map_err(|_| "the plan's Engram pad id does not fit u32".to_owned())?,
-        engram_compressed_vocab_size: opt_int(facts, "engram_compressed_vocab_size").unwrap_or(0),
-        engram_n_heads: opt_int(facts, "engram_n_heads").unwrap_or(0),
-        engram_head_dim: opt_int(facts, "engram_head_dim").unwrap_or(0),
-        dtype: text(facts, "dtype")?,
-        expert_dtype: text(facts, "expert_dtype")?,
-        // The block and the scale values are the plan's own statement of its linear format, not
-        // facts the released manifest records: read them from the resolved format.
-        weight_block: plan
-            .stored_format(sparkflash_model::Part::DenseMlp, None)
-            .map_or(32, |format| format.block()),
-        weight_scale: plan
-            .stored_format(sparkflash_model::Part::DenseMlp, None)
-            .map_or_else(
-                || "ue8m0".to_owned(),
-                |format| format.scale_values().name().to_owned(),
-            ),
-        compress_rope_theta: float(facts, "compress_rope_theta")?,
-        compress_ratios,
-        image_token_id: u32::try_from(opt_int(facts, "image_token_id").unwrap_or(0))
-            .map_err(|_| "the plan's image token does not fit u32".to_owned())?,
-        gate_temp: float(facts, "gate_temp")?,
-        norm_topk_prob: boolean(facts, "norm_topk_prob", true),
-        vision_n_layers: opt_int(facts, "vision_n_layers"),
-        vision_dim: opt_int(facts, "vision_dim"),
-        vision_n_heads: opt_int(facts, "vision_n_heads"),
-        vision_inter_dim: opt_int(facts, "vision_inter_dim"),
-        vision_patch_size: opt_int(facts, "vision_patch_size"),
-        vision_downsample_ratio: opt_int(facts, "vision_downsample_ratio"),
-        vision_max_n_token: opt_int(facts, "vision_max_n_token"),
-        vision_min_pixels: opt_int(facts, "vision_min_pixels"),
-        vision_max_wh_ratio: opt_float(facts, "vision_max_wh_ratio"),
-        vision_rope_theta: opt_float(facts, "vision_rope_theta"),
-    })
+    sparkflash_engine::described::from_facts(
+        plan.model_facts(),
+        plan.architecture(),
+        plan.stored_format(Part::DenseMlp, None),
+    )
 }
 
 /// The released checkpoint's directory, for the unit tests that pin the shipped values.
@@ -328,6 +152,11 @@ pub fn tiny_values() -> ModelConfig {
         gqa: None,
         gdn_layers: Vec::new(),
         gdn: None,
+        kda_layers: Vec::new(),
+        kda: None,
+        absorbed_latent: None,
+        index_key_norm_eps: 0.0,
+        wiring: None,
         n_layers: 2,
         n_mtp_layers: 1,
         dspark_block_size: 2,
@@ -435,8 +264,10 @@ impl Description {
         );
         let values = values_from_plan(&plan)?;
         let mut tensors = BTreeMap::new();
+        // The forward reads every tensor by the base's name: a layout slot where the checkpoint
+        // spells it otherwise, which the checkpoint source answers to (layout::open_checkpoint).
         for (index, tensor) in plan.tensors().iter().enumerate() {
-            tensors.insert(tensor.name.clone(), index);
+            tensors.insert(tensor.base_name().to_owned(), index);
         }
         let mut claims: BTreeMap<(usize, Part), Vec<String>> = BTreeMap::new();
         for stack in plan.stacks() {
@@ -444,7 +275,7 @@ impl Description {
                 for instance in &block.parts {
                     let entry = claims.entry((block.index, instance.part)).or_default();
                     for claim in &instance.claims {
-                        entry.push(claim.name.clone());
+                        entry.push(claim.base_name().to_owned());
                     }
                 }
             }
@@ -508,7 +339,7 @@ impl Description {
                 })
             })
             .unwrap_or_default();
-        let steps = language_steps(&plan)?;
+        let steps = language_steps(&plan, &values)?;
         Ok(Self {
             plan,
             values,
@@ -924,6 +755,7 @@ static ENCODER_LAYERS_VALUE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static MOE_INTER_DIM_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DSPARK_BLOCK_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STATED_DRAFT_BLOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static N_MTP_VALUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DSPARK_EXPERTS_VALUE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -954,6 +786,7 @@ fn publish_geometry(values: &ModelConfig) {
     ENCODER_LAYERS_VALUE.store(encoder_layers, Ordering::Relaxed);
     MOE_INTER_DIM_VALUE.store(values.moe_inter_dim, Ordering::Relaxed);
     DSPARK_BLOCK_VALUE.store(values.dspark_block_size, Ordering::Relaxed);
+    STATED_DRAFT_BLOCK.store(0, Ordering::Relaxed);
     N_MTP_VALUE.store(values.n_mtp_layers, Ordering::Relaxed);
     DSPARK_EXPERTS_VALUE.store(values.dspark_n_routed_experts, Ordering::Relaxed);
     DSPARK_TOP_K_VALUE.store(values.dspark_n_activated_experts, Ordering::Relaxed);
@@ -1079,8 +912,38 @@ pub fn n_mtp_layers() -> usize {
 ///
 /// # Errors
 /// The stated depth is zero or deeper than the plan's block.
+/// Sets the active draft block size for a stated stack's drafter (GLM MTP or DFlash 2).
+/// Cleared to 0 whenever a new model description is opened.
+pub fn set_stated_draft_block(block: usize) {
+    STATED_DRAFT_BLOCK.store(block, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The active drafter's block size: the stated drafter's block when one is attached, else the
+/// plan's `dspark_block_size`.
+#[must_use]
+pub fn active_draft_block() -> usize {
+    let stated = STATED_DRAFT_BLOCK.load(std::sync::atomic::Ordering::Relaxed);
+    if stated > 0 {
+        stated
+    } else {
+        dspark_block_size()
+    }
+}
+
+/// Whether the open description declares a stated draft stack with an MTP bridge (`mtp.0.*`,
+/// such as GLM-5.3-Flash's next-token layer).
+#[must_use]
+pub fn has_stated_mtp() -> bool {
+    stated_stack()
+        && description()
+            .plan()
+            .tensors()
+            .iter()
+            .any(|tensor| tensor.slot.as_deref() == Some("mtp.0.enorm.weight"))
+}
+
 pub fn draft_depth(stated: Option<usize>) -> Result<usize, String> {
-    let block = dspark_block_size();
+    let block = active_draft_block();
     let depth = stated.unwrap_or(block);
     if depth == 0 || depth > block {
         return Err(format!("SPARKFLASH_DSPARK_K={depth}: needs 1..={block}"));
@@ -1307,6 +1170,33 @@ pub fn layer_claim_if(block: usize, tail: &str) -> Option<&'static str> {
     layer_claim_any(block, tail)
 }
 
+/// The scale plane of the weight the layer `block` claims under `weight_tail` (a `.weight`
+/// tail): the block's own `.scale` claim where its parts claim one, else the plan tensor beside
+/// the claimed weight under the base's `.scale` spelling. A layout claims a block-scaled weight
+/// alone and its checkpoint carries the inverse scale under that name
+/// (sparkflash_model::layout::checkpoint_names), so the scale is the weight's, never a guess.
+///
+/// # Panics
+/// The block claims no such weight, or the plan holds no scale beside it.
+#[must_use]
+pub fn layer_scale_claim(block: usize, weight_tail: &str) -> &'static str {
+    let stem = weight_tail
+        .strip_suffix(".weight")
+        .unwrap_or_else(|| panic!("forward open: .{weight_tail} is not a weight tail"));
+    if let Some(name) = layer_claim_any(block, &format!("{stem}.scale")) {
+        return name;
+    }
+    let weight = layer_claim(block, weight_tail);
+    let scale = format!("{}.scale", weight.strip_suffix(".weight").unwrap_or(weight));
+    description()
+        .tensors
+        .get_key_value(&scale)
+        .map(|(name, _)| name.as_str())
+        .unwrap_or_else(|| {
+            panic!("forward open: block {block} claims {weight} but the plan holds no {scale}")
+        })
+}
+
 fn layer_claim_any(block: usize, tail: &str) -> Option<&'static str> {
     let description = description();
     let suffix = format!(".{tail}");
@@ -1385,8 +1275,9 @@ fn mtp_name(stage: usize, tail: &str) -> Result<&'static str, String> {
         for block in &stack.blocks {
             for part in &block.parts {
                 for claim in &part.claims {
-                    if claim.name.starts_with(&prefix) && claim.name.ends_with(&suffix) {
-                        return Ok(claim.name.as_str());
+                    let name = claim.base_name();
+                    if name.starts_with(&prefix) && name.ends_with(&suffix) {
+                        return Ok(name);
                     }
                 }
             }
@@ -1413,7 +1304,7 @@ pub fn mtp_prefix(stage: usize, segment: &str) -> &'static str {
         for block in &stack.blocks {
             for part in &block.parts {
                 for claim in &part.claims {
-                    let name = claim.name.as_str();
+                    let name = claim.base_name();
                     if !name.starts_with(&prefix) {
                         continue;
                     }
@@ -1490,6 +1381,22 @@ pub fn language_block(layer: usize) -> Option<&'static sparkflash_model::Block> 
 #[must_use]
 pub fn block_has_part(layer: usize, part: Part) -> bool {
     language_block(layer).is_some_and(|block| block.parts.iter().any(|p| p.part == part))
+}
+
+/// Whether the description states its producer's wiring beside the release's
+/// ([sparkflash_engine::config::StatedWiring]): every block of such a stack runs
+/// [BlockSteps::Stated].
+#[must_use]
+pub fn stated_stack() -> bool {
+    !description().config().stated().is_release()
+}
+
+/// Whether block `layer` runs the release's MLA (the V4 latent with its sink, window, compression
+/// and grouped output). A stated stack's MLA is the absorbed form ([StatedMixer::Absorbed]),
+/// which the stated walk runs and which claims none of those tensors.
+#[must_use]
+pub fn release_mla(layer: usize) -> bool {
+    block_has_part(layer, Part::MlaAttention) && !stated_stack()
 }
 
 /// One fact a language block's part instances carry.
@@ -1590,6 +1497,7 @@ pub const fn forward_has_body(part: Part) -> bool {
             | Part::MlaAttention
             | Part::GqaAttention
             | Part::GdnScan
+            | Part::KdaScan
             | Part::Csa2Compression
             | Part::SparseIndexer
             | Part::Moe
@@ -1617,6 +1525,111 @@ pub enum BlockSteps {
     /// Any other block: the pending residual lands, then each part runs on its own, in plan
     /// order, its delta folded back before the next one reads the rows.
     Parts(Vec<Part>),
+    /// A block of a stack whose description states its producer's value types beside the
+    /// release's ([sparkflash_engine::config::StatedWiring]): its token mixer and its FFN, each
+    /// between the manifold mix's entry and its leave on the stated stream.
+    Stated(StatedBlock),
+}
+
+/// The token mixer of a [BlockSteps::Stated] block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatedMixer {
+    /// Kimi Delta Attention, split by heads.
+    Kda,
+    /// The absorbed MLA over the positions the pooled indexer picks: this block's own indexer
+    /// (`own_indexer`), or the selection the block before it left.
+    Absorbed {
+        /// The block runs its own indexer.
+        own_indexer: bool,
+    },
+}
+
+/// The FFN of a [BlockSteps::Stated] block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatedFfn {
+    /// One gated MLP.
+    Dense,
+    /// The routed experts and the shared expert.
+    Moe,
+}
+
+/// A [BlockSteps::Stated] block: its token mixer, then its FFN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatedBlock {
+    /// The token mixer.
+    pub mixer: StatedMixer,
+    /// The FFN.
+    pub ffn: StatedFfn,
+}
+
+/// The parts a [BlockSteps::Stated] block may carry: the manifold mix (its tensors and its
+/// stated facts) and its norms, one token mixer (KDA, or the MLA with its indexer) and one FFN.
+const STATED_PARTS: [Part; 8] = [
+    Part::RmsNorm,
+    Part::HyperConnection,
+    Part::ManifoldHyperConnection,
+    Part::KdaScan,
+    Part::MlaAttention,
+    Part::SparseIndexer,
+    Part::DenseMlp,
+    Part::Moe,
+];
+
+/// The stated walk's reading of block `index`'s parts.
+///
+/// # Errors
+/// A part outside [STATED_PARTS], a block without one token mixer and one FFN, an MLA without
+/// the absorbed latent, or a block that shares a selection no block before it made; each names
+/// the block.
+fn stated_block(
+    index: usize,
+    parts: &[Part],
+    values: &ModelConfig,
+    selection_before: bool,
+) -> Result<StatedBlock, ConfigError> {
+    if let Some(part) = parts.iter().find(|part| !STATED_PARTS.contains(part)) {
+        return Err(format!(
+            "forward open: block {index} carries the {part:?} part, which the stated walk has no body for"
+        ));
+    }
+    let has = |part| parts.contains(&part);
+    let mixer = match (has(Part::KdaScan), has(Part::MlaAttention)) {
+        (true, false) => StatedMixer::Kda,
+        (false, true) => {
+            if values.absorbed_latent.is_none() {
+                return Err(format!(
+                    "forward open: block {index}'s MLA states no absorbed latent; the stated walk runs the absorbed form only"
+                ));
+            }
+            let own_indexer = values.index_source_layers.contains(&index);
+            if !own_indexer && !selection_before {
+                return Err(format!(
+                    "forward open: block {index} shares an indexer, and the block before it makes no selection"
+                ));
+            }
+            StatedMixer::Absorbed { own_indexer }
+        }
+        _ => {
+            return Err(format!(
+                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan or MlaAttention)"
+            ));
+        }
+    };
+    if has(Part::SparseIndexer) && mixer == StatedMixer::Kda {
+        return Err(format!(
+            "forward open: block {index}'s indexer belongs to an MLA the block does not carry"
+        ));
+    }
+    let ffn = match (has(Part::DenseMlp), has(Part::Moe)) {
+        (true, false) => StatedFfn::Dense,
+        (false, true) => StatedFfn::Moe,
+        _ => {
+            return Err(format!(
+                "forward open: block {index} carries no one FFN the stated walk runs (DenseMlp or Moe)"
+            ));
+        }
+    };
+    Ok(StatedBlock { mixer, ffn })
 }
 
 /// The parts the fused halves cover. A block of only these, carrying both the attention and the
@@ -1643,7 +1656,12 @@ const FUSED_PARTS: [Part; 8] = [
 pub const fn runs_alone(part: Part) -> bool {
     matches!(
         part,
-        Part::MlaAttention | Part::GqaAttention | Part::GdnScan | Part::DenseMlp | Part::Moe
+        Part::MlaAttention
+            | Part::GqaAttention
+            | Part::GdnScan
+            | Part::KdaScan
+            | Part::DenseMlp
+            | Part::Moe
     )
 }
 
@@ -1652,7 +1670,7 @@ pub const fn runs_alone(part: Part) -> bool {
 pub const fn is_attention(part: Part) -> bool {
     matches!(
         part,
-        Part::MlaAttention | Part::GqaAttention | Part::GdnScan
+        Part::MlaAttention | Part::GqaAttention | Part::GdnScan | Part::KdaScan
     )
 }
 
@@ -1703,7 +1721,22 @@ const fn absorbed(part: Part) -> bool {
 /// # Errors
 /// A block carries a part the forward has no body for, or a block that is not fused carries a
 /// part that does not run on its own; the message names the block and the part.
-pub fn language_steps(plan: &EnginePlan) -> Result<Vec<BlockSteps>, ConfigError> {
+pub fn language_steps(
+    plan: &EnginePlan,
+    values: &ModelConfig,
+) -> Result<Vec<BlockSteps>, ConfigError> {
+    // A stack that states its producer's types runs the stated walk, whose forms are the
+    // host's; any other runs the base's own.
+    let stated = !values.stated().is_release();
+    sparkflash_engine::described::refuse_unrun_wiring(
+        plan.model_facts(),
+        "forward open: the device forward",
+        if stated {
+            &sparkflash_engine::described::HOST_RUNS
+        } else {
+            &sparkflash_engine::described::BASE_RUNS
+        },
+    )?;
     let mut steps = Vec::new();
     for stack in plan.stacks() {
         if stack.kind != sparkflash_model::StackKind::Language {
@@ -1717,6 +1750,23 @@ pub fn language_steps(plan: &EnginePlan) -> Result<Vec<BlockSteps>, ConfigError>
                         block.index, instance.part
                     ));
                 }
+            }
+            if stated {
+                let parts: Vec<Part> = block.parts.iter().map(|instance| instance.part).collect();
+                let selection_before = matches!(
+                    steps.last(),
+                    Some(BlockSteps::Stated(StatedBlock {
+                        mixer: StatedMixer::Absorbed { .. },
+                        ..
+                    }))
+                );
+                steps.push(BlockSteps::Stated(stated_block(
+                    block.index,
+                    &parts,
+                    values,
+                    selection_before,
+                )?));
+                continue;
             }
             let has = |part| block.parts.iter().any(|instance| instance.part == part);
             let fused = has(Part::MlaAttention)
@@ -1776,7 +1826,7 @@ pub fn language_steps(plan: &EnginePlan) -> Result<Vec<BlockSteps>, ConfigError>
 /// # Errors
 /// As [language_steps].
 pub fn check_language_parts(description: &Description) -> Result<(), ConfigError> {
-    language_steps(description.plan()).map(|_| ())
+    language_steps(description.plan(), description.values()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -2047,5 +2097,68 @@ mod tests {
             return;
         };
         check_language_parts(description).expect("every DeepSeek language part has a body");
+    }
+
+    /// GLM-5.3-Flash's description fills the value table by part at every world: the KDA
+    /// geometry and schedule, the absorbed latent, and zeros for the rotary, grouped-output and
+    /// compressor facts it plans no part for. Its stated wiring opens every block on the stated
+    /// walk.
+    #[test]
+    fn the_glm_description_fills_the_value_table_by_part() {
+        const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        for world in [1, 2, 4] {
+            for rank in 0..world {
+                let plan = EnginePlan::from_json(GLM, Target::Sm121, world, rank)
+                    .unwrap_or_else(|error| panic!("GLM TP{world}/{rank}: {error}"));
+                let values = values_from_plan(&plan)
+                    .unwrap_or_else(|error| panic!("GLM TP{world}/{rank}: {error}"));
+                assert_eq!(values.n_layers, 45);
+                assert_eq!(values.dim, 4096);
+                assert_eq!((values.n_heads, values.head_dim), (64, 256));
+                assert_eq!(values.kda_layers.len(), 34);
+                assert!(!values.kda_layers.contains(&3));
+                let kda = values.kda.expect("the KDA geometry");
+                assert_eq!((kda.heads, kda.head_dim, kda.conv), (64, 128, 4));
+                assert_eq!(
+                    values.absorbed_latent,
+                    Some(sparkflash_engine::config::AbsorbedLatent {
+                        kv_lora_rank: 512,
+                        v_head_dim: 256,
+                    })
+                );
+                assert_eq!(values.rope_head_dim, 0);
+                assert_eq!((values.o_groups, values.o_lora_rank), (0, 0));
+                assert_eq!(values.compress_rope_theta.to_bits(), 0f64.to_bits());
+                assert_eq!(values.index_topk, 2048);
+                assert_eq!(values.dense_ffn_layers, vec![0, 1, 2]);
+                // The stated stack opens on the stated walk: KDA blocks, the absorbed MLA with
+                // its own indexer or the selection before it, a dense prefix and the MoE.
+                let steps = language_steps(&plan, &values)
+                    .unwrap_or_else(|error| panic!("GLM TP{world}/{rank}: {error}"));
+                assert_eq!(steps.len(), 45);
+                for (block, step) in steps.iter().enumerate() {
+                    let BlockSteps::Stated(stated) = step else {
+                        panic!("block {block} is not on the stated walk: {step:?}");
+                    };
+                    let kda = values.kda_layers.contains(&block);
+                    assert_eq!(stated.mixer == StatedMixer::Kda, kda, "block {block}");
+                    if let StatedMixer::Absorbed { own_indexer } = stated.mixer {
+                        assert_eq!(own_indexer, values.index_source_layers.contains(&block));
+                    }
+                    let dense = values.dense_ffn_layers.contains(&block);
+                    assert_eq!(stated.ffn == StatedFfn::Dense, dense, "block {block}");
+                }
+            }
+        }
+    }
+
+    /// The released description keeps its single-latent form and every V4 fact.
+    #[test]
+    fn the_released_values_keep_the_single_latent_form() {
+        let values = released_values().expect("the released values");
+        assert_eq!(values.absorbed_latent, None);
+        assert!(values.kda_layers.is_empty() && values.kda.is_none());
+        assert!(values.rope_head_dim > 0 && values.o_groups > 0);
+        assert!(values.compress_rope_theta > 0.0);
     }
 }

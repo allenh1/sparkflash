@@ -134,9 +134,7 @@ pub(super) fn decoder_warm() -> usize {
 /// leave it wrong.
 pub(super) fn recurrent_decoder_block() -> Option<usize> {
     let encoder = encoder_layers();
-    crate::plan::description()
-        .values()
-        .gdn_layers
+    super::rows::recurrent_layers()
         .iter()
         .copied()
         .find(|&layer| layer >= encoder)
@@ -155,7 +153,7 @@ fn prefill_decoder_skip() -> Result<bool, String> {
     match recurrent_decoder_block() {
         None => Ok(asked.unwrap_or(true)),
         Some(layer) if asked == Some(true) => Err(format!(
-            "prefill_decoder_skip: block {layer} is a Gated DeltaNet among the decoder layers, \
+            "prefill_decoder_skip: block {layer} is a recurrent block among the decoder layers, \
              whose state folds every prompt row, so prompt rows cannot stop after the encoder \
              (leave prefill_decoder_skip unset or false)"
         )),
@@ -458,7 +456,8 @@ struct PrefillReads<'r> {
 pub(super) struct Batch<'b, 'a, 'r> {
     device: &'b mut DeviceLayer<'a>,
     rows: &'b RowsState,
-    draft: &'b DraftState,
+    /// The drafter, or none for a release without one: every decode step is then plain.
+    draft: Option<&'b DraftState>,
     inputs: &'b SpecInputs<'r>,
     pools: &'b Pools<'r>,
     k: usize,
@@ -518,7 +517,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     pub(super) fn new(
         device: &'b mut DeviceLayer<'a>,
         rows: &'b RowsState,
-        draft: &'b DraftState,
+        draft: Option<&'b DraftState>,
         inputs: &'b SpecInputs<'r>,
         pools: &'b Pools<'r>,
         k: usize,
@@ -673,6 +672,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         ledger.set(Strategy::PromptParts, Mode::native(parts));
         let depth = super::spec::depth_policy(self.k);
+        if self.draft.is_none() {
+            ledger.drafting(None, false, false);
+            return self.ledger_rest(ledger);
+        }
         ledger.drafting(
             Some(format!(
                 "DSpark, up to {} drafts, {} depth",
@@ -699,6 +702,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 ),
             },
         );
+        self.ledger_rest(ledger)
+    }
+
+    /// The ledger's entries past the drafting ones: prefix reuse and the group.
+    fn ledger_rest(&self, mut ledger: sparkflash_runtime::Ledger) -> sparkflash_runtime::Ledger {
+        use sparkflash_runtime::{Mode, Strategy};
         ledger.set(
             Strategy::PrefixReuse,
             if self.reuse {
@@ -1879,7 +1888,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         };
         let n = current.as_ref().map_or_else(|| chunk(p, 0), |next| next.n);
         let buffer = current.as_ref().map_or(0, |current| current.buffer);
-        let several = ways > 1 && n > R_MAX && p + n < target && chunk(p + n, 1) > R_MAX;
+        let several = ways > 1
+            && n > R_MAX
+            && p + n < target
+            && save != Some(p + n)
+            && chunk(p + n, 1) > R_MAX;
         let lane = self.seqs[index].lane.ok_or("prefill: no lane")?;
         if !several {
             self.traced(Decision::Prefill {
@@ -1955,11 +1968,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             return self.bulk_first(index, state, n, target).map(Some);
         }
         // The chunks this tick runs together: the first, then one on each further rows state while
-        // another chunk of more than R_MAX rows follows. A recurrent block runs alone (the plan
-        // gives it one prefill way), so it never comes here.
-        if self.device.has_recurrent() {
+        // another chunk of more than R_MAX rows follows. A Gated DeltaNet stack keeps one prefill
+        // way; a KDA stack interleaves chunks because its chunked scan resumes from the lane's
+        // recurrent region after each earlier chunk at the same layer (K4).
+        if !crate::plan::description().values().gdn_layers.is_empty() {
             return Err(
-                "prefill: a recurrent stack's prompt reached the interleaved bulk chunks"
+                "prefill: a Gated DeltaNet stack's prompt reached the interleaved bulk chunks"
                     .to_owned(),
             );
         }
@@ -1970,7 +1984,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let mut slots = vec![(state, p, n, current, staging, buffer)];
         let mut end = p + n;
         for (slot, state_i) in more.iter().enumerate() {
-            if end >= target || chunk(end, slot + 1) <= R_MAX {
+            if end >= target || save == Some(end) || chunk(end, slot + 1) <= R_MAX {
                 break;
             }
             let staging_i = bulk_staging(state_i, inputs);
@@ -2088,6 +2102,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             self.device.draft_seed(state, draft, p, n)?;
         }
         self.seqs[index].pos = after;
+        if save == Some(after) {
+            self.device.recurrent_save(lane, after)?;
+        }
         if after < target || self.seqs[index].emitted() > 0 {
             return Ok(None);
         }
@@ -2316,6 +2333,14 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             R_MAX,
         ) {
             DecodePlan::None => return Ok(0),
+            // A release without a drafter decodes every sequence on the plain step.
+            DecodePlan::Spec | DecodePlan::Shared if self.draft.is_none() => {
+                let mut rows = 0;
+                for group in decoding.chunks(R_MAX) {
+                    rows += self.plain_step(group, out, &mut *ahead)?;
+                }
+                (rows, "plain")
+            }
             DecodePlan::Spec => (self.spec_step(decoding[0], out, ahead)?, "spec"),
             DecodePlan::Plain { .. } => {
                 let mut rows = 0;
@@ -2368,7 +2393,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         out: &mut Vec<Emission>,
         ahead: Ahead<'_>,
     ) -> Result<usize, String> {
-        let (rows, inputs, draft, k) = (self.rows, self.inputs, self.draft, self.k);
+        let (rows, inputs, k) = (self.rows, self.inputs, self.k);
+        let draft = self.draft.ok_or("decode: a speculative step needs the drafter")?;
         let lane = self.seqs[index].lane.ok_or("decode: no lane")?;
         self.enter(lane)?;
         let (id, pos) = (self.seqs[index].id, self.seqs[index].pos);
@@ -2583,7 +2609,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             self.device.commit_recurrent(rows, lane, m)?;
         }
         self.device.rewind_rows(pos + m + 1);
-        self.device.draft_seed(rows, draft, pos, m + 1)?;
+        self.device.draft_seed(rows, Some(draft), pos, m + 1)?;
         self.seqs[index].pos = pos + m + 1;
         self.read_ahead(index)?;
         let seq = &mut self.seqs[index];
@@ -2825,7 +2851,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// passes of up to [DraftState::pass_seqs] blocks ([DeviceLayer::draft_blocks]): the drafts
     /// and the drafter's probability of each.
     fn draft_group(&mut self, group: &[usize], depth: usize) -> Result<Vec<Drafted>, String> {
-        let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
+        let (rows, inputs) = (self.rows, self.inputs);
+        let draft = self.draft.ok_or("decode: a shared step needs the drafter")?;
         let blocks = group
             .iter()
             .map(|&index| {
@@ -2844,6 +2871,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 rows,
                 draft,
                 inputs.tail,
+                inputs.transport,
                 inputs.embed.0,
                 pass,
                 depth,
