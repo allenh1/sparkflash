@@ -144,6 +144,10 @@ pub struct PrefillProfile {
     pub drafting_prompt: Option<bool>,
     /// Rows a bulk chunk takes while another sequence decodes.
     pub chunk_busy: Option<usize>,
+    /// The column bands a bulk chunk's block-scaled expert walk runs its down pass and mix over,
+    /// one after another (unset: 1, whole rows). Output-neutral: each column is the same sum in
+    /// the same order at any count; more bands carve less per-slot scratch for more launches.
+    pub expert_down_bands: Option<usize>,
     /// Steps whose cost the ledger reports apart from steady state.
     pub warmup_steps: Option<usize>,
     /// Exact steps per tick while another sequence decodes.
@@ -718,6 +722,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_PREFILL_CHUNK", "prefill.chunk"),
     ("SPARKFLASH_PREFILL_EXACT", "prefill.exact"),
     ("SPARKFLASH_PREFILL_CHUNK_BUSY", "prefill.chunk_busy"),
+    ("SPARKFLASH_EXPERT_DOWN_BANDS", "prefill.expert_down_bands"),
     ("SPARKFLASH_PREFILL_EXACT_BUSY", "prefill.exact_busy"),
     ("SPARKFLASH_PREFILL_READ_THREADS", "prefill.read_threads"),
     ("SPARKFLASH_BULK_CTAS", "prefill.bulk_ctas"),
@@ -1147,6 +1152,7 @@ const COUNT_FIELDS: &[(&str, CountField)] = &[
     ("runtime.rows_from", |p| &mut p.runtime.rows_from),
     ("prefill.chunk", |p| &mut p.prefill.chunk),
     ("prefill.chunk_busy", |p| &mut p.prefill.chunk_busy),
+    ("prefill.expert_down_bands", |p| &mut p.prefill.expert_down_bands),
     ("prefill.exact_busy", |p| &mut p.prefill.exact_busy),
     ("prefill.read_threads", |p| &mut p.prefill.read_threads),
     ("prefill.bulk_ctas", |p| &mut p.prefill.bulk_ctas),

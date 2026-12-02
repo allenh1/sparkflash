@@ -1168,15 +1168,21 @@ impl HubLink {
             ids += pending.job.prompt.len();
             self.admit(pending, &mut tick.admit);
         }
-        // The canvases go to the tower rank ahead of the tick that admits their requests.
+        // The canvases go to the tower rank ahead of the tick that admits their requests, or to
+        // every worker when each rank runs the tower (a width with no exchanged gather).
+        let every = crate::device_link::tower_on_every_rank();
         let tower = crate::device_link::tower_rank();
-        if tower != 0 {
+        if every || tower != 0 {
             for (seq, job) in &tick.admit {
                 for (index, image) in job.images.iter().enumerate() {
                     let index = u32::try_from(index).unwrap_or(u32::MAX);
                     let frame = control_pixels_bytes(*seq, index, &image.pixels)
                         .map_err(|error| format!("control DevicePixels: {error}"))?;
-                    self.control.send(tower, frame.into())?;
+                    if every {
+                        self.control.broadcast(&frame.into())?;
+                    } else {
+                        self.control.send(tower, frame.into())?;
+                    }
                 }
             }
         }
@@ -1477,6 +1483,69 @@ unsafe fn epoch_env(device: &DeviceServeOptions) {
     }
 }
 
+/// The families whose carried profile's `prefill` section the device arm installs at boot.
+///
+/// Every other family's device epoch keeps reading the default profile with the environment's
+/// overrides, as it always has: its carried profile was written for its own crate's arm and has
+/// not been checked against this one, so installing it would change what that model serves.
+const CARRIED_PREFILL_FAMILIES: &[&str] = &["inkling2"];
+
+/// Installs the default profile with the checkpoint's carried `prefill` section (and its
+/// identity) on this rank when its family is in [CARRIED_PREFILL_FAMILIES], the environment's
+/// overrides applied last, before the epoch reads it. Without it the epoch read
+/// [sparkflash_model::ModelProfile::default] wherever it asked `active_profile()`, so the
+/// profile's prefill settings (Inkling's `prefill.activation`, D155) were inert and only an
+/// environment override took effect.
+///
+/// Only the prefill section is taken: the rest of the carried file (Inkling's
+/// `decode.tensor_cores = false`) still describes its deleted crate arm, and the base has served
+/// without it, so taking it would change the served decode.
+///
+/// # Errors
+/// A profile that does not parse or whose environment override is refused, or a profile read
+/// before this boot installed one.
+fn install_carried_prefill(
+    checkpoint: Option<&std::path::Path>,
+    world: usize,
+) -> Result<(), String> {
+    let Some(checkpoint) = checkpoint else {
+        return Ok(());
+    };
+    let (plan, _) = super::checkpoint_plan(checkpoint, world)?;
+    let family = plan.family();
+    if !CARRIED_PREFILL_FAMILIES.contains(&family) {
+        return Ok(());
+    }
+    let Some(toml) = super::pack::profile_toml_for_family(family) else {
+        return Ok(());
+    };
+    let carried = sparkflash_model::ModelProfile::from_toml(toml)
+        .map_err(|error| format!("the {family} profile: {error}"))?;
+    let mut profile = sparkflash_model::ModelProfile {
+        model: carried.model,
+        family: carried.family,
+        weights: carried.weights,
+        prefill: carried.prefill,
+        ..sparkflash_model::ModelProfile::default()
+    };
+    profile
+        .apply_process_env()
+        .map_err(|error| format!("the {family} profile: {error}"))?;
+    sparkflash_model::install_active(profile.clone());
+    if sparkflash_model::active_profile() != &profile {
+        return Err(format!(
+            "the {family} profile was read before the device boot installed it; its prefill \
+             settings would not apply"
+        ));
+    }
+    eprintln!(
+        "sparkflash serve: {family} carried prefill model={} prefill.activation={:?}",
+        profile.model.as_deref().unwrap_or("-"),
+        profile.prefill.activation
+    );
+    Ok(())
+}
+
 /// Runs one rank of the device serving group until its epoch ends.
 pub(super) fn run(
     options: &ServeOptions,
@@ -1486,6 +1555,11 @@ pub(super) fn run(
     // SAFETY: no thread has been started yet, so nothing reads the environment concurrently.
     unsafe { epoch_env(device) };
     if let Err(message) = device.boot_check(options.checkpoint.as_deref(), tp4.world_size) {
+        eprintln!("sparkflash serve: {message}");
+        return ExitCode::from(EXIT_REFUSED);
+    }
+    if let Err(message) = install_carried_prefill(options.checkpoint.as_deref(), tp4.world_size)
+    {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }

@@ -188,6 +188,8 @@ pub mod grouped {
 
     /// The (token, slot) rows one item holds (`BULK_MOE_ROWS`).
     pub const ITEM_ROWS: usize = 32;
+    /// The (token, slot) rows one item of the block-scaled passes holds (`BULK_NATIVE_ROWS`).
+    pub const NATIVE_ITEM_ROWS: usize = 64;
     /// The K a pipeline stage reads (`BULK_BK`): four 16-column E4M3 scale groups.
     pub const K_STAGE: usize = 64;
     /// The intermediate columns a gate_up CTA covers: 64 gate rows and the matching 64 up rows.
@@ -211,6 +213,13 @@ pub mod grouped {
     #[must_use]
     pub const fn items(slots: usize, experts: usize) -> usize {
         slots.div_ceil(ITEM_ROWS) + if experts < slots { experts } else { slots }
+    }
+
+    /// [items] for the block-scaled passes' items of [NATIVE_ITEM_ROWS]: never more than
+    /// [items], so a buffer of those holds them.
+    #[must_use]
+    pub const fn native_items(slots: usize, experts: usize) -> usize {
+        slots.div_ceil(NATIVE_ITEM_ROWS) + if experts < slots { experts } else { slots }
     }
 
     /// Whether the tile covers an expert: `hidden` the gate_up K, `intermediate` its columns,

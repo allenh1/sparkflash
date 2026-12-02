@@ -1,7 +1,9 @@
 # Milestone 5: Qwen, Inkling and dense run on the base, and their crates are deleted
 
-Status: **in progress**, 2026-11-29 (the base opens Qwen and Inkling; no turn served yet, see
-the status entries in section 4). Planned 2026-11-28. This is the breakdown of milestone 5 of
+Status: **closed for Inkling**, 2026-12-02 (D159): Inkling-2-Small serves from the base, images
+included (D158), and its crate is deleted. Qwen3.8 NVFP4 runs on the base behind
+`SPARKFLASH_ON_BASE=1` and dense on its crate; both move in a follow-up milestone (section 9).
+Planned 2026-11-28. This is the breakdown of milestone 5 of
 [05-runtime-models.md](05-runtime-models.md) (section 6, item 5: "Qwen, Inkling, dense, one at a
 time, each with its own bit change and A/B"). Dory is not part of it (doc 05 decision 6). It
 follows [milestone 4](08-glm-on-the-base.md), which moved GLM-5.3-Flash onto DeepSeek's forward and
@@ -1474,6 +1476,13 @@ world 4 only.
   and the base's tower pick also read): a tower reads the spelling its source holds, and a source
   holding neither is refused by name. Left for I3: the image probes on the base
   (`inkling-image-probe.py`) against the crate's, at D118's bar.
+* **Status (2026-12-01, images served, D158).** The base never found Inkling's image rows: the
+  placeholder id lives in `processor_config.json`, not `config.json`, so the plan now resolves it
+  there through the tokenizer (`36eb46ee`), and the splice needed the exchanged gather that only
+  5,120- and 4,096-wide stacks have. At 4,608 every rank now runs the tower and widens its own
+  image rows after its embedding (`db4f630c`). On the four-node group a red-left, blue-right test
+  image is answered correctly; text turns are unchanged. The crate is gone, so I3's probe against
+  it is moot; the served turn is the check.
 * **W. Weights.** Ranks through `sparkflash_device::converted`; the shared writer gains an
   `inkling` variant with both expert formats, both layer kinds, a six-layer block and a tiny
   drafter.
@@ -1909,6 +1918,22 @@ world 4 only.
     and topic, its wording parting from the cached one at a near tie in the reasoning's first
     words: the cached resume chunks the prompt at other boundaries, so its bits are not the cold
     bits (the resume drift DeepSeek has too), not stale caches.
+* **Status (2026-12-01, prefill, D155-D157, numerics version 3).** The base's Inkling prefill
+  doubles at the profile's defaults (windows ipf1-ipf13, `2e09432a`): 8K 1,120 -> 2,048, 32K
+  984 -> 2,030, 89.6K 884 -> 1,804 tok/s. The levers: single-plane BF16 activations for the
+  relative attention and dense GEMMs (D155; the device serve never installed a profile, so the
+  device arm now installs the carried prefill section for Inkling only), the experts' block
+  scales read by the MMA itself (D156), DeepSeek's 4096-row prompt chunks (D157, replacing
+  D153's 2048), and bit-neutral moves (NVFP4 128-column stages, chained block-residual entries,
+  the expert mix on the BF16 wire, BF16-held block summaries, the reduced rows convolved
+  straight into the stream, and `prefill.expert_down_bands = 4`, which cuts the down
+  projection's per-slot buffer from 604 to 151 MiB). The lead keeps 11.5 GiB after setup and
+  ~3.2 GiB with the lane pool full; 10240 MiB backs up to 991,232 positions. Version 3 is
+  registered ([report](../numerics/inkling2/v3-base-prefill.md)); a card is captured cold
+  (`SPARKFLASH_PREFIX_CACHE=0`), since a held prefix resumes one id short. Open: the
+  block-residual gate's entry-accuracy bar (1.032e-5 against 1e-5 on the BF16-held seed), and
+  the 6k goal: at these shapes the experts are weight-read bound and the attention grows with
+  the prompt, so ~2.5-3k is the honest ceiling without a further arithmetic ruling.
 
 Order: V, then R, then A, C, M beside I and W; D after R, A and M; one four-node window for the
 producer capture, the version 3 capture and the speed table; S last.
@@ -2018,3 +2043,14 @@ bar.
 As doc 08 section 7: a step that cannot be made free for the released DeepSeek is reverted,
 measured and brought to the owner. A slower model after its move needs the owner's OK; a slower
 DeepSeek is not acceptable.
+
+## 9. Carried to the follow-up milestone (D159)
+
+* **Qwen3.8-Flash-Next NVFP4.** The flip to `Route::Base` (S1), S3 to S5 and the crate's outside
+  references. The base meets the bars (drift D149, prefill D151/D152, decode m5qs27). The FP8
+  releases keep the crate until they move (D150), so the crate itself stays.
+* **Dense.** Section 6.1 steps 3 to 6: the route (D139), the parity suite on the device (D140),
+  onboard and the deletion. The description, the derived layout and the template are built.
+* **Inkling.** The block-residual gate's entry-accuracy bar (1.032e-5 against 1e-5) and the
+  prefill ceiling noted in section 4's last status.
+

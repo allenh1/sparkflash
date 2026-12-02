@@ -1309,11 +1309,16 @@ pub const EXPERT_WALK_ENV: &str = "SPARKFLASH_EXPERT_WALK";
 /// item walks, so a row's bits there do not depend on how many lanes share the step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertWalk {
-    /// The grouped MMA ([ScaledExperts::run_mma]), the release crate's served prompt walk: each
-    /// weight exact in BF16 (E2M1 x E4M3, and MXFP8 under codes the open admits), the
-    /// activation's 16 significant bits in two BF16 planes, f32 sums in the tile's order. A
-    /// different rounding from the item walk's f32 chain. The default.
+    /// The grouped MMA ([ScaledExperts::run_mma]) on the block-scaled tensor cores wherever the
+    /// layer states its activation rule (doc 09 D156): the activation's own codes and block
+    /// scales times the weight's (`kind::mxf4nvf4` for NVFP4, `kind::mxf8f6f4` for MXFP8), the
+    /// outer scales on the f32 sum. A layer with wide inputs (no rule) takes [Self::Planes]'
+    /// body, the one that multiplies an unquantized activation. The default.
     Mma,
+    /// The grouped MMA with every weight exact in BF16 (E2M1 x E4M3, and MXFP8 under codes the
+    /// open admits) and the activation's 16 significant bits in two BF16 planes, f32 sums in the
+    /// tile's order: the release crate's served prompt walk, and [Self::Mma]'s before D156.
+    Planes,
     /// The item walk ([ScaledExperts::run]), the decode rows' arithmetic.
     Items,
     /// Both: the item walk's mix is kept and the MMA's is compared with it, per layer and pass.
@@ -1336,10 +1341,11 @@ impl ExpertWalk {
     pub fn choose(value: Option<&str>) -> Result<Self, String> {
         match value.map(str::trim) {
             None | Some("" | "mma") => Ok(Self::Mma),
+            Some("planes") => Ok(Self::Planes),
             Some("items") => Ok(Self::Items),
             Some("check") => Ok(Self::Check),
             Some(other) => Err(format!(
-                "{EXPERT_WALK_ENV}={other}: the scaled experts walk mma, items or check"
+                "{EXPERT_WALK_ENV}={other}: the scaled experts walk mma, planes, items or check"
             )),
         }
     }
@@ -1348,6 +1354,12 @@ impl ExpertWalk {
     #[must_use]
     pub const fn mma(self) -> bool {
         !matches!(self, Self::Items)
+    }
+
+    /// Whether the MMA multiplies a stated rule's quantized activation as its codes (D156).
+    #[must_use]
+    pub const fn native(self) -> bool {
+        matches!(self, Self::Mma | Self::Check)
     }
 }
 
@@ -1374,13 +1386,23 @@ pub struct ScaledRows {
     pub band: Deviceptr,
     /// `[slots][intermediate]` f32, the softcapped SwiGLU.
     pub activated: Deviceptr,
-    /// `[slots][hidden]` f32, each slot's down row.
+    /// `[slots][down_columns]` f32, each slot's down row, or a band of its columns.
     pub down: Deviceptr,
+    /// The columns `down` holds a slot: `hidden`, or a band of them (a divisor of `hidden` and a
+    /// multiple of [crate::moe::grouped::DOWN_COLUMNS]) that the block-scaled walk
+    /// ([ScaledExperts::run_mma] under a layer's activation rule) runs its down pass and mix
+    /// over in turn, each output column's arithmetic the whole row's. The other walks refuse a
+    /// band.
+    pub down_columns: usize,
     /// `[rows][hidden]` f32, the shared mix of the slots' rows; [ScaledExperts::run] stages the
     /// gate/up input's activation rule here before the mix is written.
     pub mix: Deviceptr,
     /// `[slots]` f32, the down input's row maxima a group folds.
     pub amax: Deviceptr,
+    /// `[rows][hidden]` bf16, or null: the tensor-core walks ([ScaledExperts::run_mma]) round
+    /// the mix once onto this wire (`epilogue_expert_mix_wire`, the narrow's bits) and leave
+    /// `mix` unwritten. The other walks refuse a wire.
+    pub wire: Deviceptr,
 }
 
 /// The scaled experts' shape on this rank.
@@ -1415,12 +1437,25 @@ pub struct ScaledShape {
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledExperts {
     kernels: [Bound; 7],
+    wire_mix: Bound,
     quantize: [Bound; 4],
     plan: Bound,
     walk: ExpertWalk,
     mma: Option<[Bound; 5]>,
+    native: Option<Native>,
     typed: Option<Bound>,
 }
+
+/// The block-scaled passes (doc 09 D156): the activation packers, then the NVFP4 and the MXFP8
+/// gate/up and down passes.
+#[derive(Clone, Copy, Debug)]
+struct Native {
+    pack: [Bound; 2],
+    passes: [Bound; 4],
+}
+
+/// The grouped MMA's K stage (`BULK_BK`): a packed row is whole stages.
+const BULK_K: usize = 64;
 
 impl ScaledExperts {
     /// The bodies.
@@ -1435,6 +1470,11 @@ impl ScaledExperts {
             ("epilogue_softcapped_swiglu", Precision::F32),
             ("epilogue_expert_mix", Precision::F32),
         ],
+    };
+    /// The mix rounded onto the BF16 wire ([ScaledRows::wire]).
+    pub const WIRE: KernelTable<1> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [("epilogue_expert_mix_wire", Precision::Bf16)],
     };
     /// The release's activation rules as fake quantization (doc 09 D127), and the row maxima a
     /// group folds.
@@ -1464,6 +1504,32 @@ impl ScaledExperts {
             ("bulk_moe_down", Precision::NvFp4),
             ("bulk_moe_gate_up_capped_mx8", Precision::MxFp8),
             ("bulk_moe_down_mx8", Precision::MxFp8),
+        ],
+    };
+    /// The activation rules written as their codes, block scales and row outer scales.
+    pub const PACK: KernelTable<2> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("epilogue_pack_nvfp4_rows", Precision::NvFp4),
+            ("epilogue_pack_mxfp8_rows", Precision::MxFp8),
+        ],
+    };
+    /// The block-scaled passes: NVFP4 gate/up and down, MXFP8 gate/up and down.
+    pub const NATIVE: KernelTable<4> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_capped_nvf4", Precision::NvFp4),
+            ("bulk_moe_down_nvf4", Precision::NvFp4),
+            ("bulk_moe_gate_up_capped_mxf8", Precision::MxFp8),
+            ("bulk_moe_down_mxf8", Precision::MxFp8),
+        ],
+    };
+    /// The block-scaled typed gate/up passes (NVFP4, MXFP8), in place of [Self::NATIVE]'s.
+    pub const NATIVE_TYPED: KernelTable<2> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_capped_typed_nvf4", Precision::NvFp4),
+            ("bulk_moe_gate_up_capped_typed_mxf8", Precision::MxFp8),
         ],
     };
     /// The grouped MMA's typed gate/up passes (NVFP4, MXFP8), in place of [Self::MMA]'s.
@@ -1510,18 +1576,33 @@ impl ScaledExperts {
         } else {
             None
         };
+        let native = if walk.native() {
+            let mut passes = Self::NATIVE.load(cuda)?;
+            if typed {
+                [passes[0], passes[2]] = Self::NATIVE_TYPED.load(cuda)?;
+            }
+            Some(Native {
+                pack: Self::PACK.load(cuda)?,
+                passes,
+            })
+        } else {
+            None
+        };
         let typed = if typed {
             let [hold] = crate::tiled::TiledProjection::HOLD.load(cuda)?;
             Some(hold)
         } else {
             None
         };
+        let [wire_mix] = Self::WIRE.load(cuda)?;
         Ok(Self {
             kernels: Self::TABLE.load(cuda)?,
+            wire_mix,
             quantize: Self::QUANTIZE.load(cuda)?,
             plan,
             walk,
             mma,
+            native,
             typed,
         })
     }
@@ -1721,6 +1802,285 @@ impl ScaledExperts {
         )
     }
 
+    /// The scale bytes a packed row of `width` keeps for blocks of `block`: whole words, so a
+    /// stage's scales are one aligned word (NVFP4) or half of one (MXFP8).
+    #[must_use]
+    pub const fn scale_stride(width: usize, block: usize) -> usize {
+        (width / block).next_multiple_of(4)
+    }
+
+    /// `rule` over `rows` f32 rows of `width` at `x`, written as its codes, block scales and
+    /// (NVFP4) row outer scales into `at`, laid out as the block-scaled passes read them: codes,
+    /// then scales, then outer scales. Returns the three addresses and the scale stride.
+    #[allow(clippy::too_many_arguments)] // the rule, both sides and the shape
+    fn pack_rows<L: Launcher + ?Sized>(
+        cx: &L,
+        native: Native,
+        rule: sparkflash_model::format::ActivationRule,
+        x: Deviceptr,
+        amax: Option<Deviceptr>,
+        at: Deviceptr,
+        (rows, width): (usize, usize),
+    ) -> Result<(Deviceptr, Deviceptr, Deviceptr, usize), BackendError> {
+        use sparkflash_model::format::ActivationRule;
+        let grid = (
+            (u32::try_from(rows).unwrap_or(u32::MAX), 1, 1),
+            (Self::QUANTIZE_BLOCK, 1, 1),
+        );
+        let [nvfp4, mxfp8] = native.pack;
+        let offset = |p: Deviceptr, bytes: usize| Deviceptr(p.0 + bytes as u64);
+        match rule {
+            ActivationRule::Nvfp4FourOverSix => {
+                if !width.is_multiple_of(BULK_K) {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!("NVFP4 rows {width} wide are not whole {BULK_K}-column stages"),
+                    ));
+                }
+                let stride = Self::scale_stride(width, 16);
+                let codes = at;
+                let scales = offset(codes, rows * width / 2);
+                let outer = offset(scales, rows * stride);
+                cx.launch(
+                    nvfp4,
+                    grid,
+                    &[
+                        x.0,
+                        0,
+                        1,
+                        amax.map_or(0, |amax| amax.0),
+                        codes.0,
+                        scales.0,
+                        outer.0,
+                        rows as u64,
+                        width as u64,
+                        stride as u64,
+                    ],
+                )?;
+                Ok((codes, scales, outer, stride))
+            }
+            ActivationRule::Mxfp8 => {
+                if !width.is_multiple_of(BULK_K) {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!("MXFP8 rows {width} wide are not whole {BULK_K}-column stages"),
+                    ));
+                }
+                let stride = Self::scale_stride(width, 32);
+                let codes = at;
+                let scales = offset(codes, rows * width);
+                cx.launch(
+                    mxfp8,
+                    grid,
+                    &[
+                        x.0,
+                        0,
+                        1,
+                        codes.0,
+                        scales.0,
+                        rows as u64,
+                        width as u64,
+                        stride as u64,
+                    ],
+                )?;
+                Ok((codes, scales, Deviceptr(0), stride))
+            }
+            ActivationRule::Nvfp4Static => Err(BackendError::new(
+                ROLE,
+                "the static NVFP4 rule divides by each projection's calibrated input scale, which \
+                 the block-scaled passes do not read yet",
+            )),
+        }
+    }
+
+    /// [Self::run_mma] on the block-scaled tensor cores (doc 09 D156), the shares already
+    /// written: the input packed by `rule` into `band`, the plan, gate/up into `activated` as
+    /// f32, the down input's row maxima folded over the group, packed into `band`, down, mix.
+    #[allow(clippy::too_many_arguments)] // the layer, the rows and the group
+    fn run_native<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        native: Native,
+        (layer, rule, table): (
+            &ScaledLayer,
+            sparkflash_model::format::ActivationRule,
+            ScaledTable,
+        ),
+        buffers: &ScaledRows,
+        shape: ScaledShape,
+        rows: usize,
+        group: Option<RowMaxFold<'_>>,
+    ) -> Result<(), BackendError> {
+        use crate::moe::grouped;
+        let ScaledShape {
+            experts,
+            top_k,
+            hidden,
+            intermediate,
+            caps,
+        } = shape;
+        let band = buffers.down_columns;
+        if band == 0 || !hidden.is_multiple_of(band) || !band.is_multiple_of(grouped::DOWN_COLUMNS)
+        {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a down band of {band} columns: use a divisor of hidden {hidden} that is \
+                     whole panels of {}",
+                    grouped::DOWN_COLUMNS
+                ),
+            ));
+        }
+        let slots = rows * top_k;
+        let items = grouped::native_items(slots, experts);
+        let grid_items =
+            u32::try_from(items).map_err(|error| BackendError::new(ROLE, error.to_string()))?;
+        let [gate_up_nvf4, down_nvf4, gate_up_mxf8, down_mxf8] = native.passes;
+        let (gate_up, down) = match layer.form {
+            ScaledForm::Nvfp4 { .. } => (gate_up_nvf4, down_nvf4),
+            ScaledForm::Mxfp8 => (gate_up_mxf8, down_mxf8),
+        };
+        let (codes, scales, outer, stride) = Self::pack_rows(
+            cx,
+            native,
+            rule,
+            buffers.input,
+            None,
+            buffers.band,
+            (rows, hidden),
+        )?;
+        let plan = crate::moe::MoePlanCall::items(
+            buffers.local.0,
+            buffers.sorted.0,
+            (buffers.items.0, buffers.item_count.0),
+            (slots, experts, top_k),
+            grouped::NATIVE_ITEM_ROWS,
+            items,
+        );
+        cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
+        let (gate_up_grid, down_grid) = grouped::grids(intermediate, band, grid_items, false);
+        cx.launch(
+            gate_up,
+            gate_up_grid,
+            &[
+                table.table.0,
+                table.scales.0,
+                buffers.sorted.0,
+                buffers.items.0,
+                buffers.item_count.0,
+                codes.0,
+                scales.0,
+                outer.0,
+                stride as u64,
+                buffers.activated.0,
+                top_k as u64,
+                hidden as u64,
+                intermediate as u64,
+                u64::from(caps.0.to_bits()),
+                u64::from(caps.1.to_bits()),
+            ],
+        )?;
+        // The down input's global is the whole row's: each rank's maxima folded over the group.
+        let maxima = match (rule, group) {
+            (sparkflash_model::format::ActivationRule::Nvfp4FourOverSix, Some(fold)) => {
+                let [_, _, row_amax, _] = self.quantize;
+                cx.launch(
+                    row_amax,
+                    (
+                        (u32::try_from(slots).unwrap_or(u32::MAX), 1, 1),
+                        (Self::QUANTIZE_BLOCK, 1, 1),
+                    ),
+                    &[
+                        buffers.activated.0,
+                        0,
+                        buffers.amax.0,
+                        slots as u64,
+                        intermediate as u64,
+                        1,
+                    ],
+                )?;
+                fold(buffers.amax, slots)?;
+                Some(buffers.amax)
+            }
+            _ => None,
+        };
+        // The gate/up pass has read the input's codes: the down input's take their place.
+        let (codes, scales, outer, stride) = Self::pack_rows(
+            cx,
+            native,
+            rule,
+            buffers.activated,
+            maxima,
+            buffers.band,
+            (slots, intermediate),
+        )?;
+        // The down pass and the mix over each band of columns in turn: every output column is
+        // the same sum of the same products, so the bands are the whole row's bits.
+        let [_, _, _, _, _, _, mix] = self.kernels;
+        for base in (0..hidden).step_by(band) {
+            cx.launch(
+                down,
+                down_grid,
+                &[
+                    table.table.0,
+                    table.scales.0,
+                    buffers.sorted.0,
+                    buffers.items.0,
+                    buffers.item_count.0,
+                    codes.0,
+                    scales.0,
+                    outer.0,
+                    stride as u64,
+                    table.ones.0,
+                    buffers.down.0,
+                    top_k as u64,
+                    hidden as u64,
+                    intermediate as u64,
+                    // Every slot reads the same ones.
+                    0,
+                    base as u64,
+                    band as u64,
+                ],
+            )?;
+            self.mix_rows(cx, mix, buffers, (rows, top_k, hidden), (base, band))?;
+        }
+        Ok(())
+    }
+
+    /// The tensor-core walks' mix of each row's slots over the columns `[base, base + band)`
+    /// that `buffers.down` holds: into `buffers.mix` (f32), or, with a [ScaledRows::wire],
+    /// rounded once onto it.
+    fn mix_rows<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        mix: Bound,
+        buffers: &ScaledRows,
+        (rows, top_k, hidden): (usize, usize, usize),
+        (base, band): (usize, usize),
+    ) -> Result<(), BackendError> {
+        let (kernel, out) = if buffers.wire.0 == 0 {
+            (mix, Deviceptr(buffers.mix.0 + (base * 4) as u64))
+        } else {
+            (self.wire_mix, Deviceptr(buffers.wire.0 + (base * 2) as u64))
+        };
+        cx.launch(
+            kernel,
+            ((calls::flat_blocks(band), rows as u32, 1), (BLOCK, 1, 1)),
+            &[
+                out.0,
+                buffers.down.0,
+                buffers.mix_shares.0,
+                rows as u64,
+                top_k as u64,
+                band as u64,
+                0,
+                0,
+                0,
+                hidden as u64,
+            ],
+        )
+    }
+
     /// The routed experts over `rows` prompt rows on the tensor cores ([ExpertWalk::Mma]):
     /// `bulk_split_bf16` puts the input's two BF16 planes in `band`, the shared plan cuts the
     /// slots into items of [crate::moe::grouped::ITEM_ROWS] an expert, the gate/up pass writes
@@ -1797,6 +2157,32 @@ impl ScaledExperts {
                 buffers.local.0,
             ],
         )?;
+        if let (Some(native), Some(rule)) = (self.native, layer.activation) {
+            return self.run_native(
+                cx,
+                native,
+                (layer, rule, table),
+                buffers,
+                shape,
+                rows,
+                group,
+            );
+        }
+        if buffers.down_columns != hidden {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a down band of {} columns is the block-scaled walk's; this layer's walk \
+                     ({}) writes whole rows of {hidden}",
+                    buffers.down_columns,
+                    if self.native.is_some() {
+                        "no activation rule, the BF16 planes"
+                    } else {
+                        "the BF16 planes"
+                    }
+                ),
+            ));
+        }
         // The input's two BF16 planes, through the release's rule when the layer states one.
         match layer.activation {
             Some(rule) => self.quantize_rows(
@@ -1881,21 +2267,7 @@ impl ScaledExperts {
                 0,
             ],
         )?;
-        cx.launch(
-            mix,
-            ((calls::flat_blocks(hidden), rows as u32, 1), (BLOCK, 1, 1)),
-            &[
-                buffers.mix.0,
-                buffers.down.0,
-                buffers.mix_shares.0,
-                rows as u64,
-                top_k as u64,
-                hidden as u64,
-                0,
-                0,
-                0,
-            ],
-        )
+        self.mix_rows(cx, mix, buffers, (rows, top_k, hidden), (0, hidden))
     }
 
     /// The routed experts over `rows` rows: `rows.mix` gets each row's mix of its slots.
@@ -1918,6 +2290,23 @@ impl ScaledExperts {
             intermediate,
             caps,
         } = shape;
+        if buffers.wire.0 != 0 {
+            return Err(BackendError::new(
+                ROLE,
+                "the scaled experts' band and item walks write the f32 mix only; a BF16 wire is \
+                 the tensor-core walks' (run_mma)",
+            ));
+        }
+        if buffers.down_columns != hidden {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "the scaled experts' band and item walks write whole down rows ({hidden} \
+                     columns); a band of {} is the block-scaled walk's (run_mma)",
+                    buffers.down_columns
+                ),
+            ));
+        }
         if !hidden.is_multiple_of(Self::RUN) || !intermediate.is_multiple_of(Self::RUN) {
             return Err(BackendError::new(
                 ROLE,
@@ -2102,6 +2491,7 @@ impl ScaledExperts {
                 0,
                 0,
                 0,
+                hidden as u64,
             ],
         )
     }
@@ -5707,8 +6097,9 @@ impl EngramSide {
     }
 }
 
-/// The block-attention residual's rows, f32, a sequence row's own stack each (doc 09 R): the
-/// summaries `[rows][calls::BLOCK_RESIDUAL_MAX_BLOCKS][hidden]` and the statistics
+/// The block-attention residual's rows, a sequence row's own stack each (doc 09 R): the BF16
+/// summaries `[rows][depth][hidden]` (a summary is the stream at a block start, which a BF16
+/// stream holds, so its BF16 copy is the same value) and the f32 statistics
 /// `[rows][queries][calls::BLOCK_RESIDUAL_MAX_BLOCKS + 1][2]` for the most queries an entry
 /// takes.
 #[derive(Debug, Clone, Copy)]
@@ -5717,13 +6108,23 @@ pub struct BlockResidualRows {
     pub summaries: Deviceptr,
     /// Each row's RMS inverses and scores of its stack under the entry's queries.
     pub stats: Deviceptr,
+    /// The summaries a row's stack holds, at most [calls::BLOCK_RESIDUAL_MAX_BLOCKS]: the
+    /// stack's blocks ([Self::depth_of]), so a prompt row carves no slot its stack never pushes.
+    pub depth: usize,
 }
 
 impl BlockResidualRows {
-    /// The bytes of `rows` rows' summary stacks `hidden` wide.
+    /// The summaries a stack of `layers` layers in blocks of `per_block` pushes and its head
+    /// reads: one a block.
     #[must_use]
-    pub const fn summary_bytes(rows: usize, hidden: usize) -> usize {
-        rows * calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden * 4
+    pub const fn depth_of(layers: usize, per_block: usize) -> usize {
+        layers.div_ceil(per_block)
+    }
+
+    /// The bytes of `rows` rows' BF16 summary stacks of `depth` summaries `hidden` wide.
+    #[must_use]
+    pub const fn summary_bytes(rows: usize, hidden: usize, depth: usize) -> usize {
+        rows * depth * hidden * 2
     }
 
     /// The bytes of `rows` rows' statistics for entries of at most `queries` queries.
@@ -5740,36 +6141,107 @@ impl BlockResidualRows {
 /// sublayer's output to the stream, or at a block start pushes the stream onto the summaries and
 /// restarts it from the output.
 ///
-/// The values are f32 throughout, the crate's own kernels: the statistics
-/// `block_residual_stats`, the mix `block_residual_mix`, the push `epilogue_summary_push` and the
-/// add `epilogue_residual_add`. The dots and norms sum in the kernels' thread-strided order, so
+/// The stream, entries and statistics are f32 and the summaries BF16, the crate's own kernels:
+/// the statistics `block_residual_stats`, the mix `block_residual_mix`, the block start's push
+/// `block_residual_retire`, the stream copies `epilogue_summary_push` and the add
+/// `epilogue_residual_add`. A summary is the stream at a block start: a BF16 stream's held FFN
+/// leave or its held embedding, so storing it in BF16 is exact and halves what every entry
+/// reads; the mixer refuses a stream it cannot hold that way. The dots and norms sum in the kernels' thread-strided order, so
 /// the device equals the host within its summation order, not bit for bit. A mixer is
 /// replicated: every rank mixes the same rows.
+///
+/// A prompt pass's entries can instead take the chained form ([Self::enter_chained],
+/// [CHAIN_ENV]): a block a sequence row for all of an entry's queries, its mix pass also scoring
+/// the next entry's queries against the summary rows, so an entry reads its stack once rather
+/// than twice for every query. The bits are the two-launch form's.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockResidualMixer {
     hidden: usize,
     eps: f32,
-    kernels: [Bound; 4],
+    kernels: [Bound; 6],
+    chain: Option<[Bound; 6]>,
+}
+
+/// The switch for the block residual's chained entry: `on` (the default) or `off` (every entry
+/// the two-launch form). Either way the bits are the same.
+pub const CHAIN_ENV: &str = "SPARKFLASH_BLOCK_RESIDUAL_CHAIN";
+
+/// Whether [CHAIN_ENV]'s `value` chains the entries.
+///
+/// # Errors
+/// A value other than unset, empty, `on` or `off`.
+pub fn chain_request(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None | Some("" | "on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(other) => Err(format!(
+            "{CHAIN_ENV}={other} is not a switch: use on (the default: a prompt pass's block \
+             residual entries each read their summary stack once) or off (each entry reads it \
+             twice for every query); the bits are the same"
+        )),
+    }
 }
 
 impl BlockResidualMixer {
     /// The residual's kernels.
-    pub const TABLE: KernelTable<4> = KernelTable {
+    pub const TABLE: KernelTable<6> = KernelTable {
         image: Image::RelativeStack,
         symbols: [
             ("block_residual_stats", Precision::Bf16),
             ("block_residual_mix", Precision::Bf16),
             ("epilogue_summary_push", Precision::Bf16),
             ("epilogue_residual_add", Precision::Bf16),
+            ("epilogue_residual_add_held", Precision::Bf16),
+            ("block_residual_retire", Precision::Bf16),
         ],
     };
 
-    /// Opens the residual over a `hidden`-wide stream whose entries normalise at `eps`.
+    /// The chained entry's kernels, one a (queries, next queries) pair of [Self::CHAIN_PAIRS].
+    pub const CHAIN_TABLE: KernelTable<6> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("block_residual_chain_q1_n0", Precision::Bf16),
+            ("block_residual_chain_q1_n1", Precision::Bf16),
+            ("block_residual_chain_q1_n3", Precision::Bf16),
+            ("block_residual_chain_q3_n0", Precision::Bf16),
+            ("block_residual_chain_q3_n1", Precision::Bf16),
+            ("block_residual_chain_q3_n3", Precision::Bf16),
+        ],
+    };
+
+    /// The (queries, next queries) pairs the chained entry is built for, [Self::CHAIN_TABLE]'s
+    /// order: Inkling's sliding attention (one query), full attention (three), FFN and head (one).
+    pub const CHAIN_PAIRS: [(usize, usize); 6] = [(1, 0), (1, 1), (1, 3), (3, 0), (3, 1), (3, 3)];
+
+    /// The summary rows the chained entry holds (`BLOCK_RESIDUAL_CHAIN_SUMMARIES`): a thread
+    /// keeps the next entry's dots a summary row in registers through its whole pass.
+    pub const CHAIN_SUMMARIES: usize = 8;
+
+    /// The fewest pass rows the chained entry takes (the catalogue's band): below it, a block a
+    /// row leaves the device idle and the two-launch form spreads a row's stack over blocks.
+    pub const CHAIN_FIRST_ROWS: usize = crate::parts::INKLING_CHAIN_FIRST_ROWS;
+
+    /// Opens the residual over a `hidden`-wide stream whose entries normalise at `eps`;
+    /// `bf16_stream` is the stack's promise that the stream holds BF16 values at every block
+    /// start (its FFN leaves and embedding held), which the BF16 summaries store exactly.
     ///
     /// # Errors
-    /// A stack that does not normalise its entries (the kernels always do), a zero width, or as
-    /// [KernelTable::load].
-    pub fn open(cuda: &Cuda, hidden: usize, normalize: bool, eps: f32) -> Result<Self, String> {
+    /// A stack that does not normalise its entries (the kernels always do), a stream not held to
+    /// BF16, a zero width, or as [KernelTable::load].
+    pub fn open(
+        cuda: &Cuda,
+        hidden: usize,
+        normalize: bool,
+        bf16_stream: bool,
+        eps: f32,
+    ) -> Result<Self, String> {
+        if !bf16_stream {
+            return Err(
+                "a block residual over an f32 stream: the device's summaries are BF16 (a BF16 \
+                 stream's block-start values, stored exactly), and no body keeps f32 summaries"
+                    .to_owned(),
+            );
+        }
         if !normalize {
             return Err(
                 "a block residual whose entries are not RMS-normalised: the device's mix \
@@ -5780,11 +6252,78 @@ impl BlockResidualMixer {
         if hidden == 0 {
             return Err("a block residual over a zero-wide stream".to_owned());
         }
+        let chain = if chain_request(std::env::var(CHAIN_ENV).ok().as_deref())? {
+            Some(Self::CHAIN_TABLE.load(cuda)?)
+        } else {
+            None
+        };
         Ok(Self {
             hidden,
             eps,
             kernels: Self::TABLE.load(cuda)?,
+            chain,
         })
+    }
+
+    /// Whether an entry over `blocks` summaries, `nq` queries and `count` pass rows, scoring
+    /// `next` queries for the entry after it (0 for none), takes the chained form.
+    #[must_use]
+    pub fn chains(&self, blocks: usize, nq: usize, next: usize, count: usize) -> bool {
+        self.chain.is_some()
+            && count >= Self::CHAIN_FIRST_ROWS
+            && blocks <= Self::CHAIN_SUMMARIES
+            && Self::CHAIN_PAIRS.contains(&(nq, next))
+    }
+
+    /// [Self::enter] in the chained form, the same bits: each row's first `carried` summary
+    /// rows take their statistics from the carry (`rows.stats`, carved for three queries) that the
+    /// previous entry over these rows scored for these queries; with `next` (the next entry's
+    /// `[next][hidden]` f32 queries and their count) this entry scores its summary rows for that
+    /// one.
+    ///
+    /// # Errors
+    /// An entry [Self::chains] refuses, more carried rows than summaries, or the driver's refusal.
+    pub fn enter_chained<C: Launcher>(
+        &self,
+        cx: &C,
+        rows: BlockResidualRows,
+        (stream, queries, out): (Deviceptr, Deviceptr, Deviceptr),
+        (blocks, nq, count): (usize, usize, usize),
+        (carried, next): (usize, Option<(Deviceptr, usize)>),
+    ) -> Result<(), BackendError> {
+        let next_count = next.map_or(0, |(_, count)| count);
+        let entry = Self::CHAIN_PAIRS
+            .iter()
+            .position(|&pair| pair == (nq, next_count));
+        let (Some(chain), Some(entry), true, true) = (
+            self.chain,
+            entry,
+            self.chains(blocks, nq, next_count, count) && blocks <= rows.depth,
+            carried <= blocks,
+        ) else {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a chained block-residual entry over {blocks} summaries ({carried} carried), \
+                     {nq} queries scoring {next_count} and {count} rows: the chained kernels hold \
+                     {} summaries for the pairs {:?} from {} rows ({CHAIN_ENV}={})",
+                    Self::CHAIN_SUMMARIES,
+                    Self::CHAIN_PAIRS,
+                    Self::CHAIN_FIRST_ROWS,
+                    if self.chain.is_some() { "on" } else { "off" }
+                ),
+            ));
+        };
+        cx.call(
+            chain[entry],
+            calls::block_residual_chain(
+                (rows.summaries.0, stream.0, queries.0, out.0),
+                (rows.stats.0, next.map_or(0, |(queries, _)| queries.0)),
+                (blocks, self.hidden, carried),
+                (rows.depth * self.hidden, count),
+                self.eps,
+            ),
+        )
     }
 
     /// A sublayer's entry over the pass's rows: each row's `nq` inputs into `out`
@@ -5802,17 +6341,17 @@ impl BlockResidualMixer {
         (blocks, nq, count): (usize, usize, usize),
     ) -> Result<(), BackendError> {
         let hidden = self.hidden;
-        if blocks > calls::BLOCK_RESIDUAL_MAX_BLOCKS || nq == 0 {
+        if blocks > rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS) || nq == 0 {
             return Err(BackendError::new(
                 ROLE,
                 format!(
                     "a block-residual entry over {blocks} summaries and {nq} queries: the stack \
                      holds at most {} and an entry takes at least one",
-                    calls::BLOCK_RESIDUAL_MAX_BLOCKS
+                    rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS)
                 ),
             ));
         }
-        let [stats, mix, push, _] = self.kernels;
+        let [stats, mix, push, ..] = self.kernels;
         let Some(queries) = queries else {
             for slot in 0..nq {
                 cx.call(
@@ -5822,7 +6361,7 @@ impl BlockResidualMixer {
             }
             return Ok(());
         };
-        let stride = calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden;
+        let stride = rows.depth * hidden;
         cx.call(
             stats,
             calls::block_residual_stats(
@@ -5844,7 +6383,9 @@ impl BlockResidualMixer {
 
     /// A sublayer's leave over the pass's rows: `output` (`[rows][hidden]` f32) added into
     /// `stream`, or at a block start the stream pushed as each row's summary `blocks` and then
-    /// restarted from `output`.
+    /// restarted from `output`. With `held`, the sum is rounded to BF16 on its store (a BF16
+    /// stream's FFN leave); a restarted stream is `output` as it came, which a BF16 stream's
+    /// caller has already held.
     ///
     /// # Errors
     /// A push past the stack's last summary, or the driver's refusal.
@@ -5854,35 +6395,54 @@ impl BlockResidualMixer {
         rows: BlockResidualRows,
         (stream, output): (Deviceptr, Deviceptr),
         (blocks, block_start, count): (usize, bool, usize),
+        held: bool,
     ) -> Result<(), BackendError> {
         let hidden = self.hidden;
-        let [_, _, push, add] = self.kernels;
+        let [_, _, push, add, add_held, _] = self.kernels;
         if !block_start {
             return cx.call(
-                add,
+                if held { add_held } else { add },
                 calls::residual_add((stream.0, output.0, stream.0), hidden, count),
             );
         }
-        if blocks >= calls::BLOCK_RESIDUAL_MAX_BLOCKS {
+        self.retire(cx, rows, stream, blocks, count)?;
+        cx.call(
+            push,
+            calls::summary_push((output.0, stream.0), (hidden, 0, hidden), count),
+        )
+    }
+
+    /// A block start's first half: the stream pushed as each row's summary `blocks`, for a
+    /// caller that restarts the stream itself (a convolution storing straight into it).
+    ///
+    /// # Errors
+    /// A push past the stack's last summary, or the driver's refusal.
+    pub fn retire<C: Launcher>(
+        &self,
+        cx: &C,
+        rows: BlockResidualRows,
+        stream: Deviceptr,
+        blocks: usize,
+        count: usize,
+    ) -> Result<(), BackendError> {
+        let hidden = self.hidden;
+        let [.., retire] = self.kernels;
+        if blocks >= rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS) {
             return Err(BackendError::new(
                 ROLE,
                 format!(
                     "a block start pushes summary {blocks}, past the stack's {}",
-                    calls::BLOCK_RESIDUAL_MAX_BLOCKS
+                    rows.depth.min(calls::BLOCK_RESIDUAL_MAX_BLOCKS)
                 ),
             ));
         }
         cx.call(
-            push,
+            retire,
             calls::summary_push(
                 (stream.0, rows.summaries.0),
-                (hidden, blocks, calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden),
+                (hidden, blocks, rows.depth * hidden),
                 count,
             ),
-        )?;
-        cx.call(
-            push,
-            calls::summary_push((output.0, stream.0), (hidden, 0, hidden), count),
         )
     }
 }
@@ -6005,11 +6565,17 @@ impl RelativeAttention {
     /// A head wider than the body's, a relative state wider than a warp's, query heads that are
     /// not whole groups of the key/value heads, or as [KernelTable::load].
     pub fn open(cuda: &Cuda, geometry: calls::RelativeGeometry) -> Result<Self, String> {
-        Self::open_typed(cuda, geometry, false)
+        Self::open_typed(
+            cuda,
+            geometry,
+            false,
+            crate::relative_walk::PromptPlanes::Split,
+        )
     }
 
     /// [Self::open], typed when `typed` (see the type's note): the walks open over `geometry`
-    /// without its clips and value norm, which the typed passes apply.
+    /// without its clips and value norm, which the typed passes apply. The tensor-core prompt
+    /// walk carries q and the softmax weights on `planes`.
     ///
     /// # Errors
     /// As [Self::open].
@@ -6017,6 +6583,7 @@ impl RelativeAttention {
         cuda: &Cuda,
         stated: calls::RelativeGeometry,
         typed: bool,
+        planes: crate::relative_walk::PromptPlanes,
     ) -> Result<Self, String> {
         let geometry = if typed {
             calls::RelativeGeometry {
@@ -6051,7 +6618,9 @@ impl RelativeAttention {
         }
         let walk = crate::relative_walk::RelativeWalk::from_env(&geometry)?;
         let fast = if walk.fast() {
-            Some(crate::relative_walk::FastWalk::open(cuda, geometry)?)
+            Some(crate::relative_walk::FastWalk::open(
+                cuda, geometry, planes,
+            )?)
         } else {
             None
         };
@@ -6296,8 +6865,13 @@ mod tests {
         assert_eq!(ExpertWalk::choose(Some("")), Ok(ExpertWalk::Mma));
         assert_eq!(ExpertWalk::choose(Some("items")), Ok(ExpertWalk::Items));
         assert_eq!(ExpertWalk::choose(Some("check")), Ok(ExpertWalk::Check));
+        assert_eq!(ExpertWalk::choose(Some("planes")), Ok(ExpertWalk::Planes));
         assert!(ExpertWalk::choose(Some("pairs")).is_err());
-        assert!(ExpertWalk::Check.mma() && !ExpertWalk::Items.mma());
+        assert!(ExpertWalk::Check.mma() && !ExpertWalk::Items.mma() && ExpertWalk::Planes.mma());
+        assert!(ExpertWalk::Mma.native() && ExpertWalk::Check.native());
+        assert!(!ExpertWalk::Planes.native() && !ExpertWalk::Items.native());
+        assert_eq!(ScaledExperts::scale_stride(4608, 16), 288);
+        assert_eq!(ScaledExperts::scale_stride(576, 32), 20);
         // 384 experts of a 4608-wide stack under the intermediate split at TP 4: every expert a
         // rank, 576 columns each.
         let shape = |intermediate: usize| ScaledShape {

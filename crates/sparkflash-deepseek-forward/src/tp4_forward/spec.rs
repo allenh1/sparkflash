@@ -1963,10 +1963,14 @@ impl DeviceLayer<'_> {
                             ),
                             ("moe_indices", state.router.indices.0, n * top_k * 4),
                             ("moe_weights", state.router.weights.0, n * top_k * 4),
-                            ("moe_expert_out", state.expert_out.0, n * top_k * dim * 4),
-                            ("moe_shared", state.shared.0, n * dim * 4),
                             ("moe_branch", state.branch.0, n * dim * 4),
                         ]);
+                        if state.held_routes {
+                            buffers.extend([
+                                ("moe_expert_out", state.expert_out.0, n * top_k * dim * 4),
+                                ("moe_shared", state.shared.0, n * dim * 4),
+                            ]);
+                        }
                     }
                     if let Some(recurrent) = rows
                         .recurrent

@@ -199,20 +199,25 @@ note = "Version 5 is rule 4 of milestone 4: a prompt chunk takes the bulk tiles 
 # one. Phase 5 of docs/engine/04-onboarding.md takes their first reference after tensor-core
 # decode, so each entry was registered at the arithmetic it will be measured on. Both were taken
 # on 2026-11-19; the registry has no uncaptured configuration left.
+# Version 3 is milestone 5's move and the prefill work after it: the crate is deleted and Inkling
+# runs on the base engine (D147), with its prompt chunks on one BF16 plane (D155, the owner's), the
+# experts on the block-scaled tensor cores (D156) and 4096-row prompt chunks (D157, the owner's);
+# v3-base-prefill.md measures it against version 2 and records the resume drift it shares with
+# DeepSeek: the card is the cold bits (a resumed long prompt's first token differs).
 [[config]]
 model = "thinkingmachines/Inkling-2-Small"
 world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 2
+version = 3
 evidence = "logprobs"
-reference = "references/inkling2-tp4-sm121a-v2.json"
-fingerprint = "acd86d46e35be58a11556252278219e3f3171de278f9af74588ae61c9c277652"
-captured = "2026-11-19"
-report = "docs/numerics/inkling2/v2-clean-head.md"
-approved = { decision = "The head layout defect fix (6dd347c9, 158f5723) restores Inkling's clean arithmetic; version 1 pinned token soup", date = "2026-11-19", report = "docs/numerics/inkling2/v2-clean-head.md" }
-note = "Version 2 is the fixed build b62e2fcb (binary 23666b8d), captured after 6dd347c9 and 158f5723 put the head back on the row GEMV: two free captures are bit-identical and the card names its commit. The correctness floor (docs/NUMERICS.md section 5) records the forced comparison against 7850cffc, the pre-change row-GEMV build: 970 positions, top-1 agreement 100.00%, mean |delta NLL| 1.691e-04, max 7.307e-02 nat, 0 of the worst 20 positions at position 0 and the worst 20 spread over 7 of the 8 prompts, so the remaining expert few-row and MXFP8 change is a precision tail, not a defect. Known answers: 'The capital of France is' decodes ' Paris...' and 'Hello, who are you?' decodes a coherent English opener; '2+2=' decodes '5', identically on the pre-change build, recorded in the floor as the model's own answer rather than a regression. The reference's own mean NLL is 0.1806 a token. The anchor is replaced because the version-1 anchor pinned the soup. The head remains the row GEMV (tensor-core head restoration is docs/numerics/inkling2/v2-clean-head.md's open item); the model's coverage and monitors rows are still missing, so this bump carries the owner's approval."
+reference = "references/inkling2-tp4-sm121a-v3.json"
+fingerprint = "906a24459935031b411751be2f02123aa6db67a0aa7338e4a2ee3555e6488ec1"
+captured = "2026-12-01"
+report = "docs/numerics/inkling2/v3-base-prefill.md"
+approved = { decision = "Inkling serves on the base with one-plane BF16 prompt activations (D155) and 4096-row prompt chunks (D157), both the owner's rulings, and the block-scaled expert MMA (D156)", date = "2026-12-01", report = "docs/numerics/inkling2/v3-base-prefill.md" }
+note = "Version 3 is the base build 2e09432a (binary 39b2fff9), captured with SPARKFLASH_PREFIX_CACHE=0 (a neutral field) so every capture is a cold prefill: two free captures, the card and its check are bit-identical, and a freshly booted server with prefix reuse on matches the card on its first pass. Teacher-forced over 970 positions against version 2 (the crate build b62e2fcb): 97.938% top-1, mean abs NLL 2.604e-02, mean KL lower bound 4.441e-03 (Inkling's bar, doc 09 section 5: inside the recorded 1.2-1.55e-2 nats); against the anchor's 128 positions 98.438% and 3.572e-03 (the anchor is version 2's build, so it scores version 2 at zero). No producer capture exists for Inkling, so the producer comparison is not available. Known answers as version 2's: Paris, the opener, and '2+2=' decodes '5' as on version 2. Own NLL 0.1655 nat a token (version 2: 0.1806)."
 
 # Dory1.0-4B's world-4 registration could not be served from the released checkpoint: it carries
 # two recurrent loops, and `DoryStage::of_rank` refuses a world that does not divide them, so the
@@ -311,6 +316,17 @@ version = 1
 reference = "references/inkling2-tp4-sm121a.json"
 fingerprint = "387647bcc3268572b2c4023978692fad7b150bcf63a0cfc12c7d5dfaaab23f16"
 reason = "pinned degenerate output from the head layout defect (6dd347c9)"
+
+[[retired]]
+model = "thinkingmachines/Inkling-2-Small"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 2
+reference = "references/inkling2-tp4-sm121a-v2.json"
+fingerprint = "acd86d46e35be58a11556252278219e3f3171de278f9af74588ae61c9c277652"
+reason = "the Inkling crate is deleted; version 3 serves Inkling on the base with BF16 prompt activations, block-scaled expert MMA and 4096-row prompt chunks"
 
 [[retired]]
 model = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"

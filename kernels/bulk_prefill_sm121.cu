@@ -1592,6 +1592,441 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_head_tail(
         partials, 0, topk, hidden, intermediate, weight_stride);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The release's own expert arithmetic on the block-scaled tensor cores (doc 09 D156).
+//
+// The passes above read the release's quantized activation (D127) as its decoded f32 value in two
+// BF16 planes. These read the quantized form itself: an NVFP4 activation row as packed E2M1
+// codes, one E4M3 scale a 16 columns and the row's outer scale (epilogue_pack_nvfp4_rows), an
+// MXFP8 row as E4M3 codes and one ue8m0 a 32 columns (epilogue_pack_mxfp8_rows), and multiply
+// them with the weights' own codes and scales on mma.sync kind::mxf4nvf4 (m16n8k64,
+// scale_vec::4X, ue4m3) and kind::mxf8f6f4 (m16n8k32, scale_vec::1X, ue8m0). Every product is
+// the codes times their block scales, as the release's NVFP4 and MXFP8 GEMMs form it; the outer
+// scales (the activation row's, the weight's weight_scale_2) apply to the f32 sum in the
+// epilogue. Against the planes' walk the sum is the same terms in another order and the
+// activation is its exact quantized value rather than that value's 16 leading bits.
+//
+// The tile is bulk_moe_body's with BULK_NATIVE_ROWS item rows: an item's rows by a 128-row weight panel, K in stages of 64,
+// the weight stage staged exactly as there (its NVFP4 words are already the MMA's B fragments:
+// lane (g, t) word t and t + 4 of row g are columns 8t..8t+7 and 32+8t..32+8t+7, and the stage's
+// scale word is the four E4M3 scales of its four 16-column blocks in K order, the 4X operand).
+// The activation stage holds the item rows' codes in the weight rows' layout and swizzle, so lane
+// (g, t) reads its A fragments as it reads its B fragments. MXFP8 permutes K inside each 32-column
+// block the same way for both operands (lane t's k 4t..4t+3 and 16+4t..16+4t+3 are the block's
+// bytes 8t..8t+7), which leaves every block's dot product unchanged.
+//
+// Scale operands: lane (g, t) with t = 0 supplies A row g's scales, t = 1 row g + 8's (thread
+// selector 0); lane (g, 0) supplies B column g's.
+//
+// Activation operand layout ([rows] of the pass's K, `codes` / `scales` / `outer` pointers):
+//   codes   [rows][K / 2] bytes (NVFP4, the even column in the low nibble) or [rows][K] (MXFP8)
+//   scales  [rows][scale_stride] bytes: NVFP4 one E4M3 a 16 columns, MXFP8 one ue8m0 a 32;
+//           scale_stride is a multiple of four
+//   outer   [rows] f32, each row's outer scale (NVFP4; MXFP8 has none and passes null)
+// ---------------------------------------------------------------------------------------------
+
+// The native passes' item rows (the plan's item_rows, grouped::NATIVE_ITEM_ROWS) and K stages in
+// flight. An item's 64 rows share each staged weight panel; every output is still its K stages'
+// MMAs in order, so the tile changes no bits.
+#ifndef BULK_NATIVE_ROWS
+#define BULK_NATIVE_ROWS 64
+#endif
+#ifndef BULK_NATIVE_STAGES
+#define BULK_NATIVE_STAGES 3
+#endif
+#ifndef BULK_NATIVE_STAGES_MX8
+#define BULK_NATIVE_STAGES_MX8 3
+#endif
+
+// The native passes' 16- and 4-byte copies with an L2 prefetch of the 256 bytes around the
+// source: a stage reads 32 (NVFP4) or 64 (MXFP8) bytes of each weight and activation row, and
+// the next stages read the rest of the line, so DRAM sees whole bursts.
+__device__ __forceinline__ void bulk_native_cp16(uint32_t dst, const void* src, bool valid) {
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16, %2;" ::"r"(dst), "l"(src),
+                 "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void bulk_native_cp4(uint32_t dst, const void* src, bool valid) {
+    asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 4, %2;" ::"r"(dst), "l"(src),
+                 "r"(valid ? 4 : 0));
+}
+
+// A stage holds 64 bytes of every row: 64 MXFP8 columns, or 128 NVFP4 columns (two k64 steps,
+// each with its own scale word).
+template <bool MX8>
+struct BulkNativeStage {
+    uint32_t a[BULK_NATIVE_ROWS * 16];
+    uint32_t as[BULK_NATIVE_ROWS * (MX8 ? 1 : 2)];
+    uint32_t b[BULK_BN * 16];
+    uint32_t s[BULK_BN * (MX8 ? 1 : 2)];
+};
+
+__device__ __forceinline__ void bulk_mma_nvf4(float d[4], const uint32_t a[4], uint32_t b0,
+                                              uint32_t b1, uint32_t sfa, uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1."
+        "f32.ue4m3 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"((uint16_t)0),
+          "h"((uint16_t)0), "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
+}
+
+template <bool GATE_UP, class Epi = BulkSiluSwiglu, bool MX8 = false>
+__device__ __forceinline__ void bulk_moe_native_body(
+    const unsigned long long* __restrict__ table, const float* __restrict__ scales,
+    const int* __restrict__ sorted, const int4* __restrict__ items,
+    const int* __restrict__ item_count, const uint8_t* __restrict__ a_codes,
+    const uint8_t* __restrict__ a_scales, const float* __restrict__ a_outer, int a_scale_stride,
+    const float* __restrict__ route_weights, float* __restrict__ out, int topk, int hidden,
+    int intermediate, int weight_stride, const Epi epi = Epi(), int column_base = 0,
+    int band = 0) {
+    constexpr int kStages = MX8 ? BULK_NATIVE_STAGES_MX8 : BULK_NATIVE_STAGES;
+    constexpr int kRows = BULK_NATIVE_ROWS;
+    constexpr int kTiles = kRows / 16;
+    constexpr int kRowWords = 16;
+    using Stage = BulkNativeStage<MX8>;
+    __shared__ __align__(16) Stage stages[kStages];
+    __shared__ int s_slot[kRows];
+    __shared__ float s_outer[kRows];
+    if ((int)blockIdx.y >= *item_count) {
+        return;
+    }
+    const int4 item = items[blockIdx.y];
+    const int expert = item.x;
+    const int first = item.y;
+    const int count = item.z;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int inner = GATE_UP ? hidden : intermediate;
+    // The down pass's panels start at column_base: a band of `band` output columns, each slot's
+    // row of them at out[slot * band]. The gate/up pass walks every column (column_base 0).
+    const int n0 = column_base + blockIdx.x * (GATE_UP ? BULK_BN / 2 : BULK_BN);
+    const int packed_row = MX8 ? inner : inner >> 1;
+    const int scale_row = MX8 ? inner >> 5 : inner >> 4;
+    if (tid < kRows) {
+        const int slot = tid < count ? sorted[first + tid] : -1;
+        s_slot[tid] = slot;
+        const int a_index = slot < 0 ? -1 : (GATE_UP ? slot / topk : slot);
+        s_outer[tid] = a_outer != nullptr && a_index >= 0 ? a_outer[a_index] : 1.0f;
+    }
+    __syncthreads();
+
+    // The activation rows: a stage row is 64 code bytes, four 16-byte chunks; threads
+    // 0..4 * kRows - 1 copy one chunk each. MXFP8: threads 128..128 + kRows - 1 a row's scale
+    // word; NVFP4: threads 0..2 * kRows - 1 one of a row's two (one a k64 step).
+    // An NVFP4 K of an odd number of k64 steps leaves its last stage's second step unread.
+    const int k64_steps = inner / 64;
+    constexpr int kAChunks = 4;
+    const int a_row = tid / kAChunks;
+    const int a_chunk = tid % kAChunks;
+    const bool a_copier = tid < kRows * kAChunks;
+    const int a_slot = a_copier ? s_slot[a_row] : -1;
+    const int a_index = a_slot < 0 ? -1 : (GATE_UP ? a_slot / topk : a_slot);
+    const uint8_t* a_row_codes =
+        a_index >= 0 ? a_codes + (unsigned long long)a_index * packed_row : a_codes;
+    // MXFP8 rows XOR their four chunks with 2 on rows with bit 1 set; NVFP4 rows with bits 1
+    // and 2 of the row: the weight stage's swizzles.
+    const uint32_t a_dst =
+        MX8 ? (uint32_t)(a_row * 16 + ((a_chunk ^ (((a_row >> 1) & 1) << 1)) * 4))
+            : (uint32_t)(a_row * 16 + ((a_chunk ^ ((a_row >> 1) & 3)) * 4));
+    const int as_row = MX8 ? tid - 128 : tid >> 1;
+    const int as_word = MX8 ? 0 : tid & 1;
+    const bool as_copier = as_row >= 0 && as_row < kRows;
+    const int as_slot = as_copier ? s_slot[as_row] : -1;
+    const int as_index = as_slot < 0 ? -1 : (GATE_UP ? as_slot / topk : as_slot);
+    const uint8_t* as_base =
+        as_index >= 0 ? a_scales + (unsigned long long)as_index * a_scale_stride : a_scales;
+
+    const int b_row = tid >> 1;
+    const int b_half = tid & 1;
+    const unsigned char* b_base;
+    if (GATE_UP) {
+        const int which = b_row < BULK_BN / 2 ? 0 : 2;
+        const unsigned long long row = (unsigned long long)(n0 + (b_row & (BULK_BN / 2 - 1)));
+        b_base = (const unsigned char*)table[expert * 6 + which] +
+                 row * (Epi::kGateUpRows * packed_row);
+    } else {
+        b_base = (const unsigned char*)table[expert * 6 + 4] +
+                 (unsigned long long)(n0 + b_row) * packed_row;
+    }
+    const int nv_swizzle = (b_row >> 1) & 3;
+    const uint32_t nv_dst0 = (uint32_t)(b_row * 16 + (((2 * b_half) ^ nv_swizzle) * 4));
+    const uint32_t nv_dst1 = (uint32_t)(b_row * 16 + (((2 * b_half + 1) ^ nv_swizzle) * 4));
+    const int mx_swizzle = ((b_row >> 1) & 1) << 1;
+    const uint32_t mx_dst0 = (uint32_t)(b_row * 16 + (((2 * b_half) ^ mx_swizzle) * 4));
+    const uint32_t mx_dst1 = (uint32_t)(b_row * 16 + (((2 * b_half + 1) ^ mx_swizzle) * 4));
+    auto scale_base = [&](int row) -> const unsigned char* {
+        if (GATE_UP) {
+            const int which = row < BULK_BN / 2 ? 1 : 3;
+            const unsigned long long at = (unsigned long long)(n0 + (row & (BULK_BN / 2 - 1)));
+            return (const unsigned char*)table[expert * 6 + which] +
+                   at * (Epi::kGateUpRows * scale_row);
+        }
+        return (const unsigned char*)table[expert * 6 + 5] +
+               (unsigned long long)(n0 + row) * scale_row;
+    };
+    // MXFP8: thread r < 128 copies row r's scale word; NVFP4: thread t row t / 2's word t % 2.
+    const unsigned char* sc_base =
+        MX8 ? (tid < BULK_BN ? scale_base(tid) : nullptr) : scale_base(tid >> 1) + 4 * (tid & 1);
+    auto load = [&](int buffer, int ks) {
+        Stage& st = stages[buffer];
+        if (a_copier) {
+            const bool live = MX8 || 2 * ks + (a_chunk >> 1) < k64_steps;
+            bulk_native_cp16(om_smem(&st.a[a_dst]), a_row_codes + ks * 64 + a_chunk * 16,
+                             a_slot >= 0 && live);
+        }
+        if (as_copier) {
+            // NVFP4: each k64 step's four scales are one aligned word (the stride is whole
+            // words). MXFP8: the aligned word holding its two (stages 2p and 2p + 1 share it).
+            const uint8_t* at = MX8 ? as_base + ((2 * ks) & ~3) : as_base + 8 * ks + 4 * as_word;
+            const bool live = MX8 || 2 * ks + as_word < k64_steps;
+            bulk_native_cp4(om_smem(&st.as[MX8 ? as_row : 2 * as_row + as_word]), at,
+                            as_slot >= 0 && live);
+        }
+        if constexpr (MX8) {
+            const unsigned char* src = b_base + ks * BULK_BK + b_half * 32;
+            bulk_native_cp16(om_smem(&st.b[mx_dst0]), src, true);
+            bulk_native_cp16(om_smem(&st.b[mx_dst1]), src + 16, true);
+            if (sc_base != nullptr) {
+                bulk_native_cp4(om_smem(&st.s[tid]),
+                         (const void*)((uintptr_t)(sc_base + 2 * ks) & ~(uintptr_t)3), true);
+            }
+        } else {
+            const bool live = 2 * ks + b_half < k64_steps;
+            const unsigned char* src = b_base + ks * 64 + b_half * 32;
+            bulk_native_cp16(om_smem(&st.b[nv_dst0]), src, live);
+            bulk_native_cp16(om_smem(&st.b[nv_dst1]), src + 16, live);
+            bulk_native_cp4(om_smem(&st.s[tid]), sc_base + 8 * ks, 2 * ks + (tid & 1) < k64_steps);
+        }
+    };
+
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    float acc[kTiles][2][4];
+#pragma unroll
+    for (int i = 0; i < kTiles; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+
+    const int ksteps = MX8 ? inner / BULK_BK : (k64_steps + 1) / 2;
+#pragma unroll
+    for (int s = 0; s < kStages - 1; ++s) {
+        if (s < ksteps) {
+            load(s, s);
+        }
+        om_commit();
+    }
+    // Rows g, g + 8, 16 + g and 24 + g share bits 1 and 2 with g, so one swizzle serves every
+    // A and B row a lane reads.
+    const int nv_sw = (g >> 1) & 3;
+    const int mx_sw = ((g >> 1) & 1) << 1;
+    int mx_half[2] = {0, 0};
+    if constexpr (MX8) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            mx_half[j] = (int)(((uintptr_t)scale_base(64 * j + 8 * warp + g) >> 1) & 1);
+        }
+    }
+    // The A scale word of the lane's row (t = 0: row g, t = 1: row g + 8; the others unread).
+    const int sa_row = g + 8 * (t & 1);
+    for (int ks = 0; ks < ksteps; ++ks) {
+        om_wait<kStages - 2>();
+        __syncthreads();
+        const int next = ks + kStages - 1;
+        if (next < ksteps) {
+            load(next % kStages, next);
+        }
+        om_commit();
+        const Stage& st = stages[ks % kStages];
+        if constexpr (MX8) {
+            // Per 32-column block kb of the stage: lane t's 8 bytes 8t..8t+7 of each row.
+            uint2 bw[2][2];
+            uint32_t sb[2][2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int row = 64 * j + 8 * warp + g;
+                const uint32_t* words = &st.b[row * kRowWords];
+                bw[j][0] = *reinterpret_cast<const uint2*>(&words[(((t >> 1) ^ mx_sw) * 4) + (t & 1) * 2]);
+                bw[j][1] =
+                    *reinterpret_cast<const uint2*>(&words[(((2 + (t >> 1)) ^ mx_sw) * 4) + (t & 1) * 2]);
+                const uint32_t sw = st.s[row] >> (16 * ((mx_half[j] + ks) & 1));
+                sb[j][0] = sw & 0xffu;
+                sb[j][1] = (sw >> 8) & 0xffu;
+            }
+#pragma unroll
+            for (int mt = 0; mt < kTiles; ++mt) {
+                const int r0 = mt * 16 + g;
+                const uint32_t* w0 = &st.a[r0 * kRowWords];
+                const uint32_t* w8 = &st.a[(r0 + 8) * kRowWords];
+                const uint32_t aw = st.as[mt * 16 + sa_row] >> (16 * (ks & 1));
+#pragma unroll
+                for (int kb = 0; kb < 2; ++kb) {
+                    const int chunk = (2 * kb + (t >> 1)) ^ mx_sw;
+                    const uint2 lo = *reinterpret_cast<const uint2*>(&w0[chunk * 4 + (t & 1) * 2]);
+                    const uint2 hi = *reinterpret_cast<const uint2*>(&w8[chunk * 4 + (t & 1) * 2]);
+                    const uint32_t af[4] = {lo.x, hi.x, lo.y, hi.y};
+                    const uint32_t sfa = (aw >> (8 * kb)) & 0xffu;
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        om_mma_e4m3(acc[mt][j], af, bw[j][kb].x, bw[j][kb].y, sfa, sb[j][kb]);
+                    }
+                }
+            }
+        } else {
+            // Each k64 step of the stage in order: lane (g, t) word t of the step's two chunks.
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {
+                if (kb == 1 && 2 * ks + 1 >= k64_steps) {
+                    break;
+                }
+                const int c0 = ((2 * kb) ^ nv_sw) * 4 + t;
+                const int c1 = ((2 * kb + 1) ^ nv_sw) * 4 + t;
+                uint32_t bf[2][2];
+                uint32_t sb[2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int row = 64 * j + 8 * warp + g;
+                    bf[j][0] = st.b[row * kRowWords + c0];
+                    bf[j][1] = st.b[row * kRowWords + c1];
+                    sb[j] = st.s[2 * row + kb];
+                }
+#pragma unroll
+                for (int mt = 0; mt < kTiles; ++mt) {
+                    const int r0 = mt * 16 + g;
+                    const uint32_t af[4] = {st.a[r0 * kRowWords + c0],
+                                            st.a[(r0 + 8) * kRowWords + c0],
+                                            st.a[r0 * kRowWords + c1],
+                                            st.a[(r0 + 8) * kRowWords + c1]};
+                    const uint32_t sfa = st.as[2 * (mt * 16 + sa_row) + kb];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        bulk_mma_nvf4(acc[mt][j], af, bf[j][0], bf[j][1], sfa, sb[j]);
+                    }
+                }
+            }
+        }
+    }
+    om_wait<0>();
+
+    // Epilogue, as bulk_moe_body's with each sum first taken to the activation row's outer scale.
+    // Accumulator (mt, j) element 2h + e is item row mt*16 + g + 8h, panel row 64j + 8w + 2t + e.
+    if (GATE_UP) {
+        const float g2 = scales[expert * 3 + 0];
+        const float u2 = scales[expert * 3 + 1];
+        const int column = n0 + 8 * warp + 2 * t;
+#pragma unroll
+        for (int mt = 0; mt < kTiles; ++mt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = mt * 16 + g + 8 * h;
+                if (r >= count) {
+                    continue;
+                }
+                const int slot = s_slot[r];
+                const float o = s_outer[r];
+                const float a0 = epi.activate(__fmul_rn(acc[mt][0][2 * h], o),
+                                              __fmul_rn(acc[mt][1][2 * h], o), g2, u2);
+                const float a1 = epi.activate(__fmul_rn(acc[mt][0][2 * h + 1], o),
+                                              __fmul_rn(acc[mt][1][2 * h + 1], o), g2, u2);
+                *reinterpret_cast<float2*>(&out[(unsigned long long)slot * intermediate + column]) =
+                    make_float2(a0, a1);
+            }
+        }
+    } else {
+        const float d2 = scales[expert * 3 + 2];
+#pragma unroll
+        for (int mt = 0; mt < kTiles; ++mt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = mt * 16 + g + 8 * h;
+                if (r >= count) {
+                    continue;
+                }
+                const int slot = s_slot[r];
+                const float o = s_outer[r];
+                const float route =
+                    route_weights[(unsigned long long)(slot / topk) * weight_stride + slot % topk];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int column = n0 - column_base + 64 * j + 8 * warp + 2 * t;
+                    *reinterpret_cast<float2*>(&out[(unsigned long long)slot * band + column]) =
+                        make_float2(bulk_routed(__fmul_rn(acc[mt][j][2 * h], o), route, d2),
+                                    bulk_routed(__fmul_rn(acc[mt][j][2 * h + 1], o), route, d2));
+                }
+            }
+        }
+    }
+}
+
+// The native passes Inkling-2-Small's prompt walk launches: gate/up under the softcapped SwiGLU,
+// plain or typed (f32 rows into out[slot][intermediate]), and down at a routing weight per
+// slot over the output columns [column_base, column_base + band) (f32 partials[slot][band]; the
+// whole row is column_base 0, band hidden), over NVFP4 and over MXFP8 weights. Grids as
+// bulk_moe_gate_up_capped's and bulk_moe_down's (the down grid over band / BULK_BN panels);
+// 256 threads.
+#define BULK_NATIVE_ARGS                                                                        \
+    const unsigned long long *__restrict__ table, const float *__restrict__ scales,             \
+        const int *__restrict__ sorted, const int4 *__restrict__ items,                         \
+        const int *__restrict__ item_count, const uint8_t *__restrict__ a_codes,                \
+        const uint8_t *__restrict__ a_scales, const float *__restrict__ a_outer,                \
+        int a_scale_stride
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_typed_nvf4(
+    BULK_NATIVE_ARGS, float* __restrict__ activated, int topk, int hidden, int intermediate,
+    float gate_cap, float up_cap) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<true, BulkSoftcapSwigluTyped, false>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        nullptr, activated, topk, hidden, intermediate, 0,
+        BulkSoftcapSwigluTyped{gate_cap, up_cap});
+}
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_typed_mxf8(
+    BULK_NATIVE_ARGS, float* __restrict__ activated, int topk, int hidden, int intermediate,
+    float gate_cap, float up_cap) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<true, BulkSoftcapSwigluTyped, true>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        nullptr, activated, topk, hidden, intermediate, 0,
+        BulkSoftcapSwigluTyped{gate_cap, up_cap});
+}
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_nvf4(
+    BULK_NATIVE_ARGS, float* __restrict__ activated, int topk, int hidden, int intermediate,
+    float gate_cap, float up_cap) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<true, BulkSoftcapSwiglu, false>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        nullptr, activated, topk, hidden, intermediate, 0, BulkSoftcapSwiglu{gate_cap, up_cap});
+}
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_mxf8(
+    BULK_NATIVE_ARGS, float* __restrict__ activated, int topk, int hidden, int intermediate,
+    float gate_cap, float up_cap) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<true, BulkSoftcapSwiglu, true>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        nullptr, activated, topk, hidden, intermediate, 0, BulkSoftcapSwiglu{gate_cap, up_cap});
+}
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_nvf4(
+    BULK_NATIVE_ARGS, const float* __restrict__ route_weights, float* __restrict__ partials,
+    int topk, int hidden, int intermediate, int weight_stride, int column_base, int band) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<false, BulkSiluSwiglu, false>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        route_weights, partials, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(),
+        column_base, band);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_mxf8(
+    BULK_NATIVE_ARGS, const float* __restrict__ route_weights, float* __restrict__ partials,
+    int topk, int hidden, int intermediate, int weight_stride, int column_base, int band) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<false, BulkSiluSwiglu, true>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        route_weights, partials, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(),
+        column_base, band);
+}
+#undef BULK_NATIVE_ARGS
+
 // K-stage pairs a bulk_moe_rows lane has in flight: 16 bytes of a packed row each (128 columns).
 #define BULK_MOE_ROWS_UNROLL 4
 

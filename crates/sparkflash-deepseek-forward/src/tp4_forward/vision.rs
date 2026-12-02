@@ -23,6 +23,12 @@
 //! aligner rows. The exchange then hands them to the other ranks like any token's row, so nothing
 //! else in the forward knows about images.
 //!
+//! A stack whose width the rows family has no build for (Inkling's 4,608) has no exchanged gather:
+//! every rank embeds from the whole table. There every rank runs the tower on the same canvas
+//! ([`crate::device_link::tower_on_every_rank`]) and, right after its own embedding, widens the
+//! tower's rows over the span's image positions with the same embedding body
+//! ([`DeviceLayer::vision_image_runs`]).
+//!
 //! The reference's gate picks an image-span token's experts with the layer's `bias_vl` instead of
 //! its `bias` (model.py Gate). The router kernels route every row with `bias`; on every rank, the
 //! chunk's span rows are then routed again with `bias_vl` (opt_vision_route) before the experts
@@ -30,7 +36,7 @@
 //! [`sparkflash_engram::HASH_SENTINEL`], which the hashes treat as the reference's masked tokens.
 
 use super::*;
-use crate::device_link::tower_rank;
+use crate::device_link::runs_tower;
 use sparkflash_api::VisionImage;
 use sparkflash_kernels::cuda_driver::{Kernel, Module};
 use sparkflash_kernels::glm_tower::GlmTower;
@@ -219,6 +225,44 @@ pub(super) struct VisionState {
     /// The chunk being run, between [`DeviceLayer::vision_begin`] and [`DeviceLayer::vision_end`]:
     /// its span rows in `rows` (every rank) and `table` (the tower rank).
     current: Option<usize>,
+    /// When every rank runs the tower: the chunk's image rows as runs of consecutive chunk rows
+    /// out of one encoded image, each indexing its slot's rows by `ids` (u32, `cap` of them).
+    runs: Vec<ImageRun>,
+    /// The runs' slot row indices.
+    ids: Deviceptr,
+}
+
+/// Consecutive chunk rows `offset..offset + count` whose embeddings are rows of the encoded image
+/// at `slot`, those rows' indices at `ids_at..ids_at + count` in [`VisionState`]'s `ids`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ImageRun {
+    pub(super) offset: usize,
+    pub(super) slot: Deviceptr,
+    pub(super) ids_at: usize,
+    pub(super) count: usize,
+}
+
+/// Adds chunk row `offset`, slot row `row` of the image at `slot`, to `runs`: it extends the last
+/// run when it follows it in the same image, else starts one.
+fn push_image_row(
+    runs: &mut Vec<ImageRun>,
+    ids: &mut Vec<u32>,
+    offset: usize,
+    slot: Deviceptr,
+    row: usize,
+) -> Result<(), String> {
+    let row = u32::try_from(row).map_err(|_| format!("vision: image row {row} passes u32"))?;
+    match runs.last_mut() {
+        Some(last) if last.slot == slot && last.offset + last.count == offset => last.count += 1,
+        _ => runs.push(ImageRun {
+            offset,
+            slot,
+            ids_at: ids.len(),
+            count: 1,
+        }),
+    }
+    ids.push(row);
+    Ok(())
 }
 
 impl VisionState {
@@ -260,7 +304,7 @@ impl DeviceLayer<'_> {
                 sparkflash_weights::weights::WeightSource::spec(source, name).ok()
             })
         };
-        let kind = if self.tp_rank != tower_rank() {
+        let kind = if !runs_tower(self.tp_rank) {
             TowerKind::Deepseek
         } else if source.is_some_and(|source| InklingTower::stored_in(source)) {
             TowerKind::Axial
@@ -290,7 +334,7 @@ impl DeviceLayer<'_> {
             TowerKind::Deepseek => crate::device_link::VISION_CUBIN,
         });
         let (cubin, _) = cached_cubin(&path).map_err(|error| format!("vision: {error}"))?;
-        let tower = if self.tp_rank == tower_rank() {
+        let tower = if runs_tower(self.tp_rank) {
             let source = source.ok_or("vision: the tower rank has no checkpoint source")?;
             let started = std::time::Instant::now();
             let (mut tower, height, width) = if kind == TowerKind::Axial {
@@ -347,6 +391,7 @@ impl DeviceLayer<'_> {
         let mut total = 0usize;
         let rows = cuda.alloc(cap * 4, &mut total)?;
         let table = cuda.alloc(cap * 16, &mut total)?;
+        let ids = cuda.alloc(cap * 4, &mut total)?;
         self.vision = Some(Box::new(VisionState {
             _module: module,
             route,
@@ -358,6 +403,8 @@ impl DeviceLayer<'_> {
             free: Vec::new(),
             slots: Vec::new(),
             current: None,
+            runs: Vec::new(),
+            ids,
         }));
         Ok(())
     }
@@ -391,6 +438,8 @@ impl DeviceLayer<'_> {
         };
         let vision = &mut **vision;
         vision.current = None;
+        vision.runs.clear();
+        let every = crate::device_link::tower_on_every_rank();
         let end = p + n;
         let touched: Vec<usize> = (0..images.len())
             .filter(|&index| {
@@ -409,6 +458,8 @@ impl DeviceLayer<'_> {
         }
         let mut offsets: Vec<u32> = Vec::new();
         let mut table: Vec<u64> = Vec::new();
+        let mut runs: Vec<ImageRun> = Vec::new();
+        let mut run_ids: Vec<u32> = Vec::new();
         for &index in &touched {
             let image = &images[index];
             let span = &image.span;
@@ -466,6 +517,21 @@ impl DeviceLayer<'_> {
                     continue;
                 }
                 offsets.push((pos - p) as u32);
+                if every && let Some((_, slot)) = &source {
+                    // No exchanged gather to splice into: the rank widens the image's rows itself
+                    // after its embedding, and a delimiter that is not the language model's own
+                    // row has no table row to widen.
+                    let SpanRow::Image(i) = span.row(pos) else {
+                        return Err(format!(
+                            "vision: sequence {seq} image {index} carries a delimiter row of the \
+                             tower's at position {pos}, and a {}-wide stack (no exchanged gather) \
+                             widens image rows only",
+                            self.dim
+                        ));
+                    };
+                    push_image_row(&mut runs, &mut run_ids, pos - p, *slot, i)?;
+                    continue;
+                }
                 if let Some((tower, slot)) = &source {
                     let row = match span.row(pos) {
                         SpanRow::Start => tower.delimiter(Delimiter::Start)?.0,
@@ -488,10 +554,15 @@ impl DeviceLayer<'_> {
         }
         let bytes: Vec<u8> = offsets.iter().flat_map(|row| row.to_le_bytes()).collect();
         cuda.copy_htod(&vision.rows, &bytes)?;
-        if vision.tower.is_some() {
+        if vision.tower.is_some() && !every {
             let bytes: Vec<u8> = table.iter().flat_map(|word| word.to_le_bytes()).collect();
             cuda.copy_htod(&vision.table, &bytes)?;
         }
+        if !run_ids.is_empty() {
+            let bytes: Vec<u8> = run_ids.iter().flat_map(|row| row.to_le_bytes()).collect();
+            cuda.copy_htod(&vision.ids, &bytes)?;
+        }
+        vision.runs = runs;
         vision.current = Some(offsets.len());
         Ok(())
     }
@@ -521,10 +592,38 @@ impl DeviceLayer<'_> {
             .is_some_and(|vision| vision.current.is_some())
     }
 
+    /// When every rank runs the tower: the chunk's image rows to widen after the embedding, as
+    /// runs over the encoded images' rows, and the device ids they index by. Empty when the chunk
+    /// has none.
+    ///
+    /// # Errors
+    /// The tower's rows are not the stack's width, so its slot cannot stand for an embedding table.
+    pub(super) fn vision_image_runs(&self) -> Result<(Deviceptr, &[ImageRun]), String> {
+        let Some(vision) = self
+            .vision
+            .as_ref()
+            .filter(|vision| vision.current.is_some())
+        else {
+            return Ok((Deviceptr(0), &[]));
+        };
+        if vision.runs.is_empty() {
+            return Ok((vision.ids, &[]));
+        }
+        let width = vision.tower.as_ref().map_or(0, Tower::row_width);
+        if width != self.dim {
+            return Err(format!(
+                "vision: the tower writes {width}-wide rows and the stack is {} wide",
+                self.dim
+            ));
+        }
+        Ok((vision.ids, &vision.runs))
+    }
+
     /// The chunk's layers ran: its span rows are no longer routed apart.
     pub(super) fn vision_end(&mut self) {
         if let Some(vision) = self.vision.as_mut() {
             vision.current = None;
+            vision.runs.clear();
         }
     }
 
@@ -596,7 +695,7 @@ impl DeviceLayer<'_> {
     pub(super) fn release_vision(&mut self) {
         let cuda = self.cuda;
         if let Some(vision) = self.vision.take() {
-            let mut buffers = vec![&vision.rows, &vision.table];
+            let mut buffers = vec![&vision.rows, &vision.table, &vision.ids];
             buffers.extend(vision.slots.iter());
             cuda.free_buffers(&buffers);
             if let Some(tower) = vision.tower {
@@ -608,5 +707,30 @@ impl DeviceLayer<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_rows_group_into_runs_of_one_image() {
+        let (a, b) = (Deviceptr(0x1000), Deviceptr(0x9000));
+        let (mut runs, mut ids) = (Vec::new(), Vec::new());
+        // One image's rows 4..7 at chunk rows 0..3, a delimiter gap, then rows 7..9 at 4..6.
+        for (offset, row) in [(0, 4), (1, 5), (2, 6), (4, 7), (5, 8)] {
+            push_image_row(&mut runs, &mut ids, offset, a, row).unwrap();
+        }
+        // The next image follows at once but is another slot.
+        push_image_row(&mut runs, &mut ids, 6, b, 0).unwrap();
+        let run = |offset, slot, ids_at, count| ImageRun {
+            offset,
+            slot,
+            ids_at,
+            count,
+        };
+        assert_eq!(runs, [run(0, a, 0, 3), run(4, a, 3, 2), run(6, b, 5, 1)]);
+        assert_eq!(ids, [4, 5, 6, 7, 8, 0]);
     }
 }

@@ -2446,9 +2446,47 @@ struct RelativeAttnPolicy {
     }
 };
 
+// The tensor-core prompt walk, q and the softmax weights on PLANES BF16 planes (2: a head and
+// its remainder; 1: the head alone, the producer's bfloat16 attention compute).
+template <int PLANES>
+__device__ __forceinline__ void relative_attn_mma_walk(
+    const float* __restrict__ q_ready,
+    const __nv_bfloat16* __restrict__ keys,
+    const __nv_bfloat16* __restrict__ values,
+    const float* __restrict__ rel_ready,
+    const __nv_bfloat16* __restrict__ rel_bank,
+    const float* __restrict__ sink,
+    const float* __restrict__ key_gains,
+    const float* __restrict__ value_scales,
+    const float* __restrict__ gate,
+    __nv_bfloat16* __restrict__ out,
+    int heads,
+    int kv_heads,
+    int rows,
+    int first_position,
+    int window,
+    int cache_rows,
+    int rel_extent,
+    int d_rel,
+    long long scale_first,
+    int scale_stride) {
+    if (kv_heads <= 0 || heads % kv_heads != 0 || heads / kv_heads > RELATIVE_MAX_GROUPS ||
+        (int)blockDim.x != heads / kv_heads * 32 || d_rel < 0 || d_rel > RELATIVE_MMA_D_REL) {
+        return;
+    }
+    RelativeAttnPolicy policy{rel_ready, rel_bank,  sink,    key_gains,   value_scales,
+                             gate,      out,       heads,   d_rel,       rel_extent,
+                             scale_stride, scale_first, {}, {}, false};
+    shared_attn_mma_body<RELATIVE_MAX_HEAD_DIM, RelativeAttnPolicy, PLANES>(
+        q_ready, keys, values, first_position, rows, heads, kv_heads, window,
+        heads * RELATIVE_MAX_HEAD_DIM, cache_rows, policy);
+}
+
 // Grid (ceil(rows / SHARED_ATTN_Q), kv_heads), groups x 32 threads, relative_attn_mma_shared()
 // bytes of dynamic shared memory. head_dim is RELATIVE_MAX_HEAD_DIM; the host refuses the walk
 // for any other width, a group past RELATIVE_MAX_GROUPS or d_rel past RELATIVE_MMA_D_REL.
+// relative_attn_mma carries q and P on two planes, relative_attn_mma_bf16 on one (its q tile is
+// half as wide in shared memory).
 extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_GROUPS * 32, 1) relative_attn_mma(
     const float* __restrict__ q_ready,
     const __nv_bfloat16* __restrict__ keys,
@@ -2471,16 +2509,32 @@ extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_GROUPS * 32, 1) relati
     long long scale_first,
     int scale_stride) {
     OPT_PDL_ENTRY();
-    if (kv_heads <= 0 || heads % kv_heads != 0 || heads / kv_heads > RELATIVE_MAX_GROUPS ||
-        (int)blockDim.x != heads / kv_heads * 32 || d_rel < 0 || d_rel > RELATIVE_MMA_D_REL) {
-        return;
-    }
-    RelativeAttnPolicy policy{rel_ready, rel_bank,  sink,    key_gains,   value_scales,
-                             gate,      out,       heads,   d_rel,       rel_extent,
-                             scale_stride, scale_first, {}, {}, false};
-    shared_attn_mma_body<RELATIVE_MAX_HEAD_DIM>(q_ready, keys, values, first_position, rows, heads,
-                                               kv_heads, window, heads * RELATIVE_MAX_HEAD_DIM,
-                                               cache_rows, policy);
+    relative_attn_mma_walk<2>(q_ready, keys, values, rel_ready, rel_bank, sink, key_gains, value_scales, gate, out, heads, kv_heads, rows, first_position, window, cache_rows, rel_extent, d_rel, scale_first, scale_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(RELATIVE_MAX_GROUPS * 32, 1) relative_attn_mma_bf16(
+    const float* __restrict__ q_ready,
+    const __nv_bfloat16* __restrict__ keys,
+    const __nv_bfloat16* __restrict__ values,
+    const float* __restrict__ rel_ready,
+    const __nv_bfloat16* __restrict__ rel_bank,
+    const float* __restrict__ sink,
+    const float* __restrict__ key_gains,
+    const float* __restrict__ value_scales,
+    const float* __restrict__ gate,
+    __nv_bfloat16* __restrict__ out,
+    int heads,
+    int kv_heads,
+    int rows,
+    int first_position,
+    int window,
+    int cache_rows,
+    int rel_extent,
+    int d_rel,
+    long long scale_first,
+    int scale_stride) {
+    OPT_PDL_ENTRY();
+    relative_attn_mma_walk<1>(q_ready, keys, values, rel_ready, rel_bank, sink, key_gains, value_scales, gate, out, heads, kv_heads, rows, first_position, window, cache_rows, rel_extent, d_rel, scale_first, scale_stride);
 }
 
 // ---------------------------------------------------------------------------------------------

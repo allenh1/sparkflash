@@ -1252,15 +1252,27 @@ impl RowsState {
         let shared = moe_way.map(|way| way.rows(dim, top_k));
         let mut allocations = Vec::new();
         let mut total = 0usize;
+        // SPARKFLASH_ROWS_LEDGER=1: every allocation's bytes, in carve order, printed once the
+        // state is carved (a diagnostic for what a prompt row costs).
+        let mut sizes = Vec::new();
         let mut alloc = |bytes: usize| -> Result<u64, String> {
             let ptr = cuda.alloc(bytes.max(4), &mut total)?;
             cuda.copy_htod(&ptr, &vec![0u8; bytes.max(4)])?;
             allocations.push(ptr);
+            sizes.push(bytes);
             Ok(ptr.0)
         };
+        // A block-residual stack's bulk chunk (Inkling's) runs the stated walk alone: the release
+        // walk's mHC rows, seam rows and routed-combine rows (read only by `run_block_parts`,
+        // `run_layer_*`, `rows_seam`, `rows_moe_routed` and the release drafter's stages, which a
+        // stated stack never reaches; its paired prefill refuses a state with no `bulk`) would be
+        // ~100 KB a prompt row carved unread. They stay null, so a stray use faults rather than
+        // writes over another buffer.
+        let lean =
+            r > R_MAX && stated && crate::plan::description().values().block_residual.is_some();
         let b = RowsBuffers {
             stream: alloc(d * hc_width * 4)?,
-            hc_rows: alloc(d * hc_width * 4)?,
+            hc_rows: if lean { 0 } else { alloc(d * hc_width * 4)? },
             normed: alloc(d * dim * 4)?,
             pre_mix: alloc(d * device.hc_mult * 4)?,
             attn_mix: alloc(d * MIX_ROWS * 4)?,
@@ -1280,7 +1292,7 @@ impl RowsState {
             o_scales: alloc(d * lo_cols / 32)?,
             attn_out: alloc(d * dim * 2)?,
             reduced: alloc(d * dim * 2)?,
-            seam_row: alloc(d * dim * 4)?,
+            seam_row: if lean { 0 } else { alloc(d * dim * 4)? },
             ffn_codes: match shared {
                 Some(rows) => rows.act_codes,
                 None => alloc(d * dim)?,
@@ -1299,19 +1311,30 @@ impl RowsState {
                 None => alloc(d * top_k * 4)?,
             },
             scores: alloc(d * experts * 4)?,
-            delta_f32: alloc(d * dim * 4)?,
+            delta_f32: if lean { 0 } else { alloc(d * dim * 4)? },
             delta_bf16: alloc(d * dim * 2)?,
             moe_reduced: alloc(d * dim * 2)?,
             shared_gate: alloc(2 * d * mlp_local * 4)?,
             shared_swiglu: alloc(d * mlp_local * 4)?,
-            shared_out: alloc(d * dim * 4)?,
+            shared_out: if lean { 0 } else { alloc(d * dim * 4)? },
             selected: alloc(r * selected_stride * 4)?,
             attn_scores: alloc(R_MAX * attn_heads * attn_max_attended * 4)?,
             attn_probs: alloc(R_MAX * attn_max_attended * attn_heads * 4)?,
             attn_ssum: alloc(R_MAX * attn_heads * 4)?,
-            masks: alloc(r * mask_bytes)?,
-            seam_partials: alloc(d * SEAM_PARTIAL_FLOATS * 4)?,
-            seam_row_buf: alloc(d * dim * 4)?,
+            // The release attention's candidate masks (`rows_seam_select`, `bulk_index`), a row's
+            // bit per position: ~128 KiB a row at 1M positions, which a stated stack's mixers
+            // never read.
+            masks: alloc(if crate::plan::stated_stack() {
+                4
+            } else {
+                r * mask_bytes
+            })?,
+            seam_partials: if lean {
+                0
+            } else {
+                alloc(d * SEAM_PARTIAL_FLOATS * 4)?
+            },
+            seam_row_buf: if lean { 0 } else { alloc(d * dim * 4)? },
             seam_tickets: alloc(d * 4)?,
             engram_codes: alloc(r * engram_inner)?,
             engram_scales: alloc(r * engram_inner / 32)?,
@@ -1370,6 +1393,22 @@ impl RowsState {
         } else {
             None
         };
+        if std::env::var_os("SPARKFLASH_ROWS_LEDGER").is_some() {
+            let all: usize = sizes.iter().sum();
+            let listed: Vec<String> = sizes
+                .iter()
+                .enumerate()
+                .filter(|&(_, &bytes)| bytes >= d * 64)
+                .map(|(index, &bytes)| format!("#{index}:{}", bytes / d))
+                .collect();
+            eprintln!(
+                "rows ledger: {d} rows, {} MiB, {} B a row; allocations of 64 B a row or more \
+                 (index:bytes a row) {}",
+                all >> 20,
+                all / d,
+                listed.join(" ")
+            );
+        }
         let head_params = cuda.alloc_host_mapped(R_MAX * 8 * 4, &mut 0)?;
         Ok(Self {
             kernels,

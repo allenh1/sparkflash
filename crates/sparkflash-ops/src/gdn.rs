@@ -360,13 +360,21 @@ impl ChunkConv {
     pub const RESIDUAL_SYMBOLS: [&'static str; 2] =
         ["bulk_residual_conv", "bulk_residual_conv_dynamic"];
 
+    /// The static residual form with each output held to BF16 on its store, which [Self::new]
+    /// also takes in `SYMBOLS[0]`'s place: the static form followed by a separate rounding pass,
+    /// bit for bit.
+    pub const RESIDUAL_HELD: &'static str = "bulk_residual_conv_held";
+
     /// The loaded body (any of the three forms) and `SYMBOLS[1]`.
     ///
     /// # Errors
     /// Another kernel in a place, by name.
     pub fn new(rows: Bound, history: Bound) -> Result<Self, String> {
         let name = rows.kernel().name();
-        if name != Self::SYMBOLS[0] && !Self::RESIDUAL_SYMBOLS.contains(&name) {
+        if name != Self::SYMBOLS[0]
+            && !Self::RESIDUAL_SYMBOLS.contains(&name)
+            && name != Self::RESIDUAL_HELD
+        {
             runs(rows, Self::SYMBOLS[0], "the chunk conv").map_err(|error| error.to_string())?;
         }
         runs(history, Self::SYMBOLS[1], "the chunk conv").map_err(|error| error.to_string())?;
@@ -482,6 +490,93 @@ impl ChunkConv {
                 (width, taps, head_dim),
                 rows,
             ),
+        )?;
+        cx.call(
+            self.history,
+            conv_history(raw.0, history.0, (width, taps), rows, snapshot),
+        )
+    }
+}
+
+/// The static residual convolution from the BF16 wire straight into the stream
+/// (`bulk_residual_conv_stream`), its history advanced from the same BF16 rows
+/// (`bulk_residual_conv_state_bf16`): [ChunkConv]'s static residual form over the rows' exact
+/// widening, then the leave's add (or a block start's restart), bit for bit, with no widened copy
+/// or separate output between them.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamConv {
+    rows: Bound,
+    history: Bound,
+}
+
+/// How [StreamConv::run] stores a convolved value into the stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamStore {
+    /// The value held to BF16 first (a BF16 stream's output convolution).
+    pub hold: bool,
+    /// Added to the stream (a leave) rather than restarting it (a block start).
+    pub add: bool,
+    /// The sum held to BF16 after (a BF16 stream's FFN leave).
+    pub hold_sum: bool,
+}
+
+impl StreamStore {
+    const fn mode(self) -> u64 {
+        (self.hold as u64) | ((self.add as u64) << 1) | ((self.hold_sum as u64) << 2)
+    }
+}
+
+impl StreamConv {
+    /// The kernels in the order [Self::new] takes them.
+    pub const SYMBOLS: [&'static str; 2] =
+        ["bulk_residual_conv_stream", "bulk_residual_conv_state_bf16"];
+
+    /// The loaded [Self::SYMBOLS].
+    ///
+    /// # Errors
+    /// Another kernel in a place, by name.
+    pub fn new(rows: Bound, history: Bound) -> Result<Self, String> {
+        runs(rows, Self::SYMBOLS[0], "the stream conv").map_err(|error| error.to_string())?;
+        runs(history, Self::SYMBOLS[1], "the stream conv").map_err(|error| error.to_string())?;
+        Ok(Self { rows, history })
+    }
+
+    /// `rows` BF16 rows at `conv.raw` (`[rows][width]`) convolved `(width, taps)` from
+    /// `conv.history` into the f32 stream at `conv.out` as `store` says, then the history past
+    /// them, a verify's `snapshot` kept as [conv_history] keeps it.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn run<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        conv: &ConvRows,
+        (width, taps): (usize, usize),
+        rows: usize,
+        snapshot: (u64, usize, u64),
+        store: StreamStore,
+    ) -> Result<(), BackendError> {
+        let ConvRows {
+            raw,
+            history,
+            weight,
+            out,
+        } = *conv;
+        cx.call(
+            self.rows,
+            Call {
+                grid: (flat_blocks(width), rows as u32, 1),
+                block: (BLOCK, 1, 1),
+                args: [
+                    raw.0,
+                    history.0,
+                    weight.0,
+                    out.0,
+                    width as u64,
+                    taps as u64,
+                    store.mode(),
+                ],
+            },
         )?;
         cx.call(
             self.history,

@@ -83,10 +83,12 @@
 //     projection that follows reads f32, so this is the one conversion between them. It is the
 //     inverse of what epilogue_kv_store does on the key/value path.
 //
-//   epilogue_expert_mix(out, partials, scales, rows, slots, width, indices, owner_experts, owners)
+//   epilogue_expert_mix(out, partials, scales, rows, slots, width, indices, owner_experts, owners,
+//                       out_stride)
 //     partials  [rows][slots][width] f32, one selected expert's projection a slot
 //     scales    [rows][slots] f32, the expert's share of the mix
-//     out       [rows][width] f32
+//     out       [rows][out_stride] f32, of which each row's first width columns are written (a
+//               band of a wider row: the caller offsets out to the band's first column)
 //     The three expert formats differ only in where their per-expert factor comes from, so the
 //     mix is one body: the arm hands it the router weight times whatever scale the format stores
 //     on the expert, and the sum is the layer's MLP output. It is a plain sum of scaled rows, in
@@ -96,6 +98,9 @@
 //     `owners` expert-parallel ranks' mixes - the slots whose expert indices[row][slot] /
 //     owner_experts names it - is that sum, and they are folded in ascending rank order from 0.0:
 //     an expert-parallel rank's local mix and its exchange's sum, term for term.
+//
+//   epilogue_expert_mix_wire(out, ...) is the same mix with out [rows][width] bf16: each sum
+//     rounded once (RN), the bits token_narrow_bf16 makes of the f32 row.
 //
 //   epilogue_join_pieces(dst, src, rows, piece, world)
 //     src  [world][rows][piece] 16-byte words, dst [rows][world * piece]
@@ -317,6 +322,27 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_residual_a
     }
 }
 
+// epilogue_residual_add with the sum held to BF16 on its store: a BF16 stream's FFN leave
+// (modeling_inkling2.py 792, 855), which a separate rounding pass gave before, bit for bit.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_residual_add_held(
+    const float* __restrict__ residual,
+    const float* __restrict__ delta,
+    float* __restrict__ out,
+    int rows,
+    int width) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.y;
+    if (row >= rows || width <= 0) {
+        return;
+    }
+    const uint64_t offset = (uint64_t)row * width;
+    for (int column = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; column < width;
+         column += gridDim.x * EPILOGUE_BLOCK) {
+        out[offset + column] = __bfloat162float(
+            __float2bfloat16_rn(__fadd_rn(residual[offset + column], delta[offset + column])));
+    }
+}
+
 // Append every row's stream to that row's block-summary stack: a chunk's rows each own a stack,
 // and the boundary layer's pre-attention stream is the new entry of it.
 extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_summary_push(
@@ -351,8 +377,9 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_widen_f32(
 }
 
 // The routed experts' mix: out = sum over the selected slots of scales[slot] * partials[slot].
-extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix(
-    float* __restrict__ out,
+template <typename Out>
+__device__ __forceinline__ void epilogue_expert_mix_body(
+    Out* __restrict__ out,
     const float* __restrict__ partials,
     const float* __restrict__ scales,
     int rows,
@@ -360,8 +387,8 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
     int width,
     const int* __restrict__ indices,
     int owner_experts,
-    int owners) {
-    OPT_PDL_ENTRY();
+    int owners,
+    int out_stride) {
     const int row = blockIdx.y;
     if (row >= rows || slots <= 0 || width <= 0) {
         return;
@@ -370,7 +397,7 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
     const float* shares = scales + (uint64_t)row * slots;
     const int* picks = indices != nullptr ? indices + (uint64_t)row * slots : nullptr;
     const bool grouped = owners > 0 && owner_experts > 0 && picks != nullptr;
-    float* target = out + (uint64_t)row * width;
+    Out* target = out + (uint64_t)row * out_stride;
     for (int column = blockIdx.x * EPILOGUE_BLOCK + threadIdx.x; column < width;
          column += gridDim.x * EPILOGUE_BLOCK) {
         float total = 0.0f;
@@ -389,8 +416,48 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
             // Ungrouped, the one mix is the row; grouped, the ranks' mixes fold from 0.0.
             total = grouped ? __fadd_rn(total, value) : value;
         }
-        target[column] = total;
+        if constexpr (sizeof(Out) == 2) {
+            target[column] = __float2bfloat16_rn(total);
+        } else {
+            target[column] = total;
+        }
     }
+}
+
+
+// The mix (epilogue_expert_mix_body) into its f32 row.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix(
+    float* __restrict__ out,
+    const float* __restrict__ partials,
+    const float* __restrict__ scales,
+    int rows,
+    int slots,
+    int width,
+    const int* __restrict__ indices,
+    int owner_experts,
+    int owners,
+    int out_stride) {
+    OPT_PDL_ENTRY();
+    epilogue_expert_mix_body(out, partials, scales, rows, slots, width, indices, owner_experts,
+                             owners, out_stride);
+}
+
+// The same mix rounded once onto the BF16 wire (__float2bfloat16_rn, token_narrow_bf16's
+// rounding), in place of the f32 row and its narrow: the same bits on the wire.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix_wire(
+    __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ partials,
+    const float* __restrict__ scales,
+    int rows,
+    int slots,
+    int width,
+    const int* __restrict__ indices,
+    int owner_experts,
+    int owners,
+    int out_stride) {
+    OPT_PDL_ENTRY();
+    epilogue_expert_mix_body(out, partials, scales, rows, slots, width, indices, owner_experts,
+                             owners, out_stride);
 }
 
 extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_pieces(
@@ -494,6 +561,37 @@ __device__ __forceinline__ float epilogue_half_warp_sum(float value) {
     return value;
 }
 
+// One element's four-over-six choice: its block's /6 and /4 E4M3 candidates (block maximum
+// `bmax`), each candidate's E2M1 round trip of the element at the row's encode scale, and the /4
+// candidate only when its block's summed |error| is strictly smaller. `output` is the value the
+// codes decode to times the row's outer scale; `code` and `scale` are the chosen E2M1 code and
+// E4M3 block scale. Every lane of the warp calls it (the error sum is a half-warp shuffle).
+struct EpilogueFourOverSix {
+    float output;
+    uint8_t code;
+    float scale;
+};
+__device__ __forceinline__ EpilogueFourOverSix epilogue_four_over_six(float value, float bmax,
+                                                                      float enc, float dec,
+                                                                      float outer) {
+    const float scales[2] = {epilogue_four_over_six_scale(bmax, enc, 1.0f / 6.0f),
+                             epilogue_four_over_six_scale(bmax, enc, 0.25f)};
+    float outputs[2];
+    float errors[2];
+    uint8_t codes[2];
+#pragma unroll
+    for (int choice = 0; choice < 2; ++choice) {
+        const float scale = scales[choice];
+        const float inverse = fminf(__fdiv_rn(1.0f, __fmul_rn(scale, dec)), 3.402823466e+38f);
+        codes[choice] = spark_fp4_e2m1_encode(__fmul_rn(value, inverse));
+        const float reconstructed = __fmul_rn(spark_fp4_e2m1_decode(codes[choice]), scale);
+        outputs[choice] = __fmul_rn(reconstructed, outer);
+        errors[choice] = epilogue_half_warp_sum(fabsf(__fadd_rn(outputs[choice], -value)));
+    }
+    const int pick = errors[1] < errors[0] ? 1 : 0;
+    return {outputs[pick], codes[pick], scales[pick]};
+}
+
 //   epilogue_row_amax(x, x_plane, amax, rows, width, planes)
 //     amax  [rows] f32, each row's largest magnitude
 extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_row_amax(
@@ -583,22 +681,9 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_quan
         for (int offset = 1; offset < 16; offset <<= 1) {
             bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, offset));
         }
-        const float scales[2] = {epilogue_four_over_six_scale(bmax, enc, 1.0f / 6.0f),
-                                 epilogue_four_over_six_scale(bmax, enc, 0.25f)};
-        float outputs[2];
-        float errors[2];
-#pragma unroll
-        for (int choice = 0; choice < 2; ++choice) {
-            const float scale = scales[choice];
-            const float inverse =
-                fminf(__fdiv_rn(1.0f, __fmul_rn(scale, dec)), 3.402823466e+38f);
-            const float reconstructed = __fmul_rn(
-                spark_fp4_e2m1_decode(spark_fp4_e2m1_encode(__fmul_rn(value, inverse))), scale);
-            outputs[choice] = __fmul_rn(reconstructed, outer);
-            errors[choice] = epilogue_half_warp_sum(fabsf(__fadd_rn(outputs[choice], -value)));
-        }
+        const EpilogueFourOverSix chosen = epilogue_four_over_six(value, bmax, enc, dec, outer);
         if (live) {
-            epilogue_quant_write(y, y_plane, out_planes, at, outputs[errors[1] < errors[0] ? 1 : 0]);
+            epilogue_quant_write(y, y_plane, out_planes, at, chosen.output);
         }
     }
 }
@@ -699,5 +784,113 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_quan
             spark_fp8_e4m3_encode(fminf(fmaxf(__fdiv_rn(value, scale), -448.0f), 448.0f));
         epilogue_quant_write(y, y_plane, out_planes, at,
                              __fmul_rn(spark_fp8_e4m3_decode(code), scale));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The same two rules written as the quantized form itself, for the block-scaled tensor-core
+// passes (bulk_moe_*_nvf4 / _mxf8, doc 09 D156): the codes, the block scales and (NVFP4) the
+// row's outer scale, whose product is the value epilogue_quantize_*_rows writes. One block a row.
+//
+//   epilogue_pack_nvfp4_rows(x, x_plane, in_planes, amax, codes, scales, outer, rows, width,
+//                            scale_stride)
+//     x       [rows][width] in its form, width a multiple of 16
+//     amax    [rows] f32, each row's full maximum, or null to take this row's own
+//     codes   [rows][width / 2] bytes, two E2M1 codes a byte, the even column in the low nibble
+//     scales  [rows][scale_stride] bytes, one E4M3 a 16 columns
+//     outer   [rows] f32, the row's outer scale amax / 1536
+//
+//   epilogue_pack_mxfp8_rows(x, x_plane, in_planes, codes, scales, rows, width, scale_stride)
+//     x       [rows][width] in its form, width a multiple of 32
+//     codes   [rows][width] E4M3 bytes
+//     scales  [rows][scale_stride] bytes, one ue8m0 (the scale's biased exponent) a 32 columns
+// ---------------------------------------------------------------------------------------------
+
+extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_pack_nvfp4_rows(
+    const void* __restrict__ x,
+    unsigned long long x_plane,
+    int in_planes,
+    const float* __restrict__ amax,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    float* __restrict__ outer_rows,
+    int rows,
+    int width,
+    int scale_stride) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows || (width & 15) != 0) {
+        return;
+    }
+    const uint64_t row_at = (uint64_t)row * width;
+    float row_max = epilogue_quant_row_amax(x, x_plane, in_planes, row_at, width);
+    if (amax != nullptr) {
+        row_max = amax[row];
+    }
+    const float enc = fminf(__fdiv_rn(1536.0f, row_max), 3.402823466e+38f);
+    const float dec = __fdiv_rn(1.0f, enc);
+    const float outer = __fmul_rn(row_max, 1.0f / 1536.0f);
+    if (threadIdx.x == 0) {
+        outer_rows[row] = outer;
+    }
+    const unsigned int lane = threadIdx.x & 15u;
+    const int half = (int)(threadIdx.x >> 4);
+    const int blocks = width >> 4;
+    for (int first = 0; first < blocks; first += EPILOGUE_QUANT_BLOCK / 16) {
+        const int block = first + half;
+        const bool live = block < blocks;
+        const uint64_t at = row_at + (uint64_t)block * 16 + lane;
+        const float value = live ? epilogue_quant_read(x, x_plane, in_planes, at) : 0.0f;
+        float bmax = fabsf(value);
+#pragma unroll
+        for (int offset = 1; offset < 16; offset <<= 1) {
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, offset));
+        }
+        const EpilogueFourOverSix chosen = epilogue_four_over_six(value, bmax, enc, dec, outer);
+        const unsigned int odd = __shfl_down_sync(0xffffffffu, (unsigned int)chosen.code, 1);
+        if (live && (lane & 1u) == 0u) {
+            codes[at >> 1] = (uint8_t)((chosen.code & 15u) | ((odd & 15u) << 4));
+        }
+        if (live && lane == 0u) {
+            scales[(uint64_t)row * scale_stride + block] = spark_fp8_e4m3_encode(chosen.scale);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(EPILOGUE_QUANT_BLOCK) epilogue_pack_mxfp8_rows(
+    const void* __restrict__ x,
+    unsigned long long x_plane,
+    int in_planes,
+    uint8_t* __restrict__ codes,
+    uint8_t* __restrict__ scales,
+    int rows,
+    int width,
+    int scale_stride) {
+    OPT_PDL_ENTRY();
+    const int row = blockIdx.x;
+    if (row >= rows || (width & 31) != 0) {
+        return;
+    }
+    const uint64_t row_at = (uint64_t)row * width;
+    const unsigned int lane = threadIdx.x & 31u;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int blocks = width >> 5;
+    for (int block = warp; block < blocks; block += EPILOGUE_QUANT_WARPS) {
+        const uint64_t at = row_at + (uint64_t)block * 32 + lane;
+        const float value = epilogue_quant_read(x, x_plane, in_planes, at);
+        float bmax = fabsf(value);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, offset));
+        }
+        // epilogue_quantize_mxfp8_rows' scale: exponent 0 is 2^-127, ue8m0 code 0.
+        const uint32_t raw = __float_as_uint(__fdiv_rn(bmax, 448.0f));
+        const uint32_t exponent = min((uint32_t)(((raw + 0x7FFFFFu) & 0x7F800000u) >> 23), 254u);
+        const float scale = __uint_as_float(exponent == 0u ? 0x00400000u : exponent << 23);
+        codes[at] =
+            spark_fp8_e4m3_encode(fminf(fmaxf(__fdiv_rn(value, scale), -448.0f), 448.0f));
+        if (lane == 0u) {
+            scales[(uint64_t)row * scale_stride + block] = (uint8_t)exponent;
+        }
     }
 }

@@ -298,7 +298,8 @@ pass, target.
    vision tower runs as a stack here. The work is broken down in
    [08-glm-on-the-base.md](08-glm-on-the-base.md).
 5. **Qwen, Inkling, dense**, one at a time, each with its own bit change and A/B. Dory is not
-   part of this milestone (decision 6).
+   part of this milestone (decision 6). Closed for Inkling on 2026-12-02; Qwen and dense are
+   carried to a follow-up (DECISIONS D159, [09](09-qwen-inkling-dense-on-the-base.md) section 9).
 6. **Serving and weights have no model dispatch.** 5.3 and 5.4. Can run beside 4 and 5.
 7. **Demonstration:** a model the owner picks, onboarded with zero Rust unless it has a new part
    kind.

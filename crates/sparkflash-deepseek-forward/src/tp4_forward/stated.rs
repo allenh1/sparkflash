@@ -517,6 +517,24 @@ pub(super) fn latent_cache_fp8_for(
     !matches!(mode, Some(sparkflash_model::profile::LatentCacheMode::F32))
 }
 
+/// The activation form the stated stack's tensor-core projections take: the profile's
+/// `prefill.activation` when set, the release's default otherwise (FP8 for a release with dynamic
+/// activations, the two-plane split for a BF16 one). `fp8` on a release without dynamic
+/// activations is refused by [TiledProjection::open], never quietly turned into a split.
+pub(super) fn tiled_activation(
+    quantise: bool,
+    mode: Option<sparkflash_model::profile::ActivationMode>,
+) -> sparkflash_ops::tiled::TiledActivation {
+    use sparkflash_model::profile::ActivationMode;
+    use sparkflash_ops::tiled::TiledActivation;
+    match mode {
+        None => TiledProjection::default_activation(quantise),
+        Some(ActivationMode::Fp8) => TiledActivation::Fp8,
+        Some(ActivationMode::Split) => TiledActivation::Split,
+        Some(ActivationMode::Bf16) => TiledActivation::Bf16,
+    }
+}
+
 pub(super) fn latent_cache_fp8() -> bool {
     latent_cache_fp8_for(sparkflash_model::active_profile().attention.latent_cache)
 }
@@ -958,7 +976,8 @@ impl DeviceLayer<'_> {
                      or items)"
                 ));
             }
-            ExpertWalk::Mma => {}
+            // The held grouped walk has one MMA form: planes names it as well.
+            ExpertWalk::Mma | ExpertWalk::Planes => {}
         }
         let geometry = self.routed_geometry;
         for (layer, stated) in layers.iter().enumerate() {
@@ -1301,7 +1320,7 @@ impl DeviceLayer<'_> {
         let tiled = TiledProjection::open(
             cuda,
             quantise,
-            TiledProjection::default_activation(quantise),
+            tiled_activation(quantise, sparkflash_model::active_profile().prefill.activation),
         )?;
         let split = |what: &str, count: usize| {
             if count.is_multiple_of(world) {
@@ -2171,10 +2190,16 @@ pub(super) struct StatedRows {
     pub(super) gate: Deviceptr,
     pub(super) up: Deviceptr,
     pub(super) act: Deviceptr,
-    /// The routed experts' held outputs, a chunk's `[rows][top_k][hidden]`.
+    /// The routed experts' held outputs, a chunk's `[rows][top_k][hidden]`; one word on a stack
+    /// whose routes all mix in place ([StatedRoute::Scaled]), see [Self::held_routes].
     pub(super) expert_out: Deviceptr,
-    /// The shared expert's held output, `[rows][hidden]` (zero where a stack has none).
+    /// The shared expert's held output, `[rows][hidden]` (zero where a stack has none); one word
+    /// where [Self::held_routes] is false.
     pub(super) shared: Deviceptr,
+    /// Whether a layer's route holds its slots' rows (noaux or softmax) and so reads
+    /// [Self::expert_out] and [Self::shared]. A scaled route mixes into the branch itself, so a
+    /// stack of only those (Inkling's) carves neither: ~166 KB a prompt row at Inkling's widths.
+    pub(super) held_routes: bool,
     /// The softmax route's expert plan for a [CHUNK] (the slots in run order and the run bounds)
     /// and every row's shared-gate logit; null on a stack with no softmax route.
     pub(super) runs: Option<(Deviceptr, Deviceptr, Deviceptr)>,
@@ -2257,6 +2282,15 @@ impl StatedRows {
             )?),
             _ => None,
         };
+        let held_routes = stated.layers.iter().any(|layer| {
+            matches!(
+                layer.ffn,
+                FfnTensors::Moe {
+                    route: StatedRoute::Noaux { .. } | StatedRoute::Softmax { .. },
+                    ..
+                }
+            )
+        });
         let mut f32s = |count: usize| alloc(count * 4).map(Deviceptr);
         let (partials, counters) = TiledScratch::gemv_bytes();
         let grouped = bulk
@@ -2398,8 +2432,13 @@ impl StatedRows {
             gate: f32s(body)?,
             up: f32s(body)?,
             act: f32s(body)?,
-            expert_out: f32s(whole * widths.top_k.max(1) * dim)?,
-            shared: f32s(whole * dim)?,
+            expert_out: f32s(if held_routes {
+                whole * widths.top_k.max(1) * dim
+            } else {
+                1
+            })?,
+            shared: f32s(if held_routes { whole * dim } else { 1 })?,
+            held_routes,
             runs: match stated.experts {
                 Some(_) => Some((
                     f32s(chunk * widths.top_k)?,
@@ -2697,15 +2736,6 @@ impl DeviceLayer<'_> {
                 rows.cap
             ));
         }
-        if spans && self.vision_rows() {
-            return Err(format!(
-                "width-free embedding: image rows inject into the exchanged gather, which the \
-                 rows family builds at hidden {} and {:?} only, and this stack is {}",
-                sparkflash_kernels::rows_family::RELEASED_WIDTH,
-                sparkflash_kernels::rows_family::TWIN_WIDTHS,
-                self.dim
-            ));
-        }
         let table = match (self.embed_table, self.device_exchange()) {
             (Some(table), _) => table,
             (None, None) => embed,
@@ -2722,6 +2752,32 @@ impl DeviceLayer<'_> {
         sparkflash_ops::roles::Embed::new(free.embed, Deviceptr(table), self.dim, streams)
             .and_then(|body| body.rows(&cx, Deviceptr(rows.b.stream), Deviceptr(ids), n))
             .map_err(|error| format!("width-free embedding: {error}"))?;
+        // A prefill chunk's image rows: no exchanged gather carries the tower rank's splice here,
+        // so every rank ran the tower and widens the encoded rows over the placeholder's with the
+        // same body, the encoded image standing for the table.
+        if spans {
+            let (run_ids, runs) = self.vision_image_runs()?;
+            let row = streams * self.dim;
+            for run in runs {
+                if run.offset + run.count > n {
+                    return Err(format!(
+                        "width-free embedding: image rows {}..{} pass the chunk's {n}",
+                        run.offset,
+                        run.offset + run.count
+                    ));
+                }
+                sparkflash_ops::roles::Embed::new(free.embed, run.slot, self.dim, streams)
+                    .and_then(|body| {
+                        body.rows(
+                            &cx,
+                            Deviceptr(rows.b.stream + (run.offset * row * 4) as u64),
+                            Deviceptr(run_ids.0 + (run.ids_at * 4) as u64),
+                            run.count,
+                        )
+                    })
+                    .map_err(|error| format!("width-free embedding: image rows: {error}"))?;
+            }
+        }
         if total > n {
             let row = streams * self.dim;
             cx.call(
@@ -2790,10 +2846,15 @@ impl DeviceLayer<'_> {
                 MixerTensors::Relative(relative) => Some(relative),
                 _ => None,
             };
+            // The next layer's attention entry, which this layer's FFN entry scores for.
+            let next_attention = match stated.layers.get(layer + 1).map(|next| next.mixes[0]) {
+                Some(SublayerMix::Block(entry)) => Some(entry),
+                _ => None,
+            };
             return self.run_block_relative(
                 rows,
                 (stated, state, stack),
-                ([attention, ffn], relative, &tensors.ffn),
+                ([attention, ffn], next_attention, relative, &tensors.ffn),
                 layer,
                 segs,
                 (stream, mixer_only),
@@ -3749,13 +3810,16 @@ impl DeviceLayer<'_> {
                                  this layer has one"
                             ));
                         }
-                        self.scaled_ffn(
+                        let wired = self.scaled_ffn(
                             (stated, state),
                             (bias, &scaled),
-                            normed,
+                            (normed, Deviceptr(b.attn_out)),
                             layer,
                             (n, share, draft),
                         )?;
+                        if wired {
+                            return Ok(());
+                        }
                         return RowsCx::<TiledLinear<'_>>::new(self.cuda, n, share)
                             .call(narrow, calls::narrow(b.attn_out, state.branch.0, n * dim))
                             .map_err(what);

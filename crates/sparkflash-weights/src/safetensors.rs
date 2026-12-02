@@ -710,6 +710,9 @@ pub struct SafeTensorsSource {
     /// Names this source answers to that read part or all of a stored tensor
     /// ([SafeTensorsSource::with_views]), by the name they answer to.
     views: BTreeMap<String, StoredView>,
+    /// Shard file name -> the local copy read in place of the directory's own file
+    /// ([SafeTensorsSource::with_local_shards]).
+    local: BTreeMap<String, PathBuf>,
     headers: Mutex<BTreeMap<String, Arc<SafeTensorsHeader>>>,
     files: Mutex<BTreeMap<String, Arc<File>>>,
 }
@@ -724,6 +727,7 @@ impl SafeTensorsSource {
             refused: BTreeSet::new(),
             names: BTreeMap::new(),
             views: BTreeMap::new(),
+            local: BTreeMap::new(),
             headers: Mutex::new(BTreeMap::new()),
             files: Mutex::new(BTreeMap::new()),
         }
@@ -907,9 +911,57 @@ impl SafeTensorsSource {
         &self.index
     }
 
-    /// The path this source resolves a shard file name to.
+    /// The path this source resolves a shard file name to: its local copy when
+    /// [SafeTensorsSource::with_local_shards] placed one, else the directory's own file.
     pub fn shard_path(&self, shard: &str) -> PathBuf {
-        self.dir.join(shard)
+        self.local
+            .get(shard)
+            .cloned()
+            .unwrap_or_else(|| self.dir.join(shard))
+    }
+
+    /// Reads each shard of the index that `dir` holds a file of the same name for from `dir`, in
+    /// place of the checkpoint directory's own file. A converted directory keeps the shards a
+    /// rank pages at serve time (`rank_file::TABLES_DIR`) on local NVMe this way, so the
+    /// checkpoint can sit on a shared mount. A directory that does not exist places nothing.
+    ///
+    /// # Errors
+    /// [WeightError::Malformed] when a local file's length differs from the checkpoint's own file
+    /// of that name (when the checkpoint still holds one): a stale or short copy is refused by
+    /// name, never read.
+    pub fn with_local_shards(mut self, dir: &Path) -> Result<Self, WeightError> {
+        if !dir.is_dir() {
+            return Ok(self);
+        }
+        let shards: BTreeSet<String> = self.index.weight_map.values().cloned().collect();
+        for shard in shards {
+            let local = dir.join(&shard);
+            let Ok(meta) = std::fs::metadata(&local) else {
+                continue;
+            };
+            if let Ok(own) = std::fs::metadata(self.dir.join(&shard))
+                && own.len() != meta.len()
+            {
+                return Err(WeightError::Malformed {
+                    name: local.display().to_string(),
+                    detail: format!(
+                        "the local copy holds {} bytes and the checkpoint's {shard} {}; convert again to replace it",
+                        meta.len(),
+                        own.len()
+                    ),
+                });
+            }
+            self.local.insert(shard, local);
+        }
+        self.headers().clear();
+        self.files().clear();
+        Ok(self)
+    }
+
+    /// The shard files [SafeTensorsSource::with_local_shards] reads locally.
+    #[must_use]
+    pub fn local_shards(&self) -> &BTreeMap<String, PathBuf> {
+        &self.local
     }
 
     /// The parsed header of the shard holding a name, read once and cached.

@@ -34,9 +34,11 @@ use super::stated::{FfnTensors, StatedDevice, StatedRoute, StatedRows, claim, ma
 use super::*;
 use sparkflash_kernels::images::Image;
 use sparkflash_ops::calls;
-use sparkflash_ops::gdn::{ChunkConv, ConvRows};
+use sparkflash_ops::gdn::{ChunkConv, ConvRows, StreamConv, StreamStore};
 use sparkflash_ops::plan::Precision;
-use sparkflash_ops::relative_walk::{ChunkScratch, KeyTables, RelativeWalk, RowScratch};
+use sparkflash_ops::relative_walk::{
+    ChunkScratch, KeyTables, PromptPlanes, RelativeWalk, RowScratch,
+};
 use sparkflash_ops::roles::{
     BlockResidualMixer, BlockResidualRows, Bound, ExpertWalk as ScaledExpertWalk, KernelTable,
     Launcher, Norm, RelativeAttention, RelativeCache, RelativeLayer, RelativeRows, ScaledExperts,
@@ -50,9 +52,55 @@ use sparkflash_ops::tiled::TiledMatrix;
 const SCALED_CHUNK: usize = 512;
 
 /// The rows a bulk state's prompt pass walks its scaled experts at a time on the grouped MMA
-/// ([ScaledExpertWalk::Mma]): a tick's, so an expert's item reads its weights for as many rows
-/// as the pass has.
-const SCALED_MMA_CHUNK: usize = 2048;
+/// ([ScaledExpertWalk::Mma]): up to a 4096-row tick's, so an expert's item reads its weights
+/// for as many rows as the pass has (the gate/up pass reads its weights in about the same time
+/// for 4096 rows as for 2048; the slot scratch is ~205 KB a row).
+const SCALED_MMA_CHUNK: usize = 4096;
+
+/// The switch for [SCALED_MMA_CHUNK]: the rows a prompt pass walks its scaled experts at a time,
+/// a multiple of 512 (the pass carves its slot scratch for that many). The arithmetic is the same
+/// at any size; a larger walk reads each expert's weights for more rows and carves more memory.
+const SCALED_MMA_CHUNK_ENV: &str = "SPARKFLASH_EXPERT_CHUNK";
+
+/// [SCALED_MMA_CHUNK_ENV]'s rows, or [SCALED_MMA_CHUNK] unset.
+fn scaled_mma_chunk() -> Result<usize, String> {
+    match std::env::var(SCALED_MMA_CHUNK_ENV).ok().as_deref() {
+        None | Some("") => Ok(SCALED_MMA_CHUNK),
+        Some(value) => match value.parse::<usize>() {
+            Ok(rows) if rows >= SCALED_CHUNK && rows.is_multiple_of(SCALED_CHUNK) => Ok(rows),
+            _ => Err(format!(
+                "{SCALED_MMA_CHUNK_ENV}={value} is not a row count: use a multiple of \
+                 {SCALED_CHUNK} (unset: {SCALED_MMA_CHUNK})"
+            )),
+        },
+    }
+}
+
+/// The bands a bulk prompt pass's block-scaled expert walk ([ScaledExpertWalk::Mma]) runs its
+/// down pass and mix over, one after another (`prefill.expert_down_bands`,
+/// `SPARKFLASH_EXPERT_DOWN_BANDS`): the per-slot f32 down rows (`[slots][hidden]`, 147 KB a
+/// prompt row at Inkling's top-8) shrink to a band's columns. Each output column is the same sum
+/// in the same order at any band count, so this trades only launches for memory. A divisor of the
+/// hidden size whose bands are whole 128-column panels; unset is 1 (whole rows).
+///
+/// The band width for a hidden size of `dim`: `dim / bands`.
+fn down_band(dim: usize) -> Result<usize, String> {
+    let bands = sparkflash_model::active_profile()
+        .prefill
+        .expert_down_bands
+        .unwrap_or(1);
+    if bands == 0
+        || !dim.is_multiple_of(bands)
+        || !(dim / bands).is_multiple_of(sparkflash_ops::moe::grouped::DOWN_COLUMNS)
+    {
+        return Err(format!(
+            "prefill.expert_down_bands = {bands} (SPARKFLASH_EXPERT_DOWN_BANDS): the bands must \
+             split hidden {dim} into whole panels of {} columns (unset: 1)",
+            sparkflash_ops::moe::grouped::DOWN_COLUMNS
+        ));
+    }
+    Ok(dim / bands)
+}
 
 /// One sublayer's entry through the block residual: its bank of queries (`[nq][dim]` f32; `None`
 /// at layer 0's attention, which reads the stream itself), the inputs it reads, each input's norm
@@ -73,6 +121,8 @@ pub(super) struct BlockStack {
     pub(super) head: BlockEntry,
     pub(super) per_block: usize,
     pub(super) conv: ChunkConv,
+    /// The static output convolution from the BF16 wire straight into the stream.
+    pub(super) stream_conv: StreamConv,
     pub(super) dynamic: ChunkConv,
     pub(super) kernel: usize,
     pub(super) norm: Norm,
@@ -82,25 +132,10 @@ pub(super) struct BlockStack {
     pub(super) geometry: Option<RelativeRank>,
     /// The stated embedding norm's gains (BF16), applied to the looked-up rows at layer 0.
     pub(super) embed_norm: Option<Deviceptr>,
-    /// On a BF16 stream (doc 09 D128), the rounding kernel the walk's module outputs take: the
-    /// norms (each the f32 row times the widened gain, rounded once), the sublayers' output
-    /// convolutions and the stream after each FFN's leave.
-    pub(super) hold: Option<Bound>,
-}
-
-impl BlockStack {
-    /// On a BF16 stream, `count` f32 values at `values` rounded to BF16 in place; else nothing.
-    fn held<L: Launcher + ?Sized>(
-        &self,
-        cx: &L,
-        values: Deviceptr,
-        count: usize,
-    ) -> Result<(), sparkflash_model::backend::BackendError> {
-        match self.hold {
-            Some(hold) => sparkflash_ops::roles::round_bf16(cx, hold, values, count),
-            None => Ok(()),
-        }
-    }
+    /// On a BF16 stream (doc 09 D128), whether the walk's module outputs are held to BF16 on
+    /// their stores: the norms (each the f32 row times the widened gain, rounded once), the
+    /// sublayers' output convolutions and the stream after each FFN's leave.
+    pub(super) held: bool,
 }
 
 /// The relative attention's rank geometry: the body's, the convolution taps, the window and the
@@ -171,6 +206,21 @@ pub(super) struct BlockRows {
     /// A verify state's snapshots of every relative block's four convolution histories after
     /// each pass row, in the lane's order ([relative_history_sizes]), for the kept row's commit.
     pub(super) snapshots: Option<sparkflash_kernels::checkpoint::VerifySnapshots>,
+    /// What the residual's statistics rows carry for the next entry, when the last entry was
+    /// chained and scored that entry's queries ([BlockResidualMixer::enter_chained]).
+    carry: std::cell::Cell<Option<CarryTag>>,
+}
+
+/// The entry a chained block-residual entry scored its summary rows for: sublayer `sublayer` of
+/// layer `layer` over the first `n` rows of `stream`, whose first `scored` summary rows the carry
+/// holds. Any other entry finds no carry and reads its whole stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CarryTag {
+    layer: usize,
+    sublayer: usize,
+    stream: u64,
+    n: usize,
+    scored: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -190,6 +240,23 @@ struct RelativePassRows {
     split: Option<RowScratch>,
     /// Under [RelativeWalk::Check], the fast walks' BF16 output beside the exact one's.
     check: Option<Deviceptr>,
+}
+
+/// The planes the relative attention's tensor-core prompt walk carries q and the softmax
+/// weights on: one when the profile's `prefill.activation` is `bf16` (the producer's bfloat16
+/// compute, D155), the head-and-remainder split otherwise. `fp8` names the GEMMs' quantised
+/// activations, which the attention has none of, so it keeps the split.
+pub(super) fn prompt_planes(
+    mode: Option<sparkflash_model::profile::ActivationMode>,
+) -> PromptPlanes {
+    match mode {
+        Some(sparkflash_model::profile::ActivationMode::Bf16) => PromptPlanes::Bf16,
+        Some(
+            sparkflash_model::profile::ActivationMode::Split
+            | sparkflash_model::profile::ActivationMode::Fp8,
+        )
+        | None => PromptPlanes::Split,
+    }
 }
 
 /// The relative attention's geometry on this rank, or `None` for a stack with no relative block.
@@ -356,12 +423,28 @@ impl DeviceLayer<'_> {
         let cuda = self.cuda;
         let dim = self.dim;
         let kernel = values.short_conv.map_or(0, |conv| conv.kernel);
+        // On a BF16 stream the static output convolution holds its stores to BF16 itself.
         let [residual, dynamic, history] = KernelTable {
             image: Image::BulkScan,
             symbols: [
-                (ChunkConv::RESIDUAL_SYMBOLS[0], Precision::Bf16),
+                (
+                    if wiring.bf16_stream {
+                        ChunkConv::RESIDUAL_HELD
+                    } else {
+                        ChunkConv::RESIDUAL_SYMBOLS[0]
+                    },
+                    Precision::Bf16,
+                ),
                 (ChunkConv::RESIDUAL_SYMBOLS[1], Precision::Bf16),
                 (ChunkConv::SYMBOLS[1], Precision::Bf16),
+            ],
+        }
+        .load(cuda)?;
+        let [stream_rows, stream_history] = KernelTable {
+            image: Image::BulkScan,
+            symbols: [
+                (StreamConv::SYMBOLS[0], Precision::Bf16),
+                (StreamConv::SYMBOLS[1], Precision::Bf16),
             ],
         }
         .load(cuda)?;
@@ -380,6 +463,7 @@ impl DeviceLayer<'_> {
                 cuda,
                 rank.body,
                 wiring.bf16_stream,
+                prompt_planes(sparkflash_model::active_profile().prefill.activation),
             )?),
             None => None,
         };
@@ -400,10 +484,17 @@ impl DeviceLayer<'_> {
             None
         };
         Ok(BlockStack {
-            mixer: BlockResidualMixer::open(cuda, dim, block.normalize, values.norm_eps as f32)?,
+            mixer: BlockResidualMixer::open(
+                cuda,
+                dim,
+                block.normalize,
+                wiring.bf16_stream,
+                values.norm_eps as f32,
+            )?,
             head,
             per_block: block.layers_per_block,
             conv: ChunkConv::new(residual, history)?,
+            stream_conv: StreamConv::new(stream_rows, stream_history)?,
             dynamic: ChunkConv::new(dynamic, history)?,
             kernel,
             norm: Norm::new(contiguous, Some(strided))?,
@@ -411,12 +502,7 @@ impl DeviceLayer<'_> {
             relative,
             geometry: rank.map(|(rank, _)| rank),
             embed_norm,
-            hold: if wiring.bf16_stream {
-                let [hold] = sparkflash_ops::tiled::TiledProjection::HOLD.load(cuda)?;
-                Some(hold)
-            } else {
-                None
-            },
+            held: wiring.bf16_stream,
         })
     }
 
@@ -916,7 +1002,12 @@ impl DeviceLayer<'_> {
         &self,
         rows: &RowsState,
         (stated, state, stack): (&StatedDevice, &StatedRows, &BlockStack),
-        (entries, relative, ffn): ([BlockEntry; 2], Option<RelativeTensors>, &FfnTensors),
+        (entries, next_attention, relative, ffn): (
+            [BlockEntry; 2],
+            Option<BlockEntry>,
+            Option<RelativeTensors>,
+            &FfnTensors,
+        ),
         layer: usize,
         segs: &[super::lanes::Seg],
         (stream, mixer_only): (u64, bool),
@@ -954,11 +1045,11 @@ impl DeviceLayer<'_> {
                 .norm
                 .run(
                     &cx,
-                    calls::RmsNorm::new(stream.0, gains.0, block_rows.wide.0, dim, eps),
+                    calls::RmsNorm::new(stream.0, gains.0, block_rows.wide.0, dim, eps)
+                        .rounded(stack.held),
                     n,
                 )
                 .map_err(what)?;
-            stack.held(&cx, block_rows.wide, n * dim).map_err(what)?;
             self.cuda
                 .copy_dtod_async(&stream, &block_rows.wide, n * dim * 4)?;
         }
@@ -976,16 +1067,61 @@ impl DeviceLayer<'_> {
             (layer.div_ceil(per_block), attention),
             (layer / per_block + 1, ffn_entry),
         ];
+        // The entry after each: the FFN's after the attention, the next layer's attention after
+        // the FFN (none after the last layer's; the head reads only the rows it answers).
+        let followers = [
+            ffn_entry
+                .queries
+                .map(|queries| ((queries, ffn_entry.nq), (layer, 1))),
+            next_attention
+                .and_then(|next| next.queries.map(|queries| (queries, next.nq)))
+                .map(|next| (next, (layer + 1, 0))),
+        ];
         for (sublayer, (blocks, entry)) in entries.into_iter().enumerate() {
-            stack
-                .mixer
-                .enter(
-                    &cx,
-                    block_rows.residual,
-                    (stream, entry.queries, block_rows.entry),
-                    (blocks, entry.nq, n),
-                )
-                .map_err(what)?;
+            // A carry is taken only by the entry it was scored for, over the same rows.
+            let carried = match block_rows.carry.take() {
+                Some(tag)
+                    if (tag.layer, tag.sublayer, tag.stream, tag.n)
+                        == (layer, sublayer, stream.0, n) =>
+                {
+                    tag.scored.min(blocks)
+                }
+                _ => 0,
+            };
+            let follower = followers[sublayer];
+            let next_nq = follower.map_or(0, |((_, nq), _)| nq);
+            match entry.queries {
+                Some(queries) if stack.mixer.chains(blocks, entry.nq, next_nq, n) => {
+                    stack
+                        .mixer
+                        .enter_chained(
+                            &cx,
+                            block_rows.residual,
+                            (stream, queries, block_rows.entry),
+                            (blocks, entry.nq, n),
+                            (carried, follower.map(|(next, _)| next)),
+                        )
+                        .map_err(what)?;
+                    if let Some((_, (next_layer, next_sublayer))) = follower {
+                        block_rows.carry.set(Some(CarryTag {
+                            layer: next_layer,
+                            sublayer: next_sublayer,
+                            stream: stream.0,
+                            n,
+                            scored: blocks,
+                        }));
+                    }
+                }
+                _ => stack
+                    .mixer
+                    .enter(
+                        &cx,
+                        block_rows.residual,
+                        (stream, entry.queries, block_rows.entry),
+                        (blocks, entry.nq, n),
+                    )
+                    .map_err(what)?,
+            }
             // Each input under its own norm: the first into the normed rows, a full layer's key
             // and value inputs into their own.
             let outputs = [
@@ -1005,12 +1141,12 @@ impl DeviceLayer<'_> {
                             output.0,
                             dim,
                             eps,
-                        ),
+                        )
+                        .rounded(stack.held),
                         n,
                         (entry.nq * dim, dim),
                     )
                     .map_err(what)?;
-                stack.held(&cx, output, n * dim).map_err(what)?;
             }
             if sublayer == 0 {
                 let relative = relative.ok_or_else(|| {
@@ -1041,6 +1177,45 @@ impl DeviceLayer<'_> {
                 span(b.reduced, n * dim * 2),
                 n,
             )?;
+            let block_start = sublayer == 0 && layer.is_multiple_of(per_block);
+            // The layer's output: the FFN's leave rounds to the stream's type
+            // (modeling_inkling2.py 792, 855); the attention's leave stays f32 (785).
+            let hold_sum = sublayer == 1 && stack.held;
+            let dump = super::spec::sublayer_dump_dir();
+            if dump.is_none() {
+                // The output convolution from the reduced BF16 rows straight into the stream:
+                // the widened copy, the separate output and the leave's add below, bit for bit.
+                if block_start {
+                    stack
+                        .mixer
+                        .retire(&cx, block_rows.residual, stream, blocks, n)
+                        .map_err(what)?;
+                }
+                for seg in segs {
+                    let regions = self.relative_regions(layer, seg.lane)?;
+                    stack
+                        .stream_conv
+                        .run(
+                            &cx,
+                            &ConvRows {
+                                raw: Deviceptr(b.reduced + (seg.row0 * dim * 2) as u64),
+                                history: regions[4 + sublayer],
+                                weight: entry.conv,
+                                out: Deviceptr(stream.0 + (seg.row0 * dim * 4) as u64),
+                            },
+                            (dim, stack.kernel),
+                            seg.n,
+                            self.relative_snapshot(block_rows, layer, 2 + sublayer, seg)?,
+                            StreamStore {
+                                hold: stack.held,
+                                add: !block_start,
+                                hold_sum,
+                            },
+                        )
+                        .map_err(what)?;
+                }
+                continue;
+            }
             cx.call(
                 widen,
                 calls::widen_f32(b.reduced, block_rows.wide.0, n * dim),
@@ -1049,7 +1224,6 @@ impl DeviceLayer<'_> {
             // `SPARKFLASH_ROWS_DUMP`: the sublayer's normed input and its whole output, after the
             // reduce, as every rank holds it (the host's `pre_attention_hidden`/`pre_ffn_hidden`
             // and `attention_out`/`ffn_out`); a rank's partial sum is not comparable.
-            let dump = super::spec::sublayer_dump_dir();
             if let Some(dir) = dump.as_deref() {
                 self.rows_dump(
                     dir,
@@ -1083,9 +1257,6 @@ impl DeviceLayer<'_> {
                     )
                     .map_err(what)?;
             }
-            stack
-                .held(&cx, block_rows.conv_out, n * dim)
-                .map_err(what)?;
             if let Some(dir) = dump.as_deref() {
                 self.rows_dump(
                     dir,
@@ -1101,14 +1272,10 @@ impl DeviceLayer<'_> {
                     &cx,
                     block_rows.residual,
                     (stream, block_rows.conv_out),
-                    (blocks, sublayer == 0 && layer.is_multiple_of(per_block), n),
+                    (blocks, block_start, n),
+                    hold_sum,
                 )
                 .map_err(what)?;
-            // The layer's output: the FFN's leave rounds to the stream's type
-            // (modeling_inkling2.py 792, 855); the attention's leave stays f32 (785).
-            if sublayer == 1 {
-                stack.held(&cx, stream, n * dim).map_err(what)?;
-            }
         }
         // The drafter's last tap: every row's normed output, the head's entry over all of them
         // (the head itself reads the rows it answers, through the same entry, afterwards).
@@ -1437,9 +1604,16 @@ pub(super) fn carve_block_rows(
     alloc: &mut impl FnMut(usize) -> Result<u64, String>,
 ) -> Result<BlockRows, String> {
     let mut f32s = |count: usize| alloc(count.max(1) * 4).map(Deviceptr);
+    // One summary a block (8 for Inkling's 48 layers of 6), not the kernels' most: a prompt
+    // row's stack is its widest buffer.
+    let depth = BlockResidualRows::depth_of(
+        crate::plan::description().values().n_layers,
+        stack.per_block,
+    );
     let residual = BlockResidualRows {
-        summaries: f32s(BlockResidualRows::summary_bytes(d, dim) / 4)?,
+        summaries: f32s(BlockResidualRows::summary_bytes(d, dim, depth) / 4)?,
         stats: f32s(BlockResidualRows::stats_bytes(d, 3) / 4)?,
+        depth,
     };
     let entry = f32s(d * 3 * dim)?;
     let inputs = [f32s(d * dim)?, f32s(d * dim)?];
@@ -1494,11 +1668,18 @@ pub(super) fn carve_block_rows(
         Some((experts, top_k, inter)) => {
             let walk = ScaledExpertWalk::from_env()?;
             let rows = d.min(if walk.mma() && bulk {
-                SCALED_MMA_CHUNK
+                scaled_mma_chunk()?
             } else {
                 SCALED_CHUNK
             });
             let slots = rows * top_k;
+            // Only the bulk pass's block-scaled walk runs its down pass in bands; the item walk
+            // (decode, verify, the check walk's reference) writes whole rows.
+            let down_columns = if walk == ScaledExpertWalk::Mma && bulk {
+                down_band(dim)?
+            } else {
+                dim
+            };
             // The MMA's plan cuts items of 32 slots an expert, and its band holds the input's
             // two BF16 planes.
             let (items, band) = if walk.mma() {
@@ -1526,10 +1707,12 @@ pub(super) fn carve_block_rows(
                     item_count: f32s(1)?,
                     band: f32s(band)?,
                     activated: f32s(slots * inter)?,
-                    down: f32s(slots * dim)?,
+                    down: f32s(slots * down_columns)?,
+                    down_columns,
                     mix: Deviceptr(0),
                     // Every rank's slot of the down input's row maxima, `[world][slots]` f32.
                     amax: f32s(crate::plan::world() * slots)?,
+                    wire: Deviceptr(0),
                 },
                 rows,
                 check,
@@ -1563,6 +1746,7 @@ pub(super) fn carve_block_rows(
         relative,
         scaled,
         snapshots,
+        carry: std::cell::Cell::new(None),
     })
 }
 
@@ -1593,6 +1777,8 @@ impl DeviceLayer<'_> {
         let values = crate::plan::description().values();
         let cx = RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None);
         let head = stack.head;
+        // The two-launch entry writes the statistics rows the chained entries carry through.
+        block_rows.carry.set(None);
         stack
             .mixer
             .enter(
@@ -1612,11 +1798,11 @@ impl DeviceLayer<'_> {
                     state.head.0,
                     self.dim,
                     values.norm_eps as f32,
-                ),
+                )
+                .rounded(stack.held),
                 n,
             )
-            .map_err(what)?;
-        stack.held(&cx, state.head, n * self.dim).map_err(what)
+            .map_err(what)
     }
 
     /// The scaled routed experts over the normed rows into the f32 branch: the noaux choice over
@@ -1626,10 +1812,10 @@ impl DeviceLayer<'_> {
         &self,
         (stated, state): (&StatedDevice, &StatedRows),
         (bias, layer_experts): (Deviceptr, &ScaledLayer),
-        normed: Deviceptr,
+        (normed, wire): (Deviceptr, Deviceptr),
         layer: usize,
         (n, share, draft): (usize, Option<sparkflash_model::TpPlan>, bool),
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let what =
             |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
         let values = crate::plan::description().values();
@@ -1670,6 +1856,10 @@ impl DeviceLayer<'_> {
         // A prompt pass's rows take the grouped MMA; a decode or verify step's the band and
         // item walks, whatever their count.
         let mma = self.prompt_rows && walk.mma();
+        // The tensor-core walk rounds its mix straight onto the BF16 wire `[n][dim]` at `wire`,
+        // the narrow's bits; the band and item walks (and the check walk, which compares the f32
+        // mixes) leave the f32 mix for the caller to narrow.
+        let wired = mma && walk != ScaledExpertWalk::Check;
         let shape = ScaledShape {
             experts,
             top_k,
@@ -1721,6 +1911,11 @@ impl DeviceLayer<'_> {
                 shares: Deviceptr(state.router.weights.0 + (first * top_k * 4) as u64),
                 mix: Deviceptr(state.branch.0 + (first * dim * 4) as u64),
                 amax: local,
+                wire: if wired {
+                    Deviceptr(wire.0 + (first * dim * 2) as u64)
+                } else {
+                    Deviceptr(0)
+                },
                 ..scratch
             };
             if !mma || walk == ScaledExpertWalk::Check {
@@ -1757,7 +1952,7 @@ impl DeviceLayer<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(wired)
     }
 }
 
