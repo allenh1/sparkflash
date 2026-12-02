@@ -871,13 +871,18 @@ struct Kernels {
     gemv4: Bound,
     /// The same two walks over packed matrices ([packed]), and the form's packer and unpacker.
     packed: sparkflash_ops::packed::Kernels,
-    /// The wide tile's few-row BF16 body (q4p_dense_rows): a decode head's row is the prompt
-    /// tile's, and the catalogued body for the precision the head stores.
+    /// The wide tile's few-row BF16 body (q4p_dense_rows): the prompt tile's body for the
+    /// precision the head stores. Version 2 serves the head on the row GEMV, so this stays
+    /// catalogued and tested rather than launched.
+    #[allow(dead_code)]
     dense_rows: Bound,
     /// The grouped experts' few-row bodies, the tile's chain over one to eight item rows:
     /// Inkling's interleaved w13 and softcapped SwiGLU (q4p_moe_rows_gate_up_capped) and the
-    /// same passes over its MXFP8 layers (q4p_moe_rows_gate_up_capped_mx8 / _down_mx8).
+    /// same passes over its MXFP8 layers (q4p_moe_rows_gate_up_capped_mx8 / _down_mx8). The
+    /// served band is the row walk; these stay catalogued.
+    #[allow(dead_code)]
     moe_rows_gate_up: Bound,
+    #[allow(dead_code)]
     moe_rows_down: Bound,
     block_residual: Bound,
     /// The residual's two-launch form: every stack row's statistics in a block of its own,
@@ -1618,6 +1623,8 @@ impl Shared {
 
     /// One dense BF16 projection of `batch` rows through `q4p_dense_rows`, the wide tile's
     /// few-row body: the row is `glm_prefill_bf16_wide`'s, the tile Inkling's prompt walk runs.
+    /// Version 2 serves the head on the row GEMV; the body stays for a later route and is
+    /// tested directly.
     /// The body reads the matrix's packed copy only when the arm packed it in the body's tiled
     /// layout ([DenseRowsInput::Packed]); Inkling packs in place in the row walk's layout, so a
     /// packed projection is the row GEMV's and the body must keep off it. The set's layout types
@@ -1625,6 +1632,7 @@ impl Shared {
     /// body's `Option<Packed<Tiled>>`, and a `PackedSet<Walk>` yields none. Only the shapes
     /// the body covers take it (whole eight-column writes and a whole 32-column K run);
     /// everything else keeps the row GEMV.
+    #[allow(dead_code)]
     fn dense_rows(
         &self,
         weight: Deviceptr,
@@ -3044,7 +3052,7 @@ pub struct InklingDeviceBackend {
     shared: Arc<Shared>,
     /// The tick engine every session is a handle on, once `enable_fusion` opened it; `None`
     /// means a session's own one-lane engine.
-    fused: Option<Arc<TickServe<InklingWalk>>>,
+    fused: Option<sparkflash_runtime::Serving>,
 }
 
 impl std::fmt::Debug for InklingDeviceBackend {
@@ -3502,7 +3510,7 @@ impl ModelBackend for InklingDeviceBackend {
         // (201) on its first allocation - which is exactly how the four-rank server failed its
         // first request.
         match self.fused.as_ref() {
-            Some(engine) => Ok(Box::new(engine.open()?)),
+            Some(engine) => engine.open(),
             None => {
                 let engine = TickServe::start(self.walk_arm()?, 1)?;
                 Ok(Box::new(engine.open()?))
@@ -3531,9 +3539,9 @@ impl InklingDeviceBackend {
         sparkflash_runtime::Runtime::new(self.walk_arm()?, 0)
     }
 
-    /// Serves this rank's single-process sessions on the tick engine
-    /// ([sparkflash_runtime::TickServe] over [InklingWalk]): DeepSeek's scheduler with `capacity`
-    /// lanes, one a sequence, instead of a runtime per session.
+    /// Serves this rank's single-process sessions on the tick engine ([sparkflash_runtime::serve]
+    /// over [InklingWalk]): DeepSeek's scheduler with `capacity` lanes, one a sequence, instead of
+    /// a runtime per session.
     ///
     /// The engine's config is Inkling's profile, read from the walk: the pass rows and chunk
     /// [InklingWalk::limits] states - 4,096, 8,192 or 65,535, the `ChunkPolicy` size over the
@@ -3552,7 +3560,10 @@ impl InklingDeviceBackend {
     /// A walk the engine refuses (a switch that is not a switch, a lane the rank cannot open), or
     /// a thread that cannot start.
     pub fn enable_fusion(&mut self, capacity: usize) -> Result<(), BackendError> {
-        self.fused = Some(TickServe::start(self.walk_arm()?, capacity)?);
+        self.fused = Some(sparkflash_runtime::serve(
+            &crate::group::Rank::alone(self),
+            capacity,
+        )?);
         Ok(())
     }
 }
@@ -6361,28 +6372,16 @@ impl InklingDeviceSession {
                 (Op::Gemv, Target::Project(Projection::Head)) => {
                     self.rms(&shared, "final_norm", self.state.scratch.final_row, hidden)?;
                     let weight = self.weight(step.weights[0]);
-                    // The head's one row takes the wide tile's few-row body (q4p_dense_rows)
-                    // where the body has the rows to read; the head's packed copy is the row
-                    // walk's, whose only few-row reader is the row GEMV, so a packed head keeps
-                    // the GEMV and a checkpoint-form (BF16) one takes the body.
+                    // The head's row takes the row GEMV: the packed copy is the row walk's,
+                    // and version 2 returned the head to the body the packed layout reads.
                     let rows = plan.rank_vocab();
-                    match shared.dense_rows(
+                    run(shared.gemv(
                         weight,
                         self.state.scratch.final_row,
                         self.state.scratch.logits,
                         rows,
                         hidden,
-                        1,
-                    ) {
-                        Ok(()) => {}
-                        Err(_) => run(shared.gemv(
-                            weight,
-                            self.state.scratch.final_row,
-                            self.state.scratch.logits,
-                            rows,
-                            hidden,
-                        ))?,
-                    }
+                    ))?;
                 }
                 (Op::Collective(Collective::LogitSlice), _) => {
                     exchange_gather(

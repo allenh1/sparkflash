@@ -31,16 +31,21 @@
 //! chooses when a chunk or a step runs; the rows and the shape are the runtime's, which is what
 //! keeps the arm's chunk boundaries and its verify width.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use sparkflash_model::backend::{BackendError, ModelSession, Sampling, Speculation, StepOutput};
 use sparkflash_model::ledger::State;
 use sparkflash_runtime::{
-    ChunkPolicy, ComputeDeclaration, Draft, Drafter, ExpertUnionWall, HeadInput, HeadRow, Hidden,
-    LaneMemory, LaneState, Limits, Pass, PassKind, PassMask, Region, Runtime, Segment, Segments,
-    StateKind, StateLayout, StepWall, Walk, WalkCapabilities,
+    ChunkPolicy, ComputeDeclaration, Draft, DraftBudget, Drafter, ExpertUnionWall, HeadInput,
+    HeadRow, Hidden, LaneState, Limits, Pass, PassKind, PassMask, Region, Residual, Segment,
+    Segments, StateKind, StateLayout, StepWall, Walk, WalkCapabilities, check_checkpoint,
+    check_rewind,
 };
+
+/// The verify budget: every member's anchor and its whole depth. The batch buffers hold that
+/// many rows, so a wider budget would claim memory the verify does not have and a narrower one
+/// would refuse a chain the runtime asked for.
+const DRAFT_BUDGET: DraftBudget = DraftBudget::AnchorsAndDrafts;
 
 use sparkflash_kernels::cuda_driver::Deviceptr;
 
@@ -60,6 +65,26 @@ pub(super) const JOINT_WALL: ExpertUnionWall = ExpertUnionWall {
     top_k: 0,
 };
 
+/// What a Qwen pass hands its head.
+///
+/// A token or verify pass resolves each member's step inside its batch (the sampler's record,
+/// the choice and the draft verdict are the batch's), so the head has only to hand the steps
+/// over. A prompt chunk leaves no step: its last row waits on the sequence as the deferred head
+/// and the head folds it into logits.
+pub(super) struct QwenHidden {
+    /// The pass's residual rows: one a member for a token or verify pass, the chunk's rows for
+    /// a prompt.
+    rows: usize,
+    /// The steps the batch resolved, in segment order; empty after a prompt chunk.
+    steps: Vec<StepOutput>,
+}
+
+impl Residual for QwenHidden {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+}
+
 /// The Qwen arm, exposed to the shared runtime as a [Walk].
 pub(super) struct QwenWalk {
     shared: Arc<SequenceShared>,
@@ -70,8 +95,6 @@ pub(super) struct QwenWalk {
     batch: Mutex<Option<BatchBuffers>>,
     /// The most members one token pass may hold: the driver's concurrency.
     members: usize,
-    /// The steps a token or verify pass already resolved, in segment order, for the head.
-    pending: Mutex<VecDeque<StepOutput>>,
     /// The arm's draft source, behind the runtime's round contract.
     drafter: QwenDrafter,
 }
@@ -89,11 +112,8 @@ impl QwenWalk {
         let members = limits.members;
         let joint = sparkflash_runtime::joint_rounds()
             .map_err(|error| BackendError::new("qwen4_device", error))?;
-        let wall = ExpertUnionWall {
-            experts: shared.config.num_experts,
-            top_k: shared.config.num_experts_per_tok,
-            ..JOINT_WALL
-        };
+        let wall =
+            JOINT_WALL.with_experts(shared.config.num_experts, shared.config.num_experts_per_tok);
         let drafter = QwenDrafter {
             depth: shared.verify_rows.saturating_sub(1),
             wall,
@@ -105,7 +125,6 @@ impl QwenWalk {
             limits,
             batch: Mutex::new(None),
             members,
-            pending: Mutex::new(VecDeque::new()),
             drafter,
         })
     }
@@ -198,7 +217,7 @@ impl QwenWalk {
     fn token_pass(
         &self,
         segments: &mut [Segment<'_, DeviceSequence>],
-    ) -> Result<Hidden, BackendError> {
+    ) -> Result<QwenHidden, BackendError> {
         let mut steps: Vec<Option<StepOutput>> = (0..segments.len()).map(|_| None).collect();
         let mut forward: Vec<usize> = Vec::new();
         for index in 0..segments.len() {
@@ -245,24 +264,25 @@ impl QwenWalk {
                 steps[index] = Some(step);
             }
         }
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| BackendError::new("qwen4_device", "the head queue is poisoned"))?;
-        pending.clear();
-        for step in steps {
-            pending.push_back(step.ok_or_else(|| {
-                BackendError::new("qwen4_device", "a token pass left a member without a step")
-            })?);
-        }
-        Ok(Hidden::new(segments.len()))
+        let steps = steps
+            .into_iter()
+            .map(|step| {
+                step.ok_or_else(|| {
+                    BackendError::new("qwen4_device", "a token pass left a member without a step")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(QwenHidden {
+            rows: segments.len(),
+            steps,
+        })
     }
 
     /// A verify pass: every segment's anchor token and drafts, one batch.
     fn verify_pass(
         &self,
         segments: &mut [Segment<'_, DeviceSequence>],
-    ) -> Result<Hidden, BackendError> {
+    ) -> Result<QwenHidden, BackendError> {
         let mut drafts = Vec::with_capacity(segments.len());
         let mut confidence = Vec::with_capacity(segments.len());
         let mut tokens = Vec::with_capacity(segments.len());
@@ -289,13 +309,10 @@ impl QwenWalk {
             .map(|segment| &mut *segment.seq)
             .collect::<Vec<_>>();
         let steps = self.batch(&mut members, &drafts, &confidence, &tokens)?;
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| BackendError::new("qwen4_device", "the head queue is poisoned"))?;
-        pending.clear();
-        pending.extend(steps);
-        Ok(Hidden::new(segments.len()))
+        Ok(QwenHidden {
+            rows: segments.len(),
+            steps,
+        })
     }
 }
 
@@ -375,18 +392,6 @@ fn walk_limits(chunk: usize, context: usize, capacity: usize) -> Limits {
     Limits::new(pass_rows(chunk), context).with_members(capacity.clamp(1, MAX_BATCH))
 }
 
-/// The arm's runtime: the tick engine's executor and the group mirror see this one type.
-///
-/// # Errors
-/// A device allocation or a [sparkflash_runtime::REWIND_ENV] that is not a switch.
-pub(super) fn runtime(
-    shared: Arc<SequenceShared>,
-    context_limit: usize,
-    capacity: usize,
-) -> Result<Runtime<QwenWalk>, BackendError> {
-    Runtime::new(QwenWalk::new(shared, context_limit, capacity)?, 0)
-}
-
 /// The arm's draft source: the checkpoint's MTP stage, or a loaded DFlash 2 head.
 ///
 /// With `SPARKFLASH_JOINT_ROUNDS=off` the arm drafts nothing (the fusion's own policy): the
@@ -441,12 +446,7 @@ impl Drafter<QwenWalk> for QwenDrafter {
         _depths: &[usize],
     ) -> Result<Vec<Self::Rows>, BackendError> {
         let members = segments.len();
-        walk.verify_pass(segments)?;
-        let mut pending = walk
-            .pending
-            .lock()
-            .map_err(|_| BackendError::new("qwen4_device", "the head queue is poisoned"))?;
-        let steps: Vec<StepOutput> = pending.drain(..).collect();
+        let steps = walk.verify_pass(segments)?.steps;
         if steps.len() != members {
             return Err(BackendError::new(
                 "qwen4_device",
@@ -473,7 +473,7 @@ impl Drafter<QwenWalk> for QwenDrafter {
     /// drafts, which is the batch buffers' width. `share_rows` spends it on drafts only, so a
     /// chain's own depth still bounds what a member takes.
     fn budget(&self, seqs: usize) -> usize {
-        seqs.saturating_mul(1 + self.depth)
+        DRAFT_BUDGET.rows(seqs, self.depth)
     }
 
     fn ready(&self, seq: &DeviceSequence, token: u32) -> bool {
@@ -518,6 +518,7 @@ impl Drafter<QwenWalk> for QwenDrafter {
 
 impl Walk for QwenWalk {
     type Seq = DeviceSequence;
+    type Hidden = QwenHidden;
     type Drafter = QwenDrafter;
     type Vision = sparkflash_runtime::NoVision;
 
@@ -531,7 +532,7 @@ impl Walk for QwenWalk {
         // equal so the walk and the table cannot drift.
         compute: ComputeDeclaration {
             prompt: State::Native("prompt chunks on the wide tile and the grouped expert MMAs"),
-            token: State::Off("row GEMV; decode.tensor_cores=true is refused"),
+            token: State::Native("few-row twins of the tile at every row count"),
             stored: State::Native("NVFP4 weights with BF16 activation pairs"),
             rewind: State::Native("a prompt that goes back to the last prompt's end"),
         },
@@ -541,8 +542,7 @@ impl Walk for QwenWalk {
         &self.layout
     }
 
-    fn open(&self, memory: LaneMemory) -> Result<Self::Seq, BackendError> {
-        let _ = memory;
+    fn open(&self) -> Result<Self::Seq, BackendError> {
         let mut seq = DeviceSequence::allocate(Arc::clone(&self.shared), self.limits.context)?;
         // Without joint rounds the arm drafts nothing, exactly as the fusion's own policy did: a
         // member would otherwise run the MTP's prompt pass and then throw every chain away.
@@ -572,7 +572,7 @@ impl Walk for QwenWalk {
         &self,
         segments: &mut [Segment<'_, Self::Seq>],
         pass: Pass<'_>,
-    ) -> Result<Hidden, BackendError> {
+    ) -> Result<QwenHidden, BackendError> {
         let hidden = match pass.kind {
             PassKind::TokenRows => self.token_pass(segments)?,
             PassKind::Verify { .. } => self.verify_pass(segments)?,
@@ -585,13 +585,12 @@ impl Walk for QwenWalk {
                 }
                 let segment = &mut segments[0];
                 let rows = segment.rows.len();
-                self.pending
-                    .lock()
-                    .map_err(|_| BackendError::new("qwen4_device", "the head queue is poisoned"))?
-                    .clear();
                 let (seq, tokens) = (&mut *segment.seq, segment.rows);
                 self.prompt_chunk(seq, tokens, pass.prompt_end)?;
-                Hidden::new(rows)
+                QwenHidden {
+                    rows,
+                    steps: Vec::new(),
+                }
             }
             PassKind::Paired { .. } => {
                 return Err(BackendError::new(
@@ -601,22 +600,18 @@ impl Walk for QwenWalk {
             }
         };
         if let Some(hook) = pass.hook {
-            hook.after_layers(&hidden)?;
+            hook.after_layers(&Hidden::new(hidden.rows))?;
         }
         Ok(hidden)
     }
 
     fn head(
         &self,
-        hidden: &Hidden,
+        hidden: &mut QwenHidden,
         rows: &mut [HeadRow<'_, Self::Seq>],
     ) -> Result<Vec<StepOutput>, BackendError> {
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| BackendError::new("qwen4_device", "the head queue is poisoned"))?;
-        if !pending.is_empty() {
-            let steps: Vec<StepOutput> = pending.drain(..).collect();
+        if !hidden.steps.is_empty() {
+            let steps = std::mem::take(&mut hidden.steps);
             if steps.len() != rows.len() {
                 return Err(BackendError::new(
                     "qwen4_device",
@@ -629,7 +624,6 @@ impl Walk for QwenWalk {
             }
             return Ok(steps);
         }
-        drop(pending);
         // A prompt head: the last chunk's deferred row, folded into logits here and chosen with
         // the prompt in the sampler.
         let logits = match rows.first_mut() {
@@ -646,6 +640,8 @@ impl Walk for QwenWalk {
         for row in rows.iter_mut() {
             let token = match &row.input {
                 HeadInput::Prompt(tokens) => {
+                    // Not [HeadInput::record]: that resets the sampler first, and this arm has
+                    // always recorded a prompt onto whatever [Walk::set_sampling] left.
                     row.seq.sampler.record_prompt(tokens);
                     let position = row.seq.position;
                     // The point is the prompt's end, before any draft past it, exactly as the
@@ -688,7 +684,6 @@ impl Walk for QwenWalk {
                 draft: Vec::new(),
             });
         }
-        let _ = hidden;
         Ok(steps)
     }
 }
@@ -702,15 +697,7 @@ impl LaneState for DeviceSequence {
         if self.rewind_point() == Some(at) {
             return Ok(());
         }
-        if at != self.position {
-            return Err(BackendError::new(
-                "qwen4_device",
-                format!(
-                    "a checkpoint is asked for position {at}, the sequence is at {}",
-                    self.position
-                ),
-            ));
-        }
+        check_checkpoint("qwen4_device", at, self.position)?;
         self.keep_point()
     }
 
@@ -727,15 +714,7 @@ impl DeviceSequence {
     /// The runtime's rewind: a prompt end restores the arm's point, and zero clears the state a
     /// fresh sequence would have.
     pub(super) fn rewind_state(&mut self, to: usize) -> Result<(), BackendError> {
-        if to > self.position {
-            return Err(BackendError::new(
-                "qwen4_device",
-                format!(
-                    "the rewind is to position {to}, the sequence is at {}",
-                    self.position
-                ),
-            ));
-        }
+        check_rewind("qwen4_device", to, self.position)?;
         if to == self.position {
             return Ok(());
         }
@@ -830,50 +809,11 @@ fn fresh_hashers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparkflash_model::ledger::{Strategy as LedgerStrategy, ledger_for_arm};
-    use sparkflash_runtime::{
-        ChunkPolicy, Fixture, OutputConstraint, RequestId, TickEngine, TickEvent, WalkFixture,
-    };
+    use sparkflash_runtime::testing::ArmProfile;
+    use sparkflash_runtime::{ChunkPolicy, Fixture, FormatRule, WalkFixture};
 
     use crate::config::Qwen4ExpConfig;
     use crate::device::prefill::{DEFAULT_PREFILL_CHUNK, PrefillPlan};
-
-    /// The stored bytes a token pass must read at this rank, and the floor the plan states.
-    fn token_bytes(
-        architecture: &sparkflash_model::Architecture,
-        experts: usize,
-        top_k: usize,
-    ) -> Result<(u64, u64), BackendError> {
-        let tp = sparkflash_model::TpPlan::new(1, 0)
-            .map_err(|error| BackendError::new("fixture", error.detail))?;
-        let tensors =
-            sparkflash_ops::tensor_plan::ArchitectureTensorPlan::served_and_mtp(architecture, tp)
-                .map_err(|error| BackendError::new("fixture", error.to_string()))?;
-        let total = u64::try_from(tensors.rank_bytes()).unwrap_or(u64::MAX);
-        let expert = u64::try_from(tensors.role_bytes(sparkflash_ops::tensor_plan::Role::Experts))
-            .unwrap_or(u64::MAX);
-        let floor = total.saturating_sub(expert);
-        let share = if experts == 0 {
-            0
-        } else {
-            expert.saturating_mul(top_k as u64) / experts as u64
-        };
-        Ok((floor.saturating_add(share), floor))
-    }
-
-    /// The stored format names the fixture's classes use.
-    fn format_rule(
-        format: sparkflash_model::architecture::WeightFormat,
-    ) -> sparkflash_runtime::FormatRule {
-        use sparkflash_model::architecture::WeightFormat;
-        let name = match format {
-            WeightFormat::Bf16 => "BF16",
-            WeightFormat::Fp8Tile { .. } => "FP8 E4M3",
-            WeightFormat::MxFp8 { .. } => "MX FP8",
-            WeightFormat::NvFp4 { .. } | WeightFormat::MxFp4 { .. } => "NVFP4",
-        };
-        sparkflash_runtime::FormatRule::stored(name)
-    }
 
     /// The Qwen fixture: the synthetic tiny checkpoint, opened through the arm's own TP=1
     /// constructor. It is a real checkpoint in the released storage formats, not a served image.
@@ -905,45 +845,27 @@ mod tests {
                 config.max_position_embeddings,
             )?;
             let walk = backend.walk_arm(4)?;
-            let (bytes, floor) = token_bytes(
+            let tp = sparkflash_model::TpPlan::new(1, 0)
+                .map_err(|error| BackendError::new("fixture", error.detail))?;
+            let tensors = sparkflash_ops::tensor_plan::ArchitectureTensorPlan::served_and_mtp(
                 &config.architecture,
+                tp,
+            )
+            .map_err(|error| BackendError::new("fixture", error.to_string()))?;
+            let (bytes, floor) = sparkflash_runtime::token_bytes(
+                tensors.rank_bytes(),
+                tensors.role_bytes(sparkflash_ops::tensor_plan::Role::Experts),
                 config.num_experts,
                 config.num_experts_per_tok,
-            )?;
-            let formats = vec![
-                format_rule(config.architecture.quantization.dense_format),
-                format_rule(config.architecture.quantization.expert_format),
-            ];
+            );
             Ok(Fixture::new(
                 walk,
                 "the Qwen3.5-MoE tiny synthetic checkpoint",
                 bytes,
                 floor,
-                formats,
+                FormatRule::classes(&config.architecture.quantization),
                 Some(Box::new(directory)),
             ))
-        }
-    }
-
-    /// The walk's four declared rows are the arm's static declaration, so the runtime's ledger
-    /// and the `sparkflash arms --ledger` table cannot drift while Qwen moves onto the runtime.
-    #[test]
-    fn the_declared_compute_rows_are_the_arm_ledger_rows() {
-        let declared = ledger_for_arm("Qwen").expect("Qwen's declaration");
-        let capabilities = <QwenWalk as Walk>::CAPABILITIES.compute;
-        for (strategy, stated) in [
-            (LedgerStrategy::TensorCorePrompt, capabilities.prompt),
-            (LedgerStrategy::TensorCoreDecode, capabilities.token),
-            (LedgerStrategy::StoredArithmetic, capabilities.stored),
-            (LedgerStrategy::Rewind, capabilities.rewind),
-        ] {
-            let from_table = declared
-                .rows
-                .iter()
-                .find(|(row, _)| *row == strategy)
-                .map(|(_, state)| *state)
-                .expect("the arm states every strategy");
-            assert_eq!(stated, from_table, "{} drifted", strategy.name());
         }
     }
 
@@ -987,20 +909,18 @@ mod tests {
         assert_eq!(walk_limits(DEFAULT_PREFILL_CHUNK, 4_096, 2).members, 2);
     }
 
-    /// The drafter's budget is the verify's whole width: every member's anchor and its depth.
-    /// The batch buffers hold this many rows, so a wider budget would claim memory the verify
-    /// does not have and a narrower one would refuse a chain the runtime asked for.
+    /// The drafter's budget is the rule the profile states, at the drafter's own depth.
     #[test]
-    fn the_verify_budget_covers_every_anchor_and_draft() {
+    fn the_drafter_budgets_by_the_stated_rule() {
         for depth in [0, 1, 3] {
             let drafter = QwenDrafter {
                 depth,
                 wall: JOINT_WALL,
                 joint: true,
             };
-            assert_eq!(drafter.budget(0), 0);
-            assert_eq!(drafter.budget(1), 1 + depth);
-            assert_eq!(drafter.budget(4), 4 * (1 + depth));
+            for seqs in [0, 1, 4] {
+                assert_eq!(drafter.budget(seqs), DRAFT_BUDGET.rows(seqs, depth));
+            }
         }
     }
 
@@ -1019,427 +939,14 @@ mod tests {
             .expect("every generated check is supported");
     }
 
-    /// The model's own pick after `token`: the plain path's next token.
-    fn pick(token: u32) -> u32 {
-        token.wrapping_add(1)
-    }
-
-    /// A token the drafter gets wrong, so a round's second draft is always rejected.
-    fn wrong(token: u32) -> u32 {
-        token.wrapping_add(7)
-    }
-
-    /// A CPU walk at the Qwen arm's widths: the prefill plan's chunk as the pass width, the
-    /// batch's verify width, and a drafter whose chain is the model's own pick followed by a
-    /// deliberately wrong token, so every speculative round keeps one draft and stops at the
-    /// next. It is the shape the engine is driven at, not the arm's arithmetic.
-    struct ShapeWalk {
-        layout: StateLayout,
-        limits: Limits,
-        drafter: ShapeDrafter,
-        /// Every prompt chunk the walk was handed, in order.
-        chunks: Mutex<Vec<usize>>,
-        /// Every verify pass, one entry a member's rows.
-        verifies: Mutex<Vec<Vec<usize>>>,
-    }
-
-    impl ShapeWalk {
-        /// A walk whose prompt pass is as wide as `chunk`'s plan gives the runtime, with room
-        /// for `capacity` members in one batch and `depth` drafts a member, as
-        /// [QwenWalk::new] states its limits.
-        fn new(chunk: usize, capacity: usize, depth: usize) -> Self {
-            Self {
-                layout: layout_of(&Qwen4ExpConfig::tiny()),
-                limits: walk_limits(chunk, 65_536, capacity),
-                drafter: ShapeDrafter { depth },
-                chunks: Mutex::new(Vec::new()),
-                verifies: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn chunks(&self) -> Vec<usize> {
-            self.chunks.lock().expect("the chunk record").clone()
-        }
-
-        fn verifies(&self) -> Vec<Vec<usize>> {
-            self.verifies.lock().expect("the verify record").clone()
-        }
-    }
-
-    /// A sequence is the tokens it forwarded and still holds, plus the answers a round queued.
-    #[derive(Debug, Default)]
-    struct ShapeSeq {
-        rows: Vec<u32>,
-        pending: VecDeque<(u32, StepOutput)>,
-        point: Option<Vec<u32>>,
-    }
-
-    impl LaneState for ShapeSeq {
-        fn position(&self) -> usize {
-            self.rows.len()
-        }
-
-        fn checkpoint(&mut self, at: usize) -> Result<(), BackendError> {
-            if at != self.rows.len() {
-                return Err(BackendError::new(
-                    "qwen4_shape",
-                    "a checkpoint is at the position",
-                ));
-            }
-            self.point = Some(self.rows.clone());
-            Ok(())
-        }
-
-        fn rewind(&mut self, to: usize) -> Result<(), BackendError> {
-            if to > self.rows.len() {
-                return Err(BackendError::new(
-                    "qwen4_shape",
-                    "a rewind past the position",
-                ));
-            }
-            match (to, self.point.take()) {
-                (0, _) => self.rows.clear(),
-                (_, Some(rows)) if rows.len() >= to => self.rows = rows[..to].to_vec(),
-                _ => self.rows.truncate(to),
-            }
-            self.pending.clear();
-            Ok(())
-        }
-
-        fn room(&self, _positions: usize, _reset: bool) -> bool {
-            true
-        }
-    }
-
-    /// The wall of a shared round: flat, so the row share gives the members their budget evenly.
-    struct ShapeWall;
-
-    impl StepWall for ShapeWall {
-        fn ms(&self, _seqs: usize, _rows: usize) -> f64 {
-            1.0
-        }
-    }
-
-    static SHAPE_WALL: ShapeWall = ShapeWall;
-
-    struct ShapeDrafter {
-        /// The drafts a chain holds past the anchor.
-        depth: usize,
-    }
-
-    impl Walk for ShapeWalk {
-        type Seq = ShapeSeq;
-        type Drafter = ShapeDrafter;
-        type Vision = sparkflash_runtime::NoVision;
-
-        const CAPABILITIES: WalkCapabilities =
-            WalkCapabilities::all(sparkflash_runtime::StateKind::Both);
-
-        fn layout(&self) -> &StateLayout {
-            &self.layout
-        }
-
-        fn open(&self, _memory: LaneMemory) -> Result<Self::Seq, BackendError> {
-            Ok(ShapeSeq::default())
-        }
-
-        fn limits(&self) -> Limits {
-            self.limits
-        }
-
-        fn drafter(&self) -> &Self::Drafter {
-            &self.drafter
-        }
-
-        fn set_sampling(&self, _seq: &mut Self::Seq, _sampling: Sampling) {}
-
-        fn walk(
-            &self,
-            segments: &mut [Segment<'_, Self::Seq>],
-            mut pass: Pass<'_>,
-        ) -> Result<Hidden, BackendError> {
-            match pass.kind {
-                PassKind::TokenRows => {}
-                PassKind::Bulk { .. } => {
-                    if segments.len() != 1 {
-                        return Err(BackendError::new(
-                            "qwen4_shape",
-                            "a bulk prompt pass holds one segment",
-                        ));
-                    }
-                    let rows = segments[0].rows.len();
-                    self.chunks.lock().expect("the chunk record").push(rows);
-                }
-                PassKind::Verify { .. } => self
-                    .verifies
-                    .lock()
-                    .expect("the verify record")
-                    .push(segments.iter().map(|segment| segment.rows.len()).collect()),
-                PassKind::Paired { .. } => {
-                    return Err(BackendError::new(
-                        "qwen4_shape",
-                        "the Qwen arm does not pair several prompts in one pass",
-                    ));
-                }
-            }
-            let mut rows = 0;
-            for segment in segments {
-                segment.seq.rows.extend_from_slice(segment.rows);
-                rows += segment.rows.len();
-            }
-            let hidden = Hidden::new(rows);
-            if let Some(hook) = pass.hook.take() {
-                hook.after_layers(&hidden)?;
-            }
-            Ok(hidden)
-        }
-
-        fn head(
-            &self,
-            _hidden: &Hidden,
-            rows: &mut [HeadRow<'_, Self::Seq>],
-        ) -> Result<Vec<StepOutput>, BackendError> {
-            Ok(rows
-                .iter_mut()
-                .map(|row| {
-                    let token = match &row.input {
-                        HeadInput::Verify { rows, row: index } => {
-                            pick(rows.get(*index).copied().unwrap_or_default())
-                        }
-                        HeadInput::Prompt(_) | HeadInput::Token(_) => {
-                            row.seq.rows.last().copied().map_or(0, pick)
-                        }
-                    };
-                    StepOutput {
-                        logits: Vec::new(),
-                        next_token: Some(token),
-                        draft: Vec::new(),
-                    }
-                })
-                .collect())
-        }
-    }
-
-    impl Drafter<ShapeWalk> for ShapeDrafter {
-        const PRESENT: bool = true;
-        type Rows = ();
-
-        fn wall(&self) -> &dyn StepWall {
-            &SHAPE_WALL
-        }
-
-        fn open_round(&self, seq: &mut ShapeSeq, token: u32) -> Result<Draft, BackendError> {
-            if let Some((front, _)) = seq.pending.front()
-                && *front == token
-            {
-                let (_, step) = seq.pending.pop_front().expect("the front was read");
-                return Ok(Draft::Held(step));
-            }
-            let drafts: Vec<u32> = match self.depth {
-                0 => Vec::new(),
-                1 => vec![pick(token)],
-                _ => vec![pick(token), wrong(token)],
-            };
-            let confidence = (0..drafts.len()).map(|at| 0.9 - 0.1 * at as f64).collect();
-            Ok(Draft::Chain { confidence, drafts })
-        }
-
-        fn verify(
-            &self,
-            walk: &ShapeWalk,
-            segments: &mut [Segment<'_, ShapeSeq>],
-            _depths: &[usize],
-        ) -> Result<Vec<Self::Rows>, BackendError> {
-            let rows: usize = segments.iter().map(|segment| segment.rows.len()).sum();
-            walk.walk(
-                segments,
-                Pass::verify(rows, OutputConstraint::new(&[], rows)),
-            )?;
-            Ok(vec![(); segments.len()])
-        }
-
-        fn settle(
-            &self,
-            seq: &mut ShapeSeq,
-            chunk: &[u32],
-            _rows: Self::Rows,
-        ) -> Result<StepOutput, BackendError> {
-            let picks: Vec<u32> = chunk.iter().map(|token| pick(*token)).collect();
-            let kept = sparkflash_model::verdict(chunk, &picks);
-            let base = seq.rows.len().saturating_sub(chunk.len());
-            seq.rows.truncate(base + kept);
-            for (index, &token) in chunk.iter().enumerate().take(kept).skip(1) {
-                seq.pending.push_back((
-                    token,
-                    StepOutput {
-                        logits: Vec::new(),
-                        next_token: picks.get(index).copied(),
-                        draft: Vec::new(),
-                    },
-                ));
-            }
-            Ok(StepOutput {
-                logits: Vec::new(),
-                next_token: picks.first().copied(),
-                draft: Vec::new(),
-            })
-        }
-
-        /// The arm's own rule: every member's anchor and its drafts, which is the batch buffers'
-        /// width. `share_rows` spends it on drafts only.
-        fn budget(&self, seqs: usize) -> usize {
-            seqs.saturating_mul(1 + self.depth)
-        }
-
-        fn ready(&self, seq: &ShapeSeq, token: u32) -> bool {
-            seq.pending
-                .front()
-                .is_some_and(|(front, _)| *front == token)
-        }
-
-        fn give_back(&self, seq: &mut ShapeSeq, to: usize) -> Result<(), BackendError> {
-            seq.rows.truncate(to.min(seq.rows.len()));
-            seq.pending.clear();
-            Ok(())
-        }
-
-        fn speculation(&self, _seq: &ShapeSeq) -> Speculation {
-            Speculation::default()
-        }
-    }
-
-    /// Admits a prompt and ticks until its first step.
-    fn shape_prompt(engine: &mut TickEngine<ShapeWalk>, tokens: &[u32]) -> (RequestId, StepOutput) {
-        let id = engine
-            .admit(tokens, &[], Sampling::default())
-            .expect("the prompt is admitted");
-        loop {
-            for event in engine.tick().expect("the tick") {
-                if let TickEvent::Prompt { id: got, step } = event
-                    && got == id
-                {
-                    return (id, step);
-                }
-            }
-        }
-    }
-
-    /// Feeds one token and ticks until its answer.
-    fn shape_decode(
-        engine: &mut TickEngine<ShapeWalk>,
-        id: RequestId,
-        token: u32,
-    ) -> Vec<StepOutput> {
-        engine.feed(id, token).expect("the row is fed");
-        loop {
-            for event in engine.tick().expect("the tick") {
-                if let TickEvent::Decode { id: got, steps } = event
-                    && got == id
-                {
-                    return steps;
-                }
-            }
-        }
-    }
-
-    /// The generated checks drive the path Qwen serves TP=1 on, as dense's and GLM's do.
+    /// The prefill plan's forwards inside the passes the profile states: a 4,096-row pass and
+    /// its tail are one forward each, and the token-kernel plan's 256-row pass is two of its
+    /// 128-row forwards.
     #[test]
-    fn the_generated_checks_drive_the_tick_engine() {
-        assert!(<QwenWalk as WalkFixture>::tick_engine());
-    }
-
-    /// The tick engine's config is Qwen's profile: the prefill plan's chunk as the pass width,
-    /// the batch's four members as the verify width, the drafter's own depth, the joint-round
-    /// switch, no decoder-layer skip and no row exchange.
-    #[test]
-    fn the_tick_config_is_the_qwen_profile() {
-        use sparkflash_runtime::TickConfig;
-
-        let walk = ShapeWalk::new(
-            DEFAULT_PREFILL_CHUNK,
-            super::super::batch::MAX_BATCH,
-            super::super::MTP_VERIFY_ROWS - 1,
-        );
-        let config = TickConfig::for_walk(&walk, super::super::batch::MAX_BATCH);
-        assert_eq!(config.rows_max, DEFAULT_PREFILL_CHUNK);
-        assert_eq!(config.chunk_rows, DEFAULT_PREFILL_CHUNK);
-        assert_eq!(
-            config.members,
-            super::super::batch::MAX_BATCH,
-            "the verify width is the member cap"
-        );
-        assert_eq!(
-            config.k,
-            super::super::MTP_VERIFY_ROWS,
-            "a member's anchor and the drafter's own drafts"
-        );
-        assert!(config.batch_spec.is_some(), "the arm drafts");
-        assert!(
-            config.shared_rounds,
-            "the arm's joint rounds are on by default"
-        );
-        assert!(!config.decoder_skip, "Qwen has no decoder layers to skip");
-        assert!(!config.exchange, "TP=1 has no row exchange");
-
-        // The engine's shared-round switch is the runtime's, not a second rule.
-        let joint = Runtime::new(ShapeWalk::new(DEFAULT_PREFILL_CHUNK, 4, 2), 0)
-            .expect("the runtime")
-            .with_joint_rounds(true);
-        assert!(
-            TickConfig::for_runtime(&joint, 4).shared_rounds,
-            "joint rounds on: the shared verify"
-        );
-        let alone = Runtime::new(ShapeWalk::new(DEFAULT_PREFILL_CHUNK, 4, 2), 0)
-            .expect("the runtime")
-            .with_joint_rounds(false);
-        assert!(
-            !TickConfig::for_runtime(&alone, 4).shared_rounds,
-            "joint rounds off: plain rows, as the runtime would plan"
-        );
-    }
-
-    /// Qwen's prompt chunks through the tick engine are the chunks it ran before: the engine's
-    /// pass width is the runtime's `ChunkPolicy` over the same limits, so a 5,000-row
-    /// prompt is 4,096 rows and its tail, both on the single process's exact path and on a
-    /// group's bulk path.
-    #[test]
-    fn the_tick_engine_hands_qwen_the_prefill_plans_chunks() {
-        use sparkflash_runtime::TickConfig;
-
+    fn the_plans_forwards_fill_the_stated_passes() {
         let plan = PrefillPlan::new(DEFAULT_PREFILL_CHUNK, false);
         assert_eq!(plan.forwards(4_096), vec![0..4_096], "one forward a chunk");
         assert_eq!(plan.forwards(904), vec![0..904], "the tail is one forward");
-        let mut engine =
-            TickEngine::new(ShapeWalk::new(plan.chunk, 4, 0), 1).expect("the tick engine starts");
-        assert_eq!(engine.config().chunk_rows, plan.chunk);
-        let _ = shape_prompt(&mut engine, &vec![7u32; 5_000]);
-        assert_eq!(
-            engine.walk().chunks(),
-            vec![4_096, 904],
-            "a 5,000-row prompt runs 4,096 then 904, as the old runtime ran it"
-        );
-
-        // A group's row exchange marks the bulk path; the rows are the same split.
-        let walk = ShapeWalk::new(plan.chunk, 4, 0);
-        let mut group = TickConfig::for_walk(&walk, 1);
-        group.exchange = true;
-        let mut engine = TickEngine::new(walk, 1)
-            .expect("the tick engine starts")
-            .with_config(group)
-            .expect("the group config");
-        assert!(engine.config().exchange);
-        let _ = shape_prompt(&mut engine, &vec![7u32; 5_000]);
-        assert_eq!(
-            engine.walk().chunks(),
-            vec![4_096, 904],
-            "the group's bulk chunks are the single process's chunks"
-        );
-    }
-
-    /// The token-kernel plan keeps its 256-row pass and its 128-row forwards: the engine runs the
-    /// same 256/256/88 parts the runtime ran, and each part is still two of the plan's forwards.
-    #[test]
-    fn the_token_plans_pass_is_still_256_rows() {
         let plan = PrefillPlan::new(super::super::TOKEN_PREFILL_CHUNK, false);
         assert_eq!(plan.chunk, super::super::TOKEN_PREFILL_CHUNK);
         assert_eq!(pass_rows(plan.chunk), 256);
@@ -1448,103 +955,26 @@ mod tests {
             vec![0..128, 128..256],
             "a pass is two of the plan's forwards"
         );
-        let mut engine =
-            TickEngine::new(ShapeWalk::new(plan.chunk, 4, 0), 1).expect("the tick engine starts");
-        assert_eq!(engine.config().chunk_rows, 256);
-        let _ = shape_prompt(&mut engine, &vec![7u32; 600]);
-        assert_eq!(
-            engine.walk().chunks(),
-            vec![256, 256, 88],
-            "a 600-row prompt runs 256/256/88, as the old runtime ran it"
-        );
     }
 
-    /// Several decoding lanes verify in one shared round: the old fused engine's joint round is
-    /// the engine's shared plan, and one verify holds every member's chain.
-    #[test]
-    fn the_tick_engine_keeps_qwens_joint_round() {
-        let mut engine = TickEngine::new(
-            ShapeWalk::new(DEFAULT_PREFILL_CHUNK, super::super::batch::MAX_BATCH, 2),
-            3,
-        )
-        .expect("the tick engine starts")
-        .with_trace();
-        let mut ids = Vec::new();
-        let mut firsts = Vec::new();
-        for at in 0..3u32 {
-            let prompt: Vec<u32> = (0..7).map(|index| 1 + at * 13 + index).collect();
-            let (id, step) = shape_prompt(&mut engine, &prompt);
-            assert_eq!(engine.kept(id).and_then(|kept| kept.history), Some(7));
-            ids.push(id);
-            firsts.push(step.next_token.expect("a token"));
-        }
-        for (id, token) in ids.iter().zip(&firsts) {
-            engine.feed(*id, *token).expect("the row is fed");
-        }
-        let mut answered = 0;
-        while answered < ids.len() {
-            for event in engine.tick().expect("the shared tick") {
-                if matches!(event, TickEvent::Decode { .. }) {
-                    answered += 1;
-                }
-            }
-        }
-        let trace = engine.trace().expect("the trace").render();
-        assert!(
-            trace.contains("plan=shared"),
-            "three lanes share one verify: {trace}"
-        );
-        let verifies = engine.walk().verifies();
-        assert_eq!(verifies.len(), 1, "one shared verify, not one a lane");
-        assert_eq!(verifies[0].len(), 3, "every member's chain is in the pass");
-        assert!(
-            verifies[0].iter().sum::<usize>() <= 3 * 3,
-            "the verify holds the batch's rows: {verifies:?}"
-        );
+    /// What the arm states for the generated profile and round tests: the prefill plan's chunk
+    /// as the pass width and the batch's verify width as the member cap, as [QwenWalk::new]
+    /// states its limits; the MTP verify's depth under the arm's budget and wall; and the
+    /// chunks the default plan's and the token-kernel plan's prompts run in.
+    fn stated() -> ArmProfile {
+        let members = super::super::batch::MAX_BATCH;
+        let limits = walk_limits(DEFAULT_PREFILL_CHUNK, 65_536, members);
+        ArmProfile::new("Qwen", layout_of(&Qwen4ExpConfig::tiny()), limits)
+            .with_code("qwen4_shape")
+            .drafting(super::super::MTP_VERIFY_ROWS - 1, DRAFT_BUDGET)
+            .with_wall(JOINT_WALL)
+            .prompt(limits, 5_000, &[4_096, 904])
+            .prompt(
+                walk_limits(super::super::TOKEN_PREFILL_CHUNK, 65_536, members),
+                600,
+                &[256, 256, 88],
+            )
     }
 
-    /// One decoding row runs one speculative round; the draft it gets wrong is rejected, and only
-    /// the accepted rows reach the request.
-    #[test]
-    fn a_speculative_round_keeps_its_accepted_rows_only() {
-        let mut engine = TickEngine::new(
-            ShapeWalk::new(DEFAULT_PREFILL_CHUNK, super::super::batch::MAX_BATCH, 2),
-            1,
-        )
-        .expect("the tick engine starts")
-        .with_trace();
-        let (id, first) = shape_prompt(&mut engine, &[10, 11, 12, 13]);
-        let anchor = first.next_token.expect("a token");
-        let steps = shape_decode(&mut engine, id, anchor);
-        assert_eq!(steps.len(), 2, "the anchor and the accepted draft");
-        assert_eq!(steps[0].next_token, Some(pick(anchor)));
-        assert_eq!(steps[1].next_token, Some(pick(pick(anchor))));
-        assert_eq!(
-            engine.history(id).map(<[u32]>::to_vec),
-            Some(vec![10, 11, 12, 13, anchor, pick(anchor)]),
-            "the accepted draft reaches the history"
-        );
-        assert!(
-            !engine
-                .history(id)
-                .expect("the history")
-                .contains(&wrong(anchor)),
-            "the rejected draft never reaches the request"
-        );
-        assert_eq!(
-            engine.walk().verifies(),
-            vec![vec![3]],
-            "the anchor and both drafts verified in one pass"
-        );
-        assert!(
-            engine
-                .trace()
-                .expect("the trace")
-                .render()
-                .contains("plan=spec"),
-            "one row takes the speculative plan"
-        );
-    }
-
-    sparkflash_runtime::conformance!(QwenWalk);
+    sparkflash_runtime::conformance!(QwenWalk, profile: stated(), rounds);
 }

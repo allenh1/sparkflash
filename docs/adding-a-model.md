@@ -165,14 +165,15 @@ describes.
 An arm does not write a serving loop. It supplies a schedule (how its walk steps rows) and the
 kernels only it has; everything else is shared and named here.
 
-**The schedule** is `sparkflash_runtime::FusedArm` ([engine/03-runtime.md](engine/03-runtime.md)):
-open a slot, step a set of slots one row each, run a prompt (`begin_prompt`, `next_part` for a
-prompt split into chunks), hand back a multi-token run (`ready`, `give_back`), and say what a slot
-holds for prefix reuse (`history`). A drafting arm adds `RoundArm` (draft every chain, one verify
-walk, accept per sequence) and the runtime decides the rows each round gets (`share_rows`). A
-tensor-parallel group adds only its wire (`GroupWire`: admission, sampler and image frames);
-`GroupLanes` runs rank 0's decisions on every rank. The engine (`FusedEngine`) owns slots, the
-engine thread, admission, the prompt scheduler and reclaim.
+**The schedule** is `sparkflash_runtime::Walk` ([engine/03-runtime.md](engine/03-runtime.md)):
+one walk over some rows of some sequences (`Pass` says which shape), a sequence that grows,
+gives back and rewinds, a head over the last row, and the layout its state uses. A drafting arm
+adds `Drafter` (draft every chain, one verify walk, accept per sequence) and the runtime decides
+the rows each round gets (`share_rows`). A tensor-parallel group adds only its wire
+(`GroupWire`: admission, sampler and image frames); the tick group (`TickGroup`) runs rank 0's
+decisions on every rank. The engine (`TickEngine`, served through `sparkflash_runtime::serve`,
+`serve_group` and `mirror`) owns slots, the engine thread, admission, the prompt scheduler and
+reclaim.
 
 **What a new arm inherits.** Each strategy below is built once; the arm supplies the hook in the
 middle column and gets the rest. The default is what an arm that writes nothing gets, and the
@@ -205,10 +206,11 @@ the history (Dory's guessed rows) and takes the lane out of the counts that sche
 lanes. The host's kept pool does the rest. Such an arm builds its own `Ledger` and prints it at
 open, so its line reads as every other arm's.
 
-**The ledger** is how an arm says what it does with that schedule. `FusedArm::ledger` returns a
-`sparkflash_runtime::Ledger` stating each strategy it runs natively, looped or off, with the
-reason; the engine adds what it decides and prints the line at boot. A strategy the arm leaves
-unstated prints as off, so an arm cannot appear to support what it does not.
+**The ledger** is how an arm says what it does with that schedule. `WalkCapabilities` states the
+shapes the walk takes and what its own kernels decide; `Runtime::ledger` turns that into a
+`sparkflash_runtime::Ledger` stating each strategy natively, looped or off, with the reason; the
+engine adds what it decides and prints the line at boot. A strategy the arm leaves unstated prints
+as off, so an arm cannot appear to support what it does not.
 
 **Shared launch rules.** A BF16 projection's kernel comes from `sparkflash_ops::projection`:
 `route_bf16` with the arm's `WidePolicy` chooses the row GEMV, the wide tensor-core tile, the
@@ -371,25 +373,35 @@ the mechanism there; never copy it into the arm.
 | a tensor's byte length against its slot | `sparkflash_weights::weights::check_length` |
 | walk-ordered rank files: placement, index, writer, read-back cursor | `sparkflash_weights::rank_file::{SlotPlan, SlotIndex, SlotFileWriter, SlotCursor, SlotRecords}` |
 | `sparkflash convert` for such a pack (ranks, read-back, refusals) | `SlotPack` in `sparkflash-cli/src/convert.rs` |
-| `sparkflash serve` at TP=1 and in a tensor-parallel group | `PackArm` in `sparkflash-cli/src/serve/pack.rs` |
+| `sparkflash serve` at TP=1 and in a tensor-parallel group: the engine around a walk | `sparkflash_runtime::WalkArm` (`serve`, `serve_group`, `mirror`, `lane_limit`) |
+| the family's boot on either serving path: fixture, configuration, descriptor, tokenizer, open | `PackArm` in `sparkflash-cli/src/serve/pack.rs` |
 | the descriptor a pack reports (window and vocabulary from the checkpoint) | `sparkflash_model::arm::PackIdentity` |
 | a session's KV claim and the `--concurrency`/`--kv-budget-gib` admission | `sparkflash_model::arm::KvPlan`, printed and refused by `pack::admit` |
 | which drafts a verify keeps, the tokens it queues, the depth, the counters | `sparkflash_model::spec::{verdict, Queue, Speculator}` |
-| sessions stepped together as one pass over the weights (`--fuse-batch`), lanes and multi-token runs | `sparkflash_runtime::{FusedArm, FusedEngine}` ([engine/03-runtime.md](engine/03-runtime.md)) |
+| sessions stepped together as one pass over the weights (`--fuse-batch`), lanes and multi-token runs | `sparkflash_runtime::{Walk, TickEngine}` ([engine/03-runtime.md](engine/03-runtime.md)) |
 | several sequences' drafts verified in one walk, and the rows each is given | `sparkflash_runtime::{RoundArm, run_round, share_rows, StepWall}` |
+| a walk's CPU profile tests (compute rows, tick config, prompt chunks, joint and speculative rounds) | `sparkflash_runtime::conformance!(Arm, profile: stated())` over one `testing::ArmProfile`; add `rounds` for a drafting walk |
+| a fixture's stored-format names and token-pass bytes | `sparkflash_runtime::FormatRule::classes` and `sparkflash_runtime::testing::token_bytes` |
 | splitting a streamed answer into text and `<tool_call>` bodies | `sparkflash_api::tool_block::BlockSplitter` (the family parses the body) |
 | deterministic fixture weights and hash-table sizes | `sparkflash_weights::rng::{splitmix64, is_prime}` |
 
-A served arm implements `PackArm` (its ids, fixture, configuration, descriptor, tokenizer, open
-and response layer) and adds a `Pack` variant. Its descriptor is `PackIdentity`'s, its cache claim
+A served family implements `PackArm` (its fixture, configuration, descriptor, tokenizer and
+open) and states the serving glue its backend supplies as `WalkArm` (its walk, its group wire,
+the place it refuses and its group's engine); the runtime starts both paths. Each release of it
+implements `Release` on its `sparkflash_model` marker type (the family's `PackArm`, a display
+name, a fixture name and a tiny configuration; the model id, profile, default context, output
+cap and response dialect come from its `ARMS` entry) and adds one
+`TypedPack::of::<R>()` row to `TYPED_PACKS`, which serves both `--model` and a dynamic
+`--checkpoint` of that family. Its descriptor is `PackIdentity`'s, its cache claim
 is a `KvPlan` derived from its own geometry, and its speculative path is `spec`'s: a decode drafts,
 one verify decides what survives, and the queue hands the rest back one token at a time. The shared driver then finds the checkpoint
 (`--checkpoint`, the hub cache or the fixture), derives the context on every rank of a group from
 the same configuration, and refuses at parse time any option the arm does not apply
-(`Pack::unapplied`). A group whose arm opens lanes (`PackArm::OPEN_LANES`: GLM's and Qwen's)
-steps four fused lanes by default (`--fuse-batch --concurrency N` for another count,
-`--concurrency 1` for one request at a time); a group whose arm opens none serves one request at a
-time and refuses `--concurrency` and `--fuse-batch`. `--kv-budget-gib` is refused in any group,
+(`Pack::unapplied`). A group whose arm opens lanes (`PackArm::open_lanes`: GLM's and Qwen's)
+steps the lanes its `ARMS` entry states (`GroupDefaults::lanes`, four today) by default
+(`--fuse-batch --concurrency N` for another count, `--concurrency 1` for one request at a
+time); a group whose arm opens none serves one request at a time and refuses `--concurrency` and
+`--fuse-batch`. `--kv-budget-gib` is refused in any group,
 and an arm without a fused batch or a KV budget says so at TP=1. A directory of rank files named by an environment variable resolves through
 `converted_rank_file`, which refuses a directory that holds no file for the rank.
 
@@ -408,8 +420,9 @@ Everything else is read from one registration or refused by the compiler:
   naming the gap and its measurement, a compile error. `Architecture::parts()` is the only
   description of what the model needs; `parts::missing` is the catalogue's answer.
 - **The `ARMS` table.** `sparkflash_model::ARMS` is the one model registration: arm id, model
-  id, weights, profile, default context, ledger, tokenizer and chat template, and conversion
-  defaults. `MODELS` is the descriptor list. `DEFAULTS` holds DeepSeek's measured defaults; an
+  id, weights, profile, default context, ledger, tokenizer and prompt dialect, the converter its
+  checkpoint goes through, its group's default context and lanes, its row of the web console's
+  deployments, and its crate and environment switches. `MODELS` is the descriptor list. `DEFAULTS` holds DeepSeek's measured defaults; an
   arm profile departs from one only with `measured = "docs/…"`.
 - **`sparkflash onboard ORG/REPO`.** Before any code is written it prints the parts `CATALOGUE`
   already has, the parts that need a `PartExec` (no tensor-core body in a pass and no `WAIVERS`
@@ -420,20 +433,69 @@ Everything else is read from one registration or refused by the compiler:
   numerics reference through `scripts/numerics.py`, the registry's authority. It prints the exact
   commands (dry run by default) and states that the generated conformance runner is still a stub.
 
+### A family with one part of its own
+
+The shared dense arm (`sparkflash-model-dense`) runs a list of parts. It builds the list from
+`Architecture::steps()`: for every layer the token mixer, then the feed-forward. Each part is a
+`sparkflash_runtime::PartExec`, made by the constructor a `PartRegistry` holds for the step's part
+kind. `Dense::catalogue()` registers the four the arm has: grouped-query attention, the Gated
+DeltaNet scan, the dense SwiGLU MLP and the routed experts. The walk matches no enum.
+
+A family whose layer needs a part the arm lacks writes three things.
+
+1. **The part.** `impl PartExec<Dense> for ItsPart`, four required methods and no defaults:
+   `state` (the regions it adds to a sequence's lane, positional or recurrent), `split`
+   (`RankSplit::Summed` when a rank leaves a partial the group sums, `Replicated` when every rank
+   computes the whole rows), `rows` (the prompt body) and `token` (the token body). A body reads
+   the normed rows at `pass.input()` and leaves the branch's rows at `pass.output()`. A part whose
+   token body is its prompt body says so in one line, `self.rows(pass)`.
+2. **The registration line.**
+
+   ```rust
+   let mut parts = Dense::catalogue();
+   parts.replace(Part::DenseMlp, |open: &mut OpenCx<'_>| ItsPart::open(open))?;
+   let backend =
+       DenseDeviceBackend::open_with(descriptor, &architecture, &source, context, &parts)?;
+   ```
+
+   `register` adds a kind the registry does not hold and refuses one it does; `replace` takes a
+   kind over. The constructor uploads this rank's share through `OpenCx` (`source`, `plan`,
+   `keep`, `record`, `pack`, `scratch`, and the four catalogue constructors, which a part may
+   wrap).
+3. **Its kernel.** The constructor loads it through `open.cuda()` and the body launches it with
+   `pass.launch`, on the walk's stream.
+
+It no longer writes a walk, a `match` arm in one, the norm before the part, the group's sum and
+the residual add after it, the sequence's lane memory, its rewind point, the sampler, the lanes or
+anything about serving. The arm lays out each lane from what the parts' `state` declares.
+
+A step whose part kind has no registered executor is refused when the arm opens, by the part's
+name, before a kernel image or a tensor is read. The walk never skips a part.
+`crates/sparkflash-model-dense/tests/part_plugin.rs` is the worked example: a part defined
+outside the crate, registered, and run over a prompt and two token steps.
+
+Two limits remain. The dense walk runs a step's attention and feed-forward roles and refuses the
+others by name. And a part kind must be one `Architecture::steps()` names:
+`sparkflash_ops::parts::dense_device_refusal`, the arm's layer shapes and
+`sparkflash_ops::naming::resolve` still describe the four catalogue kinds only, so a kind with a
+new name also needs its `Part` entry and those three to accept its layer.
+
 ## 7. The dynamic Hugging Face path (no new arm)
 
 A checkpoint does not need a new `PackArm` to convert or serve. `sparkflash serve --model
 ORG/REPO` and `sparkflash serve --checkpoint DIR` resolve the snapshot through
 `sparkflash_weights::hub`, parse its `config.json` with the shared `Architecture`, plan it with
 `EnginePlan`, and check every requirement with `KernelResolver`. The descriptor is
-`ModelDescriptor::from_architecture`, the prompt codec is detected from `tokenizer.json`
-(GLm's `[gMASK]`/`<sop>`, ChatML's `<|im_start|>`/`<|im_end|>`), and the profile is the
+`ModelDescriptor::from_architecture`, the prompt dialect is the family's `ARMS` entry when
+it states one and the `tokenizer.json` markers otherwise (GLM's `[gMASK]`/`<sop>`, ChatML's
+`<|im_start|>`/`<|im_end|>`), and the profile is the
 canonical preset for a released family or `ModelProfile::default()` plus the declared environment
 overrides for a novel one. `MODELS` remains the canonical preset list, not a closed gate.
 
-`sparkflash convert --model ORG/REPO` dispatches from the same plan: a released Qwen/GLM
-checkpoint goes to its pack converter, DeepSeek goes to the B12x converter, and any other
-resolved architecture goes to the generic dynamic writer.
+`sparkflash convert --model ORG/REPO` dispatches from the same plan: the family's `ARMS`
+entry names the converter its checkpoint goes through (the Qwen and GLM packs' own, Inkling's
+plan-ordered writer, DeepSeek's B12x converter), and a family with no entry goes to the generic
+dynamic writer.
 
 **Phase-4 status.** `EngineBuilder`, `ArchitectureTensorPlan` and `SlotPack` are merged. The
 released Qwen and GLM arms implement `EngineBuilder` (`PartsDeviceBackend`), and `SlotPack` is
@@ -481,9 +543,9 @@ web's fit read that one plan, and:
   catalogue, whose rows pin the released presets' shapes. Its check is a per-layer parity report
   against the host reference (`cli/src/serve/dense_parity.rs`), not a recorded digest: it keeps
   BF16 keys and values where the reference keeps f32. It serves at TP1 on the serving contract
-  (runtime step 20): `DenseLanes` is a `FusedArm`, so the shared `FusedEngine` steps its lanes
+  (runtime step 20): `DenseLanes` is the runtime's, so the shared `TickEngine` steps its lanes
   together (four by default; `--concurrency` or the profile's `runtime.concurrency` sets them,
-  and a mismatch is refused), feeds long prompts in 256-row parts between other lanes' steps,
+  and a mismatch is refused), feeds long prompts in 256-row chunks between other lanes' steps,
   keeps each conversation for its next turn, and goes back to the prompt when a turn parts from
   the reply (`SPARKFLASH_REWIND=0` keeps only extensions). Each lane's keys and values grow in
   `SequenceLanes` memory, and the boot prints the arm's ledger. A member of a fused step gets the
@@ -497,7 +559,7 @@ web's fit read that one plan, and:
   head counts, every MLP and expert width; FP8 shares on whole scale tiles), every branch's
   partial rows are summed in rank order through `sparkflash_ops::tp::RowSums` (the host seam, or
   NCCL's one-shot and two-shot device legs, which give the same bits), and rank 0's lanes run on
-  every rank through `GroupLanes` (`enable_group_fusion`, `mirror_group`). A worker never
+  every rank through the tick group (`enable_group_fusion`, `mirror_group`). A worker never
   detokenizes; the host reference runs alone, so a checkpoint the arm refuses is refused at a
   world above one;
 - any other novel family is served by the CPU reference backend in

@@ -56,9 +56,10 @@ use sparkflash_model::backend::{BackendError, Sampling, Speculation, StepOutput}
 use sparkflash_model::ledger::State;
 use sparkflash_model::vision::VisionImage;
 use sparkflash_runtime::{
-    ChunkPolicy, ComputeDeclaration, Draft, Drafter, ExpertUnionWall, HeadInput, HeadRow, Hidden,
-    LaneMemory, LaneState, Limits, Opened, Pass, PassKind, PassMask, Region, Segment as RunSegment,
-    Segments, StateKind, StateLayout, StepWall, Vision, Walk, WalkCapabilities,
+    ChunkPolicy, ComputeDeclaration, Draft, DraftBudget, Drafter, ExpertUnionWall, HeadInput,
+    HeadRow, Hidden, LaneState, Limits, Opened, Pass, PassKind, PassMask, Region, Residual,
+    Segment as RunSegment, Segments, StateKind, StateLayout, StepWall, Vision, Walk,
+    WalkCapabilities, check_checkpoint, check_rewind,
 };
 
 use super::chunk::{Injection, Rows, Segment, exchange_sum, walk_rows};
@@ -67,35 +68,95 @@ use super::{
     JOINT_WALL, Opening, PrefillWalk, Shared, choose, open_buffer,
 };
 
+/// The drafts one verify may hold: one verify is the members' anchors and their drafts, and the
+/// rank's verify batch holds [BATCH_ROWS] rows, so members x (1 + depth) never exceeds it.
+const DRAFT_BUDGET: DraftBudget = DraftBudget::OnePass(BATCH_ROWS);
+
 /// One sequence's device state, as the runtime drives it.
 ///
 /// The runtime owns the tokens it has fed; this owns the rank's caches and the request's
-/// sampler. A pass's answers wait here for [Walk::head], because the runtime asks for them in a
-/// second call.
+/// sampler. A pass's answers travel to [Walk::head] in the pass's [InklingHidden].
 pub struct InklingSequence {
     session: InklingDeviceSession,
-    /// The one row the last token or prompt pass answered, waiting for its head.
-    answered: Option<Vec<f32>>,
-    /// A verify pass's answers, one a row, in the order the pass walked them.
-    verified: Vec<Vec<f32>>,
-    /// The first row of that verify pass in the walk's global row order.
-    verified_from: usize,
 }
 
 impl InklingSequence {
     fn new(session: InklingDeviceSession) -> Self {
+        Self { session }
+    }
+}
+
+/// The rows of logits a pass answered, which its head turns into tokens.
+enum Answers {
+    /// The one row a prompt chunk answers (its last), or one row a lane of a token pass: the
+    /// logits of the pass's rows from `first` on, each taken by the head that reads it.
+    Rows {
+        first: usize,
+        logits: Vec<Option<Vec<f32>>>,
+    },
+    /// A verify pass's answers, one a row in the order the pass walked them. A verify row's
+    /// head reads its row and leaves it.
+    Verified(Vec<Vec<f32>>),
+}
+
+/// What an Inkling pass hands its head: the row count and the logits the pass answered.
+pub struct InklingHidden {
+    rows: usize,
+    answers: Answers,
+}
+
+impl InklingHidden {
+    /// A prompt chunk's hidden: `rows` rows, of which the last answered `last`.
+    fn chunk(rows: usize, last: Option<Vec<f32>>) -> Self {
         Self {
-            session,
-            answered: None,
-            verified: Vec::new(),
-            verified_from: 0,
+            rows,
+            answers: Answers::Rows {
+                first: rows.saturating_sub(1),
+                logits: vec![last],
+            },
         }
     }
 
-    fn clear_answers(&mut self) {
-        self.answered = None;
-        self.verified.clear();
-        self.verified_from = 0;
+    /// A token pass's hidden: `rows` lanes, and the row each answered.
+    fn lanes(rows: usize, logits: Vec<Vec<f32>>) -> Self {
+        Self {
+            rows,
+            answers: Answers::Rows {
+                first: 0,
+                logits: logits.into_iter().map(Some).collect(),
+            },
+        }
+    }
+
+    /// A verify pass's hidden: every member's rows, in order.
+    fn verified(members: Vec<Vec<Vec<f32>>>) -> Self {
+        let logits: Vec<Vec<f32>> = members.into_iter().flatten().collect();
+        Self {
+            rows: logits.len(),
+            answers: Answers::Verified(logits),
+        }
+    }
+
+    /// Takes the logits a prompt or token pass answered at `row`, once.
+    fn take(&mut self, row: usize) -> Option<Vec<f32>> {
+        match &mut self.answers {
+            Answers::Rows { first, logits } => logits.get_mut(row.checked_sub(*first)?)?.take(),
+            Answers::Verified(_) => None,
+        }
+    }
+
+    /// The logits a verify pass answered at `row`.
+    fn verify_row(&self, row: usize) -> Option<&Vec<f32>> {
+        match &self.answers {
+            Answers::Rows { .. } => None,
+            Answers::Verified(logits) => logits.get(row),
+        }
+    }
+}
+
+impl Residual for InklingHidden {
+    fn rows(&self) -> usize {
+        self.rows
     }
 }
 
@@ -114,15 +175,7 @@ impl LaneState for InklingSequence {
     }
 
     fn checkpoint(&mut self, at: usize) -> Result<(), BackendError> {
-        if at != self.session.state.position {
-            return Err(BackendError::new(
-                DEVICE,
-                format!(
-                    "the checkpoint is asked for position {at}, the sequence is at {}",
-                    self.session.state.position
-                ),
-            ));
-        }
+        check_checkpoint(DEVICE, at, self.session.state.position)?;
         self.session
             .save_boundary(at)
             .map_err(|error| BackendError::new(DEVICE, error))
@@ -130,16 +183,10 @@ impl LaneState for InklingSequence {
 
     fn rewind(&mut self, to: usize) -> Result<(), BackendError> {
         let from = self.session.state.position;
-        if to > from {
-            return Err(BackendError::new(
-                DEVICE,
-                format!("the rewind is to position {to}, the sequence is at {from}"),
-            ));
-        }
+        check_rewind(DEVICE, to, from)?;
         if to == from {
             return Ok(());
         }
-        self.clear_answers();
         self.session.round = None;
         self.session.opening = None;
         if to == 0 {
@@ -184,11 +231,7 @@ impl InklingWalk {
             present: shared.draft.is_some(),
             kind: shared.draft.map(|(kind, _)| kind),
             depth: shared.draft.map_or(0, |(_, depth)| depth),
-            wall: ExpertUnionWall {
-                experts: config.n_routed_experts,
-                top_k: config.num_experts_per_tok,
-                ..JOINT_WALL
-            },
+            wall: JOINT_WALL.with_experts(config.n_routed_experts, config.num_experts_per_tok),
         };
         let layout = layout_of(&shared);
         // The pass's rows, not the buffers' width: the widest chunk the arm can walk is what the
@@ -234,7 +277,7 @@ impl InklingWalk {
         rows: &[u32],
         after: usize,
         images: &[VisionImage],
-    ) -> Result<Hidden, BackendError> {
+    ) -> Result<InklingHidden, BackendError> {
         let shared = &self.shared;
         let start = seq.session.state.position;
         if start + rows.len() > shared.context {
@@ -262,6 +305,7 @@ impl InklingWalk {
         let row_bytes = shared.hidden() * std::mem::size_of::<f32>();
         let injections = self.image_injections(seq, images, start, rows.len(), row_bytes)?;
         let mut walked = 0usize;
+        let mut last = None;
         for take in splits {
             let slice = &rows[walked..walked + take];
             let first = seq.session.state.position;
@@ -309,10 +353,10 @@ impl InklingWalk {
                 .map_err(|error| BackendError::new(DEVICE, error.to_string()))?;
             seq.session.history.extend_from_slice(slice);
             seq.session.last_logits = logits.clone();
-            seq.answered = Some(logits);
+            last = Some(logits);
             walked += take;
         }
-        Ok(Hidden::new(rows.len()))
+        Ok(InklingHidden::chunk(rows.len(), last))
     }
 
     /// The prompt's encoded image rows as chunk-relative runs, one a fresh image whose span
@@ -359,7 +403,7 @@ impl InklingWalk {
     fn walk_tokens(
         &self,
         segments: &mut [RunSegment<'_, InklingSequence>],
-    ) -> Result<Hidden, BackendError> {
+    ) -> Result<InklingHidden, BackendError> {
         let shared = &self.shared;
         for segment in segments.iter_mut() {
             if segment.rows.len() != 1 {
@@ -415,11 +459,7 @@ impl InklingWalk {
                 None,
             )?
         };
-        for (segment, logits) in segments.iter_mut().zip(rows) {
-            segment.seq.clear_answers();
-            segment.seq.answered = Some(logits);
-        }
-        Ok(Hidden::new(tokens.len()))
+        Ok(InklingHidden::lanes(tokens.len(), rows))
     }
 
     /// One walk of every segment's anchor and drafts ([Rows::Segments]), answering every row's
@@ -665,9 +705,7 @@ impl Drafter<InklingWalk> for InklingDrafter {
     }
 
     fn budget(&self, seqs: usize) -> usize {
-        // One verify is the members' anchors and their drafts, and the rank's verify batch
-        // holds [BATCH_ROWS] rows: members x (1 + depth) never exceeds it.
-        (seqs * self.depth).min(BATCH_ROWS.saturating_sub(seqs))
+        DRAFT_BUDGET.rows(seqs, self.depth)
     }
 
     fn ready(&self, seq: &InklingSequence, token: u32) -> bool {
@@ -824,6 +862,7 @@ impl Vision<InklingWalk> for InklingVision {
 
 impl Walk for InklingWalk {
     type Seq = InklingSequence;
+    type Hidden = InklingHidden;
     type Drafter = InklingDrafter;
     type Vision = InklingVision;
 
@@ -849,8 +888,7 @@ impl Walk for InklingWalk {
         &self.layout
     }
 
-    fn open(&self, memory: LaneMemory) -> Result<Self::Seq, BackendError> {
-        let _ = memory;
+    fn open(&self) -> Result<Self::Seq, BackendError> {
         InklingDeviceSession::open(&self.shared).map(InklingSequence::new)
     }
 
@@ -875,14 +913,13 @@ impl Walk for InklingWalk {
 
     fn set_sampling(&self, seq: &mut Self::Seq, sampling: Sampling) {
         seq.session.set_sampling(sampling);
-        seq.clear_answers();
     }
 
     fn walk(
         &self,
         segments: &mut [RunSegment<'_, Self::Seq>],
         pass: Pass<'_>,
-    ) -> Result<Hidden, BackendError> {
+    ) -> Result<InklingHidden, BackendError> {
         self.shared
             .cuda
             .make_current()
@@ -907,15 +944,7 @@ impl Walk for InklingWalk {
                     .iter()
                     .map(|segment| segment.rows.len().saturating_sub(1))
                     .collect();
-                let answered = self.verify_rows(segments, &depths)?;
-                let mut rows = 0;
-                for (segment, answered) in segments.iter_mut().zip(answered) {
-                    segment.seq.clear_answers();
-                    segment.seq.verified_from = rows;
-                    rows += answered.len();
-                    segment.seq.verified = answered;
-                }
-                Hidden::new(rows)
+                InklingHidden::verified(self.verify_rows(segments, &depths)?)
             }
             PassKind::Paired { .. } => {
                 return Err(BackendError::new(
@@ -925,14 +954,14 @@ impl Walk for InklingWalk {
             }
         };
         if let Some(hook) = pass.hook {
-            hook.after_layers(&hidden)?;
+            hook.after_layers(&Hidden::new(hidden.rows))?;
         }
         Ok(hidden)
     }
 
     fn head(
         &self,
-        hidden: &Hidden,
+        hidden: &mut InklingHidden,
         rows: &mut [HeadRow<'_, Self::Seq>],
     ) -> Result<Vec<StepOutput>, BackendError> {
         self.shared
@@ -950,33 +979,30 @@ impl Walk for InklingWalk {
             }
             let seq = &mut *row.seq;
             let step = match &row.input {
-                HeadInput::Prompt(tokens) => {
-                    let logits = seq.answered.take().ok_or_else(|| {
+                HeadInput::Prompt(_) => {
+                    let logits = hidden.take(row.row).ok_or_else(|| {
                         BackendError::new(DEVICE, "a prompt head has no chunk's logits")
                     })?;
                     // The penalties count the whole prompt, the reused prefix included: it is
                     // one request, whatever the number of chunks it ran in.
-                    seq.session.sampler.reset();
-                    seq.session.sampler.record_prompt(tokens);
+                    row.input.record(&mut seq.session.sampler);
                     seq.session.last_logits = logits.clone();
                     seq.session.output(logits)
                 }
+                // The session's own bookkeeping of a decoded token: its history beside the
+                // sampler's record, as its other decode paths keep it.
                 HeadInput::Token(token) => {
-                    let logits = seq
-                        .answered
-                        .take()
+                    let logits = hidden
+                        .take(row.row)
                         .ok_or_else(|| BackendError::new(DEVICE, "a token head has no row"))?;
                     seq.session.decoded(*token, logits)
                 }
-                HeadInput::Verify { rows, row: index } => {
-                    let token = rows.get(*index).copied().unwrap_or_default();
-                    let at = row.row.checked_sub(seq.verified_from).ok_or_else(|| {
-                        BackendError::new(DEVICE, "a verify row is before its pass")
-                    })?;
-                    let logits = seq.verified.get(at).cloned().ok_or_else(|| {
+                HeadInput::Verify { .. } => {
+                    let at = row.row;
+                    let logits = hidden.verify_row(at).cloned().ok_or_else(|| {
                         BackendError::new(DEVICE, format!("the verify pass has no row {at}"))
                     })?;
-                    seq.session.sampler.record(token);
+                    row.input.record(&mut seq.session.sampler);
                     let next_token = choose(
                         &shared.config,
                         &mut seq.session.sampler,
@@ -998,35 +1024,16 @@ impl Walk for InklingWalk {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
     use std::sync::Arc;
 
-    use sparkflash_model::backend::Sampling;
-    use sparkflash_model::ledger::Strategy;
-    use sparkflash_runtime::{
-        ChunkPolicy, Fixture, OutputConstraint, RequestId, Runtime, TickConfig, TickEngine,
-        TickEvent, Walk, WalkFixture, ledger_for,
-    };
+    use sparkflash_runtime::testing::ArmProfile;
+    use sparkflash_runtime::{ChunkPolicy, Fixture, FormatRule, Walk, WalkFixture};
 
     use super::super::{
         DEFAULT_DRAFT_DEPTH, DEFAULT_PREFILL_CHUNK, LONG_PREFILL_CHUNK, LONG_PREFILL_FROM,
         MAX_PREFILL_CHUNK,
     };
     use super::*;
-
-    /// The stored format names the fixture's classes use.
-    fn format_rule(
-        format: sparkflash_model::architecture::WeightFormat,
-    ) -> sparkflash_runtime::FormatRule {
-        use sparkflash_model::architecture::WeightFormat;
-        let name = match format {
-            WeightFormat::Bf16 => "BF16",
-            WeightFormat::Fp8Tile { .. } => "FP8 E4M3",
-            WeightFormat::MxFp8 { .. } => "MX FP8",
-            WeightFormat::NvFp4 { .. } | WeightFormat::MxFp4 { .. } => "NVFP4",
-        };
-        sparkflash_runtime::FormatRule::stored(name)
-    }
 
     /// The Inkling fixture: the tiny host fixture the device tests share, opened through the
     /// arm's own TP=1 constructor.
@@ -1058,16 +1065,12 @@ mod tests {
             // The shared tensor plan does not spell Inkling's block-attention residual, so the
             // fixture's floor is the weights it uploaded: every dense weight is read a token.
             let bytes = backend.weight_bytes() as u64;
-            let formats = vec![
-                format_rule(config.architecture.quantization.dense_format),
-                format_rule(config.architecture.quantization.expert_format),
-            ];
             Ok(Fixture::new(
                 walk,
                 "the Inkling-2 tiny synthetic checkpoint",
                 bytes,
                 bytes,
-                formats,
+                FormatRule::classes(&config.architecture.quantization),
                 None,
             ))
         }
@@ -1078,29 +1081,6 @@ mod tests {
             base: DEFAULT_PREFILL_CHUNK,
             long: LONG_PREFILL_CHUNK,
             long_from: LONG_PREFILL_FROM,
-        }
-    }
-
-    /// The four compute rows the walk declares are the arm's static declaration, so the boot
-    /// ledger and the arms table cannot drift.
-    #[test]
-    fn the_declared_compute_rows_are_the_arm_ledger_rows() {
-        use sparkflash_model::ledger::ledger_for_arm;
-        let declared = ledger_for_arm("Inkling").expect("Inkling's declaration");
-        let capabilities = <InklingWalk as Walk>::CAPABILITIES.compute;
-        for (strategy, stated) in [
-            (Strategy::TensorCorePrompt, capabilities.prompt),
-            (Strategy::TensorCoreDecode, capabilities.token),
-            (Strategy::StoredArithmetic, capabilities.stored),
-            (Strategy::Rewind, capabilities.rewind),
-        ] {
-            let from_table = declared
-                .rows
-                .iter()
-                .find(|(row, _)| *row == strategy)
-                .map(|(_, state)| *state)
-                .expect("the arm states every strategy");
-            assert_eq!(stated, from_table, "{} drifted", strategy.name());
         }
     }
 
@@ -1166,27 +1146,18 @@ mod tests {
         assert_eq!(chunk_splits(widths, 10_000, 0), [4_096, 4_096, 1_808]);
     }
 
-    /// A verify is the members' anchors plus their drafts, and the share's budget caps it at
-    /// the rank's [BATCH_ROWS]-row verify width.
+    /// The drafter's budget is the rule the profile states, at the drafter's own depth, and an
+    /// off drafter says it drafts nothing.
     #[test]
-    fn the_verify_budget_caps_members_times_depth() {
+    fn the_drafter_budgets_by_the_stated_rule() {
         let drafter = InklingDrafter {
             present: true,
             kind: Some(DraftKind::Dspark),
             depth: 7,
-            wall: ExpertUnionWall {
-                experts: 0,
-                top_k: 0,
-                ..JOINT_WALL
-            },
+            wall: JOINT_WALL,
         };
         for seqs in 1..=BATCH_ROWS {
-            let rows = seqs + drafter.budget(seqs);
-            assert!(
-                rows <= BATCH_ROWS,
-                "{seqs} members and {} drafts is {rows} rows",
-                drafter.budget(seqs)
-            );
+            assert_eq!(drafter.budget(seqs), DRAFT_BUDGET.rows(seqs, 7));
         }
         assert_eq!(drafter.budget(4), BATCH_ROWS - 4);
         assert_eq!(drafter.budget(8), 0);
@@ -1196,11 +1167,7 @@ mod tests {
             present: false,
             kind: None,
             depth: 0,
-            wall: ExpertUnionWall {
-                experts: 0,
-                top_k: 0,
-                ..JOINT_WALL
-            },
+            wall: JOINT_WALL,
         };
         assert!(
             !off.drafts(),
@@ -1224,17 +1191,6 @@ mod tests {
         );
     }
 
-    /// The runtime's ledger states every row the walk declares, with no "does not state it".
-    #[test]
-    fn the_runtime_ledger_states_every_row_the_walk_declares() {
-        let ledger = ledger_for::<InklingWalk>();
-        assert!(
-            !ledger.line().contains("does not state it"),
-            "the runtime derives every row Inkling states: {}",
-            ledger.line()
-        );
-    }
-
     /// The walk and its sequences are what a fused engine thread takes.
     #[test]
     #[allow(clippy::assertions_on_constants)] // the claim is the point: it is a type constant
@@ -1249,558 +1205,28 @@ mod tests {
         );
     }
 
-    // ---- the tick engine ------------------------------------------------------------------
-
-    /// The positions a shape walk's sequence may hold: a prompt past every chunk width the tests
-    /// split has to be admissible.
-    const SHAPE_CONTEXT: usize = 1_048_576;
-
-    /// The model's own pick after `token`: the plain path's next token.
-    fn pick(token: u32) -> u32 {
-        token.wrapping_add(1)
+    /// What the arm states for the generated profile and round tests: the pass rows a
+    /// [ChunkPolicy] over a widest prompt chunk gives, as [InklingWalk::new] states them, with
+    /// [BATCH_ROWS] as the member cap; the default draft depth under the arm's budget and wall;
+    /// the key rows and the histories as its state; and the chunks a prompt past one width runs
+    /// in, at the default schedule's widest chunk and at the 65,535-row switch.
+    fn stated() -> ArmProfile {
+        let context = 1_048_576;
+        let limits = |widest: usize| {
+            let pass = ChunkPolicy::for_limits(Limits::new(widest, context)).rows();
+            Limits::new(pass, context).with_members(BATCH_ROWS)
+        };
+        ArmProfile::new(
+            "Inkling",
+            layout_from(64, 48, 1_024, 256),
+            limits(LONG_PREFILL_CHUNK),
+        )
+        .with_code(DEVICE)
+        .drafting(DEFAULT_DRAFT_DEPTH, DRAFT_BUDGET)
+        .with_wall(JOINT_WALL)
+        .prompt(limits(LONG_PREFILL_CHUNK), 20_000, &[8_192, 8_192, 3_616])
+        .prompt(limits(MAX_PREFILL_CHUNK), 100_000, &[65_535, 34_465])
     }
 
-    /// A token the drafter gets wrong, so a round's second draft is always rejected.
-    fn wrong(token: u32) -> u32 {
-        token.wrapping_add(7)
-    }
-
-    /// A CPU walk at the arm's widths: the pass rows a [ChunkPolicy] over Inkling's widest chunk
-    /// gives, [BATCH_ROWS] as the member cap, and a drafter whose chain is the model's own pick
-    /// followed by a deliberately wrong token. It is the shape the engine is driven at, not the
-    /// arm's arithmetic.
-    struct ShapeWalk {
-        layout: StateLayout,
-        limits: Limits,
-        drafter: ShapeDrafter,
-        /// Every prompt chunk the walk was handed, in order.
-        chunks: Mutex<Vec<usize>>,
-        /// Every verify pass, one entry a member's rows.
-        verifies: Mutex<Vec<Vec<usize>>>,
-    }
-
-    impl ShapeWalk {
-        /// A walk whose widest prompt chunk is `widest` rows, so its pass is the arm's
-        /// [InklingWalk::new] rule: [ChunkPolicy] over that width, [BATCH_ROWS] members and
-        /// `depth` drafts a member.
-        fn new(widest: usize, depth: usize) -> Self {
-            let pass = ChunkPolicy::for_limits(Limits::new(widest, SHAPE_CONTEXT)).rows();
-            Self {
-                layout: StateLayout::new(vec![
-                    Region::Positional {
-                        name: "kv-cache",
-                        bytes_per_row: 4,
-                    },
-                    Region::Recurrent {
-                        name: "conv-histories-and-drafter",
-                        bytes: 64,
-                    },
-                ]),
-                limits: Limits::new(pass, SHAPE_CONTEXT).with_members(BATCH_ROWS),
-                drafter: ShapeDrafter { depth },
-                chunks: Mutex::new(Vec::new()),
-                verifies: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn chunks(&self) -> Vec<usize> {
-            self.chunks.lock().expect("the chunk record").clone()
-        }
-
-        fn verifies(&self) -> Vec<Vec<usize>> {
-            self.verifies.lock().expect("the verify record").clone()
-        }
-    }
-
-    /// A sequence is the tokens it forwarded and still holds, plus the answers a round queued.
-    #[derive(Debug, Default)]
-    struct ShapeSeq {
-        rows: Vec<u32>,
-        pending: VecDeque<(u32, StepOutput)>,
-        point: Option<Vec<u32>>,
-    }
-
-    impl LaneState for ShapeSeq {
-        fn position(&self) -> usize {
-            self.rows.len()
-        }
-
-        fn checkpoint(&mut self, at: usize) -> Result<(), BackendError> {
-            if at != self.rows.len() {
-                return Err(BackendError::new(DEVICE, "a checkpoint is at the position"));
-            }
-            self.point = Some(self.rows.clone());
-            Ok(())
-        }
-
-        fn rewind(&mut self, to: usize) -> Result<(), BackendError> {
-            if to > self.rows.len() {
-                return Err(BackendError::new(DEVICE, "a rewind past the position"));
-            }
-            match (to, self.point.take()) {
-                (0, _) => self.rows.clear(),
-                (_, Some(rows)) if rows.len() >= to => self.rows = rows[..to].to_vec(),
-                _ => self.rows.truncate(to),
-            }
-            self.pending.clear();
-            Ok(())
-        }
-
-        fn room(&self, _positions: usize, _reset: bool) -> bool {
-            true
-        }
-    }
-
-    /// The wall of a shape round: flat, so the row share spends the budget by confidence alone.
-    struct ShapeWall;
-
-    impl StepWall for ShapeWall {
-        fn ms(&self, _seqs: usize, _rows: usize) -> f64 {
-            1.0
-        }
-    }
-
-    static SHAPE_WALL: ShapeWall = ShapeWall;
-
-    struct ShapeDrafter {
-        /// The drafts a chain holds past the anchor.
-        depth: usize,
-    }
-
-    impl Walk for ShapeWalk {
-        type Seq = ShapeSeq;
-        type Drafter = ShapeDrafter;
-        type Vision = sparkflash_runtime::NoVision;
-
-        const CAPABILITIES: WalkCapabilities =
-            WalkCapabilities::all(sparkflash_runtime::StateKind::Both);
-
-        fn layout(&self) -> &StateLayout {
-            &self.layout
-        }
-
-        fn open(&self, _memory: LaneMemory) -> Result<Self::Seq, BackendError> {
-            Ok(ShapeSeq::default())
-        }
-
-        fn limits(&self) -> Limits {
-            self.limits
-        }
-
-        fn drafter(&self) -> &Self::Drafter {
-            &self.drafter
-        }
-
-        fn set_sampling(&self, _seq: &mut Self::Seq, _sampling: Sampling) {}
-
-        fn walk(
-            &self,
-            segments: &mut [RunSegment<'_, Self::Seq>],
-            mut pass: Pass<'_>,
-        ) -> Result<Hidden, BackendError> {
-            match pass.kind {
-                PassKind::TokenRows => {}
-                PassKind::Bulk { .. } => {
-                    if segments.len() != 1 {
-                        return Err(BackendError::new(DEVICE, "a prompt pass holds one segment"));
-                    }
-                    let rows = segments[0].rows.len();
-                    self.chunks.lock().expect("the chunk record").push(rows);
-                }
-                PassKind::Verify { .. } => self
-                    .verifies
-                    .lock()
-                    .expect("the verify record")
-                    .push(segments.iter().map(|segment| segment.rows.len()).collect()),
-                PassKind::Paired { .. } => {
-                    return Err(BackendError::new(
-                        DEVICE,
-                        "the Inkling arm does not pair several prompts in one pass",
-                    ));
-                }
-            }
-            let mut rows = 0;
-            for segment in segments {
-                segment.seq.rows.extend_from_slice(segment.rows);
-                rows += segment.rows.len();
-            }
-            let hidden = Hidden::new(rows);
-            if let Some(hook) = pass.hook.take() {
-                hook.after_layers(&hidden)?;
-            }
-            Ok(hidden)
-        }
-
-        fn head(
-            &self,
-            _hidden: &Hidden,
-            rows: &mut [HeadRow<'_, Self::Seq>],
-        ) -> Result<Vec<StepOutput>, BackendError> {
-            Ok(rows
-                .iter_mut()
-                .map(|row| {
-                    let token = match &row.input {
-                        HeadInput::Verify { rows, row: index } => {
-                            pick(rows.get(*index).copied().unwrap_or_default())
-                        }
-                        HeadInput::Prompt(_) | HeadInput::Token(_) => {
-                            row.seq.rows.last().copied().map_or(0, pick)
-                        }
-                    };
-                    StepOutput {
-                        logits: Vec::new(),
-                        next_token: Some(token),
-                        draft: Vec::new(),
-                    }
-                })
-                .collect())
-        }
-    }
-
-    impl Drafter<ShapeWalk> for ShapeDrafter {
-        const PRESENT: bool = true;
-        type Rows = ();
-
-        fn wall(&self) -> &dyn StepWall {
-            &SHAPE_WALL
-        }
-
-        fn open_round(&self, seq: &mut ShapeSeq, token: u32) -> Result<Draft, BackendError> {
-            if let Some((front, _)) = seq.pending.front()
-                && *front == token
-            {
-                let (_, step) = seq.pending.pop_front().expect("the front was read");
-                return Ok(Draft::Held(step));
-            }
-            let drafts: Vec<u32> = match self.depth {
-                0 => Vec::new(),
-                1 => vec![pick(token)],
-                _ => vec![pick(token), wrong(token)],
-            };
-            let confidence = (0..drafts.len()).map(|at| 0.9 - 0.1 * at as f64).collect();
-            Ok(Draft::Chain { confidence, drafts })
-        }
-
-        fn verify(
-            &self,
-            walk: &ShapeWalk,
-            segments: &mut [RunSegment<'_, ShapeSeq>],
-            _depths: &[usize],
-        ) -> Result<Vec<Self::Rows>, BackendError> {
-            let rows: usize = segments.iter().map(|segment| segment.rows.len()).sum();
-            walk.walk(
-                segments,
-                Pass::verify(rows, OutputConstraint::new(&[], rows)),
-            )?;
-            Ok(vec![(); segments.len()])
-        }
-
-        fn settle(
-            &self,
-            seq: &mut ShapeSeq,
-            chunk: &[u32],
-            _rows: Self::Rows,
-        ) -> Result<StepOutput, BackendError> {
-            let picks: Vec<u32> = chunk.iter().map(|token| pick(*token)).collect();
-            let kept = sparkflash_model::verdict(chunk, &picks);
-            let base = seq.rows.len().saturating_sub(chunk.len());
-            seq.rows.truncate(base + kept);
-            for (index, &token) in chunk.iter().enumerate().take(kept).skip(1) {
-                seq.pending.push_back((
-                    token,
-                    StepOutput {
-                        logits: Vec::new(),
-                        next_token: picks.get(index).copied(),
-                        draft: Vec::new(),
-                    },
-                ));
-            }
-            Ok(StepOutput {
-                logits: Vec::new(),
-                next_token: picks.first().copied(),
-                draft: Vec::new(),
-            })
-        }
-
-        /// The arm's own rule: a verify is the members' anchors and their drafts, and the rank's
-        /// verify batch holds [BATCH_ROWS] rows.
-        fn budget(&self, seqs: usize) -> usize {
-            (seqs * self.depth).min(BATCH_ROWS.saturating_sub(seqs))
-        }
-
-        fn ready(&self, seq: &ShapeSeq, token: u32) -> bool {
-            seq.pending
-                .front()
-                .is_some_and(|(front, _)| *front == token)
-        }
-
-        fn give_back(&self, seq: &mut ShapeSeq, to: usize) -> Result<(), BackendError> {
-            seq.rows.truncate(to.min(seq.rows.len()));
-            seq.pending.clear();
-            Ok(())
-        }
-
-        fn speculation(&self, _seq: &ShapeSeq) -> Speculation {
-            Speculation::default()
-        }
-    }
-
-    /// Admits a prompt and ticks until its first step.
-    fn shape_prompt(engine: &mut TickEngine<ShapeWalk>, tokens: &[u32]) -> (RequestId, StepOutput) {
-        let id = engine
-            .admit(tokens, &[], Sampling::default())
-            .expect("the prompt is admitted");
-        loop {
-            for event in engine.tick().expect("the tick") {
-                if let TickEvent::Prompt { id: got, step } = event
-                    && got == id
-                {
-                    return (id, step);
-                }
-            }
-        }
-    }
-
-    /// Feeds one token and ticks until its answer.
-    fn shape_decode(
-        engine: &mut TickEngine<ShapeWalk>,
-        id: RequestId,
-        token: u32,
-    ) -> Vec<StepOutput> {
-        engine.feed(id, token).expect("the row is fed");
-        loop {
-            for event in engine.tick().expect("the tick") {
-                if let TickEvent::Decode { id: got, steps } = event
-                    && got == id
-                {
-                    return steps;
-                }
-            }
-        }
-    }
-
-    /// The generated checks drive the path Inkling serves its single process on, as dense's,
-    /// GLM's and Qwen's do.
-    #[test]
-    fn the_generated_checks_drive_the_tick_engine() {
-        assert!(<InklingWalk as WalkFixture>::tick_engine());
-    }
-
-    /// The tick engine's config is Inkling's profile: the arm's pass rows as the prompt chunk,
-    /// [BATCH_ROWS] as the verify width, the drafter's own depth and floor, the runtime's
-    /// joint-round switch, no decoder-layer skip and no row exchange at one rank.
-    #[test]
-    fn the_tick_config_is_the_inkling_profile() {
-        let widest = LONG_PREFILL_CHUNK;
-        let walk = ShapeWalk::new(widest, DEFAULT_DRAFT_DEPTH);
-        let config = TickConfig::for_walk(&walk, BATCH_ROWS);
-        assert_eq!(config.rows_max, widest, "the widest width is a policy size");
-        assert_eq!(
-            config.chunk_rows, widest,
-            "a prompt pass is the policy's `{widest}` rows"
-        );
-        assert_eq!(config.exact_tick_rows, widest);
-        assert_eq!(config.busy_chunk, widest);
-        assert_eq!(config.bulk_cap, Some(widest));
-        assert_eq!(
-            config.members, BATCH_ROWS,
-            "the verify width is the member cap"
-        );
-        assert_eq!(
-            config.k,
-            (DEFAULT_DRAFT_DEPTH).min(BATCH_ROWS - 1),
-            "a member's anchor and the drafter's own drafts"
-        );
-        assert!(config.batch_spec.is_some(), "the arm drafts");
-        assert!(
-            config.shared_rounds,
-            "the arm's joint rounds are on by default"
-        );
-        assert_eq!(
-            config.share_floor, 0.0,
-            "the arm states no confidence floor"
-        );
-        assert!(
-            !config.decoder_skip,
-            "Inkling has no decoder layers to skip"
-        );
-        assert!(!config.exchange, "TP=1 has no row exchange");
-
-        // The 65,535-row switch is a policy size too, so the arm's whole-context pass survives.
-        let whole = ShapeWalk::new(MAX_PREFILL_CHUNK, 0);
-        assert_eq!(
-            TickConfig::for_walk(&whole, 1).chunk_rows,
-            MAX_PREFILL_CHUNK
-        );
-
-        // The engine's shared-round switch is the runtime's, not a second rule.
-        let joint = Runtime::new(ShapeWalk::new(widest, DEFAULT_DRAFT_DEPTH), 0)
-            .expect("the runtime")
-            .with_joint_rounds(true);
-        assert!(
-            TickConfig::for_runtime(&joint, BATCH_ROWS).shared_rounds,
-            "joint rounds on: the shared verify"
-        );
-        let alone = Runtime::new(ShapeWalk::new(widest, DEFAULT_DRAFT_DEPTH), 0)
-            .expect("the runtime")
-            .with_joint_rounds(false);
-        assert!(
-            !TickConfig::for_runtime(&alone, BATCH_ROWS).shared_rounds,
-            "joint rounds off: plain rows, as the runtime would plan"
-        );
-    }
-
-    /// A prompt longer than one width runs the arm's own chunks: the engine hands the walk
-    /// `ChunkPolicy` rows at a time, and 8,192 rows is where the default schedule widens, so a
-    /// 20,000-row prompt is 8,192 + 8,192 + 3,616; at the 65,535-row switch it is 65,535 +
-    /// 34,465.
-    #[test]
-    fn the_tick_engine_hands_inkling_chunks_past_one_width() {
-        let mut engine = TickEngine::new(ShapeWalk::new(LONG_PREFILL_CHUNK, 0), 1)
-            .expect("the tick engine starts");
-        assert_eq!(engine.config().chunk_rows, LONG_PREFILL_CHUNK);
-        let id = engine
-            .admit(&vec![7u32; 20_000], &[], Sampling::default())
-            .expect("the prompt");
-        loop {
-            let events = engine.tick().expect("the tick");
-            if events
-                .iter()
-                .any(|event| matches!(event, TickEvent::Prompt { id: got, .. } if *got == id))
-            {
-                break;
-            }
-        }
-        assert_eq!(
-            engine.walk().chunks(),
-            vec![
-                LONG_PREFILL_CHUNK,
-                LONG_PREFILL_CHUNK,
-                20_000 - 2 * LONG_PREFILL_CHUNK
-            ],
-            "a 20,000-row prompt runs 8,192, 8,192 then 3,616, as the old runtime ran it"
-        );
-
-        let mut wide = TickEngine::new(ShapeWalk::new(MAX_PREFILL_CHUNK, 0), 1)
-            .expect("the tick engine starts");
-        assert_eq!(wide.config().chunk_rows, MAX_PREFILL_CHUNK);
-        let _ = shape_prompt(&mut wide, &vec![7u32; 100_000]);
-        assert_eq!(
-            wide.walk().chunks(),
-            vec![MAX_PREFILL_CHUNK, 100_000 - MAX_PREFILL_CHUNK],
-            "the whole-context width splits a 100,000-row prompt twice"
-        );
-
-        // A group's row exchange marks the bulk path; the rows are the same split.
-        let walk = ShapeWalk::new(LONG_PREFILL_CHUNK, 0);
-        let mut group = TickConfig::for_walk(&walk, 1);
-        group.exchange = true;
-        let mut engine = TickEngine::new(walk, 1)
-            .expect("the tick engine starts")
-            .with_config(group)
-            .expect("the group config");
-        assert!(engine.config().exchange);
-        let _ = shape_prompt(&mut engine, &vec![7u32; 20_000]);
-        assert_eq!(
-            engine.walk().chunks(),
-            vec![
-                LONG_PREFILL_CHUNK,
-                LONG_PREFILL_CHUNK,
-                20_000 - 2 * LONG_PREFILL_CHUNK
-            ],
-            "the group's bulk chunks are the single process's chunks"
-        );
-    }
-
-    /// Several decoding lanes verify in one shared round: the old fused engine's joint round is
-    /// the engine's shared plan, one verify holds every member's chain, and the verify is no
-    /// wider than the rank's [BATCH_ROWS] rows.
-    #[test]
-    fn the_tick_engine_keeps_inklings_joint_round() {
-        let mut engine = TickEngine::new(ShapeWalk::new(LONG_PREFILL_CHUNK, 2), 3)
-            .expect("the tick engine starts")
-            .with_trace();
-        let mut ids = Vec::new();
-        let mut firsts = Vec::new();
-        for at in 0..3u32 {
-            let prompt: Vec<u32> = (0..7).map(|index| 1 + at * 13 + index).collect();
-            let (id, step) = shape_prompt(&mut engine, &prompt);
-            assert_eq!(engine.kept(id).and_then(|kept| kept.history), Some(7));
-            ids.push(id);
-            firsts.push(step.next_token.expect("a token"));
-        }
-        for (id, token) in ids.iter().zip(&firsts) {
-            engine.feed(*id, *token).expect("the row is fed");
-        }
-        let mut answered = 0;
-        while answered < ids.len() {
-            for event in engine.tick().expect("the shared tick") {
-                if matches!(event, TickEvent::Decode { .. }) {
-                    answered += 1;
-                }
-            }
-        }
-        let trace = engine.trace().expect("the trace").render();
-        assert!(
-            trace.contains("plan=shared"),
-            "three lanes share one verify: {trace}"
-        );
-        let verifies = engine.walk().verifies();
-        assert_eq!(verifies.len(), 1, "one shared verify, not one a lane");
-        assert_eq!(
-            verifies[0].len(),
-            3,
-            "every member's chain is in the pass: {verifies:?}"
-        );
-        assert!(
-            verifies[0].iter().sum::<usize>() <= BATCH_ROWS,
-            "the three anchors and the drafts they share fit one rank step: {verifies:?}"
-        );
-        assert!(
-            verifies[0].iter().sum::<usize>() >= 4,
-            "the row share drafts at least one of them: {verifies:?}"
-        );
-    }
-
-    /// One decoding row runs one speculative round; the draft it gets wrong is rejected, and only
-    /// the accepted rows reach the request.
-    #[test]
-    fn a_speculative_round_keeps_its_accepted_rows_only() {
-        let mut engine = TickEngine::new(ShapeWalk::new(LONG_PREFILL_CHUNK, 2), 1)
-            .expect("the tick engine starts")
-            .with_trace();
-        let (id, first) = shape_prompt(&mut engine, &[10, 11, 12, 13]);
-        let anchor = first.next_token.expect("a token");
-        let steps = shape_decode(&mut engine, id, anchor);
-        assert_eq!(steps.len(), 2, "the anchor and the accepted draft");
-        assert_eq!(steps[0].next_token, Some(pick(anchor)));
-        assert_eq!(steps[1].next_token, Some(pick(pick(anchor))));
-        assert_eq!(
-            engine.history(id).map(<[u32]>::to_vec),
-            Some(vec![10, 11, 12, 13, anchor, pick(anchor)]),
-            "the accepted draft reaches the history"
-        );
-        assert!(
-            !engine
-                .history(id)
-                .expect("the history")
-                .contains(&wrong(anchor)),
-            "the rejected draft never reaches the request"
-        );
-        assert_eq!(
-            engine.walk().verifies(),
-            vec![vec![3]],
-            "the anchor and both drafts verified in one pass"
-        );
-        assert!(
-            engine
-                .trace()
-                .expect("the trace")
-                .render()
-                .contains("plan=spec"),
-            "one row takes the speculative plan"
-        );
-    }
-
-    sparkflash_runtime::conformance!(super::InklingWalk);
+    sparkflash_runtime::conformance!(super::InklingWalk, profile: stated(), rounds);
 }
