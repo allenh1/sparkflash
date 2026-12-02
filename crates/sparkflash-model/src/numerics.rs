@@ -176,6 +176,7 @@ pub const NEUTRAL_FIELDS: &[&str] = &[
     "speculation.batch_spec_cost",
     "speculation.drafter",
     "speculation.draft_window",
+    "speculation.opening_memo",
     "diagnostics.profile",
     "diagnostics.probe",
     "diagnostics.trace",

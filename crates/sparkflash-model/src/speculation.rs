@@ -236,9 +236,67 @@ impl DepthPolicy {
     }
 }
 
+/// The most first tokens [Openings] remembers.
+const OPENINGS: usize = 64;
+
+/// What followed a reply's first token, by that token: the pick of the last reply that began with
+/// it, and whether the drafter's own first draft was that pick.
+///
+/// A drafter can be sure of a reply's second token and wrong every time: a message format's
+/// opening markers follow the request (its thinking effort, its tools), which the drafter weighs
+/// less than the target does. The token that followed last time is then the better first draft.
+/// It is a draft like any other, kept only if the verify row picks it, so this moves acceptance
+/// and never an emitted token. Every rank learns from the same picks, so every rank offers the
+/// same draft.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Openings {
+    seen: std::collections::BTreeMap<u32, (u32, bool)>,
+}
+
+impl Openings {
+    /// The first draft to offer after a reply's first token `first` in place of the drafter's
+    /// `own`: the token that followed `first` last time, when the drafter's own draft missed it
+    /// then and is not that token now.
+    #[must_use]
+    pub fn offer(&self, first: u32, own: u32) -> Option<u32> {
+        let &(next, drafted) = self.seen.get(&first)?;
+        (!drafted && next != own).then_some(next)
+    }
+
+    /// Records that `pick` followed the reply's first token `first` where the drafter's own
+    /// first draft was `own`.
+    pub fn learn(&mut self, first: u32, own: u32, pick: u32) {
+        if self.seen.len() >= OPENINGS && !self.seen.contains_key(&first) {
+            self.seen.clear();
+        }
+        self.seen.insert(first, (pick, own == pick));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_opening_is_offered_once_the_drafter_missed_it_and_until_it_drafts_it() {
+        let mut openings = Openings::default();
+        assert_eq!(openings.offer(7, 3), None);
+        // The drafter drafted 3 and the target picked 9: 9 is offered next time.
+        openings.learn(7, 3, 9);
+        assert_eq!(openings.offer(7, 3), Some(9));
+        assert_eq!(openings.offer(7, 9), None);
+        assert_eq!(openings.offer(8, 3), None);
+        // The target moved on to 3, which the drafter still drafts: nothing replaces its draft.
+        openings.learn(7, 3, 3);
+        assert_eq!(openings.offer(7, 3), None);
+        // A miss again, then more first tokens than it keeps: it forgets and learns afresh.
+        openings.learn(7, 3, 9);
+        for first in 100..100 + OPENINGS as u32 {
+            openings.learn(first, 1, 2);
+        }
+        assert_eq!(openings.offer(7, 3), None);
+        assert_eq!(openings.offer(100 + OPENINGS as u32 - 1, 1), Some(2));
+    }
 
     #[test]
     fn a_fresh_policy_explores_before_it_can_calibrate() {

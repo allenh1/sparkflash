@@ -433,6 +433,15 @@ drafter attends to, so it moves the proposals and their acceptance; every emitte
 the target's verify pick. Gate: the `verdict` rule above (a drafted turn's ids equal the plain
 turn's).
 
+### `speculation.opening_memo`
+
+Read at `crates/sparkflash-deepseek-forward/src/tp4_forward/batch.rs` (`Openings`). On (the
+default), a reply's first speculative step offers, as its first draft, the token that followed the
+reply's first token the last time a reply began with it, when the drafter's own first draft missed
+there that time. It replaces one proposal with another; the verify row for it is the target's, and
+the acceptance loop is the one every draft goes through. Gate: the `verdict` rule above (a
+drafted turn's ids equal the plain turn's).
+
 ### `speculation.dspark_k`
 
 Read at `crates/sparkflash-deepseek-forward/src/tp4_forward.rs:17214`. It is the number of
