@@ -69,11 +69,11 @@ use sparkflash_kernels::cuda_driver::HostMapped;
 use sparkflash_model::speculation::DepthPolicy;
 use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::tick::{
-    ADOPT_MIN, Decision, DecodePlan, DecodeShare, LaneCandidate, QUEUE, ShareClock, TickHost,
-    TickRows, TogetherHost, TraceSink, WallClock, bulk_budget, bulk_from, bulk_rows, common_prefix,
-    decode_plan, decoder_resume, first_token_tick, pick_lane, prefill_order, recurrent_start,
-    reusable_shared, runs_decoder, save_cut, save_point, skip_end_after, tick_prefill, tick_rows,
-    whole_chunk_fits,
+    ADOPT_MIN, Decision, DecodePlan, DecodeShare, LaneCandidate, QUEUE, SAVE_AT_START_ROWS,
+    ShareClock, TickHost, TickRows, TogetherHost, TraceSink, WallClock, bulk_budget, bulk_from,
+    bulk_rows, common_prefix, decode_plan, decoder_resume, first_token_tick, pick_lane,
+    prefill_order, recurrent_start, reusable_shared, runs_decoder, save_cut, save_point,
+    saves_at_start, skip_end_after, tick_prefill, tick_rows, whole_chunk_fits,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -314,6 +314,9 @@ struct Seq {
     verify_ms: f64,
     phase_ms: [f64; 4],
     reused: Option<usize>,
+    /// The lane's recurrent point was saved at the row this prompt resumed from
+    /// ([saves_at_start]): its prefill saves nothing and is not cut before the prompt's end.
+    saved: bool,
     /// The position at which this sequence outgrew the lane memory while it ran alone: no other
     /// sequence's memory could come back, so placing it again would recompute it to the same
     /// wall. Its next placement refuses it instead.
@@ -378,6 +381,7 @@ impl Seq {
             verify_ms: 0.0,
             phase_ms: [0.0; 4],
             reused: None,
+            saved: false,
             outgrew: None,
             walk_bulk_end: None,
         }
@@ -1640,6 +1644,15 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             if start == 0 || self.lanes[lane].live != Some(start) {
                 self.device.recurrent_resume(lane, start)?;
             }
+            // A prompt that adds few rows keeps the lane's point where it resumed: the state
+            // standing there is saved now (a point put back is already the saved one), and the
+            // prefill runs to the prompt's end uncut.
+            let saved = self.device.has_recurrent()
+                && saves_at_start(start, target, SAVE_AT_START_ROWS);
+            if saved && self.device.recurrent_point(lane) != Some(start) {
+                self.device.recurrent_save(lane, start)?;
+            }
+            self.seqs[index].saved = saved;
             let id = self.seqs[index].id;
             let lane_state = &mut self.lanes[lane];
             lane_state.live = None;
@@ -1673,9 +1686,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// one). This is the base's "save at the prompt's end" at its resume granularity: the rows
     /// resume only on a boundary, so a save past the last one could never be resumed from, and
     /// the prompt's last row always runs for its first token's logits. A prompt one rows forward
-    /// covers saves nothing: a prompt that shares it runs that forward again.
-    fn save_point(&self, target: usize) -> Option<usize> {
-        if !self.device.has_recurrent() {
+    /// covers saves nothing: a prompt that shares it runs that forward again. Nor does a prompt
+    /// whose lane kept its point at the row it resumed from ([saves_at_start]).
+    fn save_point(&self, index: usize, target: usize) -> Option<usize> {
+        if !self.device.has_recurrent() || self.seqs[index].saved {
             return None;
         }
         save_point(target, self.device.resume_step(), R_MAX)
@@ -2021,7 +2035,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
         let lane = self.seqs[index].lane.ok_or("prefill: no lane")?;
         let steps = self.tick_rows(false, decoding).div_ceil(R_MAX);
-        let save = self.save_point(target);
+        let save = self.save_point(index, target);
         let mut first = None;
         for _ in 0..steps {
             let p = self.seqs[index].pos;
@@ -2181,7 +2195,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             1
         };
         let split = self.decoder_skip.then_some(decoder_warm());
-        let save = self.save_point(target);
+        let save = self.save_point(index, target);
         let chunk = move |p: usize, slot: usize| {
             bulk_rows(
                 target - p,

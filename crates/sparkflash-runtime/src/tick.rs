@@ -626,6 +626,30 @@ pub fn save_point(target: usize, step: usize, single: usize) -> Option<usize> {
     (point > 0).then_some(point)
 }
 
+/// The most rows a resumed prompt may add and still keep its lane's saved point at the row it
+/// resumed from ([saves_at_start]): what a prompt that shares it again (a regenerated or edited
+/// last message) runs anew.
+pub const SAVE_AT_START_ROWS: usize = 1024;
+
+/// Whether a prompt to `target` that resumes a recurrent stack at `start` saves the lane's state
+/// there, at the row it resumed from, instead of at its own save point ([save_point]): it does
+/// when it resumes past row 0 and adds at most `near` rows. Its prefill is then not cut one row
+/// before the prompt's end (one forward fewer a continued turn), and a prompt that shares the lane
+/// up to the same row, the last message asked again or edited, resumes there instead of starting
+/// over. A prompt from row 0, or one that adds more rows than `near`, saves at its own point.
+///
+/// ```
+/// use sparkflash_runtime::tick::saves_at_start;
+/// assert!(saves_at_start(5_000, 5_040, 1024));
+/// assert!(saves_at_start(5_000, 5_000, 1024));
+/// assert!(!saves_at_start(0, 40, 1024));
+/// assert!(!saves_at_start(5_000, 9_000, 1024));
+/// ```
+#[must_use]
+pub fn saves_at_start(start: usize, target: usize, near: usize) -> bool {
+    start > 0 && target.saturating_sub(start) <= near
+}
+
 /// Where a prefill chunk from row `p` of a prefill to `target` must end at the latest: the save
 /// point while the chunk starts below it, else the prompt's end.
 ///
@@ -1077,7 +1101,8 @@ pub mod replay {
         StepModel, TickHost, TickRows, TickTrace, TogetherHost, band, bulk_budget, bulk_from,
         common_prefix, decode_plan, decoder_resume, first_token_tick, pick_lane, prefill_order,
         recurrent_start,
-        reusable_shared, runs_decoder, save_cut, save_point, skip_end_after, tick_chunks,
+        reusable_shared, runs_decoder, save_cut, save_point, saves_at_start, skip_end_after,
+        tick_chunks, SAVE_AT_START_ROWS,
         tick_prefill, tick_rows, whole_chunk_fits,
     };
     use crate::share_rows;
@@ -1195,6 +1220,8 @@ pub mod replay {
         phase: Phase,
         admitted_ms: u64,
         done: bool,
+        /// The lane's point was saved at the row this prompt resumed from ([saves_at_start]).
+        saved: bool,
     }
 
     impl Seq {
@@ -1390,6 +1417,7 @@ pub mod replay {
                     phase: Phase::Waiting,
                     admitted_ms: self.clock.now_ms(),
                     done: false,
+                    saved: false,
                 });
             }
             self.place();
@@ -1475,6 +1503,12 @@ pub mod replay {
                     }
                 }
                 self.lanes[lane].live = None;
+                let saved = self.cfg.save_step.is_some()
+                    && saves_at_start(start, target, SAVE_AT_START_ROWS);
+                if saved {
+                    self.lanes[lane].point = Some(start);
+                }
+                self.seqs[index].saved = saved;
                 let bulk = bulk_from(
                     target,
                     start,
@@ -1523,6 +1557,7 @@ pub mod replay {
             let save = self
                 .cfg
                 .save_step
+                .filter(|_| !self.seqs[index].saved)
                 .and_then(|step| save_point(target, step, self.cfg.rows_max));
             let mut ran = 0;
             if bulk {
