@@ -1566,3 +1566,59 @@ fn the_tensor_core_tiled_gemv_keeps_a_rows_bits_whatever_the_batch() {
         }
     }
 }
+
+/// Timing only (`--ignored --nocapture`): the tiled BF16 GEMV's FMA and tensor-core forms over
+/// decode and verify row counts, on weights well past L2.
+#[test]
+#[ignore]
+fn tiled_gemv_fma_against_mma_timing() {
+    let Some(cuda) = open() else { return };
+    use sparkflash_ops::gemv::tiled_gemv_splits;
+    let mut rng = Lcg(7);
+    for (outs, columns) in [(4608usize, 4608usize), (16384, 4608), (4608, 12288)] {
+        let tiles = outs.div_ceil(32);
+        let splits = tiled_gemv_splits(tiles, columns);
+        let weights: Vec<u8> = (0..outs * columns * 2).map(|_| (rng.code() & 0x3F) | 0x80).collect();
+        let w = upload::<u8>(&cuda, &weights);
+        let input = upload::<f32>(&cuda, &rng.values(64 * columns));
+        let out = upload::<f32>(&cuda, &vec![0f32; 64 * outs]);
+        let mut total = 0;
+        let partials = cuda.alloc(64 * splits * tiles * 32 * 32 * 4, &mut total).expect("alloc");
+        let counters = upload::<u8>(&cuda, &vec![0u8; 64 * tiles * 4]);
+        for batch in [1usize, 4, 8, 16, 32, 64] {
+            let mut line = format!("{outs} x {columns} rows {batch:2}:");
+            for (form, name, grid_z) in [
+                ("fma", "token_gemv_tiled_bf16_parts", batch.div_ceil(8)),
+                (
+                    "mma",
+                    match batch {
+                        0..=8 => "token_gemv_tiled_bf16_mma_n1",
+                        9..=16 => "token_gemv_tiled_bf16_mma_n2",
+                        _ => "token_gemv_tiled_bf16_mma_n4",
+                    },
+                    batch.div_ceil(32),
+                ),
+            ] {
+                let args = [
+                    w.0, input.0, out.0, outs as u64, columns as u64, batch as u64, partials.0,
+                    counters.0, outs as u64, outs as u64, outs as u64,
+                ];
+                let grid = (tiles as u32, splits as u32, grid_z as u32);
+                for _ in 0..3 {
+                    launch(&cuda, name, grid, 256, &args);
+                }
+                cuda.synchronize().expect("sync");
+                let runs = 50;
+                let start = std::time::Instant::now();
+                for _ in 0..runs {
+                    launch(&cuda, name, grid, 256, &args);
+                }
+                cuda.synchronize().expect("sync");
+                let us = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
+                let gbs = (outs * columns * 2) as f64 / us / 1e3;
+                line += &format!("  {form} {us:7.1} us ({gbs:5.0} GB/s)");
+            }
+            eprintln!("{line}");
+        }
+    }
+}
