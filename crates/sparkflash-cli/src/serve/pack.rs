@@ -1647,7 +1647,7 @@ fn serve_group<A: PackArm>(
 }
 
 /// A pack's group under `--fuse-batch`: every rank opens the operator's lane count, or the
-/// count its arm's [sparkflash_runtime::Limits] states when the operator gave none
+/// plan's four capped by its arm's [sparkflash_runtime::Limits] when the operator gave none
 /// ([`PackArm::open_lanes`]), rank 0 serves its backend through the host driver as one node
 /// does, and each worker mirrors rank 0's lanes until the group ends.
 #[cfg(feature = "tp4-serve")]

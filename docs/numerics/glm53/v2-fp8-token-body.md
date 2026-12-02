@@ -5,7 +5,10 @@ declared here, but `numerics/registry.toml` keeps version 1 and its captured ref
 cluster capture of version 2 exists: a capture cannot be withdrawn, and a bump that names the old
 reference is a declared non-change (`scripts/numerics.py ci`). Landing version 2 means bumping the
 entry and committing the new reference in the same diff, after `scripts/numerics.py capture` on the
-served world-4 configuration.
+served world-4 configuration. **Until that capture, `scripts/numerics.py check` against a served
+world-4 GLM reports a mismatch:** the process serves the declared version 2 bits while the
+registry still names version 1's fingerprint. That mismatch is this card's debt, not a hidden
+fallback, and it clears only with the capture.
 
 Version 2 of the world-4 sm_121a configuration moves GLM's one-to-eight-row block-scaled FP8
 projections from the tiled row GEMV (`q4e_gemv_tiled_e4m3_block`) to the shared tile's few-row

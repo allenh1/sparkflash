@@ -340,12 +340,12 @@ a model crate cannot implement a strategy, and `Pack` no longer names a family.
   Cost: one line in the sealed module's doc says why ("the runtime owns every strategy; an arm is
   a `Walk`").
 * **`OPEN_LANES` is gone.** `PackArm::open_lanes` (`pack.rs:124`) is required and takes the
-  operator's lane count: `--concurrency` when set, otherwise the arm's own `Limits`. It returns
-  rank 0's backend and the resolved count, and `serve_group_lanes` passes that count to the host
-  driver. The `Option` that remains is rank 0 against a worker whose mirror ends, so the group's
-  refusal is "rank 0 opened no lanes", never "this arm has no lanes". Qwen and GLM read
-  `Runtime::limits().members` (4 and 8 at their own widths); `runtime.rs:2469` boots a world-2
-  `GroupLanes` over a toy arm and asserts the lane width comes from `Limits`.
+  operator's lane count: `--concurrency` when set, otherwise the plan's four, capped by the
+  arm's own `Limits` (Qwen's four, GLM's eight). It returns rank 0's backend and the resolved
+  count, and `serve_group_lanes` passes that count to the host driver. The `Option` that remains
+  is rank 0 against a worker whose mirror ends, so the group's refusal is "rank 0 opened no
+  lanes", never "this arm has no lanes". `runtime.rs:2469` boots a world-2 `GroupLanes` over a
+  toy arm and asserts the lane width comes from `Limits`.
 * **`Pack` is an identity, not a family list.** `Pack` is `{ descriptor, route }` (`pack.rs:769`)
   and the routes are serving shapes: `Reference` (DeepSeek's V4.1 engine), `Typed` (a
   `PackArm` behind the host driver) and `Dynamic` (Dory, Inkling, and a novel checkpoint). One
@@ -356,9 +356,10 @@ a model crate cannot implement a strategy, and `Pack` no longer names a family.
   `is_dory` (its `--recurrence-rank` ring, `pack.rs:912`).
 
 The evidence in the branch: `cargo test -p sparkflash-runtime` (74 + 2 + 1 + 2, 7 pre-existing
-conformance stubs ignored), `cargo test -p sparkflash-cli` (exit 0, 275 lib plus the integration
-suites), `cargo check --workspace`, clippy with `-D warnings` on both crates, and `cargo fmt
---check`. A new CPU test (`pack.rs:1892`) walks every registry id to a `Pack` and lays out an
+conformance stubs ignored), `cargo test -p sparkflash-cli` (275 lib plus the integration suites;
+two plan-aware open tests stay red on a CUDA host for environmental reasons: the RTX 5080 is
+sm_120 while the cubins are sm_121a, and GLM's fixture has no `config.json`), `cargo check
+--workspace`, clippy with `-D warnings` on both crates, and `cargo fmt --check`. A new CPU test (`pack.rs:1892`) walks every registry id to a `Pack` and lays out an
 `EnginePlan` at world 2, and `pack.rs:1966` boots each Qwen `PackArm`'s group lane width on the
 device. The arm the device run could not measure is GLM: its tiny fixture's 32-wide hidden is
 refused by the mixer's 256-column threads (a pre-existing fixture limit), so GLM's device lane

@@ -120,7 +120,7 @@ const DEVICE: &str = "dense_device";
 /// The prompt rows one pass of the layer walk takes by default: two of the wide tile's 128-row
 /// blocks. This is the arm's legacy input to [sparkflash_runtime::ChunkPolicy], so a profile that
 /// names no `prefill.chunk` keeps the 256-row chunks its kernels were chosen for. A profile may
-/// name a documented smaller size; [chunk_rows] quantises it and the walk's limits carry it.
+/// name a documented smaller size; `chunk_rows` quantises it and the walk's limits carry it.
 pub const CHUNK_ROWS: usize = 256;
 
 /// The dense arm's one-row token step: the row GEMV, not a tensor-core body. A step that batches
@@ -3433,9 +3433,9 @@ fn head(
 /// u32 a row. Only the picks cross to the host, not the logits.
 ///
 /// The kernel is the host [sparkflash_ops::sampler::argmax] for a finite row: the higher value
-/// wins and a tie takes the lower index. A NaN never wins. (A row whose first logit is NaN is
-/// the kernel's documented exception: it answers 0.) With every logit finite, a greedy request
-/// therefore gets the host sampler's token.
+/// wins and a tie takes the lower index. A NaN never wins, except in the kernel's documented
+/// case: a row whose first logit is NaN answers 0, even when another entry is finite. With every
+/// logit finite, a greedy request therefore gets the host sampler's token.
 fn head_choices(
     shared: &Shared,
     b: &Buffers,

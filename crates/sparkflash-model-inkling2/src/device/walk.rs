@@ -583,7 +583,7 @@ impl Drafter<InklingWalk> for InklingDrafter {
     }
 
     /// The arm's round already folded each member's rows into its step: a verify answers
-    /// [InklingDeviceSession::close]'s step.
+    /// `InklingDeviceSession::close`'s step.
     type Rows = StepOutput;
 
     fn wall(&self) -> &dyn StepWall {

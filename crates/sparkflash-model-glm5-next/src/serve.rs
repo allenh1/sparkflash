@@ -352,8 +352,9 @@ impl Glm5NextDeviceBackend {
 
     /// The most lanes this rank's batch takes: the member width its runtime's Limits states.
     ///
-    /// A group whose operator gave no `--concurrency` opens this many lanes, so the count comes
-    /// from the arm rather than a CLI constant.
+    /// A group opens this many only when `--concurrency` asks for them; without the flag it
+    /// opens the plan's four, capped by this, which leaves the rest of the row width for a
+    /// member's draft rows.
     ///
     /// # Errors
     /// The runtime refuses this rank's walk.

@@ -20,8 +20,9 @@
 //! [`WidePolicy::DENSE`] for every pass: a prompt chunk takes the wide tile, and a token step
 //! takes the tile once it batches more than the row GEMV's eight rows (below that the policy still
 //! picks the row GEMV, so a one-to-eight-row step is the kernel it always was). Its head turns
-//! the final residual row into the token on the device for a greedy request, and only copies a
-//! logits row when the request samples with temperature or penalties.
+//! the final residual row into the token on the device for a greedy request that reads no row,
+//! and copies a logits row when the request samples with temperature or penalties, or asks for
+//! logprobs.
 //!
 //! The layout and limits are the arm's: attention layers are positional BF16 key/value caches,
 //! Gated DeltaNet layers are recurrent, the context is the served context, and a pass is the
@@ -32,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use sparkflash_model::backend::{BackendError, Sampling, StepOutput};
 use sparkflash_model::ledger::State;
 use sparkflash_ops::projection::WidePolicy;
+use sparkflash_ops::sampler::Sampler;
 use sparkflash_runtime::{
     Absent, ComputeDeclaration, HeadInput, HeadRow, Hidden, LaneMemory, LaneState, Limits,
     NoVision, Pass, PassKind, PassMask, Region, Runtime, Segment, Segments, StateKind, StateLayout,
@@ -218,6 +220,12 @@ impl LaneState for Sequence {
     }
 }
 
+/// Whether the head may choose this row on the device and leave the logits there: the sampler
+/// is greedy with penalties that change nothing, and the request reads no row (no logprobs).
+fn chooses_on_the_device(sampler: &Sampler, sampling: &Sampling) -> bool {
+    !sampling.logprobs && sampler.takes_argmax(sampling)
+}
+
 impl Walk for DenseWalk {
     type Seq = Sequence;
     type Drafter = Absent<&'static str>;
@@ -313,11 +321,13 @@ impl Walk for DenseWalk {
                     .record(rows.get(*index).copied().unwrap_or_default()),
             }
         }
-        // A greedy sampler whose penalties change nothing takes the row's argmax as it stands.
-        // Choose it on the device and copy one u32 a row, not the vocabulary.
+        // A greedy sampler whose penalties change nothing takes the row's argmax as it stands,
+        // and a request that reads no logits row lets the device choose it and leave the row
+        // there: one u32 a row crosses, not the vocabulary. A logprob request reads the row, so
+        // the host head below copies it whatever the sampler would have chosen.
         if rows
             .iter()
-            .all(|row| row.seq.sampler.takes_argmax(&row.seq.sampling))
+            .all(|row| chooses_on_the_device(&row.seq.sampler, &row.seq.sampling))
         {
             let picks: Vec<u32> = if contiguous {
                 dense_head_choices(&self.shared, &scratch.buffers, 0, rows.len())?
@@ -476,6 +486,22 @@ mod tests {
         ] {
             assert_eq!(policy_for_kind(kind, policy), policy, "{kind:?}");
         }
+    }
+
+    /// A request that reads the row keeps it: the device head may choose a greedy row on the
+    /// device only when nothing scores it afterwards.
+    #[test]
+    fn a_logprob_request_keeps_the_row_the_sampler_would_have_chosen_on_the_device() {
+        let sampler = Sampler::new();
+        let greedy = Sampling::default();
+        assert!(chooses_on_the_device(&sampler, &greedy));
+        assert!(!chooses_on_the_device(
+            &sampler,
+            &Sampling {
+                logprobs: true,
+                ..greedy
+            }
+        ));
     }
 
     /// The policy's own threshold is dense's legacy input: eight rows or fewer keep the row

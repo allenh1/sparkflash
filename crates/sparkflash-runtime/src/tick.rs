@@ -871,6 +871,10 @@ pub mod replay {
             self.place();
             self.trace
                 .record(self.tick, self.clock.now_ms(), Decision::Hold { hold });
+            // Admission can put a new prompt on a lane, and the live path asks
+            // `prefill_order` again after `place`; the pre-admission order above answers only
+            // the hold.
+            let order = self.prefill_order();
             let mut long_chunk = None;
             if let Some(&(_, index)) = order.first() {
                 let left = match self.seqs[index].phase {

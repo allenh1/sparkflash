@@ -30,7 +30,8 @@
 #
 # The conformance checks boot the arm's own fixture, not a served server:
 #   dense     SPARKFLASH_CONFORMANCE_CHECKPOINT, or a synthetic checkpoint this script writes
-#             with scripts/dense-synthetic-checkpoint.py from SPARKFLASH_TOKENIZER_DIR
+#             with scripts/dense-synthetic-checkpoint.py from SPARKFLASH_TOKENIZER_DIR when the
+#             caller named no path; a named path that is not a directory is refused
 #   GLM       the synthetic small checkpoint the arm writes
 #   Qwen      the synthetic tiny checkpoint the arm writes
 #   Inkling   the tiny source fixture the device tests share
@@ -155,7 +156,9 @@ if [ -z "$CRATE" ]; then
             CRATE="sparkflash-model-inkling2" ;;
         runtime) CRATE="sparkflash-runtime" ;;
         dory|dory1|dory-1)
-            echo "onboard-gate: the Dory arm has no generated conformance checks yet; nothing to gate and no first reference to capture" >&2
+            # The served checks and the capture are real; the conformance step is what does not
+            # exist yet, and this gate runs it first by contract.
+            echo "onboard-gate: the Dory arm has no generated conformance checks yet, so this gate cannot run its first step; run scripts/served-gate.py and scripts/numerics.py capture directly, or add Dory's conformance fixture first" >&2
             exit 2
             ;;
         *)
@@ -211,8 +214,14 @@ fi
 # The dense arm's fixture is a checkpoint, not a type: write the one the script has always used
 # when the caller did not name a path. The tokenizer only fixes the vocabulary; the checks read
 # token ids, not words.
+FIXTURE_DEFAULTED=0
 if [ -z "$FIXTURE" ] && [ "$CRATE" = "sparkflash-model-dense" ]; then
-    FIXTURE="${SPARKFLASH_CONFORMANCE_CHECKPOINT:-$ROOT/target/conformance/dense-synthetic}"
+    if [ -n "${SPARKFLASH_CONFORMANCE_CHECKPOINT:-}" ]; then
+        FIXTURE="$SPARKFLASH_CONFORMANCE_CHECKPOINT"
+    else
+        FIXTURE="$ROOT/target/conformance/dense-synthetic"
+        FIXTURE_DEFAULTED=1
+    fi
 fi
 if [ -n "$FIXTURE" ]; then
     export SPARKFLASH_CONFORMANCE_CHECKPOINT="$FIXTURE"
@@ -227,6 +236,10 @@ CONFORMANCE=(cargo test -p "$CRATE" --lib "conformance::" -- --ignored --nocaptu
 
 FIXTURE_CMD=()
 if [ "$CRATE" = "sparkflash-model-dense" ] && [ ! -d "$FIXTURE" ]; then
+    if [ "$FIXTURE_DEFAULTED" -eq 0 ]; then
+        echo "onboard-gate: fixture $FIXTURE is not a directory; a path the caller named is never replaced with a synthetic checkpoint" >&2
+        exit 2
+    fi
     TOKENIZER="${SPARKFLASH_TOKENIZER_DIR:-$ROOT/reference}"
     FIXTURE_CMD=(python3 "$ROOT/scripts/dense-synthetic-checkpoint.py" "$TOKENIZER" "$FIXTURE"
         --layers 2 --hidden 1024 --intermediate 2816 --context 512)

@@ -141,6 +141,8 @@ pub fn frame_sampling(sampler: Option<Tp4FrameSampler>) -> Sampling {
         frequency_penalty: f32::from_bits(sampler.frequency_penalty_bits),
         seed: sampler.seed,
         prompt_len: 0,
+        // A worker never answers a request's logprobs; rank 0's own sampler carries that.
+        logprobs: false,
     }
 }
 
@@ -975,6 +977,7 @@ mod tests {
             frequency_penalty: 0.25,
             seed: 11,
             prompt_len: 0,
+            logprobs: false,
         };
         assert_eq!(frame_sampling(sampler_frame(&sampled)), sampled);
         // A greedy request with a penalty is not the default: its argmax moves.

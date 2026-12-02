@@ -259,9 +259,10 @@ impl GlmSequence {
     /// [DeviceRank::prefill_chunk] of the prompt [DeviceRank::begin_prefill] started, as the old
     /// serving loop's `prompt_part` ran it.
     ///
-    /// `after` is the prompt's remaining rows ([Pass::prompt_end]): the old loop passed the
-    /// prompt's whole end to every chunk, and the block drafter's window commits read it, so a
-    /// chunk that used its own end instead would move the drafter's rows.
+    /// `after` is the prompt's remaining rows ([Pass::prompt_end]). The block drafter's window
+    /// commits read the prompt's whole end, so every chunk passes it; the old serving loop
+    /// passed each chunk's own end instead, which committed a later chunk's drafter rows against
+    /// the wrong boundary.
     fn bulk_chunk(
         &mut self,
         rank: &mut DeviceRank,
@@ -396,9 +397,9 @@ pub struct VerifyRows {
 /// The arm's draft source: the checkpoint's MTP layer, or a loaded DFlash 2 block drafter.
 ///
 /// This is the round the arm's old serving fusion ran, expressed on the runtime's
-/// [Drafter] contract: [GlmSequence::draft_after] proposes the chain,
+/// [Drafter] contract: `GlmSequence::draft_after` proposes the chain,
 /// [DeviceRank::verify_batch] verifies every member's anchor and drafts in one pass, and
-/// [GlmSequence::settle] keeps the leading run. The runtime decides when rows are shared
+/// `GlmSequence::settle` keeps the leading run. The runtime decides when rows are shared
 /// ([Drafter::budget], [Drafter::wall]), which member walks alone, and how deep a chain is; the
 /// arm states only what its rank can verify in one step.
 pub struct GlmDrafter {

@@ -4937,6 +4937,20 @@ fn open_glm_tp4_rank(config: &Tp4RankConfig) -> Result<Box<dyn Tp4RankApi>, Stri
     }))
 }
 
+/// The lanes a `--tp4-rank` group opens without `--concurrency`: the plan's four, which leaves
+/// the arm's row width room for a draft row a member. An operator who wants the whole width
+/// passes `--concurrency`.
+#[cfg(feature = "tp4-serve")]
+const DEFAULT_GROUP_LANES: usize = 4;
+
+/// The lanes a group opens: the operator's `--concurrency`, else [DEFAULT_GROUP_LANES] capped
+/// by what the arm's runtime states. An explicit count is passed through untouched, so an arm
+/// that refuses it says why.
+#[cfg(feature = "tp4-serve")]
+fn group_lanes(requested: Option<usize>, limit: usize) -> usize {
+    requested.unwrap_or(DEFAULT_GROUP_LANES.min(limit))
+}
+
 /// Opens one GLM-5.3-Flash rank of the serve-owned group stepping `lanes` fused lanes
 /// ([Glm5NextDeviceBackend::enable_group_fusion]).
 ///
@@ -4963,12 +4977,17 @@ fn open_glm_lanes(
         config.context,
     )
     .map_err(|error| error.to_string())?;
-    // The operator's count when given, else the width this rank's walk states.
+    // The operator's count when given, else the plan's four lanes: a member keeps draft rows
+    // only while the batch is narrower than the arm's row width, which is the trade the docs
+    // name (docs/engine/03-runtime.md).
     let lanes = match lanes {
         Some(lanes) => lanes,
-        None => backend
-            .lane_limit()
-            .map_err(|error| format!("the group's lane width: {error}"))?,
+        None => group_lanes(
+            None,
+            backend
+                .lane_limit()
+                .map_err(|error| format!("the group's lane width: {error}"))?,
+        ),
     };
     backend
         .enable_speculation(drafts, policy)
@@ -5219,12 +5238,15 @@ fn open_qwen_lanes(
     // The backend's own CUDA handle holds the primary context the collective was opened in
     // (releases are refcounted), so this one may go once the rank is loaded.
     let (mut backend, _cuda, _) = load_qwen_tp4_rank(config)?;
-    // The operator's count when given, else the width this rank's walk states.
+    // The operator's count when given, else the plan's four lanes (as for GLM).
     let lanes = match lanes {
         Some(lanes) => lanes,
-        None => backend
-            .lane_limit()
-            .map_err(|error| format!("the group's lane width: {error}"))?,
+        None => group_lanes(
+            None,
+            backend
+                .lane_limit()
+                .map_err(|error| format!("the group's lane width: {error}"))?,
+        ),
     };
     if config.rank == 0 {
         let hub = Tp4ControlHub::start(config.control_address(), config.world_size, config.timeout)
@@ -5649,6 +5671,7 @@ fn tp4_sampling(job: &Job) -> Tp4Sampling {
             frequency_penalty: job.frequency_penalty,
             seed: job.seed,
             prompt_len: job.prompt_tokens.len(),
+            logprobs: !job.logprobs.is_empty(),
         },
         logits,
         // The sampler's greedy rule: zero, below it or NaN draws nothing. A penalty moves the
@@ -5658,7 +5681,7 @@ fn tp4_sampling(job: &Job) -> Tp4Sampling {
             && job.repetition_penalty == 1.0
             && job.presence_penalty == 0.0
             && job.frequency_penalty == 0.0
-            && !logits
+            && job.logprobs.is_empty()
             && job.forced_tokens.is_empty(),
     }
 }
