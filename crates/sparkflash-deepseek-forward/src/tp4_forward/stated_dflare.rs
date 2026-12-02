@@ -42,8 +42,8 @@ use sparkflash_kernels::images::Image;
 use sparkflash_model::backend::BackendError;
 use sparkflash_ops::calls;
 use sparkflash_ops::dflare::{
-    DRAFT_FILE, DflareConfig, DflareDevice, DflareTarget, DraftModel, DraftState, Route,
-    StateSizes, TapSink,
+    BlockScratch, DRAFT_FILE, DflareConfig, DflareDevice, DflareTarget, DraftModel, DraftState,
+    RoundBlock, Route, StateSizes, TapSink,
 };
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{Bound, KernelTable, Launcher};
@@ -53,6 +53,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const DOMAIN: &str = "stated_dflare";
+
+/// The most blocks one drafting round holds: its scratch is this many blocks at the most, and a
+/// step with more lanes drafts them a round at a time.
+const ROUND_BLOCKS: usize = 16;
 
 fn fail(message: impl std::fmt::Display) -> BackendError {
     BackendError::new(DOMAIN, message.to_string())
@@ -101,6 +105,7 @@ struct ArmParts {
     staging: Deviceptr,
     /// `[world][widest]` f32: each rank's slot of a sum's exchange.
     gather: Deviceptr,
+    /// The f32 values one exchange of a sum carries; a wider sum goes a run of them at a time.
     widest: usize,
 }
 
@@ -175,31 +180,6 @@ impl DflareDevice for Arm<'_, '_> {
         crate::plan::vocab_per_rank()
     }
 
-    fn gemv(
-        &self,
-        weight: Deviceptr,
-        input: Deviceptr,
-        out: Deviceptr,
-        rows: usize,
-        columns: usize,
-    ) -> Result<(), String> {
-        self.tiled(weight, (input, out), (rows, columns), 1, true)
-            .map_err(|error| error.to_string())
-    }
-
-    fn gemv_batch(
-        &self,
-        weight: Deviceptr,
-        input: Deviceptr,
-        out: Deviceptr,
-        rows: usize,
-        columns: usize,
-        batch: usize,
-    ) -> Result<(), String> {
-        self.tiled(weight, (input, out), (rows, columns), batch, true)
-            .map_err(|error| error.to_string())
-    }
-
     fn project(
         &self,
         route: Route,
@@ -228,24 +208,30 @@ impl DflareDevice for Arm<'_, '_> {
             )));
         }
         let parts = self.parts;
-        if elements > parts.widest || !elements.is_multiple_of(4) {
+        if !elements.is_multiple_of(4) {
             return Err(fail(format!(
-                "a sum of {elements} drafter values: the slots hold {} a rank, in whole groups of \
-                 four",
-                parts.widest
+                "a sum of {elements} drafter values: the slots hold whole groups of four"
             )));
         }
-        let bytes = elements * 4;
-        let mine = Deviceptr(parts.gather.0 + (rank * bytes) as u64);
         let cuda = self.device.cuda;
-        cuda.copy_dtod_async(&mine, &pointer, bytes).map_err(fail)?;
-        self.device
-            .exchange_slots(parts.gather.0, 2 * elements, rank, "drafter sum")
-            .map_err(fail)?;
-        self.call(
-            parts.sum_slots,
-            calls::sum_slots(pointer.0, parts.gather.0, elements, rank, world),
-        )
+        // A round's blocks sum side by side: as many of them an exchange as its slot holds.
+        let mut done = 0;
+        while done < elements {
+            let take = parts.widest.min(elements - done);
+            let bytes = take * 4;
+            let values = Deviceptr(pointer.0 + (done * 4) as u64);
+            let mine = Deviceptr(parts.gather.0 + (rank * bytes) as u64);
+            cuda.copy_dtod_async(&mine, &values, bytes).map_err(fail)?;
+            self.device
+                .exchange_slots(parts.gather.0, 2 * take, rank, "drafter sum")
+                .map_err(fail)?;
+            self.call(
+                parts.sum_slots,
+                calls::sum_slots(values.0, parts.gather.0, take, rank, world),
+            )?;
+            done += take;
+        }
+        Ok(())
     }
 
     fn embed_normed(&self, local: u32, out: Deviceptr) -> Result<(), BackendError> {
@@ -312,6 +298,8 @@ pub(super) struct DflareDraft {
     /// Per lane, its state and its feature rows; with no lanes attached the single sequence's,
     /// whose rings and feature rows are its own (`owned`).
     states: RefCell<BTreeMap<usize, LaneState>>,
+    /// The drafting rounds' scratch, as many blocks as the widest round so far.
+    scratch: RefCell<Option<BlockScratch>>,
     allocations: Vec<Deviceptr>,
 }
 
@@ -380,8 +368,14 @@ impl DflareDraft {
         };
         let world = device.routed_geometry.world;
         let block = config.block_size;
-        // The widest sum: a block's rows of the hidden, or every rank's pick slots.
-        let widest = (block * device.dim).max(world * 4).next_multiple_of(4);
+        // One exchange of a sum: whole blocks' rows of the hidden, as many as the widest slot an
+        // exchange round carries (the hidden times [super::rows::R_MAX] as BF16) holds, and at
+        // the least one block's, or every rank's pick slots.
+        let block_sum = block * device.dim;
+        let round = device.dim * super::rows::R_MAX / 2;
+        let widest = (block_sum * (round / block_sum).max(1))
+            .max(world * 4)
+            .next_multiple_of(4);
         let parts = ArmParts {
             sum_slots,
             embed,
@@ -435,6 +429,7 @@ impl DflareDraft {
             sink,
             sizes,
             states: RefCell::new(BTreeMap::new()),
+            scratch: RefCell::new(None),
             allocations,
         })
     }
@@ -469,6 +464,32 @@ impl DflareDraft {
         }
     }
 
+    /// The lane a segment's or a block's `lane` names: a single-sequence step's implicit one is
+    /// the selected lane's.
+    fn lane(device: &DeviceLayer<'_>, lane: usize) -> usize {
+        match (lane, device.lanes.as_ref()) {
+            (super::lanes::NO_LANE, Some(lanes)) => lanes.selected,
+            _ => lane,
+        }
+    }
+
+    /// Scratch for a round of `blocks` blocks: the one at hand, or a wider one in its place (no
+    /// launch reads the old one: a round ends drained).
+    fn reserve(&self, arm: &Arm<'_, '_>, blocks: usize) -> Result<(), String> {
+        let mut scratch = self.scratch.borrow_mut();
+        if scratch.as_ref().is_some_and(|held| held.blocks() >= blocks) {
+            return Ok(());
+        }
+        if let Some(held) = scratch.take() {
+            let cuda = arm.device.cuda;
+            cuda.synchronize()?;
+            let [arena] = held.buffers();
+            cuda.free_buffers(&[&arena]);
+        }
+        *scratch = Some(BlockScratch::allocate(arm, &self.model, blocks)?);
+        Ok(())
+    }
+
     /// Lane `lane`'s state, opened on first use over the lane's rings and features (the single
     /// sequence's over its own arena), and its feature rows.
     fn with_state<T>(
@@ -478,11 +499,7 @@ impl DflareDraft {
         run: impl FnOnce(&mut DraftState, Deviceptr) -> Result<T, String>,
     ) -> Result<T, String> {
         let device = arm.device;
-        // A single-sequence step's implicit segment is the selected lane's.
-        let lane = match (lane, device.lanes.as_ref()) {
-            (super::lanes::NO_LANE, Some(lanes)) => lanes.selected,
-            _ => lane,
-        };
+        let lane = Self::lane(device, lane);
         let mut states = self.states.borrow_mut();
         if let std::collections::btree_map::Entry::Vacant(vacant) = states.entry(lane) {
             let pointers = device
@@ -602,7 +619,9 @@ impl DflareDraft {
     }
 
     /// Each block's `k` drafts and the probability the drafter gave each, in block order (every
-    /// rank the same blocks in the same order: each draft's sums are the group's).
+    /// rank the same blocks in the same order: each draft's sums are the group's). The blocks
+    /// draft a round together, up to [ROUND_BLOCKS] of them and a lane once a round: one pass of
+    /// the drafter over every block's rows, its weights and the head read once.
     ///
     /// # Errors
     /// A device failure, or a block whose anchor the lane's context does not reach.
@@ -619,29 +638,62 @@ impl DflareDraft {
             parts: &self.parts,
         };
         let mut out = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            let drafts = self.with_state(&arm, block.lane, |state, features| {
-                if block.d > state.committed() || block.d == 0 {
-                    return Err(format!(
-                        "stated dflare: a block at {} past the lane's context of {}",
-                        block.d,
-                        state.committed()
-                    ));
+        let mut rest = blocks;
+        while !rest.is_empty() {
+            let mut lanes: Vec<usize> = Vec::new();
+            for block in rest.iter().take(ROUND_BLOCKS) {
+                let lane = Self::lane(device, block.lane);
+                if lanes.contains(&lane) {
+                    break;
                 }
-                self.align(device.cuda, state, features, block.d)?;
-                let (inv_t, seed) = block.sampler.draft_noise();
-                let noise = (inv_t != 0 || seed != 0).then(|| (f32::from_bits(inv_t as u32), seed));
-                state
-                    .draft(&arm, &self.model, block.anchor, k, noise)
-                    .map_err(|error| format!("stated dflare draft: {error}"))
-            })?;
-            out.push(drafts);
+                lanes.push(lane);
+            }
+            let (round, later) = rest.split_at(lanes.len());
+            rest = later;
+            for block in round {
+                self.with_state(&arm, block.lane, |state, features| {
+                    if block.d > state.committed() || block.d == 0 {
+                        return Err(format!(
+                            "stated dflare: a block at {} past the lane's context of {}",
+                            block.d,
+                            state.committed()
+                        ));
+                    }
+                    self.align(device.cuda, state, features, block.d)
+                })?;
+            }
+            self.reserve(&arm, round.len())?;
+            let states = self.states.borrow();
+            let scratch = self.scratch.borrow();
+            let scratch = scratch.as_ref().ok_or("stated dflare: no round scratch")?;
+            let round: Vec<RoundBlock<'_>> = round
+                .iter()
+                .zip(&lanes)
+                .map(|(block, lane)| {
+                    let (inv_t, seed) = block.sampler.draft_noise();
+                    RoundBlock {
+                        state: &states[lane].state,
+                        anchor: block.anchor,
+                        noise: (inv_t != 0 || seed != 0)
+                            .then(|| (f32::from_bits(inv_t as u32), seed)),
+                    }
+                })
+                .collect();
+            out.extend(
+                scratch
+                    .draft(&arm, &self.model, &round, k)
+                    .map_err(|error| format!("stated dflare draft: {error}"))?,
+            );
         }
         DflareDevice::check_device(&arm)?;
         Ok(out)
     }
 
     pub(super) fn release(mut self, cuda: &Cuda) {
+        if let Some(scratch) = self.scratch.get_mut().take() {
+            let [arena] = scratch.buffers();
+            cuda.free_buffers(&[&arena]);
+        }
         for entry in std::mem::take(self.states.get_mut()).into_values() {
             let [arena] = entry.state.buffers();
             cuda.free_buffers(&[&arena]);
