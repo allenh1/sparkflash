@@ -358,7 +358,11 @@ impl RowsState {
     ) -> Result<(), String> {
         cuda.launch(
             self.kernels.hc_collapse,
-            (5120 / 256, k as u32, groups as u32),
+            (
+                (crate::plan::hidden() / 256) as u32,
+                k as u32,
+                groups as u32,
+            ),
             (256, 1, 1),
             &[pre_mix, stream, out, certified_count, stride as u64],
         )
@@ -392,8 +396,8 @@ impl RowsState {
         share: Option<(&super::bulk::MoeShare, usize)>,
     ) -> Result<Self, String> {
         let refuse = |what: &str| Err(format!("rows: {what}"));
-        if device.dim != 5120 || device.hc_mult != 4 {
-            return refuse("the row kernels hold dim 5120 and hc 4 only");
+        if device.dim != crate::plan::hidden() || device.hc_mult != crate::plan::hc_mult() {
+            return refuse("the row kernels hold the plan dim and hc only");
         }
         if !device.opt_seams_active()
             || device.opt_rope.is_none()
@@ -564,14 +568,17 @@ impl RowsState {
             .engram
             .as_ref()
             .map_or((32, 8), |engram| (engram.inner, engram.out_width));
-        let chunks = crate::tp4_tail::CHUNKS_PER_RANK;
+        let chunks = crate::tp4_tail::chunks_per_rank();
         let index_heads = device.index_n_heads;
         let index_cols = index_heads * device.index_head_dim;
         let head_width = device.head_width as usize;
+        let selected_stride = crate::plan::selected_stride();
+        let attn_heads = crate::plan::heads_per_rank();
+        let attn_max_attended = crate::plan::max_attended();
         let r = cap.max(R_MAX);
         // The drafter runs several sequences' blocks through the row buffers at once: they hold
         // that many rows even where a step holds R_MAX.
-        let d = r.max(super::draft::DRAFT_ROWS);
+        let d = r.max(super::draft::draft_rows());
         let moe_way = match share {
             Some((share, _)) if share.stride != d || r <= R_MAX => {
                 return refuse("a bulk share's ways hold the rows of a bulk state");
@@ -635,10 +642,10 @@ impl RowsState {
             shared_gate: alloc(2 * d * shared_local * 4)?,
             shared_swiglu: alloc(d * shared_local * 4)?,
             shared_out: alloc(d * dim * 4)?,
-            selected: alloc(r * SELECTED_STRIDE * 4)?,
-            attn_scores: alloc(R_MAX * ATTN_HEADS * ATTN_MAX_ATTENDED * 4)?,
-            attn_probs: alloc(R_MAX * ATTN_MAX_ATTENDED * ATTN_HEADS * 4)?,
-            attn_ssum: alloc(R_MAX * ATTN_HEADS * 4)?,
+            selected: alloc(r * selected_stride * 4)?,
+            attn_scores: alloc(R_MAX * attn_heads * attn_max_attended * 4)?,
+            attn_probs: alloc(R_MAX * attn_max_attended * attn_heads * 4)?,
+            attn_ssum: alloc(R_MAX * attn_heads * 4)?,
             masks: alloc(r * mask_bytes)?,
             seam_partials: alloc(d * SEAM_PARTIAL_FLOATS * 4)?,
             seam_row_buf: alloc(d * dim * 4)?,
@@ -666,7 +673,7 @@ impl RowsState {
             group_normed: alloc(R_MAX * head_width * 2)?,
             group_key_f32: alloc(R_MAX * device.index_head_dim * 4)?,
             group_key_bf16: alloc(R_MAX * device.index_head_dim * 2)?,
-            logits: alloc(R_MAX * crate::tp4_tail::VOCAB_PER_RANK * 4)?,
+            logits: alloc(R_MAX * crate::plan::vocab_per_rank() * 4)?,
             topc_gather: alloc(GATHER_WORLD * R_MAX * super::sample::TOPC_WORDS * 4)?,
             embed_gather: alloc(GATHER_WORLD * r * dim * 2)?,
         };
@@ -782,9 +789,6 @@ impl RowsState {
     }
 }
 
-/// The selected list's row stride in u32 ids (`workspace.selected` is 2,048 B).
-const SELECTED_STRIDE: usize = 512;
-
 /// The pieces opt_select_scores_segs scores a step's segments in: each segment's rows in runs of
 /// at most SELECT_SEG_ROWS, as (first step row, rows). At most R_MAX of them.
 fn select_pieces(segs: &[super::lanes::Seg]) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -795,16 +799,19 @@ fn select_pieces(segs: &[super::lanes::Seg]) -> impl Iterator<Item = (usize, usi
     })
 }
 
-/// The split attention's heads a rank and slots a row (OR_A3_HEADS, OR_A_MAX_ATTENDED), and the
-/// slots a scores block takes (OR_A3_CHUNK).
-const ATTN_HEADS: usize = 16;
-const ATTN_MAX_ATTENDED: usize = 640;
+/// The split attention's slots a scores block takes (OR_A3_CHUNK, a kernel tile, not model
+/// geometry). The heads a rank and the slots a row are the plan's geometry
+/// (`heads_per_rank`, `max_attended`).
 const ATTN_SCORE_CHUNK: usize = 32;
 
 /// opt_select_scores_rows' positions a tile (SR_TILE), and the blocks a batched select's scores
 /// spread over (each strides over its row's tiles).
 const SELECT_SCORE_TILE: usize = 16;
-const SELECT_SCORE_BLOCKS: usize = 384;
+
+/// The batched score launch's block cap, read from the select instance entry that built the body.
+fn select_score_blocks() -> usize {
+    sparkflash_kernels::instances::capacities::OPT_SELECT_SM121_SCORE_BLOCKS
+}
 
 /// opt_select_scores_seg's heads, positions a tile and rows (SG_HEADS, SG_TILE, SG_ROWS), and the
 /// blocks its tiles spread over (SPARKFLASH_SEG_BLOCKS overrides).
@@ -954,10 +961,18 @@ impl DeviceLayer<'_> {
         (_world, rank): (usize, usize),
         spans: bool,
     ) -> Result<(), String> {
-        if self.dim != HIDDEN || self.hc_mult != 4 || n == 0 || n > total || total > rows.cap {
+        if self.dim != crate::plan::hidden()
+            || self.hc_mult != 4
+            || n == 0
+            || n > total
+            || total > rows.cap
+        {
             return Err(format!(
                 "rows: the device embedding gather takes 1..={} rows of {} x 4, not {n} of {total} rows of {} x {}",
-                rows.cap, HIDDEN, self.dim, self.hc_mult
+                rows.cap,
+                crate::plan::hidden(),
+                self.dim,
+                self.hc_mult
             ));
         }
         if let Some(table) = self.embed_table
@@ -980,7 +995,7 @@ impl DeviceLayer<'_> {
                 embed,
                 ids,
                 rank as u64,
-                crate::tp4_tail::VOCAB_PER_RANK as u64,
+                crate::plan::vocab_per_rank() as u64,
                 gather + (rank * count * 2) as u64,
             ],
         )?;
@@ -1000,7 +1015,7 @@ impl DeviceLayer<'_> {
                 gather,
                 ids,
                 n as u64,
-                crate::tp4_tail::VOCAB_PER_RANK as u64,
+                crate::plan::vocab_per_rank() as u64,
                 noise,
                 rows.b.stream,
                 rows.b.pre_mix,
@@ -1026,7 +1041,7 @@ impl DeviceLayer<'_> {
         let Some((world, rank)) = self.device_exchange() else {
             return Ok(());
         };
-        let count = crate::tp4_tail::VOCAB_PER_RANK * self.dim;
+        let count = crate::plan::vocab_per_rank() * self.dim;
         let table = self.cuda.alloc(world * count * 2, &mut 0)?;
         self.cuda.copy_dtod(
             &Deviceptr(table.0 + (rank * count * 2) as u64),
@@ -1050,7 +1065,7 @@ impl DeviceLayer<'_> {
 
     /// Counts positions ..`end` as appended to the caches of layers `from..` without running those
     /// layers on them: a prefill's rows that stop after the encoder. Those layers' windows over them
-    /// hold stale rows, which only the decoder's warm-up rows read ([super::batch::DECODER_WARM]).
+    /// hold stale rows, which only the decoder's warm-up rows read ([super::batch::decoder_warm]).
     pub(super) fn skip_rows(&mut self, from: usize, end: usize) {
         for count in self.appended_rows.iter_mut().skip(from) {
             *count = end;
@@ -2539,6 +2554,7 @@ impl DeviceLayer<'_> {
         n: usize,
     ) -> Result<(), String> {
         let b = rows.b;
+        let selected_stride = crate::plan::selected_stride();
         let saved = self.buffers;
         // The row views replace the ring's three scratch pointers only: its other pointers are the
         // selected lane's, which the rows below may change.
@@ -2568,8 +2584,8 @@ impl DeviceLayer<'_> {
                 self.buffers.workspace.q_normed =
                     span(b.q_normed + (row * lora * 2) as u64, lora * 2);
                 self.buffers.workspace.selected = span(
-                    b.selected + (row * SELECTED_STRIDE * 4) as u64,
-                    SELECTED_STRIDE * 4,
+                    b.selected + (row * selected_stride * 4) as u64,
+                    selected_stride * 4,
                 );
                 if let Some(ring) = self.seam_ring.as_mut() {
                     ring.candidate_mask = Deviceptr(b.masks + (row * rows.mask_bytes) as u64);
@@ -2708,6 +2724,7 @@ impl DeviceLayer<'_> {
             return Err(Self::refusal("rows select"));
         };
         let b = rows.b;
+        let selected_stride = crate::plan::selected_stride();
         let n: usize = segs.iter().map(|seg| seg.n).sum();
         let keys =
             ring.index_keys.0 + (owner * self.max_positions * self.index_head_dim * 4) as u64;
@@ -2759,7 +2776,7 @@ impl DeviceLayer<'_> {
                 self.candidate_topk_blocks as u64,
                 self.candidate_block_size as u64,
                 stride as u64,
-                SELECTED_STRIDE as u64,
+                selected_stride as u64,
                 (rows.mask_bytes / 4) as u64,
                 (reach + reach.div_ceil(4)) as u64,
             ],
@@ -2795,6 +2812,7 @@ impl DeviceLayer<'_> {
             return Err(Self::refusal("rows select"));
         };
         let b = rows.b;
+        let selected_stride = crate::plan::selected_stride();
         let heads = self.index_n_heads;
         let index_cols = heads * self.index_head_dim;
         let row0 = seg.row0;
@@ -2831,7 +2849,7 @@ impl DeviceLayer<'_> {
             )?;
         } else {
             let tiles = reach.div_ceil(SELECT_SCORE_TILE);
-            let blocks = tiles.min((SELECT_SCORE_BLOCKS / seg.n).max(1));
+            let blocks = tiles.min((select_score_blocks() / seg.n).max(1));
             self.cuda.launch(
                 scores_rows,
                 (blocks as u32, seg.n as u32, 1),
@@ -2854,7 +2872,7 @@ impl DeviceLayer<'_> {
             (1024, 1, 1),
             &[
                 select.scores_out.0,
-                b.selected + (row0 * SELECTED_STRIDE * 4) as u64,
+                b.selected + (row0 * selected_stride * 4) as u64,
                 if mask_mode == 1 { masks } else { 0 },
                 if mask_mode == 2 { masks } else { 0 },
                 select.scratch.0,
@@ -2866,7 +2884,7 @@ impl DeviceLayer<'_> {
                 self.candidate_topk_blocks as u64,
                 self.candidate_block_size as u64,
                 stride as u64,
-                SELECTED_STRIDE as u64,
+                selected_stride as u64,
                 (rows.mask_bytes / 4) as u64,
                 (reach + reach.div_ceil(4)) as u64,
             ],
@@ -3314,6 +3332,9 @@ impl DeviceLayer<'_> {
         n: usize,
     ) -> Result<(), String> {
         let b = rows.b;
+        let selected_stride = crate::plan::selected_stride();
+        let attn_heads = crate::plan::heads_per_rank();
+        let attn_max_attended = crate::plan::max_attended();
         let ratio = self
             .compress_ratio
             .get(layer)
@@ -3330,7 +3351,7 @@ impl DeviceLayer<'_> {
         let bulk_attn = rows
             .bulk
             .as_ref()
-            .filter(|_| n > R_MAX && self.heads_per_rank == 16)
+            .filter(|_| n > R_MAX && usize::try_from(self.heads_per_rank).ok() == Some(attn_heads))
             .map(|bulk| bulk.k.attn);
         let (cos, sin) = self.rows_rope_tables(layer)?;
         let q_row = (rows.q_cols * 2) as u64;
@@ -3338,7 +3359,9 @@ impl DeviceLayer<'_> {
         // attention runs every lane's rows in one launch with the row table.
         let segs = self.step_segs(p0, n);
         let table = self.row_table(rows, &segs).filter(|_| {
-            bulk_attn.is_none() && rows.kernels.attn_split.is_some() && self.heads_per_rank == 16
+            bulk_attn.is_none()
+                && rows.kernels.attn_split.is_some()
+                && usize::try_from(self.heads_per_rank).ok() == Some(attn_heads)
         });
         let last = segs.last().copied();
         for seg in Self::row_units(&segs, table) {
@@ -3363,18 +3386,20 @@ impl DeviceLayer<'_> {
                 )
             };
             let (row0, count) = (seg.row0 as u64, seg.n as u32);
-            let selected = b.selected + row0 * (SELECTED_STRIDE * 4) as u64;
+            let selected = b.selected + row0 * (selected_stride * 4) as u64;
             let attn_body = b.attn_body + row0 * q_row;
             let geometry = [seg.p0 as u64, ratio as u64, self.index_topk as u64];
-            let ring = [SELECTED_STRIDE as u64, self.kv_ring.rows() as u64];
+            let ring = [selected_stride as u64, self.kv_ring.rows() as u64];
             match (bulk_attn, rows.kernels.attn_split) {
-                (None, Some([scores, softmax, values])) if self.heads_per_rank == 16 => {
+                (None, Some([scores, softmax, values]))
+                    if usize::try_from(self.heads_per_rank).ok() == Some(attn_heads) =>
+                {
                     let attn_scores =
-                        b.attn_scores + row0 * (ATTN_HEADS * ATTN_MAX_ATTENDED * 4) as u64;
+                        b.attn_scores + row0 * (attn_heads * attn_max_attended * 4) as u64;
                     let attn_probs =
-                        b.attn_probs + row0 * (ATTN_MAX_ATTENDED * ATTN_HEADS * 4) as u64;
-                    let attn_ssum = b.attn_ssum + row0 * (ATTN_HEADS * 4) as u64;
-                    let chunks = ATTN_MAX_ATTENDED.div_ceil(ATTN_SCORE_CHUNK) as u32;
+                        b.attn_probs + row0 * (attn_max_attended * attn_heads * 4) as u64;
+                    let attn_ssum = b.attn_ssum + row0 * (attn_heads * 4) as u64;
+                    let chunks = attn_max_attended.div_ceil(ATTN_SCORE_CHUNK) as u32;
                     let mut args = vec![
                         b.q + row0 * q_row,
                         kv_fp4,
@@ -3393,7 +3418,7 @@ impl DeviceLayer<'_> {
                     args.extend(geometry);
                     args.push(table.unwrap_or(0));
                     self.cuda
-                        .launch(softmax, (ATTN_HEADS as u32, count, 1), (256, 1, 1), &args)?;
+                        .launch(softmax, (attn_heads as u32, count, 1), (256, 1, 1), &args)?;
                     let mut args = vec![
                         kv_fp4,
                         kv_scales,
@@ -3456,14 +3481,14 @@ impl DeviceLayer<'_> {
     fn rows_output(&mut self, rows: &RowsState, layer: usize, n: usize) -> Result<(), String> {
         let b = rows.b;
         let bind = self.attention.ok_or("rows output: no attention bind")?;
-        let lookup = |name: String| -> Result<(Deviceptr, Deviceptr), String> {
+        let lookup = |name: &str| -> Result<(Deviceptr, Deviceptr), String> {
             bind.pointers
-                .get(&name)
+                .get(name)
                 .copied()
                 .ok_or_else(|| format!("rows output: the bind has no {name}"))
         };
-        let wo_a = lookup(format!("layers.{layer}.attn.wo_a.weight"))?;
-        let wo_b = lookup(format!("layers.{layer}.attn.wo_b.weight"))?;
+        let wo_a = lookup(crate::plan::layer_claim(layer, "attn.wo_a.weight"))?;
+        let wo_b = lookup(crate::plan::layer_claim(layer, "attn.wo_b.weight"))?;
         let geometry = self.out_geometry;
         let groups = geometry.groups as u64;
         let (cols, inner) = (geometry.o_lora_rank as u64, geometry.group_inner as u64);
@@ -3854,7 +3879,7 @@ impl DeviceLayer<'_> {
             &[
                 block_max,
                 block_arg,
-                crate::tp4_tail::CHUNKS_PER_RANK as u64,
+                crate::tp4_tail::chunks_per_rank() as u64,
                 slot,
                 slot + (n * 4) as u64,
             ],
@@ -3869,7 +3894,7 @@ impl DeviceLayer<'_> {
                 gather,
                 n as u64,
                 world as u64,
-                crate::tp4_tail::VOCAB_PER_RANK as u64,
+                crate::plan::vocab_per_rank() as u64,
                 ids_out,
                 values_out,
             ],
@@ -3949,7 +3974,7 @@ impl DeviceLayer<'_> {
             &[
                 b.lm_block_max,
                 b.lm_block_arg,
-                crate::tp4_tail::CHUNKS_PER_RANK as u64,
+                crate::tp4_tail::chunks_per_rank() as u64,
                 b.lm_value,
                 b.lm_index,
             ],
@@ -4019,8 +4044,8 @@ impl DeviceLayer<'_> {
             step_seq: 0,
         };
         sparkflash_kernels::rmsnorm_launch::launch(self.cuda, self.row_norm.1, &norm)?;
-        let chunks = crate::tp4_tail::CHUNKS_PER_RANK;
-        let vocab = crate::tp4_tail::VOCAB_PER_RANK;
+        let chunks = crate::tp4_tail::chunks_per_rank();
+        let vocab = crate::plan::vocab_per_rank();
         let truncated: Vec<bool> = samplers.iter().map(|(s, _)| s.truncated()).collect();
         let any_truncated = truncated.iter().any(|&cut| cut);
         // A constrained row needs raw logits on the host; every other row keeps its own path.
@@ -4347,7 +4372,7 @@ impl DeviceLayer<'_> {
                 let w = &gathered[(rank * n + row) * 4..(rank * n + row) * 4 + 4];
                 let value = f32::from_bits((u32::from(w[0]) << 16) | u32::from(w[1]));
                 let index = ((u32::from(w[2]) << 16) | u32::from(w[3]))
-                    + (rank * crate::tp4_tail::VOCAB_PER_RANK) as u32;
+                    + (rank * crate::plan::vocab_per_rank()) as u32;
                 if !winner.2 || value > winner.0 {
                     winner = (value, index, true);
                 }

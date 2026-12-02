@@ -24,7 +24,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use sparkflash_engine::config::ModelConfig;
+use crate::plan::ModelConfig;
 use sparkflash_engine::dtype::DType;
 use sparkflash_engine::forward::moe::{
     MoeDeviceBackend, MoeScratch, add_shared_expert, routed_forward,
@@ -50,15 +50,33 @@ use sparkflash_kernels::routed_gate_up_ref as gate_up_ref;
 use sparkflash_kernels::router_launch::{self, RouterLaunchParams};
 use sparkflash_kernels::{router_ref, swiglu_ref};
 
-const ROUTER: &str = "moe_router_sm121";
-const GATE_UP: &str = "routed_gate_up_sm121";
-const WEIGHTED: &str = "swiglu_mxfp8_quant_weighted_sm121";
-const COMBINE: &str = "b12x_mxfp4_moe_sm121";
-const DENSE: &str = "b12x_mxfp8_dense_sm121";
-const SWIGLU: &str = "swiglu_mxfp8_quant_sm121";
-const HEAD: &str = "cert_lm_head_sm121";
-const HEAD_REDUCE: &str = "lm_head_reduce_sm121";
-const RMSNORM: &str = "rmsnorm_sm121";
+fn router_symbol() -> &'static str {
+    crate::plan::handles().moe_router
+}
+fn gate_up_symbol() -> &'static str {
+    crate::plan::handles().routed_gate_up
+}
+fn weighted_symbol() -> &'static str {
+    crate::plan::handles().weighted_swiglu
+}
+fn combine_symbol() -> &'static str {
+    crate::plan::handles().moe_fallback
+}
+fn dense_symbol() -> &'static str {
+    crate::plan::handles().dense_fallback
+}
+fn swiglu_symbol() -> &'static str {
+    crate::plan::handles().swiglu
+}
+fn head_symbol() -> &'static str {
+    crate::plan::handles().lm_head
+}
+fn head_reduce_symbol() -> &'static str {
+    crate::plan::handles().head_reduce
+}
+fn rmsnorm_symbol() -> &'static str {
+    crate::plan::handles().rmsnorm
+}
 const RANKS: usize = 4;
 
 /// The routed kernels a layer launches, by kind. The plan is one device router, then for each of
@@ -74,9 +92,9 @@ const ROUTED_LAUNCHES_PER_LAYER: usize = ROUTED_ROUTER_LAUNCHES
     + ROUTED_GATE_UP_LAUNCHES
     + ROUTED_WEIGHTED_LAUNCHES
     + ROUTED_COMBINE_LAUNCHES;
-const HEAD_VOCAB_PER_RANK: usize = 32_320;
 const SWIGLU_LIMIT_BITS: u64 = 10.0f32.to_bits() as u64;
-const PADDED: usize = 640;
+/// The routed kernels' own padded output width (kernel ABI, not a model shape).
+const PADDED: usize = sparkflash_kernels::moe_routed_device::WIDTH_PADDED;
 const QUANT_BLOCK: usize = 32;
 
 /// The shared expert's two E8M0 scale grids, as (w1/w3, w2): one block scale per 32x32 tile.
@@ -295,15 +313,15 @@ impl MoeDeviceBackendImpl {
     /// A missing/mis-pinned cubin or a driver failure.
     pub fn open(cubin_dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = cubin_dir.as_ref();
-        let router_bytes = verified(dir, ROUTER)?;
-        let gate_up_bytes = verified(dir, GATE_UP)?;
-        let weighted_bytes = verified(dir, WEIGHTED)?;
-        let combine_bytes = verified(dir, COMBINE)?;
-        let dense_bytes = verified(dir, DENSE)?;
-        let swiglu_bytes = verified(dir, SWIGLU)?;
-        let head_bytes = verified(dir, HEAD)?;
-        let head_reduce_bytes = verified(dir, HEAD_REDUCE)?;
-        let rmsnorm_bytes = verified(dir, RMSNORM)?;
+        let router_bytes = verified(dir, router_symbol())?;
+        let gate_up_bytes = verified(dir, gate_up_symbol())?;
+        let weighted_bytes = verified(dir, weighted_symbol())?;
+        let combine_bytes = verified(dir, combine_symbol())?;
+        let dense_bytes = verified(dir, dense_symbol())?;
+        let swiglu_bytes = verified(dir, swiglu_symbol())?;
+        let head_bytes = verified(dir, head_symbol())?;
+        let head_reduce_bytes = verified(dir, head_reduce_symbol())?;
+        let rmsnorm_bytes = verified(dir, rmsnorm_symbol())?;
         let cuda = Cuda::load()?;
         let (router_module, router, router_topk_module, router_topk) =
             router_launch::load(&cuda, &router_bytes)?;
@@ -569,17 +587,17 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         let mut host_bytes = 0u64;
         let mut allocated = 0usize;
 
-        let gate_name = format!("{prefix}.ffn.gate.weight");
-        let bias_name = format!("{prefix}.ffn.gate.bias");
+        let gate_name = crate::plan::layer_claim(layer, "ffn.gate.weight");
+        let bias_name = crate::plan::layer_claim(layer, "ffn.gate.bias");
         let gate = source
-            .read(&gate_name)
-            .map_err(|error| read_err(&gate_name, error))?;
+            .read(gate_name)
+            .map_err(|error| read_err(gate_name, error))?;
         let bias = source
-            .read(&bias_name)
-            .map_err(|error| read_err(&bias_name, error))?;
+            .read(bias_name)
+            .map_err(|error| read_err(bias_name, error))?;
         if gate.len() != n_routed * dim * 2 {
             return Err(err(
-                &gate_name,
+                gate_name,
                 format!(
                     "expected {} BF16 bytes, got {}",
                     n_routed * dim * 2,
@@ -589,7 +607,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         }
         if bias.len() != n_routed * 4 {
             return Err(err(
-                &bias_name,
+                bias_name,
                 format!("expected {} F32 bytes, got {}", n_routed * 4, bias.len()),
             ));
         }
@@ -681,7 +699,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             Vec::new()
         };
 
-        let experts = read_experts(source, prefix, &table, dim, inter)?;
+        let experts = read_experts(source, layer, &table, dim, inter)?;
         let expert_bytes: usize = experts.iter().map(Expert::bytes).sum();
         staged_bytes += expert_bytes as u64;
         host_bytes += expert_bytes as u64;
@@ -1225,14 +1243,14 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
         }
         let tokens = x.len() / dim;
         let staging_started = std::time::Instant::now();
-        let base = format!("{prefix}.ffn.shared_experts");
+        let base = crate::plan::layer_prefix(layer, "ffn.shared_experts");
         let w1 = read_spec(
             source,
             &format!("{base}.w1.weight"),
             DType::F8E4M3,
             &[inter, dim],
         )?;
-        let (s1, s3, s2) = read_shared_scale_grids(source, &base, inter, dim)?;
+        let (s1, s3, s2) = read_shared_scale_grids(source, base, inter, dim)?;
         let w3 = read_spec(
             source,
             &format!("{base}.w3.weight"),
@@ -1520,7 +1538,7 @@ impl MoeDeviceBackend for MoeDeviceBackendImpl {
             return Ok(None);
         }
         let per_rank = vocab / RANKS;
-        if per_rank != HEAD_VOCAB_PER_RANK {
+        if per_rank != crate::plan::vocab_per_rank() {
             return Ok(None);
         }
         let started = std::time::Instant::now();
@@ -1945,14 +1963,14 @@ impl Expert {
 
 fn read_experts(
     source: &dyn WeightSource,
-    prefix: &str,
+    layer: usize,
     table: &[(usize, usize)],
     dim: usize,
     inter: usize,
 ) -> Result<Vec<Expert>, EngineError> {
     let mut experts = Vec::with_capacity(table.len());
     for (_, expert) in table {
-        let base = format!("{prefix}.ffn.experts.{expert}");
+        let base = crate::plan::layer_prefix(layer, &format!("ffn.experts.{expert}"));
         let w1 = read_len(source, &format!("{base}.w1.weight"), inter * (dim / 2))?;
         let s1 = read_len(
             source,
@@ -2453,7 +2471,7 @@ mod tests {
 
     #[test]
     fn the_head_rank_to_global_mapping_is_contiguous_and_pinned() {
-        let per_rank = 32_320usize;
+        let per_rank = crate::plan::vocab_per_rank();
         let mut best_value = f32::NEG_INFINITY;
         let mut best_index = 0u32;
         for rank in 0..4 {
@@ -2510,10 +2528,10 @@ mod tests {
 
     #[test]
     fn the_certified_head_shard_is_the_released_vocabulary_over_four() {
-        assert_eq!(HEAD_VOCAB_PER_RANK, 129_280 / 4);
+        assert_eq!(crate::plan::vocab_per_rank(), 129_280 / 4);
         assert_eq!(cert_lm_head_launch::CHUNK, 1024);
         assert_eq!(
-            HEAD_VOCAB_PER_RANK.div_ceil(cert_lm_head_launch::CHUNK as usize),
+            crate::plan::vocab_per_rank().div_ceil(cert_lm_head_launch::CHUNK as usize),
             32
         );
     }

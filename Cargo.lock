@@ -2426,6 +2426,7 @@ dependencies = [
  "sparkflash-kv",
  "sparkflash-model",
  "sparkflash-model-deepseek-v41",
+ "sparkflash-ops",
  "sparkflash-runtime",
  "sparkflash-vision",
  "tempfile",
@@ -2503,6 +2504,7 @@ dependencies = [
  "sparkflash-trace",
  "sparkflash-vision",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
@@ -2653,14 +2655,17 @@ dependencies = [
 name = "sparkflash-ops"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "half",
  "serde",
  "serde_json",
  "sparkflash-kernels",
  "sparkflash-model",
+ "sparkflash-model-deepseek-v41",
  "sparkflash-weights",
  "tempfile",
  "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
@@ -2758,6 +2763,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "ureq",
 ]
 
 [[package]]
