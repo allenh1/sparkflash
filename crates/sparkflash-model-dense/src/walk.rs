@@ -16,10 +16,10 @@
 //!
 //! The runtime drives it: [runtime] opens a [`sparkflash_runtime::Runtime`] over this walk, and
 //! the runtime owns the prompt parts, history, reuse, rewind, lane pool and ledger. This walk
-//! routes every Pass to the same free walk the old serving loop called, with the arm's
-//! [`WidePolicy::DENSE`] for every pass: a prompt chunk takes the wide tile, and a token step
-//! takes the tile once it batches more than the row GEMV's eight rows (below that the policy still
-//! picks the row GEMV, so a one-to-eight-row step is the kernel it always was). Its head turns
+//! routes every Pass to the same free walk the old serving loop called, with the policy that
+//! loop used for that pass: token and verify rows pass no wide policy (a row GEMV, a group of
+//! eight at a time, is the same sum at any batch), and a bulk or paired prompt pass takes the
+//! arm's [`WidePolicy::DENSE`]. Its head turns
 //! the final residual row into the token on the device for a greedy request that reads no row,
 //! and copies a logits row when the request samples with temperature or penalties, or asks for
 //! logprobs.
@@ -71,14 +71,17 @@ pub(crate) fn row_plan(lengths: &[usize]) -> RowPlan {
     RowPlan { rows, offsets }
 }
 
-/// The wide policy a pass shape takes: the arm's policy for every pass.
+/// The wide policy the existing loop uses for a pass shape.
 ///
-/// [`WidePolicy::DENSE`] keeps the row GEMV at eight rows or fewer, so a one-row or four-lane
-/// decode step still runs the kernel its bits were recorded under; a step that batches nine or
-/// more rows takes the shared wide tile, as the policy says. Passing `None` here would hide the
-/// tile from exactly those steps.
-pub(crate) fn policy_for_kind(_kind: PassKind, policy: Option<WidePolicy>) -> Option<WidePolicy> {
-    policy
+/// A token or verify step passes none: the row GEMV takes at most
+/// [sparkflash_ops::gemv::GEMV_MAX_BATCH] rows a launch, so a step that batches nine or more runs
+/// the same per-row sum as a lone row and a member's bits never depend on its peers. Only a bulk
+/// or paired prompt pass takes the arm's [`WidePolicy::DENSE`].
+pub(crate) fn policy_for_kind(kind: PassKind, policy: Option<WidePolicy>) -> Option<WidePolicy> {
+    match kind {
+        PassKind::TokenRows | PassKind::Verify { .. } => None,
+        PassKind::Bulk { .. } | PassKind::Paired { .. } => policy,
+    }
 }
 
 /// The dense arm, exposed to the shared runtime as a Walk.
@@ -226,6 +229,24 @@ fn chooses_on_the_device(sampler: &Sampler, sampling: &Sampling) -> bool {
     !sampling.logprobs && sampler.takes_argmax(sampling)
 }
 
+/// Record a row's fed token into its sampler, once, before either head path chooses: a prompt
+/// resets and fills the history the penalty check reads, and a token (or the verify row being
+/// fed) is the token the step consumes. Both head paths choose from that history, so neither
+/// records again: a second record would count every generated token twice in the frequency
+/// penalty.
+fn record_input(sampler: &mut Sampler, input: &HeadInput<'_>) {
+    match input {
+        HeadInput::Prompt(tokens) => {
+            sampler.reset();
+            sampler.record_prompt(tokens);
+        }
+        HeadInput::Token(token) => sampler.record(*token),
+        HeadInput::Verify { rows, row } => {
+            sampler.record(rows.get(*row).copied().unwrap_or_default())
+        }
+    }
+}
+
 impl Walk for DenseWalk {
     type Seq = Sequence;
     type Drafter = Absent<&'static str>;
@@ -307,19 +328,10 @@ impl Walk for DenseWalk {
         let scratch = self.scratch()?;
         let contiguous = rows.iter().enumerate().all(|(index, row)| row.row == index);
         // Record each row's token before asking whether its sampler is greedy: a prompt's record
-        // resets and fills the history the penalty check reads.
+        // resets and fills the history the penalty check reads. This is the one place a row is
+        // recorded; the host path below chooses from this history and does not record again.
         for row in rows.iter_mut() {
-            match &row.input {
-                HeadInput::Prompt(tokens) => {
-                    row.seq.sampler.reset();
-                    row.seq.sampler.record_prompt(tokens);
-                }
-                HeadInput::Token(token) => row.seq.sampler.record(*token),
-                HeadInput::Verify { rows, row: index } => row
-                    .seq
-                    .sampler
-                    .record(rows.get(*index).copied().unwrap_or_default()),
-            }
+            record_input(&mut row.seq.sampler, &row.input);
         }
         // A greedy sampler whose penalties change nothing takes the row's argmax as it stands,
         // and a request that reads no logits row lets the device choose it and leave the row
@@ -384,17 +396,6 @@ impl Walk for DenseWalk {
         rows.iter_mut()
             .zip(logits)
             .map(|(row, logits)| {
-                match &row.input {
-                    HeadInput::Prompt(tokens) => {
-                        row.seq.sampler.reset();
-                        row.seq.sampler.record_prompt(tokens);
-                    }
-                    HeadInput::Token(token) => row.seq.sampler.record(*token),
-                    HeadInput::Verify { rows, row: index } => row
-                        .seq
-                        .sampler
-                        .record(rows.get(*index).copied().unwrap_or_default()),
-                }
                 let chosen = row.seq.sampler.choose(&logits, &row.seq.sampling);
                 Ok(StepOutput {
                     logits,
@@ -475,17 +476,18 @@ mod tests {
         }
     }
 
+    /// Token and verify steps take the row GEMV whatever the arm's policy is, so a member's
+    /// bits are its lone row's at any lane count; a prompt pass takes the wide policy.
     #[test]
-    fn every_pass_routes_to_the_dense_policy() {
+    fn token_steps_keep_the_row_gemv_at_every_lane_count() {
         let policy = Some(WidePolicy::DENSE);
-        for kind in [
-            PassKind::TokenRows,
-            PassKind::Verify { rows: 4 },
-            PassKind::Bulk { rows: 1 },
-            PassKind::Paired { chunks: 2 },
-        ] {
-            assert_eq!(policy_for_kind(kind, policy), policy, "{kind:?}");
-        }
+        assert_eq!(policy_for_kind(PassKind::TokenRows, policy), None);
+        assert_eq!(policy_for_kind(PassKind::Verify { rows: 4 }, policy), None);
+        assert_eq!(policy_for_kind(PassKind::Bulk { rows: 1 }, policy), policy);
+        assert_eq!(
+            policy_for_kind(PassKind::Paired { chunks: 2 }, policy),
+            policy
+        );
     }
 
     /// A request that reads the row keeps it: the device head may choose a greedy row on the
@@ -502,6 +504,27 @@ mod tests {
                 ..greedy
             }
         ));
+    }
+
+    /// A row's fed token is recorded once, before either head path chooses: a prompt resets and
+    /// fills the history, and a token (or the verify row being fed) appends. The host path chooses
+    /// from that history and must not record again; a second record would count every generated
+    /// token twice in the frequency penalty.
+    #[test]
+    fn a_head_row_is_recorded_once() {
+        let mut sampler = Sampler::new();
+        record_input(&mut sampler, &HeadInput::Prompt(&[1, 2, 3]));
+        assert_eq!(sampler.history(), &[1, 2, 3]);
+        record_input(&mut sampler, &HeadInput::Token(4));
+        assert_eq!(sampler.history(), &[1, 2, 3, 4]);
+        record_input(
+            &mut sampler,
+            &HeadInput::Verify {
+                rows: &[9, 8],
+                row: 1,
+            },
+        );
+        assert_eq!(sampler.history(), &[1, 2, 3, 4, 8]);
     }
 
     /// The policy's own threshold is dense's legacy input: eight rows or fewer keep the row

@@ -356,9 +356,10 @@ a model crate cannot implement a strategy, and `Pack` no longer names a family.
   `is_dory` (its `--recurrence-rank` ring, `pack.rs:912`).
 
 The evidence in the branch: `cargo test -p sparkflash-runtime` (74 + 2 + 1 + 2, 7 pre-existing
-conformance stubs ignored), `cargo test -p sparkflash-cli` (275 lib plus the integration suites;
-two plan-aware open tests stay red on a CUDA host for environmental reasons: the RTX 5080 is
-sm_120 while the cubins are sm_121a, and GLM's fixture has no `config.json`), `cargo check
+conformance stubs ignored), `cargo test -p sparkflash-cli --lib` (277 tests; 248 pass and 29 fail
+on the RTX 5080 host: 27 `dense_parity` tests and the two plan-aware opens, all by the named
+environmental causes - the card is sm_120 while the cubins are sm_121a, and GLM's fixture has no
+`config.json`), `cargo check
 --workspace`, clippy with `-D warnings` on both crates, and `cargo fmt --check`. A new CPU test (`pack.rs:1892`) walks every registry id to a `Pack` and lays out an
 `EnginePlan` at world 2, and `pack.rs:1966` boots each Qwen `PackArm`'s group lane width on the
 device. The arm the device run could not measure is GLM: its tiny fixture's 32-wide hidden is

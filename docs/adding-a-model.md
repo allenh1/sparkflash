@@ -418,8 +418,9 @@ Some of the rest is enforced, and the rest is still hand-written:
   `scripts/served-gate.py all`, and writes the first numerics reference through
   `scripts/numerics.py`. That tool writes the reference file and
   prints the `numerics/registry.toml` entry; it does not add the entry, so add it or
-  `numerics.py ci` fails the change. The gate prints the exact commands (dry run by default) and
-  states that the generated conformance runner is still a stub.
+  `numerics.py ci` fails the change. The gate prints the exact commands (dry run by default),
+  refuses a fixture path the caller named that is not a directory, and names the missing step
+  instead of skipping an arm whose conformance fixture does not exist yet.
 
 ## 7. The dynamic Hugging Face path (no new arm)
 

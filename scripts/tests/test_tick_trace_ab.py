@@ -84,5 +84,15 @@ class TickTraceAbTest(unittest.TestCase):
         self.assertIsNone(ab.first_difference(good, good))
 
 
+    def test_control_difference_names_the_unstable_build(self):
+        one = write(self.path("one.trace"), "t=1 clock=1 hold 0\n")
+        two = write(self.path("two.trace"), "t=1 clock=2 hold 1\n")
+        three = write(self.path("three.trace"), "t=1 clock=3 hold 0\n")
+        self.assertIsNone(ab.control_difference([one, three]))
+        left, right, difference = ab.control_difference([one, two, three])
+        self.assertEqual((left, right), (one, two))
+        self.assertIn("hold 1", difference[2])
+
+
 if __name__ == "__main__":
     unittest.main()

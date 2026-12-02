@@ -543,7 +543,7 @@ when a row changes.
 | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- |
 | DeepSeek | captured | native (32 lanes in a 64-deep queue, rows gathered on the device) | native (bulk chunks, 4096 rows a tick when idle and 2048 busy) | native (bulk chunks on the FP8 x FP4/FP8 MMAs) | native (one-to-eight-row steps on the MMA (opt_gemv_mma)) | native (DSpark block drafter) | native (up to 32 lanes share one speculative step) | native (an accepted run reaches the request at once) | native (a lane keeps its sequence and resumes from the longest shared prefix) | native (positional state: a changed turn moves its counters back) | native (FP8 projections, FP4 and MXFP8 experts in their stored formats) | native (a tensor-parallel group: rank 0 decides each tick and broadcasts) |
 | Qwen | captured | native (four fused lanes) | native (the prefill plan's chunks) | native (prompt chunks on the wide tile and the grouped expert MMAs) | native (few-row twins of the tile at every row count) | native (DFlash 2 or MTP) | native (lanes' rounds share one verify) | native (an accepted run reaches the request at once) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (NVFP4 weights with BF16 activation pairs) | native (a tensor-parallel group over the shared RDMA exchange) |
-| GLM | captured | native (four fused lanes) | native (bulk prefill chunks of 4096 rows) | native (bulk GEMMs on the FP8 E4M3 MMAs; BF16 as head and remainder) | off (row GEMV; decode.tensor_cores=true is refused) | native (MTP or DFlash 2) | native (lanes' rounds share one verify) | native (an accepted run reaches the request at once) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (FP8 E4M3 projections and experts run E4M3 x E4M3; BF16 stays BF16) | native (a four-rank group over the shared RDMA exchange) |
+| GLM | captured | native (four fused lanes) | native (bulk prefill chunks of 4096 rows) | native (bulk GEMMs on the FP8 E4M3 MMAs; BF16 as head and remainder) | native (the FP8 parts on the tile's few-row body, the BF16 parts on the tiled GEMV) | native (MTP or DFlash 2) | native (lanes' rounds share one verify) | native (an accepted run reaches the request at once) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (FP8 E4M3 projections and experts run E4M3 x E4M3; BF16 stays BF16) | native (a four-rank group over the shared RDMA exchange) |
 | Inkling | none (registered, uncaptured) | native (four fused lanes) | native (chunks of up to 4096 tokens) | native (dense projections and NVFP4/MXFP8 experts on the grouped MMAs) | off (row token GEMV; decode.tensor_cores=true is refused) | native (prompt lookup or the DSpark stage) | native (lanes' rounds share one verify) | native (an accepted run reaches the request at once) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (NVFP4 and MXFP8 experts, BF16 dense, in their stored formats) | native (a four-rank group over the shared RDMA exchange) |
 | Dory | none (registered, uncaptured) | native (eight lanes, up to 32 rows a pass, a batch on every rank) | native (chunks of up to 4096 rows between the other lanes' steps) | native (prompt projections over eight rows on dory_mma_wide; attention on the MMA instances) | off (warp-dot row kernels; decode.tensor_cores=true is refused) | native (loop-1 exit on the drafter rank while at most its lanes run) | native (one verify walk over the ring's lanes) | off (the ring hands back one token a lane) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (BF16 weights and a BF16 KV cache throughout) | native (a rank ring: each rank runs its loops, rank 0 schedules) |
 | dense | none (no entry) | native (four fused lanes) | native (256-row chunks) | native (prompt projections on the shared wide tile) | off (row GEMV; decode.tensor_cores=true is refused) | off (no drafter) | off (no drafter configured) | off (the arm holds no answers past a step) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (BF16, FP8 E4M3 and NVFP4 parts run in their stored formats) | native (a tensor-parallel group over the shared RDMA exchange) |
@@ -748,7 +748,9 @@ that mirror; a device run's trace is the only check of those, and it still owes 
 `scripts/tick-trace-ab.py` is the served A/B. It runs the same workload through the old and new
 binaries, alternating the launch order, and diffs the decisions (ignoring the injected clock,
 which differs between two live builds); it reports the first differing decision with its tick
-index and exits non-zero. `--dry-run` prints the exact commands. It needs a release binary per
+index and exits non-zero. It also diffs each build's own repetitions: the hold decision is a
+function of measured time, so when the same build's runs differ the workload is timing-bound and
+the harness reports the old/new difference as inconclusive, not as a decision change. `--dry-run` prints the exact commands. It needs a release binary per
 build that emits the trace (the frozen pre-move build with this emission commit cherry-picked;
 trace only, no decision change) and a DeepSeek-V4.1 checkpoint:
 
@@ -764,8 +766,10 @@ scripts/tick-trace-ab.py --old /path/old/sparkflash --new /path/new/sparkflash \
 **Not run here:** this host has no checkpoint, no serving build and no GPU. The served A/B still
 owes the cluster: one launch pair at each of 1, 8 and 16 streams at 2K and 16K prompts, several
 of each, and the first-difference report. Concurrent admissions depend on when rank 0's stream
-receives the requests, so a pair that differs only in an admission tick is reported, not excused;
-the trace's decision sequence is the verdict. The device-only decisions above are in the same
+receives the requests, so a pair that differs only in an admission tick is reported, not excused.
+The same-build control decides whether a trace's decision sequence can be read at all: when two
+runs of one binary differ, the workload is timing-bound and the pair is inconclusive, not a
+verdict. The device-only decisions above are in the same
 cluster run, not in the CPU mirror.
 
 ### Phase 7: the released arms take the typed API. Bit-neutral. L

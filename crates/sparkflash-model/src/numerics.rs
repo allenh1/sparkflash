@@ -405,6 +405,19 @@ impl fmt::Display for ConfigKey {
     }
 }
 
+/// The owner's recorded approval of one declared change (docs/NUMERICS.md §5): the decision in
+/// one line, the day it was taken, and the report under `docs/numerics/` that justifies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    /// The decision, in one line.
+    pub decision: String,
+    /// The day the decision was taken (YYYY-MM-DD).
+    pub date: String,
+    /// The report under `docs/numerics/` that justifies the change.
+    pub report: String,
+}
+
 /// A configuration's declared numerics: the version it serves and the reference that proves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -434,6 +447,10 @@ pub struct ConfigEntry {
     /// The quality report a declared change committed; required from version 2 on.
     #[serde(default)]
     pub report: Option<String>,
+    /// The owner's recorded approval of this entry's one declared change, when it landed before
+    /// the global prerequisites did (docs/NUMERICS.md §5).
+    #[serde(default)]
+    pub approved: Option<Approval>,
     /// The date the reference was captured (YYYY-MM-DD).
     pub captured: String,
     /// What a reader should know about this entry.

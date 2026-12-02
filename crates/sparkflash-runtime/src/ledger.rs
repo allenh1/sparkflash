@@ -198,8 +198,10 @@ impl Ledger {
 
     /// The drafting strategies a drafting arm states together: drafting itself, whether its
     /// lanes' rounds share one walk (`joint`, as [crate::joint_rounds] and the arm decided) and
-    /// whether a round's run reaches the request in one reply (`runs`). `drafter` is `None` for
-    /// an arm with no drafter configured, which turns all three off.
+    /// whether a round's run reaches the request in one reply (`runs`, the drafter instance's own
+    /// [`crate::Drafter::drafts`]). `drafter` is `None` for an arm with no drafter configured;
+    /// some for a drafter the arm compiled in, whose text is its own description; and `runs`
+    /// false turns all three off with that description as the reason.
     pub fn drafting(&mut self, drafter: Option<String>, joint: bool, runs: bool) -> &mut Self {
         let Some(drafter) = drafter else {
             let none = "no drafter configured";
@@ -207,6 +209,14 @@ impl Ledger {
             self.set(Strategy::JointRounds, Mode::off(none));
             return self.set(Strategy::Runs, Mode::off(none));
         };
+        if !runs {
+            self.set(Strategy::Drafting, Mode::off(drafter.clone()));
+            self.set(Strategy::JointRounds, Mode::off(drafter));
+            return self.set(
+                Strategy::Runs,
+                Mode::off("the arm holds no answers past a step"),
+            );
+        }
         self.set(Strategy::Drafting, Mode::Native(drafter));
         self.set(
             Strategy::JointRounds,
@@ -302,6 +312,20 @@ mod tests {
         for strategy in [Strategy::Drafting, Strategy::JointRounds, Strategy::Runs] {
             assert_eq!(ledger.mode(strategy), Mode::off("no drafter configured"));
         }
+        // A drafter compiled in but configured off: the type is present, the instance is not.
+        ledger.drafting(Some("SPARKFLASH_INKLING_DRAFT is off".into()), true, false);
+        assert_eq!(
+            ledger.mode(Strategy::Drafting),
+            Mode::off("SPARKFLASH_INKLING_DRAFT is off")
+        );
+        assert_eq!(
+            ledger.mode(Strategy::JointRounds),
+            Mode::off("SPARKFLASH_INKLING_DRAFT is off")
+        );
+        assert_eq!(
+            ledger.mode(Strategy::Runs),
+            Mode::off("the arm holds no answers past a step")
+        );
     }
 
     #[test]

@@ -817,10 +817,24 @@ where
 
 /// The ledger one [`Walk`] type states, derived from its types and its declared capabilities
 /// with no device and no instance.
+///
+/// A drafter type whose [`Walk::Drafter`] drafts only on some instances (an arm whose draft
+/// switch is off in the environment) cannot be known from the type: this preview states the
+/// type's compiled-in path, and the running [`Runtime`]'s ledger is the one that reads the
+/// instance's [`crate::Drafter::drafts`]. An invalid [`crate::JOINT_ROUNDS_ENV`] is stated as the
+/// refusal it is, never as a silent default.
 #[must_use]
 pub fn ledger_for<W: Walk>() -> Ledger {
-    let joint = crate::rounds::joint_rounds().unwrap_or(true);
-    runtime_ledger::<W>(None, None, joint, None)
+    let joint = crate::rounds::joint_rounds();
+    let enabled = joint.as_ref().copied().unwrap_or(false);
+    let mut ledger = runtime_ledger::<W>(None, None, enabled, None, W::Drafter::PRESENT);
+    if let Err(error) = joint {
+        ledger.set(
+            Strategy::JointRounds,
+            Mode::off(format!("{error}; the runtime refuses this value")),
+        );
+    }
+    ledger
 }
 
 fn runtime_ledger<W: Walk>(
@@ -828,6 +842,7 @@ fn runtime_ledger<W: Walk>(
     rewind: Option<bool>,
     joint: bool,
     drafter: Option<&str>,
+    runs: bool,
 ) -> Ledger {
     let mut ledger = Ledger::new(std::any::type_name::<W>());
     let caps = W::CAPABILITIES;
@@ -849,17 +864,18 @@ fn runtime_ledger<W: Walk>(
             crate::walk::Segments::One => Mode::looped("one segment a walk"),
         },
     );
-    // The three drafting rows follow from the drafter type and the round path the runtime now
-    // drives, never from a hand-written value: a present drafter has every required method, so
-    // its accepted runs reach the request; joint rounds follow the switch; an absent drafter
+    // The three drafting rows follow from the drafter type, the instance's own answer and the
+    // round path the runtime drives, never from a hand-written value: a present drafter has every
+    // required method, so its accepted runs reach the request; joint rounds follow the switch; a
+    // drafter whose switch is off states that reason and turns all three off; an absent drafter
     // turns all three off with its reason.
     if W::Drafter::PRESENT {
         let name = drafter
             .map(str::to_owned)
             .unwrap_or_else(|| std::any::type_name::<W::Drafter>().to_owned());
-        ledger.drafting(Some(name), joint, true);
+        ledger.drafting(Some(name), joint, runs);
     } else {
-        ledger.drafting(None, joint, true);
+        ledger.drafting(None, joint, false);
     }
     ledger.set(
         Strategy::PrefixReuse,
@@ -1045,12 +1061,16 @@ where
     }
 
     fn ledger(&self) -> Ledger {
+        // A present drafter type is not enough: the instance says whether this rank drafts now
+        // (Drafter::drafts), and the boot line must state what the runtime will run.
+        let runs = W::Drafter::PRESENT && self.walk.drafter().drafts();
         let drafter = W::Drafter::PRESENT.then(|| self.walk.drafter().describe());
         runtime_ledger::<W>(
             Some(self.chunk.rows()),
             Some(self.rewind),
             self.joint,
             drafter.as_deref(),
+            runs,
         )
     }
 }
@@ -2232,7 +2252,7 @@ mod tests {
 
     #[test]
     fn the_ledger_says_when_the_rewind_switch_is_off() {
-        let ledger = runtime_ledger::<ToyWalk>(Some(256), Some(false), true, None);
+        let ledger = runtime_ledger::<ToyWalk>(Some(256), Some(false), true, None, false);
         assert_eq!(
             ledger.mode(Strategy::Rewind),
             Mode::off(format!("{}=off keeps no rewind point", crate::REWIND_ENV))
@@ -2291,6 +2311,21 @@ mod tests {
     fn the_toy_drafted_run_equals_a_plain_one() {
         crate::run_check::<DraftWalk>(crate::ConformanceCheck::DraftedEqualsPlain)
             .expect("drafted = plain on the toy");
+    }
+
+    /// A drafter the arm configured off states no drafting: the boot line reads the instance's
+    /// `drafts()`, not the type's `PRESENT`.
+    #[test]
+    fn a_drafter_configured_off_states_no_drafting() {
+        let runtime = Runtime::new(OffWalk::new(), 0).expect("an off drafter still serves");
+        let ledger = runtime.ledger();
+        for strategy in [Strategy::Drafting, Strategy::JointRounds, Strategy::Runs] {
+            assert!(
+                !ledger.mode(strategy).runs(),
+                "the row runs while the drafter is off: {}",
+                ledger.line()
+            );
+        }
     }
 
     #[test]

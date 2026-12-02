@@ -37,7 +37,8 @@ Usage:
   --model ID          passed through to `serve --model` for a packed checkpoint.
   --streams           comma list, default 1,8,16.
   --prompt-tokens     comma list, default 2048,16384.
-  --reps              launches of each build for each pair, default 3.
+  --reps              launches of each build for each pair, default 3. Two or more give the
+                      same-build control that says whether a pair is readable at all.
   --max-tokens        completion length a request asks for, default 16.
   --out DIR           the traces and server logs, default target/tick-trace-ab.
   --bind HOST:PORT    default 127.0.0.1:8000; one launch at a time.
@@ -46,10 +47,13 @@ Usage:
   --diff A B          compare two trace files and print the first differing decision.
 
 A difference is reported with the tick index and both lines; the script exits non-zero. The
-injected clock is deliberately left out of the comparison: two live builds measure different wall
-times, and the decision sequence is what must match. The replay gate
-(sparkflash-runtime/tests/tick_trace.rs, plus the forward crate's CPU mirror) is the
-host-independent check of the same decisions.
+injected clock is deliberately left out of the comparison, but the hold decision is a function of
+measured time (`Batch::hold_since` reads the tick's wall time), so two runs of the same binary can
+differ. The harness therefore compares each build's repetitions with each other as a control: when
+the control differs, the workload is timing-bound and an old/new difference there is reported as
+inconclusive, not as the new build's decision change. The host-independent gate for the decisions
+the clock does not drive is the replay test (sparkflash-runtime/tests/tick_trace.rs, plus the
+forward crate's CPU mirror).
 """
 
 import argparse
@@ -113,6 +117,20 @@ def first_difference(old_path, new_path):
                 "%s:%d" % (new_line, new_number),
                 "decision %d ran at a different tick" % index,
             )
+    return None
+
+
+def control_difference(paths):
+    """The first difference between any two traces of one build, or None.
+
+    The hold decision is a function of measured time (`Batch::hold_since`), so two runs of the
+    same binary can differ; this is how the harness knows a pair is timing-bound.
+    """
+    for index in range(len(paths)):
+        for other in range(index + 1, len(paths)):
+            difference = first_difference(paths[index], paths[other])
+            if difference is not None:
+                return (paths[index], paths[other], difference)
     return None
 
 
@@ -251,19 +269,20 @@ def run(args):
     for tokens in prompts:
         text = prompt_text(tokens)
         for count in streams:
+            workload_label = "s%d-p%d" % (count, tokens)
+            traces = {"old": [], "new": []}
             for rep in range(args.reps):
                 order = [("old", args.old), ("new", args.new)]
                 if rep % 2:
                     order.reverse()
-                label = "s%d-p%d-r%d" % (count, tokens, rep)
-                traces = {}
+                label = "%s-r%d" % (workload_label, rep)
                 for name, binary in order:
                     trace_path = os.path.join(args.out, "%s-%s.trace" % (label, name))
                     log_path = os.path.join(args.out, "%s-%s.log" % (label, name))
                     started = launch(binary, server_args(args), trace_path, log_path, args.timeout)
                     if started is None:
                         ok = False
-                        traces[name] = None
+                        traces[name].append(None)
                         continue
                     process, log = started
                     try:
@@ -278,14 +297,48 @@ def run(args):
                                 ok = False
                     finally:
                         stop(process, log)
-                    traces[name] = trace_path
-                if traces.get("old") and traces.get("new"):
-                    pairs += 1
-                    if not report_diff(label, traces["old"], traces["new"]):
-                        ok = False
-                else:
+                    traces[name].append(trace_path)
+            # The control: the same build's repetitions against each other. The hold decision is
+            # a function of measured time, so two runs of one binary can differ; a pair that does
+            # cannot be read as a decision change, and the harness says so instead of blaming the
+            # new build.
+            control = control_difference([path for path in traces["old"] if path]) or control_difference(
+                [path for path in traces["new"] if path]
+            )
+            if args.reps < 2:
+                print(
+                    "CONTROL %s: one repetition a build, so timing noise is unmeasured"
+                    % workload_label
+                )
+            elif control is not None:
+                left, right, difference = control
+                print(
+                    "CONTROL %s: the same build's repetitions differ at tick %s (%s)"
+                    % (workload_label, difference[0], difference[3])
+                )
+                print("  %s" % difference[1])
+                print("  %s" % difference[2])
+                print(
+                    "CONTROL %s: hold is measured-time driven, so this workload is timing-bound; "
+                    "an old/new difference here is inconclusive"
+                    % workload_label
+                )
+            for rep, (old_trace, new_trace) in enumerate(zip(traces["old"], traces["new"])):
+                label = "%s-r%d" % (workload_label, rep)
+                if not old_trace or not new_trace:
                     print("RESULT %s: a trace is missing" % label)
                     ok = False
+                    continue
+                pairs += 1
+                if report_diff(label, old_trace, new_trace):
+                    continue
+                ok = False
+                if control is not None or args.reps < 2:
+                    print(
+                        "RESULT %s: INCONCLUSIVE, not a decision change: the same build's traces "
+                        "are not reproducible"
+                        % label
+                    )
     print("tick-trace-ab: %d pair(s), %s" % (pairs, "PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
