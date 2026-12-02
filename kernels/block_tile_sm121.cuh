@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// kernels/glm_common_sm121.cuh
+// kernels/block_tile_sm121.cuh
 //
 // The GLM-5.3-Flash images' names for the one shared bulk-prefill tile body. The body, the
-// geometry macros (GLM_BM, GLM_BN, ...), glm_raster, the dynamic activation quantiser and the
+// geometry macros (BLOCK_BM, BLOCK_BN, ...), block_raster, the dynamic activation quantiser and the
 // q8 stage body now live once in kernels/shared_prefill_mma_sm121.cuh, which Qwen's prefill
 // includes too. This header keeps the GLM images' existing spellings and the meaning they had:
 // the dense projection and the routed experts reach the same tile.
@@ -28,7 +28,7 @@
 // template's first three parameters are the FP8 weight, routed-expert and low-plane switches,
 // and the scale type defaults to GLM's f32 128 x 128 tile scale.
 template <bool FP8, bool MOE, bool LOW, typename ScaleT = float>
-__device__ __forceinline__ void glm_mma_body(
+__device__ __forceinline__ void block_mma_body(
     const float *__restrict__ a, const uint8_t *__restrict__ w, const void *__restrict__ ws,
     const unsigned long long *__restrict__ table, const int4 *__restrict__ items,
     float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens,
@@ -44,7 +44,7 @@ __device__ __forceinline__ void glm_mma_body(
 // The q8 body (dynamic E4M3 activation, one block scale a 128 x 128 weight tile) is the same
 // 128 x 128 tile over a cp.async pipeline; the shared header states it once.
 template <bool MOE, typename ScaleT = float>
-__device__ __forceinline__ void glm_q8_body(
+__device__ __forceinline__ void block_q8_body(
     const uint8_t *__restrict__ a, const float *__restrict__ as, const uint8_t *__restrict__ w,
     const void *__restrict__ ws, const unsigned long long *__restrict__ table,
     const int4 *__restrict__ items, float *__restrict__ out, uint32_t cols, uint32_t inner,

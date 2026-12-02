@@ -170,23 +170,25 @@ note = "Production's launch (debug build, NCCL reduce, prefix reuse on), 128 gre
 
 # GLM-5.3-Flash serves only at world 4. Its shipped default keeps the attention window's latent
 # cache in E4M3 and prefills in bulk with FP8 operands; v1-e4m3-window.md measures that trade
-# against the f32-cache anchor below. Version 2 decodes one-to-eight-row FP8 projections on the
-# shared tile's few-row body (glm_decode_fp8b128_rows), the first change to move this model's
-# bits; v2-fp8-token-body.md declares it and records that the served delta is not measured yet.
+# against the f32-cache anchor below. Version 2 decoded on the shared tile's few-row body and
+# version 3 returned to the row GEMV in the GLM crate. Version 4 is milestone 4's move: the crate
+# is deleted and GLM runs on the base engine from its description, on the producer's types (D124)
+# with the absorbed MLA and the stated bodies' sum orders (D125); v4-producer-types.md measures it
+# and records the drift bar it misses (D126).
 [[config]]
 model = "zai-org/GLM-5.3-Flash"
 world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 3
+version = 4
 evidence = "logprobs"
-reference = "references/glm53-tp4-sm121a.json"
-fingerprint = "827ec5f682d512ccc73f10e6145a1ada548fbc027710d09330b34da61c3bafd6"
-report = "docs/numerics/glm53/v3-gemv.md"
-captured = "2026-11-05"
-approved = { decision = "The FP8 tile body is slower in both measured pairs; GLM returns to the row GEMV as version 3", date = "2026-11-19", report = "docs/numerics/glm53/v3-gemv.md" }
-note = "Version 3 returns the one-to-eight-row FP8 projections to the tiled row GEMV, which are version 1's bits; the reference is version 1's own card and the v2 report's separation capture showed SPARKFLASH_DECODE_MMA=off reproduces it exactly. The speed rule decided it: one build (18a76075) alternating the switch across four fresh boots gave ON 42.06/56.22 and 41.78/47.93 tok/s against OFF 46.20/61.50 and 46.35/61.42 (single/four-lane); the body is 8.6-9.9% worse single and 8.6% worse at four lanes in the clean pair (-22% in the loaded one), against a +2% four-lane bar and a -3% single guard. The code default for decode.tensor_cores is now off and the serving check refuses =true; the body stays in the catalogue and in the committed monitor pair (glm53-tp4-v2-candidate.json), which still passes at its bars."
+reference = "references/glm53-tp4-sm121a-v4.json"
+fingerprint = "a903ff5e2651c5eb5a500180ca2d420a75aed5a8c33e94419e6d9279acb0baba"
+report = "docs/numerics/glm53/v4-producer-types.md"
+captured = "2026-11-27"
+approved = { decision = "GLM serves on the base engine on the producer's types; registered with the drift bar recorded as missed", date = "2026-11-28", report = "docs/numerics/glm53/v4-producer-types.md" }
+note = "Version 4 serves GLM on the base engine (build 2ef0a277, binary f216c40d), with BF16 streams and module outputs and f32 only where the producer casts (D124), the absorbed MLA (D125) and the producer's amax*(1/448) activation scale. Two free captures are bit-identical. Teacher-forced over 997 positions it is 97.89% top-1 and 2.851e-02 mean abs NLL from version 3, and 96.60% / 5.244e-02 from the anchor, against version 3's own 96.70% / 4.63e-02: rule 2's drift bar (98%, 0.02 nat) is missed and not raised. The synthetic separates the cause: the BF16 roundings alone move 2.2e-02 nat and, through the dynamic FP8 quantiser, version 3 to version 4 is the quantiser's own size (4.98e-02 against 4.7-5.5e-02); against the producer's eager logits version 4 is 3.206e-02 and version 3's types 3.318e-02, inside the producer's own 2.2-3.0e-02 kernel spread. The owner registered it with the miss recorded (D126). The committed monitor pair is unchanged; the version 3 to version 4 dumps exceed its 0.5 bars in five places and are not committed."
 
 # Inkling-2-Small and Dory1.0-4B were registered before their first capture: both entries named
 # the configuration, version and evidence and left `reference` and `fingerprint` out. That is the
@@ -274,6 +276,17 @@ version = 2
 reference = "references/glm53-tp4-sm121a-v2.json"
 fingerprint = "451be41bb5fbe34db4646d2167647fad282be34b2f144523fe4549d101be30fa"
 reason = "the FP8 few-row body is slower in both measured pairs; version 3 returns to the row GEMV"
+
+[[retired]]
+model = "zai-org/GLM-5.3-Flash"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 3
+reference = "references/glm53-tp4-sm121a.json"
+fingerprint = "827ec5f682d512ccc73f10e6145a1ada548fbc027710d09330b34da61c3bafd6"
+reason = "the GLM crate is deleted; version 4 serves GLM on the base engine, on the producer's types"
 
 [[retired]]
 model = "thinkingmachines/Inkling-2-Small"

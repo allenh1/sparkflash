@@ -55,7 +55,6 @@ use sparkflash_api::engine::{
 };
 use sparkflash_api::telemetry_types::DSparkStepStats;
 use sparkflash_api::{AppState, Metrics};
-use sparkflash_engine::config::ModelConfig;
 use sparkflash_model::numerics::ConfigKey;
 use sparkflash_model_deepseek_v41::encoding::{HfTokenizerEncoder, TokenizerSeam};
 
@@ -70,7 +69,6 @@ use crate::device_link::{DeviceFinish, DeviceJob, DeviceLink, DeviceOutcome, Dev
 use sparkflash_api::VisionImage;
 use sparkflash_comm::control::{exit_now, watch_workers};
 use sparkflash_model::vision::{ImageGrid as Grid, ImageSpan};
-use sparkflash_vision::{Geometry, IMAGE_TOKEN_ID};
 
 /// Positions kept past `--max-model-len` for the last verify block (k drafts, the draft block and
 /// the bonus row), so a request that fills the context still has its rows.
@@ -252,6 +250,8 @@ impl DeviceServeOptions {
 /// One admitted request, from the driver to rank 0's link.
 struct Pending {
     job: DeviceJob,
+    /// The sample logprobs the request asked for; each emitted token's scored row answers them.
+    logprobs: sparkflash_api::LogprobsRequest,
     /// Whether the template opened a reasoning block: the output starts in the reasoning channel.
     reasoning: bool,
     skip_special_tokens: bool,
@@ -268,6 +268,8 @@ pub struct DeviceDriver {
     vocab_size: usize,
     think_start: Option<u32>,
     end_of_sequence: u32,
+    /// The end-of-sequence id, then the checkpoint's other turn ends (`Tokens::turn_ends`).
+    stop_ids: Vec<u32>,
     cluster: ClusterStatsSnapshot,
     metrics: Arc<Metrics>,
     seeds: RandomState,
@@ -288,9 +290,11 @@ impl DeviceDriver {
 
 /// The first request field the device path cannot honour, if any.
 fn unsupported(request: &EngineRequest) -> Option<&'static str> {
-    if !request.logprobs.is_empty() {
+    // Sample logprobs are served: a scored request's head gathers each emitted row whole. A
+    // prompt's rows are prefill rows, whose head reads only the last one.
+    if request.logprobs.wants_prompt() {
         return Some(
-            "logprobs are not served on the TP=4 device path yet: the verify head exchanges each rank's maximum (or its top-128 for a top-p/top-k request), not a log-softmax",
+            "prompt logprobs are not served on the TP=4 device path: its prefill heads only the prompt's last row",
         );
     }
     if request.repetition_penalty != 1.0
@@ -305,34 +309,25 @@ fn unsupported(request: &EngineRequest) -> Option<&'static str> {
 }
 
 /// Why the prompt's image spans cannot be what the router built (each span in bounds, in order and
-/// apart, every span position and no other holding the placeholder, the grid the canvas makes, and
-/// a canvas of that size), if they are not.
-fn bad_spans(prompt: &[u32], images: &[VisionImage]) -> Option<String> {
+/// apart, its length the grid's, every position the tower fills holding the placeholder, and a
+/// canvas of the grid's size), if they are not.
+///
+/// The checks read the span's own layout rather than one model's geometry: a span whose stride is
+/// its token width is packed, so only the positions between its two delimiters hold the
+/// placeholder; a wider stride has a row for every position. That is the difference between GLM's
+/// span and the released tower's, and it is the span that states which one it is.
+fn bad_spans(prompt: &[u32], images: &[VisionImage], image_token: u32) -> Option<String> {
     let mut next = 0usize;
     for (index, image) in images.iter().enumerate() {
         let span = &image.span;
         let grid = span.grid;
-        let patch = Geometry::V41.patch;
+        let packed = grid.line_stride == grid.n_llm_w;
         if grid.best_height == 0
             || grid.best_width == 0
-            || grid.best_height % patch != 0
-            || grid.best_width % patch != 0
-            || {
-                let made = Geometry::V41.grid(grid.best_height, grid.best_width);
-                (
-                    made.n_llm_h,
-                    made.n_llm_w,
-                    made.best_height,
-                    made.best_width,
-                    made.n_llm_w + 1,
-                ) != (
-                    grid.n_llm_h,
-                    grid.n_llm_w,
-                    grid.best_height,
-                    grid.best_width,
-                    grid.line_stride,
-                )
-            }
+            || grid.n_llm_h == 0
+            || grid.n_llm_w == 0
+            || (!packed && grid.line_stride != grid.n_llm_w + 1)
+            || span.len() != grid.tokens()
         {
             return Some(format!("image {index}: {grid:?} is not a canvas's grid"));
         }
@@ -354,17 +349,16 @@ fn bad_spans(prompt: &[u32], images: &[VisionImage]) -> Option<String> {
         }
         if let Some(offset) = prompt[next..span.start]
             .iter()
-            .position(|&id| id == IMAGE_TOKEN_ID)
+            .position(|&id| id == image_token)
         {
             return Some(format!(
                 "position {}: the image placeholder outside an image span",
                 next + offset
             ));
         }
-        if prompt[span.start..span.end()]
-            .iter()
-            .any(|&id| id != IMAGE_TOKEN_ID)
-        {
+        let first = span.start + usize::from(packed);
+        let last = span.end() - usize::from(packed);
+        if prompt[first..last].iter().any(|&id| id != image_token) {
             return Some(format!(
                 "image {index}: a position of its span does not hold the placeholder"
             ));
@@ -373,7 +367,7 @@ fn bad_spans(prompt: &[u32], images: &[VisionImage]) -> Option<String> {
     }
     prompt[next..]
         .iter()
-        .position(|&id| id == IMAGE_TOKEN_ID)
+        .position(|&id| id == image_token)
         .map(|offset| {
             format!(
                 "position {}: the image placeholder outside an image span",
@@ -404,7 +398,11 @@ impl ApiInferenceEngine for DeviceDriver {
         if let Some(reason) = unsupported(&request) {
             return refused(reason, REFUSED_CODE);
         }
-        if let Some(reason) = bad_spans(&request.prompt_tokens, &request.vision) {
+        if let Some(reason) = bad_spans(
+            &request.prompt_tokens,
+            &request.vision,
+            crate::device_link::image_token_id(),
+        ) {
             return refused(&reason, REFUSED_CODE);
         }
         let prompt_tokens = request.prompt_tokens.len();
@@ -444,6 +442,9 @@ impl ApiInferenceEngine for DeviceDriver {
         let reasoning = request.thinking
             && self.think_start.is_some()
             && request.prompt_tokens.last().copied() == self.think_start;
+        // A teacher-forced request generates exactly its forced tokens, so no stop id cuts it
+        // short; the router has already checked that it is greedy and asks for logprobs.
+        let forced = !request.forced_tokens.is_empty();
         let job = DeviceJob {
             max_tokens: request.max_tokens.min(self.max_tokens).max(1),
             temperature: if greedy { 0.0 } else { request.temperature },
@@ -458,14 +459,21 @@ impl ApiInferenceEngine for DeviceDriver {
                 u32::try_from(request.top_k).unwrap_or(0)
             },
             seed,
-            stop_ids: vec![self.end_of_sequence],
+            stop_ids: if forced {
+                Vec::new()
+            } else {
+                self.stop_ids.clone()
+            },
             prompt: request.prompt_tokens,
             images: request.vision,
             constraint,
+            forced_tokens: request.forced_tokens,
+            scored: request.logprobs.wants_sample(),
         };
         let (events, answers) = tokio::sync::mpsc::unbounded_channel();
         let pending = Pending {
             job,
+            logprobs: request.logprobs,
             reasoning,
             skip_special_tokens: request.skip_special_tokens,
             stop: request.stop,
@@ -537,6 +545,9 @@ impl ApiInferenceEngine for DeviceDriver {
                     .runtime
                     .constrained
                     .unwrap_or(true),
+            // Teacher forcing: every rank feeds the forced ids in place of its pick and gathers
+            // each row whole for its logprobs (DeviceJob::forced_tokens, DeviceJob::scored).
+            forced_decoding: true,
             ..Capabilities::ALL
         }
     }
@@ -574,6 +585,9 @@ struct Live {
     completion_tokens: usize,
     /// The ids streamed so far, for the terminal [EngineEvent::TokenIds].
     ids: Vec<u32>,
+    /// The ids before the next scored token, at most four: a logprob token is decoded against them
+    /// the way vLLM decodes one ([super::LogprobDecoder]).
+    logprob_context: Vec<u32>,
     decode: DecodeState,
     stop: StopBuffer,
     /// The client stopped reading: the rest of the request is not sent.
@@ -595,6 +609,7 @@ impl Live {
             reasoning_tokens: 0,
             completion_tokens: 0,
             ids: Vec::new(),
+            logprob_context: Vec::new(),
             decode: DecodeState::default(),
             stop,
             closed: false,
@@ -633,7 +648,9 @@ impl Live {
     /// the tag inside its reasoning, quoted in inline code. The tag is held until the next token;
     /// a backtick on both sides means it was quoted, and any other neighbour makes it the
     /// channel boundary. The tag itself is recognized by token id, so a plain-text spelling never
-    /// matches; only the inline-code test reads the decoded neighbour.
+    /// matches; only the inline-code test reads the decoded neighbour. The serving loop calls
+    /// [`Self::emit_scored`]; this unscored form is the tests'.
+    #[cfg(test)]
     fn emit(
         &mut self,
         tokens: &[u32],
@@ -641,74 +658,170 @@ impl Live {
         think_end: Option<u32>,
         metrics: &Metrics,
     ) -> bool {
-        for &token in tokens {
+        self.emit_scored(tokens, &[], tokenizer, think_end, metrics)
+    }
+
+    /// [`Self::emit`] with each token's scored row (`scores`, one a token, or none for a request
+    /// that asked for no sample logprobs): the token's [EngineEvent::TokenLogprobs] follows its
+    /// own delta. A request that asked for logprobs and got no row for a token ends with an error
+    /// rather than an answer without them.
+    fn emit_scored(
+        &mut self,
+        tokens: &[u32],
+        scores: &[Vec<f32>],
+        tokenizer: &HfTokenizerEncoder,
+        think_end: Option<u32>,
+        metrics: &Metrics,
+    ) -> bool {
+        let wanted = self.pending.logprobs.wants_sample();
+        if wanted != !scores.is_empty() || (wanted && scores.len() != tokens.len()) {
+            // The first mismatch names the fault; a later emission's would only echo it.
+            self.failed.get_or_insert(format!(
+                "the device loop returned {} scored row(s) for {} token(s) of a request that {} \
+                 logprobs",
+                scores.len(),
+                tokens.len(),
+                if wanted {
+                    "asked for"
+                } else {
+                    "did not ask for"
+                }
+            ));
+            return false;
+        }
+        for (index, &token) in tokens.iter().enumerate() {
             // A tick sent ahead runs one more step after the stream ends: its tokens go nowhere.
             if self.stop.matched() || self.failed.is_some() {
                 break;
             }
-            self.completion_tokens += 1;
-            self.ids.push(token);
-            metrics.record_generation_tokens(1);
-            if self.ttft.is_none() {
-                metrics
-                    .observe_time_to_first_token(self.pending.enqueued_at.elapsed().as_secs_f64());
-                self.ttft = Some(self.started.elapsed());
-            }
-            if self.reasoning && Some(token) == think_end {
-                self.reasoning_tokens += 1;
-                if self.pending_end {
-                    // Two delimiters with no token between them: the first was quoted, so it is
-                    // reasoning text, not the channel boundary.
-                    self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                    self.reasoning_tail = Some('>');
-                }
-                self.pending_end = true;
-                continue;
-            }
-            let mut piece = match self.decode_token(token, tokenizer) {
-                Ok(piece) => piece,
-                Err(message) => {
-                    self.failed = Some(message);
-                    return false;
-                }
+            // Scored before the token joins the context it is decoded against.
+            let entry = match scores.get(index) {
+                Some(row) => match self.token_logprob(token, row, tokenizer) {
+                    Ok(entry) => Some(entry),
+                    Err(message) => {
+                        self.failed = Some(message);
+                        return false;
+                    }
+                },
+                None => None,
             };
-            if self.pending_end {
-                // A delimiter closes the channel only when it is not a quoted tag in inline code:
-                // the model writes `</think>` there, with a backtick on either side.
-                self.pending_end = false;
-                let quoted = self.reasoning_tail == Some('`')
-                    && piece.as_deref().is_some_and(|text| text.starts_with('`'));
-                if quoted {
-                    self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
-                    self.reasoning_tail = Some('>');
-                } else {
-                    // The content channel starts after the delimiter, with its own decoder.
-                    self.reasoning = false;
-                    self.decode = DecodeState::default();
-                    piece = match self.decode_token(token, tokenizer) {
-                        Ok(piece) => piece,
-                        Err(message) => {
-                            self.failed = Some(message);
-                            return false;
-                        }
-                    };
-                }
+            if !self.emit_token(token, tokenizer, think_end, metrics) {
+                return false;
             }
-            if self.reasoning {
-                self.reasoning_tokens += 1;
-                if let Some(piece) = piece {
-                    self.reasoning_tail = piece.chars().last();
-                    self.send(EngineEvent::ReasoningDelta(piece));
-                }
-            } else {
-                // The stop matcher owns the content: it returns what is safe to send now.
-                let text = self.stop.push(piece.as_deref());
-                if !text.is_empty() {
-                    self.send(EngineEvent::ContentDelta(text));
+            if let Some(entry) = entry {
+                self.send(EngineEvent::TokenLogprobs(Box::new(entry)));
+                self.logprob_context.push(token);
+                if self.logprob_context.len() > 4 {
+                    self.logprob_context.remove(0);
                 }
             }
         }
         !(self.stop.matched() || self.closed || self.failed.is_some())
+    }
+
+    /// One position's [sparkflash_api::TokenLogprob] from its whole row of raw logits: the
+    /// host's own log-softmax and selection ([super::token_logprob]), so a device answer and a
+    /// host answer are built by one function.
+    fn token_logprob(
+        &self,
+        token: u32,
+        row: &[f32],
+        tokenizer: &HfTokenizerEncoder,
+    ) -> Result<sparkflash_api::TokenLogprob, String> {
+        let decode_ids = |ids: &[u32]| -> Result<String, String> {
+            tokenizer.tokenizer().decode(ids, false).map_err(|error| {
+                format!(
+                    "the tokenizer could not decode {} token id(s): {error}",
+                    ids.len()
+                )
+            })
+        };
+        let mut decoder = super::LogprobDecoder::new(&decode_ids);
+        for &id in &self.logprob_context {
+            decoder.push(id);
+        }
+        let logprobs = super::log_softmax(row);
+        let token_string = decoder.decode(token)?;
+        super::token_logprob(
+            &logprobs,
+            token,
+            token_string,
+            self.pending.logprobs.sample,
+            &self.pending.logprobs.token_ids,
+            &mut decoder,
+        )
+    }
+
+    /// Streams one token; false when the request must end here (the text could not be decoded,
+    /// or a stop string matched or the client left, which the caller reads).
+    fn emit_token(
+        &mut self,
+        token: u32,
+        tokenizer: &HfTokenizerEncoder,
+        think_end: Option<u32>,
+        metrics: &Metrics,
+    ) -> bool {
+        self.completion_tokens += 1;
+        self.ids.push(token);
+        metrics.record_generation_tokens(1);
+        if self.ttft.is_none() {
+            metrics.observe_time_to_first_token(self.pending.enqueued_at.elapsed().as_secs_f64());
+            self.ttft = Some(self.started.elapsed());
+        }
+        if self.reasoning && Some(token) == think_end {
+            self.reasoning_tokens += 1;
+            if self.pending_end {
+                // Two delimiters with no token between them: the first was quoted, so it is
+                // reasoning text, not the channel boundary.
+                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
+                self.reasoning_tail = Some('>');
+            }
+            self.pending_end = true;
+            return true;
+        }
+        let mut piece = match self.decode_token(token, tokenizer) {
+            Ok(piece) => piece,
+            Err(message) => {
+                self.failed = Some(message);
+                return false;
+            }
+        };
+        if self.pending_end {
+            // A delimiter closes the channel only when it is not a quoted tag in inline code:
+            // the model writes `</think>` there, with a backtick on either side.
+            self.pending_end = false;
+            let quoted = self.reasoning_tail == Some('`')
+                && piece.as_deref().is_some_and(|text| text.starts_with('`'));
+            if quoted {
+                self.send(EngineEvent::ReasoningDelta(THINK_END.to_owned()));
+                self.reasoning_tail = Some('>');
+            } else {
+                // The content channel starts after the delimiter, with its own decoder.
+                self.reasoning = false;
+                self.decode = DecodeState::default();
+                piece = match self.decode_token(token, tokenizer) {
+                    Ok(piece) => piece,
+                    Err(message) => {
+                        self.failed = Some(message);
+                        return false;
+                    }
+                };
+            }
+        }
+        if self.reasoning {
+            self.reasoning_tokens += 1;
+            if let Some(piece) = piece {
+                self.reasoning_tail = piece.chars().last();
+                self.send(EngineEvent::ReasoningDelta(piece));
+            }
+        } else {
+            // The stop matcher owns the content: it returns what is safe to send now.
+            let text = self.stop.push(piece.as_deref());
+            if !text.is_empty() {
+                self.send(EngineEvent::ContentDelta(text));
+            }
+        }
+        true
     }
 
     /// The request is over: the held-back text, then the terminal event.
@@ -814,11 +927,14 @@ fn admit_frame(seq: u64, job: &DeviceJob) -> Tp4DeviceAdmit {
                     n_llm_w: narrow(span.grid.n_llm_w),
                     best_height: narrow(span.grid.best_height),
                     best_width: narrow(span.grid.best_width),
+                    line_stride: narrow(span.grid.line_stride),
                     key: Tp4DeviceImage::hex_key(&span.key),
                 }
             })
             .collect(),
         constraint: job.constraint.as_ref().map(|spec| spec.schema.to_string()),
+        forced_tokens: job.forced_tokens.clone(),
+        scored: job.scored,
     }
 }
 
@@ -846,9 +962,9 @@ fn admitted_job(
                     n_llm_w: image.n_llm_w as usize,
                     best_height: image.best_height as usize,
                     best_width: image.best_width as usize,
-                    // This admission path is the V4.1 TP=4 group; V4.1 writes a newline after
-                    // each image row, so its stride is one longer than the token width.
-                    line_stride: image.n_llm_w as usize + 1,
+                    // The sender's own span layout: a stride of zero is a frame that named none,
+                    // and `ImageGrid::stride` then reads the packed width.
+                    line_stride: image.line_stride as usize,
                 },
                 key,
             },
@@ -891,6 +1007,8 @@ fn admitted_job(
             seed: admit.seed,
             stop_ids: admit.stop_ids,
             images,
+            forced_tokens: admit.forced_tokens,
+            scored: admit.scored,
         },
     ))
 }
@@ -1093,12 +1211,17 @@ impl DeviceLink for HubLink {
         Ok(())
     }
 
-    fn emit(&mut self, seq: u64, tokens: &[u32], last: bool) {
+    fn emit(&mut self, seq: u64, tokens: &[u32], scores: &[Vec<f32>], last: bool) {
         let Some(live) = self.live.get_mut(&seq) else {
             return;
         };
-        if !live.emit(tokens, &self.tokenizer, self.think_end, &self.metrics)
-            && !last
+        if !live.emit_scored(
+            tokens,
+            scores,
+            &self.tokenizer,
+            self.think_end,
+            &self.metrics,
+        ) && !last
             && !self.ending.contains(&seq)
         {
             self.ending.push(seq);
@@ -1204,7 +1327,7 @@ impl DeviceLink for WorkerLink {
         }
     }
 
-    fn emit(&mut self, _seq: u64, _tokens: &[u32], _last: bool) {}
+    fn emit(&mut self, _seq: u64, _tokens: &[u32], _scores: &[Vec<f32>], _last: bool) {}
 
     fn finish(&mut self, _seq: u64, _outcome: Result<&DeviceOutcome, &str>) -> Result<(), String> {
         Ok(())
@@ -1438,10 +1561,15 @@ fn start_leader(
     device: &DeviceServeOptions,
     control: SocketAddr,
 ) -> Result<(), String> {
-    // DeepSeek's TP=4 device path serves no logprobs or token ids, so its reference fingerprints
-    // greedy texts only (docs/NUMERICS.md, evidence "text").
+    // The served weights' id, not the released default: the numerics key and the model card name
+    // the same checkpoint. A GLM serve here used to announce DeepSeek's registered arithmetic
+    // (`deepseek-ai/DeepSeek-V4.1-Flash world=4 ... status=registered`) while answering as GLM.
+    let descriptor = Arc::new(crate::serve::served_descriptor(
+        options.model.as_deref(),
+        options.checkpoint.as_deref(),
+    ));
     let numerics = crate::serve::announce_numerics(ConfigKey::tp(
-        sparkflash_model::DEFAULT_MODEL_ID,
+        descriptor.id.clone(),
         tp4.world_size,
         options.numerics,
         sparkflash_kernels::images::CUDA_ARCH,
@@ -1451,13 +1579,23 @@ fn start_leader(
         None => default_tokenizer()?,
     };
     let tokenizer = load_tokenizer(&tokenizer_path)?;
-    let seam = Arc::new(TokenizerSeam::new(load_tokenizer(&tokenizer_path)?));
+    // The prompt codec the served checkpoint names, not this path's own: it is the checkpoint's
+    // template that renders the turns and the checkpoint's front end that plans an image. A GLM
+    // checkpoint served here used to be rendered with DeepSeek's template and have its images
+    // planned as DeepSeek canvases, because the seam was built unconditionally.
+    let checkpoint = options
+        .checkpoint
+        .as_deref()
+        .ok_or("--tp4-device requires --checkpoint DIR")?;
+    let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint)
+        .map_err(|error| format!("{}: {error}", checkpoint.display()))?;
+    let codec = crate::serve::dynamic::codec(checkpoint, &architecture, Some(&tokenizer_path))?;
     // The vocabulary table a structured-output constraint masks with: built once here from the
     // same tokenizer every rank loads, so every rank admits the same ids.
     crate::device_link::install_vocabulary(Arc::new(
         sparkflash_api::vocab::TokenBytes::from_codec(
-            seam.as_ref(),
-            seam.tokenizer().get_vocab_size(true),
+            codec.0.as_ref(),
+            tokenizer.tokenizer().get_vocab_size(true),
         ),
     ));
     let id = |name: &str| tokenizer.tokenizer().token_to_id(name);
@@ -1480,9 +1618,12 @@ fn start_leader(
     let end_of_sequence = match id(END_OF_SEQUENCE) {
         Some(id) => id,
         None => {
-            let chosen = END_OF_SEQUENCE_CANDIDATES
-                .iter()
-                .find_map(|name| tokenizer.tokenizer().token_to_id(name).map(|id| (*name, id)));
+            let chosen = END_OF_SEQUENCE_CANDIDATES.iter().find_map(|name| {
+                tokenizer
+                    .tokenizer()
+                    .token_to_id(name)
+                    .map(|id| (*name, id))
+            });
             match chosen {
                 Some((name, id)) => {
                     println!(
@@ -1535,9 +1676,11 @@ fn start_leader(
             .max_tokens
             .unwrap_or(sparkflash_api::engine::MODEL_MAX_OUTPUT_TOKENS),
         max_model_len: device.max_model_len,
-        vocab_size: ModelConfig::v41_flash_cached().vocab_size,
+        // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
+        vocab_size: architecture.vocab_size,
         think_start,
         end_of_sequence,
+        stop_ids: architecture.tokens.turn_ends(end_of_sequence),
         cluster,
         metrics: Arc::clone(&metrics),
         seeds: RandomState::new(),
@@ -1547,8 +1690,14 @@ fn start_leader(
     };
     let state = AppState::new(Arc::new(driver))
         .with_metrics(metrics)
+        // The card's id is the served weights', not the released default. Without this the device
+        // path answered `deepseek-ai/DeepSeek-V4.1-Flash` while serving GLM's checkpoint, and a
+        // coverage sweep refuses to record a dump whose model disagrees with the card — which is
+        // what three windows measured before this line existed.
+        .with_model_descriptor(descriptor)
         .with_max_logprobs(options.max_logprobs)
-        .with_tokenizer(seam)
+        // The checkpoint's own codec: its template, its vision front end and its tokenizer.
+        .with_tokenizer(codec.0)
         .with_api_key(options.api_key.clone())
         .with_cors(options.cors.clone())
         .with_model_aliases(crate::serve::model_aliases())
@@ -1694,6 +1843,9 @@ mod tests {
             stop_ids: vec![1],
             images: Vec::new(),
             constraint: None,
+            // Every rank feeds the forced ids and joins the scored row's gather, so both travel.
+            forced_tokens: vec![11, 12],
+            scored: true,
         };
         let frame = Tp4ControlFrame::DeviceTick {
             admit: vec![admit_frame(9, &job)],
@@ -1716,18 +1868,21 @@ mod tests {
         assert_eq!(admitted_job(admit, &mut pixels), Ok((9, job)));
     }
 
-    /// A 42 x 84 canvas: one token row of two tokens, a span of 1 + 3 + 1 positions.
+    /// The released tower's placeholder id (V4.1's `image_token_id`).
+    const PLACEHOLDER: u32 = 129_264;
+
+    /// A 42 x 84 canvas of the released tower: one token row of two tokens with its newline, so
+    /// the span is 1 + (2 + 1) + 1 positions and every one of them holds the placeholder.
     fn image(start: usize) -> VisionImage {
-        let made = Geometry::V41.grid(42, 84);
         VisionImage {
             span: ImageSpan {
                 start,
                 grid: Grid {
-                    n_llm_h: made.n_llm_h,
-                    n_llm_w: made.n_llm_w,
-                    best_height: made.best_height,
-                    best_width: made.best_width,
-                    line_stride: made.n_llm_w + 1,
+                    n_llm_h: 1,
+                    n_llm_w: 2,
+                    best_height: 42,
+                    best_width: 84,
+                    line_stride: 3,
                 },
                 key: [0xa5; 32],
             },
@@ -1735,10 +1890,30 @@ mod tests {
         }
     }
 
+    /// The same canvas in a packed layout (GLM's): no newline position, so four positions, and
+    /// the two delimiters hold the model's own ids rather than the placeholder.
+    fn packed_image(start: usize, placeholder: u32) -> (VisionImage, [u32; 4]) {
+        let image = VisionImage {
+            span: ImageSpan {
+                start,
+                grid: Grid {
+                    n_llm_h: 1,
+                    n_llm_w: 2,
+                    best_height: 42,
+                    best_width: 84,
+                    line_stride: 2,
+                },
+                key: [0xa5; 32],
+            },
+            pixels: vec![7u8; 42 * 84 * 3].into(),
+        };
+        (image, [400_001, placeholder, placeholder, 400_002])
+    }
+
     #[test]
     fn an_image_admission_round_trips_its_spans_and_takes_its_canvas() {
         let mut prompt = vec![0, 5];
-        prompt.extend([IMAGE_TOKEN_ID; 5]);
+        prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
         let job = DeviceJob {
             prompt,
@@ -1750,8 +1925,10 @@ mod tests {
             stop_ids: vec![1],
             images: vec![image(2)],
             constraint: None,
+            forced_tokens: Vec::new(),
+            scored: false,
         };
-        assert_eq!(bad_spans(&job.prompt, &job.images), None);
+        assert_eq!(bad_spans(&job.prompt, &job.images, PLACEHOLDER), None);
         let wire = serde_json::to_vec(&admit_frame(3, &job)).unwrap();
         let admit: Tp4DeviceAdmit = serde_json::from_slice(&wire).unwrap();
         // The tower rank: its canvas came ahead of the admission.
@@ -1771,20 +1948,66 @@ mod tests {
     #[test]
     fn spans_that_are_not_the_routers_are_refused() {
         let mut prompt = vec![0, 5];
-        prompt.extend([IMAGE_TOKEN_ID; 5]);
+        prompt.extend([PLACEHOLDER; 5]);
         prompt.push(9);
-        assert!(bad_spans(&prompt, &[image(4)]).is_some(), "past the prompt");
-        assert!(bad_spans(&prompt, &[image(1)]).is_some(), "a text position");
-        assert!(bad_spans(&prompt, &[]).is_some(), "a stray placeholder");
+        assert!(
+            bad_spans(&prompt, &[image(4)], PLACEHOLDER).is_some(),
+            "past the prompt"
+        );
+        assert!(
+            bad_spans(&prompt, &[image(1)], PLACEHOLDER).is_some(),
+            "a text position"
+        );
+        assert!(
+            bad_spans(&prompt, &[], PLACEHOLDER).is_some(),
+            "a stray placeholder"
+        );
         let mut short = image(2);
         short.pixels = vec![0u8; 3].into();
-        assert!(bad_spans(&prompt, &[short]).is_some(), "the canvas size");
-        let mut two = prompt.clone();
-        two.extend([IMAGE_TOKEN_ID; 5]);
-        assert_eq!(bad_spans(&two, &[image(2), image(8)]), None);
         assert!(
-            bad_spans(&two, &[image(8), image(2)]).is_some(),
+            bad_spans(&prompt, &[short], PLACEHOLDER).is_some(),
+            "the canvas size"
+        );
+        // A grid whose span length is not the grid's own is refused before any position is read.
+        let mut straggle = image(2);
+        straggle.span.grid.n_llm_h = 2;
+        assert!(
+            bad_spans(&prompt, &[straggle], PLACEHOLDER).is_some(),
+            "a span that is not its grid's length"
+        );
+        let mut two = prompt.clone();
+        two.extend([PLACEHOLDER; 5]);
+        assert_eq!(bad_spans(&two, &[image(2), image(8)], PLACEHOLDER), None);
+        assert!(
+            bad_spans(&two, &[image(8), image(2)], PLACEHOLDER).is_some(),
             "out of order"
+        );
+    }
+
+    /// A packed span is admitted with its delimiters in place, and only its interior is read as
+    /// the placeholder: that is GLM's layout, and reading it as the released tower's would refuse
+    /// every image the model serves.
+    #[test]
+    fn a_packed_span_keeps_its_delimiters() {
+        const GLM_PLACEHOLDER: u32 = 154_854;
+        let (packed, span) = packed_image(2, GLM_PLACEHOLDER);
+        let mut prompt = vec![0, 5];
+        prompt.extend(span);
+        prompt.push(9);
+        assert_eq!(
+            bad_spans(&prompt, std::slice::from_ref(&packed), GLM_PLACEHOLDER),
+            None
+        );
+        let mut interior = prompt.clone();
+        interior[3] = 7;
+        assert!(
+            bad_spans(&interior, std::slice::from_ref(&packed), GLM_PLACEHOLDER).is_some(),
+            "an interior position that is not the placeholder"
+        );
+        // The released layout is not this span, and this one is not the released tower's.
+        assert!(
+            bad_spans(&prompt, &[image(2)], GLM_PLACEHOLDER).is_some(),
+            "a packed span is not the released tower's"
         );
     }
     /// The reference tokenizer the device path uses in production.
@@ -1805,9 +2028,12 @@ mod tests {
             stop_ids: vec![1],
             images: Vec::new(),
             constraint: None,
+            forced_tokens: Vec::new(),
+            scored: false,
         };
         let pending = Pending {
             job,
+            logprobs: sparkflash_api::LogprobsRequest::default(),
             reasoning: true,
             skip_special_tokens: true,
             stop: Vec::new(),

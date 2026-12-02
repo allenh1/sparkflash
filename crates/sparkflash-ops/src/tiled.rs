@@ -22,14 +22,14 @@
 //! * up to [GEMV_GROUP_ROWS] rows, the tiled row GEMV (`q4e_gemv_tiled_e4m3_block`, which
 //!   quantises a row as it reads it, and `q4e_gemv_tiled_bf16_parts`): the decode path, whose
 //!   bits a verified row is defined by, a group of [GEMV_MAX_BATCH] rows a z-block;
-//! * more rows, the bulk tiles: the rows quantised once (`glm_quantise_rows`) into an E4M3 x
-//!   E4M3 MMA that folds each block's sum by its two scales (`glm_prefill_q8_mma`), and a BF16
+//! * more rows, the bulk tiles: the rows quantised once (`block_quantise_rows`) into an E4M3 x
+//!   E4M3 MMA that folds each block's sum by its two scales (`block_prefill_q8_mma`), and a BF16
 //!   weight on the wide tile ([WideTile]) or the skinny kernels, else the row GEMV.
 //!
 //! The release's prefill activation ([TiledActivation]) picks the bulk FP8 body: the quantised
-//! MMA, or the f32 input split into a BF16 head and remainder (`glm_prefill_fp8b128_mma`), or
+//! MMA, or the f32 input split into a BF16 head and remainder (`block_prefill_fp8b128_mma`), or
 //! the head alone. An `exact` projection keeps the row GEMV's bits past [GEMV_MAX_BATCH] rows,
-//! a BF16 part `glm_prefill_exact_bf16` covers taking that body (the same floats).
+//! a BF16 part `block_prefill_exact_bf16` covers taking that body (the same floats).
 //!
 //! A `held` projection rounds its outputs to BF16 in place afterwards: the producer's module
 //! returns them in BF16, and a reader that does not round on its own read takes them so.
@@ -59,7 +59,7 @@ pub const GEMV_GROUPS: usize = GEMV_GROUP_ROWS / GEMV_MAX_BATCH;
 const TILE_ROWS: usize = 32;
 /// The side of a block-scaled FP8 tile, and of an activation's quantised block.
 pub const FP8_BLOCK: usize = 128;
-/// GLM_Q8_SHARED: the q8 GEMM's cp.async stages and a column tile's weight scales.
+/// BLOCK_Q8_SHARED: the q8 GEMM's cp.async stages and a column tile's weight scales.
 const Q8_SHARED: u32 = 68_608;
 /// GLM_Q8_BLOCKS: the widest inner, in 128-column blocks, the q8 GEMM holds the scales of.
 const Q8_MAX_INNER: usize = 128 * FP8_BLOCK;
@@ -125,9 +125,9 @@ impl TiledMatrix {
 
     /// Part `first..end`'s rows as a one-part matrix.
     fn part(&self, first: usize, end: usize) -> Self {
-        let scales = self.scales.map(|scales| {
-            scales.offset((first / FP8_BLOCK) * (self.columns / FP8_BLOCK) * 4)
-        });
+        let scales = self
+            .scales
+            .map(|scales| scales.offset((first / FP8_BLOCK) * (self.columns / FP8_BLOCK) * 4));
         Self::whole(
             self.weight.offset(first * self.columns * self.element()),
             scales,
@@ -182,11 +182,11 @@ impl TiledScratch {
 pub struct TiledProjection {
     /// `q4e_gemv_tiled_bf16_parts`, `q4e_gemv_tiled_e4m3_block`, `q4e_gemv_tiled_packed_parts`.
     gemv: [Bound; 3],
-    /// `glm_quantise_rows`, `glm_prefill_fp8b128_mma(_bf16a)`, `glm_prefill_exact_bf16`.
+    /// `block_quantise_rows`, `block_prefill_fp8b128_mma(_bf16a)`, `block_prefill_exact_bf16`.
     prefill: [Bound; 4],
-    /// `glm_prefill_skinny_bf16_1..4`: eight output columns a step.
+    /// `block_prefill_skinny_bf16_1..4`: eight output columns a step.
     skinny: [Bound; 4],
-    /// `glm_prefill_q8_mma`, `glm_prefill_bf16_wide(_bf16a)`.
+    /// `block_prefill_q8_mma`, `block_prefill_bf16_wide(_bf16a)`.
     shared: [Bound; 3],
     /// `inkling_draft_round`: values rounded to BF16 in place.
     hold: Bound,
@@ -199,7 +199,7 @@ pub struct TiledProjection {
 impl TiledProjection {
     /// The row GEMVs.
     pub const GEMV: KernelTable<3> = KernelTable {
-        image: Image::GlmDecode,
+        image: Image::Decode,
         symbols: [
             ("q4e_gemv_tiled_bf16_parts", Precision::Bf16),
             ("q4e_gemv_tiled_e4m3_block", Precision::Fp8E4M3),
@@ -209,16 +209,16 @@ impl TiledProjection {
 
     /// The bulk bodies without a shared-memory reservation.
     pub const PREFILL: KernelTable<8> = KernelTable {
-        image: Image::GlmPrefill,
+        image: Image::BlockPrefill,
         symbols: [
-            ("glm_quantise_rows", Precision::F32),
-            ("glm_prefill_fp8b128_mma", Precision::Fp8E4M3),
-            ("glm_prefill_fp8b128_mma_bf16a", Precision::Fp8E4M3),
-            ("glm_prefill_exact_bf16", Precision::Bf16),
-            ("glm_prefill_skinny_bf16_1", Precision::Bf16),
-            ("glm_prefill_skinny_bf16_2", Precision::Bf16),
-            ("glm_prefill_skinny_bf16_3", Precision::Bf16),
-            ("glm_prefill_skinny_bf16_4", Precision::Bf16),
+            ("block_quantise_rows", Precision::F32),
+            ("block_prefill_fp8b128_mma", Precision::Fp8E4M3),
+            ("block_prefill_fp8b128_mma_bf16a", Precision::Fp8E4M3),
+            ("block_prefill_exact_bf16", Precision::Bf16),
+            ("block_prefill_skinny_bf16_1", Precision::Bf16),
+            ("block_prefill_skinny_bf16_2", Precision::Bf16),
+            ("block_prefill_skinny_bf16_3", Precision::Bf16),
+            ("block_prefill_skinny_bf16_4", Precision::Bf16),
         ],
     };
 
@@ -230,9 +230,13 @@ impl TiledProjection {
 
     /// The bodies loaded with a shared-memory reservation: symbol, arithmetic, bytes.
     const SHARED: [(&'static str, Precision, u32); 3] = [
-        ("glm_prefill_q8_mma", Precision::Fp8E4M3, Q8_SHARED),
-        ("glm_prefill_bf16_wide", Precision::Bf16, WIDE_SHARED),
-        ("glm_prefill_bf16_wide_bf16a", Precision::Bf16, WIDE_SHARED),
+        ("block_prefill_q8_mma", Precision::Fp8E4M3, Q8_SHARED),
+        ("block_prefill_bf16_wide", Precision::Bf16, WIDE_SHARED),
+        (
+            "block_prefill_bf16_wide_bf16a",
+            Precision::Bf16,
+            WIDE_SHARED,
+        ),
     ];
 
     /// Loads the kernels. `quantise` is the release's dynamic activation scheme; an
@@ -250,7 +254,7 @@ impl TiledProjection {
         }
         let gemv = Self::GEMV.load(cuda)?;
         let [quantiser, fp8, fp8_bf16a, exact, s1, s2, s3, s4] = Self::PREFILL.load(cuda)?;
-        let image = Image::GlmPrefill;
+        let image = Image::BlockPrefill;
         let mut shared = Vec::with_capacity(3);
         for (symbol, precision, bytes) in Self::SHARED {
             shared.push(Bound::shared(
@@ -537,7 +541,10 @@ impl TiledProjection {
         let warps = rows * columns / FP8_BLOCK;
         cx.launch(
             self.prefill[0],
-            (((warps * 32).div_ceil(BLOCK as usize) as u32, 1, 1), (BLOCK, 1, 1)),
+            (
+                ((warps * 32).div_ceil(BLOCK as usize) as u32, 1, 1),
+                (BLOCK, 1, 1),
+            ),
             &[
                 input.0,
                 scratch.codes.0,
@@ -549,7 +556,7 @@ impl TiledProjection {
     }
 
     /// The row GEMV's bits over more rows than its batch: each part on its own, a BF16 part
-    /// the tiled GEMV splits one 256-column round a block on `glm_prefill_exact_bf16`, which
+    /// the tiled GEMV splits one 256-column round a block on `block_prefill_exact_bf16`, which
     /// computes the same floats.
     fn exact<L: Launcher + ?Sized>(
         &self,

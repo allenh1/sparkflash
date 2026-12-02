@@ -109,10 +109,10 @@ Every entry uses one of the existing `sparkflash_kernels::images::Image` variant
 | `Qwen4Prefill` | Qwen3.8 tensor-core bulk prefill | yes, when nvcc built the cubin |
 | `Qwen4Scan` | Qwen3.8 Gated DeltaNet and Kimi Delta Attention scan | yes, when nvcc built the cubin |
 | `Dflash2` | DFlash 2 block drafter | yes, when nvcc built the cubin |
-| `GlmPrefill` | GLM-5.3 block-scaled dense prefill and skinny projections | yes, when nvcc built the cubin |
-| `GlmMoe` | GLM-5.3 bulk routed-expert (MoE) plan, MMA, SwiGLU and q8 kernels | yes, when nvcc built the cubin |
-| `GlmDecode` | GLM-5.3 decode/token kernels: mHC mixers, router, indexer, LayerNorm, absorbed MLA and the tiled decode GEMV wrappers | yes, when nvcc built the cubin |
-| `GlmAttention` | GLM-5.3 sparse MLA attention and per-head projections | yes, when nvcc built the cubin |
+| `BlockPrefill` | GLM-5.3 block-scaled dense prefill and skinny projections | yes, when nvcc built the cubin |
+| `BlockRoutedExperts` | GLM-5.3 bulk routed-expert (MoE) plan, MMA, SwiGLU and q8 kernels | yes, when nvcc built the cubin |
+| `Decode` | GLM-5.3 decode/token kernels: mHC mixers, router, indexer, LayerNorm, absorbed MLA and the tiled decode GEMV wrappers | yes, when nvcc built the cubin |
+| `SparseMla` | GLM-5.3 sparse MLA attention and per-head projections | yes, when nvcc built the cubin |
 | `MoePlan` | the routed-expert planning kernel every arm shares | yes, when nvcc built the cubin |
 | `Deepseek` | the shared PTX set the DeepSeek arm loads at run time | **no** |
 | `Rocenante` | the one-shot collective | compiled at run time |
@@ -126,11 +126,12 @@ The image enum keeps its historical variant names for symbol loading. The catalo
 shared plans name the shared variants by their functional domain through associated constants:
 `Image::TOKEN` (`Qwen4Exp`), `Image::ATTENTION` (`Qwen4Attn`),
 `Image::ROUTED_EXPERTS` (`Qwen4Moe`), `Image::PREFILL` (`Qwen4Prefill`),
-`Image::SCAN` (`Qwen4Scan`), `Image::BLOCK_PREFILL` (`GlmPrefill`),
-`Image::SPARSE_MLA` (`GlmAttention`), `Image::BLOCK_ROUTED_EXPERTS`
-(`GlmMoe`), `Image::DECODE` (`GlmDecode`) and `Image::DRAFTER`
-(`Dflash2`). Each alias is the same value as its variant, so the driver still loads the same
-cubin.
+`Image::SCAN` (`Qwen4Scan`) and `Image::DRAFTER` (`Dflash2`). Each alias is the same value as
+its variant, so the driver still loads the same cubin. The block-scaled and sparse-MLA images need
+no alias: their variants are already named by operation (`Image::BlockPrefill`,
+`Image::SparseMla`, `Image::BlockRoutedExperts`, `Image::Decode`, `Image::TemporalVision`), and no
+new kernel file, symbol or image may name a model family: `one_stack.rs`'s
+`MODEL_NAMED_KERNELS` counts the ones that still do, and those counts only go down.
 
 Only `Target::Sm121` has entries: every source under `kernels/` is named `*_sm121`.
 `carried(Target::Sm100)` and `carried(Target::Sm120)` are empty and `missing`

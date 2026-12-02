@@ -260,7 +260,7 @@ impl PromptCodec for DoryCodec {
 /// whose tokenizer carries no marker of its own (Inkling, DeepSeek) and Dory's template over
 /// ChatML's turns; GLM's and ChatML's markers name themselves, which is also how a family with
 /// no registration is read.
-fn codec(
+pub(super) fn codec(
     directory: &Path,
     architecture: &Architecture,
     configured: Option<&Path>,

@@ -797,13 +797,13 @@ pub enum GroupedFp8Body {
     /// Qwen's grouped 128-tile over E4M3 weights (`q4p_moe_*_fp8`), with its f32
     /// activations and slot layout.
     Tiled,
-    /// GLM's dynamic-activation q8 MMA (`glm_moe_q8_mma`): activations quantised per row,
+    /// GLM's dynamic-activation q8 MMA (`block_experts_q8_mma`): activations quantised per row,
     /// with the split-activation and BF16-activation block MMAs as its fallbacks.
     QuantizedActivation,
     /// GLM's block MMA over an unquantised BF16 activation
-    /// (`glm_moe_fp8b128_mma_bf16a`), selected by `prefill.activation = "bf16"`.
+    /// (`block_experts_fp8b128_mma_bf16a`), selected by `prefill.activation = "bf16"`.
     Bf16Activation,
-    /// GLM's block MMA over a split bf16 activation (`glm_moe_fp8b128_mma`), the
+    /// GLM's block MMA over a split bf16 activation (`block_experts_fp8b128_mma`), the
     /// `prefill.activation = "split"` body.
     SplitActivation,
 }
@@ -1536,15 +1536,16 @@ impl ShapeConstraint {
         self
     }
 
-    /// Require a vision q/k norm.
-    #[must_use]
-    /// Whether the plan's q/k norm runs before this body rather than inside it.
+    /// Require a vision q/k norm: it runs before this body rather than inside it.
     #[must_use]
     pub const fn qk_norm_by_caller(mut self) -> Self {
         self.qk_norm_by_caller = true;
         self
     }
 
+    /// State whether this vision body runs the q/k norm itself (`true`) or has none (`false`),
+    /// as opposed to [Self::qk_norm_by_caller], which says the norm runs before the body.
+    #[must_use]
     pub const fn qk_norm(mut self, norm: bool) -> Self {
         self.qk_norm = Some(norm);
         self

@@ -40,7 +40,7 @@ pub const INDEX_BLOCK: u32 = 256;
 /// The threads of a Qwen pool block (`q4e_qsa_pool` pools one block a CTA).
 pub const QSA_POOL_BLOCK: u32 = 128;
 
-/// `glm_prefill_index_scores`' geometry (`GPI_HEADS`, `GPI_DIM`, `GPI_POOLS`, `GPI_ROWS`,
+/// `sparse_mla_index_scores`' geometry (`GPI_HEADS`, `GPI_DIM`, `GPI_POOLS`, `GPI_ROWS`,
 /// `GPI_THREADS`): the indexer shape it is compiled for, and the pools and rows a block scores.
 pub const RUN_SCORE_HEADS: usize = 32;
 /// See [RUN_SCORE_HEADS].
@@ -96,7 +96,7 @@ impl IndexerPass {
         }
     }
 
-    /// The tiled score body (Qwen's `q4e_qsa_scores`, GLM's `q4e_glm_index_scores`): a block a
+    /// The tiled score body (Qwen's `q4e_qsa_scores`, GLM's `q4e_sparse_index_scores`): a block a
     /// [SCORE_TILE] of pools and a row, at least one tile (a block past a row's pools is a no-op).
     #[must_use]
     pub const fn scores(&self) -> Launch {
@@ -111,14 +111,14 @@ impl IndexerPass {
         )
     }
 
-    /// The pick (Qwen's `q4e_qsa_pick`, GLM's `q4e_glm_pick`), or GLM's pool
-    /// (`q4e_glm_pool`): a block a row.
+    /// The pick (Qwen's `q4e_qsa_pick`, GLM's `q4e_sparse_pick`), or GLM's pool
+    /// (`q4e_sparse_pool`): a block a row.
     #[must_use]
     pub const fn per_row(&self) -> Launch {
         ((self.rows as u32, 1, 1), (INDEX_BLOCK, 1, 1))
     }
 
-    /// GLM's prefill score body (`glm_prefill_index_scores`), which keeps a tile of pooled keys
+    /// GLM's prefill score body (`sparse_mla_index_scores`), which keeps a tile of pooled keys
     /// while it walks a run's rows and computes the tiled body's floats: for a run longer than
     /// `token_rows` (the arm's token-path limit) at the one indexer shape it is compiled for,
     /// else `None` (the tiled [Self::scores]).

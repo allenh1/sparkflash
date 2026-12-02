@@ -195,7 +195,7 @@ __device__ __forceinline__ uint4 make_uint4(unsigned int x, unsigned int y, unsi
     return out;
 }
 
-// vector_functions.h: the signed counterpart (kernels/glm_prefill_sm121.cu carries per-item
+// vector_functions.h: the signed counterpart (kernels/block_prefill_sm121.cu carries per-item
 // (expert, ..., count, ...) records as int4).
 __device__ __forceinline__ uchar4 make_uchar4(unsigned char x, unsigned char y, unsigned char z, unsigned char w) {
     uchar4 out;

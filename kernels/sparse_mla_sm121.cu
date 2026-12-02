@@ -18,10 +18,10 @@
 // the absorbed query and the value projection as per-head GEMMs over the chunk, and the sparse
 // attention over the rank's selected latents with the 16 heads as the M of bf16 MMAs.
 //
-// These kernels were split out of glm_prefill_sm121.cu into their own part image, so the MLA
+// These kernels were split out of block_prefill_sm121.cu into their own part image, so the MLA
 // attention builds and loads independently of the bulk prefill GEMM and MoE kernels. The per-head
 // projections share the dense GEMM's tile body with the prefill, so this translation unit carries
-// its own copy of glm_mma_body and the geometry it reads; it is self-contained.
+// its own copy of block_mma_body and the geometry it reads; it is self-contained.
 //
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -30,7 +30,7 @@
 
 #include "opt_mma_common_sm121.cuh"
 #include "opt_mma_bf16_sm121.cuh"
-#include "glm_common_sm121.cuh"
+#include "block_tile_sm121.cuh"
 
 
 // A per-head projection of the chunk: group z (blockIdx.z) is head z, whose activation is
@@ -38,28 +38,29 @@
 // ws_grp_stride scales) on, and whose output is out_grp_stride floats into each row's
 // out_tok_stride. The MLA's absorbed query (kv_b's key rows, transposed) and its value projection
 // (kv_b's value rows). Grid (cols / 128, ceil(tokens / 128), heads).
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_heads_bf16_mma(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void sparse_mla_heads_bf16_mma(
     const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a, float *__restrict__ out,
     uint32_t cols, uint32_t inner, uint32_t tokens, uint64_t a_tok_stride,
     uint64_t out_tok_stride, uint64_t a_grp_stride, uint64_t out_grp_stride,
     uint64_t w_grp_stride) {
-    glm_mma_body<false, false, true>(a, reinterpret_cast<const uint8_t *>(w), nullptr, nullptr,
+    block_mma_body<false, false, true>(a, reinterpret_cast<const uint8_t *>(w), nullptr, nullptr,
                                      nullptr, out, cols, inner, tokens, a_tok_stride,
                                      out_tok_stride, a_grp_stride, out_grp_stride, w_grp_stride, 0);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_heads_fp8b128_mma(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void sparse_mla_heads_fp8b128_mma(
     const uint8_t *__restrict__ w, const float *__restrict__ ws, const float *__restrict__ a,
     float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens,
     uint64_t a_tok_stride, uint64_t out_tok_stride, uint64_t a_grp_stride,
     uint64_t out_grp_stride, uint64_t w_grp_stride, uint64_t ws_grp_stride) {
-    glm_mma_body<true, false, true>(a, w, ws, nullptr, nullptr, out, cols, inner, tokens,
+    block_mma_body<true, false, true>(a, w, ws, nullptr, nullptr, out, cols, inner, tokens,
                                     a_tok_stride, out_tok_stride, a_grp_stride, out_grp_stride,
                                     w_grp_stride, ws_grp_stride);
 }
 
 // ---------------------------------------------------------------------------------------------
-// The chunk's sparse MLA in latent space - q4e_glm_mla_attend's softmax and weighted latent sum -
+// The chunk's sparse MLA in latent space - q4e_sparse_mla_attend's softmax and weighted latent sum
+// -
 // with the rank's 16 heads as the M of bf16 m16n8k16 MMAs: DeepSeek's opt_bulk_attn shape
 // (kernels/opt_mma_sm121.cu) over GLM's cache. The decode kernel runs a block a head and a row on
 // the CUDA cores, so every head re-reads a row's ~2,300 selected latents; here a row's 16 heads
@@ -74,10 +75,10 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_heads_fp8b1
 // would do. An online softmax over the tiles; the score divides by `score_div` (sqrt(nope)) as the
 // decode kernel's does. The output is the normalised weighted latent, f32 [rows][16][512], written
 // over the row's own query (`q_abs`, read whole before the first tile), which
-// glm_prefill_heads_*_mma then projects by kv_b's value rows. A row with no selection is zero, as
+// sparse_mla_heads_*_mma then projects by kv_b's value rows. A row with no selection is zero, as
 // the decode kernel leaves it; one past GMA_MAX_SELECTED is NaN rather than wrong.
 //
-// Not bit-identical to q4e_glm_mla_attend: the sums run in MMA order.
+// Not bit-identical to q4e_sparse_mla_attend: the sums run in MMA order.
 // ---------------------------------------------------------------------------------------------
 // Heads one blockIdx.z tile computes. It is a tile size, not a rank cap: the host launches
 // heads.div_ceil(GMA_HEADS) tiles and the body masks the last tile's partial head count.
@@ -101,7 +102,7 @@ __device__ __forceinline__ void gma_split(float x, float y, uint32_t &hi, uint32
 }
 
 template <bool LOW>
-__device__ __forceinline__ void glm_mla_attend_body(
+__device__ __forceinline__ void sparse_mla_attend_body(
     float *q_abs, const uint8_t *__restrict__ codes, const float *__restrict__ scales,
     const int *__restrict__ selected, const int *__restrict__ selected_count, uint32_t base,
     uint32_t select_stride, float score_div, uint32_t heads) {
@@ -329,29 +330,29 @@ __device__ __forceinline__ void glm_mla_attend_body(
     }
 }
 
-// Grid (rows of the run), 256 threads; see glm_mla_attend_body.
-extern "C" __global__ __launch_bounds__(256) void glm_prefill_mla_attend(
+// Grid (rows of the run), 256 threads; see sparse_mla_attend_body.
+extern "C" __global__ __launch_bounds__(256) void sparse_mla_attend(
     float *q_abs, const uint8_t *__restrict__ codes, const float *__restrict__ scales,
     const int *__restrict__ selected, const int *__restrict__ selected_count, uint32_t base,
     uint32_t select_stride, float score_div, uint32_t heads) {
-    glm_mla_attend_body<true>(q_abs, codes, scales, selected, selected_count, base,
+    sparse_mla_attend_body<true>(q_abs, codes, scales, selected, selected_count, base,
                               select_stride, score_div, heads);
 }
 
 // The same over the bf16 head of the query and the probabilities alone
 // (SPARKFLASH_GLM_PREFILL_ACTIVATION=bf16): one MMA chain where the split runs two.
-extern "C" __global__ __launch_bounds__(256) void glm_prefill_mla_attend_bf16a(
+extern "C" __global__ __launch_bounds__(256) void sparse_mla_attend_bf16a(
     float *q_abs, const uint8_t *__restrict__ codes, const float *__restrict__ scales,
     const int *__restrict__ selected, const int *__restrict__ selected_count, uint32_t base,
     uint32_t select_stride, float score_div, uint32_t heads) {
-    glm_mla_attend_body<false>(q_abs, codes, scales, selected, selected_count, base,
+    sparse_mla_attend_body<false>(q_abs, codes, scales, selected, selected_count, base,
                                select_stride, score_div, heads);
 }
 
 // ---------------------------------------------------------------------------------------------
 // The indexer's scores over a run of rows.
 //
-// q4e_glm_index_scores (glm_decode_sm121.cu, the decode step's) scores a row a block and a pool a
+// q4e_sparse_index_scores (decode_sm121.cu, the decode step's) scores a row a block and a pool a
 // warp: a lane's part of a head's dot is the fmaf chain over channels lane, lane + 32, lane + 64
 // and lane + 96, q4e_warp_sum folds the 32 parts by shuffle, and the score sums
 // w_h max(dot_h * score_scale, 0) in head order. Five shuffles for every four multiplies made it
@@ -384,10 +385,10 @@ __device__ __forceinline__ constexpr int gpi_leaf(int j) {
 // threads. Row y of the run is at `position` + y; its query heads are GPI_HEADS x GPI_DIM floats
 // at query + y * GPI_HEADS * GPI_DIM, its head weights GPI_HEADS floats at
 // head_weights + y * GPI_HEADS, and its scores at scores + y * score_stride, one a whole pool,
-// the layout q4e_glm_pick reads. Every pool a row has is written; none past it. With `stated`
+// the layout q4e_sparse_pick reads. Every pool a row has is written; none past it. With `stated`
 // the query heads and the head weights are read as the BF16 values their projections return, as
-// q4e_glm_index_scores reads them.
-extern "C" __global__ __launch_bounds__(GPI_THREADS, 2) void glm_prefill_index_scores(
+// q4e_sparse_index_scores reads them.
+extern "C" __global__ __launch_bounds__(GPI_THREADS, 2) void sparse_mla_index_scores(
     const float *__restrict__ query, const float *__restrict__ head_weights,
     const float *__restrict__ pooled, float *__restrict__ scores, int position, int pool,
     float score_scale, float head_scale, int score_stride, int rows, int stated) {
@@ -441,7 +442,7 @@ extern "C" __global__ __launch_bounds__(GPI_THREADS, 2) void glm_prefill_index_s
             const int h = entry >> 5;
             heads[h * 32 + ((entry & 31) ^ (h >> 2))] = staged[e];
         }
-        // q4e_glm_index_scores stages head_weights[h] * head_scale and its score body multiplies
+        // q4e_sparse_index_scores stages head_weights[h] * head_scale and its score body multiplies
         // that by its own head_scale argument, 1.0f.
         float weight[4];
 #pragma unroll

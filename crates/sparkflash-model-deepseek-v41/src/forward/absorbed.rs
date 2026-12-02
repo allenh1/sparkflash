@@ -221,8 +221,8 @@ pub(crate) fn absorbed_attention_forward(
                 for (slot, row) in key.iter_mut().zip(rows.chunks(rank)) {
                     *slot = quant::bf16_round(row.iter().zip(cached).map(|(w, c)| w * c).sum());
                 }
-                let rows =
-                    &expand[(head * (head_dim + value_dim) + head_dim) * rank..][..value_dim * rank];
+                let rows = &expand[(head * (head_dim + value_dim) + head_dim) * rank..]
+                    [..value_dim * rank];
                 let value = &mut values[(position * heads + head) * value_dim..][..value_dim];
                 for (slot, row) in value.iter_mut().zip(rows.chunks(rank)) {
                     *slot = quant::bf16_round(row.iter().zip(cached).map(|(w, c)| w * c).sum());
@@ -238,9 +238,8 @@ pub(crate) fn absorbed_attention_forward(
                     // The producer's own types (`modeling_glm5_next.py` 1089): a BF16 matmul
                     // rounds its output, and the scale multiplies that BF16 value, so the
                     // logit the softmax sees is `bf16(bf16(q.k) * scale)`.
-                    let dot = quant::bf16_round(
-                        query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>(),
-                    );
+                    let dot =
+                        quant::bf16_round(query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>());
                     *logit = quant::bf16_round(dot * scale);
                 }
                 linalg::softmax(&mut logits);

@@ -78,19 +78,6 @@ pub fn embedded_scan_cubin() -> &'static [u8] {
     sparkflash_kernels::images::qwen4_scan_cubin()
 }
 
-/// The GLM bulk prefill cubin this build embeds.
-#[must_use]
-pub fn embedded_glm_prefill_cubin() -> &'static [u8] {
-    sparkflash_kernels::images::glm_prefill_cubin()
-}
-
-/// The GLM routed-expert (MoE) cubin this build embeds: the plan, MMA, SwiGLU and q8 kernels
-/// that used to sit in the prefill image.
-#[must_use]
-pub fn embedded_glm_moe_cubin() -> &'static [u8] {
-    sparkflash_kernels::images::glm_moe_cubin()
-}
-
 /// Tokens per layer-major prefill chunk, unless `SPARKFLASH_QWEN4_PREFILL_CHUNK` says otherwise.
 ///
 /// The routed experts are 1.26 GB of NVFP4 a layer and a chunk reads each expert it routes to

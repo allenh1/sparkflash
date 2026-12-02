@@ -450,9 +450,9 @@ impl<'a> DeviceLayer<'a> {
         // one row per kpool positions.
         let mut absorbed = vec![None; layers];
         for plan in super::stated::absorbed_regions()? {
-            let slot = absorbed
-                .get_mut(plan.layer)
-                .ok_or_else(|| format!("lanes: absorbed block {} of {layers} layers", plan.layer))?;
+            let slot = absorbed.get_mut(plan.layer).ok_or_else(|| {
+                format!("lanes: absorbed block {} of {layers} layers", plan.layer)
+            })?;
             *slot = Some(plan_absorbed_regions(&mut layout, self.max_positions, plan));
         }
         // A Gated DeltaNet block's conv history and state, each a sequence's whole, then one

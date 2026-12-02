@@ -18,9 +18,9 @@
 // over, and the block selection the decode and indexer kernels share: q4e_tiled_gemv and the
 // BF16 / E4M3 / block-scaled formats it takes, q4e_tg_fma8, q4e_tg_fold, q4e_e4m3x2,
 // q4e_tg_fp8_activation, and q4e_score_key with q4e_block_scan and q4e_pick_pools. They were
-// copied into up to three translation units (qwen4_exp, qwen4_attn, glm_decode) and the copies
-// were byte-identical. q4e_sigmoid_ref moved on to q4e_common_sm121.cuh, where the shared SwiGLU
-// epilogue can reach it without depending on this header.
+// copied into up to three translation units (qwen4_exp, qwen4_attn, glm_decode, now decode) and
+// the copies were byte-identical. q4e_sigmoid_ref moved on to q4e_common_sm121.cuh, where the
+// shared SwiGLU epilogue can reach it without depending on this header.
 //
 // The geometry the body is tuned to - eight warps, four rows a warp, eight tokens - is a
 // property of the shapes it reads, so it is stated once here: a retile is one edit instead of
@@ -38,6 +38,7 @@
 
 #include "opt_pdl_sm121.cuh"
 #include "q4e_common_sm121.cuh"
+#include "quant_decode_sm121.cuh"
 
 // The shared xor butterfly, under the name the body used.
 #define q4e_tg_fold q4e_warp_sum_all
@@ -351,7 +352,7 @@ static_assert(Q4E_FP8_BLOCK % Q4E_TG_TILE == 0, "a tile's rows lie in one band o
 
 // GLM-5.3-Flash's dynamic activation quantisation of one run of 128 columns, a warp's four values
 // a lane, as its host forward does it (quant::quantize_activation_fp8_tiles, then the dequant):
-// the run's largest magnitude over 448 is its scale, each value over the scale rounds to the
+// the run's largest magnitude times 1/448 is its scale (spark_e4m3_tile_scale), each value over the scale rounds to the
 // nearest E4M3 code, and the code times the scale is the value the matmul takes; a run whose
 // scale is zero is zero. `block` is the weights' scale for these columns, applied after.
 __device__ __forceinline__ float4 q4e_tg_fp8_activation(const float4 value, const float block) {
@@ -361,7 +362,7 @@ __device__ __forceinline__ float4 q4e_tg_fp8_activation(const float4 value, cons
     for (int offset = 16; offset > 0; offset >>= 1) {
         largest = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFu, largest, offset));
     }
-    const float scale = largest / 448.0f;
+    const float scale = spark_e4m3_tile_scale(largest);
     if (scale == 0.0f) {
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
@@ -766,7 +767,8 @@ __device__ __forceinline__ void q4e_pick_pools(const float* scores, int* selecte
 
 // ---------------------------------------------------------------------------------------------
 // The sparse indexer's pool and score bodies, beside q4e_pick_pools. Qwen's q4e_qsa_pool /
-// q4e_qsa_scores and GLM's q4e_glm_pool / q4e_glm_index_scores are thin instantiations: a pool
+// q4e_qsa_scores and GLM's q4e_sparse_pool / q4e_sparse_index_scores are thin instantiations: a
+// pool
 // is one expression and a score is one selection rule, and the two arms had written each twice.
 // ---------------------------------------------------------------------------------------------
 

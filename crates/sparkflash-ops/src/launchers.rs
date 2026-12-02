@@ -363,8 +363,8 @@ fn indexer_geometry(
         "q4e_qsa_pool" => pass
             .qsa_pool()
             .unwrap_or(((1, 1, 1), (QSA_POOL_BLOCK, 1, 1))),
-        "q4e_qsa_scores" | "q4e_glm_index_scores" => pass.scores(),
-        "q4e_qsa_pick" | "q4e_glm_pool" | "q4e_glm_pick" => pass.per_row(),
+        "q4e_qsa_scores" | "q4e_sparse_index_scores" => pass.scores(),
+        "q4e_qsa_pick" | "q4e_sparse_pool" | "q4e_sparse_pick" => pass.per_row(),
         _ => (
             (requirement.geometry.heads.max(1) as u32, 1, 1),
             (QSA_POOL_BLOCK, 1, 1),

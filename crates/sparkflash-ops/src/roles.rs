@@ -51,11 +51,11 @@ pub const MAX_STREAMS: usize = 5;
 /// Q4E_MHC_COLUMNS: the columns of every stream copy a thread of `q4e_mhc_in` holds, so the hidden
 /// width is a multiple of [BLOCK] of at most this many.
 pub const MIX_COLUMNS: usize = 16;
-/// Q4E_GLM_MAX_POOL: the most keys `q4e_glm_pool` pools into one.
+/// Q4E_SPARSE_MAX_POOL: the most keys `q4e_sparse_pool` pools into one.
 pub const MAX_POOL: usize = 16;
-/// Q4E_GLM_MAX_INDEX_HEADS: the most indexer heads `q4e_glm_index_scores` scores.
+/// Q4E_SPARSE_MAX_INDEX_HEADS: the most indexer heads `q4e_sparse_index_scores` scores.
 pub const MAX_INDEX_HEADS: usize = 32;
-/// Q4E_GLM_MAX_INDEX_DIM: the widest indexer head `q4e_glm_index_scores` reads.
+/// Q4E_SPARSE_MAX_INDEX_DIM: the widest indexer head `q4e_sparse_index_scores` reads.
 pub const MAX_INDEX_DIM: usize = 128;
 
 /// One loaded kernel and the catalogue entry it was resolved from: the image's symbol list and
@@ -525,7 +525,7 @@ pub struct LayerNorm {
 impl LayerNorm {
     /// The layer norm's kernel.
     pub const TABLE: KernelTable<1> = KernelTable {
-        image: Image::GlmDecode,
+        image: Image::Decode,
         symbols: [("q4e_layer_norm", Precision::Bf16)],
     };
 
@@ -1723,14 +1723,17 @@ impl<L: ?Sized> GdnLayer<'_, L> {
     }
 }
 
+/// One recurrent region as the kernels take it: the slab's address, the segment's rows and the
+/// region's stride in floats. `(0, 0, 0)` is no region.
+type RecurrentRegion = (u64, usize, u64);
+
 /// A recurrent segment's two regions, its conv history and its state, and the snapshot each
-/// keeps on a verify pass: (slab, rows, region stride in floats), or (0, 0, 0) for none. `what`
-/// names the layer kind in a refusal.
+/// keeps on a verify pass. `what` names the layer kind in a refusal.
 fn recurrent_regions(
     segment: &SegmentRows<'_>,
     geometry: &crate::gdn::GdnGeometry,
     what: &str,
-) -> Result<(Deviceptr, Deviceptr, ((u64, usize, u64), (u64, usize, u64))), BackendError> {
+) -> Result<(Deviceptr, Deviceptr, (RecurrentRegion, RecurrentRegion)), BackendError> {
     let &[history, state] = segment.regions else {
         return Err(BackendError::new(
             ROLE,
@@ -1993,7 +1996,7 @@ impl ManifoldMixer {
     #[must_use]
     pub const fn table(precision: Precision) -> KernelTable<3> {
         KernelTable {
-            image: Image::DECODE,
+            image: Image::Decode,
             symbols: [
                 ("q4e_mhc_in", precision),
                 ("q4e_mhc_post", precision),
@@ -2210,7 +2213,7 @@ fn not_moved(body: &str, from: &str) -> BackendError {
 pub struct PooledIndexer {
     geometry: PooledGeometry,
     kernels: [Bound; 3],
-    /// `q4e_layer_norm` (the keys' norm), `glm_prefill_index_scores` (a long run's scores) and
+    /// `q4e_layer_norm` (the keys' norm), `sparse_mla_index_scores` (a long run's scores) and
     /// `q4e_copy_flat` (the gates into their cache).
     helpers: [Bound; 3],
 }
@@ -2271,11 +2274,11 @@ impl PooledIndexer {
     #[must_use]
     pub const fn table(precision: Precision) -> KernelTable<3> {
         KernelTable {
-            image: Image::DECODE,
+            image: Image::Decode,
             symbols: [
-                ("q4e_glm_pool", precision),
-                ("q4e_glm_index_scores", precision),
-                ("q4e_glm_pick", precision),
+                ("q4e_sparse_pool", precision),
+                ("q4e_sparse_index_scores", precision),
+                ("q4e_sparse_pick", precision),
             ],
         }
     }
@@ -2304,7 +2307,7 @@ impl PooledIndexer {
         if !indexer.always_select_tail {
             return Err(
                 "an indexer that drops the incomplete pool is not the pooled indexer's: \
-                 q4e_glm_pick always keeps it"
+                 q4e_sparse_pick always keeps it"
                     .to_owned(),
             );
         }
@@ -2367,8 +2370,8 @@ impl PooledIndexer {
 
     /// The long run's score body, which keeps a tile of pooled keys while it walks the rows.
     pub const RUN_SCORES: KernelTable<1> = KernelTable {
-        image: Image::GlmAttention,
-        symbols: [("glm_prefill_index_scores", Precision::F32)],
+        image: Image::SparseMla,
+        symbols: [("sparse_mla_index_scores", Precision::F32)],
     };
 
     /// The copy of a pass's gates into each sequence's cache.
@@ -2389,7 +2392,7 @@ impl PooledIndexer {
         self.geometry
     }
 
-    /// The loaded `q4e_glm_pool`, `q4e_glm_index_scores` and `q4e_glm_pick`.
+    /// The loaded `q4e_sparse_pool`, `q4e_sparse_index_scores` and `q4e_sparse_pick`.
     #[must_use]
     pub const fn kernels(&self) -> [Bound; 3] {
         self.kernels
@@ -2575,15 +2578,15 @@ fn pooled_regions(count: usize) -> BackendError {
     )
 }
 
-/// Q4E_GLM_MAX_LATENT: the widest latent the absorbed attention's kernels read.
+/// Q4E_SPARSE_MAX_LATENT: the widest latent the absorbed attention's kernels read.
 pub const MAX_LATENT: usize = 512;
-/// Q4E_GLM_MLA_HEADS: the heads one block of `q4e_glm_mla_scores` stages.
+/// Q4E_SPARSE_MLA_HEADS: the heads one block of `q4e_sparse_mla_scores` stages.
 const MLA_HEADS: usize = 16;
-/// Q4E_GLM_MLA_SCORE_SLOTS: the selected positions a `q4e_glm_mla_scores` block scores.
+/// Q4E_SPARSE_MLA_SCORE_SLOTS: the selected positions a `q4e_sparse_mla_scores` block scores.
 const MLA_SCORE_SLOTS: usize = 64;
-/// Q4E_GLM_MLA_MIX_HEADS: the heads (a warp each) of a `q4e_glm_mla_mix` block.
+/// Q4E_SPARSE_MLA_MIX_HEADS: the heads (a warp each) of a `q4e_sparse_mla_mix` block.
 const MLA_MIX_HEADS: usize = 8;
-/// The threads of a `q4e_glm_mla_project` block: a value column each.
+/// The threads of a `q4e_sparse_mla_project` block: a value column each.
 const MLA_PROJECT_THREADS: u32 = 64;
 /// Q4E_FP8_BLOCK: the columns one E4M3 latent scale covers.
 const LATENT_BLOCK: usize = 128;
@@ -2594,21 +2597,23 @@ const LATENT_BLOCK: usize = 128;
 /// value rows. The expanded keys and values are never built (DeepSeek-V2's absorption,
 /// arXiv:2405.04434, in the NoPE form GLM-5.3-Flash releases).
 ///
-/// The bodies are GLM's own (`q4e_glm_mla_*`). With `stated` they take the producer's types:
+/// The bodies are GLM's own (`q4e_sparse_mla_*`). With `stated` they take the producer's types:
 /// the projections and norms BF16, the absorbed query, the logits, the softmax and the mixed
 /// latent f32, the probabilities and the head outputs BF16.
-/// GMA_HEADS / GMA_LATENT: `glm_prefill_mla_attend`'s head tile and required latent width.
+/// GMA_HEADS / GMA_LATENT: `sparse_mla_attend`'s head tile and required latent width.
 const BULK_MLA_HEADS: usize = 16;
 const BULK_MLA_LATENT: usize = 512;
 
-/// Optional bulk prefill attention kernels (`Image::GlmAttention`): fused tensor-core attention
-/// over E4M3 latents (`glm_prefill_mla_attend`) and per-head BF16 MMA (`glm_prefill_heads_bf16_mma`).
+/// Optional bulk prefill attention kernels (`Image::SparseMla`): fused tensor-core attention
+/// over E4M3 latents (`sparse_mla_attend`) and per-head BF16 MMA (`sparse_mla_heads_bf16_mma`).
 #[derive(Debug, Clone, Copy)]
 struct BulkAbsorbed {
     attend: Bound,
     heads_bf16: Bound,
 }
 
+/// An absorbed MLA body: the rank's geometry and its eight kernels, plus the bulk prefill
+/// attention kernels when the geometry's latent and value widths are the ones they serve.
 #[derive(Debug, Clone, Copy)]
 pub struct AbsorbedMla {
     geometry: AbsorbedGeometry,
@@ -2648,7 +2653,7 @@ pub struct AbsorbedWeights<'a, L: ?Sized> {
     /// transposed to `[latent][value]` after a head's key rows.
     pub kv_b: Deviceptr,
     /// Optional raw BF16 `kv_b` (`[heads][nope + value][latent]`) and transposed key rows
-    /// (`[heads][latent][nope]`), used by `glm_prefill_heads_bf16_mma` during bulk prefill (A4).
+    /// (`[heads][latent][nope]`), used by `sparse_mla_heads_bf16_mma` during bulk prefill (A4).
     pub kv_b_bf16: Option<(Deviceptr, Deviceptr)>,
 }
 
@@ -2678,15 +2683,15 @@ impl AbsorbedMla {
     #[must_use]
     pub const fn table(precision: Precision) -> KernelTable<8> {
         KernelTable {
-            image: Image::DECODE,
+            image: Image::Decode,
             symbols: [
-                ("q4e_glm_mla_cache", precision),
-                ("q4e_glm_mla_cache_fp8", Precision::Fp8E4M3),
-                ("q4e_glm_mla_absorb", precision),
-                ("q4e_glm_mla_scores", precision),
-                ("q4e_glm_mla_softmax", precision),
-                ("q4e_glm_mla_mix", precision),
-                ("q4e_glm_mla_project", precision),
+                ("q4e_sparse_mla_cache", precision),
+                ("q4e_sparse_mla_cache_fp8", Precision::Fp8E4M3),
+                ("q4e_sparse_mla_absorb", precision),
+                ("q4e_sparse_mla_scores", precision),
+                ("q4e_sparse_mla_softmax", precision),
+                ("q4e_sparse_mla_mix", precision),
+                ("q4e_sparse_mla_project", precision),
                 ("q4e_mhc_head", precision),
             ],
         }
@@ -2724,22 +2729,22 @@ impl AbsorbedMla {
         Ok(geometry)
     }
 
-    /// Opens the attention over `geometry`, its kernels loaded at `precision`.
-    ///
-    /// # Errors
-    /// As [Self::geometry] and [KernelTable::load].
-    /// The bulk prefill attention kernels from [Image::GlmAttention].
+    /// The bulk prefill attention kernels from [Image::SparseMla].
     #[must_use]
     pub const fn bulk_table() -> KernelTable<2> {
         KernelTable {
-            image: Image::GlmAttention,
+            image: Image::SparseMla,
             symbols: [
-                ("glm_prefill_mla_attend", Precision::Bf16),
-                ("glm_prefill_heads_bf16_mma", Precision::Bf16),
+                ("sparse_mla_attend", Precision::Bf16),
+                ("sparse_mla_heads_bf16_mma", Precision::Bf16),
             ],
         }
     }
 
+    /// Opens the attention over `geometry`, its kernels loaded at `precision`.
+    ///
+    /// # Errors
+    /// As [Self::geometry] and [KernelTable::load].
     pub fn open(
         cuda: &Cuda,
         geometry: AbsorbedGeometry,
@@ -2860,18 +2865,24 @@ impl AbsorbedMla {
         } = self.geometry;
         let total_rows = cx.rows();
         cx.project(weights.q_b, rows.q_latent, rows.query, total_rows)?;
-        // A4: multi-row E4M3 prefill on the 512-wide latent uses glm_prefill_mla_attend (and
-        // glm_prefill_heads_bf16_mma when BF16 kv_b is present), unless disabled for A/B timing.
+        // A4: multi-row E4M3 prefill on the 512-wide latent uses sparse_mla_attend (and
+        // sparse_mla_heads_bf16_mma when BF16 kv_b is present), unless disabled for A/B timing.
         let use_bulk = quantise
             && total_rows > 1
             && self.bulk.is_some()
-            && !matches!(std::env::var("SPARKFLASH_ABSORBED_BULK").as_deref(), Ok("0"));
+            && !matches!(
+                std::env::var("SPARKFLASH_ABSORBED_BULK").as_deref(),
+                Ok("0")
+            );
         if let Some(bulk) = self.bulk.filter(|_| use_bulk) {
             let row_tiles = total_rows.div_ceil(128) as u32;
             match weights.kv_b_bf16 {
                 Some((_, key_t)) => cx.launch(
                     bulk.heads_bf16,
-                    (((latent / 128) as u32, row_tiles, heads as u32), (BLOCK, 1, 1)),
+                    (
+                        ((latent / 128) as u32, row_tiles, heads as u32),
+                        (BLOCK, 1, 1),
+                    ),
                     &[
                         key_t.0,
                         rows.query.0,
@@ -2889,7 +2900,11 @@ impl AbsorbedMla {
                 None => cx.launch(
                     self.kernels[2],
                     (
-                        (heads as u32, total_rows as u32, latent.div_ceil(BLOCK as usize) as u32),
+                        (
+                            heads as u32,
+                            total_rows as u32,
+                            latent.div_ceil(BLOCK as usize) as u32,
+                        ),
                         (BLOCK, 1, 1),
                     ),
                     &[
@@ -2938,7 +2953,10 @@ impl AbsorbedMla {
                     let value_weight = raw_kv_b.offset(nope * latent * 2);
                     cx.launch(
                         bulk.heads_bf16,
-                        (((value / 128) as u32, row_tiles, heads as u32), (BLOCK, 1, 1)),
+                        (
+                            ((value / 128) as u32, row_tiles, heads as u32),
+                            (BLOCK, 1, 1),
+                        ),
                         &[
                             value_weight.0,
                             rows.absorbed.0,
@@ -2957,7 +2975,11 @@ impl AbsorbedMla {
                 None => cx.launch(
                     self.kernels[6],
                     (
-                        (heads as u32, (value as u32).div_ceil(MLA_PROJECT_THREADS), 1),
+                        (
+                            heads as u32,
+                            (value as u32).div_ceil(MLA_PROJECT_THREADS),
+                            1,
+                        ),
                         (MLA_PROJECT_THREADS, 1, 1),
                     ),
                     &[
@@ -3264,7 +3286,7 @@ mod tests {
         let error = PooledIndexer::table(Precision::NvFp4)
             .check()
             .expect_err("no NVFP4 indexer");
-        assert!(error.contains("q4e_glm_pool"), "{error}");
+        assert!(error.contains("q4e_sparse_pool"), "{error}");
         let error = ManifoldMixer::table(Precision::F32)
             .check()
             .expect_err("no f32 mix");

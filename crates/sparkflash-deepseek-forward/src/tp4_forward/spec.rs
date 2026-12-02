@@ -2265,8 +2265,13 @@ fn serve_ticks(
             }
         };
         for Emission { seq, tokens, done } in emissions {
+            let scores = batch.take_scores(seq, tokens.len());
+            if done.is_some() {
+                // An ended sequence's rows past its last emitted token go with it.
+                batch.take_scores(seq, usize::MAX);
+            }
             if !tokens.is_empty() {
-                link.emit(seq, &tokens, done.is_some());
+                link.emit(seq, &tokens, &scores, done.is_some());
             }
             match done {
                 Some(Ok(outcome)) => link.finish(seq, Ok(&outcome.device()))?,

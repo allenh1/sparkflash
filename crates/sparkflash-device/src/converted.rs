@@ -277,15 +277,20 @@ pub struct ConvertedLoadReport {
     pub weights_verified: bool,
 }
 
+/// A description's stated rank splits, and its stored formats for the projections that state one
+/// (the attention path and the FFN), when it states them.
+type DescribedHeader = (
+    BTreeMap<String, crate::shard::ShardRule>,
+    Option<(
+        sparkflash_model::format::StoredFormat,
+        sparkflash_model::format::StoredFormat,
+    )>,
+);
+
 /// The stated rank splits and stored formats from a checkpoint's description (`config.json` +
 /// layout), when `config.json` is present. A bare synthetic fixture without `config.json` gets
 /// empty maps and keeps its name rules.
-fn described_header_metadata(
-    checkpoint_dir: &Path,
-) -> Result<(
-    BTreeMap<String, crate::shard::ShardRule>,
-    Option<(sparkflash_model::format::StoredFormat, sparkflash_model::format::StoredFormat)>,
-), String> {
+fn described_header_metadata(checkpoint_dir: &Path) -> Result<DescribedHeader, String> {
     use sparkflash_model::architecture::WeightFormat;
     use sparkflash_model::format::{FormatLayout, StoredFormat};
     use sparkflash_model::layout::TensorSplit;
@@ -352,20 +357,20 @@ pub fn load_checkpoint_headers_once(
             let is_routed = sparkflash_engine::tensor::routed_weight(name).is_some();
             match tensor.dtype.as_str() {
                 "F8_E4M3" => Some(if is_routed { expert } else { dense }),
-                "F4_E2M1" | "I8" => Some(if is_routed { expert } else { StoredFormat::MXFP4_ROW_32 }),
+                "F4_E2M1" | "I8" => Some(if is_routed {
+                    expert
+                } else {
+                    StoredFormat::MXFP4_ROW_32
+                }),
                 "BF16" => Some(StoredFormat::BF16),
                 "F32" => Some(StoredFormat::F32),
                 _ => None,
             }
         });
         entries.push(
-            HeaderEntry::new(
-                name.to_string(),
-                tensor.dtype.clone(),
-                tensor.shape.clone(),
-            )
-            .with_format(format)
-            .with_split(splits.get(name).copied()),
+            HeaderEntry::new(name.to_string(), tensor.dtype.clone(), tensor.shape.clone())
+                .with_format(format)
+                .with_split(splits.get(name).copied()),
         );
     }
     Ok((source, entries))
@@ -1082,18 +1087,78 @@ mod tests {
         // under GLM's HuggingFace checkpoint names so open_checkpoint + described_header_metadata
         // maps every slot, split, and FP8_BLOCK_128 stored format.
         let tensors: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = vec![
-            ("model.language_model.embed_tokens.weight", "BF16", vec![256, 256], vec![1u8; 256 * 256 * 2]),
-            ("model.language_model.layers.0.self_attn.q_proj.weight", "BF16", vec![256, 256], vec![2u8; 256 * 256 * 2]),
-            ("model.language_model.layers.0.self_attn.o_proj.weight", "BF16", vec![256, 256], vec![4u8; 256 * 256 * 2]),
-            ("model.language_model.layers.0.self_attn.q_conv1d.weight", "BF16", vec![256, 1, 4], vec![6u8; 256 * 4 * 2]),
-            ("model.language_model.layers.0.self_attn.A_log", "F32", vec![4], vec![7u8; 4 * 4]),
-            ("model.language_model.layers.6.self_attn.q_a_proj.weight", "BF16", vec![128, 256], vec![8u8; 128 * 256 * 2]),
-            ("model.language_model.layers.6.self_attn.q_b_proj.weight", "F8_E4M3", vec![512, 128], vec![9u8; 512 * 128]),
-            ("model.language_model.layers.6.self_attn.q_b_proj.weight_scale_inv", "F32", vec![4, 1], vec![3u8; 4 * 4]),
-            ("model.language_model.layers.6.self_attn.o_proj.weight", "F8_E4M3", vec![256, 512], vec![10u8; 256 * 512]),
-            ("model.language_model.layers.6.self_attn.o_proj.weight_scale_inv", "F32", vec![2, 4], vec![5u8; 8 * 4]),
-            ("model.language_model.norm.weight", "BF16", vec![256], vec![11u8; 256 * 2]),
-            ("lm_head.weight", "BF16", vec![256, 256], vec![12u8; 256 * 256 * 2]),
+            (
+                "model.language_model.embed_tokens.weight",
+                "BF16",
+                vec![256, 256],
+                vec![1u8; 256 * 256 * 2],
+            ),
+            (
+                "model.language_model.layers.0.self_attn.q_proj.weight",
+                "BF16",
+                vec![256, 256],
+                vec![2u8; 256 * 256 * 2],
+            ),
+            (
+                "model.language_model.layers.0.self_attn.o_proj.weight",
+                "BF16",
+                vec![256, 256],
+                vec![4u8; 256 * 256 * 2],
+            ),
+            (
+                "model.language_model.layers.0.self_attn.q_conv1d.weight",
+                "BF16",
+                vec![256, 1, 4],
+                vec![6u8; 256 * 4 * 2],
+            ),
+            (
+                "model.language_model.layers.0.self_attn.A_log",
+                "F32",
+                vec![4],
+                vec![7u8; 4 * 4],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.q_a_proj.weight",
+                "BF16",
+                vec![128, 256],
+                vec![8u8; 128 * 256 * 2],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.q_b_proj.weight",
+                "F8_E4M3",
+                vec![512, 128],
+                vec![9u8; 512 * 128],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.q_b_proj.weight_scale_inv",
+                "F32",
+                vec![4, 1],
+                vec![3u8; 4 * 4],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.o_proj.weight",
+                "F8_E4M3",
+                vec![256, 512],
+                vec![10u8; 256 * 512],
+            ),
+            (
+                "model.language_model.layers.6.self_attn.o_proj.weight_scale_inv",
+                "F32",
+                vec![2, 4],
+                vec![5u8; 8 * 4],
+            ),
+            (
+                "model.language_model.norm.weight",
+                "BF16",
+                vec![256],
+                vec![11u8; 256 * 2],
+            ),
+            (
+                "lm_head.weight",
+                "BF16",
+                vec![256, 256],
+                vec![12u8; 256 * 256 * 2],
+            ),
         ];
         let shard_name = "model-00001-of-00001.safetensors";
         let mut header = String::from("{");
@@ -1104,7 +1169,11 @@ mod tests {
             }
             let begin = offset;
             offset += bytes.len() as u64;
-            let shape_text = shape.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+            let shape_text = shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
             header.push_str(&format!(
                 "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_text}],\"data_offsets\":[{begin},{offset}]}}"
             ));
@@ -1146,16 +1215,52 @@ mod tests {
 
         let rank0_path = out_dir.path().join(rank_file_name(0, 4));
         let (_, header) = inspect_converted_rank(&rank0_path).expect("inspect rank 0");
-        let kda_q = header.tensors.iter().find(|t| t.name == "layers.0.attn.q_proj.weight").expect("kda q_proj");
-        assert_eq!(kda_q.shard_shape, vec![64, 256], "kda q_proj splits rows across 4 ranks");
+        let kda_q = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.0.attn.q_proj.weight")
+            .expect("kda q_proj");
+        assert_eq!(
+            kda_q.shard_shape,
+            vec![64, 256],
+            "kda q_proj splits rows across 4 ranks"
+        );
         assert_eq!(kda_q.layout, TensorLayout::Stored);
-        let kda_o = header.tensors.iter().find(|t| t.name == "layers.0.attn.o_proj.weight").expect("kda o_proj");
-        assert_eq!(kda_o.shard_shape, vec![256, 64], "kda o_proj splits columns across 4 ranks");
-        let a_log = header.tensors.iter().find(|t| t.name == "layers.0.attn.A_log").expect("kda A_log");
-        assert_eq!(a_log.shard_shape, vec![1], "kda a_log splits 1-D vector across 4 ranks");
-        let conv = header.tensors.iter().find(|t| t.name == "layers.0.attn.q_conv1d.weight").expect("kda q_conv1d");
-        assert_eq!(conv.shard_shape, vec![64, 1, 4], "kda q_conv1d splits conv rows across 4 ranks");
-        let q_a = header.tensors.iter().find(|t| t.name == "layers.6.attn.wq_a.weight").expect("mla wq_a");
+        let kda_o = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.0.attn.o_proj.weight")
+            .expect("kda o_proj");
+        assert_eq!(
+            kda_o.shard_shape,
+            vec![256, 64],
+            "kda o_proj splits columns across 4 ranks"
+        );
+        let a_log = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.0.attn.A_log")
+            .expect("kda A_log");
+        assert_eq!(
+            a_log.shard_shape,
+            vec![1],
+            "kda a_log splits 1-D vector across 4 ranks"
+        );
+        let conv = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.0.attn.q_conv1d.weight")
+            .expect("kda q_conv1d");
+        assert_eq!(
+            conv.shard_shape,
+            vec![64, 1, 4],
+            "kda q_conv1d splits conv rows across 4 ranks"
+        );
+        let q_a = header
+            .tensors
+            .iter()
+            .find(|t| t.name == "layers.6.attn.wq_a.weight")
+            .expect("mla wq_a");
         assert_eq!(q_a.shard_shape, vec![128, 256], "mla wq_a is replicated");
 
         let mut allocator = TestAllocator::new();
@@ -1173,8 +1278,26 @@ mod tests {
         )
         .expect("load converted GLM rank 0 arena");
         assert!(report.weights_verified);
-        assert_eq!(arena.slice("layers.0.attn.q_proj.weight").expect("slice").bytes, 64 * 256 * 2);
-        assert_eq!(arena.slice("layers.0.attn.o_proj.weight").expect("slice").bytes, 256 * 64 * 2);
-        assert_eq!(arena.slice("layers.6.attn.wo.weight").expect("mla wo").bytes, 256 * 128);
+        assert_eq!(
+            arena
+                .slice("layers.0.attn.q_proj.weight")
+                .expect("slice")
+                .bytes,
+            64 * 256 * 2
+        );
+        assert_eq!(
+            arena
+                .slice("layers.0.attn.o_proj.weight")
+                .expect("slice")
+                .bytes,
+            256 * 64 * 2
+        );
+        assert_eq!(
+            arena
+                .slice("layers.6.attn.wo.weight")
+                .expect("mla wo")
+                .bytes,
+            256 * 128
+        );
     }
 }

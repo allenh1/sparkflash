@@ -27,6 +27,7 @@ pub mod engine;
 pub mod error;
 pub mod glm;
 pub mod glm_codec;
+pub mod glm_vision;
 pub mod inkling;
 pub mod loop_abort;
 pub mod metrics;

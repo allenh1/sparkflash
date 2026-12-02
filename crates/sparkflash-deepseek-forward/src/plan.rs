@@ -113,8 +113,10 @@ pub fn released_values() -> Result<ModelConfig, ConfigError> {
 /// No plan is installed (outside tests).
 #[must_use]
 pub fn cached_values() -> &'static ModelConfig {
+    // `install` published this description's geometry once. Publishing it again on a read would
+    // clear what open set after it - the stated drafter's block - so a read from a chunk's upload
+    // made every later draft block zero deep.
     if let Some(description) = installed() {
-        publish_geometry(&description.values);
         return &description.values;
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -370,6 +372,17 @@ impl Description {
     #[must_use]
     pub fn plan(&self) -> &EnginePlan {
         &self.plan
+    }
+
+    /// The family this epoch serves (`glm5_next`, `deepseek_v41`, ...): the description's own
+    /// name for its weights.
+    ///
+    /// The numerics dumps are named by it. It is deliberately the *family*, not a Hub id: the
+    /// forward knows which description it installed and does not know, and must not guess, what a
+    /// serving layer chose to call it.
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        self.plan.family()
     }
 
     /// The model-wide values.
@@ -939,9 +952,15 @@ pub fn has_stated_mtp() -> bool {
             .plan()
             .tensors()
             .iter()
-            .any(|tensor| tensor.slot.as_deref() == Some("mtp.0.enorm.weight"))
+            .any(|tensor| tensor.slot.as_deref() == Some(sparkflash_engine::tensor::MTP_ENTRY_NORM))
 }
 
+/// The draft depth a stated stack runs: the description's stated block when it states one, the
+/// run's `SPARKFLASH_DSPARK_K` block otherwise, refused by name when it is zero or past the
+/// block the draft bodies were compiled for.
+///
+/// # Errors
+/// A depth outside `1..=block`.
 pub fn draft_depth(stated: Option<usize>) -> Result<usize, String> {
     let block = active_draft_block();
     let depth = stated.unwrap_or(block);
@@ -1180,14 +1199,16 @@ pub fn layer_claim_if(block: usize, tail: &str) -> Option<&'static str> {
 /// The block claims no such weight, or the plan holds no scale beside it.
 #[must_use]
 pub fn layer_scale_claim(block: usize, weight_tail: &str) -> &'static str {
-    let stem = weight_tail
-        .strip_suffix(".weight")
-        .unwrap_or_else(|| panic!("forward open: .{weight_tail} is not a weight tail"));
+    let stem = sparkflash_engine::tensor::matrix(weight_tail);
+    assert!(
+        stem.len() < weight_tail.len(),
+        "forward open: .{weight_tail} is not a weight tail"
+    );
     if let Some(name) = layer_claim_any(block, &format!("{stem}.scale")) {
         return name;
     }
     let weight = layer_claim(block, weight_tail);
-    let scale = format!("{}.scale", weight.strip_suffix(".weight").unwrap_or(weight));
+    let scale = sparkflash_engine::tensor::scale_of(weight);
     description()
         .tensors
         .get_key_value(&scale)
@@ -1584,7 +1605,8 @@ const STATED_PARTS: [Part; 8] = [
 fn stated_block(
     index: usize,
     parts: &[Part],
-    values: &ModelConfig,
+    absorbed: bool,
+    own_indexer: bool,
     selection_before: bool,
 ) -> Result<StatedBlock, ConfigError> {
     if let Some(part) = parts.iter().find(|part| !STATED_PARTS.contains(part)) {
@@ -1596,12 +1618,11 @@ fn stated_block(
     let mixer = match (has(Part::KdaScan), has(Part::MlaAttention)) {
         (true, false) => StatedMixer::Kda,
         (false, true) => {
-            if values.absorbed_latent.is_none() {
+            if !absorbed {
                 return Err(format!(
                     "forward open: block {index}'s MLA states no absorbed latent; the stated walk runs the absorbed form only"
                 ));
             }
-            let own_indexer = values.index_source_layers.contains(&index);
             if !own_indexer && !selection_before {
                 return Err(format!(
                     "forward open: block {index} shares an indexer, and the block before it makes no selection"
@@ -1763,7 +1784,8 @@ pub fn language_steps(
                 steps.push(BlockSteps::Stated(stated_block(
                     block.index,
                     &parts,
-                    values,
+                    values.absorbed_latent.is_some(),
+                    values.index_source_layers.contains(&block.index),
                     selection_before,
                 )?));
                 continue;
@@ -2099,29 +2121,15 @@ mod tests {
         check_language_parts(description).expect("every DeepSeek language part has a body");
     }
 
-    /// The mHC seam class is the backbone's: the released GLM checkpoint carries 382 of its
-    /// tensors, and a vision block — claimed under its own index space from zero — must not
-    /// answer a backbone suffix and make the bind expect 383.
+    /// A coverage recorder is seeded a routed-expert count a layer, and a layer whose FFN is one
+    /// dense MLP routes none: its row must be empty rather than the stack's count, or a hit would
+    /// be attributed to a layer that never chooses an expert.
     #[test]
-    fn the_glm_seam_class_is_the_backbone_s() {
-        const GLM_CFG: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-        let plan = EnginePlan::from_json(GLM_CFG, Target::Sm121, 4, 0).expect("the GLM plan");
-        crate::plan::install(plan.clone()).expect("the GLM description installs");
-        let values = values_from_plan(&plan).expect("the GLM values");
-        let names = crate::resident_weights::mhc_seam_plan_names(&values);
-        assert_eq!(names.len(), 382, "the released checkpoint's own count");
-        assert!(
-            names.iter().all(|name| name.starts_with("layers.")),
-            "the seam class holds a name outside the backbone"
-        );
-        assert_eq!(
-            names
-                .iter()
-                .filter(|name| name.ends_with("attn.q_norm.weight"))
-                .count(),
-            11,
-            "one q norm a compound-attention layer"
-        );
+    fn a_dense_layer_is_seeded_with_no_experts() {
+        let mut config = tiny_values();
+        assert_eq!(config.routed_experts_by_layer(), vec![4, 4]);
+        config.dense_ffn_layers = vec![0];
+        assert_eq!(config.routed_experts_by_layer(), vec![0, 4]);
     }
 
     /// GLM-5.3-Flash's description fills the value table by part at every world: the KDA

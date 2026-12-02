@@ -18,10 +18,10 @@
 // read each weight once instead, which is what makes GLM's 288-expert MoE affordable: at 512 rows
 // every expert is routed to and its 4.2 MiB rank slice is read once for the whole chunk.
 //
-// These kernels were split out of glm_prefill_sm121.cu into their own part image, so the routed
+// These kernels were split out of block_prefill_sm121.cu into their own part image, so the routed
 // experts build and load independently of the dense GEMM. The routed experts and the dense
-// projection share one tile body, so this translation unit carries its own copy of glm_mma_body
-// and glm_q8_body and the geometry they read; it is self-contained.
+// projection share one tile body, so this translation unit carries its own copy of block_mma_body
+// and block_q8_body and the geometry they read; it is self-contained.
 //
 // The routed experts run in items: one expert's up-to-128 sorted slots, one 128-row tile. The
 // projection reads each item row straight from its token's row (the plan's sorted array names the
@@ -30,11 +30,11 @@
 // row, times its routing weight, straight to its slot row. Rows past an item's count load as zero
 // and are never written, and a warp whose rows are all past the count skips its MMAs.
 //
-// glm_quantise_rows, the dynamic activation quantiser the q8 GEMMs read, stays in the dense
+// block_quantise_rows, the dynamic activation quantiser the q8 GEMMs read, stays in the dense
 // prefill image because the dense q8 GEMM uses it too; the MoE path loads it from there.
 //
-// The chunk's dense GEMM and skinny projections live in kernels/glm_prefill_sm121.cu, and its
-// sparse MLA attention and per-head projections in kernels/glm_attention_sm121.cu.
+// The chunk's dense GEMM and skinny projections live in kernels/block_prefill_sm121.cu, and its
+// sparse MLA attention and per-head projections in kernels/sparse_mla_sm121.cu.
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -42,7 +42,7 @@
 
 #include "opt_mma_common_sm121.cuh"
 #include "opt_mma_bf16_sm121.cuh"
-#include "glm_common_sm121.cuh"
+#include "block_tile_sm121.cuh"
 #include "shared_swiglu_sm121.cuh"
 
 
@@ -52,30 +52,30 @@
 // row is its slot's token row of a ([tokens][inner]) and the output the padded [items][128][cols];
 // with route (down), a is the padded [items][128][inner] and each row lands on its slot row of
 // out ([slots][cols]) times route[slot].
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_moe_fp8b128_mma(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_experts_fp8b128_mma(
     const unsigned long long *__restrict__ table, const int4 *__restrict__ items,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     const int *__restrict__ sorted, uint32_t topk, const float *__restrict__ route) {
-    glm_mma_body<true, true, true>(a, nullptr, nullptr, table, items, out, cols, inner,
-                                   GLM_MOE_ROWS, inner, cols, GLM_MOE_ROWS * (uint64_t)inner,
-                                   route ? 0ull : GLM_MOE_ROWS * (uint64_t)cols, 0, 0, sorted,
+    block_mma_body<true, true, true>(a, nullptr, nullptr, table, items, out, cols, inner,
+                                   BLOCK_MOE_ROWS, inner, cols, BLOCK_MOE_ROWS * (uint64_t)inner,
+                                   route ? 0ull : BLOCK_MOE_ROWS * (uint64_t)cols, 0, 0, sorted,
                                    topk, route);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_moe_fp8b128_mma_bf16a(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_experts_fp8b128_mma_bf16a(
     const unsigned long long *__restrict__ table, const int4 *__restrict__ items,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     const int *__restrict__ sorted, uint32_t topk, const float *__restrict__ route) {
-    glm_mma_body<true, true, false>(a, nullptr, nullptr, table, items, out, cols, inner,
-                                    GLM_MOE_ROWS, inner, cols, GLM_MOE_ROWS * (uint64_t)inner,
-                                    route ? 0ull : GLM_MOE_ROWS * (uint64_t)cols, 0, 0, sorted,
+    block_mma_body<true, true, false>(a, nullptr, nullptr, table, items, out, cols, inner,
+                                    BLOCK_MOE_ROWS, inner, cols, BLOCK_MOE_ROWS * (uint64_t)inner,
+                                    route ? 0ull : BLOCK_MOE_ROWS * (uint64_t)cols, 0, 0, sorted,
                                     topk, route);
 }
 
 
 // SwiGLU the gate and up halves of every padded item row into its intermediate row.
-extern "C" __global__ void glm_moe_swiglu(const float *__restrict__ gate_up, int width, int rows,
-                                          float limit, float *__restrict__ out) {
+extern "C" __global__ void block_experts_swiglu(const float *__restrict__ gate_up, int width,
+                                                int rows, float limit, float *__restrict__ out) {
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < rows * width;
          index += blockDim.x * gridDim.x) {
         const int row = index / width;
@@ -87,15 +87,15 @@ extern "C" __global__ void glm_moe_swiglu(const float *__restrict__ gate_up, int
 
 // ---- FP8 x FP8: the checkpoint's own dynamic activation scheme ----
 //
-// GLM's FP8 release quantises each activation row per 128 columns (scale = amax / 448, codes
+// GLM's FP8 release quantises each activation row per 128 columns (scale = amax * (1/448), codes
 // e4m3(x / scale)), as the decode GEMV's q4e_tg_fp8_activation does. The prefill's FP8 projections
 // take those codes straight into an E4M3 MMA (om_mma_e4m3 at unit ue8m0 scales), and every
 // 128-column block's sum is folded into the f32 total times its activation and weight scales.
 
-// glm_moe_swiglu with its output quantised as the down projection's activation: codes q
+// block_experts_swiglu with its output quantised as the down projection's activation: codes q
 // ([rows][width]) and scales s ([rows][width / 128]). One warp a 128-column block, width a multiple
 // of 128.
-extern "C" __global__ void glm_moe_swiglu_q8(const float *__restrict__ gate_up, int width,
+extern "C" __global__ void block_experts_swiglu_q8(const float *__restrict__ gate_up, int width,
                                              int rows, float limit, uint8_t *__restrict__ q,
                                              float *__restrict__ s) {
     const int unit = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
@@ -113,20 +113,20 @@ extern "C" __global__ void glm_moe_swiglu_q8(const float *__restrict__ gate_up, 
         shared_swiglu_value<true, false>(g4.z, u4.z, limit),
         shared_swiglu_value<true, false>(g4.w, u4.w, limit));
     float scale;
-    const uint32_t codes = glm_q8_codes(v, scale);
+    const uint32_t codes = block_q8_codes(v, scale);
     *reinterpret_cast<uint32_t *>(q + (uint64_t)row * width + column) = codes;
     if (lane == 0) s[unit] = scale;
 }
 
 
 // The routed experts over quantised activations: grid (cols / 128, 1, items), the arguments of
-// glm_moe_fp8b128_mma with the activation's codes and scales.
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_moe_q8_mma(
+// block_experts_fp8b128_mma with the activation's codes and scales.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_experts_q8_mma(
     const unsigned long long *__restrict__ table, const int4 *__restrict__ items,
     const uint8_t *__restrict__ a, const float *__restrict__ as, float *__restrict__ out,
     uint32_t cols, uint32_t inner, const int *__restrict__ sorted, uint32_t topk,
     const float *__restrict__ route) {
-    glm_q8_body<true>(a, as, nullptr, nullptr, table, items, out, cols, inner, GLM_MOE_ROWS,
+    block_q8_body<true>(a, as, nullptr, nullptr, table, items, out, cols, inner, BLOCK_MOE_ROWS,
                       sorted, topk, route);
 }
 

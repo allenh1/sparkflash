@@ -32,7 +32,6 @@ pub mod device_link;
 pub mod doctor;
 pub mod engram_device_state;
 pub mod layer_attention_stages;
-pub mod rows_family;
 pub mod layer_device;
 pub mod logits_dump;
 #[cfg(feature = "cuda")]
@@ -42,6 +41,7 @@ pub mod nvfp4_prefill;
 pub mod open_manifest;
 pub mod operand;
 pub mod plan;
+pub mod rows_family;
 // The exchange needs the CUDA driver (a pinned, mapped slab and the staging kernel's cubin) as
 // well as the verbs backend, so it is built only when both are on. Gating it on `rdma` alone broke
 // `--features rdma`, which is a supported build for the host-side collective work.

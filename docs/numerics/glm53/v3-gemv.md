@@ -16,7 +16,8 @@ limitations under the License.
 
 # GLM-5.3-Flash, numerics version 3: back to the row GEMV
 
-**Registry state: version 3, on the reference version 1 declared**
+**Retired 2026-11-28:** version 4 ([v4-producer-types.md](v4-producer-types.md)) serves GLM on
+the base engine, and version 3 is retired with the GLM crate. **Registry state until then: version 3, on the reference version 1 declared**
 (`numerics/references/glm53-tp4-sm121a.json`, `827ec5f6…`, captured 2026-11-05). Version 2 is
 retired with "the FP8 few-row body is slower in both measured pairs; version 3 returns to the row
 GEMV"; its reference file stays in history and the committed monitor pair still guards it.

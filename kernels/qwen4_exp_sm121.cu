@@ -21,7 +21,7 @@
 // GLM-5.3-Flash decode/token family (hyper-connection mixers, clamped SwiGLU, noaux router,
 // LayerNorm, indexer pool/score/pick and the absorbed MLA) and the tiled decode GEMV wrappers
 // GLM loads (the fused-parts BF16 one, the block-scaled FP8 one, the routed-expert one and the L2
-// prefetch) live in kernels/glm_decode_sm121.cu, and its own cubin.
+// prefetch) live in kernels/decode_sm121.cu, and its own cubin.
 //
 // Attribution:
 //   - Model architecture (Qwen4ExpForConditionalGeneration: hybrid 3:1 Gated DeltaNet linear
@@ -42,7 +42,7 @@
 //     integration reads (Apache-2.0); no source is copied. Its wrappers (the fused-parts BF16,
 //     block-scaled FP8 and routed-expert entries) and the decode/token kernels (mHC mixers, the
 //     indexer and the absorbed MLA) are in
-//     kernels/glm_decode_sm121.cu, which carries its own inline copy of the tiled body; this file
+//     kernels/decode_sm121.cu, which carries its own inline copy of the tiled body; this file
 //     keeps the copy Qwen instantiates for q4e_gemv_tiled_bf16 and q4e_gemv_tiled_e4m3. The
 //     mixers are mHC (Xie et al., arXiv:2512.24880) and the indexer is DeepSeek Sparse
 //     Attention's (DeepSeek-V3.2, arXiv:2512.02556) with GLM-5.3-Flash's k-pool.
@@ -2463,11 +2463,15 @@ extern "C" __global__ void q4e_combine_held(const float* __restrict__ y,
 }
 
 // ---------------------------------------------------------------------------------------------
-// GLM-5.3-Flash: the kernels its device arm (sparkflash-model-glm5-next) adds to the ones above.
+// The tensor-parallel exchange's fold, which the Qwen, Inkling and shared dense groups load from
+// this image.
 //
-// The host twin is that crate's forward.rs with sparkflash_weights' mhc, linalg and topk. Where a
-// comment says a kernel mirrors the host, it takes the host's operations in the host's order, each
-// rounded on its own (__fmul_rn / __fadd_rn, so nvcc does not fuse them), and the accurate expf.
+// This section once held the GLM-5.3-Flash kernels of a device arm deleted on 2026-11-26. They are
+// kernels/decode_sm121.cu's now, run on DeepSeek-V4.1-Flash's base forward, and their host twin is
+// the base's stated forward (crates/sparkflash-model-deepseek-v41/src/forward/) with
+// sparkflash_weights' mhc, linalg and topk. Where a comment says a kernel mirrors the host, it
+// takes the host's operations in the host's order, each rounded on its own (__fmul_rn /
+// __fadd_rn, so nvcc does not fuse them), and the accurate expf.
 // ---------------------------------------------------------------------------------------------
 
 // The two-shot exchange's sum: this rank's chunk of the TP all-reduce in place, the mHC post's

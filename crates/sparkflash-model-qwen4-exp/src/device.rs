@@ -100,8 +100,7 @@ pub use dflash::embedded_dflash2_cubin;
 pub use prefill::{
     ATTENTION_CHUNK, CONV_HISTORY, DEFAULT_PREFILL_CHUNK, DENSE_ROWS, GDN_KEY, GDN_QK_ROW,
     GDN_VALUE, MAX_PREFILL_CHUNK, MIN_PREFILL_CHUNK, PrefillPlan, TOKEN_PREFILL_CHUNK,
-    embedded_glm_moe_cubin, embedded_glm_prefill_cubin, embedded_prefill_cubin,
-    embedded_scan_cubin, gdn_scan_shape, gdn_scan_shape_for,
+    embedded_prefill_cubin, embedded_scan_cubin, gdn_scan_shape, gdn_scan_shape_for,
 };
 use prefill::{PrefillKernels, PrefillScratch, Projection};
 use sparkflash_ops::attention::{GQA_GROUP_KERNELS, gqa_group_shared_bytes};

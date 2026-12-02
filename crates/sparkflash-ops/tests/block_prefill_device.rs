@@ -17,19 +17,17 @@
 //! skinny BF16 projection against a host reference, the wide BF16 GEMM against the 128-column
 //! one, and the bulk indexer scores and the exact projection against the decode step's kernels,
 //! on an sm_121a node. The MoE symbols live in their own image
-//! (kernels/glm_moe_sm121.cu); glm_quantise_rows stays in the prefill image.
+//! (kernels/block_routed_experts_sm121.cu); block_quantise_rows stays in the prefill image.
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
+use sparkflash_kernels::images::Image;
 use sparkflash_kernels::test_io::{self, download, upload};
-use sparkflash_model_qwen4_exp::device::{
-    cubin_available, embedded_glm_moe_cubin, embedded_glm_prefill_cubin,
-};
 use sparkflash_weights::quant;
 
 fn open() -> Option<Cuda> {
-    let missing = !cubin_available()
-        || embedded_glm_prefill_cubin().is_empty()
-        || embedded_glm_moe_cubin().is_empty();
+    let missing = !Image::TOKEN.available()
+        || Image::BlockPrefill.bytes().is_empty()
+        || Image::BlockRoutedExperts.bytes().is_empty();
     test_io::cuda_or_skip(missing.then_some("GLM prefill or routed-expert cubin"))
 }
 
@@ -75,60 +73,42 @@ fn assert_close(what: &str, host: &[f32], device: &[f32], tolerance: f32) {
     );
 }
 
-/// The release's dynamic activation of row-major `x` (rows of whole 128-column blocks): each
-/// block's amax / 448 and the E4M3 codes of x over it, as q4e_tg_fp8_activation quantises.
+/// The release's dynamic activation of row-major `x` (rows of whole 128-column blocks): the host's
+/// own quantiser, which every device quantiser of such a tile must equal bit for bit.
 fn quantised(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
-    let mut codes = Vec::with_capacity(x.len());
-    let mut scales = Vec::with_capacity(x.len() / 128);
-    for block in x.as_chunks::<128>().0 {
-        let scale = block.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 448.0;
-        scales.push(scale);
-        codes.extend(block.iter().map(|v| {
-            if scale == 0.0 {
-                0
-            } else {
-                quant::e4m3_encode(v / scale)
-            }
-        }));
-    }
-    (codes, scales)
+    quant::quantize_activation_fp8_tiles(x, 128).expect("whole 128-wide tiles")
 }
 
 /// [quantised]'s codes times their block's scale.
 fn dequantised(x: &[f32]) -> Vec<f32> {
-    let (codes, scales) = quantised(x);
-    codes
-        .iter()
-        .enumerate()
-        .map(|(i, code)| quant::f8e4m3_to_f32(*code) * scales[i / 128])
-        .collect()
+    quant::dequantized_activation_fp8_tiles(x, 128).expect("whole 128-wide tiles")
 }
 
-/// The E4M3 x E4M3 GEMMs' dynamic shared memory (GLM_Q8_SHARED).
+/// The E4M3 x E4M3 GEMMs' dynamic shared memory (BLOCK_Q8_SHARED).
 const Q8_SHARED: u32 = 68_608;
-/// The wide BF16 GEMM's dynamic shared memory (GLM_WIDE_SHARED).
+/// The wide BF16 GEMM's dynamic shared memory (BLOCK_WIDE_SHARED).
 const WIDE_SHARED: u32 = 98_304;
 
 fn launch(cuda: &Cuda, name: &'static str, grid: (u32, u32, u32), threads: u32, args: &[u64]) {
-    // The routed-expert family has its own image. glm_quantise_rows stays in the prefill image
+    // The routed-expert family has its own image. block_quantise_rows stays in the prefill image
     // because the dense q8 path uses it too.
     let image = if name == "moe_plan" {
         sparkflash_kernels::images::moe_plan_cubin()
-    } else if name.starts_with("glm_moe_") {
-        embedded_glm_moe_cubin()
-    } else if name.starts_with("glm_prefill_heads_")
-        || name.starts_with("glm_prefill_mla_")
-        || name == "glm_prefill_index_scores"
+    } else if name.starts_with("block_experts_") {
+        Image::BlockRoutedExperts.bytes()
+    } else if name.starts_with("sparse_mla_heads_")
+        || name.starts_with("sparse_mla_attend")
+        || name == "sparse_mla_index_scores"
     {
-        sparkflash_kernels::images::glm_attention_cubin()
-    } else if name.starts_with("q4e_glm_") || name.starts_with("q4e_gemv_tiled_") {
-        sparkflash_kernels::images::glm_decode_cubin()
+        sparkflash_kernels::images::sparse_mla_cubin()
+    } else if name.starts_with("q4e_sparse_") || name.starts_with("q4e_gemv_tiled_") {
+        sparkflash_kernels::images::decode_cubin()
     } else {
-        embedded_glm_prefill_cubin()
+        Image::BlockPrefill.bytes()
     };
     let loaded = if name.ends_with("_q8_mma") {
         cuda.load_named_shared(image, name, Q8_SHARED)
-    } else if name.starts_with("glm_prefill_bf16_wide") {
+    } else if name.starts_with("block_prefill_bf16_wide") {
         cuda.load_named_shared(image, name, WIDE_SHARED)
     } else {
         cuda.load_named(image, name)
@@ -169,7 +149,7 @@ fn the_bulk_fp8_dense_gemm_matches_the_host_block_scaled_linear() {
     let out = upload::<f32>(&cuda, &vec![0.0; tokens * cols]);
     launch(
         &cuda,
-        "glm_prefill_fp8b128_mma",
+        "block_prefill_fp8b128_mma",
         (1, 1, 1),
         256,
         &[
@@ -190,7 +170,7 @@ fn the_bulk_fp8_dense_gemm_matches_the_host_block_scaled_linear() {
     let out = upload::<f32>(&cuda, &vec![0.0; tokens * cols]);
     launch(
         &cuda,
-        "glm_prefill_fp8b128_mma_bf16a",
+        "block_prefill_fp8b128_mma_bf16a",
         (1, 1, 1),
         256,
         &[
@@ -238,7 +218,7 @@ fn the_head_tiled_fp8_projection_strides_its_per_head_scales_as_elements() {
     let out = upload::<f32>(&cuda, &vec![0.0; tokens * heads * value]);
     launch(
         &cuda,
-        "glm_prefill_heads_fp8b128_mma",
+        "sparse_mla_heads_fp8b128_mma",
         (
             (value / 128) as u32,
             tokens.div_ceil(128) as u32,
@@ -301,7 +281,7 @@ fn the_bulk_q8_gemm_matches_the_host_dynamic_activation_linear() {
     let qs = upload::<f32>(&cuda, &vec![1.0; tokens * inner / 128]);
     launch(
         &cuda,
-        "glm_quantise_rows",
+        "block_quantise_rows",
         ((tokens * inner / 128 * 32).div_ceil(256) as u32, 1, 1),
         256,
         &[input.0, q.0, qs.0, tokens as u64, inner as u64],
@@ -337,7 +317,7 @@ fn the_bulk_q8_gemm_matches_the_host_dynamic_activation_linear() {
     let out = upload::<f32>(&cuda, &vec![f32::NAN; tokens * cols]);
     launch(
         &cuda,
-        "glm_prefill_q8_mma",
+        "block_prefill_q8_mma",
         ((cols / 128) as u32, tokens.div_ceil(128) as u32, 1),
         256,
         &[
@@ -387,10 +367,10 @@ fn the_skinny_bf16_projection_matches_the_host() {
         );
         let out = upload::<f32>(&cuda, &vec![f32::NAN; rows * outs]);
         let name = match outs.div_ceil(8) {
-            1 => "glm_prefill_skinny_bf16_1",
-            2 => "glm_prefill_skinny_bf16_2",
-            3 => "glm_prefill_skinny_bf16_3",
-            _ => "glm_prefill_skinny_bf16_4",
+            1 => "block_prefill_skinny_bf16_1",
+            2 => "block_prefill_skinny_bf16_2",
+            3 => "block_prefill_skinny_bf16_3",
+            _ => "block_prefill_skinny_bf16_4",
         };
         launch(
             &cuda,
@@ -561,7 +541,7 @@ fn routed_experts(experts: usize, hidden: usize, width: usize, picks: &[[u32; 2]
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<_>>(),
     );
-    // glm_prefill_sm121.cu's GLM_MOE_ROWS: one expert's slots a 128-row item.
+    // block_prefill_sm121.cu's GLM_MOE_ROWS: one expert's slots a 128-row item.
     let item_rows = 128usize;
     let max_items = (rows * topk).div_ceil(item_rows) + experts.min(rows * topk) + 1;
     let moe_rows = max_items * item_rows;
@@ -646,14 +626,14 @@ fn routed_experts(experts: usize, hidden: usize, width: usize, picks: &[[u32; 2]
         let act_scales = upload::<f32>(&cuda, &vec![0.0; moe_rows * width / 128]);
         launch(
             &cuda,
-            "glm_quantise_rows",
+            "block_quantise_rows",
             ((rows * hidden / 128 * 32).div_ceil(256) as u32, 1, 1),
             256,
             &[input.0, codes.0, scales.0, rows as u64, hidden as u64],
         );
         launch(
             &cuda,
-            "glm_moe_q8_mma",
+            "block_experts_q8_mma",
             ((2 * width).div_ceil(128) as u32, 1, max_items as u32),
             256,
             &[
@@ -671,7 +651,7 @@ fn routed_experts(experts: usize, hidden: usize, width: usize, picks: &[[u32; 2]
         );
         launch(
             &cuda,
-            "glm_moe_swiglu_q8",
+            "block_experts_swiglu_q8",
             ((moe_rows * width / 128 * 32).div_ceil(256) as u32, 1, 1),
             256,
             &[
@@ -685,7 +665,7 @@ fn routed_experts(experts: usize, hidden: usize, width: usize, picks: &[[u32; 2]
         );
         launch(
             &cuda,
-            "glm_moe_q8_mma",
+            "block_experts_q8_mma",
             (hidden.div_ceil(128) as u32, 1, max_items as u32),
             256,
             &[
@@ -709,7 +689,7 @@ fn routed_experts(experts: usize, hidden: usize, width: usize, picks: &[[u32; 2]
     }
     launch(
         &cuda,
-        "glm_moe_fp8b128_mma",
+        "block_experts_fp8b128_mma",
         ((2 * width).div_ceil(128) as u32, 1, max_items as u32),
         256,
         &[
@@ -726,7 +706,7 @@ fn routed_experts(experts: usize, hidden: usize, width: usize, picks: &[[u32; 2]
     );
     launch(
         &cuda,
-        "glm_moe_swiglu",
+        "block_experts_swiglu",
         ((moe_rows * width).div_ceil(256) as u32, 1, 1),
         256,
         &[
@@ -739,7 +719,7 @@ fn routed_experts(experts: usize, hidden: usize, width: usize, picks: &[[u32; 2]
     );
     launch(
         &cuda,
-        "glm_moe_fp8b128_mma",
+        "block_experts_fp8b128_mma",
         (hidden.div_ceil(128) as u32, 1, max_items as u32),
         256,
         &[
@@ -771,7 +751,7 @@ fn the_bulk_swiglu_reads_gate_and_up_halves() {
     let out = upload::<f32>(&cuda, &vec![0.0; width]);
     launch(
         &cuda,
-        "glm_moe_swiglu",
+        "block_experts_swiglu",
         (1, 1, 1),
         256,
         &[
@@ -791,7 +771,7 @@ fn the_bulk_swiglu_reads_gate_and_up_halves() {
     assert_close("bulk swiglu", &want, &got, 1e-5);
 }
 
-/// The decode step's index score of one row against one pool, as q4e_glm_index_scores computes
+/// The decode step's index score of one row against one pool, as q4e_sparse_index_scores computes
 /// it: lane l's fmaf chain over channels l, l + 32, l + 64, l + 96 from 0.0, q4e_warp_sum's
 /// shuffle-down fold (lane 0's value), and the head-ordered sum of w_h max(dot * score_scale, 0).
 fn decode_index_score(
@@ -825,8 +805,8 @@ fn decode_index_score(
 #[test]
 fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
     let Some(cuda) = open() else { return };
-    if sparkflash_kernels::images::glm_attention_cubin().is_empty()
-        || sparkflash_kernels::images::glm_decode_cubin().is_empty()
+    if sparkflash_kernels::images::sparse_mla_cubin().is_empty()
+        || sparkflash_kernels::images::decode_cubin().is_empty()
     {
         eprintln!("skipped: this build embeds no GLM attention or decode cubin");
         return;
@@ -861,7 +841,7 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
         let bulk = upload::<f32>(&cuda, &vec![sentinel; rows * score_stride]);
         launch(
             &cuda,
-            "q4e_glm_index_scores",
+            "q4e_sparse_index_scores",
             (pools.div_ceil(64).max(1) as u32, rows as u32, 1),
             256,
             &[
@@ -881,7 +861,7 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
         );
         launch(
             &cuda,
-            "glm_prefill_index_scores",
+            "sparse_mla_index_scores",
             (
                 pools.div_ceil(64).max(1) as u32,
                 rows.div_ceil(32) as u32,
@@ -975,8 +955,11 @@ fn the_wide_bf16_gemm_is_the_128_column_tiles_bit_for_bit() {
         let input = upload::<f32>(&cuda, &x);
         let sentinel = f32::from_bits(0x7FC0_4321);
         for (narrow, wide) in [
-            ("glm_prefill_bf16_mma", "glm_prefill_bf16_wide"),
-            ("glm_prefill_bf16_mma_bf16a", "glm_prefill_bf16_wide_bf16a"),
+            ("block_prefill_bf16_mma", "block_prefill_bf16_wide"),
+            (
+                "block_prefill_bf16_mma_bf16a",
+                "block_prefill_bf16_wide_bf16a",
+            ),
         ] {
             // A row past the last, which neither kernel may write.
             let expected = upload::<f32>(&cuda, &vec![sentinel; (rows + 1) * outs]);
@@ -1030,7 +1013,7 @@ fn the_wide_bf16_gemm_is_the_128_column_tiles_bit_for_bit() {
 #[test]
 fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
     let Some(cuda) = open() else { return };
-    if sparkflash_kernels::images::glm_decode_cubin().is_empty() {
+    if sparkflash_kernels::images::decode_cubin().is_empty() {
         eprintln!("skipped: this build embeds no GLM decode cubin");
         return;
     }
@@ -1101,7 +1084,7 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
         }
         launch(
             &cuda,
-            "glm_prefill_exact_bf16",
+            "block_prefill_exact_bf16",
             (tiles as u32, rows.div_ceil(32) as u32, 1),
             128,
             &[

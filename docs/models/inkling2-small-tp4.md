@@ -926,7 +926,7 @@ walks generate the same 25 ids under `chunk` and `tensor`.
 heavy operations moved onto the tensor cores, reusing the workspace's kernels rather than adding
 an Inkling form:
 
-* **Dense projections** take the shared wide tile, `glm_prefill_bf16_wide` - the body GLM's and
+* **Dense projections** take the shared wide tile, `block_prefill_bf16_wide` - the body GLM's and
   Dory's prompt projections take - whenever the projection's width and inner width are whole
   32-column tiles (`wide_fits`); the rest stay on the batched GEMV.
 * **NVFP4 experts (layers 0-39)** take Qwen's grouped W4A16 MMA as Qwen runs it: `q4p_split_bf16`,
@@ -1958,7 +1958,7 @@ halves). Rank 0's trace of the default build, a 77.1 s prefill span with 0.4 s o
 | NCCL send/recv (13.8 s of it exposed) | 16.0 s | 21 % |
 | NVFP4 expert gate_up and down (layers 0-39) | 24.0 s | 31 % |
 | attention MMA | 11.3 s | 15 % |
-| dense projections (`glm_prefill_bf16_wide`) | 5.9 s | 8 % |
+| dense projections (`block_prefill_bf16_wide`) | 5.9 s | 8 % |
 | MXFP8 expert gate_up and down (layers 40-47) | 5.4 s | 7 % |
 | block residuals | 5.0 s | 6 % |
 | residual add, row norms, short convolutions | 4.9 s | 6 % |

@@ -41,6 +41,11 @@ use std::sync::{Arc, Mutex};
 /// there and SPARKFLASH_VISION is not 0.
 pub const VISION_CUBIN: &str = "opt_vision_sm121.cubin";
 
+/// GLM's vision tower, which is its own image: the four GLM-only bodies (the patch kernel, the
+/// merge, the per-head q/k norm and the clamped activation, plus the merger's two) live here, not
+/// in the released tower's cubin.
+pub const TEMPORAL_VISION_CUBIN: &str = "temporal_vision_sm121.cubin";
+
 /// Whether the device path serves images with the cubins in `cubins`: every rank asks the same
 /// question of the same staged directory, so every rank gives the same answer.
 #[must_use]
@@ -52,10 +57,19 @@ pub fn vision_enabled(cubins: &Path) -> bool {
         && cubins.join(VISION_CUBIN).is_file()
 }
 
+/// The image placeholder's id, from the plan's own description.
+///
+/// It is a fact of the checkpoint, not of this crate: V4.1's is 129,264 and GLM-5.3-Flash's is
+/// 154,854, and the plan reads whichever the served description names.
+#[must_use]
+pub fn image_token_id() -> u32 {
+    crate::plan::cached_values().image_token_id
+}
+
 /// The rank that runs the vision tower: the owner of the image placeholder's embedding row.
 #[must_use]
 pub fn tower_rank() -> usize {
-    sparkflash_vision::IMAGE_TOKEN_ID as usize / crate::plan::vocab_per_rank()
+    image_token_id() as usize / crate::plan::vocab_per_rank()
 }
 
 /// A structured-output constraint a request carries: the schema, and the table that turns it into
@@ -134,6 +148,14 @@ pub struct DeviceJob {
     /// sampled greedily over the ids the schema admits; a drafted row is masked by the automaton
     /// state at its own position.
     pub constraint: Option<Arc<ConstraintSpec>>,
+    /// Teacher forcing: the token ids fed instead of the head's picks, one per emitted token, so
+    /// `max_tokens` is their count. Empty for an ordinary request; a forced request is greedy,
+    /// unconstrained and [`Self::scored`].
+    pub forced_tokens: Vec<u32>,
+    /// Whether every emitted token's row is scored: the head gathers that row's whole vocabulary
+    /// of raw logits and the link's [`DeviceLink::emit`] carries it (logprobs). A scored request
+    /// decodes on the plain step.
+    pub scored: bool,
 }
 
 /// Why a device request ended.
@@ -212,7 +234,10 @@ pub trait DeviceLink: Send {
     /// Sequence `seq`'s tokens from this tick (its first carries the prefill's token). `last` is
     /// true when the sequence ends with them. When rank 0's stream must end before that (a stop
     /// string, the client left), its next tick cancels the sequence.
-    fn emit(&mut self, seq: u64, tokens: &[u32], last: bool);
+    ///
+    /// `scores` is empty unless the request is [scored](DeviceJob::scored); then it holds one row
+    /// a token, in order: that position's whole vocabulary of raw logits, in id order.
+    fn emit(&mut self, seq: u64, tokens: &[u32], scores: &[Vec<f32>], last: bool);
 
     /// Sequence `seq` ended: its outcome, or the error that ended it. A step's error is fatal to
     /// the group (the ranks may have desynchronised): the loop ends every sequence with it and

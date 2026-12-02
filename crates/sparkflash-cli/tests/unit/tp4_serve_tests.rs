@@ -18,6 +18,61 @@ fn the_qwen_pack_may_take_the_group_flags() {
     assert!(options.tp4.is_some());
 }
 
+/// A family served by the base engine is selected by its checkpoint, so nothing names it: the
+/// card must take its identity from the checkpoint's own `config.json`, or it answers as the
+/// default arm while serving another family's weights (and a client asking for that family gets a
+/// 404). This is the defect the first bench of the released GLM found.
+#[test]
+fn a_checkpoints_family_names_the_card_it_serves() {
+    const GLM: &str = include_str!("../../../../models/configs/glm53_flash.hf.json");
+    let directory = tempfile::tempdir().expect("a temporary checkpoint");
+    std::fs::write(directory.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
+    let descriptor = served_descriptor(None, Some(directory.path()));
+    assert_eq!(descriptor.id, sparkflash_model::descriptor::GLM53_FLASH_ID);
+    assert_eq!(
+        descriptor.context_tokens,
+        sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS
+    );
+    // An operator's own id still wins over the checkpoint's family.
+    let named = served_descriptor(Some("example/finetune"), Some(directory.path()));
+    assert_eq!(named.id, "example/finetune");
+    // And the family is named from the document alone, without asking the pack registry: a family
+    // the base serves has no pack, and the four-rank serve builds its own state from this.
+    assert_eq!(
+        family_of_checkpoint(directory.path()).as_deref(),
+        Some(sparkflash_model::descriptor::GLM53_FLASH_ID)
+    );
+    // A directory with no config.json names nothing rather than guessing the default.
+    let empty = tempfile::tempdir().expect("a temporary directory");
+    assert_eq!(family_of_checkpoint(empty.path()), None);
+}
+
+/// The card's id comes from the weights, and more than one place builds the state a card is served
+/// from. Three windows in a row served GLM's checkpoint and answered with the released id because a
+/// state kept `AppState::new`'s default descriptor; this is the guard that a fourth cannot: every
+/// `AppState::new` in the serve module must name a descriptor before its builder chain ends.
+#[test]
+fn every_served_state_names_the_descriptor_of_its_weights() {
+    for (name, source) in [
+        ("serve.rs", include_str!("../../src/serve.rs")),
+        ("serve/device.rs", include_str!("../../src/serve/device.rs")),
+    ] {
+        let mut from = 0usize;
+        while let Some(found) = source[from..].find("AppState::new(") {
+            let at = from + found;
+            let line = source[..at].matches('\n').count() + 1;
+            let rest = &source[at..];
+            let end = rest.find(";\n").unwrap_or(rest.len());
+            assert!(
+                rest[..end].contains("with_model_descriptor("),
+                "{name}:{line} builds an AppState without naming the served weights' descriptor: \
+                 the card would answer the released id whatever the checkpoint is"
+            );
+            from = at + 1;
+        }
+    }
+}
+
 #[test]
 fn a_model_without_a_pack_takes_the_group_flags_to_the_dynamic_route() {
     // The dynamic route resolves the checkpoint first: it serves the group on the shared dense
@@ -379,6 +434,7 @@ fn control_frames_round_trip_on_a_loopback_socket() {
                 n_llm_w: 2,
                 best_height: 40,
                 best_width: 80,
+                line_stride: 3,
                 key: sparkflash_comm::control::Tp4DeviceImage::hex_key(&[0xab; 32]),
             }],
             keep: false,
@@ -1215,8 +1271,6 @@ fn the_checkpoint_gate_serves_language_parts_and_deepseek_vision() {
     check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
         .expect("a 16-patch tower uses the compiled 16-patch body");
 }
-
-
 
 #[test]
 fn a_one_request_rank_gets_the_whole_sampler_and_a_penalized_request_does_not_draft() {

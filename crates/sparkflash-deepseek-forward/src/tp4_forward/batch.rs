@@ -74,7 +74,6 @@ use sparkflash_runtime::tick::{
     decode_plan, decoder_resume, pick_lane, prefill_order, recurrent_start, reusable_shared,
     runs_decoder, save_cut, save_point, skip_end_after, tick_prefill, tick_rows, whole_chunk_fits,
 };
-use sparkflash_vision::IMAGE_TOKEN_ID;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -254,6 +253,12 @@ struct Seq {
     /// Why the constraint could not go on (see [`Seq::constrain`]): the step ends the sequence
     /// with this error instead of emitting the token.
     refused: Option<String>,
+    /// Teacher forcing: the tokens fed instead of the head's picks, one per emitted token
+    /// ([`DeviceJob::forced_tokens`]). Empty for an ordinary request.
+    forced: Vec<u32>,
+    /// Whether each emitted token's row is scored: its whole vocabulary of raw logits is gathered
+    /// ([`DeviceJob::scored`]). A scored sequence decodes on the plain step.
+    scored: bool,
     stop_ids: Vec<u32>,
     exact: bool,
     lane: Option<usize>,
@@ -301,6 +306,8 @@ impl Seq {
             sampler,
             constraint,
             refused: None,
+            forced: Vec::new(),
+            scored: false,
             stop_ids: stop_ids.to_vec(),
             exact,
             lane: None,
@@ -324,6 +331,12 @@ impl Seq {
 
     fn emitted(&self) -> usize {
         self.tokens.len() - self.prompt_len
+    }
+
+    /// The token this sequence emits next for the head's `pick`: the forced one when the request
+    /// is teacher-forced, else the pick.
+    fn next_token(&self, pick: u32) -> u32 {
+        self.forced.get(self.emitted()).copied().unwrap_or(pick)
     }
 
     /// The positions a placement prefills to: the prompt (its last row samples the first token),
@@ -383,6 +396,37 @@ fn in_vocabulary(ids: &[u32]) -> Result<(), String> {
 /// a resume starts read both windows behind it, the layers' and the drafter's.
 fn slid_past(floor: usize, start: usize) -> bool {
     floor > 0 && start < floor + 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW
+}
+
+/// The ledger line's name and declared rows for a serve of `family`: the base scheduler's rows
+/// (DeepSeek's declaration), with the kernel rows (tensor-core prompt and decode, stored
+/// arithmetic) taken from the arm `family` belongs to, since a stated stack runs that arm's
+/// bodies. A family no arm declares keeps the base's rows under its own name.
+fn declared_rows(
+    family: &str,
+) -> (
+    &str,
+    Vec<(sparkflash_model::Strategy, sparkflash_model::State)>,
+) {
+    use sparkflash_model::Strategy;
+    let base = sparkflash_model::ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared");
+    let arm = sparkflash_model::arm_for_family(family).map(|arm| arm.ledger());
+    let kernels = [
+        Strategy::TensorCorePrompt,
+        Strategy::TensorCoreDecode,
+        Strategy::StoredArithmetic,
+    ];
+    let rows = base
+        .rows
+        .iter()
+        .map(|&(strategy, state)| {
+            let own = arm
+                .filter(|_| kernels.contains(&strategy))
+                .and_then(|declared| declared.rows.iter().find(|(s, _)| *s == strategy));
+            own.copied().unwrap_or((strategy, state))
+        })
+        .collect();
+    (arm.map_or(family, |declared| declared.arm), rows)
 }
 
 /// A lane as the scheduler sees it.
@@ -468,6 +512,9 @@ pub(super) struct Batch<'b, 'a, 'r> {
     attached: bool,
     /// Admission order: the oldest first.
     seqs: Vec<Seq>,
+    /// The scored rows of this tick's emitted tokens, by sequence, in emission order: the loop
+    /// takes them with [`Self::take_scores`] before it streams the tokens.
+    scores: Vec<(u64, Vec<f32>)>,
     /// The anchor row's Engram reads for a sequence's next speculative step: (sequence, anchor
     /// position, reads), started at the end of its last step to run under the draft.
     ahead: Option<(u64, usize, Arc<GatherTask<'r>>)>,
@@ -549,6 +596,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             lanes: (0..count).map(|_| Lane::default()).collect(),
             attached,
             seqs: Vec::new(),
+            scores: Vec::new(),
             ahead: None,
             prefill_next: None,
             prefill_more: Vec::new(),
@@ -626,12 +674,20 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// What this scheduler does with each run-time strategy, as every arm states it at boot
     /// ([sparkflash_runtime::Ledger]). DeepSeek keeps its own scheduler and kernels; the line
     /// reads the values the scheduler runs with and changes none of them.
+    ///
+    /// The scheduler's rows are the base's declaration, then what it runs; the kernel rows are the
+    /// served arm's ([declared_rows]). The line is named for the weights it serves: the arm whose
+    /// family is the installed description's, or the description's own family when no arm
+    /// declares it. A GLM serve used to print "ledger DeepSeek", then DeepSeek's kernel rows.
     pub(super) fn ledger(&self) -> sparkflash_runtime::Ledger {
         use sparkflash_runtime::{Ledger, Mode, Strategy};
         let (_, budget) = self.device.lane_memory();
-        let mut ledger = Ledger::from_declaration(
-            sparkflash_model::ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared"),
-        );
+        let family = crate::plan::description().identity();
+        let (name, rows) = declared_rows(family);
+        let mut ledger = Ledger::new(name);
+        for (strategy, state) in rows {
+            ledger.set(strategy, state.into());
+        }
         ledger.set(
             Strategy::Lanes,
             if self.exchange.is_some() {
@@ -661,8 +717,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         };
         if let Some(layer) = recurrent_decoder_block() {
             parts.push_str(&format!(
-                "; every prompt row runs the decoder layers (Gated DeltaNet block {layer} sits \
-                 among them, so the decoder skip is off)"
+                "; every prompt row runs the decoder layers ({} block {layer} sits among them, \
+                 so the decoder skip is off)",
+                super::rows::recurrent_kind()
             ));
         }
         if self.device.has_recurrent() {
@@ -749,6 +806,36 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             top_k: job.top_k,
             seed: job.seed,
         };
+        if job.scored && self.exchange.is_none() {
+            return Err(
+                "logprobs need the device exchange (SPARKFLASH_DEVICE_GATHER=0 turns it off): a \
+                 scored request decodes on the plain rows step, which runs on it"
+                    .to_owned(),
+            );
+        }
+        if !job.forced_tokens.is_empty() {
+            if !job.scored {
+                return Err(
+                    "forced_tokens are scored: a teacher-forced request must ask for its rows"
+                        .to_owned(),
+                );
+            }
+            if !sampler.is_greedy() || job.constraint.is_some() {
+                return Err(
+                    "forced_tokens are greedy teacher forcing, with no sampler and no constraint"
+                        .to_owned(),
+                );
+            }
+            if job.forced_tokens.len() != job.max_tokens.max(1) {
+                return Err(format!(
+                    "{} forced tokens for a budget of {}: a forced request generates exactly its \
+                     forced tokens",
+                    job.forced_tokens.len(),
+                    job.max_tokens
+                ));
+            }
+            in_vocabulary(&job.forced_tokens)?;
+        }
         self.admit_seq(
             id,
             &job.prompt,
@@ -758,7 +845,30 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             &job.stop_ids,
             true,
             job.constraint.as_deref(),
-        )
+        )?;
+        let seq = self
+            .seqs
+            .last_mut()
+            .ok_or("admit: the sequence was not queued")?;
+        seq.forced.clone_from(&job.forced_tokens);
+        seq.scored = job.scored;
+        Ok(())
+    }
+
+    /// The first `count` scored rows sequence `seq` emitted this tick, in token order (none
+    /// unless it is scored). One tick can emit a sequence twice - its prefill's first token, then
+    /// its decode step's - so each emission takes the rows of its own tokens only.
+    pub(super) fn take_scores(&mut self, seq: u64, count: usize) -> Vec<Vec<f32>> {
+        let mut taken = Vec::new();
+        self.scores.retain_mut(|(id, row)| {
+            if *id == seq && taken.len() < count {
+                taken.push(std::mem::take(row));
+                false
+            } else {
+                true
+            }
+        });
+        taken
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -800,7 +910,17 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                         tokens.len()
                     ));
                 }
-                tokens[span.start..span.end()].fill(HASH_SENTINEL);
+                // The placeholder marks the positions the tower overwrites. A span whose stride
+                // is its token width is packed - no newline position - and its two delimiters are
+                // the language model's own vocabulary rows, so they keep their ids; a span with a
+                // wider stride has rows for every position, delimiters included.
+                let packed = span.grid.line_stride == span.grid.n_llm_w;
+                let (first, last) = if packed {
+                    (span.start + 1, span.end() - 1)
+                } else {
+                    (span.start, span.end())
+                };
+                tokens[first..last].fill(HASH_SENTINEL);
                 next = span.end();
             }
         }
@@ -1726,6 +1846,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 bulk: false,
             });
             let layers = self.prefill_layers(lane, p, n, target);
+            // The chunk's recorder opens before its first layer, named by the chunk's own ids: a
+            // coverage dump then holds one input a chunk of the prompt, as the reference's does.
+            self.device
+                .begin_numerics(&self.seqs[index].tokens[p..p + n], p, n);
             let seq = &self.seqs[index];
             if let Some(reader) = inputs.engram {
                 self.device
@@ -1777,18 +1901,27 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 if let Some(constraint) = seq.constraint.as_ref() {
                     constraints[last] = Some(constraint);
                 }
-                let picks = self.device.head_rows_sampled_c(
+                // A scored sequence scores that row only: the rows before it are prompt
+                // positions.
+                let mut scored = vec![false; n];
+                scored[last] = seq.scored;
+                let samplers: Vec<_> = (0..n).map(|row| (seq.sampler, p + 1 + row)).collect();
+                let (picks, mut scores) = self.device.head_rows_scored(
                     rows,
                     inputs.tail,
                     inputs.transport,
-                    n,
-                    &seq.sampler,
-                    p + 1,
+                    &samplers,
                     &constraints,
+                    &scored,
                 )?;
                 self.seqs[index].constrain(picks[last]);
-                first = Some(picks[last].0);
+                let seq = &self.seqs[index];
+                first = Some(seq.next_token(picks[last].0));
+                if let Some(row) = scores.pop() {
+                    self.scores.push((seq.id, row));
+                }
             }
+            self.device.finish_numerics();
             self.seqs[index].pos = p + n;
             if save == Some(p + n) {
                 self.device.recurrent_save(lane, p + n)?;
@@ -1818,6 +1951,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let staging = bulk_staging(state, inputs);
         let pools = self.pools;
         let reads = pools.prefill.as_ref().filter(|_| staging.is_some());
+        // A bulk tick runs one to four chunks against paired row states and heads only the last
+        // one's last row, so it is not one input a forward: it records no coverage. Say so once
+        // rather than leave a dump that looks like it covered the prompt.
+        self.device.note_unrecorded(
+            "the bulk prefill path records no coverage (a tick runs several chunks against              paired row states); run with exact prefill for prompt coverage",
+        );
         let id = self.seqs[index].id;
         let p = self.seqs[index].pos;
         // The packed-key store holds whichever sequence ran last, and a chunk state is shared by
@@ -2285,17 +2424,20 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         )?;
         let sampler = self.seqs[index].sampler;
         let constraints = [self.seqs[index].constraint.as_ref()];
-        let picks = self.device.head_rows_sampled_c(
+        let (picks, mut scores) = self.device.head_rows_scored(
             rows,
             inputs.tail,
             inputs.transport,
-            1,
-            &sampler,
-            target,
+            &[(sampler, target)],
             &constraints,
+            &[self.seqs[index].scored],
         )?;
         self.seqs[index].constrain(picks[0]);
-        Ok(picks[0].0)
+        let seq = &self.seqs[index];
+        if let Some(row) = scores.pop() {
+            self.scores.push((seq.id, row));
+        }
+        Ok(seq.next_token(picks[0].0))
     }
 
     /// One decode step over every decoding sequence; returns the rows it ran.
@@ -2324,6 +2466,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let constrained = decoding
             .iter()
             .any(|&index| self.seqs[index].constraint.is_some());
+        // A scored sequence (logprobs, or teacher forcing) takes the plain step, and so does the
+        // group it decodes with: its rows are the head's at each of its own positions, which a
+        // verify that may reject them does not give one at a time.
+        let scored = decoding.iter().any(|&index| self.seqs[index].scored);
         let seqs = decoding.len();
         let (rows, plan) = match decode_plan(
             seqs,
@@ -2334,7 +2480,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         ) {
             DecodePlan::None => return Ok(0),
             // A release without a drafter decodes every sequence on the plain step.
-            DecodePlan::Spec | DecodePlan::Shared if self.draft.is_none() => {
+            DecodePlan::Spec | DecodePlan::Shared if self.draft.is_none() || scored => {
                 let mut rows = 0;
                 for group in decoding.chunks(R_MAX) {
                     rows += self.plain_step(group, out, &mut *ahead)?;
@@ -2394,7 +2540,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         ahead: Ahead<'_>,
     ) -> Result<usize, String> {
         let (rows, inputs, k) = (self.rows, self.inputs, self.k);
-        let draft = self.draft.ok_or("decode: a speculative step needs the drafter")?;
+        let draft = self
+            .draft
+            .ok_or("decode: a speculative step needs the drafter")?;
         let lane = self.seqs[index].lane.ok_or("decode: no lane")?;
         self.enter(lane)?;
         let (id, pos) = (self.seqs[index].id, self.seqs[index].pos);
@@ -2630,7 +2778,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         &mut self,
         group: &[usize],
         ahead: Ahead<'_>,
-    ) -> Result<(usize, Vec<(u32, f32)>), String> {
+    ) -> Result<(usize, super::rows::HeadScored), String> {
         let (rows, inputs, draft) = (self.rows, self.inputs, self.draft);
         let exchange = self
             .exchange
@@ -2664,16 +2812,22 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
         }
         let gather = EngramGather::merge(parts)?;
-        let ids: Vec<u8> = group
+        // The step's rows are each sequence's anchor, so its tokens are those anchors in row
+        // order: the same list the device is handed as row ids, and the name a numerics dump gives
+        // this forward.
+        let tokens: Vec<u32> = group
             .iter()
-            .flat_map(|&index| {
-                let seq = &self.seqs[index];
-                seq.tokens[seq.pos].to_le_bytes()
-            })
+            .map(|&index| self.seqs[index].tokens[self.seqs[index].pos])
+            .collect();
+        let ids: Vec<u8> = tokens
+            .iter()
+            .flat_map(|token| token.to_le_bytes())
             .collect();
         self.device
             .cuda
             .copy_htod(&Deviceptr(rows.b.row_ids), &ids)?;
+        self.device
+            .begin_numerics(&tokens, self.seqs[group[0]].pos, tokens.len());
         let n = self.device.begin_rows_segments(
             rows,
             &segs,
@@ -2703,18 +2857,24 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 .iter()
                 .map(|&index| self.seqs[index].constraint.as_ref())
                 .collect();
-            let picks = self.device.head_rows_multi_c(
+            let scored: Vec<bool> = group.iter().map(|&index| self.seqs[index].scored).collect();
+            let picked = self.device.head_rows_scored(
                 rows,
                 inputs.tail,
                 inputs.transport,
                 &samplers,
                 &constraints,
+                &scored,
             )?;
+            // The step's dump is written once its logits are out and before the draft pass: the
+            // draft is this step's speculation, not a second forward's layers.
+            self.device.finish_numerics();
             self.device.draft_seed(rows, draft, 0, n)?;
-            Ok::<_, String>(picks)
+            Ok::<_, String>(picked)
         })();
         self.device.clear_segments();
-        Ok((n, result?))
+        let (picks, scores) = result?;
+        Ok((n, (picks, scores)))
     }
 
     /// One plain rows step over the sequences `group` (up to R_MAX, each its own lane): each
@@ -2725,12 +2885,19 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         out: &mut Vec<Emission>,
         ahead: Ahead<'_>,
     ) -> Result<usize, String> {
-        let (n, picks) = self.token_rows(group, ahead)?;
+        let (n, (picks, scores)) = self.token_rows(group, ahead)?;
+        // The scored rows come back in row order, one for each scored sequence of the group.
+        let mut scores = scores.into_iter();
         for (row, &index) in group.iter().enumerate() {
+            let score = if self.seqs[index].scored {
+                scores.next()
+            } else {
+                None
+            };
             let seq = &mut self.seqs[index];
             let pos = seq.pos;
             seq.steps += 1;
-            let mut step = vec![picks[row].0];
+            let mut step = vec![seq.next_token(picks[row].0)];
             let finish = cut_step(
                 &mut step,
                 seq.emitted(),
@@ -2746,6 +2913,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 continue;
             }
             seq.tokens.extend_from_slice(&step);
+            if let (Some(row), false) = (score, step.is_empty()) {
+                self.scores.push((seq.id, row));
+            }
             let complete = seq.constraint.as_ref().is_some_and(|c| c.is_complete());
             let finish = if complete {
                 Some(DeviceFinish::Stop)
@@ -2852,7 +3022,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
     /// and the drafter's probability of each.
     fn draft_group(&mut self, group: &[usize], depth: usize) -> Result<Vec<Drafted>, String> {
         let (rows, inputs) = (self.rows, self.inputs);
-        let draft = self.draft.ok_or("decode: a shared step needs the drafter")?;
+        let draft = self
+            .draft
+            .ok_or("decode: a shared step needs the drafter")?;
         let blocks = group
             .iter()
             .map(|&index| {
@@ -3052,15 +3224,10 @@ fn bulk_staging<'s>(state: &'s RowsState, inputs: &SpecInputs<'_>) -> Option<&'s
 /// A chunk's token ids as the embedding upload takes them: an image span's positions are the
 /// placeholder's row (the tower rank overwrites them before the exchange).
 fn upload_ids(tokens: &[u32]) -> Vec<u8> {
+    let image_token = crate::device_link::image_token_id();
     tokens
         .iter()
-        .map(|&id| {
-            if id == HASH_SENTINEL {
-                IMAGE_TOKEN_ID
-            } else {
-                id
-            }
-        })
+        .map(|&id| if id == HASH_SENTINEL { image_token } else { id })
         .flat_map(u32::to_le_bytes)
         .collect()
 }
@@ -3171,6 +3338,42 @@ mod tests {
     use sparkflash_api::constrained::TokenConstraint;
     use sparkflash_api::vocab::TokenBytes;
     use sparkflash_runtime::tick::PREFIX_REUSE_MIN_ROWS;
+
+    /// A GLM serve's kernel rows are the GLM arm's (its row GEMV decode), not the base's
+    /// tensor-core decode; DeepSeek keeps its own; an undeclared family keeps the base's rows.
+    #[test]
+    fn the_ledgers_kernel_rows_are_the_served_arms() {
+        use sparkflash_model::{State, Strategy, ledger_for_arm};
+        let row = |rows: &[(Strategy, State)], strategy| {
+            rows.iter()
+                .find(|(s, _)| *s == strategy)
+                .map(|(_, state)| *state)
+        };
+        let glm = ledger_for_arm("GLM").expect("the GLM arm is declared");
+        let base = ledger_for_arm("DeepSeek").expect("the DeepSeek arm is declared");
+        let (name, rows) = super::declared_rows("glm5_next");
+        assert_eq!(name, "GLM");
+        for strategy in [
+            Strategy::TensorCorePrompt,
+            Strategy::TensorCoreDecode,
+            Strategy::StoredArithmetic,
+        ] {
+            assert_eq!(
+                row(&rows, strategy),
+                row(glm.rows, strategy),
+                "{strategy:?}"
+            );
+        }
+        assert!(matches!(
+            row(&rows, Strategy::TensorCoreDecode),
+            Some(State::Off(_))
+        ));
+        assert_eq!(row(&rows, Strategy::Group), row(base.rows, Strategy::Group));
+        let (name, rows) = super::declared_rows("deepseek_v41");
+        assert_eq!((name, rows.as_slice()), ("DeepSeek", base.rows));
+        let (name, rows) = super::declared_rows("no_such_family");
+        assert_eq!((name, rows.as_slice()), ("no_such_family", base.rows));
+    }
 
     #[test]
     fn a_constrained_pick_the_schema_cannot_take_ends_only_its_sequence() {

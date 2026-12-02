@@ -425,9 +425,24 @@ case "$MODE" in
         printf 'serve-four-node: in-flight requests drain for up to %s ms\n' "$DRAIN_TIMEOUT_MS"
         ;;
     status)
+        # Name the order this report is read in. Two operators have now read a status from the
+        # wrong SPARK_NODES order and concluded a live rank was down: the ranks are positional, so
+        # the order is part of the answer.
+        printf 'serve-four-node: ranks in this order: %s\n' "$NODES_RAW"
         for rank in "${RANKS[@]}"; do
-            if remote "$rank" "pgrep -f '[s]parkflash[^ ]* serve --checkpoint .*-rank $rank ' >/dev/null" >/dev/null 2>&1; then
-                printf 'serve-four-node: rank %s running on %s\n' "$rank" "${NODES[$rank]}"
+            # Ask the host which rank its process actually holds rather than whether it holds the
+            # rank this slot names. A status read with the wrong order used to report a live rank
+            # down; now it says where that rank really runs, so the mismatch is visible instead of
+            # being mistaken for a dead worker. The running/not-running phrases are unchanged
+            # because scripts count them.
+            held="$(remote "$rank" "pgrep -af '[s]parkflash[^ ]* serve' | sed -n 's/.*--tp4-rank \\([0-9][0-9]*\\) .*/\\1/p;s/.*--rank \\([0-9][0-9]*\\) .*/\\1/p' | head -1" 2>/dev/null || true)"
+            held="$(printf '%s' "${held:-}" | tr -d '[:space:]')"
+            if [ -n "$held" ]; then
+                if [ "$held" = "$rank" ]; then
+                    printf 'serve-four-node: rank %s running on %s\n' "$rank" "${NODES[$rank]}"
+                else
+                    printf 'serve-four-node: rank %s running on %s, and that host holds --tp4-rank %s (the configured order is not the served one)\n' "$rank" "${NODES[$rank]}" "$held"
+                fi
             else
                 printf 'serve-four-node: rank %s not running on %s\n' "$rank" "${NODES[$rank]}"
             fi

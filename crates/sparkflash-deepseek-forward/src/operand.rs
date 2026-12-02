@@ -616,15 +616,15 @@ mod tests {
     #[test]
     fn the_body_is_chosen_for_the_format_the_part_instance_stores() {
         let format = StoredFormat::FP8_E4M3_TILE_128;
-        let claimed = ["deepseek_body", "glm_q8_body"];
+        let claimed = ["deepseek_body", "block_q8_body"];
         let formats = |symbol: &str| match symbol {
             "deepseek_body" => Some(StoredFormat::MXFP8_TILED_32),
-            "glm_q8_body" => Some(StoredFormat::FP8_E4M3_TILE_128),
+            "block_q8_body" => Some(StoredFormat::FP8_E4M3_TILE_128),
             _ => None,
         };
         assert_eq!(
             choose(Part::DenseMlp, format, &claimed, &formats),
-            Some("glm_q8_body"),
+            Some("block_q8_body"),
             "the body that decodes the stored arithmetic wins over the first claimed"
         );
         assert_eq!(

@@ -25,10 +25,10 @@
 // other packs use, with GLM's block-scaled weight layout.
 //
 // The chunk's routed-expert (MoE) kernels live in their own part image
-// (kernels/glm_moe_sm121.cu), and its sparse MLA attention and per-head projections in
-// kernels/glm_attention_sm121.cu. This translation unit keeps the dense GEMM, the skinny
+// (kernels/block_routed_experts_sm121.cu), and its sparse MLA attention and per-head projections in
+// kernels/sparse_mla_sm121.cu. This translation unit keeps the dense GEMM, the skinny
 // projection, the exact projections of the bulk prefill's router and indexer, and
-// glm_quantise_rows, the dynamic activation quantiser both q8 GEMMs read.
+// block_quantise_rows, the dynamic activation quantiser both q8 GEMMs read.
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -36,68 +36,68 @@
 
 #include "opt_mma_common_sm121.cuh"
 #include "opt_mma_bf16_sm121.cuh"
-#include "glm_common_sm121.cuh"
+#include "block_tile_sm121.cuh"
 #include "q4e_gemv_sm121.cuh"
 
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_bf16_mma(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_mma(
     const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
     float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
-    glm_mma_body<false, false, true>(a, reinterpret_cast<const uint8_t *>(w), nullptr, nullptr,
+    block_mma_body<false, false, true>(a, reinterpret_cast<const uint8_t *>(w), nullptr, nullptr,
                                      nullptr, out, cols, inner, tokens, inner, cols, 0, 0);
 }
 
 // The same body over the bf16 head of each activation alone: the low half of the split costs a
 // second MMA chain a stage and no weight read, so a caller that can spend the precision reads
 // every weight once for one chain (GLM's own weights are FP8 with a dynamic activation scale).
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_bf16_mma_bf16a(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_mma_bf16a(
     const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
     float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
-    glm_mma_body<false, false, false>(a, reinterpret_cast<const uint8_t *>(w), nullptr, nullptr,
+    block_mma_body<false, false, false>(a, reinterpret_cast<const uint8_t *>(w), nullptr, nullptr,
                                       nullptr, out, cols, inner, tokens, inner, cols, 0, 0);
 }
 
 // The two above over the wide tile (shared_prefill_wide_body), their bits, a grid of
-// (cols / 256, rows / 128) and GLM_WIDE_SHARED bytes of dynamic shared memory: the bulk prefill's
+// (cols / 256, rows / 128) and BLOCK_WIDE_SHARED bytes of dynamic shared memory: the bulk prefill's
 // dense BF16 projections launch these.
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_bf16_wide(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide(
     const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
     float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
     shared_prefill_wide_body<true>(w, a, out, cols, inner, tokens);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_bf16_wide_bf16a(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_bf16_wide_bf16a(
     const __nv_bfloat16 *__restrict__ w, const float *__restrict__ a,
     float *__restrict__ out, uint32_t cols, uint32_t inner, uint32_t tokens) {
     shared_prefill_wide_body<false>(w, a, out, cols, inner, tokens);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_fp8b128_mma(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma(
     const uint8_t *__restrict__ w, const float *__restrict__ ws,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
-    glm_mma_body<true, false, true>(a, w, ws, nullptr, nullptr, out, cols, inner, tokens, inner,
+    block_mma_body<true, false, true>(a, w, ws, nullptr, nullptr, out, cols, inner, tokens, inner,
                                     cols, 0, 0);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_fp8b128_mma_bf16a(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_fp8b128_mma_bf16a(
     const uint8_t *__restrict__ w, const float *__restrict__ ws,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
-    glm_mma_body<true, false, false>(a, w, ws, nullptr, nullptr, out, cols, inner, tokens, inner,
+    block_mma_body<true, false, false>(a, w, ws, nullptr, nullptr, out, cols, inner, tokens, inner,
                                      cols, 0, 0);
 }
 
 // ---- FP8 x FP8: the checkpoint's own dynamic activation scheme ----
 //
-// GLM's FP8 release quantises each activation row per 128 columns (scale = amax / 448, codes
+// GLM's FP8 release quantises each activation row per 128 columns (scale = amax * (1/448), codes
 // e4m3(x / scale)), as the decode GEMV's q4e_tg_fp8_activation does. The prefill's FP8 projections
 // take those codes straight into an E4M3 MMA (om_mma_e4m3 at unit ue8m0 scales), and every
 // 128-column block's sum is folded into the f32 total times its activation and weight scales.
 
 // x ([rows][cols] f32, cols a multiple of 128) as codes q ([rows][cols]) and scales s
 // ([rows][cols / 128]). One warp a 128-column block.
-extern "C" __global__ void glm_quantise_rows(const float *__restrict__ x, uint8_t *__restrict__ q,
+extern "C" __global__ void block_quantise_rows(const float *__restrict__ x, uint8_t *__restrict__ q,
                                              float *__restrict__ s, int rows, int cols) {
     const int unit = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
     const int lane = (int)(threadIdx.x & 31u);
@@ -105,18 +105,18 @@ extern "C" __global__ void glm_quantise_rows(const float *__restrict__ x, uint8_
     if (unit >= rows * per_row) return;
     const uint64_t at = (uint64_t)unit * 128u + (uint64_t)lane * 4u;
     float scale;
-    const uint32_t codes = glm_q8_codes(*reinterpret_cast<const float4 *>(x + at), scale);
+    const uint32_t codes = block_q8_codes(*reinterpret_cast<const float4 *>(x + at), scale);
     *reinterpret_cast<uint32_t *>(q + at) = codes;
     if (lane == 0) s[unit] = scale;
 }
 
 
 // The dense FP8 projection over quantised activations: grid (ceil(cols / 128), ceil(tokens / 128)).
-extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_q8_mma(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_prefill_q8_mma(
     const uint8_t *__restrict__ w, const float *__restrict__ ws, const uint8_t *__restrict__ a,
     const float *__restrict__ as, float *__restrict__ out, uint32_t cols, uint32_t inner,
     uint32_t tokens) {
-    glm_q8_body<false>(a, as, w, ws, nullptr, nullptr, out, cols, inner, tokens, nullptr, 1u,
+    block_q8_body<false>(a, as, w, ws, nullptr, nullptr, out, cols, inner, tokens, nullptr, 1u,
                        nullptr);
 }
 
@@ -132,7 +132,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void glm_prefill_q8_mma(
 // bytes from L2 as the activations from DRAM: 3.16 ms against 1.12 for a 4,096-row chunk of the
 // 24-row mixer over 16,384 columns, the DRAM rate. A lane's sums are the same chain either way.
 template <uint32_t JT>
-__device__ __forceinline__ void glm_skinny_body(const __nv_bfloat16 *__restrict__ w,
+__device__ __forceinline__ void block_skinny_body(const __nv_bfloat16 *__restrict__ w,
                                                 const float *__restrict__ x,
                                                 float *__restrict__ out, uint32_t outs,
                                                 uint32_t columns, uint32_t rows) {
@@ -215,16 +215,16 @@ __device__ __forceinline__ void glm_skinny_body(const __nv_bfloat16 *__restrict_
 }
 
 // grid (ceil(rows / 16)), 256 threads; the entry is the one whose 8 JT covers `outs`.
-#define GLM_SKINNY_ENTRY(JT)                                                                       \
-    extern "C" __global__ __launch_bounds__(256) void glm_prefill_skinny_bf16_##JT(               \
+#define BLOCK_SKINNY_ENTRY(JT)                                                                     \
+    extern "C" __global__ __launch_bounds__(256) void block_prefill_skinny_bf16_##JT(              \
         const __nv_bfloat16 *__restrict__ w, const float *__restrict__ x,                          \
         float *__restrict__ out, uint32_t outs, uint32_t columns, uint32_t rows) {                 \
-        glm_skinny_body<JT>(w, x, out, outs, columns, rows);                                       \
+        block_skinny_body<JT>(w, x, out, outs, columns, rows);                                     \
     }
-GLM_SKINNY_ENTRY(1)
-GLM_SKINNY_ENTRY(2)
-GLM_SKINNY_ENTRY(3)
-GLM_SKINNY_ENTRY(4)
+BLOCK_SKINNY_ENTRY(1)
+BLOCK_SKINNY_ENTRY(2)
+BLOCK_SKINNY_ENTRY(3)
+BLOCK_SKINNY_ENTRY(4)
 
 // ---- Exact projections ----
 
@@ -256,7 +256,7 @@ __device__ __forceinline__ constexpr uint32_t gpe_lane(uint32_t j) {
     return ((j & 1u) << 4) | ((j & 2u) << 2) | (j & 4u) | ((j & 8u) >> 2) | ((j & 16u) >> 4);
 }
 
-extern "C" __global__ __launch_bounds__(GPE_THREADS) void glm_prefill_exact_bf16(
+extern "C" __global__ __launch_bounds__(GPE_THREADS) void block_prefill_exact_bf16(
     const __nv_bfloat16 *__restrict__ w, const float *__restrict__ x, float *__restrict__ out,
     uint32_t outs, uint32_t columns, uint32_t rows) {
     constexpr uint32_t kOuts = GPE_OUTS / 8u;

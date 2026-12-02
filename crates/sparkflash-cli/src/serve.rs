@@ -5480,7 +5480,14 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     let metrics = driver.metrics();
     let state = AppState::new(Arc::new(driver))
         .with_metrics(metrics)
-        .with_model_descriptor(Arc::new(sparkflash_model::default_model().clone()))
+        // The card's id is the served weights', not the released default: this path builds its own
+        // state, and it served the released id for whatever it was handed until it asked the
+        // checkpoint. A family the base serves has no pack to select it, and a coverage sweep
+        // refuses to record a dump whose model disagrees with the card, so the id is load-bearing.
+        .with_model_descriptor(Arc::new(served_descriptor(
+            options.model.as_deref(),
+            options.checkpoint.as_deref(),
+        )))
         .with_max_logprobs(options.max_logprobs)
         .with_tokenizer(seam)
         .with_api_key(options.api_key.clone())
@@ -5798,9 +5805,49 @@ fn reference_descriptor(model: Option<&str>) -> sparkflash_model::ModelDescripto
             sparkflash_model::find_model(requested).map_or(requested, |known| known.id.as_str());
         if served != descriptor.id {
             descriptor.id = served.to_owned();
+            // The card's other widths come with the identity: a family's context is its own, and
+            // reporting the default arm's for another family's weights is the same mistake as
+            // reporting its id. A family this build has no card for keeps the default's, which is
+            // what a fine-tune of the default arm expects.
+            if let Some(known) = sparkflash_model::find_model(served) {
+                descriptor.context_tokens = known.context_tokens;
+                descriptor.max_output_tokens = known.max_output_tokens;
+            }
         }
     }
     descriptor
+}
+
+/// The descriptor for a serve: the operator's `--model` when given, else the family the
+/// checkpoint's own `config.json` names.
+///
+/// A family served by the base engine is selected by its checkpoint, and that path clears
+/// `--model` (there is no pack to select), so nothing would otherwise name the weights: the card
+/// answered as the default arm while serving GLM's checkpoint, and a client asking for GLM got a
+/// 404. The checkpoint's own configuration is the authority, which is the same detection
+/// `Pack::detect` uses to route a serve.
+fn served_descriptor(
+    model: Option<&str>,
+    checkpoint: Option<&std::path::Path>,
+) -> sparkflash_model::ModelDescriptor {
+    let detected = checkpoint.and_then(|directory| {
+        pack::Pack::detect(directory)
+            .map(|family| family.model_id().to_owned())
+            .or_else(|| family_of_checkpoint(directory))
+    });
+    reference_descriptor(model.or(detected.as_deref()))
+}
+
+/// The family a checkpoint's own `config.json` declares, whether or not this build carries a pack
+/// for it.
+///
+/// A family served by the base engine has no pack to select it (S1 deleted GLM's arm), and its
+/// document is then the only thing that names it: the registry's family lookup is the same one the
+/// pack route uses, minus the pack.
+fn family_of_checkpoint(directory: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(directory.join(CHECKPOINT_CONFIG_NAME)).ok()?;
+    let architecture = sparkflash_model::Architecture::from_json(&text).ok()?;
+    sparkflash_model::find_model_by_type(&architecture.family).map(|family| family.id.clone())
 }
 
 /// Loads the tokenizer seam, builds the app state and serves the router until stopped.
@@ -5831,7 +5878,7 @@ fn serve_with_engine(
             return ExitCode::from(EXIT_REFUSED);
         }
     };
-    let descriptor = reference_descriptor(options.model.as_deref());
+    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
     // The reference engine and the M1 fake session run on the host; only the M2 session with a
     // cubin launches kernels.
     let arch = match (options.engine, options.device_cubin.is_some()) {
@@ -9012,7 +9059,10 @@ mod tests {
                     .is_some_and(|arm| arm.source().route == sparkflash_model::Route::Base)
                 {
                     let error = parsed.expect_err("a base-served family has no pack");
-                    assert!(error.contains("serves on the base"), "--model {id}: {error}");
+                    assert!(
+                        error.contains("serves on the base"),
+                        "--model {id}: {error}"
+                    );
                     continue;
                 }
                 let options = parsed.unwrap_or_else(|error| panic!("--model {id}: {error}"));

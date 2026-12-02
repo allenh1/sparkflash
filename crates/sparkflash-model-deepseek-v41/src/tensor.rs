@@ -194,6 +194,114 @@ pub const KDA_TENSORS: KdaTensors = KdaTensors {
     out: "attn.o_proj.weight",
 };
 
+/// The first next-token stage's entry norm: the tensor a stated stack's next-token layer is known
+/// by (GLM-style MTP layers carry `enorm`, `hnorm` and `eh_proj`; the release's DSpark stage
+/// carries none of them).
+pub const MTP_ENTRY_NORM: &str = "mtp.0.enorm.weight";
+
+/// A stated stack's absorbed MLA, named below its `layers.N.` prefix: the query's low-rank pair
+/// and its norm, the key/value latent's projection and norm, `kv_b` and the output projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsorbedMlaTensors {
+    /// The query's down projection, `q_lora_rank` rows.
+    pub q_a: &'static str,
+    /// The query latent's norm.
+    pub q_norm: &'static str,
+    /// The query's up projection, `heads * head_dim` rows.
+    pub q_b: &'static str,
+    /// The key/value latent's projection, `kv_lora_rank` rows.
+    pub kv_a: &'static str,
+    /// The key/value latent's norm.
+    pub kv_norm: &'static str,
+    /// The latent's expansion, `heads * (head_dim + v_head_dim)` rows.
+    pub kv_b: &'static str,
+    /// The output projection, `dim` rows over the heads' value width.
+    pub out: &'static str,
+}
+
+/// The absorbed MLA's tensor names.
+pub const ABSORBED_MLA_TENSORS: AbsorbedMlaTensors = AbsorbedMlaTensors {
+    q_a: "attn.wq_a.weight",
+    q_norm: "attn.q_norm.weight",
+    q_b: "attn.wq_b.weight",
+    kv_a: "attn.wkv.weight",
+    kv_norm: "attn.kv_norm.weight",
+    kv_b: "attn.wkv_b.weight",
+    out: "attn.wo.weight",
+};
+
+/// A pooled sparse indexer's tensors, named below its `layers.N.` prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PooledIndexerTensors {
+    /// The indexer query's up projection from the query latent.
+    pub q_b: &'static str,
+    /// The indexer key's projection.
+    pub k: &'static str,
+    /// The key norm's weight and bias.
+    pub k_norm: [&'static str; 2],
+    /// The per-head weights' projection.
+    pub weights: &'static str,
+    /// The pool's gate projection.
+    pub pool_gate: &'static str,
+    /// The pool's position embedding, one row a pooled position.
+    pub pool_ape: &'static str,
+}
+
+/// The pooled indexer's tensor names.
+pub const POOLED_INDEXER_TENSORS: PooledIndexerTensors = PooledIndexerTensors {
+    q_b: "attn.indexer.wq_b.weight",
+    k: "attn.indexer.wk.weight",
+    k_norm: ["attn.indexer.k_norm.weight", "attn.indexer.k_norm.bias"],
+    weights: "attn.indexer.weights_proj.weight",
+    pool_gate: "attn.indexer.kpool_gate",
+    pool_ape: "attn.indexer.kpool_ape",
+};
+
+/// One rank's shapes of a stated stack's absorbed MLA at `layer`, with its pooled indexer when the
+/// layer is an index source: q_a, the kv_a latent and their norms whole, the query's and kv_b's
+/// rows by the rank's `heads`, o_proj's inner axis (a partial the base sums), and the pooled
+/// indexer whole on every rank.
+///
+/// # Errors
+/// The description states no absorbed latent for the MLA.
+pub fn absorbed_mla_rank_shapes(
+    values: &ModelConfig,
+    layer: usize,
+    heads: usize,
+) -> Result<Vec<(&'static str, (usize, usize))>, String> {
+    let latent = values
+        .absorbed_latent
+        .ok_or_else(|| format!("layer {layer} is a stated MLA without the absorbed latent"))?;
+    let (dim, q_rank, kv_rank) = (values.dim, values.q_lora_rank, latent.kv_lora_rank);
+    let names = ABSORBED_MLA_TENSORS;
+    let mut shapes = vec![
+        (names.q_a, (q_rank, dim)),
+        (names.q_norm, (q_rank, 1)),
+        (names.q_b, (heads * values.head_dim, q_rank)),
+        (names.kv_a, (kv_rank, dim)),
+        (names.kv_norm, (kv_rank, 1)),
+        (
+            names.kv_b,
+            (heads * (values.head_dim + latent.v_head_dim), kv_rank),
+        ),
+        (names.out, (dim, heads * latent.v_head_dim)),
+    ];
+    if values.index_source_layers.contains(&layer) {
+        let (index_heads, index_dim) = (values.index_n_heads, values.index_head_dim);
+        let names = POOLED_INDEXER_TENSORS;
+        shapes.extend([
+            (names.q_b, (index_heads * index_dim, q_rank)),
+            (names.k, (index_dim, dim)),
+            (names.k_norm[0], (index_dim, 1)),
+            (names.k_norm[1], (index_dim, 1)),
+            (names.weights, (index_heads, dim)),
+            (names.pool_gate, (index_dim, dim)),
+            (names.pool_ape, (values.stated().index_pool, index_dim)),
+        ]);
+    }
+    Ok(shapes)
+}
+
 /// A routed expert's three matrices, by the leaf name the plan gives each under
 /// `ffn.experts.N`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

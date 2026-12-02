@@ -509,7 +509,11 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
         .collect();
     assert_eq!(
         names,
-        vec!["q4e_glm_pool", "q4e_glm_index_scores", "q4e_glm_pick"],
+        vec![
+            "q4e_sparse_pool",
+            "q4e_sparse_index_scores",
+            "q4e_sparse_pick"
+        ],
         "the GLM bodies are recorded in launch order"
     );
     assert_eq!(launcher.symbols[0].launch.grid, (4, 1, 1));

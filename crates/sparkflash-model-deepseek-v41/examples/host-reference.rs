@@ -162,7 +162,11 @@ fn top_logprobs(logits: &[f32], token: u32) -> Result<Vec<(u32, f64)>, String> {
         .sum::<f64>()
         .ln();
     let mut order: Vec<u32> = (0..logits.len() as u32).collect();
-    order.sort_by(|a, b| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b)));
+    order.sort_by(|a, b| {
+        logits[*b as usize]
+            .total_cmp(&logits[*a as usize])
+            .then(a.cmp(b))
+    });
     let top: Vec<(u32, f64)> = order
         .into_iter()
         .take(TOPS)

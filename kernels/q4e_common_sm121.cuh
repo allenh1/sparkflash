@@ -14,11 +14,11 @@
 
 // kernels/q4e_common_sm121.cuh
 //
-// The warp and block reductions every Qwen4-Exp image uses, and the GLM decode image with them:
+// The warp and block reductions every Qwen4-Exp image uses, and the decode image with them:
 // a row dot summed across a warp, a block maximum or sum over shared scratch, and the coalesced
 // load. They were copied into four translation units (qwen4_exp, qwen4_attn, qwen4_moe,
-// glm_decode) and the copies differed only in their comments; the arithmetic is one statement
-// each that four images must not answer differently.
+// glm_decode, now decode) and the copies differed only in their comments; the arithmetic is one
+// statement each that four images must not answer differently.
 #pragma once
 
 #include <cstdint>

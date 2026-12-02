@@ -44,7 +44,8 @@
 //! that the DeepSeek arm loads at run time; it is a real kernel set but reports no embedded
 //! bytes ([Image::available] is false), unlike [Image::Qwen4Exp], [Image::Qwen4Attn],
 //! [Image::Qwen4Moe], [Image::Qwen4Prefill], [Image::Qwen4Scan], [Image::Dflash2],
-//! [Image::GlmPrefill], [Image::GlmAttention], [Image::GlmMoe] and [Image::GlmDecode], which
+//! [Image::BlockPrefill], [Image::SparseMla], [Image::BlockRoutedExperts] and [Image::Decode],
+//! which
 //! this build embeds when nvcc is present.
 //!
 //! Only [Target::Sm121] has entries today: the kernels under kernels/ are named *_sm121, so no
@@ -136,20 +137,31 @@ pub struct PartKernel {
 /// head to 1024, key head to 256), so it carries the same list.
 const SCAN_HEAD_PAIRS: &[(usize, usize)] = &[(64, 64), (128, 128), (128, 256)];
 
-/// The head-width templates the shared KDA scan serves.
+/// The one head-width template the released KDA host launches.
 ///
-/// The image exports `q4p_kda_scan_64_64` and `q4p_kda_scan_128_256` beside `q4p_kda_scan`
-/// (`kernels/qwen4_scan_sm121.cu`), and the shared role launches any of the three
-/// ([crate::gdn::KDA_SCANS]), so the pairs are the GDN scan's.
-const KDA_SCAN_HEAD_PAIRS: &[(usize, usize)] = SCAN_HEAD_PAIRS;
+/// `qwen4_scan_sm121.cu` exports `q4p_kda_scan_64_64` and `q4p_kda_scan_128_256` beside
+/// `q4p_kda_scan`, but the only KDA arms in the tree (GLM-5.3-Flash, and the DeepSeek layout's
+/// KDA blocks) state a 128-wide key and value head, so `q4p_kda_scan` is the template a plan
+/// actually selects. The catalogue claims only that template: a 64/64 or 128/256 request is
+/// refused by name rather than launched on a body no host asks for.
+const KDA_SCAN_HEAD_PAIRS: &[(usize, usize)] = &[(128, 128)];
 
 /// The widest hidden row the GLM decode image's bodies address: the manifold mixer holds
-/// `Q4E_MHC_COLUMNS` (16) 256-wide column groups a stream (`kernels/glm_decode_sm121.cu:715`).
+/// `Q4E_MHC_COLUMNS` (16) 256-wide column groups a stream (`kernels/decode_sm121.cu:715`).
 /// The GLM bodies otherwise take their widths at run time, in whole 128-value FP8 tiles.
 const GLM_MAX_HIDDEN: usize = 16 * 256;
 
+/// The hidden width GLM-5.3-Flash's text stack is released at.
+///
+/// GLM's LayerNorm and fused-activation bodies take their row width as a launch word, so this is
+/// not a bound the kernels state; it is the width the release's plans are built at. A
+/// family-free request has no family for the resolver's GLM guard to refuse, so the shape rule
+/// itself has to name this width: a 2,560-wide Qwen activation once resolved GLM's
+/// `block_experts_swiglu_q8` on a rule that admitted any 128-multiple.
+const GLM_HIDDEN: usize = 4096;
+
 /// The GLM indexer's score bodies stage at most 32 heads of at most 128 values
-/// (`Q4E_GLM_MAX_INDEX_HEADS`, `Q4E_GLM_MAX_INDEX_DIM`).
+/// (`Q4E_SPARSE_MAX_INDEX_HEADS`, `Q4E_SPARSE_MAX_INDEX_DIM`).
 const GLM_MAX_INDEX_HEADS: usize = 32;
 const GLM_MAX_INDEX_DIM: usize = 128;
 
@@ -170,10 +182,6 @@ const INKLING_VISION_HEAD_DIM: usize = 64;
 /// GLM's vision tower: 1,024 wide, 16 query heads of 64, and a 4,096-wide merger input. The
 /// reference's own numbers (its `vision_config`), named once here so the catalogue rows and the
 /// instance list cannot drift apart.
-/// The width every `opt_rows_*` body is compiled at (`kernels/instances.toml`, family `rows`):
-/// the rows engine reads a row with this stride, so a plan of another width is refused by name.
-const DEEPSEEK_ROWS_HIDDEN: usize = 5120;
-
 const GLM_VISION_DIM: usize = 1024;
 const GLM_VISION_HEADS: usize = 16;
 const GLM_VISION_HEAD_DIM: usize = 64;
@@ -246,9 +254,14 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::RmsNorm, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_NORM.hidden_multiple(2),
         (Part::RmsNorm, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_multiple(2),
         // The certified head and its device reduction are compiled at the instance's hidden
-        // width and vocabulary shard, so the generated rule names that exact pair.
-        // The head family is built at one width (see the entry's note), so the rule states it.
-        (Part::LmHead, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD.hidden_equals(DEEPSEEK_ROWS_HIDDEN),
+        // width and vocabulary shard, so the generated rule names the pairs the instance list
+        // builds: 5,120 for the released head, 4,096 for the second shape's `_s2w1` staging and
+        // for the width-bound twins. A width no instance was built for is refused by name before
+        // a weight is read. Which *build* a 4,096-wide plan then runs is the loader's rule
+        // (`sparkflash_kernels::rows_family`), not this one: the strided rows bodies are loaded
+        // from the family's own build at the plan's width, which is what a 5,120-strided body
+        // resolved for a 4,096-wide plan used to get wrong (CUDA 700).
+        (Part::LmHead, Image::Deepseek) => CATALOGUE_DEEPSEEK_HEAD,
         // q4e_argmax_slices and q4e_argmax_prob_slices take the rank-local vocabulary width
         // as a runtime argument (`kernels/qwen4_exp_sm121.cu:336-397`); neither rounds it to
         // 128. The head screen is not the matrix projection, which is Part::DenseGemm.
@@ -258,7 +271,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // selection bodies state. A width or head dimension no instance was built for is refused
         // by name before a weight is read rather than launched on a body compiled for another shape.
         (Part::MlaAttention, Image::Deepseek) => CATALOGUE_DEEPSEEK_MLA,
-        (Part::MlaAttention, Image::GlmAttention | Image::GlmDecode) => ShapeConstraint::ANY
+        (Part::MlaAttention, Image::SparseMla | Image::Decode) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .max_hidden(GLM_MAX_HIDDEN)
             .head_dim_multiple(16)
@@ -280,7 +293,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .hidden_equals(2560)
             .head_dim_equals(128)
             .max_heads(8),
-        (Part::SparseIndexer, Image::GlmDecode) => ShapeConstraint::ANY
+        (Part::SparseIndexer, Image::Decode) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .max_hidden(GLM_MAX_HIDDEN)
             .max_head_dim(GLM_MAX_INDEX_DIM)
@@ -288,7 +301,8 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::GqaAttention, Image::Qwen4Attn) => ShapeConstraint::ANY
             .head_dim_multiple(16)
             .gqa_groups(GQA_GROUPS),
-        // GDN and KDA instantiate the templated scan at all three pairs.
+        // GDN instantiates the templated scan at all three pairs; KDA's released host selects
+        // only the 128/128 template, so its rule names only that pair.
         (Part::GdnScan, Image::Qwen4Scan | Image::Qwen4Exp) => ShapeConstraint::ANY
             .head_pairs(SCAN_HEAD_PAIRS)
             .window_between(2, 9),
@@ -297,9 +311,9 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .window_between(2, 9),
         (Part::DenseMlp, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_MLP,
         // GLM's bulk-prefill GEMMs take rows, columns and outputs at run time
-        // (`kernels/glm_prefill_sm121.cu`) in whole 128-value FP8 tiles; the plan's family, not
+        // (`kernels/block_prefill_sm121.cu`) in whole 128-value FP8 tiles; the plan's family, not
         // a pinned width, keeps them from answering another arm.
-        (Part::DenseMlp, Image::GlmPrefill) => ShapeConstraint::ANY
+        (Part::DenseMlp, Image::BlockPrefill) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .intermediate_multiple(16),
         (Part::DenseMlp, Image::Qwen4Exp) => ShapeConstraint::ANY
@@ -319,7 +333,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::DenseMlp, Image::Qwen4Prefill) => ShapeConstraint::ANY
             .hidden_equals(2560)
             .intermediate_multiple(16),
-        (Part::DenseMlp, Image::GlmDecode) => ShapeConstraint::ANY
+        (Part::DenseMlp, Image::Decode) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .max_hidden(GLM_MAX_HIDDEN)
             .intermediate_multiple(16),
@@ -333,7 +347,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .intermediate_multiple(16)
             .max_experts(512)
             .max_top_k(64),
-        (Part::Moe, Image::GlmMoe | Image::GlmDecode) => ShapeConstraint::ANY
+        (Part::Moe, Image::BlockRoutedExperts | Image::Decode) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .max_hidden(GLM_MAX_HIDDEN)
             .intermediate_multiple(16)
@@ -361,7 +375,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // name. The plan's family keeps this canonical body from answering another arm.
         (Part::DenseGemm, Image::Deepseek) => ShapeConstraint::ANY.hidden_multiple(128),
         (Part::DenseGemm, Image::Qwen4Prefill) => ShapeConstraint::ANY.hidden_equals(2560),
-        (Part::DenseGemm, Image::GlmPrefill) => ShapeConstraint::ANY.hidden_multiple(128),
+        (Part::DenseGemm, Image::BlockPrefill) => ShapeConstraint::ANY.hidden_multiple(128),
         // q4e_gemv_bf16 / q4e_gemm_bf16 take rows and columns as runtime arguments: the GEMV
         // walks `row < rows` over a runtime `columns` (`kernels/qwen4_exp_sm121.cu:407-456`)
         // and the GEMM guards only `columns <= 0` and `batch > QG_TOKENS`
@@ -372,12 +386,17 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // form requires each output width to be a multiple of 32 (`:69-81`), a fact the
         // geometry has no field for. It is the same body the Dory MLP entry names.
         (Part::DenseGemm, Image::Dory) => ShapeConstraint::ANY,
-        (Part::DenseGemm, Image::GlmDecode) => ShapeConstraint::ANY.hidden_multiple(128),
+        (Part::DenseGemm, Image::Decode) => ShapeConstraint::ANY.hidden_multiple(128),
         (Part::Activation, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROWS_ACTIVATION,
         (Part::Activation, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_equals(2560),
         (Part::Activation, Image::Qwen4Prefill) => ShapeConstraint::ANY.hidden_equals(2560),
-        (Part::Activation, Image::GlmMoe | Image::GlmDecode) => {
-            ShapeConstraint::ANY.hidden_multiple(128)
+        // GLM's fused-activation bodies take their width at run time, but the only release that
+        // names them is GLM's 4,096-hidden stack. The rule states that width, as Qwen's rows do,
+        // so a family-free 2,560-wide request falls through to Qwen's own body instead of
+        // resolving `block_experts_swiglu_q8`: the request belongs to Qwen's MoE pipeline, not
+        // GLM's.
+        (Part::Activation, Image::BlockRoutedExperts | Image::Decode) => {
+            ShapeConstraint::ANY.hidden_equals(GLM_HIDDEN)
         }
         (Part::Rope, Image::Deepseek) => CATALOGUE_DEEPSEEK_ROPE,
         (Part::Rope, Image::Qwen4Exp) => ShapeConstraint::ANY.hidden_equals(2560),
@@ -407,9 +426,10 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::Quantize, Image::Deepseek) => CATALOGUE_DEEPSEEK_QUANTIZE,
         (Part::Quantize, _) => ShapeConstraint::ANY,
         // Only the GLM decode image exports a LayerNorm body; RMSNorm is a different part and
-        // the resolver must never fall back to it.
-        // q4e_layer_norm takes its row width at run time.
-        (Part::LayerNorm, Image::GlmDecode) => ShapeConstraint::ANY,
+        // the resolver must never fall back to it. The body takes its row width as a launch word,
+        // but the only LayerNorm the release builds is GLM's 4,096-wide one, so the rule claims
+        // that width: an unimplemented width is refused, not resolved onto a GLM body.
+        (Part::LayerNorm, Image::Decode) => ShapeConstraint::ANY.hidden_equals(GLM_HIDDEN),
         // The router bodies that exist are the two instances in kernels/instances.toml: 384
         // experts top-6 and the MTP 128 top-3. The old rule admitted any count up to 512, which
         // no built body serves.
@@ -418,7 +438,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .hidden_equals(2560)
             .max_experts(512)
             .max_top_k(64),
-        (Part::MoeRouter, Image::GlmDecode) => ShapeConstraint::ANY
+        (Part::MoeRouter, Image::Decode) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .max_experts(512)
             .max_top_k(64),
@@ -435,7 +455,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
             .intermediate_multiple(16)
             .max_experts(512)
             .max_top_k(64),
-        (Part::GroupedMoeGemm, Image::GlmMoe | Image::GlmDecode) => ShapeConstraint::ANY
+        (Part::GroupedMoeGemm, Image::BlockRoutedExperts | Image::Decode) => ShapeConstraint::ANY
             .hidden_multiple(128)
             .max_hidden(GLM_MAX_HIDDEN)
             .intermediate_multiple(16)
@@ -449,7 +469,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::HyperConnection, Image::Qwen4Exp) => ShapeConstraint::ANY
             .hidden_multiple(256)
             .streams_between(2, 5),
-        (Part::ManifoldHyperConnection, Image::GlmDecode) => ShapeConstraint::ANY
+        (Part::ManifoldHyperConnection, Image::Decode) => ShapeConstraint::ANY
             .hidden_multiple(256)
             .max_hidden(GLM_MAX_HIDDEN)
             .streams_between(2, 5),
@@ -488,40 +508,41 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // GLM's tower, from its own image: the constants its description states, each of which the
         // shared DeepSeek and Inkling rows refuse (patch 14 is theirs, temporally two frames is
         // not, q/k norm on is not, and the activation clamps at the description's limit).
-        (Part::VisionPatchEmbed, Image::GlmVision) => CATALOGUE_GLM_VISION_PATCH_EMBED
+        (Part::VisionPatchEmbed, Image::TemporalVision) => CATALOGUE_TEMPORAL_VISION_PATCH_EMBED
             .in_channels_equals(3)
             .temporal_patch_equals(2),
-        (Part::VisionPosition, Image::GlmVision) => ShapeConstraint::ANY
+        (Part::VisionPosition, Image::TemporalVision) => ShapeConstraint::ANY
             .hidden_equals(GLM_VISION_DIM)
             .head_dim_equals(GLM_VISION_HEAD_DIM)
             .vision_position(VisionPosition::Rotary.code()),
-        (Part::VisionNorm, Image::GlmVision) => ShapeConstraint::ANY
+        (Part::VisionNorm, Image::TemporalVision) => ShapeConstraint::ANY
             .hidden_equals(GLM_VISION_DIM)
             .vision_norm(VisionNorm::Rms.code()),
         // The q/k norm is a step before this body, not inside it: GLM's description sets
         // `qk_norm`, and the tower runs `opt_vision_head_rmsnorm` over q and k between the
-        // projection and this launch (`glm-vision-qk-norm`'s instance). The body therefore
+        // projection and this launch (`temporal-vision-qk-norm`'s instance). The body therefore
         // declares the arrangement rather than refusing the plan.
-        (Part::VisionAttention, Image::GlmVision) => ShapeConstraint::ANY
+        (Part::VisionAttention, Image::TemporalVision) => ShapeConstraint::ANY
             .hidden_equals(GLM_VISION_DIM)
             .heads_multiple(GLM_VISION_HEADS)
             .head_dim_equals(GLM_VISION_HEAD_DIM)
             .attention_bias(true)
             .qk_norm_by_caller()
             .vision_position(VisionPosition::Rotary.code()),
-        (Part::VisionMlp, Image::GlmVision) => CATALOGUE_GLM_VISION_MLP_CLAMPED
-            .vision_activation(VisionActivation::SwiGlu.code()),
+        (Part::VisionMlp, Image::TemporalVision) => {
+            CATALOGUE_TEMPORAL_VISION_MLP_CLAMPED.vision_activation(VisionActivation::SwiGlu.code())
+        }
         // GLM's description says `conv`, not `unfold`: the merge is a learned 2 x 2 convolution,
         // and this image's body is the data movement it reads (`opt_vision_merge_2x2`) with the
         // projection left to the merger's GEMM.
-        (Part::VisionDownsample, Image::GlmVision) => CATALOGUE_GLM_VISION_DOWNSAMPLE
+        (Part::VisionDownsample, Image::TemporalVision) => CATALOGUE_TEMPORAL_VISION_DOWNSAMPLE
             .spatial_merge_equals(2)
             .vision_downsample(VisionDownsample::Conv(2).code()),
         // The merger reads the merge cell's 4,096 values, not the tower's 1,024: the plan carries
         // the two widths separately, and the activation the plan names is the tower's (GLM's
         // SwiGLU), so the merger states only its widths and leaves the activation to its own body
         // (the projection, a LayerNorm, an erf GELU, then the gated SwiGLU).
-        (Part::VisionMerger, Image::GlmVision) => ShapeConstraint::ANY
+        (Part::VisionMerger, Image::TemporalVision) => ShapeConstraint::ANY
             .out_hidden_equals(GLM_VISION_OUT_HIDDEN)
             .merger_intermediate_equals(GLM_VISION_MERGER_INTERMEDIATE),
         (Part::VisionNorm, Image::Inkling) => ShapeConstraint::ANY
@@ -793,7 +814,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     // both passes even though its image is the decode/token cubin.
     sm121(
         Part::LayerNorm,
-        Image::GlmDecode,
+        Image::Decode,
         &[sym("q4e_layer_norm", &[Precision::Bf16, Precision::F32])],
         true,
     ),
@@ -887,39 +908,48 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::MlaAttention,
-        Image::SPARSE_MLA,
+        Image::SparseMla,
         &[
+            pre("sparse_mla_attend", &[Precision::Fp8E4M3, Precision::Bf16]),
             pre(
-                "glm_prefill_mla_attend",
+                "sparse_mla_attend_bf16a",
                 &[Precision::Fp8E4M3, Precision::Bf16],
             ),
-            pre(
-                "glm_prefill_mla_attend_bf16a",
-                &[Precision::Fp8E4M3, Precision::Bf16],
-            ),
-            pre("glm_prefill_heads_bf16_mma", &[Precision::Bf16]),
-            pre("glm_prefill_heads_fp8b128_mma", &[Precision::Fp8E4M3]),
+            pre("sparse_mla_heads_bf16_mma", &[Precision::Bf16]),
+            pre("sparse_mla_heads_fp8b128_mma", &[Precision::Fp8E4M3]),
             // The chunk indexer's scores over f32 queries and pooled keys.
-            pre("glm_prefill_index_scores", &[Precision::F32]),
+            pre("sparse_mla_index_scores", &[Precision::F32]),
         ],
         false,
     ),
     sm121(
         Part::MlaAttention,
-        Image::DECODE,
+        Image::Decode,
         &[
-            dec("q4e_glm_mla_cache", &[Precision::Bf16, Precision::Fp8E4M3]),
-            dec("q4e_glm_mla_cache_fp8", &[Precision::Fp8E4M3]),
-            dec("q4e_glm_mla_absorb", &[Precision::Bf16, Precision::Fp8E4M3]),
-            dec("q4e_glm_mla_attend", &[Precision::Bf16, Precision::Fp8E4M3]),
-            dec("q4e_glm_mla_scores", &[Precision::Bf16, Precision::Fp8E4M3]),
             dec(
-                "q4e_glm_mla_softmax",
+                "q4e_sparse_mla_cache",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
-            dec("q4e_glm_mla_mix", &[Precision::Bf16, Precision::Fp8E4M3]),
+            dec("q4e_sparse_mla_cache_fp8", &[Precision::Fp8E4M3]),
             dec(
-                "q4e_glm_mla_project",
+                "q4e_sparse_mla_absorb",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            dec(
+                "q4e_sparse_mla_attend",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            dec(
+                "q4e_sparse_mla_scores",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            dec(
+                "q4e_sparse_mla_softmax",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            dec("q4e_sparse_mla_mix", &[Precision::Bf16, Precision::Fp8E4M3]),
+            dec(
+                "q4e_sparse_mla_project",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
         ],
@@ -995,16 +1025,16 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::SparseIndexer,
-        Image::DECODE,
+        Image::Decode,
         // The GLM device launches all three bodies over a prefill chunk's rows as well as a
         // token's; a decode-only index_scores made the resolver refuse a launch the arm makes.
         &[
-            sym("q4e_glm_pool", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("q4e_sparse_pool", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym(
-                "q4e_glm_index_scores",
+                "q4e_sparse_index_scores",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
-            sym("q4e_glm_pick", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("q4e_sparse_pick", &[Precision::Bf16, Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -1138,16 +1168,16 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::DenseMlp,
-        Image::BLOCK_PREFILL,
+        Image::BlockPrefill,
         &[
-            tc_tile("glm_prefill_bf16_mma", &[Precision::Bf16]),
-            tc_tile("glm_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
-            tc_tile("glm_prefill_bf16_wide", &[Precision::Bf16]),
-            tc_tile("glm_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
-            tc_tile("glm_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
-            tc_tile("glm_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
-            tc_tile("glm_prefill_q8_mma", &[Precision::Fp8E4M3]),
-            pre("glm_quantise_rows", &[Precision::F32]),
+            tc_tile("block_prefill_bf16_mma", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
+            tc_tile("block_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_q8_mma", &[Precision::Fp8E4M3]),
+            pre("block_quantise_rows", &[Precision::F32]),
         ],
         false,
     ),
@@ -1183,11 +1213,11 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::DenseMlp,
-        Image::DECODE,
+        Image::Decode,
         &[
             // The FP8 tile's few-row form, over GLM's f32 128 x 128 block scales: one to eight
             // rows, a row the tile's bits.
-            tc_token("glm_decode_fp8b128_rows", &[Precision::Fp8E4M3]),
+            tc_token("decode_fp8b128_rows", &[Precision::Fp8E4M3]),
             row_dec(
                 "q4e_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
@@ -1275,43 +1305,43 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::DenseGemm,
-        Image::BLOCK_PREFILL,
+        Image::BlockPrefill,
         &[
-            tc_tile("glm_prefill_bf16_mma", &[Precision::Bf16]),
-            tc_tile("glm_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
-            tc_tile("glm_prefill_bf16_wide", &[Precision::Bf16]),
-            tc_tile("glm_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
-            tc_tile("glm_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
-            tc_tile("glm_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
-            tc_tile("glm_prefill_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_bf16_mma", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide", &[Precision::Bf16]),
+            tc_tile("block_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
+            tc_tile("block_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("block_prefill_q8_mma", &[Precision::Fp8E4M3]),
             // The exact router and indexer parts, and the skinny BF16 part of at most four
             // rows a block: f32 activations, BF16 weights, the prefill pass.
             KernelSymbol::prefill(
-                "glm_prefill_exact_bf16",
+                "block_prefill_exact_bf16",
                 &[Precision::Bf16],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::prefill(
-                "glm_prefill_skinny_bf16_1",
+                "block_prefill_skinny_bf16_1",
                 &[Precision::Bf16],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::prefill(
-                "glm_prefill_skinny_bf16_2",
+                "block_prefill_skinny_bf16_2",
                 &[Precision::Bf16],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::prefill(
-                "glm_prefill_skinny_bf16_3",
+                "block_prefill_skinny_bf16_3",
                 &[Precision::Bf16],
                 ComputeClass::Row,
                 RowBand::ALL,
             ),
             KernelSymbol::prefill(
-                "glm_prefill_skinny_bf16_4",
+                "block_prefill_skinny_bf16_4",
                 &[Precision::Bf16],
                 ComputeClass::Row,
                 RowBand::ALL,
@@ -1357,11 +1387,11 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::DenseGemm,
-        Image::DECODE,
+        Image::Decode,
         &[
             // The FP8 tile's few-row form, over GLM's f32 128 x 128 block scales: one to eight
             // rows, a row the tile's bits.
-            tc_token("glm_decode_fp8b128_rows", &[Precision::Fp8E4M3]),
+            tc_token("decode_fp8b128_rows", &[Precision::Fp8E4M3]),
             row_dec(
                 "q4e_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
@@ -1435,10 +1465,13 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Activation,
-        Image::BLOCK_ROUTED_EXPERTS,
+        Image::BlockRoutedExperts,
         &[
-            pre("glm_moe_swiglu", &[Precision::Bf16]),
-            pre("glm_moe_swiglu_q8", &[Precision::Bf16, Precision::Fp8E4M3]),
+            pre("block_experts_swiglu", &[Precision::Bf16]),
+            pre(
+                "block_experts_swiglu_q8",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
         ],
         false,
     ),
@@ -1446,7 +1479,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     // decode, from the same decode cubin.
     sm121(
         Part::Activation,
-        Image::DECODE,
+        Image::Decode,
         &[sym("q4e_swiglu_limited", &[Precision::Bf16])],
         false,
     ),
@@ -1611,8 +1644,8 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Quantize,
-        Image::BLOCK_PREFILL,
-        &[pre("glm_quantise_rows", &[Precision::F32])],
+        Image::BlockPrefill,
+        &[pre("block_quantise_rows", &[Precision::F32])],
         false,
     ),
     sm121(
@@ -1773,20 +1806,20 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::Moe,
-        Image::BLOCK_ROUTED_EXPERTS,
+        Image::BlockRoutedExperts,
         &[
-            tc_tile("glm_moe_fp8b128_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_fp8b128_mma", &[Precision::Fp8E4M3]),
             // `_bf16a` names the BF16 activations and accumulator, not the stored weights: the
             // body reads E4M3 codes with a 128x128 BF16 tile scale, so its operand class is FP8.
             // A BF16 document therefore has no routed-expert body in either pass.
-            tc_tile("glm_moe_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
-            tc_tile("glm_moe_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_q8_mma", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
     sm121(
         Part::Moe,
-        Image::DECODE,
+        Image::Decode,
         &[row_dec("q4e_expert_gemv_e4m3_block", &[Precision::Fp8E4M3])],
         false,
     ),
@@ -1821,7 +1854,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::MoeRouter,
-        Image::DECODE,
+        Image::Decode,
         &[sym("q4e_noaux_router", &[Precision::Bf16, Precision::F32])],
         false,
     ),
@@ -1939,20 +1972,20 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::GroupedMoeGemm,
-        Image::BLOCK_ROUTED_EXPERTS,
+        Image::BlockRoutedExperts,
         &[
-            tc_tile("glm_moe_fp8b128_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_fp8b128_mma", &[Precision::Fp8E4M3]),
             // `_bf16a` names the BF16 activations and accumulator, not the stored weights: the
             // body reads E4M3 codes with a 128x128 BF16 tile scale, so its operand class is FP8.
             // A BF16 document therefore has no routed-expert body in either pass.
-            tc_tile("glm_moe_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
-            tc_tile("glm_moe_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("block_experts_q8_mma", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
     sm121(
         Part::GroupedMoeGemm,
-        Image::DECODE,
+        Image::Decode,
         &[row_dec("q4e_expert_gemv_e4m3_block", &[Precision::Fp8E4M3])],
         false,
     ),
@@ -2113,7 +2146,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::ManifoldHyperConnection,
-        Image::DECODE,
+        Image::Decode,
         &[
             sym("q4e_mhc_in", &[Precision::Bf16, Precision::Fp8E4M3]),
             sym("q4e_mhc_post", &[Precision::Bf16, Precision::Fp8E4M3]),
@@ -2364,55 +2397,6 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         true,
     ),
-    // GLM's tower, from its own image: the four bodies only it carries and the shared ones its
-    // tower also runs, all exported from `glm_vision_sm121`. Not canonical: a canonical body is
-    // the one a family with no entry of its own falls back to, and GLM's tower must never be
-    // handed DeepSeek's.
-    sm121(
-        Part::VisionPatchEmbed,
-        Image::GlmVision,
-        &[sym("opt_vision_patchify_glm", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionPosition,
-        Image::GlmVision,
-        &[sym("opt_vision_rope", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionNorm,
-        Image::GlmVision,
-        &[sym("opt_vision_rmsnorm_eps", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionAttention,
-        Image::GlmVision,
-        &[sym("opt_vision_attn", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionMlp,
-        Image::GlmVision,
-        &[
-            sym("opt_vision_gemm", &[Precision::Bf16]),
-            sym("opt_vision_swiglu_clamped", &[Precision::Bf16]),
-        ],
-        false,
-    ),
-    sm121(
-        Part::VisionDownsample,
-        Image::GlmVision,
-        &[sym("opt_vision_merge_2x2", &[Precision::Bf16])],
-        false,
-    ),
-    sm121(
-        Part::VisionMerger,
-        Image::GlmVision,
-        &[sym("opt_vision_gemm", &[Precision::Bf16])],
-        false,
-    ),
     sm121(
         Part::VisionPosition,
         Image::Deepseek,
@@ -2580,6 +2564,64 @@ pub const CATALOGUE: &[PartKernel] = &[
         ],
         false,
     ),
+    // GLM's tower, from its own image: the four bodies only it carries and the shared ones its
+    // tower also runs, all exported from `temporal_vision_sm121`. Not canonical: a canonical body
+    // is
+    // the one a family with no entry of its own falls back to, and GLM's tower must never be
+    // handed DeepSeek's.
+    sm121(
+        Part::VisionPatchEmbed,
+        Image::TemporalVision,
+        &[sym("opt_vision_patchify_temporal", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionPosition,
+        Image::TemporalVision,
+        &[sym("opt_vision_rope", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionNorm,
+        Image::TemporalVision,
+        &[sym("opt_vision_rmsnorm_eps", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionAttention,
+        Image::TemporalVision,
+        &[sym("opt_vision_attn", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMlp,
+        Image::TemporalVision,
+        &[
+            sym("opt_vision_gemm", &[Precision::Bf16]),
+            sym("opt_vision_swiglu_clamped", &[Precision::Bf16]),
+        ],
+        false,
+    ),
+    sm121(
+        Part::VisionDownsample,
+        Image::TemporalVision,
+        &[sym("opt_vision_merge_2x2", &[Precision::Bf16])],
+        false,
+    ),
+    sm121(
+        Part::VisionMerger,
+        Image::TemporalVision,
+        &[
+            sym("opt_vision_gemm", &[Precision::Bf16]),
+            // The merger's norm and its activation: a LayerNorm over a merged row (a weight and a
+            // bias) then the reference's erf GELU, which no other vision entry computes.
+            sym("opt_vision_layernorm_gelu", &[Precision::Bf16]),
+            // The gated half at the merger's own intermediate width (10,240): the same clamps as
+            // the tower's MLP body, at a width whose define could not share one cubin with it.
+            sym("opt_vision_swiglu_merger", &[Precision::Bf16]),
+        ],
+        false,
+    ),
 ];
 
 /// One line in [WAIVERS]: a GEMM-class gap the stack may not close yet.
@@ -2631,10 +2673,10 @@ pub const WAIVERS: &[Waiver] = &[
                       head body and no measurement recorded",
     },
     // The BF16 decode rows now split three ways. GLM's BF16 parts keep their row GEMV (its
-    // FP8 rows take glm_decode_fp8b128_rows), and Inkling's non-head dense projections keep
+    // FP8 rows take decode_fp8b128_rows), and Inkling's non-head dense projections keep
     // BATCH_ROWS (8) row GEMV rows before its tile. Dory's projections and Inkling's head take
     // the wide tile's few-row body (q4p_dense_rows), whose row is dory_mma_wide's and
-    // glm_prefill_bf16_wide's; the numbers are the row-count thresholds, not a speed
+    // block_prefill_bf16_wide's; the numbers are the row-count thresholds, not a speed
     // measurement, and none is recorded.
     Waiver {
         part: Some(Part::DenseGemm),
@@ -2655,7 +2697,7 @@ pub const WAIVERS: &[Waiver] = &[
         measurement: "Inkling's MLP rows keep BATCH_ROWS (8) row GEMV rows; Dory's take the \
                       wide tile's few-row body (q4p_dense_rows, whose row is dory_mma_wide's), \
                       and GLM's MLP rows are FP8 and take the tile's few-row body \
-                      (glm_decode_fp8b128_rows). No one-row measurement recorded",
+                      (decode_fp8b128_rows). No one-row measurement recorded",
     },
     // DeepSeek's row-GEMV decode bodies are the shared token bodies phase 3b will make common;
     // today the catalogue has the m1 bodies beside the tile bodies.
@@ -3142,14 +3184,14 @@ pub const CUBIN_DIR_ENV: &str = "SPARKFLASH_CUBINS";
 /// * an embedded image answers for itself;
 /// * [Image::Deepseek] is the shared PTX/cubin set loaded at run time, so it is loadable only
 ///   when the cubin directory is configured;
-/// * [Image::GlmVision] is built as its own cubin by the same run-time directory (`glm_vision_sm121`
-///   is staged beside `opt_vision_sm121`), so it follows the same rule;
+/// * [Image::TemporalVision] is built as its own cubin by the same run-time directory
+///   (`temporal_vision_sm121` is staged beside `opt_vision_sm121`), so it follows the same rule;
 /// * [Image::Rocenante] compiles its own image at run time, so it is loadable whenever the
 ///   collective is built.
 #[must_use]
 pub fn image_loadable(image: Image, cubin_dir: bool) -> bool {
     image.available()
-        || (matches!(image, Image::Deepseek | Image::GlmVision) && cubin_dir)
+        || (matches!(image, Image::Deepseek | Image::TemporalVision) && cubin_dir)
         || image == Image::Rocenante
 }
 
@@ -4270,15 +4312,16 @@ mod tests {
             Image::Qwen4Prefill,
             Image::Qwen4Scan,
             Image::Dflash2,
-            Image::GlmPrefill,
-            Image::GlmAttention,
-            Image::GlmMoe,
-            Image::GlmDecode,
+            Image::BlockPrefill,
+            Image::SparseMla,
+            Image::BlockRoutedExperts,
+            Image::Decode,
             Image::MoePlan,
             Image::Deepseek,
             Image::Dory,
             Image::Inkling,
             Image::Rocenante,
+            Image::TemporalVision,
         ]
         .map(Image::name);
         for entry in CATALOGUE {
@@ -4692,10 +4735,10 @@ mod tests {
             Image::Qwen4Prefill,
             Image::Qwen4Scan,
             Image::Dflash2,
-            Image::GlmPrefill,
-            Image::GlmAttention,
-            Image::GlmMoe,
-            Image::GlmDecode,
+            Image::BlockPrefill,
+            Image::SparseMla,
+            Image::BlockRoutedExperts,
+            Image::Decode,
             Image::MoePlan,
             Image::Deepseek,
             Image::Dory,
@@ -5583,6 +5626,9 @@ mod tests {
         // over four ranks, i.e. 129,280 rows. The generated rule is that exact pair, not the old
         // hidden_equals(5120).vocab_multiple(128), which accepted widths and vocabularies no head
         // body was compiled for.
+        // The released builds: 32,320 entries a rank over four ranks, and the 8,192-entry
+        // second shape. GLM's 4,096-wide head is a twin the loader family picks, not a shape this
+        // catalogue rule claims (build.rs skips twin builds on purpose).
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.hidden_in, &[4096, 5120]);
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.vocab_in, &[32_768, 129_280]);
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.vocab_multiple, 1);
@@ -5599,6 +5645,18 @@ mod tests {
             ..served
         };
         assert_eq!(CATALOGUE_DEEPSEEK_HEAD.accepts(&second), Ok(()));
+        // The rule the resolver hands a plan is the generated one, not a narrowing of it: a
+        // 4,096-wide second shape used to be refused here by a hidden_equals(5,120) that was
+        // written before the width-bound families had a 4,096 build, and the boot gate's own test
+        // caught it (serve::device, the second shape's TP1 plan).
+        assert_eq!(
+            shape_for(Part::LmHead, Image::Deepseek),
+            CATALOGUE_DEEPSEEK_HEAD
+        );
+        assert_eq!(
+            shape_for(Part::LmHead, Image::Deepseek).accepts(&second),
+            Ok(())
+        );
         for wrong in [
             crate::PartGeometry {
                 hidden: 3584,
