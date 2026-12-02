@@ -107,9 +107,13 @@ pub enum Layout {
 /// The form's four kernels, all in the Qwen4Exp image beside `q4e_gemv_bf16`.
 #[derive(Debug, Clone, Copy)]
 pub struct Kernels {
+    /// The row-walk packer.
     pub pack: Kernel,
+    /// The row-walk unpacker.
     pub unpack: Kernel,
+    /// The one-row packed GEMV.
     pub gemv: Kernel,
+    /// The four-row packed GEMV.
     pub gemv4: Kernel,
 }
 

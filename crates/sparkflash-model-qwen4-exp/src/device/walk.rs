@@ -28,6 +28,8 @@
 //! The walk is kept for when the shared runtime can drive a drafting arm; Qwen serves on its own
 //! fused arm ([super::fusion::QwenFusion]) until then, so much of this module is not constructed
 //! on the serving path yet.
+// The walk is exercised by its conformance tests and by the later stated-walk slices; the
+// serving path is still [super::fusion::QwenFusion] until the runtime has a draft round.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -37,8 +39,8 @@ use sparkflash_model::backend::{BackendError, ModelSession, Sampling, StepOutput
 use sparkflash_model::ledger::State;
 use sparkflash_runtime::{
     ChunkPolicy, ComputeDeclaration, Drafter, HeadInput, HeadRow, Hidden, LaneMemory, LaneState,
-    Limits, Pass, PassKind, PassMask, Region, Runtime, Segment, Segments, StateKind, StateLayout,
-    Walk, WalkCapabilities,
+    Limits, Pass, PassKind, PassMask, Region, Segment, Segments, StateKind, StateLayout, Walk,
+    WalkCapabilities,
 };
 
 use sparkflash_kernels::cuda_driver::Deviceptr;
@@ -303,18 +305,6 @@ fn pass_rows(chunk: usize) -> usize {
                 .find(|size| *size >= chunk)
         })
         .unwrap_or(chunk)
-}
-
-/// The arm's runtime: the fused engine and the group mirror see this one type.
-///
-/// # Errors
-/// A device allocation or a [sparkflash_runtime::REWIND_ENV] that is not a switch.
-pub(super) fn runtime(
-    shared: Arc<SequenceShared>,
-    context_limit: usize,
-    capacity: usize,
-) -> Result<Runtime<QwenWalk>, BackendError> {
-    Runtime::new(QwenWalk::new(shared, context_limit, capacity)?, 0)
 }
 
 /// The arm's draft source: the checkpoint's MTP stage, or a loaded DFlash 2 head.

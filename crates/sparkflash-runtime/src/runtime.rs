@@ -35,7 +35,7 @@ use crate::layout::{LaneState, Limits, StateKind, StateLayout};
 use crate::ledger::{Ledger, Mode, Strategy};
 use crate::pool::{LaneMemory, LanePool};
 use crate::resume::{Restore, checkpoint_after, rewind_plan};
-use crate::walk::{Drafter, HeadRow, Pass, Segment, Vision, Walk};
+use crate::walk::{Drafter, HeadRow, Hidden, Pass, PassKind, Segment, Segments, Vision, Walk};
 
 /// A prompt the runtime is feeding a chunk at a time.
 #[derive(Debug)]
@@ -172,9 +172,29 @@ impl<W: Walk> Runtime<W> {
             .ok_or_else(|| BackendError::new("runtime", "the sequence has no prompt in parts"))?;
         let end = (prompt.next + self.chunk.rows()).min(prompt.tokens.len());
         let rows = &prompt.tokens[prompt.next..end];
-        let hidden = {
+        let hidden = if W::CAPABILITIES.accepts(PassKind::Bulk { rows: rows.len() }) {
             let mut segments = [Segment::new(&mut slot.seq, rows)];
             self.walk.walk(&mut segments, Pass::bulk(rows.len()))?
+        } else {
+            // The arm takes token rows only.  A prompt's rows are still the exact rows the
+            // sequence would see alone, so run them one at a time and keep the last residual;
+            // only the final row feeds the head.
+            if !W::CAPABILITIES.accepts(PassKind::TokenRows) {
+                return Err(BackendError::new(
+                    "runtime",
+                    format!(
+                        "{} accepts neither a bulk pass of {} rows nor token rows",
+                        std::any::type_name::<W>(),
+                        rows.len()
+                    ),
+                ));
+            }
+            let mut hidden = Hidden::new(0);
+            for row in rows {
+                let mut segments = [Segment::new(&mut slot.seq, std::slice::from_ref(row))];
+                hidden = self.walk.walk(&mut segments, Pass::token_rows())?;
+            }
+            hidden
         };
         slot.history.extend_from_slice(rows);
         if end < prompt.tokens.len() {
@@ -215,6 +235,26 @@ impl<W: Walk> Runtime<W> {
         members: &mut [(RuntimeSlot<W>, u32, &[u32])],
         constraint: crate::OutputConstraint<'_>,
     ) -> Result<Vec<StepOutput>, BackendError> {
+        let rows: usize = members.iter().map(|(_, _, drafts)| 1 + drafts.len()).sum();
+        if !W::CAPABILITIES.accepts(PassKind::Verify { rows }) {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} does not accept a verify pass of {rows} rows",
+                    std::any::type_name::<W>()
+                ),
+            ));
+        }
+        if members.len() > 1 && W::CAPABILITIES.segments == Segments::One {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} accepts one segment a pass, and this verify has {} members",
+                    std::any::type_name::<W>(),
+                    members.len()
+                ),
+            ));
+        }
         let tokens: Vec<Vec<u32>> = members
             .iter()
             .map(|(_, anchor, drafts)| {
@@ -257,6 +297,24 @@ impl<W: Walk> Runtime<W> {
         &self,
         members: &mut [(RuntimeSlot<W>, u32)],
     ) -> Result<Vec<StepOutput>, BackendError> {
+        if !W::CAPABILITIES.accepts(PassKind::TokenRows) {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} does not accept a token-row pass",
+                    std::any::type_name::<W>()
+                ),
+            ));
+        }
+        if members.len() > 1 && W::CAPABILITIES.segments == Segments::One {
+            // One segment a pass: run the members one at a time, in order.  Each member's token
+            // row is the row it would see alone, and the head runs after its own pass.
+            let mut steps = Vec::with_capacity(members.len());
+            for member in members.iter_mut() {
+                steps.extend(self.plain_step(std::slice::from_mut(member))?);
+            }
+            return Ok(steps);
+        }
         let tokens: Vec<u32> = members.iter().map(|(_, token)| *token).collect();
         let hidden = {
             let mut segments: Vec<Segment<'_, W::Seq>> = members
