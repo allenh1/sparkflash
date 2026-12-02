@@ -118,21 +118,17 @@ fn the_ops_crate_is_a_workspace_member() {
     assert!(manifest.contains("\"crates/sparkflash-ops\""));
 }
 
-/// The CLI source-line ratchet.
+/// The CLI product-line ratchet.
 ///
-/// Phase 4 moved DeepSeek's device forward out of the CLI and set the gate at 30k. Phase 5's
-/// zero-code dynamic HF seam (`serve/dynamic_host.rs`, `serve/dynamic.rs` and `dynamic.rs`,
-/// about 2.4k lines) landed inside `sparkflash-cli/src` because it reads `ServeOptions`, the
-/// pack registry and the shared architecture directly. The gate is 36,695 as measured at the
-/// phase-8 tip: 36,694 lines, one below the ratchet. The tip's own additions (the `arms`
-/// preview and ledger, the `onboard` command's 653 lines, the two leak tests and the `Arm`
-/// table's tests) are included. Phases 2 and 6 bring it down: the serving dispatch leaves the
-/// CLI, and DeepSeek's 14,545-line serving path folds into the common entry. This is a raise
-/// with a named end, not a licence to grow.
-const CLI_SOURCE_LINE_LIMIT: usize = 36_695;
+/// The gate counts the CLI's product source, not its `#[cfg(test)]` tails: a test module is
+/// review surface, not serving code, and counting it made the old 34,000 gate move with the
+/// tests while the product grew or shrank for other reasons. At the base the product source is
+/// 17,046 lines; the current tip is 15,323, so the gate only goes down. A file's first
+/// `#[cfg(test)]` starts its test tail; every line after it is excluded.
+const CLI_SOURCE_LINE_LIMIT: usize = 17_046;
 
 #[test]
-fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
+fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_17k_product_lines() {
     let root = workspace_root();
     let cli = root.join("crates/sparkflash-cli/src");
     let mut total = 0usize;
@@ -146,16 +142,17 @@ fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-                total += std::fs::read_to_string(&path)
-                    .expect("source")
+                let source = std::fs::read_to_string(&path).expect("source");
+                total += source
                     .lines()
+                    .take_while(|line| line.trim() != "#[cfg(test)]")
                     .count();
             }
         }
     }
     assert!(
         total < CLI_SOURCE_LINE_LIMIT,
-        "sparkflash-cli is {total} lines, over the {CLI_SOURCE_LINE_LIMIT} gate"
+        "sparkflash-cli is {total} product lines, over the {CLI_SOURCE_LINE_LIMIT} gate"
     );
     assert!(
         !cli.join("tp4_forward.rs").exists(),

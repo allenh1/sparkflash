@@ -160,6 +160,13 @@ impl LaneState for Sequence {
             ));
         }
         let live = self.linear_regions();
+        if self.checkpoint.is_none() && !live.is_empty() {
+            return Err(BackendError::new(
+                DEVICE,
+                "the sequence has recurrent state but no rewind arena; \
+                 set SPARKFLASH_REWIND=1 to keep one",
+            ));
+        }
         if let Some(checkpoint) = self.checkpoint.as_mut() {
             checkpoint
                 .save(&self.shared.cuda, None, &live, at)
@@ -180,11 +187,22 @@ impl LaneState for Sequence {
         }
         if to == 0 {
             self.clear_linear()?;
-        } else if let Some(checkpoint) = &self.checkpoint {
+        } else {
             let live = self.linear_regions();
-            checkpoint
-                .restore(&self.shared.cuda, None, &live, to)
-                .map_err(|error| BackendError::new(DEVICE, format!("the rewind point: {error}")))?;
+            if self.checkpoint.is_none() && !live.is_empty() {
+                return Err(BackendError::new(
+                    DEVICE,
+                    "the sequence has recurrent state but no rewind arena; \
+                     set SPARKFLASH_REWIND=1 to keep one",
+                ));
+            }
+            if let Some(checkpoint) = &self.checkpoint {
+                checkpoint
+                    .restore(&self.shared.cuda, None, &live, to)
+                    .map_err(|error| {
+                        BackendError::new(DEVICE, format!("the rewind point: {error}"))
+                    })?;
+            }
         }
         self.history.truncate(to);
         self.sampler.truncate(to);

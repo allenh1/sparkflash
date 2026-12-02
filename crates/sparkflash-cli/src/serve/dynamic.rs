@@ -520,18 +520,6 @@ pub(crate) fn serve(options: &ServeOptions) -> Result<ExitCode, String> {
             checkpoint.model_id
         ));
     }
-    if !novel
-        && (options.concurrency != 1 || options.fuse_batch)
-        && options.group.is_none()
-        && options.recurrence.is_none()
-    {
-        return Err(format!(
-            "--model {} is a {family} checkpoint, which this path serves one request at a time: \
-             --concurrency and --fuse-batch step the shared dense device arm's lanes; name the \
-             released preset for its own lanes",
-            checkpoint.model_id
-        ));
-    }
     match checkpoint.plan.family() {
         "qwen4_exp" | "qwen4_exp_text" => super::pack::serve_arm_identity::<super::pack::QwenArm>(
             options,

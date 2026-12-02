@@ -121,7 +121,7 @@ MODEL="${MODEL:-$ARM}"
 WORLD="${WORLD:-4}"
 
 if [ -z "$REFERENCE" ]; then
-    slug="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]' | sed 's#[^a-z0-9]\+#-#g; s#^-\+#\#; s#-\+$##')"
+    slug="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]' | sed 's#[^a-z0-9]\+#-#g; s#^-\+##; s#-\+$##')"
     REFERENCE="$ROOT/numerics/references/${slug}-tp${WORLD}-sm121a.json"
 elif [ "${REFERENCE#/}" = "$REFERENCE" ]; then
     REFERENCE="$ROOT/$REFERENCE"

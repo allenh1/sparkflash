@@ -437,7 +437,14 @@ where
 
     fn open_slot(&self) -> Result<Self::Slot, BackendError> {
         let lane = self.lanes()?.acquire();
-        let seq = self.walk.open(lane)?;
+        let seq = match self.walk.open(lane) {
+            Ok(seq) => seq,
+            Err(error) => {
+                // The slot did not open, so the reservation must not outlive it.
+                self.release_lane(lane);
+                return Err(error);
+            }
+        };
         Ok(RuntimeSlot {
             seq,
             lane,
