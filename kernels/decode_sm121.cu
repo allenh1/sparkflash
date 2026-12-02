@@ -1563,6 +1563,12 @@ __device__ __forceinline__ void tgm_mma(float d[4], const uint32_t a[4], uint32_
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// A register slot as a compile-time index.
+template <int S>
+struct tgm_slot {
+    static constexpr int value = S;
+};
+
 // Two f32 as a BF16 pair (low half the first), and their remainders' pair.
 __device__ __forceinline__ void tgm_split2(const float x0, const float x1, uint32_t& head,
                                            uint32_t& rest) {
@@ -1641,9 +1647,12 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
             for (int c = 0; c < 4; ++c) acc[mt][j][c] = 0.0f;
 
     // Two steps in flight: the next step's weights and activations load before this one's MMAs.
+    // The slot is a compile-time index (tgm_slot) at every use, so both register sets stay in
+    // registers; a run-time slot would put them in local memory.
     uint4 wq[2][2][2];
     float4 xq[2][N][2];
-    auto fetch = [&](const int slot, const int step) {
+    auto fetch = [&](auto slot_of, const int step) {
+        constexpr int slot = decltype(slot_of)::value;
         const int k = k0 + step * 32 + t * 8;
         const bool in = k + 8 <= k1;
 #pragma unroll
@@ -1660,6 +1669,32 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
             const bool ok = in && xok[j];
             xq[slot][j][0] = ok ? __ldg(p) : make_float4(0.f, 0.f, 0.f, 0.f);
             xq[slot][j][1] = ok ? __ldg(p + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto multiply = [&](auto slot_of) {
+        constexpr int slot = decltype(slot_of)::value;
+        uint32_t head[N][4];
+        uint32_t rest[N][4];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            tgm_split2(xq[slot][j][0].x, xq[slot][j][0].y, head[j][0], rest[j][0]);
+            tgm_split2(xq[slot][j][0].z, xq[slot][j][0].w, head[j][1], rest[j][1]);
+            tgm_split2(xq[slot][j][1].x, xq[slot][j][1].y, head[j][2], rest[j][2]);
+            tgm_split2(xq[slot][j][1].z, xq[slot][j][1].w, head[j][3], rest[j][3]);
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const uint4 lo = wq[slot][mt][0];
+            const uint4 hi = wq[slot][mt][1];
+            const uint32_t a0[4] = {lo.x, hi.x, lo.y, hi.y};
+            const uint32_t a1[4] = {lo.z, hi.z, lo.w, hi.w};
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                tgm_mma(acc[mt][j], a0, head[j][0], head[j][1]);
+                tgm_mma(acc[mt][j], a0, rest[j][0], rest[j][1]);
+                tgm_mma(acc[mt][j], a1, head[j][2], head[j][3]);
+                tgm_mma(acc[mt][j], a1, rest[j][2], rest[j][3]);
+            }
         }
     };
     // The weights do not depend on the previous kernel: the first step's load before the wait.
@@ -1685,34 +1720,13 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
             xq[0][j][1] = ok ? __ldg(p + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }
-    int slot = 0;
-    for (int step = warp; step < steps; step += TGM_WARPS) {
-        const int next = step + TGM_WARPS;
-        if (next < steps) fetch(slot ^ 1, next);
-        uint32_t head[N][4];
-        uint32_t rest[N][4];
-#pragma unroll
-        for (int j = 0; j < N; ++j) {
-            tgm_split2(xq[slot][j][0].x, xq[slot][j][0].y, head[j][0], rest[j][0]);
-            tgm_split2(xq[slot][j][0].z, xq[slot][j][0].w, head[j][1], rest[j][1]);
-            tgm_split2(xq[slot][j][1].x, xq[slot][j][1].y, head[j][2], rest[j][2]);
-            tgm_split2(xq[slot][j][1].z, xq[slot][j][1].w, head[j][3], rest[j][3]);
-        }
-#pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-            const uint4 lo = wq[slot][mt][0];
-            const uint4 hi = wq[slot][mt][1];
-            const uint32_t a0[4] = {lo.x, hi.x, lo.y, hi.y};
-            const uint32_t a1[4] = {lo.z, hi.z, lo.w, hi.w};
-#pragma unroll
-            for (int j = 0; j < N; ++j) {
-                tgm_mma(acc[mt][j], a0, head[j][0], head[j][1]);
-                tgm_mma(acc[mt][j], a0, rest[j][0], rest[j][1]);
-                tgm_mma(acc[mt][j], a1, head[j][2], head[j][3]);
-                tgm_mma(acc[mt][j], a1, rest[j][2], rest[j][3]);
-            }
-        }
-        slot ^= 1;
+    // The warp's steps in ascending order, two a trip: slot 0 holds the even ones, slot 1 the odd.
+    for (int step = warp; step < steps; step += 2 * TGM_WARPS) {
+        if (step + TGM_WARPS < steps) fetch(tgm_slot<1>{}, step + TGM_WARPS);
+        multiply(tgm_slot<0>{});
+        if (step + TGM_WARPS >= steps) break;
+        if (step + 2 * TGM_WARPS < steps) fetch(tgm_slot<0>{}, step + 2 * TGM_WARPS);
+        multiply(tgm_slot<1>{});
     }
     OPT_PDL_LAUNCH();
 
