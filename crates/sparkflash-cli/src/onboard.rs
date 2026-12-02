@@ -40,7 +40,7 @@ use sparkflash_model::{
     canonical_model_type, find_model_by_type, gib,
 };
 use sparkflash_ops::parts::carried;
-use sparkflash_ops::{EnginePlan, bytes_per_token_floor, stored_bytes_floor};
+use sparkflash_ops::{EnginePlan, stored_bytes_floor};
 
 /// The device target the catalogue is read at. The phase-8 preview is a build-time question, so it
 /// asks the target this tree compiles kernels for.
@@ -453,13 +453,6 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
                         continue;
                     }
                 };
-                let bytes_per_token = match bytes_per_token_floor(&plan, floor) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        let _ = writeln!(out, "  TP{world}: no bytes-per-token floor ({error})");
-                        continue;
-                    }
-                };
                 let kv = match architecture.kv_plan(world, false) {
                     Ok(kv) => kv,
                     Err(error) => {
@@ -468,7 +461,7 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
                             "  TP{world}: weights {}, but no KV plan ({error}); bytes/token floor \
                              {}",
                             gib_u128(floor),
-                            bytes_per_token.floor
+                            floor
                         );
                         continue;
                     }
@@ -478,7 +471,7 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
                 let _ = writeln!(
                     out,
                     "  TP{world}: weights {}, KV {} at {context} tokens, total {} of {} - {}; \
-                     bytes/token floor {} (stored_bytes_floor; bytes_per_token_floor within floor: {})",
+                     bytes/token floor {} (stored_bytes_floor; no ledger measurement in the preview)",
                     gib_u128(floor),
                     gib_u128(cache),
                     gib_u128(total),
@@ -488,8 +481,7 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
                     } else {
                         "does not fit"
                     },
-                    bytes_per_token.floor,
-                    bytes_per_token.within_floor()
+                    floor
                 );
             }
             Err(error) => {
