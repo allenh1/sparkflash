@@ -31,7 +31,9 @@ use crate::ledger::{Ledger, Mode, Strategy};
 use crate::pool::{LaneMemory, LanePool};
 use crate::resume::{Restore, Resume, checkpoint_after, extends, resume, rewind_plan};
 use crate::share::share_rows;
-use crate::walk::{Draft, Drafter, HeadRow, Pass, PassMask, Residual, Segment, Vision, Walk};
+use crate::walk::{
+    Draft, Drafter, HeadRow, Pass, PassKind, PassMask, Residual, Segment, Segments, Vision, Walk,
+};
 
 /// What one part of a prompt left: the prompt is consumed, or it has parts left.
 #[derive(Debug, Clone)]
@@ -292,6 +294,16 @@ impl<W: Walk> Runtime<W> {
             .ok_or_else(|| BackendError::new("runtime", "the sequence has no prompt in parts"))?;
         let end = (prompt.next + rows).min(prompt.tokens.len());
         let rows = &prompt.tokens[prompt.next..end];
+        if !W::CAPABILITIES.accepts(PassKind::Bulk { rows: rows.len() }) {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} does not accept a bulk prompt pass of {} rows",
+                    std::any::type_name::<W>(),
+                    rows.len()
+                ),
+            ));
+        }
         let mut hidden = {
             let mut segments = [Segment::with_images(&mut slot.seq, rows, &prompt.fresh)];
             let mut pass = Pass::bulk(rows.len()).with_prompt_end(prompt.tokens.len() - end);
@@ -473,6 +485,26 @@ impl<W: Walk> Runtime<W> {
         members: &mut [(RuntimeSlot<W>, u32, &[u32])],
         constraint: crate::OutputConstraint<'_>,
     ) -> Result<Vec<StepOutput>, BackendError> {
+        let rows: usize = members.iter().map(|(_, _, drafts)| 1 + drafts.len()).sum();
+        if !W::CAPABILITIES.accepts(PassKind::Verify { rows }) {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} does not accept a verify pass of {rows} rows",
+                    std::any::type_name::<W>()
+                ),
+            ));
+        }
+        if members.len() > 1 && W::CAPABILITIES.segments == Segments::One {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} accepts one segment a pass, and this verify has {} members",
+                    std::any::type_name::<W>(),
+                    members.len()
+                ),
+            ));
+        }
         let tokens: Vec<Vec<u32>> = members
             .iter()
             .map(|(_, anchor, drafts)| {
@@ -864,6 +896,24 @@ impl<W: Walk> Runtime<W> {
         &self,
         members: &mut [(RuntimeSlot<W>, u32)],
     ) -> Result<Vec<StepOutput>, BackendError> {
+        if !W::CAPABILITIES.accepts(PassKind::TokenRows) {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} does not accept a token-row pass",
+                    std::any::type_name::<W>()
+                ),
+            ));
+        }
+        if members.len() > 1 && W::CAPABILITIES.segments == Segments::One {
+            // One segment a pass: run the members one at a time, in order.  Each member's token
+            // row is the row it would see alone, and the head runs after its own pass.
+            let mut steps = Vec::with_capacity(members.len());
+            for member in members.iter_mut() {
+                steps.extend(self.plain_step(std::slice::from_mut(member))?);
+            }
+            return Ok(steps);
+        }
         let tokens: Vec<u32> = members.iter().map(|(_, token)| *token).collect();
         let mut hidden = {
             let mut segments: Vec<Segment<'_, W::Seq>> = members
