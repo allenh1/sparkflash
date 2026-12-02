@@ -38,11 +38,11 @@ use sparkflash_model::speculation::{DepthPolicy, StepCost};
 use sparkflash_runtime::share_rows;
 use sparkflash_runtime::tick::replay::{Config, Replay};
 use sparkflash_runtime::tick::{
-    Clock, Decision, DecodePlan, InjectedClock, LaneCandidate, ShareClock, TickHost, TickRows,
-    TickTrace, TogetherHost, band, bulk_budget, bulk_from, common_prefix, decode_plan,
-    decoder_resume, pick_lane, prefill_order, recurrent_start, reusable_shared, runs_decoder,
-    first_token_tick, save_cut, save_point, skip_end_after, tick_chunks, tick_prefill, tick_rows,
-    whole_chunk_fits,
+    Clock, Decision, DecodePlan, InjectedClock, LaneCandidate, SAVE_AT_START_ROWS, ShareClock,
+    TickHost, TickRows, TickTrace, TogetherHost, band, bulk_budget, bulk_from, common_prefix,
+    decode_plan, decoder_resume, first_token_tick, pick_lane, prefill_order, recurrent_start,
+    reusable_shared, runs_decoder, save_cut, save_point, saves_at_start, skip_end_after,
+    tick_chunks, tick_prefill, tick_rows, whole_chunk_fits,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +61,7 @@ struct Seq {
     phase: Phase,
     admitted_ms: u64,
     done: bool,
+    saved: bool,
 }
 
 impl Seq {
@@ -316,6 +317,12 @@ impl LiveBatch {
                 }
             }
             self.lanes[lane].live = None;
+            let saved =
+                self.cfg.save_step.is_some() && saves_at_start(start, target, SAVE_AT_START_ROWS);
+            if saved {
+                self.lanes[lane].point = Some(start);
+            }
+            self.seqs[index].saved = saved;
             let bulk = bulk_from(
                 target,
                 start,
@@ -359,6 +366,7 @@ impl LiveBatch {
         let save = self
             .cfg
             .save_step
+            .filter(|_| !self.seqs[index].saved)
             .and_then(|step| save_point(target, step, self.cfg.rows_max));
         let mut ran = 0;
         if bulk {
@@ -582,6 +590,7 @@ impl LiveBatch {
                 phase: Phase::Waiting,
                 admitted_ms: self.clock.now_ms(),
                 done: false,
+                saved: false,
             });
         }
         self.place();
@@ -719,8 +728,9 @@ fn the_live_tick_makes_the_replay_s_decisions_over_a_recurrent_stack() {
         "the first prompt's prefill stops at its save point"
     );
     assert!(
-        cut(2, 5_298),
-        "the second prompt's prefill stops at its own save point"
+        !cut(2, 5_298),
+        "the second prompt adds few rows: its lane keeps the point at the row it resumed from, \
+         and its prefill is not cut"
     );
     assert!(
         decisions.iter().any(|decision| matches!(
@@ -735,7 +745,8 @@ fn the_live_tick_makes_the_replay_s_decisions_over_a_recurrent_stack() {
         live.trace().render()
     );
     // A third prompt that shares the second's prompt less its last rows cannot use the live
-    // state (it stands past the shared rows): it goes back to the second prompt's saved point.
+    // state (it stands past the shared rows): it goes back to the point the second prompt saved,
+    // the row it resumed from.
     let mut third = second[..5_299].to_vec();
     third.extend(tokens(7, 100));
     live.finish(2);
@@ -753,11 +764,46 @@ fn the_live_tick_makes_the_replay_s_decisions_over_a_recurrent_stack() {
             entry.decision,
             Decision::Place {
                 seq: 3,
-                start: 5_298,
+                start: 5_000,
                 ..
             }
         )),
         "a prompt that shares less than the live point resumes at the saved point: {}",
         live.trace().render()
+    );
+    // A fourth prompt resumes at the same saved point and adds more rows than a lane keeps its
+    // point behind: it saves at its own point, one boundary before its end.
+    let mut fourth = second[..5_299].to_vec();
+    fourth.extend(tokens(7, 100));
+    fourth.extend(tokens(5, 3_000));
+    live.finish(3);
+    replay.finish(3);
+    live.admit(4, fourth.clone(), 8_399);
+    replay.admit(4, fourth, 8_399);
+    for _ in 0..8 {
+        let hold = live.hold_prefill();
+        live.tick(hold, 40);
+        replay.tick(40);
+    }
+    assert_eq!(live.trace().render(), replay.trace().render());
+    let rendered = live.trace().render();
+    let entries = live.trace().entries();
+    assert!(
+        entries.iter().any(|entry| matches!(
+            entry.decision,
+            Decision::Place {
+                seq: 4,
+                start: 5_000,
+                ..
+            }
+        )),
+        "the fourth prompt resumes at the saved point: {rendered}"
+    );
+    assert!(
+        entries.iter().any(|entry| matches!(
+            entry.decision,
+            Decision::Prefill { seq: 4, from, rows, .. } if from + rows == 8_398
+        )),
+        "a prompt that adds many rows is cut at its own save point: {rendered}"
     );
 }
