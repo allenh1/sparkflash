@@ -66,7 +66,7 @@ use crate::device_link::{DeviceFinish, DeviceJob};
 use sparkflash_api::VisionImage;
 use sparkflash_engine::forward::engram::HASH_SENTINEL;
 use sparkflash_kernels::cuda_driver::HostMapped;
-use sparkflash_model::speculation::DepthPolicy;
+use sparkflash_model::speculation::{DepthPolicy, Openings};
 use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::tick::{
     ADOPT_MIN, Decision, DecodePlan, DecodeShare, LaneCandidate, QUEUE, SAVE_AT_START_ROWS,
@@ -642,6 +642,9 @@ pub(super) struct Batch<'b, 'a, 'r> {
     busy_exact_steps: usize,
     /// The shared speculative step's draft floor ([`batch_spec_floor`]); None: the plain step.
     spec_floor: Option<f64>,
+    /// What followed each reply's first token last time, for a reply's first speculative step
+    /// (`speculation.opening_memo`); None: every first draft is the drafter's.
+    openings: Option<Openings>,
     share: DecodeShare,
     /// This rank's clock for [`DecodeShare`].
     share_clock: ShareClock,
@@ -720,6 +723,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             busy_chunk: busy_chunk(),
             busy_exact_steps: busy_exact_steps(),
             spec_floor: batch_spec_floor(),
+            openings: sparkflash_model::active_profile()
+                .speculation
+                .opening_memo
+                .unwrap_or(true)
+                .then(Openings::default),
             share: decode_share_from_env(),
             share_clock: ShareClock::default(),
             tick_started: Instant::now(),
@@ -2867,7 +2875,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let keep = |probs: &[f32]| policy.depth(probs) >= probs.len();
         let more: super::draft::KeepDrafting<'_> =
             (queued == 0 && policy.is_adaptive()).then_some(&keep as &dyn Fn(&[f32]) -> bool);
-        let (drafted, probs) = self.device.draft_block(
+        let (mut drafted, probs) = self.device.draft_block(
             rows,
             draft,
             inputs.tail,
@@ -2886,6 +2894,22 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             &sampler,
             more,
         )?;
+        // A reply's first step: the drafter's own first draft, and in its place the token that
+        // followed the reply's first token last time when the drafter missed it then (verify
+        // rows queued behind the chain already hold the drafter's).
+        let opening = (pos == self.seqs[index].prompt_len && queued == 0 && !has_constraint)
+            .then(|| drafted.first().copied())
+            .flatten()
+            .filter(|_| self.openings.is_some());
+        if let Some(own) = opening
+            && let Some(next) = self
+                .openings
+                .as_ref()
+                .and_then(|seen| seen.offer(anchor, own))
+            && self.device.replace_draft(draft, 0, next)?
+        {
+            drafted[0] = next;
+        }
         let t1 = Instant::now();
         let seq = &mut self.seqs[index];
         let mut depth = seq.policy.depth(&probs);
@@ -3000,6 +3024,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             &constraint_refs,
         )?;
         let th = Instant::now();
+        if let (Some(own), Some(seen)) = (opening, self.openings.as_mut()) {
+            seen.learn(anchor, own, picks[0].0);
+        }
         let seq = &mut self.seqs[index];
         seq.phase_ms[0] += (tl - te).as_secs_f64() * 1e3;
         seq.phase_ms[1] += (te - t1).as_secs_f64() * 1e3;
@@ -3278,7 +3305,26 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.wait_ahead()?;
         let t0 = Instant::now();
         // No sequence can take more draft rows than the anchors leave, so none drafts deeper.
-        let drafted = self.draft_group(group, k.min(R_MAX - group.len()))?;
+        let mut drafted = self.draft_group(group, k.min(R_MAX - group.len()))?;
+        // A reply's first step: its first token and the drafter's own first draft, and in the
+        // draft's place the token that followed last time when the drafter missed it then.
+        let mut opened: Vec<Option<(u32, u32)>> = vec![None; group.len()];
+        if let Some(seen) = self.openings.as_ref() {
+            for ((&index, (drafts, _)), opened) in group.iter().zip(&mut drafted).zip(&mut opened) {
+                let seq = &self.seqs[index];
+                if seq.pos != seq.prompt_len || seq.constraint.is_some() {
+                    continue;
+                }
+                let Some(&own) = drafts.first() else {
+                    continue;
+                };
+                let first = seq.tokens[seq.pos];
+                *opened = Some((first, own));
+                if let Some(next) = seen.offer(first, own) {
+                    drafts[0] = next;
+                }
+            }
+        }
         let t1 = Instant::now();
         let chains: Vec<Vec<f64>> = group
             .iter()
@@ -3295,6 +3341,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             seq.tokens.extend_from_slice(&drafts[..depth]);
         }
         let (n, segs, picks) = self.verify_segments(group, &depths, ahead)?;
+        if let Some(seen) = self.openings.as_mut() {
+            for (opened, seg) in opened.iter().zip(&segs) {
+                if let Some((first, own)) = *opened {
+                    seen.learn(first, own, picks[seg.row0].0);
+                }
+            }
+        }
         let (draft_ms, verify_ms) = (
             (t1 - t0).as_secs_f64() * 1e3,
             t1.elapsed().as_secs_f64() * 1e3,

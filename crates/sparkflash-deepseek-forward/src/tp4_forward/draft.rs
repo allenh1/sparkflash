@@ -1425,6 +1425,24 @@ impl DeviceLayer<'_> {
         )
     }
 
+    /// Puts `id` in place of draft `at` of the block just drafted, in the ids its verify reads
+    /// ([DraftState::ids]: the anchor, then the drafts). A stated drafter's block is written from
+    /// the host, so one more id is too; a chain that writes its own on the device keeps them, and
+    /// the answer is false.
+    pub(super) fn replace_draft(
+        &self,
+        draft: &DraftState,
+        at: usize,
+        id: u32,
+    ) -> Result<bool, String> {
+        let DraftState::Stated(stated) = draft else {
+            return Ok(false);
+        };
+        let slot = stated.ids() + ((at + 1) * std::mem::size_of::<u32>()) as u64;
+        self.cuda.copy_htod(&Deviceptr(slot), &id.to_le_bytes())?;
+        Ok(true)
+    }
+
     /// One draft from the anchor `anchor` at position `d` (the row after the last seeded one):
     /// returns ids[1..=k], the drafts for positions d+1..=d+k, and the draft's softmax probability
     /// of each (1.0 on the host-gather path, which does not compute them). Under a sampling
