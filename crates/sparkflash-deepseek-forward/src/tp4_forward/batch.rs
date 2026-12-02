@@ -71,8 +71,9 @@ use sparkflash_model::vision::ImageSpan;
 use sparkflash_runtime::tick::{
     ADOPT_MIN, Decision, DecodePlan, DecodeShare, LaneCandidate, QUEUE, ShareClock, TickHost,
     TickRows, TogetherHost, TraceSink, WallClock, bulk_budget, bulk_from, bulk_rows, common_prefix,
-    decode_plan, decoder_resume, pick_lane, prefill_order, recurrent_start, reusable_shared,
-    runs_decoder, save_cut, save_point, skip_end_after, tick_prefill, tick_rows, whole_chunk_fits,
+    decode_plan, decoder_resume, first_token_tick, pick_lane, prefill_order, recurrent_start,
+    reusable_shared, runs_decoder, save_cut, save_point, skip_end_after, tick_prefill, tick_rows,
+    whole_chunk_fits,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -1175,6 +1176,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.traced(Decision::Hold { hold });
         // Every rank takes the same branches in the prompt half: the rows left and what decodes
         // are the scheduler's state, and `hold` is rank 0's.
+        let (decoding_before, placed) = (self.decoding(), out.len());
         let mut ticking = Ticking {
             batch: self,
             out: &mut out,
@@ -1184,7 +1186,17 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let prefilled = ticking.prefilled;
         self.tick_chunk = long_chunk.is_some();
         let prefill_ms = started.elapsed().as_secs_f64() * 1e3;
-        let batch = self.decode(&mut out, ahead)?;
+        // A prompt that ended with nothing else decoding sends its first token now
+        // ([first_token_tick]); a sequence that ended its rows with no token to send decodes on.
+        let first_token = out[placed..]
+            .iter()
+            .any(|emission| !emission.tokens.is_empty())
+            && first_token_tick(decoding_before, self.decoding());
+        let batch = if first_token {
+            0
+        } else {
+            self.decode(&mut out, ahead)?
+        };
         // The decode step reads its tokens back, so the tick's wall time covers its device work.
         let tick_ms = started.elapsed().as_secs_f64() * 1e3;
         self.share_clock.settle(long_chunk, tick_ms);
