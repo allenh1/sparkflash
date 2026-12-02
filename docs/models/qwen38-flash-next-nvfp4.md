@@ -94,7 +94,7 @@ open on the node; prefill is the range over four runs:
 | prefill, 535-token prompt | 446-476 tok/s |
 | prefill, 2,251 tokens | 476-527 tok/s |
 | prefill, 8,983 tokens | 408-446 tok/s |
-| decode, no drafter (`SPARKFLASH_QWEN4_SPEC=0`) | 21.5 tok/s |
+| decode, no drafter (`SPARKFLASH_DRAFT=0`) | 21.5 tok/s |
 | decode, the MTP head (one draft a step) | 28.3 tok/s |
 | decode, DFlash 2 at the adaptive depth | 46.0 tok/s |
 
@@ -235,8 +235,8 @@ the first streamed token to the last), the default against `SPARKFLASH_DECODE_MM
 
 | | tensor cores (default) | token kernels |
 | :-- | ---: | ---: |
-| TP=1, no drafter (`SPARKFLASH_QWEN4_SPEC=0`) | 18.5 tok/s | 20.1 tok/s |
-| TP=1, DFlash 2 (`SPARKFLASH_QWEN4_SPEC=1`) | 28.0 tok/s | 29.9 tok/s |
+| TP=1, no drafter (`SPARKFLASH_DRAFT=0`) | 18.5 tok/s | 20.1 tok/s |
+| TP=1, DFlash 2 (`SPARKFLASH_DRAFT=1`) | 28.0 tok/s | 29.9 tok/s |
 | TP=4, DFlash 2 | 39.8 tok/s | 43.1 tok/s |
 
 The token kernels remain faster at one stream: at TP=1 by 8% without the drafter and 6% with it, and
@@ -258,8 +258,8 @@ measure, at TP=1 over two alternating rounds of the same completions (TP=4 not r
 
 | | tensor cores (default) | token kernels |
 | :-- | ---: | ---: |
-| TP=1, no drafter (`SPARKFLASH_QWEN4_SPEC=0`) | 19.7 tok/s | 20.6 to 20.7 tok/s |
-| TP=1, DFlash 2 (`SPARKFLASH_QWEN4_SPEC=1`) | 30.4 to 30.5 tok/s | 30.3 to 31.2 tok/s |
+| TP=1, no drafter (`SPARKFLASH_DRAFT=0`) | 19.7 tok/s | 20.6 to 20.7 tok/s |
+| TP=1, DFlash 2 (`SPARKFLASH_DRAFT=1`) | 30.4 to 30.5 tok/s | 30.3 to 31.2 tok/s |
 
 With the drafter the two are level within the runs' spread; without it the token kernels are 4.5%
 faster, about 2.3 ms of a 50.8 ms step. What is left is the short split launches. In isolation on
@@ -319,10 +319,10 @@ drafter's block, 8.4 ms a verified draft on an RTX Spark).
 | variable | effect |
 | :-- | :-- |
 | `SPARKFLASH_QWEN4_DFLASH2=DIR\|REPO_ID` | override the drafter; unset uses the canonical cache snapshot, and no cache entry serves the MTP head |
-| `SPARKFLASH_QWEN4_DFLASH2_DEPTH=adaptive\|fixed` | adaptive (the default) or always all seven drafts |
-| `SPARKFLASH_QWEN4_DFLASH2_MIN_DEPTH=N` | the fewest drafts an adaptive step verifies |
-| `SPARKFLASH_QWEN4_SPEC=0` | no drafter at all |
-| `SPARKFLASH_QWEN4_SPEC_DEPTH=2` | two chained MTP proposals instead of one (MTP only) |
+| `SPARKFLASH_DRAFT_POLICY=adaptive\|fixed` | adaptive (the default) or always all seven drafts |
+| `SPARKFLASH_DRAFT_MIN_DEPTH=N` | the fewest drafts an adaptive step verifies |
+| `SPARKFLASH_DRAFT=0` | no drafter at all |
+| `SPARKFLASH_DRAFT_DEPTH=2` | two chained MTP proposals instead of one (MTP only) |
 | `SPARKFLASH_QWEN4_SPEC_TRACE=1` | log each draft's confidence, its rank in the target's own row, and whether it was kept |
 
 ### Decode since the drafter
@@ -370,9 +370,9 @@ rounds of one prompt; the profiled steps are not comparable with these):
 
 | step | ms | tokens | tok/s |
 | :-- | ---: | ---: | ---: |
-| one row, no drafter (`SPARKFLASH_QWEN4_SPEC=0`) | 44.0 | 1.00 | 22.7 |
+| one row, no drafter (`SPARKFLASH_DRAFT=0`) | 44.0 | 1.00 | 22.7 |
 | the adaptive policy's step (60% of drafts accepted) | 71.2 | 2.45 | 35.8 |
-| a full seven-draft verify (`SPARKFLASH_QWEN4_DFLASH2_DEPTH=fixed`) | 89.8 | 2.53 | 28.2 |
+| a full seven-draft verify (`SPARKFLASH_DRAFT_POLICY=fixed`) | 89.8 | 2.53 | 28.2 |
 
 A verified row therefore costs **6.5 ms** (1.38 GB of experts, near their floor) and a step's
 fixed part **44 ms**: the seven rows of a full block cost as much as the whole dense stack, and
