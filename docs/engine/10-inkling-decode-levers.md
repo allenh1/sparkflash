@@ -23,32 +23,69 @@ keeps its status here as it lands.
 Gains below are estimates until measured. "Bits" says whether a lever changes output bits;
 tensor-core moves are ruled (no separate ruling needed), other bit changes need one.
 
+## Cost model (2026-12-02, measured undrafted so every step has a known row count)
+
+| Rows a step | Step | Aggregate |
+|---|---|---|
+| 1 (one stream) | 33.7 ms | 29.7 tok/s |
+| 4 (four streams) | 69.9 ms | 57.2 tok/s |
+| 8 (eight streams) | 111.5 ms | 71.7 tok/s |
+
+- A step is about 22 ms fixed plus 10-12 ms a row. A row is a stream's next token or a draft being
+  verified; they cost the same.
+- Where an undrafted step goes (stage ledger, one stream and four):
+
+  | Part | 1 row | 3.3 rows | Grows with |
+  |---|---|---|---|
+  | Dense projections (401 launches) | 14.7 ms | 15.3 ms | nothing: the kernel bench's 14.8 ms, the bytes at the device's memory speed |
+  | Experts (96 launches) | 10.8 ms | 31.0 ms | rows: 8.8 ms each, 8 experts in each of 48 layers, about 1.4 GB a rank (7 ms of bytes) |
+  | Attention and convolution state (about 750 launches a lane) | 3.8 ms | 12.9 ms | lanes: a lane's rows share them, each lane launches its own |
+  | Group exchange | 2.2 ms | 2.8 ms | little |
+  | Norms, router, plans, packing | 6 ms | 6.5 ms | nothing |
+
+  The ledger brackets every launch, which overstates the small kernels about threefold: unbracketed,
+  a lane's state kernels come to 2-2.6 ms, about half of it the attention window's reads.
+- A drafted step also runs the drafter: 5 layers, the head slice and the Markov fold, 1.47 GB a
+  rank, 7 ms. It ran once a lane (T11).
+- Drafting pays for one stream (44 against 30 tok/s) because a drafted row is accepted more often
+  than its cost share. With a drafter pass a lane, drafted and undrafted were level in aggregate at
+  four and eight streams (56 against 56, 67 against 70). With one drafter round a step (T11)
+  drafting pays there too: 65 against 56 at four, 81 against 70 at eight.
+  Drafted streams are uneven (17-20 tok/s each at four), undrafted ones are level (14.2).
+- A drafted four-stream step is 101 ms on the ledger (was 117 ms): experts 50 ms at 7.7 rows,
+  dense projections 15 ms, the drafter 7 ms, state kernels about 10 ms, exchange 5.4 ms.
+- Throughput therefore tops out near 1 / (a row's cost), about 85-90 tok/s however many lanes (a
+  drafted step yields about 0.85 tokens a row at four streams, so drafting shares the fixed cost
+  but does not lift the bound); past that the lever is the bytes a row reads (T3), not scheduling.
+
 ## Single-stream latency
 
 | # | Lever | Bits | Status |
 |---|---|---|---|
-| L1 | Re-fit the adaptive draft depth to the tensor-core step cost (rows are now nearly flat to 32; deeper drafts pay: 66 tok/s at 6.8 accepted vs 48 at 3.1) | same | open |
+| L1 | Re-fit the adaptive draft depth to the tensor-core step cost | same | null: a verify row is not cheap (about 7 ms of expert weights each, see the cost model). Cheaper and dearer row costs in the depth policy both lost to the default (40.8/32.5/38.9 and 40.9/31.2/40.7 against 42.7/34.1/41.9 tok/s on three prompts) |
 | L2 | Raise drafter acceptance: the drafter was trained against the original checkpoint, not the uncensored one; measure the gap on the v4 numerics capture | same | open |
-| L3 | Close the 1-4 row tensor-core GEMV deficit (was 7-18% slower than the FMA kernel at the rows one stream uses): each round's weights are loaded in the FMA kernel's pattern (four whole rows a warp) and staged through shared memory; the multiply order is unchanged | same | done: equal to FMA at 1-4 rows on the device (4608 x 4608, 198 us), 15-25% faster than the old tensor-core kernel on large matrices |
-| L4 | Find and cut the ~35 ms fixed step cost (launch count, per-layer exchanges, host tick); profile with `SPARKFLASH_STAGE_TIMING=1` first | depends | open |
-| L5 | Short-prompt prefill: a 25-token prompt ran two forwards, the second only to cut the prompt at its save point one row before the end. A prompt one forward covers now saves nothing (a prompt that shares it runs that forward again) | same | built, to measure |
-| L6 | Continued-turn cost: every continued turn resumed at the previous prompt's saved point and ran the whole previous reply again (500-2,100 rows, 0.75-1.7 s at 70-110k). A sequence that ends now leaves its lane's live state one past its last anchor, and the next turn resumes there; a prompt that shares less still goes back to the saved point. Reply rows keep the bits decode gave them, as on the arms with no recurrent state | same per row kernel; resumed turns keep decode rows | built, to measure |
-| L7 | Emit the first token from the prompt's last row (87 ms between prefill end and the first token, one drafted step) | same | open |
+| L3 | Close the 1-4 row tensor-core GEMV deficit (was 7-18% slower than the FMA kernel at the rows one stream uses): each round's weights are loaded in the FMA kernel's pattern (four whole rows a warp) and staged through shared memory; the multiply order is unchanged | same | done: equal to FMA at 1-4 rows in the kernel bench (4608 x 4608, 198 us), 15-25% faster than the old tensor-core kernel on large matrices; served, one stream gained about 1% (44.2 against 43.7 tok/s) |
+| L4 | Find and cut the fixed step cost (launch count, per-layer exchanges, host tick); profile with `SPARKFLASH_STAGE_TIMING=1` first | same | done as far as it pays: the fixed part is the dense weights' read at the kernel bench's speed (cost model), not launches. The rounding pass after a held projection moved onto the tensor-core kernel's store (220 launches a step fewer, the same bits): +0.4% (43.2/34.5/42.2 against 43.0/34.3/42.1 tok/s). A removed small launch is worth about 1 us, so fusing the rest (the convolution's kernel pairs, the typed rows) would give under 1% |
+| L5 | Short-prompt prefill: a 25-token prompt ran two forwards, the second only to cut the prompt at its save point one row before the end. A prompt one forward covers now saves nothing (a prompt that shares it runs that forward again) | same | done: a 24-26 token prompt prefills in 139-208 ms (was 212-237 ms) |
+| L6 | Continued-turn cost: every continued turn resumed at the previous prompt's saved point and ran the whole previous reply again (500-2,100 rows, 0.75-1.7 s at 70-110k). A sequence that ends now leaves its lane's live state one past its last anchor, and the next turn resumes there. A turn that resumes and adds at most 1,024 rows keeps the lane's saved point at the row it resumed from, so its prefill is not cut before its end (one forward fewer) and the last message asked again or edited resumes at the turn's start. Reply rows keep the bits decode gave them, as on the arms with no recurrent state | same per row kernel; resumed turns keep decode rows | done: at 46k a continued turn reaches its first token in 156-174 ms (was 0.75-1.7 s), the last message asked again in 157 ms, edited in 205 ms (was a cold prefill of the whole prompt, 21.6 s). Decode speed and the cold 46k prefill are unchanged (42.9/34.3/42.0 against 43.0/34.3/42.1 tok/s; 20.8 s both). Replies are the same run to run. A first turn's reply is the same as before; a continued turn's can differ after some tens of tokens, because its prefix now holds decode's rows where it held the prompt walk's (the same holds between drafted and undrafted serving, which resume a few rows apart) |
+| L7 | Emit the first token from the prompt's last row (87 ms between prefill end and the first token, one drafted step): the tick that ends a prompt's prefill with nothing else decoding returns before the decode step | same | done: first token at prefill end (139-208 ms for a short prompt, was 242-326 ms). With other streams decoding the token still waits for the tick's decode step |
 | L8 | Cold long-prompt prefill: 117k in 67 s; the current design's ceiling is ~40-45 s (head-only planes, wide rounds) | depends | open |
-| L9 | Screen the verify head: an int8 pre-screen of the vocabulary projection, lossless on DeepSeek for -1.7% a step | same | open |
+| L9 | Screen the verify head: an int8 pre-screen of the vocabulary projection, lossless on DeepSeek for -1.7% a step | same | sized, not built: the head is 463 MB a rank a step (about 2.2 ms of 65); the screen's bodies are built at hidden 4096 only and do not cover a softcapped head, so it needs a width-free body and a bound through the cap for at most 1-2% |
 | L10 | Longer drafter context window: long-context acceptance (2.3-2.8) trails short (3.1); the drafter-window change was built and never deployed | same | open |
 
 ## Throughput (many streams)
 
 | # | Lever | Bits | Status |
 |---|---|---|---|
-| T1 | Lower the shared-step draft floor (`speculation.batch_spec_floor`, 0.2 chain probability for a verify row) now that rows are cheap; this is where four-stream acceptance drops | same | open |
-| T2 | Raise lanes from 4 to 8-16 to share the fixed step cost; memory is the limit | same | open |
+| T1 | Move the shared-step draft floor (`speculation.batch_spec_floor`, 0.2 chain probability for a verify row) | same | null: 0.35 and 0.5 give 55.5/56.2 and 55.4/55.7 tok/s at four streams against 55.8/56.0 at 0.2; fewer rows and fewer accepted tokens cancel |
+| T2 | Raise lanes from 4 to 8-16 to share the fixed step cost; memory is the limit | same | measured at 8 lanes: eight streams sum to 80-82 tok/s drafted with joint drafter rounds (T11; 67 before, 70 undrafted) against 65 at four (+25%), each stream at about 10 tok/s. Eight lanes need a 16K drafter window and leave about 8 GiB a rank on short prompts. Not made the default: each stream gets slower and the drafter sees a quarter of the context |
 | T3 | Cut expert bytes per verify row: each extra row routes to new experts; the intermediate expert split exists | changes (needs ruling) | open |
 | T4 | Prefill concurrent short prompts together (four queued 25-token prompts: 244, 320, 693, 1,121 ms) | same | open |
-| T5 | Keep the generated reply's state so the next turn does not prefill it again (1-1.8k tokens, ~1.3 s that stalls other streams): the same change as L6 | same | built with L6 |
+| T5 | Keep the generated reply's state so the next turn does not prefill it again (1-1.8k tokens, ~1.3 s that stalls other streams): the same change as L6 | same | done with L6 |
 | T6 | Tensor-core decode attention: negligible at one stream, grows with rows x context | ruled | open |
 | T7 | Faster long-prompt prefill: a prefilling prompt takes up to half the device from decoders | depends | open |
 | T8 | Tune the prefill/decode share (2,048 rows a tick, decoder share 0.5) | same | open |
 | T9 | Shrink the per-layer rank exchange (rows x 4,608 floats); a half-width payload | changes (needs ruling) | open |
 | T10 | Free memory headroom: cap prompts below 1M positions to return ~3.6 GB a rank (avoids reclaim stalls, pays for more lanes) | same | open |
+| T11 | One drafter round a step: every lane's block ran the drafter's 5 layers, head slice and Markov fold on its own (1.47 GB a rank, 7 ms, 60 launches and a wait each). The lanes' blocks now go through each projection together (up to 16 blocks a round, 32 rows a weight read); attention and the Markov gates stay a block's own. A row's bits do not depend on the rows it shares a launch with | same | done: drafts are the same (one stream: the same step counts and acceptance, 43.2/34.4/42.2 tok/s). Four streams 65.0-65.9 tok/s against 55.1-57.0 (+17%), each stream 16.6-20.5 against 14.2-17.5; eight streams 80.3/81.8 against 66.0/66.9 (+22%) |
+| T12 | One launch for every lane's attention and convolution state kernels (about 750 launches a lane a step, 2-2.6 ms unbracketed, about 1 ms of it launch cost) | same | sized, not built: about 4% at four streams and 6% at eight for a change to some 13 kernels (each would take a per-lane segment table) |
