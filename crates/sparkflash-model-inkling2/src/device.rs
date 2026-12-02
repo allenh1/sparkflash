@@ -41,8 +41,8 @@ use std::sync::{Arc, Mutex};
 
 use sparkflash_kernels::checkpoint::Checkpoint;
 use sparkflash_kernels::cuda_driver::{
-    Cuda, DEFAULT_DIRECT_CHUNK_BYTES, DEFAULT_DIRECT_CONCURRENCY, Deviceptr, Kernel, Module,
-    SideStream, StreamEvent,
+    Cuda, DEFAULT_DIRECT_CHUNK_BYTES, DEFAULT_DIRECT_CONCURRENCY, Deviceptr, Kernel, SideStream,
+    StreamEvent,
 };
 use sparkflash_kernels::images::Image;
 use sparkflash_kernels::images::{
@@ -60,7 +60,7 @@ use sparkflash_ops::formats::{
 };
 use sparkflash_ops::gemv::CudaHandle;
 use sparkflash_ops::projection::{WIDE_SHARED, WideTile};
-use sparkflash_runtime::{ExpertUnionWall, Opened, TickServe};
+use sparkflash_runtime::{ExpertUnionWall, TickServe};
 use sparkflash_weights::quant::bf16_to_f32;
 use sparkflash_weights::{DType, WeightSource};
 
@@ -83,14 +83,16 @@ mod packed;
 mod tower;
 mod walk;
 
-pub use walk::{InklingDrafter, InklingSequence, InklingWalk};
+pub use walk::{InklingDrafter, InklingHost, InklingLane, InklingSequence, InklingWalk};
 
-use chunk::{BandOut, Rows, band_exchange, band_mix, exchange_gather, exchange_sum, walk_rows};
+use chunk::{BandOut, band_exchange, band_mix, device_error, exchange_gather, exchange_sum};
 pub use draft::DRAFT_FILE;
 use draft::{DraftModel, DraftState, FINAL_TAP, TapSink};
 use packed::pack_dense;
+use sparkflash_ops::moe::Launch;
 use sparkflash_ops::packed::{Form as DenseForm, Layout, Packed, PackedSet, Tiled};
 use sparkflash_ops::plan::Precision;
+use sparkflash_ops::roles::{Bound, Embed, Launcher, Norm, Router, RouterRows, RouterRule};
 use sparkflash_ops::widen::{FormatLedger, LedgerRow, WidenLog, widen};
 pub use tower::InklingVisionTower;
 
@@ -184,9 +186,6 @@ const SCORE_BUDGET: usize = 1 << 21;
 /// chunk covers ~43k keys a pass, a 4,096-row one 1,344 and an 8,192-row one 672. The pass
 /// count does not move the bits (the recurrence carries its state across passes exactly).
 const CHUNK_SCORE_BUDGET: usize = 1 << 26;
-/// The threads the router runs: the block shares the walk over the experts and keeps the
-/// sequential scan's choice (inkling_router_topk).
-const ROUTER_BLOCK: u32 = 128;
 /// The threads one band-share launch runs: one a slot, past the released top-8.
 const SHARES_BLOCK: u32 = 64;
 /// The rows one block of a decode band projection computes (INKLING_GROUP_ROWS: a row a
@@ -786,86 +785,10 @@ fn from_bytes(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// One loaded symbol and the catalogue entry it was resolved from: the image's symbol list and
-/// the catalogue's precision mask are checked at load, so a launch site holds a handle rather
-/// than a name it looked up.
-#[derive(Debug, Clone, Copy)]
-struct Bound {
-    /// The loaded driver function.
-    kernel: Kernel,
-    /// The arithmetic the catalogue entry accepts this body at.
-    precision: Precision,
-}
-
-impl Bound {
-    /// Whether the image exports the symbol and the catalogue carries it at this precision.
-    fn carried(image: Image, symbol: &'static str, precision: Precision) -> Result<(), String> {
-        if !image.exported_symbols().contains(&symbol) {
-            return Err(format!("{} does not export {symbol}", image.name()));
-        }
-        let carried = sparkflash_ops::parts::CATALOGUE.iter().any(|entry| {
-            entry.image == image
-                && entry
-                    .symbols
-                    .iter()
-                    .any(|candidate| candidate.name == symbol && candidate.accepts(precision))
-        });
-        if !carried {
-            return Err(format!(
-                "the catalogue carries no {symbol} in {} accepting {}",
-                image.name(),
-                precision.name()
-            ));
-        }
-        Ok(())
-    }
-
-    /// Resolve a symbol in an image at a precision and load it, with the module that must stay
-    /// loaded for its handle to launch.
-    ///
-    /// # Errors
-    /// A symbol the image does not export, one the catalogue does not carry at this precision,
-    /// or the driver's load refusal.
-    fn new(
-        cuda: &Cuda,
-        image: Image,
-        cubin: &'static [u8],
-        symbol: &'static str,
-        precision: Precision,
-    ) -> Result<(Module, Self), String> {
-        Self::carried(image, symbol, precision)?;
-        let (module, kernel) = cuda.load_named(cubin, symbol)?;
-        Ok((module, Self { kernel, precision }))
-    }
-
-    /// Self::new for a body loaded with a dynamic shared-memory reservation.
-    ///
-    /// # Errors
-    /// As Self::new, or the driver's attribute call.
-    fn shared(
-        cuda: &Cuda,
-        image: Image,
-        cubin: &'static [u8],
-        symbol: &'static str,
-        precision: Precision,
-        shared_bytes: u32,
-    ) -> Result<(Module, Self), String> {
-        Self::carried(image, symbol, precision)?;
-        let (module, kernel) = cuda.load_named_shared(cubin, symbol, shared_bytes)?;
-        Ok((module, Self { kernel, precision }))
-    }
-}
-
-/// The former name of [Bound] in the submodules that launch a loaded symbol.
-type Entry = Bound;
-
 /// Every kernel the walk launches, loaded by the name the plan records.
 struct Kernels {
-    /// The modules the symbols came from. A dropped module unloads its symbols, so the backend
-    /// keeps them for as long as it launches.
-    _modules: Vec<Module>,
     embed: Bound,
-    rmsnorm: Bound,
+    norm: Norm,
     gemv: Bound,
     /// A decode row's run of projections over one input, up to [GEMV_FUSED] in one launch.
     gemv4: Bound,
@@ -895,7 +818,7 @@ struct Kernels {
     short_conv: Bound,
     short_conv_dynamic: Bound,
     kv_store: Bound,
-    router: Bound,
+    router: Router,
     expert_nvfp4: Bound,
     expert_mxfp8: Bound,
     /// A chunk's projections of one expert over every pair that chose it, a weight run decoded
@@ -940,8 +863,6 @@ struct Kernels {
     /// The shared routed-expert plan (kernels/moe_plan_sm121.cu): the chunk's slots sorted by
     /// this rank's expert into the items the MMA passes walk.
     moe_plan: Bound,
-    /// The stride-carrying row RMSNorm both passes use at a chunk's width.
-    rmsnorm_rows: Bound,
     /// The per-row attention: a chunk's rows against the prefix the step has stored.
     attention_prefill: Bound,
     /// The split walk: each key's clip gain and value scale, the scores of a pass, and the
@@ -1023,16 +944,13 @@ impl Kernels {
                     .to_owned(),
             );
         }
-        let mut modules = Vec::new();
-        let mut shared = |image: Image,
-                          cubin: &'static [u8],
-                          name: &'static str,
-                          precision: Precision,
-                          bytes: u32|
+        let shared = |image: Image,
+                      cubin: &'static [u8],
+                      name: &'static str,
+                      precision: Precision,
+                      bytes: u32|
          -> Result<Bound, String> {
-            let (module, bound) = Bound::shared(cuda, image, cubin, name, precision, bytes)?;
-            modules.push(module);
-            Ok(bound)
+            Bound::shared(cuda, image, cubin, name, precision, bytes)
         };
         let wide = shared(
             Image::GlmPrefill,
@@ -1058,14 +976,12 @@ impl Kernels {
             )?),
             None => None,
         };
-        let mut load = |image: Image,
-                        cubin: &'static [u8],
-                        name: &'static str,
-                        precision: Precision|
+        let load = |image: Image,
+                    cubin: &'static [u8],
+                    name: &'static str,
+                    precision: Precision|
          -> Result<Bound, String> {
-            let (module, bound) = Bound::new(cuda, image, cubin, name, precision)?;
-            modules.push(module);
-            Ok(bound)
+            Bound::new(cuda, image, cubin, name, precision)
         };
         Ok(Self {
             wide,
@@ -1134,7 +1050,15 @@ impl Kernels {
             )?,
             moe_plan: load(Image::MoePlan, moe_plan, "moe_plan", Precision::Bf16)?,
             embed: load(Image::Qwen4Exp, token, "q4e_embed", Precision::Bf16)?,
-            rmsnorm: load(Image::Qwen4Exp, token, "q4e_rmsnorm", Precision::Bf16)?,
+            norm: Norm::new(
+                load(Image::Qwen4Exp, token, "q4e_rmsnorm", Precision::Bf16)?,
+                Some(load(
+                    Image::Qwen4Exp,
+                    token,
+                    "q4e_rmsnorm_rows",
+                    Precision::Bf16,
+                )?),
+            )?,
             gemv: load(Image::Qwen4Exp, token, "q4e_gemv_bf16", Precision::Bf16)?,
             gemv4: load(Image::Qwen4Exp, token, "q4e_gemv4_bf16", Precision::Bf16)?,
             packed: sparkflash_ops::packed::Kernels::load(cuda)?,
@@ -1173,12 +1097,12 @@ impl Kernels {
                 Precision::Bf16,
             )?,
             kv_store: load(Image::Inkling, inkling, "inkling_kv_store", Precision::Bf16)?,
-            router: load(
+            router: Router::new(load(
                 Image::Inkling,
                 inkling,
                 "inkling_router_topk",
                 Precision::F32,
-            )?,
+            )?)?,
             expert_nvfp4: load(
                 Image::Inkling,
                 inkling,
@@ -1266,7 +1190,6 @@ impl Kernels {
             )?,
             widen: load(Image::Inkling, inkling, "inkling_widen_f32", Precision::F32)?,
             gemm: load(Image::Qwen4Exp, token, "q4e_gemm_bf16", Precision::Bf16)?,
-            rmsnorm_rows: load(Image::Qwen4Exp, token, "q4e_rmsnorm_rows", Precision::Bf16)?,
             attention_prefill: load(
                 Image::Inkling,
                 inkling,
@@ -1342,7 +1265,6 @@ impl Kernels {
                 "inkling_conv_history_restore",
                 Precision::F32,
             )?,
-            _modules: modules,
         })
     }
 }
@@ -1515,6 +1437,21 @@ struct Shared {
     lanes: Mutex<Option<Arc<SequenceLanes<LaneParts>>>>,
 }
 
+/// Every launch of the arm is on the context's null stream, as [Shared::launch]'s.
+impl Launcher for Shared {
+    fn launch(
+        &self,
+        kernel: impl Into<Kernel>,
+        (grid, block): Launch,
+        args: &[u64],
+    ) -> Result<(), BackendError> {
+        let kernel = kernel.into();
+        self.cuda
+            .launch(kernel, grid, block, args)
+            .map_err(|error| device_error(format!("{}: {error}", kernel.name())))
+    }
+}
+
 impl Shared {
     fn hidden(&self) -> usize {
         self.config.hidden_size
@@ -1589,15 +1526,21 @@ impl Shared {
         block: (u32, u32, u32),
         args: &[u64],
     ) -> Result<(), String> {
+        self.launch_at(entry.kernel(), entry.precision(), grid, block, args)
+    }
+
+    /// [Self::launch] of a kernel a shared table loaded, at the arithmetic it runs.
+    fn launch_at(
+        &self,
+        kernel: Kernel,
+        precision: Precision,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &[u64],
+    ) -> Result<(), String> {
         self.cuda
-            .launch(entry.kernel, grid, block, args)
-            .map_err(|error| {
-                format!(
-                    "{} ({}): {error}",
-                    entry.kernel.name(),
-                    entry.precision.name()
-                )
-            })
+            .launch(kernel, grid, block, args)
+            .map_err(|error| format!("{} ({}): {error}", kernel.name(), precision.name()))
     }
 
     /// One dense BF16 projection of one row (a packed matrix's through the packed walk, the same
@@ -1836,7 +1779,10 @@ impl Shared {
             width,
             self.config.architecture.norm_epsilon as f32,
         );
-        self.call(self.kernels.rmsnorm, norm.call(rows))
+        self.kernels
+            .norm
+            .run(self, norm, rows)
+            .map_err(|error| error.to_string())
     }
 
     /// The block-attention residual over the summary stack plus the current stream.
@@ -2031,10 +1977,10 @@ impl Shared {
             width,
             self.config.architecture.norm_epsilon as f32,
         );
-        self.call(
-            self.kernels.rmsnorm_rows,
-            norm.rows_call(rows, src_stride, dst_stride),
-        )
+        self.kernels
+            .norm
+            .strided(self, norm, rows, (src_stride, dst_stride))
+            .map_err(|error| error.to_string())
     }
 
     /// The static short convolution over a chunk, reading `lead` rows of history in front of the
@@ -2949,20 +2895,26 @@ impl Shared {
         shares: Deviceptr,
         rows: usize,
     ) -> Result<(), String> {
-        self.launch(
-            self.kernels.router,
-            (rows as u32, 1, 1),
-            (ROUTER_BLOCK, 1, 1),
-            &[
-                logits.0,
-                bias.0,
-                indices.0,
-                shares.0,
-                self.config.n_routed_experts as u64,
-                self.config.num_experts_per_tok as u64,
-                bits(self.config.route_scale as f32),
-            ],
-        )
+        self.kernels
+            .router
+            .run(
+                self,
+                RouterRule::InklingTopk {
+                    bias,
+                    scale: self.config.route_scale as f32,
+                },
+                &RouterRows {
+                    logits,
+                    indices,
+                    weights: shares,
+                },
+                (
+                    self.config.n_routed_experts,
+                    self.config.num_experts_per_tok,
+                ),
+                rows,
+            )
+            .map_err(|error| error.to_string())
     }
 
     /// Append a chunk's rows to their own summary stacks.
@@ -3526,7 +3478,7 @@ impl InklingDeviceBackend {
     /// # Errors
     /// A lane plan or a switch the walk cannot honour.
     pub fn walk_arm(&self) -> Result<InklingWalk, BackendError> {
-        InklingWalk::new(Arc::clone(&self.shared))
+        walk::walk(&self.shared)
     }
 
     /// The shared runtime over this rank's walk: the lanes, the prompt parts, the history,
@@ -3544,12 +3496,12 @@ impl InklingDeviceBackend {
     /// a runtime per session.
     ///
     /// The engine's config is Inkling's profile, read from the walk: the pass rows and chunk
-    /// [InklingWalk::limits] states - 4,096, 8,192 or 65,535, the `ChunkPolicy` size over the
-    /// arm's widest width - the verify width as the member cap ([BATCH_ROWS]), the drafter's own
-    /// depth as `k` and floor, no decoder-layer skip (only DeepSeek has those layers) and no row
-    /// exchange at one rank. The executor is the runtime, so a prompt is the chunk
-    /// [InklingWalk::walk_bulk] walked and a decode is the same round: the engine chooses *when*
-    /// a chunk or a step runs, not what it computes.
+    /// [sparkflash_runtime::Walk::limits] states - 4,096, 8,192 or 65,535, the `ChunkPolicy`
+    /// size over the arm's widest width - the verify width as the member cap ([BATCH_ROWS]), the
+    /// drafter's own depth as `k` and floor, no decoder-layer skip (only DeepSeek has those
+    /// layers) and no row exchange at one rank. The executor is the runtime, so a prompt is the
+    /// chunk [InklingHost]'s windows walk and a decode is the same round: the engine chooses
+    /// *when* a chunk or a step runs, not what it computes.
     ///
     /// A backend that does not call this still serves: [ModelBackend::open_session] starts a
     /// one-lane engine for each session, which is the one sequence memory a
@@ -3881,7 +3833,7 @@ fn widen_clips(
             (relative_index, relative, heads * d_rel),
         ] {
             cuda.launch(
-                kernels.widen.kernel,
+                kernels.widen.kernel(),
                 (flat(count), 1, 1),
                 (ELEMENT_BLOCK, 1, 1),
                 &[weights.get(source).pointer.0, destination.0, count as u64],
@@ -4290,12 +4242,42 @@ struct State {
     summaries: Deviceptr,
     summaries_bytes: usize,
     summary_rows: usize,
-    blocks: usize,
+    scratch: Scratch,
+    position: usize,
+}
+
+/// What a walk reads of one sequence's [State]: its caches, its convolution histories, its
+/// one-row arena and the position its next row lands at. A view copies the state's device
+/// addresses, which the lane's reservation fixes for the sequence's life, so a walk staged over
+/// several calls holds it without borrowing the sequence; the walk's caller moves the position on
+/// once the rows are in.
+#[derive(Clone)]
+struct LaneView {
+    keys: Vec<Deviceptr>,
+    values: Vec<Deviceptr>,
+    tables: Vec<Option<KeyTables>>,
+    conv: Vec<[Deviceptr; 4]>,
+    summaries: Deviceptr,
+    summary_rows: usize,
     scratch: Scratch,
     position: usize,
 }
 
 impl State {
+    /// The sequence as a walk reads it now.
+    fn view(&self) -> LaneView {
+        LaneView {
+            keys: self.keys.clone(),
+            values: self.values.clone(),
+            tables: self.tables.clone(),
+            conv: self.conv.clone(),
+            summaries: self.summaries,
+            summary_rows: self.summary_rows,
+            scratch: self.scratch.clone(),
+            position: self.position,
+        }
+    }
+
     fn allocate(shared: &Shared) -> Result<Self, String> {
         let plan = &shared.plan;
         let cuda = &shared.cuda;
@@ -4366,7 +4348,6 @@ impl State {
             summaries,
             summaries_bytes,
             summary_rows: summaries_rows,
-            blocks: 0,
             scratch,
             position: 0,
         })
@@ -4391,7 +4372,6 @@ impl State {
         shared
             .cuda
             .memset_d8_async(self.summaries, 0, self.summaries_bytes)?;
-        self.blocks = 0;
         self.position = 0;
         Ok(())
     }
@@ -4459,6 +4439,7 @@ impl State {
 /// `history` rows in front of their first row. Those rows are the previous launch's tail, so the
 /// multi-row convolution entry needs no branch on a chunk's first rows and no separate state; the
 /// pointers stored here already address row zero, and the headroom is arithmetic on the offset.
+#[derive(Clone)]
 struct Scratch {
     x: Deviceptr,
     /// The block-attention residual's output: `[rows][nq][hidden]`, three rows a row on a full
@@ -4777,24 +4758,14 @@ impl Scratch {
 struct InklingDeviceSession {
     shared: Arc<Shared>,
     state: State,
-    /// The chunk buffer and its device state.
-    ///
-    /// A chunk's rows are walked together rather than one at a time, and two of the braids they
-    /// need are per-pass rather than per-layer: the block summary stack the rows push as they
-    /// cross a boundary, and the four-tap histories the last row of each convolution leaves.
-    /// [Chunk::open] copies the sequence's own stack and histories in, [Chunk::close] copies them
-    /// back, and the chunk's working copies are sized for one pass of the chunk width's rows.
-    chunk: Option<Chunk>,
-    history: Vec<u32>,
     /// The prompt's encoded image rows, in prompt order, while its chunks still read them.
     ///
     /// The runtime's image path encodes a prompt's fresh images once through
     /// [crate::device::walk::InklingVision] and clears them when the prompt ends; the walk
     /// injects a chunk's rows from here at the positions its span names.
     images: Option<Deviceptr>,
-    last_logits: Vec<f32>,
-    sampling: Sampling,
-    sampler: Sampler,
+    /// Each encoded image's first position and rows, in the buffer's order.
+    image_spans: Vec<(usize, usize)>,
     /// The verify buffer, opened at the first round that drafts.
     verify: Option<VerifyBuffer>,
     /// The last verify, while its drafts are fed back.
@@ -4878,6 +4849,7 @@ impl Boundary {
 
 /// The device state one prefill chunk walks in: `rows` rows of every scratch buffer, and a working
 /// copy of the two pieces of state a chunk advances per pass rather than per layer.
+#[derive(Clone)]
 struct Chunk {
     /// The widest chunk this buffer holds.
     rows: usize,
@@ -5021,12 +4993,10 @@ impl VerifyTails {
     }
 }
 
-/// A sequence's verify buffer: a split chunk buffer as deep as its deepest round, every row
-/// answered, the [VerifyTails] that let it keep a leading run of the rows, and the restore's
-/// table: for every (layer, slot) of `conv`, the slot's tail, the sequence's history it
-/// restores, and its channels.
+/// A sequence's verify buffer: the [VerifyTails] that let it keep a leading run of a round's
+/// rows, as deep as its deepest round, and the restore's table: for every (layer, slot) of
+/// `conv`, the slot's tail, the sequence's history it restores, and its channels.
 struct VerifyBuffer {
-    chunk: Chunk,
     tails: VerifyTails,
     restore: Deviceptr,
     entries: usize,
@@ -5034,16 +5004,10 @@ struct VerifyBuffer {
 
 impl VerifyBuffer {
     fn allocate(shared: &Shared, rows: usize, conv: &[[Deviceptr; 4]]) -> Result<Self, String> {
-        let chunk = Chunk::allocate(shared, rows, rows, true)?;
-        let free_chunk = || {
-            let pointers = chunk.buffers();
-            shared.cuda.free_buffers(&[&pointers[0], &pointers[1]]);
-        };
         let mut total = 0usize;
         let base = shared
             .cuda
-            .alloc(VerifyTails::bytes(rows, shared), &mut total)
-            .inspect_err(|_| free_chunk())?;
+            .alloc(VerifyTails::bytes(rows, shared), &mut total)?;
         let tails = VerifyTails::new(shared, base, rows);
         let mut table = Vec::with_capacity(conv.len() * 4 * 3 * 8);
         for (layer, slots) in conv.iter().enumerate() {
@@ -5068,21 +5032,16 @@ impl VerifyBuffer {
                     .map(|()| restore)
                     .inspect_err(|_| shared.cuda.free_buffers(&[&restore]))
             })
-            .inspect_err(|_| {
-                free_chunk();
-                shared.cuda.free_buffers(&[&base]);
-            })?;
+            .inspect_err(|_| shared.cuda.free_buffers(&[&base]))?;
         Ok(Self {
-            chunk,
             tails,
             restore,
             entries,
         })
     }
 
-    fn buffers(&self) -> [Deviceptr; 4] {
-        let [arena, summaries] = self.chunk.buffers();
-        [arena, summaries, self.tails.base, self.restore]
+    fn buffers(&self) -> [Deviceptr; 2] {
+        [self.tails.base, self.restore]
     }
 }
 
@@ -5274,9 +5233,6 @@ impl Drop for InklingDeviceSession {
         let shared = Arc::clone(&self.shared);
         self.state.free_lane(&shared);
         let mut pointers = self.state.buffers();
-        if let Some(chunk) = &self.chunk {
-            pointers.extend(chunk.buffers());
-        }
         if let Some(verify) = &self.verify {
             pointers.extend(verify.buffers());
         }
@@ -5305,62 +5261,27 @@ impl InklingDeviceSession {
         Ok(())
     }
 
-    /// Applies a request's sampler before its prompt runs: a fresh sampler, as a session gets.
-    fn set_sampling(&mut self, sampling: Sampling) {
-        self.sampling = sampling;
-        self.sampler.reset();
-        // A request reports its own drafts, not the session's lifetime.
-        self.speculator.reset();
-    }
-
-    /// One token's step, drafting first when this rank drafts: the next draft of the last verify
-    /// takes that draft's row; any other token ends the round and steps.
-    fn decode(&mut self, token: u32) -> Result<StepOutput, BackendError> {
-        if let Some(round) = self.round.as_mut()
-            && round.chunk.get(round.fed) == Some(&token)
-        {
-            let logits = round.rows[round.fed].clone();
-            round.fed += 1;
-            round.marks.push(self.sampler.mark());
-            return Ok(self.decoded(token, logits));
-        }
-        self.settle()?;
-        if self.state.position >= self.shared.context {
-            return Err(BackendError::new("context", "the context is exhausted"));
-        }
-        // The round's token and every draft it may verify.
-        let rows = self.state.position + 1 + self.shared.draft.map_or(0, |(_, depth)| depth);
-        self.state
-            .grow(&self.shared, rows)
-            .map_err(|error| BackendError::new("context", error))?;
-        let (drafts, confidence) = self.draft(token)?;
-        if drafts.is_empty() {
-            let position = self.state.position;
-            let logits = self.step(token)?;
-            self.inject(1, position)?;
-            // A round that verifies nothing is still a round: the policy weighs the next depth at
-            // the rate its rounds have made.
-            self.speculator.observe(&confidence, 0, 1);
-            return Ok(self.decoded(token, logits));
-        }
-        let start = self.state.position;
-        let mut chunk = Vec::with_capacity(drafts.len() + 1);
-        chunk.push(token);
-        chunk.extend_from_slice(&drafts);
-        let rows = self.verify_rows(&chunk)?;
-        let logits = rows
-            .first()
-            .cloned()
-            .ok_or_else(|| Self::fail("a verify answered no row"))?;
-        self.round = Some(Round {
-            start,
-            chunk,
-            confidence,
-            rows,
-            fed: 1,
-            marks: Vec::new(),
-        });
-        Ok(self.decoded(token, logits))
+    /// The step the last verify holds for `token` ([Self::held]): the next draft's row, chosen
+    /// with `sampler` under `sampling`. Any other token steps through a shared walk, never here.
+    fn decode(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampling: &Sampling,
+    ) -> Result<StepOutput, BackendError> {
+        let Some(round) = self
+            .round
+            .as_mut()
+            .filter(|round| round.chunk.get(round.fed) == Some(&token))
+        else {
+            return Err(Self::fail(format!(
+                "token {token} is not the next draft the last verify holds"
+            )));
+        };
+        let logits = round.rows[round.fed].clone();
+        round.fed += 1;
+        round.marks.push(sampler.mark());
+        Ok(self.decoded(token, logits, sampler, sampling))
     }
 
     /// A fresh sequence on this rank: its own cache, histories and stack, no chunk buffer yet.
@@ -5391,12 +5312,8 @@ impl InklingDeviceSession {
             boundary: None,
             shared: Arc::clone(shared),
             state,
-            chunk: None,
-            history: Vec::new(),
             images: None,
-            last_logits: Vec::new(),
-            sampling: Sampling::default(),
-            sampler: Sampler::new(),
+            image_spans: Vec::new(),
             verify: None,
             round: None,
             opening: None,
@@ -5416,7 +5333,7 @@ impl InklingDeviceSession {
     }
 
     /// Takes the sequence back to the last prompt's end: its histories and the drafter's
-    /// feature from the checkpoint, its position and history to the boundary.
+    /// feature from the checkpoint, its position to the boundary.
     fn rewind_to(&mut self, point: usize) -> Result<(), BackendError> {
         let boundary = self
             .boundary
@@ -5429,8 +5346,6 @@ impl InklingDeviceSession {
             drafter.rewind(point).map_err(Self::fail)?;
         }
         self.state.position = point;
-        self.history.truncate(point);
-        self.last_logits.clear();
         Ok(())
     }
 
@@ -5447,15 +5362,13 @@ impl InklingDeviceSession {
         if let Some(drafter) = self.drafter.as_mut() {
             drafter.reset();
         }
-        self.history.clear();
         self.free_images();
-        self.last_logits.clear();
-        self.sampler.reset();
         Ok(())
     }
 
     /// Drops the prompt's encoded image rows, once the chunks that read them are done.
     fn free_images(&mut self) {
+        self.image_spans.clear();
         let Some(buffer) = self.images.take() else {
             return;
         };
@@ -5472,9 +5385,9 @@ impl InklingDeviceSession {
     }
 
     /// Rolls back the last `count` drafts the caller was answered and never used
-    /// ([sparkflash_runtime::Drafter::give_back]): the history, the sampler and the round's fed rows go back to
+    /// ([sparkflash_runtime::Drafter::give_back]): `sampler` and the round's fed rows go back to
     /// where they stood, so the round settles at the caller's last token.
-    fn give_back(&mut self, count: usize) -> Result<(), BackendError> {
+    fn give_back(&mut self, count: usize, sampler: &mut Sampler) -> Result<(), BackendError> {
         if count == 0 {
             return Ok(());
         }
@@ -5489,23 +5402,22 @@ impl InklingDeviceSession {
             })?;
         for _ in 0..count {
             let mark = round.marks.pop().expect("the marks were just counted");
-            self.sampler.rewind(mark);
-            self.history.pop();
+            sampler.rewind(mark);
             round.fed -= 1;
         }
-        self.last_logits = round.rows[round.fed - 1].clone();
         Ok(())
     }
 
-    /// Opens this sequence's round on `token` for a shared walk ([sparkflash_runtime::Drafter::open_round]): the step the
-    /// last verify holds, or the last round settled and the next chain drafted whole, with the
-    /// chance each leading run of it is accepted. The walk's share of the chain comes later
-    /// ([Self::close]).
-    fn open_round(&mut self, token: u32) -> Result<Opened, BackendError> {
-        if self.held(token) {
-            return self.decode(token).map(Opened::Held);
-        }
-        self.settle()?;
+    /// Opens this sequence's round on `token` for a shared walk, once the last round settled
+    /// ([Self::settle]): the next chain drafted ([Self::draft_chain] over `lookup` and
+    /// `sampling`), with the chance each leading run of it is accepted. The walk's share of the
+    /// chain comes later ([Self::close]).
+    fn open_round(
+        &mut self,
+        token: u32,
+        lookup: &[u32],
+        sampling: &Sampling,
+    ) -> Result<Vec<f64>, BackendError> {
         self.opening = None;
         if self.state.position >= self.shared.context {
             return Err(BackendError::new("context", "the context is exhausted"));
@@ -5526,7 +5438,7 @@ impl InklingDeviceSession {
                 VerifyBuffer::allocate(&self.shared, rows, &self.state.conv).map_err(Self::fail)?,
             );
         }
-        let (drafts, confidence) = self.draft_chain(token)?;
+        let (drafts, confidence) = self.draft_chain(token, lookup, sampling)?;
         let room = self.shared.context.saturating_sub(self.state.position + 1);
         let mut chain = self.speculator.chain(&confidence, room);
         chain.truncate(drafts.len());
@@ -5536,12 +5448,18 @@ impl InklingDeviceSession {
             drafts,
             confidence,
         });
-        Ok(Opened::Round(chain))
+        Ok(chain)
     }
 
     /// The opened round's walk ran, verifying its anchor and the first `depth` drafts into
-    /// `rows`: the round takes them, and the anchor's step is answered.
-    fn close(&mut self, depth: usize, rows: Vec<Vec<f32>>) -> Result<StepOutput, BackendError> {
+    /// `rows`: the round takes them, and the anchor's step is answered with `sampler`.
+    fn close(
+        &mut self,
+        depth: usize,
+        rows: Vec<Vec<f32>>,
+        sampler: &mut Sampler,
+        sampling: &Sampling,
+    ) -> Result<StepOutput, BackendError> {
         let opening = self
             .opening
             .take()
@@ -5565,33 +5483,36 @@ impl InklingDeviceSession {
             fed: 1,
             marks: Vec::new(),
         });
-        Ok(self.decoded(opening.anchor, logits))
+        Ok(self.decoded(opening.anchor, logits, sampler, sampling))
     }
 
-    /// The bookkeeping of one decoded token whose logits a step computed: the history, the
-    /// penalties' counts, and the next choice.
-    fn decoded(&mut self, token: u32, logits: Vec<f32>) -> StepOutput {
-        self.history.push(token);
-        self.sampler.record(token);
-        self.last_logits = logits.clone();
-        self.output(logits)
-    }
-
-    /// The drafts to verify after `anchor`, and the probability the drafter gave each draft it
-    /// made: none without a drafter, never more than the context has room for past the anchor,
-    /// and of DSpark's chain the leading drafts the depth policy picks from those probabilities.
-    fn draft(&mut self, anchor: u32) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
-        let (mut drafts, confidence) = self.draft_chain(anchor)?;
-        if matches!(self.shared.draft, Some((Drafter::Dspark, _))) {
-            let room = self.shared.context.saturating_sub(self.state.position + 1);
-            drafts.truncate(self.speculator.depth(&confidence, room));
+    /// The bookkeeping of one decoded token whose logits a step computed: the penalties'
+    /// counts in `sampler`, and the next choice.
+    fn decoded(
+        &self,
+        token: u32,
+        logits: Vec<f32>,
+        sampler: &mut Sampler,
+        sampling: &Sampling,
+    ) -> StepOutput {
+        sampler.record(token);
+        let next_token = choose(&self.shared.config, sampler, &logits, sampling);
+        StepOutput {
+            logits,
+            next_token,
+            draft: Vec::new(),
         }
-        Ok((drafts, confidence))
     }
 
     /// The drafts after `anchor` before any depth is picked: DSpark's whole chain, with the
-    /// probability it gave each draft, or prompt lookup's drafts at the policy's depth.
-    fn draft_chain(&mut self, anchor: u32) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
+    /// probability it gave each draft under `sampling`'s noise, or prompt lookup's drafts at
+    /// the policy's depth over `lookup`, the ids the sequence holds and the anchor.
+    fn draft_chain(
+        &mut self,
+        anchor: u32,
+        lookup: &[u32],
+        sampling: &Sampling,
+    ) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
         let Some((drafter, _)) = self.shared.draft else {
             return Ok((Vec::new(), Vec::new()));
         };
@@ -5599,11 +5520,8 @@ impl InklingDeviceSession {
         match drafter {
             Drafter::Lookup => {
                 let depth = self.speculator.depth(&[], room);
-                let mut context = Vec::with_capacity(self.history.len() + 1);
-                context.extend_from_slice(&self.history);
-                context.push(anchor);
                 let (shortest, longest) = LOOKUP_NGRAMS;
-                Ok((lookup_draft(&context, shortest, longest, depth), Vec::new()))
+                Ok((lookup_draft(lookup, shortest, longest, depth), Vec::new()))
             }
             Drafter::Dspark => {
                 // The whole chain is drafted before the depth is known, since the depth comes from
@@ -5628,7 +5546,7 @@ impl InklingDeviceSession {
                     )));
                 }
                 // A sampled request's drafts take the noise its sample takes.
-                let noise = crate::host::gumbel_sampler(&self.sampling).map(|gumbel| {
+                let noise = crate::host::gumbel_sampler(sampling).map(|gumbel| {
                     let (inv_t, seed) = gumbel.draft_noise();
                     (f32::from_bits(inv_t as u32), seed)
                 });
@@ -5649,31 +5567,6 @@ impl InklingDeviceSession {
             .as_ref()
             .ok_or_else(|| Self::fail("a drafter state with no drafter on this rank"))?;
         drafter.inject(&shared, model, rows, position)
-    }
-
-    /// Walks `chunk` (an anchor and its drafts) as one verify and answers every row's logits;
-    /// the state is left past every row until [Self::settle] keeps what was fed.
-    fn verify_rows(&mut self, chunk: &[u32]) -> Result<Vec<Vec<f32>>, BackendError> {
-        if self.verify.is_none() {
-            let rows = self.speculator.max_depth() + 1;
-            self.verify = Some(
-                VerifyBuffer::allocate(&self.shared, rows, &self.state.conv).map_err(Self::fail)?,
-            );
-        }
-        let verify = self
-            .verify
-            .as_mut()
-            .expect("the verify buffer was just opened");
-        let tails = verify.tails;
-        walk_rows(
-            &self.shared,
-            Rows::Verify(&mut self.state, tails),
-            &mut verify.chunk,
-            chunk,
-            PrefillWalk::Chunk,
-            &[],
-            self.drafter.as_ref().map(DraftState::sink),
-        )
     }
 
     /// Ends the last round at the rows fed: the cache keeps them, and the convolution histories
@@ -5716,20 +5609,6 @@ impl InklingDeviceSession {
         Ok(())
     }
 
-    fn output(&mut self, logits: Vec<f32>) -> StepOutput {
-        let next_token = choose(
-            &self.shared.config,
-            &mut self.sampler,
-            &logits,
-            &self.sampling,
-        );
-        StepOutput {
-            logits,
-            next_token,
-            draft: Vec::new(),
-        }
-    }
-
     /// Make this sequence's chunk buffer at least `rows` wide: opened on the first chunk, reopened
     /// wider when a chunk outgrows it. A chunk copies the sequence's stacks and histories in at
     /// its start and back at its end, so a reopened buffer carries nothing over.
@@ -5738,74 +5617,62 @@ impl InklingDeviceSession {
     fn fail(error: impl std::fmt::Display) -> BackendError {
         BackendError::new(DEVICE, error.to_string())
     }
+}
 
-    fn weight(&self, index: usize) -> Deviceptr {
-        self.shared.weights.get(index).pointer
-    }
+/// One token's walk of the row schedule, run as stages: [Self::begin] checks the token,
+/// [Self::embed] runs the prologue, [Self::steps] any run of a layer's steps in order, and
+/// [Self::finish] the epilogue, answering the row's logits. The walk runs in the sequence's own
+/// one-row arena and reads it through its [LaneView], so it borrows nothing between stages; the
+/// caller moves the position on.
+struct RowRun {
+    shared: Arc<Shared>,
+    state: LaneView,
+    token: u32,
+    /// The sequence's drafter taps, when it drafts with DSpark.
+    taps: Option<TapSink>,
+    /// The block-summary stack is this token's stream at each block boundary, not a history:
+    /// the previous token's summaries are a different residual chain, so each walk starts it
+    /// empty.
+    blocks: usize,
+    /// The layer step the walk runs next.
+    cursor: usize,
+    /// The convolution the layer ran last, whose output the next residual add reads.
+    previous_conv: Option<ConvSlot>,
+}
 
-    /// One all-reduce of a residual-width f32 vector, in place.
-    ///
-    /// Every collective this arm performs over the hidden stream is a sum of partial sums, so the
-    /// exchange is the same staged round-trip whatever produced the partial: a download, the
-    /// transport's sum, an upload.
-    fn all_reduce(
-        &self,
-        shared: &Shared,
-        pointer: Deviceptr,
-        elements: usize,
-    ) -> Result<(), BackendError> {
-        exchange_sum(shared, pointer, elements)
-    }
-
-    /// The root-mean-square of one f32 buffer, for the trace. A debug read: it synchronises.
-    fn rms(
-        &self,
-        shared: &Shared,
-        label: &str,
-        pointer: Deviceptr,
-        elements: usize,
-    ) -> Result<(), BackendError> {
-        if !trace_on() {
-            return Ok(());
-        }
-        let mut bytes = vec![0u8; elements * 4];
-        shared
-            .cuda
-            .copy_dtoh(&mut bytes, &pointer)
-            .map_err(Self::fail)?;
-        let values: Vec<f32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| f32::from_le_bytes(*word))
-            .collect();
-        let rms = (values.iter().map(|value| value * value).sum::<f32>() / elements as f32).sqrt();
-        eprintln!("[inkling] {label} rms={rms:.5} first={:.5}", values[0]);
-        Ok(())
-    }
-
-    /// One token: the whole schedule, in the plan's order.
-    fn step(&mut self, token: u32) -> Result<Vec<f32>, BackendError> {
-        let shared = Arc::clone(&self.shared);
+impl RowRun {
+    /// Opens `token`'s walk over `state`, once the token is checked against the vocabulary.
+    fn begin(
+        shared: &Arc<Shared>,
+        state: LaneView,
+        token: u32,
+        taps: Option<TapSink>,
+    ) -> Result<Self, BackendError> {
         let config = &shared.config;
-        let plan = &shared.plan;
         if token as usize >= config.vocab_size {
-            return Err(Self::fail(format!(
+            return Err(device_error(format!(
                 "token {token} is outside the vocabulary {}",
                 config.vocab_size
             )));
         }
-        let position = self.state.position;
-        // The block-summary stack is this token's stream at each block boundary, not a history:
-        // the previous token's summaries are a different residual chain.
-        self.state.blocks = 0;
-        let hidden = shared.hidden();
-        let kv_width = shared.kv_width();
-        let heads = shared.heads();
-        let head_dim = config.head_dim;
-        let groups = heads / plan.rank_kv_heads().max(1);
-        let run = |result: Result<(), String>| result.map_err(Self::fail);
+        Ok(Self {
+            shared: Arc::clone(shared),
+            state,
+            token,
+            taps,
+            blocks: 0,
+            cursor: 0,
+            previous_conv: None,
+        })
+    }
 
+    /// The prologue: the token's embedding, gathered across the ranks and normed.
+    fn embed(&mut self) -> Result<(), BackendError> {
+        let shared = Arc::clone(&self.shared);
+        let plan = &shared.plan;
+        let hidden = shared.hidden();
+        let run = |result: Result<(), String>| result.map_err(device_error);
+        let token = self.token;
         for step in plan.prologue() {
             match (step.op, step.target) {
                 (Op::Embed, _) => {
@@ -5817,15 +5684,13 @@ impl InklingDeviceSession {
                     let local = (token as usize).checked_sub(first);
                     let weight = self.weight(step.weights[0]);
                     match local {
-                        Some(row) if row < rank_vocab => run(shared.call(
-                            shared.kernels.embed,
-                            calls::embed(
-                                weight.0,
-                                self.state.scratch.x.0,
+                        Some(row) if row < rank_vocab => {
+                            Embed::new(shared.kernels.embed, weight, hidden, 1)?.row(
+                                &*shared,
+                                self.state.scratch.x,
                                 row as u32,
-                                (hidden, hidden),
-                            ),
-                        ))?,
+                            )?;
+                        }
                         _ => run(shared
                             .cuda
                             .memset_d8_async(
@@ -5855,490 +5720,506 @@ impl InklingDeviceSession {
                 }
                 (Op::Collective(_), _) | (Op::SummaryPush, _) => {}
                 (op, target) => {
-                    return Err(Self::fail(format!(
+                    return Err(device_error(format!(
                         "the schedule's prologue {op:?} at {target:?} has no device dispatch"
                     )));
                 }
             }
         }
 
-        let taps = self.drafter.as_ref().map(DraftState::sink);
-        for (index, schedule) in plan.layers().iter().enumerate() {
-            let layer = schedule.index;
-            if let Some((sink, slot)) = taps.and_then(|sink| Some((sink, sink.slot(layer)?))) {
-                sink.capture(&shared, self.state.scratch.x, 1, slot)?;
-            }
+        Ok(())
+    }
+
+    /// Steps `from..to` of layer `index`'s row schedule, the layer's drafter tap first when
+    /// `from` is its first step. The layer's own cursor carries between the calls, so a step that
+    /// went on past `to` is not run again by the next call.
+    fn steps(&mut self, index: usize, from: usize, to: usize) -> Result<(), BackendError> {
+        let (mut cursor, mut previous_conv) = if from == 0 {
+            (0, None)
+        } else {
+            (self.cursor.max(from), self.previous_conv)
+        };
+        let shared = Arc::clone(&self.shared);
+        let config = &shared.config;
+        let plan = &shared.plan;
+        let hidden = shared.hidden();
+        let run = |result: Result<(), String>| result.map_err(device_error);
+        let position = self.state.position;
+        let kv_width = shared.kv_width();
+        let heads = shared.heads();
+        let head_dim = config.head_dim;
+        let groups = heads / plan.rank_kv_heads().max(1);
+        let taps = self.taps;
+        let schedule = plan
+            .layers()
+            .get(index)
+            .ok_or_else(|| device_error(format!("the row schedule has no layer {index}")))?;
+        let to = to.min(schedule.steps.len());
+        let layer = schedule.index;
+        if from == 0
+            && let Some((sink, slot)) = taps.and_then(|sink| Some((sink, sink.slot(layer)?)))
+        {
+            sink.capture(&shared, self.state.scratch.x, 1, slot)?;
+        }
+        if from == 0 && trace_on() {
+            eprintln!(
+                "[inkling] layer {layer} sliding={} blocks={}",
+                schedule.sliding, self.blocks
+            );
+        }
+        let sliding = schedule.sliding;
+        let cache_rows = schedule.kv_rows;
+        let clips = shared.clip[index];
+        while cursor < to {
+            let step = &schedule.steps[cursor];
             if trace_on() {
-                eprintln!(
-                    "[inkling] layer {layer} sliding={} blocks={}",
-                    schedule.sliding, self.state.blocks
-                );
+                eprintln!("[inkling]   {}/{:?}", step.op.name(), step.target);
             }
-            let sliding = schedule.sliding;
-            let cache_rows = schedule.kv_rows;
-            let clips = shared.clip[index];
-            let mut previous_conv: Option<ConvSlot> = None;
-            let mut cursor = 0usize;
-            while cursor < schedule.steps.len() {
-                let step = &schedule.steps[cursor];
-                if trace_on() {
-                    eprintln!("[inkling]   {}/{:?}", step.op.name(), step.target);
+            match (step.op, step.target) {
+                (Op::BlockResidual, Target::Input(ResidualInput::Attention)) => {
+                    let queries = self.weight(step.weights[0]);
+                    run(shared.block_residual(
+                        self.state.summaries,
+                        self.state.scratch.x,
+                        queries,
+                        self.state.scratch.rows,
+                        self.state.scratch.residual_stats,
+                        self.blocks,
+                        if sliding { 1 } else { 3 },
+                        1,
+                        0,
+                    ))?;
                 }
-                match (step.op, step.target) {
-                    (Op::BlockResidual, Target::Input(ResidualInput::Attention)) => {
-                        let queries = self.weight(step.weights[0]);
-                        run(shared.block_residual(
-                            self.state.summaries,
-                            self.state.scratch.x,
-                            queries,
-                            self.state.scratch.rows,
-                            self.state.scratch.residual_stats,
-                            self.state.blocks,
-                            if sliding { 1 } else { 3 },
-                            1,
-                            0,
-                        ))?;
-                    }
-                    (Op::SummaryPush, _) => {
-                        if self.state.blocks >= self.state.summary_rows {
-                            return Err(Self::fail(format!(
-                                "layer {layer}: the summary stack is full ({} rows) and the \
+                (Op::SummaryPush, _) => {
+                    if self.blocks >= self.state.summary_rows {
+                        return Err(device_error(format!(
+                            "layer {layer}: the summary stack is full ({} rows) and the \
                                  plan pushes another",
-                                self.state.summary_rows
-                            )));
-                        }
-                        let destination = self
-                            .state
-                            .summaries
-                            .offset(self.state.blocks * hidden * std::mem::size_of::<f32>());
-                        run(shared
-                            .cuda
-                            .copy_dtod(
-                                &destination,
-                                &self.state.scratch.x,
-                                hidden * std::mem::size_of::<f32>(),
-                            )
-                            .map_err(|error| error.to_string()))?;
-                        self.state.blocks += 1;
-                        // At a boundary the sublayer output *is* the stream: there is no additive
-                        // residual and the pre-attention stream is now a summary.
-                        run(shared
-                            .cuda
-                            .copy_dtod(
-                                &self.state.scratch.x,
-                                &self.state.scratch.delta,
-                                hidden * std::mem::size_of::<f32>(),
-                            )
-                            .map_err(|error| error.to_string()))?;
-                    }
-                    (Op::RmsNorm, Target::Norm(role)) => {
-                        let weight = self.weight(step.weights[0]);
-                        let (source, destination) = match (role, sliding) {
-                            (NormRole::Stream, _) => {
-                                (self.state.scratch.x, self.state.scratch.normed)
-                            }
-                            (NormRole::Attention, _) => {
-                                (self.state.scratch.rows, self.state.scratch.normed)
-                            }
-                            (NormRole::Query, false) => {
-                                (self.state.scratch.rows, self.state.scratch.normed)
-                            }
-                            (NormRole::Key, false) => (
-                                self.state.scratch.rows.offset(hidden * 4),
-                                self.state.scratch.normed.offset(hidden * 4),
-                            ),
-                            (NormRole::Value, false) => (
-                                self.state.scratch.rows.offset(2 * hidden * 4),
-                                self.state.scratch.normed.offset(2 * hidden * 4),
-                            ),
-                            (NormRole::Mlp, _) => {
-                                (self.state.scratch.rows, self.state.scratch.normed)
-                            }
-                            (other, _) => {
-                                return Err(Self::fail(format!(
-                                    "layer {layer}: norm role {other:?} is not an input norm"
-                                )));
-                            }
-                        };
-                        run(shared.rmsnorm(source, weight, destination, 1, hidden))?;
-                        if trace_on() && layer == 0 && matches!(role, NormRole::Mlp) {
-                            self.rms(&shared, "row mlp_norm", destination, hidden)?;
-                        }
-                    }
-                    (Op::Gemv, Target::Project(projection)) => {
-                        let normed = self.state.scratch.normed;
-                        let io = |projection: Projection| match projection {
-                            Projection::Query => {
-                                Ok((normed, self.state.scratch.q, heads * head_dim, hidden))
-                            }
-                            Projection::Gate => {
-                                Ok((normed, self.state.scratch.gate, heads * head_dim, hidden))
-                            }
-                            Projection::Key => Ok((
-                                if sliding {
-                                    normed
-                                } else {
-                                    normed.offset(hidden * 4)
-                                },
-                                self.state.scratch.k,
-                                kv_width,
-                                hidden,
-                            )),
-                            Projection::Value => Ok((
-                                if sliding {
-                                    normed
-                                } else {
-                                    normed.offset(2 * hidden * 4)
-                                },
-                                self.state.scratch.v,
-                                kv_width,
-                                hidden,
-                            )),
-                            Projection::Relative => {
-                                Ok((normed, self.state.scratch.rel, heads * config.d_rel, hidden))
-                            }
-                            Projection::Sink => {
-                                Ok((normed, self.state.scratch.sink, heads, hidden))
-                            }
-                            Projection::AttentionOut => Ok((
-                                self.state.scratch.attn,
-                                self.state.scratch.delta,
-                                hidden,
-                                heads * head_dim,
-                            )),
-                            Projection::Router => Ok((
-                                normed,
-                                self.state.scratch.router_logits,
-                                config.n_routed_experts,
-                                hidden,
-                            )),
-                            Projection::Head => Err(Self::fail("the head is a global step")),
-                        };
-                        let (input, out, rows, columns) = io(projection)?;
-                        // The projections that follow over the same input go out with this one,
-                        // up to four a launch: a sliding layer's six attention projections all
-                        // read the one normed row, so they are two launches rather than six. A
-                        // fused row's sum is its own launch's bits (Shared::gemv_fused).
-                        let mut parts = [(Deviceptr(0), Deviceptr(0), 0usize); GEMV_FUSED];
-                        parts[0] = (self.weight(step.weights[0]), out, rows);
-                        let mut fused = 1;
-                        while fused < GEMV_FUSED {
-                            let Some(next) = schedule.steps.get(cursor + fused) else {
-                                break;
-                            };
-                            let (Op::Gemv, Target::Project(following)) = (next.op, next.target)
-                            else {
-                                break;
-                            };
-                            let (next_input, next_out, next_rows, next_columns) = io(following)?;
-                            if next_input.0 != input.0 || next_columns != columns {
-                                break;
-                            }
-                            parts[fused] = (self.weight(next.weights[0]), next_out, next_rows);
-                            fused += 1;
-                        }
-                        if fused > 1 {
-                            run(shared.gemv_fused(&parts[..fused], input, columns, 1))?;
-                            cursor += fused;
-                            continue;
-                        }
-                        run(shared.gemv(parts[0].0, input, out, rows, columns))?;
-                        if layer == 0 && matches!(projection, Projection::AttentionOut) {
-                            self.rms(&shared, "attention_out", out, rows)?;
-                        }
-                    }
-                    (Op::ShortConv, Target::Conv(slot)) => {
-                        let taps = self.weight(step.weights[0]);
-                        let (input, out, channels, state) = match slot {
-                            ConvSlot::Key => (
-                                self.state.scratch.k,
-                                self.state.scratch.k_next,
-                                kv_width,
-                                self.state.conv[layer][0],
-                            ),
-                            ConvSlot::Value => (
-                                self.state.scratch.v,
-                                self.state.scratch.v_next,
-                                kv_width,
-                                self.state.conv[layer][1],
-                            ),
-                            ConvSlot::Attention => (
-                                self.state.scratch.delta,
-                                self.state.scratch.delta,
-                                hidden,
-                                self.state.conv[layer][2],
-                            ),
-                            ConvSlot::Mlp => (
-                                self.state.scratch.mixed,
-                                self.state.scratch.mixed,
-                                hidden,
-                                self.state.conv[layer][3],
-                            ),
-                        };
-                        run(shared.launch(
-                            shared.kernels.short_conv,
-                            (flat(channels), 1, 1),
-                            (ELEMENT_BLOCK, 1, 1),
-                            &[
-                                input.0,
-                                taps.0,
-                                state.0,
-                                out.0,
-                                channels as u64,
-                                shared.kernel_width() as u64,
-                            ],
-                        ))?;
-                        previous_conv = Some(slot);
-                    }
-                    (Op::ShortConvDynamic, Target::Conv(slot)) => {
-                        let static_taps = self.weight(step.weights[0]);
-                        let projection = self.weight(step.weights[1]);
-                        let (input, out, state, source) = match slot {
-                            ConvSlot::Key => (
-                                self.state.scratch.k,
-                                self.state.scratch.k_next,
-                                self.state.conv[layer][0],
-                                self.state.scratch.normed.offset(hidden * 4),
-                            ),
-                            ConvSlot::Value => (
-                                self.state.scratch.v,
-                                self.state.scratch.v_next,
-                                self.state.conv[layer][1],
-                                self.state.scratch.normed.offset(2 * hidden * 4),
-                            ),
-                            other => {
-                                return Err(Self::fail(format!(
-                                    "layer {layer}: a dynamic convolution has no {other:?} slot"
-                                )));
-                            }
-                        };
-                        // The dynamic taps are a projection of this slot's input, one kernel width
-                        // a key/value head.
-                        let taps = plan.rank_kv_heads() * shared.kernel_width();
-                        run(shared.gemv(
-                            projection,
-                            source,
-                            self.state.scratch.taps,
-                            taps,
-                            hidden,
-                        ))?;
-                        run(shared.launch(
-                            shared.kernels.short_conv_dynamic,
-                            (flat(kv_width), 1, 1),
-                            (ELEMENT_BLOCK, 1, 1),
-                            &[
-                                input.0,
-                                static_taps.0,
-                                self.state.scratch.taps.0,
-                                state.0,
-                                out.0,
-                                kv_width as u64,
-                                shared.kernel_width() as u64,
-                                head_dim as u64,
-                            ],
-                        ))?;
-                        previous_conv = Some(slot);
-                    }
-                    (Op::Widen, _) => {
-                        run(shared.launch(
-                            shared.kernels.widen,
-                            (flat(heads * head_dim), 1, 1),
-                            (ELEMENT_BLOCK, 1, 1),
-                            &[
-                                self.state.scratch.attn_bf16.0,
-                                self.state.scratch.attn.0,
-                                (heads * head_dim) as u64,
-                            ],
-                        ))?;
-                    }
-                    (Op::KvStore, _) => {
-                        if trace_on() {
-                            let rank = plan.tp().rank();
-                            let read = |pointer: Deviceptr, count: usize| -> Vec<f32> {
-                                let mut bytes = vec![0u8; count * 4];
-                                let _ = shared.cuda.copy_dtoh(&mut bytes, &pointer);
-                                from_bytes(&bytes)
-                            };
-                            let q = read(self.state.scratch.q, 2);
-                            let k = read(self.state.scratch.k_next, 2);
-                            let v = read(self.state.scratch.v_next, 2);
-                            let gate = read(self.state.scratch.gate, 1);
-                            let sink = read(self.state.scratch.sink, 1);
-                            let rel = read(self.state.scratch.rel, 1);
-                            eprintln!(
-                                "[inkling] device rank {rank} layer {layer} q={:.6} {:.6} g={:.6}                                  s={:.6} r={:.6} k={:.6} {:.6} v={:.6} {:.6}",
-                                q[0], q[1], gate[0], sink[0], rel[0], k[0], k[1], v[0], v[1]
-                            );
-                        }
-                        // A ring cache indexes by the position modulo its length; the attention
-                        // body is given the absolute position and maps it itself.
-                        let slot_position = position % cache_rows.max(1);
-                        run(shared.launch(
-                            shared.kernels.kv_store,
-                            (flat(kv_width), 1, 1),
-                            (ELEMENT_BLOCK, 1, 1),
-                            &[
-                                self.state.scratch.k_next.0,
-                                self.state.scratch.v_next.0,
-                                self.state.keys[index].0,
-                                self.state.values[index].0,
-                                1,
-                                slot_position as u64,
-                                kv_width as u64,
-                                // The single-row walk wraps the slot here; a chunk passes the
-                                // ring length and lets the entry wrap each of its rows.
-                                0,
-                            ],
-                        ))?;
-                    }
-                    (Op::Attention, _) => {
-                        let bank = self.weight(step.weights[0]);
-                        let scratch = &self.state.scratch;
-                        run(shared.attention_rows(
-                            scratch,
-                            index,
-                            scratch.q,
-                            scratch.gate,
-                            self.state.keys[index],
-                            self.state.values[index],
-                            self.state.tables[index],
-                            scratch.rel,
-                            bank,
-                            scratch.sink,
-                            clips,
-                            scratch.attn_bf16,
-                            Deviceptr(0),
-                            1,
-                            position,
-                            plan.rank_kv_heads(),
-                            groups,
-                            if sliding { schedule.window } else { 0 },
-                            // A sliding layer's cache is its window and is read as a ring; a
-                            // full layer's is the context and is addressed absolutely.
-                            if sliding { cache_rows } else { 0 },
-                            schedule.rel_extent,
-                            schedule.tau.at(position),
-                        ))?;
-                    }
-                    (Op::ResidualAdd, _) => {
-                        if layer == 0 {
-                            self.rms(&shared, "mixed", self.state.scratch.mixed, hidden)?;
-                        }
-                        let delta = match previous_conv {
-                            Some(ConvSlot::Mlp) => self.state.scratch.mixed,
-                            _ => self.state.scratch.delta,
-                        };
-                        run(shared.launch(
-                            shared.kernels.residual_add,
-                            (flat(hidden), 1, 1),
-                            (ELEMENT_BLOCK, 1, 1),
-                            &[
-                                self.state.scratch.x.0,
-                                delta.0,
-                                self.state.scratch.x.0,
-                                1,
-                                hidden as u64,
-                            ],
-                        ))?;
-                        previous_conv = None;
-                    }
-                    (Op::BlockResidual, Target::Input(ResidualInput::Mlp)) => {
-                        let queries = self.weight(step.weights[0]);
-                        run(shared.block_residual(
-                            self.state.summaries,
-                            self.state.scratch.x,
-                            queries,
-                            self.state.scratch.rows,
-                            self.state.scratch.residual_stats,
-                            self.state.blocks,
-                            1,
-                            1,
-                            0,
-                        ))?;
-                    }
-                    (Op::Router, _) => {
-                        let bias = self.weight(step.weights[0]);
-                        if trace_on() && layer == 0 {
-                            self.rms(
-                                &shared,
-                                "row router_logits",
-                                self.state.scratch.router_logits,
-                                config.n_routed_experts,
-                            )?;
-                        }
-                        run(shared.launch(
-                            shared.kernels.router,
-                            (1, 1, 1),
-                            (ROUTER_BLOCK, 1, 1),
-                            &[
-                                self.state.scratch.router_logits.0,
-                                bias.0,
-                                self.state.scratch.indices.0,
-                                self.state.scratch.shares.0,
-                                config.n_routed_experts as u64,
-                                config.num_experts_per_tok as u64,
-                                bits(config.route_scale as f32),
-                            ],
-                        ))?;
-                    }
-                    (Op::ExpertGateUp, Target::Band(BandOp::GateUp)) => {
-                        let activation = &schedule.steps[cursor + 1];
-                        let down = &schedule.steps[cursor + 2];
-                        self.run_band(&shared, index, step, activation, down)?;
-                        // The band's three launches and its local mix; the all-reduce that
-                        // follows them is the next step and stays the walk's.
-                        cursor += 4;
-                        continue;
-                    }
-                    (Op::Collective(Collective::AttentionDelta), _) => {
-                        // The output projection sharded the heads, its contraction axis, so the
-                        // dense result is a partial sum of every element of the layer's attention
-                        // output. The convolution that follows reads a complete row.
-                        self.all_reduce(&shared, self.state.scratch.delta, hidden)?;
-                        if trace_on() {
-                            let label = format!("attn_proj layer {layer}");
-                            self.rms(&shared, &label, self.state.scratch.delta, hidden)?;
-                        }
-                    }
-                    (Op::Collective(Collective::ExpertDelta), _) => {
-                        // Each rank mixed its own experts and zeroed the slots it does not own,
-                        // so the sum over ranks is the layer's whole expert contribution; under
-                        // the row split each rank mixed its own rows, which the gather joins.
-                        band_exchange(&shared, &self.state.scratch, 1)?;
-                    }
-                    (Op::Collective(_), _) => {}
-                    (op, target) => {
-                        return Err(Self::fail(format!(
-                            "layer {layer}: the schedule's {op:?} at {target:?} has no device \
-                             dispatch"
+                            self.state.summary_rows
                         )));
                     }
+                    let destination = self
+                        .state
+                        .summaries
+                        .offset(self.blocks * hidden * std::mem::size_of::<f32>());
+                    run(shared
+                        .cuda
+                        .copy_dtod(
+                            &destination,
+                            &self.state.scratch.x,
+                            hidden * std::mem::size_of::<f32>(),
+                        )
+                        .map_err(|error| error.to_string()))?;
+                    self.blocks += 1;
+                    // At a boundary the sublayer output *is* the stream: there is no additive
+                    // residual and the pre-attention stream is now a summary.
+                    run(shared
+                        .cuda
+                        .copy_dtod(
+                            &self.state.scratch.x,
+                            &self.state.scratch.delta,
+                            hidden * std::mem::size_of::<f32>(),
+                        )
+                        .map_err(|error| error.to_string()))?;
                 }
-                cursor += 1;
+                (Op::RmsNorm, Target::Norm(role)) => {
+                    let weight = self.weight(step.weights[0]);
+                    let (source, destination) = match (role, sliding) {
+                        (NormRole::Stream, _) => (self.state.scratch.x, self.state.scratch.normed),
+                        (NormRole::Attention, _) => {
+                            (self.state.scratch.rows, self.state.scratch.normed)
+                        }
+                        (NormRole::Query, false) => {
+                            (self.state.scratch.rows, self.state.scratch.normed)
+                        }
+                        (NormRole::Key, false) => (
+                            self.state.scratch.rows.offset(hidden * 4),
+                            self.state.scratch.normed.offset(hidden * 4),
+                        ),
+                        (NormRole::Value, false) => (
+                            self.state.scratch.rows.offset(2 * hidden * 4),
+                            self.state.scratch.normed.offset(2 * hidden * 4),
+                        ),
+                        (NormRole::Mlp, _) => (self.state.scratch.rows, self.state.scratch.normed),
+                        (other, _) => {
+                            return Err(device_error(format!(
+                                "layer {layer}: norm role {other:?} is not an input norm"
+                            )));
+                        }
+                    };
+                    run(shared.rmsnorm(source, weight, destination, 1, hidden))?;
+                    if trace_on() && layer == 0 && matches!(role, NormRole::Mlp) {
+                        self.rms(&shared, "row mlp_norm", destination, hidden)?;
+                    }
+                }
+                (Op::Gemv, Target::Project(projection)) => {
+                    let normed = self.state.scratch.normed;
+                    let io = |projection: Projection| match projection {
+                        Projection::Query => {
+                            Ok((normed, self.state.scratch.q, heads * head_dim, hidden))
+                        }
+                        Projection::Gate => {
+                            Ok((normed, self.state.scratch.gate, heads * head_dim, hidden))
+                        }
+                        Projection::Key => Ok((
+                            if sliding {
+                                normed
+                            } else {
+                                normed.offset(hidden * 4)
+                            },
+                            self.state.scratch.k,
+                            kv_width,
+                            hidden,
+                        )),
+                        Projection::Value => Ok((
+                            if sliding {
+                                normed
+                            } else {
+                                normed.offset(2 * hidden * 4)
+                            },
+                            self.state.scratch.v,
+                            kv_width,
+                            hidden,
+                        )),
+                        Projection::Relative => {
+                            Ok((normed, self.state.scratch.rel, heads * config.d_rel, hidden))
+                        }
+                        Projection::Sink => Ok((normed, self.state.scratch.sink, heads, hidden)),
+                        Projection::AttentionOut => Ok((
+                            self.state.scratch.attn,
+                            self.state.scratch.delta,
+                            hidden,
+                            heads * head_dim,
+                        )),
+                        Projection::Router => Ok((
+                            normed,
+                            self.state.scratch.router_logits,
+                            config.n_routed_experts,
+                            hidden,
+                        )),
+                        Projection::Head => Err(device_error("the head is a global step")),
+                    };
+                    let (input, out, rows, columns) = io(projection)?;
+                    // The projections that follow over the same input go out with this one,
+                    // up to four a launch: a sliding layer's six attention projections all
+                    // read the one normed row, so they are two launches rather than six. A
+                    // fused row's sum is its own launch's bits (Shared::gemv_fused).
+                    let mut parts = [(Deviceptr(0), Deviceptr(0), 0usize); GEMV_FUSED];
+                    parts[0] = (self.weight(step.weights[0]), out, rows);
+                    let mut fused = 1;
+                    while fused < GEMV_FUSED {
+                        let Some(next) = schedule.steps.get(cursor + fused) else {
+                            break;
+                        };
+                        let (Op::Gemv, Target::Project(following)) = (next.op, next.target) else {
+                            break;
+                        };
+                        let (next_input, next_out, next_rows, next_columns) = io(following)?;
+                        if next_input.0 != input.0 || next_columns != columns {
+                            break;
+                        }
+                        parts[fused] = (self.weight(next.weights[0]), next_out, next_rows);
+                        fused += 1;
+                    }
+                    if fused > 1 {
+                        run(shared.gemv_fused(&parts[..fused], input, columns, 1))?;
+                        cursor += fused;
+                        continue;
+                    }
+                    run(shared.gemv(parts[0].0, input, out, rows, columns))?;
+                    if layer == 0 && matches!(projection, Projection::AttentionOut) {
+                        self.rms(&shared, "attention_out", out, rows)?;
+                    }
+                }
+                (Op::ShortConv, Target::Conv(slot)) => {
+                    let taps = self.weight(step.weights[0]);
+                    let (input, out, channels, state) = match slot {
+                        ConvSlot::Key => (
+                            self.state.scratch.k,
+                            self.state.scratch.k_next,
+                            kv_width,
+                            self.state.conv[layer][0],
+                        ),
+                        ConvSlot::Value => (
+                            self.state.scratch.v,
+                            self.state.scratch.v_next,
+                            kv_width,
+                            self.state.conv[layer][1],
+                        ),
+                        ConvSlot::Attention => (
+                            self.state.scratch.delta,
+                            self.state.scratch.delta,
+                            hidden,
+                            self.state.conv[layer][2],
+                        ),
+                        ConvSlot::Mlp => (
+                            self.state.scratch.mixed,
+                            self.state.scratch.mixed,
+                            hidden,
+                            self.state.conv[layer][3],
+                        ),
+                    };
+                    run(shared.launch(
+                        shared.kernels.short_conv,
+                        (flat(channels), 1, 1),
+                        (ELEMENT_BLOCK, 1, 1),
+                        &[
+                            input.0,
+                            taps.0,
+                            state.0,
+                            out.0,
+                            channels as u64,
+                            shared.kernel_width() as u64,
+                        ],
+                    ))?;
+                    previous_conv = Some(slot);
+                }
+                (Op::ShortConvDynamic, Target::Conv(slot)) => {
+                    let static_taps = self.weight(step.weights[0]);
+                    let projection = self.weight(step.weights[1]);
+                    let (input, out, state, source) = match slot {
+                        ConvSlot::Key => (
+                            self.state.scratch.k,
+                            self.state.scratch.k_next,
+                            self.state.conv[layer][0],
+                            self.state.scratch.normed.offset(hidden * 4),
+                        ),
+                        ConvSlot::Value => (
+                            self.state.scratch.v,
+                            self.state.scratch.v_next,
+                            self.state.conv[layer][1],
+                            self.state.scratch.normed.offset(2 * hidden * 4),
+                        ),
+                        other => {
+                            return Err(device_error(format!(
+                                "layer {layer}: a dynamic convolution has no {other:?} slot"
+                            )));
+                        }
+                    };
+                    // The dynamic taps are a projection of this slot's input, one kernel width
+                    // a key/value head.
+                    let taps = plan.rank_kv_heads() * shared.kernel_width();
+                    run(shared.gemv(projection, source, self.state.scratch.taps, taps, hidden))?;
+                    run(shared.launch(
+                        shared.kernels.short_conv_dynamic,
+                        (flat(kv_width), 1, 1),
+                        (ELEMENT_BLOCK, 1, 1),
+                        &[
+                            input.0,
+                            static_taps.0,
+                            self.state.scratch.taps.0,
+                            state.0,
+                            out.0,
+                            kv_width as u64,
+                            shared.kernel_width() as u64,
+                            head_dim as u64,
+                        ],
+                    ))?;
+                    previous_conv = Some(slot);
+                }
+                (Op::Widen, _) => {
+                    run(shared.launch(
+                        shared.kernels.widen,
+                        (flat(heads * head_dim), 1, 1),
+                        (ELEMENT_BLOCK, 1, 1),
+                        &[
+                            self.state.scratch.attn_bf16.0,
+                            self.state.scratch.attn.0,
+                            (heads * head_dim) as u64,
+                        ],
+                    ))?;
+                }
+                (Op::KvStore, _) => {
+                    if trace_on() {
+                        let rank = plan.tp().rank();
+                        let read = |pointer: Deviceptr, count: usize| -> Vec<f32> {
+                            let mut bytes = vec![0u8; count * 4];
+                            let _ = shared.cuda.copy_dtoh(&mut bytes, &pointer);
+                            from_bytes(&bytes)
+                        };
+                        let q = read(self.state.scratch.q, 2);
+                        let k = read(self.state.scratch.k_next, 2);
+                        let v = read(self.state.scratch.v_next, 2);
+                        let gate = read(self.state.scratch.gate, 1);
+                        let sink = read(self.state.scratch.sink, 1);
+                        let rel = read(self.state.scratch.rel, 1);
+                        eprintln!(
+                            "[inkling] device rank {rank} layer {layer} q={:.6} {:.6} g={:.6}                                  s={:.6} r={:.6} k={:.6} {:.6} v={:.6} {:.6}",
+                            q[0], q[1], gate[0], sink[0], rel[0], k[0], k[1], v[0], v[1]
+                        );
+                    }
+                    // A ring cache indexes by the position modulo its length; the attention
+                    // body is given the absolute position and maps it itself.
+                    let slot_position = position % cache_rows.max(1);
+                    run(shared.launch(
+                        shared.kernels.kv_store,
+                        (flat(kv_width), 1, 1),
+                        (ELEMENT_BLOCK, 1, 1),
+                        &[
+                            self.state.scratch.k_next.0,
+                            self.state.scratch.v_next.0,
+                            self.state.keys[index].0,
+                            self.state.values[index].0,
+                            1,
+                            slot_position as u64,
+                            kv_width as u64,
+                            // The single-row walk wraps the slot here; a chunk passes the
+                            // ring length and lets the entry wrap each of its rows.
+                            0,
+                        ],
+                    ))?;
+                }
+                (Op::Attention, _) => {
+                    let bank = self.weight(step.weights[0]);
+                    let scratch = &self.state.scratch;
+                    run(shared.attention_rows(
+                        scratch,
+                        index,
+                        scratch.q,
+                        scratch.gate,
+                        self.state.keys[index],
+                        self.state.values[index],
+                        self.state.tables[index],
+                        scratch.rel,
+                        bank,
+                        scratch.sink,
+                        clips,
+                        scratch.attn_bf16,
+                        Deviceptr(0),
+                        1,
+                        position,
+                        plan.rank_kv_heads(),
+                        groups,
+                        if sliding { schedule.window } else { 0 },
+                        // A sliding layer's cache is its window and is read as a ring; a
+                        // full layer's is the context and is addressed absolutely.
+                        if sliding { cache_rows } else { 0 },
+                        schedule.rel_extent,
+                        schedule.tau.at(position),
+                    ))?;
+                }
+                (Op::ResidualAdd, _) => {
+                    if layer == 0 {
+                        self.rms(&shared, "mixed", self.state.scratch.mixed, hidden)?;
+                    }
+                    let delta = match previous_conv {
+                        Some(ConvSlot::Mlp) => self.state.scratch.mixed,
+                        _ => self.state.scratch.delta,
+                    };
+                    run(shared.launch(
+                        shared.kernels.residual_add,
+                        (flat(hidden), 1, 1),
+                        (ELEMENT_BLOCK, 1, 1),
+                        &[
+                            self.state.scratch.x.0,
+                            delta.0,
+                            self.state.scratch.x.0,
+                            1,
+                            hidden as u64,
+                        ],
+                    ))?;
+                    previous_conv = None;
+                }
+                (Op::BlockResidual, Target::Input(ResidualInput::Mlp)) => {
+                    let queries = self.weight(step.weights[0]);
+                    run(shared.block_residual(
+                        self.state.summaries,
+                        self.state.scratch.x,
+                        queries,
+                        self.state.scratch.rows,
+                        self.state.scratch.residual_stats,
+                        self.blocks,
+                        1,
+                        1,
+                        0,
+                    ))?;
+                }
+                (Op::Router, _) => {
+                    let bias = self.weight(step.weights[0]);
+                    if trace_on() && layer == 0 {
+                        self.rms(
+                            &shared,
+                            "row router_logits",
+                            self.state.scratch.router_logits,
+                            config.n_routed_experts,
+                        )?;
+                    }
+                    run(shared.router_rows(
+                        self.state.scratch.router_logits,
+                        bias,
+                        self.state.scratch.indices,
+                        self.state.scratch.shares,
+                        1,
+                    ))?;
+                }
+                (Op::ExpertGateUp, Target::Band(BandOp::GateUp)) => {
+                    let activation = &schedule.steps[cursor + 1];
+                    let down = &schedule.steps[cursor + 2];
+                    self.run_band(&shared, index, step, activation, down)?;
+                    // The band's three launches and its local mix; the all-reduce that
+                    // follows them is the next step and stays the walk's.
+                    cursor += 4;
+                    continue;
+                }
+                (Op::Collective(Collective::AttentionDelta), _) => {
+                    // The output projection sharded the heads, its contraction axis, so the
+                    // dense result is a partial sum of every element of the layer's attention
+                    // output. The convolution that follows reads a complete row.
+                    self.all_reduce(&shared, self.state.scratch.delta, hidden)?;
+                    if trace_on() {
+                        let label = format!("attn_proj layer {layer}");
+                        self.rms(&shared, &label, self.state.scratch.delta, hidden)?;
+                    }
+                }
+                (Op::Collective(Collective::ExpertDelta), _) => {
+                    // Each rank mixed its own experts and zeroed the slots it does not own,
+                    // so the sum over ranks is the layer's whole expert contribution; under
+                    // the row split each rank mixed its own rows, which the gather joins.
+                    band_exchange(&shared, &self.state.scratch, 1)?;
+                }
+                (Op::Collective(_), _) => {}
+                (op, target) => {
+                    return Err(device_error(format!(
+                        "layer {layer}: the schedule's {op:?} at {target:?} has no device \
+                             dispatch"
+                    )));
+                }
             }
-            if trace_on() {
-                let mut probe = vec![0u8; hidden * 4];
-                shared
-                    .cuda
-                    .copy_dtoh(&mut probe, &self.state.scratch.x)
-                    .map_err(Self::fail)?;
-                let values: Vec<f32> = probe
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|word| f32::from_le_bytes(*word))
-                    .collect();
-                let rms =
-                    (values.iter().map(|value| value * value).sum::<f32>() / hidden as f32).sqrt();
-                eprintln!(
-                    "[inkling] row rank {} layer {layer} x0={:.5} x1={:.5} rms={rms:.5}",
-                    plan.tp().rank(),
-                    values[0],
-                    values[1]
-                );
-            }
+            cursor += 1;
         }
+        if to == schedule.steps.len() && trace_on() {
+            let mut probe = vec![0u8; hidden * 4];
+            shared
+                .cuda
+                .copy_dtoh(&mut probe, &self.state.scratch.x)
+                .map_err(device_error)?;
+            let values: Vec<f32> = probe
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word))
+                .collect();
+            let rms =
+                (values.iter().map(|value| value * value).sum::<f32>() / hidden as f32).sqrt();
+            eprintln!(
+                "[inkling] row rank {} layer {layer} x0={:.5} x1={:.5} rms={rms:.5}",
+                plan.tp().rank(),
+                values[0],
+                values[1]
+            );
+        }
+        self.cursor = cursor;
+        self.previous_conv = previous_conv;
+        Ok(())
+    }
 
+    /// The epilogue and the row's logits read back.
+    fn finish(self) -> Result<Vec<f32>, BackendError> {
+        let shared = Arc::clone(&self.shared);
+        let config = &shared.config;
+        let plan = &shared.plan;
+        let hidden = shared.hidden();
+        let run = |result: Result<(), String>| result.map_err(device_error);
         for step in plan.epilogue() {
             match (step.op, step.target) {
                 (Op::BlockResidual, Target::Input(ResidualInput::Output)) => {
@@ -6349,7 +6230,7 @@ impl InklingDeviceSession {
                         queries,
                         self.state.scratch.final_row,
                         self.state.scratch.residual_stats,
-                        self.state.blocks,
+                        self.blocks,
                         1,
                         1,
                         0,
@@ -6365,7 +6246,7 @@ impl InklingDeviceSession {
                         1,
                         hidden,
                     ))?;
-                    if let Some(sink) = taps {
+                    if let Some(sink) = self.taps {
                         sink.capture(&shared, self.state.scratch.final_row, 1, FINAL_TAP)?;
                     }
                 }
@@ -6415,31 +6296,75 @@ impl InklingDeviceSession {
                     ))?;
                 }
                 (op, target) => {
-                    return Err(Self::fail(format!(
+                    return Err(device_error(format!(
                         "the schedule's epilogue {op:?} at {target:?} has no device dispatch"
                     )));
                 }
             }
         }
 
-        self.state.position += 1;
-        shared.cuda.synchronize().map_err(Self::fail)?;
+        shared.cuda.synchronize().map_err(device_error)?;
         // A doorbell round that was given up leaves its fold on whatever was in the slots; the
         // logits are not read back over one.
-        shared.exchange.check_device().map_err(Self::fail)?;
+        shared.exchange.check_device().map_err(device_error)?;
         let padded = plan.rank_vocab() * shared.exchange.world();
         let unpadded = config.unpadded_vocab_size.min(padded).max(1);
         let mut bytes = vec![0u8; unpadded * 2];
         shared
             .cuda
             .copy_dtoh(&mut bytes, &self.state.scratch.logits_bf16)
-            .map_err(Self::fail)?;
+            .map_err(device_error)?;
         Ok(bytes
             .as_chunks::<2>()
             .0
             .iter()
             .map(|pair| bf16_to_f32(u16::from_le_bytes(*pair)))
             .collect())
+    }
+
+    fn weight(&self, index: usize) -> Deviceptr {
+        self.shared.weights.get(index).pointer
+    }
+
+    /// One all-reduce of a residual-width f32 vector, in place.
+    ///
+    /// Every collective this arm performs over the hidden stream is a sum of partial sums, so the
+    /// exchange is the same staged round-trip whatever produced the partial: a download, the
+    /// transport's sum, an upload.
+    fn all_reduce(
+        &self,
+        shared: &Shared,
+        pointer: Deviceptr,
+        elements: usize,
+    ) -> Result<(), BackendError> {
+        exchange_sum(shared, pointer, elements)
+    }
+
+    /// The root-mean-square of one f32 buffer, for the trace. A debug read: it synchronises.
+    fn rms(
+        &self,
+        shared: &Shared,
+        label: &str,
+        pointer: Deviceptr,
+        elements: usize,
+    ) -> Result<(), BackendError> {
+        if !trace_on() {
+            return Ok(());
+        }
+        let mut bytes = vec![0u8; elements * 4];
+        shared
+            .cuda
+            .copy_dtoh(&mut bytes, &pointer)
+            .map_err(device_error)?;
+        let values: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect();
+        let rms = (values.iter().map(|value| value * value).sum::<f32>() / elements as f32).sqrt();
+        eprintln!("[inkling] {label} rms={rms:.5} first={:.5}", values[0]);
+        Ok(())
     }
 
     /// The routed band: each selected expert's three launches, then the weighted mix.
@@ -6468,11 +6393,11 @@ impl InklingDeviceSession {
         shared
             .cuda
             .copy_dtoh(&mut index_bytes, &self.state.scratch.indices)
-            .map_err(Self::fail)?;
+            .map_err(device_error)?;
         shared
             .cuda
             .copy_dtoh(&mut share_bytes, &self.state.scratch.shares)
-            .map_err(Self::fail)?;
+            .map_err(device_error)?;
         let selected: Vec<usize> = index_bytes
             .as_chunks::<4>()
             .0
@@ -6518,7 +6443,7 @@ impl InklingDeviceSession {
                             2 * intermediate,
                             hidden,
                         )
-                        .map_err(Self::fail)?;
+                        .map_err(device_error)?;
                 }
                 ExpertBody::NvFp4 | ExpertBody::MxFp8 => {
                     let scale_offset =
@@ -6549,7 +6474,7 @@ impl InklingDeviceSession {
                                 0,
                             ],
                         )
-                        .map_err(Self::fail)?;
+                        .map_err(device_error)?;
                 }
             }
             if trace_on() && layer == 0 && self.state.position == 0 {
@@ -6570,7 +6495,7 @@ impl InklingDeviceSession {
                         bits(config.mlp_up_softcap as f32),
                     ],
                 )
-                .map_err(Self::fail)?;
+                .map_err(device_error)?;
             let down_offset = local * codes_bytes(hidden, intermediate, schedule.experts);
             let partial = partials.offset(slot * hidden * 4);
             match schedule.experts {
@@ -6583,7 +6508,7 @@ impl InklingDeviceSession {
                             hidden,
                             intermediate,
                         )
-                        .map_err(Self::fail)?;
+                        .map_err(device_error)?;
                 }
                 ExpertBody::NvFp4 | ExpertBody::MxFp8 => {
                     let scale_offset = local * scales_bytes(hidden, intermediate, schedule.experts);
@@ -6613,7 +6538,7 @@ impl InklingDeviceSession {
                                 0,
                             ],
                         )
-                        .map_err(Self::fail)?;
+                        .map_err(device_error)?;
                 }
             }
             if trace_on() && layer == 0 && self.state.position == 0 {
@@ -6629,7 +6554,7 @@ impl InklingDeviceSession {
         shared
             .cuda
             .copy_htod(&self.state.scratch.scales, &scale_bytes)
-            .map_err(Self::fail)?;
+            .map_err(device_error)?;
         band_mix(shared, &self.state.scratch, 1)?;
         if trace_on() && layer == 0 {
             eprintln!("[inkling] row router layer 0 slots {selected:?} shares {shares:?}");

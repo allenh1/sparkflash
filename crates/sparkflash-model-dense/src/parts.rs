@@ -30,14 +30,20 @@
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
 use sparkflash_model::backend::BackendError;
 use sparkflash_model::{Architecture, Part, TpPlan};
+use sparkflash_ops::calls::RmsNorm;
 use sparkflash_ops::formats::{Bf16, FormatKind, Mat};
+use sparkflash_ops::moe::Launch;
 use sparkflash_ops::naming::{LayerNames, TensorNames};
 use sparkflash_ops::projection::WidePolicy;
+pub use sparkflash_ops::roles::SegmentRows;
+use sparkflash_ops::roles::{DeviceCx, Launcher};
 use sparkflash_ops::widen::LedgerRow;
 use sparkflash_runtime::{PartExec, PartHost, PartRegistry, RankSplit, Region};
 use sparkflash_weights::WeightSource;
 
-use super::{Buffers, DEVICE, DenseMlp, Gdn, Gqa, RoutedExperts, Sequence, Shape, Shared, Uploads};
+use super::{
+    Buffers, DEVICE, DenseMlp, Gdn, Gqa, Proj, RoutedExperts, Sequence, Shape, Shared, Uploads,
+};
 
 /// The shared dense device arm, as the host its parts plug into.
 #[derive(Debug, Clone, Copy)]
@@ -57,11 +63,16 @@ pub type DensePart = Box<dyn PartExec<Dense> + Send + Sync>;
 /// The executors a dense backend builds its walk from, by part kind.
 pub type DenseParts = PartRegistry<Dense>;
 
+/// A family the dense arm serves with parts of its own: its `config.json` `model_type`, and its
+/// crate's registry (the catalogue plus the family's parts).
+pub type DenseFamily = (&'static str, fn() -> DenseParts);
+
 impl Dense {
     /// The catalogue parts' executors: every part the arm runs without a model crate.
     #[must_use]
     pub fn catalogue() -> DenseParts {
         let mut parts = DenseParts::new();
+        // The order and the kinds are [CATALOGUE_KINDS]'s.
         let registered = [
             parts.register(Part::GqaAttention, |open: &mut OpenCx<'_>| open.gqa()),
             parts.register(Part::GdnScan, |open: &mut OpenCx<'_>| open.gdn()),
@@ -74,7 +85,22 @@ impl Dense {
         );
         parts
     }
+
+    /// The kinds `parts` holds an executor for that the catalogue does not: the family's own
+    /// parts, whose layers the arm's own shape rules do not describe. A catalogue kind a family
+    /// replaces is not one of them, since its layers keep the catalogue part's shape.
+    #[must_use]
+    pub fn own(parts: &DenseParts) -> Vec<Part> {
+        parts
+            .kinds()
+            .filter(|kind| !CATALOGUE_KINDS.contains(kind))
+            .collect()
+    }
 }
+
+/// The part kinds [Dense::catalogue] registers.
+pub const CATALOGUE_KINDS: [Part; 4] =
+    [Part::GqaAttention, Part::GdnScan, Part::DenseMlp, Part::Moe];
 
 /// One pass of the walk over one part: `rows` normed rows in, the branch's rows out.
 ///
@@ -92,20 +118,6 @@ pub struct PassCx<'a> {
     pub(crate) slot: usize,
     pub(crate) rows: usize,
     pub(crate) policy: Option<WidePolicy>,
-}
-
-/// One segment of a pass: a run of rows that belong to one sequence.
-#[derive(Debug, Clone, Copy)]
-pub struct SegmentRows<'a> {
-    /// The segment's first row in the pass.
-    pub first: usize,
-    /// Its rows.
-    pub rows: usize,
-    /// The sequence's position before the pass: the segment's first row is this position.
-    pub position: usize,
-    /// The part's regions in this sequence's lane, in the order [PartExec::state] declares
-    /// them. A positional region is backed up to `position + rows` rows.
-    pub regions: &'a [Deviceptr],
 }
 
 impl PassCx<'_> {
@@ -154,7 +166,7 @@ impl PassCx<'_> {
                 first,
                 rows: tokens.len(),
                 position: sequence.position(),
-                regions: &sequence.regions[self.slot],
+                regions: &sequence.lane.regions[self.slot],
             };
             first += tokens.len();
             segment
@@ -181,6 +193,36 @@ impl PassCx<'_> {
         })
     }
 
+    /// The arm's RMSNorm of the pass's rows, f32 `[rows][hidden]`, from `input` into `output`
+    /// under the gains at `weight`, at the arm's epsilon and gain convention: the norm the walk
+    /// runs before every part. `input` and `output` are different buffers.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn norm(
+        &self,
+        input: Deviceptr,
+        weight: Deviceptr,
+        output: Deviceptr,
+    ) -> Result<(), BackendError> {
+        let shared = self.shared;
+        shared.norm(
+            RmsNorm::new(input.0, weight.0, output.0, shared.hidden, shared.eps),
+            self.rows,
+        )
+    }
+
+    /// Copies the pass's rows, f32 `[rows][hidden]`, from `from` to `to` on the walk's stream.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn copy_rows(&self, from: Deviceptr, to: Deviceptr) -> Result<(), BackendError> {
+        self.shared
+            .cuda
+            .copy_dtod_async(&to, &from, self.rows * self.shared.hidden * 4)
+            .map_err(|error| BackendError::new(DEVICE, format!("the rows' copy: {error}")))
+    }
+
     /// Launches `kernel` on the walk's stream.
     ///
     /// # Errors
@@ -193,6 +235,58 @@ impl PassCx<'_> {
         args: &[u64],
     ) -> Result<(), BackendError> {
         self.shared.launch(kernel, (grid, block), args)
+    }
+}
+
+impl Launcher for PassCx<'_> {
+    fn launch(
+        &self,
+        kernel: impl Into<Kernel>,
+        launch: Launch,
+        args: &[u64],
+    ) -> Result<(), BackendError> {
+        self.shared.launch(kernel, launch, args)
+    }
+}
+
+/// The dense host as a role body's device: its own projection dispatch under the pass's policy,
+/// its row sums at any width, and the walk's one stream.
+impl DeviceCx for PassCx<'_> {
+    type Linear = Proj;
+
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn segments(&self) -> impl Iterator<Item = SegmentRows<'_>> + '_ {
+        PassCx::segments(self)
+    }
+
+    fn share(&self) -> Option<TpPlan> {
+        let plan = self.shared.shard.0;
+        (plan.world() > 1).then_some(plan)
+    }
+
+    fn project(
+        &self,
+        linear: &Proj,
+        input: Deviceptr,
+        output: Deviceptr,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        self.shared
+            .project(linear, self.b, input.0, output.0, rows, self.policy)
+    }
+
+    fn sum(&self, partial: Deviceptr, rows: usize, width: usize) -> Result<(), BackendError> {
+        self.shared.sum_width(partial, rows, width)
+    }
+
+    fn upload(&self, to: Deviceptr, bytes: &[u8]) -> Result<(), BackendError> {
+        self.shared
+            .cuda
+            .copy_htod(&to, bytes)
+            .map_err(|error| BackendError::new(DEVICE, format!("an upload: {error}")))
     }
 }
 
@@ -280,6 +374,15 @@ impl<'a> OpenCx<'a> {
         self.up
             .rows
             .push(LedgerRow::new(name, stored, arithmetic, bytes_per_token));
+    }
+
+    /// Uploads the BF16 vector `name` of `width` values (a norm's gains, a scale), counted with
+    /// the weights and stated in the boot format ledger.
+    ///
+    /// # Errors
+    /// A tensor at another shape or dtype, or an upload the device refuses.
+    pub fn vector(&mut self, name: &str, width: usize) -> Result<Deviceptr, String> {
+        self.up.vector(name, width)
     }
 
     /// Names a BF16 projection the arm's row GEMV reads for a packed copy

@@ -100,23 +100,29 @@ use sparkflash_kernels::images::{self, Image};
 use sparkflash_kernels::lane_memory::{self, BackError, LanePlans, Layout, SequenceLanes};
 use sparkflash_model::{BackendError, Part, StepCost};
 use sparkflash_ops::OpPlan;
-use sparkflash_ops::calls::{self, Call, RmsNorm};
+use sparkflash_ops::calls::RmsNorm;
 use sparkflash_ops::dflash::{DraftDevice, DraftScratch, GpuDflash2};
 use sparkflash_ops::formats::{
     Bf16, CodePlanes, F32 as F32Format, FormatKind, Fp8E4m3, Mat, Scales, Tensor,
     upload as upload_format,
 };
-use sparkflash_ops::gdn::{self, CONV_HISTORY, GDN_KEY, GDN_QK_ROW, GDN_VALUE};
+use sparkflash_ops::gdn::{
+    CONV_HISTORY, ChunkConv, ConvRows, GDN_KEY, GDN_QK_ROW, GDN_VALUE, GatedNorm, TokenConv,
+};
 use sparkflash_ops::gemv::{
     GEMV_MAX_BATCH, GemvDevice, GpuMat, GpuMatE4m3, TILED_GEMV_BLOCKS, TILED_GEMV_PARTIALS,
     TILED_GEMV_ROUND, gemv_e4m3, tiled_gemv_e4m3_splits, tiled_gemv_splits,
 };
 use sparkflash_ops::indexer::{IndexerPass, MAX_BUDGET_BLOCKS, MAX_SELECTED_TOKENS};
-use sparkflash_ops::moe::{MoePlanCall, combine_grid};
+use sparkflash_ops::moe::{Launch, MoePlanCall, combine_grid};
 use sparkflash_ops::packed::{self, Form, PackedSet, Placement, Tiled};
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::projection::{
     Fp8Tile, Route, WIDE_SHARED, WidePolicy, WideTile, fp8_tile_fits,
+};
+use sparkflash_ops::roles;
+use sparkflash_ops::roles::{
+    Bound, Embed, FusedSwiGlu, Launcher, LayerNorm, Norm, Router, RouterRows, RouterRule,
 };
 use sparkflash_ops::scan::{ScanKind, ScanPlan};
 use sparkflash_ops::tp::{host_sum, reduce_scatter, reduce_two_shot, takes_two_shots};
@@ -369,15 +375,15 @@ fn moe_items(slots: usize, experts: usize) -> usize {
 /// Q4E_GLM_MAX_POOL, Q4E_GLM_MAX_INDEX_HEADS and Q4E_GLM_MAX_INDEX_DIM, and q4e_attn's head width.
 const MAX_EXPERTS: usize = 512;
 const MAX_TOPK: usize = 64;
-const MAX_HC: usize = 5;
+const MAX_HC: usize = roles::MAX_STREAMS;
 /// Q4E_MHC_COLUMNS: the columns of every stream copy a thread of q4e_mhc_in holds, so the hidden
 /// width is a multiple of [BLOCK] of at most this many. The kernel's array is 16 columns: a lift
 /// to 32 would add some 224 live floats a thread and a larger cap no released config uses
 /// (D98's correction).
-const MHC_COLUMNS: usize = 16;
-const MAX_POOL: usize = 16;
-const MAX_INDEX_HEADS: usize = 32;
-const MAX_INDEX_DIM: usize = 128;
+const MHC_COLUMNS: usize = roles::MIX_COLUMNS;
+const MAX_POOL: usize = roles::MAX_POOL;
+const MAX_INDEX_HEADS: usize = roles::MAX_INDEX_HEADS;
+const MAX_INDEX_DIM: usize = roles::MAX_INDEX_DIM;
 const MAX_ATTENTION_HEAD_DIM: usize = 256;
 
 fn cuda_error(error: String) -> BackendError {
@@ -485,79 +491,6 @@ fn append(into: &mut Vec<u8>, bytes: Vec<u8>) {
 /// one row and 102 against 81 at eight; the 288 x 4,096 router lost at every batch.
 const PACK_MIN_WEIGHTS: usize = 1 << 24;
 
-/// One loaded kernel and the catalogue entry it was resolved from: the image's symbol list and
-/// the catalogue's precision mask are checked at load, so a launch site holds a handle rather
-/// than a name it looked up.
-#[derive(Clone, Copy)]
-struct Bound {
-    /// The loaded driver function.
-    kernel: Kernel,
-}
-
-impl Bound {
-    /// Whether the image exports the symbol and the catalogue carries it at this precision.
-    fn carried(image: Image, symbol: &'static str, precision: Precision) -> Result<(), String> {
-        if !image.exported_symbols().contains(&symbol) {
-            return Err(format!("{} does not export {symbol}", image.name()));
-        }
-        let carried = sparkflash_ops::parts::CATALOGUE.iter().any(|entry| {
-            entry.image == image
-                && entry
-                    .symbols
-                    .iter()
-                    .any(|candidate| candidate.name == symbol && candidate.accepts(precision))
-        });
-        if !carried {
-            return Err(format!(
-                "the catalogue carries no {symbol} in {} accepting {}",
-                image.name(),
-                precision.name()
-            ));
-        }
-        Ok(())
-    }
-
-    /// Resolve a symbol in an image at a precision and load it.
-    ///
-    /// # Errors
-    /// A symbol the image does not export, one the catalogue does not carry at this precision,
-    /// or the driver's load refusal.
-    fn new(
-        cuda: &Cuda,
-        image: Image,
-        cubin: &'static [u8],
-        symbol: &'static str,
-        precision: Precision,
-    ) -> Result<Self, String> {
-        Self::carried(image, symbol, precision)?;
-        let (_, kernel) = cuda.load_named(cubin, symbol)?;
-        Ok(Self { kernel })
-    }
-
-    /// Self::new for a body loaded with a dynamic shared-memory reservation.
-    ///
-    /// # Errors
-    /// As Self::new, or the driver's attribute call.
-    fn shared(
-        cuda: &Cuda,
-        image: Image,
-        cubin: &'static [u8],
-        symbol: &'static str,
-        precision: Precision,
-        shared_bytes: u32,
-    ) -> Result<Self, String> {
-        Self::carried(image, symbol, precision)?;
-        let (_, kernel) = cuda.load_named_shared(cubin, symbol, shared_bytes)?;
-        Ok(Self { kernel })
-    }
-}
-
-impl From<Bound> for Kernel {
-    fn from(bound: Bound) -> Self {
-        bound.kernel
-    }
-}
-
 /// The kernels a rank launches, by name from the pack's cubin.
 #[derive(Clone, Copy)]
 struct Kernels {
@@ -577,9 +510,8 @@ struct Kernels {
     mhc_in: Bound,
     mhc_post: Bound,
     sum_slots: Bound,
-    rmsnorm: Bound,
-    rmsnorm_rows: Bound,
-    conv: Bound,
+    norm: Norm,
+    conv: TokenConv,
     kda_decay: Bound,
     recur: Bound,
     /// A bulk chunk's convolution and recurrence (Qwen's prefill image,
@@ -587,13 +519,12 @@ struct Kernels {
     /// advanced, the token kernel's products in its order; the rows' normed q and k and beta,
     /// the scan with the state in registers, and the gated norm. The token kernels ([Self::conv],
     /// [Self::recur]) stay the decode and verify path, whose bits a replay is defined by.
-    conv_rows: Bound,
-    conv_history: Bound,
+    chunk_conv: ChunkConv,
     kda_prep: Bound,
     kda_scan: Bound,
-    kda_gate: Bound,
+    kda_gate: GatedNorm,
     copy_flat: Bound,
-    layer_norm: Bound,
+    layer_norm: LayerNorm,
     pool: Bound,
     index_scores: Bound,
     pick: Bound,
@@ -607,8 +538,8 @@ struct Kernels {
     mla_softmax: Bound,
     mla_mix: Bound,
     mla_project: Bound,
-    swiglu: Bound,
-    router: Bound,
+    swiglu: FusedSwiGlu,
+    router: Router,
     combine: Bound,
     fold: Bound,
     prefetch_l2: Bound,
@@ -802,18 +733,22 @@ impl Kernels {
             mhc_in: decode("q4e_mhc_in", Precision::Bf16)?,
             mhc_post: decode("q4e_mhc_post", Precision::Bf16)?,
             sum_slots: token("q4e_sum_slots", Precision::Bf16)?,
-            rmsnorm: token("q4e_rmsnorm", Precision::Bf16)?,
-            rmsnorm_rows: token("q4e_rmsnorm_rows", Precision::Bf16)?,
-            conv: token("q4e_gdn_conv", Precision::Bf16)?,
+            norm: Norm::new(
+                token("q4e_rmsnorm", Precision::Bf16)?,
+                Some(token("q4e_rmsnorm_rows", Precision::Bf16)?),
+            )?,
+            conv: TokenConv::new(token("q4e_gdn_conv", Precision::Bf16)?)?,
             kda_decay: token("q4e_kda_decay", Precision::Bf16)?,
             recur,
-            conv_rows: scan("q4p_gdn_conv", Precision::Bf16)?,
-            conv_history: scan("q4p_gdn_conv_state", Precision::Bf16)?,
+            chunk_conv: ChunkConv::new(
+                scan("q4p_gdn_conv", Precision::Bf16)?,
+                scan("q4p_gdn_conv_state", Precision::Bf16)?,
+            )?,
             kda_prep: scan("q4p_kda_prep", Precision::Bf16)?,
             kda_scan: scan("q4p_kda_scan", Precision::Bf16)?,
-            kda_gate: scan("q4p_gdn_gate", Precision::Bf16)?,
+            kda_gate: GatedNorm::new(scan("q4p_gdn_gate", Precision::Bf16)?)?,
             copy_flat: token("q4e_copy_flat", Precision::F32)?,
-            layer_norm: decode("q4e_layer_norm", Precision::Bf16)?,
+            layer_norm: LayerNorm::new(decode("q4e_layer_norm", Precision::Bf16)?)?,
             pool: decode("q4e_glm_pool", Precision::Bf16)?,
             index_scores: decode("q4e_glm_index_scores", Precision::Bf16)?,
             pick: decode("q4e_glm_pick", Precision::Bf16)?,
@@ -824,8 +759,8 @@ impl Kernels {
             mla_softmax: decode("q4e_glm_mla_softmax", Precision::Bf16)?,
             mla_mix: decode("q4e_glm_mla_mix", Precision::Bf16)?,
             mla_project: decode("q4e_glm_mla_project", Precision::Bf16)?,
-            swiglu: decode("q4e_swiglu_limited", Precision::Bf16)?,
-            router: decode("q4e_noaux_router", Precision::Bf16)?,
+            swiglu: FusedSwiGlu::new(decode("q4e_swiglu_limited", Precision::Bf16)?)?,
+            router: Router::new(decode("q4e_noaux_router", Precision::Bf16)?)?,
             combine: moe("q4e_moe_combine", Precision::Bf16)?,
             prefetch_l2: decode("q4e_prefetch_l2", Precision::F32)?,
             fold: token("q4e_fold_streams", Precision::F32)?,
@@ -2378,13 +2313,13 @@ struct Pending {
 /// Which rows of a step go through the LM head: all of them, or only the last (a prefill chunk
 /// needs one row's logits, not one a token).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeadRows {
+pub(crate) enum HeadRows {
     All,
     Last,
 }
 
 /// What a step hands back for each of its rows.
-trait StepRow: Sized {
+pub(crate) trait StepRow: Sized {
     /// Whether the rows' logits stay on the device for [DeviceRank::last_logits].
     const ON_DEVICE: bool;
     /// The rows of `input` through the LM head.
@@ -2428,7 +2363,7 @@ impl StepRow for u32 {
 /// A row of a greedy step's logits, which stay in `logits` until the rank's next LM head: the
 /// rank, the head that wrote them ([DeviceRank::heads]), the row and the step's rows.
 #[derive(Debug, Clone, Copy)]
-struct LogitsAt {
+pub(crate) struct LogitsAt {
     rank: u64,
     head: u64,
     row: usize,
@@ -2461,7 +2396,7 @@ enum SequenceLayer {
 /// One sequence's rows of a step: its next `len` tokens from `position`, rows
 /// `first..first + len` of the step. A verify's run leaves the state its rows read for the commit;
 /// a drafting sequence's run also fills the MTP layer's caches.
-struct Run<'s> {
+pub(crate) struct Run<'s> {
     layers: &'s [SequenceLayer],
     position: usize,
     first: usize,
@@ -2471,7 +2406,74 @@ struct Run<'s> {
     /// A block-drafting sequence's drafter scratch and the first of the run's rows it captures,
     /// into its first feature row: 0 for a step's rows, and for a prompt's chunk the first row
     /// the drafter's next block reads ([DeviceRank::forward_prefill]).
-    block: Option<(&'s DraftScratch, usize)>,
+    block: Option<(DraftScratch, usize)>,
+}
+
+impl<'s> Run<'s> {
+    /// `sequence`'s `len` rows from its position as rows `first..first + len` of a token step:
+    /// a verify's run when `verify` and it has more than one row, its block drafter capturing
+    /// every row.
+    pub(crate) fn token(
+        sequence: &'s DeviceSequence,
+        first: usize,
+        len: usize,
+        verify: bool,
+    ) -> Self {
+        Self {
+            layers: &sequence.layers,
+            position: sequence.position,
+            first,
+            len,
+            verify: verify && len > 1,
+            drafter: sequence.drafter.as_ref(),
+            block: sequence.block.map(|scratch| (scratch, 0)),
+        }
+    }
+
+    /// `sequence`'s `len` rows from its position as a bulk chunk's one run, capturing from the
+    /// row `plan` says.
+    pub(crate) fn chunk(sequence: &'s DeviceSequence, len: usize, plan: &ChunkPlan) -> Self {
+        Self {
+            layers: &sequence.layers,
+            position: sequence.position,
+            first: 0,
+            len,
+            verify: false,
+            drafter: sequence.drafter.as_ref(),
+            block: plan.scratch.zip(plan.captured),
+        }
+    }
+}
+
+/// What a bulk chunk's block drafter reads: its prompt-row scratch, the window rows the chunk
+/// commits to the drafter's context and the first row it captures ([DeviceRank::chunk_plan]).
+pub(crate) struct ChunkPlan {
+    scratch: Option<DraftScratch>,
+    commits: Vec<(usize, usize, usize)>,
+    captured: Option<usize>,
+}
+
+/// What every stage of one step reads ([DeviceRank::step_set]): whether the collectives take
+/// the device leg, the step's rows, this rank's rows of a sequence-parallel step, and the block
+/// drafter's captures (its scratch, the first row and the rows).
+#[derive(Clone)]
+pub(crate) struct StepSet {
+    device_leg: bool,
+    rows: usize,
+    share: Option<(usize, usize, usize)>,
+    captures: Vec<(DraftScratch, usize, usize)>,
+}
+
+impl StepSet {
+    /// This rank's rows of the step, over `tp`, when the step is sequence-parallel.
+    fn share<'t>(&self, tp: &'t TpRuntime) -> Option<Share<'t>> {
+        self.share.map(|(first, count, live)| Share {
+            tp,
+            first,
+            count,
+            live,
+        })
+    }
 }
 
 /// This rank's rows of a sequence-parallel step ([DeviceRank::sequence_parallel]).
@@ -2515,6 +2517,12 @@ impl DeviceSequence {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Whether the sequence holds a verify [DeviceRank::commit] has not settled.
+    #[must_use]
+    pub(crate) fn verifying(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Whether the rank's pool can back this sequence for `rows` positions now, counting the
@@ -3012,7 +3020,7 @@ impl DeviceRank {
         let memory = &mut self.memory;
         let head = GpuMatE4m3::quantize(
             &self.cuda,
-            self.kernels.quantize_e4m3.kernel,
+            self.kernels.quantize_e4m3.kernel(),
             &matrix,
             &mut memory.bytes,
         )
@@ -3053,7 +3061,7 @@ impl DeviceRank {
     }
 
     /// Starts one forward's stage accounting ([sparkflash_model::StageProfiler]).
-    fn prof_begin(&self) {
+    pub(crate) fn prof_begin(&self) {
         if let Ok(mut prof) = self.prof.lock() {
             prof.start();
         }
@@ -3078,7 +3086,7 @@ impl DeviceRank {
     }
 
     /// Prints the forward's report, when profiling is on.
-    fn prof_end(&self, rows: usize, total_ms: f64) {
+    pub(crate) fn prof_end(&self, rows: usize, total_ms: f64) {
         if let Ok(mut prof) = self.prof.lock()
             && let Some(text) = prof.report(rows, total_ms)
         {
@@ -3096,6 +3104,25 @@ impl DeviceRank {
     #[must_use]
     pub fn config(&self) -> &Glm5NextConfig {
         &self.config
+    }
+
+    /// Each layer's token mixer and feed-forward, as the parts the rank built them as: a KDA
+    /// recurrence or a DSA attention, a dense MLP or routed experts.
+    pub(crate) fn layer_parts(&self) -> Vec<(Part, Part)> {
+        self.layers
+            .iter()
+            .map(|layer| {
+                let mixer = match layer.branch {
+                    DeviceBranch::Linear(_) => Part::KdaScan,
+                    DeviceBranch::Sparse(_) => Part::MlaAttention,
+                };
+                let ffn = match layer.ffn {
+                    DeviceFfn::Dense(_) => Part::DenseMlp,
+                    DeviceFfn::Moe(_) => Part::Moe,
+                };
+                (mixer, ffn)
+            })
+            .collect()
     }
 
     /// The rows one bulk prefill chunk may hold: the active profile's `prefill.chunk`, or
@@ -3357,7 +3384,7 @@ impl DeviceRank {
     /// The serving driver opens a session on one worker thread and may run its steps on another;
     /// the driver's current context is thread-local, so every device entry point makes it current
     /// here instead of assuming the thread that loaded the weights is the thread that uses them.
-    fn make_current(&self) -> Result<(), BackendError> {
+    pub(crate) fn make_current(&self) -> Result<(), BackendError> {
         self.cuda.make_current().map_err(cuda_error)
     }
 
@@ -3794,11 +3821,6 @@ impl DeviceRank {
             })
     }
 
-    /// Launch a typed call of the shared token kernels ([sparkflash_ops::calls]).
-    fn call<const N: usize>(&self, kernel: Kernel, call: Call<N>) -> Result<(), BackendError> {
-        self.launch(kernel, call.grid, call.block.0, &call.args)
-    }
-
     fn launch(
         &self,
         kernel: Kernel,
@@ -3806,9 +3828,7 @@ impl DeviceRank {
         threads: u32,
         args: &[u64],
     ) -> Result<(), BackendError> {
-        self.cuda
-            .launch_on(&self.stream, kernel, grid, (threads, 1, 1), args)
-            .map_err(|error| cuda_error(format!("{}: {error}", kernel.name())))
+        Launcher::launch(self, kernel, (grid, (threads, 1, 1)), args)
     }
 
     /// `output = W input` for `rows` rows, BF16 or block-scaled FP8 by the weight, each of a fused
@@ -3846,7 +3866,7 @@ impl DeviceRank {
         launch_fp8_token_body(
             &self.cuda,
             &self.stream,
-            self.kernels.prefill_dense_fp8_rows.kernel,
+            self.kernels.prefill_dense_fp8_rows.kernel(),
             planes,
             linear,
             input,
@@ -3901,9 +3921,9 @@ impl DeviceRank {
                 match WidePolicy::GLM.bulk(part_rows, columns, rows) {
                     Route::Wide => {
                         let bf16 = if self.prefill_activation == PrefillActivation::Bf16 {
-                            self.kernels.prefill_dense_bf16_bf16a.kernel
+                            self.kernels.prefill_dense_bf16_bf16a.kernel()
                         } else {
-                            self.kernels.prefill_dense_bf16.kernel
+                            self.kernels.prefill_dense_bf16.kernel()
                         };
                         let tile =
                             WideTile::call(weight.0, input.0, out.0, part_rows, columns, rows)
@@ -3911,7 +3931,7 @@ impl DeviceRank {
                         self.launch(bf16, tile.grid, tile.block.0, &tile.args)?;
                     }
                     Route::Skinny => self.launch(
-                        self.kernels.prefill_skinny[part_rows.div_ceil(8) - 1].kernel,
+                        self.kernels.prefill_skinny[part_rows.div_ceil(8) - 1].kernel(),
                         (rows.div_ceil(16) as u32, 1, 1),
                         BLOCK,
                         &[
@@ -3940,9 +3960,9 @@ impl DeviceRank {
             }
             let grid = Fp8Tile::grid(part_rows, rows);
             let fp8 = if self.prefill_activation == PrefillActivation::Bf16 {
-                self.kernels.prefill_dense_fp8_bf16a.kernel
+                self.kernels.prefill_dense_fp8_bf16a.kernel()
             } else {
-                self.kernels.prefill_dense_fp8.kernel
+                self.kernels.prefill_dense_fp8.kernel()
             };
             if self.prefill_activation == PrefillActivation::Fp8
                 && columns.is_multiple_of(FP8_BLOCK)
@@ -3954,7 +3974,7 @@ impl DeviceRank {
                 }
                 let s = &self.scratch;
                 self.launch(
-                    self.kernels.prefill_dense_q8.kernel,
+                    self.kernels.prefill_dense_q8.kernel(),
                     grid,
                     BLOCK,
                     &[
@@ -4002,7 +4022,7 @@ impl DeviceRank {
         // One warp a 128-column block.
         let warps = rows * columns / FP8_BLOCK;
         self.launch(
-            self.kernels.prefill_quantise.kernel,
+            self.kernels.prefill_quantise.kernel(),
             ((warps * 32).div_ceil(BLOCK as usize) as u32, 1, 1),
             BLOCK,
             &[
@@ -4081,7 +4101,7 @@ impl DeviceRank {
                 && tiled_gemv_splits(part_rows.div_ceil(TILE_ROWS), columns) == rounds
             {
                 self.launch(
-                    self.kernels.prefill_exact.kernel,
+                    self.kernels.prefill_exact.kernel(),
                     (
                         part_rows.div_ceil(EXACT_OUTS) as u32,
                         rows.div_ceil(EXACT_ROWS) as u32,
@@ -4155,17 +4175,17 @@ impl DeviceRank {
             .filter(|packed| packed.admits(linear.rows, linear.columns, input).is_ok());
         let (kernel, splits, mut args) = match (linear.weight.scales(), packed) {
             (None, Some(packed)) => (
-                self.kernels.gemv_packed.kernel,
+                self.kernels.gemv_packed.kernel(),
                 tiled_gemv_splits(tiles, linear.columns),
                 packed.tiled_planes()[..3].to_vec(),
             ),
             (None, None) => (
-                self.kernels.gemv_bf16.kernel,
+                self.kernels.gemv_bf16.kernel(),
                 tiled_gemv_splits(tiles, linear.columns),
                 vec![linear.weight.data().0],
             ),
             (Some(scales), _) => (
-                self.kernels.gemv_fp8.kernel,
+                self.kernels.gemv_fp8.kernel(),
                 tiled_gemv_e4m3_splits(tiles, linear.columns),
                 vec![linear.weight.data().0, scales.0],
             ),
@@ -4207,7 +4227,7 @@ impl DeviceRank {
     ) -> Result<(), BackendError> {
         let topk = self.config.num_experts_per_tok;
         self.launch(
-            self.kernels.expert_fp8.kernel,
+            self.kernels.expert_fp8.kernel(),
             (outputs.div_ceil(TILE_ROWS) as u32, 1, (rows * topk) as u32),
             BLOCK,
             &[
@@ -4255,7 +4275,7 @@ impl DeviceRank {
                 .side_launch_on(
                     &self.stream,
                     &prefetch.side,
-                    self.kernels.prefetch_l2.kernel,
+                    self.kernels.prefetch_l2.kernel(),
                     (1, 1, 1),
                     (32, 1, 1),
                     &args,
@@ -4296,7 +4316,7 @@ impl DeviceRank {
             self.gemv(&hyper.projection, streams, raw, rows)?;
         }
         self.launch(
-            self.kernels.mhc_in.kernel,
+            self.kernels.mhc_in.kernel(),
             (2, count as u32, 1),
             BLOCK,
             &[
@@ -4427,7 +4447,7 @@ impl DeviceRank {
     /// two-shot reduce's sum, in rank order from 0.0 as `q4e_mhc_post` folds the one-shot's.
     fn sum_slots(&self, mine: Deviceptr, count: usize) -> Result<(), BackendError> {
         self.launch(
-            self.kernels.sum_slots.kernel,
+            self.kernels.sum_slots.kernel(),
             (blocks(count / 4), 1, 1),
             BLOCK,
             &[
@@ -4488,7 +4508,7 @@ impl DeviceRank {
         let s = &self.scratch;
         let hidden = self.geometry.dim;
         self.launch(
-            self.kernels.mhc_post.kernel,
+            self.kernels.mhc_post.kernel(),
             (blocks(hidden), rows as u32, 1),
             BLOCK,
             &[
@@ -4581,27 +4601,18 @@ impl DeviceRank {
             let SequenceLayer::Linear { conv, .. } = &run.layers[layer] else {
                 return Err(other_kind());
             };
-            let (raw, mixed) = (
-                own.fused.offset(floats(run.first * mixes)),
-                own.mixed.offset(floats(run.first * mixes)),
-            );
+            let rows_in = ConvRows {
+                raw: own.fused.offset(floats(run.first * mixes)),
+                history: *conv,
+                weight: kda.conv,
+                out: own.mixed.offset(floats(run.first * mixes)),
+            };
+            let width = (mixes, config.linear_conv_kernel_dim);
             if self.bulk(run) {
-                let width = (mixes, config.linear_conv_kernel_dim);
-                let call = gdn::conv_rows(raw.0, conv.0, kda.conv.0, mixed.0, width, run.len);
-                self.launch(
-                    self.kernels.conv_rows.kernel,
-                    call.grid,
-                    call.block.0,
-                    &call.args,
-                )?;
                 // A chunk never verifies, so it keeps no windows.
-                let call = gdn::conv_history(raw.0, conv.0, width, run.len, (0, 0, 0));
-                self.launch(
-                    self.kernels.conv_history.kernel,
-                    call.grid,
-                    call.block.0,
-                    &call.args,
-                )?;
+                self.kernels
+                    .chunk_conv
+                    .run(self, &rows_in, width, run.len, (0, 0, 0))?;
                 continue;
             }
             // A verify keeps the windows after each of its rows but the last, for a commit that
@@ -4614,28 +4625,18 @@ impl DeviceRank {
             } else {
                 (0, 0)
             };
-            self.launch(
-                self.kernels.conv.kernel,
-                (blocks(mixes), 1, 1),
-                BLOCK,
-                &[
-                    raw.0,
-                    conv.0,
-                    kda.conv.0,
-                    mixed.0,
-                    mixes as u64,
-                    config.linear_conv_kernel_dim as u64,
-                    run.len as u64,
-                    windows,
-                    kept as u64,
-                    window as u64,
-                ],
+            self.kernels.conv.run(
+                self,
+                &rows_in,
+                width,
+                run.len,
+                (windows, kept, window as u64),
             )?;
         }
         self.gemv(&kda.f_b, f_a, s.forget, rows)?;
         self.gemv(&kda.g_b, g_a, s.gate, rows)?;
         self.launch(
-            self.kernels.kda_decay.kernel,
+            self.kernels.kda_decay.kernel(),
             (blocks(rows * width), 1, 1),
             BLOCK,
             &[
@@ -4741,7 +4742,7 @@ impl DeviceRank {
         // One value head a key head.
         let groups = 1;
         self.launch(
-            self.kernels.kda_prep.kernel,
+            self.kernels.kda_prep.kernel(),
             (heads as u32, len as u32, 1),
             GDN_KEY as u32,
             &[
@@ -4772,7 +4773,7 @@ impl DeviceRank {
             ));
         }
         self.launch(
-            self.kernels.kda_scan.kernel,
+            self.kernels.kda_scan.kernel(),
             launch.grid,
             launch.block.0,
             &[
@@ -4795,18 +4796,12 @@ impl DeviceRank {
             ],
         )?;
         // The sigmoid output gate.
-        let call = gdn::gated_norm(
-            (out.0, gate.0, kda.o_norm.0, out.0),
+        self.kernels.kda_gate.run(
+            self,
+            (out, gate, kda.o_norm, out),
             (heads, GDN_VALUE),
-            config.rms_norm_eps as f32,
-            true,
+            (config.rms_norm_eps as f32, true),
             len,
-        );
-        self.launch(
-            self.kernels.kda_gate.kernel,
-            call.grid,
-            call.block.0,
-            &call.args,
         )
     }
 
@@ -4825,7 +4820,7 @@ impl DeviceRank {
         let config = &self.config;
         let head = config.linear_head_dim;
         self.launch(
-            self.kernels.recur.kernel,
+            self.kernels.recur.kernel(),
             (kda.heads as u32, recur_parts(head) as u32, 1),
             RECUR_THREADS,
             &[
@@ -4850,7 +4845,7 @@ impl DeviceRank {
                 // The sigmoid output gate.
                 1,
                 len as u64,
-                u64::from(self.kernels.recur.kernel.shared_bytes()),
+                u64::from(self.kernels.recur.kernel().shared_bytes()),
                 decay.0,
                 self.scratch.recur_counters.0,
             ],
@@ -4891,10 +4886,9 @@ impl DeviceRank {
             (s.dsa_fused, dsa.q_a_norm, q_lora),
             (latent, dsa.kv_a_norm, kv_lora),
         ] {
-            self.call(
-                self.kernels.rmsnorm.kernel,
-                RmsNorm::new(part.0, norm.0, part.0, width, eps).call(rows),
-            )?;
+            self.kernels
+                .norm
+                .run(self, RmsNorm::new(part.0, norm.0, part.0, width, eps), rows)?;
         }
         // The latent, not its expansion: attention reads it in latent space, and kv_b's rows are
         // the absorbed operands it reads instead ([Self::dsa_attend]).
@@ -4910,7 +4904,7 @@ impl DeviceRank {
             let source = latent.offset(floats(run.first * kv_lora)).0;
             if dsa.quantise {
                 self.launch(
-                    self.kernels.mla_cache_fp8.kernel,
+                    self.kernels.mla_cache_fp8.kernel(),
                     (run.len as u32, 1, 1),
                     BLOCK,
                     &[
@@ -4924,7 +4918,7 @@ impl DeviceRank {
                 )?;
             } else {
                 self.launch(
-                    self.kernels.mla_cache.kernel,
+                    self.kernels.mla_cache.kernel(),
                     (run.len as u32, 1, 1),
                     BLOCK,
                     &[
@@ -4982,7 +4976,7 @@ impl DeviceRank {
             };
             let (first, len) = (run.first as u64, run.len as u32);
             self.launch(
-                self.kernels.mla_absorb.kernel,
+                self.kernels.mla_absorb.kernel(),
                 (heads as u32, len, latent.div_ceil(BLOCK as usize) as u32),
                 BLOCK,
                 &[
@@ -4999,7 +4993,7 @@ impl DeviceRank {
             let selection = [s.selected.0, s.count.0];
             let quantise = u64::from(dsa.quantise);
             self.launch(
-                self.kernels.mla_scores.kernel,
+                self.kernels.mla_scores.kernel(),
                 (
                     (MAX_SELECTED_TOKENS / MLA_SCORE_SLOTS) as u32,
                     len,
@@ -5023,13 +5017,13 @@ impl DeviceRank {
                 .concat(),
             )?;
             self.launch(
-                self.kernels.mla_softmax.kernel,
+                self.kernels.mla_softmax.kernel(),
                 (heads as u32, len, 1),
                 BLOCK,
                 &[s.mla_logits.0, s.count.0, s.mla_total.0, first],
             )?;
             self.launch(
-                self.kernels.mla_mix.kernel,
+                self.kernels.mla_mix.kernel(),
                 (
                     latent.div_ceil(32) as u32,
                     heads.div_ceil(MLA_MIX_HEADS) as u32,
@@ -5053,7 +5047,7 @@ impl DeviceRank {
                 .concat(),
             )?;
             self.launch(
-                self.kernels.mla_project.kernel,
+                self.kernels.mla_project.kernel(),
                 (
                     heads as u32,
                     (value as u32).div_ceil(MLA_PROJECT_THREADS),
@@ -5102,7 +5096,7 @@ impl DeviceRank {
         let row_tiles = rows.div_ceil(128) as u32;
         match dsa.kv_key_t {
             Some(key_t) => self.launch(
-                self.kernels.prefill_heads_bf16.kernel,
+                self.kernels.prefill_heads_bf16.kernel(),
                 ((latent / 128) as u32, row_tiles, heads as u32),
                 BLOCK,
                 &[
@@ -5120,7 +5114,7 @@ impl DeviceRank {
                 ],
             )?,
             None => self.launch(
-                self.kernels.mla_absorb.kernel,
+                self.kernels.mla_absorb.kernel(),
                 (
                     heads as u32,
                     rows as u32,
@@ -5139,9 +5133,9 @@ impl DeviceRank {
             )?,
         }
         let attend = if self.prefill_activation == PrefillActivation::Bf16 {
-            self.kernels.prefill_mla_attend_bf16a.kernel
+            self.kernels.prefill_mla_attend_bf16a.kernel()
         } else {
-            self.kernels.prefill_mla_attend.kernel
+            self.kernels.prefill_mla_attend.kernel()
         };
         for run in runs {
             let SequenceLayer::Sparse {
@@ -5195,12 +5189,12 @@ impl DeviceRank {
                 ];
                 args.extend(geometry);
                 args.push(((per_head / FP8_BLOCK) * blocks) as u64);
-                self.launch(self.kernels.prefill_heads_fp8.kernel, grid, BLOCK, &args)
+                self.launch(self.kernels.prefill_heads_fp8.kernel(), grid, BLOCK, &args)
             }
             None => {
                 let mut args = vec![weight.0, s.q_abs.0, s.attn_out.0];
                 args.extend(geometry);
-                self.launch(self.kernels.prefill_heads_bf16.kernel, grid, BLOCK, &args)
+                self.launch(self.kernels.prefill_heads_bf16.kernel(), grid, BLOCK, &args)
             }
         }
     }
@@ -5240,21 +5234,17 @@ impl DeviceRank {
                 return Err(other_kind());
             };
             let cached = floats(run.position * dim);
-            self.launch(
-                self.kernels.layer_norm.kernel,
-                (run.len as u32, 1, 1),
-                BLOCK,
-                &[
-                    s.index_fused.offset(floats(run.first * dim)).0,
-                    indexer.k_norm_weight.0,
-                    indexer.k_norm_bias.0,
-                    index_keys.offset(cached).0,
-                    dim as u64,
-                    float(INDEX_KEY_NORM_EPS),
-                ],
+            self.kernels.layer_norm.run(
+                self,
+                s.index_fused.offset(floats(run.first * dim)),
+                (indexer.k_norm_weight, indexer.k_norm_bias),
+                index_keys.offset(cached),
+                dim,
+                INDEX_KEY_NORM_EPS,
+                run.len,
             )?;
             self.launch(
-                self.kernels.copy_flat.kernel,
+                self.kernels.copy_flat.kernel(),
                 (blocks(run.len * dim), 1, 1),
                 BLOCK,
                 &[
@@ -5265,7 +5255,7 @@ impl DeviceRank {
             )?;
             let (grid, block) = IndexerPass::new(run.position, run.len, pool).per_row();
             self.launch(
-                self.kernels.pool.kernel,
+                self.kernels.pool.kernel(),
                 grid,
                 block.0,
                 &[
@@ -5324,7 +5314,7 @@ impl DeviceRank {
                 // A prefill run's rows share their pooled keys: glm_prefill_index_scores keeps a
                 // tile of them while it walks the rows, and computes the decode kernel's floats.
                 self.launch(
-                    self.kernels.prefill_index_scores.kernel,
+                    self.kernels.prefill_index_scores.kernel(),
                     grid,
                     block.0,
                     &[
@@ -5343,7 +5333,7 @@ impl DeviceRank {
             } else {
                 let (grid, block) = pass.scores();
                 self.launch(
-                    self.kernels.index_scores.kernel,
+                    self.kernels.index_scores.kernel(),
                     grid,
                     block.0,
                     &[
@@ -5363,7 +5353,7 @@ impl DeviceRank {
             }
             let (grid, block) = pass.per_row();
             self.launch(
-                self.kernels.pick.kernel,
+                self.kernels.pick.kernel(),
                 grid,
                 block.0,
                 &[
@@ -5386,16 +5376,12 @@ impl DeviceRank {
         let s = &self.scratch;
         let width = mlp.gate_up.rows / 2;
         self.gemv(&mlp.gate_up, s.collapsed, s.gate_up, rows)?;
-        self.launch(
-            self.kernels.swiglu.kernel,
-            (blocks(width), rows as u32, 1),
-            BLOCK,
-            &[
-                s.gate_up.0,
-                s.activated.0,
-                width as u64,
-                float(self.config.swiglu_limit as f32),
-            ],
+        self.kernels.swiglu.run(
+            self,
+            (s.gate_up, s.activated),
+            width,
+            self.config.swiglu_limit as f32,
+            rows,
         )?;
         self.gemv(&mlp.down, s.activated, output, rows)
     }
@@ -5420,21 +5406,21 @@ impl DeviceRank {
             rows,
             self.exact_prefill,
         )?;
-        self.launch(
-            self.kernels.router.kernel,
-            (rows as u32, 1, 1),
-            // One warp a row picks.
-            32,
-            &[
-                s.router_logits.0,
-                moe.bias.0,
-                s.expert_indices.0,
-                s.expert_weights.0,
-                config.n_routed_experts as u64,
-                topk as u64,
-                u64::from(config.norm_topk_prob),
-                float(config.routed_scaling_factor as f32),
-            ],
+        // One warp a row picks.
+        self.kernels.router.run(
+            self,
+            RouterRule::NoauxAscending {
+                bias: moe.bias,
+                renormalise: config.norm_topk_prob,
+                scaling: config.routed_scaling_factor as f32,
+            },
+            &RouterRows {
+                logits: s.router_logits,
+                indices: s.expert_indices,
+                weights: s.expert_weights,
+            },
+            (config.n_routed_experts, topk),
+            rows,
         )?;
         self.prof_mark("moe_router");
         if rows > MAX_ROWS {
@@ -5451,16 +5437,12 @@ impl DeviceRank {
             rows,
         )?;
         self.prof_mark("moe_up");
-        self.launch(
-            self.kernels.swiglu.kernel,
-            (blocks(width), (rows * topk) as u32, 1),
-            BLOCK,
-            &[
-                s.expert_gate_up.0,
-                s.expert_activated.0,
-                width as u64,
-                float(config.swiglu_limit as f32),
-            ],
+        self.kernels.swiglu.run(
+            self,
+            (s.expert_gate_up, s.expert_activated),
+            width,
+            config.swiglu_limit as f32,
+            rows * topk,
         )?;
         self.expert_gemv(
             moe.down,
@@ -5511,7 +5493,7 @@ impl DeviceRank {
         .zeroing(s.expert_out.0, hidden);
         let (grid, block) = MoePlanCall::launch();
         self.launch(
-            self.kernels.prefill_moe_plan.kernel,
+            self.kernels.prefill_moe_plan.kernel(),
             grid,
             block.0,
             &plan.args(),
@@ -5524,9 +5506,9 @@ impl DeviceRank {
             return self.combine_experts(layer, rows);
         }
         let mma = if self.prefill_activation == PrefillActivation::Bf16 {
-            self.kernels.prefill_moe_mma_bf16a.kernel
+            self.kernels.prefill_moe_mma_bf16a.kernel()
         } else {
-            self.kernels.prefill_moe_mma.kernel
+            self.kernels.prefill_moe_mma.kernel()
         };
         self.launch(
             mma,
@@ -5545,7 +5527,7 @@ impl DeviceRank {
             ],
         )?;
         self.launch(
-            self.kernels.prefill_moe_swiglu.kernel,
+            self.kernels.prefill_moe_swiglu.kernel(),
             (blocks(moe_rows * width), 1, 1),
             BLOCK,
             &[
@@ -5590,7 +5572,7 @@ impl DeviceRank {
         q8_inner(width)?;
         self.quantise(s.collapsed, rows, hidden)?;
         self.launch(
-            self.kernels.prefill_moe_q8.kernel,
+            self.kernels.prefill_moe_q8.kernel(),
             ((2 * width).div_ceil(128) as u32, 1, items as u32),
             BLOCK,
             &[
@@ -5610,7 +5592,7 @@ impl DeviceRank {
         // One warp a 128-column block of an item row.
         let warps = moe_rows * width / FP8_BLOCK;
         self.launch(
-            self.kernels.prefill_moe_swiglu_q8.kernel,
+            self.kernels.prefill_moe_swiglu_q8.kernel(),
             ((warps * 32).div_ceil(BLOCK as usize) as u32, 1, 1),
             BLOCK,
             &[
@@ -5623,7 +5605,7 @@ impl DeviceRank {
             ],
         )?;
         self.launch(
-            self.kernels.prefill_moe_q8.kernel,
+            self.kernels.prefill_moe_q8.kernel(),
             (hidden.div_ceil(128) as u32, 1, items as u32),
             BLOCK,
             &[
@@ -5651,7 +5633,7 @@ impl DeviceRank {
         let config = &self.config;
         let (grid, block) = combine_grid(config.hidden_size, rows);
         self.launch(
-            self.kernels.combine.kernel,
+            self.kernels.combine.kernel(),
             grid,
             block.0,
             &[
@@ -5824,7 +5806,7 @@ impl DeviceRank {
     }
 
     /// Refuses a sequence this rank cannot run `tokens` through.
-    fn check_sequence(
+    pub(crate) fn check_sequence(
         &self,
         sequence: &DeviceSequence,
         tokens: &[u32],
@@ -5893,6 +5875,12 @@ impl DeviceRank {
     fn chunk_ready(&self, sequence: &DeviceSequence) -> bool {
         self.prefill.is_some() && (sequence.block.is_none() || self.drafting_prefill)
     }
+
+    /// Whether a prompt of `rows` rows on `sequence` takes the bulk chunks, not the token path
+    /// ([Self::begin_prefill]).
+    pub(crate) fn takes_chunks(&self, sequence: &DeviceSequence, rows: usize) -> bool {
+        self.prefill.is_some() && rows >= MIN_PREFILL_ROWS && self.chunk_ready(sequence)
+    }
     /// Prefill `tokens` in bulk chunks and return the last row's full-vocabulary logits
     /// ([Self::begin_prefill], then each [Self::prefill_chunk] in turn). A chunk
     /// carries up to [DeviceRank::prefill_rows] rows through the tensor-core GEMMs and the padded
@@ -5940,8 +5928,7 @@ impl DeviceRank {
         if tokens.is_empty() {
             return Err(refusal("an empty prompt has no logits"));
         }
-        if self.prefill.is_none() || tokens.len() < MIN_PREFILL_ROWS || !self.chunk_ready(sequence)
-        {
+        if !self.takes_chunks(sequence, tokens.len()) {
             let mut logits = self.forward_batch(tp, gather, &mut [(sequence, tokens)])?;
             return Ok(Prefill::Whole(
                 logits
@@ -5950,12 +5937,7 @@ impl DeviceRank {
                     .unwrap_or_default(),
             ));
         }
-        self.check_sequence(sequence, tokens)?;
-        if sequence.pending.is_some() {
-            return Err(refusal(
-                "the sequence's verify is not committed; commit it before its next step",
-            ));
-        }
+        self.admit(sequence, tokens)?;
         self.back(sequence, sequence.position + tokens.len())?;
         self.collective(tp, gather)?;
         Ok(Prefill::Chunks {
@@ -5979,10 +5961,34 @@ impl DeviceRank {
         end: usize,
     ) -> Result<Vec<f32>, BackendError> {
         let device_leg = self.collective(tp, gather)?;
-        // A block drafter's first block reads the prompt's last `window_left` positions: a chunk
-        // captures its rows from the first of those on into the drafter's prompt rows, a scratch
-        // that is otherwise the sequence's, and commits them to its context a step's rows at a
-        // time, as the token path's steps would ([Dflash2Config::window_commits]).
+        let plan = self.chunk_plan(sequence, part.len(), end)?;
+        self.next_step();
+        self.swap_prefill()?;
+        let run = Run::chunk(sequence, part.len(), &plan);
+        let result = self.step::<Vec<f32>>(tp, gather, &[run], part, device_leg, HeadRows::Last);
+        self.swap_prefill()?;
+        let rows = result?;
+        let last = rows.into_iter().next().unwrap_or_default();
+        self.after_chunk(sequence, part.len(), &plan)?;
+        Ok(last)
+    }
+
+    /// What a bulk chunk of `len` rows from `sequence`'s position, of a prompt that ends at
+    /// `end`, hands its block drafter.
+    ///
+    /// A block drafter's first block reads the prompt's last `window_left` positions: a chunk
+    /// captures its rows from the first of those on into the drafter's prompt rows, a scratch
+    /// that is otherwise the sequence's, and commits them to its context a step's rows at a
+    /// time, as the token path's steps would ([Dflash2Config::window_commits]).
+    ///
+    /// # Errors
+    /// A block drafter with no prompt rows.
+    pub(crate) fn chunk_plan(
+        &self,
+        sequence: &DeviceSequence,
+        len: usize,
+        end: usize,
+    ) -> Result<ChunkPlan, BackendError> {
         let block = match (&self.block, &sequence.block) {
             (Some(block), Some(scratch)) => {
                 let prompt = block.prompt.ok_or_else(|| {
@@ -5995,48 +6001,62 @@ impl DeviceRank {
         let start = sequence.position;
         let commits: Vec<(usize, usize, usize)> =
             block.as_ref().map_or_else(Vec::new, |(_, config)| {
-                config
-                    .window_commits((start, part.len()), end, MAX_ROWS)
-                    .collect()
+                config.window_commits((start, len), end, MAX_ROWS).collect()
             });
         let captured = commits.first().map(|&(row, _, _)| row);
-        let run = Run {
-            layers: &sequence.layers,
-            position: start,
-            first: 0,
-            len: part.len(),
-            verify: false,
-            drafter: sequence.drafter.as_ref(),
-            block: block
-                .as_ref()
-                .zip(captured)
-                .map(|((scratch, _), row)| (scratch, row)),
-        };
-        self.steps = self.steps.wrapping_add(1);
-        let prefill = self
+        Ok(ChunkPlan {
+            scratch: block.map(|(scratch, _)| scratch),
+            commits,
+            captured,
+        })
+    }
+
+    /// Swaps the bulk chunk's scratch in for the decode scratch, or back: a chunk runs between
+    /// two swaps.
+    ///
+    /// # Errors
+    /// A rank with no chunk scratch.
+    pub(crate) fn swap_prefill(&mut self) -> Result<(), BackendError> {
+        let other = self
             .prefill
-            .take()
+            .as_mut()
             .ok_or_else(|| refusal("the prefill scratch is missing"))?;
-        let decode = std::mem::replace(&mut self.scratch, prefill);
-        let result = self.step::<Vec<f32>>(tp, gather, &[run], part, device_leg, HeadRows::Last);
-        self.prefill = Some(std::mem::replace(&mut self.scratch, decode));
-        let rows = result?;
-        let last = rows.into_iter().next().unwrap_or_default();
-        sequence.position += part.len();
+        std::mem::swap(&mut self.scratch, other);
+        Ok(())
+    }
+
+    /// Counts a step: a verify commits before the rank's next.
+    pub(crate) fn next_step(&mut self) {
+        self.steps = self.steps.wrapping_add(1);
+    }
+
+    /// `sequence` after a bulk chunk of `len` rows ran with `plan`: its position, its MTP stash's
+    /// last row, and the block drafter's window commits.
+    ///
+    /// # Errors
+    /// The device refuses a commit.
+    pub(crate) fn after_chunk(
+        &self,
+        sequence: &mut DeviceSequence,
+        len: usize,
+        plan: &ChunkPlan,
+    ) -> Result<(), BackendError> {
+        sequence.position += len;
         sequence.logits_at = None;
         if let Some(drafter) = &mut sequence.drafter {
             // The chunk's last row is its stash's last ([Self::fill]).
-            drafter.last = Some(part.len().min(MAX_ROWS) - 1);
+            drafter.last = Some(len.min(MAX_ROWS) - 1);
         }
-        if let (Some(drafter), Some((scratch, _)), Some(captured)) = (&self.block, &block, captured)
+        if let (Some(drafter), Some(scratch), Some(captured)) =
+            (&self.block, &plan.scratch, plan.captured)
         {
-            for (row, rows, position) in commits {
+            for &(row, rows, position) in &plan.commits {
                 drafter
                     .draft
-                    .commit(&*self, scratch, row - captured, rows, position)?;
+                    .commit(self, scratch, row - captured, rows, position)?;
             }
         }
-        Ok(last)
+        Ok(())
     }
 
     /// Run each sequence's tokens through this rank's slice together and return each sequence's
@@ -6111,7 +6131,6 @@ impl DeviceRank {
     /// When the sequence's last step was not a greedy one of this rank, its verify is not
     /// committed, an LM head (a step's or a draft's) has run since, or the device refuses a copy.
     pub fn last_logits(&self, sequence: &DeviceSequence) -> Result<Vec<f32>, BackendError> {
-        self.make_current()?;
         let Some(at) = sequence.logits_at else {
             return Err(refusal(
                 "the sequence's last step was not a greedy step; its logits went to the host then",
@@ -6122,6 +6141,16 @@ impl DeviceRank {
                 "the sequence's verify is not committed, so its last row is not known yet",
             ));
         }
+        self.logits_row(at)
+    }
+
+    /// The full-vocabulary logits of the greedy step's row `at`, which stay on the device until
+    /// this rank's next LM head ([Self::last_logits]).
+    ///
+    /// # Errors
+    /// When another rank ran the step, an LM head has run since, or the device refuses a copy.
+    pub(crate) fn logits_row(&self, at: LogitsAt) -> Result<Vec<f32>, BackendError> {
+        self.make_current()?;
         if (at.rank, at.head) != (self.identity(), self.heads.load(Ordering::Relaxed)) {
             return Err(refusal(
                 "the sequence's last logits are gone: another rank ran its step, or an LM head \
@@ -6216,7 +6245,7 @@ impl DeviceRank {
                 )?;
                 let window = Self::window_floats(config, width);
                 self.launch(
-                    self.kernels.copy_flat.kernel,
+                    self.kernels.copy_flat.kernel(),
                     (blocks(window), 1, 1),
                     BLOCK,
                     &[
@@ -6248,7 +6277,11 @@ impl DeviceRank {
 
     /// Refuses a collective or gather of another rank or world, and says whether the collectives
     /// take the device leg.
-    fn collective(&self, tp: &TpRuntime, gather: &BitGatherHandle) -> Result<bool, BackendError> {
+    pub(crate) fn collective(
+        &self,
+        tp: &TpRuntime,
+        gather: &BitGatherHandle,
+    ) -> Result<bool, BackendError> {
         let layout = self.layout;
         for (what, rank, world) in [
             ("TP collective", tp.rank(), tp.world()),
@@ -6290,12 +6323,7 @@ impl DeviceRank {
         self.prof_begin();
         let device_leg = self.collective(tp, gather)?;
         for (sequence, tokens) in batch.iter() {
-            self.check_sequence(sequence, tokens)?;
-            if sequence.pending.is_some() {
-                return Err(refusal(
-                    "the sequence's verify is not committed; commit it before its next step",
-                ));
-            }
+            self.admit(sequence, tokens)?;
         }
         for (sequence, tokens) in batch.iter_mut() {
             let end = sequence.position + tokens.len();
@@ -6320,15 +6348,7 @@ impl DeviceRank {
                 let done = logits[member].len();
                 let take = (chunk.len() - done).min(MAX_ROWS - tokens.len());
                 if take > 0 {
-                    runs.push(Run {
-                        layers: &sequence.layers,
-                        position: sequence.position,
-                        first: tokens.len(),
-                        len: take,
-                        verify: verify && take > 1,
-                        drafter: sequence.drafter.as_ref(),
-                        block: sequence.block.as_ref().map(|scratch| (scratch, 0)),
-                    });
+                    runs.push(Run::token(sequence, tokens.len(), take, verify));
                     tokens.extend_from_slice(&chunk[done..done + take]);
                     members.push((member, take));
                 }
@@ -6339,48 +6359,98 @@ impl DeviceRank {
             // The marks a report drains were placed by the step above; a forward that placed none
             // (the switch is off) prints nothing.
             let firsts: Vec<usize> = runs.iter().map(|run| run.first).collect();
-            self.steps = self.steps.wrapping_add(1);
+            self.next_step();
             let prof_rows = tokens.len();
             let mut rows = self
                 .step::<R>(tp, gather, &runs, &tokens, device_leg, HeadRows::All)?
                 .into_iter();
             self.prof_end(prof_rows, prof_started.elapsed().as_secs_f64() * 1000.0);
-            let head = self.heads.load(Ordering::Relaxed);
+            let head = self.heads();
             for ((member, take), first) in members.into_iter().zip(firsts) {
                 logits[member].extend(rows.by_ref().take(take));
                 let sequence = &mut *batch[member].0;
-                let position = sequence.position;
-                sequence.position += take;
-                sequence.logits_at = R::ON_DEVICE.then_some(LogitsAt {
-                    rank: self.identity(),
-                    head,
-                    row: first + take - 1,
-                    rows: tokens.len(),
-                });
-                if let Some(drafter) = &mut sequence.drafter {
-                    drafter.last = Some(take - 1);
-                }
-                if verify && take > 1 {
-                    sequence.pending = Some(Pending {
-                        rank: self.identity(),
-                        step: self.steps,
-                        first,
-                        rows: take,
-                        step_rows: tokens.len(),
-                    });
-                } else if let (Some(block), Some(scratch)) = (&self.block, &sequence.block) {
-                    // A verify's rows wait for its commit, which knows how many the model kept.
-                    let draft = &block.draft;
-                    for (row, rows, at) in
-                        draft
-                            .config()
-                            .window_commits((position, take), ends[member], MAX_ROWS)
-                    {
-                        draft.commit(&*self, scratch, row, rows, at)?;
-                    }
-                }
+                let at = R::ON_DEVICE.then_some(head);
+                self.after_run(
+                    sequence,
+                    (first, take, tokens.len()),
+                    verify,
+                    ends[member],
+                    at,
+                )?;
             }
         }
+    }
+
+    /// Refuses `tokens` on `sequence` when the sequence is another model's, past its capacity or
+    /// an uncommitted verify's.
+    ///
+    /// # Errors
+    /// As [Self::check_sequence], and a verify not committed.
+    pub(crate) fn admit(
+        &self,
+        sequence: &DeviceSequence,
+        tokens: &[u32],
+    ) -> Result<(), BackendError> {
+        self.check_sequence(sequence, tokens)?;
+        if sequence.pending.is_some() {
+            return Err(refusal(
+                "the sequence's verify is not committed; commit it before its next step",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The LM heads this rank has run: what a greedy step's logits are stamped with.
+    pub(crate) fn heads(&self) -> u64 {
+        self.heads.load(Ordering::Relaxed)
+    }
+
+    /// `sequence` after its run of a token step, rows `first..first + take` of the step's
+    /// `step_rows`, of a pass whose rows of it end at `end`: its position, where its last row's
+    /// logits stay (`head`, the step's LM head, when they stay on the device), its MTP stash's
+    /// last row, and a verify's pending commit (`verify`, more than one row) or the block
+    /// drafter's window commits. Answers where the last row's logits stay.
+    ///
+    /// # Errors
+    /// The device refuses a commit.
+    pub(crate) fn after_run(
+        &self,
+        sequence: &mut DeviceSequence,
+        (first, take, step_rows): (usize, usize, usize),
+        verify: bool,
+        end: usize,
+        head: Option<u64>,
+    ) -> Result<Option<LogitsAt>, BackendError> {
+        let position = sequence.position;
+        sequence.position += take;
+        sequence.logits_at = head.map(|head| LogitsAt {
+            rank: self.identity(),
+            head,
+            row: first + take - 1,
+            rows: step_rows,
+        });
+        if let Some(drafter) = &mut sequence.drafter {
+            drafter.last = Some(take - 1);
+        }
+        if verify && take > 1 {
+            sequence.pending = Some(Pending {
+                rank: self.identity(),
+                step: self.steps,
+                first,
+                rows: take,
+                step_rows,
+            });
+        } else if let (Some(block), Some(scratch)) = (&self.block, &sequence.block) {
+            // A verify's rows wait for its commit, which knows how many the model kept.
+            let draft = &block.draft;
+            for (row, rows, at) in draft
+                .config()
+                .window_commits((position, take), end, MAX_ROWS)
+            {
+                draft.commit(self, scratch, row, rows, at)?;
+            }
+        }
+        Ok(sequence.logits_at)
     }
 
     /// One step: row `row` runs `tokens[row]`, and `runs` say which sequence's position each row
@@ -6388,6 +6458,10 @@ impl DeviceRank {
     /// with the logits left on the device. On the device leg every collective, the logits' gather
     /// too, is exchanged on the device, and the step's one host copy is the gathered logits or
     /// the picks.
+    ///
+    /// The step is its stages in order, the ones a planned walk runs a frame at a time
+    /// ([crate::walk::GlmWalk]): the embed, then each layer's entry, token mixer and exit, its
+    /// entry, feed-forward and exit, then the tail.
     fn step<R: StepRow>(
         &self,
         tp: &TpRuntime,
@@ -6397,77 +6471,212 @@ impl DeviceRank {
         device_leg: bool,
         head_rows: HeadRows,
     ) -> Result<Vec<R>, BackendError> {
+        let set = self.step_set(tp, runs, tokens.len(), device_leg);
+        self.step_embed(&set, runs.first().map(|run| run.position), tokens)?;
+        let mut fused = false;
+        for index in 0..self.layers.len() {
+            for ffn in [false, true] {
+                self.step_enter(tp, &set, index, ffn, fused)?;
+                if ffn {
+                    self.step_ffn(index, set.rows)?;
+                } else {
+                    self.step_mixer(index, runs, set.rows)?;
+                }
+                fused = self.step_leave(tp, &set, index, ffn)?;
+            }
+        }
+        self.step_tail((tp, gather), &set, runs, tokens, head_rows)
+    }
+
+    /// What every stage of a step of `rows` rows over `runs` reads: the device leg, this rank's
+    /// rows of a sequence-parallel step ([Self::sequence_parallel]) and the block drafter's
+    /// captures.
+    pub(crate) fn step_set(
+        &self,
+        tp: &TpRuntime,
+        runs: &[Run<'_>],
+        rows: usize,
+        device_leg: bool,
+    ) -> StepSet {
+        let share = self
+            .sequence_parallel(tp, runs, rows, device_leg)
+            .map(|share| (share.first, share.count, share.live));
+        let captures = runs
+            .iter()
+            .filter_map(|run| {
+                run.block
+                    .filter(|&(_, from)| from < run.len)
+                    .map(|(scratch, from)| (scratch, run.first + from, run.len - from))
+            })
+            .collect();
+        StepSet {
+            device_leg,
+            rows,
+            share,
+            captures,
+        }
+    }
+
+    /// A step's embed: the residual streams of this rank's rows of `tokens`, the first run at
+    /// `position`.
+    ///
+    /// This forward is one named coverage input, and the first decode step through the rank is
+    /// the monitor probe (docs/NUMERICS.md section 5): a prompt's prefill is wider than the
+    /// few-row band and does not consume it, so the step after it is what a pair measures. With
+    /// both switches off, this is one `Option` check a forward.
+    pub(crate) fn step_embed(
+        &self,
+        set: &StepSet,
+        position: Option<usize>,
+        tokens: &[u32],
+    ) -> Result<(), BackendError> {
         let s = &self.scratch;
-        let config = &self.config;
-        let (hc, hidden) = (config.hc_mult, config.hidden_size);
-        let rows = tokens.len();
-        // This forward is one named coverage input, and the first decode step through the rank is
-        // the monitor probe (docs/NUMERICS.md section 5): a prompt's prefill is wider than the
-        // few-row band and does not consume it, so the step after it is what a pair measures.
-        // With both switches off, this is one `Option` check a forward.
-        if let Some(run) = runs.first() {
-            self.begin_numerics(tokens, run.position, rows);
+        let (hc, hidden) = (self.config.hc_mult, self.config.hidden_size);
+        let rows = set.rows;
+        if let Some(position) = position {
+            self.begin_numerics(tokens, position, rows);
         }
         // A sequence-parallel step widens, mixes and folds this rank's rows alone.
-        let share = self.sequence_parallel(tp, runs, rows, device_leg);
-        let (first, count) = share.map_or((0, rows), |share| (share.first, share.live));
-        let row = |base: Deviceptr, width: usize| base.offset(first * width * 4);
+        let (first, count) = set
+            .share
+            .map_or((0, rows), |(first, _, live)| (first, live));
         self.embed_rows(
             &s.step_tokens,
             &tokens[first..first + count],
-            row(s.streams, hc * hidden),
+            s.streams.offset(first * hc * hidden * 4),
             hc,
         )?;
         self.prof_mark("embed");
-        let streams = (s.streams, s.coeffs, hc);
-        let mut linear = s.linear.iter();
-        let mut fused = false;
-        for (index, layer) in self.layers.iter().enumerate() {
-            self.mix_in(&layer.attn_hc, layer.input_norm, rows, fused, share)?;
+        Ok(())
+    }
+
+    /// Layer `index`'s entry into its token mixer, or with `ffn` into its feed-forward: the
+    /// streams' mix in and the norm. `fused` is what the exit before it answered.
+    pub(crate) fn step_enter(
+        &self,
+        tp: &TpRuntime,
+        set: &StepSet,
+        index: usize,
+        ffn: bool,
+        fused: bool,
+    ) -> Result<(), BackendError> {
+        let layer = &self.layers[index];
+        let share = set.share(tp);
+        if ffn {
+            self.mix_in(&layer.ffn_hc, layer.post_norm, set.rows, fused, share)
+        } else {
+            self.mix_in(&layer.attn_hc, layer.input_norm, set.rows, fused, share)?;
             self.prof_mark("mhc_in");
-            match &layer.branch {
-                DeviceBranch::Linear(kda) => {
-                    let own = linear.next().ok_or_else(other_kind)?;
-                    self.kda(kda, index, own, runs, rows)?;
-                    self.prof_mark("attn_kda");
-                }
-                DeviceBranch::Sparse(dsa) => {
-                    self.dsa(dsa, index, runs, rows)?;
-                    self.prof_mark("attn_dsa");
-                }
+            Ok(())
+        }
+    }
+
+    /// Layer `index`'s token mixer over `runs`: its KDA recurrence, or its DSA attention with the
+    /// indexer's selection.
+    pub(crate) fn step_mixer(
+        &self,
+        index: usize,
+        runs: &[Run<'_>],
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        match &self.layers[index].branch {
+            DeviceBranch::Linear(kda) => {
+                // The linear layers' scratch, one a KDA layer in layer order.
+                let before = self.layers[..index]
+                    .iter()
+                    .filter(|layer| matches!(layer.branch, DeviceBranch::Linear(_)))
+                    .count();
+                let own = self.scratch.linear.get(before).ok_or_else(other_kind)?;
+                self.kda(kda, index, own, runs, rows)?;
+                self.prof_mark("attn_kda");
             }
+            DeviceBranch::Sparse(dsa) => {
+                self.dsa(dsa, index, runs, rows)?;
+                self.prof_mark("attn_dsa");
+            }
+        }
+        Ok(())
+    }
+
+    /// Layer `index`'s feed-forward: its dense MLP or its routed experts.
+    pub(crate) fn step_ffn(&self, index: usize, rows: usize) -> Result<(), BackendError> {
+        match &self.layers[index].ffn {
+            DeviceFfn::Dense(mlp) => {
+                self.mlp(mlp, self.scratch.partial, rows)?;
+                self.prof_mark("mlp");
+            }
+            DeviceFfn::Moe(moe) => {
+                self.moe(moe, Some(index), rows)?;
+                self.prof_mark("moe");
+            }
+        }
+        Ok(())
+    }
+
+    /// Layer `index`'s exit from its token mixer, or with `ffn` from its feed-forward: the next
+    /// reads prefetched, the partials summed and mixed out into the streams, and after the
+    /// feed-forward the block drafter's captures of the layer. Answers whether the mix out also
+    /// worked out the next entry's projection ([Self::mix_out]).
+    pub(crate) fn step_leave(
+        &self,
+        tp: &TpRuntime,
+        set: &StepSet,
+        index: usize,
+        ffn: bool,
+    ) -> Result<bool, BackendError> {
+        let s = &self.scratch;
+        let streams = (s.streams, s.coeffs, self.config.hc_mult);
+        let share = set.share(tp);
+        let layer = &self.layers[index];
+        if !ffn {
             self.prefetch(&layer.ffn_reads())?;
-            fused = self.mix_out(tp, streams, Some(&layer.ffn_hc), rows, device_leg, share)?;
-            self.mix_in(&layer.ffn_hc, layer.post_norm, rows, fused, share)?;
-            match &layer.ffn {
-                DeviceFfn::Dense(mlp) => {
-                    self.mlp(mlp, s.partial, rows)?;
-                    self.prof_mark("mlp");
-                }
-                DeviceFfn::Moe(moe) => {
-                    self.moe(moe, Some(index), rows)?;
-                    self.prof_mark("moe");
-                }
-            }
-            let next = self.layers.get(index + 1);
-            match next {
-                Some(next) => self.prefetch(&next.attention_reads())?,
-                None => self.prefetch(&[self.lm_head.span()])?,
-            }
-            fused = self.mix_out(
+            return self.mix_out(
                 tp,
                 streams,
-                next.map(|n| &n.attn_hc),
-                rows,
-                device_leg,
+                Some(&layer.ffn_hc),
+                set.rows,
+                set.device_leg,
                 share,
-            )?;
-            self.capture(index, runs)?;
+            );
         }
+        let next = self.layers.get(index + 1);
+        match next {
+            Some(next) => self.prefetch(&next.attention_reads())?,
+            None => self.prefetch(&[self.lm_head.span()])?,
+        }
+        let fused = self.mix_out(
+            tp,
+            streams,
+            next.map(|n| &n.attn_hc),
+            set.rows,
+            set.device_leg,
+            share,
+        )?;
+        self.capture(index, &set.captures)?;
+        Ok(fused)
+    }
+
+    /// A step's tail: the streams folded and normed, a sequence-parallel step's rows gathered,
+    /// the LM head over `head_rows` and the MTP layer's caches of `runs`.
+    pub(crate) fn step_tail<R: StepRow>(
+        &self,
+        (tp, gather): (&TpRuntime, &BitGatherHandle),
+        set: &StepSet,
+        runs: &[Run<'_>],
+        tokens: &[u32],
+        head_rows: HeadRows,
+    ) -> Result<Vec<R>, BackendError> {
+        let s = &self.scratch;
+        let config = &self.config;
+        let (hc, hidden) = (config.hc_mult, config.hidden_size);
+        let rows = set.rows;
+        let share = set.share(tp);
+        let (first, count) = share.map_or((0, rows), |share| (share.first, share.live));
+        let row = |base: Deviceptr, width: usize| base.offset(first * width * 4);
         self.finish_numerics();
         self.prof_mark("tail");
         self.launch(
-            self.kernels.fold.kernel,
+            self.kernels.fold.kernel(),
             (blocks(count * hidden), 1, 1),
             BLOCK,
             &[
@@ -6480,52 +6689,51 @@ impl DeviceRank {
             ],
         )?;
         let normed = row(s.head_normed, hidden);
-        self.call(
-            self.kernels.rmsnorm.kernel,
+        self.kernels.norm.run(
+            self,
             RmsNorm::new(
                 row(s.head, hidden).0,
                 self.norm.0,
                 normed.0,
                 hidden,
                 config.rms_norm_eps as f32,
-            )
-            .call(count),
+            ),
+            count,
         )?;
         // The LM head and the MTP layer's caches read every row's normed hidden.
         if let Some(share) = share {
             share.gather(self, normed, s.head_normed, hidden)?;
         }
         let logits = match head_rows {
-            HeadRows::All => R::head(self, (tp, gather), s.head_normed, rows, device_leg)?,
+            HeadRows::All => R::head(self, (tp, gather), s.head_normed, rows, set.device_leg)?,
             HeadRows::Last => R::head(
                 self,
                 (tp, gather),
                 s.head_normed.offset((rows - 1) * hidden * 4),
                 1,
-                device_leg,
+                set.device_leg,
             )?,
         };
         self.fill(runs, tokens)?;
         Ok(logits)
     }
 
-    /// Layer `index`'s finished rows into the block drafter's target rows of each run that keeps
-    /// them, when the drafter reads that layer: the mean of each row's streams.
-    fn capture(&self, index: usize, runs: &[Run<'_>]) -> Result<(), BackendError> {
+    /// Layer `index`'s finished rows into the block drafter's target rows of each capture
+    /// ([StepSet]), when the drafter reads that layer: the mean of each row's streams.
+    fn capture(
+        &self,
+        index: usize,
+        captures: &[(DraftScratch, usize, usize)],
+    ) -> Result<(), BackendError> {
         let Some(block) = &self.block else {
             return Ok(());
         };
         let (hc, hidden) = (self.config.hc_mult, self.config.hidden_size);
-        for run in runs {
-            if let Some((scratch, from)) = run.block.filter(|&(_, from)| from < run.len) {
-                let streams = self
-                    .scratch
-                    .streams
-                    .offset((run.first + from) * hc * hidden * 4);
-                block
-                    .draft
-                    .capture(self, scratch, index, (streams, hc), 0, run.len - from)?;
-            }
+        for (scratch, first, rows) in captures {
+            let streams = self.scratch.streams.offset(first * hc * hidden * 4);
+            block
+                .draft
+                .capture(self, scratch, index, (streams, hc), 0, *rows)?;
         }
         Ok(())
     }
@@ -6550,7 +6758,14 @@ impl DeviceRank {
             s.logits
         };
         match self.draft_head.filter(|_| draft) {
-            Some(head) => gemv_e4m3(self, self.kernels.gemv_e4m3.kernel, &head, input, own, rows)?,
+            Some(head) => gemv_e4m3(
+                self,
+                self.kernels.gemv_e4m3.kernel(),
+                &head,
+                input,
+                own,
+                rows,
+            )?,
             None => self.gemv(&self.lm_head, input, own, rows)?,
         }
         if !device_leg {
@@ -6656,7 +6871,7 @@ impl DeviceRank {
         probs: Deviceptr,
     ) -> Result<(), BackendError> {
         self.launch(
-            self.kernels.argmax_prob.kernel,
+            self.kernels.argmax_prob.kernel(),
             (rows as u32, 1, 1),
             ARGMAX_BLOCK,
             &[
@@ -6673,7 +6888,7 @@ impl DeviceRank {
     /// The argmax of each of `rows` rows of the gathered logits into `tokens`, a u32 a row.
     fn argmax_rows(&self, rows: usize, tokens: Deviceptr) -> Result<(), BackendError> {
         self.launch(
-            self.kernels.argmax.kernel,
+            self.kernels.argmax.kernel(),
             (rows as u32, 1, 1),
             ARGMAX_BLOCK,
             &[
@@ -6705,15 +6920,11 @@ impl DeviceRank {
             .map_err(cuda_error)?;
         slab.write_at(0, bytemuck::cast_slice(tokens))
             .map_err(cuda_error)?;
-        self.call(
-            self.kernels.embed.kernel,
-            calls::embed_rows(
-                self.embed.0,
-                out.0,
-                slab.device().0,
-                (hidden, copies * hidden),
-                tokens.len(),
-            ),
+        Embed::new(self.kernels.embed, self.embed, hidden, copies)?.rows(
+            self,
+            out,
+            slab.device(),
+            tokens.len(),
         )?;
         self.cuda
             .record_event_on(&self.stream, &self.tokens_staged.0)
@@ -6726,16 +6937,7 @@ impl DeviceRank {
         let s = &self.scratch;
         let hidden = self.config.hidden_size;
         let tokens = s.drafted.device().offset(iteration * MAX_ROWS * 4);
-        self.call(
-            self.kernels.embed.kernel,
-            calls::embed_rows(
-                self.embed.0,
-                s.mtp_embed.0,
-                tokens.0,
-                (hidden, hidden),
-                rows,
-            ),
-        )
+        Embed::new(self.kernels.embed, self.embed, hidden, 1)?.rows(self, s.mtp_embed, tokens, rows)
     }
 
     /// `rows` rows of `x`, `src_stride` floats apart, RMS-normed by `weight` into `out`,
@@ -6755,10 +6957,9 @@ impl DeviceRank {
             hidden,
             self.config.rms_norm_eps as f32,
         );
-        self.call(
-            self.kernels.rmsnorm_rows.kernel,
-            norm.rows_call(rows, src_stride, dst_stride),
-        )
+        self.kernels
+            .norm
+            .strided(self, norm, rows, (src_stride, dst_stride))
     }
 
     /// `rows` hiddens, one after another from `from`, normed into the hidden halves of the MTP
@@ -6852,7 +7053,7 @@ impl DeviceRank {
             if let Some(drafter) = run.drafter {
                 let kept = run.len.min(MAX_ROWS);
                 self.launch(
-                    self.kernels.copy_flat.kernel,
+                    self.kernels.copy_flat.kernel(),
                     (blocks(kept * hidden), 1, 1),
                     BLOCK,
                     &[
@@ -7227,7 +7428,7 @@ impl DeviceRank {
             draft.merge(self, scratch, lists(gathered, row), world, slot)?;
             draft.select(self, scratch, *next)?;
             self.launch(
-                self.kernels.copy_flat.kernel,
+                self.kernels.copy_flat.kernel(),
                 (blocks(2 * block_size), 1, 1),
                 BLOCK,
                 &[
@@ -7263,20 +7464,23 @@ impl DeviceRank {
     }
 }
 
-/// The block drafter's launches go on the rank's stream, and its BF16 GEMVs through the rank's.
-impl GemvDevice for DeviceRank {
+/// Every launch of the rank is on its stream.
+impl Launcher for DeviceRank {
     fn launch(
         &self,
-        kernel: Kernel,
-        grid: (u32, u32, u32),
-        block: (u32, u32, u32),
+        kernel: impl Into<Kernel>,
+        (grid, block): Launch,
         args: &[u64],
     ) -> Result<(), BackendError> {
+        let kernel = kernel.into();
         self.cuda
             .launch_on(&self.stream, kernel, grid, block, args)
-            .map_err(cuda_error)
+            .map_err(|error| cuda_error(format!("{}: {error}", kernel.name())))
     }
+}
 
+/// The block drafter's launches go on the rank's stream, and its BF16 GEMVs through the rank's.
+impl GemvDevice for DeviceRank {
     fn gemv(
         &self,
         matrix: &GpuMat,
@@ -7304,17 +7508,18 @@ struct Scoring<'r> {
     device_leg: bool,
 }
 
-impl GemvDevice for Scoring<'_> {
+impl Launcher for Scoring<'_> {
     fn launch(
         &self,
-        kernel: Kernel,
-        grid: (u32, u32, u32),
-        block: (u32, u32, u32),
+        kernel: impl Into<Kernel>,
+        launch: Launch,
         args: &[u64],
     ) -> Result<(), BackendError> {
-        GemvDevice::launch(self.rank, kernel, grid, block, args)
+        Launcher::launch(self.rank, kernel, launch, args)
     }
+}
 
+impl GemvDevice for Scoring<'_> {
     fn gemv(
         &self,
         matrix: &GpuMat,
@@ -7457,7 +7662,7 @@ mod tests {
             Precision::Fp8E4M3,
         )
         .expect("glm_prefill_fp8b128_mma")
-        .kernel;
+        .kernel();
         let body = Bound::new(
             &cuda,
             Image::GlmDecode,
@@ -7466,7 +7671,7 @@ mod tests {
             Precision::Fp8E4M3,
         )
         .expect("glm_decode_fp8b128_rows")
-        .kernel;
+        .kernel();
 
         const COLS: usize = 256;
         const INNER: usize = 512;

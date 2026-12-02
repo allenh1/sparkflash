@@ -2467,6 +2467,126 @@ pub fn kernels(part: Part, target: Target) -> impl Iterator<Item = &'static Part
         .filter(move |entry| entry.part == part && entry.target == target)
 }
 
+/// The row count a tensor-core prompt probe asks the catalogue at: the grouped GEMM's floor.
+pub const TENSOR_CORE_PROMPT_ROWS: usize = crate::projection::QWEN_GEMM_MIN_BATCH;
+
+/// The tensor-core coverage of an architecture's matrix-product parts at TP 1, as
+/// `sparkflash onboard` reports it: for each part, precision and pass (a
+/// [TENSOR_CORE_PROMPT_ROWS]-row prompt and a one-row token), whether the catalogue has a
+/// tensor-core body, a [WAIVERS] line covers the gap, or neither does.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TensorCoreGaps {
+    /// Gaps a [WAIVERS] line covers, each with the waiver's measurement.
+    pub waived: std::collections::BTreeSet<String>,
+    /// Gaps nothing covers: the family writes a body of its own (a `PartExec`).
+    pub needing: std::collections::BTreeSet<String>,
+}
+
+/// [TensorCoreGaps] for `architecture` at `target`.
+#[must_use]
+pub fn tensor_core_gaps(architecture: &Architecture, target: Target) -> TensorCoreGaps {
+    let needed = architecture.parts();
+    let mut per_part: std::collections::BTreeMap<Part, Vec<Precision>> =
+        std::collections::BTreeMap::new();
+    match crate::EnginePlan::for_architecture(architecture.clone(), target, 1, 0) {
+        Ok(plan) => {
+            for requirement in plan.requirements() {
+                let precisions = per_part.entry(requirement.part).or_default();
+                if !precisions.contains(&requirement.precision) {
+                    precisions.push(requirement.precision);
+                }
+            }
+        }
+        Err(_) => {
+            let policy = crate::PrecisionPolicy::from_architecture(architecture);
+            let all = [policy.dense, policy.experts, policy.attention, policy.mtp];
+            for part in needed.iter().filter(|part| expects_tensor_core(*part)) {
+                per_part.entry(part).or_default().extend(all);
+            }
+        }
+    }
+
+    let mut needing = std::collections::BTreeSet::new();
+    let mut waived = std::collections::BTreeSet::new();
+    for part in needed.iter().filter(|part| expects_tensor_core(*part)) {
+        let Some(precisions) = per_part.get(&part) else {
+            needing.insert(format!("{}: no TP1 requirement", part.name()));
+            continue;
+        };
+        for precision in precisions {
+            for (phase, rows) in [
+                (KernelPhase::Prefill, TENSOR_CORE_PROMPT_ROWS),
+                (KernelPhase::Decode, 1),
+            ] {
+                if has_tensor_core_body(target, part, *precision, phase, rows) {
+                    continue;
+                }
+                match tensor_core_waiver(part, *precision, phase, rows) {
+                    Some(waiver) => {
+                        waived.insert(format!(
+                            "{} {} {}: {}",
+                            part.name(),
+                            precision.name(),
+                            phase.name(),
+                            waiver.measurement
+                        ));
+                    }
+                    None => {
+                        needing.insert(format!(
+                            "{} {} {} ({} rows): no tensor-core body, no WAIVERS line",
+                            part.name(),
+                            precision.name(),
+                            phase.name(),
+                            rows
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    TensorCoreGaps { waived, needing }
+}
+
+/// Whether the catalogue exports a tensor-core body for a part, precision, pass and row count.
+fn has_tensor_core_body(
+    target: Target,
+    part: Part,
+    precision: Precision,
+    phase: KernelPhase,
+    rows: usize,
+) -> bool {
+    CATALOGUE
+        .iter()
+        .filter(|entry| entry.part == part && entry.target == target)
+        .flat_map(|entry| entry.symbols)
+        .any(|symbol| {
+            symbol.class == ComputeClass::TensorCore && symbol.serves(precision, phase, rows)
+        })
+}
+
+/// The waiver that covers a gap, if one does.
+fn tensor_core_waiver(
+    part: Part,
+    precision: Precision,
+    phase: KernelPhase,
+    rows: usize,
+) -> Option<&'static Waiver> {
+    WAIVERS.iter().find(|waiver| {
+        waiver.part == Some(part)
+            && waiver.precision.is_none_or(|waived| waived == precision)
+            && waiver.phase.serves(phase)
+            && waiver.rows.contains(rows)
+    })
+}
+
+/// Whether a part's arithmetic is a matrix product, and so expects a tensor-core body.
+fn expects_tensor_core(part: Part) -> bool {
+    matches!(
+        part,
+        Part::DenseGemm | Part::DenseMlp | Part::Moe | Part::GroupedMoeGemm | Part::LmHead
+    )
+}
+
 /// The parts the catalogue carries for target.
 ///
 /// A part is carried when at least one catalogue entry implements it, whether or not the image
@@ -2608,6 +2728,18 @@ const DORY_QWEN_SYMBOLS: &[&str] = &["q4e_embed", "q4e_gemv4_bf16", "q4e_gemv_bf
 /// # Errors
 /// Why no device arm serves the checkpoint, so the host reference is its executor.
 pub fn dynamic_device_arm(architecture: &Architecture) -> Result<&'static str, String> {
+    dynamic_device_arm_hosting(architecture, &[])
+}
+
+/// [dynamic_device_arm] for a family that registers executors of its own for the parts in
+/// `own`, which the shared dense arm then takes as [dense_device_refusal_hosting] says.
+///
+/// # Errors
+/// As [dynamic_device_arm].
+pub fn dynamic_device_arm_hosting(
+    architecture: &Architecture,
+    own: &[Part],
+) -> Result<&'static str, String> {
     let family = sparkflash_model::canonical_model_type(&architecture.family);
     if family == "dory" {
         // The released BF16 checkpoint has a Dory device arm: its custom kernels live in the
@@ -2645,7 +2777,7 @@ pub fn dynamic_device_arm(architecture: &Architecture) -> Result<&'static str, S
     if family != "qwen3_5_moe" {
         // A family no pack transcribes is the shared dense arm's when it is the dense
         // grouped-query decoder that arm executes and this build carries its kernels.
-        if let Some(refusal) = dense_device_refusal(architecture) {
+        if let Some(refusal) = dense_device_refusal_hosting(architecture, own) {
             return Err(format!(
                 "this build has no device arm for the {family} family: {refusal}"
             ));
@@ -2803,8 +2935,35 @@ pub fn dense_device_images() -> Result<(), String> {
 /// that checkpoint's executor.
 #[must_use]
 pub fn dense_device_refusal(architecture: &Architecture) -> Option<String> {
+    dense_device_refusal_hosting(architecture, &[])
+}
+
+/// [dense_device_refusal] for a family that registers executors of its own for the parts in
+/// `own` (a token mixer no catalogue part runs, such as an MLA). A layer whose mixer is one of
+/// them is the family's to execute: the arm's attention rules (its kinds, head groups, rotary,
+/// window and output tiles) do not apply to it, and the host reference's part list does not
+/// name it. Every other rule holds: a compression, an indexer, a side lookup or a widened
+/// residual is still refused, since the shared walk runs a layer's mixer and feed-forward only.
+#[must_use]
+pub fn dense_device_refusal_hosting(architecture: &Architecture, own: &[Part]) -> Option<String> {
     use sparkflash_model::architecture::{Activation, AttentionKind, Ffn, Residual};
-    if let Some(refusal) = host_reference_structure_refusal(architecture) {
+    let owned: Vec<bool> = architecture
+        .steps()
+        .iter()
+        .map(|step| own.contains(&step.attention))
+        .collect();
+    let owned = |index: usize| owned.get(index).copied().unwrap_or(false);
+    let missing: Vec<String> = host_reference_missing(architecture)
+        .into_iter()
+        .filter(|part| !own.contains(part))
+        .map(|part| part.to_string())
+        .collect();
+    if !missing.is_empty() {
+        return Some(host_reference_missing_refusal(&missing));
+    }
+    if let Some(refusal) = rope_refusal_where(architecture, &|index| !owned(index))
+        .or_else(|| host_reference_ffn_refusal(architecture))
+    {
         return Some(refusal);
     }
     let dense_format = architecture.quantization.dense_format;
@@ -2849,7 +3008,9 @@ pub fn dense_device_refusal(architecture: &Architecture) -> Option<String> {
     for layer in &architecture.layers {
         let index = layer.index;
         let attention = &layer.attention;
+        let mixer_owned = owned(index);
         let kv_heads = match &attention.kind {
+            _ if mixer_owned => None,
             AttentionKind::Gqa { kv_heads, .. } => Some(*kv_heads),
             AttentionKind::Gdn(gdn) => {
                 if let Some((first, geometry)) = first_gdn
@@ -2865,7 +3026,8 @@ pub fn dense_device_refusal(architecture: &Architecture) -> Option<String> {
                 }
                 None
             }
-            _ => {
+            // Every kind is named, no wildcard: a new kind leads the compiler here.
+            AttentionKind::Mla { .. } | AttentionKind::Inkling { .. } | AttentionKind::Kda(_) => {
                 return Some(format!(
                     "layer {index} is neither grouped-query attention nor a Gated DeltaNet, the \
                      attentions the arm runs"
@@ -2873,15 +3035,22 @@ pub fn dense_device_refusal(architecture: &Architecture) -> Option<String> {
             }
         };
         let declared = [
-            (attention.window.is_some(), "a sliding window"),
+            (
+                !mixer_owned && attention.window.is_some(),
+                "a sliding window",
+            ),
             (attention.compression.is_some(), "a compressed cache"),
             (attention.indexer.is_some(), "a sparse indexer"),
-            (attention.rope.mrope_section.is_some(), "an mRoPE section"),
+            (
+                !mixer_owned && attention.rope.mrope_section.is_some(),
+                "an mRoPE section",
+            ),
             (!layer.sides.is_empty(), "a side table"),
             (
                 !matches!(layer.residual, Residual::Plain),
                 "a widened residual",
             ),
+            (layer.post_norm, "a norm after each sublayer"),
         ];
         if let Some((_, what)) = declared.iter().find(|(declared, _)| *declared) {
             return Some(format!(
@@ -2895,8 +3064,13 @@ pub fn dense_device_refusal(architecture: &Architecture) -> Option<String> {
         }
         // The output projection's columns: the attended heads, or the linear attention's values.
         let query_width = match &attention.kind {
+            // The family's part reads its own output projection.
+            _ if mixer_owned => 0,
             AttentionKind::Gdn(gdn) => gdn.value_heads * gdn.value_dim,
-            _ => attention.heads * attention.head_dim,
+            AttentionKind::Gqa { .. }
+            | AttentionKind::Mla { .. }
+            | AttentionKind::Inkling { .. }
+            | AttentionKind::Kda(_) => attention.heads * attention.head_dim,
         };
         let ffn_width = match &layer.ffn {
             Ffn::Dense(dense) => dense.intermediate,
@@ -3127,12 +3301,17 @@ pub fn host_reference_structure_refusal(architecture: &Architecture) -> Option<S
     let missing = host_reference_missing(architecture);
     if !missing.is_empty() {
         let names: Vec<String> = missing.iter().map(ToString::to_string).collect();
-        return Some(format!(
-            "the checkpoint names parts the dynamic host path does not execute: {}",
-            names.join(", ")
-        ));
+        return Some(host_reference_missing_refusal(&names));
     }
     host_reference_rope_refusal(architecture).or_else(|| host_reference_ffn_refusal(architecture))
+}
+
+/// The refusal that names the parts the host reference does not execute.
+fn host_reference_missing_refusal(names: &[String]) -> String {
+    format!(
+        "the checkpoint names parts the dynamic host path does not execute: {}",
+        names.join(", ")
+    )
 }
 
 /// The first layer whose MLP or routing rule the host reference does not apply.
@@ -3183,7 +3362,19 @@ pub fn host_reference_ffn_refusal(architecture: &Architecture) -> Option<String>
 /// the first request inside `HostSession::forward`.
 #[must_use]
 pub fn host_reference_rope_refusal(architecture: &Architecture) -> Option<String> {
-    for layer in &architecture.layers {
+    rope_refusal_where(architecture, &|_| true)
+}
+
+/// [host_reference_rope_refusal] over the layers `checked` takes.
+fn rope_refusal_where(
+    architecture: &Architecture,
+    checked: &dyn Fn(usize) -> bool,
+) -> Option<String> {
+    for layer in architecture
+        .layers
+        .iter()
+        .filter(|layer| checked(layer.index))
+    {
         let rope = &layer.attention.rope;
         // The forward skips a layer whose rotation is narrower than one pair (GLM's NoPE MLA).
         // Its scaling rule is inert there, so a yarn declaration on such a layer is not a
