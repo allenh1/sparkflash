@@ -196,10 +196,10 @@ impl DraftDevice for StatedDraftDevice<'_, '_> {
             .map_err(|error| BackendError::new("stated_draft", error))?;
         let embed_kernel = self
             .embed_kernel
-            .ok_or_else(|| BackendError::new("stated_draft", "missing q4e_embed"))?;
+            .ok_or_else(|| BackendError::new("stated_draft", "missing token_embed"))?;
         let add_kernel = self
             .add_kernel
-            .ok_or_else(|| BackendError::new("stated_draft", "missing q4e_add"))?;
+            .ok_or_else(|| BackendError::new("stated_draft", "missing token_add"))?;
         // Convert reduced BF16 back to f32 and accumulate into residual.
         self.launch(
             embed_kernel,
@@ -261,11 +261,11 @@ impl DFlash2Draft {
         let embed_table = resolve_embed_table(device, arena)?;
         let mut allocations = Vec::new();
         let [quantize_e4m3, embed_bound, add_bound] = KernelTable {
-            image: Image::TOKEN,
+            image: Image::Token,
             symbols: [
-                ("q4e_quantize_e4m3_rows", Precision::Bf16),
-                ("q4e_embed", Precision::Bf16),
-                ("q4e_add", Precision::F32),
+                ("token_quantize_e4m3_rows", Precision::Bf16),
+                ("token_embed", Precision::Bf16),
+                ("token_add", Precision::F32),
             ],
         }
         .load(cuda)?;
@@ -743,14 +743,14 @@ impl MtpDraft {
             shared,
         };
         let [q_b, g_b, e_b, r_b, a_b, p_b] = KernelTable {
-            image: Image::TOKEN,
+            image: Image::Token,
             symbols: [
-                ("q4e_quantize_e4m3_rows", Precision::Bf16),
-                ("q4e_gemv_tiled_e4m3", Precision::Fp8E4M3),
-                ("q4e_embed", Precision::Bf16),
-                ("q4e_rmsnorm", Precision::Bf16),
-                ("q4e_add", Precision::F32),
-                ("q4e_argmax_prob_slices", Precision::Fp8E4M3),
+                ("token_quantize_e4m3_rows", Precision::Bf16),
+                ("token_gemv_tiled_e4m3", Precision::Fp8E4M3),
+                ("token_embed", Precision::Bf16),
+                ("token_rmsnorm", Precision::Bf16),
+                ("token_add", Precision::F32),
+                ("token_argmax_prob_slices", Precision::Fp8E4M3),
             ],
         }
         .load(cuda)?;
@@ -1156,7 +1156,7 @@ impl MtpDraft {
                         span(rows.b.reduced, dim * 2),
                         1,
                     )?;
-                    // Widen reduced BF16 row into branch_f32 via q4e_embed(table=reduced, tok=0).
+                    // Widen reduced BF16 row into branch_f32 via token_embed(table=reduced, tok=0).
                     device.cuda.launch(
                         self.embed_kernel,
                         (dim.div_ceil(256) as u32, 1, 1),

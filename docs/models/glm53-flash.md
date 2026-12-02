@@ -249,7 +249,7 @@ A CUDA-only trace of today's decode step (2026-11-08, about 50 ms untraced) puts
 floor: about 80 % of the step streams weights (the routed experts 24 ms, the KDA projections,
 BF16 in the checkpoint, 11.6 ms) and the collectives take 4.6 ms. The tiled GEMVs read at
 223-241 GB/s against the 242 GB/s a plain streaming read measures on a Spark; a double-buffered
-and a direct-activation variant of `q4e_tiled_gemv`, both bit-identical, were 2-8 % slower. A
+and a direct-activation variant of `token_tiled_gemv`, both bit-identical, were 2-8 % slower. A
 faster step reads fewer bytes (fewer selected expert pairs, above), not the same bytes faster.
 Trace with `--trace cuda` alone: the OS-runtime trace adds enough memory pressure on rank 0 to
 stretch its launches, a slow tail that is the tracer's.
@@ -289,7 +289,7 @@ slice, and scatters the weighted rows, so an expert's 6.3 MB rank slice is read 
 instead of once per row. The router and the indexer's projections stay on the token GEMV
 (`SPARKFLASH_GLM_PREFILL_EXACT=0` puts them on the tensor cores too) so expert choice and selected
 tokens are the decode path's. The KDA layers' short convolution and recurrence run over the whole
-chunk in one launch each, with the Qwen3.8 arm's prefill kernels (`q4p_gdn_conv`, `q4p_kda_scan`),
+chunk in one launch each, with the Qwen3.8 arm's prefill kernels (`bulk_gdn_conv`, `bulk_kda_scan`),
 instead of a row at a time (the scan splits each head's value columns over blocks until the heads
 fill the 48 SMs, `gdn_scan_shape`; a column's recurrence is the same in any split, so the bits
 are too); the mHC's narrow projections (24 or fewer outputs) have a kernel of
@@ -339,7 +339,7 @@ now computes the same bits faster (2026-11-08):
 - the mHC projection (24 outputs over 16,384 columns) loaded each 256-column round of its weights
   once a warp through L1, moving eight times the activations' bytes from L2; a block now stages
   the round in shared memory once (3.16 to 1.12 ms for a 4,096-row chunk);
-- `q4e_mhc_in` runs two blocks a token, and with the token on the grid's x every token's first
+- `token_mhc_in` runs two blocks a token, and with the token on the grid's x every token's first
   block launched before any second one; with the pair adjacent the second block finds the
   streams in L2 (2.51 to 1.45 ms);
 - the shared `moe_plan` placed the ranks with one thread a bucket walking every rank (~2.5 ms for
@@ -378,7 +378,7 @@ drafting rows' embeds do. The launches were hidden behind the GPU, so the rate d
 (1,314-1,355 against 1,313-1,338 tok/s at 17.9k), and every text is the same.
 
 The hyper-connections were replicated work: every rank mixed, updated and folded every row of a
-chunk, about a sixth of its time (`q4e_mhc_post` 2.41 ms, `q4e_mhc_in` 1.59 and the mixer's
+chunk, about a sixth of its time (`token_mhc_post` 2.41 ms, `token_mhc_in` 1.59 and the mixer's
 projection 1.30 a sublayer of a 7.7k prompt). A bulk chunk now runs them sequence-parallel, as
 Qwen3.8's TP arm does: the branch partials are reduce-scattered, so each rank sums and mixes
 its own quarter of the rows, and the ranks gather the normed rows each branch reads where the
@@ -469,7 +469,7 @@ cannot take: its absorbed MLA stages run at most eight rows, so a prompt of 16 r
 the f32 cache falls back to the token path.
 
 Attention runs in latent space. The query is projected into the latent once a row
-(`q4e_sparse_mla_absorb`), the softmax is over the latent (`q4e_sparse_mla_attend`), and the weighted
+(`token_sparse_mla_absorb`), the softmax is over the latent (`token_sparse_mla_attend`), and the weighted
 latent sum is projected by kv_b's value rows: MLA absorption (arXiv:2405.04434) rather than the
 expanded per-head K/V an earlier version of the arm cached. A rank's kv_b rows are dequantised to
 f32 once at load (184 MB a rank) because absorption folds the block scales into the weight where
@@ -486,14 +486,14 @@ nothing on this arm (35.2 ms a harness step either way). With the loads ahead PD
 That one kernel still runs a block a head and row, so a decode step's attention uses 16 of the
 48 SMs and each block gathers its 2,048 selected latents one after another: past a few thousand
 positions it was the step's largest cost after the experts. The decode path now runs it in four
-launches (`q4e_sparse_mla_scores`, a warp a selected position, reading its latent once for every
-head; `q4e_sparse_mla_softmax`; `q4e_sparse_mla_mix`, a lane a latent column; `q4e_sparse_mla_project`,
+launches (`token_sparse_mla_scores`, a warp a selected position, reading its latent once for every
+head; `token_sparse_mla_softmax`; `token_sparse_mla_mix`, a lane a latent column; `token_sparse_mla_project`,
 every row of a run over one read of kv_b), each sum in the order the one kernel keeps and each
 reduction its tree, so the outputs are its bits (`tests/glm_kernels.rs` holds the four to the one
 kernel on both cache formats). The gathers are issued before any is decoded, and the scores
 kernel scores four positions a staged query read. At 13k positions the attention went from
 18.5 ms to about 2 ms a step, and the step from 64.2 to 48.3 ms, with the same greedy texts.
-`q4e_sparse_mla_attend` remains the reference the split is tested against.
+`token_sparse_mla_attend` remains the reference the split is tested against.
 
 Keeping kv_b in BF16, widened exactly in the kernels, gives the same bits and halves the weight
 read: 0.3 ms a harness step, and the same 34 ms in serve. But at 2,204 positions it stepped 51.6 ms

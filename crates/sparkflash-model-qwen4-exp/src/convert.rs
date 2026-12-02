@@ -493,7 +493,7 @@ mod tests {
             crate::config::ExpertQuant::Nvfp4 => {
                 sparkflash_model::architecture::WeightFormat::NvFp4 {
                     group_size: 16,
-                    wide: sparkflash_model::format::NvFp4Wide::Qwen,
+                    wide: sparkflash_model::format::NvFp4Wide::Folded,
                 }
             }
             crate::config::ExpertQuant::Fp8Block => {

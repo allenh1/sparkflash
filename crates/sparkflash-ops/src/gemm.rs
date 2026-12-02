@@ -152,20 +152,20 @@ fn dense_symbols(precision: Precision, split_k: usize) -> Result<&'static [&'sta
         }),
         (Precision::MxFp8, false) => Ok(&["b12x_mxfp8_gemv_m1_sm121", "opt_mma_bf16a_bf16o"]),
         (Precision::Bf16, false) => Ok(&[
-            "q4e_gemm_bf16",
+            "token_gemm_bf16",
             "opt_mma_bf16a_bf16o",
             "block_prefill_bf16_mma",
-            "q4p_dense_mma",
+            "bulk_dense_mma",
         ]),
         (Precision::Fp8E4M3, false) => Ok(&[
             "block_prefill_fp8b128_mma",
-            "q4p_dense_mma",
-            "q4e_gemv_tiled_e4m3_block",
-            "q4e_gemv_tiled_e4m3",
+            "bulk_dense_mma",
+            "token_gemv_tiled_e4m3_block",
+            "token_gemv_tiled_e4m3",
             "opt_mma_fp8_bf16o",
         ]),
         (Precision::F32, false) => Ok(&[
-            "q4e_gemm_bf16",
+            "token_gemm_bf16",
             "opt_mma_f32a_f32o",
             "b12x_hostw_gemv_m1_f32w_f32o_sm121",
         ]),
@@ -245,12 +245,12 @@ const FP8_EXPERT_TILE: usize = 128;
 /// The Qwen FP8 symbols, in the host's priority order: the grouped tile for a chunk, then the
 /// token experts for a step below the host's threshold.
 const FP8_TILED_SYMBOLS: &[&str] = &[
-    "q4p_moe_gate_up_fp8",
-    "q4p_moe_swiglu_fp8",
-    "q4p_moe_down_fp8",
-    "q4e_expert_gate_up_fp8",
-    "q4e_expert_down_fp8",
-    "q4e_expert_gemv_e4m3_block",
+    "bulk_moe_gate_up_fp8",
+    "bulk_moe_swiglu_fp8",
+    "bulk_moe_down_fp8",
+    "token_expert_gate_up_fp8",
+    "token_expert_down_fp8",
+    "token_expert_gemv_e4m3_block",
 ];
 
 /// The GLM dynamic-activation symbols, in the host's priority order. Its released profile
@@ -263,10 +263,10 @@ const FP8_QUANTIZED_SYMBOLS: &[&str] = &[
     "block_experts_q8_mma",
     "block_experts_fp8b128_mma",
     "block_experts_fp8b128_mma_bf16a",
-    "q4p_moe_gate_up_fp8",
-    "q4e_expert_gemv_e4m3_block",
-    "q4e_expert_gate_up_fp8",
-    "q4e_expert_down_fp8",
+    "bulk_moe_gate_up_fp8",
+    "token_expert_gemv_e4m3_block",
+    "token_expert_gate_up_fp8",
+    "token_expert_down_fp8",
 ];
 
 /// The GLM BF16-activation symbols (`prefill.activation = "bf16"`): the `_bf16a` block MMA
@@ -276,10 +276,10 @@ const FP8_BF16_SYMBOLS: &[&str] = &[
     "block_experts_fp8b128_mma_bf16a",
     "block_experts_fp8b128_mma",
     "block_experts_q8_mma",
-    "q4p_moe_gate_up_fp8",
-    "q4e_expert_gemv_e4m3_block",
-    "q4e_expert_gate_up_fp8",
-    "q4e_expert_down_fp8",
+    "bulk_moe_gate_up_fp8",
+    "token_expert_gemv_e4m3_block",
+    "token_expert_gate_up_fp8",
+    "token_expert_down_fp8",
 ];
 
 /// The GLM split-activation symbols (`prefill.activation = "split"`): the split block MMA
@@ -288,10 +288,10 @@ const FP8_SPLIT_SYMBOLS: &[&str] = &[
     "block_experts_fp8b128_mma",
     "block_experts_fp8b128_mma_bf16a",
     "block_experts_q8_mma",
-    "q4p_moe_gate_up_fp8",
-    "q4e_expert_gemv_e4m3_block",
-    "q4e_expert_gate_up_fp8",
-    "q4e_expert_down_fp8",
+    "bulk_moe_gate_up_fp8",
+    "token_expert_gemv_e4m3_block",
+    "token_expert_gate_up_fp8",
+    "token_expert_down_fp8",
 ];
 
 /// A grouped GEMM over the experts a router selected.
@@ -421,11 +421,11 @@ impl GroupedMoeGemmPlan {
                 "b12x_mxfp4_moe_stored_sm121",
                 "b12x_mxfp4_moe_sm121",
                 "routed_gate_up_sm121",
-                "q4e_expert_gate_up",
-                "q4p_moe_gate_up",
+                "token_expert_gate_up",
+                "bulk_moe_gate_up",
             ],
             // NVFP4: E2M1 codes with one E4M3 scale a 16-value group and a tensor-wide factor.
-            Precision::NvFp4 => &["q4e_expert_gate_up", "q4p_moe_gate_up"],
+            Precision::NvFp4 => &["token_expert_gate_up", "bulk_moe_gate_up"],
             // The body the arm's host actually launches comes first: the grouped tile for a
             // Qwen chunk, the q8 MMA for GLM's released dynamic-activation profile. A step below
             // the host's threshold requests the decode pass and falls through the prefill-only
@@ -445,7 +445,7 @@ impl GroupedMoeGemmPlan {
             },
             // block_experts_fp8b128_mma_bf16a is an FP8 weight body (E4M3 codes, BF16 tile scale)
             // whose `_bf16a` suffix names its activations; it is not a BF16 weight kernel. No
-            // BF16 or F32 routed-expert body exists at all: `q4e_expert_gate_up`/`down` decode
+            // BF16 or F32 routed-expert body exists at all: `token_expert_gate_up`/`down` decode
             // packed E2M1 codes, `_fp8` decodes E4M3, and the GLM bodies read E4M3 with a BF16
             // tile scale. Refuse rather than launch a body that would misread the weights.
             Precision::Bf16 | Precision::F32 => {
@@ -544,7 +544,7 @@ impl OpPlan for GroupedMoeGemmPlan {
             ));
         }
         // No grouped MXFP8 body exists, and no BF16 or F32 routed-expert body either: the
-        // released experts are E2M1 (the `q4e_expert_*` and `q4p_moe_*` forms) or E4M3 (the
+        // released experts are E2M1 (the `token_expert_*` and `bulk_moe_*` forms) or E4M3 (the
         // `_fp8` forms and the GLM block MMA). A plan built around one of them must be refused
         // by validate even when it did not come through [GroupedMoeGemmPlan::new].
         if matches!(
@@ -615,7 +615,11 @@ impl MoeRoutingPlan {
             ));
         }
         let symbols: &[&'static str] = if geometry.experts == 128 && geometry.top_k == 3 {
-            &["opt_router_e128k3_sm121", "q4e_router", "q4e_noaux_router"]
+            &[
+                "opt_router_e128k3_sm121",
+                "token_router",
+                "token_noaux_router",
+            ]
         } else {
             &[
                 "opt_router_sm121",
@@ -623,8 +627,8 @@ impl MoeRoutingPlan {
                 "moe_router_topk_sm121",
                 "opt_mma_router_dots",
                 "opt_mma_router_topk",
-                "q4e_router",
-                "q4e_noaux_router",
+                "token_router",
+                "token_noaux_router",
             ]
         };
         // Resolve the plan's own row count with the requirement's other dimensions.
@@ -752,7 +756,7 @@ impl ExpertCombinePlan {
             KernelPhase::for_rows(rows),
             &[
                 "moe_routed_combine_sm121",
-                "q4e_moe_combine",
+                "token_moe_combine",
                 "opt_mma_moe_combine",
             ],
         )?;

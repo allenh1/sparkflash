@@ -51,6 +51,21 @@ use crate::m4_quant::bf16_bits_to_f32;
 
 /// The hidden width.
 pub const HIDDEN: usize = 5120;
+
+/// Whether the screen's kernel, built for [HIDDEN]-wide rows, screens a `hidden`-wide head; the
+/// refusal names both widths.
+///
+/// # Errors
+/// A head of another width.
+pub fn screens(hidden: usize) -> Result<(), String> {
+    if hidden == HIDDEN {
+        Ok(())
+    } else {
+        Err(format!(
+            "the screen's kernel is built for hidden {HIDDEN}, this model has {hidden}"
+        ))
+    }
+}
 /// Entries a tile of codes (OHS_TILE).
 pub const TILE: usize = 128;
 /// K blocks of 32 a row (OHS_KB).

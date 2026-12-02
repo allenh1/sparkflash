@@ -167,12 +167,12 @@ the plain group wins at 32 (see Measured).
 
 ### Kernels
 
-The arm reuses the shared Qwen token image for q4e_gemv_bf16, q4e_gemv4_bf16 and q4e_embed, and
+The arm reuses the shared Qwen token image for token_gemv_bf16, token_gemv4_bf16 and token_embed, and
 adds kernels/dory_sm121.cu for the nGPT-specific arithmetic. The token GEMVs take one weight row
 a warp for one row of activations and two for a batch, where each activation load feeds both
 weight rows; every (row, token) sum is grouped as the one-row kernel groups it, so the bits do not
 depend on the batch. Every dory kernel opens with the
-programmatic-launch dependency wait (OPT_PDL_ENTRY), as the q4e kernels between them do, so a
+programmatic-launch dependency wait (OPT_PDL_ENTRY), as the token kernels between them do, so a
 launch overlaps the previous kernel's run rather than leaving a gap after it:
 
 - dory_mma_wide: prompt-chunk projections on the shared wide tensor-core GEMM body
@@ -187,7 +187,7 @@ launch overlaps the previous kernel's run rather than leaving a gap after it:
   a_grouped_chunk_projection_is_each_matrix_alone_bit_for_bit checks the grouped launch against
   each matrix's own, bit for bit, with a matrix ending inside a tile and partial row tiles.
 - dory_rope_norm / dory_rope_norm_lanes: one block a head. It applies rope through
-  q4e_rope_pair (the rotation q4e_rope uses), takes the per-head L2 norm with the sqk scale
+  token_rope_pair (the rotation token_rope uses), takes the per-head L2 norm with the sqk scale
   squared on q, and for a kv head appends the BF16 K and V rows to a full-context or wrapping
   sliding-window cache. It replaced two rope launches, a norm and two cache appends with the same
   arithmetic, so the same bits. The first takes a prompt chunk's rows into one cache, the second

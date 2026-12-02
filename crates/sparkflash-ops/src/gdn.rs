@@ -14,7 +14,7 @@
 
 //! The Gated DeltaNet and Kimi Delta Attention scan constants, launch shape and typed calls.
 //!
-//! The chunk kernels of the scan image (`kernels/qwen4_scan_sm121.cu`) are one Gated DeltaNet
+//! The chunk kernels of the scan image (`kernels/bulk_scan_sm121.cu`) are one Gated DeltaNet
 //! layer's recurrence for any number of rows: the causal conv over every row at once
 //! ([conv_rows]), the history advanced past them ([conv_history]), the normalised queries and keys
 //! and each row's decay and beta ([GdnGeometry::prep]), the scan with the state in registers
@@ -61,7 +61,7 @@ pub fn gdn_scan_shape(heads: usize) -> ((u32, u32, u32), u32) {
 /// still needs two splits to stay inside its 512 threads.
 #[must_use]
 pub fn gdn_scan_shape_for(heads: usize, value_dim: usize) -> ((u32, u32, u32), u32) {
-    // q4p_gdn_scan_64_64 is launched with a 256-thread bound and the two 128-value entries
+    // bulk_gdn_scan_64_64 is launched with a 256-thread bound and the two 128-value entries
     // with 512; a block past its entry's bound fails the launch.
     let bound = if value_dim == 64 { 256 } else { 512 };
     let max_splits = (4 * value_dim / 32).max(1);
@@ -81,8 +81,8 @@ pub fn gdn_scan_shape_for(heads: usize, value_dim: usize) -> ((u32, u32, u32), u
     )
 }
 
-/// The floats `q4p_gdn_prep` stages for one (token, key head): q then k, each `key_dim` wide with
-/// four padding floats after every 32 (`Q4P_GDN_ROW`).
+/// The floats `bulk_gdn_prep` stages for one (token, key head): q then k, each `key_dim` wide with
+/// four padding floats after every 32 (`BULK_GDN_ROW`).
 #[must_use]
 pub const fn gdn_qk_row(key_dim: usize) -> usize {
     2 * (key_dim + key_dim / 8)
@@ -150,7 +150,7 @@ impl GdnGeometry {
         rows * self.key_heads * gdn_qk_row(self.key_dim)
     }
 
-    /// `q4p_gdn_prep` over `rows` convolved rows of `mixed` and their `a` and `b` logits: the
+    /// `bulk_gdn_prep` over `rows` convolved rows of `mixed` and their `a` and `b` logits: the
     /// normalised q (times `1 / sqrt(key_dim)`) and k into `qk`, and each row's (decay, beta) per
     /// value head into `decay_beta`. Grid (key heads, rows), a thread a key.
     #[allow(clippy::too_many_arguments)]
@@ -186,7 +186,7 @@ impl GdnGeometry {
         }
     }
 
-    /// The scan's arguments over `rows` rows (`q4p_gdn_scan` and its other geometries, launched on
+    /// The scan's arguments over `rows` rows (`bulk_gdn_scan` and its other geometries, launched on
     /// the [crate::scan::ScanPlan]'s grid): from the state in `from` to the state in `to` (which
     /// may be `from`), the raw head outputs into `out`. A verify's `snapshot` is (states, rows,
     /// region stride in floats): region r receives the state after row r, for the first `rows`
@@ -220,7 +220,7 @@ impl GdnGeometry {
     }
 }
 
-/// `q4p_gdn_conv`: the causal depthwise conv with SiLU over `rows` raw rows of `width` floats,
+/// `bulk_gdn_conv`: the causal depthwise conv with SiLU over `rows` raw rows of `width` floats,
 /// the rows before them read from `history`, into `out`. Grid (width / 256, rows).
 #[must_use]
 pub const fn conv_rows(
@@ -238,7 +238,7 @@ pub const fn conv_rows(
     }
 }
 
-/// `q4p_gdn_conv_state`: `history` advanced past `rows` raw rows of `width` floats. A verify's
+/// `bulk_gdn_conv_state`: `history` advanced past `rows` raw rows of `width` floats. A verify's
 /// `snapshot` is (windows, rows, region stride): region r receives the history after row r, for
 /// the first `rows` rows; (0, 0, 0) keeps none.
 #[must_use]
@@ -265,7 +265,7 @@ pub const fn conv_history(
     }
 }
 
-/// `q4p_gdn_gate`: the gated RMSNorm of `rows` rows of `heads` raw head outputs `value_dim` wide,
+/// `bulk_gdn_gate`: the gated RMSNorm of `rows` rows of `heads` raw head outputs `value_dim` wide,
 /// `raw * rsqrt(mean(raw²) + eps) * norm * gate(z)` with a sigmoid or SiLU gate, into `out` (which
 /// may be `raw`). Grid (heads, rows), a thread a value.
 #[must_use]
@@ -306,8 +306,8 @@ pub struct ConvRows {
     pub out: Deviceptr,
 }
 
-/// The chunk path's causal conv: `q4p_gdn_conv` over the rows from the history ([conv_rows]),
-/// then `q4p_gdn_conv_state` advancing it past them ([conv_history]). Gated DeltaNet's (dense,
+/// The chunk path's causal conv: `bulk_gdn_conv` over the rows from the history ([conv_rows]),
+/// then `bulk_gdn_conv_state` advancing it past them ([conv_history]). Gated DeltaNet's (dense,
 /// Qwen) and Kimi Delta Attention's (GLM) chunks take it.
 #[derive(Clone, Copy, Debug)]
 pub struct ChunkConv {
@@ -317,7 +317,7 @@ pub struct ChunkConv {
 
 impl ChunkConv {
     /// The kernels in the order [Self::new] takes them.
-    pub const SYMBOLS: [&'static str; 2] = ["q4p_gdn_conv", "q4p_gdn_conv_state"];
+    pub const SYMBOLS: [&'static str; 2] = ["bulk_gdn_conv", "bulk_gdn_conv_state"];
 
     /// The loaded [Self::SYMBOLS].
     ///
@@ -360,7 +360,7 @@ impl ChunkConv {
     }
 }
 
-/// The token path's causal conv, `q4e_gdn_conv`: the rows convolved and the history advanced in
+/// The token path's causal conv, `token_gdn_conv`: the rows convolved and the history advanced in
 /// one launch, a block a 256-float slice of the width, a verify's windows after each of its first
 /// rows kept. Qwen's Gated DeltaNet steps and GLM's KDA steps take it.
 #[derive(Clone, Copy, Debug)]
@@ -370,7 +370,7 @@ pub struct TokenConv {
 
 impl TokenConv {
     /// The kernel.
-    pub const SYMBOL: &'static str = "q4e_gdn_conv";
+    pub const SYMBOL: &'static str = "token_gdn_conv";
 
     /// The loaded [Self::SYMBOL].
     ///
@@ -413,7 +413,7 @@ impl TokenConv {
     }
 }
 
-/// The gated RMSNorm after a chunk's scan, `q4p_gdn_gate` ([gated_norm]): Gated DeltaNet's
+/// The gated RMSNorm after a chunk's scan, `bulk_gdn_gate` ([gated_norm]): Gated DeltaNet's
 /// (sigmoid or SiLU gate) and KDA's (sigmoid).
 #[derive(Clone, Copy, Debug)]
 pub struct GatedNorm {
@@ -422,7 +422,7 @@ pub struct GatedNorm {
 
 impl GatedNorm {
     /// The kernel.
-    pub const SYMBOL: &'static str = "q4p_gdn_gate";
+    pub const SYMBOL: &'static str = "bulk_gdn_gate";
 
     /// The loaded [Self::SYMBOL].
     ///
@@ -460,7 +460,11 @@ impl GatedNorm {
 }
 
 /// The scan image's Gated DeltaNet scans a [crate::scan::ScanPlan] names, by head widths.
-pub const GDN_SCANS: [&str; 3] = ["q4p_gdn_scan", "q4p_gdn_scan_64_64", "q4p_gdn_scan_128_256"];
+pub const GDN_SCANS: [&str; 3] = [
+    "bulk_gdn_scan",
+    "bulk_gdn_scan_64_64",
+    "bulk_gdn_scan_128_256",
+];
 
 /// A Gated DeltaNet layer's chunk path after its projections, in its step order: the conv
 /// ([ChunkConv]); the prep over the convolved rows ([Self::prep]); the scan with the state in
@@ -477,7 +481,7 @@ pub struct GdnChunk {
 
 impl GdnChunk {
     /// The prep's kernel.
-    pub const PREP: &'static str = "q4p_gdn_prep";
+    pub const PREP: &'static str = "bulk_gdn_prep";
 
     /// The steps, `prep` the loaded [Self::PREP].
     ///
@@ -556,7 +560,7 @@ impl GdnChunk {
     }
 }
 
-/// `q4e_kda_decay`: Kimi Delta Attention's per-channel decay over `rows` rows of the forget
+/// `token_kda_decay`: Kimi Delta Attention's per-channel decay over `rows` rows of the forget
 /// logits `forget` (`[rows][heads * key_dim]` f32, after `f_b`), `exp(lower_bound *
 /// sigmoid(exp(a_log[head]) * (forget + dt_bias[channel])))` into `decay`, `a_log` (a head's) and
 /// `dt_bias` (a channel's) f32. A flat grid over every channel of every row.
@@ -597,7 +601,7 @@ impl GdnGeometry {
         }
     }
 
-    /// `q4p_kda_prep` over `rows` convolved rows of `mixed` and their beta logits `b`: the
+    /// `bulk_kda_prep` over `rows` convolved rows of `mixed` and their beta logits `b`: the
     /// normalised q (times `1 / sqrt(key_dim)`) and k into `qk`, and each row's (1, beta) per head
     /// into `decay_beta` (the decay is a channel's, [kda_decay]). Grid (heads, rows), a thread a
     /// key.
@@ -625,7 +629,7 @@ impl GdnGeometry {
         }
     }
 
-    /// `q4p_kda_scan`'s arguments over `rows` prepared rows (launched on the
+    /// `bulk_kda_scan`'s arguments over `rows` prepared rows (launched on the
     /// [crate::scan::ScanPlan]'s grid): the state in `state` stepped in place by each channel's
     /// factor in `channel` ([kda_decay]), the raw head outputs into `out`, a verify's `snapshot`
     /// kept as [Self::scan_args] keeps it.
@@ -659,7 +663,11 @@ impl GdnGeometry {
 }
 
 /// The scan image's Kimi Delta Attention scans a [crate::scan::ScanPlan] names, by head widths.
-pub const KDA_SCANS: [&str; 3] = ["q4p_kda_scan", "q4p_kda_scan_64_64", "q4p_kda_scan_128_256"];
+pub const KDA_SCANS: [&str; 3] = [
+    "bulk_kda_scan",
+    "bulk_kda_scan_64_64",
+    "bulk_kda_scan_128_256",
+];
 
 /// A Kimi Delta Attention layer's chunk path after its projections, in its step order: the conv
 /// over q, k and v ([ChunkConv]); the per-channel decay of the forget logits ([Self::decay]); the
@@ -680,9 +688,9 @@ pub struct KdaChunk {
 
 impl KdaChunk {
     /// The decay's kernel, in the token image.
-    pub const DECAY: &'static str = "q4e_kda_decay";
+    pub const DECAY: &'static str = "token_kda_decay";
     /// The prep's kernel, in the scan image.
-    pub const PREP: &'static str = "q4p_kda_prep";
+    pub const PREP: &'static str = "bulk_kda_prep";
 
     /// The steps, `decay` the loaded [Self::DECAY] and `prep` the loaded [Self::PREP].
     ///

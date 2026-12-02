@@ -14,13 +14,13 @@
 
 // Qwen3.8-Flash-Next (Qwen4-Exp) tensor-core prefill kernels, TP=1.
 //
-// A prefill chunk is wide enough that the token kernels in qwen4_exp_sm121.cu - CUDA-core f32
+// A prefill chunk is wide enough that the token kernels in token_sm121.cu - CUDA-core f32
 // dot products, one block per expert run - leave the tensor cores idle: at a 128-token chunk the
 // routed experts alone were two thirds of the chunk. This image holds the chunk-wide forms:
 //
-//   - q4p_dense_mma: a BF16 projection over the whole chunk, the workspace's shared
+//   - bulk_dense_mma: a BF16 projection over the whole chunk, the workspace's shared
 //     opt_mma_bf16_body with the f32 activations split into a bf16 head and remainder.
-//   - q4p_moe_gate_up / q4p_moe_down: the routed experts as grouped W4A16 MMA. The shared plan
+//   - bulk_moe_gate_up / bulk_moe_down: the routed experts as grouped W4A16 MMA. The shared plan
 //     (kernels/moe_plan_sm121.cu) sorts the chunk's (token, slot) pairs by expert into items of
 //     up to 32 rows ([MOE_ROWS]); each
 //     CTA multiplies one item by one panel of an expert's NVFP4 weights, decoding E2M1 x E4M3 to
@@ -29,9 +29,9 @@
 //     remainder, two MMAs a fragment, as the dense projections. The _mx8 forms are the same body
 //     over MXFP8 weights (E4M3 bytes, a ue8m0 power of two a 32 columns): Inkling-2-Small's
 //     layers 40-47.
-//   - q4p_gdn_conv / q4p_gdn_conv_state, q4p_gdn_prep / q4p_gdn_scan / q4p_gdn_gate and
-//     q4p_kda_prep / q4p_kda_scan (Gated DeltaNet and Kimi Delta Attention) live in their own
-//     image, kernels/qwen4_scan_sm121.cu, not in this cubin.
+//   - bulk_gdn_conv / bulk_gdn_conv_state, bulk_gdn_prep / bulk_gdn_scan / bulk_gdn_gate and
+//     bulk_kda_prep / bulk_kda_scan (Gated DeltaNet and Kimi Delta Attention) live in their own
+//     image, kernels/bulk_scan_sm121.cu, not in this cubin.
 //
 // The token kernels remain the f32 reference these are tested against. The MMA forms carry each
 // activation as a bf16 head and remainder (16 significant bits) and accumulate in f32, so a chunk
@@ -66,20 +66,20 @@
 #include "opt_mma_bf16_sm121.cuh"
 // The E4M3 / E2M1 decoders (kernels/quant_decode_sm121.cuh).
 #include "quant_decode_sm121.cuh"
-// Every q4p kernel opens with OPT_PDL_ENTRY, or splits it around its first weight loads: the host
+// Every bulk kernel opens with OPT_PDL_ENTRY, or splits it around its first weight loads: the host
 // launches them with programmatic stream serialization, as it does the token cubin's.
 #include "opt_pdl_sm121.cuh"
-#include "q4e_common_sm121.cuh"
+#include "token_common_sm121.cuh"
 // The 128 x 128 bulk-prefill tile body GLM's dense and routed-expert images launch: Qwen's
 // block-scaled FP8 experts run their grouped prefill MMA on the same body (D95).
 #include "shared_prefill_mma_sm121.cuh"
-// Inkling-2-Small's softcapped SwiGLU, the activation q4p_moe_gate_up_capped applies.
+// Inkling-2-Small's softcapped SwiGLU, the activation bulk_moe_gate_up_capped applies.
 #include "inkling_softcap_sm121.cuh"
-// The packed BF16 form, which q4p_dense_rows reads where the launch names a packed copy.
+// The packed BF16 form, which bulk_dense_rows reads where the launch names a packed copy.
 #include "bf16_packed_sm121.cuh"
 
 // The shared header's gate, under the name this image used.
-#define q4p_silu q4e_silu
+#define bulk_silu token_silu
 
 
 // ---------------------------------------------------------------------------------------------
@@ -93,8 +93,8 @@
 // A narrow matrix is one 128-column tile wide - the router's 512 rows are four - so a 512-token
 // chunk is sixteen CTAs on forty-eight SMs. `segments` > 1 splits the inner dimension over
 // blockIdx.z instead: slice s sums its inner / segments columns into out[s][t][c], and
-// q4e_gemm_reduce adds the slices in order, as it does for the token GEMM's split.
-extern "C" __global__ __launch_bounds__(256) void q4p_dense_mma(
+// token_gemm_reduce adds the slices in order, as it does for the token GEMM's split.
+extern "C" __global__ __launch_bounds__(256) void bulk_dense_mma(
     const __nv_bfloat16* __restrict__ w, const float* __restrict__ a, float* __restrict__ out,
     unsigned int cols, unsigned int inner, unsigned int tokens, unsigned int segments) {
     OPT_PDL_ENTRY();
@@ -110,7 +110,7 @@ extern "C" __global__ __launch_bounds__(256) void q4p_dense_mma(
 // grid is (cols / 128, tokens / 128) rounded up, 256 threads; cols must be a multiple of 32, inner
 // of 128, and the operands 16-byte aligned (the host checks). A row's sum is that row's alone, in
 // an order fixed by the matrix, so it has the same bits at any row count.
-extern "C" __global__ __launch_bounds__(OM_THREADS) void q4p_dense_fp8(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_dense_fp8(
     const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ ws,
     const float* __restrict__ a, float* __restrict__ out, unsigned int cols, unsigned int inner,
     unsigned int tokens) {
@@ -126,7 +126,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void q4p_dense_fp8(
 // order, so a row gets the tile's bits at every row count. The grid is (cols / 32, 1, 1)
 // rounded up, 128 threads; cols must be a multiple of 8, inner of 32 (of 128 for the scale
 // grid), and the operands 16-byte aligned.
-extern "C" __global__ __launch_bounds__(128) void q4p_dense_fp8_rows(
+extern "C" __global__ __launch_bounds__(128) void bulk_dense_fp8_rows(
     const uint8_t* __restrict__ w, const __nv_bfloat16* __restrict__ ws,
     const float* __restrict__ a, float* __restrict__ out, unsigned int cols, unsigned int inner,
     unsigned int tokens) {
@@ -137,7 +137,7 @@ extern "C" __global__ __launch_bounds__(128) void q4p_dense_fp8_rows(
 
 // A weight load for a stream read once: no L1 line, and the L2 fetches the 256 bytes around it,
 // so a lane's 16 bytes and its neighbours' come from DRAM as one burst.
-__device__ __forceinline__ uint4 q4p_stream16(const void* p) {
+__device__ __forceinline__ uint4 bulk_stream16(const void* p) {
     uint4 r;
     asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
@@ -146,7 +146,7 @@ __device__ __forceinline__ uint4 q4p_stream16(const void* p) {
 }
 
 // Word `i` of four, without indexing registers.
-__device__ __forceinline__ uint32_t q4p_word(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, unsigned int i) {
+__device__ __forceinline__ uint32_t bulk_word(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, unsigned int i) {
     const uint32_t low = (i & 1u) ? w1 : w0;
     const uint32_t high = (i & 1u) ? w3 : w2;
     return (i & 2u) ? high : low;
@@ -156,22 +156,22 @@ __device__ __forceinline__ uint32_t q4p_word(uint32_t w0, uint32_t w1, uint32_t 
 // of the quad holds column pairs 4q..4q+3; an m16n8k16 B fragment wants pairs q and q + 4 for the
 // first k16 step and q + 8 and q + 12 for the second, the registers ldmatrix gives it. b[i] is
 // word q of quad lane i: a 4 x 4 transpose, four shuffles between two lane-dependent selections.
-__device__ __forceinline__ void q4p_quad_transpose(const uint4 w, unsigned int q, uint32_t b[4]) {
+__device__ __forceinline__ void bulk_quad_transpose(const uint4 w, unsigned int q, uint32_t b[4]) {
     uint32_t v[4];
 #pragma unroll
     for (unsigned int j = 0; j < 4u; ++j) {
-        const uint32_t send = q4p_word(w.x, w.y, w.z, w.w, (q - j) & 3u);
+        const uint32_t send = bulk_word(w.x, w.y, w.z, w.w, (q - j) & 3u);
         v[j] = __shfl_sync(0xffffffffu, send, (threadIdx.x & 28u) | ((q + j) & 3u));
     }
 #pragma unroll
-    for (unsigned int i = 0; i < 4u; ++i) b[i] = q4p_word(v[0], v[1], v[2], v[3], (i - q) & 3u);
+    for (unsigned int i = 0; i < 4u; ++i) b[i] = bulk_word(v[0], v[1], v[2], v[3], (i - q) & 3u);
 }
 
-// The token GEMM's epilogues, as q4e_gemm_reduce and the tile's own store apply them to a finished
+// The token GEMM's epilogues, as token_gemm_reduce and the tile's own store apply them to a finished
 // sum: 1 = silu(v / scale), 2 = sigmoid(v / scale) scaled to two, otherwise the sum itself.
-__device__ __forceinline__ float q4p_finish(float value, int epilogue, float scale) {
+__device__ __forceinline__ float bulk_finish(float value, int epilogue, float scale) {
     if (epilogue == 1) {
-        return q4p_silu(value / scale);
+        return bulk_silu(value / scale);
     }
     if (epilogue == 2) {
         return 2.0f / (1.0f + __expf(-value / scale));
@@ -180,10 +180,10 @@ __device__ __forceinline__ float q4p_finish(float value, int epilogue, float sca
 }
 
 // Whether this CTA is the last of a split tile's `segments` to write its slice, the tiled GEMV's
-// arrival count (q4e_gemv_tiled_bf16): one counter a tile, zero between launches, which the last
+// arrival count (token_gemv_tiled_bf16): one counter a tile, zero between launches, which the last
 // CTA resets. The last one then reads the others' slices past L1 (__ldcg) and adds them in order,
-// so a sum is q4e_gemm_reduce's whichever slice lands last.
-__device__ __forceinline__ bool q4p_last_slice(unsigned int* ticket, unsigned int segments) {
+// so a sum is token_gemm_reduce's whichever slice lands last.
+__device__ __forceinline__ bool bulk_last_slice(unsigned int* ticket, unsigned int segments) {
     __shared__ bool last;
     __threadfence();
     __syncthreads();
@@ -200,25 +200,25 @@ __device__ __forceinline__ bool q4p_last_slice(unsigned int* ticket, unsigned in
     return last;
 }
 
-// Weights a q4p_gemm_rows CTA stages a pass: 16 KB over its rows.
-#define Q4P_GEMM_ROWS_STAGE 8192
+// Weights a bulk_gemm_rows CTA stages a pass: 16 KB over its rows.
+#define BULK_GEMM_ROWS_STAGE 8192
 
-// The token cubin's q4e_gemm_bf16 for a few rows, to the same bits: the projections whose shape
+// The token cubin's token_gemm_bf16 for a few rows, to the same bits: the projections whose shape
 // the MMA tile does not take (a row count off the 32 grid - the hyper-connection's four-row
 // injection, the GDN gates, the shared-expert gate) run there at every row count. An output is
-// one f32 FMA chain over its slice of the inner dimension, in order - the slice q4e_gemm_bf16's
+// one f32 FMA chain over its slice of the inner dimension, in order - the slice token_gemm_bf16's
 // blockIdx.y owns, `per` columns rounded up to its 32-column stage - so one thread an output
 // gives it the bits a thread of the 64 x 128 tile does, without the tile's other 8,191 outputs.
 // The CTA's 128 threads first stage the slice of every row its outputs read in shared memory,
 // 16 bytes a load, so a chain waits on one round trip rather than one a load; a matrix whose rows
 // are not whole 16-byte loads reads its weights directly. The grid is (rows * batch / 128 rounded
-// up, segments, runs), 128 threads; the arguments and the partials are q4e_gemm_bf16's, and a
-// split's last CTA adds the slices in order and applies the epilogue as q4e_gemm_reduce does,
+// up, segments, runs), 128 threads; the arguments and the partials are token_gemm_bf16's, and a
+// split's last CTA adds the slices in order and applies the epilogue as token_gemm_reduce does,
 // with `tickets` a zeroed counter for each of the launch's (rows * batch / 128) * runs tiles.
 //
-// q4p_gemm_rows_cta is one CTA of that grid, (bx, by, bz) of `gx` along x, its weights staged in
-// `staged`: q4p_dense_rows runs it for the matrices of its input that its tile does not take.
-__device__ __forceinline__ void q4p_gemm_rows_cta(
+// bulk_gemm_rows_cta is one CTA of that grid, (bx, by, bz) of `gx` along x, its weights staged in
+// `staged`: bulk_dense_rows runs it for the matrices of its input that its tile does not take.
+__device__ __forceinline__ void bulk_gemm_rows_cta(
     const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows,
     int columns, int batch, int epilogue, float scale, int segments, float* __restrict__ partials,
     unsigned int* __restrict__ tickets, unsigned int bx, unsigned int by, unsigned int bz,
@@ -242,7 +242,7 @@ __device__ __forceinline__ void q4p_gemm_rows_cta(
     int k_begin = 0;
     int k_end = columns;
     if (segments > 1) {
-        // q4e_gemm_bf16's QG_KB-rounded slice.
+        // token_gemm_bf16's QG_KB-rounded slice.
         const int per = ((columns + segments - 1) / segments + 31) / 32 * 32;
         k_begin = min(columns, segment * per);
         k_end = min(columns, k_begin + per);
@@ -255,7 +255,7 @@ __device__ __forceinline__ void q4p_gemm_rows_cta(
         // eight rows find their banks apart.
         const int low_row = first / batch;
         const int rows_here = (min(rows * batch, first + (int)blockDim.x) - 1) / batch - low_row + 1;
-        const int width = max(8, Q4P_GEMM_ROWS_STAGE / rows_here - 8) & ~7;
+        const int width = max(8, BULK_GEMM_ROWS_STAGE / rows_here - 8) & ~7;
         for (int k0 = k_begin; k0 < k_end; k0 += width) {
             const int span = min(width, k_end - k0);
             const int parts = span >> 3;
@@ -305,14 +305,14 @@ __device__ __forceinline__ void q4p_gemm_rows_cta(
     }
     if (segments == 1) {
         if (mine) {
-            y[(unsigned long long)token * rows + row] = q4p_finish(value, epilogue, scale);
+            y[(unsigned long long)token * rows + row] = bulk_finish(value, epilogue, scale);
         }
         return;
     }
     if (mine) {
         partials[(unsigned long long)segment * count + (unsigned long long)token * rows + row] = value;
     }
-    if (!q4p_last_slice(tickets + run * gx + bx, (unsigned int)segments)) {
+    if (!bulk_last_slice(tickets + run * gx + bx, (unsigned int)segments)) {
         return;
     }
     if (mine) {
@@ -321,50 +321,50 @@ __device__ __forceinline__ void q4p_gemm_rows_cta(
         for (int other = 1; other < segments; ++other) {
             total += __ldcg(partials + (unsigned long long)other * count + at);
         }
-        y[at] = q4p_finish(total, epilogue, scale);
+        y[at] = bulk_finish(total, epilogue, scale);
     }
 }
 
-extern "C" __global__ __launch_bounds__(128) void q4p_gemm_rows(
+extern "C" __global__ __launch_bounds__(128) void bulk_gemm_rows(
     const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows,
     int columns, int batch, int epilogue, float scale, int segments, float* __restrict__ partials,
     unsigned int* __restrict__ tickets) {
-    __shared__ __align__(16) __nv_bfloat16 staged[Q4P_GEMM_ROWS_STAGE];
+    __shared__ __align__(16) __nv_bfloat16 staged[BULK_GEMM_ROWS_STAGE];
     OPT_PDL_ENTRY();
-    q4p_gemm_rows_cta(w, x, y, rows, columns, batch, epilogue, scale, segments, partials, tickets,
+    bulk_gemm_rows_cta(w, x, y, rows, columns, batch, epilogue, scale, segments, partials, tickets,
                       blockIdx.x, blockIdx.y, blockIdx.z, gridDim.x, staged);
 }
 
-// K blocks a q4p_dense_rows round reads: one 512-byte load of each of a warp's eight rows.
-#define Q4P_ROWS_ROUND 8u
+// K blocks a bulk_dense_rows round reads: one 512-byte load of each of a warp's eight rows.
+#define BULK_ROWS_ROUND 8u
 // A staged row's bytes: the round's 512 and 16 more, so ldmatrix's eight rows of a K block start
 // in different banks.
-#define Q4P_ROWS_STRIDE (Q4P_ROWS_ROUND * 64u + 16u)
+#define BULK_ROWS_STRIDE (BULK_ROWS_ROUND * 64u + 16u)
 
-// One warp's m16 x n8 tile of q4p_dense_rows (described below) is weight rows n0 to n0 + 7 of `w`
+// One warp's m16 x n8 tile of bulk_dense_rows (described below) is weight rows n0 to n0 + 7 of `w`
 // against activation rows m0 to m0 + 15 of `a`, over the `k_blocks` 32-column K blocks from column
-// `k_at`. A kernel that runs one starts the warp's weight stream at q4p_rows_row, requests the
-// first round with q4p_rows_fetch, waits for the previous grid (OPT_PDL_WAIT: the weights are
-// constant, the activations are not), and then runs q4p_rows_tile. Every kernel that takes a tile
+// `k_at`. A kernel that runs one starts the warp's weight stream at bulk_rows_row, requests the
+// first round with bulk_rows_fetch, waits for the previous grid (OPT_PDL_WAIT: the weights are
+// constant, the activations are not), and then runs bulk_rows_tile. Every kernel that takes a tile
 // runs this one chain, so a tile has the same bits in each.
 //
 // Lane l's 16 bytes of a row's 512 a round are part l % 4 of the round's K block l / 4; a warp that
 // is not `live` reads nothing and computes zeros.
-__device__ __forceinline__ const __nv_bfloat16* q4p_rows_row(const __nv_bfloat16* w,
+__device__ __forceinline__ const __nv_bfloat16* bulk_rows_row(const __nv_bfloat16* w,
                                                             unsigned int inner, unsigned int n0,
                                                             bool live, unsigned long long k_at) {
     return w + (unsigned long long)(live ? n0 : 0u) * inner + k_at + 8u * (threadIdx.x & 31u);
 }
 
 // The round of K blocks from kb0: 512 bytes of each of the warp's eight rows, zeros past the slice.
-__device__ __forceinline__ void q4p_rows_fetch(const __nv_bfloat16* row, unsigned int inner,
+__device__ __forceinline__ void bulk_rows_fetch(const __nv_bfloat16* row, unsigned int inner,
                                                unsigned int kb0, unsigned int k_blocks, bool live,
                                                uint4 next[8]) {
     const unsigned int lane = threadIdx.x & 31u;
 #pragma unroll
     for (unsigned int i = 0; i < 8u; ++i) {
         next[i] = live && kb0 + (lane >> 2) < k_blocks
-                      ? q4p_stream16(row + (unsigned long long)i * inner + kb0 * 32u)
+                      ? bulk_stream16(row + (unsigned long long)i * inner + kb0 * 32u)
                       : make_uint4(0u, 0u, 0u, 0u);
     }
 }
@@ -373,13 +373,13 @@ __device__ __forceinline__ void q4p_rows_fetch(const __nv_bfloat16* row, unsigne
 // back the 16 bytes of BF16 words each load stands for when the round is staged, so every source
 // stages the same words and the MMA chain after the stage is one chain, with one set of bits.
 //
-// Q4pRowsBf16: the BF16 rows themselves, one 16-byte streamed load a row a lane.
-struct Q4pRowsBf16 {
+// BulkRowsBf16: the BF16 rows themselves, one 16-byte streamed load a row a lane.
+struct BulkRowsBf16 {
     const __nv_bfloat16* row;
     unsigned int inner;
     __device__ __forceinline__ void fetch(unsigned int kb0, unsigned int k_blocks, bool live,
                                           uint4 next[8]) const {
-        q4p_rows_fetch(row, inner, kb0, k_blocks, live, next);
+        bulk_rows_fetch(row, inner, kb0, k_blocks, live, next);
     }
     __device__ __forceinline__ uint4 words(unsigned int, unsigned int, unsigned int, bool,
                                            uint4 loaded) const {
@@ -387,13 +387,13 @@ struct Q4pRowsBf16 {
     }
 };
 
-// Q4pRowsPacked: a packed copy of the rows in the tiled layout (bf16_packed_sm121.cuh), whose
-// chunk a lane loads as Q4eTgPacked::load does - plane-A bytes, plane-B word, the step's top -
-// and rebuilds and patches as Q4eTgPacked::decode does when the round is staged: the same eight
+// BulkRowsPacked: a packed copy of the rows in the tiled layout (bf16_packed_sm121.cuh), whose
+// chunk a lane loads as TokenTgPacked::load does - plane-A bytes, plane-B word, the step's top -
+// and rebuilds and patches as TokenTgPacked::decode does when the round is staged: the same eight
 // words, from three quarters of the bytes. Lane l's chunk of a round is chunk k_at / 8 + 4 kb0 +
 // l of the full row; a round's 32 chunks are contiguous plane bytes when k_at / 8 is a whole
 // number of 32-chunk rounds.
-struct Q4pRowsPacked {
+struct BulkRowsPacked {
     const unsigned char* base;  // the warp's first packed row
     unsigned long long row_bytes;
     const unsigned int* entries;
@@ -405,9 +405,9 @@ struct Q4pRowsPacked {
         const unsigned int lane = threadIdx.x & 31u;
         const bool here = live && kb0 + (lane >> 2) < k_blocks;
         const int chunk = (int)(chunk0 + 4u * kb0);
-        const Q4ePackedAt at = q4e_packed_at(chunk, (int)(columns >> 3));
-        const unsigned int a_at = (unsigned int)q4e_packed_tiled_a(at, chunk & 31);
-        const unsigned int b_at = (unsigned int)q4e_packed_tiled_b(at, chunk & 31);
+        const TokenPackedAt at = token_packed_at(chunk, (int)(columns >> 3));
+        const unsigned int a_at = (unsigned int)token_packed_tiled_a(at, chunk & 31);
+        const unsigned int b_at = (unsigned int)token_packed_tiled_b(at, chunk & 31);
         const unsigned int c_at = columns + columns / 2 + at.step * 32 + (chunk & 31);
 #pragma unroll
         for (unsigned int i = 0; i < 8u; ++i) {
@@ -427,26 +427,26 @@ struct Q4pRowsPacked {
                                            bool live, uint4 loaded) const {
         const unsigned int lane = threadIdx.x & 31u;
         uint4 value[1] = {
-            q4e_packed_chunk(make_uint2(loaded.x, loaded.y), loaded.z, loaded.w * 0x01010101u)};
+            token_packed_chunk(make_uint2(loaded.x, loaded.y), loaded.z, loaded.w * 0x01010101u)};
         if (live && kb0 + (lane >> 2) < k_blocks && begin[i] != begin[i + 1]) {
-            Q4ePackedRow escapes;
+            TokenPackedRow escapes;
             escapes.entries = entries;
             escapes.begin = begin[i];
             escapes.end = begin[i + 1];
-            q4e_packed_patch<1>(value, (int)(chunk0 + 4u * kb0), escapes);
+            token_packed_patch<1>(value, (int)(chunk0 + 4u * kb0), escapes);
         }
         return value[0];
     }
 };
 
 // A tile's packed source over rows n0 to n0 + 7 of a packed matrix of `columns` columns.
-__device__ __forceinline__ Q4pRowsPacked q4p_rows_packed(const unsigned char* packed,
+__device__ __forceinline__ BulkRowsPacked bulk_rows_packed(const unsigned char* packed,
                                                          const unsigned int* offsets,
                                                          const unsigned int* entries,
                                                          unsigned long long row_bytes,
                                                          unsigned int columns, unsigned int n0,
                                                          bool live, unsigned long long k_at) {
-    Q4pRowsPacked source;
+    BulkRowsPacked source;
     const unsigned int first = live ? n0 : 0u;
     source.base = packed + (unsigned long long)first * row_bytes;
     source.row_bytes = row_bytes;
@@ -461,9 +461,9 @@ __device__ __forceinline__ Q4pRowsPacked q4p_rows_packed(const unsigned char* pa
 }
 
 // The tile's MMA chain from the first round in `next`, into the C fragment `acc` - rows g and
-// g + 8, columns 2q and 2q + 1. `tile` is the warp's own 8 x Q4P_ROWS_STRIDE shared stage.
+// g + 8, columns 2q and 2q + 1. `tile` is the warp's own 8 x BULK_ROWS_STRIDE shared stage.
 template <typename Source>
-__device__ __forceinline__ void q4p_rows_tile(const Source& source, const float* __restrict__ a,
+__device__ __forceinline__ void bulk_rows_tile(const Source& source, const float* __restrict__ a,
                                               unsigned int inner, unsigned int tokens, bool live,
                                               unsigned int m0, unsigned long long k_at,
                                               unsigned int k_blocks, unsigned char* tile,
@@ -477,22 +477,22 @@ __device__ __forceinline__ void q4p_rows_tile(const Source& source, const float*
     const float* a_high = a_low + 8ull * inner;
     // ldmatrix's row addresses: lane l points its matrix l / 8 - the 16-byte part j of a K block,
     // columns 8j to 8j + 7 - at staged row l % 8, so b[j] is word q of row g's part j.
-    const uint32_t parts = om_smem(tile + (lane & 7u) * Q4P_ROWS_STRIDE + 16u * (lane >> 3));
+    const uint32_t parts = om_smem(tile + (lane & 7u) * BULK_ROWS_STRIDE + 16u * (lane >> 3));
 #pragma unroll
     for (unsigned int r = 0; r < 4u; ++r) acc[r] = 0.0f;
-    for (unsigned int kb0 = 0; kb0 < k_blocks; kb0 += Q4P_ROWS_ROUND) {
+    for (unsigned int kb0 = 0; kb0 < k_blocks; kb0 += BULK_ROWS_ROUND) {
         __syncwarp();
 #pragma unroll
         for (unsigned int i = 0; i < 8u; ++i) {
-            *reinterpret_cast<uint4*>(tile + i * Q4P_ROWS_STRIDE + 16u * lane) =
+            *reinterpret_cast<uint4*>(tile + i * BULK_ROWS_STRIDE + 16u * lane) =
                 source.words(i, kb0, k_blocks, live, next[i]);
         }
         __syncwarp();
-        if (kb0 + Q4P_ROWS_ROUND < k_blocks) {
-            source.fetch(kb0 + Q4P_ROWS_ROUND, k_blocks, live, next);
+        if (kb0 + BULK_ROWS_ROUND < k_blocks) {
+            source.fetch(kb0 + BULK_ROWS_ROUND, k_blocks, live, next);
         }
 #pragma unroll
-        for (unsigned int u = 0; u < Q4P_ROWS_ROUND; ++u) {
+        for (unsigned int u = 0; u < BULK_ROWS_ROUND; ++u) {
             if (kb0 + u >= k_blocks) break;
             uint32_t b[4];
             om_ldsm4(parts + u * 64u, b[0], b[1], b[2], b[3]);
@@ -529,7 +529,7 @@ __device__ __forceinline__ void q4p_rows_tile(const Source& source, const float*
 // (row, part) rebuilds its eight words of the row's chunk - plane-A bytes, plane-B word and the
 // step's top - patches the escapes that fall in it, and stages them as SpmRowsBf16 stages a BF16
 // row, so the MMA chain after the stage is the same chain with the same words.
-struct Q4pRowsPackedStage {
+struct BulkRowsPackedStage {
     const unsigned char* base;  // the matrix's first packed row
     const unsigned int* offsets;
     const unsigned int* entries;
@@ -541,9 +541,9 @@ struct Q4pRowsPackedStage {
         const unsigned int r = lane >> 2;
         const unsigned int part = lane & 3u;
         const int chunk = (int)(4u * kb + part);
-        const Q4ePackedAt at = q4e_packed_at(chunk, (int)(columns >> 3));
-        const unsigned int a_at = (unsigned int)q4e_packed_tiled_a(at, chunk & 31);
-        const unsigned int b_at = (unsigned int)q4e_packed_tiled_b(at, chunk & 31);
+        const TokenPackedAt at = token_packed_at(chunk, (int)(columns >> 3));
+        const unsigned int a_at = (unsigned int)token_packed_tiled_a(at, chunk & 31);
+        const unsigned int b_at = (unsigned int)token_packed_tiled_b(at, chunk & 31);
         const unsigned int c_at = columns + columns / 2u + at.step * 32u + (chunk & 31);
         uint4 value[1] = {make_uint4(0u, 0u, 0u, 0u)};
         if (live) {
@@ -552,15 +552,15 @@ struct Q4pRowsPackedStage {
             const unsigned int nib =
                 __ldg(reinterpret_cast<const unsigned int*>(row + columns + b_at));
             const unsigned int top = (unsigned int)__ldg(row + c_at);
-            value[0] = q4e_packed_chunk(mant, nib, top * 0x01010101u);
+            value[0] = token_packed_chunk(mant, nib, top * 0x01010101u);
             const unsigned int begin = __ldg(offsets + n0 + r);
             const unsigned int end = __ldg(offsets + n0 + r + 1u);
             if (begin != end) {
-                Q4ePackedRow escapes;
+                TokenPackedRow escapes;
                 escapes.entries = entries;
                 escapes.begin = begin;
                 escapes.end = end;
-                q4e_packed_patch<1>(value, chunk, escapes);
+                token_packed_patch<1>(value, chunk, escapes);
             }
         }
         *reinterpret_cast<uint4*>(tile + r * SPM_ROWS_STRIDE + 16u * part) = value[0];
@@ -575,17 +575,17 @@ struct Q4pRowsPackedStage {
 // step reads three quarters of the weight bytes for the tile's arithmetic. The grid is
 // (cols / 32, 1, 1) rounded up, 128 threads; cols must be a multiple of 8, inner of 256 (the
 // form's packing rule), and the packed rows 16-byte aligned.
-extern "C" __global__ __launch_bounds__(128) void q4p_dense_packed_rows(
+extern "C" __global__ __launch_bounds__(128) void bulk_dense_packed_rows(
     const float* __restrict__ a, const unsigned char* __restrict__ packed,
     const unsigned int* __restrict__ offsets, const unsigned int* __restrict__ entries,
     unsigned long long row_bytes, float* __restrict__ out, unsigned int cols,
     unsigned int inner, unsigned int tokens) {
     OPT_PDL_ENTRY();
-    Q4pRowsPackedStage stage{packed, offsets, entries, row_bytes, inner};
+    BulkRowsPackedStage stage{packed, offsets, entries, row_bytes, inner};
     shared_prefill_mma_rows_body<false>(stage, a, out, cols, inner, tokens);
 }
 
-// q4p_dense_mma for a few rows - a decode step, a speculative verify, a short chunk - to the same
+// bulk_dense_mma for a few rows - a decode step, a speculative verify, a short chunk - to the same
 // bits. An output is the same chain of MMAs in both: its slice's 32-column K blocks in order, each
 // two 16-column steps of a head MMA and then a remainder MMA, into an f32 accumulator that starts
 // at zero, with the head and remainder rounded as opt_mma_bf16_body rounds them, and every weight
@@ -603,22 +603,22 @@ extern "C" __global__ __launch_bounds__(128) void q4p_dense_packed_rows(
 // alone would. Matrix m takes (cols[m] / 32 rounded up) * segments[m] CTAs along x, a tile's
 // slices next to each other, so matrices of different splits (the attention's wide query beside
 // its narrow keys, values and indexer) share a launch. The grid is (sum of those, tokens / 16, 1)
-// rounded up, 128 threads, under q4p_dense_mma's constraints.
+// rounded up, 128 threads, under bulk_dense_mma's constraints.
 //
 // One slice (`segments[m]` 1) stores finish(sum) to `out[m]`. A split stores slice s's sums to
-// out[m][s] as q4p_dense_mma does, and the tile's last CTA to land adds the slices in order into
-// `y[m]` and finishes them, as q4e_gemm_reduce would: `tickets` holds a zeroed counter for each of
+// out[m][s] as bulk_dense_mma does, and the tile's last CTA to land adds the slices in order into
+// `y[m]` and finishes them, as token_gemm_reduce would: `tickets` holds a zeroed counter for each of
 // the launch's split tiles, matrix by matrix, each split matrix's (cols[m] / 32) * (tokens / 16)
 // of them; an unsplit matrix takes none.
 //
 // The matrices of the same input whose shape the tile does not take - the GDN gates beside the
 // in-projections, the injection beside the hyper-connection's down projection, the shared-expert
 // gate beside the router - ride along instead of taking a launch each: up to two `riders`, each
-// q4p_gemm_rows's arguments over `a` (`inner` its columns, `tokens` its batch, its own split,
+// bulk_gemm_rows's arguments over `a` (`inner` its columns, `tokens` its batch, its own split,
 // epilogue, partials and tickets). The CTAs past the `dense_x` along x of every y are numbered in
 // order and run rider 0's grid (rows * tokens / 128 rounded up, split, 1), then rider 1's, each
-// CTA exactly as q4p_gemm_rows runs it.
-extern "C" __global__ __launch_bounds__(128) void q4p_dense_rows(
+// CTA exactly as bulk_gemm_rows runs it.
+extern "C" __global__ __launch_bounds__(128) void bulk_dense_rows(
     const float* __restrict__ a, unsigned int inner, unsigned int tokens,
     unsigned int* __restrict__ tickets, int epilogue, float scale, unsigned int count,
     const __nv_bfloat16* w0, float* out0, float* y0, unsigned int cols0, unsigned int segments0,
@@ -634,8 +634,8 @@ extern "C" __global__ __launch_bounds__(128) void q4p_dense_rows(
     unsigned long long row_bytes1, const unsigned char* packed2, const unsigned int* offsets2,
     const unsigned int* entries2, unsigned long long row_bytes2, const unsigned char* packed3,
     const unsigned int* offsets3, const unsigned int* entries3, unsigned long long row_bytes3) {
-    __shared__ __align__(16) unsigned char stage[4][8u * Q4P_ROWS_STRIDE];
-    static_assert(sizeof(stage) >= Q4P_GEMM_ROWS_STAGE * sizeof(__nv_bfloat16),
+    __shared__ __align__(16) unsigned char stage[4][8u * BULK_ROWS_STRIDE];
+    static_assert(sizeof(stage) >= BULK_GEMM_ROWS_STAGE * sizeof(__nv_bfloat16),
                   "a rider stages its weights in the dense tile's stage");
     if (blockIdx.x >= dense_x) {
         unsigned int cta = blockIdx.x - dense_x + (gridDim.x - dense_x) * blockIdx.y;
@@ -648,7 +648,7 @@ extern "C" __global__ __launch_bounds__(128) void q4p_dense_rows(
                 cta -= blocks * (unsigned int)split;
                 return false;
             }
-            q4p_gemm_rows_cta(rw, a, ry, rows, (int)inner, (int)tokens, rider_epilogue,
+            bulk_gemm_rows_cta(rw, a, ry, rows, (int)inner, (int)tokens, rider_epilogue,
                               rider_scale, split, partials, rider_tickets, cta % blocks,
                               cta / blocks, 0u, blocks, reinterpret_cast<__nv_bfloat16*>(stage));
             return true;
@@ -712,16 +712,16 @@ extern "C" __global__ __launch_bounds__(128) void q4p_dense_rows(
     uint4 next[8];
     float acc[4];
     if (packed != nullptr) {
-        const Q4pRowsPacked source =
-            q4p_rows_packed(packed, offsets, entries, row_bytes, inner, n0, live, k_at);
+        const BulkRowsPacked source =
+            bulk_rows_packed(packed, offsets, entries, row_bytes, inner, n0, live, k_at);
         source.fetch(0u, k_blocks, live, next);
         OPT_PDL_WAIT();
-        q4p_rows_tile(source, a, inner, tokens, live, m0, k_at, k_blocks, stage[warp], next, acc);
+        bulk_rows_tile(source, a, inner, tokens, live, m0, k_at, k_blocks, stage[warp], next, acc);
     } else {
-        const Q4pRowsBf16 source{q4p_rows_row(w, inner, n0, live, k_at), inner};
+        const BulkRowsBf16 source{bulk_rows_row(w, inner, n0, live, k_at), inner};
         source.fetch(0u, k_blocks, live, next);
         OPT_PDL_WAIT();
-        q4p_rows_tile(source, a, inner, tokens, live, m0, k_at, k_blocks, stage[warp], next, acc);
+        bulk_rows_tile(source, a, inner, tokens, live, m0, k_at, k_blocks, stage[warp], next, acc);
     }
     const unsigned long long plane = (unsigned long long)tokens * cols;
 #pragma unroll
@@ -730,13 +730,13 @@ extern "C" __global__ __launch_bounds__(128) void q4p_dense_rows(
         if (!live || token >= tokens) continue;
         float2 pair = make_float2(acc[2u * half], acc[2u * half + 1u]);
         if (segments == 1u) {
-            pair = make_float2(q4p_finish(pair.x, epilogue, scale), q4p_finish(pair.y, epilogue, scale));
+            pair = make_float2(bulk_finish(pair.x, epilogue, scale), bulk_finish(pair.y, epilogue, scale));
         }
         *reinterpret_cast<float2*>(out + z * plane + (unsigned long long)token * cols + n0 + 2u * q) =
             pair;
     }
     if (segments == 1u ||
-        !q4p_last_slice(tickets + counted * gridDim.y + blockIdx.y * across + bx, segments)) {
+        !bulk_last_slice(tickets + counted * gridDim.y + blockIdx.y * across + bx, segments)) {
         return;
     }
     // The tile's 32 columns of its tokens, four outputs a thread.
@@ -749,23 +749,23 @@ extern "C" __global__ __launch_bounds__(128) void q4p_dense_rows(
         for (unsigned int segment = 1; segment < segments; ++segment) {
             value += __ldcg(out + segment * plane + at);
         }
-        y[at] = q4p_finish(value, epilogue, scale);
+        y[at] = bulk_finish(value, epilogue, scale);
     }
 }
 
 // The hyper-connection's up projection and stream mix for a few rows, in one launch: the raw sums
-// a q4p_dense_rows launch of the up projection gives (one slice, no epilogue), mixed as
-// q4e_hyper_mix mixes them, to the same bits. Warp s of CTA b takes the n8 tile of stream s's rows
+// a bulk_dense_rows launch of the up projection gives (one slice, no epilogue), mixed as
+// token_hyper_mix mixes them, to the same bits. Warp s of CTA b takes the n8 tile of stream s's rows
 // s * hidden + 8b to 8b + 7 - one of the tiles the plain launch runs, the same MMA chain - and the
 // CTA then mixes its eight columns of every stream: summed from zero a stream at a time,
 // sigmoid(raw) * normed, over hc. The grid is (hidden / 8, tokens / 16, 1) rounded up, 128
 // threads, hc at most 4, `lowrank` whole 32-column K blocks; `low` is the down projection's
 // [tokens][lowrank] and `normed` the [tokens][hc][hidden] streams.
-extern "C" __global__ __launch_bounds__(128) void q4p_hyper_up_rows(
+extern "C" __global__ __launch_bounds__(128) void bulk_hyper_up_rows(
     const float* __restrict__ low, const __nv_bfloat16* __restrict__ up,
     const float* __restrict__ normed, float* __restrict__ mixed, unsigned int lowrank,
     unsigned int hidden, unsigned int hc, unsigned int tokens) {
-    __shared__ __align__(16) unsigned char stage[4][8u * Q4P_ROWS_STRIDE];
+    __shared__ __align__(16) unsigned char stage[4][8u * BULK_ROWS_STRIDE];
     __shared__ float raw[4][16][8];
     OPT_PDL_LAUNCH();
     const unsigned int lane = threadIdx.x & 31u;
@@ -776,13 +776,13 @@ extern "C" __global__ __launch_bounds__(128) void q4p_hyper_up_rows(
     const unsigned int m0 = blockIdx.y * 16u;
     const bool live = warp < hc && column0 < hidden;
     const unsigned int k_blocks = lowrank >> 5;
-    const Q4pRowsBf16 source{q4p_rows_row(up, lowrank, warp * hidden + column0, live, 0ull),
+    const BulkRowsBf16 source{bulk_rows_row(up, lowrank, warp * hidden + column0, live, 0ull),
                              lowrank};
     uint4 next[8];
     source.fetch(0u, k_blocks, live, next);
     OPT_PDL_WAIT();
     float acc[4];
-    q4p_rows_tile(source, low, lowrank, tokens, live, m0, 0ull, k_blocks, stage[warp], next, acc);
+    bulk_rows_tile(source, low, lowrank, tokens, live, m0, 0ull, k_blocks, stage[warp], next, acc);
     raw[warp][g][2u * q] = acc[0];
     raw[warp][g][2u * q + 1u] = acc[1];
     raw[warp][g + 8u][2u * q] = acc[2];
@@ -804,17 +804,17 @@ extern "C" __global__ __launch_bounds__(128) void q4p_hyper_up_rows(
 
 // The token GEMM's two epilogues, applied in place after the MMA has written the raw dot
 // products: 1 = silu(v / scale), 2 = sigmoid(v / scale) scaled to two.
-extern "C" __global__ void q4p_epilogue(float* __restrict__ y, unsigned long long count,
+extern "C" __global__ void bulk_epilogue(float* __restrict__ y, unsigned long long count,
                                         int epilogue, float scale) {
     OPT_PDL_ENTRY();
     for (unsigned long long index = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
          index < count; index += (unsigned long long)gridDim.x * blockDim.x) {
-        y[index] = q4p_finish(y[index], epilogue, scale);
+        y[index] = bulk_finish(y[index], epilogue, scale);
     }
 }
 
 // The bf16 head of a pair of f32 values and what is left of them, both round to nearest even.
-__device__ __forceinline__ void q4p_split2(float a, float b, __nv_bfloat162& head,
+__device__ __forceinline__ void bulk_split2(float a, float b, __nv_bfloat162& head,
                                            __nv_bfloat162& rest) {
     head = __floats2bfloat162_rn(a, b);
     rest = __floats2bfloat162_rn(a - __low2float(head), b - __high2float(head));
@@ -822,7 +822,7 @@ __device__ __forceinline__ void q4p_split2(float a, float b, __nv_bfloat162& hea
 
 // f32 -> two bf16 planes: y[i] the head of x[i], y[count + i] the remainder. The routed experts'
 // activation operand.
-extern "C" __global__ void q4p_split_bf16(const float* __restrict__ x,
+extern "C" __global__ void bulk_split_bf16(const float* __restrict__ x,
                                           __nv_bfloat16* __restrict__ y,
                                           unsigned long long count) {
     OPT_PDL_ENTRY();
@@ -832,7 +832,7 @@ extern "C" __global__ void q4p_split_bf16(const float* __restrict__ x,
         const float2 v = reinterpret_cast<const float2*>(x)[index];
         __nv_bfloat162 head;
         __nv_bfloat162 rest;
-        q4p_split2(v.x, v.y, head, rest);
+        bulk_split2(v.x, v.y, head, rest);
         reinterpret_cast<__nv_bfloat162*>(y)[index] = head;
         reinterpret_cast<__nv_bfloat162*>(y + count)[index] = rest;
     }
@@ -850,13 +850,13 @@ extern "C" __global__ void q4p_split_bf16(const float* __restrict__ x,
 
 // Routed (token, slot) rows per item: two m16 tiles. At a 512-token chunk an expert averages ten
 // rows, so most experts are one item and their weights are read once per chunk.
-#define Q4P_MOE_ROWS 32
-#define Q4P_MAX_EXPERTS 512
+#define BULK_MOE_ROWS 32
+#define BULK_MAX_EXPERTS 512
 // K per pipeline stage: four 16-column E4M3 scale groups.
-#define Q4P_BK 64
+#define BULK_BK 64
 // Weight rows (output columns) per CTA: 64 gate + 64 up, or 128 down.
-#define Q4P_BN 128
-#define Q4P_STAGES 3
+#define BULK_BN 128
+#define BULK_STAGES 3
 
 // One pipeline stage of an expert CTA.
 //
@@ -872,20 +872,20 @@ extern "C" __global__ void q4p_split_bf16(const float* __restrict__ x,
 //    stage of its pair (stages 2p and 2p + 1 share a word, so the four-byte copy stays aligned).
 // PLANES 1 (the head-only form) stages the head plane alone.
 template <bool MX8, int PLANES = 2>
-struct Q4pStageOf {
-    __nv_bfloat16 a[PLANES][Q4P_MOE_ROWS * Q4P_BK];
-    uint32_t b[Q4P_BN * (MX8 ? 16 : 8)];
-    uint32_t s[Q4P_BN];
+struct BulkStageOf {
+    __nv_bfloat16 a[PLANES][BULK_MOE_ROWS * BULK_BK];
+    uint32_t b[BULK_BN * (MX8 ? 16 : 8)];
+    uint32_t s[BULK_BN];
 };
-using Q4pStage = Q4pStageOf<false>;
+using BulkStage = BulkStageOf<false>;
 // An MXFP8 stage is 16.5 KB, so three of them pass the 48 KB a block may hold statically; two keep
 // the two blocks an SM the NVFP4 form runs. Its head-only stage is 12.5 KB, so that form keeps
 // three.
-#define Q4P_STAGES_MX8 2
+#define BULK_STAGES_MX8 2
 
 // A ue8m0 code as the f32 power of two the pair walk multiplies by (inkling_ue8m0): the code is
 // the biased exponent itself.
-__device__ __forceinline__ float q4p_ue8m0(unsigned int code) {
+__device__ __forceinline__ float bulk_ue8m0(unsigned int code) {
     return __uint_as_float((code & 0xffu) << 23);
 }
 
@@ -894,7 +894,7 @@ __device__ __forceinline__ float q4p_ue8m0(unsigned int code) {
 // then rounded to bf16, which is exact under every scale code the host admits (all but 1 and 2,
 // where the smallest E4M3 step times 2^(code - 127) falls under bf16's subnormal step; code 0
 // scales to zero and an f32 overflow is infinite in both walks).
-__device__ __forceinline__ uint32_t q4p_e4m3x2_scaled(uint32_t pair, float scale) {
+__device__ __forceinline__ uint32_t bulk_e4m3x2_scaled(uint32_t pair, float scale) {
     const __half2_raw raw =
         __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(pair & 0xffffu), __NV_E4M3);
     const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&raw));
@@ -902,25 +902,25 @@ __device__ __forceinline__ uint32_t q4p_e4m3x2_scaled(uint32_t pair, float scale
     return *reinterpret_cast<const uint32_t*>(&r);
 }
 
-__device__ __forceinline__ void q4p_cp4(uint32_t dst, const void* src) {
+__device__ __forceinline__ void bulk_cp4(uint32_t dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(dst), "l"(src));
 }
 
 // bf16x2 of one packed byte's two E2M1 codes: low nibble (the even column) in the low half.
-__device__ __forceinline__ uint32_t q4p_e2m1x2_bf16(unsigned int code) {
+__device__ __forceinline__ uint32_t bulk_e2m1x2_bf16(unsigned int code) {
     const __nv_bfloat16 lo = __float2bfloat16_rn(spark_fp4_e2m1_decode((unsigned char)(code & 15u)));
     const __nv_bfloat16 hi = __float2bfloat16_rn(spark_fp4_e2m1_decode((unsigned char)(code >> 4)));
     return ob_pack(lo, hi);
 }
 
-__device__ __forceinline__ uint32_t q4p_bf16x2_mul(uint32_t x, uint32_t y) {
+__device__ __forceinline__ uint32_t bulk_bf16x2_mul(uint32_t x, uint32_t y) {
     const __nv_bfloat162 r = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&x),
                                      *reinterpret_cast<const __nv_bfloat162*>(&y));
     return *reinterpret_cast<const uint32_t*>(&r);
 }
 
 // The E4M3 block scale in byte `which` of `word`, as a bf16 pair (exact: three mantissa bits).
-__device__ __forceinline__ uint32_t q4p_scale_pair(uint32_t word, unsigned int which) {
+__device__ __forceinline__ uint32_t bulk_scale_pair(uint32_t word, unsigned int which) {
     const __nv_bfloat16 s =
         __float2bfloat16_rn(spark_fp8_e4m3_decode((unsigned char)((word >> (8u * which)) & 0xffu)));
     return ob_pack(s, s);
@@ -929,25 +929,25 @@ __device__ __forceinline__ uint32_t q4p_scale_pair(uint32_t word, unsigned int w
 // The two passes' outputs from their accumulators, shared by both MoE forms so a row is the same
 // expression in each: gate_up's SwiGLU of the gate and up sums under their weight_scale_2, and
 // down's sum under its weight_scale_2 and the slot's routing weight.
-__device__ __forceinline__ float q4p_swiglu(float gate, float up, float g2, float u2) {
-    return q4p_silu(gate * g2) * (up * u2);
+__device__ __forceinline__ float bulk_swiglu(float gate, float up, float g2, float u2) {
+    return bulk_silu(gate * g2) * (up * u2);
 }
-__device__ __forceinline__ float q4p_routed(float sum, float route, float d2) {
+__device__ __forceinline__ float bulk_routed(float sum, float route, float d2) {
     return route * (sum * d2);
 }
 
 // The gate_up pass's weight layout and activation. Qwen's checkpoint stores gate and up as two
 // matrices (table entries 0/1 and 2/3, an intermediate column a row) under a SiLU SwiGLU.
-struct Q4pSiluSwiglu {
+struct BulkSiluSwiglu {
     static constexpr int kGateUpRows = 1;
     __device__ __forceinline__ float activate(float gate, float up, float g2, float u2) const {
-        return q4p_swiglu(gate, up, g2, u2);
+        return bulk_swiglu(gate, up, g2, u2);
     }
 };
 // Inkling-2-Small's w13 interleaves them, row 2c the gate of column c and 2c + 1 its up: the
 // host points entries 2/3 one row past 0/1 and a column is two rows on. The activation is the
 // softcapped SwiGLU (kernels/inkling_softcap_sm121.cuh) of the scaled sums.
-struct Q4pSoftcapSwiglu {
+struct BulkSoftcapSwiglu {
     static constexpr int kGateUpRows = 2;
     float gate_cap;
     float up_cap;
@@ -970,19 +970,19 @@ struct Q4pSoftcapSwiglu {
 //
 // `a_plane` is the element offset of a_src's remainder plane; `out_plane` that of the SwiGLU
 // rows' remainder plane gate_up writes. `Epi` is gate_up's row layout and activation
-// (Q4pSiluSwiglu or Q4pSoftcapSwiglu); down ignores it.
+// (BulkSiluSwiglu or BulkSoftcapSwiglu); down ignores it.
 //
 // MX8 reads MXFP8 weights instead (Inkling-2-Small's layers 40-47): an E4M3 byte a column and a
 // ue8m0 power of two a 32 columns, with no per-tensor scale (the table's outer scales are ones).
 // A lane's B fragments cover the same columns as the NVFP4 form's - packed columns 8t..8t+7 and
 // 32+8t..32+8t+7 of the stage - so the A fragments, the MMA chain and the epilogue are the NVFP4
-// form's; each weight is the pair walk's f32 product rounded to bf16 (q4p_e4m3x2_scaled), exact
+// form's; each weight is the pair walk's f32 product rounded to bf16 (bulk_e4m3x2_scaled), exact
 // under the scale codes the host admits. A stage's two codes are the half of the aligned word that
 // holds them: a row's codes start on a two-byte boundary, since a row is a whole number of 64-column
 // stages, so the pair never straddles two words. A row whose codes start on a four-byte boundary
 // (a whole number of 128-column runs, as every row of the released split) takes half ks & 1 of the
 // word stages 2p and 2p + 1 share; one that starts two bytes in (the intermediate split's 576-column
-// down rows, every other row) the other half. Two stages, not three (Q4P_STAGES_MX8).
+// down rows, every other row) the other half. Two stages, not three (BULK_STAGES_MX8).
 //
 // RUNS (down only) reads an A that is still in runs of `a_piece` columns: columns
 // r * a_piece .. (r + 1) * a_piece of every slot sit at a_src + r * a_piece_stride, a slot's row
@@ -993,9 +993,9 @@ struct Q4pSoftcapSwiglu {
 // its bf16 head plane alone, a_plane unread, and gate_up writes only the head of its SwiGLU rows
 // (out_plane unwritten). Half the MMAs and half the activation bytes, and a different sum: the
 // activation keeps 8 significant bits where the two planes keep 16.
-template <bool GATE_UP, class Epi = Q4pSiluSwiglu, bool MX8 = false, bool RUNS = false,
+template <bool GATE_UP, class Epi = BulkSiluSwiglu, bool MX8 = false, bool RUNS = false,
           int PLANES = 2>
-__device__ __forceinline__ void q4p_moe_body(
+__device__ __forceinline__ void bulk_moe_body(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ a_src,
@@ -1004,13 +1004,13 @@ __device__ __forceinline__ void q4p_moe_body(
     const Epi epi = Epi(), int a_piece = 0, unsigned long long a_piece_stride = 0) {
     static_assert(!(RUNS && GATE_UP), "only the down pass reads runs");
     static_assert(PLANES == 1 || PLANES == 2, "an activation is its head or head and remainder");
-    constexpr int kStages = MX8 && PLANES == 2 ? Q4P_STAGES_MX8 : Q4P_STAGES;
+    constexpr int kStages = MX8 && PLANES == 2 ? BULK_STAGES_MX8 : BULK_STAGES;
     // The words of one staged weight row: 64 E2M1 nibbles or 64 E4M3 bytes.
     constexpr int kRowWords = MX8 ? 16 : 8;
-    using Stage = Q4pStageOf<MX8, PLANES>;
+    using Stage = BulkStageOf<MX8, PLANES>;
     __shared__ __align__(16) Stage stages[kStages];
     __shared__ uint32_t lut[MX8 ? 1 : 256];
-    __shared__ int s_slot[Q4P_MOE_ROWS];
+    __shared__ int s_slot[BULK_MOE_ROWS];
     if ((int)blockIdx.y >= *item_count) {
         return;
     }
@@ -1023,16 +1023,16 @@ __device__ __forceinline__ void q4p_moe_body(
     const int warp = tid >> 5;
     // K and the output width of this pass.
     const int inner = GATE_UP ? hidden : intermediate;
-    const int n0 = blockIdx.x * (GATE_UP ? Q4P_BN / 2 : Q4P_BN);
+    const int n0 = blockIdx.x * (GATE_UP ? BULK_BN / 2 : BULK_BN);
     // A stored row's code bytes and scale bytes.
     const int packed_row = MX8 ? inner : inner >> 1;
     const int scale_row = MX8 ? inner >> 5 : inner >> 4;
     if constexpr (!MX8) {
         for (int code = tid; code < 256; code += blockDim.x) {
-            lut[code] = q4p_e2m1x2_bf16((unsigned int)code);
+            lut[code] = bulk_e2m1x2_bf16((unsigned int)code);
         }
     }
-    if (tid < Q4P_MOE_ROWS) {
+    if (tid < BULK_MOE_ROWS) {
         s_slot[tid] = tid < count ? sorted[first + tid] : -1;
     }
     __syncthreads();
@@ -1050,13 +1050,13 @@ __device__ __forceinline__ void q4p_moe_body(
                              : a_src + (unsigned long long)a_slot * intermediate;
         }
     }
-    const uint32_t a_dst = (uint32_t)(a_row * Q4P_BK + ((a_chunk ^ ((a_row & 1) << 2)) * 8));
+    const uint32_t a_dst = (uint32_t)(a_row * BULK_BK + ((a_chunk ^ ((a_row & 1) << 2)) * 8));
     const int b_row = tid >> 1;
     const int b_half = tid & 1;
     const unsigned char* b_base;
     if (GATE_UP) {
-        const int which = b_row < Q4P_BN / 2 ? 0 : 2;
-        const unsigned long long row = (unsigned long long)(n0 + (b_row & (Q4P_BN / 2 - 1)));
+        const int which = b_row < BULK_BN / 2 ? 0 : 2;
+        const unsigned long long row = (unsigned long long)(n0 + (b_row & (BULK_BN / 2 - 1)));
         b_base = (const unsigned char*)table[expert * 6 + which] +
                  row * (Epi::kGateUpRows * packed_row);
     } else {
@@ -1071,43 +1071,43 @@ __device__ __forceinline__ void q4p_moe_body(
     // Scale rows: threads 0..127 each own one weight row's word.
     auto scale_base = [&](int row) -> const unsigned char* {
         if (GATE_UP) {
-            const int which = row < Q4P_BN / 2 ? 1 : 3;
-            const unsigned long long at = (unsigned long long)(n0 + (row & (Q4P_BN / 2 - 1)));
+            const int which = row < BULK_BN / 2 ? 1 : 3;
+            const unsigned long long at = (unsigned long long)(n0 + (row & (BULK_BN / 2 - 1)));
             return (const unsigned char*)table[expert * 6 + which] +
                    at * (Epi::kGateUpRows * scale_row);
         }
         return (const unsigned char*)table[expert * 6 + 5] +
                (unsigned long long)(n0 + row) * scale_row;
     };
-    const unsigned char* sc_base = tid < Q4P_BN ? scale_base(tid) : nullptr;
+    const unsigned char* sc_base = tid < BULK_BN ? scale_base(tid) : nullptr;
     auto load = [&](int buffer, int ks) {
         Stage& st = stages[buffer];
         const __nv_bfloat16* at;
         if constexpr (RUNS) {
-            const int k0 = ks * Q4P_BK;
+            const int k0 = ks * BULK_BK;
             const int run = k0 / a_piece;
             at = a_base + (unsigned long long)run * a_piece_stride + (k0 - run * a_piece) +
                  a_chunk * 8;
         } else {
-            at = a_base + ks * Q4P_BK + a_chunk * 8;
+            at = a_base + ks * BULK_BK + a_chunk * 8;
         }
         om_cp16(om_smem(&st.a[0][a_dst]), at, a_slot >= 0);
         if constexpr (PLANES == 2) {
             om_cp16(om_smem(&st.a[1][a_dst]), at + a_plane, a_slot >= 0);
         }
         if constexpr (MX8) {
-            const unsigned char* src = b_base + ks * Q4P_BK + b_half * 32;
+            const unsigned char* src = b_base + ks * BULK_BK + b_half * 32;
             om_cp16(om_smem(&st.b[mx_dst0]), src, true);
             om_cp16(om_smem(&st.b[mx_dst1]), src + 16, true);
             if (sc_base != nullptr) {
                 // The aligned word holding this stage's two codes.
-                q4p_cp4(om_smem(&st.s[tid]),
+                bulk_cp4(om_smem(&st.s[tid]),
                         (const void*)((uintptr_t)(sc_base + 2 * ks) & ~(uintptr_t)3));
             }
         } else {
-            om_cp16(om_smem(&st.b[b_dst]), b_base + ks * (Q4P_BK / 2) + b_half * 16, true);
+            om_cp16(om_smem(&st.b[b_dst]), b_base + ks * (BULK_BK / 2) + b_half * 16, true);
             if (sc_base != nullptr) {
-                q4p_cp4(om_smem(&st.s[tid]), sc_base + ks * (Q4P_BK / 16));
+                bulk_cp4(om_smem(&st.s[tid]), sc_base + ks * (BULK_BK / 16));
             }
         }
     };
@@ -1122,7 +1122,7 @@ __device__ __forceinline__ void q4p_moe_body(
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
 
-    const int ksteps = inner / Q4P_BK;
+    const int ksteps = inner / BULK_BK;
 #pragma unroll
     for (int s = 0; s < kStages - 1; ++s) {
         if (s < ksteps) {
@@ -1165,25 +1165,25 @@ __device__ __forceinline__ void q4p_moe_body(
                 const uint2 hi = *reinterpret_cast<const uint2*>(
                     &b_row_words[(((2 + (t >> 1)) ^ mx_sw) * 4) + (t & 1) * 2]);
                 const uint32_t sw = st.s[row] >> (16 * ((mx_half[j] + ks) & 1));
-                const float s_lo = q4p_ue8m0(sw);
-                const float s_hi = q4p_ue8m0(sw >> 8);
+                const float s_lo = bulk_ue8m0(sw);
+                const float s_hi = bulk_ue8m0(sw >> 8);
 #pragma unroll
                 for (int kb = 0; kb < 4; ++kb) {
                     const uint32_t wl = kb < 2 ? lo.x : lo.y;
                     const uint32_t wh = kb < 2 ? hi.x : hi.y;
-                    bf[j][kb][0] = q4p_e4m3x2_scaled(wl >> (16 * (kb & 1)), s_lo);
-                    bf[j][kb][1] = q4p_e4m3x2_scaled(wh >> (16 * (kb & 1)), s_hi);
+                    bf[j][kb][0] = bulk_e4m3x2_scaled(wl >> (16 * (kb & 1)), s_lo);
+                    bf[j][kb][1] = bulk_e4m3x2_scaled(wh >> (16 * (kb & 1)), s_hi);
                 }
             } else {
                 const uint32_t w0 = st.b[row * kRowWords + (t ^ b_sw)];
                 const uint32_t w1 = st.b[row * kRowWords + ((t + 4) ^ b_sw)];
                 const uint32_t sw = st.s[row];
-                const uint32_t s_lo = q4p_scale_pair(sw, (unsigned int)(t >> 1));
-                const uint32_t s_hi = q4p_scale_pair(sw, 2u + (unsigned int)(t >> 1));
+                const uint32_t s_lo = bulk_scale_pair(sw, (unsigned int)(t >> 1));
+                const uint32_t s_hi = bulk_scale_pair(sw, 2u + (unsigned int)(t >> 1));
 #pragma unroll
                 for (int kb = 0; kb < 4; ++kb) {
-                    bf[j][kb][0] = q4p_bf16x2_mul(lut[(w0 >> (8 * kb)) & 0xffu], s_lo);
-                    bf[j][kb][1] = q4p_bf16x2_mul(lut[(w1 >> (8 * kb)) & 0xffu], s_hi);
+                    bf[j][kb][0] = bulk_bf16x2_mul(lut[(w0 >> (8 * kb)) & 0xffu], s_lo);
+                    bf[j][kb][1] = bulk_bf16x2_mul(lut[(w1 >> (8 * kb)) & 0xffu], s_hi);
                 }
             }
         }
@@ -1193,13 +1193,13 @@ __device__ __forceinline__ void q4p_moe_body(
 #pragma unroll
             for (int plane = 0; plane < PLANES; ++plane) {
                 const __nv_bfloat16* a = st.a[plane];
-                const uint4 lo0 = *reinterpret_cast<const uint4*>(&a[r0 * Q4P_BK + ((t ^ a_sw) * 8)]);
+                const uint4 lo0 = *reinterpret_cast<const uint4*>(&a[r0 * BULK_BK + ((t ^ a_sw) * 8)]);
                 const uint4 hi0 =
-                    *reinterpret_cast<const uint4*>(&a[r0 * Q4P_BK + (((t + 4) ^ a_sw) * 8)]);
+                    *reinterpret_cast<const uint4*>(&a[r0 * BULK_BK + (((t + 4) ^ a_sw) * 8)]);
                 const uint4 lo8 =
-                    *reinterpret_cast<const uint4*>(&a[(r0 + 8) * Q4P_BK + ((t ^ a_sw) * 8)]);
+                    *reinterpret_cast<const uint4*>(&a[(r0 + 8) * BULK_BK + ((t ^ a_sw) * 8)]);
                 const uint4 hi8 = *reinterpret_cast<const uint4*>(
-                    &a[(r0 + 8) * Q4P_BK + (((t + 4) ^ a_sw) * 8)]);
+                    &a[(r0 + 8) * BULK_BK + (((t + 4) ^ a_sw) * 8)]);
                 const uint32_t l0[4] = {lo0.x, lo0.y, lo0.z, lo0.w};
                 const uint32_t h0[4] = {hi0.x, hi0.y, hi0.z, hi0.w};
                 const uint32_t l8[4] = {lo8.x, lo8.y, lo8.z, lo8.w};
@@ -1237,7 +1237,7 @@ __device__ __forceinline__ void q4p_moe_body(
                 const float a1 = epi.activate(acc[mt][0][2 * h + 1], acc[mt][1][2 * h + 1], g2, u2);
                 __nv_bfloat162 head;
                 __nv_bfloat162 rest;
-                q4p_split2(a0, a1, head, rest);
+                bulk_split2(a0, a1, head, rest);
                 const unsigned long long at = (unsigned long long)slot * intermediate + column;
                 *reinterpret_cast<__nv_bfloat162*>(&activated[at]) = head;
                 if constexpr (PLANES == 2) {
@@ -1263,8 +1263,8 @@ __device__ __forceinline__ void q4p_moe_body(
                 for (int j = 0; j < 2; ++j) {
                     const int column = n0 + 64 * j + 8 * warp + 2 * t;
                     *reinterpret_cast<float2*>(&partials[(unsigned long long)slot * hidden + column]) =
-                        make_float2(q4p_routed(acc[mt][j][2 * h], route, d2),
-                                    q4p_routed(acc[mt][j][2 * h + 1], route, d2));
+                        make_float2(bulk_routed(acc[mt][j][2 * h], route, d2),
+                                    bulk_routed(acc[mt][j][2 * h + 1], route, d2));
                 }
             }
         }
@@ -1273,25 +1273,25 @@ __device__ __forceinline__ void q4p_moe_body(
 
 // Pass one: gate and up for 64 intermediate columns of one item, SwiGLU'd into the two bf16
 // planes of activated[slot][intermediate], the remainder `activated_plane` elements on. `x` is
-// q4p_split_bf16's pair of [token][hidden] planes, `x_plane` apart. Grid (intermediate / 64, max
+// bulk_split_bf16's pair of [token][hidden] planes, `x_plane` apart. Grid (intermediate / 64, max
 // items), 256 threads.
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_gate_up(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
     unsigned long long x_plane, __nv_bfloat16* __restrict__ activated,
     unsigned long long activated_plane, int topk, int hidden, int intermediate) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<true>(table, scales, sorted, items, item_count, x, x_plane, nullptr, activated,
+    bulk_moe_body<true>(table, scales, sorted, items, item_count, x, x_plane, nullptr, activated,
                        activated_plane, topk, hidden, intermediate, 0);
 }
 
 // Pass one for a w13 that interleaves gate and up rows under the softcapped SwiGLU
-// (Inkling-2-Small): q4p_moe_gate_up's tile, stages and MMA chain, with table entries 2 and 3 one
-// row past 0 and 1 and an intermediate column two rows on (Q4pSoftcapSwiglu). A cap that is not
-// positive leaves its branch uncapped. q4p_moe_down is the second pass unchanged. Grid
+// (Inkling-2-Small): bulk_moe_gate_up's tile, stages and MMA chain, with table entries 2 and 3 one
+// row past 0 and 1 and an intermediate column two rows on (BulkSoftcapSwiglu). A cap that is not
+// positive leaves its branch uncapped. bulk_moe_down is the second pass unchanged. Grid
 // (intermediate / 64, max items), 256 threads.
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_gate_up_capped(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
@@ -1299,29 +1299,29 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_gate_up_capped(
     unsigned long long activated_plane, int topk, int hidden, int intermediate, float gate_cap,
     float up_cap) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<true>(table, scales, sorted, items, item_count, x, x_plane, nullptr, activated,
+    bulk_moe_body<true>(table, scales, sorted, items, item_count, x, x_plane, nullptr, activated,
                        activated_plane, topk, hidden, intermediate, 0,
-                       Q4pSoftcapSwiglu{gate_cap, up_cap});
+                       BulkSoftcapSwiglu{gate_cap, up_cap});
 }
 
 // Pass two: down for 128 output columns of one item, scaled by the routing weight into f32
-// partials[slot][hidden] for q4e_moe_combine. Grid (hidden / 128, max items), 256 threads.
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down(
+// partials[slot][hidden] for token_moe_combine. Grid (hidden / 128, max items), 256 threads.
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
     unsigned long long activated_plane, const float* __restrict__ route_weights,
     float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<false>(table, scales, sorted, items, item_count, activated, activated_plane,
+    bulk_moe_body<false>(table, scales, sorted, items, item_count, activated, activated_plane,
                         route_weights, partials, 0, topk, hidden, intermediate, weight_stride);
 }
 
-// q4p_moe_gate_up_capped over MXFP8 weights (Inkling-2-Small's layers 40-47): the table's codes
+// bulk_moe_gate_up_capped over MXFP8 weights (Inkling-2-Small's layers 40-47): the table's codes
 // are E4M3 bytes and its block scales ue8m0 codes a 32 columns, its outer scales ones. The
 // stored row widths (hidden, and down's intermediate) are whole 128-column runs, so a stage
 // pair's scale word stays in its row. Grid (intermediate / 64, max items), 256 threads.
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_gate_up_capped_mx8(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_mx8(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
@@ -1329,32 +1329,32 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_gate_up_capped_mx8(
     unsigned long long activated_plane, int topk, int hidden, int intermediate, float gate_cap,
     float up_cap) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<true, Q4pSoftcapSwiglu, true>(table, scales, sorted, items, item_count, x,
+    bulk_moe_body<true, BulkSoftcapSwiglu, true>(table, scales, sorted, items, item_count, x,
                                                x_plane, nullptr, activated, activated_plane, topk,
                                                hidden, intermediate, 0,
-                                               Q4pSoftcapSwiglu{gate_cap, up_cap});
+                                               BulkSoftcapSwiglu{gate_cap, up_cap});
 }
 
-// q4p_moe_down over MXFP8 weights, as q4p_moe_gate_up_capped_mx8 reads them. Grid (hidden / 128,
+// bulk_moe_down over MXFP8 weights, as bulk_moe_gate_up_capped_mx8 reads them. Grid (hidden / 128,
 // max items), 256 threads.
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_mx8(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_mx8(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
     unsigned long long activated_plane, const float* __restrict__ route_weights,
     float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<false, Q4pSiluSwiglu, true>(table, scales, sorted, items, item_count, activated,
+    bulk_moe_body<false, BulkSiluSwiglu, true>(table, scales, sorted, items, item_count, activated,
                                              activated_plane, route_weights, partials, 0, topk,
                                              hidden, intermediate, weight_stride);
 }
 
-// q4p_moe_down over an activation the row expert split has gathered but not joined
+// bulk_moe_down over an activation the row expert split has gathered but not joined
 // (Inkling-2-Small): rank r's run holds columns r * a_piece .. (r + 1) * a_piece of every slot,
-// both planes, at activated + r * a_piece_stride (q4p_moe_body's RUNS). Each stage copies the
-// elements the joined row holds at its columns, so the partials are q4p_moe_down's bit for bit
+// both planes, at activated + r * a_piece_stride (bulk_moe_body's RUNS). Each stage copies the
+// elements the joined row holds at its columns, so the partials are bulk_moe_down's bit for bit
 // and the join's copy of the whole activation is gone. Grid (hidden / 128, max items), 256 threads.
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_runs(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_runs(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
@@ -1362,14 +1362,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_runs(
     float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride,
     int a_piece, unsigned long long a_piece_stride) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<false, Q4pSiluSwiglu, false, true>(
+    bulk_moe_body<false, BulkSiluSwiglu, false, true>(
         table, scales, sorted, items, item_count, activated, activated_plane, route_weights,
-        partials, 0, topk, hidden, intermediate, weight_stride, Q4pSiluSwiglu(), a_piece,
+        partials, 0, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(), a_piece,
         a_piece_stride);
 }
 
-// q4p_moe_down_runs over MXFP8 weights, as q4p_moe_down_mx8 reads them.
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_runs_mx8(
+// bulk_moe_down_runs over MXFP8 weights, as bulk_moe_down_mx8 reads them.
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_runs_mx8(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
@@ -1377,17 +1377,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_runs_mx8(
     float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride,
     int a_piece, unsigned long long a_piece_stride) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<false, Q4pSiluSwiglu, true, true>(
+    bulk_moe_body<false, BulkSiluSwiglu, true, true>(
         table, scales, sorted, items, item_count, activated, activated_plane, route_weights,
-        partials, 0, topk, hidden, intermediate, weight_stride, Q4pSiluSwiglu(), a_piece,
+        partials, 0, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(), a_piece,
         a_piece_stride);
 }
 
-// The head-only forms of Inkling-2-Small's six passes (q4p_moe_body's PLANES 1, the opt-in
+// The head-only forms of Inkling-2-Small's six passes (bulk_moe_body's PLANES 1, the opt-in
 // SPARKFLASH_INKLING_PLANES=head): the same arguments, the activation's head plane alone. Each
 // gate_up writes the head of its SwiGLU rows and leaves `activated_plane` unwritten; each down
 // pass reads the head and leaves `activated_plane` unread.
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_gate_up_capped_head(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_head(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
@@ -1395,12 +1395,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_gate_up_capped_head
     unsigned long long activated_plane, int topk, int hidden, int intermediate, float gate_cap,
     float up_cap) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<true, Q4pSoftcapSwiglu, false, false, 1>(
+    bulk_moe_body<true, BulkSoftcapSwiglu, false, false, 1>(
         table, scales, sorted, items, item_count, x, x_plane, nullptr, activated, activated_plane,
-        topk, hidden, intermediate, 0, Q4pSoftcapSwiglu{gate_cap, up_cap});
+        topk, hidden, intermediate, 0, BulkSoftcapSwiglu{gate_cap, up_cap});
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_gate_up_capped_mx8_head(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_mx8_head(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
@@ -1408,36 +1408,36 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_gate_up_capped_mx8_
     unsigned long long activated_plane, int topk, int hidden, int intermediate, float gate_cap,
     float up_cap) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<true, Q4pSoftcapSwiglu, true, false, 1>(
+    bulk_moe_body<true, BulkSoftcapSwiglu, true, false, 1>(
         table, scales, sorted, items, item_count, x, x_plane, nullptr, activated, activated_plane,
-        topk, hidden, intermediate, 0, Q4pSoftcapSwiglu{gate_cap, up_cap});
+        topk, hidden, intermediate, 0, BulkSoftcapSwiglu{gate_cap, up_cap});
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_head(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_head(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
     unsigned long long activated_plane, const float* __restrict__ route_weights,
     float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<false, Q4pSiluSwiglu, false, false, 1>(
+    bulk_moe_body<false, BulkSiluSwiglu, false, false, 1>(
         table, scales, sorted, items, item_count, activated, activated_plane, route_weights,
         partials, 0, topk, hidden, intermediate, weight_stride);
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_mx8_head(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_mx8_head(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
     unsigned long long activated_plane, const float* __restrict__ route_weights,
     float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<false, Q4pSiluSwiglu, true, false, 1>(
+    bulk_moe_body<false, BulkSiluSwiglu, true, false, 1>(
         table, scales, sorted, items, item_count, activated, activated_plane, route_weights,
         partials, 0, topk, hidden, intermediate, weight_stride);
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_runs_head(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_runs_head(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
@@ -1445,13 +1445,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_runs_head(
     float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride,
     int a_piece, unsigned long long a_piece_stride) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<false, Q4pSiluSwiglu, false, true, 1>(
+    bulk_moe_body<false, BulkSiluSwiglu, false, true, 1>(
         table, scales, sorted, items, item_count, activated, activated_plane, route_weights,
-        partials, 0, topk, hidden, intermediate, weight_stride, Q4pSiluSwiglu(), a_piece,
+        partials, 0, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(), a_piece,
         a_piece_stride);
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_runs_mx8_head(
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_runs_mx8_head(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
@@ -1459,16 +1459,16 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_runs_mx8_head(
     float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride,
     int a_piece, unsigned long long a_piece_stride) {
     OPT_PDL_ENTRY();
-    q4p_moe_body<false, Q4pSiluSwiglu, true, true, 1>(
+    bulk_moe_body<false, BulkSiluSwiglu, true, true, 1>(
         table, scales, sorted, items, item_count, activated, activated_plane, route_weights,
-        partials, 0, topk, hidden, intermediate, weight_stride, Q4pSiluSwiglu(), a_piece,
+        partials, 0, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(), a_piece,
         a_piece_stride);
 }
 
-// K-stage pairs a q4p_moe_rows lane has in flight: 16 bytes of a packed row each (128 columns).
-#define Q4P_MOE_ROWS_UNROLL 4
+// K-stage pairs a bulk_moe_rows lane has in flight: 16 bytes of a packed row each (128 columns).
+#define BULK_MOE_ROWS_UNROLL 4
 
-// q4p_moe_body for a few rows - a decode step, a speculative verify - to the same bits. An output
+// bulk_moe_body for a few rows - a decode step, a speculative verify - to the same bits. An output
 // is the same chain of MMAs in both: its K stages of 64 columns in order, each four k16 steps of
 // the head plane and then four of the remainder, with the same permuted k order, the same B
 // fragments (E2M1 pairs from the same table times their E4M3 block scale in bf16) and the same
@@ -1480,8 +1480,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4p_moe_down_runs_mx8_head(
 // An item of 16 rows or fewer skips the second m16 tile. Grid (intermediate / 32, max items) for
 // gate_up and (hidden / 64, max items) for down, 128 threads; both K dimensions are multiples of
 // 128.
-template <bool GATE_UP, class Epi = Q4pSiluSwiglu>
-__device__ __forceinline__ void q4p_moe_rows_body(
+template <bool GATE_UP, class Epi = BulkSiluSwiglu>
+__device__ __forceinline__ void bulk_moe_rows_body(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ a_src,
@@ -1489,7 +1489,7 @@ __device__ __forceinline__ void q4p_moe_rows_body(
     unsigned long long out_plane, int topk, int hidden, int intermediate, int weight_stride,
     const Epi epi = Epi()) {
     __shared__ uint32_t lut[256];
-    __shared__ int s_slot[Q4P_MOE_ROWS];
+    __shared__ int s_slot[BULK_MOE_ROWS];
     if ((int)blockIdx.y >= *item_count) {
         return;
     }
@@ -1507,9 +1507,9 @@ __device__ __forceinline__ void q4p_moe_rows_body(
     const int packed_row = inner >> 1;
     const int scale_row = inner >> 4;
     for (int code = tid; code < 256; code += blockDim.x) {
-        lut[code] = q4p_e2m1x2_bf16((unsigned int)code);
+        lut[code] = bulk_e2m1x2_bf16((unsigned int)code);
     }
-    if (tid < Q4P_MOE_ROWS) {
+    if (tid < BULK_MOE_ROWS) {
         s_slot[tid] = tid < count ? sorted[first + tid] : -1;
     }
     __syncthreads();
@@ -1545,29 +1545,29 @@ __device__ __forceinline__ void q4p_moe_rows_body(
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
     const int pairs = inner >> 7;
-    uint4 next[Q4P_MOE_ROWS_UNROLL][2];
+    uint4 next[BULK_MOE_ROWS_UNROLL][2];
     auto fetch = [&](int p0) {
 #pragma unroll
-        for (int u = 0; u < Q4P_MOE_ROWS_UNROLL; ++u)
+        for (int u = 0; u < BULK_MOE_ROWS_UNROLL; ++u)
 #pragma unroll
             for (int j = 0; j < 2; ++j)
-                next[u][j] = p0 + u < pairs ? q4p_stream16(w_row[j] + (p0 + u) * 64) : make_uint4(0u, 0u, 0u, 0u);
+                next[u][j] = p0 + u < pairs ? bulk_stream16(w_row[j] + (p0 + u) * 64) : make_uint4(0u, 0u, 0u, 0u);
     };
     const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
     fetch(0);
-    for (int p0 = 0; p0 < pairs; p0 += Q4P_MOE_ROWS_UNROLL) {
-        uint4 round[Q4P_MOE_ROWS_UNROLL][2];
+    for (int p0 = 0; p0 < pairs; p0 += BULK_MOE_ROWS_UNROLL) {
+        uint4 round[BULK_MOE_ROWS_UNROLL][2];
 #pragma unroll
-        for (int u = 0; u < Q4P_MOE_ROWS_UNROLL; ++u)
+        for (int u = 0; u < BULK_MOE_ROWS_UNROLL; ++u)
 #pragma unroll
             for (int j = 0; j < 2; ++j) round[u][j] = next[u][j];
-        if (p0 + Q4P_MOE_ROWS_UNROLL < pairs) fetch(p0 + Q4P_MOE_ROWS_UNROLL);
+        if (p0 + BULK_MOE_ROWS_UNROLL < pairs) fetch(p0 + BULK_MOE_ROWS_UNROLL);
 #pragma unroll
-        for (int u = 0; u < Q4P_MOE_ROWS_UNROLL; ++u) {
+        for (int u = 0; u < BULK_MOE_ROWS_UNROLL; ++u) {
             if (p0 + u >= pairs) break;
             uint32_t words[2][4];
 #pragma unroll
-            for (int j = 0; j < 2; ++j) q4p_quad_transpose(round[u][j], (unsigned int)t, words[j]);
+            for (int j = 0; j < 2; ++j) bulk_quad_transpose(round[u][j], (unsigned int)t, words[j]);
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int ks = 2 * (p0 + u) + half;
@@ -1576,13 +1576,13 @@ __device__ __forceinline__ void q4p_moe_rows_body(
                 for (int j = 0; j < 2; ++j) {
                     const uint32_t w0 = words[j][2 * half];
                     const uint32_t w1 = words[j][2 * half + 1];
-                    const uint32_t sw = __ldg(reinterpret_cast<const uint32_t*>(s_row[j] + ks * (Q4P_BK / 16)));
-                    const uint32_t s_lo = q4p_scale_pair(sw, (unsigned int)(t >> 1));
-                    const uint32_t s_hi = q4p_scale_pair(sw, 2u + (unsigned int)(t >> 1));
+                    const uint32_t sw = __ldg(reinterpret_cast<const uint32_t*>(s_row[j] + ks * (BULK_BK / 16)));
+                    const uint32_t s_lo = bulk_scale_pair(sw, (unsigned int)(t >> 1));
+                    const uint32_t s_hi = bulk_scale_pair(sw, 2u + (unsigned int)(t >> 1));
 #pragma unroll
                     for (int kb = 0; kb < 4; ++kb) {
-                        bf[j][kb][0] = q4p_bf16x2_mul(lut[(w0 >> (8 * kb)) & 0xffu], s_lo);
-                        bf[j][kb][1] = q4p_bf16x2_mul(lut[(w1 >> (8 * kb)) & 0xffu], s_hi);
+                        bf[j][kb][0] = bulk_bf16x2_mul(lut[(w0 >> (8 * kb)) & 0xffu], s_lo);
+                        bf[j][kb][1] = bulk_bf16x2_mul(lut[(w1 >> (8 * kb)) & 0xffu], s_hi);
                     }
                 }
 #pragma unroll
@@ -1590,7 +1590,7 @@ __device__ __forceinline__ void q4p_moe_rows_body(
                     if (mt >= tiles) break;
 #pragma unroll
                     for (int plane = 0; plane < 2; ++plane) {
-                        const unsigned long long at = plane * a_plane + ks * Q4P_BK;
+                        const unsigned long long at = plane * a_plane + ks * BULK_BK;
                         const __nv_bfloat16* r0 = a_row[2 * mt];
                         const __nv_bfloat16* r8 = a_row[2 * mt + 1];
                         const uint4 lo0 = r0 ? __ldg(reinterpret_cast<const uint4*>(r0 + at)) : zero;
@@ -1614,7 +1614,7 @@ __device__ __forceinline__ void q4p_moe_rows_body(
             }
         }
     }
-    // Epilogue, as q4p_moe_body's. Accumulator (mt, j) element 2h + e is item row
+    // Epilogue, as bulk_moe_body's. Accumulator (mt, j) element 2h + e is item row
     // mt*16 + g + 8h and column 2t + e of the warp's group j.
     if (GATE_UP) {
         const float g2 = scales[expert * 3 + 0];
@@ -1635,7 +1635,7 @@ __device__ __forceinline__ void q4p_moe_rows_body(
                     epi.activate(acc[mt][0][2 * h + 1], acc[mt][1][2 * h + 1], g2, u2);
                 __nv_bfloat162 head;
                 __nv_bfloat162 rest;
-                q4p_split2(a0, a1, head, rest);
+                bulk_split2(a0, a1, head, rest);
                 const unsigned long long at = (unsigned long long)slot * intermediate + column;
                 *reinterpret_cast<__nv_bfloat162*>(&activated[at]) = head;
                 *reinterpret_cast<__nv_bfloat162*>(&activated[out_plane + at]) = rest;
@@ -1659,40 +1659,40 @@ __device__ __forceinline__ void q4p_moe_rows_body(
                 for (int j = 0; j < 2; ++j) {
                     const int column = n0 + 8 * j + 2 * t;
                     *reinterpret_cast<float2*>(&partials[(unsigned long long)slot * hidden + column]) =
-                        make_float2(q4p_routed(acc[mt][j][2 * h], route, d2),
-                                    q4p_routed(acc[mt][j][2 * h + 1], route, d2));
+                        make_float2(bulk_routed(acc[mt][j][2 * h], route, d2),
+                                    bulk_routed(acc[mt][j][2 * h + 1], route, d2));
                 }
             }
         }
     }
 }
 
-// q4p_moe_gate_up and q4p_moe_down for a few rows: the same arguments, q4p_moe_rows_body's grid.
-extern "C" __global__ __launch_bounds__(128) void q4p_moe_rows_gate_up(
+// bulk_moe_gate_up and bulk_moe_down for a few rows: the same arguments, bulk_moe_rows_body's grid.
+extern "C" __global__ __launch_bounds__(128) void bulk_moe_rows_gate_up(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
     unsigned long long x_plane, __nv_bfloat16* __restrict__ activated,
     unsigned long long activated_plane, int topk, int hidden, int intermediate) {
     OPT_PDL_ENTRY();
-    q4p_moe_rows_body<true>(table, scales, sorted, items, item_count, x, x_plane, nullptr, activated,
+    bulk_moe_rows_body<true>(table, scales, sorted, items, item_count, x, x_plane, nullptr, activated,
                             activated_plane, topk, hidden, intermediate, 0);
 }
 
-extern "C" __global__ __launch_bounds__(128) void q4p_moe_rows_down(
+extern "C" __global__ __launch_bounds__(128) void bulk_moe_rows_down(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ activated,
     unsigned long long activated_plane, const float* __restrict__ route_weights,
     float* __restrict__ partials, int topk, int hidden, int intermediate, int weight_stride) {
     OPT_PDL_ENTRY();
-    q4p_moe_rows_body<false>(table, scales, sorted, items, item_count, activated, activated_plane,
+    bulk_moe_rows_body<false>(table, scales, sorted, items, item_count, activated, activated_plane,
                              route_weights, partials, 0, topk, hidden, intermediate, weight_stride);
 }
 
-// q4p_moe_gate_up_capped for a few rows: Inkling-2-Small's interleaved w13 and softcapped
-// SwiGLU through q4p_moe_rows_body, so a decode row is q4p_moe_gate_up_capped's row.
-extern "C" __global__ __launch_bounds__(128) void q4p_moe_rows_gate_up_capped(
+// bulk_moe_gate_up_capped for a few rows: Inkling-2-Small's interleaved w13 and softcapped
+// SwiGLU through bulk_moe_rows_body, so a decode row is bulk_moe_gate_up_capped's row.
+extern "C" __global__ __launch_bounds__(128) void bulk_moe_rows_gate_up_capped(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
     const int* __restrict__ item_count, const __nv_bfloat16* __restrict__ x,
@@ -1700,9 +1700,9 @@ extern "C" __global__ __launch_bounds__(128) void q4p_moe_rows_gate_up_capped(
     unsigned long long activated_plane, int topk, int hidden, int intermediate, float gate_cap,
     float up_cap) {
     OPT_PDL_ENTRY();
-    q4p_moe_rows_body<true>(table, scales, sorted, items, item_count, x, x_plane, nullptr,
+    bulk_moe_rows_body<true>(table, scales, sorted, items, item_count, x, x_plane, nullptr,
                             activated, activated_plane, topk, hidden, intermediate, 0,
-                            Q4pSoftcapSwiglu{gate_cap, up_cap});
+                            BulkSoftcapSwiglu{gate_cap, up_cap});
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1719,29 +1719,29 @@ extern "C" __global__ __launch_bounds__(128) void q4p_moe_rows_gate_up_capped(
 // [slots][2 * intermediate] f32 buffer (sorted[first + token], so a plan permutation follows the
 // row it names), the SwiGLU kernel maps those rows one to one into [slots][intermediate], and the
 // down pass applies the routing weight - probabilities[(slot / topk) * topk + slot % topk] - on
-// the way to q4e_moe_combine's [slot][hidden] partials. This is a grouped accumulation order, so
+// the way to token_moe_combine's [slot][hidden] partials. This is a grouped accumulation order, so
 // it is a D67 numerics note against the scalar token path, not a bit-identity claim.
-extern "C" __global__ __launch_bounds__(OM_THREADS) void q4p_moe_gate_up_fp8(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_gate_up_fp8(
     const unsigned long long* __restrict__ table, const int4* __restrict__ items,
     const float* __restrict__ a, float* __restrict__ out, unsigned int cols,
     unsigned int inner, const int* __restrict__ sorted, unsigned int topk, int matrix) {
     OPT_PDL_ENTRY();
     if (matrix == 0) {
         shared_prefill_mma_body<SPM_W_FP8, true, true, __nv_bfloat16, 6, 0, false, true>(
-            a, nullptr, nullptr, table, items, out, cols, inner, Q4P_MOE_ROWS, inner,
-            2ull * cols, 0ull, (unsigned long long)Q4P_MOE_ROWS * 2ull * cols, 0, 0, sorted,
+            a, nullptr, nullptr, table, items, out, cols, inner, BULK_MOE_ROWS, inner,
+            2ull * cols, 0ull, (unsigned long long)BULK_MOE_ROWS * 2ull * cols, 0, 0, sorted,
             topk);
     } else {
         shared_prefill_mma_body<SPM_W_FP8, true, true, __nv_bfloat16, 6, 2, false, true>(
-            a, nullptr, nullptr, table, items, out, cols, inner, Q4P_MOE_ROWS, inner,
-            2ull * cols, 0ull, (unsigned long long)Q4P_MOE_ROWS * 2ull * cols, 0, 0, sorted,
+            a, nullptr, nullptr, table, items, out, cols, inner, BULK_MOE_ROWS, inner,
+            2ull * cols, 0ull, (unsigned long long)BULK_MOE_ROWS * 2ull * cols, 0, 0, sorted,
             topk);
     }
 }
 
 // gate_up's [items][32][2 * intermediate] f32 rows -> the SwiGLU'd [slots][intermediate] f32
 // rows the down pass takes. One slot row per blockIdx.y.
-extern "C" __global__ void q4p_moe_swiglu_fp8(const float* __restrict__ gate_up,
+extern "C" __global__ void bulk_moe_swiglu_fp8(const float* __restrict__ gate_up,
                                                float* __restrict__ activated, int slots,
                                                int intermediate) {
     OPT_PDL_ENTRY();
@@ -1751,18 +1751,18 @@ extern "C" __global__ void q4p_moe_swiglu_fp8(const float* __restrict__ gate_up,
     float* dst = activated + (unsigned long long)slot * intermediate;
     for (int column = blockIdx.x * blockDim.x + threadIdx.x; column < intermediate;
          column += blockDim.x * gridDim.x) {
-        dst[column] = q4p_silu(src[column]) * src[intermediate + column];
+        dst[column] = bulk_silu(src[column]) * src[intermediate + column];
     }
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void q4p_moe_down_fp8(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void bulk_moe_down_fp8(
     const unsigned long long* __restrict__ table, const int4* __restrict__ items,
     const float* __restrict__ a, const float* __restrict__ route, float* __restrict__ out,
     unsigned int cols, unsigned int inner, const int* __restrict__ sorted, unsigned int topk,
     unsigned int weight_stride) {
     OPT_PDL_ENTRY();
     shared_prefill_mma_body<SPM_W_FP8, true, true, __nv_bfloat16, 6, 4, true>(
-        a, nullptr, nullptr, table, items, out, cols, inner, Q4P_MOE_ROWS, inner, cols, 0ull,
+        a, nullptr, nullptr, table, items, out, cols, inner, BULK_MOE_ROWS, inner, cols, 0ull,
         0ull, 0, 0, sorted, topk, route, weight_stride);
 }
 

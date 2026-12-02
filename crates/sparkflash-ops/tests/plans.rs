@@ -214,7 +214,7 @@ fn a_grouped_moe_gemm_validates_its_expert_table() {
     assert!(plan.workspace_floats() > 0);
     assert_eq!(
         plan.kernel(),
-        expected(Target::Sm121, Image::Qwen4Prefill, "q4p_moe_gate_up")
+        expected(Target::Sm121, Image::BulkPrefill, "bulk_moe_gate_up")
     );
     let decode =
         GroupedMoeGemmPlan::new(CTX, &requirement, 6, StreamId(0)).expect("the token body");
@@ -222,7 +222,7 @@ fn a_grouped_moe_gemm_validates_its_expert_table() {
     assert_eq!(decode.rows, 60);
     assert_eq!(
         decode.kernel(),
-        expected(Target::Sm121, Image::Qwen4Moe, "q4e_expert_gate_up")
+        expected(Target::Sm121, Image::TokenExperts, "token_expert_gate_up")
     );
 
     let mut inverted = requirement;
@@ -248,7 +248,11 @@ fn the_qwen_fp8_grouped_gemm_uses_its_token_threshold() {
     assert_eq!(short.rows, 60, "six tokens select ten experts each");
     assert_eq!(
         short.kernel(),
-        expected(Target::Sm121, Image::Qwen4Moe, "q4e_expert_gate_up_fp8"),
+        expected(
+            Target::Sm121,
+            Image::TokenExperts,
+            "token_expert_gate_up_fp8"
+        ),
         "six tokens is below Qwen's grouped threshold"
     );
     let chunk =
@@ -256,7 +260,7 @@ fn the_qwen_fp8_grouped_gemm_uses_its_token_threshold() {
     assert_eq!(chunk.rows, 640, "sixty-four tokens select ten experts each");
     assert_eq!(
         chunk.kernel(),
-        expected(Target::Sm121, Image::Qwen4Prefill, "q4p_moe_gate_up_fp8"),
+        expected(Target::Sm121, Image::BulkPrefill, "bulk_moe_gate_up_fp8"),
         "64 tokens takes Qwen's grouped tile"
     );
 
@@ -287,7 +291,7 @@ fn the_glm_fp8_grouped_gemm_uses_its_eight_token_limit_and_q8_body() {
     assert_eq!(token.rows, 64, "eight tokens select eight experts each");
     assert_eq!(
         token.kernel(),
-        expected(Target::Sm121, Image::Decode, "q4e_expert_gemv_e4m3_block"),
+        expected(Target::Sm121, Image::Decode, "token_expert_gemv_e4m3_block"),
         "eight tokens is GLM's token path"
     );
     for tokens in [32, 64] {
@@ -320,7 +324,7 @@ fn a_grouped_nvfp4_plan_without_a_token_threshold_falls_back_on_tokens() {
     assert_eq!(one.rows, 10, "one token selects ten experts");
     assert_eq!(
         one.kernel(),
-        expected(Target::Sm121, Image::Qwen4Moe, "q4e_expert_gate_up"),
+        expected(Target::Sm121, Image::TokenExperts, "token_expert_gate_up"),
         "one token is a decode step even with ten routed rows"
     );
     let two = GroupedMoeGemmPlan::new(CTX, &requirement, 2, StreamId(0))
@@ -328,7 +332,7 @@ fn a_grouped_nvfp4_plan_without_a_token_threshold_falls_back_on_tokens() {
     assert_eq!(two.rows, 20);
     assert_eq!(
         two.kernel(),
-        expected(Target::Sm121, Image::Qwen4Prefill, "q4p_moe_gate_up"),
+        expected(Target::Sm121, Image::BulkPrefill, "bulk_moe_gate_up"),
         "two tokens is a prefill batch"
     );
 }
@@ -363,7 +367,7 @@ fn the_glm_fp8_grouped_gemm_names_the_profiles_activation_body() {
         GroupedMoeGemmPlan::new(CTX, &requirement, 1, StreamId(0)).expect("a one-token GLM step");
     assert_eq!(
         token.kernel(),
-        expected(Target::Sm121, Image::Decode, "q4e_expert_gemv_e4m3_block")
+        expected(Target::Sm121, Image::Decode, "token_expert_gemv_e4m3_block")
     );
 }
 
@@ -416,7 +420,7 @@ fn grouped_attention_selects_the_kernel_for_its_head_group() {
     assert_eq!(six.group_size(), 6);
     assert_eq!(
         six.kernel(),
-        expected(Target::Sm121, Image::Qwen4Attn, "q4e_attn_group6")
+        expected(Target::Sm121, Image::TokenAttention, "token_attn_group6")
     );
     assert_eq!(six.launch().shared_bytes, 63_600);
 
@@ -437,7 +441,7 @@ fn grouped_attention_selects_the_kernel_for_its_head_group() {
         assert_eq!(other.group_size(), 4);
         assert_eq!(
             other.kernel(),
-            expected(Target::Sm121, Image::Qwen4Attn, "q4e_attn_group")
+            expected(Target::Sm121, Image::TokenAttention, "token_attn_group")
         );
         assert_eq!(other.launch().shared_bytes, 45_136);
     }
@@ -459,7 +463,7 @@ fn grouped_attention_selects_the_kernel_for_its_head_group() {
     assert_eq!(twelve.group_size(), 12);
     assert_eq!(
         twelve.kernel(),
-        expected(Target::Sm121, Image::Qwen4Attn, "q4e_attn_group")
+        expected(Target::Sm121, Image::TokenAttention, "token_attn_group")
     );
     assert_eq!(twelve.launch().shared_bytes, 45_136);
     assert_eq!(twelve.launch().grid, (6, 8, 1));
@@ -483,7 +487,7 @@ fn grouped_attention_selects_the_kernel_for_its_head_group() {
     .expect("valid");
     assert_eq!(
         per_head.kernel(),
-        expected(Target::Sm121, Image::Qwen4Attn, "q4e_attn")
+        expected(Target::Sm121, Image::TokenAttention, "token_attn")
     );
     assert_eq!(per_head.launch().shared_bytes, 0);
     assert_eq!(per_head.launch().grid, (24, 8, 1));
@@ -564,7 +568,7 @@ fn attention_resolves_the_arm_the_requirement_describes() {
     .expect("GLM sparse attention");
     assert_eq!(
         sparse.kernel(),
-        expected(Target::Sm121, Image::Decode, "q4e_sparse_pick")
+        expected(Target::Sm121, Image::Decode, "token_sparse_pick")
     );
 
     let qwen_sparse = requirement(&arm(QWEN, 1), Part::SparseIndexer);
@@ -583,7 +587,7 @@ fn attention_resolves_the_arm_the_requirement_describes() {
     .expect("Qwen sparse attention");
     assert_eq!(
         sparse.kernel(),
-        expected(Target::Sm121, Image::Qwen4Attn, "q4e_qsa_pick")
+        expected(Target::Sm121, Image::TokenAttention, "token_qsa_pick")
     );
 
     let csa2 = requirement(&arm(DEEPSEEK, 4), Part::Csa2Compression);
@@ -675,7 +679,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     .expect("Qwen hyper-connection");
     assert_eq!(
         norm.kernel(),
-        expected(Target::Sm121, Image::Qwen4Exp, "q4e_hyper_mix")
+        expected(Target::Sm121, Image::Token, "token_hyper_mix")
     );
 
     let glm = arm(GLM, 4);
@@ -692,7 +696,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     .expect("GLM manifold hyper-connection");
     assert_eq!(
         norm.kernel(),
-        expected(Target::Sm121, Image::Decode, "q4e_mhc_in")
+        expected(Target::Sm121, Image::Decode, "token_mhc_in")
     );
 
     let layer = synthetic(Part::LayerNorm, 4096, 0, 1, Precision::Bf16);
@@ -708,14 +712,14 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     .expect("GLM LayerNorm");
     assert_eq!(
         norm.kernel(),
-        expected(Target::Sm121, Image::Decode, "q4e_layer_norm")
+        expected(Target::Sm121, Image::Decode, "token_layer_norm")
     );
 
     let qwen_rope = synthetic(Part::Rope, 2560, 0, 8, Precision::Bf16);
     let rope = RopePlan::new(CTX, &qwen_rope, 8, 24, 64, 2560, 0, StreamId(0)).expect("Qwen RoPE");
     assert_eq!(
         rope.kernel(),
-        expected(Target::Sm121, Image::Qwen4Exp, "q4e_rope")
+        expected(Target::Sm121, Image::Token, "token_rope")
     );
 
     let deepseek_rope = synthetic(Part::Rope, 5120, 0, 1, Precision::Bf16);
@@ -747,7 +751,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
             .expect("Qwen SwiGLU");
     assert_eq!(
         activation.kernel(),
-        expected(Target::Sm121, Image::Qwen4Exp, "q4e_swiglu")
+        expected(Target::Sm121, Image::Token, "token_swiglu")
     );
 
     // The MoE pipeline's fused gated activation is the FP8 body, not a BF16 epilogue: a Qwen
@@ -764,7 +768,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     .expect("Qwen FP8 MoE SwiGLU");
     assert_eq!(
         activation.kernel(),
-        expected(Target::Sm121, Image::Qwen4Prefill, "q4p_moe_swiglu_fp8")
+        expected(Target::Sm121, Image::BulkPrefill, "bulk_moe_swiglu_fp8")
     );
 
     let mut glm_mlp = synthetic(Part::Activation, 4096, 3072, 1, Precision::Bf16);
@@ -774,7 +778,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
             .expect("GLM SwiGLU");
     assert_eq!(
         activation.kernel(),
-        expected(Target::Sm121, Image::Decode, "q4e_swiglu_limited")
+        expected(Target::Sm121, Image::Decode, "token_swiglu_limited")
     );
 
     let quantize = synthetic(Part::Quantize, 0, 0, 1, Precision::Bf16);
@@ -805,7 +809,7 @@ fn norm_rope_activation_and_quantize_resolve_their_own_parts() {
     .expect("bf16 to FP8 quantizer");
     assert_eq!(
         plan.kernel(),
-        expected(Target::Sm121, Image::Qwen4Exp, "q4e_quantize_e4m3_rows")
+        expected(Target::Sm121, Image::Token, "token_quantize_e4m3_rows")
     );
 
     let plan = QuantizePlan::new(
@@ -839,7 +843,7 @@ fn gather_and_collective_plans_use_their_catalogue_entries() {
         GatherPlan::new(CTX, &embedding, false, 8, 2560, 1, StreamId(0)).expect("embedding");
     assert_eq!(
         gather.kernel(),
-        expected(Target::Sm121, Image::Qwen4Exp, "q4e_embed")
+        expected(Target::Sm121, Image::Token, "token_embed")
     );
 
     let collective = synthetic(Part::Collective, 0, 0, 0, Precision::Bf16);
@@ -878,7 +882,7 @@ fn gather_and_collective_plans_use_their_catalogue_entries() {
     assert_eq!(two_shot.workspace_floats(), 256);
     assert_eq!(
         two_shot.kernel(),
-        expected(Target::Sm121, Image::Qwen4Exp, "q4e_sum_slots")
+        expected(Target::Sm121, Image::Token, "token_sum_slots")
     );
 }
 
@@ -902,7 +906,7 @@ fn the_combine_is_reachable_for_every_arm_shape() {
         ExpertCombinePlan::new(CTX, &glm, 8, DType::F32, StreamId(0)).expect("GLM combine");
     assert_eq!(
         combine.kernel(),
-        expected(Target::Sm121, Image::Qwen4Moe, "q4e_moe_combine")
+        expected(Target::Sm121, Image::TokenExperts, "token_moe_combine")
     );
 
     let qwen = synthetic(Part::MoeCombine, 2560, 0, 8, Precision::Bf16);
@@ -912,7 +916,7 @@ fn the_combine_is_reachable_for_every_arm_shape() {
         ExpertCombinePlan::new(CTX, &qwen, 8, DType::F32, StreamId(0)).expect("Qwen combine");
     assert_eq!(
         combine.kernel(),
-        expected(Target::Sm121, Image::Qwen4Moe, "q4e_moe_combine")
+        expected(Target::Sm121, Image::TokenExperts, "token_moe_combine")
     );
 }
 
@@ -935,7 +939,7 @@ fn the_router_resolves_each_arm() {
     let router = MoeRoutingPlan::new(CTX, &qwen, 1, StreamId(0)).expect("Qwen router");
     assert_eq!(
         router.kernel(),
-        expected(Target::Sm121, Image::Qwen4Moe, "q4e_router")
+        expected(Target::Sm121, Image::TokenExperts, "token_router")
     );
 
     let glm = synthetic(Part::MoeRouter, 4096, 0, 1, Precision::Fp8E4M3);
@@ -945,7 +949,7 @@ fn the_router_resolves_each_arm() {
     let router = MoeRoutingPlan::new(CTX, &glm, 1, StreamId(0)).expect("GLM router");
     assert_eq!(
         router.kernel(),
-        expected(Target::Sm121, Image::Decode, "q4e_noaux_router")
+        expected(Target::Sm121, Image::Decode, "token_noaux_router")
     );
 
     let deepseek = synthetic(Part::MoeRouter, 5120, 0, 1, Precision::Bf16);
@@ -1023,7 +1027,7 @@ fn the_scheduled_scan_is_what_the_arms_launch_at_every_world() {
             .expect("the released Qwen has GDN layers");
         let qwen = requirement(&plan, Part::GdnScan);
         assert_eq!(scan.heads, qwen.geometry.kv_heads, "TP{world} value heads");
-        assert_eq!(scan.kernel().symbol, "q4p_gdn_scan", "TP{world}");
+        assert_eq!(scan.kernel().symbol, "bulk_gdn_scan", "TP{world}");
         let (grid, block) = gdn_scan_shape_for(scan.heads, scan.value_dim);
         assert_eq!(scan.launch().grid, grid, "TP{world}");
         assert_eq!(scan.launch().block, (block, 1, 1), "TP{world}");
@@ -1032,7 +1036,7 @@ fn the_scheduled_scan_is_what_the_arms_launch_at_every_world() {
         let scan = ScanPlan::for_rank(CTX, &plan, ScanKind::Kda, 4096)
             .expect("the scan plans")
             .expect("the released GLM has KDA layers");
-        assert_eq!(scan.kernel().symbol, "q4p_kda_scan", "TP{world}");
+        assert_eq!(scan.kernel().symbol, "bulk_kda_scan", "TP{world}");
         let (grid, block) = gdn_scan_shape_for(scan.heads, 128);
         assert_eq!(scan.launch().grid, grid, "TP{world}");
         assert_eq!(scan.launch().block, (block, 1, 1), "TP{world}");
@@ -1063,16 +1067,16 @@ fn a_scan_resolves_only_the_implemented_head_template() {
     assert_eq!(plan.launch().grid, (qwen.geometry.heads as u32, 8, 1));
     assert_eq!(
         plan.kernel(),
-        expected(Target::Sm121, Image::Qwen4Scan, "q4p_gdn_scan")
+        expected(Target::Sm121, Image::BulkScan, "bulk_gdn_scan")
     );
 
     // The launch's own head widths select the instantiated template: 64/64 and 128/256 are
-    // separate symbols, and the released 128/128 body keeps `q4p_gdn_scan`. A plan that always
-    // named q4p_gdn_scan would launch the 128/128 body on the other two pairs.
+    // separate symbols, and the released 128/128 body keeps `bulk_gdn_scan`. A plan that always
+    // named bulk_gdn_scan would launch the 128/128 body on the other two pairs.
     for (key, value, symbol) in [
-        (64, 64, "q4p_gdn_scan_64_64"),
-        (128, 128, "q4p_gdn_scan"),
-        (128, 256, "q4p_gdn_scan_128_256"),
+        (64, 64, "bulk_gdn_scan_64_64"),
+        (128, 128, "bulk_gdn_scan"),
+        (128, 256, "bulk_gdn_scan_128_256"),
     ] {
         let plan = ScanPlan::new(
             CTX,
@@ -1088,7 +1092,7 @@ fn a_scan_resolves_only_the_implemented_head_template() {
         .unwrap_or_else(|error| panic!("{key}x{value}: {error}"));
         assert_eq!(
             plan.kernel(),
-            expected(Target::Sm121, Image::Qwen4Scan, symbol),
+            expected(Target::Sm121, Image::BulkScan, symbol),
             "{key}x{value}"
         );
     }
@@ -1126,7 +1130,7 @@ fn a_scan_resolves_only_the_implemented_head_template() {
     .expect("GLM KDA");
     assert_eq!(
         kda.kernel(),
-        expected(Target::Sm121, Image::Qwen4Scan, "q4p_kda_scan")
+        expected(Target::Sm121, Image::BulkScan, "bulk_kda_scan")
     );
     // The image exports 64/64 and 128/256 KDA entries, but the GLM host launches only the
     // released 128/128 body, so the catalogue claims only the template the host selects.
@@ -1223,15 +1227,15 @@ fn glm_prefill_row_bodies_resolve_in_the_prefill_pass() {
     .expect("prefill-row LayerNorm");
     assert_eq!(
         norm.kernel(),
-        expected(Target::Sm121, Image::Decode, "q4e_layer_norm")
+        expected(Target::Sm121, Image::Decode, "token_layer_norm")
     );
 
     let activation = synthetic(Part::Activation, 4096, 3072, 32, Precision::Bf16);
     let swiglu = CTX
-        .resolve(&activation, KernelPhase::Prefill, &["q4e_swiglu_limited"])
+        .resolve(&activation, KernelPhase::Prefill, &["token_swiglu_limited"])
         .expect("prefill-row GLM SwiGLU");
     assert_eq!(swiglu.image, Image::Decode);
-    assert_eq!(swiglu.symbol_name(), "q4e_swiglu_limited");
+    assert_eq!(swiglu.symbol_name(), "token_swiglu_limited");
     ActivationPlan::new(
         CTX,
         &activation,
@@ -1244,9 +1248,9 @@ fn glm_prefill_row_bodies_resolve_in_the_prefill_pass() {
 
     let indexer = requirement(&glm, Part::SparseIndexer);
     for symbol in [
-        "q4e_sparse_index_scores",
-        "q4e_sparse_pool",
-        "q4e_sparse_pick",
+        "token_sparse_index_scores",
+        "token_sparse_pool",
+        "token_sparse_pick",
     ] {
         let resolved = CTX
             .resolve(&indexer, KernelPhase::Prefill, &[symbol])
@@ -1430,13 +1434,13 @@ fn a_reduce_scatter_has_no_catalogued_kernel_rather_than_a_split_k_gemm() {
 
 #[test]
 fn a_plan_never_resolves_a_symbol_from_another_precision_class() {
-    // q4e_gemm_bf16 is exported by the token image, but it is not an NVFP4 body: the NVFP4
+    // token_gemm_bf16 is exported by the token image, but it is not an NVFP4 body: the NVFP4
     // quantiser in the same image must not make it eligible.
     let requirement = synthetic(Part::DenseMlp, 2560, 640, 1, Precision::NvFp4);
     let error = CTX
-        .resolve(&requirement, KernelPhase::Decode, &["q4e_gemm_bf16"])
-        .expect_err("q4e_gemm_bf16 is not NVFP4");
-    assert!(error.to_string().contains("q4e_gemm_bf16"), "{error}");
+        .resolve(&requirement, KernelPhase::Decode, &["token_gemm_bf16"])
+        .expect_err("token_gemm_bf16 is not NVFP4");
+    assert!(error.to_string().contains("token_gemm_bf16"), "{error}");
 }
 
 #[test]

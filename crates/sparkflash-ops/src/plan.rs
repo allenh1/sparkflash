@@ -794,7 +794,7 @@ impl PrecisionMask {
 /// plan's symbol priority the host's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GroupedFp8Body {
-    /// Qwen's grouped 128-tile over E4M3 weights (`q4p_moe_*_fp8`), with its f32
+    /// Qwen's grouped 128-tile over E4M3 weights (`bulk_moe_*_fp8`), with its f32
     /// activations and slot layout.
     Tiled,
     /// GLM's dynamic-activation q8 MMA (`block_experts_q8_mma`): activations quantised per row,

@@ -160,7 +160,8 @@ pub struct TensorDecl {
     pub shape: Vec<String>,
     /// The rank split: whole, rows, columns, kv_rows, vector, conv, expert_rows or expert_columns.
     pub split: String,
-    /// The tile width a `tiles` split cuts on.
+    /// The tile width a `tiles` split cuts on, or the width an expert split's rank share
+    /// rounds up to past one rank.
     pub tile: Option<usize>,
     /// How many instances the template describes.
     pub repeat: Repeat,
@@ -172,10 +173,19 @@ pub struct TensorDecl {
     pub stack: Option<String>,
     /// When the tensor is stored but never loaded, why.
     pub unloaded: Option<String>,
+    /// The file the tensor is stored in, when it is a container of its own beside the index's
+    /// shards (a drafter's): its names are that file's, so they never clash with the index's.
+    pub file: Option<String>,
     /// The name template the base forward reads this tensor by, when the checkpoint names it
     /// otherwise: the base's operand in its own spelling, so one forward reads every layout's
-    /// tensors without a name of any model's in its code.
+    /// tensors without a name of any model's in its code. A tensor that stacks every routed
+    /// expert of a layer may name `{expert}` in its slot: the base then reads it as one tensor
+    /// an expert ([LayoutTensor::slot_experts]).
     pub slot: Option<String>,
+    /// What a `u8` tensor's bytes are, when the release stores another class as raw bytes
+    /// (ModelOpt's packed NVFP4 pairs, MXFP8's E8M0 exponents): `f4e2m1` or `f8e8m0`. The
+    /// stored class stays `u8`; the base reads the bytes as this class.
+    pub reads_as: Option<String>,
 }
 
 /// Where one expanded tensor sits in the description.
@@ -232,6 +242,10 @@ pub struct When {
     pub array: Option<String>,
     /// The threshold the array entry must exceed.
     pub gt: Option<i64>,
+    /// The stored format of the layer's routed experts, by [crate::format::StoredFormat]'s
+    /// name: the range of `quantization.expert_formats` that covers the layer, or the
+    /// architecture's expert format when no range is stated.
+    pub expert_format: Option<String>,
 }
 
 /// A resolved tensor of one checkpoint.
@@ -253,13 +267,38 @@ pub struct LayoutTensor {
     pub stack: StackKind,
     /// The block index, when the tensor belongs to one block.
     pub block: Option<usize>,
-    /// The tile width a `tiles` split cuts on.
+    /// The tile width a `tiles` split cuts on, or the width an expert split's rank share
+    /// rounds up to past one rank.
     pub tile: Option<usize>,
     /// Why the tensor is stored but never loaded, when it is.
     pub unloaded: Option<String>,
+    /// The file of its own the tensor is stored in ([TensorDecl::file]), when it is not in the
+    /// index's shards.
+    pub file: Option<String>,
     /// The base forward's name for the tensor, when the checkpoint's differs
-    /// ([TensorDecl::slot], expanded).
+    /// ([TensorDecl::slot], expanded). A per-expert slot keeps `{expert}` in it
+    /// ([LayoutTensor::slot_experts]).
     pub slot: Option<String>,
+    /// How a stacked tensor's per-expert slot reads it, when the slot names `{expert}`.
+    pub slot_experts: Option<SlotExperts>,
+    /// The class the base reads a `u8` tensor's bytes as ([TensorDecl::reads_as]).
+    pub reads_as: Option<String>,
+}
+
+/// How a tensor that stacks a layer's routed experts answers to its per-expert slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotExperts {
+    /// The tensor's first axis is the experts: each expert's slot reads its own run.
+    Stacked {
+        /// The routed experts the axis holds.
+        experts: usize,
+    },
+    /// The tensor is one value every expert shares (a `[1]` companion): each expert's slot
+    /// reads it whole.
+    Shared {
+        /// The routed experts that share it.
+        experts: usize,
+    },
 }
 
 /// The stored element class a layout declares.
@@ -306,6 +345,14 @@ pub enum TensorSplit {
     ExpertColumns,
     /// A stacked expert tensor split on its expert axis (axis 0).
     ExpertAxis,
+    /// A stacked expert tensor `[experts, rows, ..]` split on its rows (axis 1): every rank
+    /// holds every expert's run of the intermediate axis. A `tile` makes the run whole
+    /// `tile`-row blocks (an interleaved gate/up pair), refused otherwise.
+    StackedRows,
+    /// A stacked expert tensor `[experts, .., columns]` split on its last axis, the same
+    /// intermediate run as [Self::StackedRows]. A `tile` makes the run whole `tile`-column
+    /// blocks (a contraction scale block), refused otherwise.
+    StackedColumns,
     /// Columns split into whole `tile`-wide blocks.
     Tiles,
     /// Rows split into whole `tile`-wide blocks.
@@ -501,7 +548,11 @@ struct RawTensor {
     #[serde(default)]
     unloaded: Option<String>,
     #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
     slot: Option<String>,
+    #[serde(default)]
+    reads_as: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -526,6 +577,8 @@ struct RawWhen {
     residual: Option<String>,
     #[serde(default)]
     side: Option<String>,
+    #[serde(default)]
+    expert_format: Option<String>,
     #[serde(default)]
     array: Option<String>,
     #[serde(default)]
@@ -662,6 +715,8 @@ impl Layout {
                 "expert_rows" => TensorSplit::ExpertRows,
                 "expert_columns" => TensorSplit::ExpertColumns,
                 "expert_axis" => TensorSplit::ExpertAxis,
+                "stacked_rows" => TensorSplit::StackedRows,
+                "stacked_columns" => TensorSplit::StackedColumns,
                 "tiles" => TensorSplit::Tiles,
                 "tile_rows" => TensorSplit::TileRows,
                 other => {
@@ -682,12 +737,36 @@ impl Layout {
                     ),
                 ));
             }
-            if !matches!(split, TensorSplit::Tiles | TensorSplit::TileRows) && tensor.tile.is_some()
+            // On an expert split the tile is the width a rank's share rounds up to past one rank,
+            // zero filled: the FP4 expert body's MMA tile (doc 09 M5).
+            let expert_split =
+                matches!(split, TensorSplit::ExpertRows | TensorSplit::ExpertColumns);
+            if expert_split && tensor.tile == Some(0) {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!("tensor {:?}: an expert split's tile is zero", tensor.name),
+                ));
+            }
+            // On a stacked split the tile is the block a rank's run must be whole multiples of.
+            let stacked_split = matches!(
+                split,
+                TensorSplit::StackedRows | TensorSplit::StackedColumns
+            );
+            if stacked_split && tensor.tile == Some(0) {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!("tensor {:?}: a stacked split's tile is zero", tensor.name),
+                ));
+            }
+            if !matches!(split, TensorSplit::Tiles | TensorSplit::TileRows)
+                && !expert_split
+                && !stacked_split
+                && tensor.tile.is_some()
             {
                 return Err(LayoutError::invalid(
                     origin,
                     format!(
-                        "tensor {:?}: tile is only meaningful on a tile split",
+                        "tensor {:?}: tile is only meaningful on a tile, expert or stacked split",
                         tensor.name
                     ),
                 ));
@@ -748,7 +827,19 @@ impl Layout {
                 side: when.side,
                 array: when.array,
                 gt: when.gt,
+                expert_format: when.expert_format,
             });
+            if let Some(format) = &when.expert_format
+                && crate::format::StoredFormat::from_name(format).is_none()
+            {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "tensor {:?}: unknown expert format selector {format:?}",
+                        tensor.name
+                    ),
+                ));
+            }
             if let Some(attention) = &when.attention
                 && !matches!(
                     attention.as_str(),
@@ -812,6 +903,44 @@ impl Layout {
                     format!("tensor {:?}: unknown ffn selector {ffn:?}", tensor.name),
                 ));
             }
+            if let Some(file) = &tensor.file
+                && (file.contains('/') || !file.ends_with(".safetensors"))
+            {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "tensor {:?}: file {file:?} is not a safetensors file beside the shards",
+                        tensor.name
+                    ),
+                ));
+            }
+            if let Some(reads_as) = &tensor.reads_as
+                && (tensor.dtype != "u8"
+                    || !matches!(reads_as.as_str(), "f4e2m1" | "f8e8m0")
+                    || !tensor
+                        .slot
+                        .as_deref()
+                        .is_some_and(|slot| slot.contains("{expert}")))
+            {
+                return Err(LayoutError::invalid(
+                    origin,
+                    format!(
+                        "tensor {:?}: reads_as {reads_as:?} reads a stacked expert tensor's u8 \
+                         bytes as f4e2m1 or f8e8m0, and this is a {} tensor{}",
+                        tensor.name,
+                        tensor.dtype,
+                        if tensor
+                            .slot
+                            .as_deref()
+                            .is_some_and(|slot| slot.contains("{expert}"))
+                        {
+                            ""
+                        } else {
+                            " with no per-expert slot"
+                        }
+                    ),
+                ));
+            }
             tensors.push(TensorDecl {
                 name: tensor.name,
                 part: tensor.part,
@@ -825,7 +954,9 @@ impl Layout {
                 when,
                 stack: tensor.stack,
                 unloaded: tensor.unloaded,
+                file: tensor.file,
                 slot: tensor.slot,
+                reads_as: tensor.reads_as,
             });
         }
         let vars = raw
@@ -1361,6 +1492,123 @@ impl Layout {
                     let inkling = Self::inkling_mut(architecture, &self.id, name)?;
                     inkling.rel_l2_clip = Self::fact_float(value, &self.id, name)?;
                 }
+                "language.relative_attention.value_norm" => {
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.value_norm = Self::fact_bool(value, &self.id, name)?;
+                }
+                // The floor and the slope are one rule: the floor's arm reads both, and a slope
+                // stated without its floor is refused rather than dropped.
+                "language.relative_attention.log_scaling_n_floor" => {
+                    let n_floor = Self::fact_usize(value, &self.id, name)?;
+                    let alpha_name = "language.relative_attention.log_scaling_alpha";
+                    let alpha = facts
+                        .get(alpha_name)
+                        .map(|alpha| Self::fact_float(alpha, &self.id, alpha_name))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.log_scaling =
+                        (n_floor > 0).then_some(crate::architecture::LogScaling { n_floor, alpha });
+                    if n_floor == 0 && alpha != 0.0 {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!(
+                                "{alpha_name} is {alpha} but the log scaling has no floor; \
+                                 the slope scales nothing without one"
+                            ),
+                        ));
+                    }
+                }
+                "language.relative_attention.log_scaling_alpha" => {
+                    if !facts.contains_key("language.relative_attention.log_scaling_n_floor") {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!("{name} is stated without log_scaling_n_floor"),
+                        ));
+                    }
+                }
+                "language.lm_head.softcap" => {
+                    let cap = Self::fact_float(value, &self.id, name)?;
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.final_logit_softcap = (cap > 0.0).then_some(cap);
+                }
+                "language.lm_head.unpadded_vocab" => {
+                    let unpadded = Self::fact_usize(value, &self.id, name)?;
+                    let vocab = architecture.vocab_size;
+                    if unpadded == 0 || unpadded > vocab {
+                        return Err(LayoutError::refused(
+                            &self.id,
+                            format!("{name} is {unpadded}, outside the {vocab}-row vocabulary"),
+                        ));
+                    }
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.unpadded_vocab_size = unpadded;
+                }
+                // The routed experts' stored format a block range, in the shared joint spelling
+                // (`format@first..=last`, comma separated) that a DeepSeek joint declaration uses:
+                // the plan reads it as the authority above the dtype container (doc 09 V).
+                "language.moe.expert_formats" => {
+                    let text = Self::fact_string(value, &self.id, name)?;
+                    let layers = architecture.layers.len();
+                    let mut ranges = Vec::new();
+                    let mut formats = vec![None; layers];
+                    for part in text.split(',').map(str::trim) {
+                        let range =
+                            crate::format::BlockPartFormat::from_name(part).ok_or_else(|| {
+                                LayoutError::refused(
+                                    &self.id,
+                                    format!("{name}: {part:?} is not a format@first..=last range"),
+                                )
+                            })?;
+                        // The per-layer list holds the arithmetic, so the range's name must read
+                        // back as the same stored format, not a nearby one.
+                        let spelled = part.rsplit_once('@').map_or(part, |(format, _)| format);
+                        let format = WeightFormat::from_name(Some(spelled), None, None);
+                        if crate::format::StoredFormat::of(format) != range.format {
+                            return Err(LayoutError::refused(
+                                &self.id,
+                                format!(
+                                    "{name}: {spelled:?} names no weight format that stores as {}",
+                                    range.format.name()
+                                ),
+                            ));
+                        }
+                        if range.first > range.last || range.last >= layers {
+                            return Err(LayoutError::refused(
+                                &self.id,
+                                format!(
+                                    "{name}: range {} is outside the {layers} layers",
+                                    range.name()
+                                ),
+                            ));
+                        }
+                        for slot in &mut formats[range.first..=range.last] {
+                            if slot.replace(format).is_some() {
+                                return Err(LayoutError::refused(
+                                    &self.id,
+                                    format!("{name}: range {} overlaps another", range.name()),
+                                ));
+                            }
+                        }
+                        ranges.push(range);
+                    }
+                    let formats = formats
+                        .into_iter()
+                        .enumerate()
+                        .map(|(layer, format)| {
+                            format.ok_or_else(|| {
+                                LayoutError::refused(
+                                    &self.id,
+                                    format!("{name} states no format for layer {layer}"),
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let inkling = Self::inkling_mut(architecture, &self.id, name)?;
+                    inkling.layer_expert_formats = formats.clone();
+                    architecture.quantization.expert_format = formats[0];
+                    architecture.quantization.expert_formats = ranges;
+                }
                 "language.short_conv.kernel" => {
                     let inkling = Self::inkling_mut(architecture, &self.id, name)?;
                     inkling.short_conv = Self::fact_usize(value, &self.id, name)?;
@@ -1418,6 +1666,36 @@ impl Layout {
     /// # Errors
     /// [LayoutError::Refused] for an unknown fact in a shape, an arithmetic overflow, or a
     /// selector that names a part kind this tree does not have.
+    /// The tile the `expert` tensors' split rounds a rank's share up to, as [expert_tile].
+    ///
+    /// # Errors
+    /// Expert tensors that state different tiles, or a tile on some and not others.
+    pub fn expert_tile(&self) -> Result<Option<usize>, LayoutError> {
+        let mut tiles = self
+            .tensors
+            .iter()
+            .filter(|tensor| {
+                tensor.dtype == "expert"
+                    && matches!(tensor.split.as_str(), "expert_rows" | "expert_columns")
+            })
+            .map(|tensor| (tensor.name.as_str(), tensor.tile));
+        let Some((first, tile)) = tiles.next() else {
+            return Ok(None);
+        };
+        for (name, other) in tiles {
+            if other != tile {
+                return Err(LayoutError::invalid(
+                    &self.origin,
+                    format!(
+                        "expert tensors {first:?} and {name:?} state different split tiles \
+                         ({tile:?} and {other:?}); one routed-expert body splits them all"
+                    ),
+                ));
+            }
+        }
+        Ok(tile)
+    }
+
     pub fn tensors(&self, architecture: &Architecture) -> Result<Vec<LayoutTensor>, LayoutError> {
         let mut tensors = Vec::new();
         for declaration in &self.tensors {
@@ -1479,8 +1757,7 @@ impl Layout {
                 }
                 Repeat::Layers => {
                     for (index, layer) in architecture.layers.iter().enumerate() {
-                        if !when_matches(&declaration.when, layer, index, &architecture.layout_vars)
-                        {
+                        if !when_matches(&declaration.when, layer, index, architecture) {
                             continue;
                         }
                         let vars = self.layer_vars(architecture, layer, index);
@@ -1556,8 +1833,7 @@ impl Layout {
                                 ),
                             )
                         })?;
-                        if !when_matches(&declaration.when, layer, index, &architecture.layout_vars)
-                        {
+                        if !when_matches(&declaration.when, layer, index, architecture) {
                             continue;
                         }
                         let mut vars = self.layer_vars(architecture, layer, index);
@@ -1579,8 +1855,7 @@ impl Layout {
                 }
                 Repeat::Experts => {
                     for (index, layer) in architecture.layers.iter().enumerate() {
-                        if !when_matches(&declaration.when, layer, index, &architecture.layout_vars)
-                        {
+                        if !when_matches(&declaration.when, layer, index, architecture) {
                             continue;
                         }
                         let Ffn::Moe(moe) = &layer.ffn else {
@@ -1623,12 +1898,7 @@ impl Layout {
                         .iter()
                         .enumerate()
                         .find(|(index, layer)| {
-                            when_matches(
-                                &declaration.when,
-                                layer,
-                                *index,
-                                &architecture.layout_vars,
-                            )
+                            when_matches(&declaration.when, layer, *index, architecture)
                         })
                         .ok_or_else(|| {
                             LayoutError::refused(
@@ -1686,12 +1956,7 @@ impl Layout {
                         .iter()
                         .enumerate()
                         .find(|(index, layer)| {
-                            when_matches(
-                                &declaration.when,
-                                layer,
-                                *index,
-                                &architecture.layout_vars,
-                            )
+                            when_matches(&declaration.when, layer, *index, architecture)
                         })
                         .ok_or_else(|| {
                             LayoutError::refused(
@@ -1731,12 +1996,7 @@ impl Layout {
                         .iter()
                         .enumerate()
                         .find(|(index, layer)| {
-                            when_matches(
-                                &declaration.when,
-                                layer,
-                                *index,
-                                &architecture.layout_vars,
-                            )
+                            when_matches(&declaration.when, layer, *index, architecture)
                         })
                         .ok_or_else(|| {
                             LayoutError::refused(
@@ -1784,7 +2044,7 @@ impl Layout {
                         .layers
                         .iter()
                         .enumerate()
-                        .find(|(index, layer)| when_matches(&declaration.when, layer, *index, &architecture.layout_vars))
+                        .find(|(index, layer)| when_matches(&declaration.when, layer, *index, architecture,))
                         .ok_or_else(|| {
                             LayoutError::refused(
                                 &self.id,
@@ -1836,8 +2096,7 @@ impl Layout {
                 }
                 Repeat::PleShards => {
                     for (index, layer) in architecture.layers.iter().enumerate() {
-                        if !when_matches(&declaration.when, layer, index, &architecture.layout_vars)
-                        {
+                        if !when_matches(&declaration.when, layer, index, architecture) {
                             continue;
                         }
                         for side in &layer.sides {
@@ -1918,11 +2177,23 @@ impl Layout {
             vars.insert("shard".to_owned(), shard as i64);
         }
         let name = expand_name(&declaration.name, &vars, &self.id)?;
-        let slot = declaration
-            .slot
-            .as_ref()
-            .map(|slot| expand_name(slot, &vars, &self.id))
-            .transpose()?;
+        // A slot that names `{expert}` on a tensor no expert placement expands is a stacked
+        // tensor's: the placeholder stays, and the opener reads one tensor an expert from it.
+        let per_expert = expert.is_none()
+            && declaration
+                .slot
+                .as_ref()
+                .is_some_and(|slot| slot.contains("{expert}"));
+        let slot = match &declaration.slot {
+            Some(slot) if per_expert => Some(
+                slot.split("{expert}")
+                    .map(|piece| expand_name(piece, &vars, &self.id))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join("{expert}"),
+            ),
+            Some(slot) => Some(expand_name(slot, &vars, &self.id)?),
+            None => None,
+        };
         let shape = declaration
             .shape
             .iter()
@@ -1958,6 +2229,8 @@ impl Layout {
             "expert_rows" => TensorSplit::ExpertRows,
             "expert_columns" => TensorSplit::ExpertColumns,
             "expert_axis" => TensorSplit::ExpertAxis,
+            "stacked_rows" => TensorSplit::StackedRows,
+            "stacked_columns" => TensorSplit::StackedColumns,
             "tiles" => TensorSplit::Tiles,
             "tile_rows" => TensorSplit::TileRows,
             other => {
@@ -1966,6 +2239,26 @@ impl Layout {
                     format!("tensor {name:?}: unknown split {other:?}"),
                 ));
             }
+        };
+        let slot_experts = if per_expert {
+            let experts = vars
+                .get("routed")
+                .and_then(|routed| usize::try_from(*routed).ok())
+                .unwrap_or(0);
+            if experts > 1 && shape.first() == Some(&experts) {
+                Some(SlotExperts::Stacked { experts })
+            } else if experts > 1 && shape == [1] {
+                Some(SlotExperts::Shared { experts })
+            } else {
+                return Err(LayoutError::refused(
+                    &self.id,
+                    format!(
+                        "tensor {name:?} names a slot an expert, but its shape {shape:?} neither stacks the {experts} routed experts on its first axis nor is one value they share"
+                    ),
+                ));
+            }
+        } else {
+            None
         };
         out.push(LayoutTensor {
             name,
@@ -1978,7 +2271,10 @@ impl Layout {
             block,
             tile: declaration.tile,
             unloaded: declaration.unloaded.clone(),
+            file: declaration.file.clone(),
             slot,
+            slot_experts,
+            reads_as: declaration.reads_as.clone(),
         });
         Ok(())
     }
@@ -2395,6 +2691,8 @@ fn split_name(split: TensorSplit) -> &'static str {
         TensorSplit::ExpertRows => "expert_rows",
         TensorSplit::ExpertColumns => "expert_columns",
         TensorSplit::ExpertAxis => "expert_axis",
+        TensorSplit::StackedRows => "stacked_rows",
+        TensorSplit::StackedColumns => "stacked_columns",
         TensorSplit::Tiles => "tiles",
         TensorSplit::TileRows => "tile_rows",
     }
@@ -2583,7 +2881,22 @@ fn read_path<'a>(
     Ok(Some(value))
 }
 
-fn when_matches(when: &When, layer: &Layer, index: usize, vars: &BTreeMap<String, i64>) -> bool {
+fn when_matches(when: &When, layer: &Layer, index: usize, architecture: &Architecture) -> bool {
+    let vars = &architecture.layout_vars;
+    if let Some(format) = &when.expert_format {
+        let quantization = &architecture.quantization;
+        let have = quantization
+            .expert_formats
+            .iter()
+            .find(|range| range.covers(index))
+            .map_or_else(
+                || quantization.expert_format.stored_format(),
+                |range| range.format,
+            );
+        if crate::format::StoredFormat::from_name(format) != Some(have) {
+            return false;
+        }
+    }
     if let Some(array) = &when.array {
         let Some(value) = vars.get(&format!("{array}[{index}]")) else {
             return false;
@@ -2972,6 +3285,20 @@ pub fn matching(architecture: &Architecture) -> Result<Option<Layout>, LayoutErr
     Ok(set.select(architecture)?.cloned())
 }
 
+/// The tile a described checkpoint's routed-expert share rounds up to past one rank, when its
+/// layout states one on the `expert` tensors' split (doc 09 M5); `None` when no layout describes
+/// it or the layout states none.
+///
+/// # Errors
+/// As [matching], and a layout whose expert tensors state different tiles, or a tile on some and
+/// not others.
+pub fn expert_tile(architecture: &Architecture) -> Result<Option<usize>, LayoutError> {
+    let Some(layout) = matching(architecture)? else {
+        return Ok(None);
+    };
+    layout.expert_tile()
+}
+
 /// Every tensor a described checkpoint stores, as its layout plans them for `architecture`;
 /// `None` when no layout describes it.
 ///
@@ -2986,8 +3313,24 @@ pub fn described_tensors(
     layout.tensors(architecture).map(Some)
 }
 
+/// A scaled weight's stored companions and the base's names for them: the block scale
+/// (`weight_scale_inv` in FP8 releases, `weight_scale` in NVFP4 ones) and NVFP4's per-tensor
+/// f32s, the folded convention's and Inkling's.
+pub const SCALE_COMPANIONS: [(&str, &str); 6] = [
+    ("weight_scale_inv", "scale"),
+    ("weight_scale", "scale"),
+    ("weight_scale_2", "weight_scale_2"),
+    ("input_scale", "input_scale"),
+    ("weight_amax", "weight_amax"),
+    (
+        "weight_outer_scale_denominator",
+        "weight_outer_scale_denominator",
+    ),
+];
+
 /// The names the base forward reads a checkpoint's tensors by, where the layout gives a slot:
-/// stored name -> slot. Empty for a layout whose names are already the base's (DeepSeek's).
+/// stored name -> slot. Empty for a layout whose names are already the base's (DeepSeek's). A
+/// stacked tensor's per-expert slots are views, not names ([checkpoint_views]).
 ///
 /// # Errors
 /// The layout does not expand, or two tensors take one slot, or a slot is another tensor's stored
@@ -2995,51 +3338,105 @@ pub fn described_tensors(
 pub fn checkpoint_names(
     architecture: &Architecture,
 ) -> Result<BTreeMap<String, String>, LayoutError> {
+    checkpoint_reads(architecture).map(|(names, _)| names)
+}
+
+/// The per-expert names the base forward reads a stacked checkpoint tensor by: each expert's
+/// slot (the layout's `{expert}` slot, expanded) -> the stored tensor's run for that expert, or
+/// the whole tensor for a companion the experts share. Empty for a layout that stacks none.
+///
+/// # Errors
+/// As [checkpoint_names]; a per-expert name is checked against every slot and stored name too.
+pub fn checkpoint_views(
+    architecture: &Architecture,
+) -> Result<BTreeMap<String, sparkflash_weights::safetensors::StoredView>, LayoutError> {
+    checkpoint_reads(architecture).map(|(_, views)| views)
+}
+
+type CheckpointReads = (
+    BTreeMap<String, String>,
+    BTreeMap<String, sparkflash_weights::safetensors::StoredView>,
+);
+
+fn checkpoint_reads(architecture: &Architecture) -> Result<CheckpointReads, LayoutError> {
+    use sparkflash_weights::safetensors::StoredView;
     let Some(layout) = matching(architecture)? else {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), BTreeMap::new()));
     };
     let tensors = layout.tensors(architecture)?;
     let mut names = BTreeMap::new();
+    let mut views = BTreeMap::new();
     let mut slots = BTreeMap::new();
+    let mut take = |slot: String, tensor: &str| {
+        if let Some(other) = slots.insert(slot.clone(), tensor.to_owned()) {
+            return Err(LayoutError::invalid(
+                &layout.id,
+                format!("tensors {other} and {tensor} both take the slot {slot}"),
+            ));
+        }
+        Ok(())
+    };
     for tensor in &tensors {
         let Some(slot) = &tensor.slot else {
             continue;
         };
-        if let Some(other) = slots.insert(slot.clone(), tensor.name.clone()) {
-            return Err(LayoutError::invalid(
-                &layout.id,
-                format!(
-                    "tensors {other} and {} both take the slot {slot}",
-                    tensor.name
-                ),
-            ));
+        if let Some(experts) = tensor.slot_experts {
+            let count = match experts {
+                SlotExperts::Stacked { experts } | SlotExperts::Shared { experts } => experts,
+            };
+            for index in 0..count {
+                let name = slot.replace("{expert}", &index.to_string());
+                take(name.clone(), &tensor.name)?;
+                let stored = tensor.name.clone();
+                let view = match experts {
+                    SlotExperts::Stacked { experts } => StoredView::Slice {
+                        stored,
+                        index,
+                        count: experts,
+                    },
+                    SlotExperts::Shared { .. } => StoredView::Whole { stored },
+                };
+                // The header word a stated class answers with: packed FP4 pairs are the
+                // container's I8 (twice the last axis as F4E2M1), exponents its F8_E8M0.
+                let view = match tensor.reads_as.as_deref() {
+                    Some(class) => StoredView::Reads {
+                        view: Box::new(view),
+                        dtype: if class == "f4e2m1" { "I8" } else { "F8_E8M0" }.to_owned(),
+                    },
+                    None => view,
+                };
+                views.insert(name, view);
+            }
+            continue;
         }
+        take(slot.clone(), &tensor.name)?;
         names.insert(tensor.name.clone(), slot.clone());
-        // A block-scaled weight's inverse scale sits beside it under the checkpoint's own
-        // spelling (`weight_scale_inv`); the base reads the same multiplier as `.scale`. A BF16
-        // store has none, and the opener keeps only the pairs the index holds.
+        // A block-scaled weight's scale planes sit beside it under the checkpoint's own
+        // spellings: the block scale as `weight_scale_inv` (FP8) or `weight_scale` (NVFP4), which
+        // the base reads as `.scale`, and NVFP4's per-tensor companions, which the base reads
+        // under their stored suffixes (tensor.rs). A BF16 store has none, and the opener keeps
+        // only the pairs the index holds.
         if matches!(tensor.dtype, LayoutDtype::Dense | LayoutDtype::Expert)
             && let (Some(stored), Some(base)) = (
                 tensor.name.strip_suffix(".weight"),
                 slot.strip_suffix(".weight"),
             )
         {
-            names.insert(
-                format!("{stored}.weight_scale_inv"),
-                format!("{base}.scale"),
-            );
+            for (suffix, read) in SCALE_COMPANIONS {
+                names.insert(format!("{stored}.{suffix}"), format!("{base}.{read}"));
+            }
         }
     }
-    if let Some(tensor) = tensors
-        .iter()
-        .find(|tensor| tensor.slot.is_none() && slots.contains_key(&tensor.name))
-    {
+    // A tensor in a file of its own is named in that file, not the index the opener reads.
+    if let Some(tensor) = tensors.iter().find(|tensor| {
+        tensor.slot.is_none() && tensor.file.is_none() && slots.contains_key(&tensor.name)
+    }) {
         return Err(LayoutError::invalid(
             &layout.id,
             format!("the slot {} is also a stored tensor's name", tensor.name),
         ));
     }
-    Ok(names)
+    Ok((names, views))
 }
 
 /// Opens a checkpoint directory under the names the base forward reads it by: the layout's
@@ -3066,10 +3463,16 @@ pub fn open_checkpoint(
     };
     let architecture =
         Architecture::from_path(&config).map_err(|error| malformed(error.to_string()))?;
-    let mut names =
-        checkpoint_names(&architecture).map_err(|error| malformed(error.to_string()))?;
+    let (mut names, mut views) =
+        checkpoint_reads(&architecture).map_err(|error| malformed(error.to_string()))?;
     // An unloaded tensor, or the scale of a weight stored plain, need not be in the index.
     names.retain(|stored, _| source.index().weight_map.contains_key(stored));
+    views.retain(|_, view| source.index().weight_map.contains_key(view.stored()));
+    let source = if views.is_empty() {
+        source
+    } else {
+        source.with_views(views)?
+    };
     if names.is_empty() {
         return Ok(source);
     }

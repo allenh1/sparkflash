@@ -51,7 +51,9 @@ pub mod layer_zero;
 pub mod mhc;
 pub mod moe;
 pub mod mtp;
+pub mod ple;
 pub mod recurrent;
+pub mod relative;
 pub(crate) mod stated;
 mod weight_view;
 
@@ -79,6 +81,11 @@ pub struct SequenceState {
     recurrent: Vec<recurrent::RecurrentState>,
     /// Every backbone block's absorbed-latent caches; empty at any other block.
     absorbed: Vec<absorbed::AbsorbedCache>,
+    /// Every backbone block's PLE convolution history; empty at a block without a PLE.
+    ple: Vec<Vec<Vec<f32>>>,
+    /// Every backbone block's relative-attention cache and short-convolution histories; empty
+    /// at a block without them.
+    relative: Vec<relative::RelativeState>,
 }
 
 impl SequenceState {
@@ -93,6 +100,8 @@ impl SequenceState {
             grouped: vec![grouped::GroupedCache::default(); config.n_layers],
             recurrent: vec![recurrent::RecurrentState::default(); config.n_layers],
             absorbed: vec![absorbed::AbsorbedCache::default(); config.n_layers],
+            ple: vec![Vec::new(); config.n_layers],
+            relative: vec![relative::RelativeState::default(); config.n_layers],
         }
     }
 
@@ -558,8 +567,53 @@ impl InferenceEngine {
             let head = WeightView::read_plain(source, "head.weight", vocab, dim, self.limit)?;
             let mut logits = vec![0.0f32; rows * vocab];
             head.matmul(&mut logits, tail, vocab, dim, rows)?;
+            self.finish_logits(&mut logits);
             return Ok(logits);
         }
+        let mut logits = self.gathered_head_logits(source, tail, rows, local_vocab)?;
+        self.finish_logits(&mut logits);
+        Ok(logits)
+    }
+
+    /// The stated head finish, in place over `[rows][vocab]` logits: the final softcap
+    /// `tanh(v / c) * c` on every id the model scores, and negative infinity on the padding ids
+    /// past the unpadded vocabulary, so rows stay vocab-long and the sampled distribution is the
+    /// cut one (Inkling's `logit_softcap`, doc 09 M). A stack stating neither is untouched.
+    fn finish_logits(&self, logits: &mut [f32]) {
+        let vocab = self.config.vocab_size;
+        let scored = match self.config.unpadded_vocab {
+            0 => vocab,
+            unpadded => unpadded,
+        };
+        let cap = self
+            .config
+            .logit_softcap
+            .filter(|cap| *cap > 0.0)
+            .map(|cap| cap as f32);
+        if cap.is_none() && scored == vocab {
+            return;
+        }
+        for row in logits.chunks_mut(vocab) {
+            let (kept, padding) = row.split_at_mut(scored);
+            if let Some(cap) = cap {
+                for value in kept {
+                    *value = (*value / cap).tanh() * cap;
+                }
+            }
+            padding.fill(f32::NEG_INFINITY);
+        }
+    }
+
+    /// The row-sharded head's logits, each rank's rows gathered in rank order.
+    fn gathered_head_logits(
+        &self,
+        source: &dyn WeightSource,
+        tail: &[f32],
+        rows: usize,
+        local_vocab: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        let dim = self.config.dim;
+        let vocab = self.config.vocab_size;
         let Some(gather) = self.gather.as_ref() else {
             return Err(EngineError::Shape {
                 what: "lm head".to_owned(),
@@ -615,6 +669,12 @@ impl InferenceEngine {
     ) -> Result<RankHeadLogits, EngineError> {
         let dim = self.config.dim;
         let vocab = self.config.vocab_size;
+        if self.config.logit_softcap.is_some() || self.config.unpadded_vocab > 0 {
+            return Err(EngineError::Shape {
+                what: "rank lm head".to_owned(),
+                detail: "the stack states a head softcap or an unpadded cut, which the rank-local screen has not built".to_owned(),
+            });
+        }
         if dim == 0 || tail.len() != rows.saturating_mul(dim) {
             return Err(EngineError::Shape {
                 what: "rank lm head".to_owned(),
@@ -836,6 +896,11 @@ struct Scratch {
     /// The selection an absorbed block with its own indexer left for the next block, which
     /// reads it when it shares that indexer.
     selection: Option<absorbed::Selection>,
+    /// The block residual's summaries, one chunk-wide entry a block start so far: each
+    /// position's stack is its own rows, and the chunk's walk starts it empty.
+    block_summaries: Vec<Vec<f32>>,
+    /// A relative layer's key and value inputs, beside its query input in `attn_in`.
+    relative_inputs: [Vec<f32>; 2],
 }
 
 impl Scratch {
@@ -851,6 +916,8 @@ impl Scratch {
             residual: vec![0.0; positions * config.hc_width()],
             moe: moe::MoeScratch::for_config(config),
             selection: None,
+            block_summaries: Vec::new(),
+            relative_inputs: [Vec::new(), Vec::new()],
         }
     }
 }
@@ -1336,7 +1403,13 @@ impl InferenceEngine {
 
         // The embedding lookup, one row per token (model.py:1253-1255). The rows are widened from
         // the stored BF16 table on the release path, so a decode step touches only its own rows.
-        let embeddings = embedding_rows(source, tokens, dim, config.vocab_size, self.limit)?;
+        let mut embeddings = embedding_rows(source, tokens, dim, config.vocab_size, self.limit)?;
+        // A stated embedding norm: the stack's RMSNorm over each looked-up row, at the stack's
+        // epsilon (Inkling's `embed_norm`, doc 09 M).
+        if config.stated().embedding_norm {
+            let gain = linalg::decode_by_name(source, "embed_norm.weight", self.limit)?;
+            stated::rms_norm(config, &mut embeddings, &gain, config.norm_eps as f32)?;
+        }
 
         // The stream becomes [seqlen, hc, dim]: every copy starts as the same embedding, and the
         // first input mix selects copy 0 (model.py:1258-1260).
@@ -1369,6 +1442,17 @@ impl InferenceEngine {
             if config.engram_rows(layer).is_some() {
                 engram::engram_forward(config, layer, &mut hidden, &hashes, source, self.limit)?;
             }
+            // The PLE writes the widened rows before the block's first hyper mix (doc 09 P1).
+            ple::ple_forward(
+                config,
+                layer,
+                &mut hidden,
+                &history,
+                start_pos,
+                &mut state.ple[layer],
+                source,
+                self.limit,
+            )?;
             if let Some(tap) = tap_layers.iter().position(|&target| target == layer) {
                 let mut averaged = vec![0.0f32; dim];
                 for position in 0..seqlen {
@@ -1407,8 +1491,27 @@ impl InferenceEngine {
         // Collapse the copies with the LAST block's FFN coefficient, then the final norm and the LM
         // head (model.py:1268-1269).
         let mut collapsed = vec![0.0f32; seqlen * dim];
-        stated::head_fold(config, &pre_mix, &hidden, &mut collapsed)?;
-        let norm = linalg::decode_by_name(source, "norm.weight", self.limit)?;
+        // A low-rank residual folds through the stack's mixer and has no final norm.
+        let norm = if config.block_residual.is_some() {
+            // The block residual's head entry: the mix under the output query, then the final
+            // norm.
+            stated::block_enter(
+                config,
+                source,
+                Some("head_res_query"),
+                &scratch.block_summaries,
+                &hidden,
+                &mut collapsed,
+                self.limit,
+            )?;
+            Some(linalg::decode_by_name(source, "norm.weight", self.limit)?)
+        } else if config.stated().low_rank {
+            stated::low_rank_fold(config, source, &hidden, &mut collapsed, self.limit)?;
+            None
+        } else {
+            stated::head_fold(config, &pre_mix, &hidden, &mut collapsed)?;
+            Some(linalg::decode_by_name(source, "norm.weight", self.limit)?)
+        };
         // The selected positions read the same collapse, final norm and head that produce the
         // tail below: the per-layer pass is shared and no prefix is re-forwarded.
         let selected_rows = match positions {
@@ -1420,8 +1523,10 @@ impl InferenceEngine {
                     debug_assert!(position < seqlen);
                     selected.extend_from_slice(&collapsed[position * dim..][..dim]);
                 }
-                for row in selected.chunks_mut(dim) {
-                    stated::rms_norm(config, row, &norm, config.norm_eps as f32)?;
+                if let Some(norm) = &norm {
+                    for row in selected.chunks_mut(dim) {
+                        stated::rms_norm(config, row, norm, config.norm_eps as f32)?;
+                    }
                 }
                 let selected_logits = self.head_logits(source, &selected, positions.len())?;
                 selected_logits
@@ -1431,7 +1536,9 @@ impl InferenceEngine {
             }
         };
         let mut tail = collapsed[(seqlen - 1) * dim..].to_vec();
-        stated::rms_norm(config, &mut tail, &norm, config.norm_eps as f32)?;
+        if let Some(norm) = &norm {
+            stated::rms_norm(config, &mut tail, norm, config.norm_eps as f32)?;
+        }
         let head_input = tail.clone();
         let logits = self.head_logits(source, &tail, 1)?;
 
@@ -1523,7 +1630,7 @@ impl InferenceEngine {
         }
         // A description's stated wiring runs on the whole-model host path only: the sharded
         // block, the device handoffs and the deferred epilogue are the release's arithmetic.
-        if !config.stated().is_release()
+        if (!config.stated().is_release() || config.block_residual.is_some())
             && (self.tp.is_some()
                 || self.gather.is_some()
                 || entry.is_some()
@@ -1588,6 +1695,85 @@ impl InferenceEngine {
                 "attn_norm is part of the device MhcEntry capture; no separate host normalisation",
             );
             scratch.attn_in.copy_from_slice(&entry.pre_attention_hidden);
+            mixes
+        } else if let Some(block) = config.block_residual.as_ref() {
+            // The block residual (doc 09 R): the mix over the summaries and the stream under
+            // this layer's bank, then the sublayer's own norm. Layer 0 has no bank.
+            let bank = (block.attention_queries.get(layer).copied().unwrap_or(0) > 0)
+                .then(|| format!("{prefix}.attn_res_query"));
+            // A relative layer without a window reads three inputs (query, key and value), each
+            // under its own norm; every other layer one, under attn_norm.
+            let relative = config.mixer(layer).ok().and_then(|mixer| match mixer {
+                Mixer::Relative { windowed, .. } => Some(windowed),
+                _ => None,
+            });
+            let three = relative == Some(false);
+            let stream = hidden.len();
+            let mut inputs = vec![0.0f32; if three { 3 * stream } else { stream }];
+            stated::block_enter(
+                config,
+                source,
+                bank.as_deref(),
+                &scratch.block_summaries,
+                hidden,
+                &mut inputs,
+                self.limit,
+            )?;
+            scratch.attn_in.copy_from_slice(&inputs[..stream]);
+            let attn_norm =
+                linalg::decode_by_name(source, &format!("{prefix}.attn_norm.weight"), self.limit)?;
+            stated::rms_norm(
+                config,
+                &mut scratch.attn_in,
+                &attn_norm,
+                config.norm_eps as f32,
+            )?;
+            if three {
+                for (side, norm) in crate::tensor::RELATIVE_TENSORS
+                    .input_norms
+                    .iter()
+                    .enumerate()
+                {
+                    let mut input = inputs[(side + 1) * stream..][..stream].to_vec();
+                    let gains =
+                        linalg::decode_by_name(source, &format!("{prefix}.{norm}"), self.limit)?;
+                    stated::rms_norm(config, &mut input, &gains, config.norm_eps as f32)?;
+                    scratch.relative_inputs[side] = input;
+                }
+            } else if relative.is_some() {
+                // A windowed relative layer's query, key and value read the one normed input.
+                for input in &mut scratch.relative_inputs {
+                    input.clone_from(&scratch.attn_in);
+                }
+            }
+            record_stage(
+                &mut stages,
+                "mhc_entry",
+                u64_bytes(hidden.len()),
+                u64_bytes(scratch.attn_in.len()),
+                "the block residual's mix over the summaries and the stream, and attn_norm",
+            );
+            scratch.attn_mixes.clone()
+        } else if config.stated().low_rank {
+            // The low-rank gated residual: the connection's own norm is the sublayer's, and
+            // its per-stream injection weights ride in the post mix to the leave.
+            let injection = stated::low_rank_enter(
+                config,
+                source,
+                &format!("{prefix}.hc_attn"),
+                hidden,
+                &mut scratch.attn_in,
+                self.limit,
+            )?;
+            record_stage(
+                &mut stages,
+                "mhc_entry",
+                u64_bytes(hidden.len()),
+                u64_bytes(scratch.attn_in.len() + injection.len()),
+                "the low-rank connection's norm, bottleneck mix and injection weights",
+            );
+            let mut mixes = scratch.attn_mixes.clone();
+            mixes.post = injection;
             mixes
         } else {
             let fn_w = linalg::decode_by_name(source, &format!("{prefix}.hc_attn_fn"), self.limit)?;
@@ -1785,6 +1971,30 @@ impl InferenceEngine {
                 &mut scratch.attn_out,
                 self.limit,
             )?;
+        } else if matches!(mixer, Mixer::Relative { .. }) {
+            // A relative-attention block runs whole on the host, its three inputs from the
+            // block residual's entry.
+            if attention.is_some() || config.block_residual.is_none() {
+                return Err(EngineError::Shape {
+                    what: format!("layer {layer} attention"),
+                    detail: "a relative-attention block runs on the host through the block residual's entry; a device projection backend is MLA's and cannot run it".to_owned(),
+                });
+            }
+            relative::relative_attention_forward(
+                config,
+                layer,
+                &prefix,
+                [
+                    &scratch.attn_in,
+                    &scratch.relative_inputs[0],
+                    &scratch.relative_inputs[1],
+                ],
+                start_pos,
+                &mut state.relative[layer],
+                source,
+                &mut scratch.attn_out,
+                self.limit,
+            )?;
         } else if matches!(mixer, Mixer::Gqa(_)) {
             // A grouped-query block computes its attention whole on every rank: the host path
             // has no grouped-query shard, and a device projection backend is MLA's.
@@ -1926,6 +2136,35 @@ impl InferenceEngine {
                     }
                 },
             );
+        } else if let Some(block) = config.block_residual.as_ref() {
+            if config.short_conv.is_some() {
+                let rows = hidden.len();
+                relative::branch_conv(
+                    config,
+                    &prefix,
+                    0,
+                    &mut scratch.attn_out[..rows],
+                    &mut state.relative[layer],
+                    source,
+                    self.limit,
+                )?;
+            }
+            stated::block_leave(
+                &scratch.attn_out,
+                &mut scratch.block_summaries,
+                hidden,
+                layer.is_multiple_of(block.layers_per_block),
+            )?;
+        } else if config.stated().low_rank {
+            // The attention buffer is the wider of its two widths; its output is the first
+            // `positions * dim` values.
+            let rows = hidden.len() / config.hc_width() * config.dim;
+            stated::low_rank_leave(
+                config,
+                &scratch.attn_out[..rows],
+                &scratch.attn_mixes.post,
+                hidden,
+            )?;
         } else {
             scratch.residual.copy_from_slice(hidden);
             stated::hc_post(
@@ -1954,7 +2193,34 @@ impl InferenceEngine {
         }
 
         // The FFN sublayer (model.py:982-994), whose input mix is the attention sublayer's.
-        if post.is_none() {
+        if post.is_none() && config.block_residual.is_some() {
+            stated::block_enter(
+                config,
+                source,
+                Some(&format!("{prefix}.ffn_res_query")),
+                &scratch.block_summaries,
+                hidden,
+                &mut scratch.ffn_in,
+                self.limit,
+            )?;
+            let ffn_norm =
+                linalg::decode_by_name(source, &format!("{prefix}.ffn_norm.weight"), self.limit)?;
+            stated::rms_norm(
+                config,
+                &mut scratch.ffn_in,
+                &ffn_norm,
+                config.norm_eps as f32,
+            )?;
+        } else if post.is_none() && config.stated().low_rank {
+            scratch.ffn_mixes.post = stated::low_rank_enter(
+                config,
+                source,
+                &format!("{prefix}.hc_ffn"),
+                hidden,
+                &mut scratch.ffn_in,
+                self.limit,
+            )?;
+        } else if post.is_none() {
             let fn_w = linalg::decode_by_name(source, &format!("{prefix}.hc_ffn_fn"), self.limit)?;
             let scale =
                 linalg::decode_by_name(source, &format!("{prefix}.hc_ffn_scale"), self.limit)?;
@@ -2214,6 +2480,39 @@ impl InferenceEngine {
                 0,
                 "deferred into the next device MhcEntry step-1 (B/C/Y from this layer's device post); the host does not execute the FFN epilogue add here",
             );
+        } else if config.block_residual.is_some() {
+            if config.short_conv.is_some() {
+                let rows = hidden.len();
+                relative::branch_conv(
+                    config,
+                    &prefix,
+                    1,
+                    &mut scratch.ffn_out[..rows],
+                    &mut state.relative[layer],
+                    source,
+                    self.limit,
+                )?;
+            }
+            stated::block_leave(
+                &scratch.ffn_out,
+                &mut scratch.block_summaries,
+                hidden,
+                false,
+            )?;
+            if let Some(row) = boundary {
+                row.push_stream(config, boundary::RESIDUAL_OUT, hidden.to_vec())?;
+            }
+        } else if config.stated().low_rank {
+            let rows = hidden.len() / config.hc_width() * config.dim;
+            stated::low_rank_leave(
+                config,
+                &scratch.ffn_out[..rows],
+                &scratch.ffn_mixes.post,
+                hidden,
+            )?;
+            if let Some(row) = boundary {
+                row.push_stream(config, boundary::RESIDUAL_OUT, hidden.to_vec())?;
+            }
         } else {
             scratch.residual.copy_from_slice(hidden);
             stated::hc_post(
@@ -2266,6 +2565,12 @@ impl InferenceEngine {
         progress: &mut dyn FnMut(usize, u64),
     ) -> Result<HybridTokenOutput, EngineError> {
         let config = &self.config;
+        if config.ple.is_some() {
+            return Err(EngineError::Shape {
+                what: "hybrid chain".to_owned(),
+                detail: "the stack carries a PLE, which only the whole-model walk runs".to_owned(),
+            });
+        }
         let dim = config.dim;
         let hc = config.hc_mult;
         let width = config.hc_width();
@@ -2736,6 +3041,12 @@ impl InferenceEngine {
         progress: &mut dyn FnMut(usize, u64),
     ) -> Result<HybridChunkOutput, EngineError> {
         let config = &self.config;
+        if config.ple.is_some() {
+            return Err(EngineError::Shape {
+                what: "chunked hybrid chain".to_owned(),
+                detail: "the stack carries a PLE, which only the whole-model walk runs".to_owned(),
+            });
+        }
         let dim = config.dim;
         let hc = config.hc_mult;
         let width = config.hc_width();

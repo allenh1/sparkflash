@@ -456,14 +456,19 @@ fn an_inkling_row_uses_the_format_and_shape_its_claimed_tensors_state() {
             .find(|row| row.part == Part::Moe && row.block == Some(block))
             .unwrap_or_else(|| panic!("no moe row for layer {block}\n{report}"))
     };
+    // The layout states the experts' format a range (doc 09 V): NVFP4 with the per-expert amax
+    // convention in layers 0-39 and row-scaled MXFP8 above, the release's own groups. The
+    // config-only scan read folded NVFP4 and the MXFP8 grid before the statement.
     assert_eq!(
         moe(0).format,
-        Some(sparkflash_model::format::StoredFormat::NVFP4_16)
+        Some(sparkflash_model::format::StoredFormat::NVFP4_INKLING_16)
     );
     assert_eq!(
         moe(40).format,
-        Some(sparkflash_model::format::StoredFormat::MXFP8_32)
+        Some(sparkflash_model::format::StoredFormat::MXFP8_ROW_32)
     );
+    assert!(matches!(moe(0).status, ScanStatus::Resolved));
+    assert!(matches!(moe(40).status, ScanStatus::Resolved));
 
     let mtp = report
         .rows
@@ -505,14 +510,14 @@ fn the_scan_vocabulary_names_no_model_family_or_crate() {
         ),
         ("scan_report.rs", include_str!("../src/scan_report.rs")),
     ] {
-        // A stored-format name records a convention, not a model family: `nvfp4-qwen` says whose
-        // scale factors the words follow, and the scan must be able to name it. The family search
-        // therefore runs on the source with those spellings removed.
+        // A stored-format name records a convention, not a model family: `nvfp4-inkling` says
+        // whose scale factors the words follow, and the scan must be able to name it. The family
+        // search therefore runs on the source with those spellings removed. (Qwen's convention is
+        // named by what it does, `nvfp4-folded`, and needs no exception.)
         let lower = source
             .to_lowercase()
-            .replace("nvfp4_qwen_16", "")
-            .replace("nvfp4-qwen", "")
-            .replace("nvfp4wide::qwen", "");
+            .replace("nvfp4-inkling", "")
+            .replace("nvfp4wide::inkling", "");
         for family in &families {
             assert!(!lower.contains(family.as_str()), "{file} names {family}");
         }
@@ -560,8 +565,11 @@ fn the_ops_crate_is_a_workspace_member() {
 /// measured 34,719 after the crate was deleted, so the gate is one above that. It rose by 25 with
 /// the stop token: the device path now takes the tokenizer's own stop token when the engine's name
 /// is absent, and the refusal that used to be a list of candidates became the choice between them.
-/// The tree measured 34,725 then, so the gate is one above that.
-const CLI_SOURCE_LINE_LIMIT: usize = 34_726;
+/// The tree measured 34,725 then, so the gate is one above that. The device path's logprobs,
+/// identity and teacher forcing then took it to 35,003, over the gate; the vLLM logprob
+/// arithmetic those paths share moved to `sparkflash_serve::logprobs` (doc 09), where the generic
+/// host driver reads the same functions, and the tree measured 34,547, so the gate is one above.
+const CLI_SOURCE_LINE_LIMIT: usize = 34_548;
 
 #[test]
 fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
@@ -681,13 +689,22 @@ fn each_released_vision_tower_is_a_stack_of_named_components() {
 /// name that carries a family fails. GLM's reached zero when its images were renamed by operation
 /// (block prefill, sparse MLA, block routed experts, decode, the two-frame vision tower) and its
 /// 4,096-wide twins took their width as their suffix.
+///
+/// Qwen's reached zero when its images took their roles (token, token attention, token experts,
+/// bulk prefill, bulk scan), its `q4e_`/`q4p_` symbols became `token_`/`bulk_`, and its NVFP4
+/// convention was named by what it does (`nvfp4-folded`). A family's abbreviations count as its
+/// name ([FAMILY_ABBREVIATIONS]).
 const MODEL_NAMED_KERNELS: &[(&str, usize)] = &[
     ("deepseek", 23),
     ("dory", 14),
     ("glm", 0),
-    ("inkling", 79),
-    ("qwen", 23),
+    ("inkling", 74),
+    ("qwen", 0),
 ];
+
+/// The abbreviations that stand for a family in a kernel name: Qwen's `q4e` (token) and `q4p`
+/// (prefill) prefixes.
+const FAMILY_ABBREVIATIONS: &[(&str, &[&str])] = &[("qwen", &["q4e", "q4p"])];
 
 /// The `__global__` entry names a kernel source defines.
 fn global_symbols(source: &str) -> Vec<String> {
@@ -758,7 +775,15 @@ fn kernel_files_symbols_and_images_name_no_more_model_families_than_before() {
     for (family, ceiling) in MODEL_NAMED_KERNELS {
         let named: Vec<&String> = names
             .iter()
-            .filter(|name| name.to_lowercase().contains(family))
+            .filter(|name| {
+                let lower = name.to_lowercase();
+                lower.contains(family)
+                    || FAMILY_ABBREVIATIONS
+                        .iter()
+                        .filter(|(owner, _)| owner == family)
+                        .flat_map(|(_, short)| short.iter())
+                        .any(|short| lower.contains(short))
+            })
             .collect();
         assert_eq!(
             named.len(),

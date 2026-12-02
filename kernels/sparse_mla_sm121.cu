@@ -59,7 +59,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void sparse_mla_heads_fp8b12
 }
 
 // ---------------------------------------------------------------------------------------------
-// The chunk's sparse MLA in latent space - q4e_sparse_mla_attend's softmax and weighted latent sum
+// The chunk's sparse MLA in latent space - token_sparse_mla_attend's softmax and weighted latent sum
 // -
 // with the rank's 16 heads as the M of bf16 m16n8k16 MMAs: DeepSeek's opt_bulk_attn shape
 // (kernels/opt_mma_sm121.cu) over GLM's cache. The decode kernel runs a block a head and a row on
@@ -78,7 +78,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void sparse_mla_heads_fp8b12
 // sparse_mla_heads_*_mma then projects by kv_b's value rows. A row with no selection is zero, as
 // the decode kernel leaves it; one past GMA_MAX_SELECTED is NaN rather than wrong.
 //
-// Not bit-identical to q4e_sparse_mla_attend: the sums run in MMA order.
+// Not bit-identical to token_sparse_mla_attend: the sums run in MMA order.
 // ---------------------------------------------------------------------------------------------
 // Heads one blockIdx.z tile computes. It is a tile size, not a rank cap: the host launches
 // heads.div_ceil(GMA_HEADS) tiles and the body masks the last tile's partial head count.
@@ -352,16 +352,16 @@ extern "C" __global__ __launch_bounds__(256) void sparse_mla_attend_bf16a(
 // ---------------------------------------------------------------------------------------------
 // The indexer's scores over a run of rows.
 //
-// q4e_sparse_index_scores (decode_sm121.cu, the decode step's) scores a row a block and a pool a
+// token_sparse_index_scores (decode_sm121.cu, the decode step's) scores a row a block and a pool a
 // warp: a lane's part of a head's dot is the fmaf chain over channels lane, lane + 32, lane + 64
-// and lane + 96, q4e_warp_sum folds the 32 parts by shuffle, and the score sums
+// and lane + 96, token_warp_sum folds the 32 parts by shuffle, and the score sums
 // w_h max(dot_h * score_scale, 0) in head order. Five shuffles for every four multiplies made it
 // shuffle-bound over a prefill chunk: 20.7 ms for a 2,798-row run over 1,723 pools.
 //
 // This computes the same floats with a thread holding whole dots. Thread (hl, pl) of a warp
 // (hl = lane & 7, pl = lane >> 3) owns heads 4 hl .. 4 hl + 3 and pools pl, pl + 4, pl + 8 and
 // pl + 12 of the warp's sixteen. It evaluates each of a dot's 32 lane chains itself, in the same
-// order, and adds the chains as the fold does: q4e_warp_sum leaves lane 0 with
+// order, and adds the chains as the fold does: token_warp_sum leaves lane 0 with
 // ((a0 + a16) + (a8 + a24)) + ((a4 + a20) + (a12 + a28)) + ..., the balanced pairwise sum of the
 // chains in bit-reversed lane order, which a five-level carry over the chains in that order
 // reproduces. The head-ordered sum then runs across a pool's eight head lanes by shuffle.
@@ -385,9 +385,9 @@ __device__ __forceinline__ constexpr int gpi_leaf(int j) {
 // threads. Row y of the run is at `position` + y; its query heads are GPI_HEADS x GPI_DIM floats
 // at query + y * GPI_HEADS * GPI_DIM, its head weights GPI_HEADS floats at
 // head_weights + y * GPI_HEADS, and its scores at scores + y * score_stride, one a whole pool,
-// the layout q4e_sparse_pick reads. Every pool a row has is written; none past it. With `stated`
+// the layout token_sparse_pick reads. Every pool a row has is written; none past it. With `stated`
 // the query heads and the head weights are read as the BF16 values their projections return, as
-// q4e_sparse_index_scores reads them.
+// token_sparse_index_scores reads them.
 extern "C" __global__ __launch_bounds__(GPI_THREADS, 2) void sparse_mla_index_scores(
     const float *__restrict__ query, const float *__restrict__ head_weights,
     const float *__restrict__ pooled, float *__restrict__ scores, int position, int pool,
@@ -442,7 +442,7 @@ extern "C" __global__ __launch_bounds__(GPI_THREADS, 2) void sparse_mla_index_sc
             const int h = entry >> 5;
             heads[h * 32 + ((entry & 31) ^ (h >> 2))] = staged[e];
         }
-        // q4e_sparse_index_scores stages head_weights[h] * head_scale and its score body multiplies
+        // token_sparse_index_scores stages head_weights[h] * head_scale and its score body multiplies
         // that by its own head_scale argument, 1.0f.
         float weight[4];
 #pragma unroll

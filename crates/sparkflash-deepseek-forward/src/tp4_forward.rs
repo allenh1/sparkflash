@@ -12472,8 +12472,9 @@ impl<'a> DeviceLayer<'a> {
                 .opt_gemv
                 .unwrap_or(true)
         {
-            let (cubin, _sha) = cached_cubin(&crate::rows_family::path(dir, "opt_gemv_sm121"))
-                .map_err(|error| format!("layer device opt gemv: {error}"))?;
+            let (cubin, _sha) =
+                cached_cubin(&crate::rows_family::path(dir, crate::rows_family::GEMV))
+                    .map_err(|error| format!("layer device opt gemv: {error}"))?;
             let _ = sparkflash_kernels::mxfp8_gemv_launch::install_opt(cuda, &cubin)?;
             let _ = sparkflash_kernels::bf16a_mxfp8w_wo_a_launch::install_opt(cuda, &cubin)?;
             if decode_mma != Some(false) {
@@ -12493,8 +12494,9 @@ impl<'a> DeviceLayer<'a> {
                     .opt_misc
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(dir, "opt_misc_sm121"))
-                    .map_err(|error| format!("layer device opt misc: {error}"))?;
+                let (cubin, _sha) =
+                    cached_cubin(&crate::rows_family::path(dir, crate::rows_family::MISC))
+                        .map_err(|error| format!("layer device opt misc: {error}"))?;
                 let _ = sparkflash_kernels::rmsnorm_launch::install_opt(cuda, &cubin)?;
                 let _ = sparkflash_kernels::engram_wkv_launch::install_opt(cuda, &cubin)?;
                 let _ = sparkflash_kernels::kv_path_launch::install_opt(cuda, &cubin)?;
@@ -12559,8 +12561,9 @@ impl<'a> DeviceLayer<'a> {
                     .oneshot
                     .unwrap_or(true) =>
             {
-                let (cubin, _sha) = cached_cubin(&crate::rows_family::path(dir, "opt_misc_sm121"))
-                    .map_err(|error| format!("layer device opt oneshot: {error}"))?;
+                let (cubin, _sha) =
+                    cached_cubin(&crate::rows_family::path(dir, crate::rows_family::MISC))
+                        .map_err(|error| format!("layer device opt oneshot: {error}"))?;
                 let (module, kernel) = cuda.load_named(&cubin, "opt_sum_ranks_bf16")?;
                 let mut total = 0usize;
                 // Eight ranks' rows, for up to R_MAX rows a step (the multi-row verify step).
@@ -18685,7 +18688,10 @@ fn run_forward_loop(
                 .speculation
                 .drafter
                 .is_some()
-                || (crate::plan::has_stated_mtp() && arena.slice(sparkflash_engine::tensor::MTP_ENTRY_NORM).is_some()));
+                || (crate::plan::has_stated_mtp()
+                    && arena
+                        .slice(sparkflash_engine::tensor::MTP_ENTRY_NORM)
+                        .is_some()));
         let dspark_drafter = dspark && crate::plan::dspark_block_size() > 0;
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)
             .map(|layer| seam_wq_b.as_ref().and_then(|seam| seam.staged_for(layer)))

@@ -125,7 +125,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void routed_format_down_fp8_
 }
 
 // NVFP4, Qwen's convention (weight_scale_2), the factor on the output.
-extern "C" __global__ __launch_bounds__(OM_THREADS) void routed_format_gate_up_nvfp4_qwen_sm121(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void routed_format_gate_up_nvfp4_folded_sm121(
     const unsigned long long *__restrict__ table, const int4 *__restrict__ items,
     const float *__restrict__ a, float *__restrict__ out, uint32_t cols, uint32_t inner,
     const int *__restrict__ sorted, uint32_t topk, uint32_t matrix) {
@@ -133,7 +133,7 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void routed_format_gate_up_n
     rf_gate_up<SPM_W_FP4, uint8_t, 2>(table, items, a, out, cols, inner, sorted, topk, matrix);
 }
 
-extern "C" __global__ __launch_bounds__(OM_THREADS) void routed_format_down_nvfp4_qwen_sm121(
+extern "C" __global__ __launch_bounds__(OM_THREADS) void routed_format_down_nvfp4_folded_sm121(
     const unsigned long long *__restrict__ table, const int4 *__restrict__ items,
     const float *__restrict__ a, const float *__restrict__ route, float *__restrict__ out,
     uint32_t cols, uint32_t inner, const int *__restrict__ sorted, uint32_t topk) {

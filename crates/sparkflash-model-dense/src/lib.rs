@@ -29,7 +29,7 @@
 //! decode rows, and the token passes' FP8 form for the experts. Activations stay f32 in all of
 //! them, as in the host reference, which applies the same tile scales to the same codes.
 //!
-//! A routed layer runs the parts the released arms run: the one router body (`q4e_route`, any
+//! A routed layer runs the parts the released arms run: the one router body (`token_route`, any
 //! family's score, top-k, renormalisation and scale), the shared token expert passes
 //! ([TokenExperts]: the expert plan's run walk, then a gate/up and a down pass a run, in the BF16
 //! form or Qwen's NVFP4 and FP8 one) and the combine ([Combine]), with the shared expert and its
@@ -70,8 +70,8 @@ use std::sync::Arc;
 use sparkflash_kernels::checkpoint::Checkpoint;
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
 use sparkflash_kernels::images::{
-    Image, dory_cubin, moe_plan_cubin, qwen4_attn_cubin, qwen4_exp_cubin, qwen4_moe_cubin,
-    qwen4_prefill_cubin, qwen4_scan_cubin,
+    Image, bulk_prefill_cubin, bulk_scan_cubin, dory_cubin, moe_plan_cubin, token_attention_cubin,
+    token_cubin, token_experts_cubin,
 };
 use sparkflash_kernels::lane_memory::{Layout, SequenceLane, SequenceLanes};
 use sparkflash_model::architecture::{Activation, AttentionKind, Ffn, WeightFormat};
@@ -217,7 +217,7 @@ struct Linear {
     sigmoid: bool,
 }
 
-/// A routed layer's rule: what `q4e_route` and the expert passes take.
+/// A routed layer's rule: what `token_route` and the expert passes take.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Routed {
     experts: usize,
@@ -691,7 +691,7 @@ struct Kernels {
     gqa: GqaAttention,
     swiglu: SplitSwiGlu,
     wide: Bound,
-    /// The vocabulary-wide argmax the greedy head chooses with (`q4e_argmax_slices`).
+    /// The vocabulary-wide argmax the greedy head chooses with (`token_argmax_slices`).
     argmax: Bound,
     moe: Option<MoeKernels>,
     fp8: Option<Fp8Kernels>,
@@ -710,7 +710,7 @@ struct GdnKernels {
     zero: Bound,
 }
 
-/// Threads in the block `q4e_argmax_slices` reduces a vocabulary with: the 32 warps its block
+/// Threads in the block `token_argmax_slices` reduces a vocabulary with: the 32 warps its block
 /// reduction holds.
 const ARGMAX_BLOCK: u32 = 1024;
 
@@ -739,42 +739,42 @@ impl Kernels {
         scan: Option<&ScanPlan>,
     ) -> Result<Self, String> {
         let token = |symbol: &'static str, precision: Precision| {
-            Bound::new(cuda, Image::Qwen4Exp, qwen4_exp_cubin(), symbol, precision)
+            Bound::new(cuda, Image::Token, token_cubin(), symbol, precision)
         };
         let attention = |symbol: &'static str, precision: Precision| {
             Bound::new(
                 cuda,
-                Image::Qwen4Attn,
-                qwen4_attn_cubin(),
+                Image::TokenAttention,
+                token_attention_cubin(),
                 symbol,
                 precision,
             )
         };
         let (gate_up, gate_up_clamped, down, expert_precision) = match formats.expert {
             ExpertForm::Fp8 => (
-                "q4e_expert_gate_up_fp8",
-                Some("q4e_expert_gate_up_fp8_clamped"),
-                "q4e_expert_down_fp8",
+                "token_expert_gate_up_fp8",
+                Some("token_expert_gate_up_fp8_clamped"),
+                "token_expert_down_fp8",
                 Precision::Fp8E4M3,
             ),
             ExpertForm::NvFp4 => (
-                "q4e_expert_gate_up",
+                "token_expert_gate_up",
                 None,
-                "q4e_expert_down",
+                "token_expert_down",
                 Precision::NvFp4,
             ),
             ExpertForm::Bf16 => (
-                "q4e_expert_gate_up_bf16",
-                Some("q4e_expert_gate_up_bf16_clamped"),
-                "q4e_expert_down_bf16",
+                "token_expert_gate_up_bf16",
+                Some("token_expert_gate_up_bf16_clamped"),
+                "token_expert_down_bf16",
                 Precision::Bf16,
             ),
         };
         let staged = |symbol: &'static str, precision: Precision, bytes: u32| {
             Bound::shared(
                 cuda,
-                Image::Qwen4Moe,
-                qwen4_moe_cubin(),
+                Image::TokenExperts,
+                token_experts_cubin(),
                 symbol,
                 precision,
                 bytes,
@@ -784,9 +784,9 @@ impl Kernels {
             Some(bytes) => Some(MoeKernels {
                 route: Router::new(Bound::new(
                     cuda,
-                    Image::Qwen4Moe,
-                    qwen4_moe_cubin(),
-                    "q4e_route",
+                    Image::TokenExperts,
+                    token_experts_cubin(),
+                    "token_route",
                     Precision::Bf16,
                 )?)?,
                 experts: TokenExperts::new(
@@ -805,9 +805,9 @@ impl Kernels {
                 )?,
                 combine: Combine::new(Bound::new(
                     cuda,
-                    Image::Qwen4Moe,
-                    qwen4_moe_cubin(),
-                    "q4e_moe_combine",
+                    Image::TokenExperts,
+                    token_experts_cubin(),
+                    "token_moe_combine",
                     Precision::Bf16,
                 )?)?,
             }),
@@ -815,12 +815,12 @@ impl Kernels {
         };
         let fp8 = if formats.fp8 {
             Some(Fp8Kernels {
-                gemv: token("q4e_gemv_tiled_e4m3_tile", Precision::Fp8E4M3)?,
+                gemv: token("token_gemv_tiled_e4m3_tile", Precision::Fp8E4M3)?,
                 tile: Bound::new(
                     cuda,
-                    Image::Qwen4Prefill,
-                    qwen4_prefill_cubin(),
-                    "q4p_dense_fp8",
+                    Image::BulkPrefill,
+                    bulk_prefill_cubin(),
+                    "bulk_dense_fp8",
                     Precision::Fp8E4M3,
                 )?,
             })
@@ -833,21 +833,21 @@ impl Kernels {
                 let scan = |symbol: &'static str| {
                     Bound::new(
                         cuda,
-                        Image::Qwen4Scan,
-                        qwen4_scan_cubin(),
+                        Image::BulkScan,
+                        bulk_scan_cubin(),
                         symbol,
                         Precision::Bf16,
                     )
                 };
                 Some(GdnKernels {
                     chunk: GdnChunk::new(
-                        ChunkConv::new(scan("q4p_gdn_conv")?, scan("q4p_gdn_conv_state")?)?,
-                        scan("q4p_gdn_prep")?,
-                        GatedNorm::new(scan("q4p_gdn_gate")?)?,
+                        ChunkConv::new(scan("bulk_gdn_conv")?, scan("bulk_gdn_conv_state")?)?,
+                        scan("bulk_gdn_prep")?,
+                        GatedNorm::new(scan("bulk_gdn_gate")?)?,
                     )?,
                     scan: scan(launch.kernel.symbol)?,
                     scan_launch: (launch.grid, launch.block),
-                    zero: token("q4e_zero", Precision::Bf16)?,
+                    zero: token("token_zero", Precision::Bf16)?,
                 })
             }
             None => None,
@@ -858,36 +858,36 @@ impl Kernels {
             "the FP8 GEMV resolves at FP8 E4M3"
         );
         let packed = PackedKernels {
-            pack: token("q4e_pack_bf16", Precision::Bf16)?,
-            unpack: token("q4e_unpack_bf16", Precision::Bf16)?,
-            gemv: token("q4e_gemv_packed", Precision::Bf16)?,
-            gemv4: token("q4e_gemv4_packed", Precision::Bf16)?,
+            pack: token("token_pack_bf16", Precision::Bf16)?,
+            unpack: token("token_unpack_bf16", Precision::Bf16)?,
+            gemv: token("token_gemv_packed", Precision::Bf16)?,
+            gemv4: token("token_gemv4_packed", Precision::Bf16)?,
         };
         Ok(Self {
             moe,
             fp8,
             gdn,
-            add: token("q4e_add", Precision::Bf16)?,
-            sum_slots: token("q4e_sum_slots", Precision::Bf16)?,
-            embed: token("q4e_embed", Precision::Bf16)?,
-            gemv: token("q4e_gemv_bf16", Precision::Bf16)?,
+            add: token("token_add", Precision::Bf16)?,
+            sum_slots: token("token_sum_slots", Precision::Bf16)?,
+            embed: token("token_embed", Precision::Bf16)?,
+            gemv: token("token_gemv_bf16", Precision::Bf16)?,
             packed,
-            norm: Norm::new(token("q4e_rmsnorm", Precision::Bf16)?, None)?,
+            norm: Norm::new(token("token_rmsnorm", Precision::Bf16)?, None)?,
             gqa: GqaAttention::new(
                 [
-                    token("q4e_deinterleave", Precision::Bf16)?,
-                    token("q4e_rope", Precision::Bf16)?,
-                    attention("q4e_cache_bf16", Precision::Bf16)?,
-                    attention("q4e_attn_full", Precision::Bf16)?,
-                    attention("q4e_attn_full_combine", Precision::Bf16)?,
+                    token("token_deinterleave", Precision::Bf16)?,
+                    token("token_rope", Precision::Bf16)?,
+                    attention("token_cache_bf16", Precision::Bf16)?,
+                    attention("token_attn_full", Precision::Bf16)?,
+                    attention("token_attn_full_combine", Precision::Bf16)?,
                 ],
                 None,
             )?,
             swiglu: SplitSwiGlu::new(
-                token("q4e_swiglu", Precision::Bf16)?,
-                Some(token("q4e_swiglu_clamped", Precision::Bf16)?),
+                token("token_swiglu", Precision::Bf16)?,
+                Some(token("token_swiglu_clamped", Precision::Bf16)?),
             )?,
-            argmax: token("q4e_argmax_slices", Precision::Bf16)?,
+            argmax: token("token_argmax_slices", Precision::Bf16)?,
             wide: Bound::shared(
                 cuda,
                 Image::Dory,
@@ -2635,7 +2635,7 @@ impl Shared {
                 .map_err(|error| BackendError::new(DEVICE, error))?;
                 self.cuda
                     .launch_async(kernels.tile.kernel(), tile.grid, tile.block, &tile.args)
-                    .map_err(|error| BackendError::new(DEVICE, format!("q4p_dense_fp8: {error}")))
+                    .map_err(|error| BackendError::new(DEVICE, format!("bulk_dense_fp8: {error}")))
             }
             Route::Wide | Route::BatchedGemv => batched(),
             route @ (Route::Skinny | Route::Refuse) => Err(BackendError::new(
@@ -2731,7 +2731,7 @@ impl Shared {
     }
 
     /// A routed layer's MLP over `rows` into `b.projected`: the router on the row GEMV (so a
-    /// prompt row picks the experts its decode row would), `q4e_route`, the shared plan's runs,
+    /// prompt row picks the experts its decode row would), `token_route`, the shared plan's runs,
     /// the BF16 token passes, the shared expert and its gate, and the combine.
     fn routed(&self, part: &RoutedExperts, cx: &PassCx<'_>) -> Result<(), BackendError> {
         let &PassCx { b, rows, .. } = cx;
@@ -2927,7 +2927,7 @@ struct Buffers {
     ffn_gate: Deviceptr,
     ffn_up: Deviceptr,
     logits: Deviceptr,
-    /// The greedy head's pick a row, from `q4e_argmax_slices`.
+    /// The greedy head's pick a row, from `token_argmax_slices`.
     picks: Deviceptr,
     /// A routed layer's router logits, `[rows][experts]`.
     router: Deviceptr,
@@ -3291,7 +3291,7 @@ fn head(
 }
 
 /// The chosen token of each of `count` residual rows from row `first`, on the device: the final
-/// norm and head as [head], then the vocabulary-wide argmax (`q4e_argmax_slices`) writes one
+/// norm and head as [head], then the vocabulary-wide argmax (`token_argmax_slices`) writes one
 /// u32 a row. Only the picks cross to the host, not the logits.
 ///
 /// The kernel is the host [sparkflash_ops::sampler::argmax] for a finite row: the higher value
@@ -3322,7 +3322,7 @@ fn head_choices(
                 shared.vocab as u64,
             ],
         )
-        .map_err(|error| BackendError::new(DEVICE, format!("q4e_argmax_slices: {error}")))?;
+        .map_err(|error| BackendError::new(DEVICE, format!("token_argmax_slices: {error}")))?;
     let mut bytes = vec![0u8; count * 4];
     shared
         .cuda
@@ -3547,59 +3547,79 @@ mod tests {
     /// Every symbol `Kernels::load` resolves, with its image and precision. A symbol that drifts
     /// out of the catalogue then fails here, on the CPU, rather than at a device boot.
     const LOADED_SYMBOLS: &[(Image, &str, Precision)] = &[
-        (Image::Qwen4Exp, "q4e_add", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_sum_slots", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_deinterleave", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_embed", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemv_bf16", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_pack_bf16", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_unpack_bf16", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemv_packed", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_gemv4_packed", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_rmsnorm", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_rope", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_swiglu", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_swiglu_clamped", Precision::Bf16),
+        (Image::Token, "token_add", Precision::Bf16),
+        (Image::Token, "token_sum_slots", Precision::Bf16),
+        (Image::Token, "token_deinterleave", Precision::Bf16),
+        (Image::Token, "token_embed", Precision::Bf16),
+        (Image::Token, "token_gemv_bf16", Precision::Bf16),
+        (Image::Token, "token_pack_bf16", Precision::Bf16),
+        (Image::Token, "token_unpack_bf16", Precision::Bf16),
+        (Image::Token, "token_gemv_packed", Precision::Bf16),
+        (Image::Token, "token_gemv4_packed", Precision::Bf16),
+        (Image::Token, "token_rmsnorm", Precision::Bf16),
+        (Image::Token, "token_rope", Precision::Bf16),
+        (Image::Token, "token_swiglu", Precision::Bf16),
+        (Image::Token, "token_swiglu_clamped", Precision::Bf16),
         (
-            Image::Qwen4Exp,
-            "q4e_gemv_tiled_e4m3_tile",
+            Image::Token,
+            "token_gemv_tiled_e4m3_tile",
             Precision::Fp8E4M3,
         ),
-        (Image::Qwen4Exp, "q4e_zero", Precision::Bf16),
-        (Image::Qwen4Exp, "q4e_argmax_slices", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_attn_full", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_attn_full_combine", Precision::Bf16),
-        (Image::Qwen4Attn, "q4e_cache_bf16", Precision::Bf16),
-        (Image::Qwen4Prefill, "q4p_dense_fp8", Precision::Fp8E4M3),
-        (Image::Qwen4Moe, "q4e_route", Precision::Bf16),
-        (Image::Qwen4Moe, "q4e_moe_combine", Precision::Bf16),
-        (Image::Qwen4Moe, "q4e_expert_gate_up_bf16", Precision::Bf16),
+        (Image::Token, "token_zero", Precision::Bf16),
+        (Image::Token, "token_argmax_slices", Precision::Bf16),
+        (Image::TokenAttention, "token_attn_full", Precision::Bf16),
         (
-            Image::Qwen4Moe,
-            "q4e_expert_gate_up_bf16_clamped",
+            Image::TokenAttention,
+            "token_attn_full_combine",
             Precision::Bf16,
         ),
-        (Image::Qwen4Moe, "q4e_expert_down_bf16", Precision::Bf16),
+        (Image::TokenAttention, "token_cache_bf16", Precision::Bf16),
+        (Image::BulkPrefill, "bulk_dense_fp8", Precision::Fp8E4M3),
+        (Image::TokenExperts, "token_route", Precision::Bf16),
+        (Image::TokenExperts, "token_moe_combine", Precision::Bf16),
         (
-            Image::Qwen4Moe,
-            "q4e_expert_gate_up_fp8",
+            Image::TokenExperts,
+            "token_expert_gate_up_bf16",
+            Precision::Bf16,
+        ),
+        (
+            Image::TokenExperts,
+            "token_expert_gate_up_bf16_clamped",
+            Precision::Bf16,
+        ),
+        (
+            Image::TokenExperts,
+            "token_expert_down_bf16",
+            Precision::Bf16,
+        ),
+        (
+            Image::TokenExperts,
+            "token_expert_gate_up_fp8",
             Precision::Fp8E4M3,
         ),
         (
-            Image::Qwen4Moe,
-            "q4e_expert_gate_up_fp8_clamped",
+            Image::TokenExperts,
+            "token_expert_gate_up_fp8_clamped",
             Precision::Fp8E4M3,
         ),
-        (Image::Qwen4Moe, "q4e_expert_down_fp8", Precision::Fp8E4M3),
-        (Image::Qwen4Moe, "q4e_expert_gate_up", Precision::NvFp4),
-        (Image::Qwen4Moe, "q4e_expert_down", Precision::NvFp4),
+        (
+            Image::TokenExperts,
+            "token_expert_down_fp8",
+            Precision::Fp8E4M3,
+        ),
+        (
+            Image::TokenExperts,
+            "token_expert_gate_up",
+            Precision::NvFp4,
+        ),
+        (Image::TokenExperts, "token_expert_down", Precision::NvFp4),
         (Image::Dory, "dory_mma_wide", Precision::Bf16),
         (Image::MoePlan, "moe_plan", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_conv", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_conv_state", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_prep", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_scan", Precision::Bf16),
-        (Image::Qwen4Scan, "q4p_gdn_gate", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_conv", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_conv_state", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_prep", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_scan", Precision::Bf16),
+        (Image::BulkScan, "bulk_gdn_gate", Precision::Bf16),
     ];
 
     #[test]
@@ -3615,12 +3635,12 @@ mod tests {
     /// handle's precision; a launch site never looks a kernel up by string.
     #[test]
     fn a_bound_handle_names_a_catalogued_symbol_and_precision() {
-        Bound::carried(Image::Qwen4Exp, "q4e_gemv_bf16", Precision::Bf16)
-            .expect("the catalogue carries q4e_gemv_bf16 at bf16");
-        let error = Bound::carried(Image::Qwen4Exp, "q4e_gemv_bf16", Precision::Fp8E4M3)
-            .expect_err("q4e_gemv_bf16 is a bf16 body, not an FP8 one");
+        Bound::carried(Image::Token, "token_gemv_bf16", Precision::Bf16)
+            .expect("the catalogue carries token_gemv_bf16 at bf16");
+        let error = Bound::carried(Image::Token, "token_gemv_bf16", Precision::Fp8E4M3)
+            .expect_err("token_gemv_bf16 is a bf16 body, not an FP8 one");
         assert!(error.contains("accepting e4m3"), "{error}");
-        let error = Bound::carried(Image::Qwen4Exp, "q4e_not_a_kernel", Precision::Bf16)
+        let error = Bound::carried(Image::Token, "token_not_a_kernel", Precision::Bf16)
             .expect_err("the image does not export it");
         assert!(error.contains("does not export"), "{error}");
     }
@@ -3782,7 +3802,7 @@ mod tests {
         assert!(ledger.to_string().contains("widened bf16 -> f32"));
     }
 
-    /// The token the device head's kernel chooses, transcribed from `q4e_argmax_slices`: the
+    /// The token the device head's kernel chooses, transcribed from `token_argmax_slices`: the
     /// higher value wins, a tie takes the lower index, a NaN never wins, and a row whose first
     /// logit is NaN answers 0.
     fn device_argmax(row: &[f32]) -> u32 {
@@ -3838,7 +3858,7 @@ mod tests {
             return;
         };
         if sparkflash_kernels::images::dory_cubin().is_empty()
-            || sparkflash_kernels::images::qwen4_exp_cubin().is_empty()
+            || sparkflash_kernels::images::token_cubin().is_empty()
         {
             eprintln!("skipping the dense tile bit delta: this build has no Dory/Qwen cubin");
             return;
@@ -3860,12 +3880,12 @@ mod tests {
             .collect();
         let gemv = Bound::new(
             &cuda,
-            Image::Qwen4Exp,
-            sparkflash_kernels::images::qwen4_exp_cubin(),
-            "q4e_gemv_bf16",
+            Image::Token,
+            sparkflash_kernels::images::token_cubin(),
+            "token_gemv_bf16",
             Precision::Bf16,
         )
-        .expect("the Qwen4-Exp image carries q4e_gemv_bf16")
+        .expect("the Qwen4-Exp image carries token_gemv_bf16")
         .kernel();
         let wide = Bound::shared(
             &cuda,
@@ -3957,19 +3977,19 @@ mod tests {
             eprintln!("skipping the device head choice: no CUDA device");
             return;
         };
-        let image = sparkflash_kernels::images::qwen4_exp_cubin();
+        let image = sparkflash_kernels::images::token_cubin();
         if image.is_empty() {
             eprintln!("skipping the device head choice: this build has no Qwen4-Exp cubin");
             return;
         }
         let argmax = Bound::new(
             &cuda,
-            Image::Qwen4Exp,
+            Image::Token,
             image,
-            "q4e_argmax_slices",
+            "token_argmax_slices",
             Precision::Bf16,
         )
-        .expect("the Qwen4-Exp image carries q4e_argmax_slices")
+        .expect("the Qwen4-Exp image carries token_argmax_slices")
         .kernel();
         let rows = toy_rows();
         let vocab = rows[0].len();

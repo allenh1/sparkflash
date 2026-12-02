@@ -1,0 +1,693 @@
+# Milestone 5: Qwen, Inkling and dense run on the base, and their crates are deleted
+
+Status: **planned**, 2026-11-28. This is the breakdown of milestone 5 of
+[05-runtime-models.md](05-runtime-models.md) (section 6, item 5: "Qwen, Inkling, dense, one at a
+time, each with its own bit change and A/B"). Dory is not part of it (doc 05 decision 6). It
+follows [milestone 4](08-glm-on-the-base.md), which moved GLM-5.3-Flash onto DeepSeek's forward and
+deleted its crate; the shape of each move here is that one's, and its lessons are written into the
+order below.
+
+The decisions in section 1 were taken without the owner, who asked for the milestone to proceed
+overnight (2026-11-28). Each is recorded as the decision it is, with its reason, so the owner can
+overrule any of them; none of them is a bit change that ships unreviewed, because every bit change
+still lands as a registered numerics version held by a bar written before the run.
+
+Line numbers are the tree's at `m3/finish` `560e10a5`.
+
+## 0. What moves
+
+| Model | Crate | Lines | Releases | Served today |
+|---|---|---|---|---|
+| Qwen | `sparkflash-model-qwen4-exp` | 32,427 | Qwen3.8-Flash-Next NVFP4, Qwen3.8 FP8, Qwen3.6-35B-A3B FP8 | TP 1/2/4 (3.6: TP 1, dynamic arm) |
+| Inkling | `sparkflash-model-inkling2` | 29,761 | Inkling-2-Small (NVFP4 0-39, MXFP8 40-47, vision) | TP 4, four fused lanes |
+| Dense | `sparkflash-model-dense` | 6,896 | every grouped-query decoder no pack transcribes | TP 1, TP 4 (step 24) |
+
+A move is the same four things as GLM's (doc 05 section 5.2): the model's description runs on the
+base; every operation the base has uses the base's body; the model's own parts come across as
+shared part kinds; the crate is deleted. Qwen moves first, because it supplies most of what
+Inkling's move reuses (section 4); dense moves last, because by then it has nothing of its own.
+
+## 1. Decisions taken for this milestone (D127-D131)
+
+They are recorded in `docs/DECISIONS.md`.
+
+* **D127. NVFP4 and FP8 activations follow the release's recipe.** Qwen3.8-Flash-Next NVFP4 is a
+  ModelOpt W4A4 export: its activations are FP4 under the static global `input_scale`, and its
+  FP8 releases quantize activations dynamically per 128. The crate runs W4A16 and W8A16 with f32
+  activations (`device.rs:47-52`, `qwen4_exp_sm121.cu:936-940`) and ignores the quantizer keys
+  (`models/layouts/qwen38.toml:105-125`). D124 says a model computes in its producer's types; GLM
+  took the same step for FP8 (`amax * (1/448)` on device, `0601a1a7`). So the base reads the
+  quantizer keys as values and applies them: W4A4 with `input_scale` for NVFP4, the base's
+  `Fp8Per128` for FP8. Inkling likewise takes its release's four-over-six NVFP4 activations on
+  layers 0-39 and MXFP8 on 40-47. The step is part of each model's one bit change and is held by
+  the producer comparison of section 5; if the producer comparison shows the recipe further from
+  the producer than the crate's wide activations, the bar records the miss and the owner decides,
+  as D126 did. The opt-out is a profile value (`numerics.activations = "wide"`), refused by name on
+  any model whose release has no quantizer.
+* **D128. Streams, module outputs and the TP wire are BF16 where the producer is BF16.** Both
+  producers are BF16 (`torch_dtype`); f32 stays where the producer casts (norm statistics,
+  softmax, router logits, recurrent state, the indexer's scores, Inkling's block-residual softmax
+  and queries), each cited to the producer's line as doc 08 V1 did for GLM. The crate's f32 wire
+  (`sparkflash_ops::tp::RowSums`, `Wire::F32`) retires with it; the rank sum takes the base's BF16
+  wire and the RDMA exchange.
+* **D129. A sharded group drafts with the MTP stack held whole on every rank.** The crate refuses
+  MTP on a sharded rank ("a sharded rank has no MTP", `tp.rs`); the base already holds GLM's MTP
+  stack whole on every rank (doc 08 D1). Qwen's MTP runs the same way at TP 2 and 4. Which drafter
+  is the default at each world (MTP or DFlash 2) is measured, and the faster one wins.
+* **D130. Qwen3.6 moves in this milestone.** It is a config branch of the same crate (plain
+  residual, full attention, no PLE, no QSA); the crate cannot be deleted while it needs it, and doc
+  08's rule is that a milestone takes all its pieces at once. Its hyper part is the degenerate
+  one-stream case, not a branch (H2).
+* **D131. Inkling stays on the intermediate expert split.** D122 is served and approved; the base's
+  expert split is the same rule. The `rows` split is not carried over.
+
+## 2. Rules that bind
+
+The rules of doc 08 section 2 hold unchanged. In short:
+
+1. **Nothing changes for the released DeepSeek.** Every step is checked by `open-manifest-ab.py`
+   against the pre-milestone build on the released cubins, and by the bit record tool. A step that
+   cannot be made free for DeepSeek is reverted, measured and brought to the owner (doc 08 section
+   7). GLM's version 4 bits are held the same way.
+2. **The model keeps its own architecture and its producer's types** (D124). Qwen keeps its
+   low-rank hyper mixer (no mHC in its place), Inkling its block residual, relative attention and
+   short convolutions. A reorder onto a shared body is allowed (D125) and is part of the one bit
+   change.
+3. **The faster body wins.** Where the crate and the base both have a body for an operation, both
+   are measured at the model's shapes and the faster becomes the shared one; the other is deleted.
+4. **Reuse and centralize.** A shared body grows an argument; it is not copied. No model name in a
+   kernel file, symbol or image (`one_stack` counts the `q4e_`/`q4p_` prefixes from R4 on).
+5. **No model moves another's bits.** Every shared-body change runs the bit records of every model
+   that uses the body.
+6. **A model fact in Rust is a bug.** Every fact the move needs comes from the layout or the
+   release's config; every refusal names its fact and its opt-out.
+7. **One bit change a model,** registered as a numerics version, with the bar written before the
+   run (section 5). Until that step, every stage lands at the crate's bits within the seam tie band,
+   which keeps wiring bugs apart from the arithmetic move.
+
+## 3. Qwen
+
+The crate's parts, their base status and the gaps are surveyed part by part (the survey is in the
+milestone's working notes; its findings are folded in here). Summary: the base already has GQA
+(ungated), GDN (whole, not split), the softmax router, the shared-gated combine, the NVFP4-Qwen and
+FP8 tiled bodies, DFlash 2 and the runtime. It lacks the low-rank hyper mixer, PLE, the GDN head
+split, gated and partially rotated GQA in the stated walk, QSA feeding GQA, the NVFP4 activation
+quantizer and the layout's stated facts.
+
+### V. Values and description
+
+* **V1.** `[[stacks.language.parts]]` stated facts for `qwen38`, `qwen38-fp8` and `qwen36`, on the
+  model of `glm5-next.toml:219-300`: norm forms (zero-centred, plain for the GDN gated norm), the
+  hyper form (low rank, streams 4, rank 320; streams 1 for 3.6), GQA (gated, rotary fraction 0.25,
+  mRoPE sections, theta), the QSA pool form, the GDN state type, the router rule (softmax,
+  renormalized, zero bias), the shared gate, and the activation recipe per format (D127).
+* **V2.** `GqaGeometry` (`sparkflash-model-deepseek-v41/src/config.rs:200-226`) gains `gated`,
+  `rotary_fraction` and `zero_centred`, read from the layout; DeepSeek's and GLM's plans stay
+  byte-identical.
+* **V3.** The quantizer keys are read as values (D127).
+* Done when the base's plan for the three releases builds from the layouts alone, the stated facts
+  round-trip in an `engine_plan` test, and DeepSeek's and GLM's plans are unchanged.
+* **Status (2026-11-28).** V1 and V3 are in the layouts. Each fact is cited to the producer's
+  lines (`transformers` `qwen4_exp` for 3.8, `qwen3_5_moe` for 3.6): the norms, the low-rank
+  hyper (3.8), gated GQA, the QSA pool (3.8), the GDN types, the router with its shared gate, and
+  `quantize` per release. The NVFP4 release's activation recipe is read from
+  `config_groups.group_0.input_activations` as values, and a document without it is refused by
+  key. The FP8 releases read `activation_scheme`. V2 gives `GqaGeometry` `gated`, `zero_centred`
+  and `mrope_section` (absent from serialization when off, so DeepSeek's and GLM's plans are
+  untouched; neither release has a GQA layer). The base's grouped bodies refuse all three by
+  name until Q1 builds them. The device walk refuses every stated Qwen form it does not run, by
+  fact name. Only the three Qwen parse digests moved; with the new facts removed, each hashes to
+  its earlier pin. Five readings were made along the way:
+  * The rotary stays a count of rotated floats (64 of 256 for both releases), not a fraction:
+    the parser already resolves `partial_rotary_factor` into it.
+  * Qwen3.8's GDN output norm gates through `output_gate_type`, sigmoid (`modeling_qwen4_exp.py`
+    517-518), not `hidden_act`. The parser reads it; Qwen3.6 has no such key and gates through
+    silu.
+  * The MTP experts are `FP8_PB_WO`, weight-only, so the draft's expert inputs stay BF16 (D127
+    does not reach them).
+  * The family rule in `Architecture::zero_centered_norms` stays until the BF16 checkpoints have
+    layouts (N1). Today they match none, so reading only the fact would silently go plain.
+  * Qwen's GQA layers do not yet count as the "foreign" GQA of `facts.rs`, whose `gqa_*` facts
+    describe GQA blocks inside an MLA stack. Where a GQA-plus-GDN hybrid keeps its geometry is
+    Q1's to decide, together with the stack-wide facts that read the same layers.
+
+### R. Renames (first, pure)
+
+* **R1.** `Image::Qwen4{Exp,Attn,Moe,Prefill,Scan}` and the `q4e_`/`q4p_` symbols take role names
+  (`gqa_`, `gdn_scan_`, `router_softmax`, `hyper_lowrank_`, ...).
+* **R2.** The 23 qwen-named instances in `kernels/instances.toml` and the routed-format names take
+  format names (`nvfp4-qwen` becomes the format's own name, e.g. `nvfp4-g16-wide`).
+* **R3.** The `SPARKFLASH_QWEN4_*_CUBIN` build paths are renamed with the images.
+* **R4.** `one_stack.rs` counts the abbreviation prefixes; `MODEL_NAMED_KERNELS` qwen goes to 0.
+* Done when every model's bit record is unchanged (a rename moves no bits) and the cubins are
+  byte- or SASS-identical, proved as GLM's `17befaae`.
+* **Status (2026-11-28).** R1-R4 are one commit (`b5b4d11f`): the images, sources, symbols, macros,
+  types, build paths and the folded NVFP4 convention take role names, and `one_stack`'s
+  `MODEL_NAMED_KERNELS` for Qwen is 0. Its proof (cubins SASS-identical, every model's bit record
+  unchanged) runs on the lead after milestone 4's end battery. One assertion the rename left behind
+  (`qwen4_moe` in `a_shared_checkpoint_is_not_replaced_by_a_loadable_cross_image`, which runs only
+  where the image is not embedded) is fixed in `743630df`.
+
+### W. Weights
+
+* **W1.** Qwen converts through `sparkflash_device::converted` into
+  `~/.cache/sparkflash/converted/<model--hash>/`; folding `weight_scale_2` into the group scale
+  stays a load step; the PLE shards are staged as host-paged files.
+* **W2.** The resident wide leaves cover the Qwen16 form.
+* Done when the three releases load from base-converted files at worlds 1/2/4 (3.6 at 1), load
+  time not regressed.
+* **Status (2026-11-28).** The base's value table opens all three releases (`743630df`). A fact
+  that only an unplanned part reads is now read where its part is planned, as the rotary base and
+  the indexer's widths already were: the query's low rank (MLA), the stream count (a hyper
+  residual), the Sinkhorn schedule (a manifold one), and YaRN's bounds (a YaRN-scaled rotation;
+  a plain one carries zero, which the base reads as no correction). A stated null `swiglu_limit`
+  is the reference's unclamped zero. DeepSeek and GLM state every one of these facts, so their
+  values are read as before. The language tensors take the base's slots (`e0235136`): the
+  low-rank hyper as `hc_{attn,ffn}_{norm,down,up,inject}` and `hc_head_{norm,down,up}`, the GDN
+  and GQA blocks on `GDN_TENSORS` and `GQA_TENSORS` (with per-head norms
+  `attn.{q,k}_head_norm`), the QSA indexer as `attn.indexer.{wqk,q_norm,k_norm}`, and the MoE on
+  DeepSeek's names with `ffn.shared_gate`. PLE, MTP and the tower keep their stored names until
+  P, D and the tower's move. The NVFP4 release's scale planes now take the base's names beside
+  their slot (`88ab4f3b`): `sparkflash_model::layout::SCALE_COMPANIONS` maps each stored suffix
+  (`weight_scale_inv` and `weight_scale` to `.scale`; `weight_scale_2`, `input_scale`,
+  `weight_amax` and `weight_outer_scale_denominator` to themselves) for every dense or expert
+  slot, the checkpoint opener keeps only the pairs the index holds, and `plan_tensors` reads the
+  scale slot through the same table. `the_qwen_nvfp4_scale_planes_take_the_base_names` holds it
+  on the first MoE layer's expert. Still open in W: the converter and the load.
+
+### H. The low-rank hyper-connection
+
+* **H1.** A stated hyper kind beside `ManifoldMixer`: mix `down -> silu(x/hc) -> up -> sigmoid`,
+  averaged over streams; inject `2 * sigmoid(inject * normed / hc)`; widen and narrow at the stack
+  ends. The shared body is the crate's `q4e_hyper_mix` epilogue and `hyper_up_rows`, renamed.
+* **H2.** One stream (Qwen3.6) is the degenerate case of the same kind.
+* Done when the seeded stage-by-stage seam gate holds the part against the crate oracle at worlds
+  1/2/4 and the mHC models are unmoved.
+* **Status (2026-11-28).** The part is built (`44b75142`) and is not yet in the stated walk.
+  * `sparkflash_weights::lowrank_hyper` is the host arithmetic (f32, each dot product summed in
+    column order). The crate's host forward now calls it, so the crate is its own oracle.
+  * `sparkflash_ops::roles::LowRankMixer` is the device role: the grouped zero-centred norm, the
+    down (and inject) projections on the base's tiled projection, a new `token_hyper_gates`
+    epilogue (silu of low / streams, and 2 * sigmoid of the injection / streams), the up
+    projection, and the crate's `token_hyper_mix`.
+  * `token_inject` grew a BF16-branch flag, and a null injection now means weight one, so the
+    plain residual (H2, Qwen3.6) is the same kernel rather than a copy.
+  * The crate's fused `token_hyper_down`/`token_hyper_up` stay as speed-table candidates (rule 3).
+  * Reading of the gate (decided overnight): the mixer is replicated on every rank, and the world
+    reaches it only through the base's reduce, which is already gated. The stage gate is
+    therefore a seeded part-level device check against the oracle
+    (`examples/lowrank-hyper-gate.rs`, bars written before the run: mix and injection 1e-4 per-row
+    relative L2, streams 1e-5), at rows 1, 3, 8, 9, 40 and 128 and the plain case. The
+    whole-model Qwen seam gate at worlds 1/2/4 comes once G, Q and M put a Qwen block on the
+    stated walk.
+* **Status (2026-11-28, the host walk).** The host forward runs the low-rank residual from the
+  description (`914dc930`): `StatedWiring::low_rank` (from `hyper_connection.form`) enters each
+  sublayer through its connection's mix on `sparkflash_weights::lowrank_hyper`, leaves it through
+  the per-stream injection, and folds the streams at the head through `hc_head` with no final
+  norm. `HOST_RUNS` gains the form, `widen = repeat`, `collapse = own_mix`, `inject =
+  two_sigmoid` and `head_fold = mixer`. The stream-typed coefficients
+  (`hyper_connection.coefficients = bfloat16`) are N3's and stay refused. A low-rank residual on a
+  BF16 stream is refused by name, so the device keeps refusing it until its stated walk has the
+  mixer. Zero-centred norm gains are a stated fact as well (`11829361`, `rms_norm.weight =
+  zero_centred` multiplying by `1 + w` in f32 on an f32 stream).
+
+### G. GDN split by heads
+
+* **G1.** `GdnScan` joins `STATED_PARTS` and `StatedMixer::Gdn`.
+* **G2.** The head split follows KDA's (`rows.rs:2314-2396`): `in_proj` rows, `out_proj` columns,
+  conv per head, `A_log`/`dt_bias` as vectors; the "GDN whole" assumption at `rows.rs:441-537`
+  retires.
+* **G3.** Chunked prefill (`gdn_chunk`, `gdn_recurrence`) as the shared scan body; GDN interleaves.
+* **G4.** Commit, rollback and replay of the recurrent state on the base frame, on KDA's
+  checkpoint and rewind (runtime step 9).
+* Done when the m3 `gdn-*` variants keep their bits, Qwen's GDN stages match the crate per stage at
+  1/2/4, and a continued turn equals cold prefill.
+* **Status (2026-11-28).** One gap closed on the host (`c307f601`): the described path built the
+  GDN geometry from the facts alone and would have gated Qwen3.8's output norm by SiLU, where its
+  `output_gate_type` says sigmoid (the released config path already refused a non-SiLU gate). The
+  gate is now the architecture's, `StatedWiring::gdn_sigmoid_gate`; a stack whose blocks
+  disagree, or that names another activation, is refused. Stating it leaves the release's
+  wiring, so the device takes its stated walk, which refuses the stack until G1. The
+  `gdn_scan.*` facts stay refused on the host: `beta` and `output_norm_weight_multiply` are
+  stream-typed (`input`), which is N3's move, and the rest are held there with them so the part's
+  facts open together.
+
+### Q. Gated GQA and QSA
+
+* **Q1.** The base's grouped rows run `GqaLayer` gated, zero-centred and partially rotated when the
+  layout says so; the m3 `gqa-dense` variant keeps its bits.
+* **Q2.** `GqaAttention` joins `STATED_PARTS` and `StatedMixer::Gqa`; GQA interleaves.
+* **Q3.** Qwen's pool (mean of 4, RMSNorm, block-start RoPE) as a `PooledIndexer` option feeding a
+  GQA mixer (`top_pools` plus the tail, `selected_tokens`); score and pick stay GLM's shared DSA
+  bodies.
+* Done when sparse and full attention match the crate per stage and GLM's DSA seam gate is
+  bit-unchanged.
+* **Status (2026-11-28, Q1).** The base's grouped body runs Qwen's attention on the host and on
+  the device rows path. It is not yet in the stated walk, which is Q2.
+  * Where a hybrid's geometry lives (decided overnight): a stack that mixes attention kinds
+    gives each GQA, GDN and KDA layer its own `gqa_*`/`gdn_*`/`kda_*` facts, as an MLA stack
+    already did. Its stack-wide attention facts stay its first layer's, so a stack of one kind
+    (DeepSeek, GLM, the dense arm) carries the facts it carried.
+  * The q/k norm is a stated fact, `gqa_attention.qk_norm = rms` (producer 855-856/886-887 for
+    3.8, 783-786/805-806 for 3.6). A gated geometry whose layout states none is refused by name,
+    not run without norms. This keeps the BF16 checkpoints, which match no layout yet (N1), from
+    running without their norms. Their zero-centring is read through
+    `Architecture::zero_centered_norms`, as V's reading said.
+  * The gated query is planned at twice the query rows, each head followed by its gate head.
+    A rank's even row split is therefore whole pairs. The head norms are planned BF16 and bound
+    whole.
+  * The multimodal rotary turns a text position as the plain rotary does, since a text token's
+    three positions are equal. An epoch that opens vision on such a stack is refused at its
+    vision open: the base carries no per-axis positions.
+  * `HOST_RUNS` gains the sigmoid gate, the RMS q/k norm and the f32 softmax. The producer's
+    query-typed rotation and probabilities stay refused until N3.
+  * The host is held to the crate's arithmetic, written out in
+    `a_gated_normed_block_is_the_oracle_s_arithmetic` (bar written before the run: 2e-3
+    relative L2 on the BF16 output).
+* **Status (2026-11-28, Q3 on the host).** The host's grouped body runs QSA from the description.
+  * `sparse_indexer.pool = mean` becomes `StatedWiring::index_mean_pool`, and the recipe's other
+    facts must be the ones the host runs, each refused by name otherwise: `pool_accumulate = f32`,
+    `pool_rotation = block_start`, `score = relu_sum`, `scores = f32` and
+    `selection = blocks_and_tail`. All five join `HOST_RUNS`.
+  * The pool width and the key-head count are the architecture's. The indexers must agree, pool
+    two or more keys and read one key head. The tail comes from the stated selection, not from
+    GLM's `index_kpool_always_select_tail`, which Qwen's config does not carry.
+  * A mean pool beside GLM's compressed pool, or on a BF16 stream, is refused.
+  * The plan reads `attn.indexer.{wqk,q_norm,k_norm}` BF16 on an indexed grouped layer. A grouped
+    layer used to inherit MLA's indexer tensors here; it now plans none when no pool is stated,
+    and its forward refuses the layer by name.
+  * The arithmetic, in the crate's order: each index query head is normed and turned at its
+    position. The raw key narrows to BF16 into the cache. Each completed block becomes the f32
+    mean of its keys, normed and turned at its first position, cached once. Each pool scores the
+    sum over heads of `relu(q . k)`, divided by `sqrt(index_dim)`.
+  * The pick is the shared `topk::top_pools` (budget `index_topk / pool`, 512 for 3.8) plus the
+    tail. Attention runs over those positions through `gqa::attend_selected`, which is the same
+    body as `attend` given a list of positions (the full-attention bits are unchanged).
+  * Decided overnight: the score stays Qwen's own and does not reuse GLM's DSA score. GLM weights
+    each head and scales before the rectifier, which is a different calculus (D124). Only the pick
+    is shared.
+  * Held by `a_mean_pooled_indexed_block_is_the_oracle_s_arithmetic`. Its bar, written before the
+    run, is Q1's 2e-3 relative L2 on each BF16 row. It uses ten rows over pools of two with a
+    two-pool budget, so the pick drops positions, and a run split into chunks equals the whole run
+    bit for bit. The device's mixer is Q2.
+
+### P. PLE
+
+* **P1.** A base body for `Part::Ple` (in `forward_has_body` and `STATED_PARTS`): key and value
+  projections, the sign-sqrt gate per stream, the dilated conv (dilation = n-gram size, four taps),
+  added to the widened residual before attention at the layer the layout names.
+* **P2.** The host-paged table (51.2 GiB FP8, 128 shards) on the shared Engram serving path, one
+  reader, no second copy of the paging code.
+* Done when the stage matches the crate (seeded and real checkpoint) and DeepSeek's Engram reads
+  are bit- and speed-unchanged (c1 and c8 within noise).
+* **Status (2026-11-28, P1 on the host).** One shared body, `sparkflash_weights::ple`
+  (`a40e8df9`): the bucket layout, the per-shift multipliers, the EOS-segment hash (stateless over
+  the token history, so a prefill and its decode steps hash alike) and the gated, convolved branch.
+  It is pinned to the released layout, the reference multipliers and the crate's 5x16 reference
+  rows. The base reads it from the description: `ModelConfig.ple` (a `PleStack`) is built from the
+  layers that carry a `Side::Ple`, and every PLE layer must state one geometry (refused by name
+  otherwise). The segment id is the first stated end-of-sequence id. The layouts give the PLE
+  tensors base slots (`layers.N.ple.*`, the table as `ple.table.shard_{s}.weight` and
+  `ple.table.scale`), and the base plans each in its stored dtype and shape (`engine_plan`
+  `the_qwen_ple_tensors_are_planned_under_their_slots`). The host walk (`forward/ple.rs`) adds the
+  branch to the widened rows before the block, as the Engram write does. It pages only the rows a
+  chunk names, decodes them as E4M3 times the one scale (unrounded, as the crate does), and keeps
+  the convolution history in the sequence state. Decisions:
+  * The stored hash constants are compared with the derived ones on every pass, and a mismatch is
+    refused by name. The checkpoint's statement of the hash is the stronger check, and a silent
+    difference would read the wrong rows.
+  * The PLE's norms are the stack's zero-centred RMSNorm. A stack whose layout states plain gains
+    is refused, never run over plain gains.
+  * The hybrid-chain seams (DeepSeek's device-chained host paths) refuse a stack with a PLE. Only
+    the whole-model walk runs it.
+
+  Gates: the crate test `the_ple_branch_is_the_shared_body_s_arithmetic` holds the crate's private
+  branch bit-equal to the shared one over a chunked sequence. The base's tests hold the pass equal
+  to an oracle written from the hash, the stored bytes and the shared body. They also check that
+  paged and whole reads agree, that any chunking equals the whole pass, and that a whole-walk
+  prefill split anywhere (an EOS inside) equals the whole one and continues into decode. Both
+  crates' tests run on the lead. P2 (the device's paged table on the Engram serving path) is next
+  with the device stated walk.
+
+### M. MoE, head and the sum
+
+* **M1.** `stated_ffn` takes the router rule from the layout.
+* **M2.** The shared expert's sigmoid gate through the shared combine's `shared_gate`.
+* **M3.** NVFP4-Qwen16 experts in the stated FFN on the shared FP4 tile and the routed-format
+  bodies; activations per D127.
+* **M4.** FP8 128-tile experts and dense for `qwen38-fp8` and `qwen36` on the tiled path.
+* **M5.** The expert split (EXPERT_TILE 64 pad, FP8 uneven tiles) as layout split facts; the sum
+  on the BF16 wire (D128).
+* Done when MoE stages match the crate per stage (before the bit change) and the `nvfp4-qwen@0-3`
+  variants and GLM's stated FFN keep their bits.
+* **Status (2026-11-28, M1-M2 on the host, `a0342c12`).** `moe.router = softmax`,
+  `router_softmax = f32` and `shared_gate = sigmoid` join `HOST_RUNS`. The architecture's
+  `selection_bias` becomes `StatedWiring::unbiased_router`: no `ffn.gate.bias` is planned or read,
+  and the noaux selection runs over a zero bias, which is the plain top-k and the crate's own
+  arithmetic. A stack that biases some routers and not others is refused. `shared_gate` plans and
+  reads `ffn.shared_gate.weight` and scales the shared expert's row by `sigmoid(gate . x)` before
+  the sum. Both are refused on a BF16 stream, where only the device walk runs.
+  `moe.router_weights = logits` (the top-k weights cast to the logits' type) is N3's and stays
+  refused.
+* **Status (2026-11-28, M5's split facts).** The FP8 uneven-tile rule was already the layouts'
+  fact (`qwen38-fp8` states `tile_rows`/`tiles` with `tile = 128`; GLM's `expert` dtype takes the
+  quantizer's block). The NVFP4 pad was a Rust literal (`next_multiple_of(64)` in the tensor
+  plan) and the engine plan launched the even 160-column share at TP 4, which is not the 192
+  columns the rank holds. The `expert` tensors' split now takes a `tile` (`qwen38.toml` states
+  `tile = 64`, the FP4 expert body's MMA tile): past one rank the share rounds up to it, zero
+  filled, in both the tensor plan's rank shape and the MoE launch width
+  (`layout::expert_tile`), so 640 columns are 192 a rank at TP 4, 320 at TP 2 and 640 at TP 1,
+  the crate's `Shard::expert_width`. Decisions: an FP4 expert split over ranks whose layout
+  states no tile is refused by name; a tile on an FP8 or BF16 expert is refused (they split on
+  their own blocks); expert tensors that state different tiles are refused. The rank run of a
+  padded share is still reported as none (W's loader decides how the fill is written). No other
+  layout states the tile, so DeepSeek, GLM and Inkling plan as before. The BF16-wire sum (D128)
+  is device work and moves with M3.
+
+### D. Drafting
+
+* **D1.** Qwen's MTP as a stated draft stack on the GLM D1 machinery (fc_embedding, fc_hidden,
+  pre-norms, its own hyper, a QSA layer, FP8-tile MoE), whole on every rank (D129).
+* **D2.** DFlash 2 through `SPARKFLASH_DRAFTER` with its target taps, at worlds 1/2/4.
+* Done when drafted equals plain, the drafter is lossless, and acceptance matches the crate within
+  noise (TP 1: MTP 28.3, DFlash 2 46.0 tok/s).
+
+### N. Numerics
+
+* **N1.** `scripts/producer-capture.py` learns Qwen (HF BF16 for 3.8 and 3.6; the ModelOpt NVFP4
+  path for D127). Captures send temperature 0.
+* **N2.** First registrations for Qwen3.8 FP8 and Qwen3.6; monitors decided.
+* **N3.** The bar and the report are written before the bit change (section 5).
+
+### S. Serving and the deletion
+
+* **S1.** The three arms take `Route::Base`; the `SPARKFLASH_QWEN4_*` aliases map onto the base's
+  fields; `QWEN4_PREFILL_PARTS` becomes a profile field or goes with the crate's prefill; the stale
+  `QWEN4_FUSE_SPEC` leaves `bench_serving.py`.
+* **S2.** The codec and the dynamic arm's codec move to model-neutral homes; the device keeps
+  refusing images (Qwen's tower was never served).
+* **S3.** Lanes, fusion, rewind, prefix reuse and `served-gate.py` on the base.
+* **S4.** Identity (the serve's numerics line and ledger name Qwen), the numerics registration and
+  the monitors, before S5 (doc 08's lesson).
+* **S5.** The 43 outside references go; `onboard-gate.sh` moves to a base-generated tiny checkpoint;
+  the crate is deleted.
+* Done when nothing names the crate, the served gate passes for the three releases, and speed
+  equals or beats the crate's record (TP 1 decode 21.5 / 28.3 / 46.0 tok/s; TP 4 prefill
+  2.0-2.4k tok/s).
+
+### Order
+
+V and R first (R is pure, proved by bit records). Then W. Then H, G, Q, P and M, each seam-gated
+at the crate's arithmetic. Then D and S at the crate's bits. Then the one bit change (N3, then the
+move). Then the end battery.
+
+## 4. Inkling
+
+The base lacks Inkling's three own parts (block residual, relative attention, short
+convolutions), its softcaps, its four-over-six activations, its `rnn_hidden` draft head and its
+tower's specifics. Qwen's move supplies the NVFP4 MoE body with the convention argument, gated GQA
+plumbing on the stated walk, the recurrent region and rewind on a lane model (re-proved by GDN),
+the MTP/DFlash attachment for a second model, a third residual kind's seam, the tower template's
+codec home and `Route::Base` for a lane-pool model.
+
+Version 3 of Inkling is its one bit change: D127's recipe, D128's types, the reorders onto shared
+bodies, the BF16 wire and the base's decode body, together. Each bit-neutral step is held by
+device equals host on an `inkling` synthetic variant at worlds 1, 2 and 4; the real checkpoint is
+world 4 only.
+
+* **V. Values.** The value table reads Inkling's parts (block residual, relative attention, short
+  conv, router rule, softcaps, `final_logit_softcapping`, `unpadded_vocab_size`, `embed_norm`, the
+  w13 interleave), none of which is in `models/layouts/inkling2.toml` today: they are parsed in Rust
+  (`sparkflash-model/src/architecture.rs`, the crate's `config.rs`). The per-range format list
+  (`nvfp4@0..=39`, `mxfp8-row@40..=47`) and the expert split become layout statements.
+* **Status (2026-11-28, V's values).** The layout already applied the block residual's query
+  counts and normalisation, the relative attention's bias, sink, gate, width, extent and clips,
+  the conv kernel and the softcaps. It now also applies the value norm
+  (`use_value_norm_no_gamma`), the log scaling (`log_scaling_n_floor` with
+  `log_scaling_alpha`, refused as a slope without a floor), the head's softcap
+  (`final_logit_softcapping`) and the unpadded cut (refused outside the vocabulary), and carries
+  as wiring: the conv kinds (sliding keys and values static, full ones dynamic, the branch
+  outputs static), the router (`sigmoid`, a learned selection-only bias, the selected scores'
+  shares under `route_scale`), w13's interleaved gate/up rows, the softcapped SiLU's sigmoid
+  over the uncapped gate, the embedding's RMSNorm and log scaling on full layers only. Each is
+  cited to the crate's reference lines, the only published reference for this producer. The
+  released parse moved by the ten carried facts alone.
+* **Status (2026-11-28, V's expert split).** The layout states the served intermediate split
+  (D131) with two new stacked split kinds, `stacked_rows` (axis 1) and `stacked_columns` (the
+  last axis): every rank holds every expert's even run of the 2,304 intermediate columns, w13 on
+  its interleaved gate/up rows in whole pairs (`tile = 2`), w2 and its block scales on their last
+  axis in whole contraction blocks (`tile = 8` packed NVFP4 bytes, `tile = 32` MXFP8 columns), the
+  amax vectors and outer scales whole. Decisions: a stacked split's tile is the block a run must
+  be whole multiples of, and a run that is not is refused by name rather than rounded (the
+  crate's config check, per tensor); no world the 48 heads divide over reaches that refusal for
+  the released widths. The crate's layout equality test now compares against the arm's
+  `ExpertSplit::Intermediate` plan (it ran against the expert-parallel default before); it builds
+  on the lead.
+* **Status (2026-11-28, V's format ranges).** The moe part states
+  `expert_formats = "nvfp4-inkling@0..=39, mxfp8-row@40..=47"` in the joint spelling DeepSeek's
+  joint declaration already uses (`quantization.expert_formats`, the plan's authority above the
+  dtype container), and the stacked expert tensors select by `when.expert_format` instead of
+  literal layer lists. Decisions: the statement fills the per-layer list, the expert format and
+  the range list at parse, so a config-only parse no longer reads every layer as folded NVFP4;
+  a gap, an overlap, a range past the stack or a name that does not read back as the same stored
+  format is refused by name; `hf_quant_config.json`'s groups are checked against the statement
+  and a disagreement is refused, not followed; and the NVFP4 tensor-wide convention is read from
+  the group's own `weight_scale_format` (`amax_denominator`), not from whether the stack is
+  Inkling's. The released parse moved by those fields alone (with them reset to the config-only
+  reading it hashes to the previous pin). A group's tensor is a layer's routed experts when the
+  layout describes that name as the language stack's `experts` role, which retires the
+  `model.llm.layers.` prefix `apply_quant_config` held, and the attention tensors in the BF16 group
+  no longer touch the per-layer list. V is complete.
+* **R. Block-attention residual.** A residual axis on the stated steps {manifold, low rank, block
+  attention}; the seam's entry is the softmax mix over the summaries and the partial, its leave the
+  sum, the whole-width conv and the add or the reset-and-push at a block start. The per-row summary
+  workspace lives in rows scratch. Inkling's forms join the host runs, so the base has a host
+  reference; the crate's forward checks the twin bit-equal at f32.
+* **Status (2026-11-28, R1).** The mix and the leave are one host body,
+  `sparkflash_weights::block_residual::{mix, leave}`: f32, each dot product in index order from
+  zero over `sqrt(hidden)`, the softmax over the stack in the summaries' order then the partial's,
+  the optional gain-free RMS on every entry first. The crate's `block_residual` stays as the frozen
+  twin (it is the reference the base is held to, so it is not rewritten onto the shared body), and
+  a crate test holds the two bit-equal over depths 0-8, banks of one and three rows, and both
+  normalize settings. Two readings the walk must keep: layer 0's attention input is the raw stream
+  (there is no bank `-1`, and a mix over a lone entry would be its normed copy, not the stream),
+  and the stack is one token's, cleared before each token's walk. R2 is the base host walk's axis.
+* **Status (2026-11-28, R2, the host walk).** The base's host walk runs the block residual from
+  the description. `ModelConfig::block_residual` (`BlockResidualStack`: layers a block, normalize,
+  each layer's attention query count) comes from the layers' `Residual::BlockAttention` and the
+  part's schedule; the stream is one row a position (`hc_mult = 1`). Each attention entry mixes
+  under `layers.{l}.attn_res_query` (none at layer 0, which reads the stream), then
+  `attn_norm`; the FFN entry under `layers.{l}.ffn_res_query`, then `ffn_norm`; the head under
+  `head_res_query`, then the final norm. The attention leave pushes and restarts at a block start
+  and adds otherwise; the FFN leave adds. The summaries live in the chunk's scratch, chunk-wide
+  entries whose rows are each position's own. `HOST_RUNS` gains `normalize = true`. Inkling's
+  layout gives the three slots (bank `b` takes `layers.{b+1}.attn_res_query`).
+
+  Decided overnight, each refused by name: a block residual beside a widened residual, a BF16
+  stream or a draft stage; one carried by some layers only; FFN or head entries of more than one
+  query; and an attention entry of more than one query (a full Inkling layer's three, the query,
+  key and value inputs), since no base mixer takes three inputs until relative attention (A). The
+  sharded and device seams refuse it as they refuse stated wiring, and the device refuses the
+  part (no body). Held by a tiny grouped stack on the residual: chunked prefill and the decode
+  after it equal one whole pass at blocks of one and two layers, normalize moves the logits, and
+  the plan holds the banks in place of the hyper mixers; Inkling's slots by name, shape and bank
+  offset. The whole-model proof against the crate is the seam gate once A, C and M put an Inkling
+  block on the walk.
+* **A. Relative attention** as a part kind on the rows path: fused projections, the clips, tau, the
+  bias bank, the sink, the value norm, the gate, `wo` into the base reduce. Prompt on the shared
+  MMA attention body; decode measured against the base's decode attention at 1, 4, 8 rows and
+  2k/13k/100k/1M, faster wins. KV regions: BF16 K/V, sliding rings and full caches with the key
+  scale tables, as positional lane regions.
+* **C. Short convolutions.** Static and dynamic as one depthwise-causal template with the epilogue
+  and tap source as arguments; histories in the recurrent region with the rewind point at prompt
+  ends. GDN's and KDA's bit records unchanged.
+* **Status (2026-11-28, A1 and C1, the shared host bodies).** The relative attention's host
+  arithmetic is one body, `sparkflash_weights::relative_attention::attention` (the clips, tau, the
+  relative bank, the sink, the value norm and the gate), moved from the crate's reference as it
+  stood. The short convolutions are `sparkflash_weights::short_conv`: the static one runs on the
+  linear-attention causal convolution, which grows an epilogue argument (`causal_conv_with`; the
+  GDN and KDA calls pass their own epilogue and keep their bits), and the dynamic one sums in the
+  crate's decode order (the past lags newest first, then the current row), so the prompt and the
+  decode share one order. The crate keeps its own bodies as the frozen twin, and twin tests in
+  its reference hold them bit-equal over positions, extents, clips, splits and both value-norm
+  settings, as R1 does for the residual.
+* **Status (2026-11-28, A2 and C2, the host walk).** The base's host walk runs relative
+  attention and the short convolutions from the description. A layer whose attention is
+  `Inkling` is a `Mixer::Relative` with the stack's one `RelativeGeometry` (heads, widths, d_rel,
+  rel_extent, the clips, the log scaling, the value norm) and, on a sliding layer, the stack's one
+  window; a stack with relative layers carries a `ShortConvStack` (the taps). The body
+  (`forward/relative.rs`) is the crate's arithmetic on the shared bodies: six projections from
+  the inputs, the key and value convolutions (static on a windowed layer, dynamic on a full one,
+  each history the last `kernel - 1` projected rows), an f32 cache trimmed to the window on a
+  windowed layer, tau on the full layers only, the windowed layer's bank as wide as its window
+  (the crate's `rel_extent` there), and `wo` in f32; nothing narrows to BF16. Every sublayer's
+  output passes its static convolution before the leave. A full relative layer's entry reads
+  three block-residual queries (R2's refusal now stands for every other layer), and its key and
+  value inputs take their own norms; the query input takes `attn_norm`. The facts the host now
+  runs: `relative_attention.log_scaling_layers = full`, `short_conv.branch_outputs = static`,
+  `short_conv.full_kv = dynamic`, `short_conv.sliding_kv = static`. Refused by name: a relative
+  layer with a rotary, relative layers of differing geometry or windows, the bias, sink or gate
+  stated off, fewer than two taps, a window reading past the bank, a relative layer outside the
+  block residual's entry or on a device backend. The Inkling layout gives every tensor a base
+  slot (`attn.wq`/`wk`/`wv`/`wo`/`wr`/`gate`/`sink`, `attn.rel_bank`, `attn.q_clip_gain`,
+  `attn.rel_clip_gain`, `attn.{k,v}_conv`, `attn.{k,v}_conv_taps`, `attn.{k,v}_conv_proj`,
+  `attn_key_input_norm`, `attn_value_input_norm`, `attn_out_conv`, `ffn_out_conv`, and
+  `attn_norm`/`ffn_norm` for the norms). Held by a tiny relative stack (windowed layer 0, full
+  layer 1 on three inputs): chunked prefills at three cuts and the decode after them equal one
+  whole pass, and the window is read; and by the layout's slots at Inkling's layers 0 and 5. The
+  whole-model proof against the crate is the seam gate once M puts the MoE and the head on the
+  walk.
+* **M. MoE, head and the sum.** The router on the shared `Router` (folded into an existing rule only
+  if bit-equal); routed experts on the base's format axis with the softcapped SwiGLU as the
+  activation argument, w13 de-interleaved in the converter, activations per D127; `embed_norm`, the
+  head's softcap and the unpadded cut; the BF16 wire and the RDMA exchange; decode on the base's
+  projection body.
+* **Status (2026-11-28, M on the host walk).** The base's host walk runs Inkling's MoE and head
+  from the description. The stacked experts are read one tensor an expert: the safetensors source
+  serves stored views (a `Slice` is one expert's even run of a stacked tensor, a `Whole` the
+  stored tensor under another name), and a layout slot carrying `{expert}` expands a tensor whose
+  leading axis is the routed count into one slot an expert, a `[1]` tensor (the NVFP4 amax and
+  outer denominator) into a view each expert shares; any other shape is refused. The drafter's
+  tensors state `file = "mtp.safetensors"`, so its `norm.weight` no longer clashes with the base's
+  final norm (the clash check skips a tensor read from its own file; nothing is loosened). The
+  router is the base's: `score_func = sigmoid`, the stored `ffn.gate.bias` selecting only,
+  `norm_topk_prob` and `route_scale` (the crate's `router_topk` is that rule). The facts are
+  checked against the value table and a disagreement is refused by name (`moe.router` against
+  the score function, `moe.selection_bias = learned` against the router's bias,
+  `moe.router_weights = selected_share` against the normalisation). The routed expert reads the
+  interleaved `w13` (`moe.gate_up = interleaved`: row `2c` the gate, `2c + 1` the up) into the
+  gate-branch scratch and parts it in place, so the host body reads the checkpoint as stored; the
+  device converter de-interleaves later (W). The activation argument is the softcapped SwiGLU,
+  `tanh(g / c_g) c_g * sigmoid(g) * tanh(u / c_u) c_u` with the sigmoid over the uncapped gate
+  (`softcapped_activation.sigmoid_input = uncapped_gate`, required when softcaps are stated); an
+  uncapped side is the identity. Zero shared experts are allowed (Inkling has none; more than one
+  is refused), and every shared path returns the routed sum alone. `embedding.norm = rms` runs
+  the stack's RMSNorm over each looked-up row at the stack's epsilon (the crate's `embed_norm`).
+  The head applies `tanh(v / 30) 30` to the scored ids and scores the padding ids past
+  `unpadded_vocab_size` negative infinity, so rows stay vocab-long and the sampled distribution
+  is the crate's cut one. Refused by name: softcaps beside a clamped SwiGLU, softcaps without the
+  sigmoid's input, a cut that keeps nothing or more than the head computes, interleaved rows, an
+  embedding norm, softcaps or a cut on a BF16 stream, and the rank-local logit screen under a
+  softcap or a cut. Held by a tiny Inkling stack (the relative stack with a sigmoid router,
+  interleaved rows, softcaps, no shared expert, the embedding norm and a cut at 120 of 128 ids):
+  the plan holds w13 and `embed_norm` and no w1, w3 or shared expert; chunked prefill and the
+  decode after it keep one pass's bits; every scored logit is inside the cap and every padding id
+  is negative infinity; other caps move the logits and an uncapped gate stays finite (lead-run).
+  Decided overnight: the routing weight multiplies before w2 as the base's body does (the crate
+  after it), a reorder the seam's tie band holds. The whole-model proof against the crate is the
+  seam gate.
+* **Status (2026-11-28, M's whole-stack open).** Inkling's target stack opens on the base's value
+  table and every tensor the base plans for it is a slot or an expert view the layout gives, and
+  every slot is planned (an `engine_plan` test over the released config and its
+  `hf_quant_config.json`). Decided overnight, each a reading the release states:
+  * The drafter is D's. Its five layers are a DFlare block in `mtp.safetensors`, not stages the
+    base walks, so `from_config` still refuses the block residual beside them and now names the
+    way out: `described::target_from_config` / `target_from_architecture` describe the target
+    alone, for a caller that states it serves without drafting (the seam gate, a plain host walk).
+  * The value table reads the stated expert ranges: a layout's `expert_formats` with no range
+    list of the release's own spells `expert_dtype` as its ranges
+    (`NVFP4-INKLING@0..=39,MXFP8-ROW@40..=47`), so each layer reads its own format and the NVFP4
+    layers plan `weight_amax` and `weight_outer_scale_denominator`, not ModelOpt's folded globals.
+    A release that spells its own list (DeepSeek's joint declaration) is unchanged.
+  * A release whose quantization groups name every dense weight in a BF16 group stores its dense
+    class BF16 (Inkling's attention), whatever the producer's one method word (`NVFP4`) says; the
+    value table then reads `dtype` as BF16. A release with any quantized dense group is unchanged.
+  * The router's image-span bias (`ffn.gate.bias_vl`) is planned where the layout declares it
+    (DeepSeek's), not wherever a tower exists: Inkling and GLM declare none.
+    `ModelConfig::no_image_routing_bias` carries it, false (the released reading) by default.
+  * The router facts' consistency checks cover only the values M adds (`selection_bias = learned`,
+    `router_weights = selected_share`, and `router` against the score function); Qwen's
+    `router_weights = logits` stays its own wiring.
+* **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
+  `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
+  Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6
+  ms a token; repeat d7 12.0 vs 26.1 ms).
+* **I. Vision.** Inkling's tower as instance arguments of the tower template (patch 20 with the
+  temporal fold, learned grid and axial RoPE, layer scale, qkv bias, erf-GELU, the concat merger);
+  rank-0 tower and the summed-rows hand-off. Held by D118's bar on the base and the nine image
+  probes.
+* **Status (2026-11-28, I1 `bfa299e9`, I2a).** I1: the image plan (cells, the merge-block patch
+  order, the normalized samples, the half-pixel resampling taps and the axial RoPE tables) is
+  `sparkflash_vision::plan::inkling`, beside GLM's; the crate re-exports it, and its one cast,
+  every patch value rounded to bf16, stays the tower's (the shared plan answers f32), so the
+  crate's bits are unchanged. I2a: the four stages Inkling's ViT does not share with DeepSeek's
+  are bodies of the shared vision source named by operation - `opt_vision_patchify_padded` (the
+  patch side an instance key, each patch padded to the GEMM's K step), `opt_vision_layernorm_bias`
+  (two-pass, kept rather than merged into the one-pass LayerNorm GLM's merger runs, so the bits
+  stay), `opt_vision_rope_axial` (heads an instance key) and `opt_vision_layer_scale_add` - and
+  `kernels/inkling_vision_sm121.cu` is gone; `kernels/inkling_sm121.cu` states their instances
+  (patch 20, width 1024, 16 heads) beside the DeepSeek ones it already composed. The bodies are the
+  old ones verbatim, so the composed image's code is unchanged (`one_stack` inkling 79 to 74).
+  Decided overnight: the base's splice (the tower's rank writes the rows, the group's exchange
+  carries them) replaces the crate's summed-rows hand-off when the device arm lands, as it did for
+  GLM; the plan's "summed-rows" is the crate's mechanism, not a fact of the model.
+* **W. Weights.** Ranks through `sparkflash_device::converted`; the shared writer gains an
+  `inkling` variant with both expert formats, both layer kinds, a six-layer block and a tiny
+  drafter.
+* **Status (2026-11-28, W's writer variant, `49caace4`).** `write_described_checkpoint` writes
+  Inkling from its description: every tensor the layout plans, in the release's stored names,
+  classes and files (a tensor whose slot states `file` lands in that file, outside the index:
+  the drafter's `mtp.safetensors`). The NVFP4 layers' packed nibbles and E4M3 block scales are
+  written with a per-expert amax and outer denominator whose product puts the decoded weights on
+  the writer's usual scale; the MXFP8 layers' UE8M0 row scales sit at `2^0` and `2^-1`.
+  Decided overnight, each a reading the release states:
+  * The layout states what a `u8` tensor's bytes are: `reads_as = "f4e2m1"` (two values a byte)
+    or `"f8e8m0"` (ModelOpt stores both as `U8`). The source serves such a tensor through a
+    `StoredView::Reads` view with the logical dtype, so an expert's packed weight is
+    `[rows, cols]` FP4, not `[rows, cols / 2]` bytes. Only `u8` expert slots may say it; any other
+    pairing is refused by name.
+  * The base's attention-geometry checks (`q_lora_rank`, `o_groups`, a grouped output's window)
+    apply only to a stack that runs MLA somewhere, and the Sinkhorn iteration count only to a
+    stack without a block residual: Inkling's relative stack states neither and is no longer
+    refused for values it does not use. A stack that runs MLA is checked as before.
+  * The tiny (`tests/fixtures/inkling-tiny`) keeps the release's 48 layers at small widths, so the
+    release's own `hf_quant_config.json` names every tensor the tiny stores: both expert formats,
+    both relative kinds and the six-layer block are the release's, not a tiny's guess.
+  Held by `described_inkling`: the classes, formats and files are the release's, and the base
+  opens the written checkpoint through the target's description alone and keeps one pass's bits
+  whole, token by token and in chunks across the window, with every scored logit inside the cap,
+  the padding negative infinity and the greedy ids pinned. The ranks through
+  `sparkflash_device::converted` come with the device arm.
+* **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
+  its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
+  inkling 79 to 0); identity and version 3 registered before the deletion.
+
+Order: V, then R, then A, C, M beside I and W; D after R, A and M; one four-node window for the
+producer capture, the version 3 capture and the speed table; S last.
+
+## 5. Each move's bit change and the check that holds it
+
+For each model, written before the run, as doc 08 section 2 did for GLM's version 4:
+
+1. Coherent greedy and sampled output on `served-gate.py`'s turns (plain, drafted, continued) and
+   the model's recorded known answers.
+2. A producer comparison against the BF16 capture (and the quantized release's own path for
+   D127), which decides faithfulness: the move must sit no further from the producer than the
+   crate's current version, or the report says why.
+3. Teacher-forced drift against the model's registered references and anchor: at least 98% top-1
+   agreement and at most 0.02 nat mean |delta NLL| for Qwen (scale-checked against its recorded TP
+   floor, 1 flip and mean KL 2.3e-04); for Inkling, inside its recorded KL of 1.2-1.55e-2 nats per
+   decision.
+4. Rule 4's speed table against the crate on alternated fresh boots.
+
+A missed bar is recorded as missed and brought to the owner (D126's precedent), never loosened.
+
+## 6. Dense
+
+The dense arm already reads the shared architecture, resolves names through
+`sparkflash_ops::naming` and launches the shared token bodies; it has no part the base lacks. Its
+move is the base's GQA (from Q1/Q2), the dense FFN on the stated walk, `Route::Base` at TP 1 and 4,
+and the deletion. Its bit change is the type move (BF16 streams where the producer is BF16) and the
+base's tiled bodies, held by the same four checks on the families it serves today.
+
+## 7. Out of scope
+
+Dory (doc 05 decision 6). Qwen's vision tower (never served; the device keeps refusing images).
+New releases. Speed work beyond rule 3's "faster body wins" and the speed table's no-regression
+bar.
+
+## 8. Stopping
+
+As doc 08 section 7: a step that cannot be made free for the released DeepSeek is reverted,
+measured and brought to the owner. A slower model after its move needs the owner's OK; a slower
+DeepSeek is not acceptable.

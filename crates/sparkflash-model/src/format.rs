@@ -163,7 +163,8 @@ impl ScaleKind {
 /// How a 4-bit format carries its tensor-wide factors.
 ///
 /// The two releases that store NVFP4 multiply the same group dequantisation by a different
-/// factor in a different place. Qwen stores a weight global (`weight_scale_2`) beside a static
+/// factor in a different place. The folded convention (ModelOpt's, first served by Qwen3.8) stores
+/// a weight global (`weight_scale_2`) beside a static
 /// activation global (`input_scale`); its body folds the weight global into the group scale
 /// before accumulation. Inkling stores a per-expert `amax` and one outer denominator per expert
 /// tensor; its body applies `amax / denominator` to the expert's output after accumulation.
@@ -173,8 +174,9 @@ impl ScaleKind {
 pub enum NvFp4Wide {
     /// No tensor-wide factor.
     None,
-    /// Qwen's weight global and static activation global: two f32 factors.
-    Qwen,
+    /// The weight global folded into the group scale, and a static activation global: two f32
+    /// factors (ModelOpt's export).
+    Folded,
     /// Inkling's per-expert amax and outer denominator: two f32 factors.
     Inkling,
 }
@@ -185,7 +187,7 @@ impl NvFp4Wide {
     pub const fn factors(self) -> usize {
         match self {
             Self::None => 0,
-            Self::Qwen | Self::Inkling => 2,
+            Self::Folded | Self::Inkling => 2,
         }
     }
 
@@ -194,7 +196,7 @@ impl NvFp4Wide {
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::Qwen => "qwen",
+            Self::Folded => "folded",
             Self::Inkling => "inkling",
         }
     }
@@ -206,20 +208,20 @@ impl NvFp4Wide {
     pub const fn leaves(self) -> Option<[&'static str; 2]> {
         match self {
             Self::None => None,
-            Self::Qwen => Some(["weight_scale_2", "input_scale"]),
+            Self::Folded => Some(["weight_scale_2", "input_scale"]),
             Self::Inkling => Some(["weight_amax", "weight_outer_scale_denominator"]),
         }
     }
 
     /// The factor a weight's decoded products are multiplied by, from its two stored values.
     ///
-    /// Qwen's weight global is the factor (the second value is the activation's static global,
+    /// The folded convention's weight global is the factor (the second value is the activation's static global,
     /// which the weight does not see); Inkling's is the amax over the outer denominator.
     #[must_use]
     pub fn factor(self, first: f32, second: f32) -> f32 {
         match self {
             Self::None => 1.0,
-            Self::Qwen => first,
+            Self::Folded => first,
             Self::Inkling => first / second,
         }
     }
@@ -319,7 +321,7 @@ impl StoredFormat {
             _ => ScaleValues::Ue8m0,
         };
         let wide = match values {
-            FormatValues::Fp4E2M1 if has_tensor(scales) => NvFp4Wide::Qwen,
+            FormatValues::Fp4E2M1 if has_tensor(scales) => NvFp4Wide::Folded,
             _ => NvFp4Wide::None,
         };
         Self {
@@ -355,9 +357,9 @@ impl StoredFormat {
         ROW_AND_GRID,
         FormatLayout::RowMajor,
     );
-    /// NVFP4 with Qwen's two tensor-wide factors: E2M1 codes, one E4M3 scale a 16-value group,
+    /// NVFP4 with the folded convention's two tensor-wide factors: E2M1 codes, one E4M3 scale a 16-value group,
     /// a weight global folded into the group scale and a static activation global.
-    pub const NVFP4_QWEN_16: Self = Self::new(
+    pub const NVFP4_FOLDED_16: Self = Self::new(
         FormatValues::Fp4E2M1,
         16,
         GROUP_AND_TENSOR,
@@ -365,9 +367,9 @@ impl StoredFormat {
     );
     /// NVFP4 with Inkling's two tensor-wide factors: E2M1 codes, one E4M3 scale a 16-value
     /// group, a per-expert amax and an outer denominator applied to the expert's output.
-    pub const NVFP4_INKLING_16: Self = Self::NVFP4_QWEN_16.with_tensor_wide(NvFp4Wide::Inkling);
-    /// The name the older code uses for Qwen's NVFP4 convention.
-    pub const NVFP4_16: Self = Self::NVFP4_QWEN_16;
+    pub const NVFP4_INKLING_16: Self = Self::NVFP4_FOLDED_16.with_tensor_wide(NvFp4Wide::Inkling);
+    /// The plain NVFP4 name: the folded convention, ModelOpt's export.
+    pub const NVFP4_16: Self = Self::NVFP4_FOLDED_16;
     /// MXFP4 in the expert arrangement: E2M1 codes with one power-of-two scale a row, every 32
     /// values along the contraction. This is the form every fp4 expert body in the tree reads, so
     /// it is the one a declaration's `mx-fp4` means.
@@ -415,7 +417,7 @@ impl StoredFormat {
 
     /// This format with a tensor-wide convention.
     ///
-    /// The factors a format stores are part of its arithmetic: Qwen's weight global is folded
+    /// The factors a format stores are part of its arithmetic: the folded convention's weight global is folded
     /// into the group scale, Inkling's per-expert factor is applied to the output.
     #[must_use]
     pub const fn with_tensor_wide(self, wide: NvFp4Wide) -> Self {
@@ -651,7 +653,7 @@ impl StoredFormat {
             "mxfp8-row" | "mx-fp8-row" | "mxfp8-rowscale" | "mx-fp8-rowscale" => {
                 Some(Self::MXFP8_ROW_32)
             }
-            "nvfp4" | "nvfp4-qwen" | "nvfp4-qwen-16" => Some(Self::NVFP4_QWEN_16),
+            "nvfp4" | "nvfp4-folded" | "nvfp4-folded-16" => Some(Self::NVFP4_FOLDED_16),
             "nvfp4-inkling" | "nvfp4-inkling-16" => Some(Self::NVFP4_INKLING_16),
             "mxfp4" | "mx-fp4" | "mxfp4-row" | "mx-fp4-row" => Some(Self::MXFP4_ROW_32),
             "mx-fp4-grid" | "mxfp4-grid" => Some(Self::MXFP4_32),
@@ -665,7 +667,7 @@ impl StoredFormat {
 ///
 /// A checkpoint whose expert format changes part-way up the stack (Inkling stores NVFP4 in
 /// blocks 0-39 and row-scaled MXFP8 above) states one entry a range. The name is the format's
-/// own spelling, `@`, and the inclusive block range: `nvfp4-qwen@0-39`.
+/// own spelling, `@`, and the inclusive block range: `nvfp4-folded@0-39`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockPartFormat {
     /// The format the range stores.
@@ -721,7 +723,7 @@ impl BlockPartFormat {
 /// The block-part formats a checkpoint's declaration lists, in the order given.
 ///
 /// The spelling is one or more [BlockPartFormat] names separated by commas:
-/// `nvfp4-qwen@0-3,mx-fp8-row@4-7`. A name without `@` is refused here, because a plain
+/// `nvfp4-folded@0-3,mx-fp8-row@4-7`. A name without `@` is refused here, because a plain
 /// declaration is the caller's single format, not a range.
 #[must_use]
 pub fn block_part_formats(name: &str) -> Option<Vec<BlockPartFormat>> {
@@ -799,7 +801,7 @@ mod tests {
         assert_eq!(
             StoredFormat::of(WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: NvFp4Wide::Qwen
+                wide: NvFp4Wide::Folded
             }),
             StoredFormat::NVFP4_16
         );
@@ -812,7 +814,7 @@ mod tests {
         assert!(!wide.same_arithmetic(StoredFormat::MXFP4_ROW_32));
         let group = StoredFormat::of(WeightFormat::NvFp4 {
             group_size: 32,
-            wide: NvFp4Wide::Qwen,
+            wide: NvFp4Wide::Folded,
         });
         assert_eq!(group.block(), 32);
         assert!(group.has_scale(ScaleKind::TensorWide));
@@ -890,8 +892,8 @@ mod tests {
 
     #[test]
     fn a_format_name_can_state_a_block_part_range() {
-        let range = BlockPartFormat::from_name("nvfp4-qwen@0-39").expect("the range spelling");
-        assert!(range.format.same_arithmetic(StoredFormat::NVFP4_QWEN_16));
+        let range = BlockPartFormat::from_name("nvfp4-folded@0-39").expect("the range spelling");
+        assert!(range.format.same_arithmetic(StoredFormat::NVFP4_FOLDED_16));
         assert_eq!((range.first, range.last), (0, 39));
         assert!(range.covers(0) && range.covers(39) && !range.covers(40));
         assert_eq!(
@@ -900,21 +902,27 @@ mod tests {
                 .format,
             StoredFormat::NVFP4_INKLING_16
         );
-        assert!(BlockPartFormat::from_name("nvfp4-qwen").is_none());
+        assert!(BlockPartFormat::from_name("nvfp4-folded").is_none());
         assert!(BlockPartFormat::from_name("nope@0-1").is_none());
     }
 
     #[test]
     fn the_two_nvfp4_conventions_round_trip_their_names() {
-        for format in [StoredFormat::NVFP4_QWEN_16, StoredFormat::NVFP4_INKLING_16] {
+        for format in [
+            StoredFormat::NVFP4_FOLDED_16,
+            StoredFormat::NVFP4_INKLING_16,
+        ] {
             let named = StoredFormat::from_name(&format.name().to_ascii_lowercase())
                 .unwrap_or_else(|| panic!("{}", format.name()));
             assert!(named.same_arithmetic(format), "{}", format.name());
         }
         assert_eq!(
-            StoredFormat::from_name("nvfp4-qwen"),
-            Some(StoredFormat::NVFP4_QWEN_16)
+            StoredFormat::from_name("nvfp4-folded"),
+            Some(StoredFormat::NVFP4_FOLDED_16)
         );
+        // The convention is named by what it does; the model-named spellings are gone.
+        assert_eq!(StoredFormat::from_name("nvfp4-qwen"), None);
+        assert_eq!(StoredFormat::from_name("nvfp4-qwen-16"), None);
         assert_eq!(
             StoredFormat::from_name("nvfp4-inkling"),
             Some(StoredFormat::NVFP4_INKLING_16)
@@ -923,9 +931,9 @@ mod tests {
 
     #[test]
     fn a_declaration_lists_the_block_part_ranges_it_states() {
-        let formats = block_part_formats("nvfp4-qwen@0-3, mx-fp8-row@4-7").expect("a list");
+        let formats = block_part_formats("nvfp4-folded@0-3, mx-fp8-row@4-7").expect("a list");
         assert_eq!(formats.len(), 2);
-        assert_eq!(formats[0].format, StoredFormat::NVFP4_QWEN_16);
+        assert_eq!(formats[0].format, StoredFormat::NVFP4_FOLDED_16);
         assert!(formats[0].covers(0) && formats[0].covers(3) && !formats[0].covers(4));
         assert_eq!(formats[1].format, StoredFormat::MXFP8_ROW_32);
         assert!(formats[1].covers(4) && formats[1].covers(7));

@@ -79,7 +79,7 @@ impl Nvfp4Kernels {
     /// Loads the wrappers from the first staged NVFP4 cubin, or `None` when none is staged.
     ///
     /// The synthetic arm stages the shape's cubin under its own name; the released Qwen geometry
-    /// stages `nvfp4_prefill_sm121_qwen`. All three carry the same eight symbols because the
+    /// stages `nvfp4_prefill_sm121_folded`. All three carry the same eight symbols because the
     /// wrapper takes its geometry as launch words.
     ///
     /// # Errors
@@ -90,10 +90,10 @@ impl Nvfp4Kernels {
         };
         let mut modules = Vec::with_capacity(8);
         let (module, prompt_qwen_gate_up) =
-            cuda.load_named(&bytes, "nvfp4_prefill_qwen_gate_up_sm121")?;
+            cuda.load_named(&bytes, "nvfp4_prefill_folded_gate_up_sm121")?;
         modules.push(module);
         let (module, prompt_qwen_down) =
-            cuda.load_named(&bytes, "nvfp4_prefill_qwen_down_sm121")?;
+            cuda.load_named(&bytes, "nvfp4_prefill_folded_down_sm121")?;
         modules.push(module);
         let (module, prompt_inkling_gate_up) =
             cuda.load_named(&bytes, "nvfp4_prefill_inkling_gate_up_sm121")?;
@@ -102,9 +102,9 @@ impl Nvfp4Kernels {
             cuda.load_named(&bytes, "nvfp4_prefill_inkling_down_sm121")?;
         modules.push(module);
         let (module, rows_qwen_gate_up) =
-            cuda.load_named(&bytes, "nvfp4_rows_qwen_gate_up_sm121")?;
+            cuda.load_named(&bytes, "nvfp4_rows_folded_gate_up_sm121")?;
         modules.push(module);
-        let (module, rows_qwen_down) = cuda.load_named(&bytes, "nvfp4_rows_qwen_down_sm121")?;
+        let (module, rows_qwen_down) = cuda.load_named(&bytes, "nvfp4_rows_folded_down_sm121")?;
         modules.push(module);
         let (module, rows_inkling_gate_up) =
             cuda.load_named(&bytes, "nvfp4_rows_inkling_gate_up_sm121")?;
@@ -168,7 +168,7 @@ impl Nvfp4Kernels {
 
 /// The cubin name candidates, in the order a staged directory is asked.
 const CANDIDATES: [&str; 4] = [
-    "nvfp4_prefill_sm121_qwen",
+    "nvfp4_prefill_sm121_folded",
     "nvfp4_prefill_sm121_i512",
     "nvfp4_prefill_sm121_i256",
     "nvfp4_prefill_sm121_i128",

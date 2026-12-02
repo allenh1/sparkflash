@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The chunk-wide prefill path on the tensor cores (kernels/qwen4_prefill_sm121.cu), with its
-//! Gated DeltaNet / Kimi Delta Attention scan in its own image (kernels/qwen4_scan_sm121.cu).
+//! The chunk-wide prefill path on the tensor cores (kernels/bulk_prefill_sm121.cu), with its
+//! Gated DeltaNet / Kimi Delta Attention scan in its own image (kernels/bulk_scan_sm121.cu).
 //!
 //! A prompt chunk runs its dense projections, its routed experts and its Gated DeltaNet recurrence
 //! here, and so do a decode step and a speculative verify ([PrefillPlan::decode], on by default).
@@ -68,14 +68,14 @@ use crate::config::Qwen4ExpConfig;
 /// The tensor-core prefill cubin this build embeds, for kernel-level tests.
 #[must_use]
 pub fn embedded_prefill_cubin() -> &'static [u8] {
-    sparkflash_kernels::images::qwen4_prefill_cubin()
+    sparkflash_kernels::images::bulk_prefill_cubin()
 }
 
 /// The Qwen3.8 scan cubin this build embeds: the Gated DeltaNet and Kimi Delta Attention kernels
 /// that used to sit at the end of the prefill image.
 #[must_use]
 pub fn embedded_scan_cubin() -> &'static [u8] {
-    sparkflash_kernels::images::qwen4_scan_cubin()
+    sparkflash_kernels::images::bulk_scan_cubin()
 }
 
 /// Tokens per layer-major prefill chunk, unless `SPARKFLASH_QWEN4_PREFILL_CHUNK` says otherwise.
@@ -111,15 +111,15 @@ pub use sparkflash_ops::gdn::{
     CONV_HISTORY, GDN_KEY, GDN_QK_ROW, GDN_VALUE, gdn_qk_row, gdn_scan_shape, gdn_scan_shape_for,
 };
 
-/// q4p_dense_rows' rows (one m16 tile) and columns (four warps of 8) a CTA, for launches of fewer
+/// bulk_dense_rows' rows (one m16 tile) and columns (four warps of 8) a CTA, for launches of fewer
 /// than GEMM_MIN_BATCH rows.
 const DENSE_ROWS_TILE: usize = 16;
 const DENSE_ROWS_COLUMNS: usize = 32;
 
-/// One matrix of a q4p_dense_rows launch: `matrix` into `output`, split `segments` ways.
+/// One matrix of a bulk_dense_rows launch: `matrix` into `output`, split `segments` ways.
 type DenseRows<'a> = (&'a Mat<Bf16>, Deviceptr, usize);
 
-/// The partials and tickets a q4p_dense_rows launch of `group` over `batch` rows takes: none for
+/// The partials and tickets a bulk_dense_rows launch of `group` over `batch` rows takes: none for
 /// an unsplit matrix, whose CTAs store their own finished outputs.
 fn dense_rows_need(group: &[DenseRows], batch: usize) -> (usize, usize) {
     group.iter().filter(|(_, _, segments)| *segments > 1).fold(
@@ -323,9 +323,9 @@ impl PrefillKernels {
     /// The GDN scan body a plan names ([sparkflash_ops::scan::ScanPlan]).
     fn gdn_scan_named(&self, symbol: &str) -> Result<Bound, String> {
         match symbol {
-            "q4p_gdn_scan" => Ok(self.gdn_scan),
-            "q4p_gdn_scan_64_64" => Ok(self.gdn_scan_64_64),
-            "q4p_gdn_scan_128_256" => Ok(self.gdn_scan_128_256),
+            "bulk_gdn_scan" => Ok(self.gdn_scan),
+            "bulk_gdn_scan_64_64" => Ok(self.gdn_scan_64_64),
+            "bulk_gdn_scan_128_256" => Ok(self.gdn_scan_128_256),
             other => Err(format!("the prefill image loads no GDN scan named {other}")),
         }
     }
@@ -334,21 +334,21 @@ impl PrefillKernels {
         if embedded_prefill_cubin().is_empty() {
             return Err(
                 "this build has no Qwen4-Exp prefill cubin: rebuild on a host with nvcc so \
-                 the shared sparkflash-kernels build script compiles kernels/qwen4_prefill_sm121.cu"
+                 the shared sparkflash-kernels build script compiles kernels/bulk_prefill_sm121.cu"
                     .to_owned(),
             );
         }
         if embedded_scan_cubin().is_empty() {
             return Err(
                 "this build has no Qwen4-Exp scan cubin: rebuild on a host with nvcc so \
-                 the shared sparkflash-kernels build script compiles kernels/qwen4_scan_sm121.cu"
+                 the shared sparkflash-kernels build script compiles kernels/bulk_scan_sm121.cu"
                     .to_owned(),
             );
         }
         let named = |name: &'static str, precision: Precision| -> Result<Bound, String> {
             Bound::new(
                 cuda,
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 embedded_prefill_cubin(),
                 name,
                 precision,
@@ -358,20 +358,20 @@ impl PrefillKernels {
         let scan = |name: &'static str, precision: Precision| -> Result<Bound, String> {
             Bound::new(
                 cuda,
-                Image::Qwen4Scan,
+                Image::BulkScan,
                 embedded_scan_cubin(),
                 name,
                 precision,
             )
         };
         Ok(Self {
-            dense_mma: named("q4p_dense_mma", Precision::Bf16)?,
-            dense_fp8: named("q4p_dense_fp8", Precision::Fp8E4M3)?,
-            dense_rows: named("q4p_dense_rows", Precision::Bf16)?,
-            hyper_up_rows: named("q4p_hyper_up_rows", Precision::Bf16)?,
-            gemm_rows: named("q4p_gemm_rows", Precision::Bf16)?,
-            epilogue: named("q4p_epilogue", Precision::Bf16)?,
-            split_bf16: named("q4p_split_bf16", Precision::Bf16)?,
+            dense_mma: named("bulk_dense_mma", Precision::Bf16)?,
+            dense_fp8: named("bulk_dense_fp8", Precision::Fp8E4M3)?,
+            dense_rows: named("bulk_dense_rows", Precision::Bf16)?,
+            hyper_up_rows: named("bulk_hyper_up_rows", Precision::Bf16)?,
+            gemm_rows: named("bulk_gemm_rows", Precision::Bf16)?,
+            epilogue: named("bulk_epilogue", Precision::Bf16)?,
+            split_bf16: named("bulk_split_bf16", Precision::Bf16)?,
             // The routed-expert plan is the shared image (kernels/moe_plan_sm121.cu), as the
             // token path's is: one counting pass, one item layout, four callers.
             moe_plan: {
@@ -386,24 +386,24 @@ impl PrefillKernels {
                     Precision::Bf16,
                 )?
             },
-            moe_gate_up: named("q4p_moe_gate_up", Precision::NvFp4)?,
-            moe_down: named("q4p_moe_down", Precision::NvFp4)?,
-            moe_rows_gate_up: named("q4p_moe_rows_gate_up", Precision::NvFp4)?,
-            moe_rows_down: named("q4p_moe_rows_down", Precision::NvFp4)?,
-            moe_gate_up_fp8: named("q4p_moe_gate_up_fp8", Precision::Fp8E4M3)?,
-            moe_swiglu_fp8: named("q4p_moe_swiglu_fp8", Precision::Fp8E4M3)?,
-            moe_down_fp8: named("q4p_moe_down_fp8", Precision::Fp8E4M3)?,
+            moe_gate_up: named("bulk_moe_gate_up", Precision::NvFp4)?,
+            moe_down: named("bulk_moe_down", Precision::NvFp4)?,
+            moe_rows_gate_up: named("bulk_moe_rows_gate_up", Precision::NvFp4)?,
+            moe_rows_down: named("bulk_moe_rows_down", Precision::NvFp4)?,
+            moe_gate_up_fp8: named("bulk_moe_gate_up_fp8", Precision::Fp8E4M3)?,
+            moe_swiglu_fp8: named("bulk_moe_swiglu_fp8", Precision::Fp8E4M3)?,
+            moe_down_fp8: named("bulk_moe_down_fp8", Precision::Fp8E4M3)?,
             gdn: GdnChunk::new(
                 ChunkConv::new(
-                    scan("q4p_gdn_conv", Precision::Bf16)?,
-                    scan("q4p_gdn_conv_state", Precision::Bf16)?,
+                    scan("bulk_gdn_conv", Precision::Bf16)?,
+                    scan("bulk_gdn_conv_state", Precision::Bf16)?,
                 )?,
-                scan("q4p_gdn_prep", Precision::Bf16)?,
-                GatedNorm::new(scan("q4p_gdn_gate", Precision::Bf16)?)?,
+                scan("bulk_gdn_prep", Precision::Bf16)?,
+                GatedNorm::new(scan("bulk_gdn_gate", Precision::Bf16)?)?,
             )?,
-            gdn_scan: scan("q4p_gdn_scan", Precision::Bf16)?,
-            gdn_scan_64_64: scan("q4p_gdn_scan_64_64", Precision::Bf16)?,
-            gdn_scan_128_256: scan("q4p_gdn_scan_128_256", Precision::Bf16)?,
+            gdn_scan: scan("bulk_gdn_scan", Precision::Bf16)?,
+            gdn_scan_64_64: scan("bulk_gdn_scan_64_64", Precision::Bf16)?,
+            gdn_scan_128_256: scan("bulk_gdn_scan_128_256", Precision::Bf16)?,
         })
     }
 }
@@ -423,7 +423,7 @@ pub(super) struct PrefillScratch {
     /// [tokens][value heads] (decay factor, beta).
     gdn_decay_beta: Deviceptr,
     /// The FP8 routed experts' grouped prefill output: items of 32 rows x 2 * intermediate f32
-    /// columns (gate then up), which q4p_moe_swiglu_fp8 reduces to [slots][intermediate].
+    /// columns (gate then up), which bulk_moe_swiglu_fp8 reduces to [slots][intermediate].
     moe_gate_up: Deviceptr,
 }
 
@@ -498,7 +498,7 @@ impl DeviceSequence {
     ///
     /// `epilogue` and `scale` are the token GEMM's: 1 = silu(v / scale), 2 = sigmoid(v / scale)
     /// scaled to two. A matrix too narrow to fill the GPU splits its inner dimension over the
-    /// grid's third axis and q4e_gemm_reduce adds the slices in order, applying the epilogue.
+    /// grid's third axis and token_gemm_reduce adds the slices in order, applying the epilogue.
     ///
     /// The split is chosen per DENSE_ROWS piece of the chunk. A row's sums depend on the split and
     /// nothing else in the launch, so whole pieces go in one launch, as many as the partials hold.
@@ -545,7 +545,7 @@ impl DeviceSequence {
     }
 
     /// A block-scaled FP8 projection over the chunk on the shared 128 x 128 tensor-core tile
-    /// (q4p_dense_fp8), the tile GLM's FP8 projections run, with Qwen's BF16 tile scales. Returns
+    /// (bulk_dense_fp8), the tile GLM's FP8 projections run, with Qwen's BF16 tile scales. Returns
     /// false, launching nothing, when the plan keeps chunks off the tensor cores or the shape does
     /// not fit the tile (rows of 32, whole 128-column tiles, 16-byte aligned operands); the caller
     /// then runs the block-scaled GEMV. A row's sums are that row's alone in an order fixed by the
@@ -622,9 +622,9 @@ impl DeviceSequence {
     /// Projections of one `input` over `batch` rows, each into its own output.
     ///
     /// A few rows on the tensor cores put the matrices whose epilogues agree in one
-    /// q4p_dense_rows launch, up to four, each at its own split, as many as the partials and
+    /// bulk_dense_rows launch, up to four, each at its own split, as many as the partials and
     /// tickets hold, and up to two matrices off the tile ride along on the first as
-    /// q4p_gemm_rows CTAs: a layer's projections of one input then cost one launch where they
+    /// bulk_gemm_rows CTAs: a layer's projections of one input then cost one launch where they
     /// cost one each, and every output has the bits its own launch gives it. Everything else - a
     /// wide chunk, the token kernels, a rider past what the partials hold - is [Self::gemm] a
     /// matrix at a time.
@@ -711,9 +711,9 @@ impl DeviceSequence {
     }
 
     /// The hyper connection's up projection of `low` and its mix of the `normed` streams into
-    /// `mixed` over a few rows, as one q4p_hyper_up_rows launch: the bits [Self::gemm] of `up`
-    /// and q4e_hyper_mix give, without the raw sums' round trip or the mix's launch. Returns
-    /// false, launching nothing, where that pair does not run as one q4p_dense_rows launch and the
+    /// `mixed` over a few rows, as one bulk_hyper_up_rows launch: the bits [Self::gemm] of `up`
+    /// and token_hyper_mix give, without the raw sums' round trip or the mix's launch. Returns
+    /// false, launching nothing, where that pair does not run as one bulk_dense_rows launch and the
     /// mix (a wide chunk, the token kernels, a split up projection, a shape off the tile) or the
     /// streams are more than its four warps; the caller then runs the pair.
     pub(super) fn hyper_up_rows(
@@ -759,7 +759,7 @@ impl DeviceSequence {
         Ok(true)
     }
 
-    /// The partials and tickets a q4p_gemm_rows launch of `matrix` over `batch` rows takes.
+    /// The partials and tickets a bulk_gemm_rows launch of `matrix` over `batch` rows takes.
     fn rider_need(&self, matrix: &Mat<Bf16>, batch: usize) -> (usize, usize) {
         let split = self.token_split(matrix, batch);
         let count = batch * matrix.rows();
@@ -770,8 +770,8 @@ impl DeviceSequence {
         }
     }
 
-    /// One q4p_dense_rows launch of `group` over `batch` rows, each matrix at its own split, and
-    /// the `riders` (at most two) that run beside it, each as its own q4p_gemm_rows launch would:
+    /// One bulk_dense_rows launch of `group` over `batch` rows, each matrix at its own split, and
+    /// the `riders` (at most two) that run beside it, each as its own bulk_gemm_rows launch would:
     /// its split and epilogue, its slices and counters in the partials region past the group's.
     fn dense_rows_launch(
         &self,
@@ -844,7 +844,7 @@ impl DeviceSequence {
             return Err(BackendError::new(
                 "qwen4_prefill",
                 format!(
-                    "a q4p_dense_rows launch of {} matrices and {} riders over {batch} rows needs \
+                    "a bulk_dense_rows launch of {} matrices and {} riders over {batch} rows needs \
                      {partials} partials and {tiles} tickets, past the {GEMM_PARTIAL_FLOATS} and \
                      {GEMM_SPLIT_TICKETS} there are",
                     group.len(),
@@ -899,7 +899,7 @@ impl DeviceSequence {
         } else {
             output
         };
-        // A few rows take q4p_dense_rows, the same sums on a tile cut for them, which adds a split
+        // A few rows take bulk_dense_rows, the same sums on a tile cut for them, which adds a split
         // tile's slices and applies the epilogue itself.
         if batch < GEMM_MIN_BATCH {
             return self.dense_rows_launch(
@@ -961,7 +961,7 @@ impl DeviceSequence {
     /// `expert_accumulator`. An expert's weights are read once per item: at a 512-token chunk
     /// (ten rows an expert on average) about once per chunk, at 4,096 about three times, by
     /// items next to each other in the grid. A few rows - a decode step, a verify - take the
-    /// q4p_moe_rows forms, the same sums on a tile cut for them, when both K dimensions are whole
+    /// bulk_moe_rows forms, the same sums on a tile cut for them, when both K dimensions are whole
     /// stage pairs.
     pub(super) fn routed_experts_mma(
         &self,
@@ -1068,8 +1068,8 @@ impl DeviceSequence {
     /// batches.
     ///
     /// The token path's FP8 experts are one CTA an expert run on CUDA cores; a prefill chunk
-    /// sorts the same slots into items and runs them through q4p_moe_gate_up_fp8 /
-    /// q4p_moe_down_fp8, which instantiate the shared body with Qwen's BF16 128 x 128 tile
+    /// sorts the same slots into items and runs them through bulk_moe_gate_up_fp8 /
+    /// bulk_moe_down_fp8, which instantiate the shared body with Qwen's BF16 128 x 128 tile
     /// scales. Gate and up read the item's token row and write its slot row (the plan's
     /// permutation included) of one [slots][2 * intermediate] f32 buffer, SwiGLU maps those rows
     /// into [slots][intermediate], and down applies the slot's routing weight from the
@@ -1191,7 +1191,7 @@ impl DeviceSequence {
     /// other than the one the scan is compiled for.
     ///
     /// `snapshot` is the verify's (conv windows, rows, region stride): region r receives the
-    /// windows after row r, for the first `rows` rows, as q4e_gdn_conv writes them.
+    /// windows after row r, for the first `rows` rows, as token_gdn_conv writes them.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn gdn_chunk(
         &self,

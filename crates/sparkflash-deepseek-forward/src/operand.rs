@@ -389,10 +389,10 @@ mod tests {
         assert_eq!(expert.grid_bytes, 0);
         // NVFP4's per-16 E4M3 group plane is one row per output row, and two f32 factors ride
         // beside it: Qwen's two globals, or Inkling's amax and outer denominator.
-        let qwen = ScalePlanes::of(StoredFormat::NVFP4_QWEN_16, 512, 5120);
+        let qwen = ScalePlanes::of(StoredFormat::NVFP4_FOLDED_16, 512, 5120);
         assert_eq!(qwen.group_bytes, 512 * 320);
         assert_eq!(qwen.grid_bytes, 0);
-        assert_eq!(qwen.tensor_wide, NvFp4Wide::Qwen);
+        assert_eq!(qwen.tensor_wide, NvFp4Wide::Folded);
         assert_eq!(qwen.total_bytes(), 512 * 320 + 8);
         let inkling = ScalePlanes::of(StoredFormat::NVFP4_INKLING_16, 512, 5120);
         assert_eq!(inkling.group_bytes, qwen.group_bytes);
@@ -401,13 +401,13 @@ mod tests {
 
     #[test]
     fn the_two_nvfp4_conventions_are_not_one_format() {
-        assert!(!StoredFormat::NVFP4_QWEN_16.same_arithmetic(StoredFormat::NVFP4_INKLING_16));
+        assert!(!StoredFormat::NVFP4_FOLDED_16.same_arithmetic(StoredFormat::NVFP4_INKLING_16));
         assert_eq!(
-            ActivationForm::of(StoredFormat::NVFP4_QWEN_16),
+            ActivationForm::of(StoredFormat::NVFP4_FOLDED_16),
             Some(ActivationForm::Bf16Rows)
         );
         let names = |symbol: &str| match symbol {
-            "qwen_nvfp4" => Some(StoredFormat::NVFP4_QWEN_16),
+            "qwen_nvfp4" => Some(StoredFormat::NVFP4_FOLDED_16),
             "inkling_nvfp4" => Some(StoredFormat::NVFP4_INKLING_16),
             _ => None,
         };

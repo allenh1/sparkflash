@@ -21,7 +21,8 @@
 //! the causal conv over the block's history, the delta-rule step on its recurrent state and the
 //! gated RMSNorm by `z`. `attn.out_proj` projects the normed heads back into BF16 rows. The
 //! activations are the ones the Qwen3-Next release and the device's kernels take: SiLU after the
-//! conv and on the gate (the config refuses another gate), softplus inside the decay and sigmoid
+//! conv, SiLU on the gate (a sigmoid where the architecture states one,
+//! [crate::config::StatedWiring::gdn_sigmoid_gate]), softplus inside the decay and sigmoid
 //! of beta, each the stack's own exact form.
 //!
 //! A Kimi Delta Attention block (GLM-5.3-Flash's linear attention) projects q, k and v, the
@@ -159,7 +160,12 @@ pub(crate) fn recurrent_attention_forward(
     };
     let activations = GdnActivations {
         conv: &linalg::silu,
-        gate: &linalg::silu,
+        // The output gate is the architecture's (silu, or Qwen3.8's sigmoid).
+        gate: if config.stated().gdn_sigmoid_gate {
+            &linalg::sigmoid
+        } else {
+            &linalg::silu
+        },
         softplus: &super::moe::softplus,
         sigmoid: &linalg::sigmoid,
     };

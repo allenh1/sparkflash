@@ -148,6 +148,8 @@ pub fn plan_grid(width: usize, height: usize, geometry: &Geometry) -> Grid {
     grid
 }
 
+pub mod inkling;
+
 /// GLM-5.3-Flash's plan constants (`Glm5NextImageProcessor`, `image_processing_glm5_next.py`).
 ///
 /// Its budgets are counted in **tokens**, not pixels: one token is `temporal * cell * cell`

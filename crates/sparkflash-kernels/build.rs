@@ -661,7 +661,7 @@ __global__ void sparkflash_roce_abi_probe(RoceOneShotSlot *slot, uint64_t *sink)
 /// baseline/kernel_baseline.txt records their cubins. Every one of the fifty-two is probed on every
 /// build: a kernel that is only ever compiled by hand on a GPU host is a kernel nobody has
 /// type-checked, and the CI cuda-tests job runs exactly this probe.
-const PROBED_KERNELS: [(&str, &str); 52] = [
+const PROBED_KERNELS: [(&str, &str); 51] = [
     ("mega_mhc_sm121.cu", "mega_mhc_sm121"),
     ("b12x_mxfp8_dense_sm121.cu", "b12x_mxfp8_dense_sm121"),
     ("b12x_mxfp8_dense_m1_sm121.cu", "b12x_mxfp8_dense_m1_sm121"),
@@ -729,11 +729,10 @@ const PROBED_KERNELS: [(&str, &str); 52] = [
     ("inkling_conv_sm121.cu", "inkling_conv_sm121"),
     ("inkling_epilogue_sm121.cu", "inkling_epilogue_sm121"),
     ("inkling_moe_sm121.cu", "inkling_moe_sm121"),
-    ("inkling_vision_sm121.cu", "inkling_vision_sm121"),
     ("inkling_draft_sm121.cu", "inkling_draft_sm121"),
     // NVFP4 routed-expert wrappers over the shared prefill tile. The source has no stem-cubin
     // instance: its cubins are the released expert geometries and the synthetic per-world
-    // shapes (`nvfp4_prefill_sm121_qwen`, `_inkling`, `_i512`, `_i256`, `_i128`), and the
+    // shapes (`nvfp4_prefill_sm121_folded`, `_inkling`, `_i512`, `_i256`, `_i128`), and the
     // wrappers take their geometry as launch words. The combined translation unit therefore
     // skips it; each of its instance groups is still probed on its own below.
     ("nvfp4_prefill_sm121.cu", "nvfp4_prefill_sm121"),
@@ -758,34 +757,34 @@ const M4_COMMON_HEADER: &str = "m4_common_sm121.cuh";
 /// every read on `sparkflash_model_cubin`.
 const MODEL_IMAGES: &[(&str, &str, &str)] = &[
     (
-        "qwen4_exp_sm121.cu",
-        "qwen4_exp_sm121.cubin",
-        "SPARKFLASH_QWEN4_CUBIN",
+        "token_sm121.cu",
+        "token_sm121.cubin",
+        "SPARKFLASH_TOKEN_CUBIN",
     ),
     (
-        "qwen4_attn_sm121.cu",
-        "qwen4_attn_sm121.cubin",
-        "SPARKFLASH_QWEN4_ATTN_CUBIN",
+        "token_attention_sm121.cu",
+        "token_attention_sm121.cubin",
+        "SPARKFLASH_TOKEN_ATTENTION_CUBIN",
     ),
     (
-        "qwen4_moe_sm121.cu",
-        "qwen4_moe_sm121.cubin",
-        "SPARKFLASH_QWEN4_MOE_CUBIN",
+        "token_experts_sm121.cu",
+        "token_experts_sm121.cubin",
+        "SPARKFLASH_TOKEN_EXPERTS_CUBIN",
     ),
     (
-        "qwen4_prefill_sm121.cu",
-        "qwen4_prefill_sm121.cubin",
-        "SPARKFLASH_QWEN4_PREFILL_CUBIN",
+        "bulk_prefill_sm121.cu",
+        "bulk_prefill_sm121.cubin",
+        "SPARKFLASH_BULK_PREFILL_CUBIN",
     ),
     (
-        "qwen4_scan_sm121.cu",
-        "qwen4_scan_sm121.cubin",
-        "SPARKFLASH_QWEN4_SCAN_CUBIN",
+        "bulk_scan_sm121.cu",
+        "bulk_scan_sm121.cubin",
+        "SPARKFLASH_BULK_SCAN_CUBIN",
     ),
     (
         "dflash2_sm121.cu",
         "dflash2_sm121.cubin",
-        "SPARKFLASH_QWEN4_DFLASH2_CUBIN",
+        "SPARKFLASH_DFLASH2_CUBIN",
     ),
     (
         "block_prefill_sm121.cu",

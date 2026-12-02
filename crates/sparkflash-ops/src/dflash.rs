@@ -145,7 +145,7 @@ unsafe impl Sync for Dflash2Kernels {}
 
 impl Dflash2Kernels {
     fn load(cuda: &Cuda) -> Result<Self, String> {
-        let token = sparkflash_kernels::images::qwen4_exp_cubin();
+        let token = sparkflash_kernels::images::token_cubin();
         if embedded_dflash2_cubin().is_empty() || token.is_empty() {
             return Err(
                 "this build has no Qwen4-Exp DFlash 2 cubin: rebuild on a host with nvcc so \
@@ -166,13 +166,13 @@ impl Dflash2Kernels {
             topk_partial: named(embedded_dflash2_cubin(), "q4d_topk_partial")?,
             topk_final: named(embedded_dflash2_cubin(), "q4d_topk_final")?,
             select: named(embedded_dflash2_cubin(), "q4d_select")?,
-            quantize: named(token, "q4e_quantize_e4m3_rows")?,
-            gemv_e4m3: named(token, "q4e_gemv_tiled_e4m3")?,
-            rmsnorm: named(token, "q4e_rmsnorm")?,
-            rope: named(token, "q4e_rope")?,
-            swiglu: named(token, "q4e_swiglu")?,
-            add: named(token, "q4e_add")?,
-            copy_flat: named(token, "q4e_copy_flat")?,
+            quantize: named(token, "token_quantize_e4m3_rows")?,
+            gemv_e4m3: named(token, "token_gemv_tiled_e4m3")?,
+            rmsnorm: named(token, "token_rmsnorm")?,
+            rope: named(token, "token_rope")?,
+            swiglu: named(token, "token_swiglu")?,
+            add: named(token, "token_add")?,
+            copy_flat: named(token, "token_copy_flat")?,
         })
     }
 }
@@ -1003,7 +1003,7 @@ fn topk_threads(candidates: usize) -> Result<u32, BackendError> {
 }
 
 /// `output = matrix input` over an E4M3 matrix ([GpuMatE4m3]) for up to GEMV_MAX_BATCH rows, by
-/// `kernel` (`q4e_gemv_tiled_e4m3`) on `device`'s stream: the tiled kernel at every width. The
+/// `kernel` (`token_gemv_tiled_e4m3`) on `device`'s stream: the tiled kernel at every width. The
 /// drafter's projections and the head copy drafts score with, the block drafter's and an MTP
 /// layer's alike.
 ///

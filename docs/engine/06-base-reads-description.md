@@ -527,8 +527,10 @@ The vision tower is the second family moved. `kernels/opt_vision_sm121.cu` expor
 symbols that the forward and the Inkling tower load by name from `opt_vision_sm121.cubin`:
 `opt_vision_patchify`, `opt_vision_patchify_16`, `opt_vision_gemm`, `opt_vision_rmsnorm`,
 `opt_vision_rope`, `opt_vision_attn`, `opt_vision_swiglu`, `opt_vision_unfold`,
-`opt_vision_span_rows` and `opt_vision_route`. `kernels/inkling_vision_sm121.cu` includes the
-source, so it is the one file outside the family that had to name the same shapes.
+`opt_vision_span_rows` and `opt_vision_route`. `kernels/inkling_vision_sm121.cu` included the
+source, so it was the one file outside the family that had to name the same shapes (doc 09 I
+later moved Inkling's four tower bodies into this source by operation, and `kernels/inkling_sm121.cu`
+now states their instances).
 
 **Shape keys.** The `vision` family takes seven values: `hidden` (1024), `heads` (16),
 `patch` (14 or 16), `intermediate` (2816), `out_hidden` (5120), `experts` (384) and
@@ -574,7 +576,7 @@ bodies, also kept its baseline bytes:
 | released cubin | bytes | sha256 |
 | --- | --- | --- |
 | `opt_vision_sm121` | 320,072 | `15e75fc99d144ae0d6c8bf1da414321a60988e9fad67d12e1468ad05cac50c6f` |
-| `inkling_vision_sm121` (composed) | 345,000 | `5b7687fbd3149c167701d643d63510699283a7ded9d68fe6c9ef131ac294d77d` |
+| `inkling_vision_sm121` (composed, before doc 09 I) | 345,000 | `5b7687fbd3149c167701d643d63510699283a7ded9d68fe6c9ef131ac294d77d` |
 
 The second shape built alone as `opt_vision_span_rows_4096_sm121.cubin` (6,000 bytes;
 `f360dce773125799222428a580b755ae7ef34694fc99d1a09c2c1065ff23d975`), contains only

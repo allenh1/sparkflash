@@ -13,8 +13,8 @@ serve both families. The differences are branches on the configuration:
 | Qwen3.8 | Qwen3.5/3.6 | Device path |
 |---|---|---|
 | Four-stream hyper-connections | Plain residual (`hc_count = 1`), zero-centred `1 + w` norms | Hyper blocks are norm-only (no mixer); the injection weights are ones, so the inject and combine kernels are unchanged |
-| QSA indexer selection | Full causal gated GQA, `head_dim` 256, partial rotary 0.25 | `q4e_attn_full` + `q4e_attn_full_combine`: 256-key tiles, up to 16 splits a row |
-| BF16 dense projections | 128x128-tile E4M3 dense projections and experts | `q4e_gemv_tiled_e4m3_tile` (decode, batch-invariant) and the `q4p_dense_fp8` MMA (prefill chunks) |
+| QSA indexer selection | Full causal gated GQA, `head_dim` 256, partial rotary 0.25 | `token_attn_full` + `token_attn_full_combine`: 256-key tiles, up to 16 splits a row |
+| BF16 dense projections | 128x128-tile E4M3 dense projections and experts | `token_gemv_tiled_e4m3_tile` (decode, batch-invariant) and the `bulk_dense_fp8` MMA (prefill chunks) |
 | n-gram PLE | none | not built |
 
 FP8 weights are computed W8A16: the f32 activation multiplies the dequantised weight, as the

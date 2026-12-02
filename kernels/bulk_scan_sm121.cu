@@ -15,18 +15,18 @@
 // Qwen3.8-Flash-Next (Qwen4-Exp) linear-attention scan kernels, TP=1.
 //
 // The Gated DeltaNet and Kimi Delta Attention recurrences, split out of
-// kernels/qwen4_prefill_sm121.cu into their own image so a model arm that only needs the scan
+// kernels/bulk_prefill_sm121.cu into their own image so a model arm that only needs the scan
 // loads only the scan:
 //
-//   - q4p_gdn_conv / q4p_gdn_conv_state: the causal depthwise conv, parallel over the chunk's
+//   - bulk_gdn_conv / bulk_gdn_conv_state: the causal depthwise conv, parallel over the chunk's
 //     tokens instead of stepping through them.
-//   - q4p_gdn_prep / q4p_gdn_scan / q4p_gdn_gate: the Gated DeltaNet recurrence with the state in
+//   - bulk_gdn_prep / bulk_gdn_scan / bulk_gdn_gate: the Gated DeltaNet recurrence with the state in
 //     registers, so a token step is two short FMA chains and two shuffle reductions instead of
 //     three block-wide reductions.
-//   - q4p_kda_prep / q4p_kda_scan: the same recurrence with Kimi Delta Attention's decay, one
-//     factor a key channel (GLM-5.3-Flash), from the token cubin's q4e_kda_decay.
+//   - bulk_kda_prep / bulk_kda_scan: the same recurrence with Kimi Delta Attention's decay, one
+//     factor a key channel (GLM-5.3-Flash), from the token cubin's token_kda_decay.
 //
-// This translation unit compiles on its own: it copies q4p_silu from the prefill image and
+// This translation unit compiles on its own: it copies bulk_silu from the prefill image and
 // includes the shared cp.async helpers and OPT_PDL_ENTRY instead of including qwen4_prefill.
 //
 // Attribution:
@@ -36,7 +36,7 @@
 //     DeltaNet recurrence is that of Yang, Kautz and Hatamizadeh, "Gated Delta Networks:
 //     Improving Mamba2 with Delta Rule" (ICLR 2025), computed here as a sequential scan in the
 //     same order as this crate's host oracle (src/forward.rs).
-//   - Kimi Delta Attention's per-channel decay (q4p_kda_*) is the method of Kimi Team et al.,
+//   - Kimi Delta Attention's per-channel decay (bulk_kda_*) is the method of Kimi Team et al.,
 //     "Kimi Linear: An Expressive, Efficient Attention Architecture" (arXiv:2510.26692), as Z.ai's
 //     GLM-5.3-Flash release (MIT License) uses it; it is checked against the shared host delta
 //     rule in crates/sparkflash-weights/src/linear_attention.rs.
@@ -53,13 +53,13 @@
 
 // om_smem, om_cp16, om_commit and om_wait: the cp.async stage copy the scan pipelines with.
 #include "opt_mma_common_sm121.cuh"
-// Every q4p kernel opens with OPT_PDL_ENTRY: the host launches them with programmatic stream
+// Every bulk kernel opens with OPT_PDL_ENTRY: the host launches them with programmatic stream
 // serialization, as it does the token cubin's.
 #include "opt_pdl_sm121.cuh"
-#include "q4e_common_sm121.cuh"
+#include "token_common_sm121.cuh"
 
 // The shared header's gate, under the name this image used.
-#define q4p_silu q4e_silu
+#define bulk_silu token_silu
 
 
 // ---------------------------------------------------------------------------------------------
@@ -71,25 +71,25 @@
 // Qwen configuration is (128, 128). A compile-time stride keeps the state cells a lane owns at
 // immediate offsets from one base pointer, where a runtime stride had ptxas hold hoisted 64-bit
 // addresses and spill.
-#define Q4P_GDN_TILE 8
+#define BULK_GDN_TILE 8
 
 // Four padding floats after every 32 keys, so the key quarters a warp reads at one offset sit on
 // different banks. The staged row is q then k, each padded.
-__device__ __forceinline__ int q4p_gdn_pad(int key) {
+__device__ __forceinline__ int bulk_gdn_pad(int key) {
     return key + (key >> 5) * 4;
 }
 
 template <int K_DIM>
-__device__ __forceinline__ constexpr int q4p_gdn_half() {
+__device__ __forceinline__ constexpr int bulk_gdn_half() {
     return K_DIM + (K_DIM >> 3);
 }
 
 // The causal depthwise conv history a chunk carries (taps - 1 rows); the released configuration
 // has four taps.
-#define Q4P_CONV_HISTORY 8
+#define BULK_CONV_HISTORY 8
 
 // The conv's raw input row j of the chunk, or for j < 0 the carried history row history + j.
-__device__ __forceinline__ float q4p_conv_input(const float* __restrict__ raw,
+__device__ __forceinline__ float bulk_conv_input(const float* __restrict__ raw,
                                                 const float* __restrict__ state, int j,
                                                 int history, int width, int column) {
     return j >= 0 ? raw[(unsigned long long)j * width + column]
@@ -98,11 +98,11 @@ __device__ __forceinline__ float q4p_conv_input(const float* __restrict__ raw,
 
 // The causal depthwise conv1d with SiLU over a whole chunk, one thread per (column, token): row
 // t reads raw rows t - history .. t, and rows before the chunk from the carried history. The
-// token kernel q4e_gdn_conv walks the chunk one token at a time per column and shifts the history
+// token kernel token_gdn_conv walks the chunk one token at a time per column and shifts the history
 // through global memory at every step; this one has no step, and computes each output with the
-// same products in the same order. Grid (width / 256, tokens), 256 threads; q4p_gdn_conv_state
+// same products in the same order. Grid (width / 256, tokens), 256 threads; bulk_gdn_conv_state
 // advances the history afterwards.
-extern "C" __global__ void q4p_gdn_conv(const float* __restrict__ raw,
+extern "C" __global__ void bulk_gdn_conv(const float* __restrict__ raw,
                                         const float* __restrict__ state,
                                         const __nv_bfloat16* __restrict__ weight,
                                         float* __restrict__ out, int width, int taps) {
@@ -115,29 +115,29 @@ extern "C" __global__ void q4p_gdn_conv(const float* __restrict__ raw,
     const int history = taps - 1;
     float accumulator = 0.0f;
     for (int tap = 0; tap < taps; ++tap) {
-        const float source = q4p_conv_input(raw, state, t - (history - tap), history, width, column);
+        const float source = bulk_conv_input(raw, state, t - (history - tap), history, width, column);
         accumulator += __bfloat162float(weight[column * taps + tap]) * source;
     }
-    out[(unsigned long long)t * width + column] = q4p_silu(accumulator);
+    out[(unsigned long long)t * width + column] = bulk_silu(accumulator);
 }
 
 // Advance the conv history past a chunk of `batch` rows: row r becomes input row
 // batch - history + r. When snapshot is non-null, region t of it (region_stride floats apart)
-// receives the history as it stood after row t, for t < snapshot_rows, as q4e_gdn_conv writes it. Grid
-// (width / 256), 256 threads; taps - 1 is at most Q4P_CONV_HISTORY (the host checks).
-extern "C" __global__ void q4p_gdn_conv_state(const float* __restrict__ raw,
+// receives the history as it stood after row t, for t < snapshot_rows, as token_gdn_conv writes it. Grid
+// (width / 256), 256 threads; taps - 1 is at most BULK_CONV_HISTORY (the host checks).
+extern "C" __global__ void bulk_gdn_conv_state(const float* __restrict__ raw,
                                               float* __restrict__ state, int width, int taps,
                                               int batch, float* __restrict__ snapshot,
                                               int snapshot_rows, long long region_stride) {
     OPT_PDL_ENTRY();
     const int column = blockIdx.x * blockDim.x + threadIdx.x;
     const int history = taps - 1;
-    if (column >= width || history <= 0 || history > Q4P_CONV_HISTORY) {
+    if (column >= width || history <= 0 || history > BULK_CONV_HISTORY) {
         return;
     }
-    float carried[Q4P_CONV_HISTORY];
+    float carried[BULK_CONV_HISTORY];
 #pragma unroll
-    for (int r = 0; r < Q4P_CONV_HISTORY; ++r) {
+    for (int r = 0; r < BULK_CONV_HISTORY; ++r) {
         if (r < history) {
             carried[r] = state[(unsigned long long)r * width + column];
         }
@@ -146,7 +146,7 @@ extern "C" __global__ void q4p_gdn_conv_state(const float* __restrict__ raw,
     auto input = [&](int j) {
         float value = 0.0f;
 #pragma unroll
-        for (int r = 0; r < Q4P_CONV_HISTORY; ++r) {
+        for (int r = 0; r < BULK_CONV_HISTORY; ++r) {
             if (r < history && j == r - history) {
                 value = carried[r];
             }
@@ -169,10 +169,10 @@ extern "C" __global__ void q4p_gdn_conv_state(const float* __restrict__ raw,
 // Per (token, key head): the L2-normalised query (also scaled by 1/sqrt(key_dim)) and key, laid
 // out as the scan stages them; per (token, value head of the group): the decay factor and beta.
 // With kChannel (Kimi Delta Attention) the decay is one factor a key channel, which the scan
-// reads from q4e_kda_decay's buffer, so the head's factor is written as 1 and a, a_log and
+// reads from token_kda_decay's buffer, so the head's factor is written as 1 and a, a_log and
 // dt_bias are not read.
 template <int K_DIM, bool kChannel>
-__device__ __forceinline__ void q4p_gdn_prep_body(
+__device__ __forceinline__ void bulk_gdn_prep_body(
     const float* __restrict__ mixed, const float* __restrict__ a, const float* __restrict__ b,
     const __nv_bfloat16* __restrict__ a_log, const __nv_bfloat16* __restrict__ dt_bias,
     float* __restrict__ qk, float2* __restrict__ decay_beta, int key_width, int key_heads,
@@ -207,11 +207,11 @@ __device__ __forceinline__ void q4p_gdn_prep_body(
     }
     const float q_norm = rsqrtf(q_sum + 1e-6f);
     const float k_norm = rsqrtf(k_sum + 1e-6f);
-    constexpr int kHalf = q4p_gdn_half<K_DIM>();
+    constexpr int kHalf = bulk_gdn_half<K_DIM>();
     constexpr int kRow = 2 * kHalf;
     float* out = qk + ((unsigned long long)token * key_heads + kh) * kRow;
-    out[q4p_gdn_pad(key)] = q * q_norm * rsqrtf((float)K_DIM);
-    out[kHalf + q4p_gdn_pad(key)] = k * k_norm;
+    out[bulk_gdn_pad(key)] = q * q_norm * rsqrtf((float)K_DIM);
+    out[kHalf + bulk_gdn_pad(key)] = k * k_norm;
     // Four pad floats after every 32 keys; zero them so the staged rows are fully defined. A
     // K of 128 has four groups (the released geometry), a K of 64 two.
     if (key < (K_DIM / 32) * 4) {
@@ -236,7 +236,7 @@ __device__ __forceinline__ void q4p_gdn_prep_body(
 }
 
 // Gated DeltaNet's prep: grid (key_heads, tokens), 128 threads (one per key).
-extern "C" __global__ __launch_bounds__(128) void q4p_gdn_prep(
+extern "C" __global__ __launch_bounds__(128) void bulk_gdn_prep(
     const float* __restrict__ mixed, const float* __restrict__ a, const float* __restrict__ b,
     const __nv_bfloat16* __restrict__ a_log, const __nv_bfloat16* __restrict__ dt_bias,
     float* __restrict__ qk, float2* __restrict__ decay_beta, int key_width, int key_heads,
@@ -245,26 +245,26 @@ extern "C" __global__ __launch_bounds__(128) void q4p_gdn_prep(
     // key_width is the rank's whole key width; the scan's geometry is one head's, K_DIM.
     const int key_dim = key_heads > 0 ? key_width / key_heads : key_width;
     if (key_dim == 128) {
-        q4p_gdn_prep_body<128, false>(mixed, a, b, a_log, dt_bias, qk, decay_beta, key_width,
+        bulk_gdn_prep_body<128, false>(mixed, a, b, a_log, dt_bias, qk, decay_beta, key_width,
                                       key_heads, heads, value_dim, groups);
     } else if (key_dim == 64) {
-        q4p_gdn_prep_body<64, false>(mixed, a, b, a_log, dt_bias, qk, decay_beta, key_width,
+        bulk_gdn_prep_body<64, false>(mixed, a, b, a_log, dt_bias, qk, decay_beta, key_width,
                                      key_heads, heads, value_dim, groups);
     }
 }
 
-// Kimi Delta Attention's prep, for q4p_kda_scan: the same grid, beta only beside the q and k.
-extern "C" __global__ __launch_bounds__(128) void q4p_kda_prep(
+// Kimi Delta Attention's prep, for bulk_kda_scan: the same grid, beta only beside the q and k.
+extern "C" __global__ __launch_bounds__(128) void bulk_kda_prep(
     const float* __restrict__ mixed, const float* __restrict__ b, float* __restrict__ qk,
     float2* __restrict__ decay_beta, int key_width, int key_heads, int heads, int value_dim,
     int groups) {
     OPT_PDL_ENTRY();
     const int key_dim = key_heads > 0 ? key_width / key_heads : key_width;
     if (key_dim == 128) {
-        q4p_gdn_prep_body<128, true>(mixed, nullptr, b, nullptr, nullptr, qk, decay_beta,
+        bulk_gdn_prep_body<128, true>(mixed, nullptr, b, nullptr, nullptr, qk, decay_beta,
                                      key_width, key_heads, heads, value_dim, groups);
     } else if (key_dim == 64) {
-        q4p_gdn_prep_body<64, true>(mixed, nullptr, b, nullptr, nullptr, qk, decay_beta,
+        bulk_gdn_prep_body<64, true>(mixed, nullptr, b, nullptr, nullptr, qk, decay_beta,
                                     key_width, key_heads, heads, value_dim, groups);
     }
 }
@@ -281,24 +281,24 @@ extern "C" __global__ __launch_bounds__(128) void q4p_kda_prep(
 // The arithmetic is the host oracle's per element: S *= decay; memory = S . k; delta =
 // (v - memory) * beta; S += k * delta; out = S . q. When snapshot is non-null, region t of it
 // (region_stride floats apart) receives the state after row t, for t < snapshot_rows, as
-// q4e_gdn_recur writes it.
+// token_gdn_recur writes it.
 //
 // With kChannel (Kimi Delta Attention) S decays by one factor a key channel instead: `channel`
-// is [batch][heads][K_DIM], q4e_kda_decay's factors, staged with the keys' padding so a
+// is [batch][heads][K_DIM], token_kda_decay's factors, staged with the keys' padding so a
 // lane's quarter reads them as it reads k.
 template <int K_DIM, int V_DIM, bool kChannel>
-__device__ __forceinline__ void q4p_gdn_scan_body(
+__device__ __forceinline__ void bulk_gdn_scan_body(
     const float* __restrict__ qk, const float2* __restrict__ decay_beta,
     const float* __restrict__ channel, const float* __restrict__ mixed, const float* state,
     float* state_out, float* __restrict__ out, int key_width, int key_heads, int heads,
     int value_dim, int groups, int batch, float* __restrict__ snapshot, int snapshot_rows,
     long long region_stride) {
-    constexpr int kHalf = q4p_gdn_half<K_DIM>();
+    constexpr int kHalf = bulk_gdn_half<K_DIM>();
     constexpr int kRow = 2 * kHalf;
-    __shared__ __align__(16) float s_qk[2][Q4P_GDN_TILE * kRow];
-    __shared__ __align__(16) float s_v[2][Q4P_GDN_TILE * V_DIM];
-    __shared__ __align__(16) float2 s_db[2][Q4P_GDN_TILE];
-    __shared__ __align__(16) float s_cd[2][kChannel ? Q4P_GDN_TILE * kHalf : 4];
+    __shared__ __align__(16) float s_qk[2][BULK_GDN_TILE * kRow];
+    __shared__ __align__(16) float s_v[2][BULK_GDN_TILE * V_DIM];
+    __shared__ __align__(16) float2 s_db[2][BULK_GDN_TILE];
+    __shared__ __align__(16) float s_cd[2][kChannel ? BULK_GDN_TILE * kHalf : 4];
     if (value_dim != V_DIM || (int)(blockDim.x * gridDim.y) != 4 * V_DIM ||
         (blockDim.x & 31u) != 0u) {
         return;
@@ -329,7 +329,7 @@ __device__ __forceinline__ void q4p_gdn_scan_body(
     // This block's value columns in 16-byte chunks.
     const int v_chunks = blockDim.x >> 4;
     auto stage = [&](int buffer, int t0) {
-        const int rows = min(Q4P_GDN_TILE, batch - t0);
+        const int rows = min(BULK_GDN_TILE, batch - t0);
         // q / k: kRow floats a token, in 16-byte chunks.
         for (int c = tid; c < rows * (kRow / 4); c += blockDim.x) {
             const int r = c / (kRow / 4);
@@ -355,7 +355,7 @@ __device__ __forceinline__ void q4p_gdn_scan_body(
                 const float* src = channel +
                                    ((unsigned long long)(t0 + r) * heads + head) * K_DIM +
                                    within * 4;
-                om_cp16(om_smem(&s_cd[buffer][r * kHalf + q4p_gdn_pad(within * 4)]), src, true);
+                om_cp16(om_smem(&s_cd[buffer][r * kHalf + bulk_gdn_pad(within * 4)]), src, true);
             }
         }
     };
@@ -363,16 +363,16 @@ __device__ __forceinline__ void q4p_gdn_scan_body(
     stage(0, 0);
     om_commit();
     int buffer = 0;
-    for (int t0 = 0; t0 < batch; t0 += Q4P_GDN_TILE) {
-        if (t0 + Q4P_GDN_TILE < batch) {
-            stage(buffer ^ 1, t0 + Q4P_GDN_TILE);
+    for (int t0 = 0; t0 < batch; t0 += BULK_GDN_TILE) {
+        if (t0 + BULK_GDN_TILE < batch) {
+            stage(buffer ^ 1, t0 + BULK_GDN_TILE);
         }
         om_commit();
         om_wait<1>();
         __syncthreads();
-        const int rows = min(Q4P_GDN_TILE, batch - t0);
+        const int rows = min(BULK_GDN_TILE, batch - t0);
         for (int r = 0; r < rows; ++r) {
-            const float* q = &s_qk[buffer][r * kRow + q4p_gdn_pad(quarter_key)];
+            const float* q = &s_qk[buffer][r * kRow + bulk_gdn_pad(quarter_key)];
             const float* k = q + kHalf;
             const float2 db = s_db[buffer][r];
             const float v = s_v[buffer][r * V_DIM + column];
@@ -382,7 +382,7 @@ __device__ __forceinline__ void q4p_gdn_scan_body(
                 const float4 kk = *reinterpret_cast<const float4*>(&k[i]);
                 if constexpr (kChannel) {
                     const float4 dd = *reinterpret_cast<const float4*>(
-                        &s_cd[buffer][r * kHalf + q4p_gdn_pad(quarter_key) + i]);
+                        &s_cd[buffer][r * kHalf + bulk_gdn_pad(quarter_key) + i]);
                     s[i] *= dd.x;
                     s[i + 1] *= dd.y;
                     s[i + 2] *= dd.z;
@@ -443,84 +443,84 @@ __device__ __forceinline__ void q4p_gdn_scan_body(
     }
 }
 
-// Gated DeltaNet's scan: one factor a head, from q4p_gdn_prep's decay_beta, from the state in
+// Gated DeltaNet's scan: one factor a head, from bulk_gdn_prep's decay_beta, from the state in
 // `state` to the state in `state_out`.
-extern "C" __global__ __launch_bounds__(512) void q4p_gdn_scan(
+extern "C" __global__ __launch_bounds__(512) void bulk_gdn_scan(
     const float* __restrict__ qk, const float2* __restrict__ decay_beta,
     const float* __restrict__ mixed, const float* state, float* state_out,
     float* __restrict__ out, int key_width, int key_heads, int heads, int value_dim, int groups,
     int batch, float* __restrict__ snapshot, int snapshot_rows, long long region_stride) {
     OPT_PDL_ENTRY();
-    q4p_gdn_scan_body<128, 128, false>(qk, decay_beta, nullptr, mixed, state, state_out, out,
+    bulk_gdn_scan_body<128, 128, false>(qk, decay_beta, nullptr, mixed, state, state_out, out,
                                        key_width, key_heads, heads, value_dim, groups, batch,
                                        snapshot, snapshot_rows, region_stride);
 }
 
 // The (64, 64) and (128, 256) geometries, each its own entry so its launch bound sizes the
 // register file for the block it actually runs: 256 and 1024 threads at one split.
-extern "C" __global__ __launch_bounds__(256) void q4p_gdn_scan_64_64(
+extern "C" __global__ __launch_bounds__(256) void bulk_gdn_scan_64_64(
     const float* __restrict__ qk, const float2* __restrict__ decay_beta,
     const float* __restrict__ mixed, const float* state, float* state_out,
     float* __restrict__ out, int key_width, int key_heads, int heads, int value_dim, int groups,
     int batch, float* __restrict__ snapshot, int snapshot_rows, long long region_stride) {
     OPT_PDL_ENTRY();
-    q4p_gdn_scan_body<64, 64, false>(qk, decay_beta, nullptr, mixed, state, state_out, out,
+    bulk_gdn_scan_body<64, 64, false>(qk, decay_beta, nullptr, mixed, state, state_out, out,
                                      key_width, key_heads, heads, value_dim, groups, batch,
                                      snapshot, snapshot_rows, region_stride);
 }
 
-extern "C" __global__ __launch_bounds__(512) void q4p_gdn_scan_128_256(
+extern "C" __global__ __launch_bounds__(512) void bulk_gdn_scan_128_256(
     const float* __restrict__ qk, const float2* __restrict__ decay_beta,
     const float* __restrict__ mixed, const float* state, float* state_out,
     float* __restrict__ out, int key_width, int key_heads, int heads, int value_dim, int groups,
     int batch, float* __restrict__ snapshot, int snapshot_rows, long long region_stride) {
     OPT_PDL_ENTRY();
-    q4p_gdn_scan_body<128, 256, false>(qk, decay_beta, nullptr, mixed, state, state_out, out,
+    bulk_gdn_scan_body<128, 256, false>(qk, decay_beta, nullptr, mixed, state, state_out, out,
                                        key_width, key_heads, heads, value_dim, groups, batch,
                                        snapshot, snapshot_rows, region_stride);
 }
 
 // Kimi Delta Attention's scan: one factor a key channel from `channel_decay`, beta from
-// q4p_kda_prep's decay_beta. The same grid and threads as q4p_gdn_scan.
-extern "C" __global__ __launch_bounds__(512) void q4p_kda_scan(
+// bulk_kda_prep's decay_beta. The same grid and threads as bulk_gdn_scan.
+extern "C" __global__ __launch_bounds__(512) void bulk_kda_scan(
     const float* __restrict__ qk, const float2* __restrict__ decay_beta,
     const float* __restrict__ channel_decay, const float* __restrict__ mixed,
     float* __restrict__ state, float* __restrict__ out, int key_width, int key_heads, int heads,
     int value_dim, int groups, int batch, float* __restrict__ snapshot, int snapshot_rows,
     long long region_stride) {
     OPT_PDL_ENTRY();
-    q4p_gdn_scan_body<128, 128, true>(qk, decay_beta, channel_decay, mixed, state, state, out,
+    bulk_gdn_scan_body<128, 128, true>(qk, decay_beta, channel_decay, mixed, state, state, out,
                                       key_width, key_heads, heads, value_dim, groups, batch,
                                       snapshot, snapshot_rows, region_stride);
 }
 
-extern "C" __global__ __launch_bounds__(256) void q4p_kda_scan_64_64(
+extern "C" __global__ __launch_bounds__(256) void bulk_kda_scan_64_64(
     const float* __restrict__ qk, const float2* __restrict__ decay_beta,
     const float* __restrict__ channel_decay, const float* __restrict__ mixed,
     float* __restrict__ state, float* __restrict__ out, int key_width, int key_heads, int heads,
     int value_dim, int groups, int batch, float* __restrict__ snapshot, int snapshot_rows,
     long long region_stride) {
     OPT_PDL_ENTRY();
-    q4p_gdn_scan_body<64, 64, true>(qk, decay_beta, channel_decay, mixed, state, state, out,
+    bulk_gdn_scan_body<64, 64, true>(qk, decay_beta, channel_decay, mixed, state, state, out,
                                     key_width, key_heads, heads, value_dim, groups, batch,
                                     snapshot, snapshot_rows, region_stride);
 }
 
-extern "C" __global__ __launch_bounds__(512) void q4p_kda_scan_128_256(
+extern "C" __global__ __launch_bounds__(512) void bulk_kda_scan_128_256(
     const float* __restrict__ qk, const float2* __restrict__ decay_beta,
     const float* __restrict__ channel_decay, const float* __restrict__ mixed,
     float* __restrict__ state, float* __restrict__ out, int key_width, int key_heads, int heads,
     int value_dim, int groups, int batch, float* __restrict__ snapshot, int snapshot_rows,
     long long region_stride) {
     OPT_PDL_ENTRY();
-    q4p_gdn_scan_body<128, 256, true>(qk, decay_beta, channel_decay, mixed, state, state, out,
+    bulk_gdn_scan_body<128, 256, true>(qk, decay_beta, channel_decay, mixed, state, state, out,
                                       key_width, key_heads, heads, value_dim, groups, batch,
                                       snapshot, snapshot_rows, region_stride);
 }
 
-// The gated RMSNorm on the scan's raw head outputs, as q4e_gdn_recur's tail computes it.
+// The gated RMSNorm on the scan's raw head outputs, as token_gdn_recur's tail computes it.
 // Grid (heads, tokens), value_dim threads (a multiple of 32, at most 1024).
-extern "C" __global__ void q4p_gdn_gate(const float* __restrict__ raw,
+extern "C" __global__ void bulk_gdn_gate(const float* __restrict__ raw,
                                         const float* __restrict__ z,
                                         const __nv_bfloat16* __restrict__ norm,
                                         float* __restrict__ out, int heads, int value_dim,
@@ -548,6 +548,6 @@ extern "C" __global__ void q4p_gdn_gate(const float* __restrict__ raw,
     const float out_scale = rsqrtf(total / (float)value_dim + eps);
     const float normed = value * out_scale * __bfloat162float(norm[c]);
     const float gated = z[at];
-    const float activated = sigmoid_gate ? (1.0f / (1.0f + __expf(-gated))) : q4p_silu(gated);
+    const float activated = sigmoid_gate ? (1.0f / (1.0f + __expf(-gated))) : bulk_silu(gated);
     out[at] = normed * activated;
 }

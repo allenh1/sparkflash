@@ -46,7 +46,7 @@ use sparkflash_kernels::cuda_driver::{
 };
 use sparkflash_kernels::images::Image;
 use sparkflash_kernels::images::{
-    block_prefill_cubin, inkling_cubin, moe_plan_cubin, qwen4_exp_cubin, qwen4_prefill_cubin,
+    block_prefill_cubin, bulk_prefill_cubin, inkling_cubin, moe_plan_cubin, token_cubin,
 };
 use sparkflash_kernels::lane_memory::{SequenceLane, SequenceLanes};
 use sparkflash_model::backend::{BackendError, ModelBackend, ModelSession, Sampling, StepOutput};
@@ -254,7 +254,7 @@ pub const MXFP8_ENV: &str = "SPARKFLASH_INKLING_MXFP8";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mxfp8Walk {
     /// The grouped MMA the NVFP4 layers take under the tensor walk, over MXFP8 weights
-    /// (q4p_moe_gate_up_capped_mx8 and q4p_moe_down_mx8): each weight exact in BF16, the
+    /// (bulk_moe_gate_up_capped_mx8 and bulk_moe_down_mx8): each weight exact in BF16, the
     /// activation the tensor walk's BF16 head and remainder, accumulated in f32 in the tile's
     /// order. Its table is built at open after every MXFP8 scale code is checked to keep the
     /// weights exact ([admit_mxfp8_scales]).
@@ -299,7 +299,7 @@ pub enum ActivationPlanes {
     /// The bf16 head and the bf16 remainder of each f32 value, 16 significant bits, both through
     /// the same weight fragments into one f32 accumulator.
     Both,
-    /// The bf16 head alone (the q4p `_head` passes): half the MMAs and half the activation bytes
+    /// The bf16 head alone (the bulk `_head` passes): half the MMAs and half the activation bytes
     /// gathered under the row split, and 8 significant bits.
     Head,
 }
@@ -613,7 +613,7 @@ fn attention_pass_slots(rows: usize, heads: usize, split: bool) -> usize {
 }
 
 /// The tokens one group of a batched projection launch carries (the row kernel's
-/// `Q4E_MAX_BATCH`).
+/// `TOKEN_MAX_BATCH`).
 const BATCH_ROWS: usize = 8;
 /// The most blocks a launch's grid may have along y (CUDA's limit), which bounds the token
 /// groups one batched projection launch carries.
@@ -721,7 +721,7 @@ fn grid_blocks(items: usize, per_block: usize) -> u32 {
 }
 
 /// The blocks a dense GEMV takes: the kernel strides rows over its warps times the grid's blocks.
-/// The matrices `q4e_gemv4_bf16` stacks in one launch.
+/// The matrices `token_gemv4_bf16` stacks in one launch.
 const GEMV_FUSED: usize = 4;
 
 fn gemv_grid(rows: usize) -> u32 {
@@ -731,11 +731,11 @@ fn gemv_grid(rows: usize) -> u32 {
         .min(4_096)
 }
 
-/// What a few-row body (`q4p_dense_rows`) reads for a dense projection: the matrix's BF16 rows,
+/// What a few-row body (`bulk_dense_rows`) reads for a dense projection: the matrix's BF16 rows,
 /// or a packed copy in the one layout its stage takes.
 ///
-/// The body's stage rebuilds a row's chunks from the *tiled* packed layout (`Q4pRowsPacked`,
-/// kernels/qwen4_prefill_sm121.cu), while the arm's row GEMVs read the row walk's
+/// The body's stage rebuilds a row's chunks from the *tiled* packed layout (`BulkRowsPacked`,
+/// kernels/bulk_prefill_sm121.cu), while the arm's row GEMVs read the row walk's
 /// ([sparkflash_ops::packed::Layout]); the two lay the same bytes out differently. A matrix
 /// packed in the walk layout is therefore the row GEMV's alone, and the body must keep off it:
 /// packing in place overwrites the BF16 rows, so a body handed that pointer reads the packed
@@ -794,14 +794,14 @@ struct Kernels {
     gemv4: Bound,
     /// The same two walks over packed matrices ([packed]), and the form's packer and unpacker.
     packed: sparkflash_ops::packed::Kernels,
-    /// The wide tile's few-row BF16 body (q4p_dense_rows): the prompt tile's body for the
+    /// The wide tile's few-row BF16 body (bulk_dense_rows): the prompt tile's body for the
     /// precision the head stores. Version 2 serves the head on the row GEMV, so this stays
     /// catalogued and tested rather than launched.
     #[allow(dead_code)]
     dense_rows: Bound,
     /// The grouped experts' few-row bodies, the tile's chain over one to eight item rows:
-    /// Inkling's interleaved w13 and softcapped SwiGLU (q4p_moe_rows_gate_up_capped) and the
-    /// same passes over its MXFP8 layers (q4p_moe_rows_gate_up_capped_mx8 / _down_mx8). The
+    /// Inkling's interleaved w13 and softcapped SwiGLU (bulk_moe_rows_gate_up_capped) and the
+    /// same passes over its MXFP8 layers (bulk_moe_rows_gate_up_capped_mx8 / _down_mx8). The
     /// served band is the row walk; these stay catalogued.
     #[allow(dead_code)]
     moe_rows_gate_up: Bound,
@@ -905,7 +905,7 @@ impl Kernels {
         planes: ActivationPlanes,
     ) -> Result<Self, String> {
         let inkling = inkling_cubin();
-        let token = qwen4_exp_cubin();
+        let token = token_cubin();
         if inkling.is_empty() {
             return Err(
                 "this build has no Inkling cubin: rebuild on a host with nvcc (or set \
@@ -916,7 +916,7 @@ impl Kernels {
         if token.is_empty() {
             return Err(
                 "this build has no token-image cubin: the arm's embedding, RMSNorm and \
-                        dense projections are kernels/qwen4_exp_sm121.cu"
+                        dense projections are kernels/token_sm121.cu"
                     .to_owned(),
             );
         }
@@ -928,11 +928,11 @@ impl Kernels {
                     .to_owned(),
             );
         }
-        let experts = qwen4_prefill_cubin();
+        let experts = bulk_prefill_cubin();
         if experts.is_empty() {
             return Err(
                 "this build has no Qwen prefill cubin: the tensor-core prefill's routed \
-                        experts are kernels/qwen4_prefill_sm121.cu's grouped MMA"
+                        experts are kernels/bulk_prefill_sm121.cu's grouped MMA"
                     .to_owned(),
             );
         }
@@ -986,81 +986,81 @@ impl Kernels {
         Ok(Self {
             wide,
             split_bf16: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
-                "q4p_split_bf16",
+                "bulk_split_bf16",
                 Precision::Bf16,
             )?,
             dense_rows: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
-                "q4p_dense_rows",
+                "bulk_dense_rows",
                 Precision::Bf16,
             )?,
             moe_rows_gate_up: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
-                "q4p_moe_rows_gate_up_capped",
+                "bulk_moe_rows_gate_up_capped",
                 Precision::NvFp4,
             )?,
             moe_rows_down: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
-                "q4p_moe_rows_down",
+                "bulk_moe_rows_down",
                 Precision::NvFp4,
             )?,
             moe_gate_up: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
-                planes.pick("q4p_moe_gate_up_capped", "q4p_moe_gate_up_capped_head"),
+                planes.pick("bulk_moe_gate_up_capped", "bulk_moe_gate_up_capped_head"),
                 Precision::NvFp4,
             )?,
             moe_down: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
-                planes.pick("q4p_moe_down", "q4p_moe_down_head"),
+                planes.pick("bulk_moe_down", "bulk_moe_down_head"),
                 Precision::NvFp4,
             )?,
             moe_gate_up_mx8: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
                 planes.pick(
-                    "q4p_moe_gate_up_capped_mx8",
-                    "q4p_moe_gate_up_capped_mx8_head",
+                    "bulk_moe_gate_up_capped_mx8",
+                    "bulk_moe_gate_up_capped_mx8_head",
                 ),
                 Precision::MxFp8,
             )?,
             moe_down_mx8: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
-                planes.pick("q4p_moe_down_mx8", "q4p_moe_down_mx8_head"),
+                planes.pick("bulk_moe_down_mx8", "bulk_moe_down_mx8_head"),
                 Precision::MxFp8,
             )?,
             moe_down_runs: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
-                planes.pick("q4p_moe_down_runs", "q4p_moe_down_runs_head"),
+                planes.pick("bulk_moe_down_runs", "bulk_moe_down_runs_head"),
                 Precision::NvFp4,
             )?,
             moe_down_runs_mx8: load(
-                Image::Qwen4Prefill,
+                Image::BulkPrefill,
                 experts,
-                planes.pick("q4p_moe_down_runs_mx8", "q4p_moe_down_runs_mx8_head"),
+                planes.pick("bulk_moe_down_runs_mx8", "bulk_moe_down_runs_mx8_head"),
                 Precision::MxFp8,
             )?,
             moe_plan: load(Image::MoePlan, moe_plan, "moe_plan", Precision::Bf16)?,
-            embed: load(Image::Qwen4Exp, token, "q4e_embed", Precision::Bf16)?,
+            embed: load(Image::Token, token, "token_embed", Precision::Bf16)?,
             norm: Norm::new(
-                load(Image::Qwen4Exp, token, "q4e_rmsnorm", Precision::Bf16)?,
+                load(Image::Token, token, "token_rmsnorm", Precision::Bf16)?,
                 Some(load(
-                    Image::Qwen4Exp,
+                    Image::Token,
                     token,
-                    "q4e_rmsnorm_rows",
+                    "token_rmsnorm_rows",
                     Precision::Bf16,
                 )?),
             )?,
-            gemv: load(Image::Qwen4Exp, token, "q4e_gemv_bf16", Precision::Bf16)?,
-            gemv4: load(Image::Qwen4Exp, token, "q4e_gemv4_bf16", Precision::Bf16)?,
+            gemv: load(Image::Token, token, "token_gemv_bf16", Precision::Bf16)?,
+            gemv4: load(Image::Token, token, "token_gemv4_bf16", Precision::Bf16)?,
             packed: sparkflash_ops::packed::Kernels::load(cuda)?,
             block_residual: load(
                 Image::Inkling,
@@ -1157,7 +1157,7 @@ impl Kernels {
                 "inkling_band_shares",
                 Precision::F32,
             )?,
-            sum_slots: load(Image::Qwen4Exp, token, "q4e_sum_slots", Precision::Bf16)?,
+            sum_slots: load(Image::Token, token, "token_sum_slots", Precision::Bf16)?,
             swiglu: load(
                 Image::Inkling,
                 inkling,
@@ -1189,7 +1189,7 @@ impl Kernels {
                 Precision::Bf16,
             )?,
             widen: load(Image::Inkling, inkling, "inkling_widen_f32", Precision::F32)?,
-            gemm: load(Image::Qwen4Exp, token, "q4e_gemm_bf16", Precision::Bf16)?,
+            gemm: load(Image::Token, token, "token_gemm_bf16", Precision::Bf16)?,
             attention_prefill: load(
                 Image::Inkling,
                 inkling,
@@ -1327,7 +1327,7 @@ struct ExpertScale {
     device_down: Deviceptr,
 }
 
-/// A layer's experts as the grouped MMA (q4p_moe_gate_up_capped / q4p_moe_down, and their _mx8
+/// A layer's experts as the grouped MMA (bulk_moe_gate_up_capped / bulk_moe_down, and their _mx8
 /// forms) reads them: six pointers a local expert - w13's codes and block scales, the same two one
 /// row on (the interleaved up rows), w2's codes and block scales - and three f32 outer scales,
 /// w13's for the gate and the up and w2's for the down (ones for MXFP8, which stores none).
@@ -1368,7 +1368,7 @@ impl BandOverlap {
     }
 }
 
-/// The pointers a q4p MMA table holds a local expert, and the outer scales.
+/// The pointers a bulk MMA table holds a local expert, and the outer scales.
 const MMA_TABLE_ENTRIES: usize = 6;
 const MMA_SCALES: usize = 3;
 
@@ -1564,7 +1564,7 @@ impl Shared {
         )
     }
 
-    /// One dense BF16 projection of `batch` rows through `q4p_dense_rows`, the wide tile's
+    /// One dense BF16 projection of `batch` rows through `bulk_dense_rows`, the wide tile's
     /// few-row body: the row is `block_prefill_bf16_wide`'s, the tile Inkling's prompt walk runs.
     /// Version 2 serves the head on the row GEMV; the body stays for a later route and is
     /// tested directly.
@@ -1613,7 +1613,7 @@ impl Shared {
             DenseRowsInput::RowGemv => {
                 return Err(format!(
                     "a {width} x {inner} projection is packed in the row walk's layout, which \
-                     q4p_dense_rows does not read; the row GEMV is its reader"
+                     bulk_dense_rows does not read; the row GEMV is its reader"
                 ));
             }
         };
@@ -1647,7 +1647,7 @@ impl Shared {
 
     /// Up to four dense BF16 projections of `batch` rows that read the same input, as one launch.
     ///
-    /// `q4e_gemv4_bf16` walks the matrices' rows stacked, and each row's sum is the one
+    /// `token_gemv4_bf16` walks the matrices' rows stacked, and each row's sum is the one
     /// [Self::gemv_batch] computes - the same row dot and warp sum over the same input, a
     /// batch's weight rows two a warp with each row's sums its own - so a fused group is the bits
     /// of its projections launched one at a time. A slot past `parts` has no rows. `parts` holds
@@ -3022,7 +3022,7 @@ impl InklingDeviceBackend {
     /// Whether this build carries both cubins the walk needs.
     #[must_use]
     pub fn available() -> bool {
-        !inkling_cubin().is_empty() && !qwen4_exp_cubin().is_empty()
+        !inkling_cubin().is_empty() && !token_cubin().is_empty()
     }
 
     /// Open the arm over a checkpoint source, at rank zero of a world of one.
@@ -6595,14 +6595,14 @@ mod tests {
     use sparkflash_ops::packed::Layout;
     use sparkflash_ops::plan::Precision;
 
-    /// The few-row head body (`q4p_dense_rows`) reads a packed copy only in the tiled layout its
+    /// The few-row head body (`bulk_dense_rows`) reads a packed copy only in the tiled layout its
     /// stage takes. Inkling packs in place in the row walk's layout (`device/packed.rs` builds
     /// `PackedSet::new(form, Placement::InPlace)` and never calls `.tiled()`), which the body's
-    /// `Q4pRowsPacked` stage does not decode: it rebuilds a chunk's planes from the tiled
+    /// `BulkRowsPacked` stage does not decode: it rebuilds a chunk's planes from the tiled
     /// offsets, so the walk layout's bytes land in the wrong lanes.
     ///
     /// The 2026-11-19 window measured the consequence on one GPU. The branch tip, whose head took
-    /// `q4p_dense_rows` over the walk-layout copy, decoded eight forced prompts to multilingual
+    /// `bulk_dense_rows` over the walk-layout copy, decoded eight forced prompts to multilingual
     /// token soup, and its registered reference reproduced that output bit for bit; the first
     /// decode row was the worst position of every prompt, with essentially all mass on `200001`.
     /// The pre-change build, whose head read the packed rows through the row GEMV, opened a clean

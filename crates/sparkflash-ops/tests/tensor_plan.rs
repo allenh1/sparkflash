@@ -216,7 +216,7 @@ fn a_hybrid_architecture_plans_every_part_it_names() {
         .expect("the KDA layer has a scan launcher");
     assert_eq!((scan.key_heads, scan.heads), (128, 128));
     // The scan body itself, not the image's first KDA symbol (its prep pass).
-    assert_eq!(scan.kernel.symbol, "q4p_kda_scan");
+    assert_eq!(scan.kernel.symbol, "bulk_kda_scan");
     assert_eq!(
         (scan.launch.grid, scan.launch.block.0),
         sparkflash_ops::gdn::gdn_scan_shape(128)
@@ -353,7 +353,7 @@ fn the_released_nvfp4_checkpoint_opens_as_modelopt_stores_it() {
 
 fn released_family() -> Architecture {
     Architecture::from_json(
-        r#"{"model_type":"qwen4_exp","text_config":{"hidden_size":2560,"vocab_size":248320,"num_hidden_layers":1,"num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"layer_types":["linear_attention"],"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":640,"shared_expert_intermediate_size":640,"hc_count":4,"hc_lowrank":320,"indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4,"quantization_config":{"quant_method":"fp8","weight_block_size":[128,128]}}}"#,
+        r#"{"model_type":"qwen4_exp","text_config":{"dtype":"bfloat16","hidden_size":2560,"vocab_size":248320,"num_hidden_layers":1,"num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_key_head_dim":128,"linear_value_head_dim":128,"linear_conv_kernel_dim":4,"layer_types":["linear_attention"],"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":640,"shared_expert_intermediate_size":640,"hc_count":4,"hc_lowrank":320,"indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4},"quantization_config":{"quant_method":"fp8","activation_scheme":"dynamic","weight_block_size":[128,128]}}"#,
     )
     .expect("a synthetic released family document parses")
 }
@@ -445,7 +445,7 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
         .collect();
     assert_eq!(
         names,
-        vec!["q4e_qsa_pool", "q4e_qsa_scores", "q4e_qsa_pick"],
+        vec!["token_qsa_pool", "token_qsa_scores", "token_qsa_pick"],
         "the three bodies are recorded in launch order"
     );
     // The last row (position 4096, 4 rows, pool 4) sees 1025 pools. The three bodies have
@@ -510,9 +510,9 @@ fn a_sparse_indexer_launcher_records_pool_score_and_pick() {
     assert_eq!(
         names,
         vec![
-            "q4e_sparse_pool",
-            "q4e_sparse_index_scores",
-            "q4e_sparse_pick"
+            "token_sparse_pool",
+            "token_sparse_index_scores",
+            "token_sparse_pick"
         ],
         "the GLM bodies are recorded in launch order"
     );

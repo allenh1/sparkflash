@@ -41,8 +41,14 @@ pub const STEMS: [&str; 8] = [
     "b12x_hostw_gemv_m1_sm121",
 ];
 
+/// The family's rows stem (the rows path's projections, seams and tails).
+pub const ROWS: &str = STEMS[0];
 /// The family's miscellany stem (norms, adds, the exchange's copies), loaded by name.
 pub const MISC: &str = STEMS[1];
+/// The family's MMA stem (the bulk path's tensor-core projections).
+pub const MMA: &str = STEMS[2];
+/// The family's GEMV stem (the token path's projections).
+pub const GEMV: &str = STEMS[3];
 
 static WIDTH: OnceLock<usize> = OnceLock::new();
 

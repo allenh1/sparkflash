@@ -313,7 +313,7 @@ fn the_fp8_expert_fixture_matches_the_host_oracle() {
 
 /// The same FP8 fixture, but on the grouped tensor-core prefill the D95/D96 path serves: the
 /// token-kernel test above takes `PrefillPlan::new(CHUNK, false)`, so it never launches
-/// q4p_moe_gate_up_fp8 / q4p_moe_down_fp8. This one does, at hidden = intermediate = 128 (the
+/// bulk_moe_gate_up_fp8 / bulk_moe_down_fp8. This one does, at hidden = intermediate = 128 (the
 /// 128 x 128 tile), and compares the whole loop with the host oracle after the slot-row and
 /// routing-weight fixes.
 #[test]
@@ -345,7 +345,7 @@ fn the_qwen35_moe_full_attention_across_splits_matches_the_host_oracle() {
     let _ = parity_with(config, "qwen3.5-moe fp8 splits", 700);
 }
 
-/// The FP8 fixture on the tensor-core prefill: a chunk past GEMM_MIN_BATCH takes q4p_dense_fp8
+/// The FP8 fixture on the tensor-core prefill: a chunk past GEMM_MIN_BATCH takes bulk_dense_fp8
 /// for the dense projections and the grouped FP8 expert tiles.
 #[test]
 fn the_qwen35_moe_fp8_prefill_on_the_tensor_cores_matches_the_host_oracle() {

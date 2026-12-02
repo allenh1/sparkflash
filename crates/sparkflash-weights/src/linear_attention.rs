@@ -125,6 +125,21 @@ pub fn causal_conv(
     taps: usize,
     activation: impl Fn(f32) -> f32,
 ) -> Vec<Vec<f32>> {
+    causal_conv_with(rows, history, kernel, width, taps, |sum, _| activation(sum))
+}
+
+/// [causal_conv] with an epilogue that also reads the row's own input: `epilogue(sum, input)`
+/// for each channel, the sum taken in the same order (a residual convolution such as Inkling's
+/// `(sum + x) / sqrt(taps + 1)` is the epilogue `|sum, x| (sum + x) * scale`).
+#[must_use]
+pub fn causal_conv_with(
+    rows: &[Vec<f32>],
+    history: &[Vec<f32>],
+    kernel: &[f32],
+    width: usize,
+    taps: usize,
+    epilogue: impl Fn(f32, f32) -> f32,
+) -> Vec<Vec<f32>> {
     let mut out = Vec::with_capacity(rows.len());
     for index in 0..rows.len() {
         let mut convolved = vec![0.0f32; width];
@@ -144,7 +159,7 @@ pub fn causal_conv(
                 };
                 accumulator += kernel[channel * taps + tap] * source;
             }
-            convolved[channel] = activation(accumulator);
+            convolved[channel] = epilogue(accumulator, rows[index][channel]);
         }
         out.push(convolved);
     }

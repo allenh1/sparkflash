@@ -175,6 +175,15 @@ impl RankRun {
     }
 }
 
+/// How a routed expert's projection is cut over the ranks: on its output rows (gate and up) or
+/// its input columns (down), and the tile its layout rounds a rank's share up to, when it
+/// states one (doc 09 M5).
+#[derive(Debug, Clone, Copy)]
+struct ExpertCut {
+    rows: bool,
+    tile: Option<usize>,
+}
+
 /// An architecture's tensors, logically and at one rank.
 #[derive(Debug, Clone)]
 pub struct ArchitectureTensorPlan {
@@ -528,7 +537,11 @@ impl Builder {
                         tensor.name
                     ))
                 })?;
-                self.expert(prefix, width, hidden, format, rows, role)?;
+                let cut = ExpertCut {
+                    rows,
+                    tile: tensor.tile,
+                };
+                self.expert(prefix, width, hidden, format, cut, role)?;
             }
             LayoutDtype::Bf16
             | LayoutDtype::F32
@@ -646,6 +659,44 @@ impl Builder {
                     .map_err(|error| PlanError::Invalid(error.to_string()))?;
                 let mut rank = shape.to_vec();
                 rank[0] = split.padded;
+                self.push(
+                    name.to_owned(),
+                    dtype,
+                    shape.to_vec(),
+                    rank,
+                    Some(RankRun::even(split)),
+                    role,
+                );
+                Ok(())
+            }
+            TensorSplit::StackedRows | TensorSplit::StackedColumns => {
+                // Every rank holds every expert's even run of the intermediate axis: axis 1
+                // for the rows, the last axis for the columns (doc 09 V, D131).
+                let axis = if matches!(split, TensorSplit::StackedRows) {
+                    1
+                } else {
+                    shape.len().saturating_sub(1)
+                };
+                if shape.len() < 2 || axis == 0 {
+                    return Err(PlanError::Invalid(format!(
+                        "tensor {name} has a stacked split but shape {shape:?}, not [experts, ..]"
+                    )));
+                }
+                let split = self
+                    .tp
+                    .split(shape[axis], TpAxis::Intermediate, 1)
+                    .map_err(|error| PlanError::Invalid(error.to_string()))?;
+                if let Some(tile) = tile
+                    && !split.per_rank.is_multiple_of(tile)
+                {
+                    return Err(PlanError::Invalid(format!(
+                        "tensor {name}: a rank's {} of axis {axis} are not whole {tile}-wide \
+                         blocks, so a block would sit on two ranks",
+                        split.per_rank
+                    )));
+                }
+                let mut rank = shape.to_vec();
+                rank[axis] = split.padded;
                 self.push(
                     name.to_owned(),
                     dtype,
@@ -789,10 +840,11 @@ impl Builder {
         width: usize,
         hidden: usize,
         format: ExpertFormat,
-        rows: bool,
+        cut: ExpertCut,
         role: Role,
     ) -> Result<(), PlanError> {
-        let (local, run) = self.expert_width(width, format)?;
+        let ExpertCut { rows, tile } = cut;
+        let (local, run) = self.expert_width(width, format, tile)?;
         let shape = if rows {
             vec![width, hidden]
         } else {
@@ -912,14 +964,25 @@ impl Builder {
     /// The rank-local width of an expert with logical `total` intermediate columns, and the
     /// whole-tile run that width is when the split is one.
     ///
-    /// An NVFP4 expert at TP>1 is padded to the 64-column MMA tile above an even width, which is
-    /// not a run of whole stored tiles, so it reports no run rather than a misleading one. FP8
-    /// experts and even splits are exact runs.
+    /// An FP4 expert at TP>1 takes an even share rounded up to the layout's split `tile` (the
+    /// FP4 expert body's MMA tile, zero filled; doc 09 M5), which is not a run of whole stored
+    /// tiles, so it reports no run rather than a misleading one; a layout that states no tile is
+    /// refused there, since the width is the layout's fact. FP8 experts split on their scale
+    /// block and the rest evenly, both exact runs, and refuse a stated tile.
     fn expert_width(
         &self,
         total: usize,
         format: ExpertFormat,
+        tile: Option<usize>,
     ) -> Result<(usize, Option<RankRun>), PlanError> {
+        if let Some(tile) = tile
+            && !matches!(format, ExpertFormat::Fp4 { .. })
+        {
+            return Err(PlanError::Invalid(format!(
+                "an expert split states a {tile}-wide tile, but only an FP4 expert's share \
+                 rounds up to one; this format splits on its own blocks ({format:?})"
+            )));
+        }
         Ok(match format {
             ExpertFormat::Fp4 { .. } => {
                 if self.tp.world() == 1 {
@@ -932,7 +995,17 @@ impl Builder {
                         )?)),
                     )
                 } else {
-                    ((total / self.tp.world()).next_multiple_of(64), None)
+                    let tile = tile.ok_or_else(|| {
+                        PlanError::Invalid(format!(
+                            "an FP4 expert {total} columns wide over {} ranks needs its layout's \
+                             split tile, the width a rank's share rounds up to",
+                            self.tp.world()
+                        ))
+                    })?;
+                    (
+                        self.tp.split(total, TpAxis::Intermediate, tile)?.padded,
+                        None,
+                    )
                 }
             }
             ExpertFormat::Fp8 { block, .. } | ExpertFormat::Fp8Row { block } if block > 1 => {
@@ -1239,7 +1312,7 @@ impl Builder {
                                 moe.intermediate,
                                 hidden,
                                 experts,
-                                rows,
+                                ExpertCut { rows, tile: None },
                                 Role::Experts,
                             )?;
                         }
@@ -1548,6 +1621,9 @@ impl Builder {
         if experts == ExpertFormat::Bf16 {
             return self.qwen_fused_experts(prefix, moe, hidden, routed);
         }
+        // The reference planner states the crate's own FP4 pad (`device/tp.rs` EXPERT_TILE, 64
+        // columns), which the layout's `tile = 64` must reproduce; the other formats state none.
+        let tile = matches!(experts, ExpertFormat::Fp4 { .. }).then_some(64);
         for expert in 0..moe.routed_experts {
             for (name, rows) in [("gate_proj", true), ("up_proj", true), ("down_proj", false)] {
                 self.expert(
@@ -1555,7 +1631,7 @@ impl Builder {
                     moe.intermediate,
                     hidden,
                     experts,
-                    rows,
+                    ExpertCut { rows, tile },
                     routed,
                 )?;
             }
@@ -1577,7 +1653,7 @@ impl Builder {
         hidden: usize,
         role: Role,
     ) -> Result<(), PlanError> {
-        let (local, run) = self.expert_width(moe.intermediate, ExpertFormat::Bf16)?;
+        let (local, run) = self.expert_width(moe.intermediate, ExpertFormat::Bf16, None)?;
         let experts = moe.routed_experts;
         self.push(
             format!("{prefix}.experts.gate_up_proj"),
@@ -2463,7 +2539,7 @@ impl Builder {
                     moe.intermediate,
                     hidden,
                     expert_format,
-                    rows,
+                    ExpertCut { rows, tile: None },
                     experts,
                 )?;
             }

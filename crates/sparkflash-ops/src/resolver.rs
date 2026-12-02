@@ -764,7 +764,7 @@ mod tests {
     #[test]
     fn a_symbol_must_accept_the_precision_itself() {
         let resolver = KernelResolver::new(Target::Sm121, Availability::Catalogue);
-        // The Qwen token image exports q4e_gemm_bf16, but it is not an NVFP4 dense GEMM.
+        // The Qwen token image exports token_gemm_bf16, but it is not an NVFP4 dense GEMM.
         let requirement = requirement(
             Part::DenseMlp,
             PartGeometry {
@@ -779,13 +779,13 @@ mod tests {
             Precision::NvFp4,
         );
         let error = resolver
-            .resolve_symbol(&requirement, KernelPhase::Both, &["q4e_gemm_bf16"])
-            .expect_err("q4e_gemm_bf16 is not an NVFP4 body");
+            .resolve_symbol(&requirement, KernelPhase::Both, &["token_gemm_bf16"])
+            .expect_err("token_gemm_bf16 is not an NVFP4 body");
         assert!(
             error
                 .reasons
                 .iter()
-                .any(|reason| reason.contains("no q4e_gemm_bf16 decoding NVFP4")),
+                .any(|reason| reason.contains("no token_gemm_bf16 decoding NVFP4")),
             "{error}"
         );
     }
@@ -802,6 +802,9 @@ mod tests {
                 positions: 4096,
                 world: 1,
                 rank: 0,
+                // GLM's plan names its family: at 4,096 the second shape's dense format route
+                // fits the widths too, and a family-less requirement is answered by shape.
+                model: Some(crate::plan::ModelFamily::Glm),
                 ..PartGeometry::new()
             },
             Precision::Fp8E4M3,
@@ -848,7 +851,7 @@ mod tests {
 
     #[test]
     fn an_embedded_policy_refuses_an_image_this_build_did_not_embed() {
-        if Image::Qwen4Exp.available() {
+        if Image::Token.available() {
             return;
         }
         let resolver = KernelResolver::new(Target::Sm121, Availability::Embedded);

@@ -93,7 +93,8 @@ pub struct TensorPlan {
 /// load shards them and the rows path binds them by these names alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GqaTensors {
-    /// The query projection, `heads * head_dim` rows.
+    /// The query projection, `heads * head_dim` rows (twice that on a gated layer, each query
+    /// head followed by its gate head).
     pub q: &'static str,
     /// The key projection, `kv_heads * head_dim` rows.
     pub k: &'static str,
@@ -101,6 +102,17 @@ pub struct GqaTensors {
     pub v: &'static str,
     /// The output projection, `dim` rows over the query width.
     pub o: &'static str,
+    /// The query heads' RMSNorm gains, `head_dim` BF16, where the layout states the q/k norm.
+    pub q_norm: &'static str,
+    /// The key heads' RMSNorm gains, `head_dim` BF16, beside the query's.
+    pub k_norm: &'static str,
+    /// A mean-pooled indexer's projection, BF16: `index_n_heads` query heads then one raw key
+    /// head, `index_head_dim` rows each.
+    pub index_qk: &'static str,
+    /// The indexer's query-head RMSNorm gains, `index_head_dim` BF16.
+    pub index_q_norm: &'static str,
+    /// The indexer's pooled-key RMSNorm gains, `index_head_dim` BF16.
+    pub index_k_norm: &'static str,
 }
 
 /// The grouped-query block's tensor names.
@@ -109,7 +121,123 @@ pub const GQA_TENSORS: GqaTensors = GqaTensors {
     k: "attn.wk.weight",
     v: "attn.wv.weight",
     o: "attn.wo.weight",
+    q_norm: "attn.q_head_norm.weight",
+    k_norm: "attn.k_head_norm.weight",
+    index_qk: "attn.indexer.wqk.weight",
+    index_q_norm: "attn.indexer.q_norm.weight",
+    index_k_norm: "attn.indexer.k_norm.weight",
 };
+
+/// A relative-attention layer's tensors (doc 09 A, C), named below its `layers.N.` prefix: the six
+/// projections in the dense class (`wr` the relative state, `gate` the output gate, `sink` one
+/// logit a head), the relative bank `[d_rel, rel_extent]`, the clips' per-head gains, the key and
+/// value convolutions (a windowed layer's static taps `[width, 1, kernel]`, a full layer's static
+/// table `[kernel, width]` and its tap projection), a full layer's key and value input norms, and
+/// every layer's sublayer-output convolutions, all BF16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelativeTensors {
+    /// The query projection, `heads * head_dim` rows.
+    pub q: &'static str,
+    /// The key projection, `kv_heads * head_dim` rows.
+    pub k: &'static str,
+    /// The value projection, `kv_heads * head_dim` rows.
+    pub v: &'static str,
+    /// The output projection, `dim` rows over the query width.
+    pub o: &'static str,
+    /// The relative-state projection, `heads * d_rel` rows.
+    pub rel: &'static str,
+    /// The output gate's projection, `heads * head_dim` rows.
+    pub gate: &'static str,
+    /// The sink logits' projection, `heads` rows.
+    pub sink: &'static str,
+    /// The learned relative bank, `[d_rel, rel_extent]`.
+    pub rel_bank: &'static str,
+    /// The query clip's gains, `[heads, head_dim]`.
+    pub q_clip: &'static str,
+    /// The relative clip's gains, `[heads, d_rel]`.
+    pub rel_clip: &'static str,
+    /// A windowed layer's static key and value taps.
+    pub conv: [&'static str; 2],
+    /// A full layer's static key and value tables.
+    pub conv_taps: [&'static str; 2],
+    /// A full layer's key and value tap projections, `kv_heads * kernel` rows.
+    pub conv_proj: [&'static str; 2],
+    /// A full layer's key and value input norms (its query input takes `attn_norm`).
+    pub input_norms: [&'static str; 2],
+    /// The attention and FFN outputs' static convolutions.
+    pub out_conv: [&'static str; 2],
+}
+
+/// The relative-attention layer's tensor names.
+pub const RELATIVE_TENSORS: RelativeTensors = RelativeTensors {
+    q: "attn.wq.weight",
+    k: "attn.wk.weight",
+    v: "attn.wv.weight",
+    o: "attn.wo.weight",
+    rel: "attn.wr.weight",
+    gate: "attn.gate.weight",
+    sink: "attn.sink.weight",
+    rel_bank: "attn.rel_bank",
+    q_clip: "attn.q_clip_gain",
+    rel_clip: "attn.rel_clip_gain",
+    conv: ["attn.k_conv.weight", "attn.v_conv.weight"],
+    conv_taps: ["attn.k_conv_taps", "attn.v_conv_taps"],
+    conv_proj: ["attn.k_conv_proj.weight", "attn.v_conv_proj.weight"],
+    input_norms: ["attn_key_input_norm.weight", "attn_value_input_norm.weight"],
+    out_conv: ["attn_out_conv.weight", "ffn_out_conv.weight"],
+};
+
+/// A PLE layer's tensors, named below its `layers.N.` prefix: the branch's projections, norms and
+/// convolution (BF16), the stored hash constants (I64), and the FP8 table with its per-tensor
+/// scale, `shard_{s}` filling `{s}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PleTensors {
+    /// The keys' projection, `[streams * dim, embed]`.
+    pub key_proj: &'static str,
+    /// The shared value's projection, `[dim, embed]`.
+    pub value_proj: &'static str,
+    /// The keys' zero-centred gains, `[streams * dim]`.
+    pub norm_key: &'static str,
+    /// The rows' zero-centred gains, `[streams * dim]`.
+    pub norm_query: &'static str,
+    /// The convolution input's zero-centred gains, `[streams * dim]`.
+    pub norm_conv: &'static str,
+    /// The depthwise convolution, `[streams * dim, 1, taps]`.
+    pub conv: &'static str,
+    /// The stored multipliers, one a shift.
+    pub multipliers: &'static str,
+    /// The stored bucket offsets, one a head.
+    pub head_offsets: &'static str,
+    /// The stored bucket counts, one a head.
+    pub head_sizes: &'static str,
+    /// The table's per-tensor scale.
+    pub table_scale: &'static str,
+    /// One table shard; `{s}` is the shard.
+    pub table_shard: &'static str,
+}
+
+/// The PLE tensors, as the Qwen3.8 layouts' slots name them.
+pub const PLE_TENSORS: PleTensors = PleTensors {
+    key_proj: "ple.key_proj.weight",
+    value_proj: "ple.value_proj.weight",
+    norm_key: "ple.norm_key.weight",
+    norm_query: "ple.norm_query.weight",
+    norm_conv: "ple.norm_conv.weight",
+    conv: "ple.conv1d.weight",
+    multipliers: "ple.multipliers",
+    head_offsets: "ple.head_offsets",
+    head_sizes: "ple.head_sizes",
+    table_scale: "ple.table.scale",
+    table_shard: "ple.table.shard_{s}.weight",
+};
+
+impl PleTensors {
+    /// The name of table shard `shard`.
+    #[must_use]
+    pub fn shard(&self, shard: usize) -> String {
+        self.table_shard.replace("{s}", &shard.to_string())
+    }
+}
 
 /// A Gated DeltaNet block's tensors, named below its `layers.N.` prefix: five projections in the
 /// dense class, then the conv, the two decay vectors and the gated norm, stored BF16.
@@ -312,6 +440,9 @@ pub enum ExpertLeaf {
     Down,
     /// The up projection, `w3`.
     Up,
+    /// The gate and up projections interleaved in one matrix, `w13` (`moe.gate_up =
+    /// interleaved`): row `2c` is column `c`'s gate, `2c + 1` its up.
+    GateUp,
 }
 
 impl ExpertLeaf {
@@ -322,6 +453,7 @@ impl ExpertLeaf {
             Self::Gate => "w1",
             Self::Down => "w2",
             Self::Up => "w3",
+            Self::GateUp => "w13",
         }
     }
 }
@@ -351,10 +483,15 @@ pub fn routed_weight(name: &str) -> Option<RoutedWeight> {
     let (expert, leaf) = rest.strip_prefix("ffn.experts.")?.split_once('.')?;
     expert.parse::<usize>().ok()?;
     let leaf = leaf.strip_suffix(".weight")?;
-    [ExpertLeaf::Gate, ExpertLeaf::Down, ExpertLeaf::Up]
-        .iter()
-        .any(|candidate| candidate.name() == leaf)
-        .then_some(())?;
+    [
+        ExpertLeaf::Gate,
+        ExpertLeaf::Down,
+        ExpertLeaf::Up,
+        ExpertLeaf::GateUp,
+    ]
+    .iter()
+    .any(|candidate| candidate.name() == leaf)
+    .then_some(())?;
     match stack {
         "layers" => Some(RoutedWeight { block: Some(index) }),
         "mtp" => Some(RoutedWeight { block: None }),
@@ -396,6 +533,7 @@ impl TensorPlan {
             plan.push_compressor(&format!("layers.{layer}"), config, layer);
             plan.push_indexer(&format!("layers.{layer}"), config, layer);
             plan.push_engram(&format!("layers.{layer}"), config, layer);
+            plan.push_ple(&format!("layers.{layer}"), config, layer);
         }
         for stage in 0..config.n_mtp_layers {
             plan.push_block(&format!("mtp.{stage}"), config, true, stage);
@@ -478,7 +616,7 @@ impl TensorPlan {
             // block: one f32 each, read once beside the matrix they scale.
             match format.tensor_wide() {
                 sparkflash_model::format::NvFp4Wide::None => {}
-                sparkflash_model::format::NvFp4Wide::Qwen => {
+                sparkflash_model::format::NvFp4Wide::Folded => {
                     self.plain(&format!("{name}.weight_scale_2"), DType::F32, vec![1]);
                     self.plain(&format!("{name}.input_scale"), DType::F32, vec![1]);
                 }
@@ -516,6 +654,14 @@ impl TensorPlan {
             vec![config.vocab_size, config.dim],
         );
         self.plain("norm.weight", DType::BF16, vec![config.dim]);
+        // The embedding row's RMSNorm gain (`embedding.norm = rms`).
+        if config.stated().embedding_norm {
+            self.plain("embed_norm.weight", DType::BF16, vec![config.dim]);
+        }
+        // The block residual's head entry reads one query row before the final norm.
+        if config.block_residual.is_some() {
+            self.plain("head_res_query", DType::F32, vec![config.dim]);
+        }
     }
 
     fn push_block(&mut self, prefix: &str, config: &ModelConfig, mtp: bool, layer: usize) {
@@ -540,18 +686,25 @@ impl TensorPlan {
             config.mixer(layer).unwrap_or(Mixer::Mla)
         };
         if let Mixer::Gqa(gqa) = mixer {
-            // A grouped-query block: its four projections in the dense class, and none of MLA's
-            // low-rank query, latent, grouped output, sink or norms.
+            // A grouped-query block: its four projections in the dense class (the query's
+            // interleaving a gate head after each query head on a gated layer), the q/k norms'
+            // gains BF16 where the layout states them, and none of MLA's low-rank query, latent,
+            // grouped output, sink or norms.
             let query = gqa.heads * gqa.head_dim;
             let kv = gqa.kv_heads * gqa.head_dim;
             let names = GQA_TENSORS;
             for (name, out, r#in) in [
-                (names.q, query, dim),
+                (names.q, if gqa.gated { 2 * query } else { query }, dim),
                 (names.k, kv, dim),
                 (names.v, kv, dim),
                 (names.o, dim, query),
             ] {
                 self.dense(&format!("{prefix}.{}", matrix(name)), out, r#in);
+            }
+            if gqa.qk_norm == Some(true) {
+                for norm in [names.q_norm, names.k_norm] {
+                    self.plain(&format!("{prefix}.{norm}"), DType::BF16, vec![gqa.head_dim]);
+                }
             }
         } else if let Mixer::Gdn(gdn) = mixer {
             // A Gated DeltaNet block: its five projections in the dense class, the conv, the
@@ -617,6 +770,47 @@ impl TensorPlan {
             );
             bf16(self, names.norm, vec![kda.head_dim]);
             bf16(self, names.out, vec![dim, width]);
+        } else if let Mixer::Relative { geometry, windowed } = mixer {
+            // A relative-attention block: its six projections in the dense class and the rest
+            // BF16, and none of MLA's tensors.
+            let names = RELATIVE_TENSORS;
+            let query = geometry.heads * geometry.head_dim;
+            let kv = geometry.kv_heads * geometry.head_dim;
+            for (name, out, r#in) in [
+                (names.q, query, dim),
+                (names.k, kv, dim),
+                (names.v, kv, dim),
+                (names.o, dim, query),
+                (names.rel, geometry.heads * geometry.d_rel, dim),
+                (names.gate, query, dim),
+                (names.sink, geometry.heads, dim),
+            ] {
+                self.dense(&format!("{prefix}.{}", matrix(name)), out, r#in);
+            }
+            let bf16 = |plan: &mut Self, name: &str, shape: Vec<usize>| {
+                plan.plain(&format!("{prefix}.{name}"), DType::BF16, shape);
+            };
+            bf16(
+                self,
+                names.rel_bank,
+                vec![geometry.d_rel, geometry.rel_extent],
+            );
+            bf16(self, names.q_clip, vec![geometry.heads, geometry.head_dim]);
+            bf16(self, names.rel_clip, vec![geometry.heads, geometry.d_rel]);
+            let kernel = config.short_conv.map_or(0, |conv| conv.kernel);
+            if windowed {
+                for name in names.conv {
+                    bf16(self, name, vec![kv, 1, kernel]);
+                }
+            } else {
+                for (taps, proj) in names.conv_taps.into_iter().zip(names.conv_proj) {
+                    bf16(self, taps, vec![kernel, kv]);
+                    bf16(self, proj, vec![geometry.kv_heads * kernel, dim]);
+                }
+                for norm in names.input_norms {
+                    bf16(self, norm, vec![dim]);
+                }
+            }
         } else {
             self.dense(&format!("{prefix}.attn.wq_a"), config.q_lora_rank, dim);
             self.dense(&format!("{prefix}.attn.wq_b"), heads, config.q_lora_rank);
@@ -653,7 +847,37 @@ impl TensorPlan {
             vec![dim],
         );
         self.plain(&format!("{prefix}.ffn_norm.weight"), DType::BF16, vec![dim]);
+        if let (false, Some(conv)) = (mtp, config.short_conv) {
+            for name in RELATIVE_TENSORS.out_conv {
+                self.plain(
+                    &format!("{prefix}.{name}"),
+                    DType::BF16,
+                    vec![dim, 1, conv.kernel],
+                );
+            }
+        }
 
+        // The block residual: the attention entry's bank (none at layer 0, whose entry is the
+        // stream itself) and the FFN entry's query, in place of the hyper mixers.
+        if let (false, Some(block)) = (mtp, config.block_residual.as_ref()) {
+            let count = block.attention_queries.get(layer).copied().unwrap_or(0);
+            if count > 0 {
+                let shape = if count == 1 {
+                    vec![dim]
+                } else {
+                    vec![count, dim]
+                };
+                self.plain(&format!("{prefix}.attn_res_query"), DType::F32, shape);
+            }
+            self.plain(&format!("{prefix}.ffn_res_query"), DType::F32, vec![dim]);
+        } else {
+            self.push_hyper(prefix, config);
+        }
+        self.push_ffn(prefix, config, mtp, layer, n_routed);
+    }
+
+    fn push_hyper(&mut self, prefix: &str, config: &ModelConfig) {
+        let dim = config.dim;
         // mHC: mix_hc = (2 + n) * n coefficients, over a stream of n * d values, plus one bias
         // per coefficient and three scalars (pre, post, comb). docs/architecture/02-mhc.md.
         let n = config.hc_mult;
@@ -672,7 +896,17 @@ impl TensorPlan {
             );
             self.plain(&format!("{prefix}.hc_{twin}_scale"), DType::F32, vec![3]);
         }
+    }
 
+    fn push_ffn(
+        &mut self,
+        prefix: &str,
+        config: &ModelConfig,
+        mtp: bool,
+        layer: usize,
+        n_routed: usize,
+    ) {
+        let dim = config.dim;
         // A dense-FFN block carries one gated MLP in the dense class and no router or experts.
         if !mtp && config.dense_ffn_layers.contains(&layer) {
             let inter = config.dense_inter_dim;
@@ -689,17 +923,21 @@ impl TensorPlan {
             DType::BF16,
             vec![n_routed, dim],
         );
-        self.plain(
-            &format!("{prefix}.ffn.gate.bias"),
-            DType::F32,
-            vec![n_routed],
-        );
+        // The selection bias exists where the architecture routes with one (noaux_tc); a router
+        // that selects on its scores alone has none in the checkpoint.
+        if !config.stated().unbiased_router {
+            self.plain(
+                &format!("{prefix}.ffn.gate.bias"),
+                DType::F32,
+                vec![n_routed],
+            );
+        }
         // The image-span routing bias exists only where there is a vision tower: model.py:807 creates
         // it inside the `vision_enabled` branch. A config without vision has no such tensor in the
         // checkpoint, so planning one unconditionally would make the plan demand a tensor that cannot
         // exist. The released configuration has vision; the test configuration deliberately does not,
         // which is what exercises this condition.
-        if config.vision_enabled() {
+        if config.image_routing_bias() {
             self.plain(
                 &format!("{prefix}.ffn.gate.bias_vl"),
                 DType::F32,
@@ -707,13 +945,41 @@ impl TensorPlan {
             );
         }
 
-        // The one shared expert is a dense FP8 Linear set, not an FP4 expert set.
+        // The one shared expert is a dense FP8 Linear set, not an FP4 expert set; a stack
+        // without one plans none.
         let inter = config.moe_inter_dim * config.n_shared_experts;
-        self.dense(&format!("{prefix}.ffn.shared_experts.w1"), inter, dim);
-        self.dense(&format!("{prefix}.ffn.shared_experts.w2"), dim, inter);
-        self.dense(&format!("{prefix}.ffn.shared_experts.w3"), inter, dim);
+        if inter > 0 {
+            self.dense(&format!("{prefix}.ffn.shared_experts.w1"), inter, dim);
+            self.dense(&format!("{prefix}.ffn.shared_experts.w2"), dim, inter);
+            self.dense(&format!("{prefix}.ffn.shared_experts.w3"), inter, dim);
+        }
+        // A gated shared expert's gate is one unquantised row (`moe.shared_gate = sigmoid`).
+        if config.stated().shared_gate {
+            self.plain(
+                &format!("{prefix}.ffn.shared_gate.weight"),
+                DType::BF16,
+                vec![1, dim],
+            );
+        }
 
         for expert in 0..n_routed {
+            if config.stated().interleaved_gate_up {
+                self.expert(
+                    &routed_matrix(prefix, expert, ExpertLeaf::GateUp),
+                    2 * inter_for_expert(config),
+                    dim,
+                    mtp,
+                    layer,
+                );
+                self.expert(
+                    &routed_matrix(prefix, expert, ExpertLeaf::Down),
+                    dim,
+                    inter_for_expert(config),
+                    mtp,
+                    layer,
+                );
+                continue;
+            }
             self.expert(
                 &routed_matrix(prefix, expert, ExpertLeaf::Gate),
                 inter_for_expert(config),
@@ -766,6 +1032,23 @@ impl TensorPlan {
 
     fn push_indexer(&mut self, prefix: &str, config: &ModelConfig, layer: usize) {
         if !config.index_source_layers.contains(&layer) {
+            return;
+        }
+        if config.gqa_layers.contains(&layer) {
+            // A grouped-query layer's indexer is the mean-pooled one (doc 09 Q3); one whose
+            // layout states no pool arithmetic plans nothing and its forward refuses it.
+            if config.stated().index_mean_pool {
+                let names = GQA_TENSORS;
+                let width = config.index_head_dim;
+                self.plain(
+                    &format!("{prefix}.{}", names.index_qk),
+                    DType::BF16,
+                    vec![(config.index_n_heads + 1) * width, config.dim],
+                );
+                for norm in [names.index_q_norm, names.index_k_norm] {
+                    self.plain(&format!("{prefix}.{norm}"), DType::BF16, vec![width]);
+                }
+            }
             return;
         }
         self.dense(
@@ -841,6 +1124,60 @@ impl TensorPlan {
             DType::BF16,
             vec![config.hc_mult, config.dim],
         );
+    }
+
+    fn push_ple(&mut self, prefix: &str, config: &ModelConfig, layer: usize) {
+        let Some(ple) = config
+            .ple
+            .as_ref()
+            .filter(|ple| ple.layers.contains(&layer))
+        else {
+            return;
+        };
+        let names = PLE_TENSORS;
+        let width = config.hc_mult * config.dim;
+        self.plain(
+            &format!("{prefix}.{}", names.key_proj),
+            DType::BF16,
+            vec![width, ple.embed_dim],
+        );
+        self.plain(
+            &format!("{prefix}.{}", names.value_proj),
+            DType::BF16,
+            vec![config.dim, ple.embed_dim],
+        );
+        for norm in [names.norm_key, names.norm_query, names.norm_conv] {
+            self.plain(&format!("{prefix}.{norm}"), DType::BF16, vec![width]);
+        }
+        self.plain(
+            &format!("{prefix}.{}", names.conv),
+            DType::BF16,
+            vec![width, 1, ple.conv_kernel],
+        );
+        self.plain(
+            &format!("{prefix}.{}", names.multipliers),
+            DType::I64,
+            vec![ple.ngram_size],
+        );
+        for constants in [names.head_offsets, names.head_sizes] {
+            self.plain(
+                &format!("{prefix}.{constants}"),
+                DType::I64,
+                vec![ple.heads()],
+            );
+        }
+        self.plain(
+            &format!("{prefix}.{}", names.table_scale),
+            DType::BF16,
+            vec![1],
+        );
+        for shard in 0..ple.shards {
+            self.plain(
+                &format!("{prefix}.{}", names.shard(shard)),
+                DType::F8E4M3,
+                vec![ple.shard_rows(), ple.head_dim()],
+            );
+        }
     }
 
     fn push_mtp_extras(&mut self, prefix: &str, config: &ModelConfig, stage: usize) {
@@ -948,11 +1285,11 @@ mod tests {
         config.n_mtp_layers = 0;
         config.dspark_target_layer_ids.clear();
         config.compress_ratios = vec![0; 8];
-        config.expert_dtype = "nvfp4-qwen@0-3,mx-fp8-row@4-7".to_owned();
+        config.expert_dtype = "nvfp4-folded@0-3,mx-fp8-row@4-7".to_owned();
         config.validate().expect("the joint declaration validates");
         assert_eq!(
             config.expert_format_at(0),
-            Some(sparkflash_model::format::StoredFormat::NVFP4_QWEN_16)
+            Some(sparkflash_model::format::StoredFormat::NVFP4_FOLDED_16)
         );
         assert_eq!(
             config.expert_format_at(4),

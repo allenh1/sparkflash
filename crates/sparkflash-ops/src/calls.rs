@@ -16,16 +16,16 @@
 //! zero, embedding, the BF16 cache append, the row GEMV, the head deinterleave and the split full
 //! attention.
 //!
-//! Every device arm launches these bodies from the Qwen token image (`kernels/qwen4_exp_sm121.cu`
-//! and `kernels/qwen4_attn_sm121.cu`), the block drafter ([crate::dflash]) included, and each
+//! Every device arm launches these bodies from the Qwen token image (`kernels/token_sm121.cu`
+//! and `kernels/token_attention_sm121.cu`), the block drafter ([crate::dflash]) included, and each
 //! spelled their argument lists and grids by hand. A [Call] is one launch's grid, block and
 //! arguments in the kernel's order, built from what the launch means; the epilogue plans
 //! ([crate::epilogue::NormPlan], [crate::epilogue::RopePlan], [crate::epilogue::ActivationPlan])
-//! resolve to these bodies (`q4e_rmsnorm`, `q4e_rope`, `q4e_swiglu`) among their candidates. The
+//! resolve to these bodies (`token_rmsnorm`, `token_rope`, `token_swiglu`) among their candidates. The
 //! grids are the arms' own: the elementwise bodies walk a grid stride, so any grid computes the
 //! same values, and the row bodies take one block a row or group.
 
-/// The threads of every token body here but the rotary (`Q4E_BLOCK`).
+/// The threads of every token body here but the rotary (`TOKEN_BLOCK`).
 pub const BLOCK: u32 = 256;
 
 /// The threads of a rotary block: a head of one token.
@@ -58,38 +58,38 @@ const fn flat<const N: usize>(count: usize, args: [u64; N]) -> Call<N> {
     }
 }
 
-/// `q4e_add`: `into[i] += from[i]` over `count` floats.
+/// `token_add`: `into[i] += from[i]` over `count` floats.
 #[must_use]
 pub const fn add(into: u64, from: u64, count: usize) -> Call<3> {
     flat(count, [into, from, count as u64])
 }
 
-/// `q4e_swiglu`: `out[i] = silu(gate[i]) * up[i]` over `count` floats (`out` may be `up`).
+/// `token_swiglu`: `out[i] = silu(gate[i]) * up[i]` over `count` floats (`out` may be `up`).
 #[must_use]
 pub const fn swiglu(gate: u64, up: u64, out: u64, count: usize) -> Call<4> {
     flat(count, [gate, up, out, count as u64])
 }
 
-/// `q4e_swiglu_clamped`: [swiglu] with the gate clamped to at most `limit` and up to
+/// `token_swiglu_clamped`: [swiglu] with the gate clamped to at most `limit` and up to
 /// `[-limit, limit]` first (a release's `swiglu_limit`).
 #[must_use]
 pub const fn swiglu_clamped(gate: u64, up: u64, out: u64, count: usize, limit: f32) -> Call<5> {
     flat(count, [gate, up, out, count as u64, limit.to_bits() as u64])
 }
 
-/// `q4e_copy_flat`: `count` floats from `src` to `dst`.
+/// `token_copy_flat`: `count` floats from `src` to `dst`.
 #[must_use]
 pub const fn copy(dst: u64, src: u64, count: usize) -> Call<3> {
     flat(count, [dst, src, count as u64])
 }
 
-/// `q4e_narrow_bf16`: `count` floats from `src` narrowed to BF16 words at `dst`.
+/// `token_narrow_bf16`: `count` floats from `src` narrowed to BF16 words at `dst`.
 #[must_use]
 pub const fn narrow(dst: u64, src: u64, count: usize) -> Call<3> {
     flat(count, [dst, src, count as u64])
 }
 
-/// `q4e_copy_rows`: `rows` rows of `width` floats, `src_stride` floats apart in `src`, into
+/// `token_copy_rows`: `rows` rows of `width` floats, `src_stride` floats apart in `src`, into
 /// rows `dst_stride` apart in `dst`.
 #[must_use]
 pub const fn copy_rows(
@@ -112,14 +112,14 @@ pub const fn copy_rows(
     }
 }
 
-/// `q4e_swiglu_held`: [swiglu_clamped] in the producer's BF16 types, the activation and the
+/// `token_swiglu_held`: [swiglu_clamped] in the producer's BF16 types, the activation and the
 /// product each rounded to BF16 (`limit` 0 clamps nothing).
 #[must_use]
 pub const fn swiglu_held(gate: u64, up: u64, out: u64, count: usize, limit: f32) -> Call<5> {
     flat(count, [gate, up, out, count as u64, limit.to_bits() as u64])
 }
 
-/// `q4e_combine_held`: `rows` tokens' `topk` held expert outputs `y` ([rows][topk][dim]) times
+/// `token_combine_held`: `rows` tokens' `topk` held expert outputs `y` ([rows][topk][dim]) times
 /// their BF16 weights, summed in slot order, rounded and added to the held `shared` output, as
 /// BF16 words at `out`.
 #[must_use]
@@ -135,13 +135,13 @@ pub const fn combine_held(
     }
 }
 
-/// `q4e_zero`: `count` floats of `dst` set to zero.
+/// `token_zero`: `count` floats of `dst` set to zero.
 #[must_use]
 pub const fn zero(dst: u64, count: usize) -> Call<2> {
     flat(count, [dst, count as u64])
 }
 
-/// `q4e_sum_slots`: this rank's `count` floats at `own` summed with every peer's at
+/// `token_sum_slots`: this rank's `count` floats at `own` summed with every peer's at
 /// `slots + peer * count`, in ascending rank order from 0.0, into `own` (the rank's own slot is
 /// not read). `count` is a multiple of four: a thread sums a float4.
 #[must_use]
@@ -152,14 +152,14 @@ pub const fn sum_slots(own: u64, slots: u64, count: usize, rank: usize, world: u
     )
 }
 
-/// `q4e_cache_bf16`: `count` f32 values of `rows` narrowed to BF16 into `cache`, one contiguous
+/// `token_cache_bf16`: `count` f32 values of `rows` narrowed to BF16 into `cache`, one contiguous
 /// run (a chunk's keys or values, appended at once).
 #[must_use]
 pub const fn cache_bf16(cache: u64, rows: u64, count: usize) -> Call<3> {
     flat(count, [cache, rows, count as u64])
 }
 
-/// `q4e_cache_rows_bf16`: `rows` rows of `width` f32 values, `src_stride` floats apart in
+/// `token_cache_rows_bf16`: `rows` rows of `width` f32 values, `src_stride` floats apart in
 /// `src`, narrowed to BF16 rows `dst_stride` apart in `cache`.
 #[must_use]
 pub const fn cache_rows_bf16(
@@ -181,7 +181,7 @@ pub const fn cache_rows_bf16(
     }
 }
 
-/// `q4e_embed` for one row: `token`'s BF16 row of `table` (`hidden` wide) widened to f32 into
+/// `token_embed` for one row: `token`'s BF16 row of `table` (`hidden` wide) widened to f32 into
 /// `out`, its `width` floats (the hidden, or the hidden times the residual streams).
 #[must_use]
 pub const fn embed(table: u64, out: u64, token: u32, (hidden, width): (usize, usize)) -> Call<6> {
@@ -192,7 +192,7 @@ pub const fn embed(table: u64, out: u64, token: u32, (hidden, width): (usize, us
     }
 }
 
-/// `q4e_embed` for `rows` rows, `width` floats apart in `out`, their ids read on the device from
+/// `token_embed` for `rows` rows, `width` floats apart in `out`, their ids read on the device from
 /// `tokens` (`[rows]` u32).
 #[must_use]
 pub const fn embed_rows(
@@ -209,7 +209,7 @@ pub const fn embed_rows(
     }
 }
 
-/// `q4e_rmsnorm` and `q4e_rmsnorm_rows`: RMSNorm of `width`-wide rows from `input` into
+/// `token_rmsnorm` and `token_rmsnorm_rows`: RMSNorm of `width`-wide rows from `input` into
 /// `output` (which may be `input`), by `group` floats at a time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RmsNorm {
@@ -281,7 +281,7 @@ impl RmsNorm {
         ]
     }
 
-    /// `q4e_rmsnorm` over `rows` contiguous rows: a block a group.
+    /// `token_rmsnorm` over `rows` contiguous rows: a block a group.
     #[must_use]
     pub const fn call(&self, rows: usize) -> Call<8> {
         Call {
@@ -291,7 +291,7 @@ impl RmsNorm {
         }
     }
 
-    /// `q4e_rmsnorm_rows` over `rows` rows, `src_stride` floats apart in the input and
+    /// `token_rmsnorm_rows` over `rows` rows, `src_stride` floats apart in the input and
     /// `dst_stride` in the output: a block a row's group.
     #[must_use]
     pub const fn rows_call(&self, rows: usize, src_stride: usize, dst_stride: usize) -> Call<10> {
@@ -321,7 +321,7 @@ impl RmsNorm {
     }
 }
 
-/// `q4e_rope`: NeoX rotary over `tokens` rows of `heads` heads, in place, `row_stride` floats a
+/// `token_rope`: NeoX rotary over `tokens` rows of `heads` heads, in place, `row_stride` floats a
 /// row, row t at `position + t`; the first `rotary` floats of each `head_dim` rotate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rope {
@@ -363,10 +363,10 @@ impl Rope {
     }
 }
 
-/// The warps of a row GEMV block (`q4e_gemv_bf16`): [BLOCK] threads.
+/// The warps of a row GEMV block (`token_gemv_bf16`): [BLOCK] threads.
 pub const GEMV_WARPS: usize = BLOCK as usize / 32;
 
-/// `q4e_gemv_bf16`: `output[t][r] = weight[r] . input[t]` for `batch` rows (at most
+/// `token_gemv_bf16`: `output[t][r] = weight[r] . input[t]` for `batch` rows (at most
 /// [crate::gemv::GEMV_MAX_BATCH]) over a row-major `rows x columns` BF16 weight.
 ///
 /// One output row a warp for a single row, two for a batch: the grid follows the kernel's
@@ -398,7 +398,7 @@ pub const fn gemv_bf16(
     }
 }
 
-/// `q4e_deinterleave`: a gated query projection's `[head0 query | head0 gate | ...]` rows split
+/// `token_deinterleave`: a gated query projection's `[head0 query | head0 gate | ...]` rows split
 /// into `[rows][heads * head_dim]` queries and gates.
 #[must_use]
 pub const fn deinterleave(
@@ -414,13 +414,13 @@ pub const fn deinterleave(
     }
 }
 
-/// Keys a `q4e_attn_full` block takes a pass (`Q4E_FULL_TILE`).
+/// Keys a `token_attn_full` block takes a pass (`TOKEN_FULL_TILE`).
 pub const FULL_ATTENTION_TILE: usize = 256;
 
-/// The most blocks `q4e_attn_full` splits one row's context over (`Q4E_FULL_SPLITS`).
+/// The most blocks `token_attn_full` splits one row's context over (`TOKEN_FULL_SPLITS`).
 pub const FULL_ATTENTION_SPLITS: usize = 16;
 
-/// The splits a row that sees `visible` positions takes (`q4e_full_splits`).
+/// The splits a row that sees `visible` positions takes (`token_full_splits`).
 #[must_use]
 pub const fn full_attention_splits(visible: usize) -> usize {
     let splits = visible.div_ceil(FULL_ATTENTION_TILE);
@@ -433,7 +433,7 @@ pub const fn full_attention_splits(visible: usize) -> usize {
     }
 }
 
-/// `q4e_attn_full` and `q4e_attn_full_combine`: causal grouped-query attention of `rows` query
+/// `token_attn_full` and `token_attn_full_combine`: causal grouped-query attention of `rows` query
 /// rows at absolute `position` over a BF16 `[position][kv_heads * head_dim]` key and value
 /// cache, each row's context split over up to [FULL_ATTENTION_SPLITS] blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

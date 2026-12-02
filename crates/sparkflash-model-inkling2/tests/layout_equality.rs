@@ -21,12 +21,15 @@
 //! released plan. The drafter is a separate file with bare `layers.N` names; the layout
 //! describes it, and the arm's plan does not carry that stage (device/draft.rs reads it
 //! directly), so those layout rows are extras here.
+//!
+//! The arm's plan is taken under the served expert split, [ExpertSplit::Intermediate] (doc 09
+//! D131): the layout states that split, not the arm's expert-parallel default.
 
 use std::collections::BTreeMap;
 
 use sparkflash_model::TpPlan;
 use sparkflash_model_inkling2::config::Inkling2Config;
-use sparkflash_model_inkling2::tensor::InklingTensorPlan;
+use sparkflash_model_inkling2::tensor::{ExpertSplit, InklingTensorPlan};
 use sparkflash_ops::ArchitectureTensorPlan;
 
 const CONFIG: &str = include_str!("../config/inkling2_small.hf.json");
@@ -98,7 +101,8 @@ fn layout_rows(config: &Inkling2Config, tp: TpPlan) -> BTreeMap<String, Row> {
 
 #[test]
 fn the_layout_reproduces_the_arms_language_and_vision_plan() {
-    let config = Inkling2Config::from_json(CONFIG, Some(QUANT)).expect("the released config");
+    let mut config = Inkling2Config::from_json(CONFIG, Some(QUANT)).expect("the released config");
+    config.expert_split = ExpertSplit::Intermediate;
     for world in [1usize, 2, 4] {
         let tp = TpPlan::new(world, 0).expect("a TP plan");
         let arm = arm_rows(&config, tp);

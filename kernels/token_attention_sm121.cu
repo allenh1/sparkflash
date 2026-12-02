@@ -14,22 +14,22 @@
 
 // Qwen3.8-Flash-Next (Qwen4-Exp) attention, sparse-indexer and KV-cache token kernels, TP=1.
 //
-// This is the Qwen attention family that used to sit in qwen4_exp_sm121.cu. It is its own
-// translation unit and cubin (Image::Qwen4Attn) so an arm that only needs attention does not
+// This is the Qwen attention family that used to sit in token_sm121.cu. It is its own
+// translation unit and cubin (Image::TokenAttention) so an arm that only needs attention does not
 // carry the token, norm, dense and hyper kernels:
 //
-//   - q4e_cache_bf16 / q4e_cache_rows_bf16: the KV cache's BF16 narrowing append.
-//   - q4e_qsa_pool / q4e_qsa_scores / q4e_qsa_pick: the sparse indexer's pooled keys, block
+//   - token_cache_bf16 / token_cache_rows_bf16: the KV cache's BF16 narrowing append.
+//   - token_qsa_pool / token_qsa_scores / token_qsa_pick: the sparse indexer's pooled keys, block
 //     scores and budget selection.
-//   - q4e_attn / q4e_attn_group / q4e_attn_group6: grouped-query attention over the selected
+//   - token_attn / token_attn_group / token_attn_group6: grouped-query attention over the selected
 //     keys with the sigmoid output gate.
-//   - q4e_attn_full / q4e_attn_full_combine: the same gated attention over every causal
+//   - token_attn_full / token_attn_full_combine: the same gated attention over every causal
 //     position, split over the context (the Qwen3.5/3.6 layers that have no indexer).
 //
-// The reductions and the indexer's block selection are the shared headers' (q4e_common and
-// q4e_gemv); none of them is an exported symbol, so the cubins do not disagree over a global.
+// The reductions and the indexer's block selection are the shared headers' (token_common and
+// token_gemv); none of them is an exported symbol, so the cubins do not disagree over a global.
 //
-// Attribution (as in qwen4_exp_sm121.cu):
+// Attribution (as in token_sm121.cu):
 //   - Model architecture (Qwen4ExpForConditionalGeneration: Qwen Sparse Attention with a
 //     4-token block-compressed indexer) originates from Qwen/Qwen3.8-Flash-Next by the Qwen team
 //     at Alibaba Cloud and the vLLM reference implementation
@@ -41,7 +41,7 @@
 //     See the root NOTICE file for full provenance details.
 //
 // The arithmetic mirrors src/forward.rs, which is the host reference oracle. Each kernel is named
-// q4e_* and is loaded by name from the cubin, so a missing symbol is a load error rather than a
+// token_* and is loaded by name from the cubin, so a missing symbol is a load error rather than a
 // silent wrong launch.
 
 #include <cstdint>
@@ -49,16 +49,16 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-// Every q4e kernel opens with OPT_PDL_ENTRY: the host launches them with programmatic stream
+// Every token kernel opens with OPT_PDL_ENTRY: the host launches them with programmatic stream
 // serialization, so the next kernel's launch overlaps this one's run and stream order holds.
 #include "opt_pdl_sm121.cuh"
-#include "q4e_common_sm121.cuh"
-#include "q4e_gemv_sm121.cuh"
+#include "token_common_sm121.cuh"
+#include "token_gemv_sm121.cuh"
 
-#define Q4E_BLOCK 256
+#define TOKEN_BLOCK 256
 
-// The selected tokens q4e_attn stages in shared memory.
-#define Q4E_MAX_SELECTED 2304
+// The selected tokens token_attn stages in shared memory.
+#define TOKEN_MAX_SELECTED 2304
 
 
 // Widen one token's BF16 embedding row and replicate it across width = hc * hidden. With a token
@@ -67,7 +67,7 @@
 
 // dst[i] = BF16(src[i]), the KV cache's narrowing append: the projections and their rotary
 // stay f32, and the cache keeps what the reference keeps, the model dtype.
-extern "C" __global__ void q4e_cache_bf16(__nv_bfloat16* __restrict__ dst,
+extern "C" __global__ void token_cache_bf16(__nv_bfloat16* __restrict__ dst,
                                           const float* __restrict__ src, int count) {
     OPT_PDL_ENTRY();
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
@@ -78,7 +78,7 @@ extern "C" __global__ void q4e_cache_bf16(__nv_bfloat16* __restrict__ dst,
 
 // dst[row][0..width] = BF16(src[row][0..width]) for rows rows, with independent strides: the
 // indexer's per-token row into its BF16 key cache.
-extern "C" __global__ void q4e_cache_rows_bf16(__nv_bfloat16* __restrict__ dst,
+extern "C" __global__ void token_cache_rows_bf16(__nv_bfloat16* __restrict__ dst,
                                                const float* __restrict__ src, int width,
                                                int dst_stride, int src_stride) {
     OPT_PDL_ENTRY();
@@ -95,7 +95,7 @@ extern "C" __global__ void q4e_cache_rows_bf16(__nv_bfloat16* __restrict__ dst,
 // rotated at the block's first position. It depends on the block's keys alone, so a forward pools
 // each block once for every row that scores it, where the score kernel used to pool a block again
 // for each row. blockIdx.x is the block; launch 128 threads.
-extern "C" __global__ void q4e_qsa_pool(const __nv_bfloat16* index_keys,
+extern "C" __global__ void token_qsa_pool(const __nv_bfloat16* index_keys,
                                         const __nv_bfloat16* k_weight, float* pooled_keys,
                                         int index_dim, int ratio, int rotary, float theta,
                                         float eps) {
@@ -104,25 +104,25 @@ extern "C" __global__ void q4e_qsa_pool(const __nv_bfloat16* index_keys,
     if (index_dim > 128 || blockDim.x < 128) {
         return;
     }
-    q4e_indexer_pool_body<__nv_bfloat16, false>(
+    token_indexer_pool_body<__nv_bfloat16, false>(
         index_keys + (unsigned long long)block * ratio * index_dim, nullptr, nullptr, k_weight,
         pooled_keys + (unsigned long long)block * index_dim, index_dim, ratio, rotary, theta, eps,
         block * ratio);
 }
 
 
-#define Q4E_QSA_TILE 64
-#define Q4E_QSA_MAX_HEADS 8
+#define TOKEN_QSA_TILE 64
+#define TOKEN_QSA_MAX_HEADS 8
 
 // The indexer's per-block score over the pooled keys: gridDim.x covers the compressed blocks of
-// the chunk's last token Q4E_QSA_TILE at a time, gridDim.y the tokens of the chunk. A token's
+// the chunk's last token TOKEN_QSA_TILE at a time, gridDim.y the tokens of the chunk. A token's
 // score row is score_stride floats into `scores`, so a chunk keeps one row per token.
 //
 // A warp scores a block, and its sum takes the order the 128-thread block tree took before it
 // (channel t + 64 into t, t + 32 into t, then halving), so the scores are bit-identical. The
 // products are rounded on their own (__fmul_rn), as they were when the tree read them from
 // shared memory, rather than fused into the first adds.
-extern "C" __global__ void q4e_qsa_scores(const float* __restrict__ index_q,
+extern "C" __global__ void token_qsa_scores(const float* __restrict__ index_q,
                                           const float* __restrict__ pooled_keys,
                                           float* __restrict__ scores, int position,
                                           int index_heads, int index_dim, int ratio,
@@ -130,8 +130,8 @@ extern "C" __global__ void q4e_qsa_scores(const float* __restrict__ index_q,
     OPT_PDL_ENTRY();
     const int token_index = blockIdx.y;
     const int blocks = (position + token_index + 1) / ratio;
-    const int first = blockIdx.x * Q4E_QSA_TILE;
-    if (first >= blocks || index_dim > 128 || index_heads > Q4E_QSA_MAX_HEADS) {
+    const int first = blockIdx.x * TOKEN_QSA_TILE;
+    if (first >= blocks || index_dim > 128 || index_heads > TOKEN_QSA_MAX_HEADS) {
         return;
     }
     const int lane = threadIdx.x & 31;
@@ -141,14 +141,14 @@ extern "C" __global__ void q4e_qsa_scores(const float* __restrict__ index_q,
     float* scores_t = scores + (unsigned long long)token_index * score_stride;
     // Stage the token's query heads once: the score body reads every head for every block, and
     // the pre-shared form preloaded them into registers before its block loop.
-    __shared__ float staged[Q4E_QSA_MAX_HEADS * 128];
+    __shared__ float staged[TOKEN_QSA_MAX_HEADS * 128];
     for (int index = threadIdx.x; index < index_heads * index_dim; index += blockDim.x) {
         staged[index] = index_q_t[index];
     }
     __syncthreads();
-    const int last = first + Q4E_QSA_TILE < blocks ? first + Q4E_QSA_TILE : blocks;
+    const int last = first + TOKEN_QSA_TILE < blocks ? first + TOKEN_QSA_TILE : blocks;
     for (int block = first + warp; block < last; block += warps) {
-        const float score = q4e_indexer_score_body<float, false>(
+        const float score = token_indexer_score_body<float, false>(
             staged, nullptr, pooled_keys + (unsigned long long)block * index_dim,
             index_heads, index_dim, 1.0f, 1.0f, lane);
         if (lane == 0) scores_t[block] = score;
@@ -156,11 +156,11 @@ extern "C" __global__ void q4e_qsa_scores(const float* __restrict__ index_q,
 }
 
 
-extern "C" __global__ void q4e_qsa_pick(const float* scores, int* selected, int* count,
+extern "C" __global__ void token_qsa_pick(const float* scores, int* selected, int* count,
                                         int position, int ratio, int budget, int score_stride,
                                         int select_stride) {
     OPT_PDL_ENTRY();
-    q4e_pick_pools(scores, selected, count, position, ratio, budget, score_stride, select_stride,
+    token_pick_pools(scores, selected, count, position, ratio, budget, score_stride, select_stride,
                    false);
 }
 
@@ -176,7 +176,7 @@ extern "C" __global__ void q4e_qsa_pick(const float* scores, int* selected, int*
 //
 // The softmax is three block-wide reductions over the whole slot array (max, sum) with the
 // normalising divide folded into the value loop, so the only barriers left are one per reduction.
-extern "C" __global__ void q4e_attn(const float* __restrict__ q, const float* __restrict__ gate,
+extern "C" __global__ void token_attn(const float* __restrict__ q, const float* __restrict__ gate,
                                     const __nv_bfloat16* __restrict__ keys,
                                     const __nv_bfloat16* __restrict__ values,
                                     const int* __restrict__ selected,
@@ -184,14 +184,14 @@ extern "C" __global__ void q4e_attn(const float* __restrict__ q, const float* __
                                     float* __restrict__ out, int heads, int kv_heads, int head_dim,
                                     int groups, int select_stride) {
     OPT_PDL_ENTRY();
-    __shared__ float logits[Q4E_MAX_SELECTED];
-    __shared__ float reduce[Q4E_BLOCK];
+    __shared__ float logits[TOKEN_MAX_SELECTED];
+    __shared__ float reduce[TOKEN_BLOCK];
     const int head = blockIdx.x;
     const int token = blockIdx.y;
     const int kv_head = head / groups;
     const int* sel = selected + (unsigned long long)token * select_stride;
     const int nsel = selected_count[token];
-    if (head_dim <= 0 || head_dim > Q4E_BLOCK) {
+    if (head_dim <= 0 || head_dim > TOKEN_BLOCK) {
         return;
     }
     const float* qh = q + ((unsigned long long)token * heads + head) * head_dim;
@@ -206,7 +206,7 @@ extern "C" __global__ void q4e_attn(const float* __restrict__ q, const float* __
         }
         return;
     }
-    if (nsel > Q4E_MAX_SELECTED) {
+    if (nsel > TOKEN_MAX_SELECTED) {
         return;
     }
     const int lane = threadIdx.x & 31;
@@ -221,7 +221,7 @@ extern "C" __global__ void q4e_attn(const float* __restrict__ q, const float* __
         for (int dim = lane; dim < head_dim; dim += 32) {
             dot += qh[dim] * __bfloat162float(krow[dim]);
         }
-        dot = q4e_warp_sum(dot);
+        dot = token_warp_sum(dot);
         if (lane == 0) {
             logits[slot] = dot / scale;
         }
@@ -232,14 +232,14 @@ extern "C" __global__ void q4e_attn(const float* __restrict__ q, const float* __
     for (int slot = threadIdx.x; slot < nsel; slot += blockDim.x) {
         local_max = fmaxf(local_max, logits[slot]);
     }
-    const float maximum = q4e_block_max(local_max, reduce);
+    const float maximum = token_block_max(local_max, reduce);
     float local_sum = 0.0f;
     for (int slot = threadIdx.x; slot < nsel; slot += blockDim.x) {
         const float weight = __expf(logits[slot] - maximum);
         logits[slot] = weight;
         local_sum += weight;
     }
-    const float total = q4e_block_sum(local_sum, reduce);
+    const float total = token_block_sum(local_sum, reduce);
 
     for (int dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
         float accumulator = 0.0f;
@@ -257,40 +257,40 @@ extern "C" __global__ void q4e_attn(const float* __restrict__ q, const float* __
 // ---------------------------------------------------------------------------------------------
 // Full causal attention (Qwen3.5/3.6's gated GQA, no sparse indexer).
 //
-// Row r of a chunk that starts at `position` sees the positions 0..=position + r. q4e_attn_full
-// splits those over up to Q4E_FULL_SPLITS CTAs a (head, row): split s takes a contiguous run,
-// walks it Q4E_FULL_TILE keys at a time with the running maximum, sum and value accumulator of an
+// Row r of a chunk that starts at `position` sees the positions 0..=position + r. token_attn_full
+// splits those over up to TOKEN_FULL_SPLITS CTAs a (head, row): split s takes a contiguous run,
+// walks it TOKEN_FULL_TILE keys at a time with the running maximum, sum and value accumulator of an
 // online softmax, and leaves (maximum, sum, accumulator[head_dim]) in its partial slot.
-// q4e_attn_full_combine rescales the splits to their common maximum, adds them in split order,
+// token_attn_full_combine rescales the splits to their common maximum, adds them in split order,
 // normalises and applies the sigmoid output gate. A row's split count is a function of its own
-// visible length (q4e_full_splits), so its bits do not depend on the chunk it is in or on the
-// launch's grid. The dot products and the softmax's exponent are q4e_attn's.
+// visible length (token_full_splits), so its bits do not depend on the chunk it is in or on the
+// launch's grid. The dot products and the softmax's exponent are token_attn's.
 // ---------------------------------------------------------------------------------------------
-#define Q4E_FULL_TILE 256
-#define Q4E_FULL_SPLITS 16
+#define TOKEN_FULL_TILE 256
+#define TOKEN_FULL_SPLITS 16
 
-// The splits a row that sees `visible` positions takes: one a tile, at most Q4E_FULL_SPLITS.
-__device__ __forceinline__ int q4e_full_splits(int visible) {
-    return min(Q4E_FULL_SPLITS, (visible + Q4E_FULL_TILE - 1) / Q4E_FULL_TILE);
+// The splits a row that sees `visible` positions takes: one a tile, at most TOKEN_FULL_SPLITS.
+__device__ __forceinline__ int token_full_splits(int visible) {
+    return min(TOKEN_FULL_SPLITS, (visible + TOKEN_FULL_TILE - 1) / TOKEN_FULL_TILE);
 }
 
-// grid (heads, rows, max over the rows of q4e_full_splits), Q4E_BLOCK threads, head_dim at most
-// Q4E_BLOCK. q and the caches as q4e_attn's; `partials` holds [rows][heads][Q4E_FULL_SPLITS]
+// grid (heads, rows, max over the rows of token_full_splits), TOKEN_BLOCK threads, head_dim at most
+// TOKEN_BLOCK. q and the caches as token_attn's; `partials` holds [rows][heads][TOKEN_FULL_SPLITS]
 // slots of head_dim + 2 floats.
-extern "C" __global__ void q4e_attn_full(const float* __restrict__ q,
+extern "C" __global__ void token_attn_full(const float* __restrict__ q,
                                          const __nv_bfloat16* __restrict__ keys,
                                          const __nv_bfloat16* __restrict__ values,
                                          float* __restrict__ partials, int position, int heads,
                                          int kv_heads, int head_dim, int groups) {
     OPT_PDL_ENTRY();
-    __shared__ float logits[Q4E_FULL_TILE];
-    __shared__ float reduce[Q4E_BLOCK];
+    __shared__ float logits[TOKEN_FULL_TILE];
+    __shared__ float reduce[TOKEN_BLOCK];
     const int head = blockIdx.x;
     const int row = blockIdx.y;
     const int split = blockIdx.z;
     const int visible = position + row + 1;
-    const int splits = q4e_full_splits(visible);
-    if (split >= splits || head_dim <= 0 || head_dim > Q4E_BLOCK) {
+    const int splits = token_full_splits(visible);
+    if (split >= splits || head_dim <= 0 || head_dim > TOKEN_BLOCK) {
         return;
     }
     const int span = (visible + splits - 1) / splits;
@@ -306,8 +306,8 @@ extern "C" __global__ void q4e_attn_full(const float* __restrict__ q,
     float maximum = -INFINITY;
     float sum = 0.0f;
     float accumulator = 0.0f;
-    for (int base = first; base < last; base += Q4E_FULL_TILE) {
-        const int count = min(Q4E_FULL_TILE, last - base);
+    for (int base = first; base < last; base += TOKEN_FULL_TILE) {
+        const int count = min(TOKEN_FULL_TILE, last - base);
         for (int slot = warp; slot < count; slot += warps) {
             const __nv_bfloat16* krow =
                 keys + (unsigned long long)(base + slot) * kv_row + kv_head * head_dim;
@@ -315,7 +315,7 @@ extern "C" __global__ void q4e_attn_full(const float* __restrict__ q,
             for (int dim = lane; dim < head_dim; dim += 32) {
                 dot += qh[dim] * __bfloat162float(krow[dim]);
             }
-            dot = q4e_warp_sum(dot);
+            dot = token_warp_sum(dot);
             if (lane == 0) {
                 logits[slot] = dot / scale;
             }
@@ -325,7 +325,7 @@ extern "C" __global__ void q4e_attn_full(const float* __restrict__ q,
         for (int slot = threadIdx.x; slot < count; slot += blockDim.x) {
             local_max = fmaxf(local_max, logits[slot]);
         }
-        const float next = fmaxf(maximum, q4e_block_max(local_max, reduce));
+        const float next = fmaxf(maximum, token_block_max(local_max, reduce));
         // exp(-inf) is zero: the first tile scales the empty running values by nothing.
         const float rescale = __expf(maximum - next);
         float local_sum = 0.0f;
@@ -334,7 +334,7 @@ extern "C" __global__ void q4e_attn_full(const float* __restrict__ q,
             logits[slot] = weight;
             local_sum += weight;
         }
-        sum = sum * rescale + q4e_block_sum(local_sum, reduce);
+        sum = sum * rescale + token_block_sum(local_sum, reduce);
         if (threadIdx.x < head_dim) {
             float tile = 0.0f;
             for (int slot = 0; slot < count; ++slot) {
@@ -349,7 +349,7 @@ extern "C" __global__ void q4e_attn_full(const float* __restrict__ q,
         __syncthreads();
     }
     float* part = partials +
-                  (((unsigned long long)row * heads + head) * Q4E_FULL_SPLITS + split) *
+                  (((unsigned long long)row * heads + head) * TOKEN_FULL_SPLITS + split) *
                       (head_dim + 2);
     if (threadIdx.x == 0) {
         part[0] = maximum;
@@ -361,19 +361,19 @@ extern "C" __global__ void q4e_attn_full(const float* __restrict__ q,
 }
 
 // out = (sum of the splits rescaled to their common maximum) / (their rescaled sums), times
-// sigmoid(gate): grid (heads, rows), Q4E_BLOCK threads. An empty split (maximum -inf, sum 0)
+// sigmoid(gate): grid (heads, rows), TOKEN_BLOCK threads. An empty split (maximum -inf, sum 0)
 // adds nothing.
-extern "C" __global__ void q4e_attn_full_combine(const float* __restrict__ partials,
+extern "C" __global__ void token_attn_full_combine(const float* __restrict__ partials,
                                                  const float* __restrict__ gate,
                                                  float* __restrict__ out, int position,
                                                  int heads, int head_dim) {
     OPT_PDL_ENTRY();
     const int head = blockIdx.x;
     const int row = blockIdx.y;
-    const int splits = q4e_full_splits(position + row + 1);
+    const int splits = token_full_splits(position + row + 1);
     const int stride = head_dim + 2;
     const float* part =
-        partials + ((unsigned long long)row * heads + head) * Q4E_FULL_SPLITS * stride;
+        partials + ((unsigned long long)row * heads + head) * TOKEN_FULL_SPLITS * stride;
     float maximum = -INFINITY;
     for (int split = 0; split < splits; ++split) {
         maximum = fmaxf(maximum, part[split * stride]);
@@ -394,11 +394,11 @@ extern "C" __global__ void q4e_attn_full_combine(const float* __restrict__ parti
     }
 }
 
-// Block reductions of HEADS values at once, each over the same tree as q4e_block_max and
-// q4e_block_sum, so each head's result is bit-identical to reducing it alone; scratch holds
+// Block reductions of HEADS values at once, each over the same tree as token_block_max and
+// token_block_sum, so each head's result is bit-identical to reducing it alone; scratch holds
 // HEADS * blockDim.x floats. Reusable back to back, as those are.
 template <int HEADS>
-__device__ void q4e_block_max_heads(float* value, float* scratch) {
+__device__ void token_block_max_heads(float* value, float* scratch) {
     const int thread = threadIdx.x;
     const int width = blockDim.x;
 #pragma unroll
@@ -424,7 +424,7 @@ __device__ void q4e_block_max_heads(float* value, float* scratch) {
 }
 
 template <int HEADS>
-__device__ void q4e_block_sum_heads(float* value, float* scratch) {
+__device__ void token_block_sum_heads(float* value, float* scratch) {
     const int thread = threadIdx.x;
     const int width = blockDim.x;
 #pragma unroll
@@ -449,21 +449,21 @@ __device__ void q4e_block_sum_heads(float* value, float* scratch) {
     __syncthreads();
 }
 
-// The query heads q4e_attn_group computes in one CTA; it divides the released configuration's
-// twelve query heads a KV head. q4e_attn_group6 takes six, the share of a KV head's twelve each rank
+// The query heads token_attn_group computes in one CTA; it divides the released configuration's
+// twelve query heads a KV head. token_attn_group6 takes six, the share of a KV head's twelve each rank
 // of a four-rank group holds.
-#define Q4E_ATTN_GROUP 4
-// The selected tokens q4e_attn_group stages in shared memory: the released configuration's 2,051
+#define TOKEN_ATTN_GROUP 4
+// The selected tokens token_attn_group stages in shared memory: the released configuration's 2,051
 // (512 blocks of four and the incomplete tail) rounded up to a multiple of four. The host sends a
-// configuration that can select more to q4e_attn.
-#define Q4E_ATTN_GROUP_SELECTED 2052
+// configuration that can select more to token_attn.
+#define TOKEN_ATTN_GROUP_SELECTED 2052
 // Keys a warp has in flight in the key pass, and values a thread has in flight in the value pass.
-#define Q4E_ATTN_GROUP_KEYS 2
-#define Q4E_ATTN_GROUP_VALUES 16
+#define TOKEN_ATTN_GROUP_KEYS 2
+#define TOKEN_ATTN_GROUP_VALUES 16
 
-// q4e_attn for HEADS query heads of one KV head at once (q4e_attn_group: Q4E_ATTN_GROUP of them).
+// token_attn for HEADS query heads of one KV head at once (token_attn_group: TOKEN_ATTN_GROUP of them).
 //
-// Every head is computed exactly as q4e_attn computes it alone: the same lane takes the same
+// Every head is computed exactly as token_attn computes it alone: the same lane takes the same
 // channels of a key in the same order, the same warp and block trees reduce them, and the value
 // sum runs over the slots in order, so the outputs are bit-identical. What changes is the
 // reading: a token's selected keys and values, about 1 MiB each at the full budget, are read once for
@@ -471,10 +471,10 @@ __device__ void q4e_block_sum_heads(float* value, float* scratch) {
 // ahead of the arithmetic that consumes them, which reorders reads and nothing else.
 //
 // blockIdx.x is the head group (its first head is blockIdx.x * HEADS) and blockIdx.y the token.
-// Dynamic shared memory holds a row of Q4E_ATTN_GROUP_SELECTED logits a head, then a block of
+// Dynamic shared memory holds a row of TOKEN_ATTN_GROUP_SELECTED logits a head, then a block of
 // reduction floats a head, then the token's selection.
 template <int HEADS>
-__device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q,
+__device__ __forceinline__ void token_attn_group_heads(const float* __restrict__ q,
                                                      const float* __restrict__ gate,
                                                      const __nv_bfloat16* __restrict__ keys,
                                                      const __nv_bfloat16* __restrict__ values,
@@ -483,17 +483,17 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
                                                      float* __restrict__ out, int heads,
                                                      int kv_heads, int head_dim, int groups,
                                                      int select_stride) {
-    constexpr int IN = Q4E_ATTN_GROUP_KEYS;
-    constexpr int UNROLL = Q4E_ATTN_GROUP_VALUES;
-    extern __shared__ float q4e_attn_shared[];
-    float* logits = q4e_attn_shared;
-    float* reduce = logits + HEADS * Q4E_ATTN_GROUP_SELECTED;
-    int* sel = (int*)(reduce + HEADS * Q4E_BLOCK);
+    constexpr int IN = TOKEN_ATTN_GROUP_KEYS;
+    constexpr int UNROLL = TOKEN_ATTN_GROUP_VALUES;
+    extern __shared__ float token_attn_shared[];
+    float* logits = token_attn_shared;
+    float* reduce = logits + HEADS * TOKEN_ATTN_GROUP_SELECTED;
+    int* sel = (int*)(reduce + HEADS * TOKEN_BLOCK);
     const int first = blockIdx.x * HEADS;
     const int token = blockIdx.y;
     const int kv_head = first / groups;
     const int nsel = selected_count[token];
-    if (head_dim <= 0 || head_dim > Q4E_BLOCK) {
+    if (head_dim <= 0 || head_dim > TOKEN_BLOCK) {
         return;
     }
     const unsigned long long row = ((unsigned long long)token * heads + first) * head_dim;
@@ -503,7 +503,7 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
         }
         return;
     }
-    if (nsel > Q4E_ATTN_GROUP_SELECTED) {
+    if (nsel > TOKEN_ATTN_GROUP_SELECTED) {
         return;
     }
     const unsigned long long kv_stride = (unsigned long long)kv_heads * head_dim;
@@ -520,11 +520,11 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
     const float scale = sqrtf((float)head_dim);
 
     // The lane's channels of every head's query, held across its slots.
-    float query[HEADS][Q4E_BLOCK / 32];
+    float query[HEADS][TOKEN_BLOCK / 32];
 #pragma unroll
     for (int head = 0; head < HEADS; ++head) {
 #pragma unroll
-        for (int step = 0; step < Q4E_BLOCK / 32; ++step) {
+        for (int step = 0; step < TOKEN_BLOCK / 32; ++step) {
             const int dim = lane + 32 * step;
             query[head][step] = dim < head_dim ? q[row + head * head_dim + dim] : 0.0f;
         }
@@ -533,14 +533,14 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
     // Warp w still owns slots w, w + warps, ...; it loads IN of them before scoring the first. A
     // slot past the selection reloads the base slot and is not written.
     for (int base = warp; base < nsel; base += IN * warps) {
-        float key[IN][Q4E_BLOCK / 32];
+        float key[IN][TOKEN_BLOCK / 32];
 #pragma unroll
         for (int k = 0; k < IN; ++k) {
             const int slot = base + k * warps < nsel ? base + k * warps : base;
             const __nv_bfloat16* krow =
                 keys + (unsigned long long)sel[slot] * kv_stride + kv_offset;
 #pragma unroll
-            for (int step = 0; step < Q4E_BLOCK / 32; ++step) {
+            for (int step = 0; step < TOKEN_BLOCK / 32; ++step) {
                 const int dim = lane + 32 * step;
                 key[k][step] =
                     dim < head_dim ? __bfloat162float(krow[dim]) : 0.0f;
@@ -555,7 +555,7 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
                 dot[head] = 0.0f;
             }
 #pragma unroll
-            for (int step = 0; step < Q4E_BLOCK / 32; ++step) {
+            for (int step = 0; step < TOKEN_BLOCK / 32; ++step) {
                 if (lane + 32 * step < head_dim) {
 #pragma unroll
                     for (int head = 0; head < HEADS; ++head) {
@@ -565,12 +565,12 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
             }
 #pragma unroll
             for (int head = 0; head < HEADS; ++head) {
-                dot[head] = q4e_warp_sum(dot[head]);
+                dot[head] = token_warp_sum(dot[head]);
             }
             if (lane == 0 && slot < nsel) {
 #pragma unroll
                 for (int head = 0; head < HEADS; ++head) {
-                    logits[head * Q4E_ATTN_GROUP_SELECTED + slot] = dot[head] / scale;
+                    logits[head * TOKEN_ATTN_GROUP_SELECTED + slot] = dot[head] / scale;
                 }
             }
         }
@@ -582,22 +582,22 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
     for (int head = 0; head < HEADS; ++head) {
         maximum[head] = -INFINITY;
         for (int slot = threadIdx.x; slot < nsel; slot += blockDim.x) {
-            maximum[head] = fmaxf(maximum[head], logits[head * Q4E_ATTN_GROUP_SELECTED + slot]);
+            maximum[head] = fmaxf(maximum[head], logits[head * TOKEN_ATTN_GROUP_SELECTED + slot]);
         }
     }
-    q4e_block_max_heads<HEADS>(maximum, reduce);
+    token_block_max_heads<HEADS>(maximum, reduce);
     float total[HEADS];
 #pragma unroll
     for (int head = 0; head < HEADS; ++head) {
         total[head] = 0.0f;
         for (int slot = threadIdx.x; slot < nsel; slot += blockDim.x) {
             const float weight =
-                __expf(logits[head * Q4E_ATTN_GROUP_SELECTED + slot] - maximum[head]);
-            logits[head * Q4E_ATTN_GROUP_SELECTED + slot] = weight;
+                __expf(logits[head * TOKEN_ATTN_GROUP_SELECTED + slot] - maximum[head]);
+            logits[head * TOKEN_ATTN_GROUP_SELECTED + slot] = weight;
             total[head] += weight;
         }
     }
-    q4e_block_sum_heads<HEADS>(total, reduce);
+    token_block_sum_heads<HEADS>(total, reduce);
 
     for (int dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
         float accumulator[HEADS];
@@ -619,7 +619,7 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
 #pragma unroll
                 for (int head = 0; head < HEADS; ++head) {
                     accumulator[head] +=
-                        logits[head * Q4E_ATTN_GROUP_SELECTED + slot + u] * value[u];
+                        logits[head * TOKEN_ATTN_GROUP_SELECTED + slot + u] * value[u];
                 }
             }
         }
@@ -628,7 +628,7 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
                 __bfloat162float(column[(unsigned long long)sel[slot] * kv_stride]);
 #pragma unroll
             for (int head = 0; head < HEADS; ++head) {
-                accumulator[head] += logits[head * Q4E_ATTN_GROUP_SELECTED + slot] * value;
+                accumulator[head] += logits[head * TOKEN_ATTN_GROUP_SELECTED + slot] * value;
             }
         }
 #pragma unroll
@@ -640,7 +640,7 @@ __device__ __forceinline__ void q4e_attn_group_heads(const float* __restrict__ q
     }
 }
 
-extern "C" __global__ void q4e_attn_group(const float* __restrict__ q,
+extern "C" __global__ void token_attn_group(const float* __restrict__ q,
                                           const float* __restrict__ gate,
                                           const __nv_bfloat16* __restrict__ keys,
                                           const __nv_bfloat16* __restrict__ values,
@@ -649,11 +649,11 @@ extern "C" __global__ void q4e_attn_group(const float* __restrict__ q,
                                           float* __restrict__ out, int heads, int kv_heads,
                                           int head_dim, int groups, int select_stride) {
     OPT_PDL_ENTRY();
-    q4e_attn_group_heads<Q4E_ATTN_GROUP>(q, gate, keys, values, selected, selected_count, out,
+    token_attn_group_heads<TOKEN_ATTN_GROUP>(q, gate, keys, values, selected, selected_count, out,
                                          heads, kv_heads, head_dim, groups, select_stride);
 }
 
-extern "C" __global__ void q4e_attn_group6(const float* __restrict__ q,
+extern "C" __global__ void token_attn_group6(const float* __restrict__ q,
                                            const float* __restrict__ gate,
                                            const __nv_bfloat16* __restrict__ keys,
                                            const __nv_bfloat16* __restrict__ values,
@@ -662,6 +662,6 @@ extern "C" __global__ void q4e_attn_group6(const float* __restrict__ q,
                                            float* __restrict__ out, int heads, int kv_heads,
                                            int head_dim, int groups, int select_stride) {
     OPT_PDL_ENTRY();
-    q4e_attn_group_heads<6>(q, gate, keys, values, selected, selected_count, out, heads,
+    token_attn_group_heads<6>(q, gate, keys, values, selected, selected_count, out, heads,
                             kv_heads, head_dim, groups, select_stride);
 }

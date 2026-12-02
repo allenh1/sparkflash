@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(
             route_fp8(Some(WidePolicy::DENSE), columns, inner, 9),
             Route::Wide,
-            "nine FP8 rows take q4p_dense_fp8"
+            "nine FP8 rows take bulk_dense_fp8"
         );
         assert_eq!(
             route_bf16(None, columns, inner, 9),

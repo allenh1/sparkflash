@@ -25,7 +25,7 @@ use sparkflash_kernels::test_io::{self, download, upload};
 use sparkflash_weights::quant;
 
 fn open() -> Option<Cuda> {
-    let missing = !Image::TOKEN.available()
+    let missing = !Image::Token.available()
         || Image::BlockPrefill.bytes().is_empty()
         || Image::BlockRoutedExperts.bytes().is_empty();
     test_io::cuda_or_skip(missing.then_some("GLM prefill or routed-expert cubin"))
@@ -101,7 +101,7 @@ fn launch(cuda: &Cuda, name: &'static str, grid: (u32, u32, u32), threads: u32, 
         || name == "sparse_mla_index_scores"
     {
         sparkflash_kernels::images::sparse_mla_cubin()
-    } else if name.starts_with("q4e_sparse_") || name.starts_with("q4e_gemv_tiled_") {
+    } else if name.starts_with("token_sparse_") || name.starts_with("token_gemv_tiled_") {
         sparkflash_kernels::images::decode_cubin()
     } else {
         Image::BlockPrefill.bytes()
@@ -771,8 +771,8 @@ fn the_bulk_swiglu_reads_gate_and_up_halves() {
     assert_close("bulk swiglu", &want, &got, 1e-5);
 }
 
-/// The decode step's index score of one row against one pool, as q4e_sparse_index_scores computes
-/// it: lane l's fmaf chain over channels l, l + 32, l + 64, l + 96 from 0.0, q4e_warp_sum's
+/// The decode step's index score of one row against one pool, as token_sparse_index_scores computes
+/// it: lane l's fmaf chain over channels l, l + 32, l + 64, l + 96 from 0.0, token_warp_sum's
 /// shuffle-down fold (lane 0's value), and the head-ordered sum of w_h max(dot * score_scale, 0).
 fn decode_index_score(
     query: &[f32],
@@ -841,7 +841,7 @@ fn the_bulk_index_scores_are_the_decode_kernels_bit_for_bit() {
         let bulk = upload::<f32>(&cuda, &vec![sentinel; rows * score_stride]);
         launch(
             &cuda,
-            "q4e_sparse_index_scores",
+            "token_sparse_index_scores",
             (pools.div_ceil(64).max(1) as u32, rows as u32, 1),
             256,
             &[
@@ -1064,7 +1064,7 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
             let count = 512.min(rows - done);
             launch(
                 &cuda,
-                "q4e_gemv_tiled_bf16_parts",
+                "token_gemv_tiled_bf16_parts",
                 (tiles as u32, rounds as u32, count.div_ceil(8) as u32),
                 256,
                 &[
@@ -1142,7 +1142,7 @@ fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
     }
 }
 
-/// The packed form's tiled GEMV (q4e_gemv_tiled_packed_parts) gives the BF16 one's bits over
+/// The packed form's tiled GEMV (token_gemv_tiled_packed_parts) gives the BF16 one's bits over
 /// every walk shape the layout holds - whole quads, a pair, single chunks, a pair then a single -
 /// with escapes (zeros and weights far under their neighbours), one split and many, four parts,
 /// and one to sixteen rows.
@@ -1188,8 +1188,8 @@ fn the_packed_tiled_gemv_is_the_bf16_ones_bits() {
                 let counters = upload::<u8>(&cuda, &vec![0u8; groups * tiles * 4]);
                 let mut outputs = Vec::new();
                 for (name, mut args) in [
-                    ("q4e_gemv_tiled_bf16_parts", vec![w.0]),
-                    ("q4e_gemv_tiled_packed_parts", packed.planes().to_vec()),
+                    ("token_gemv_tiled_bf16_parts", vec![w.0]),
+                    ("token_gemv_tiled_packed_parts", packed.planes().to_vec()),
                 ] {
                     let y = upload::<f32>(&cuda, &vec![f32::NAN; rows * outs]);
                     args.extend([

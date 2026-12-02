@@ -46,16 +46,16 @@ use crate::plan::Precision;
 /// The error code of a role body's refusals.
 const ROLE: &str = "role";
 
-/// Q4E_MHC_MAX_HC: the most streams `q4e_mhc_in` and `q4e_mhc_post` hold.
+/// TOKEN_MHC_MAX_HC: the most streams `token_mhc_in` and `token_mhc_post` hold.
 pub const MAX_STREAMS: usize = 5;
-/// Q4E_MHC_COLUMNS: the columns of every stream copy a thread of `q4e_mhc_in` holds, so the hidden
+/// TOKEN_MHC_COLUMNS: the columns of every stream copy a thread of `token_mhc_in` holds, so the hidden
 /// width is a multiple of [BLOCK] of at most this many.
 pub const MIX_COLUMNS: usize = 16;
-/// Q4E_SPARSE_MAX_POOL: the most keys `q4e_sparse_pool` pools into one.
+/// TOKEN_SPARSE_MAX_POOL: the most keys `token_sparse_pool` pools into one.
 pub const MAX_POOL: usize = 16;
-/// Q4E_SPARSE_MAX_INDEX_HEADS: the most indexer heads `q4e_sparse_index_scores` scores.
+/// TOKEN_SPARSE_MAX_INDEX_HEADS: the most indexer heads `token_sparse_index_scores` scores.
 pub const MAX_INDEX_HEADS: usize = 32;
-/// Q4E_SPARSE_MAX_INDEX_DIM: the widest indexer head `q4e_sparse_index_scores` reads.
+/// TOKEN_SPARSE_MAX_INDEX_DIM: the widest indexer head `token_sparse_index_scores` reads.
 pub const MAX_INDEX_DIM: usize = 128;
 
 /// One loaded kernel and the catalogue entry it was resolved from: the image's symbol list and
@@ -317,7 +317,7 @@ pub trait DeviceCx: Launcher {
     fn upload(&self, to: Deviceptr, bytes: &[u8]) -> Result<(), BackendError>;
 }
 
-/// The token embedding: `q4e_embed` widening a token's BF16 row of the table to f32, `streams`
+/// The token embedding: `token_embed` widening a token's BF16 row of the table to f32, `streams`
 /// copies of it a row (the residual's hyper-connection streams, one for a plain residual).
 ///
 /// Which rows a rank holds (a vocabulary share), where the ids are staged and what a row the
@@ -333,11 +333,11 @@ pub struct Embed {
 impl Embed {
     /// The embedding's kernel.
     pub const TABLE: KernelTable<1> = KernelTable {
-        image: Image::Qwen4Exp,
-        symbols: [("q4e_embed", Precision::Bf16)],
+        image: Image::Token,
+        symbols: [("token_embed", Precision::Bf16)],
     };
 
-    /// `kernel` (the loaded `q4e_embed`) over `table`'s `hidden`-wide rows, `streams` copies a
+    /// `kernel` (the loaded `token_embed`) over `table`'s `hidden`-wide rows, `streams` copies a
     /// row.
     ///
     /// # Errors
@@ -439,7 +439,7 @@ pub(crate) fn runs(kernel: Bound, symbol: &str, role: &str) -> Result<(), Backen
     }
 }
 
-/// RMSNorm: `q4e_rmsnorm` over contiguous rows, a block a group, and `q4e_rmsnorm_rows` over
+/// RMSNorm: `token_rmsnorm` over contiguous rows, a block a group, and `token_rmsnorm_rows` over
 /// rows a stride apart, a block a row's group. The plan ([calls::RmsNorm]) carries the buffers,
 /// the epsilon and the flags: zero-centred gains, and per-head groups each taking the same gains.
 #[derive(Clone, Copy, Debug)]
@@ -451,15 +451,15 @@ pub struct Norm {
 impl Norm {
     /// The contiguous norm and the strided one.
     pub const TABLE: KernelTable<2> = KernelTable {
-        image: Image::Qwen4Exp,
+        image: Image::Token,
         symbols: [
-            ("q4e_rmsnorm", Precision::Bf16),
-            ("q4e_rmsnorm_rows", Precision::Bf16),
+            ("token_rmsnorm", Precision::Bf16),
+            ("token_rmsnorm_rows", Precision::Bf16),
         ],
     };
 
-    /// `contiguous` (the loaded `q4e_rmsnorm`) and, when the arm loads it, `strided`
-    /// (`q4e_rmsnorm_rows`).
+    /// `contiguous` (the loaded `token_rmsnorm`) and, when the arm loads it, `strided`
+    /// (`token_rmsnorm_rows`).
     ///
     /// # Errors
     /// Another kernel in either place, by name.
@@ -509,14 +509,14 @@ impl Norm {
         let Some(strided) = self.strided else {
             return Err(BackendError::new(
                 ROLE,
-                "this arm loaded no q4e_rmsnorm_rows for a strided norm",
+                "this arm loaded no token_rmsnorm_rows for a strided norm",
             ));
         };
         cx.call(strided, plan.rows_call(rows, src_stride, dst_stride))
     }
 }
 
-/// LayerNorm with gains and biases (`q4e_layer_norm`): a block a row, `width` floats a row.
+/// LayerNorm with gains and biases (`token_layer_norm`): a block a row, `width` floats a row.
 #[derive(Clone, Copy, Debug)]
 pub struct LayerNorm {
     kernel: Bound,
@@ -526,10 +526,10 @@ impl LayerNorm {
     /// The layer norm's kernel.
     pub const TABLE: KernelTable<1> = KernelTable {
         image: Image::Decode,
-        symbols: [("q4e_layer_norm", Precision::Bf16)],
+        symbols: [("token_layer_norm", Precision::Bf16)],
     };
 
-    /// `kernel`, the loaded `q4e_layer_norm`.
+    /// `kernel`, the loaded `token_layer_norm`.
     ///
     /// # Errors
     /// Another kernel, by name.
@@ -665,17 +665,17 @@ impl TokenExperts {
     /// The formats: gate/up, its clamped form under a `swiglu_limit`, down, and whether the
     /// bodies read the NVFP4 scale table.
     pub const FORMS: [(&'static str, Option<&'static str>, &'static str, bool); 3] = [
-        ("q4e_expert_gate_up", None, "q4e_expert_down", true),
+        ("token_expert_gate_up", None, "token_expert_down", true),
         (
-            "q4e_expert_gate_up_fp8",
-            Some("q4e_expert_gate_up_fp8_clamped"),
-            "q4e_expert_down_fp8",
+            "token_expert_gate_up_fp8",
+            Some("token_expert_gate_up_fp8_clamped"),
+            "token_expert_down_fp8",
             false,
         ),
         (
-            "q4e_expert_gate_up_bf16",
-            Some("q4e_expert_gate_up_bf16_clamped"),
-            "q4e_expert_down_bf16",
+            "token_expert_gate_up_bf16",
+            Some("token_expert_gate_up_bf16_clamped"),
+            "token_expert_down_bf16",
             false,
         ),
     ];
@@ -833,7 +833,7 @@ impl Injection {
     };
 }
 
-/// The MoE combine (`q4e_moe_combine`): a row's weighted expert partials plus its shared expert's
+/// The MoE combine (`token_moe_combine`): a row's weighted expert partials plus its shared expert's
 /// row, the latter under its sigmoid gate when the layer has one.
 #[derive(Clone, Copy, Debug)]
 pub struct Combine {
@@ -843,11 +843,11 @@ pub struct Combine {
 impl Combine {
     /// The combine's kernel.
     pub const TABLE: KernelTable<1> = KernelTable {
-        image: Image::Qwen4Moe,
-        symbols: [("q4e_moe_combine", Precision::Bf16)],
+        image: Image::TokenExperts,
+        symbols: [("token_moe_combine", Precision::Bf16)],
     };
 
-    /// `kernel`, the loaded `q4e_moe_combine`.
+    /// `kernel`, the loaded `token_moe_combine`.
     ///
     /// # Errors
     /// Another kernel, by name.
@@ -896,7 +896,7 @@ impl Combine {
 /// no arm's routing takes another's arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RouterRule {
-    /// `q4e_route` (the dense arm): the score [crate::moe::router_score] names, the bias where the
+    /// `token_route` (the dense arm): the score [crate::moe::router_score] names, the bias where the
     /// layer has one, the picked weights renormalised when `renormalise` and times `scaling`;
     /// `top_k` weights a row. A 256-thread block a row.
     Route {
@@ -909,10 +909,10 @@ pub enum RouterRule {
         /// The routed scaling factor.
         scaling: f32,
     },
-    /// `q4e_router` (Qwen): a row's probabilities over every expert into the weights (which may
+    /// `token_router` (Qwen): a row's probabilities over every expert into the weights (which may
     /// be the logits), and its top-k indices. A 256-thread block a row.
     Softmax,
-    /// `q4e_noaux_router` (GLM): the biased choice, its weights renormalised when `renormalise`
+    /// `token_noaux_router` (GLM): the biased choice, its weights renormalised when `renormalise`
     /// and times `scaling`. A warp a row.
     NoauxAscending {
         /// The selection bias.
@@ -938,9 +938,9 @@ impl RouterRule {
     #[must_use]
     pub const fn symbol(&self) -> &'static str {
         match self {
-            Self::Route { .. } => "q4e_route",
-            Self::Softmax => "q4e_router",
-            Self::NoauxAscending { .. } => "q4e_noaux_router",
+            Self::Route { .. } => "token_route",
+            Self::Softmax => "token_router",
+            Self::NoauxAscending { .. } => "token_noaux_router",
             Self::InklingTopk { .. } => "inkling_router_topk",
         }
     }
@@ -966,9 +966,9 @@ pub struct Router {
 impl Router {
     /// The routers a rule names.
     pub const SYMBOLS: [&'static str; 4] = [
-        "q4e_route",
-        "q4e_router",
-        "q4e_noaux_router",
+        "token_route",
+        "token_router",
+        "token_noaux_router",
         "inkling_router_topk",
     ];
 
@@ -1075,8 +1075,8 @@ impl Router {
     }
 }
 
-/// SwiGLU over split gate and up rows: `q4e_swiglu`, and under a release's `swiglu_limit`
-/// `q4e_swiglu_clamped` ([calls::swiglu_clamped]) where the arm loads it. A limit on an arm
+/// SwiGLU over split gate and up rows: `token_swiglu`, and under a release's `swiglu_limit`
+/// `token_swiglu_clamped` ([calls::swiglu_clamped]) where the arm loads it. A limit on an arm
 /// without the clamped body is refused by name.
 #[derive(Clone, Copy, Debug)]
 pub struct SplitSwiGlu {
@@ -1086,7 +1086,7 @@ pub struct SplitSwiGlu {
 
 impl SplitSwiGlu {
     /// The plain body and the clamped one.
-    pub const SYMBOLS: [&'static str; 2] = ["q4e_swiglu", "q4e_swiglu_clamped"];
+    pub const SYMBOLS: [&'static str; 2] = ["token_swiglu", "token_swiglu_clamped"];
 
     /// The loaded [Self::SYMBOLS], the clamped one where the arm takes a limit.
     ///
@@ -1122,7 +1122,7 @@ impl SplitSwiGlu {
             ),
             (Some(_), None) => Err(BackendError::new(
                 ROLE,
-                "a swiglu_limit needs q4e_swiglu_clamped, which this arm does not load",
+                "a swiglu_limit needs token_swiglu_clamped, which this arm does not load",
             )),
         }
     }
@@ -1212,7 +1212,7 @@ impl<L: ?Sized> GatedMlp<'_, L> {
     }
 }
 
-/// SwiGLU over fused gate-up rows under a limit, `q4e_swiglu_limited` (GLM's MLPs and experts):
+/// SwiGLU over fused gate-up rows under a limit, `token_swiglu_limited` (GLM's MLPs and experts):
 /// each `[2 * width]` row's halves into a `[width]` row, a block a 256-float slice of a row.
 #[derive(Clone, Copy, Debug)]
 pub struct FusedSwiGlu {
@@ -1221,7 +1221,7 @@ pub struct FusedSwiGlu {
 
 impl FusedSwiGlu {
     /// The kernel.
-    pub const SYMBOL: &'static str = "q4e_swiglu_limited";
+    pub const SYMBOL: &'static str = "token_swiglu_limited";
 
     /// The loaded [Self::SYMBOL].
     ///
@@ -1307,7 +1307,7 @@ pub struct GqaRows {
 /// Grouped-query attention after its projections: the gate deinterleave and the per-head q/k
 /// RMSNorms over every row ([Self::heads]); then a sequence at a time the rotary and the BF16
 /// cache append ([Self::append]), and the causal attention over the cache with its combine
-/// (`q4e_attn_full`, `q4e_attn_full_combine`, [Self::attend]).
+/// (`token_attn_full`, `token_attn_full_combine`, [Self::attend]).
 ///
 /// The attention takes a sequence's rows in one launch, or, configured with a chunk, `chunk` rows
 /// a launch: a launch's split count follows its own last row, so the two differ in bits, and
@@ -1325,11 +1325,11 @@ pub struct GqaAttention {
 impl GqaAttention {
     /// The kernels in the order [Self::new] takes them.
     pub const SYMBOLS: [&'static str; 5] = [
-        "q4e_deinterleave",
-        "q4e_rope",
-        "q4e_cache_bf16",
-        "q4e_attn_full",
-        "q4e_attn_full_combine",
+        "token_deinterleave",
+        "token_rope",
+        "token_cache_bf16",
+        "token_attn_full",
+        "token_attn_full_combine",
     ];
 
     /// The loaded [Self::SYMBOLS], the attention taking `chunk` rows a launch when given.
@@ -1977,9 +1977,9 @@ pub struct ManifoldRows {
 }
 
 /// The manifold-constrained mix (mHC) around each branch of a widened residual, its streams f32
-/// `[rows][hc][hidden]`: `q4e_mhc_in` before a branch (the coefficients from the streams, and the
-/// branch's normed input collapsed through the mix's own pre coefficients), `q4e_mhc_post` after
-/// it (the branch's rows mixed back into the streams), and `q4e_mhc_head` at the head (the mean of
+/// `[rows][hc][hidden]`: `token_mhc_in` before a branch (the coefficients from the streams, and the
+/// branch's normed input collapsed through the mix's own pre coefficients), `token_mhc_post` after
+/// it (the branch's rows mixed back into the streams), and `token_mhc_head` at the head (the mean of
 /// the streams, normed). A mixer is replicated: every rank mixes the same rows.
 ///
 /// With `stated` each body takes its producer's BF16 types (GLM-5.3-Flash's
@@ -1998,9 +1998,9 @@ impl ManifoldMixer {
         KernelTable {
             image: Image::Decode,
             symbols: [
-                ("q4e_mhc_in", precision),
-                ("q4e_mhc_post", precision),
-                ("q4e_mhc_head", precision),
+                ("token_mhc_in", precision),
+                ("token_mhc_post", precision),
+                ("token_mhc_head", precision),
             ],
         }
     }
@@ -2079,7 +2079,7 @@ impl ManifoldMixer {
         self.geometry
     }
 
-    /// The loaded `q4e_mhc_in`, `q4e_mhc_post` and `q4e_mhc_head`.
+    /// The loaded `token_mhc_in`, `token_mhc_post` and `token_mhc_head`.
     #[must_use]
     pub const fn kernels(&self) -> [Bound; 3] {
         self.kernels
@@ -2199,6 +2199,316 @@ impl ManifoldMixer {
     }
 }
 
+/// A low-rank hyper-connection's geometry: `streams` rows of `hidden` floats a residual row, a
+/// bottleneck `lowrank` wide (zero on a plain residual), and the stream norm's `norm_eps`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LowRankGeometry {
+    /// Residual streams.
+    pub streams: usize,
+    /// A stream's width.
+    pub hidden: usize,
+    /// The bottleneck's width; zero on a plain residual.
+    pub lowrank: usize,
+    /// The stream norm's epsilon.
+    pub norm_eps: f32,
+}
+
+/// A low-rank hyper-connection's weights: the zero-centred BF16 stream norm gains
+/// (`[streams * hidden]`), the bottleneck's `down` (`[lowrank, streams * hidden]`) and `up`
+/// (`[streams * hidden, lowrank]`) in the arm's projection format (absent on a plain residual),
+/// and the injection rows (`[streams, streams * hidden]`; absent at the head's fold and on a
+/// plain residual).
+#[derive(Debug, Clone, Copy)]
+pub struct LowRankWeights<'a, L: ?Sized> {
+    /// The stream norm's gains.
+    pub norm: Deviceptr,
+    /// The bottleneck's down and up projections.
+    pub mix: Option<(&'a L, &'a L)>,
+    /// The injection rows.
+    pub inject: Option<&'a L>,
+}
+
+/// A low-rank mix's rows, f32: the normed streams and the up projection's raw sums
+/// (`[rows][streams * hidden]` each), the bottleneck (`[rows][lowrank]`) and the injection
+/// weights (`[rows][streams]`), which the branch's [LowRankMixer::leave] reads.
+#[derive(Debug, Clone, Copy)]
+pub struct LowRankRows {
+    /// The normed streams.
+    pub normed: Deviceptr,
+    /// The up projection's raw sums.
+    pub raw: Deviceptr,
+    /// The bottleneck.
+    pub low: Deviceptr,
+    /// The injection weights.
+    pub injection: Deviceptr,
+}
+
+/// The low-rank hyper-connection around each branch of a widened residual, its streams f32
+/// `[rows][streams][hidden]`, held to `sparkflash_weights::lowrank_hyper`: before a branch the
+/// streams are normed a stream at a time (zero-centred gains) and mixed through the bottleneck,
+/// `mean_s sigmoid(up(silu(down(normed) / streams)))_s * normed_s`, with the injection weights
+/// `2 sigmoid(inject(normed) / streams)` beside them; after it the branch's rows go back into
+/// every stream scaled by its weight. The head's fold is the same mix with no injection. One
+/// stream with no bottleneck is the plain residual: the branch reads the stream's pre-norm and
+/// its output is added with weight one.
+///
+/// The values are f32 throughout, the arithmetic of the hyper arm's own kernels: the norm is
+/// `token_rmsnorm`, the bottleneck's gates `token_hyper_gates` (`token_hyper_down`'s expressions
+/// after the arm's projection), the mix `token_hyper_mix` and the write-back `token_inject`. A
+/// mixer is replicated: every rank mixes the same rows.
+#[derive(Debug, Clone, Copy)]
+pub struct LowRankMixer {
+    geometry: LowRankGeometry,
+    kernels: [Bound; 4],
+}
+
+impl LowRankMixer {
+    /// The mix's kernels: `token_rmsnorm`, `token_hyper_gates`, `token_hyper_mix` and
+    /// `token_inject`.
+    pub const TABLE: KernelTable<4> = KernelTable {
+        image: Image::Token,
+        symbols: [
+            ("token_rmsnorm", Precision::Bf16),
+            ("token_hyper_gates", Precision::F32),
+            ("token_hyper_mix", Precision::Bf16),
+            ("token_inject", Precision::F32),
+        ],
+    };
+
+    /// The geometry of `hyper` over a `hidden`-wide residual whose stream norm takes `norm_eps`;
+    /// `None` is the plain residual, one stream with no bottleneck.
+    ///
+    /// # Errors
+    /// The manifold mix, an iHC variant, a declared magnitude, a widened residual with no
+    /// bottleneck, or a zero width, each by name.
+    pub fn geometry(
+        hyper: Option<&HyperConnection>,
+        hidden: usize,
+        norm_eps: f32,
+    ) -> Result<LowRankGeometry, String> {
+        if hidden == 0 {
+            return Err("hidden_size = 0".to_owned());
+        }
+        let Some(hyper) = hyper else {
+            return Ok(LowRankGeometry {
+                streams: 1,
+                hidden,
+                lowrank: 0,
+                norm_eps,
+            });
+        };
+        let HyperConnection {
+            streams,
+            lowrank,
+            manifold,
+            sinkhorn_iters: _,
+            epsilon: _,
+            ihc,
+            magnitude,
+        } = *hyper;
+        if manifold {
+            return Err(
+                "the hyper-connection is the manifold mix (mhc), not the low-rank one".to_owned(),
+            );
+        }
+        for (on, switch) in [
+            (ihc, Switch::Ihc),
+            (magnitude.is_some(), Switch::HcMagnitude),
+        ] {
+            if on {
+                return Err(format!("{switch} is not the low-rank mix's arithmetic"));
+            }
+        }
+        let lowrank = lowrank.unwrap_or(0);
+        if streams > 1 && lowrank == 0 {
+            return Err(format!(
+                "{streams} streams with no hc_lowrank: the low-rank mix reads its streams through a bottleneck"
+            ));
+        }
+        if streams == 0 {
+            return Err("0 streams".to_owned());
+        }
+        Ok(LowRankGeometry {
+            streams,
+            hidden,
+            lowrank,
+            norm_eps,
+        })
+    }
+
+    /// Opens the mix over `geometry`.
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open(cuda: &Cuda, geometry: LowRankGeometry) -> Result<Self, String> {
+        Ok(Self {
+            geometry,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// The mix's geometry.
+    #[must_use]
+    pub const fn geometry_of(&self) -> LowRankGeometry {
+        self.geometry
+    }
+
+    /// Whether this is the plain residual (one stream, no bottleneck).
+    #[must_use]
+    pub const fn plain(&self) -> bool {
+        self.geometry.lowrank == 0
+    }
+
+    /// The norm of the pass's `streams` into `out` under the gains at `norm`, a stream at a time.
+    fn norm<C: DeviceCx>(
+        &self,
+        cx: &C,
+        (streams, norm, out): (Deviceptr, Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
+        let LowRankGeometry {
+            streams: count,
+            hidden,
+            norm_eps,
+            ..
+        } = self.geometry;
+        cx.launch(
+            self.kernels[0],
+            (((cx.rows() * count) as u32, 1, 1), (BLOCK, 1, 1)),
+            &[
+                streams.0,
+                norm.0,
+                out.0,
+                (count * hidden) as u64,
+                hidden as u64,
+                u64::from(norm_eps.to_bits()),
+                1,
+                0,
+            ],
+        )
+    }
+
+    /// Before a branch (and, with no injection, at the head): the pass's `streams` normed into
+    /// `rows.normed` and mixed into `out`, f32 `[rows][hidden]`, with each row's injection
+    /// weights in `rows.injection` when `weights.inject` is present. On a plain residual the
+    /// stream's norm is written straight to `out`.
+    ///
+    /// # Errors
+    /// An injection asked of a weightless mix, a bottleneck on a plain residual or its absence on
+    /// a widened one, a projection the arm does not run, or the driver's refusal.
+    pub fn enter<C: DeviceCx>(
+        &self,
+        cx: &C,
+        weights: &LowRankWeights<'_, C::Linear>,
+        rows: LowRankRows,
+        (streams, out): (Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
+        let LowRankGeometry {
+            streams: count,
+            hidden,
+            lowrank,
+            ..
+        } = self.geometry;
+        let n = cx.rows();
+        let Some((down, up)) = weights.mix else {
+            if !self.plain() {
+                return Err(BackendError::new(
+                    ROLE,
+                    format!("a {count}-stream low-rank mix was given no bottleneck"),
+                ));
+            }
+            return self.norm(cx, (streams, weights.norm, out));
+        };
+        if self.plain() {
+            return Err(BackendError::new(
+                ROLE,
+                "a plain residual was given a bottleneck",
+            ));
+        }
+        self.norm(cx, (streams, weights.norm, rows.normed))?;
+        cx.project(down, rows.normed, rows.low, n)?;
+        let injected = match weights.inject {
+            Some(inject) => {
+                cx.project(inject, rows.normed, rows.injection, n)?;
+                n * count
+            }
+            None => 0,
+        };
+        let gates = n * lowrank + injected;
+        cx.launch(
+            self.kernels[1],
+            ((gates.div_ceil(BLOCK as usize) as u32, 1, 1), (BLOCK, 1, 1)),
+            &[
+                rows.low.0,
+                (n * lowrank) as u64,
+                rows.injection.0,
+                injected as u64,
+                count as u64,
+            ],
+        )?;
+        cx.project(up, rows.low, rows.raw, n)?;
+        cx.launch(
+            self.kernels[2],
+            (
+                ((n * hidden).div_ceil(BLOCK as usize).max(1) as u32, 1, 1),
+                (BLOCK, 1, 1),
+            ),
+            &[
+                rows.raw.0,
+                rows.normed.0,
+                out.0,
+                hidden as u64,
+                count as u64,
+                n as u64,
+            ],
+        )
+    }
+
+    /// After a branch: each row's `branch` rows (whole, summed over the group; f32, or BF16 words
+    /// when `wire_bf16`) added into its `streams` in place, scaled by the weights [Self::enter]
+    /// left at `injection` (a plain residual's weight of one when it is `None`).
+    ///
+    /// # Errors
+    /// A widened residual with no injection weights, or the driver's refusal.
+    pub fn leave<C: DeviceCx>(
+        &self,
+        cx: &C,
+        (streams, branch, injection): (Deviceptr, Deviceptr, Option<Deviceptr>),
+        wire_bf16: bool,
+    ) -> Result<(), BackendError> {
+        let LowRankGeometry {
+            streams: count,
+            hidden,
+            ..
+        } = self.geometry;
+        if injection.is_none() && !self.plain() {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a {count}-stream low-rank mix's branch came back with no injection weights"
+                ),
+            ));
+        }
+        cx.launch(
+            self.kernels[3],
+            (
+                (hidden.div_ceil(BLOCK as usize) as u32, cx.rows() as u32, 1),
+                (BLOCK, 1, 1),
+            ),
+            &[
+                streams.0,
+                branch.0,
+                injection.map_or(0, |weights| weights.0),
+                count as u64,
+                hidden as u64,
+                0,
+                0,
+                1,
+                u64::from(wire_bf16),
+            ],
+        )
+    }
+}
+
 /// The refusal of a body whose passes have not moved in from its arm.
 fn not_moved(body: &str, from: &str) -> BackendError {
     BackendError::new(
@@ -2213,8 +2523,8 @@ fn not_moved(body: &str, from: &str) -> BackendError {
 pub struct PooledIndexer {
     geometry: PooledGeometry,
     kernels: [Bound; 3],
-    /// `q4e_layer_norm` (the keys' norm), `sparse_mla_index_scores` (a long run's scores) and
-    /// `q4e_copy_flat` (the gates into their cache).
+    /// `token_layer_norm` (the keys' norm), `sparse_mla_index_scores` (a long run's scores) and
+    /// `token_copy_flat` (the gates into their cache).
     helpers: [Bound; 3],
 }
 
@@ -2276,9 +2586,9 @@ impl PooledIndexer {
         KernelTable {
             image: Image::Decode,
             symbols: [
-                ("q4e_sparse_pool", precision),
-                ("q4e_sparse_index_scores", precision),
-                ("q4e_sparse_pick", precision),
+                ("token_sparse_pool", precision),
+                ("token_sparse_index_scores", precision),
+                ("token_sparse_pick", precision),
             ],
         }
     }
@@ -2307,7 +2617,7 @@ impl PooledIndexer {
         if !indexer.always_select_tail {
             return Err(
                 "an indexer that drops the incomplete pool is not the pooled indexer's: \
-                 q4e_sparse_pick always keeps it"
+                 token_sparse_pick always keeps it"
                     .to_owned(),
             );
         }
@@ -2376,8 +2686,8 @@ impl PooledIndexer {
 
     /// The copy of a pass's gates into each sequence's cache.
     pub const COPY: KernelTable<1> = KernelTable {
-        image: Image::Qwen4Exp,
-        symbols: [("q4e_copy_flat", Precision::F32)],
+        image: Image::Token,
+        symbols: [("token_copy_flat", Precision::F32)],
     };
 
     /// The floats a row's pool scores take at a window of `positions`: one a pool.
@@ -2392,7 +2702,7 @@ impl PooledIndexer {
         self.geometry
     }
 
-    /// The loaded `q4e_sparse_pool`, `q4e_sparse_index_scores` and `q4e_sparse_pick`.
+    /// The loaded `token_sparse_pool`, `token_sparse_index_scores` and `token_sparse_pick`.
     #[must_use]
     pub const fn kernels(&self) -> [Bound; 3] {
         self.kernels
@@ -2578,17 +2888,17 @@ fn pooled_regions(count: usize) -> BackendError {
     )
 }
 
-/// Q4E_SPARSE_MAX_LATENT: the widest latent the absorbed attention's kernels read.
+/// TOKEN_SPARSE_MAX_LATENT: the widest latent the absorbed attention's kernels read.
 pub const MAX_LATENT: usize = 512;
-/// Q4E_SPARSE_MLA_HEADS: the heads one block of `q4e_sparse_mla_scores` stages.
+/// TOKEN_SPARSE_MLA_HEADS: the heads one block of `token_sparse_mla_scores` stages.
 const MLA_HEADS: usize = 16;
-/// Q4E_SPARSE_MLA_SCORE_SLOTS: the selected positions a `q4e_sparse_mla_scores` block scores.
+/// TOKEN_SPARSE_MLA_SCORE_SLOTS: the selected positions a `token_sparse_mla_scores` block scores.
 const MLA_SCORE_SLOTS: usize = 64;
-/// Q4E_SPARSE_MLA_MIX_HEADS: the heads (a warp each) of a `q4e_sparse_mla_mix` block.
+/// TOKEN_SPARSE_MLA_MIX_HEADS: the heads (a warp each) of a `token_sparse_mla_mix` block.
 const MLA_MIX_HEADS: usize = 8;
-/// The threads of a `q4e_sparse_mla_project` block: a value column each.
+/// The threads of a `token_sparse_mla_project` block: a value column each.
 const MLA_PROJECT_THREADS: u32 = 64;
-/// Q4E_FP8_BLOCK: the columns one E4M3 latent scale covers.
+/// TOKEN_FP8_BLOCK: the columns one E4M3 latent scale covers.
 const LATENT_BLOCK: usize = 128;
 
 /// The absorbed (V3-form) MLA a token mixer runs over its cached latents: one normed key/value
@@ -2597,7 +2907,7 @@ const LATENT_BLOCK: usize = 128;
 /// value rows. The expanded keys and values are never built (DeepSeek-V2's absorption,
 /// arXiv:2405.04434, in the NoPE form GLM-5.3-Flash releases).
 ///
-/// The bodies are GLM's own (`q4e_sparse_mla_*`). With `stated` they take the producer's types:
+/// The bodies are GLM's own (`token_sparse_mla_*`). With `stated` they take the producer's types:
 /// the projections and norms BF16, the absorbed query, the logits, the softmax and the mixed
 /// latent f32, the probabilities and the head outputs BF16.
 /// GMA_HEADS / GMA_LATENT: `sparse_mla_attend`'s head tile and required latent width.
@@ -2685,14 +2995,14 @@ impl AbsorbedMla {
         KernelTable {
             image: Image::Decode,
             symbols: [
-                ("q4e_sparse_mla_cache", precision),
-                ("q4e_sparse_mla_cache_fp8", Precision::Fp8E4M3),
-                ("q4e_sparse_mla_absorb", precision),
-                ("q4e_sparse_mla_scores", precision),
-                ("q4e_sparse_mla_softmax", precision),
-                ("q4e_sparse_mla_mix", precision),
-                ("q4e_sparse_mla_project", precision),
-                ("q4e_mhc_head", precision),
+                ("token_sparse_mla_cache", precision),
+                ("token_sparse_mla_cache_fp8", Precision::Fp8E4M3),
+                ("token_sparse_mla_absorb", precision),
+                ("token_sparse_mla_scores", precision),
+                ("token_sparse_mla_softmax", precision),
+                ("token_sparse_mla_mix", precision),
+                ("token_sparse_mla_project", precision),
+                ("token_mhc_head", precision),
             ],
         }
     }
@@ -3108,7 +3418,7 @@ impl AbsorbedMla {
     }
 }
 
-/// The threads `q4e_mhc_head` normalises a `width`-wide row with: whole warps, each thread at
+/// The threads `token_mhc_head` normalises a `width`-wide row with: whole warps, each thread at
 /// most [MIX_COLUMNS] columns, `None` for a width it does not take.
 fn norm_threads(width: usize) -> Option<u32> {
     (1..=MIX_COLUMNS).find_map(|columns| {
@@ -3273,6 +3583,7 @@ mod tests {
             EngramSide::table(precision).check().expect("the lookup");
         }
         LayerNorm::TABLE.check().expect("the keys' norm");
+        LowRankMixer::TABLE.check().expect("the low-rank mix");
         for precision in [Precision::Bf16, Precision::Fp8E4M3] {
             AbsorbedMla::table(precision)
                 .check()
@@ -3286,11 +3597,11 @@ mod tests {
         let error = PooledIndexer::table(Precision::NvFp4)
             .check()
             .expect_err("no NVFP4 indexer");
-        assert!(error.contains("q4e_sparse_pool"), "{error}");
+        assert!(error.contains("token_sparse_pool"), "{error}");
         let error = ManifoldMixer::table(Precision::F32)
             .check()
             .expect_err("no f32 mix");
-        assert!(error.contains("q4e_mhc_in"), "{error}");
+        assert!(error.contains("token_mhc_in"), "{error}");
     }
 
     #[test]

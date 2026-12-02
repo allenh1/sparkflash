@@ -87,7 +87,7 @@ impl ModelConfig {
 
     /// The routed experts' stored format, as the checkpoint declares it.
     ///
-    /// A 4-bit release names its own convention: `nvfp4-qwen` is one E4M3 scale a 16-value
+    /// A 4-bit release names its own convention: `nvfp4-folded` is one E4M3 scale a 16-value
     /// group with a weight global and an activation global, `nvfp4-inkling` is the same group
     /// scale with a per-expert amax and outer denominator, and `fp4` is the released row-scaled
     /// MXFP4.
@@ -105,7 +105,7 @@ impl ModelConfig {
 
     /// The per-layer expert formats a joint declaration states, when it states ranges.
     ///
-    /// `expert_dtype: "nvfp4-qwen@0-3,mx-fp8-row@4-7"` is one format a range; a plain
+    /// `expert_dtype: "nvfp4-folded@0-3,mx-fp8-row@4-7"` is one format a range; a plain
     /// `expert_dtype` is no list and every layer takes [Self::expert_format].
     #[must_use]
     pub fn expert_formats(&self) -> Option<Vec<sparkflash_model::format::BlockPartFormat>> {
@@ -208,6 +208,51 @@ pub struct GqaGeometry {
     pub rotary: usize,
     /// The rotary base: the stack's `rope_theta`, unscaled (the stack's YaRN is MLA's).
     pub theta: f64,
+    /// The attention output is multiplied by an activation of the query projection's gate half
+    /// (`attn_output_gate`; the activation is the layout's `gqa_attention.gate_activation`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gated: bool,
+    /// The q/k norm weights are zero-centred, `norm(x) * (1 + weight)` (the layout's
+    /// `rms_norm.weight = zero_centred`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zero_centred: bool,
+    /// The multimodal rotary's sections over the rotated half-width (`mrope_section`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mrope_section: Option<[usize; 3]>,
+    /// Whether the query and key heads each take an RMSNorm over `head_dim` before the rotary
+    /// (the layout's `gqa_attention.qk_norm`); `None` where the layout states nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qk_norm: Option<bool>,
+}
+
+impl GqaGeometry {
+    /// Refuse, by name, a stated form the base's grouped body cannot run faithfully: a gated
+    /// attention whose layout states no q/k norm (the producer's gated attention normalises both,
+    /// and running without would drop it silently), and the multimodal rotary over positions that
+    /// are not a text token's. A text token's three positions are equal, so its sections turn as
+    /// the plain rotary does; `text_only` says the caller feeds text positions alone.
+    ///
+    /// # Errors
+    /// The unrunnable forms, joined into one refusal that names `site`.
+    pub fn refuse_unbuilt(&self, site: &str, text_only: bool) -> Result<(), String> {
+        let mut unbuilt = Vec::new();
+        if self.gated && self.qk_norm.is_none() {
+            unbuilt.push(
+                "an output-gated attention whose layout states no q/k norm (gqa_attention.qk_norm)",
+            );
+        }
+        if self.mrope_section.is_some() && !text_only {
+            unbuilt.push("the multimodal rotary over image positions (gqa_mrope_section)");
+        }
+        if unbuilt.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{site}: the base's grouped-query body does not run {}",
+                unbuilt.join(", ")
+            ))
+        }
+    }
 }
 
 /// A Gated DeltaNet layer's geometry in a DeepSeek-shaped stack (`text_config.linear_*`, the
@@ -224,6 +269,137 @@ pub struct GdnGeometry {
     pub value_dim: usize,
     /// The conv's taps (`linear_conv_kernel_dim`).
     pub conv: usize,
+}
+
+/// Relative attention (doc 09 A): learned relative-position logits in place of a rotary, a
+/// per-head sink logit projected from the query input, L2 clips on the queries, keys and
+/// relative state at learned per-head gains, log scaling on the full layers, per-head value
+/// RMS norms and a sigmoid output gate; the arithmetic is
+/// [sparkflash_weights::relative_attention]. A windowed layer reads the last `window` cached
+/// positions; the relative bank covers `rel_extent` distances back.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RelativeGeometry {
+    /// Query heads.
+    pub heads: usize,
+    /// Key/value heads.
+    pub kv_heads: usize,
+    /// One head's width.
+    pub head_dim: usize,
+    /// One head's relative-state width.
+    pub d_rel: usize,
+    /// The distances back the relative bank scores.
+    pub rel_extent: usize,
+    /// The windowed layers' window; zero for a stack of full layers only.
+    pub window: usize,
+    /// The query and key L2 clip, zero for none.
+    pub qk_clip: f64,
+    /// The relative state's L2 clip, zero for none.
+    pub rel_clip: f64,
+    /// The full layers' log scaling `(n_floor, alpha)`: `tau = 1 + alpha ln(max(1, (p + 1) /
+    /// n_floor))`; `None` for a stack whose full layers scale by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_scaling: Option<(usize, f64)>,
+    /// Whether every head's values are RMS-normed (no gain) before the mix.
+    pub value_norm: bool,
+}
+
+/// Inkling's short convolutions (doc 09 C), each a residual depthwise causal convolution
+/// ([sparkflash_weights::short_conv]): every sublayer's output passes a static one
+/// (`layers.{l}.attn_out_conv`, `layers.{l}.ffn_out_conv`); a relative layer's keys and values
+/// pass a static one on a windowed layer and a dynamic one on a full layer, whose per-token taps
+/// are projected from the key or value input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortConvStack {
+    /// The taps a convolution reads, the current row's among them.
+    pub kernel: usize,
+}
+
+/// The routed experts' softcapped SwiGLU (doc 09 M): `cap_g(gate) * sigmoid(gate) * cap_u(up)`,
+/// `cap(x) = c * tanh(x / c)` (no cap where `c` is zero), the sigmoid over the uncapped gate
+/// (`softcapped_activation.sigmoid_input = uncapped_gate`), in f32.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ActivationSoftcaps {
+    /// The gate's cap.
+    pub gate: f64,
+    /// The up projection's cap.
+    pub up: f64,
+}
+
+/// The block-attention residual (doc 09 R): the stream is one row a position, and each sublayer
+/// reads its input as a softmax mix over the position's block summaries and its partial stream;
+/// the arithmetic is [sparkflash_weights::block_residual].
+///
+/// Layer `l`'s attention entry reads the bank `layers.{l}.attn_res_query`, its FFN entry
+/// `layers.{l}.ffn_res_query`, and the head `head_res_query` before the final norm. Layer 0's
+/// attention entry reads the stream itself (the producer holds no bank for it). The attention
+/// sublayer at a block start (`layer % layers_per_block == 0`) pushes the partial onto the
+/// summaries and its output becomes the new partial; every other leave adds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockResidualStack {
+    /// Decoder layers a summary block spans.
+    pub layers_per_block: usize,
+    /// Whether every stacked entry is RMS-normed (no gain) before the queries score it.
+    pub normalize: bool,
+    /// The query rows each layer's attention entry reads, one input a row; zero at layer 0.
+    pub attention_queries: Vec<usize>,
+}
+
+/// The per-layer n-gram embedding (PLE) a stack's listed layers add to the widened residual
+/// before their token mixer (Qwen3.8's `ple_layer_ids`); the arithmetic is
+/// [sparkflash_weights::ple].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PleStack {
+    /// The backbone blocks that carry the branch, ascending (zero-indexed).
+    pub layers: Vec<usize>,
+    /// The looked-up embedding's width: every head's row, concatenated.
+    pub embed_dim: usize,
+    /// The depthwise convolution's taps.
+    pub conv_kernel: usize,
+    /// The longest n-gram the hash reads (also the convolution's dilation).
+    pub ngram_size: usize,
+    /// Hashed heads per n-gram order.
+    pub heads_per_ngram: usize,
+    /// The lower bound of every head's bucket count.
+    pub vocab_base: u64,
+    /// The table's padded row count is a multiple of this.
+    pub vocab_multiple: u64,
+    /// The checkpoint shards the table is stored in.
+    pub shards: usize,
+    /// The hash multipliers' seed.
+    pub seed: u64,
+    /// The id that ends a segment and stands in for a shift outside it.
+    pub eos: u32,
+}
+
+impl PleStack {
+    /// The hashed heads: one set per n-gram order above the unigram.
+    #[must_use]
+    pub const fn heads(&self) -> usize {
+        self.ngram_size.saturating_sub(1) * self.heads_per_ngram
+    }
+
+    /// One head's row width.
+    #[must_use]
+    pub const fn head_dim(&self) -> usize {
+        self.embed_dim / if self.heads() == 0 { 1 } else { self.heads() }
+    }
+
+    /// The table's bucket layout.
+    #[must_use]
+    pub fn layout(&self) -> sparkflash_weights::ple::PleLayout {
+        sparkflash_weights::ple::PleLayout::new(
+            self.heads(),
+            self.vocab_base,
+            self.vocab_multiple,
+            self.shards,
+        )
+    }
+
+    /// The rows each shard of the table stores.
+    #[must_use]
+    pub fn shard_rows(&self) -> usize {
+        (self.layout().padded_rows / self.shards.max(1) as u64) as usize
+    }
 }
 
 /// A Kimi Delta Attention layer's geometry in a DeepSeek-shaped stack
@@ -285,6 +461,49 @@ pub struct StatedWiring {
     /// The selection appends the incomplete pool's visible positions
     /// (`index_kpool_always_select_tail`).
     pub index_tail: bool,
+    /// The widened residual is the low-rank gated one (`hyper_connection.form = low_rank`):
+    /// each sublayer reads the streams through its connection's bottleneck mix and adds its
+    /// output back to each stream under that stream's injection weight, and the head folds the
+    /// streams through the stack's mixer with no injection and no final norm
+    /// ([sparkflash_weights::lowrank_hyper]). Every sublayer collapses with its own mix.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub low_rank: bool,
+    /// Every RMSNorm's stored gain is zero-centred (`rms_norm.weight = zero_centred`): the
+    /// norm multiplies by `1 + w`, widened to f32 (`rms_norm.weight_multiply = f32`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub zero_centred: bool,
+    /// The shared expert's output is scaled per token by `sigmoid(shared_gate . x)` before the
+    /// sum (`moe.shared_gate = sigmoid`), the gate one `[1, dim]` row (`ffn.shared_gate`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shared_gate: bool,
+    /// The router selects on its scores alone: the architecture states no selection bias, so
+    /// the checkpoint holds no `ffn.gate.bias` and the noaux selection runs over a zero bias,
+    /// which is the plain top-k of the scores.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unbiased_router: bool,
+    /// The Gated DeltaNet's output norm gates by a sigmoid (`text_config.output_gate_type =
+    /// sigmoid`, the architecture's), not the SiLU the Qwen3-Next form takes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gdn_sigmoid_gate: bool,
+    /// The grouped-query layers' indexer pools its raw keys by their mean (`sparse_indexer.pool
+    /// = mean`, Qwen's QSA): each complete `index_pool`-key block's f32 mean is RMS-normed by the
+    /// indexer's key norm and turned at the block's first position, each pool scores the sum over
+    /// index heads of `relu(q . k)` over `sqrt(index_head_dim)`, and the attention reads the best
+    /// `index_topk / index_pool` pools and the incomplete pool's positions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub index_mean_pool: bool,
+    /// A routed expert stores its gate and up projections as one `w13`, `[2 * inter, dim]`, row
+    /// `2c` the gate of column `c` and `2c + 1` its up (`moe.gate_up = interleaved`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interleaved_gate_up: bool,
+    /// The embedding row passes an RMSNorm with the stored `embed_norm.weight` gain before the
+    /// first block (`embedding.norm = rms`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub embedding_norm: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl StatedWiring {
@@ -316,6 +535,13 @@ pub enum Mixer {
     Gdn(GdnGeometry),
     /// Kimi Delta Attention, with the stack's geometry.
     Kda(KdaGeometry),
+    /// Relative attention, with the stack's geometry; `windowed` on a sliding layer.
+    Relative {
+        /// The stack's geometry.
+        geometry: RelativeGeometry,
+        /// Whether the layer reads the last `window` positions only.
+        windowed: bool,
+    },
 }
 
 /// The hyperparameters of one DeepSeek-V4.1-Flash-shaped model.
@@ -355,6 +581,39 @@ pub struct ModelConfig {
     /// The Kimi Delta Attention layers' geometry; `None` without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kda: Option<KdaGeometry>,
+    /// The per-layer n-gram embedding; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple: Option<PleStack>,
+    /// The block-attention residual in place of the widened one; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_residual: Option<BlockResidualStack>,
+    /// The backbone blocks whose token mixer is relative attention, ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relative_layers: Vec<usize>,
+    /// The relative layers that read a window, ascending (a subset of `relative_layers`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relative_windowed: Vec<usize>,
+    /// The relative layers' geometry; `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative: Option<RelativeGeometry>,
+    /// The short convolutions; `None` without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_conv: Option<ShortConvStack>,
+    /// The routed experts' softcapped SwiGLU; `None` for the plain (or clamped) one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub softcaps: Option<ActivationSoftcaps>,
+    /// The head's logit softcap `c * tanh(x / c)`; `None` for uncapped logits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logit_softcap: Option<f64>,
+    /// The ids past this one score nothing (the vocabulary's padding); zero when every id the
+    /// head computes is a token.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unpadded_vocab: usize,
+    /// The router holds no image-span bias (`ffn.gate.bias_vl`) beside a vision tower: a
+    /// described stack whose layout declares none (Inkling's, GLM's). The release's own tower
+    /// makes the bias exist (model.py:807), so false keeps that reading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_image_routing_bias: bool,
     /// The absorbed MLA's latent, when the layout states that form; `None` for the released
     /// single-latent form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -621,6 +880,16 @@ impl ModelConfig {
             gdn: None,
             kda_layers: Vec::new(),
             kda: None,
+            ple: None,
+            block_residual: None,
+            relative_layers: Vec::new(),
+            relative_windowed: Vec::new(),
+            relative: None,
+            short_conv: None,
+            softcaps: None,
+            logit_softcap: None,
+            unpadded_vocab: 0,
+            no_image_routing_bias: false,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,
@@ -721,21 +990,27 @@ impl ModelConfig {
                 "RoPE rotates pairs, so this must be even".into(),
             );
         }
-        // The absorbed form leaves through `wo` whole; only the grouped output has groups.
+        // The absorbed form leaves through `wo` whole; only the grouped output has groups. The
+        // latent's projections are the MLA's: a stack with no MLA block (Inkling's relative
+        // layers) states none.
         let grouped_output = self.absorbed_latent.is_none();
-        if (grouped_output && (self.o_groups == 0 || self.o_lora_rank == 0))
-            || self.q_lora_rank == 0
+        let runs_mla = (0..self.n_layers + self.n_mtp_layers)
+            .any(|layer| matches!(self.mixer(layer), Ok(Mixer::Mla)));
+        if runs_mla
+            && ((grouped_output && (self.o_groups == 0 || self.o_lora_rank == 0))
+                || self.q_lora_rank == 0)
         {
             return bad(
                 "o_groups",
                 "the attention projections must be non-zero".into(),
             );
         }
-        if self.n_shared_experts != 1 {
+        // A stack states one shared expert (the reference asserts exactly one) or none.
+        if self.n_shared_experts > 1 {
             return bad(
                 "n_shared_experts",
                 format!(
-                    "the reference asserts exactly 1 shared expert, this config has {}",
+                    "the base runs one shared expert or none, this config has {}",
                     self.n_shared_experts
                 ),
             );
@@ -857,10 +1132,12 @@ impl ModelConfig {
                 );
             }
         }
-        // The window is the single-latent MLA's ring; the absorbed form keeps every position.
-        if (grouped_output && self.window_size == 0)
+        // The window is the single-latent MLA's ring; the absorbed form keeps every position. A
+        // block residual mixes the stream in place of the manifold, so it states no Sinkhorn
+        // passes.
+        if (runs_mla && grouped_output && self.window_size == 0)
             || self.hc_mult == 0
-            || self.hc_sinkhorn_iters == 0
+            || (self.hc_sinkhorn_iters == 0 && self.block_residual.is_none())
         {
             return bad(
                 "window_size",
@@ -882,6 +1159,12 @@ impl ModelConfig {
     /// vision-disabled checkpoint cannot contain.
     pub fn vision_enabled(&self) -> bool {
         self.vision_n_layers.is_some_and(|layers| layers > 0)
+    }
+
+    /// Whether the router holds the image-span bias `ffn.gate.bias_vl`: a vision tower's,
+    /// unless the description states the router has none ([Self::no_image_routing_bias]).
+    pub fn image_routing_bias(&self) -> bool {
+        self.vision_enabled() && !self.no_image_routing_bias
     }
 
     /// The per-layer routed-expert counts a coverage recorder is seeded with.
@@ -917,6 +1200,17 @@ impl ModelConfig {
     /// A block listed without its stack's geometry: the document parser refuses that, so only a
     /// configuration put together by hand reaches it.
     pub fn mixer(&self, layer: usize) -> Result<Mixer, String> {
+        if self.relative_layers.contains(&layer) {
+            return self
+                .relative
+                .map(|geometry| Mixer::Relative {
+                    geometry,
+                    windowed: self.relative_windowed.contains(&layer),
+                })
+                .ok_or_else(|| {
+                    format!("block {layer} is relative attention and the stack has no geometry")
+                });
+        }
         if self.gdn_layers.contains(&layer) {
             return self.gdn.map(Mixer::Gdn).ok_or_else(|| {
                 format!("block {layer} is a Gated DeltaNet and the stack has no geometry")
@@ -1491,6 +1785,10 @@ mod released {
                 head_dim: nested.head_dim,
                 rotary: nested.head_dim,
                 theta: text.rope_theta,
+                gated: false,
+                zero_centred: false,
+                mrope_section: None,
+                qk_norm: None,
             }),
             (None, false) => {
                 return Err(ConfigError::Invalid {
@@ -1657,6 +1955,16 @@ mod released {
             gdn,
             kda_layers,
             kda,
+            ple: None,
+            block_residual: None,
+            relative_layers: Vec::new(),
+            relative_windowed: Vec::new(),
+            relative: None,
+            short_conv: None,
+            softcaps: None,
+            logit_softcap: None,
+            unpadded_vocab: 0,
+            no_image_routing_bias: false,
             absorbed_latent: None,
             index_key_norm_eps: 0.0,
             wiring: None,

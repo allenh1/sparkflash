@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The few-row forms of the tensor-core prefill's kernels on a device: q4p_dense_rows for its
-//! dense projection, q4p_gemm_rows for the token GEMM it falls back to, and q4p_moe_rows for its
+//! The few-row forms of the tensor-core prefill's kernels on a device: bulk_dense_rows for its
+//! dense projection, bulk_gemm_rows for the token GEMM it falls back to, and bulk_moe_rows for its
 //! routed experts.
 //!
 //! A decode step, a speculative verify and a short chunk run their projections through them, and
-//! a cold prefill of the same tokens runs them through q4p_dense_mma's 128-row tile,
-//! q4e_gemm_bf16's 64 x 128 one and the experts' 128-row panel. Two claims for the dense MMA, at
+//! a cold prefill of the same tokens runs them through bulk_dense_mma's 128-row tile,
+//! token_gemm_bf16's 64 x 128 one and the experts' 128-row panel. Two claims for the dense MMA, at
 //! the shapes the release's projections take (a partial 64-column tile, a narrow matrix split five
 //! ways, a wide one unsplit):
 //!
@@ -29,14 +29,14 @@
 //!    significant bits an activation), well inside the bound a single-BF16 activation breaks.
 //!
 //! A split few-row launch also adds its slices and applies the epilogue itself, where the tile
-//! leaves that to q4e_gemm_reduce: the finished outputs are held to the bits of the tile's partials
-//! through that reduce (or, unsplit, through q4p_epilogue), at every row count, on one set of
+//! leaves that to token_gemm_reduce: the finished outputs are held to the bits of the tile's partials
+//! through that reduce (or, unsplit, through bulk_epilogue), at every row count, on one set of
 //! arrival counters the launches must leave zeroed for the next.
 //!
 //! A grouped launch gives each matrix the bits of its own launch, at one split or at several (the
 //! attention's unsplit query beside its split keys, values and indexer), and the hyper
-//! connection's fused up projection and mix (q4p_hyper_up_rows) gives the bits of the up
-//! projection's own launch followed by q4e_hyper_mix.
+//! connection's fused up projection and mix (bulk_hyper_up_rows) gives the bits of the up
+//! projection's own launch followed by token_hyper_mix.
 //!
 //! The token GEMM's twin is held to the first claim, epilogue and reduce included, at the off-grid
 //! shapes it serves, and so is each of its CTAs riding a dense launch; its accuracy is the f32 FMA
@@ -74,7 +74,7 @@ impl Lcg {
     }
 }
 
-/// Where a q4p_dense_rows launch finishes its outputs: `y`, from the slices on `tickets`, through
+/// Where a bulk_dense_rows launch finishes its outputs: `y`, from the slices on `tickets`, through
 /// `epilogue` and `scale`.
 #[derive(Clone, Copy)]
 struct Finish {
@@ -84,8 +84,8 @@ struct Finish {
     scale: f32,
 }
 
-/// One q4p_dense_mma (`kernels.0`, `rows` false) or q4p_dense_rows (`kernels.1`) launch over
-/// `tokens` rows of `a` into out[segment][token][column]; q4p_dense_rows also finishes them.
+/// One bulk_dense_mma (`kernels.0`, `rows` false) or bulk_dense_rows (`kernels.1`) launch over
+/// `tokens` rows of `a` into out[segment][token][column]; bulk_dense_rows also finishes them.
 #[allow(clippy::too_many_arguments)]
 fn launch(
     cuda: &Cuda,
@@ -134,7 +134,7 @@ fn launch(
     .expect("the launch");
 }
 
-/// A q4p_gemm_rows grid riding a q4p_dense_rows launch: `w`'s `rows` over the launch's input,
+/// A bulk_gemm_rows grid riding a bulk_dense_rows launch: `w`'s `rows` over the launch's input,
 /// finished into `y` through `epilogue` and `scale`, split `split` ways over `partials` and
 /// `tickets`.
 #[derive(Clone, Copy)]
@@ -149,7 +149,7 @@ struct Rider {
     tickets: Deviceptr,
 }
 
-/// One q4p_dense_rows launch of up to four matrices `(w, out, y, cols, segments)` of one input,
+/// One bulk_dense_rows launch of up to four matrices `(w, out, y, cols, segments)` of one input,
 /// each split its own `segments` ways, the split ones' tickets end to end from `finish.tickets`
 /// (whose `y` is unused), and up to two `riders`.
 #[allow(clippy::too_many_arguments)]
@@ -243,7 +243,7 @@ fn launch_rows_packed(
     .expect("the launch");
 }
 
-/// One q4p_gemm_rows launch of `rider`'s grid over `count` rows of `a`, `columns` wide.
+/// One bulk_gemm_rows launch of `rider`'s grid over `count` rows of `a`, `columns` wide.
 fn launch_gemm_rows(
     cuda: &Cuda,
     kernel: Kernel,
@@ -278,7 +278,7 @@ fn launch_gemm_rows(
 }
 
 /// The tile's finished outputs: its `segments` slices of `count` outputs added in order by
-/// q4e_gemm_reduce and put through the epilogue, or, unsplit, the epilogue alone (q4p_epilogue) -
+/// token_gemm_reduce and put through the epilogue, or, unsplit, the epilogue alone (bulk_epilogue) -
 /// what the tensor-core image's launchers run after the tile. Into `y`.
 #[allow(clippy::too_many_arguments)]
 fn finish_tile(
@@ -306,7 +306,7 @@ fn finish_tile(
                 u64::from(scale.to_bits()),
             ],
         )
-        .expect("q4e_gemm_reduce");
+        .expect("token_gemm_reduce");
     } else {
         cuda.copy_dtod(&y, &partials, count * 4).expect("copy");
         cuda.launch(
@@ -320,7 +320,7 @@ fn finish_tile(
                 u64::from(scale.to_bits()),
             ],
         )
-        .expect("q4p_epilogue");
+        .expect("bulk_epilogue");
     }
 }
 
@@ -331,7 +331,7 @@ fn poison(cuda: &Cuda, pointer: Deviceptr, elements: usize) {
         .expect("memset");
 }
 
-/// A packed copy of a matrix (crates/sparkflash-ops/src/packed.rs) through q4p_dense_rows is
+/// A packed copy of a matrix (crates/sparkflash-ops/src/packed.rs) through bulk_dense_rows is
 /// the BF16 rows' launch, bit for bit: the tile stages the words its fetch rebuilds, so every
 /// output, split slices and finished sums alike, is the same. The weights hold zeros and values
 /// far under their step's largest, which the form keeps as escapes, so the patch is on the path;
@@ -340,8 +340,8 @@ fn poison(cuda: &Cuda, pointer: Deviceptr, elements: usize) {
 fn a_packed_copy_gives_the_bf16_rows_bits() {
     let Some(cuda) = open() else { return };
     let (_rows_module, rows_kernel) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_dense_rows")
-        .expect("q4p_dense_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_dense_rows")
+        .expect("bulk_dense_rows");
     let kernels = packed::Kernels::load(&cuda).expect("the packed form's kernels");
     let scale = 1.3f32;
     for (cols, inner, segments, epilogue) in [
@@ -480,12 +480,12 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
         cuda.load_named(embedded_prefill_cubin(), name)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
     };
-    let (_tile_module, tile_kernel) = load("q4p_dense_mma");
-    let (_rows_module, rows_kernel) = load("q4p_dense_rows");
-    let (_epilogue_module, epilogue_kernel) = load("q4p_epilogue");
+    let (_tile_module, tile_kernel) = load("bulk_dense_mma");
+    let (_rows_module, rows_kernel) = load("bulk_dense_rows");
+    let (_epilogue_module, epilogue_kernel) = load("bulk_epilogue");
     let (_reduce_module, reduce) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_reduce")
-        .expect("q4e_gemm_reduce");
+        .load_named(embedded_cubin(), "token_gemm_reduce")
+        .expect("token_gemm_reduce");
     let k = (tile_kernel, rows_kernel);
     const TOKENS: usize = 63;
     let scale = 1.7f32;
@@ -653,9 +653,9 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
             eprintln!(
                 "{shape}: one row through {} in {:.1} us",
                 if rows {
-                    "q4p_dense_rows"
+                    "bulk_dense_rows"
                 } else {
-                    "q4p_dense_mma"
+                    "bulk_dense_mma"
                 },
                 start.elapsed().as_secs_f64() * 1e6 / 50.0
             );
@@ -667,8 +667,8 @@ fn a_few_rows_are_the_bits_the_tile_computes_and_within_the_split_bound() {
 fn a_launch_of_several_matrices_gives_each_the_bits_of_its_own() {
     let Some(cuda) = open() else { return };
     let (_rows_module, rows_kernel) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_dense_rows")
-        .expect("q4p_dense_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_dense_rows")
+        .expect("bulk_dense_rows");
     const TOKENS: usize = 63;
     const INNER: usize = 2560;
     // A layer's projections of one input: the shared expert's gate and up beside the router, and
@@ -750,8 +750,8 @@ fn a_launch_of_several_matrices_gives_each_the_bits_of_its_own() {
 fn a_launch_of_matrices_at_different_splits_gives_each_the_bits_of_its_own() {
     let Some(cuda) = open() else { return };
     let (_rows_module, rows_kernel) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_dense_rows")
-        .expect("q4p_dense_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_dense_rows")
+        .expect("bulk_dense_rows");
     const TOKENS: usize = 63;
     const INNER: usize = 2560;
     // The attention's projections of one input, as the release splits them: the wide query
@@ -845,11 +845,11 @@ fn the_hyper_up_launch_is_the_bits_of_the_projection_and_the_mix() {
         cuda.load_named(embedded_prefill_cubin(), name)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
     };
-    let (_rows_module, rows_kernel) = load("q4p_dense_rows");
-    let (_hyper_module, hyper_kernel) = load("q4p_hyper_up_rows");
+    let (_rows_module, rows_kernel) = load("bulk_dense_rows");
+    let (_hyper_module, hyper_kernel) = load("bulk_hyper_up_rows");
     let (_mix_module, mix_kernel) = cuda
-        .load_named(embedded_cubin(), "q4e_hyper_mix")
-        .expect("q4e_hyper_mix");
+        .load_named(embedded_cubin(), "token_hyper_mix")
+        .expect("token_hyper_mix");
     const TOKENS: usize = 63;
     // The release's hyper connection (2560 hidden, four streams, rank 320) and smaller ones.
     for (hidden, hc, lowrank) in [(2560usize, 4usize, 320usize), (256, 3, 64), (64, 2, 32)] {
@@ -908,7 +908,7 @@ fn the_hyper_up_launch_is_the_bits_of_the_projection_and_the_mix() {
                     count as u64,
                 ],
             )
-            .expect("q4e_hyper_mix");
+            .expect("token_hyper_mix");
             poison(&cuda, got, count * hidden);
             cuda.launch(
                 hyper_kernel,
@@ -925,7 +925,7 @@ fn the_hyper_up_launch_is_the_bits_of_the_projection_and_the_mix() {
                     count as u64,
                 ],
             )
-            .expect("q4p_hyper_up_rows");
+            .expect("bulk_hyper_up_rows");
             assert_eq!(
                 download::<u32>(&cuda, &got, count * hidden),
                 download::<u32>(&cuda, &want, count * hidden),
@@ -933,18 +933,18 @@ fn the_hyper_up_launch_is_the_bits_of_the_projection_and_the_mix() {
             );
         }
     }
-    eprintln!("the hyper up launch is the bits of the up projection and q4e_hyper_mix");
+    eprintln!("the hyper up launch is the bits of the up projection and token_hyper_mix");
 }
 
 #[test]
 fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
     let Some(cuda) = open() else { return };
     let (_rows_module, rows_kernel) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_dense_rows")
-        .expect("q4p_dense_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_dense_rows")
+        .expect("bulk_dense_rows");
     let (_gemm_module, gemm_rows) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_gemm_rows")
-        .expect("q4p_gemm_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_gemm_rows")
+        .expect("bulk_gemm_rows");
     const TOKENS: usize = 63;
     const INNER: usize = 2560;
     // Matrices off the tile beside the ones on it: the GDN gates (48 rows), the injection (4) and
@@ -1074,21 +1074,21 @@ fn a_rider_is_the_bits_of_its_own_gemm_rows_launch() {
             }
         }
     }
-    eprintln!("a rider's outputs are the bits of its own q4p_gemm_rows launch");
+    eprintln!("a rider's outputs are the bits of its own bulk_gemm_rows launch");
 }
 
 #[test]
 fn a_few_rows_are_the_bits_the_token_gemm_computes() {
     let Some(cuda) = open() else { return };
     let (_tile_module, tile) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_bf16")
-        .expect("q4e_gemm_bf16");
+        .load_named(embedded_cubin(), "token_gemm_bf16")
+        .expect("token_gemm_bf16");
     let (_rows_module, rows_kernel) = cuda
-        .load_named(embedded_prefill_cubin(), "q4p_gemm_rows")
-        .expect("q4p_gemm_rows");
+        .load_named(embedded_prefill_cubin(), "bulk_gemm_rows")
+        .expect("bulk_gemm_rows");
     let (_reduce_module, reduce) = cuda
-        .load_named(embedded_cubin(), "q4e_gemm_reduce")
-        .expect("q4e_gemm_reduce");
+        .load_named(embedded_cubin(), "token_gemm_reduce")
+        .expect("token_gemm_reduce");
     const TOKENS: usize = 63;
     // (rows, columns, segments, epilogue): the four-row injection, the GDN gates, the one-row
     // shared-expert gate, a split whose last slice is short, an unaligned inner dimension.
@@ -1179,7 +1179,7 @@ fn a_few_rows_are_the_bits_the_token_gemm_computes() {
                     u64::from(scale.to_bits()),
                 ],
             )
-            .expect("q4e_gemm_reduce");
+            .expect("token_gemm_reduce");
         }
         let finished = download::<u32>(&cuda, &tile_y, TOKENS * rows);
         let want = download::<u32>(&cuda, &tile_partials, outputs);
@@ -1229,8 +1229,8 @@ fn a_few_rows_are_the_bits_the_token_gemm_computes() {
     }
 }
 
-/// One routed-expert pass over the first `tokens` rows: q4p_split_bf16, q4p_moe_plan, then
-/// gate_up and down in the 128-row panel form (`rows` false) or q4p_moe_rows'. Returns the SwiGLU
+/// One routed-expert pass over the first `tokens` rows: bulk_split_bf16, bulk_moe_plan, then
+/// gate_up and down in the 128-row panel form (`rows` false) or bulk_moe_rows'. Returns the SwiGLU
 /// rows' two bf16 planes and the routed f32 partials, both [slot][column].
 struct Moe {
     split: Kernel,
@@ -1372,11 +1372,11 @@ fn a_few_rows_are_the_bits_the_expert_panel_computes_and_within_the_split_bound(
             .unwrap_or_else(|error| panic!("{name}: {error}"))
     };
     let modules: Vec<_> = [
-        "q4p_split_bf16",
-        "q4p_moe_gate_up",
-        "q4p_moe_down",
-        "q4p_moe_rows_gate_up",
-        "q4p_moe_rows_down",
+        "bulk_split_bf16",
+        "bulk_moe_gate_up",
+        "bulk_moe_down",
+        "bulk_moe_rows_gate_up",
+        "bulk_moe_rows_down",
     ]
     .into_iter()
     .map(load)
@@ -1393,7 +1393,7 @@ fn a_few_rows_are_the_bits_the_expert_panel_computes_and_within_the_split_bound(
     let (hidden, intermediate, topk) = (MOE_HIDDEN, MOE_INTERMEDIATE, MOE_TOPK);
     let mut rng = Lcg(0x5eed);
     // Per expert: gate, up and down as E2M1 codes with an E4M3 scale every 16 columns, the
-    // weight_scale_2 of each, and the table q4p_moe_* reads them through.
+    // weight_scale_2 of each, and the table bulk_moe_* reads them through.
     let mut code = |count: usize| -> Vec<u8> {
         (0..count)
             .map(|_| ((rng.next() * 0.5 + 0.5) * 255.99) as u8)
@@ -1566,7 +1566,7 @@ fn a_few_rows_are_the_bits_the_expert_panel_computes_and_within_the_split_bound(
         cuda.synchronize().expect("synchronize");
         eprintln!(
             "routed experts: one row through {} in {:.1} us",
-            if rows { "q4p_moe_rows" } else { "the panel" },
+            if rows { "bulk_moe_rows" } else { "the panel" },
             start.elapsed().as_secs_f64() * 1e6 / 50.0
         );
     }

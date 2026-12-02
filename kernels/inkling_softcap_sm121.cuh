@@ -16,8 +16,8 @@
 //
 // Inkling-2-Small's softcapped SwiGLU, the one expression both of its expert activations
 // evaluate: the f32 epilogue kernel (inkling_softcapped_swiglu, kernels/inkling_epilogue_sm121.cu)
-// and the grouped W4A16 MMA's gate_up epilogue (q4p_moe_gate_up_capped,
-// kernels/qwen4_prefill_sm121.cu). It is self-contained - expf and the IEEE intrinsics, no
+// and the grouped W4A16 MMA's gate_up epilogue (bulk_moe_gate_up_capped,
+// kernels/bulk_prefill_sm121.cu). It is self-contained - expf and the IEEE intrinsics, no
 // shared memory, no kernel symbols - so either image includes it without the other's ABI.
 //
 //     out = softcap(gate, gate_cap) * sigmoid(gate) * softcap(up, up_cap)

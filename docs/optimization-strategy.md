@@ -218,7 +218,7 @@ Most later wins share one shape: several consumers of the same bytes, made to sh
 
 * Verify rows share each weight read (a tiled GEMV over up to eight rows).
 * A prefill chunk shares each expert panel across all the chunk's rows routed to that expert.
-* Four query heads of one KV head share each selected key and value (`q4e_attn_group`).
+* Four query heads of one KV head share each selected key and value (`token_attn_group`).
 * The indexer pools each compressed block once a forward instead of once a row.
 * An expert routed by several rows of a step is read once (DeepSeek's routed MoE deduplicates).
 
@@ -506,7 +506,7 @@ bit-identical (row hashes, parity tests and generated texts).
 | :-- | :-- | :-- |
 | programmatic dependent launch on the Qwen arm | `attn_inject` 29.21 to 29.90 ms | the host is ~1,400 launches ahead; no latency to hide |
 | graph capture on DeepSeek | 596.00 against 595.94 ms a step | launches were not the bottleneck |
-| `q4e_hyper_down` split across eight warps a row | 16.23 against 16.36 tok/s | more warps was not the limit |
+| `token_hyper_down` split across eight warps a row | 16.23 against 16.36 tok/s | more warps was not the limit |
 | a 16-token token-kernel chunk instead of 8 | 65.5 to 65.7 tok/s | 54 to 98 registers, half the occupancy |
 | a shuffle-based E2M1 table | faulted on the released 640-wide rows | `__shfl_sync` over a partial warp is undefined |
 | GDN replay after every verify | slower on shallow prompts | 36 serial dependent launches on an idle GPU |

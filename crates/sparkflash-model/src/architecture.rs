@@ -826,7 +826,7 @@ impl WeightFormat {
                 wide: if name.contains("inkling") {
                     crate::format::NvFp4Wide::Inkling
                 } else {
-                    crate::format::NvFp4Wide::Qwen
+                    crate::format::NvFp4Wide::Folded
                 },
             };
         }
@@ -865,7 +865,7 @@ impl WeightFormat {
             } else {
                 Self::NvFp4 {
                     group_size: block.unwrap_or(16),
-                    wide: crate::format::NvFp4Wide::Qwen,
+                    wide: crate::format::NvFp4Wide::Folded,
                 }
             };
         }
@@ -1542,8 +1542,12 @@ impl Architecture {
     /// place that per-layer split is written, so the parser records one format per layer
     /// instead of collapsing the mixed precision to the first declaration.
     ///
+    /// A group's tensor is a layer's routed experts when the checkpoint's layout describes that
+    /// name as the language stack's `experts` role.
+    ///
     /// # Errors
-    /// A malformed document, or a group whose arithmetic has no [WeightFormat].
+    /// A malformed document, a group whose arithmetic has no [WeightFormat], or a layer whose
+    /// group disagrees with the format range its layout states.
     pub fn apply_quant_config(&mut self, root: &Value) -> Result<(), ConfigError> {
         let model = object(root, "model").unwrap_or(root);
         let Some(groups) = read_key(model, "parameter_groups").and_then(Value::as_array) else {
@@ -1552,8 +1556,26 @@ impl Architecture {
             ));
         };
         let mut formats = vec![self.quantization.expert_format; self.layers.len()];
+        // A group's tensor names a layer's routed experts when the layout describes that name as
+        // the language stack's `experts` role: the layout's own templates, not a name prefix.
+        let expert_layers: std::collections::BTreeMap<String, usize> =
+            crate::layout::described_tensors(self)
+                .map_err(|error| invalid(error.to_string()))?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|tensor| {
+                    tensor.part == crate::parts::Part::Moe
+                        && tensor.role == "experts"
+                        && tensor.stack == crate::stack::StackKind::Language
+                })
+                .filter_map(|tensor| tensor.block.map(|block| (tensor.name, block)))
+                .collect();
         let mut dense = self.quantization.dense_format;
         let mut saw_expert = false;
+        // Whether a group names a dense projection's weight, quantized or BF16: a release whose
+        // every named dense weight sits in a BF16 group stores its dense class BF16 (Inkling's
+        // attention), whatever the producer's one method word says.
+        let (mut quantized_dense, mut bf16_dense) = (false, false);
         for group in groups {
             let compute = optional_string(group, "compute_dtype")
                 .unwrap_or_default()
@@ -1569,14 +1591,16 @@ impl Architecture {
                         optional_usize(activation, "block_size").ok().flatten()
                     })
                 });
+            // The group states its tensor-wide convention: an `amax_denominator` scale format is
+            // the per-expert amax over an outer denominator, any other the folded globals.
+            let wide = match optional_string(group, "weight_scale_format").as_deref() {
+                Some("amax_denominator") => crate::format::NvFp4Wide::Inkling,
+                _ => crate::format::NvFp4Wide::Folded,
+            };
             let format = match (compute.as_str(), output.as_str()) {
                 ("nvfp4", _) => WeightFormat::NvFp4 {
                     group_size: block.unwrap_or(16),
-                    wide: if self.inkling.is_some() {
-                        crate::format::NvFp4Wide::Inkling
-                    } else {
-                        crate::format::NvFp4Wide::Qwen
-                    },
+                    wide,
                 },
                 ("mxfp8", _) => WeightFormat::MxFp8Row {
                     block: block.unwrap_or(32),
@@ -1584,11 +1608,7 @@ impl Architecture {
                 (_, "uint8") if read_key(group, "weight_scale_format").is_some() => {
                     WeightFormat::NvFp4 {
                         group_size: block.unwrap_or(16),
-                        wide: if self.inkling.is_some() {
-                            crate::format::NvFp4Wide::Inkling
-                        } else {
-                            crate::format::NvFp4Wide::Qwen
-                        },
+                        wide,
                     }
                 }
                 (_, "float8_e4m3fn")
@@ -1604,13 +1624,24 @@ impl Architecture {
             };
             let tensors = string_list(read_key(group, "tensors"))?;
             for name in tensors {
-                if let Some(layer) = name
-                    .strip_prefix("model.llm.layers.")
-                    .and_then(|rest| rest.split('.').next())
-                    .and_then(|index| index.parse::<usize>().ok())
-                {
+                if let Some(&layer) = expert_layers.get(&name) {
                     if let Some(slot) = formats.get_mut(layer) {
                         *slot = format;
+                    }
+                    // A layout that states the per-range formats (doc 09 V) is checked against
+                    // the release's own groups: a disagreement is refused, not resolved.
+                    if let Some(stated) = self
+                        .quantization
+                        .expert_formats
+                        .iter()
+                        .find(|range| range.covers(layer))
+                        && crate::format::StoredFormat::of(format) != stated.format
+                    {
+                        return Err(invalid(format!(
+                            "hf_quant_config.json stores {name} as {}, but the layout states {}",
+                            crate::format::StoredFormat::of(format).name(),
+                            stated.name()
+                        )));
                     }
                     if format != WeightFormat::Bf16 {
                         saw_expert = true;
@@ -1619,6 +1650,12 @@ impl Architecture {
                     saw_expert = true;
                 } else if format != WeightFormat::Bf16 && name.contains("weight") {
                     dense = format;
+                    quantized_dense = true;
+                } else if format == WeightFormat::Bf16
+                    && name.contains("weight")
+                    && !name.contains("experts")
+                {
+                    bf16_dense = true;
                 }
             }
         }
@@ -1629,7 +1666,11 @@ impl Architecture {
                 .find(|format| *format != WeightFormat::Bf16)
                 .unwrap_or(self.quantization.expert_format);
         }
-        self.quantization.dense_format = dense;
+        self.quantization.dense_format = if bf16_dense && !quantized_dense {
+            WeightFormat::Bf16
+        } else {
+            dense
+        };
         self.quantization
             .method
             .get_or_insert_with(|| "mixed".to_owned());
@@ -1881,6 +1922,9 @@ impl Architecture {
     ///
     /// This is a family fact the released document does not spell out: the Transformers config
     /// classes hard-code `Qwen3_5MoeRMSNorm`/`Qwen4ExpRMSNorm` with a zero-initialised weight.
+    /// The released layouts state it as `rms_norm.weight = zero_centred` (milestone 5 V1); the
+    /// family rule stays until the BF16 checkpoints, which match no layout yet, have theirs
+    /// (doc 09 N1), and a layout that states the fact must agree with it.
     #[must_use]
     pub fn zero_centered_norms(&self) -> bool {
         matches!(
@@ -4414,13 +4458,33 @@ mod tests {
             serde_json::json!({"quant_algo": "FP8_PB_WO", "group_size": 128}),
         );
         document["quantization_config"]["quantized_layers"] = Value::Object(layers);
-        document["quantization_config"]
-            .as_object_mut()
-            .expect("an object")
-            .remove("config_groups");
+        // The group table goes, but its activation recipe stays: the layout reads it as the
+        // quantize part's values (D127), and refuses a release that drops it.
+        let activations =
+            document["quantization_config"]["config_groups"]["group_0"]["input_activations"]
+                .clone();
+        document["quantization_config"]["config_groups"] =
+            serde_json::json!({"group_0": {"input_activations": activations}});
         let architecture =
             Architecture::from_json(&document.to_string()).expect("the released Qwen config");
         assert_eq!(architecture.quantization.expert, None);
+    }
+
+    #[test]
+    fn a_modelopt_release_without_its_activation_recipe_is_refused_by_name() {
+        // D127: the NVFP4 release's activations are static FP4 in groups of 16; a document
+        // that does not state the recipe is not that release, and the layout names the key.
+        let mut document: Value = serde_json::from_str(QWEN).expect("the carried Qwen config");
+        document["quantization_config"]["config_groups"]["group_0"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("input_activations");
+        let refusal = Architecture::from_json(&document.to_string())
+            .expect_err("a release without its activation recipe");
+        assert!(
+            format!("{refusal:?}").contains("config_groups.group_0.input_activations.dynamic"),
+            "{refusal:?}"
+        );
     }
 
     #[test]
@@ -4431,6 +4495,7 @@ mod tests {
             "quant_method": "modelopt",
             "quant_algo": "MIXED_PRECISION",
             "config_groups": {"group_0": {
+                "input_activations": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
                 "weights": {"num_bits": 4, "type": "float", "group_size": 32},
                 "targets": [
                     "model.language_model.layers.0.mlp.experts",
@@ -4445,7 +4510,7 @@ mod tests {
             architecture.quantization.expert_format,
             WeightFormat::NvFp4 {
                 group_size: 32,
-                wide: crate::format::NvFp4Wide::Qwen
+                wide: crate::format::NvFp4Wide::Folded
             },
             "the group's own group_size, not weight_block_size or a default 16"
         );
@@ -4995,6 +5060,160 @@ mod tests {
         ),
     ];
 
+    /// Doc 09 Inkling V: the layout states the value norm, the log scaling, the head's softcap
+    /// and unpadded cut (applied to the typed stack), and the conv kinds, router rule, w13
+    /// interleave, softcapped SiLU input and embedding norm (carried as wiring).
+    #[test]
+    fn the_inkling_layout_states_its_values_and_wiring() {
+        let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        let architecture = Architecture::from_json(text).expect("the released Inkling config");
+        let inkling = architecture.inkling.as_ref().expect("an Inkling stack");
+        assert!(inkling.value_norm);
+        assert_eq!(
+            inkling.log_scaling,
+            Some(LogScaling {
+                n_floor: 128_000,
+                alpha: 0.1
+            })
+        );
+        assert_eq!(inkling.final_logit_softcap, Some(30.0));
+        assert_eq!(inkling.unpadded_vocab_size, 200_058);
+        for (fact, value) in [
+            ("language.short_conv.sliding_kv", "static"),
+            ("language.short_conv.full_kv", "dynamic"),
+            ("language.short_conv.branch_outputs", "static"),
+            ("language.moe.router", "sigmoid"),
+            ("language.moe.selection_bias", "learned"),
+            ("language.moe.router_weights", "selected_share"),
+            ("language.moe.gate_up", "interleaved"),
+            (
+                "language.softcapped_activation.sigmoid_input",
+                "uncapped_gate",
+            ),
+            ("language.embedding.norm", "rms"),
+            ("language.relative_attention.log_scaling_layers", "full"),
+        ] {
+            assert_eq!(
+                architecture.layout_facts.get(fact).map(ToString::to_string),
+                Some(value.to_owned()),
+                "{fact}"
+            );
+        }
+        // The applied facts are not carried twice.
+        assert!(
+            !architecture
+                .layout_facts
+                .contains_key("language.lm_head.softcap")
+        );
+        // A slope with no floor scales nothing, so it is refused rather than dropped.
+        let mut document: Value = serde_json::from_str(text).expect("JSON");
+        document["text_config"]["log_scaling_n_floor"] = serde_json::json!(0);
+        let refusal = Architecture::from_json(&document.to_string())
+            .expect_err("a log slope without a floor");
+        assert!(
+            format!("{refusal}").contains("log_scaling_alpha"),
+            "{refusal}"
+        );
+    }
+
+    /// The layout states the routed experts' format a layer range (doc 09 V); the release's
+    /// parameter groups must agree with it, and a malformed statement is refused by name.
+    #[test]
+    fn the_inkling_layout_states_its_expert_format_ranges() {
+        let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+        let quant_text =
+            include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json");
+        let architecture = Architecture::from_json(text).expect("the released Inkling config");
+        let nvfp4 = WeightFormat::NvFp4 {
+            group_size: 16,
+            wide: crate::format::NvFp4Wide::Inkling,
+        };
+        let mxfp8 = WeightFormat::MxFp8Row { block: 32 };
+        assert_eq!(architecture.quantization.expert_format, nvfp4);
+        let ranges: Vec<String> = architecture
+            .quantization
+            .expert_formats
+            .iter()
+            .map(crate::format::BlockPartFormat::name)
+            .collect();
+        assert_eq!(ranges, ["NVFP4-INKLING@0..=39", "MXFP8-ROW@40..=47"]);
+        let stated = architecture
+            .inkling
+            .as_ref()
+            .expect("an Inkling stack")
+            .layer_expert_formats
+            .clone();
+        assert_eq!((stated[39], stated[40]), (nvfp4, mxfp8));
+
+        // The release's own groups agree with the statement.
+        let quant: Value = serde_json::from_str(quant_text).expect("the quant document");
+        let mut released = architecture.clone();
+        released
+            .apply_quant_config(&quant)
+            .expect("the groups agree with the layout");
+        assert_eq!(
+            released
+                .inkling
+                .as_ref()
+                .map(|inkling| &inkling.layer_expert_formats),
+            Some(&stated)
+        );
+        // A release whose groups put layer 39 in the MXFP8 group is refused, not followed.
+        let moved = quant_text.replacen(
+            "\"model.llm.layers.39.mlp.experts.w13_weight\"",
+            "\"model.llm.layers.39.mlp.experts.w13_weight_moved\"",
+            1,
+        );
+        let mut moved: Value = serde_json::from_str(&moved).expect("JSON");
+        let groups = moved["model"]["parameter_groups"]
+            .as_array_mut()
+            .expect("parameter groups");
+        let mxfp8_group = groups
+            .iter_mut()
+            .find(|group| group["compute_dtype"] == "mxfp8")
+            .expect("the MXFP8 group");
+        mxfp8_group["tensors"]
+            .as_array_mut()
+            .expect("tensors")
+            .push(serde_json::json!(
+                "model.llm.layers.39.mlp.experts.w13_weight"
+            ));
+        let refusal = architecture
+            .clone()
+            .apply_quant_config(&moved)
+            .expect_err("a group that disagrees with the layout");
+        assert!(
+            format!("{refusal}").contains("the layout states"),
+            "{refusal}"
+        );
+
+        // A gap, an overlap and a range past the stack are refused by name.
+        let source = include_str!("../../../models/layouts/inkling2.toml");
+        let root: Value = serde_json::from_str(text).expect("JSON");
+        for (statement, why) in [
+            ("nvfp4-inkling@0..=39", "no format for layer 40"),
+            ("nvfp4-inkling@0..=39, mxfp8-row@39..=47", "overlaps"),
+            ("nvfp4-inkling@0..=39, mxfp8-row@40..=48", "outside"),
+            ("nvfp4-inkling@0..=39, fp8-wide@40..=47", "not a format"),
+        ] {
+            let edited = source.replace(
+                "value = \"nvfp4-inkling@0..=39, mxfp8-row@40..=47\"",
+                &format!("value = \"{statement}\""),
+            );
+            assert_ne!(edited, source, "the statement is in the layout");
+            let layout = crate::layout::Layout::parse("inkling2.toml", &edited).expect("a layout");
+            let mut parsed = Architecture::from_json(text).expect("the released Inkling config");
+            let refusal = layout
+                .apply(
+                    &mut parsed,
+                    &root,
+                    &mut crate::coverage::ConfigCoverage::default(),
+                )
+                .expect_err(statement);
+            assert!(format!("{refusal}").contains(why), "{statement}: {refusal}");
+        }
+    }
+
     /// FNV-1a over `bytes`: a digest that does not move with the toolchain.
     fn fnv1a(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -5017,6 +5236,9 @@ mod tests {
         // DeepSeek's and GLM's moved again (2026-11-25) by their layouts' stated collapse
         // (`manifold_hyper_connection.collapse`, previous_mix and own_mix) and GLM's index key
         // norm epsilon (`sparse_indexer.key_norm_eps`): new carried facts, nothing else.
+        // Inkling's and Qwen3.8 NVFP4's moved (2026-11-28) with the NVFP4 convention's rename
+        // (`NvFp4Wide::Qwen` -> `Folded`): with `wide: Folded` spelled `wide: Qwen` again their
+        // {:#?} texts hash to 0x58a5_5123_bdf0_554c and 0xb762_2ecd_8b42_6c89.
         let pinned = [
             // DeepSeek's layout resolves the Engram, compressor, indexer, target, scale-grid,
             // draft-noise and vision-token arrays into layout_vars, so its parse carries those
@@ -5034,11 +5256,26 @@ mod tests {
             0xb288_89c1_f3b4_1a15,
             // Inkling's layout learns the tower's rotary-plus-grid position, LayerNorm and
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
-            // and convolution shape facts.
-            0x58a5_5123_bdf0_554c,
-            0xe125_71f7_d485_a808,
-            0x810f_439c_45e8_588c,
-            0xb762_2ecd_8b42_6c89,
+            // and convolution shape facts. It moved (2026-11-28, doc 09 Inkling V) from
+            // 0x0230_7327_38d2_ec24 by ten carried wiring facts (the conv kinds, the router rule,
+            // the w13 interleave, the SiLU's input, the embedding norm, the log-scaled layers)
+            // and nothing else: the applied value norm, log scaling, softcap and unpadded cut
+            // equal the typed parse's. It moved again (2026-11-28, doc 09 V) from
+            // 0x961a_0d95_c10f_9be7 by the stated expert-format ranges alone: with the expert
+            // format at NVFP4 Folded, the range list empty and every layer Folded again (the
+            // config-only reading before the statement) the {:#?} text hashes to that pin.
+            0x952e_7ef4_2e24_a1b7,
+            // Qwen3.6's and both Qwen3.8 parses moved (2026-11-28) with their layouts' stated
+            // facts (milestone 5 V1): with the new rms_norm, hyper_connection, gqa_attention,
+            // sparse_indexer, gdn_scan, moe and quantize entries removed from layout_facts, each
+            // {:#?} text hashes to its earlier pin (0xe125_71f7_d485_a808,
+            // 0x810f_439c_45e8_588c, 0x02a0_d25e_6728_6f26).
+            // They moved again (2026-11-28, fffe8510, doc 09 Q1) by the one carried fact
+            // `gqa_attention.qk_norm = rms` and nothing else (from 0x5826_58fc_ba2a_5c62,
+            // 0xe4ed_e1f8_79b0_3956, 0x28d7_0fb8_9996_ff0c).
+            0x40e3_f930_9220_43c5,
+            0x4621_cd7b_1133_ed53,
+            0x38f5_f9b3_a06b_dbe1,
         ];
         let mut moved = Vec::new();
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
@@ -5267,7 +5504,7 @@ mod tests {
             qwen.quantization.expert_format,
             WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: crate::format::NvFp4Wide::Qwen
+                wide: crate::format::NvFp4Wide::Folded
             }
         ));
         assert!(matches!(
@@ -5290,7 +5527,7 @@ mod tests {
             WeightFormat::from_name(Some("fp4"), None, None),
             WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: crate::format::NvFp4Wide::Qwen
+                wide: crate::format::NvFp4Wide::Folded
             }
         ));
         assert!(matches!(
@@ -5348,7 +5585,7 @@ mod tests {
     #[test]
     fn an_nvfp4_expert_keeps_its_own_group_beside_a_32_block_dense_class() {
         for (name, wide) in [
-            ("nvfp4-qwen", crate::format::NvFp4Wide::Qwen),
+            ("nvfp4-folded", crate::format::NvFp4Wide::Folded),
             ("nvfp4-inkling", crate::format::NvFp4Wide::Inkling),
         ] {
             let text = format!(

@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// kernels/q4e_gemv_sm121.cuh
+// kernels/token_gemv_sm121.cuh
 //
 // The tiled decode GEMV every Qwen4-Exp and GLM image runs, the weight formats it specialises
-// over, and the block selection the decode and indexer kernels share: q4e_tiled_gemv and the
-// BF16 / E4M3 / block-scaled formats it takes, q4e_tg_fma8, q4e_tg_fold, q4e_e4m3x2,
-// q4e_tg_fp8_activation, and q4e_score_key with q4e_block_scan and q4e_pick_pools. They were
+// over, and the block selection the decode and indexer kernels share: token_tiled_gemv and the
+// BF16 / E4M3 / block-scaled formats it takes, token_tg_fma8, token_tg_fold, token_e4m3x2,
+// token_tg_fp8_activation, and token_score_key with token_block_scan and token_pick_pools. They were
 // copied into up to three translation units (qwen4_exp, qwen4_attn, glm_decode, now decode) and
-// the copies were byte-identical. q4e_sigmoid_ref moved on to q4e_common_sm121.cuh, where the
+// the copies were byte-identical. token_sigmoid_ref moved on to token_common_sm121.cuh, where the
 // shared SwiGLU epilogue can reach it without depending on this header.
 //
 // The geometry the body is tuned to - eight warps, four rows a warp, eight tokens - is a
@@ -37,46 +37,46 @@
 #include <cuda_runtime.h>
 
 #include "opt_pdl_sm121.cuh"
-#include "q4e_common_sm121.cuh"
+#include "token_common_sm121.cuh"
 #include "quant_decode_sm121.cuh"
 
 // The shared xor butterfly, under the name the body used.
-#define q4e_tg_fold q4e_warp_sum_all
+#define token_tg_fold token_warp_sum_all
 
 // Maximum tokens processed in one launch (a layer-major prefill chunk): dense BF16 weights are
 // read once per chunk while every per-token accumulator stays in registers with no stack spill.
-#define Q4E_MAX_BATCH 8
+#define TOKEN_MAX_BATCH 8
 
-// q4e_row_dot_bf16's arithmetic: a BF16 word's two weights against two activations, and one
+// token_row_dot_bf16's arithmetic: a BF16 word's two weights against two activations, and one
 // 16-byte chunk of a row (eight weights) against eight activations loaded as two float4s. The
 // packed walks (bf16_packed_sm121.cuh) call the same expressions on the words they rebuild.
-__device__ __forceinline__ float q4e_dot_pair(unsigned int word, float x0, float x1) {
+__device__ __forceinline__ float token_dot_pair(unsigned int word, float x0, float x1) {
     const float low = __bfloat162float(__ushort_as_bfloat16((unsigned short)(word & 0xFFFFu)));
     const float high = __bfloat162float(__ushort_as_bfloat16((unsigned short)(word >> 16)));
     return low * x0 + high * x1;
 }
 
-__device__ __forceinline__ float q4e_dot_word(unsigned int word, const float* __restrict__ x,
+__device__ __forceinline__ float token_dot_word(unsigned int word, const float* __restrict__ x,
                                               int base) {
-    return q4e_dot_pair(word, x[base], x[base + 1]);
+    return token_dot_pair(word, x[base], x[base + 1]);
 }
 
-__device__ __forceinline__ float q4e_dot_chunk(const uint4 value, const float* __restrict__ x,
+__device__ __forceinline__ float token_dot_chunk(const uint4 value, const float* __restrict__ x,
                                                int base) {
-    const float4 x0 = q4e_ldg(reinterpret_cast<const float4*>(x + base));
-    const float4 x1 = q4e_ldg(reinterpret_cast<const float4*>(x + base + 4));
-    return q4e_dot_pair(value.x, x0.x, x0.y) + q4e_dot_pair(value.y, x0.z, x0.w) +
-           q4e_dot_pair(value.z, x1.x, x1.y) + q4e_dot_pair(value.w, x1.z, x1.w);
+    const float4 x0 = token_ldg(reinterpret_cast<const float4*>(x + base));
+    const float4 x1 = token_ldg(reinterpret_cast<const float4*>(x + base + 4));
+    return token_dot_pair(value.x, x0.x, x0.y) + token_dot_pair(value.y, x0.z, x0.w) +
+           token_dot_pair(value.z, x1.x, x1.y) + token_dot_pair(value.w, x1.z, x1.w);
 }
 
 // ---------------------------------------------------------------------------------------------
 // One token MoE router: softmax, sigmoid or sqrt-softplus scores, an optional noaux_tc
-// selection bias, and norm_topk/routed_scaling. Qwen's q4e_router and GLM's q4e_noaux_router
+// selection bias, and norm_topk/routed_scaling. Qwen's token_router and GLM's token_noaux_router
 // are thin instantiations, so a selection rule has one statement instead of two that can drift.
 // ---------------------------------------------------------------------------------------------
-#define Q4E_ROUTER_SOFTMAX 0
-#define Q4E_ROUTER_SIGMOID 1
-#define Q4E_ROUTER_SQRT_SOFTPLUS 2
+#define TOKEN_ROUTER_SOFTMAX 0
+#define TOKEN_ROUTER_SIGMOID 1
+#define TOKEN_ROUTER_SQRT_SOFTPLUS 2
 
 // `kScoreKind` picks the score: a softmax over the logits (Qwen), or sigmoid / sqrt-softplus of
 // each logit independently (GLM's noaux_tc and DeepSeek's form). `kHasBias` adds the
@@ -85,8 +85,8 @@ __device__ __forceinline__ float q4e_dot_chunk(const uint4 value, const float* _
 // every score (Qwen's probe and its full row) before the top-k weights overwrite the first
 // slots of the same buffer.
 //
-// The softmax form keeps the block-wide order q4e_router has always used; the independent
-// forms keep q4e_noaux_router's one-warp form, so both images' bits are unchanged.
+// The softmax form keeps the block-wide order token_router has always used; the independent
+// forms keep token_noaux_router's one-warp form, so both images' bits are unchanged.
 template <int kScoreKind, bool kHasBias, bool kAscending, bool kWriteProbabilities,
           int kMaxExperts, int kMaxTopk, int kBlock>
 __device__ __forceinline__ void shared_moe_router_body(
@@ -110,20 +110,20 @@ __device__ __forceinline__ void shared_moe_router_body(
     int* indices_b = indices + (unsigned long long)b * topk;
     const int thread = threadIdx.x;
 
-    if constexpr (kScoreKind == Q4E_ROUTER_SOFTMAX) {
-        // The softmax and the block-wide top-k, in the order q4e_router has always used.
+    if constexpr (kScoreKind == TOKEN_ROUTER_SOFTMAX) {
+        // The softmax and the block-wide top-k, in the order token_router has always used.
         float local_max = -INFINITY;
         for (int expert = thread; expert < experts; expert += blockDim.x) {
             local_max = fmaxf(local_max, logits_b[expert]);
         }
-        const float maximum = q4e_block_max(local_max, scratch);
+        const float maximum = token_block_max(local_max, scratch);
         float local_sum = 0.0f;
         for (int expert = thread; expert < experts; expert += blockDim.x) {
             const float value = expf(logits_b[expert] - maximum);
             probability[expert] = value;
             local_sum += value;
         }
-        const float sum = q4e_block_sum(local_sum, scratch);
+        const float sum = token_block_sum(local_sum, scratch);
         for (int expert = thread; expert < experts; expert += blockDim.x) {
             const float value = probability[expert] / sum;
             probability[expert] = value;
@@ -135,10 +135,10 @@ __device__ __forceinline__ void shared_moe_router_body(
             int best = 0x7FFFFFFF;
             for (int expert = thread; expert < experts; expert += blockDim.x) {
                 if (probability[expert] > -0.5f) {
-                    q4e_take_better(probability[expert], expert, &best_value, &best);
+                    token_take_better(probability[expert], expert, &best_value, &best);
                 }
             }
-            q4e_block_best(&best_value, &best, scratch, scratch_index);
+            token_block_best(&best_value, &best, scratch, scratch_index);
             if (thread == 0) {
                 picked[slot] = best;
                 chosen[slot] = best_value;
@@ -147,7 +147,7 @@ __device__ __forceinline__ void shared_moe_router_body(
             __syncthreads();
         }
         if (thread == 0) {
-            // Qwen's q4e_router renormalises at a scale of one, so its weights are the plain
+            // Qwen's token_router renormalises at a scale of one, so its weights are the plain
             // quotient: dividing by one and multiplying by one are exact.
             float normaliser = 0.0f;
             for (int slot = 0; slot < topk; ++slot) normaliser += chosen[slot];
@@ -174,8 +174,8 @@ __device__ __forceinline__ void shared_moe_router_body(
     for (int k = 0; k < kEach; ++k) {
         const int expert = lane + 32 * k;
         const float raw = expert < experts ? logits_b[expert] : 0.0f;
-        if constexpr (kScoreKind == Q4E_ROUTER_SIGMOID) {
-            score[k] = expert < experts ? q4e_sigmoid_ref(raw) : 0.0f;
+        if constexpr (kScoreKind == TOKEN_ROUTER_SIGMOID) {
+            score[k] = expert < experts ? token_sigmoid_ref(raw) : 0.0f;
         } else {
             const float softplus = raw > 20.0f ? raw : log1pf(expf(raw));
             score[k] = expert < experts ? sqrtf(softplus) : 0.0f;
@@ -193,12 +193,12 @@ __device__ __forceinline__ void shared_moe_router_body(
 #pragma unroll
         for (int k = 0; k < kEach; ++k) {
             if (lane + 32 * k < experts && (taken >> k & 1u) == 0) {
-                q4e_take_better(signal[k], lane + 32 * k, &best_value, &best);
+                token_take_better(signal[k], lane + 32 * k, &best_value, &best);
             }
         }
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
-            q4e_take_better(__shfl_xor_sync(0xFFFFFFFFu, best_value, offset),
+            token_take_better(__shfl_xor_sync(0xFFFFFFFFu, best_value, offset),
                             __shfl_xor_sync(0xFFFFFFFFu, best, offset), &best_value, &best);
         }
         float mine = 0.0f;
@@ -275,13 +275,13 @@ __device__ __forceinline__ void shared_moe_router_body(
 // partials added in split order by whichever block of the tile arrives last. The split count is
 // the host's function of the shape alone (tiled_gemv_splits), so a verify row is bit-identical
 // to the one-token step.
-#define Q4E_TG_WARPS 8
-#define Q4E_TG_THREADS (Q4E_TG_WARPS * 32)
-#define Q4E_TG_ROWS 4
-#define Q4E_TG_TILE (Q4E_TG_WARPS * Q4E_TG_ROWS)
+#define TOKEN_TG_WARPS 8
+#define TOKEN_TG_THREADS (TOKEN_TG_WARPS * 32)
+#define TOKEN_TG_ROWS 4
+#define TOKEN_TG_TILE (TOKEN_TG_WARPS * TOKEN_TG_ROWS)
 
 // acc + the eight BF16 weights of `word4` against lo (columns 0..4) and hi (4..8).
-__device__ __forceinline__ float q4e_tg_fma8(const uint4 word4, const float4 lo, const float4 hi,
+__device__ __forceinline__ float token_tg_fma8(const uint4 word4, const float4 lo, const float4 hi,
                                              float acc) {
     acc = fmaf(__uint_as_float(word4.x << 16), lo.x, acc);
     acc = fmaf(__uint_as_float(word4.x & 0xFFFF0000u), lo.y, acc);
@@ -295,7 +295,7 @@ __device__ __forceinline__ float q4e_tg_fma8(const uint4 word4, const float4 lo,
 }
 
 // Two E4M3 codes (the low byte first) widened through f16, which holds every code exactly.
-__device__ __forceinline__ float2 q4e_e4m3x2(unsigned int pair) {
+__device__ __forceinline__ float2 token_e4m3x2(unsigned int pair) {
     const __half2_raw raw =
         __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(pair & 0xFFFFu), __NV_E4M3);
     return __half22float2(__half2(raw));
@@ -303,41 +303,41 @@ __device__ __forceinline__ float2 q4e_e4m3x2(unsigned int pair) {
 
 // The weight formats the tiled body reads. A lane takes one 16-byte chunk of each of its rows a
 // round, `kColumns` weights, against `x`: the chunk's staged activations, four to a float4.
-// `kBlockScaled` formats stage their activations through q4e_tg_fp8_activation. A row is what the
+// `kBlockScaled` formats stage their activations through token_tg_fp8_activation. A row is what the
 // body's `row_of` returns: a pointer to the stored weights here, so `present` and `load` are the
 // pointer's and `decode` keeps the loaded words; the packed form (bf16_packed_sm121.cuh) has rows
 // of its own, loads its planes' bytes and rebuilds the chunk in `decode`, which the body calls
 // after the round's activations are staged so the loads stay in flight over the staging. `load`
 // and `decode` also see the body's `row_of`, which holds what every row shares.
 template <typename W>
-struct Q4eTgStored {
+struct TokenTgStored {
     using Weight = W;
     __device__ static bool present(const W* row) { return row != nullptr; }
     template <typename RowOf>
     __device__ static uint4 load(const RowOf&, const W* row, int column) {
-        return q4e_ldg(reinterpret_cast<const uint4*>(row + column));
+        return token_ldg(reinterpret_cast<const uint4*>(row + column));
     }
     template <typename RowOf>
     __device__ static uint4 decode(const RowOf&, const W*, int, uint4 loaded) { return loaded; }
 };
 
-struct Q4eTgBf16 : Q4eTgStored<__nv_bfloat16> {
+struct TokenTgBf16 : TokenTgStored<__nv_bfloat16> {
     static constexpr int kColumns = 8;
     static constexpr bool kBlockScaled = false;
     __device__ static float fma(const uint4 word4, const float4* x, float acc) {
-        return q4e_tg_fma8(word4, x[0], x[1], acc);
+        return token_tg_fma8(word4, x[0], x[1], acc);
     }
 };
 
-struct Q4eTgE4m3 : Q4eTgStored<unsigned char> {
+struct TokenTgE4m3 : TokenTgStored<unsigned char> {
     static constexpr int kColumns = 16;
     static constexpr bool kBlockScaled = false;
     __device__ static float fma(const uint4 word4, const float4* x, float acc) {
         const unsigned int words[4] = {word4.x, word4.y, word4.z, word4.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float2 low = q4e_e4m3x2(words[i]);
-            const float2 high = q4e_e4m3x2(words[i] >> 16);
+            const float2 low = token_e4m3x2(words[i]);
+            const float2 high = token_e4m3x2(words[i] >> 16);
             acc = fmaf(low.x, x[i].x, acc);
             acc = fmaf(low.y, x[i].y, acc);
             acc = fmaf(high.x, x[i].z, acc);
@@ -347,15 +347,15 @@ struct Q4eTgE4m3 : Q4eTgStored<unsigned char> {
     }
 };
 
-#define Q4E_FP8_BLOCK 128
-static_assert(Q4E_FP8_BLOCK % Q4E_TG_TILE == 0, "a tile's rows lie in one band of blocks");
+#define TOKEN_FP8_BLOCK 128
+static_assert(TOKEN_FP8_BLOCK % TOKEN_TG_TILE == 0, "a tile's rows lie in one band of blocks");
 
 // GLM-5.3-Flash's dynamic activation quantisation of one run of 128 columns, a warp's four values
 // a lane, as its host forward does it (quant::quantize_activation_fp8_tiles, then the dequant):
 // the run's largest magnitude times 1/448 is its scale (spark_e4m3_tile_scale), each value over the scale rounds to the
 // nearest E4M3 code, and the code times the scale is the value the matmul takes; a run whose
 // scale is zero is zero. `block` is the weights' scale for these columns, applied after.
-__device__ __forceinline__ float4 q4e_tg_fp8_activation(const float4 value, const float block) {
+__device__ __forceinline__ float4 token_tg_fp8_activation(const float4 value, const float block) {
     float largest =
         fmaxf(fmaxf(fabsf(value.x), fabsf(value.y)), fmaxf(fabsf(value.z), fabsf(value.w)));
 #pragma unroll
@@ -371,8 +371,8 @@ __device__ __forceinline__ float4 q4e_tg_fp8_activation(const float4 value, cons
         __nv_cvt_float_to_fp8(value.y / scale, __NV_SATFINITE, __NV_E4M3),
         __nv_cvt_float_to_fp8(value.z / scale, __NV_SATFINITE, __NV_E4M3),
         __nv_cvt_float_to_fp8(value.w / scale, __NV_SATFINITE, __NV_E4M3)};
-    const float2 low = q4e_e4m3x2(codes[0] | codes[1] << 8);
-    const float2 high = q4e_e4m3x2(codes[2] | codes[3] << 8);
+    const float2 low = token_e4m3x2(codes[0] | codes[1] << 8);
+    const float2 high = token_e4m3x2(codes[2] | codes[3] << 8);
     return make_float4(low.x * scale * block, low.y * scale * block, high.x * scale * block,
                        high.y * scale * block);
 }
@@ -382,9 +382,9 @@ __device__ __forceinline__ float4 q4e_tg_fp8_activation(const float4 value, cons
 // (nullptr past the matrix). Lane l of each warp then holds the sum of row l / 8 for token l % 8,
 // and `finish(tile, warp, r, t, sum)` is called by the whole warp (lanes whose token is past the
 // batch included, with t >= batch), so an epilogue may exchange values across it. `partials`
-// holds gridDim.y x Q4E_MAX_BATCH x (gridDim.x * 32) floats and `counters` gridDim.x zeros when
+// holds gridDim.y x TOKEN_MAX_BATCH x (gridDim.x * 32) floats and `counters` gridDim.x zeros when
 // gridDim.y > 1; the tile's last block puts its counter back to zero. columns is a whole number
-// of the format's chunks (of Q4E_FP8_BLOCK for a block-scaled one, whose `row_of` also has
+// of the format's chunks (of TOKEN_FP8_BLOCK for a block-scaled one, whose `row_of` also has
 // `block_scale(tile, column)`), and the rows and x are 16-byte aligned. Token t reads row t of x,
 // or row x_rows[t] when there is a row map.
 //
@@ -393,7 +393,7 @@ __device__ __forceinline__ float4 q4e_tg_fp8_activation(const float4 value, cons
 // loads and only then waits, before it reads x, the row map or anything else. (An entry that
 // waited already, as the routed experts' must before they read their picks, loses nothing.)
 template <typename Format, typename RowOf, typename Finish>
-__device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish& finish,
+__device__ __forceinline__ void token_tiled_gemv(const RowOf& row_of, const Finish& finish,
                                                const float* __restrict__ x, int columns,
                                                int batch, float* __restrict__ partials,
                                                unsigned int* __restrict__ counters,
@@ -402,7 +402,7 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
     constexpr int kRound = Format::kColumns * 32;
     // [token][quad][lane] float4s: quad j of lane l is its chunk's columns 4j..4j+4, so a warp's
     // reads of any quad are consecutive 16-byte words.
-    __shared__ __align__(16) float4 staged[Q4E_MAX_BATCH * kQuads * 32];
+    __shared__ __align__(16) float4 staged[TOKEN_MAX_BATCH * kQuads * 32];
     __shared__ int last;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
@@ -413,17 +413,17 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
     const int begin = blockIdx.y * share;
     const int end = min(rounds, begin + share);
     using Row = decltype(row_of(0, 0, 0));
-    Row rows[Q4E_TG_ROWS];
+    Row rows[TOKEN_TG_ROWS];
 #pragma unroll
-    for (int r = 0; r < Q4E_TG_ROWS; ++r) {
+    for (int r = 0; r < TOKEN_TG_ROWS; ++r) {
         rows[r] = row_of(tile, warp, r);
     }
 
-    float acc[Q4E_TG_ROWS][Q4E_MAX_BATCH];
+    float acc[TOKEN_TG_ROWS][TOKEN_MAX_BATCH];
 #pragma unroll
-    for (int r = 0; r < Q4E_TG_ROWS; ++r) {
+    for (int r = 0; r < TOKEN_TG_ROWS; ++r) {
 #pragma unroll
-        for (int t = 0; t < Q4E_MAX_BATCH; ++t) {
+        for (int t = 0; t < TOKEN_MAX_BATCH; ++t) {
             acc[r][t] = 0.0f;
         }
     }
@@ -432,9 +432,9 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
         const int width = min(kRound, columns - base);
         const bool in = lane * Format::kColumns < width;
         // The round's weights are in flight while its activations are staged.
-        uint4 w[Q4E_TG_ROWS];
+        uint4 w[TOKEN_TG_ROWS];
 #pragma unroll
-        for (int r = 0; r < Q4E_TG_ROWS; ++r) {
+        for (int r = 0; r < TOKEN_TG_ROWS; ++r) {
             if (in && Format::present(rows[r])) {
                 w[r] = Format::load(row_of, rows[r], base + lane * Format::kColumns);
             }
@@ -445,16 +445,16 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
         }
         const int vectors = width >> 2;
         __syncthreads();
-        for (int index = threadIdx.x; index < batch * vectors; index += Q4E_TG_THREADS) {
+        for (int index = threadIdx.x; index < batch * vectors; index += TOKEN_TG_THREADS) {
             const int t = index / vectors;
             const int v = index - t * vectors;
             const unsigned long long x_row = x_rows != nullptr ? x_rows[t] : t;
-            float4 value = q4e_ldg(
+            float4 value = token_ldg(
                 reinterpret_cast<const float4*>(x + x_row * columns + base) + v);
             if constexpr (Format::kBlockScaled) {
                 // vectors is a multiple of 32, so a warp holds one token's whole run.
                 const float block = row_of.block_scale(tile, base + v * 4);
-                value = row_of.quantise ? q4e_tg_fp8_activation(value, block)
+                value = row_of.quantise ? token_tg_fp8_activation(value, block)
                                         : make_float4(value.x * block, value.y * block,
                                                       value.z * block, value.w * block);
             }
@@ -463,13 +463,13 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
         __syncthreads();
         if (in) {
 #pragma unroll
-            for (int r = 0; r < Q4E_TG_ROWS; ++r) {
+            for (int r = 0; r < TOKEN_TG_ROWS; ++r) {
                 if (Format::present(rows[r])) {
                     w[r] = Format::decode(row_of, rows[r], base + lane * Format::kColumns, w[r]);
                 }
             }
 #pragma unroll
-            for (int t = 0; t < Q4E_MAX_BATCH; ++t) {
+            for (int t = 0; t < TOKEN_MAX_BATCH; ++t) {
                 if (t < batch) {
                     float4 quads[kQuads];
 #pragma unroll
@@ -477,7 +477,7 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
                         quads[j] = staged[(t * kQuads + j) * 32 + lane];
                     }
 #pragma unroll
-                    for (int r = 0; r < Q4E_TG_ROWS; ++r) {
+                    for (int r = 0; r < TOKEN_TG_ROWS; ++r) {
                         if (Format::present(rows[r])) {
                             acc[r][t] = Format::fma(w[r], quads, acc[r][t]);
                         }
@@ -493,11 +493,11 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
     const int mine_t = lane & 7;
     float sum = 0.0f;
 #pragma unroll
-    for (int r = 0; r < Q4E_TG_ROWS; ++r) {
+    for (int r = 0; r < TOKEN_TG_ROWS; ++r) {
 #pragma unroll
-        for (int t = 0; t < Q4E_MAX_BATCH; ++t) {
+        for (int t = 0; t < TOKEN_MAX_BATCH; ++t) {
             if (t < batch) {
-                const float folded = q4e_tg_fold(acc[r][t]);
+                const float folded = token_tg_fold(acc[r][t]);
                 if (r == mine_r && t == mine_t) {
                     sum = folded;
                 }
@@ -505,11 +505,11 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
         }
     }
     if (splits > 1) {
-        const unsigned long long slots = (unsigned long long)gridDim.x * Q4E_TG_TILE;
+        const unsigned long long slots = (unsigned long long)gridDim.x * TOKEN_TG_TILE;
         const unsigned long long slot =
-            (unsigned long long)tile * Q4E_TG_TILE + warp * Q4E_TG_ROWS + mine_r;
+            (unsigned long long)tile * TOKEN_TG_TILE + warp * TOKEN_TG_ROWS + mine_r;
         if (mine_t < batch) {
-            partials[((unsigned long long)blockIdx.y * Q4E_MAX_BATCH + mine_t) * slots + slot] =
+            partials[((unsigned long long)blockIdx.y * TOKEN_MAX_BATCH + mine_t) * slots + slot] =
                 sum;
         }
         __threadfence();
@@ -525,7 +525,7 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
         if (mine_t < batch) {
             sum = 0.0f;
             for (int split = 0; split < splits; ++split) {
-                sum += __ldcg(&partials[((unsigned long long)split * Q4E_MAX_BATCH + mine_t) *
+                sum += __ldcg(&partials[((unsigned long long)split * TOKEN_MAX_BATCH + mine_t) *
                                             slots +
                                         slot]);
             }
@@ -539,55 +539,55 @@ __device__ __forceinline__ void q4e_tiled_gemv(const RowOf& row_of, const Finish
 
 // Rows tile * 32 + warp * 4 + r of a [rows, columns] matrix.
 template <typename Weight>
-struct Q4eTgRows {
+struct TokenTgRows {
     const Weight* w;
     int rows;
     int columns;
     __device__ const Weight* operator()(int tile, int warp, int r) const {
-        const int row = tile * Q4E_TG_TILE + warp * Q4E_TG_ROWS + r;
+        const int row = tile * TOKEN_TG_TILE + warp * TOKEN_TG_ROWS + r;
         return row < rows ? w + (unsigned long long)row * columns : nullptr;
     }
 };
 
 // E4M3 with one scale a 128 x 128 block: GLM-5.3-Flash's FP8 projections and the Qwen3.5/3.6
 // FP8 release's dense projections.
-struct Q4eTgE4m3Block : Q4eTgE4m3 {
+struct TokenTgE4m3Block : TokenTgE4m3 {
     static constexpr bool kBlockScaled = true;
 };
 
 // A block scale as f32, typed by the dtype the release stores it in: GLM's E4M3 release keeps one
 // f32 a 128 x 128 block, Qwen's FP8 release one __nv_bfloat16 (D88; never read by byte).
-__device__ __forceinline__ float q4e_block_scale(const float* scale) { return q4e_ldg(scale); }
-__device__ __forceinline__ float q4e_block_scale(const __nv_bfloat16* scale) {
-    return __bfloat162float(q4e_ldg(scale));
+__device__ __forceinline__ float token_block_scale(const float* scale) { return token_ldg(scale); }
+__device__ __forceinline__ float token_block_scale(const __nv_bfloat16* scale) {
+    return __bfloat162float(token_ldg(scale));
 }
 
-// Q4eTgRows of an E4M3 matrix with its block scales, [ceil(rows / 128)][ceil(columns / 128)].
+// TokenTgRows of an E4M3 matrix with its block scales, [ceil(rows / 128)][ceil(columns / 128)].
 // `quantise` is GLM's release's dynamic activation scheme; clear, the f32 activations multiply
 // the block scale unquantised (the W8A16 product of the dequantised weight, which the Qwen FP8
 // arm takes).
 template <typename ScaleT>
-struct Q4eTgBlockRowsOf : Q4eTgRows<unsigned char> {
+struct TokenTgBlockRowsOf : TokenTgRows<unsigned char> {
     const ScaleT* scales;
     int quantise;
     __device__ float block_scale(int tile, int column) const {
-        const int blocks = (columns + Q4E_FP8_BLOCK - 1) / Q4E_FP8_BLOCK;
-        return q4e_block_scale(&scales[(tile * Q4E_TG_TILE / Q4E_FP8_BLOCK) * blocks +
-                                       column / Q4E_FP8_BLOCK]);
+        const int blocks = (columns + TOKEN_FP8_BLOCK - 1) / TOKEN_FP8_BLOCK;
+        return token_block_scale(&scales[(tile * TOKEN_TG_TILE / TOKEN_FP8_BLOCK) * blocks +
+                                       column / TOKEN_FP8_BLOCK]);
     }
 };
 
 // GLM's f32-scaled rows, under the name its entries use.
-using Q4eTgBlockRows = Q4eTgBlockRowsOf<float>;
+using TokenTgBlockRows = TokenTgBlockRowsOf<float>;
 
 // ---------------------------------------------------------------------------------------------
 // The indexer's block selection: the score key, the block scan, and the top-budget emission.
 // ---------------------------------------------------------------------------------------------
-#define Q4E_MAX_BUDGET 1024
+#define TOKEN_MAX_BUDGET 1024
 
 // A score as an unsigned key in the float order: -0 keys as +0, as the float compare has them
 // equal, and negative scores below every positive one.
-__device__ __forceinline__ unsigned int q4e_score_key(float score) {
+__device__ __forceinline__ unsigned int token_score_key(float score) {
     unsigned int bits = __float_as_uint(score);
     if (bits == 0x80000000u) {
         bits = 0u;
@@ -597,7 +597,7 @@ __device__ __forceinline__ unsigned int q4e_score_key(float score) {
 
 // Exclusive prefix sum of one int a thread over the block, with the block's total in *total;
 // scratch holds 32 ints. Reusable back to back.
-__device__ int q4e_block_scan(int value, int* scratch, int* total) {
+__device__ int token_block_scan(int value, int* scratch, int* total) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int warps = (blockDim.x + 31) >> 5;
@@ -643,7 +643,7 @@ __device__ int q4e_block_scan(int value, int* scratch, int* total) {
 //
 // `tail_alone` is whether a token that keeps no block still attends over its tail: Qwen's
 // reference attends over nothing before the first whole block, GLM-5.3-Flash's over the tail.
-__device__ __forceinline__ void q4e_pick_pools(const float* scores, int* selected, int* count,
+__device__ __forceinline__ void token_pick_pools(const float* scores, int* selected, int* count,
                                                int position, int ratio, int budget,
                                                int score_stride, int select_stride,
                                                bool tail_alone) {
@@ -658,8 +658,8 @@ __device__ __forceinline__ void q4e_pick_pools(const float* scores, int* selecte
     const int blocks = (token_position + 1) / ratio;
     const int thread = threadIdx.x;
     int keep = budget < blocks ? budget : blocks;
-    if (keep > Q4E_MAX_BUDGET) {
-        keep = Q4E_MAX_BUDGET;
+    if (keep > TOKEN_MAX_BUDGET) {
+        keep = TOKEN_MAX_BUDGET;
     }
     if (keep <= 0) {
         const int tail = tail_alone ? token_position + 1 - blocks * ratio : 0;
@@ -686,7 +686,7 @@ __device__ __forceinline__ void q4e_pick_pools(const float* scores, int* selecte
             }
             __syncthreads();
             for (int block = thread; block < blocks; block += blockDim.x) {
-                const unsigned int key = q4e_score_key(scores_t[block]);
+                const unsigned int key = token_score_key(scores_t[block]);
                 if ((key & mask) == prefix) {
                     atomicAdd(&histogram[(key >> shift) & 255u], 1u);
                 }
@@ -720,31 +720,31 @@ __device__ __forceinline__ void q4e_pick_pools(const float* scores, int* selecte
     int equal = 0;
     if (!all) {
         for (int block = lo; block < hi; ++block) {
-            equal += q4e_score_key(scores_t[block]) == threshold ? 1 : 0;
+            equal += token_score_key(scores_t[block]) == threshold ? 1 : 0;
         }
     }
     int equal_total = 0;
-    const int equal_before = q4e_block_scan(equal, scan_scratch, &equal_total);
+    const int equal_before = token_block_scan(equal, scan_scratch, &equal_total);
     int kept_here = 0;
     {
         int tie = equal_before;
         for (int block = lo; block < hi; ++block) {
             bool kept = all;
             if (!all) {
-                const unsigned int key = q4e_score_key(scores_t[block]);
+                const unsigned int key = token_score_key(scores_t[block]);
                 kept = key > threshold || (key == threshold && tie++ < ties);
             }
             kept_here += kept ? 1 : 0;
         }
     }
     int kept_total = 0;
-    int write_at = q4e_block_scan(kept_here, scan_scratch, &kept_total);
+    int write_at = token_block_scan(kept_here, scan_scratch, &kept_total);
     {
         int tie = equal_before;
         for (int block = lo; block < hi; ++block) {
             bool kept = all;
             if (!all) {
-                const unsigned int key = q4e_score_key(scores_t[block]);
+                const unsigned int key = token_score_key(scores_t[block]);
                 kept = key > threshold || (key == threshold && tie++ < ties);
             }
             if (kept) {
@@ -766,15 +766,15 @@ __device__ __forceinline__ void q4e_pick_pools(const float* scores, int* selecte
 }
 
 // ---------------------------------------------------------------------------------------------
-// The sparse indexer's pool and score bodies, beside q4e_pick_pools. Qwen's q4e_qsa_pool /
-// q4e_qsa_scores and GLM's q4e_sparse_pool / q4e_sparse_index_scores are thin instantiations: a
+// The sparse indexer's pool and score bodies, beside token_pick_pools. Qwen's token_qsa_pool /
+// token_qsa_scores and GLM's token_sparse_pool / token_sparse_index_scores are thin instantiations: a
 // pool
 // is one expression and a score is one selection rule, and the two arms had written each twice.
 // ---------------------------------------------------------------------------------------------
 
 // One cached indexer key as f32: Qwen caches BF16 keys, GLM caches f32 keys.
 template <typename CacheT>
-__device__ __forceinline__ float q4e_indexer_key(const CacheT value) {
+__device__ __forceinline__ float token_indexer_key(const CacheT value) {
     if constexpr (sizeof(CacheT) == 2) {
         return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&value));
     } else {
@@ -791,7 +791,7 @@ __device__ __forceinline__ float q4e_indexer_key(const CacheT value) {
 // gates as the BF16 values their modules return, casts each weight to BF16, rounds each product,
 // and rounds the f32 sum once.
 template <typename CacheT, bool kGated>
-__device__ __forceinline__ void q4e_indexer_pool_body(
+__device__ __forceinline__ void token_indexer_pool_body(
     const CacheT* __restrict__ keys, const float* __restrict__ gates,
     const __nv_bfloat16* __restrict__ ape, const __nv_bfloat16* __restrict__ k_weight,
     float* __restrict__ destination, int dim, int pool, int rotary, float theta, float eps,
@@ -816,11 +816,11 @@ __device__ __forceinline__ void q4e_indexer_pool_body(
         if (live) {
             float sum = 0.0f;
             for (int token = 0; token < pool; ++token) {
-                sum += q4e_indexer_key(keys[(unsigned long long)token * dim + channel]);
+                sum += token_indexer_key(keys[(unsigned long long)token * dim + channel]);
             }
             value = sum / (float)pool;
         }
-        const float scale = rsqrtf(q4e_block_sum(value * value, scratch) / (float)dim + eps);
+        const float scale = rsqrtf(token_block_sum(value * value, scratch) / (float)dim + eps);
         if (live) {
             pooled[channel] =
                 value * scale * (1.0f + __bfloat162float(k_weight[channel]));
@@ -871,7 +871,7 @@ __device__ __forceinline__ void q4e_indexer_pool_body(
             accumulated = __fadd_rn(
                 accumulated,
                 narrow(__fmul_rn(narrow(share),
-                                 narrow(q4e_indexer_key(
+                                 narrow(token_indexer_key(
                                      keys[(unsigned long long)offset * dim + channel])))));
         }
     }
@@ -883,7 +883,7 @@ __device__ __forceinline__ void q4e_indexer_pool_body(
 // w_h max(dot * score_scale, 0), the caller's head order. Both keep the dot-product order and
 // rounding of the kernel they came from.
 template <typename CacheT, bool kWeightedRelu>
-__device__ __forceinline__ float q4e_indexer_score_body(
+__device__ __forceinline__ float token_indexer_score_body(
     const float* __restrict__ query, const float* __restrict__ head_weights,
     const CacheT* __restrict__ key_row, int heads, int dim, float score_scale,
     float head_scale, int lane) {
@@ -891,7 +891,7 @@ __device__ __forceinline__ float q4e_indexer_score_body(
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
         const int channel = lane + 32 * step;
-        key[step] = channel < dim ? q4e_indexer_key(key_row[channel]) : 0.0f;
+        key[step] = channel < dim ? token_indexer_key(key_row[channel]) : 0.0f;
     }
     float score = 0.0f;
     for (int head = 0; head < heads; ++head) {
@@ -903,7 +903,7 @@ __device__ __forceinline__ float q4e_indexer_score_body(
                 const int channel = lane + 32 * step;
                 if (channel < dim) dot = fmaf(qh[channel], key[step], dot);
             }
-            dot = q4e_warp_sum(dot);
+            dot = token_warp_sum(dot);
             const float weight = __fmul_rn(head_weights[head], head_scale);
             score = __fadd_rn(score,
                               __fmul_rn(weight, fmaxf(__fmul_rn(dot, score_scale), 0.0f)));
@@ -918,7 +918,7 @@ __device__ __forceinline__ float q4e_indexer_score_body(
                 high = __fmul_rn(qh[lane + 32], key[1]);
                 if (lane + 96 < dim) high = __fadd_rn(high, __fmul_rn(qh[lane + 96], key[3]));
             }
-            score += fmaxf(q4e_warp_sum(__fadd_rn(low, high)), 0.0f);
+            score += fmaxf(token_warp_sum(__fadd_rn(low, high)), 0.0f);
         }
     }
     return (kWeightedRelu ? score : score / sqrtf((float)dim));

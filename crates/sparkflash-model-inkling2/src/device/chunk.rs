@@ -54,7 +54,7 @@ pub(super) fn device_error(error: impl std::fmt::Display) -> BackendError {
 /// One all-reduce of an f32 buffer, in place.
 ///
 /// With a device leg the partials are exchanged into the peers' slots and summed on the stream
-/// by q4e_sum_slots; without one the buffer makes a staged round trip through the host exchange.
+/// by token_sum_slots; without one the buffer makes a staged round trip through the host exchange.
 /// Both sum in ascending rank order from zero, so the two legs give the same bits.
 pub(super) fn exchange_sum(
     shared: &Shared,
@@ -130,7 +130,7 @@ fn two_shots(
     )
 }
 
-/// q4e_sum_slots over `count` values at `own`: the slots' pieces and its own, in ascending rank
+/// token_sum_slots over `count` values at `own`: the slots' pieces and its own, in ascending rank
 /// order from zero, on the run's stream or on `side`.
 fn sum_slots(
     shared: &Shared,
@@ -2194,10 +2194,10 @@ const GRID_ROWS: usize = 65_535;
 /// The routed band over a chunk on the tensor cores, for an NVFP4 layer under the `tensor` walk
 /// and an MXFP8 one under [Mxfp8Walk::Mma].
 ///
-/// The kernels are Qwen's grouped W4A16 MMA as Qwen runs it: q4p_split_bf16 turns the expert
+/// The kernels are Qwen's grouped W4A16 MMA as Qwen runs it: bulk_split_bf16 turns the expert
 /// input into a bf16 head and remainder, the shared plan (moe_plan) sorts the slots this rank owns
-/// into items of up to 32 rows an expert, q4p_moe_gate_up_capped multiplies an item by w13 (its
-/// gate and up rows interleaved) into the softcapped SwiGLU, and q4p_moe_down by w2 into the same
+/// into items of up to 32 rows an expert, bulk_moe_gate_up_capped multiplies an item by w13 (its
+/// gate and up rows interleaved) into the softcapped SwiGLU, and bulk_moe_down by w2 into the same
 /// `[slot][hidden]` partials the pair walk writes. The router's choice never leaves the device:
 /// inkling_band_shares writes the mix's shares and the plan's local ids from it. The down pass's
 /// routing weight is one, so the mix applies the share exactly as the pair walk's does.
@@ -2206,7 +2206,7 @@ const GRID_ROWS: usize = 65_535;
 /// bits in its two planes, and the accumulation is f32 in the tile's order. That is a different
 /// rounding from the pair walk's f32 chain, which is why `chunk` stays the walk with the decode
 /// step's bits. The MXFP8 layers take the same body over their E4M3 bytes and ue8m0 codes
-/// (q4p_moe_gate_up_capped_mx8, q4p_moe_down_mx8), each weight the pair walk's f32 product, exact
+/// (bulk_moe_gate_up_capped_mx8, bulk_moe_down_mx8), each weight the pair walk's f32 product, exact
 /// in bf16 under the codes the open admitted, with ones for the outer scales.
 fn run_band_mma(
     shared: &Shared,
@@ -2516,7 +2516,7 @@ fn attention_half(
 struct HalvesBand {
     meta: MmaTable,
     gate_up: Bound,
-    /// The down pass over the gathered runs (q4p_moe_down_runs or its MXFP8 form).
+    /// The down pass over the gathered runs (bulk_moe_down_runs or its MXFP8 form).
     down: Bound,
 }
 

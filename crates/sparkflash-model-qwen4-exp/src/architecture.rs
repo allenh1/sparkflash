@@ -215,7 +215,7 @@ pub(crate) fn tiny_architecture() -> Architecture {
             expert_formats: Vec::new(),
             expert_format: WeightFormat::NvFp4 {
                 group_size: 16,
-                wide: sparkflash_model::format::NvFp4Wide::Qwen,
+                wide: sparkflash_model::format::NvFp4Wide::Folded,
             },
             // The release's MTP experts are FP8 on 128x128 tiles, declared FP8_PB_WO; the parser
             // reads that name's scale as F32, and the Qwen plan stores the BF16 the release does.

@@ -311,14 +311,14 @@ fn the_qwen_moe_prefill_and_decode_bodies_differ() {
             .resolve_for(moe, KernelPhase::Prefill)
             .expect("prefill MoE")
             .image,
-        Image::Qwen4Prefill
+        Image::BulkPrefill
     );
     assert_eq!(
         resolver
             .resolve_for(moe, KernelPhase::Decode)
             .expect("decode MoE")
             .image,
-        Image::Qwen4Moe
+        Image::TokenExperts
     );
 }
 
@@ -326,7 +326,7 @@ fn the_qwen_moe_prefill_and_decode_bodies_differ() {
 fn expected_image(name: &str, part: Part, phase: KernelPhase) -> Option<Image> {
     match (name, part) {
         ("DeepSeek", Part::LmHead | Part::DenseMlp) => Some(Image::Deepseek),
-        (_, Part::LmHead) => Some(Image::Qwen4Exp),
+        (_, Part::LmHead) => Some(Image::Token),
         ("GLM FP8" | "GLM BF16", Part::DenseMlp) => Some(match phase {
             KernelPhase::Decode => Image::Decode,
             KernelPhase::Prefill | KernelPhase::Both => Image::BlockPrefill,
@@ -402,13 +402,13 @@ fn both_qwen_arms_resolve_their_own_dense_prefill_body() {
         let prefill = resolver
             .resolve_for(&requirement, KernelPhase::Prefill)
             .unwrap_or_else(|error| panic!("{name} dense prefill: {error}"));
-        assert_eq!(prefill.image, Image::Qwen4Prefill, "{name}");
-        assert_eq!(prefill.symbol_name(), "q4p_dense_mma", "{name}");
+        assert_eq!(prefill.image, Image::BulkPrefill, "{name}");
+        assert_eq!(prefill.symbol_name(), "bulk_dense_mma", "{name}");
         assert_ne!(prefill.image, Image::BlockPrefill, "{name}");
         let decode = resolver
             .resolve_for(&requirement, KernelPhase::Decode)
             .unwrap_or_else(|error| panic!("{name} dense decode: {error}"));
-        assert_eq!(decode.image, Image::Qwen4Exp, "{name}");
+        assert_eq!(decode.image, Image::Token, "{name}");
     }
 }
 
@@ -491,13 +491,17 @@ fn the_qwen_fp8_arm_boot_checks_both_passes_at_tp4() {
         let prefill = resolver
             .resolve_for(&dense, KernelPhase::Prefill)
             .unwrap_or_else(|error| panic!("Qwen FP8 TP{world} dense prefill: {error}"));
-        assert_eq!(prefill.image, Image::Qwen4Prefill, "Qwen FP8 TP{world}");
-        assert_eq!(prefill.symbol_name(), "q4p_dense_mma", "Qwen FP8 TP{world}");
+        assert_eq!(prefill.image, Image::BulkPrefill, "Qwen FP8 TP{world}");
+        assert_eq!(
+            prefill.symbol_name(),
+            "bulk_dense_mma",
+            "Qwen FP8 TP{world}"
+        );
     }
 }
 
 /// D1: a Qwen FP8 chunk resolves the genuine grouped FP8 prefill bodies, not the NVFP4 grouped
-/// GEMM that `q4p_moe_gate_up`/`q4p_moe_down` implement, and a token step resolves the FP8 token
+/// GEMM that `bulk_moe_gate_up`/`bulk_moe_down` implement, and a token step resolves the FP8 token
 /// experts. The token FP8 bodies serve both passes because the device launches them over short
 /// prefill batches as well as decode steps.
 #[test]
@@ -532,7 +536,7 @@ fn the_qwen_fp8_arm_resolves_the_grouped_fp8_symbols_at_tp4() {
         .unwrap_or_else(|error| panic!("Qwen FP8 TP4 grouped prefill: {error}"));
     assert_eq!(
         chunk.kernel(),
-        KernelId::new(Target::Sm121, Image::Qwen4Prefill, "q4p_moe_gate_up_fp8"),
+        KernelId::new(Target::Sm121, Image::BulkPrefill, "bulk_moe_gate_up_fp8"),
         "Qwen FP8 TP4 grouped prefill"
     );
     // A token step falls through the prefill-only grouped bodies to the token FP8 experts.
@@ -540,7 +544,11 @@ fn the_qwen_fp8_arm_resolves_the_grouped_fp8_symbols_at_tp4() {
         .unwrap_or_else(|error| panic!("Qwen FP8 TP4 token grouped experts: {error}"));
     assert_eq!(
         token.kernel(),
-        KernelId::new(Target::Sm121, Image::Qwen4Moe, "q4e_expert_gate_up_fp8"),
+        KernelId::new(
+            Target::Sm121,
+            Image::TokenExperts,
+            "token_expert_gate_up_fp8"
+        ),
         "Qwen FP8 TP4 token grouped experts"
     );
     // Both passes of the plan's MoE requirement resolve an FP8 body, and the prefill pass is not
@@ -550,11 +558,11 @@ fn the_qwen_fp8_arm_resolves_the_grouped_fp8_symbols_at_tp4() {
             .resolve(
                 &requirement,
                 phase,
-                &["q4p_moe_gate_up_fp8", "q4e_expert_gate_up_fp8"],
+                &["bulk_moe_gate_up_fp8", "token_expert_gate_up_fp8"],
             )
             .unwrap_or_else(|error| panic!("Qwen FP8 TP4 {phase:?}: {error}"));
         assert_eq!(resolved.precision(), Precision::Fp8E4M3, "{phase:?}");
-        assert_ne!(resolved.symbol_name(), "q4p_moe_gate_up", "{phase:?}");
+        assert_ne!(resolved.symbol_name(), "bulk_moe_gate_up", "{phase:?}");
     }
 }
 
@@ -591,7 +599,7 @@ fn the_glm_fp8_arm_inherits_its_grouped_policy_from_the_plan() {
             .unwrap_or_else(|error| panic!("GLM FP8 TP4 {tokens}-token step: {error}"));
         assert_eq!(
             token.kernel(),
-            KernelId::new(Target::Sm121, Image::Decode, "q4e_expert_gemv_e4m3_block"),
+            KernelId::new(Target::Sm121, Image::Decode, "token_expert_gemv_e4m3_block"),
             "{tokens} tokens is GLM's decode GEMV"
         );
     }
@@ -773,6 +781,103 @@ fn the_qwen_fp8_expert_plan_splits_whole_128_tiles() {
     assert_eq!(moe.geometry.intermediate, 640, "TP1 holds the whole expert");
 }
 
+/// Doc 09 M5: a Qwen NVFP4 expert's share past one rank is the layout's split tile, not a Rust
+/// constant: `tile = 64` on the `expert` tensors rounds 640 columns over four ranks to 160 real
+/// and 32 zero each, the crate's `Shard::expert_width`. The launch width and the rank's stored
+/// width are that one fact; two ranks need no fill and one rank holds the whole expert.
+#[test]
+fn the_qwen_nvfp4_expert_share_rounds_to_the_layout_tile() {
+    let document = document("Qwen NVFP4");
+    let architecture = Architecture::from_json(QWEN_NVFP4).expect("Qwen NVFP4");
+    assert_eq!(
+        sparkflash_model::layout::expert_tile(&architecture).expect("layouts"),
+        Some(64),
+        "the layout states the tile"
+    );
+    for (world, width) in [(1, 640), (2, 320), (4, 192)] {
+        for rank in 0..world {
+            let plan = plan_for_rank(&document, world, rank);
+            let moe = plan
+                .requirements()
+                .find(|requirement| requirement.part == Part::Moe)
+                .expect("a Qwen NVFP4 MoE requirement");
+            assert_eq!(moe.geometry.intermediate, width, "TP{world}/{rank} launch");
+            let tensors = ArchitectureTensorPlan::served(plan.architecture(), plan.tp())
+                .expect("the tensor plan");
+            let prefix = "model.language_model.layers.0.mlp.experts.0";
+            let gate = tensors
+                .rank_spec(&format!("{prefix}.gate_proj.weight"))
+                .expect("the gate weight");
+            let down = tensors
+                .rank_spec(&format!("{prefix}.down_proj.weight"))
+                .expect("the down weight");
+            assert_eq!(gate.shape, vec![width, 2560], "TP{world}/{rank} gate rows");
+            assert_eq!(
+                down.shape,
+                vec![2560, width],
+                "TP{world}/{rank} down columns"
+            );
+        }
+    }
+    // The FP8 release's experts split on their 128-wide scale tiles and state no pad.
+    let fp8 = Architecture::from_json(QWEN_FP8).expect("Qwen FP8");
+    assert_eq!(
+        sparkflash_model::layout::expert_tile(&fp8).expect("layouts"),
+        None
+    );
+}
+
+/// Inkling's layout states the served intermediate expert split (doc 09 D131): every rank holds
+/// every expert's even run of the 2,304 intermediate columns, w13 on its interleaved rows, w2 and
+/// its block scales on their last axis, the amax vectors whole.
+#[test]
+fn the_inkling_layout_states_the_intermediate_expert_split() {
+    let mut architecture = Architecture::from_json(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+    ))
+    .expect("Inkling");
+    let quant: serde_json::Value = serde_json::from_str(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+    ))
+    .expect("the quant document");
+    architecture
+        .apply_quant_config(&quant)
+        .expect("the per-layer formats");
+    let experts = "model.llm.layers.{layer}.mlp.experts";
+    for world in [1usize, 2, 4] {
+        for rank in 0..world {
+            let tp = sparkflash_model::TpPlan::new(world, rank).expect("a TP plan");
+            let plan = ArchitectureTensorPlan::checkpoint(&architecture, tp).expect("the plan");
+            let at = |layer: usize, leaf: &str| {
+                let name = format!("{}.{leaf}", experts.replace("{layer}", &layer.to_string()));
+                let spec = plan.rank_spec(&name).unwrap_or_else(|| panic!("{name}"));
+                (spec.shape.clone(), plan.rank_run(&name))
+            };
+            let columns = 2304 / world;
+            // NVFP4 layer 0: packed bytes, a byte holds two columns, a scale per 16.
+            let (shape, run) = at(0, "w13_weight");
+            assert_eq!(shape, vec![384, 2 * columns, 2304], "TP{world}/{rank} w13");
+            let run = run.expect("w13 runs");
+            assert_eq!(
+                (run.offset, run.count, run.total),
+                (rank * 2 * columns, 2 * columns, 4608),
+                "TP{world}/{rank} w13 run"
+            );
+            assert_eq!(at(0, "w13_weight_scale").0, vec![384, 2 * columns, 288]);
+            assert_eq!(at(0, "w2_weight").0, vec![384, 4608, columns / 2]);
+            assert_eq!(at(0, "w2_weight_scale").0, vec![384, 4608, columns / 16]);
+            assert_eq!(at(0, "w13_weight_amax"), (vec![384], None), "amax whole");
+            assert_eq!(at(0, "w2_weight_amax"), (vec![384], None), "amax whole");
+            // MXFP8 layer 40: a byte a column, a scale per 32.
+            assert_eq!(at(40, "w13_weight").0, vec![384, 2 * columns, 4608]);
+            assert_eq!(at(40, "w2_weight").0, vec![384, 4608, columns]);
+            assert_eq!(at(40, "w2_weight_scale").0, vec![384, 4608, columns / 32]);
+        }
+    }
+    // A share that would cut a scale block or a gate/up pair is refused by the plan, but no
+    // world the 48 heads divide over reaches it for the released widths.
+}
+
 #[test]
 fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
     let qwen = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 0).expect("Qwen");
@@ -781,20 +886,20 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         .requirements()
         .find(|requirement| requirement.part == Part::Moe)
         .expect("a Qwen MoE requirement");
-    assert_eq!(resolver.resolve(moe).expect("MoE").image, Image::Qwen4Moe);
+    assert_eq!(
+        resolver.resolve(moe).expect("MoE").image,
+        Image::TokenExperts
+    );
     let head = qwen
         .requirements()
         .find(|requirement| requirement.part == Part::LmHead)
         .expect("a Qwen head requirement");
-    assert_eq!(resolver.resolve(head).expect("head").image, Image::Qwen4Exp);
+    assert_eq!(resolver.resolve(head).expect("head").image, Image::Token);
     let scan = qwen
         .requirements()
         .find(|requirement| requirement.part == Part::GdnScan)
         .expect("a Qwen GDN layer");
-    assert_eq!(
-        resolver.resolve(scan).expect("scan").image,
-        Image::Qwen4Scan
-    );
+    assert_eq!(resolver.resolve(scan).expect("scan").image, Image::BulkScan);
     assert!(
         qwen.requirements()
             .filter(|requirement| !is_vision(requirement.part))
@@ -833,7 +938,7 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         .expect("a GLM head requirement");
     assert_eq!(
         resolver.resolve(head).expect("head").image,
-        Image::Qwen4Exp,
+        Image::Token,
         "GLM's token/head kernels are the shared token image"
     );
 
@@ -856,7 +961,7 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
     for phase in [KernelPhase::Prefill, KernelPhase::Decode] {
         assert_eq!(
             resolver.resolve_for(moe, phase).expect("Qwen3.6 MoE").image,
-            Image::Qwen4Moe,
+            Image::TokenExperts,
             "{phase:?}: the token FP8 experts serve both passes, as on Qwen3.8 FP8"
         );
     }
@@ -875,7 +980,7 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
         .unwrap_or_else(|error| panic!("Qwen3.6 grouped prefill: {error}"));
     assert_eq!(
         chunk.kernel(),
-        KernelId::new(Target::Sm121, Image::Qwen4Prefill, "q4p_moe_gate_up_fp8"),
+        KernelId::new(Target::Sm121, Image::BulkPrefill, "bulk_moe_gate_up_fp8"),
         "a Qwen3.6 chunk is the grouped FP8 tile"
     );
     // A routed shape neither release has is refused by the Qwen images, not claimed.
@@ -903,7 +1008,7 @@ fn the_catalogue_picks_the_image_by_shape_precision_and_pass() {
 
 #[test]
 fn a_shared_checkpoint_is_not_replaced_by_a_loadable_cross_image() {
-    if Image::Qwen4Moe.available() {
+    if Image::TokenExperts.available() {
         return;
     }
     let plan = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 0).expect("Qwen plan");
@@ -919,14 +1024,14 @@ fn a_shared_checkpoint_is_not_replaced_by_a_loadable_cross_image() {
         error
             .reasons
             .iter()
-            .any(|reason| reason.contains("qwen4_moe")),
+            .any(|reason| reason.contains("token_experts")),
         "{error}"
     );
 }
 
 #[test]
 fn an_embedded_resolver_refuses_a_build_without_the_images() {
-    if Image::Qwen4Exp.available() {
+    if Image::Token.available() {
         return;
     }
     let plan = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 1, 0).expect("Qwen plan");
@@ -1071,7 +1176,7 @@ fn an_unsupported_scan_head_is_refused_by_part_image_and_constraint() {
         .unwrap_or_else(|| panic!("no GDN failure: {failures:?}"));
     let message = failure.to_string();
     assert!(message.contains("gdn_scan"), "{message}");
-    assert!(message.contains("qwen4_scan_sm121"), "{message}");
+    assert!(message.contains("bulk_scan_sm121"), "{message}");
     assert!(message.contains("head pair"), "{message}");
 }
 
@@ -1363,7 +1468,10 @@ fn the_glm_layout_names_every_tensor_by_a_base_slot() {
             )
         })
         .count();
-    assert_eq!(names.len(), tensors.len() + dense);
+    assert_eq!(
+        names.len(),
+        tensors.len() + dense * sparkflash_model::layout::SCALE_COMPANIONS.len()
+    );
     assert_eq!(
         names.get("model.language_model.layers.3.self_attn.q_a_proj.weight_scale_inv"),
         Some(&"layers.3.attn.wq_a.scale".to_owned())
@@ -1414,6 +1522,112 @@ fn the_glm_layout_names_every_tensor_by_a_base_slot() {
         sparkflash_model::layout::checkpoint_names(&deepseek)
             .expect("the DeepSeek names")
             .is_empty()
+    );
+}
+
+/// The Qwen NVFP4 release stores each routed expert's block scale as `weight_scale` and its two
+/// per-tensor f32s as `weight_scale_2` and `input_scale`; the base reads them beside the slot as
+/// `.scale` and under the stored suffixes, the names its tensor plan gives an NVFP4 weight.
+#[test]
+fn the_qwen_nvfp4_scale_planes_take_the_base_names() {
+    let qwen = Architecture::from_json(QWEN_NVFP4).expect("Qwen NVFP4");
+    let names = sparkflash_model::layout::checkpoint_names(&qwen).expect("the Qwen names");
+    let layer = qwen
+        .layers
+        .iter()
+        .position(|layer| matches!(layer.ffn, sparkflash_model::architecture::Ffn::Moe(_)))
+        .expect("a Qwen MoE layer");
+    let stored = format!("model.language_model.layers.{layer}.mlp.experts.5.up_proj");
+    let base = format!("layers.{layer}.ffn.experts.5.w3");
+    for (suffix, read) in [
+        ("weight", "weight"),
+        ("weight_scale", "scale"),
+        ("weight_scale_2", "weight_scale_2"),
+        ("input_scale", "input_scale"),
+    ] {
+        assert_eq!(
+            names.get(&format!("{stored}.{suffix}")),
+            Some(&format!("{base}.{read}")),
+            "{stored}.{suffix}"
+        );
+    }
+}
+
+/// Qwen3.8's per-layer n-gram embedding (doc 09 P1): the base plans each PLE tensor under the
+/// slot the layouts give it, in the stored dtype and shape, and the value table carries the one
+/// PLE layer with the release's geometry. Qwen3.6 has none.
+#[test]
+fn the_qwen_ple_tensors_are_planned_under_their_slots() {
+    use sparkflash_model::layout::LayoutDtype;
+    use sparkflash_model_deepseek_v41::described;
+    use sparkflash_model_deepseek_v41::dtype::DType;
+    use sparkflash_model_deepseek_v41::tensor::TensorPlan;
+    for (name, text) in [("Qwen NVFP4", QWEN_NVFP4), ("Qwen FP8", QWEN_FP8)] {
+        let config = described::from_config(text).expect(name);
+        let ple = config.ple.clone().expect("the PLE stack");
+        assert_eq!(
+            ple.layers,
+            vec![1],
+            "{name}: ple_layer_ids [2], one-indexed"
+        );
+        assert_eq!(
+            (ple.ngram_size, ple.heads(), ple.embed_dim % ple.heads()),
+            (3, 16, 0),
+            "{name}: bigram and trigram heads"
+        );
+        assert_eq!(ple.shards, 128, "{name}: the table's shards");
+        // The MTP stage is a grouped-query block the base plans at D; the language stack is
+        // what P reads.
+        let language = sparkflash_model_deepseek_v41::config::ModelConfig {
+            n_mtp_layers: 0,
+            ..config.clone()
+        };
+        let plan = TensorPlan::language_model(&language);
+        let architecture = Architecture::from_json(text).expect(name);
+        let layout = sparkflash_model::layout::matching(&architecture)
+            .expect("layouts")
+            .expect("the Qwen layout");
+        let tensors: Vec<_> = layout
+            .tensors(&architecture)
+            .expect("tensors")
+            .into_iter()
+            .filter(|tensor| tensor.part == sparkflash_model::Part::Ple)
+            .collect();
+        assert_eq!(tensors.len(), 10 + ple.shards, "{name}: the PLE tensors");
+        for tensor in &tensors {
+            let slot = tensor.slot.as_deref().unwrap_or_else(|| {
+                panic!("{name}: {} names no slot", tensor.name);
+            });
+            let spec = plan
+                .get(slot)
+                .unwrap_or_else(|| panic!("{name}: the base plans no {slot}"));
+            assert_eq!(spec.shape, tensor.shape, "{name}: {slot}");
+            let dtype = match tensor.dtype {
+                LayoutDtype::Bf16 => DType::BF16,
+                LayoutDtype::I64 => DType::I64,
+                LayoutDtype::F8E4M3 => DType::F8E4M3,
+                other => panic!("{name}: {slot} is stored {other:?}"),
+            };
+            assert_eq!(spec.dtype, dtype, "{name}: {slot}");
+        }
+        let planned = plan.names().filter(|name| name.contains(".ple.")).count();
+        assert_eq!(
+            planned,
+            tensors.len(),
+            "{name}: nothing planned beyond the layout"
+        );
+    }
+    assert!(
+        described::from_config(QWEN36_FP8)
+            .expect("Qwen3.6")
+            .ple
+            .is_none()
+    );
+    assert!(
+        described::from_config(DEEPSEEK)
+            .expect("DeepSeek")
+            .ple
+            .is_none()
     );
 }
 
@@ -1475,5 +1689,431 @@ fn an_arm_refuses_the_wiring_it_does_not_run_by_name() {
     assert!(
         !refusal.contains("kda_scan") && !refusal.contains("router_dtype"),
         "{refusal}"
+    );
+}
+
+/// Qwen's layouts state the producer's wiring (milestone 5 V1) and the plan carries it: the
+/// zero-centred norm, the low-rank hyper form, the gated GQA, the QSA pool, the GDN types, the
+/// softmax router with its shared gate, and each release's activation recipe (D127). The base
+/// walk runs none of it yet, so it refuses each by name, and the family's zero-centred norm
+/// agrees with the stated one.
+#[test]
+fn the_qwen_layouts_state_the_producers_wiring() {
+    use sparkflash_model_deepseek_v41::described;
+    for (name, activations, hyper) in [
+        ("Qwen NVFP4", "nvfp4_static", true),
+        ("Qwen FP8", "dynamic", true),
+        ("Qwen3.6 FP8", "dynamic", false),
+    ] {
+        let document = document(name);
+        let plan = plan_for(&document, 1);
+        let facts = plan.model_facts();
+        let text = |key: &str| facts.get(key).and_then(|value| value.as_text());
+        assert_eq!(
+            text("language.rms_norm.weight"),
+            Some("zero_centred"),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.rms_norm.weight_multiply"),
+            Some("f32"),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.gqa_attention.gate_activation"),
+            Some("sigmoid"),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.gqa_attention.softmax"),
+            Some("f32"),
+            "{name}"
+        );
+        assert_eq!(text("language.gdn_scan.state"), Some("f32"), "{name}");
+        assert_eq!(
+            text("language.gdn_scan.output_norm_gate"),
+            Some("f32"),
+            "{name}"
+        );
+        assert_eq!(text("language.moe.router"), Some("softmax"), "{name}");
+        assert_eq!(text("language.moe.shared_gate"), Some("sigmoid"), "{name}");
+        assert_eq!(
+            text("language.quantize.activations"),
+            Some(activations),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.hyper_connection.form"),
+            hyper.then_some("low_rank"),
+            "{name}"
+        );
+        assert_eq!(
+            text("language.sparse_indexer.pool"),
+            hyper.then_some("mean"),
+            "{name}"
+        );
+        let architecture = Architecture::from_json(&document.text).expect("the release parses");
+        assert!(architecture.zero_centered_norms(), "{name}");
+        let refusal = described::refuse_unrun_wiring(facts, "the device", &described::BASE_RUNS)
+            .expect_err("Qwen's stated wiring on the base walk");
+        for unrun in [
+            "language.rms_norm.weight = zero_centred",
+            "language.gqa_attention.gate_activation = sigmoid",
+            "language.moe.shared_gate = sigmoid",
+        ] {
+            assert!(refusal.contains(unrun), "{name}: {unrun}: {refusal}");
+        }
+        assert!(
+            refusal.contains(&format!("language.quantize.activations = {activations}")),
+            "{name}: {refusal}"
+        );
+    }
+    // The NVFP4 recipe's numbers are the release's: static, four bits, groups of 16.
+    let plan = plan_for(&document("Qwen NVFP4"), 1);
+    let facts = plan.model_facts();
+    assert_eq!(
+        facts.get("language.quantize.activation_group"),
+        Some(&sparkflash_model::stack::FactValue::Integer(16))
+    );
+    assert_eq!(
+        facts.get("language.quantize.activation_dynamic"),
+        Some(&sparkflash_model::stack::FactValue::Bool(false))
+    );
+}
+
+/// Milestone 5: Qwen's layouts open on the base's value table. A fact only a part Qwen does not
+/// plan reads (the query's low rank, the Sinkhorn schedule, YaRN's bounds) carries zero, and its
+/// stated null SwiGLU limit is the reference's unclamped zero.
+#[test]
+fn the_qwen_layouts_open_on_the_base_value_table() {
+    use sparkflash_model_deepseek_v41::described;
+    for (name, streams) in [
+        ("Qwen BF16", 4),
+        ("Qwen NVFP4", 4),
+        ("Qwen FP8", 4),
+        ("Qwen3.6 FP8", 0),
+    ] {
+        let document = document(name);
+        let config = described::from_config(&document.text)
+            .unwrap_or_else(|error| panic!("{name} opens on the value table: {error}"));
+        assert_eq!(config.q_lora_rank, 0, "{name}: no MLA, no query rank");
+        assert_eq!(config.hc_mult, streams, "{name}: the stated stream count");
+        assert_eq!(
+            (config.hc_sinkhorn_iters, config.hc_eps),
+            (0, 0.0),
+            "{name}"
+        );
+        assert_eq!(config.swiglu_limit, 0.0, "{name}: no clamp");
+        assert_eq!(
+            (config.original_seq_len, config.rope_factor),
+            (0, 0.0),
+            "{name}: a plain rotation"
+        );
+        assert!(config.rope_theta > 0.0, "{name}: the stated rotary base");
+        // A grouped-query beside Gated DeltaNet stack with no MLA: each kind carries its own
+        // geometry, and the two cover every language layer.
+        let gqa = config
+            .gqa
+            .unwrap_or_else(|| panic!("{name}: the grouped-query geometry"));
+        assert!(config.gdn.is_some(), "{name}: the Gated DeltaNet geometry");
+        let mut layers: Vec<usize> = config
+            .gqa_layers
+            .iter()
+            .chain(&config.gdn_layers)
+            .copied()
+            .collect();
+        layers.sort_unstable();
+        assert_eq!(
+            layers,
+            (0..config.n_layers).collect::<Vec<_>>(),
+            "{name}: every layer once"
+        );
+        assert!(
+            gqa.gated && gqa.zero_centred,
+            "{name}: gated, zero-centred q/k norms"
+        );
+        assert!(
+            gqa.rotary > 0 && gqa.rotary < gqa.head_dim,
+            "{name}: a partial rotary"
+        );
+        // Qwen3.8's low-rank gated residual collapses each sublayer with its own mix; the BF16
+        // checkpoint matches no layout and states no wiring.
+        let wiring = config.stated();
+        let stated = name != "Qwen BF16" && streams > 0;
+        assert_eq!(wiring.low_rank, stated, "{name}: the low-rank residual");
+        assert_eq!(wiring.own_mix, stated, "{name}: its own mix");
+        assert!(!wiring.bf16_stream && !wiring.mean_fold, "{name}");
+        assert_eq!(
+            wiring.zero_centred,
+            name != "Qwen BF16",
+            "{name}: the stated zero-centred gains"
+        );
+        // Every Qwen router is a plain softmax top-k over no selection bias (the architecture's),
+        // and the stated layouts gate the shared expert by a sigmoid.
+        assert!(wiring.unbiased_router, "{name}: no selection bias");
+        assert_eq!(
+            wiring.shared_gate,
+            name != "Qwen BF16",
+            "{name}: the stated shared-expert gate"
+        );
+        // Qwen3.8's Gated DeltaNet gates its output norm by a sigmoid (`output_gate_type`);
+        // Qwen3.6's takes the SiLU of the Qwen3-Next form.
+        assert_eq!(
+            wiring.gdn_sigmoid_gate,
+            streams > 0,
+            "{name}: the Gated DeltaNet's output gate"
+        );
+        // Qwen3.8's grouped-query layers run the QSA indexer over pools of four with the tail
+        // (doc 09 Q3); Qwen3.6 attends every position, and the BF16 checkpoint states no pool.
+        let pooled = name != "Qwen BF16" && streams > 0;
+        assert_eq!(wiring.index_mean_pool, pooled, "{name}: the mean pool");
+        if pooled {
+            assert_eq!((wiring.index_pool, wiring.index_tail), (4, true), "{name}");
+            assert_eq!(config.index_source_layers, config.gqa_layers, "{name}");
+            assert_eq!(
+                config.index_topk / wiring.index_pool,
+                512,
+                "{name}: the block budget"
+            );
+        }
+    }
+    let glm = described::from_config(GLM).expect("GLM opens");
+    assert!(
+        !glm.stated().index_mean_pool,
+        "GLM's pool is the compressed one"
+    );
+    assert!(
+        !glm.stated().unbiased_router,
+        "GLM routes with its noaux bias"
+    );
+    assert!(!glm.stated().shared_gate, "GLM's shared expert is ungated");
+    assert!(!glm.stated().gdn_sigmoid_gate, "GLM has no Gated DeltaNet");
+    assert!(!glm.stated().low_rank, "GLM's residual is the manifold one");
+    assert!(!glm.stated().zero_centred, "GLM's gains are plain");
+}
+
+/// Inkling's block residual takes the base's names (doc 09 R): bank `b` is layer `b + 1`'s
+/// attention entry, three query rows on a layer without a window and one on a sliding layer;
+/// every layer's FFN entry reads one query; the head reads one before the final norm. Layer 0
+/// has no bank, since its entry is the stream itself.
+/// Doc 09 A, C: every tensor the base reads at a relative layer is a slot the Inkling layout
+/// gives, at the stored shape the base plans: the windowed layer 0's static key/value taps and
+/// the full layer 5's tables, tap projections and key/value input norms (its query input takes
+/// `attn_norm`), and both layers' output convolutions.
+#[test]
+fn the_inkling_relative_layers_take_the_base_slots() {
+    let architecture = Architecture::from_json(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+    ))
+    .expect("Inkling");
+    let layout = sparkflash_model::layout::matching(&architecture)
+        .expect("layouts")
+        .expect("the Inkling layout");
+    let tensors = layout.tensors(&architecture).expect("tensors");
+    let slot = |name: &str| {
+        tensors
+            .iter()
+            .find(|tensor| tensor.slot.as_deref() == Some(name))
+            .map(|tensor| tensor.shape.clone())
+    };
+    let names = sparkflash_model_deepseek_v41::tensor::RELATIVE_TENSORS;
+    let (hidden, heads, kv, kernel, d_rel, extent) = (4608, 48 * 128, 8 * 128, 4, 16, 1024);
+    let common = [
+        (names.q, vec![heads, hidden]),
+        (names.k, vec![kv, hidden]),
+        (names.v, vec![kv, hidden]),
+        (names.o, vec![hidden, heads]),
+        (names.rel, vec![48 * d_rel, hidden]),
+        (names.gate, vec![heads, hidden]),
+        (names.sink, vec![48, hidden]),
+        (names.rel_bank, vec![d_rel, extent]),
+        (names.q_clip, vec![48, 128]),
+        (names.rel_clip, vec![48, d_rel]),
+        (names.out_conv[0], vec![hidden, 1, kernel]),
+        (names.out_conv[1], vec![hidden, 1, kernel]),
+        ("attn_norm.weight", vec![hidden]),
+        ("ffn_norm.weight", vec![hidden]),
+    ];
+    for layer in [0usize, 5] {
+        for (name, shape) in &common {
+            assert_eq!(
+                slot(&format!("layers.{layer}.{name}")).as_ref(),
+                Some(shape),
+                "layer {layer} {name}"
+            );
+        }
+    }
+    for name in names.conv {
+        assert_eq!(slot(&format!("layers.0.{name}")), Some(vec![kv, 1, kernel]));
+        assert_eq!(slot(&format!("layers.5.{name}")), None);
+    }
+    for (taps, proj) in names.conv_taps.into_iter().zip(names.conv_proj) {
+        assert_eq!(slot(&format!("layers.5.{taps}")), Some(vec![kernel, kv]));
+        assert_eq!(
+            slot(&format!("layers.5.{proj}")),
+            Some(vec![8 * kernel, hidden])
+        );
+        assert_eq!(slot(&format!("layers.0.{taps}")), None);
+    }
+    for norm in names.input_norms {
+        assert_eq!(slot(&format!("layers.5.{norm}")), Some(vec![hidden]));
+        assert_eq!(slot(&format!("layers.0.{norm}")), None);
+    }
+}
+
+#[test]
+fn the_inkling_block_residual_takes_the_base_slots() {
+    let architecture = Architecture::from_json(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf.json"
+    ))
+    .expect("Inkling");
+    let layout = sparkflash_model::layout::matching(&architecture)
+        .expect("layouts")
+        .expect("the Inkling layout");
+    let tensors: Vec<_> = layout
+        .tensors(&architecture)
+        .expect("tensors")
+        .into_iter()
+        .filter(|tensor| tensor.part == Part::BlockAttentionResidual)
+        .collect();
+    let layers = architecture.layers.len();
+    assert_eq!(tensors.len(), 1 + (layers - 1) + layers);
+    let slot = |name: &str| {
+        tensors
+            .iter()
+            .find(|tensor| tensor.slot.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no tensor takes the slot {name}"))
+    };
+    assert!(
+        tensors
+            .iter()
+            .all(|tensor| tensor.slot.as_deref() != Some("layers.0.attn_res_query"))
+    );
+    // The released stream is 4608 wide (the NVFP4 experts' 2304 is packed bytes).
+    let hidden = 4608;
+    assert_eq!(slot("head_res_query").shape, vec![hidden]);
+    for layer in &architecture.layers {
+        let ffn = slot(&format!("layers.{}.ffn_res_query", layer.index));
+        assert_eq!(ffn.shape, vec![hidden], "layer {}", layer.index);
+        if layer.index == 0 {
+            continue;
+        }
+        let bank = slot(&format!("layers.{}.attn_res_query", layer.index));
+        assert_eq!(
+            bank.name,
+            format!("model.llm.attn_res.attn_queries.{}", layer.index - 1)
+        );
+        let expected = if layer.attention.window.is_some() {
+            vec![hidden]
+        } else {
+            vec![3, hidden]
+        };
+        assert_eq!(bank.shape, expected, "layer {}", layer.index);
+    }
+}
+
+/// Doc 09 M: Inkling's target stack opens on the base's value table through the target-only
+/// description (its DFlare drafter is D's, refused by name beside the block residual otherwise),
+/// with every wiring fact one the host runs: the sigmoid router's shares, no shared expert, the
+/// softcaps, the head's cap and cut, the interleaved rows and the embedding norm. Every tensor the
+/// base plans for it is a slot or an expert view the layout gives.
+#[test]
+fn the_inkling_target_opens_on_the_base_value_table() {
+    use sparkflash_model_deepseek_v41::described;
+    let text = include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json");
+    let refusal = described::from_config(text).expect_err("the drafter beside the block residual");
+    assert!(refusal.contains("target_from_config"), "{refusal}");
+    let mut architecture = Architecture::from_json(text).expect("Inkling");
+    let quant: serde_json::Value = serde_json::from_str(include_str!(
+        "../../sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+    ))
+    .expect("the quant document");
+    architecture
+        .apply_quant_config(&quant)
+        .expect("the release's groups");
+    described::refuse_unrun_wiring(
+        &architecture.model_facts(),
+        "the host forward",
+        &described::HOST_RUNS,
+    )
+    .expect("the host runs every stated fact");
+    // The config alone reads the producer's one method word for the dense class; the release's
+    // groups put every dense weight in BF16.
+    let config =
+        described::target_from_architecture(architecture.clone()).expect("the target stack");
+    assert_eq!(
+        config.dense_format(),
+        sparkflash_model::format::StoredFormat::BF16
+    );
+    assert_eq!(
+        config
+            .expert_format_at(39)
+            .map(|format| format.tensor_wide()),
+        Some(sparkflash_model::format::NvFp4Wide::Inkling)
+    );
+    assert_eq!(
+        config.expert_format_at(40),
+        Some(sparkflash_model::format::StoredFormat::of(
+            sparkflash_model::architecture::WeightFormat::MxFp8Row { block: 32 }
+        ))
+    );
+    assert!(config.vision_enabled() && !config.image_routing_bias());
+    assert_eq!(config.n_mtp_layers, 0);
+    assert_eq!(config.n_shared_experts, 0);
+    assert_eq!(config.score_func, "sigmoid");
+    assert!(config.norm_topk_prob);
+    assert_eq!(config.swiglu_limit, 0.0);
+    assert_eq!(
+        config.softcaps,
+        Some(sparkflash_model_deepseek_v41::config::ActivationSoftcaps {
+            gate: 4.0,
+            up: 25.0
+        })
+    );
+    assert_eq!(config.logit_softcap, Some(30.0));
+    assert_eq!(
+        (config.vocab_size, config.unpadded_vocab),
+        (201_024, 200_058)
+    );
+    let wiring = config.stated();
+    assert!(wiring.interleaved_gate_up && wiring.embedding_norm && !wiring.bf16_stream);
+    assert_eq!(config.hc_mult, 1);
+    assert!(config.block_residual.is_some() && config.relative.is_some());
+
+    let names = sparkflash_model::layout::checkpoint_names(&architecture).expect("names");
+    let views = sparkflash_model::layout::checkpoint_views(&architecture).expect("views");
+    let slots: std::collections::BTreeSet<&str> = names
+        .values()
+        .map(String::as_str)
+        .chain(views.keys().map(String::as_str))
+        .collect();
+    let plan = sparkflash_model_deepseek_v41::tensor::TensorPlan::language_model(&config);
+    let missing: Vec<&str> = plan.names().filter(|name| !slots.contains(name)).collect();
+    let pattern = |name: &str| {
+        name.split('.')
+            .map(|piece| {
+                if piece.parse::<usize>().is_ok() {
+                    "N"
+                } else {
+                    piece
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    let missing_kinds: std::collections::BTreeSet<String> =
+        missing.iter().map(|name| pattern(name)).collect();
+    let planned: std::collections::BTreeSet<&str> = plan.names().collect();
+    let unplanned: std::collections::BTreeSet<String> = slots
+        .iter()
+        .filter(|slot| !planned.contains(*slot))
+        .map(|slot| pattern(slot))
+        .collect();
+    assert!(
+        missing.is_empty() && unplanned.is_empty(),
+        "{} planned tensors without a slot: {:?}; slots not planned: {:?}",
+        missing.len(),
+        missing_kinds,
+        unplanned
     );
 }

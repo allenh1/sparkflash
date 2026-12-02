@@ -15,8 +15,8 @@
 //! GLM-5.3-Flash's kernels in this pack against GLM's host twin, at one TP=4 rank's geometry.
 //!
 //! Kimi Delta Attention's recurrence runs on the Gated DeltaNet kernels against the shared host
-//! delta rule: q4e_kda_decay's factors into the decode kernel's channel form (q4e_gdn_recur), and
-//! into the tensor-core prefill's (q4p_kda_prep and q4p_kda_scan, then q4p_gdn_gate).
+//! delta rule: token_kda_decay's factors into the decode kernel's channel form (token_gdn_recur), and
+//! into the tensor-core prefill's (bulk_kda_prep and bulk_kda_scan, then bulk_gdn_gate).
 //!
 //! At TP=4 a rank runs 16 of the 64 KDA heads, each 128 x 128 with its own query and key head.
 //! The host side is GLM's host twin, head by head: `linear_attention`'s decay factor, L2 norms,
@@ -24,7 +24,7 @@
 //! association and use fast reciprocal square roots and exponentials, so the bound is f32
 //! association relative to the largest value, the bound Qwen's device parity holds its logits to.
 //!
-//! The block-scaled FP8 decode GEMV (q4e_gemv_tiled_e4m3_block) is held to the same bound against
+//! The block-scaled FP8 decode GEMV (token_gemv_tiled_e4m3_block) is held to the same bound against
 //! GLM's host FP8 linear, and its activation quantisation to the host's bits.
 //!
 //! It skips - loudly - without an embedded cubin or a CUDA driver.
@@ -46,7 +46,7 @@ const WIDTH: usize = HEADS * DIM;
 /// Rows in one launch, as a prefill chunk or a speculative verify runs them: two of the prefill
 /// scan's eight-row tiles and part of a third.
 const TOKENS: usize = 19;
-/// The floats q4p_kda_prep stages a (token, key head) for the scan: q then k, each 128 keys with
+/// The floats bulk_kda_prep stages a (token, key head) for the scan: q then k, each 128 keys with
 /// four floats of padding after every 32.
 const QK_ROW: usize = 2 * 144;
 /// GLM-5.3-Flash's `linear_lower_bound` and `rms_norm_eps`.
@@ -56,10 +56,10 @@ const EPS: f32 = 1e-5;
 const RELATIVE_TOLERANCE: f32 = 1e-5;
 
 fn open(prefill: bool) -> Option<Cuda> {
-    let missing = if !Image::TOKEN.available() {
+    let missing = if !Image::Token.available() {
         Some("Qwen4-Exp cubin")
     } else {
-        (prefill && Image::PREFILL.bytes().is_empty()).then_some("Qwen4-Exp prefill cubin")
+        (prefill && Image::BulkPrefill.bytes().is_empty()).then_some("Qwen4-Exp prefill cubin")
     };
     test_io::cuda_or_skip(missing)
 }
@@ -209,7 +209,7 @@ impl Fixture {
     }
 }
 
-/// The fixture's inputs on the device, with q4e_kda_decay's factors for every row.
+/// The fixture's inputs on the device, with token_kda_decay's factors for every row.
 struct Uploaded {
     mixed: Deviceptr,
     gate: Deviceptr,
@@ -218,15 +218,15 @@ struct Uploaded {
     decay: Deviceptr,
 }
 
-/// Uploads the fixture and runs q4e_kda_decay over it, checking its factors against the host's.
+/// Uploads the fixture and runs token_kda_decay over it, checking its factors against the host's.
 fn upload_fixture(cuda: &Cuda, fixture: &Fixture) -> Uploaded {
     let forget = upload::<f32>(cuda, &fixture.forget);
     let a_log = upload::<f32>(cuda, &fixture.a_log);
     let dt_bias = upload::<f32>(cuda, &fixture.dt_bias);
     let decay = upload::<f32>(cuda, &vec![0.0; TOKENS * WIDTH]);
     let (_decay_module, decay_kernel) = cuda
-        .load_named(Image::TOKEN.bytes(), "q4e_kda_decay")
-        .expect("q4e_kda_decay");
+        .load_named(Image::Token.bytes(), "token_kda_decay")
+        .expect("token_kda_decay");
     cuda.launch(
         decay_kernel,
         ((TOKENS * WIDTH).div_ceil(256) as u32, 1, 1),
@@ -280,8 +280,8 @@ fn assert_same_bits(what: &str, expected: &[f32], got: &[f32]) {
 }
 
 /// The decode recurrence over the fixture's first `rows` rows from its start state: `kernel` over
-/// `parts` blocks a head, q4e_gdn_recur_columns' grid with `split`'s head counters, or
-/// q4e_gdn_recur's with one part and none. With `gated` it writes the outputs and updates the
+/// `parts` blocks a head, token_gdn_recur_columns' grid with `split`'s head counters, or
+/// token_gdn_recur's with one part and none. With `gated` it writes the outputs and updates the
 /// state in place; without, it is a replay, from the start state in one buffer into another.
 /// Returns the outputs (none for a replay) and the state after the rows.
 fn recurrence(
@@ -345,14 +345,14 @@ fn the_channel_decay_recurrence_matches_the_host_delta_rule_at_one_rank() {
     let device = upload_fixture(&cuda, &fixture);
     let staged = cuda
         .load_named_shared(
-            Image::TOKEN.bytes(),
-            "q4e_gdn_recur",
+            Image::Token.bytes(),
+            "token_gdn_recur",
             (DIM * DIM * 4) as u32,
         )
-        .expect("q4e_gdn_recur with its staged state");
+        .expect("token_gdn_recur with its staged state");
     let global = cuda
-        .load_named(Image::TOKEN.bytes(), "q4e_gdn_recur")
-        .expect("q4e_gdn_recur");
+        .load_named(Image::Token.bytes(), "token_gdn_recur")
+        .expect("token_gdn_recur");
     for (label, (_module, kernel)) in [("staged", staged), ("global", global)] {
         let (out, state) = recurrence(&cuda, kernel, &device, &fixture, (1, &[]), TOKENS, true);
         assert_close(&format!("{label} outputs"), &fixture.out, &out);
@@ -360,9 +360,9 @@ fn the_channel_decay_recurrence_matches_the_host_delta_rule_at_one_rank() {
     }
 }
 
-/// GLM's decode splits each head's value columns over several blocks (q4e_gdn_recur_columns).
+/// GLM's decode splits each head's value columns over several blocks (token_gdn_recur_columns).
 /// Every column is its own chain, and a head's last block norms its rows with the whole head's
-/// reduction, so the outputs and state keep q4e_gdn_recur's bits, staged or not, for a decode row,
+/// reduction, so the outputs and state keep token_gdn_recur's bits, staged or not, for a decode row,
 /// a verify's rows and a replay; and each head's counter is back at zero for the next launch.
 #[test]
 fn the_column_split_recurrence_keeps_the_whole_heads_bits() {
@@ -375,16 +375,16 @@ fn the_column_split_recurrence_keeps_the_whole_heads_bits() {
     let split = [counters.0];
     let load = |name: &'static str, staged: Option<usize>| {
         match staged {
-            Some(bytes) => cuda.load_named_shared(Image::TOKEN.bytes(), name, bytes as u32),
-            None => cuda.load_named(Image::TOKEN.bytes(), name),
+            Some(bytes) => cuda.load_named_shared(Image::Token.bytes(), name, bytes as u32),
+            None => cuda.load_named(Image::Token.bytes(), name),
         }
         .expect(name)
     };
     for staged in [true, false] {
-        let (_whole_module, whole) = load("q4e_gdn_recur", staged.then_some(DIM * DIM * 4));
+        let (_whole_module, whole) = load("token_gdn_recur", staged.then_some(DIM * DIM * 4));
         for parts in [2, 4, 8] {
             let slice = DIM * DIM / parts as usize * 4;
-            let (_module, columns) = load("q4e_gdn_recur_columns", staged.then_some(slice));
+            let (_module, columns) = load("token_gdn_recur_columns", staged.then_some(slice));
             for (rows, gated) in [(1, true), (TOKENS, true), (TOKENS, false)] {
                 let what = format!(
                     "{} state, {parts} parts, {rows} rows{}",
@@ -421,20 +421,20 @@ fn the_tensor_core_prefill_scan_matches_the_host_delta_rule_at_one_rank() {
     };
     let fixture = Fixture::new();
     let device = upload_fixture(&cuda, &fixture);
-    if Image::SCAN.bytes().is_empty() {
+    if Image::BulkScan.bytes().is_empty() {
         eprintln!("skipped: this build embeds no Qwen4-Exp scan cubin");
         return;
     }
-    let scan_image = Image::SCAN.bytes();
+    let scan_image = Image::BulkScan.bytes();
     let (_prep_module, prep) = cuda
-        .load_named(scan_image, "q4p_kda_prep")
-        .expect("q4p_kda_prep");
+        .load_named(scan_image, "bulk_kda_prep")
+        .expect("bulk_kda_prep");
     let (_scan_module, scan) = cuda
-        .load_named(scan_image, "q4p_kda_scan")
-        .expect("q4p_kda_scan");
+        .load_named(scan_image, "bulk_kda_scan")
+        .expect("bulk_kda_scan");
     let (_gate_module, gate) = cuda
-        .load_named(scan_image, "q4p_gdn_gate")
-        .expect("q4p_gdn_gate");
+        .load_named(scan_image, "bulk_gdn_gate")
+        .expect("bulk_gdn_gate");
     let qk = upload::<f32>(&cuda, &vec![0.0; TOKENS * HEADS * QK_ROW]);
     let decay_beta = upload::<f32>(&cuda, &vec![0.0; TOKENS * HEADS * 2]);
     let out = upload::<f32>(&cuda, &vec![0.0; TOKENS * WIDTH]);
@@ -547,7 +547,7 @@ fn the_tensor_core_prefill_scan_matches_the_host_delta_rule_at_one_rank() {
 /// GLM-5.3-Flash's FP8 block side: one weight scale a 128 x 128 block, one activation scale a 128
 /// columns.
 const FP8_BLOCK: usize = 128;
-/// The tiled GEMV's rows a block and threads (Q4E_TG_TILE, Q4E_TG_THREADS), and its largest batch.
+/// The tiled GEMV's rows a block and threads (TOKEN_TG_TILE, TOKEN_TG_THREADS), and its largest batch.
 const GEMV_TILE: usize = 32;
 const GEMV_THREADS: u32 = 256;
 const GEMV_BATCH: usize = 8;
@@ -582,7 +582,7 @@ fn host_fp8_linear(
     out
 }
 
-/// q4e_gemv_tiled_e4m3_block over `batch` rows of `x`, split as the host splits it, with its
+/// token_gemv_tiled_e4m3_block over `batch` rows of `x`, split as the host splits it, with its
 /// outputs in parts that start at `parts` (every one at `rows` is the plain row order).
 fn device_fp8_linear(
     cuda: &Cuda,
@@ -597,8 +597,8 @@ fn device_fp8_linear(
     let tiles = rows.div_ceil(GEMV_TILE);
     let splits = tiled_gemv_e4m3_splits(tiles, columns);
     let (_module, kernel) = cuda
-        .load_named(decode_cubin(), "q4e_gemv_tiled_e4m3_block")
-        .expect("q4e_gemv_tiled_e4m3_block");
+        .load_named(decode_cubin(), "token_gemv_tiled_e4m3_block")
+        .expect("token_gemv_tiled_e4m3_block");
     let w = upload::<u8>(cuda, codes);
     let scales = upload::<f32>(cuda, scales);
     let x = upload::<f32>(cuda, x);
@@ -746,14 +746,14 @@ fn the_fp8_gemv_matches_glms_host_fp8_linear_at_rank_shapes() {
 type Launch = (Kernel, (u32, u32, u32), u32, Vec<u64>);
 
 /// The absorbed MLA at one rank's geometry: GLM-5.3-Flash's 16 heads of 256 key and value
-/// columns over a 512-wide latent, and the indexer's 2,048 picks out of q4e_sparse_pick's stride.
+/// columns over a 512-wide latent, and the indexer's 2,048 picks out of token_sparse_pick's stride.
 const MLA_NOPE: usize = 256;
 const MLA_VALUE: usize = 256;
 const MLA_LATENT: usize = 512;
 const MLA_STRIDE: usize = 2304;
 const MLA_POSITIONS: usize = 3000;
 
-/// The split attention (q4e_sparse_mla_scores, _softmax, _mix and _project) against the one kernel
+/// The split attention (token_sparse_mla_scores, _softmax, _mix and _project) against the one kernel
 /// it replaces, bit for bit, over the E4M3 cache and the f32 one: a full selection, one that
 /// ends inside a tile, an empty one and a short one, in one run that starts past row 0.
 #[test]
@@ -766,12 +766,12 @@ fn the_split_latent_attention_keeps_the_attend_kernels_bits() {
         return;
     }
     let load = |name: &'static str| cuda.load_named(decode_cubin(), name).expect(name).1;
-    let attend = load("q4e_sparse_mla_attend");
+    let attend = load("token_sparse_mla_attend");
     let (scores, softmax, mix, project) = (
-        load("q4e_sparse_mla_scores"),
-        load("q4e_sparse_mla_softmax"),
-        load("q4e_sparse_mla_mix"),
-        load("q4e_sparse_mla_project"),
+        load("token_sparse_mla_scores"),
+        load("token_sparse_mla_softmax"),
+        load("token_sparse_mla_mix"),
+        load("token_sparse_mla_project"),
     );
     let mut rng = Lcg(0x6d6c_6121);
     let counts = [0, 2048, 1000, 0, 37, 2048];

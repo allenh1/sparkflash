@@ -97,7 +97,8 @@ pub struct TensorClaim {
     /// The stored element class, as the layout spells it.
     pub dtype: String,
     /// The rank split (`whole`, `rows`, `columns`, `kv_rows`, `vector`, `conv`, `expert_rows`,
-    /// `expert_columns`, `expert_axis`, `tiles` or `tile_rows`).
+    /// `expert_columns`, `expert_axis`, `stacked_rows`, `stacked_columns`, `tiles` or
+    /// `tile_rows`).
     pub split: String,
     /// The tile width a `tiles` or `tile_rows` split cuts on.
     pub tile: Option<usize>,

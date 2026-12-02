@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The indexer's block scores (q4e_qsa_scores) over pooled keys (q4e_qsa_pool), against the
+//! The indexer's block scores (token_qsa_scores) over pooled keys (token_qsa_pool), against the
 //! host.
 //!
 //! A warp scores a block, and its sums promise the order the 128-thread block tree took when a
@@ -42,7 +42,7 @@ impl Lcg {
     }
 }
 
-/// q4e_block_sum at 128 threads.
+/// token_block_sum at 128 threads.
 fn block_tree(mut lanes: [f32; 128]) -> f32 {
     let mut stride = 64;
     while stride > 0 {
@@ -93,11 +93,11 @@ fn the_block_scores_sum_in_the_block_trees_order() {
     let pooled_on = upload::<f32>(&cuda, &vec![f32::NAN; pooled_blocks * DIM]);
     let scores_on = upload::<f32>(&cuda, &vec![f32::NAN; rows * stride]);
     let (_, pool) = cuda
-        .load_named(embedded_attn_cubin(), "q4e_qsa_pool")
-        .expect("the cubin carries q4e_qsa_pool");
+        .load_named(embedded_attn_cubin(), "token_qsa_pool")
+        .expect("the cubin carries token_qsa_pool");
     let (_, score) = cuda
-        .load_named(embedded_attn_cubin(), "q4e_qsa_scores")
-        .expect("the cubin carries q4e_qsa_scores");
+        .load_named(embedded_attn_cubin(), "token_qsa_scores")
+        .expect("the cubin carries token_qsa_scores");
     cuda.launch(
         pool,
         (pooled_blocks as u32, 1, 1),
@@ -134,7 +134,7 @@ fn the_block_scores_sum_in_the_block_trees_order() {
     let scores = download::<f32>(&cuda, &scores_on, rows * stride);
     assert!(
         pooled.iter().all(|value| value.is_finite()),
-        "q4e_qsa_pool left a block unwritten"
+        "token_qsa_pool left a block unwritten"
     );
     // The pool itself, against the same input the kernel read: widen each BF16 key, mean it over
     // the block, RMS-normalise with the BF16 weight and rotate at the block's first position.
@@ -261,8 +261,8 @@ fn the_radix_pick_keeps_what_the_heap_kept() {
     const BUDGET: usize = 512;
     const SELECT_STRIDE: usize = 2304;
     let (_, pick) = cuda
-        .load_named(embedded_attn_cubin(), "q4e_qsa_pick")
-        .expect("the cubin carries q4e_qsa_pick");
+        .load_named(embedded_attn_cubin(), "token_qsa_pick")
+        .expect("the cubin carries token_qsa_pick");
     let mut rng = Lcg(0x7_0b1c);
     // Under a block, across the budget, and far past it; the scores on a coarse grid, so ties
     // at the threshold are the rule rather than the exception.

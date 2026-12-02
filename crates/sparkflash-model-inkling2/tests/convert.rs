@@ -208,7 +208,14 @@ fn the_host_serves_the_same_logits_from_converted_weights() {
     let second = from_file
         .forward_token(3, &mut right)
         .expect("the converted forward");
-    assert_eq!(first, second, "the two sources must agree bit for bit");
+    // The filled bytes are arbitrary bf16 patterns, so 48 layers may overflow; the claim is the
+    // bits, which a NaN's float comparison cannot state.
+    let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+    assert_eq!(
+        bits(&first),
+        bits(&second),
+        "the two sources must agree bit for bit"
+    );
     let _ = descriptor;
     let _ = Inkling2HostBackend::open;
 }
