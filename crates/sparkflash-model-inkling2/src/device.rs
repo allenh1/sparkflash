@@ -46,7 +46,7 @@ use sparkflash_kernels::cuda_driver::{
 };
 use sparkflash_kernels::images::Image;
 use sparkflash_kernels::images::{
-    block_prefill_cubin, bulk_prefill_cubin, inkling_cubin, moe_plan_cubin, token_cubin,
+    block_prefill_cubin, bulk_prefill_cubin, moe_plan_cubin, relative_stack_cubin, token_cubin,
 };
 use sparkflash_kernels::lane_memory::{SequenceLane, SequenceLanes};
 use sparkflash_model::backend::{BackendError, ModelBackend, ModelSession, Sampling, StepOutput};
@@ -103,7 +103,7 @@ pub const DEVICE: &str = "inkling_device";
 const TOKEN_BLOCK: u32 = 256;
 /// The threads the Inkling elementwise bodies run.
 const ELEMENT_BLOCK: u32 = 256;
-/// The rows a block-attention residual reads at most: the summary stack (INKLING_MAX_BLOCKS)
+/// The rows a block-attention residual reads at most: the summary stack (BLOCK_RESIDUAL_MAX_BLOCKS)
 /// and the current stream.
 const RESIDUAL_ROWS: usize = 17;
 /// The (row, query) pairs at or under which the residual takes its two-launch form, every
@@ -116,26 +116,26 @@ const RESIDUAL_SPLIT_PAIRS: usize = 8;
 /// (`inkling_block_residual_chain_*`, [RESIDUAL_CHAIN_ENV]) carries its scores through the same
 /// rows, a walk taking one form or the other.
 const RESIDUAL_STATS_ROW: usize = 3 * RESIDUAL_ROWS * 2;
-/// The summary rows the chained form holds (`INKLING_CHAIN_SUMMARIES`): a thread keeps the next
-/// call's dots a summary row in registers through its whole pass.
+/// The summary rows the chained form holds (`BLOCK_RESIDUAL_CHAIN_SUMMARIES`): a thread keeps the
+/// next call's dots a summary row in registers through its whole pass.
 const RESIDUAL_CHAIN_SUMMARIES: usize = 8;
 /// The chained form's entries, by a call's query count and the next call's:
-/// `inkling_block_residual_chain_q<queries>_n<next>`.
+/// `block_residual_chain_q<queries>_n<next>`.
 const RESIDUAL_CHAIN_PAIRS: [(usize, usize, &str); 6] = [
-    (1, 0, "inkling_block_residual_chain_q1_n0"),
-    (1, 1, "inkling_block_residual_chain_q1_n1"),
-    (1, 3, "inkling_block_residual_chain_q1_n3"),
-    (3, 0, "inkling_block_residual_chain_q3_n0"),
-    (3, 1, "inkling_block_residual_chain_q3_n1"),
-    (3, 3, "inkling_block_residual_chain_q3_n3"),
+    (1, 0, "block_residual_chain_q1_n0"),
+    (1, 1, "block_residual_chain_q1_n1"),
+    (1, 3, "block_residual_chain_q1_n3"),
+    (3, 0, "block_residual_chain_q3_n0"),
+    (3, 1, "block_residual_chain_q3_n1"),
+    (3, 3, "block_residual_chain_q3_n3"),
 ];
 /// The threads the serial attention body runs: one warp a head.
 const ATTENTION_BLOCK: u32 = 32;
 /// The threads a block of the split walk's key-scale and score launches runs
-/// (32 * INKLING_SCORE_WARPS), and the keys one block covers (INKLING_SCORE_RUN a warp).
+/// (32 * RELATIVE_SCORE_WARPS), and the keys one block covers (RELATIVE_SCORE_RUN a warp).
 const SCORE_BLOCK: u32 = 128;
 const SCORE_KEYS: usize = 16;
-/// The most blocks a row's score launch takes along its keys: inkling_attn_scores strides its
+/// The most blocks a row's score launch takes along its keys: relative_attn_scores strides its
 /// warps over the pass, so past this a warp walks several runs with the next run's loads in
 /// flight instead of the grid growing. 96 (four blocks an SM with two KV heads) measured best at
 /// 1k, 5k, 93k and 262k keys; the grid changes which warp scores a key, never its bits.
@@ -149,30 +149,30 @@ fn score_grid(rows: usize) -> u32 {
         .div_ceil(u32::try_from(rows.max(1)).unwrap_or(u32::MAX))
         .max(1)
 }
-/// The threads one (head, row) of the split walk's recurrence runs (INKLING_MAX_HEAD_DIM: a dim a
+/// The threads one (head, row) of the split walk's recurrence runs (RELATIVE_MAX_HEAD_DIM: a dim a
 /// thread).
 const MIX_BLOCK: u32 = 128;
-/// The query heads one KV group may hold for the split walk's scores (INKLING_MAX_GROUPS); a
+/// The query heads one KV group may hold for the split walk's scores (RELATIVE_MAX_GROUPS); a
 /// wider group takes the serial body.
 const SCORE_GROUPS: usize = 8;
-/// The f32 slots of the split walk's running state a (row, head) (INKLING_STATE_WIDTH).
+/// The f32 slots of the split walk's running state a (row, head) (RELATIVE_STATE_WIDTH).
 const MIX_STATE: usize = 2 + 128;
-/// The split-key decode walk's keys a run and threads a block (INKLING_PART_KEYS and
-/// INKLING_PART_THREADS in kernels/inkling_attn_sm121.cu).
+/// The split-key decode walk's keys a run and threads a block (RELATIVE_PART_KEYS and
+/// RELATIVE_PART_THREADS in kernels/relative_attention_sm121.cu).
 const PART_KEYS: usize = 256;
 const PART_THREADS: u32 = 128;
-/// The scored partial (inkling_attn_scored_part): its threads (32 * INKLING_SCORED_WARPS), the
-/// widest group it holds (INKLING_SCORED_GROUPS), and the runs a row's pass needs before it
+/// The scored partial (relative_attn_scored_part): its threads (32 * RELATIVE_SCORED_WARPS), the
+/// widest group it holds (RELATIVE_SCORED_GROUPS), and the runs a row's pass needs before it
 /// takes the pass. Below that the pass's runs are too few blocks to beat the scores spread over
 /// [SCORE_GRID] blocks and a part launch: it measured 7% slower at 16k keys and 4% faster at 32k,
 /// 7-8% at 93k-262k. Either way the bits are the same.
 const SCORED_THREADS: u32 = 256;
 const SCORED_GROUPS: usize = 6;
 const SCORED_RUNS: usize = 128;
-/// A sliding layer's walk in one launch (inkling_attn_window): its cluster's blocks
-/// (INKLING_WINDOW_RUNS, a run of [PART_KEYS] each, so the widest window it holds), threads
-/// (32 * INKLING_WINDOW_WARPS), widest group (INKLING_WINDOW_GROUPS), head width
-/// (INKLING_MAX_HEAD_DIM) and dynamic shared bytes (sizeof(InklingWindowShared<6>): the run's
+/// A sliding layer's walk in one launch (relative_attn_window): its cluster's blocks
+/// (RELATIVE_WINDOW_RUNS, a run of [PART_KEYS] each, so the widest window it holds), threads
+/// (32 * RELATIVE_WINDOW_WARPS), widest group (RELATIVE_WINDOW_GROUPS), head width
+/// (RELATIVE_MAX_HEAD_DIM) and dynamic shared bytes (sizeof(RelativeWindowShared<6>): the run's
 /// staged values, its scores, scales and reductions, and its partial).
 const WINDOW_RUNS: usize = 4;
 const WINDOW_THREADS: u32 = 512;
@@ -188,10 +188,10 @@ const SCORE_BUDGET: usize = 1 << 21;
 const CHUNK_SCORE_BUDGET: usize = 1 << 26;
 /// The threads one band-share launch runs: one a slot, past the released top-8.
 const SHARES_BLOCK: u32 = 64;
-/// The rows one block of a decode band projection computes (INKLING_GROUP_ROWS: a row a
+/// The rows one block of a decode band projection computes (EXPERT_GROUP_ROWS: a row a
 /// half-warp of the 256-thread block).
 const BAND_ROWS: usize = 16;
-/// The column run one thread of a band projection reads a step (INKLING_GROUP): a band row's
+/// The column run one thread of a band projection reads a step (EXPERT_GROUP): a band row's
 /// width, and an MXFP8 scale block, are whole runs of it.
 const BAND_RUN: usize = 16;
 /// The column block a released MXFP8 expert stores one ue8m0 code for.
@@ -448,10 +448,10 @@ pub const ATTENTION_ENV: &str = "SPARKFLASH_INKLING_ATTENTION";
 /// tied and NaN cases - and the serial body is kept as the reference it is checked against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionWalk {
-    /// A prompt chunk's rows on the tensor cores (inkling_attn_mma: the shared prefill attention
+    /// A prompt chunk's rows on the tensor cores (relative_attn_mma: the shared prefill attention
     /// body Dory's dory_attn_mma runs, with Inkling's clips, bias, sink and gate as its policy),
-    /// and a single row's keys split into runs merged in run order (inkling_attn_part and
-    /// inkling_attn_merge after the split walk's scores). Neither is the exact walks' bits: the
+    /// and a single row's keys split into runs merged in run order (relative_attn_part and
+    /// relative_attn_merge after the split walk's scores). Neither is the exact walks' bits: the
     /// tensor-core walk's scores and value sum are MMA products, q and the softmax weights
     /// carried as a BF16 head and the BF16 of its remainder, and the split-key walk adds a row's
     /// terms in another order.
@@ -547,8 +547,8 @@ impl AttentionWalk {
 
 /// The tensor-core walk's geometry: query positions a block (SHARED_ATTN_Q in
 /// kernels/shared_attn_mma_sm121.cuh), keys a tile (SHARED_ATTN_KEYS), the head width it is built
-/// for (INKLING_MAX_HEAD_DIM), the relative state it takes (INKLING_MMA_D_REL), the f32 a row of
-/// a warp's bias tile (INKLING_MMA_REL_STRIDE) and the opt-in ceiling on one block's dynamic
+/// for (RELATIVE_MAX_HEAD_DIM), the relative state it takes (RELATIVE_MMA_D_REL), the f32 a row of
+/// a warp's bias tile (RELATIVE_MMA_REL_STRIDE) and the opt-in ceiling on one block's dynamic
 /// shared memory on sm_121.
 const MMA_Q: usize = 16;
 const MMA_KEYS: usize = 32;
@@ -562,7 +562,7 @@ const MMA_SHARED_LIMIT: usize = 101_376;
 /// (chunk::attention_half).
 type AttentionHalves<'h> = (usize, &'h mut dyn FnMut(usize, usize) -> Result<(), String>);
 
-/// inkling_attn_mma's dynamic shared memory for `groups` query heads a kv head: q's BF16 head
+/// relative_attn_mma's dynamic shared memory for `groups` query heads a kv head: q's BF16 head
 /// and remainder for the group's rows, a key and a value tile, the tile's key gains and value
 /// scales, and a bias tile a warp.
 const fn mma_attention_shared(groups: usize) -> usize {
@@ -573,7 +573,7 @@ const fn mma_attention_shared(groups: usize) -> usize {
 
 /// The tensor-core walk's dynamic shared memory for this shape, or why the fast walks are not
 /// built for it (the split-key walk's own bounds - a head width of whole 8-dim loads at most
-/// INKLING_MAX_HEAD_DIM, at most INKLING_MAX_GROUPS heads a kv head - are inside these).
+/// RELATIVE_MAX_HEAD_DIM, at most RELATIVE_MAX_GROUPS heads a kv head - are inside these).
 fn fast_attention_fits(config: &Inkling2Config, groups: usize) -> Result<u32, String> {
     if config.head_dim != MMA_HEAD_DIM {
         return Err(format!(
@@ -904,12 +904,12 @@ impl Kernels {
         mma_shared: Option<u32>,
         planes: ActivationPlanes,
     ) -> Result<Self, String> {
-        let inkling = inkling_cubin();
+        let inkling = relative_stack_cubin();
         let token = token_cubin();
         if inkling.is_empty() {
             return Err(
                 "this build has no Inkling cubin: rebuild on a host with nvcc (or set \
-                        SPARKFLASH_NVCC) so build.rs compiles kernels/inkling_sm121.cu"
+                        SPARKFLASH_NVCC) so build.rs compiles kernels/relative_stack_sm121.cu"
                     .to_owned(),
             );
         }
@@ -960,17 +960,17 @@ impl Kernels {
             WIDE_SHARED,
         )?;
         let window = shared(
-            Image::Inkling,
+            Image::RelativeStack,
             inkling,
-            "inkling_attn_window",
+            "relative_attn_window",
             Precision::Bf16,
             WINDOW_SHARED,
         )?;
         let attention_mma = match mma_shared {
             Some(bytes) => Some(shared(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_attn_mma",
+                "relative_attn_mma",
                 Precision::Bf16,
                 bytes,
             )?),
@@ -1063,206 +1063,216 @@ impl Kernels {
             gemv4: load(Image::Token, token, "token_gemv4_bf16", Precision::Bf16)?,
             packed: sparkflash_ops::packed::Kernels::load(cuda)?,
             block_residual: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_block_residual",
+                "block_residual",
                 Precision::Bf16,
             )?,
             block_residual_stats: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_block_residual_stats",
+                "block_residual_stats",
                 Precision::Bf16,
             )?,
             block_residual_mix: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_block_residual_mix",
+                "block_residual_mix",
                 Precision::Bf16,
             )?,
             block_residual_chain: RESIDUAL_CHAIN_PAIRS
                 .iter()
-                .map(|&(_, _, name)| load(Image::Inkling, inkling, name, Precision::Bf16))
+                .map(|&(_, _, name)| load(Image::RelativeStack, inkling, name, Precision::Bf16))
                 .collect::<Result<_, _>>()?,
             short_conv: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_short_conv_decode",
+                "short_conv_decode",
                 Precision::Bf16,
             )?,
             short_conv_dynamic: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_short_conv_dynamic_decode",
+                "short_conv_dynamic_decode",
                 Precision::Bf16,
             )?,
-            kv_store: load(Image::Inkling, inkling, "inkling_kv_store", Precision::Bf16)?,
-            router: Router::new(load(
-                Image::Inkling,
+            kv_store: load(
+                Image::RelativeStack,
                 inkling,
-                "inkling_router_topk",
+                "epilogue_kv_store",
+                Precision::Bf16,
+            )?,
+            router: Router::new(load(
+                Image::RelativeStack,
+                inkling,
+                "expert_router_topk",
                 Precision::F32,
             )?)?,
             expert_nvfp4: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_nvfp4_expert_matvec",
+                "expert_nvfp4_matvec",
                 Precision::NvFp4,
             )?,
             expert_mxfp8: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_mxfp8_expert_matvec",
+                "expert_mxfp8_matvec",
                 Precision::MxFp8,
             )?,
             expert_nvfp4_pairs: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_nvfp4_expert_pairs",
+                "expert_nvfp4_pairs",
                 Precision::NvFp4,
             )?,
             expert_mxfp8_pairs: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_mxfp8_expert_pairs",
+                "expert_mxfp8_pairs",
                 Precision::MxFp8,
             )?,
             expert_nvfp4_band: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_nvfp4_expert_band",
+                "expert_nvfp4_band",
                 Precision::NvFp4,
             )?,
             expert_mxfp8_band: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_mxfp8_expert_band",
+                "expert_mxfp8_band",
                 Precision::MxFp8,
             )?,
             expert_nvfp4_items: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_nvfp4_expert_items",
+                "expert_nvfp4_items",
                 Precision::NvFp4,
             )?,
             expert_mxfp8_items: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_mxfp8_expert_items",
+                "expert_mxfp8_items",
                 Precision::MxFp8,
             )?,
             band_shares: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_band_shares",
+                "expert_band_shares",
                 Precision::F32,
             )?,
             sum_slots: load(Image::Token, token, "token_sum_slots", Precision::Bf16)?,
             swiglu: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_softcapped_swiglu",
+                "epilogue_softcapped_swiglu",
                 Precision::Bf16,
             )?,
             expert_mix: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_expert_mix",
+                "epilogue_expert_mix",
                 Precision::F32,
             )?,
             join_pieces: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_join_pieces",
+                "epilogue_join_pieces",
                 Precision::F32,
             )?,
             residual_add: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_residual_add",
+                "epilogue_residual_add",
                 Precision::Bf16,
             )?,
             logit_softcap: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_logit_softcap",
+                "epilogue_logit_softcap",
                 Precision::Bf16,
             )?,
-            widen: load(Image::Inkling, inkling, "inkling_widen_f32", Precision::F32)?,
+            widen: load(
+                Image::RelativeStack,
+                inkling,
+                "epilogue_widen_f32",
+                Precision::F32,
+            )?,
             gemm: load(Image::Token, token, "token_gemm_bf16", Precision::Bf16)?,
             attention_prefill: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_attn_prefill",
+                "relative_attn_prefill",
                 Precision::Bf16,
             )?,
             attention_scales: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_attn_key_scales",
+                "relative_attn_key_scales",
                 Precision::Bf16,
             )?,
             attention_scores: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_attn_scores",
+                "relative_attn_scores",
                 Precision::Bf16,
             )?,
-            attention_mix: load(Image::Inkling, inkling, "inkling_attn_mix", Precision::Bf16)?,
-            attention_part: load(
-                Image::Inkling,
+            attention_mix: load(
+                Image::RelativeStack,
                 inkling,
-                "inkling_attn_part",
+                "relative_attn_mix",
+                Precision::Bf16,
+            )?,
+            attention_part: load(
+                Image::RelativeStack,
+                inkling,
+                "relative_attn_part",
                 Precision::Bf16,
             )?,
             attention_scored: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_attn_scored_part",
+                "relative_attn_scored_part",
                 Precision::Bf16,
             )?,
             attention_merge: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_attn_merge",
+                "relative_attn_merge",
                 Precision::Bf16,
             )?,
             attention_window: window,
             attention_prepare: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_attn_prepare",
+                "relative_attn_prepare",
                 Precision::Bf16,
             )?,
             attention_mma,
-            short_conv_rows: load(
-                Image::Inkling,
-                inkling,
-                "inkling_short_conv",
-                Precision::Bf16,
-            )?,
+            short_conv_rows: load(Image::RelativeStack, inkling, "short_conv", Precision::Bf16)?,
             short_conv_dynamic_rows: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_short_conv_dynamic",
+                "short_conv_dynamic",
                 Precision::Bf16,
             )?,
             summary_push: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_summary_push",
+                "epilogue_summary_push",
                 Precision::Bf16,
             )?,
             conv_history: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_conv_history_copy",
+                "short_conv_history_copy",
                 Precision::F32,
             )?,
             conv_restore: load(
-                Image::Inkling,
+                Image::RelativeStack,
                 inkling,
-                "inkling_conv_history_restore",
+                "short_conv_history_restore",
                 Precision::F32,
             )?,
         })
@@ -2041,7 +2051,7 @@ impl Shared {
     }
 
     /// Write the [KeyTables] entries of the `rows` keys just stored at first_position on: the
-    /// walks' own inkling_attn_key_scales launch over those slots alone.
+    /// walks' own relative_attn_key_scales launch over those slots alone.
     fn store_key_tables(
         &self,
         tables: KeyTables,
@@ -2339,9 +2349,9 @@ impl Shared {
     }
 
     /// The tensor-core walk of a chunk's rows: the query side as the exact walks compute it
-    /// (inkling_attn_prepare), every visible key's clip gain and value scale (a full layer's
-    /// [KeyTables], or the split walk's inkling_attn_key_scales over a sliding layer's whole
-    /// range), then the MMA body (inkling_attn_mma).
+    /// (relative_attn_prepare), every visible key's clip gain and value scale (a full layer's
+    /// [KeyTables], or the split walk's relative_attn_key_scales over a sliding layer's whole
+    /// range), then the MMA body (relative_attn_mma).
     ///
     /// Under `halves` the body is two launches, the rows before the split and the rows from it,
     /// each followed by the hook over its rows. A block of the body reads its own 16 rows' query
@@ -2557,7 +2567,7 @@ impl Shared {
 
     /// The split walk of [Self::attention_rows]: per pass, the keys' clip gains and value scales
     /// (read from a full layer's [KeyTables] instead), the scores, and the recurrence
-    /// (inkling_attn_sm121.cu).
+    /// (relative_attention_sm121.cu).
     #[allow(clippy::too_many_arguments)]
     fn attention_split(
         &self,
@@ -3022,7 +3032,7 @@ impl InklingDeviceBackend {
     /// Whether this build carries both cubins the walk needs.
     #[must_use]
     pub fn available() -> bool {
-        !inkling_cubin().is_empty() && !token_cubin().is_empty()
+        !relative_stack_cubin().is_empty() && !token_cubin().is_empty()
     }
 
     /// Open the arm over a checkpoint source, at rank zero of a world of one.
@@ -3384,7 +3394,7 @@ impl InklingDeviceBackend {
         let shared = Arc::get_mut(&mut self.shared)
             .ok_or("the drafter loads before any session or lanes open on this rank")?;
         shared.cuda.make_current()?;
-        let mut model = DraftModel::load(shared, directory)?;
+        let mut model = draft::load(shared, directory)?;
         // The drafter's projections take the target's dense form: the same lossless rows its
         // GEMVs read in about three quarters of the bytes, and the same bits.
         let widest = model
@@ -4065,16 +4075,30 @@ fn mma_pointers(
             w2_scales.offset(local * w2_scale_bytes).0,
         ]);
     }
-    // The tile copies 16 bytes of a row at a time and four bytes of its scales.
-    if pointers
-        .chunks(MMA_TABLE_ENTRIES)
-        .any(|row| row[0] % 16 != 0 || row[2] % 16 != 0 || row[4] % 16 != 0)
-        || pointers.iter().any(|pointer| pointer % 4 != 0)
-    {
-        return Err(format!(
-            "layer {}: an expert's codes are not 16-byte aligned for the MMA tile",
-            layer.index
-        ));
+    // The tile copies 16 bytes of a row at a time and four bytes of its scales. The MXFP8 form
+    // copies the aligned word holding a stage's two scale codes and takes the half the row's
+    // address names (`mx_half` in bulk_prefill_sm121.cu), so its scale rows need two bytes.
+    let scale_align = if body == ExpertBody::MxFp8 { 2 } else { 4 };
+    const ENTRIES: [&str; MMA_TABLE_ENTRIES] = [
+        "gate codes",
+        "gate scales",
+        "up codes",
+        "up scales",
+        "down codes",
+        "down scales",
+    ];
+    for (local, row) in pointers.chunks(MMA_TABLE_ENTRIES).enumerate() {
+        for (entry, (&pointer, what)) in row.iter().zip(ENTRIES).enumerate() {
+            let align = if entry % 2 == 0 { 16 } else { scale_align };
+            if pointer % align != 0 {
+                return Err(format!(
+                    "layer {}: local expert {local}'s {what} start at {pointer:#x}, not on the \
+                     {align}-byte boundary the MMA tile copies from (rows {} codes and {} scale \
+                     bytes, experts {w13_bytes} and {w13_scale_bytes} bytes)",
+                    layer.index, code_row, scale_row
+                ));
+            }
+        }
     }
     Ok(pointers)
 }
@@ -4128,11 +4152,11 @@ fn scales_bytes(rows: usize, columns: usize, body: ExpertBody) -> usize {
     }
 }
 
-/// A full layer's per-key attention tables (kernels/inkling_attn_sm121.cu): every stored key's
-/// clip gain and its value row's RMS scale, `[kv_heads][stride]` f32 at the key's absolute slot.
+/// A full layer's per-key attention tables (kernels/relative_attention_sm121.cu): every stored
+/// key's clip gain and its value row's RMS scale, `[kv_heads][stride]` f32 at the key's absolute slot.
 ///
 /// Both depend on the key and value rows alone, so they are computed once, when the rows are
-/// stored ([Shared::store_key_tables]), by the same inkling_attn_key_scales launch the walks
+/// stored ([Shared::store_key_tables]), by the same relative_attn_key_scales launch the walks
 /// otherwise run over every visible key on every step: the same bits, without reading a long
 /// context's whole cache a second time each step. A sliding layer's ring sees at most its window
 /// plus a chunk and keeps the per-step tables.
@@ -4521,7 +4545,7 @@ struct Scratch {
     arena: Deviceptr,
 }
 
-/// The tensor-core attention walk's buffers (kernels/inkling_attn_sm121.cu): each row's query
+/// The tensor-core attention walk's buffers (kernels/relative_attention_sm121.cu): each row's query
 /// (`[rows][heads][head_dim]`) and relative state (`[rows][heads][16]`) as the exact walks compute
 /// them, a sliding layer's visible keys' clip gains and value scales (`[kv_heads][stride]`, its
 /// window and a chunk; a full layer reads its session's [KeyTables]), and under
@@ -4536,7 +4560,7 @@ struct MmaScratch {
     check: Option<Deviceptr>,
 }
 
-/// The split-key decode walk's buffers (kernels/inkling_attn_sm121.cu): every run's partial
+/// The split-key decode walk's buffers (kernels/relative_attention_sm121.cu): every run's partial
 /// (`[rows][heads][stride][2 + head_dim]`, `stride` the runs a row at the context can have) and
 /// under [AttentionWalk::Check] the walk's own output beside the exact one.
 #[derive(Debug, Clone, Copy)]
@@ -5293,7 +5317,7 @@ impl InklingDeviceSession {
         let state = State::allocate(shared).map_err(|error| BackendError::new(DEVICE, error))?;
         let drafter = match (shared.draft, shared.dspark.as_ref()) {
             (Some((Drafter::Dspark, _)), Some(model)) => Some(
-                DraftState::allocate(shared, model, &state.draft_rings())
+                draft::allocate(shared, model, &state.draft_rings())
                     .map_err(|error| BackendError::new(DEVICE, error))?,
             ),
             (Some((Drafter::Dspark, _)), None) => {
@@ -5550,7 +5574,7 @@ impl InklingDeviceSession {
                     let (inv_t, seed) = gumbel.draft_noise();
                     (f32::from_bits(inv_t as u32), seed)
                 });
-                drafter.draft(&shared, model, anchor, chain.min(model.max_depth()), noise)
+                drafter.draft(&*shared, model, anchor, chain.min(model.max_depth()), noise)
             }
         }
     }
@@ -5566,7 +5590,7 @@ impl InklingDeviceSession {
             .dspark
             .as_ref()
             .ok_or_else(|| Self::fail("a drafter state with no drafter on this rank"))?;
-        drafter.inject(&shared, model, rows, position)
+        drafter.inject(&*shared, model, rows, position)
     }
 
     /// Ends the last round at the rows fed: the cache keeps them, and the convolution histories
@@ -5759,7 +5783,7 @@ impl RowRun {
         if from == 0
             && let Some((sink, slot)) = taps.and_then(|sink| Some((sink, sink.slot(layer)?)))
         {
-            sink.capture(&shared, self.state.scratch.x, 1, slot)?;
+            sink.capture(&*shared, (self.state.scratch.x, shared.hidden()), 1, slot)?;
         }
         if from == 0 && trace_on() {
             eprintln!(
@@ -6247,7 +6271,12 @@ impl RowRun {
                         hidden,
                     ))?;
                     if let Some(sink) = self.taps {
-                        sink.capture(&shared, self.state.scratch.final_row, 1, FINAL_TAP)?;
+                        sink.capture(
+                            &*shared,
+                            (self.state.scratch.final_row, shared.hidden()),
+                            1,
+                            FINAL_TAP,
+                        )?;
                     }
                 }
                 (Op::Gemv, Target::Project(Projection::Head)) => {
@@ -6641,7 +6670,7 @@ mod tests {
     #[test]
     fn every_chained_residual_the_arm_launches_is_in_the_catalogue() {
         for &(queries, next, symbol) in &RESIDUAL_CHAIN_PAIRS {
-            Bound::carried(Image::Inkling, symbol, Precision::Bf16).unwrap_or_else(|error| {
+            Bound::carried(Image::RelativeStack, symbol, Precision::Bf16).unwrap_or_else(|error| {
                 panic!(
                     "{symbol} (q{queries}_n{next}) at bf16: {error}; the arm launches it from RESIDUAL_CHAIN_PAIRS, so the catalogue's BlockAttentionResidual Inkling entry must carry it"
                 )

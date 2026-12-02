@@ -28,10 +28,8 @@ use sparkflash_ops::tensor_plan::{ArchitectureTensorPlan, Role};
 const DEEPSEEK: &str =
     include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
 const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-const QWEN_NVFP4: &str =
-    include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
-const QWEN_FP8: &str =
-    include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json");
+const QWEN_NVFP4: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+const QWEN_FP8: &str = include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json");
 const QWEN36_FP8: &str =
     include_str!("../../sparkflash-model/config/qwen36_flash_35b_a3b_fp8.hf.json");
 
@@ -2058,7 +2056,7 @@ fn the_inkling_target_opens_on_the_base_value_table() {
         config
             .expert_format_at(39)
             .map(|format| format.tensor_wide()),
-        Some(sparkflash_model::format::NvFp4Wide::Inkling)
+        Some(sparkflash_model::format::NvFp4Wide::Outer)
     );
     assert_eq!(
         config.expert_format_at(40),
@@ -2124,5 +2122,132 @@ fn the_inkling_target_opens_on_the_base_value_table() {
         missing.len(),
         missing_kinds,
         unplanned
+    );
+}
+
+/// Doc 09 Inkling D: the base walk's plan of a checkpoint whose layout keeps the drafter in a file
+/// of its own (Inkling's DFlare block in `mtp.safetensors`) is the target stack's alone, so the
+/// value table opens beside the block residual; a checkpoint whose drafter is draft stages (the
+/// released DeepSeek's MTP) still plans them.
+#[test]
+fn the_walk_plans_the_target_beside_a_drafter_in_its_own_file() {
+    use sparkflash_model_deepseek_v41::described;
+    let directory = tempfile::tempdir().expect("a scratch directory");
+    let inkling = directory.path().join("inkling.json");
+    std::fs::write(
+        &inkling,
+        include_str!("../../sparkflash-model-inkling2/config/inkling2_small.hf.json"),
+    )
+    .expect("write the Inkling config");
+    let architecture =
+        Architecture::from_json(&std::fs::read_to_string(&inkling).unwrap()).expect("Inkling");
+    assert!(architecture.mtp.is_some(), "the release states its drafter");
+    assert!(sparkflash_model::layout::drafter_in_own_file(&architecture).expect("the layout"));
+    let plan = EnginePlan::walk_from_path(&inkling, Target::Sm121, 4, 0).expect("the walk plans");
+    assert!(plan.architecture().mtp.is_none());
+    let config = described::from_facts(
+        plan.model_facts(),
+        plan.architecture(),
+        plan.stored_format(Part::DenseMlp, None),
+    )
+    .expect("the target opens beside the block residual");
+    assert_eq!(config.n_mtp_layers, 0);
+    let deepseek = directory.path().join("deepseek.json");
+    std::fs::write(
+        &deepseek,
+        include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"),
+    )
+    .expect("write the DeepSeek config");
+    let walk = EnginePlan::walk_from_path(&deepseek, Target::Sm121, 4, 0).expect("DeepSeek");
+    let whole = EnginePlan::from_path(&deepseek, Target::Sm121, 4, 0).expect("DeepSeek");
+    assert!(walk.architecture().mtp.is_some());
+    assert_eq!(walk.architecture(), whole.architecture());
+}
+
+#[test]
+fn an_unstated_scale_plane_carries_no_split() {
+    // GLM's layout states its FP8 weights and not their 128-block scale planes. A plane no claim
+    // names states no split, so the resident stage keeps its name's rule (cut with its weight);
+    // "whole" here read as a stated split and planned GLM's expert scales whole at TP4.
+    let glm = EnginePlan::from_json(GLM, Target::Sm121, 4, 1).expect("GLM TP4");
+    let split = |name: &str| {
+        glm.tensors()
+            .iter()
+            .find(|tensor| tensor.base_name() == name)
+            .unwrap_or_else(|| panic!("the GLM plan holds {name}"))
+            .split
+            .clone()
+    };
+    for (weight, stated) in [
+        ("layers.10.ffn.experts.0.w1", "expert_rows"),
+        ("layers.10.ffn.experts.0.w2", "expert_columns"),
+        ("layers.10.ffn.shared_experts.w1", "rows"),
+        ("layers.10.ffn.shared_experts.w2", "columns"),
+    ] {
+        assert_eq!(split(&format!("{weight}.weight")), stated, "{weight}");
+        assert_eq!(
+            split(&format!("{weight}.scale")),
+            "",
+            "{weight}'s scale plane"
+        );
+    }
+}
+
+#[test]
+fn the_base_plans_a_non_replicated_stage_on_every_rank() {
+    // Qwen clears mtp.replicated (the crate drafts with DFlash at TP>1 and leaves the stage
+    // out), but the base runs the stage on every rank (doc 09 D129): its tensor list carries the
+    // stage at TP4, each tensor split as the language layer it mirrors, while the boot globals
+    // keep the crate's gate until S1.
+    let qwen = EnginePlan::from_json(QWEN_NVFP4, Target::Sm121, 4, 1).expect("Qwen TP4");
+    assert!(
+        qwen.architecture()
+            .mtp
+            .as_ref()
+            .is_some_and(|mtp| !mtp.replicated)
+    );
+    let tensor = |name: &str| {
+        qwen.tensors()
+            .iter()
+            .find(|tensor| tensor.base_name() == name)
+            .unwrap_or_else(|| panic!("the Qwen TP4 plan holds {name}"))
+    };
+    for tail in [
+        "attn.wq.weight",
+        "attn.wk.weight",
+        "attn.wv.weight",
+        "attn.wo.weight",
+    ] {
+        let stage = tensor(&format!("mtp.0.{tail}"));
+        let layer = tensor(&format!("layers.3.{tail}"));
+        assert_eq!(stage.split, layer.split, "{tail}");
+        assert_eq!(stage.rank_shape, layer.rank_shape, "{tail}");
+    }
+    for (name, split, rank_shape) in [
+        ("mtp.0.ffn.shared_experts.w1.weight", "rows", [160, 2560]),
+        ("mtp.0.ffn.shared_experts.w2.weight", "columns", [2560, 160]),
+        // Five 128-wide tiles over four ranks: rank 1 holds one.
+        ("mtp.0.ffn.experts.0.w1.weight", "tile_rows", [128, 2560]),
+        ("mtp.0.ffn.experts.0.w1.scale", "tile_rows", [1, 20]),
+        ("mtp.0.ffn.experts.0.w2.weight", "tiles", [2560, 128]),
+        ("mtp.0.ffn.experts.0.w2.scale", "tiles", [20, 1]),
+        ("mtp.0.h_proj.weight", "whole", [2560, 2560]),
+    ] {
+        let planned = tensor(name);
+        assert_eq!(planned.split, split, "{name}");
+        assert_eq!(planned.rank_shape, rank_shape, "{name}");
+    }
+    assert!(
+        qwen.globals()
+            .iter()
+            .all(|requirement| requirement.part != Part::Mtp),
+        "the boot globals keep the crate's gate"
+    );
+    let served = ArchitectureTensorPlan::served_and_mtp(qwen.architecture(), qwen.tp())
+        .expect("the crate's served plan");
+    assert_eq!(
+        served.role_bytes(Role::Mtp),
+        0,
+        "the crate's set is unchanged"
     );
 }

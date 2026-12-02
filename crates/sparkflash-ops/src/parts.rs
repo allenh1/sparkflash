@@ -206,7 +206,7 @@ const QWEN_ROUTED_SHAPES: &[(usize, usize, usize)] = &[(2560, 512, 10), (2048, 2
 /// published list is the set the released arms resolve at.
 const GQA_GROUPS: &[usize] = &[1, 2, 3, 4, 6, 8, 12];
 
-/// The Inkling-2-Small text geometry every inkling_* entry is compiled for.
+/// The Inkling-2-Small text geometry every relative-stack entry is compiled for.
 ///
 /// The released checkpoint is 4,608-wide with 48 query heads of 128 and 8 KV heads (group 6),
 /// a kernel-4 short convolution, a 2,304-wide routed expert and a 1,024-token sliding window.
@@ -218,11 +218,11 @@ const INKLING_INTERMEDIATE: usize = 2304;
 
 /// The widest short-convolution kernel the body accepts.
 ///
-/// `kernels/inkling_conv_sm121.cu:87` states it: "The kernel width is 4 in the released
-/// checkpoint; the entries accept 1..INKLING_MAX_KERNEL so the same body can be brought up
+/// `kernels/short_conv_sm121.cu:87` states it: "The kernel width is 4 in the released
+/// checkpoint; the entries accept 1..SHORT_CONV_MAX_KERNEL so the same body can be brought up
 /// against a different release." The body rejects `kernel < 1 || kernel > 8` at `:134`, so the
 /// catalogue must not pin the released width and refuse the widths the same body takes.
-const INKLING_MAX_KERNEL: usize = 8;
+const SHORT_CONV_MAX_KERNEL: usize = 8;
 
 /// The first row a chained block residual takes.
 ///
@@ -357,12 +357,12 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // intermediate width is the only geometry the body fixes; the expert count and the
         // selected slots are the rank's and the router's.
         // The router is the only body here with a bound of its own: it refuses more than
-        // INKLING_ROUTER_HELD * blockDim experts (32 * 128 = 4,096) and more than 64 selected
-        // experts (`kernels/inkling_moe_sm121.cu:793-808`). The expert bodies take the rank's
+        // EXPERT_ROUTER_HELD * blockDim experts (32 * 128 = 4,096) and more than 64 selected
+        // experts (`kernels/scaled_experts_sm121.cu:793-808`). The expert bodies take the rank's
         // owned run as a runtime argument (`:291-322`), so the expert count is not an equality:
         // TP4 holds 96 of the 384 experts, and the same body runs either count. The columns are
         // a multiple of 16 (NVFP4's block scale, `:289`).
-        (Part::Moe, Image::Inkling) => ShapeConstraint::ANY
+        (Part::Moe, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(4608)
             .intermediate_multiple(16)
             .max_experts(4096)
@@ -403,24 +403,29 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // Inkling's four new arithmetic families. The relative-attention entry serves both the
         // 1,024-token sliding layers and the eight full layers, so the window is a documented
         // per-layer fact rather than an equality the full layers would fail.
-        // The group count is a runtime argument: `kernels/inkling_attn_sm121.cu:20-21` says
+        // The group count is a runtime argument: `kernels/relative_attention_sm121.cu:20-21` says
         // so, and the body maps each query head to `head / (heads / kv_heads)` without a
         // compile-time group. Pinning 6 refused the plan's own RelativeAttention geometry,
         // which names heads and head width but leaves kv_heads unset.
-        (Part::RelativeAttention, Image::Inkling) => ShapeConstraint::ANY
+        (Part::RelativeAttention, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_HIDDEN)
             .head_dim_equals(INKLING_HEAD_DIM)
             .positions(0, 1 << 21),
-        (Part::ShortConv, Image::Inkling) => ShapeConstraint::ANY
+        (Part::ShortConv, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_HIDDEN)
-            .window_between(1, INKLING_MAX_KERNEL),
-        (Part::BlockAttentionResidual, Image::Inkling) => ShapeConstraint::ANY
+            .window_between(1, SHORT_CONV_MAX_KERNEL),
+        // The chunk conv's residual forms: any width (a rank's key or value heads, or the whole
+        // stream), the history `bulk_gdn_conv_state` carries.
+        (Part::ShortConv, Image::BulkScan) => {
+            ShapeConstraint::ANY.window_between(1, SHORT_CONV_MAX_KERNEL)
+        }
+        (Part::BlockAttentionResidual, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_HIDDEN)
             .streams_between(1, 16),
-        (Part::SoftcappedActivation, Image::Inkling) => ShapeConstraint::ANY
+        (Part::SoftcappedActivation, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_HIDDEN)
             .intermediate_equals(INKLING_INTERMEDIATE),
-        (Part::MoeCombine, Image::Inkling) => ShapeConstraint::ANY
+        (Part::MoeCombine, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_HIDDEN)
             .max_top_k(64),
         (Part::Quantize, Image::Deepseek) => CATALOGUE_DEEPSEEK_QUANTIZE,
@@ -485,12 +490,12 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         // The shared vision tower's components. DeepSeek's shape terms are generated from
         // kernels/instances.toml (D.2) and name exactly the widths, head count and patch sides
         // the released image compiles; the codes and flags a kernel does not make a shape of stay
-        // here. Inkling's image carries its own 20-patch patchify, LayerNorm, axial rope, layer
-        // scale and 4096 GELU MLP, so its rules remain hand-written.
+        // here. The relative-stack image carries Inkling's own 20-patch patchify, LayerNorm,
+        // axial rope, layer scale and 4096 GELU MLP, so its rules remain hand-written.
         (Part::VisionPatchEmbed, Image::Deepseek) => CATALOGUE_DEEPSEEK_VISION_PATCH_EMBED
             .in_channels_equals(3)
             .temporal_patch_equals(1),
-        (Part::VisionPatchEmbed, Image::Inkling) => ShapeConstraint::ANY
+        (Part::VisionPatchEmbed, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .patch_sizes(INKLING_VISION_PATCH_SIZES)
             .in_channels_equals(3)
@@ -498,7 +503,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::VisionPosition, Image::Deepseek) => {
             CATALOGUE_DEEPSEEK_VISION_POSITION.vision_position(VisionPosition::Rotary.code())
         }
-        (Part::VisionPosition, Image::Inkling) => ShapeConstraint::ANY
+        (Part::VisionPosition, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .head_dim_equals(INKLING_VISION_HEAD_DIM)
             .vision_position(VisionPosition::RotaryAndGrid.code()),
@@ -545,14 +550,14 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::VisionMerger, Image::TemporalVision) => ShapeConstraint::ANY
             .out_hidden_equals(GLM_VISION_OUT_HIDDEN)
             .merger_intermediate_equals(GLM_VISION_MERGER_INTERMEDIATE),
-        (Part::VisionNorm, Image::Inkling) => ShapeConstraint::ANY
+        (Part::VisionNorm, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .vision_norm(VisionNorm::Layer.code()),
         (Part::VisionAttention, Image::Deepseek) => CATALOGUE_DEEPSEEK_VISION_ATTENTION
             .attention_bias(true)
             .qk_norm(false)
             .vision_position(VisionPosition::Rotary.code()),
-        (Part::VisionAttention, Image::Inkling) => ShapeConstraint::ANY
+        (Part::VisionAttention, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .heads_multiple(INKLING_VISION_HEADS)
             .head_dim_equals(INKLING_VISION_HEAD_DIM)
@@ -562,7 +567,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::VisionMlp, Image::Deepseek) => {
             CATALOGUE_DEEPSEEK_VISION_MLP.vision_activation(VisionActivation::SwiGlu.code())
         }
-        (Part::VisionMlp, Image::Inkling) => ShapeConstraint::ANY
+        (Part::VisionMlp, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .intermediate_equals(4096)
             .vision_activation(VisionActivation::GeluErf.code()),
@@ -572,7 +577,7 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
         (Part::VisionMerger, Image::Deepseek) => {
             CATALOGUE_DEEPSEEK_VISION_MERGER.vision_activation(VisionActivation::GeluErf.code())
         }
-        (Part::VisionMerger, Image::Inkling) => ShapeConstraint::ANY
+        (Part::VisionMerger, Image::RelativeStack) => ShapeConstraint::ANY
             .hidden_equals(INKLING_VISION_DIM)
             .out_hidden_equals(4608)
             .merger_intermediate_equals(4096)
@@ -643,8 +648,8 @@ const fn dec(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
 
 /// One instantiation of the chained block residual.
 ///
-/// `inkling_block_residual_chain_q<queries>_n<next>` is one template in
-/// `kernels/inkling_conv_sm121.cu`; the six entries differ only in the compile-time query and
+/// `block_residual_chain_q<queries>_n<next>` is one template in
+/// `kernels/short_conv_sm121.cu`; the six entries differ only in the compile-time query and
 /// next-call counts. Each takes f32 summaries, queries and carry (the signature is all
 /// `const float*`), so it is the elementwise residual body the arm plans and loads at BF16, as
 /// it loads the two-launch form's statistics and mix. The walk launches it only over more than
@@ -1512,85 +1517,99 @@ pub const CATALOGUE: &[PartKernel] = &[
     // many-row (prefill) entry; the caches are BF16, which is the precision both name.
     sm121(
         Part::RelativeAttention,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
-            dec("inkling_attn_decode", &[Precision::Bf16]),
-            pre("inkling_attn_prefill", &[Precision::Bf16]),
+            dec("relative_attn_decode", &[Precision::Bf16]),
+            pre("relative_attn_prefill", &[Precision::Bf16]),
             // The split walks, the clustered window, the tensor-core body and the cache rows.
-            sym("inkling_attn_key_scales", &[Precision::Bf16]),
-            sym("inkling_attn_scores", &[Precision::Bf16]),
-            sym("inkling_attn_mix", &[Precision::Bf16]),
-            sym("inkling_attn_part", &[Precision::Bf16]),
-            sym("inkling_attn_scored_part", &[Precision::Bf16]),
-            sym("inkling_attn_merge", &[Precision::Bf16]),
-            sym("inkling_attn_prepare", &[Precision::Bf16]),
-            sym("inkling_attn_mma", &[Precision::Bf16]),
-            sym("inkling_attn_window", &[Precision::Bf16]),
-            sym("inkling_kv_store", &[Precision::Bf16]),
-            sym("inkling_summary_push", &[Precision::Bf16]),
-            sym("inkling_widen_f32", &[Precision::F32]),
+            sym("relative_attn_key_scales", &[Precision::Bf16]),
+            sym("relative_attn_scores", &[Precision::Bf16]),
+            sym("relative_attn_mix", &[Precision::Bf16]),
+            sym("relative_attn_part", &[Precision::Bf16]),
+            sym("relative_attn_scored_part", &[Precision::Bf16]),
+            sym("relative_attn_merge", &[Precision::Bf16]),
+            sym("relative_attn_prepare", &[Precision::Bf16]),
+            sym("relative_attn_mma", &[Precision::Bf16]),
+            sym("relative_attn_window", &[Precision::Bf16]),
+            sym("epilogue_kv_store", &[Precision::Bf16]),
+            sym("epilogue_summary_push", &[Precision::Bf16]),
+            sym("epilogue_widen_f32", &[Precision::F32]),
+            // A full layer's log-scaled temperatures at the pass's positions.
+            sym("epilogue_position_taus", &[Precision::F32]),
         ],
         true,
     ),
     sm121(
         Part::ShortConv,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
-            sym("inkling_short_conv", &[Precision::Bf16, Precision::F32]),
+            sym("short_conv", &[Precision::Bf16, Precision::F32]),
+            sym("short_conv_decode", &[Precision::Bf16, Precision::F32]),
+            sym("short_conv_dynamic", &[Precision::Bf16, Precision::F32]),
             sym(
-                "inkling_short_conv_decode",
-                &[Precision::Bf16, Precision::F32],
-            ),
-            sym(
-                "inkling_short_conv_dynamic",
-                &[Precision::Bf16, Precision::F32],
-            ),
-            sym(
-                "inkling_short_conv_dynamic_decode",
+                "short_conv_dynamic_decode",
                 &[Precision::Bf16, Precision::F32],
             ),
             // The convolution history's two moves between the decode and chunk layouts.
-            sym("inkling_conv_history_copy", &[Precision::F32]),
-            sym("inkling_conv_history_restore", &[Precision::F32]),
+            sym("short_conv_history_copy", &[Precision::F32]),
+            sym("short_conv_history_restore", &[Precision::F32]),
         ],
         true,
     ),
+    // The residual convolutions on the linear-attention mixers' chunk conv: one depthwise-causal
+    // body (`kernels/bulk_scan_sm121.cu`) whose tap source and epilogue are its template
+    // argument, the history the row form `bulk_gdn_conv_state` advances.
+    sm121(
+        Part::ShortConv,
+        Image::BulkScan,
+        &[
+            pre("bulk_residual_conv", &[Precision::Bf16, Precision::F32]),
+            pre(
+                "bulk_residual_conv_dynamic",
+                &[Precision::Bf16, Precision::F32],
+            ),
+        ],
+        // The relative stack's entry above stays canonical until the base serves the part.
+        false,
+    ),
     sm121(
         Part::BlockAttentionResidual,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
-            sym("inkling_block_residual", &[Precision::Bf16, Precision::F32]),
+            sym("block_residual", &[Precision::Bf16, Precision::F32]),
             // The chained form: one template instantiated at each (query, next) pair the chunk
             // walk launches, one symbol a pair the way the GDN scan entry names its
             // bulk_gdn_scan_64_64 / _128_256 instantiations. The catalogue had a hole here for
             // the whole released arm: the walk loaded these six by name and the entry named
             // only the one- and two-launch bodies, so the typed lookup refused the boot.
-            chain("inkling_block_residual_chain_q1_n0"),
-            chain("inkling_block_residual_chain_q1_n1"),
-            chain("inkling_block_residual_chain_q1_n3"),
-            chain("inkling_block_residual_chain_q3_n0"),
-            chain("inkling_block_residual_chain_q3_n1"),
-            chain("inkling_block_residual_chain_q3_n3"),
+            chain("block_residual_chain_q1_n0"),
+            chain("block_residual_chain_q1_n1"),
+            chain("block_residual_chain_q1_n3"),
+            chain("block_residual_chain_q3_n0"),
+            chain("block_residual_chain_q3_n1"),
+            chain("block_residual_chain_q3_n3"),
             // The two-launch form, the plain residual add, the row-split join and the exact f32
             // widening.
-            sym("inkling_block_residual_stats", &[Precision::Bf16]),
-            sym("inkling_block_residual_mix", &[Precision::Bf16]),
-            sym("inkling_residual_add", &[Precision::Bf16]),
-            sym("inkling_join_pieces", &[Precision::F32]),
-            sym("inkling_widen_f32", &[Precision::F32]),
+            sym("block_residual_stats", &[Precision::Bf16]),
+            sym("block_residual_mix", &[Precision::Bf16]),
+            sym("epilogue_residual_add", &[Precision::Bf16]),
+            sym("epilogue_join_pieces", &[Precision::F32]),
+            sym("epilogue_widen_f32", &[Precision::F32]),
         ],
         true,
     ),
     sm121(
         Part::SoftcappedActivation,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
             sym(
-                "inkling_softcapped_swiglu",
+                "epilogue_softcapped_swiglu",
                 &[Precision::Bf16, Precision::F32],
             ),
-            sym("inkling_logit_softcap", &[Precision::Bf16, Precision::F32]),
-            sym("inkling_band_shares", &[Precision::F32]),
+            sym("epilogue_logit_softcap", &[Precision::Bf16, Precision::F32]),
+            // The rows head's finish: the cap, the unpadded cut and the chunk maxima in place.
+            sym("epilogue_logit_softcap_scores", &[Precision::F32]),
+            sym("expert_band_shares", &[Precision::F32]),
         ],
         true,
     ),
@@ -1635,9 +1654,9 @@ pub const CATALOGUE: &[PartKernel] = &[
     // beside the canonical DeepSeek quantisers rather than replacing them.
     sm121(
         Part::Quantize,
-        Image::Inkling,
+        Image::RelativeStack,
         &[sym(
-            "inkling_nvfp4_quantize_4_6",
+            "epilogue_nvfp4_quantize_4_6",
             &[Precision::Bf16, Precision::NvFp4],
         )],
         false,
@@ -1695,13 +1714,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             deepseek_sym("routed_format_down_nvfp4_folded_sm121", &[Precision::NvFp4]),
             deepseek_sym(
-                "routed_format_gate_up_nvfp4_inkling_sm121",
+                "routed_format_gate_up_nvfp4_outer_sm121",
                 &[Precision::NvFp4],
             ),
-            deepseek_sym(
-                "routed_format_down_nvfp4_inkling_sm121",
-                &[Precision::NvFp4],
-            ),
+            deepseek_sym("routed_format_down_nvfp4_outer_sm121", &[Precision::NvFp4],),
             deepseek_sym("routed_format_gate_up_mxfp8_row_sm121", &[Precision::MxFp8]),
             deepseek_sym("routed_format_down_mxfp8_row_sm121", &[Precision::MxFp8]),
             // A split chunk's gathered BF16 rows widened to f32 for the combine.
@@ -1718,42 +1734,18 @@ pub const CATALOGUE: &[PartKernel] = &[
     // Its router is a sigmoid schedule (score + bias, then route_scale), not the shared softmax.
     sm121(
         Part::Moe,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
-            row_all(
-                "inkling_nvfp4_expert_matvec",
-                &[Precision::NvFp4, Precision::F32],
-            ),
-            row_all(
-                "inkling_mxfp8_expert_matvec",
-                &[Precision::MxFp8, Precision::F32],
-            ),
-            sym("inkling_router_topk", &[Precision::F32]),
+            row_all("expert_nvfp4_matvec", &[Precision::NvFp4, Precision::F32]),
+            row_all("expert_mxfp8_matvec", &[Precision::MxFp8, Precision::F32]),
+            sym("expert_router_topk", &[Precision::F32]),
             // The band, pair and item walks over the same stored experts.
-            row_all(
-                "inkling_nvfp4_expert_band",
-                &[Precision::NvFp4, Precision::F32],
-            ),
-            row_all(
-                "inkling_mxfp8_expert_band",
-                &[Precision::MxFp8, Precision::F32],
-            ),
-            row_all(
-                "inkling_nvfp4_expert_pairs",
-                &[Precision::NvFp4, Precision::F32],
-            ),
-            row_all(
-                "inkling_mxfp8_expert_pairs",
-                &[Precision::MxFp8, Precision::F32],
-            ),
-            row_all(
-                "inkling_nvfp4_expert_items",
-                &[Precision::NvFp4, Precision::F32],
-            ),
-            row_all(
-                "inkling_mxfp8_expert_items",
-                &[Precision::MxFp8, Precision::F32],
-            ),
+            row_all("expert_nvfp4_band", &[Precision::NvFp4, Precision::F32]),
+            row_all("expert_mxfp8_band", &[Precision::MxFp8, Precision::F32]),
+            row_all("expert_nvfp4_pairs", &[Precision::NvFp4, Precision::F32]),
+            row_all("expert_mxfp8_pairs", &[Precision::MxFp8, Precision::F32]),
+            row_all("expert_nvfp4_items", &[Precision::NvFp4, Precision::F32]),
+            row_all("expert_mxfp8_items", &[Precision::MxFp8, Precision::F32]),
         ],
         false,
     ),
@@ -1900,11 +1892,8 @@ pub const CATALOGUE: &[PartKernel] = &[
     // sequential f32 sum and the kernel identical, which is what the parity case checks.
     sm121(
         Part::MoeCombine,
-        Image::Inkling,
-        &[
-            sym("inkling_expert_mix", &[Precision::F32]),
-            sym("inkling_sum_slots", &[Precision::Bf16]),
-        ],
+        Image::RelativeStack,
+        &[sym("epilogue_expert_mix", &[Precision::F32])],
         false,
     ),
     sm121(
@@ -2312,6 +2301,7 @@ pub const CATALOGUE: &[PartKernel] = &[
                     Precision::F32,
                 ],
             ),
+            sym("token_decode_f8e4m3", &[Precision::F32]),
             sym("token_rope", &[Precision::Bf16]),
         ],
         true,
@@ -2369,13 +2359,10 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             deepseek_sym("routed_format_down_nvfp4_folded_sm121", &[Precision::NvFp4]),
             deepseek_sym(
-                "routed_format_gate_up_nvfp4_inkling_sm121",
+                "routed_format_gate_up_nvfp4_outer_sm121",
                 &[Precision::NvFp4],
             ),
-            deepseek_sym(
-                "routed_format_down_nvfp4_inkling_sm121",
-                &[Precision::NvFp4],
-            ),
+            deepseek_sym("routed_format_down_nvfp4_outer_sm121", &[Precision::NvFp4],),
             deepseek_sym("routed_format_gate_up_mxfp8_row_sm121", &[Precision::MxFp8]),
             deepseek_sym("routed_format_down_mxfp8_row_sm121", &[Precision::MxFp8]),
             // A split chunk's gathered BF16 rows widened to f32 for the combine.
@@ -2456,30 +2443,31 @@ pub const CATALOGUE: &[PartKernel] = &[
     // Inkling's drafter: a DFlash block drafter over its own fused taps.
     sm121(
         Part::Mtp,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
-            sym("inkling_draft_capture", &[Precision::F32]),
-            sym("inkling_draft_mix_norm", &[Precision::Bf16]),
-            sym("inkling_draft_masks", &[Precision::Bf16]),
-            sym("inkling_draft_round", &[Precision::F32]),
-            sym("inkling_draft_norm", &[Precision::F32]),
-            sym("inkling_draft_add_round", &[Precision::F32]),
-            sym("inkling_draft_swiglu", &[Precision::F32]),
-            sym("inkling_draft_rope", &[Precision::F32]),
-            sym("inkling_draft_context", &[Precision::F32]),
-            sym("inkling_draft_markov_input", &[Precision::F32]),
-            sym("inkling_draft_markov_gates", &[Precision::F32]),
-            sym("inkling_draft_markov_logits", &[Precision::F32]),
-            sym("inkling_draft_markov_local", &[Precision::F32]),
-            sym("inkling_draft_markov_last", &[Precision::F32]),
+            sym("draft_capture", &[Precision::F32]),
+            sym("draft_mix_norm", &[Precision::Bf16]),
+            sym("draft_masks", &[Precision::Bf16]),
+            sym("draft_round", &[Precision::F32]),
+            sym("draft_norm", &[Precision::F32]),
+            sym("draft_add_round", &[Precision::F32]),
+            sym("draft_swiglu", &[Precision::F32]),
+            sym("draft_rope", &[Precision::F32]),
+            sym("draft_context", &[Precision::F32]),
+            sym("draft_markov_input", &[Precision::F32]),
+            sym("draft_markov_gates", &[Precision::F32]),
+            sym("draft_markov_logits", &[Precision::F32]),
+            sym("draft_markov_local", &[Precision::F32]),
+            sym("draft_markov_last", &[Precision::F32]),
         ],
         false,
     ),
-    // The Inkling vision tower's components, from the Inkling image. Its patchify, LayerNorm,
-    // axial rope and layer scale are bf16 in and out, so the claims name Bf16 as well as F32.
+    // The Inkling vision tower's components, from the relative-stack image. Its patchify,
+    // LayerNorm, axial rope and layer scale are bf16 in and out, so the claims name Bf16 as well
+    // as F32.
     sm121(
         Part::VisionPatchEmbed,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
             sym(
                 "opt_vision_patchify_padded",
@@ -2491,7 +2479,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::VisionPosition,
-        Image::Inkling,
+        Image::RelativeStack,
         &[sym(
             "opt_vision_rope_axial",
             &[Precision::Bf16, Precision::F32],
@@ -2500,7 +2488,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::VisionNorm,
-        Image::Inkling,
+        Image::RelativeStack,
         &[sym(
             "opt_vision_layernorm_bias",
             &[Precision::Bf16, Precision::F32],
@@ -2509,7 +2497,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::VisionAttention,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
             sym("opt_vision_attn", &[Precision::Bf16]),
             sym(
@@ -2521,7 +2509,7 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::VisionMlp,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
             sym("opt_vision_gemm", &[Precision::Bf16]),
             sym(
@@ -2533,10 +2521,10 @@ pub const CATALOGUE: &[PartKernel] = &[
     ),
     sm121(
         Part::VisionMerger,
-        Image::Inkling,
+        Image::RelativeStack,
         &[
             sym("opt_vision_gemm", &[Precision::Bf16]),
-            sym("inkling_widen_f32", &[Precision::Bf16, Precision::F32]),
+            sym("epilogue_widen_f32", &[Precision::Bf16, Precision::F32]),
         ],
         false,
     ),
@@ -2734,7 +2722,7 @@ pub const WAIVERS: &[Waiver] = &[
         precision: Some(Precision::F32),
         phase: KernelPhase::Both,
         rows: RowBand::ALL,
-        measurement: "Inkling's routed experts are row matvecs (inkling_*_expert_matvec); no \
+        measurement: "Inkling's routed experts are row matvecs (expert_*_matvec); no \
                       tensor-core f32 routed body and no measurement recorded",
     },
     // The grouped FP8/MXFP8 tile is prefill-only; the token pass runs the row experts.
@@ -2758,7 +2746,7 @@ pub const WAIVERS: &[Waiver] = &[
         // Inkling's steered band covers a decode step, a verify and up to 64 fused rows.
         rows: RowBand::new(crate::gemv::GEMV_MAX_BATCH + 1, 64),
         measurement: "Inkling's nine-to-64-row steered band keeps the row matvecs \
-                      (inkling_mxfp8_expert_band / _items); its one-to-eight-row band takes \
+                      (expert_mxfp8_band / _items); its one-to-eight-row band takes \
                       the grouped MXFP8 tile body (bulk_moe_gate_up_capped_mx8 / \
                       bulk_moe_down_mx8). No one-row measurement recorded",
     },
@@ -2777,7 +2765,7 @@ pub const WAIVERS: &[Waiver] = &[
         phase: KernelPhase::Decode,
         rows: RowBand::new(crate::gemv::GEMV_MAX_BATCH + 1, 64),
         measurement: "Inkling's nine-to-64-row steered band keeps the row matvecs \
-                      (inkling_mxfp8_expert_band / _items); its one-to-eight-row band takes \
+                      (expert_mxfp8_band / _items); its one-to-eight-row band takes \
                       the grouped MXFP8 tile body (bulk_moe_gate_up_capped_mx8 / \
                       bulk_moe_down_mx8). No one-row measurement recorded",
     },
@@ -4229,8 +4217,7 @@ mod tests {
     const DEEPSEEK: &str =
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
     const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
-    const QWEN: &str =
-        include_str!("../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json");
+    const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
     fn architectures() -> [(&'static str, Architecture); 3] {
         [
@@ -4339,7 +4326,7 @@ mod tests {
             Image::MoePlan,
             Image::Deepseek,
             Image::Dory,
-            Image::Inkling,
+            Image::RelativeStack,
             Image::Rocenante,
             Image::TemporalVision,
         ]
@@ -4414,8 +4401,8 @@ mod tests {
                 "the released document requires {part}"
             );
             let entry = kernels(part, Target::Sm121)
-                .find(|entry| entry.image == Image::Inkling)
-                .unwrap_or_else(|| panic!("{part} has no Inkling image entry"));
+                .find(|entry| entry.image == Image::RelativeStack)
+                .unwrap_or_else(|| panic!("{part} has no relative-stack image entry"));
             assert!(entry.canonical, "{part}'s Inkling entry must be canonical");
             assert_eq!(entry.shape.hidden_equals, Some(INKLING_HIDDEN));
         }
@@ -4476,7 +4463,7 @@ mod tests {
         }
 
         // The short-convolution body rejects only kernels outside 1..=8
-        // (`kernels/inkling_conv_sm121.cu:134`); the released width is 4.
+        // (`kernels/short_conv_sm121.cu:134`); the released width is 4.
         let convolution = kernels(Part::ShortConv, Target::Sm121)
             .next()
             .expect("the short-convolution entry");
@@ -4580,7 +4567,7 @@ mod tests {
         use crate::plan::PartGeometry;
 
         let entry = kernels(Part::Moe, Target::Sm121)
-            .find(|entry| entry.image == Image::Inkling)
+            .find(|entry| entry.image == Image::RelativeStack)
             .expect("the Inkling routed-expert entry");
         for (experts, top_k) in [(96, 8), (384, 8)] {
             assert!(
@@ -4762,7 +4749,7 @@ mod tests {
             Image::MoePlan,
             Image::Deepseek,
             Image::Dory,
-            Image::Inkling,
+            Image::RelativeStack,
             Image::Rocenante,
         ] {
             for cubin_dir in [false, true] {

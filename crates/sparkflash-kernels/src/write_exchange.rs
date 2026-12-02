@@ -17,8 +17,8 @@
 //!
 //! The DeepSeek arm's exchange, moved here so every arm that rings the doorbell runs one copy of
 //! it: the open, the slab, the selection switch and the two launches. The device kernels are
-//! kernels/opt_exchange_sm121.cuh, which the DeepSeek opt_misc image and the Inkling image both
-//! compile; each arm hands [shared] the image it loads them from and the widest row it sends.
+//! kernels/opt_exchange_sm121.cuh, which the DeepSeek opt_misc image and the relative-stack image
+//! both compile; each arm hands [shared] the image it loads them from and the widest row it sends.
 //!
 //! It cannot be opened per step. Opening the exchange means a page-locked registration, a QP
 //! mesh, a pump thread and a control-plane rendezvous with the other ranks - tens of milliseconds

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// kernels/inkling_moe_sm121.cu
+// kernels/scaled_experts_sm121.cu
 //
 // Inkling-2-Small's routed-experts arithmetic: the two weight formats the release uses and its
 // sigmoid router. The shared plan, grouped GEMM and combine kernels stay in their own images.
@@ -38,11 +38,11 @@
 
 #include "opt_pdl_sm121.cuh"
 
-#ifndef INKLING_MOE_BLOCK
-#define INKLING_MOE_BLOCK 256
+#ifndef EXPERT_BLOCK
+#define EXPERT_BLOCK 256
 #endif
 
-__device__ __forceinline__ float inkling_e4m3(unsigned char bits) {
+__device__ __forceinline__ float expert_e4m3(unsigned char bits) {
     const unsigned int b = (unsigned int)bits;
     const unsigned int sign = (b & 0x80u) << 24;
     const unsigned int exponent = (b >> 3) & 0x0Fu;
@@ -55,7 +55,7 @@ __device__ __forceinline__ float inkling_e4m3(unsigned char bits) {
     return __uint_as_float((b & 0x7Fu) == 0x7Fu ? (sign | 0x7FC00000u) : finite);
 }
 
-__device__ __forceinline__ float inkling_e2m1(unsigned char nibble) {
+__device__ __forceinline__ float expert_e2m1(unsigned char nibble) {
     const unsigned int b = (unsigned int)nibble;
     const unsigned int sign = (b & 0x8u) << 28;
     const unsigned int shift = (b << 2) & 0x1Cu;
@@ -64,12 +64,12 @@ __device__ __forceinline__ float inkling_e2m1(unsigned char nibble) {
 }
 
 // A ue8m0 code is the power of two 2^(code - 127), so the biased exponent is the code itself.
-__device__ __forceinline__ float inkling_ue8m0(unsigned char code) {
+__device__ __forceinline__ float expert_ue8m0(unsigned char code) {
     return __uint_as_float((unsigned int)code << 23);
 }
 
 // Warp-wide sum of one value a lane, then a block-wide reduction through shared memory.
-__device__ __forceinline__ float inkling_moe_row_sum(float value, float* scratch) {
+__device__ __forceinline__ float expert_row_sum(float value, float* scratch) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         value = __fadd_rn(value, __shfl_down_sync(0xFFFFFFFFu, value, offset));
     }
@@ -92,7 +92,7 @@ __device__ __forceinline__ float inkling_moe_row_sum(float value, float* scratch
 // One NVFP4 row's dot product with x, before the expert's scale_2: every thread walks the columns
 // congruent to its index in order, and the block sums the threads' partials. Both NVFP4 entries
 // below call this one body, so a row's bits do not depend on which entry computed it.
-__device__ __forceinline__ float inkling_nvfp4_row(
+__device__ __forceinline__ float expert_nvfp4_row(
     const unsigned char* __restrict__ row_codes,
     const unsigned char* __restrict__ row_scales,
     const float* __restrict__ x,
@@ -102,15 +102,15 @@ __device__ __forceinline__ float inkling_nvfp4_row(
     for (int column = threadIdx.x; column < columns; column += blockDim.x) {
         const unsigned char byte = row_codes[column >> 1];
         const unsigned char nibble = (column & 1) ? (byte >> 4) : (byte & 0x0F);
-        const float weight = inkling_e2m1(nibble);
-        const float block = inkling_e4m3(row_scales[column >> 4]);
+        const float weight = expert_e2m1(nibble);
+        const float block = expert_e4m3(row_scales[column >> 4]);
         sum = __fadd_rn(sum, __fmul_rn(__fmul_rn(weight, block), x[column]));
     }
-    return inkling_moe_row_sum(sum, scratch);
+    return expert_row_sum(sum, scratch);
 }
 
 // One MXFP8 row's dot product with x, the MXFP8 entries' shared body.
-__device__ __forceinline__ float inkling_mxfp8_row(
+__device__ __forceinline__ float expert_mxfp8_row(
     const unsigned char* __restrict__ row_codes,
     const unsigned char* __restrict__ row_scales,
     const float* __restrict__ x,
@@ -119,15 +119,15 @@ __device__ __forceinline__ float inkling_mxfp8_row(
     float* scratch) {
     float sum = 0.0f;
     for (int column = threadIdx.x; column < columns; column += blockDim.x) {
-        const float weight = inkling_e4m3(row_codes[column]);
-        const float scale = inkling_ue8m0(row_scales[column / block]);
+        const float weight = expert_e4m3(row_codes[column]);
+        const float scale = expert_ue8m0(row_scales[column / block]);
         sum = __fadd_rn(sum, __fmul_rn(__fmul_rn(weight, scale), x[column]));
     }
-    return inkling_moe_row_sum(sum, scratch);
+    return expert_row_sum(sum, scratch);
 }
 
 // One expert's NVFP4 matrix-vector product: one block a row, out[row] = scale_2 * (W x).
-extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_expert_matvec(
+extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_nvfp4_matvec(
     const unsigned char* __restrict__ codes,
     const unsigned char* __restrict__ scales,
     const float* __restrict__ x,
@@ -156,8 +156,8 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_ex
     out += (uint64_t)output_slot * rows;
     const int packed = (columns + 1) / 2;
     const int scale_columns = (columns + 15) / 16;
-    __shared__ float scratch[INKLING_MOE_BLOCK / 32 + 1];
-    const float total = inkling_nvfp4_row(
+    __shared__ float scratch[EXPERT_BLOCK / 32 + 1];
+    const float total = expert_nvfp4_row(
         codes + (uint64_t)row * packed, scales + (uint64_t)row * scale_columns, x, columns, scratch);
     if (threadIdx.x == 0) {
         out[row] = __fmul_rn(total, scale_2);
@@ -171,22 +171,22 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_ex
 // of sixteen adjacent columns a step - one 8-byte (NVFP4) or 16-byte (MXFP8) load of codes, one
 // scale code, and the hardware's pair converts for the codes.
 //
-// The arithmetic is still inkling_nvfp4_row's / inkling_mxfp8_row's, term for term: logical
+// The arithmetic is still expert_nvfp4_row's / expert_mxfp8_row's, term for term: logical
 // thread t sums its columns in ascending k, each term __fmul_rn(__fmul_rn(weight, scale), x),
-// and the row's 256 partials meet in inkling_moe_row_sum's tree. That tree is replayed exactly:
+// and the row's 256 partials meet in expert_row_sum's tree. That tree is replayed exactly:
 // a logical warp's 32 lanes are two physical lanes (q even: lanes 0-15, q odd: 16-31), so its
 // shuffle-down offsets 16, 8, 4, 2, 1 become one exchange between the pair and then additions in
 // registers in the same pairing; the eight warp sums then go through the block tree's 32-lane
 // pass, whose first two levels add the +0.0 of the lanes past the eighth warp, replayed here as
 // the same two additions. The codes decode to the same floats: E2M1 and E4M3 values are exact
 // in f16, so cvt to f16 and then to f32 is the table's value, and the E4M3 *scale* still comes
-// through inkling_e4m3 (a table the block fills with it), so a NaN scale keeps its bits too.
-// A row a half-warp, so a block of INKLING_MOE_BLOCK physical threads computes 16 rows of a slot.
-#define INKLING_GROUP 16
-#define INKLING_GROUP_ROWS (INKLING_MOE_BLOCK / INKLING_GROUP)
+// through expert_e4m3 (a table the block fills with it), so a NaN scale keeps its bits too.
+// A row a half-warp, so a block of EXPERT_BLOCK physical threads computes 16 rows of a slot.
+#define EXPERT_GROUP 16
+#define EXPERT_GROUP_ROWS (EXPERT_BLOCK / EXPERT_GROUP)
 
 // Eight E2M1 codes (one 32-bit word, low nibble first) as eight floats, exact.
-__device__ __forceinline__ void inkling_e2m1x8(unsigned int word, float (&out)[8]) {
+__device__ __forceinline__ void expert_e2m1x8(unsigned int word, float (&out)[8]) {
     unsigned int pairs[4];
     asm("{\n\t.reg .b8 c0, c1, c2, c3;\n\t"
         "mov.b32 {c0, c1, c2, c3}, %4;\n\t"
@@ -209,8 +209,8 @@ __device__ __forceinline__ void inkling_e2m1x8(unsigned int word, float (&out)[8
 }
 
 // Four E4M3 codes (one 32-bit word, low byte first) as four floats: the pair convert, exact for
-// every finite code, with a code of 0x7F/0xFF given inkling_e4m3's NaN bits.
-__device__ __forceinline__ void inkling_e4m3x4(unsigned int word, float (&out)[4]) {
+// every finite code, with a code of 0x7F/0xFF given expert_e4m3's NaN bits.
+__device__ __forceinline__ void expert_e4m3x4(unsigned int word, float (&out)[4]) {
     unsigned int pairs[2];
     asm("{\n\t.reg .b16 lo, hi;\n\t"
         "mov.b32 {lo, hi}, %2;\n\t"
@@ -233,20 +233,20 @@ __device__ __forceinline__ void inkling_e4m3x4(unsigned int word, float (&out)[4
     if (((marked - 0x01010101u) & ~marked & 0x80808080u) != 0u) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            out[j] = inkling_e4m3((unsigned char)(word >> (8 * j)));
+            out[j] = expert_e4m3((unsigned char)(word >> (8 * j)));
         }
     }
 }
 
-// One row's sixteen partials of a physical lane through inkling_moe_row_sum's tree; the row's
+// One row's sixteen partials of a physical lane through expert_row_sum's tree; the row's
 // total lands in physical lane 0 of the half-warp (the other lanes return garbage).
-__device__ __forceinline__ float inkling_group_row_sum(float (&v)[INKLING_GROUP]) {
-    const int q = threadIdx.x & (INKLING_GROUP - 1);
+__device__ __forceinline__ float expert_group_row_sum(float (&v)[EXPERT_GROUP]) {
+    const int q = threadIdx.x & (EXPERT_GROUP - 1);
     // Offset 16 of the logical warp: lane l (< 16) adds lane l + 16, which is the odd partner's
     // partial i = l. The even lane keeps the sums; the odd lane's become don't-cares.
-    float a[INKLING_GROUP];
+    float a[EXPERT_GROUP];
 #pragma unroll
-    for (int i = 0; i < INKLING_GROUP; ++i) {
+    for (int i = 0; i < EXPERT_GROUP; ++i) {
         a[i] = __fadd_rn(v[i], __shfl_down_sync(0xFFFFFFFFu, v[i], 1));
     }
     // Offsets 8, 4, 2, 1, lane l adding lane l + offset, all inside the even lane.
@@ -262,7 +262,7 @@ __device__ __forceinline__ float inkling_group_row_sum(float (&v)[INKLING_GROUP]
     float w[8];
 #pragma unroll
     for (int warp = 0; warp < 8; ++warp) {
-        w[warp] = __shfl_sync(0xFFFFFFFFu, a[0], (threadIdx.x & ~(INKLING_GROUP - 1)) + 2 * warp);
+        w[warp] = __shfl_sync(0xFFFFFFFFu, a[0], (threadIdx.x & ~(EXPERT_GROUP - 1)) + 2 * warp);
     }
 #pragma unroll
     for (int warp = 0; warp < 8; ++warp) {
@@ -279,16 +279,23 @@ __device__ __forceinline__ float inkling_group_row_sum(float (&v)[INKLING_GROUP]
     return w[0];
 }
 
+// An expert's first byte in a codes or scales plane: `stride` bytes apart when the caller states
+// one (each expert its own aligned tensor, as an arena holds them), else `dense` bytes apart (one
+// stacked [experts][rows][...] tensor, stride 0).
+__device__ __forceinline__ uint64_t expert_base(int local, uint64_t stride, uint64_t dense) {
+    return (uint64_t)local * (stride != 0 ? stride : dense);
+}
+
 // A decode band's NVFP4 projection with the router's choice read on the device, so no host ever
-// waits for it: blockIdx.x is a group of INKLING_GROUP_ROWS rows and blockIdx.y the band slot.
+// waits for it: blockIdx.x is a group of EXPERT_GROUP_ROWS rows and blockIdx.y the band slot.
 // indices[slot] is the global expert; this rank holds the contiguous run [first, first + owned)
 // of them, indexed from zero, and a block whose slot names an expert outside the run exits (the
 // mix gives that slot no share). Slot s reads input row s / row_slots: a token's top-k slots
 // share its row of the stream (the gate/up projection, row_slots = top-k, which covers a verify's
 // or a few lanes' rows in one launch), and the down projection's slots each read their own
 // activation (row_slots = 1). columns is a multiple of 16 (the arm refuses any other width).
-// grid (ceil(rows / INKLING_GROUP_ROWS), slots), block INKLING_MOE_BLOCK.
-extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_expert_band(
+// grid (ceil(rows / EXPERT_GROUP_ROWS), slots), block EXPERT_BLOCK.
+extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_nvfp4_band(
     const unsigned char* __restrict__ codes,
     const unsigned char* __restrict__ scales,
     const float* __restrict__ x,
@@ -299,7 +306,9 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_ex
     const int* __restrict__ indices,
     int first,
     int owned,
-    int row_slots) {
+    int row_slots,
+    uint64_t code_stride,
+    uint64_t scale_stride) {
     OPT_PDL_ENTRY();
     const int slot = blockIdx.y;
     const int local = indices[slot] - first;
@@ -308,37 +317,38 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_ex
     }
     __shared__ float e4m3[256];
     for (int code = threadIdx.x; code < 256; code += blockDim.x) {
-        e4m3[code] = inkling_e4m3((unsigned char)code);
+        e4m3[code] = expert_e4m3((unsigned char)code);
     }
     __syncthreads();
-    const int row = blockIdx.x * INKLING_GROUP_ROWS + (threadIdx.x / INKLING_GROUP);
-    const int q = threadIdx.x & (INKLING_GROUP - 1);
+    const int row = blockIdx.x * EXPERT_GROUP_ROWS + (threadIdx.x / EXPERT_GROUP);
+    const int q = threadIdx.x & (EXPERT_GROUP - 1);
     const int packed = (columns + 1) / 2;
     const int scale_columns = (columns + 15) / 16;
     const int live = row < rows ? row : rows - 1;
     const unsigned char* __restrict__ row_codes =
-        codes + ((uint64_t)local * rows + live) * packed;
+        codes + expert_base(local, code_stride, (uint64_t)rows * packed) + (uint64_t)live * packed;
     const unsigned char* __restrict__ row_scales =
-        scales + ((uint64_t)local * rows + live) * scale_columns;
+        scales + expert_base(local, scale_stride, (uint64_t)rows * scale_columns) +
+        (uint64_t)live * scale_columns;
     x += (uint64_t)(slot / (row_slots > 0 ? row_slots : 1)) * columns;
-    float v[INKLING_GROUP];
+    float v[EXPERT_GROUP];
 #pragma unroll
-    for (int i = 0; i < INKLING_GROUP; ++i) {
+    for (int i = 0; i < EXPERT_GROUP; ++i) {
         v[i] = 0.0f;
     }
 #pragma unroll 2
-    for (int base = INKLING_GROUP * q; base < columns; base += INKLING_MOE_BLOCK) {
+    for (int base = EXPERT_GROUP * q; base < columns; base += EXPERT_BLOCK) {
         const uint2 word = *reinterpret_cast<const uint2*>(row_codes + (base >> 1));
         const float block = e4m3[row_scales[base >> 4]];
         const float4* __restrict__ in = reinterpret_cast<const float4*>(x + base);
-        float weight[INKLING_GROUP];
+        float weight[EXPERT_GROUP];
         float half_weights[8];
-        inkling_e2m1x8(word.x, half_weights);
+        expert_e2m1x8(word.x, half_weights);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             weight[j] = half_weights[j];
         }
-        inkling_e2m1x8(word.y, half_weights);
+        expert_e2m1x8(word.y, half_weights);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             weight[8 + j] = half_weights[j];
@@ -352,14 +362,14 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_ex
             v[4 * f + 3] = __fadd_rn(v[4 * f + 3], __fmul_rn(__fmul_rn(weight[4 * f + 3], block), x4.w));
         }
     }
-    const float total = inkling_group_row_sum(v);
+    const float total = expert_group_row_sum(v);
     if (q == 0 && row < rows) {
         out[(uint64_t)slot * rows + row] = __fmul_rn(total, scale_2[local]);
     }
 }
 
 // One expert's MXFP8 matrix-vector product.
-extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_expert_matvec(
+extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_mxfp8_matvec(
     const unsigned char* __restrict__ codes,
     const unsigned char* __restrict__ scales,
     const float* __restrict__ x,
@@ -382,8 +392,8 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_ex
     x += (uint64_t)input_row * columns;
     out += (uint64_t)output_slot * rows;
     const int scale_columns = (columns + block - 1) / block;
-    __shared__ float scratch[INKLING_MOE_BLOCK / 32 + 1];
-    const float total = inkling_mxfp8_row(
+    __shared__ float scratch[EXPERT_BLOCK / 32 + 1];
+    const float total = expert_mxfp8_row(
         codes + (uint64_t)row * columns, scales + (uint64_t)row * scale_columns, x, columns, block,
         scratch);
     if (threadIdx.x == 0) {
@@ -391,10 +401,10 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_ex
     }
 }
 
-// inkling_nvfp4_expert_band for the MXFP8 layers: no per-expert factor, one ue8m0 code a block
+// expert_nvfp4_band for the MXFP8 layers: no per-expert factor, one ue8m0 code a block
 // of `block` columns (a multiple of 16, so a run of sixteen never straddles two), and
-// inkling_mxfp8_row's arithmetic for every row.
-extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_expert_band(
+// expert_mxfp8_row's arithmetic for every row.
+extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_mxfp8_band(
     const unsigned char* __restrict__ codes,
     const unsigned char* __restrict__ scales,
     const float* __restrict__ x,
@@ -405,37 +415,40 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_ex
     const int* __restrict__ indices,
     int first,
     int owned,
-    int row_slots) {
+    int row_slots,
+    uint64_t code_stride,
+    uint64_t scale_stride) {
     OPT_PDL_ENTRY();
     const int slot = blockIdx.y;
     const int local = indices[slot] - first;
     if (local < 0 || local >= owned || columns <= 0 || block <= 0) {
         return;
     }
-    const int row = blockIdx.x * INKLING_GROUP_ROWS + (threadIdx.x / INKLING_GROUP);
-    const int q = threadIdx.x & (INKLING_GROUP - 1);
+    const int row = blockIdx.x * EXPERT_GROUP_ROWS + (threadIdx.x / EXPERT_GROUP);
+    const int q = threadIdx.x & (EXPERT_GROUP - 1);
     const int scale_columns = (columns + block - 1) / block;
     const int live = row < rows ? row : rows - 1;
     const unsigned char* __restrict__ row_codes =
-        codes + ((uint64_t)local * rows + live) * columns;
+        codes + expert_base(local, code_stride, (uint64_t)rows * columns) + (uint64_t)live * columns;
     const unsigned char* __restrict__ row_scales =
-        scales + ((uint64_t)local * rows + live) * scale_columns;
+        scales + expert_base(local, scale_stride, (uint64_t)rows * scale_columns) +
+        (uint64_t)live * scale_columns;
     x += (uint64_t)(slot / (row_slots > 0 ? row_slots : 1)) * columns;
-    float v[INKLING_GROUP];
+    float v[EXPERT_GROUP];
 #pragma unroll
-    for (int i = 0; i < INKLING_GROUP; ++i) {
+    for (int i = 0; i < EXPERT_GROUP; ++i) {
         v[i] = 0.0f;
     }
 #pragma unroll 2
-    for (int base = INKLING_GROUP * q; base < columns; base += INKLING_MOE_BLOCK) {
+    for (int base = EXPERT_GROUP * q; base < columns; base += EXPERT_BLOCK) {
         const uint4 word = *reinterpret_cast<const uint4*>(row_codes + base);
-        const float scale = inkling_ue8m0(row_scales[base / block]);
+        const float scale = expert_ue8m0(row_scales[base / block]);
         const float4* __restrict__ in = reinterpret_cast<const float4*>(x + base);
         const unsigned int words[4] = {word.x, word.y, word.z, word.w};
 #pragma unroll
         for (int f = 0; f < 4; ++f) {
             float weight[4];
-            inkling_e4m3x4(words[f], weight);
+            expert_e4m3x4(words[f], weight);
             const float4 x4 = in[f];
             v[4 * f + 0] = __fadd_rn(v[4 * f + 0], __fmul_rn(__fmul_rn(weight[0], scale), x4.x));
             v[4 * f + 1] = __fadd_rn(v[4 * f + 1], __fmul_rn(__fmul_rn(weight[1], scale), x4.y));
@@ -443,62 +456,62 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_ex
             v[4 * f + 3] = __fadd_rn(v[4 * f + 3], __fmul_rn(__fmul_rn(weight[3], scale), x4.w));
         }
     }
-    const float total = inkling_group_row_sum(v);
+    const float total = expert_group_row_sum(v);
     if (q == 0 && row < rows) {
         out[(uint64_t)slot * rows + row] = total;
     }
 }
 
 // A chunk's expert projection over the (input row, output slot) pairs that chose one expert:
-// the prefill twin of the band kernels above. inkling_*_expert_matvec computes a pair a block
-// row, so every pair re-reads the expert's weights; here a block owns INKLING_GROUP_ROWS rows and
-// walks every pair of the expert INKLING_PAIRS at a time, so a weight run is loaded and decoded
+// the prefill twin of the band kernels above. expert_*_matvec computes a pair a block
+// row, so every pair re-reads the expert's weights; here a block owns EXPERT_GROUP_ROWS rows and
+// walks every pair of the expert EXPERT_PAIRS at a time, so a weight run is loaded and decoded
 // once a group and its product with the scale feeds each pair's term. A (row, pair) sum is still
-// the band kernels' - and so inkling_*_row's - term for term and tree for tree, which keeps the
-// chunked prefill's bits the row-at-a-time walk's. grid (ceil(rows / INKLING_GROUP_ROWS)), block
-// INKLING_MOE_BLOCK; plan holds `count` pairs, [input row, output slot] each.
-#ifndef INKLING_PAIRS
-#define INKLING_PAIRS 4
+// the band kernels' - and so expert_*_row's - term for term and tree for tree, which keeps the
+// chunked prefill's bits the row-at-a-time walk's. grid (ceil(rows / EXPERT_GROUP_ROWS)), block
+// EXPERT_BLOCK; plan holds `count` pairs, [input row, output slot] each.
+#ifndef EXPERT_PAIRS
+#define EXPERT_PAIRS 4
 #endif
-#ifndef INKLING_PAIRS_UNROLL
-#define INKLING_PAIRS_UNROLL 2
+#ifndef EXPERT_PAIRS_UNROLL
+#define EXPERT_PAIRS_UNROLL 2
 #endif
 // The column steps a pair walk keeps in flight together (an unroll pragma takes a constant).
-constexpr int kInklingPairsUnroll = INKLING_PAIRS_UNROLL;
+constexpr int kExpertPairsUnroll = EXPERT_PAIRS_UNROLL;
 
-// The sixteen weight-times-scale products of one run of an NVFP4 row, inkling_nvfp4_row's
+// The sixteen weight-times-scale products of one run of an NVFP4 row, expert_nvfp4_row's
 // __fmul_rn(weight, block) for each.
-__device__ __forceinline__ void inkling_nvfp4_run(const unsigned char* __restrict__ row_codes,
+__device__ __forceinline__ void expert_nvfp4_run(const unsigned char* __restrict__ row_codes,
                                                   const unsigned char* __restrict__ row_scales,
                                                   const float* __restrict__ e4m3, int base,
-                                                  float (&scaled)[INKLING_GROUP]) {
+                                                  float (&scaled)[EXPERT_GROUP]) {
     const uint2 word = *reinterpret_cast<const uint2*>(row_codes + (base >> 1));
     const float block = e4m3[row_scales[base >> 4]];
     float weight[8];
-    inkling_e2m1x8(word.x, weight);
+    expert_e2m1x8(word.x, weight);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         scaled[j] = __fmul_rn(weight[j], block);
     }
-    inkling_e2m1x8(word.y, weight);
+    expert_e2m1x8(word.y, weight);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         scaled[8 + j] = __fmul_rn(weight[j], block);
     }
 }
 
-// The same sixteen products for an MXFP8 row, inkling_mxfp8_row's __fmul_rn(weight, scale).
-__device__ __forceinline__ void inkling_mxfp8_run(const unsigned char* __restrict__ row_codes,
+// The same sixteen products for an MXFP8 row, expert_mxfp8_row's __fmul_rn(weight, scale).
+__device__ __forceinline__ void expert_mxfp8_run(const unsigned char* __restrict__ row_codes,
                                                   const unsigned char* __restrict__ row_scales,
                                                   int block, int base,
-                                                  float (&scaled)[INKLING_GROUP]) {
+                                                  float (&scaled)[EXPERT_GROUP]) {
     const uint4 word = *reinterpret_cast<const uint4*>(row_codes + base);
-    const float scale = inkling_ue8m0(row_scales[base / block]);
+    const float scale = expert_ue8m0(row_scales[base / block]);
     const unsigned int words[4] = {word.x, word.y, word.z, word.w};
 #pragma unroll
     for (int f = 0; f < 4; ++f) {
         float weight[4];
-        inkling_e4m3x4(words[f], weight);
+        expert_e4m3x4(words[f], weight);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             scaled[4 * f + j] = __fmul_rn(weight[j], scale);
@@ -511,21 +524,21 @@ __device__ __forceinline__ void inkling_mxfp8_run(const unsigned char* __restric
 // runs with 128-bit loads land on distinct banks (a quarter-warp's runs start at banks 20 q mod
 // 32: 0, 20, 8, 28, 16, 4, 24, 12). Read straight from global memory the same loads sit 64 bytes
 // apart and cost eight L1 wavefronts each, which is what held the walk to a third of its rate.
-#define INKLING_STAGE_RUN 20
-#define INKLING_STAGE (INKLING_MOE_BLOCK / INKLING_GROUP * INKLING_STAGE_RUN)
+#define EXPERT_STAGE_RUN 20
+#define EXPERT_STAGE (EXPERT_BLOCK / EXPERT_GROUP * EXPERT_STAGE_RUN)
 
 // The pairs a verify's item walk takes together. Its items hold one to a few slots, and four
 // pairs' accumulators held the walk to two blocks an SM: the down projection's 576-column rows
 // then ran at 120-160 GB/s. One pair a group reads an item's weights once a slot (from L2 after
 // the first) and keeps twice the blocks resident. Every pair's sum is its own chain in either
 // grouping, so the bits are the same.
-#define INKLING_ITEM_PAIRS 1
+#define EXPERT_ITEM_PAIRS 1
 
 // kSlots picks how `plan` names a pair: false, interleaved (input row, output slot) entries (the
 // host's grouping); true, a list of band slots, slot s reading input row s / row_slots (moe_plan's
-// sorted slots, see inkling_nvfp4_expert_items). kPairs is how many pairs a group walks together.
-template <bool kNvfp4, bool kSlots, int kPairs = INKLING_PAIRS>
-__device__ __forceinline__ void inkling_expert_pairs(const unsigned char* __restrict__ codes,
+// sorted slots, see expert_nvfp4_items). kPairs is how many pairs a group walks together.
+template <bool kNvfp4, bool kSlots, int kPairs = EXPERT_PAIRS>
+__device__ __forceinline__ void expert_pairs(const unsigned char* __restrict__ codes,
                                                      const unsigned char* __restrict__ scales,
                                                      const float* __restrict__ x,
                                                      float* __restrict__ out, int rows,
@@ -536,17 +549,17 @@ __device__ __forceinline__ void inkling_expert_pairs(const unsigned char* __rest
     auto input_row = [&](int pair) { return kSlots ? plan[pair] / row_slots : plan[2 * pair]; };
     auto output_slot = [&](int pair) { return kSlots ? plan[pair] : plan[2 * pair + 1]; };
     // The 128-bit pieces one stage holds, and how many a thread loads.
-    constexpr int kStagePieces = kPairs * INKLING_MOE_BLOCK / 4;
-    constexpr int kStageLoads = (kStagePieces + INKLING_MOE_BLOCK - 1) / INKLING_MOE_BLOCK;
-    __shared__ __align__(16) float staged[2][kPairs * INKLING_STAGE];
-    const int row = blockIdx.x * INKLING_GROUP_ROWS + (threadIdx.x / INKLING_GROUP);
-    const int q = threadIdx.x & (INKLING_GROUP - 1);
+    constexpr int kStagePieces = kPairs * EXPERT_BLOCK / 4;
+    constexpr int kStageLoads = (kStagePieces + EXPERT_BLOCK - 1) / EXPERT_BLOCK;
+    __shared__ __align__(16) float staged[2][kPairs * EXPERT_STAGE];
+    const int row = blockIdx.x * EXPERT_GROUP_ROWS + (threadIdx.x / EXPERT_GROUP);
+    const int q = threadIdx.x & (EXPERT_GROUP - 1);
     const int live = row < rows ? row : rows - 1;
     const int code_row = kNvfp4 ? (columns + 1) / 2 : columns;
     const int scale_row = kNvfp4 ? (columns + 15) / 16 : (columns + block - 1) / block;
     const unsigned char* __restrict__ row_codes = codes + (uint64_t)live * code_row;
     const unsigned char* __restrict__ row_scales = scales + (uint64_t)live * scale_row;
-    const int steps = (columns + INKLING_MOE_BLOCK - 1) / INKLING_MOE_BLOCK;
+    const int steps = (columns + EXPERT_BLOCK - 1) / EXPERT_BLOCK;
     for (int group = 0; group < count; group += kPairs) {
         const int here = count - group < kPairs ? count - group : kPairs;
         // This thread's pieces of every stage: piece = pair * 64 + run * 4 + quarter.
@@ -556,18 +569,18 @@ __device__ __forceinline__ void inkling_expert_pairs(const unsigned char* __rest
         bool loads[kStageLoads];
 #pragma unroll
         for (int l = 0; l < kStageLoads; ++l) {
-            const int piece = threadIdx.x + l * INKLING_MOE_BLOCK;
-            const int pair = piece / (INKLING_MOE_BLOCK / 4);
-            offset[l] = 4 * (piece % (INKLING_MOE_BLOCK / 4));
+            const int piece = threadIdx.x + l * EXPERT_BLOCK;
+            const int pair = piece / (EXPERT_BLOCK / 4);
+            offset[l] = 4 * (piece % (EXPERT_BLOCK / 4));
             loads[l] = piece < kStagePieces && pair < here;
             source[l] = x + (uint64_t)(loads[l] ? input_row(group + pair) : 0) * columns;
-            target[l] = pair * INKLING_STAGE + (offset[l] / INKLING_GROUP) * INKLING_STAGE_RUN +
-                        offset[l] % INKLING_GROUP;
+            target[l] = pair * EXPERT_STAGE + (offset[l] / EXPERT_GROUP) * EXPERT_STAGE_RUN +
+                        offset[l] % EXPERT_GROUP;
         }
         auto fetch = [&](int step, float4 (&value)[kStageLoads]) {
 #pragma unroll
             for (int l = 0; l < kStageLoads; ++l) {
-                const int column = step * INKLING_MOE_BLOCK + offset[l];
+                const int column = step * EXPERT_BLOCK + offset[l];
                 value[l] = loads[l] && column < columns
                                ? *reinterpret_cast<const float4*>(source[l] + column)
                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -576,7 +589,7 @@ __device__ __forceinline__ void inkling_expert_pairs(const unsigned char* __rest
         auto stage = [&](int buffer, const float4 (&value)[kStageLoads]) {
 #pragma unroll
             for (int l = 0; l < kStageLoads; ++l) {
-                if (threadIdx.x + l * INKLING_MOE_BLOCK < kStagePieces) {
+                if (threadIdx.x + l * EXPERT_BLOCK < kStagePieces) {
                     *reinterpret_cast<float4*>(&staged[buffer][target[l]]) = value[l];
                 }
             }
@@ -585,11 +598,11 @@ __device__ __forceinline__ void inkling_expert_pairs(const unsigned char* __rest
         fetch(0, pending);
         stage(0, pending);
         __syncthreads();
-        float v[kPairs][INKLING_GROUP];
+        float v[kPairs][EXPERT_GROUP];
 #pragma unroll
         for (int p = 0; p < kPairs; ++p) {
 #pragma unroll
-            for (int i = 0; i < INKLING_GROUP; ++i) {
+            for (int i = 0; i < EXPERT_GROUP; ++i) {
                 v[p][i] = 0.0f;
             }
         }
@@ -598,18 +611,18 @@ __device__ __forceinline__ void inkling_expert_pairs(const unsigned char* __rest
             if (step + 1 < steps) {
                 fetch(step + 1, pending);
             }
-            const int base = step * INKLING_MOE_BLOCK + INKLING_GROUP * q;
+            const int base = step * EXPERT_BLOCK + EXPERT_GROUP * q;
             if (base < columns) {
-                float scaled[INKLING_GROUP];
+                float scaled[EXPERT_GROUP];
                 if (kNvfp4) {
-                    inkling_nvfp4_run(row_codes, row_scales, e4m3, base, scaled);
+                    expert_nvfp4_run(row_codes, row_scales, e4m3, base, scaled);
                 } else {
-                    inkling_mxfp8_run(row_codes, row_scales, block, base, scaled);
+                    expert_mxfp8_run(row_codes, row_scales, block, base, scaled);
                 }
 #pragma unroll
                 for (int p = 0; p < kPairs; ++p) {
                     if (p < here) {
-                        const float* in = &staged[current][p * INKLING_STAGE + q * INKLING_STAGE_RUN];
+                        const float* in = &staged[current][p * EXPERT_STAGE + q * EXPERT_STAGE_RUN];
 #pragma unroll
                         for (int f = 0; f < 4; ++f) {
                             const float4 x4 = *reinterpret_cast<const float4*>(in + 4 * f);
@@ -628,7 +641,7 @@ __device__ __forceinline__ void inkling_expert_pairs(const unsigned char* __rest
         }
 #pragma unroll
         for (int p = 0; p < kPairs; ++p) {
-            const float total = inkling_group_row_sum(v[p]);
+            const float total = expert_group_row_sum(v[p]);
             if (q == 0 && row < rows && p < here) {
                 const int slot = output_slot(group + p);
                 out[(uint64_t)slot * rows + row] = kNvfp4 ? __fmul_rn(total, scale_2) : total;
@@ -637,7 +650,7 @@ __device__ __forceinline__ void inkling_expert_pairs(const unsigned char* __rest
     }
 }
 
-extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_expert_pairs(
+extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_nvfp4_pairs(
     const unsigned char* __restrict__ codes,
     const unsigned char* __restrict__ scales,
     const float* __restrict__ x,
@@ -653,14 +666,14 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_ex
     }
     __shared__ float e4m3[256];
     for (int code = threadIdx.x; code < 256; code += blockDim.x) {
-        e4m3[code] = inkling_e4m3((unsigned char)code);
+        e4m3[code] = expert_e4m3((unsigned char)code);
     }
     __syncthreads();
-    inkling_expert_pairs<true, false>(codes, scales, x, out, rows, columns, 16, scale_2, plan, count,
+    expert_pairs<true, false>(codes, scales, x, out, rows, columns, 16, scale_2, plan, count,
                                       e4m3, 1);
 }
 
-extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_expert_pairs(
+extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_mxfp8_pairs(
     const unsigned char* __restrict__ codes,
     const unsigned char* __restrict__ scales,
     const float* __restrict__ x,
@@ -674,7 +687,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_ex
     if (columns <= 0 || count <= 0 || block <= 0) {
         return;
     }
-    inkling_expert_pairs<false, false>(codes, scales, x, out, rows, columns, block, 1.0f, plan,
+    expert_pairs<false, false>(codes, scales, x, out, rows, columns, block, 1.0f, plan,
                                        count, nullptr, 1);
 }
 
@@ -684,11 +697,11 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_ex
 // once a slot as the band reads it. Item n is (local expert, first, count, n) and its slots are
 // sorted[first .. first + count); slot s reads input row s / row_slots (the token's row of the
 // stream for gate/up, row_slots = top-k; the slot's own activation for down, row_slots = 1) and
-// lands in out[s][rows]. A block past *item_count exits. Every output is inkling_expert_pairs'
+// lands in out[s][rows]. A block past *item_count exits. Every output is expert_pairs'
 // arithmetic, so a slot's bits are the band's and the host-grouped walk's. scale_2 is the layer's
 // per-expert vector on the device.
-// grid (ceil(rows / INKLING_GROUP_ROWS), the plan's most items), block INKLING_MOE_BLOCK.
-extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_expert_items(
+// grid (ceil(rows / EXPERT_GROUP_ROWS), the plan's most items), block EXPERT_BLOCK.
+extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_nvfp4_items(
     const unsigned char* __restrict__ codes,
     const unsigned char* __restrict__ scales,
     const float* __restrict__ x,
@@ -699,7 +712,9 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_ex
     const int* __restrict__ sorted,
     const int* __restrict__ items,
     const int* __restrict__ item_count,
-    int row_slots) {
+    int row_slots,
+    uint64_t code_stride,
+    uint64_t scale_stride) {
     OPT_PDL_ENTRY();
     const int n = blockIdx.y;
     if (columns <= 0 || row_slots <= 0 || n >= *item_count) {
@@ -713,18 +728,19 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_nvfp4_ex
     }
     __shared__ float e4m3[256];
     for (int code = threadIdx.x; code < 256; code += blockDim.x) {
-        e4m3[code] = inkling_e4m3((unsigned char)code);
+        e4m3[code] = expert_e4m3((unsigned char)code);
     }
     __syncthreads();
     const uint64_t packed = (uint64_t)(columns + 1) / 2;
     const uint64_t scale_columns = (uint64_t)(columns + 15) / 16;
-    inkling_expert_pairs<true, true, INKLING_ITEM_PAIRS>(
-        codes + (uint64_t)local * rows * packed, scales + (uint64_t)local * rows * scale_columns, x,
+    expert_pairs<true, true, EXPERT_ITEM_PAIRS>(
+        codes + expert_base(local, code_stride, (uint64_t)rows * packed),
+        scales + expert_base(local, scale_stride, (uint64_t)rows * scale_columns), x,
         out, rows, columns, 16, scale_2[local], sorted + first, count, e4m3, row_slots);
 }
 
-// inkling_nvfp4_expert_items for the MXFP8 layers: one ue8m0 code a block of `block` columns.
-extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_expert_items(
+// expert_nvfp4_items for the MXFP8 layers: one ue8m0 code a block of `block` columns.
+extern "C" __global__ void __launch_bounds__(EXPERT_BLOCK) expert_mxfp8_items(
     const unsigned char* __restrict__ codes,
     const unsigned char* __restrict__ scales,
     const float* __restrict__ x,
@@ -735,7 +751,9 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_ex
     const int* __restrict__ sorted,
     const int* __restrict__ items,
     const int* __restrict__ item_count,
-    int row_slots) {
+    int row_slots,
+    uint64_t code_stride,
+    uint64_t scale_stride) {
     OPT_PDL_ENTRY();
     const int n = blockIdx.y;
     if (columns <= 0 || block <= 0 || row_slots <= 0 || n >= *item_count) {
@@ -748,8 +766,9 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_ex
         return;
     }
     const uint64_t scale_columns = (uint64_t)(columns + block - 1) / block;
-    inkling_expert_pairs<false, true, INKLING_ITEM_PAIRS>(
-        codes + (uint64_t)local * rows * columns, scales + (uint64_t)local * rows * scale_columns, x,
+    expert_pairs<false, true, EXPERT_ITEM_PAIRS>(
+        codes + expert_base(local, code_stride, (uint64_t)rows * columns),
+        scales + expert_base(local, scale_stride, (uint64_t)rows * scale_columns), x,
         out, rows, columns, block, 1.0f, sorted + first, count, nullptr, row_slots);
 }
 
@@ -758,7 +777,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_MOE_BLOCK) inkling_mxfp8_ex
 // thread a slot, the grid striding over the slots; the band's replacement for the host's copy of
 // the shares. `local`, when not null, gets the slot's expert as this rank numbers its experts,
 // -1 for another rank's: the ids the shared plan (moe_plan, MOE_PLAN_DROP) sorts.
-extern "C" __global__ void __launch_bounds__(64) inkling_band_shares(
+extern "C" __global__ void __launch_bounds__(64) expert_band_shares(
     const int* __restrict__ indices,
     const float* __restrict__ shares,
     float* __restrict__ out,
@@ -790,10 +809,10 @@ extern "C" __global__ void __launch_bounds__(64) inkling_band_shares(
 // the warps' bests itself, one barrier a pick (the warps' bests alternate between two buffers, so
 // a pick's writes never meet the previous pick's reads). The bias is a weight and is loaded before
 // the previous kernel ends.
-#define INKLING_ROUTER_THREADS 128
+#define EXPERT_ROUTER_THREADS 128
 // The experts a thread holds: the capacity over the block, one bit of the chosen mask each.
-#define INKLING_ROUTER_HELD 32
-extern "C" __global__ void __launch_bounds__(INKLING_ROUTER_THREADS) inkling_router_topk(
+#define EXPERT_ROUTER_HELD 32
+extern "C" __global__ void __launch_bounds__(EXPERT_ROUTER_THREADS) expert_router_topk(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
     int* __restrict__ indices,
@@ -804,7 +823,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_ROUTER_THREADS) inkling_rou
     OPT_PDL_LAUNCH();
     const int stride = blockDim.x;
     if (experts <= 0 || top_k <= 0 || top_k > experts || top_k > 64 ||
-        experts > INKLING_ROUTER_HELD * stride) {
+        experts > EXPERT_ROUTER_HELD * stride) {
         return;
     }
     // One block a row: a prefill chunk routes every row of the chunk, a decode step its one row
@@ -818,12 +837,12 @@ extern "C" __global__ void __launch_bounds__(INKLING_ROUTER_THREADS) inkling_rou
         return;
     }
     __shared__ float scores[capacity];
-    __shared__ float best_scores[2][INKLING_ROUTER_THREADS / 32];
-    __shared__ int best_experts[2][INKLING_ROUTER_THREADS / 32];
+    __shared__ float best_scores[2][EXPERT_ROUTER_THREADS / 32];
+    __shared__ int best_experts[2][EXPERT_ROUTER_THREADS / 32];
     __shared__ int chosen[64];
-    float ranked[INKLING_ROUTER_HELD];
+    float ranked[EXPERT_ROUTER_HELD];
 #pragma unroll
-    for (int k = 0; k < INKLING_ROUTER_HELD; ++k) {
+    for (int k = 0; k < EXPERT_ROUTER_HELD; ++k) {
         const int expert = threadIdx.x + k * stride;
         if (expert >= experts) {
             break;
@@ -832,7 +851,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_ROUTER_THREADS) inkling_rou
     }
     OPT_PDL_WAIT();
 #pragma unroll
-    for (int k = 0; k < INKLING_ROUTER_HELD; ++k) {
+    for (int k = 0; k < EXPERT_ROUTER_HELD; ++k) {
         const int expert = threadIdx.x + k * stride;
         if (expert >= experts) {
             break;
@@ -849,7 +868,7 @@ extern "C" __global__ void __launch_bounds__(INKLING_ROUTER_THREADS) inkling_rou
         int best = -1;
         float best_score = -INFINITY;
 #pragma unroll
-        for (int k = 0; k < INKLING_ROUTER_HELD; ++k) {
+        for (int k = 0; k < EXPERT_ROUTER_HELD; ++k) {
             const int expert = threadIdx.x + k * stride;
             if (expert >= experts) {
                 break;

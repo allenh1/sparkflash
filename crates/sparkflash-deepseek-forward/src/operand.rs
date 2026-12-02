@@ -394,27 +394,27 @@ mod tests {
         assert_eq!(qwen.grid_bytes, 0);
         assert_eq!(qwen.tensor_wide, NvFp4Wide::Folded);
         assert_eq!(qwen.total_bytes(), 512 * 320 + 8);
-        let inkling = ScalePlanes::of(StoredFormat::NVFP4_INKLING_16, 512, 5120);
+        let inkling = ScalePlanes::of(StoredFormat::NVFP4_OUTER_16, 512, 5120);
         assert_eq!(inkling.group_bytes, qwen.group_bytes);
-        assert_eq!(inkling.tensor_wide, NvFp4Wide::Inkling);
+        assert_eq!(inkling.tensor_wide, NvFp4Wide::Outer);
     }
 
     #[test]
     fn the_two_nvfp4_conventions_are_not_one_format() {
-        assert!(!StoredFormat::NVFP4_FOLDED_16.same_arithmetic(StoredFormat::NVFP4_INKLING_16));
+        assert!(!StoredFormat::NVFP4_FOLDED_16.same_arithmetic(StoredFormat::NVFP4_OUTER_16));
         assert_eq!(
             ActivationForm::of(StoredFormat::NVFP4_FOLDED_16),
             Some(ActivationForm::Bf16Rows)
         );
         let names = |symbol: &str| match symbol {
             "qwen_nvfp4" => Some(StoredFormat::NVFP4_FOLDED_16),
-            "inkling_nvfp4" => Some(StoredFormat::NVFP4_INKLING_16),
+            "inkling_nvfp4" => Some(StoredFormat::NVFP4_OUTER_16),
             _ => None,
         };
         assert_eq!(
             choose(
                 Part::Moe,
-                StoredFormat::NVFP4_INKLING_16,
+                StoredFormat::NVFP4_OUTER_16,
                 &["qwen_nvfp4", "inkling_nvfp4"],
                 &names
             ),

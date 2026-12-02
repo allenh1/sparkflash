@@ -278,6 +278,14 @@ pub fn rank_attention_geometry(
                     shapes.push((names.q_norm, (gqa.head_dim, 1)));
                     shapes.push((names.k_norm, (gqa.head_dim, 1)));
                 }
+                // A sparse grouped-query block's mean-pooled indexer, whole on every rank: its
+                // one projection (the index heads, then the one raw key head) and its two gains.
+                if crate::plan::layer_claim_if(layer, names.index_qk).is_some() {
+                    let index = config.index_head_dim;
+                    shapes.push((names.index_qk, ((config.index_n_heads + 1) * index, dim)));
+                    shapes.push((names.index_q_norm, (index, 1)));
+                    shapes.push((names.index_k_norm, (index, 1)));
+                }
                 shapes
             }
             // A Gated DeltaNet block: every projection whole on every rank, as the resident plan
@@ -335,13 +343,36 @@ pub fn rank_attention_geometry(
                     .map_err(|error| format!("rank_attention_geometry: {error}"))?
             }
             Mixer::Mla => Vec::new(),
-            // Relative attention (doc 09 A) has no device body yet: refused by name rather
-            // than planned as DeepSeek's MLA.
-            Mixer::Relative { .. } => {
-                return Err(format!(
-                    "rank_attention_geometry: layer {layer} is a relative-attention block, which \
-                     the device walk does not run yet"
-                ));
+            // Relative attention (doc 09 A) split by heads, as its layout states: the query,
+            // relative-state, gate and sink projections take the rank's heads, the key and value
+            // projections (and a full layer's tap projections) its key/value heads, and wo its
+            // inner axis (a partial the base sums).
+            Mixer::Relative { geometry, windowed } => {
+                let heads = split(geometry.heads, "heads", "relative attention")?;
+                let kv_heads = split(geometry.kv_heads, "key/value heads", "relative attention")?;
+                let (query, kv) = (heads * geometry.head_dim, kv_heads * geometry.head_dim);
+                let names = tensor::RELATIVE_TENSORS;
+                let mut shapes = vec![
+                    (names.q, (query, dim)),
+                    (names.k, (kv, dim)),
+                    (names.v, (kv, dim)),
+                    (names.o, (dim, query)),
+                    (names.rel, (heads * geometry.d_rel, dim)),
+                    (names.gate, (query, dim)),
+                    (names.sink, (heads, dim)),
+                ];
+                if !windowed {
+                    let taps = config.short_conv.map(|conv| conv.kernel).ok_or_else(|| {
+                        format!(
+                            "rank_attention_geometry: layer {layer}'s relative attention \
+                                 reads a short convolution and the stack states none"
+                        )
+                    })?;
+                    for name in names.conv_proj {
+                        shapes.push((name, (kv_heads * taps, dim)));
+                    }
+                }
+                shapes
             }
         };
         if !stacked.is_empty() {
@@ -473,6 +504,11 @@ pub fn rank_attention_plan_shapes(
         }
     }
     for layer in crate::plan::layers_with_fact("index_source", true) {
+        // A grouped-query block's indexer is the mean-pooled one, stated with its block above;
+        // `wq_b` is the latent indexer's query projection, which only an MLA block claims.
+        if matches!(config.mixer(layer), Ok(Mixer::Gqa(_))) {
+            continue;
+        }
         map.insert(
             crate::plan::layer_claim(layer, "attn.indexer.wq_b.weight").to_owned(),
             (
@@ -1122,6 +1158,9 @@ pub enum Matrix {
     Up,
     /// Down projection (w2).
     Down,
+    /// The gate and up projections in one matrix, their rows interleaved (w13: row `2c` the
+    /// gate of column `c`, `2c + 1` its up; `moe.gate_up = interleaved`).
+    GateUp,
 }
 
 impl Matrix {
@@ -1132,6 +1171,7 @@ impl Matrix {
             Self::Gate => "w1",
             Self::Up => "w3",
             Self::Down => "w2",
+            Self::GateUp => "w13",
         }
     }
 }
@@ -1197,6 +1237,15 @@ impl MoeBind {
         Some([
             *self.routed.get(&(layer, expert, Matrix::Gate))?,
             *self.routed.get(&(layer, expert, Matrix::Up))?,
+            *self.routed.get(&(layer, expert, Matrix::Down))?,
+        ])
+    }
+
+    /// One routed expert's interleaved gate/up (`w13`) and down, if both bound.
+    #[must_use]
+    pub fn expert_interleaved(&self, layer: usize, expert: usize) -> Option<[MatrixBind; 2]> {
+        Some([
+            *self.routed.get(&(layer, expert, Matrix::GateUp))?,
             *self.routed.get(&(layer, expert, Matrix::Down))?,
         ])
     }
@@ -1334,6 +1383,7 @@ fn matrix_and_scale(name: &str) -> Option<(Matrix, bool)> {
         "w1" => Matrix::Gate,
         "w3" => Matrix::Up,
         "w2" => Matrix::Down,
+        "w13" => Matrix::GateUp,
         _ => return None,
     };
     Some((matrix, scale))
@@ -1499,6 +1549,20 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
     let mut down: BTreeSet<String> = BTreeSet::new();
     let mut shared: BTreeSet<String> = BTreeSet::new();
     let mut router: BTreeSet<String> = BTreeSet::new();
+    // The description states how the routed gate and up rows are stored (a stack that
+    // interleaves them stores the one `w13`) and whether a shared expert stands beside them
+    // (Inkling's stack has none, and claims none).
+    let values = crate::plan::description().values();
+    let gate_up_matrices: &[Matrix] = if values.stated().interleaved_gate_up {
+        &[Matrix::GateUp]
+    } else {
+        &[Matrix::Gate, Matrix::Up]
+    };
+    let shared_matrices: &[Matrix] = if values.n_shared_experts == 0 {
+        &[]
+    } else {
+        &[Matrix::Gate, Matrix::Up, Matrix::Down]
+    };
     for layer in 0..config.n_layers {
         // A dense-FFN block carries no MoE class: its gated MLP is staged with the shared experts'
         // gather ([crate::plan::layer_mlp]).
@@ -1513,7 +1577,7 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
                 format.tensor_wide()
             });
         for expert in 0..config.n_routed_experts {
-            for matrix in [Matrix::Gate, Matrix::Up] {
+            for &matrix in gate_up_matrices {
                 let base = crate::plan::layer_claim(
                     layer,
                     &format!("ffn.experts.{expert}.{}.weight", matrix.as_str()),
@@ -1529,7 +1593,7 @@ pub fn moe_expected_sets(config: &ModelConfig) -> MoeExpectedSets {
             down.insert(scale_of(&base));
             down.extend(wide_leaf_names(&base, wide));
         }
-        for matrix in [Matrix::Gate, Matrix::Up, Matrix::Down] {
+        for &matrix in shared_matrices {
             let base = crate::plan::layer_claim(
                 layer,
                 &format!("ffn.shared_experts.{}.weight", matrix.as_str()),
@@ -1571,7 +1635,7 @@ fn wide_leaf_names(base: &str, wide: sparkflash_model::format::NvFp4Wide) -> Vec
 fn wide_leaf(name: &str) -> Option<(Matrix, usize)> {
     use sparkflash_model::format::NvFp4Wide;
     let (matrix_name, leaf) = name.rsplit_once('.')?;
-    let index = [NvFp4Wide::Folded, NvFp4Wide::Inkling]
+    let index = [NvFp4Wide::Folded, NvFp4Wide::Outer]
         .into_iter()
         .find_map(|wide| wide.leaves()?.iter().position(|known| *known == leaf))?;
     let (matrix, _) = matrix_and_scale(&format!("{matrix_name}.weight"))?;
@@ -1631,7 +1695,7 @@ pub fn bind_rank_moe(
                         Some(slice.ptr);
                     match matrix {
                         Matrix::Down => &mut routed_down,
-                        Matrix::Gate | Matrix::Up => &mut routed_gate_up,
+                        Matrix::Gate | Matrix::Up | Matrix::GateUp => &mut routed_gate_up,
                     }
                     .insert(shard.name.clone());
                     continue;
@@ -1647,7 +1711,7 @@ pub fn bind_rank_moe(
                 let scale = scale_of(&shard.name);
                 let set = match matrix {
                     Matrix::Down => &mut routed_down,
-                    Matrix::Gate | Matrix::Up => &mut routed_gate_up,
+                    Matrix::Gate | Matrix::Up | Matrix::GateUp => &mut routed_gate_up,
                 };
                 set.insert(shard.name.clone());
                 set.insert(scale);

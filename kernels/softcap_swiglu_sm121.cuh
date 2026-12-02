@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// kernels/inkling_softcap_sm121.cuh
+// kernels/softcap_swiglu_sm121.cuh
 //
 // Inkling-2-Small's softcapped SwiGLU, the one expression both of its expert activations
-// evaluate: the f32 epilogue kernel (inkling_softcapped_swiglu, kernels/inkling_epilogue_sm121.cu)
+// evaluate: the f32 epilogue kernel (epilogue_softcapped_swiglu, kernels/softcap_epilogue_sm121.cu)
 // and the grouped W4A16 MMA's gate_up epilogue (bulk_moe_gate_up_capped,
 // kernels/bulk_prefill_sm121.cu). It is self-contained - expf and the IEEE intrinsics, no
 // shared memory, no kernel symbols - so either image includes it without the other's ABI.
@@ -23,12 +23,12 @@
 //     out = softcap(gate, gate_cap) * sigmoid(gate) * softcap(up, up_cap)
 //     softcap(x, cap) = tanh(x / cap) * cap, or x itself when cap is not positive
 
-#ifndef SPARKFLASH_INKLING_SOFTCAP_SM121_CUH
-#define SPARKFLASH_INKLING_SOFTCAP_SM121_CUH
+#ifndef SPARKFLASH_SOFTCAP_SWIGLU_SM121_CUH
+#define SPARKFLASH_SOFTCAP_SWIGLU_SM121_CUH
 
 // tanh through exp, so the epilogue depends only on expf and the same expression is available
 // to the clang syntax probe's stub. Saturating the input keeps the exponent finite.
-__device__ __forceinline__ float inkling_tanh(float value) {
+__device__ __forceinline__ float softcap_tanh(float value) {
     if (value > 20.0f) {
         return 1.0f;
     }
@@ -39,17 +39,17 @@ __device__ __forceinline__ float inkling_tanh(float value) {
     return __fdiv_rn(__fadd_rn(exponential, -1.0f), __fadd_rn(exponential, 1.0f));
 }
 
-__device__ __forceinline__ float inkling_sigmoid(float value) {
+__device__ __forceinline__ float softcap_sigmoid(float value) {
     return __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-value)));
 }
 
 // softcap(x) = tanh(x / cap) * cap: the cap multiplies back, or the activation would be the tanh
 // itself and the branch would lose its scale.
-__device__ __forceinline__ float inkling_softcapped_swiglu_value(float gate, float up,
+__device__ __forceinline__ float softcapped_swiglu_value(float gate, float up,
                                                                  float gate_cap, float up_cap) {
-    const float gated = gate_cap > 0.0f ? inkling_tanh(gate / gate_cap) * gate_cap : gate;
-    const float capped_up = up_cap > 0.0f ? inkling_tanh(up / up_cap) * up_cap : up;
-    return __fmul_rn(__fmul_rn(gated, inkling_sigmoid(gate)), capped_up);
+    const float gated = gate_cap > 0.0f ? softcap_tanh(gate / gate_cap) * gate_cap : gate;
+    const float capped_up = up_cap > 0.0f ? softcap_tanh(up / up_cap) * up_cap : up;
+    return __fmul_rn(__fmul_rn(gated, softcap_sigmoid(gate)), capped_up);
 }
 
 #endif

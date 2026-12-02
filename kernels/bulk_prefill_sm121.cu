@@ -74,7 +74,7 @@
 // block-scaled FP8 experts run their grouped prefill MMA on the same body (D95).
 #include "shared_prefill_mma_sm121.cuh"
 // Inkling-2-Small's softcapped SwiGLU, the activation bulk_moe_gate_up_capped applies.
-#include "inkling_softcap_sm121.cuh"
+#include "softcap_swiglu_sm121.cuh"
 // The packed BF16 form, which bulk_dense_rows reads where the launch names a packed copy.
 #include "bf16_packed_sm121.cuh"
 
@@ -883,14 +883,14 @@ using BulkStage = BulkStageOf<false>;
 // three.
 #define BULK_STAGES_MX8 2
 
-// A ue8m0 code as the f32 power of two the pair walk multiplies by (inkling_ue8m0): the code is
+// A ue8m0 code as the f32 power of two the pair walk multiplies by (expert_ue8m0): the code is
 // the biased exponent itself.
 __device__ __forceinline__ float bulk_ue8m0(unsigned int code) {
     return __uint_as_float((code & 0xffu) << 23);
 }
 
 // Two E4M3 codes (the low 16 bits of `pair`, the even column low) times their block's power of
-// two, as a bf16x2: the f32 product the pair walk forms (its E4M3 value times inkling_ue8m0),
+// two, as a bf16x2: the f32 product the pair walk forms (its E4M3 value times expert_ue8m0),
 // then rounded to bf16, which is exact under every scale code the host admits (all but 1 and 2,
 // where the smallest E4M3 step times 2^(code - 127) falls under bf16's subnormal step; code 0
 // scales to zero and an f32 overflow is infinite in both walks).
@@ -946,13 +946,13 @@ struct BulkSiluSwiglu {
 };
 // Inkling-2-Small's w13 interleaves them, row 2c the gate of column c and 2c + 1 its up: the
 // host points entries 2/3 one row past 0/1 and a column is two rows on. The activation is the
-// softcapped SwiGLU (kernels/inkling_softcap_sm121.cuh) of the scaled sums.
+// softcapped SwiGLU (kernels/softcap_swiglu_sm121.cuh) of the scaled sums.
 struct BulkSoftcapSwiglu {
     static constexpr int kGateUpRows = 2;
     float gate_cap;
     float up_cap;
     __device__ __forceinline__ float activate(float gate, float up, float g2, float u2) const {
-        return inkling_softcapped_swiglu_value(gate * g2, up * u2, gate_cap, up_cap);
+        return softcapped_swiglu_value(gate * g2, up * u2, gate_cap, up_cap);
     }
 };
 

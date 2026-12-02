@@ -81,7 +81,7 @@ pub fn plan_from_checkpoint(world: usize, rank: usize) -> Result<EnginePlan, Con
 /// An unreadable `config.json`, or a checkpoint the plan refuses.
 pub fn plan_from_path(dir: &Path, world: usize, rank: usize) -> Result<EnginePlan, ConfigError> {
     let config = dir.join("config.json");
-    EnginePlan::from_path(&config, Target::Sm121, world, rank)
+    EnginePlan::walk_from_path(&config, Target::Sm121, world, rank)
         .map_err(|error| format!("the checkpoint plan {}: {error}", config.display()))
 }
 
@@ -251,6 +251,9 @@ pub struct Description {
     tap_layers: Box<[usize]>,
     /// Each language block's steps, decided once at open from its parts ([language_steps]).
     steps: Vec<BlockSteps>,
+    /// The draft stack's stage, where it is a copy of a grouped-query language block
+    /// ([stated_stage]): its block index and the stated block it runs as.
+    stage: Option<(usize, StatedBlock)>,
 }
 
 impl std::fmt::Debug for Description {
@@ -269,11 +272,31 @@ impl Description {
     /// # Errors
     /// A plan whose facts do not fill the value object.
     pub fn new(plan: EnginePlan) -> Result<Self, ConfigError> {
-        std::sync::atomic::AtomicUsize::store(
-            &WORLD_VALUE,
-            plan.tp().world(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        Self::opened(plan, crate_arithmetic())
+    }
+
+    /// Index a plan as [Description::new] does under the named opt-out
+    /// `diagnostics.crate_arithmetic`, whatever the profile says: the stated facts its crate ran
+    /// its own way run the crate's way ([sparkflash_engine::described::CRATE_ARITHMETIC]).
+    ///
+    /// # Errors
+    /// As [Description::new].
+    pub fn at_crate_arithmetic(plan: EnginePlan) -> Result<Self, ConfigError> {
+        Self::opened(plan, true)
+    }
+
+    fn opened(plan: EnginePlan, crate_arithmetic: bool) -> Result<Self, ConfigError> {
+        // The per-rank widths read the plan's world while the index is built. Indexing a plan is
+        // not installing it: the installed plan's world comes back after, so a description built
+        // beside the installed one (a test's second model) leaves every per-rank width alone.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let installed = AtomicUsize::swap(&WORLD_VALUE, plan.tp().world(), Ordering::Relaxed);
+        let opened = Self::indexed(plan, crate_arithmetic);
+        AtomicUsize::store(&WORLD_VALUE, installed, Ordering::Relaxed);
+        opened
+    }
+
+    fn indexed(plan: EnginePlan, crate_arithmetic: bool) -> Result<Self, ConfigError> {
         let values = values_from_plan(&plan)?;
         let mut tensors = BTreeMap::new();
         // The forward reads every tensor by the base's name: a layout slot where the checkpoint
@@ -351,7 +374,8 @@ impl Description {
                 })
             })
             .unwrap_or_default();
-        let steps = language_steps(&plan, &values)?;
+        let steps = language_steps(&plan, &values, crate_arithmetic)?;
+        let stage = stated_stage(&plan, values.stated().is_release(), &steps, &claims);
         Ok(Self {
             plan,
             values,
@@ -361,7 +385,17 @@ impl Description {
             operands,
             tap_layers,
             steps,
+            stage,
         })
+    }
+
+    /// The draft stack's stage when it is a stated copy of a grouped-query language block: its
+    /// block index (past the language blocks) and the block it runs as ([stated_stage]). `None`
+    /// for a released stack, a stack with no draft stage, and a stage that copies no
+    /// grouped-query block (GLM's MTP, which keeps its own drafter).
+    #[must_use]
+    pub fn stage_block(&self) -> Option<(usize, StatedBlock)> {
+        self.stage
     }
 
     /// How the rows path runs language block `block`: the fused halves, or its parts one at a
@@ -1041,7 +1075,13 @@ static DESCRIPTION: Mutex<Option<&'static Description>> = Mutex::new(None);
 /// # Errors
 /// A plan whose facts do not fill the value object.
 pub fn install(plan: EnginePlan) -> Result<&'static Description, ConfigError> {
+    let world = plan.tp().world();
     let description: &'static Description = Box::leak(Box::new(Description::new(plan)?));
+    std::sync::atomic::AtomicUsize::store(
+        &WORLD_VALUE,
+        world,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     check_language_parts(description)?;
     *DESCRIPTION
         .lock()
@@ -1529,11 +1569,16 @@ pub const fn forward_has_body(part: Part) -> bool {
             | Part::GqaAttention
             | Part::GdnScan
             | Part::KdaScan
+            | Part::RelativeAttention
+            | Part::ShortConv
+            | Part::BlockAttentionResidual
+            | Part::SoftcappedActivation
             | Part::Csa2Compression
             | Part::SparseIndexer
             | Part::Moe
             | Part::DenseMlp
             | Part::Engram
+            | Part::Ple
             | Part::Mtp
             | Part::Embedding
             | Part::LmHead
@@ -1581,6 +1626,13 @@ pub enum StatedMixer {
         /// The block runs its own indexer.
         own_indexer: bool,
     },
+    /// Relative attention split by heads (doc 09 A), its keys and values through the short
+    /// convolutions; `windowed` on a sliding layer (one input, static convolutions, the last
+    /// `window` positions), otherwise a full layer (three inputs, dynamic convolutions, tau).
+    Relative {
+        /// The layer reads its last `window` positions only.
+        windowed: bool,
+    },
 }
 
 /// The FFN of a [BlockSteps::Stated] block.
@@ -1602,19 +1654,26 @@ pub struct StatedBlock {
 }
 
 /// The parts a [BlockSteps::Stated] block may carry: the manifold mix (its tensors and its
-/// stated facts) and its norms, one token mixer (KDA, GDN, grouped-query attention with its
-/// indexer, or the MLA with its indexer) and one FFN.
-const STATED_PARTS: [Part; 10] = [
+/// stated facts) or the block-attention residual (doc 09 R), and its norms, the per-layer n-gram
+/// embedding (PLE, added to the widened rows entering the block, doc 09 P1), one token mixer (KDA,
+/// GDN, grouped-query attention with its indexer, the MLA with its indexer, or relative attention
+/// with its short convolutions) and one FFN, its activation softcapped where the stack states it.
+const STATED_PARTS: [Part; 15] = [
     Part::RmsNorm,
+    Part::Ple,
     Part::HyperConnection,
     Part::ManifoldHyperConnection,
+    Part::BlockAttentionResidual,
     Part::KdaScan,
     Part::GdnScan,
     Part::GqaAttention,
     Part::MlaAttention,
+    Part::RelativeAttention,
+    Part::ShortConv,
     Part::SparseIndexer,
     Part::DenseMlp,
     Part::Moe,
+    Part::SoftcappedActivation,
 ];
 
 /// The stated walk's reading of block `index`'s parts.
@@ -1626,7 +1685,7 @@ const STATED_PARTS: [Part; 10] = [
 fn stated_block(
     index: usize,
     parts: &[Part],
-    absorbed: bool,
+    (absorbed, windowed): (bool, bool),
     own_indexer: bool,
     selection_before: bool,
 ) -> Result<StatedBlock, ConfigError> {
@@ -1641,13 +1700,29 @@ fn stated_block(
         has(Part::GdnScan),
         has(Part::GqaAttention),
         has(Part::MlaAttention),
+        has(Part::RelativeAttention),
     ) {
-        (true, false, false, false) => StatedMixer::Kda,
-        (false, true, false, false) => StatedMixer::Gdn,
-        (false, false, true, false) => StatedMixer::Gqa {
+        (true, false, false, false, false) => StatedMixer::Kda,
+        (false, true, false, false, false) => StatedMixer::Gdn,
+        (false, false, true, false, false) => StatedMixer::Gqa {
             indexed: has(Part::SparseIndexer),
         },
-        (false, false, false, true) => {
+        (false, false, false, false, true) => {
+            if !has(Part::ShortConv) || !has(Part::BlockAttentionResidual) {
+                return Err(format!(
+                    "forward open: block {index}'s relative attention runs on its short \
+                     convolutions inside the block-attention residual, and the block carries \
+                     {}",
+                    if has(Part::ShortConv) {
+                        "no block residual"
+                    } else {
+                        "no short convolution"
+                    }
+                ));
+            }
+            StatedMixer::Relative { windowed }
+        }
+        (false, false, false, true, false) => {
             if !absorbed {
                 return Err(format!(
                     "forward open: block {index}'s MLA states no absorbed latent; the stated walk runs the absorbed form only"
@@ -1662,11 +1737,22 @@ fn stated_block(
         }
         _ => {
             return Err(format!(
-                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan, GdnScan, GqaAttention or MlaAttention)"
+                "forward open: block {index} carries no one token mixer the stated walk runs (KdaScan, GdnScan, GqaAttention, MlaAttention or RelativeAttention)"
             ));
         }
     };
-    if has(Part::SparseIndexer) && matches!(mixer, StatedMixer::Kda | StatedMixer::Gdn) {
+    if has(Part::ShortConv) && !matches!(mixer, StatedMixer::Relative { .. }) {
+        return Err(format!(
+            "forward open: block {index}'s short convolutions belong to a relative attention the \
+             block does not carry"
+        ));
+    }
+    if has(Part::SparseIndexer)
+        && matches!(
+            mixer,
+            StatedMixer::Kda | StatedMixer::Gdn | StatedMixer::Relative { .. }
+        )
+    {
         return Err(format!(
             "forward open: block {index}'s indexer belongs to an MLA the block does not carry"
         ));
@@ -1681,6 +1767,63 @@ fn stated_block(
         }
     };
     Ok(StatedBlock { mixer, ffn })
+}
+
+/// The block prefix of a claimed name: its first two dot-separated segments (`layers.3.`,
+/// `mtp.0.`), the layout's base naming of a block's tensors.
+fn block_tail(name: &str) -> Option<&str> {
+    let (_, rest) = name.split_once('.')?;
+    let (_, tail) = rest.split_once('.')?;
+    Some(tail)
+}
+
+/// The draft stack's stage, read as a stated block: a single-stage draft stack whose claims
+/// carry every tensor tail of a stated grouped-query language block (the stage's own entry and
+/// head tensors beside them) runs as that block's copy, at the stage's own block index (doc 09
+/// D1). The first such language block decides the stage's parts.
+///
+/// Any other draft stack has no stated stage: a released stack's, one with several stages, and
+/// one whose stage copies no grouped-query block (GLM's MTP copies an absorbed MLA block and
+/// keeps its own drafter), so nothing changes for them.
+fn stated_stage(
+    plan: &EnginePlan,
+    release: bool,
+    steps: &[BlockSteps],
+    claims: &BTreeMap<(usize, Part), Vec<String>>,
+) -> Option<(usize, StatedBlock)> {
+    if release {
+        return None;
+    }
+    let draft = plan
+        .stacks()
+        .iter()
+        .find(|stack| stack.kind == sparkflash_model::StackKind::Draft)?;
+    let [stage] = draft.blocks.as_slice() else {
+        return None;
+    };
+    let tails = |block: usize| -> std::collections::BTreeSet<&str> {
+        claims
+            .iter()
+            .filter(|((index, _), _)| *index == block)
+            .flat_map(|(_, names)| names.iter().filter_map(|name| block_tail(name)))
+            .collect()
+    };
+    let stage_tails = tails(stage.index);
+    steps
+        .iter()
+        .enumerate()
+        .find_map(|(index, steps)| match steps {
+            BlockSteps::Stated(
+                block @ StatedBlock {
+                    mixer: StatedMixer::Gqa { .. },
+                    ..
+                },
+            ) => {
+                let own = tails(index);
+                (!own.is_empty() && own.is_subset(&stage_tails)).then_some((stage.index, *block))
+            }
+            _ => None,
+        })
 }
 
 /// The parts the fused halves cover. A block of only these, carrying both the attention and the
@@ -1767,7 +1910,18 @@ const fn absorbed(part: Part) -> bool {
     )
 }
 
-/// Each language block's steps, in block order.
+/// Whether the profile names the opt-out `diagnostics.crate_arithmetic`.
+fn crate_arithmetic() -> bool {
+    sparkflash_model::active_profile()
+        .diagnostics
+        .crate_arithmetic
+        .unwrap_or(false)
+}
+
+/// Each language block's steps, in block order. With the opt-out `diagnostics.crate_arithmetic`
+/// ([crate_arithmetic]'s) a stated stack also runs
+/// [sparkflash_engine::described::CRATE_ARITHMETIC] the crate's way; the released stack's runs do
+/// not change.
 ///
 /// # Errors
 /// A block carries a part the forward has no body for, or a block that is not fused carries a
@@ -1775,19 +1929,48 @@ const fn absorbed(part: Part) -> bool {
 pub fn language_steps(
     plan: &EnginePlan,
     values: &ModelConfig,
+    crate_arithmetic: bool,
 ) -> Result<Vec<BlockSteps>, ConfigError> {
+    use sparkflash_engine::described::{BASE_RUNS, CRATE_ARITHMETIC, HOST_RUNS};
     // A stack that states its producer's types runs the stated walk, whose forms are the
     // host's; any other runs the base's own.
     let stated = !values.stated().is_release();
+    let runs: Vec<(&str, &str)> = if !stated {
+        BASE_RUNS.to_vec()
+    } else if crate_arithmetic {
+        HOST_RUNS.iter().chain(&CRATE_ARITHMETIC).copied().collect()
+    } else {
+        HOST_RUNS.to_vec()
+    };
     sparkflash_engine::described::refuse_unrun_wiring(
         plan.model_facts(),
         "forward open: the device forward",
-        if stated {
-            &sparkflash_engine::described::HOST_RUNS
+        &runs,
+    )
+    .map_err(|refusal| {
+        if stated && !crate_arithmetic {
+            format!(
+                "{refusal} (SPARKFLASH_CRATE_ARITHMETIC=1, diagnostics.crate_arithmetic, runs \
+                 the facts a crate ran its own way the crate's way until doc 09 N3)"
+            )
         } else {
-            &sparkflash_engine::described::BASE_RUNS
-        },
-    )?;
+            refusal
+        }
+    })?;
+    if stated && crate_arithmetic {
+        let facts = plan.model_facts();
+        let crate_run: Vec<&str> = CRATE_ARITHMETIC
+            .iter()
+            .filter(|(fact, _)| facts.contains_key(*fact))
+            .map(|(fact, _)| *fact)
+            .collect();
+        if !crate_run.is_empty() {
+            eprintln!(
+                "forward open: diagnostics.crate_arithmetic: the crate's arithmetic for {}",
+                crate_run.join(", ")
+            );
+        }
+    }
     let mut steps = Vec::new();
     for stack in plan.stacks() {
         if stack.kind != sparkflash_model::StackKind::Language {
@@ -1811,10 +1994,14 @@ pub fn language_steps(
                         ..
                     }))
                 );
+                let windowed = matches!(
+                    values.mixer(block.index),
+                    Ok(sparkflash_engine::config::Mixer::Relative { windowed: true, .. })
+                );
                 steps.push(BlockSteps::Stated(stated_block(
                     block.index,
                     &parts,
-                    values.absorbed_latent.is_some(),
+                    (values.absorbed_latent.is_some(), windowed),
                     values.index_source_layers.contains(&block.index),
                     selection_before,
                 )?));
@@ -1853,6 +2040,9 @@ pub fn language_steps(
                 }
                 if !runs_alone(instance.part) {
                     let why = match instance.part {
+                        Part::Ple => {
+                            "the PLE branch runs on the stated walk only (a stack that states its producer's types)"
+                        }
                         Part::Csa2Compression | Part::SparseIndexer if !has(Part::MlaAttention) => {
                             "the sublayer belongs to an MlaAttention part the block does not carry"
                         }
@@ -1878,7 +2068,7 @@ pub fn language_steps(
 /// # Errors
 /// As [language_steps].
 pub fn check_language_parts(description: &Description) -> Result<(), ConfigError> {
-    language_steps(description.plan(), description.values()).map(|_| ())
+    language_steps(description.plan(), description.values(), crate_arithmetic()).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1891,7 +2081,7 @@ mod tests {
             let mut parts = vec![Part::RmsNorm, Part::ManifoldHyperConnection];
             parts.extend_from_slice(mixer);
             parts.push(Part::Moe);
-            stated_block(3, &parts, true, false, true)
+            stated_block(3, &parts, (true, false), false, true)
         };
         assert_eq!(
             block(&[Part::GdnScan]).map(|block| block.mixer),
@@ -2241,7 +2431,7 @@ mod tests {
                 assert_eq!(values.dense_ffn_layers, vec![0, 1, 2]);
                 // The stated stack opens on the stated walk: KDA blocks, the absorbed MLA with
                 // its own indexer or the selection before it, a dense prefix and the MoE.
-                let steps = language_steps(&plan, &values)
+                let steps = language_steps(&plan, &values, false)
                     .unwrap_or_else(|error| panic!("GLM TP{world}/{rank}: {error}"));
                 assert_eq!(steps.len(), 45);
                 for (block, step) in steps.iter().enumerate() {
@@ -2257,6 +2447,46 @@ mod tests {
                     assert_eq!(stated.ffn == StatedFfn::Dense, dense, "block {block}");
                 }
             }
+        }
+    }
+
+    /// Qwen3.8's MTP stage copies a sparse grouped-query block with routed experts and runs as
+    /// it at the stage's own index; GLM's stage copies an absorbed MLA block and the released
+    /// stack is not stated, so neither has one (doc 09 D1).
+    #[test]
+    fn only_a_grouped_query_copy_is_a_stated_stage() {
+        const QWEN: &str = include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
+        const GLM: &str = include_str!("../../../models/configs/glm53_flash.hf.json");
+        const RELEASED: &str = include_str!(
+            "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+        );
+        for world in [1, 4] {
+            let plan = |json: &str| {
+                EnginePlan::from_json(json, Target::Sm121, world, 0).expect("the plan")
+            };
+            let open = |json: &str| Description::new(plan(json)).expect("the description");
+            // Qwen opens on the device only at its crate's arithmetic before N3; the stated open
+            // names the opt-out.
+            let qwen = Description::at_crate_arithmetic(plan(QWEN))
+                .unwrap_or_else(|refusal| panic!("Qwen TP{world}: {refusal}"));
+            assert!(
+                Description::new(plan(QWEN))
+                    .is_err_and(|refusal| refusal.contains("SPARKFLASH_CRATE_ARITHMETIC")),
+                "Qwen TP{world}: the stated refusal names the opt-out"
+            );
+            assert_eq!(
+                qwen.stage_block(),
+                Some((
+                    qwen.values().n_layers,
+                    StatedBlock {
+                        mixer: StatedMixer::Gqa { indexed: true },
+                        ffn: StatedFfn::Moe,
+                    }
+                )),
+                "Qwen TP{world}"
+            );
+            assert_eq!(open(GLM).stage_block(), None, "GLM TP{world}");
+            assert_eq!(open(RELEASED).stage_block(), None, "released TP{world}");
         }
     }
 

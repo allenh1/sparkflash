@@ -19,7 +19,8 @@
 // loads only the scan:
 //
 //   - bulk_gdn_conv / bulk_gdn_conv_state: the causal depthwise conv, parallel over the chunk's
-//     tokens instead of stepping through them.
+//     tokens instead of stepping through them; bulk_residual_conv and bulk_residual_conv_dynamic
+//     are the same body with the residual convolution's tap sources and epilogue.
 //   - bulk_gdn_prep / bulk_gdn_scan / bulk_gdn_gate: the Gated DeltaNet recurrence with the state in
 //     registers, so a token step is two short FMA chains and two shuffle reductions instead of
 //     three block-wide reductions.
@@ -96,17 +97,35 @@ __device__ __forceinline__ float bulk_conv_input(const float* __restrict__ raw,
                   : state[(unsigned long long)(history + j) * width + column];
 }
 
-// The causal depthwise conv1d with SiLU over a whole chunk, one thread per (column, token): row
-// t reads raw rows t - history .. t, and rows before the chunk from the carried history. The
-// token kernel token_gdn_conv walks the chunk one token at a time per column and shifts the history
-// through global memory at every step; this one has no step, and computes each output with the
-// same products in the same order. Grid (width / 256, tokens), 256 threads; bulk_gdn_conv_state
-// advances the history afterwards.
-extern "C" __global__ void bulk_gdn_conv(const float* __restrict__ raw,
-                                        const float* __restrict__ state,
-                                        const __nv_bfloat16* __restrict__ weight,
-                                        float* __restrict__ out, int width, int taps) {
-    OPT_PDL_ENTRY();
+// The causal depthwise conv1d over a whole chunk, one thread per (column, token): row t reads raw
+// rows t - history .. t, and rows before the chunk from the carried history. The token kernel
+// token_gdn_conv walks the chunk one token at a time per column and shifts the history through
+// global memory at every step; this one has no step, and computes each output with the same
+// products in the same order. Grid (width / 256, tokens), 256 threads; bulk_gdn_conv_state
+// advances the history afterwards, whatever the form.
+//
+// The form is the tap source and the epilogue, a template argument:
+//   - BULK_CONV_SILU (bulk_gdn_conv): the taps `weight[column][tap]`, oldest first, and SiLU of the
+//     sum. The linear-attention mixers' (Gated DeltaNet, KDA) convolution, its expression as it
+//     always was.
+//   - BULK_CONV_RESIDUAL (bulk_residual_conv): the same taps, and the residual convolution's
+//     epilogue `(sum + x) / sqrt(taps + 1)`, every product and sum rounded on its own, as the host
+//     body `sparkflash_weights::short_conv::static_conv` takes them.
+//   - BULK_CONV_RESIDUAL_DYNAMIC (bulk_residual_conv_dynamic): a tap a lag back is the static
+//     `weight[lag][column]` (lag 0 the current row) plus the row's own projected
+//     `dynamic[t][column / head_dim][lag]`, summed newest first and the current row last, with the
+//     epilogue `(sum + x) / sqrt(2 taps + 1)`, as `short_conv::dynamic_conv` takes them.
+#define BULK_CONV_SILU 0
+#define BULK_CONV_RESIDUAL 1
+#define BULK_CONV_RESIDUAL_DYNAMIC 2
+
+template <int FORM>
+__device__ __forceinline__ void bulk_depthwise_conv(const float* __restrict__ raw,
+                                                    const float* __restrict__ state,
+                                                    const __nv_bfloat16* __restrict__ weight,
+                                                    const float* __restrict__ dynamic,
+                                                    float* __restrict__ out, int width, int taps,
+                                                    int head_dim) {
     const int column = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (column >= width) {
@@ -114,11 +133,77 @@ extern "C" __global__ void bulk_gdn_conv(const float* __restrict__ raw,
     }
     const int history = taps - 1;
     float accumulator = 0.0f;
-    for (int tap = 0; tap < taps; ++tap) {
-        const float source = bulk_conv_input(raw, state, t - (history - tap), history, width, column);
-        accumulator += __bfloat162float(weight[column * taps + tap]) * source;
+    if constexpr (FORM == BULK_CONV_SILU) {
+        for (int tap = 0; tap < taps; ++tap) {
+            const float source =
+                bulk_conv_input(raw, state, t - (history - tap), history, width, column);
+            accumulator += __bfloat162float(weight[column * taps + tap]) * source;
+        }
+        out[(unsigned long long)t * width + column] = bulk_silu(accumulator);
+    } else if constexpr (FORM == BULK_CONV_RESIDUAL) {
+        for (int tap = 0; tap < taps; ++tap) {
+            const float source =
+                bulk_conv_input(raw, state, t - (history - tap), history, width, column);
+            accumulator = __fadd_rn(
+                accumulator,
+                __fmul_rn(__bfloat162float(weight[(unsigned long long)column * taps + tap]),
+                          source));
+        }
+        const float current = raw[(unsigned long long)t * width + column];
+        const float scale = 1.0f / sqrtf((float)(taps + 1));
+        out[(unsigned long long)t * width + column] =
+            __fmul_rn(__fadd_rn(accumulator, current), scale);
+    } else {
+        const int heads = width / head_dim;
+        const int head = column / head_dim;
+        if (head >= heads) {
+            return;
+        }
+        const float* row_taps = dynamic + ((unsigned long long)t * heads + head) * taps;
+        for (int lag = 1; lag < taps; ++lag) {
+            const float tap = __fadd_rn(
+                __bfloat162float(weight[(unsigned long long)lag * width + column]), row_taps[lag]);
+            accumulator = __fadd_rn(
+                accumulator,
+                __fmul_rn(tap, bulk_conv_input(raw, state, t - lag, history, width, column)));
+        }
+        const float current = raw[(unsigned long long)t * width + column];
+        const float tap = __fadd_rn(__bfloat162float(weight[column]), row_taps[0]);
+        accumulator = __fadd_rn(accumulator, __fmul_rn(tap, current));
+        const float scale = 1.0f / sqrtf((float)(2 * taps + 1));
+        out[(unsigned long long)t * width + column] =
+            __fmul_rn(__fadd_rn(accumulator, current), scale);
     }
-    out[(unsigned long long)t * width + column] = bulk_silu(accumulator);
+}
+
+extern "C" __global__ void bulk_gdn_conv(const float* __restrict__ raw,
+                                        const float* __restrict__ state,
+                                        const __nv_bfloat16* __restrict__ weight,
+                                        float* __restrict__ out, int width, int taps) {
+    OPT_PDL_ENTRY();
+    bulk_depthwise_conv<BULK_CONV_SILU>(raw, state, weight, nullptr, out, width, taps, 1);
+}
+
+extern "C" __global__ void bulk_residual_conv(const float* __restrict__ raw,
+                                             const float* __restrict__ state,
+                                             const __nv_bfloat16* __restrict__ weight,
+                                             float* __restrict__ out, int width, int taps) {
+    OPT_PDL_ENTRY();
+    bulk_depthwise_conv<BULK_CONV_RESIDUAL>(raw, state, weight, nullptr, out, width, taps, 1);
+}
+
+extern "C" __global__ void bulk_residual_conv_dynamic(const float* __restrict__ raw,
+                                                     const float* __restrict__ state,
+                                                     const __nv_bfloat16* __restrict__ weight,
+                                                     const float* __restrict__ dynamic,
+                                                     float* __restrict__ out, int width,
+                                                     int taps, int head_dim) {
+    OPT_PDL_ENTRY();
+    if (head_dim <= 0) {
+        return;
+    }
+    bulk_depthwise_conv<BULK_CONV_RESIDUAL_DYNAMIC>(raw, state, weight, dynamic, out, width, taps,
+                                                    head_dim);
 }
 
 // Advance the conv history past a chunk of `batch` rows: row r becomes input row

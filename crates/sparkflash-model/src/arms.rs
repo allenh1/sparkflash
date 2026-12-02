@@ -753,7 +753,7 @@ impl Arm for Inkling {
             // The 393.5 GB checkpoint fits four Sparks; it does not fit one or two.
             org: "thinkingmachines",
             requires_conversion: true,
-            // The arm's kernels are built into the binary (SPARKFLASH_INKLING_CUBIN at build
+            // The arm's kernels are built into the binary (SPARKFLASH_RELATIVE_STACK_CUBIN at build
             // time); its group takes no cubin directory.
             requires_cubins: false,
             lane_group: true,

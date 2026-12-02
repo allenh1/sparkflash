@@ -17,9 +17,9 @@
 //!
 //! It reads one released expert's `w13_weight` and `w2_weight` codes, per-16 E4M3 scales, the
 //! expert's `amax` and the outer-scale denominator, and one real activation row from
-//! `model.llm.embed.weight`. The serving arm is `inkling_nvfp4_expert_matvec`; the candidate is
+//! `model.llm.embed.weight`. The serving arm is `expert_nvfp4_matvec`; the candidate is
 //! the rows form of `shared_prefill_mma_sm121.cuh` through
-//! `nvfp4_rows_inkling_{gate_up,down}_sm121`.
+//! `nvfp4_rows_outer_{gate_up,down}_sm121`.
 //!
 //! Both operations have the same shape (4608 outputs x 2304 or 4608 contraction), so the w13 and
 //! w2 projections are each one launch and each is compared separately. The factor is the
@@ -336,16 +336,15 @@ fn run() -> Result<(), String> {
         read_scalar(&amax2[expert * 4..], "w2 amax")? / read_scalar(&denom2, "w2 denominator")?;
 
     let cuda = Cuda::load()?;
-    let cubin_path = args.cubin_dir.join("nvfp4_prefill_sm121_inkling.cubin");
+    let cubin_path = args.cubin_dir.join("nvfp4_prefill_sm121_h4608.cubin");
     let cubin = std::fs::read(&cubin_path).map_err(|e| format!("{}: {e}", cubin_path.display()))?;
     let (_serving_module, serving) = cuda.load_named(
-        sparkflash_kernels::images::inkling_cubin(),
-        "inkling_nvfp4_expert_matvec",
+        sparkflash_kernels::images::relative_stack_cubin(),
+        "expert_nvfp4_matvec",
     )?;
     let (_tile_gate_up_module, tile_gate_up) =
-        cuda.load_named(&cubin, "nvfp4_rows_inkling_gate_up_sm121")?;
-    let (_tile_down_module, tile_down) =
-        cuda.load_named(&cubin, "nvfp4_rows_inkling_down_sm121")?;
+        cuda.load_named(&cubin, "nvfp4_rows_outer_gate_up_sm121")?;
+    let (_tile_down_module, tile_down) = cuda.load_named(&cubin, "nvfp4_rows_outer_down_sm121")?;
 
     run_projection(
         &cuda,

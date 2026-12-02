@@ -76,7 +76,7 @@
 // opt_vision_layer_scale_add: the layer scale's residual over rows of the instance width,
 //   x = bf16(x + bf16(gamma * h)). One thread two values, 256 threads.
 
-#pragma once  // kernels/inkling_sm121.cu includes this file with its tower's instances
+#pragma once  // kernels/relative_stack_sm121.cu includes this file with its tower's instances
 
 #include "opt_pdl_sm121.cuh"
 #include "opt_common_sm121.cuh"

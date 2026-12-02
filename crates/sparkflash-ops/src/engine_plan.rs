@@ -229,7 +229,9 @@ pub struct PlanTensor {
     pub part: Part,
     /// The decoder block that claims it, when it belongs to one.
     pub block: Option<usize>,
-    /// The layout's rank split.
+    /// The layout's rank split, or empty for a tensor no claim names (a weight's scale planes
+    /// the layout does not state): the plan states no split for it, so its loader keeps the
+    /// rule of its name.
     pub split: String,
     /// Whether this rank binds it on the device (`resident`) or a host seam reads it.
     pub placement: String,
@@ -311,6 +313,27 @@ impl EnginePlan {
         let text = std::fs::read_to_string(path)
             .map_err(|error| PlanError::Io(format!("{}: {error}", path.display())))?;
         Self::from_json(&text, target, world, rank)
+    }
+
+    /// Plan a checkpoint's `config.json` from `path` for the base walk: as [Self::from_path],
+    /// except that a drafter the layout keeps in a file of its own
+    /// ([sparkflash_model::layout::walked], Inkling's DFlare block) is not planned as draft
+    /// stages. The base attaches that drafter beside the walk from its own file, so the
+    /// walk's plan is the target stack's alone; every other checkpoint plans as [Self::from_path].
+    ///
+    /// # Errors
+    /// As [Self::from_path], or a layout that does not resolve.
+    pub fn walk_from_path(
+        path: &std::path::Path,
+        target: Target,
+        world: usize,
+        rank: usize,
+    ) -> Result<Self, PlanError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| PlanError::Io(format!("{}: {error}", path.display())))?;
+        let architecture = sparkflash_model::layout::walked(Architecture::from_json(&text)?)
+            .map_err(|error| PlanError::Invalid(error.to_string()))?;
+        Self::for_architecture(architecture, target, world, rank)
     }
 
     /// Plan an architecture that is already parsed, at `rank` of `world`.
@@ -722,6 +745,12 @@ fn stored_formats(
             scale_shapes.insert(scale_name, tensor.shape.clone());
         }
     }
+    // The dtype each scale plane is stored in, by its own name: an E4M3 tile's scale is read in
+    // that dtype ([stored_scale]).
+    let scale_dtypes: BTreeMap<String, LayoutDtype> = tensors
+        .iter()
+        .map(|tensor| (tensor.name.clone(), tensor.dtype))
+        .collect();
     for tensor in tensors {
         let block = match tensor.stack {
             StackKind::Draft | StackKind::Vision | StackKind::Audio => None,
@@ -778,7 +807,9 @@ fn stored_formats(
                 }
             }
         } else {
-            layout_format(tensor.dtype, architecture).map(stored_arrangement)
+            layout_format(tensor.dtype, architecture)
+                .map(|format| stored_scale(format, &tensor.name, &scale_dtypes))
+                .map(stored_arrangement)
         };
         let elements = tensor
             .shape
@@ -909,10 +940,11 @@ fn device_bound(name: &str, part: Part) -> bool {
 }
 
 /// Every tensor the description claims at this rank, with the layout's split and the device
-/// placement the baseline names.
+/// placement the baseline names. The MTP stage is planned at every world: the base runs it on
+/// every rank, split as the layout states (doc 09 D129), and only the base reads this list.
 fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> Vec<PlanTensor> {
     use crate::tensor_plan::ArchitectureTensorPlan;
-    let Ok(plan) = ArchitectureTensorPlan::served_and_mtp(architecture, *tp) else {
+    let Ok(plan) = ArchitectureTensorPlan::served_and_stages(architecture, *tp) else {
         return Vec::new();
     };
     let mut claims = BTreeMap::new();
@@ -962,10 +994,13 @@ fn plan_tensors(architecture: &Architecture, tp: &TpPlan, stacks: &[Stack]) -> V
         };
         let (part, block, split, sections) = claims.get(&spec.name).map_or_else(
             || {
+                // No claim names it, so no layout states its split: "whole" here would read as
+                // a stated split and override the name's rule (an FP8 scale grid cut with its
+                // weight would be planned whole).
                 (
                     global.unwrap_or(Part::Collective),
                     None,
-                    "whole".to_owned(),
+                    String::new(),
                     Vec::new(),
                 )
             },
@@ -1083,6 +1118,44 @@ fn layout_scale_name(name: &str) -> Option<String> {
     } else {
         name.strip_suffix("_weight")
             .map(|stem| format!("{stem}_weight_scale"))
+    }
+}
+
+/// An E4M3 tile `format` read with the scale dtype the weight's scale plane is stored in, where
+/// the layout states that plane F32 or BF16. A declaration that names the tile and no scale dtype
+/// (Qwen3.8 NVFP4's quantizer table for its FP8 MTP experts reads as F32) would otherwise read a
+/// BF16 plane as f32 words; any other format, or a plane in another dtype, is kept as declared.
+fn stored_scale(
+    format: WeightFormat,
+    name: &str,
+    scale_dtypes: &BTreeMap<String, LayoutDtype>,
+) -> WeightFormat {
+    let WeightFormat::Fp8Tile {
+        block_m,
+        block_n,
+        dynamic_activations,
+        ..
+    } = format
+    else {
+        return format;
+    };
+    // The plane beside the weight under the checkpoint's spellings: the inverse scale
+    // (`weight_scale_inv`), the scale (`weight_scale`), or the base's `.scale`.
+    let stored = name.strip_suffix(".weight").and_then(|stem| {
+        ["weight_scale_inv", "weight_scale", "scale"]
+            .iter()
+            .find_map(|leaf| scale_dtypes.get(&format!("{stem}.{leaf}")).copied())
+    });
+    let scale_dtype = match stored {
+        Some(LayoutDtype::Bf16) => ScaleDType::Bf16,
+        Some(LayoutDtype::F32) => ScaleDType::F32,
+        _ => return format,
+    };
+    WeightFormat::Fp8Tile {
+        block_m,
+        block_n,
+        scale_dtype,
+        dynamic_activations,
     }
 }
 
@@ -1226,10 +1299,12 @@ fn global_requirements(
                 .unwrap_or_else(|| format_of_precision(precision.dense)),
         },
     ];
-    // A non-replicated stage is not loaded by a multi-rank serve: the shared tensor plan's
-    // `served_and_mtp` omits it at TP>1, so the boot plan must not name a part the served set
-    // does not carry. Qwen4-Exp is the release that clears `replicated`; GLM and DeepSeek keep
-    // the stage on every rank.
+    // A non-replicated stage is not loaded by a crate's multi-rank serve: the shared tensor
+    // plan's `served_and_mtp` omits it at TP>1, so the boot plan must not name a part the crate's
+    // served set does not carry. Qwen4-Exp is the release that clears `replicated`; GLM and
+    // DeepSeek keep the stage on every rank. The base reads the stage's tensors from
+    // [EnginePlan::tensors], which plans them at every world, and needs no global for it; the
+    // gate goes when the crate does (S1).
     if let Some(mtp) = &architecture.mtp
         && (mtp.replicated || tp.world() == 1)
     {

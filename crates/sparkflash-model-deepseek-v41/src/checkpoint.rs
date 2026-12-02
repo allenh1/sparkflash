@@ -724,7 +724,7 @@ mod tests {
     fn a_nvfp4_configuration_writes_the_companions_its_convention_names() {
         for (declared, weight_global, activation_global, amax, denominator) in [
             ("nvfp4-folded", true, true, false, false),
-            ("nvfp4-inkling", false, false, true, true),
+            ("nvfp4-outer", false, false, true, true),
         ] {
             let dir = std::env::temp_dir().join(format!(
                 "deepseek-nvfp4-{}-{}-{}",

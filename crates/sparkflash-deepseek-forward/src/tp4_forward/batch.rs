@@ -1854,6 +1854,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             if let Some(reader) = inputs.engram {
                 self.device
                     .engram_set_rows(inputs.config, reader, &seq.tokens, p, n)?;
+                self.device
+                    .ple_set_rows(rows, reader, &seq.tokens, (p, n), 0)?;
             }
             match self.exchange {
                 Some(exchange) => {
@@ -2057,6 +2059,9 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             let seq = &self.seqs[index];
             self.device.vision_begin(seq.id, &seq.images, p, n)?;
             let tokens = &self.seqs[index].tokens;
+            if let Some(reader) = inputs.engram {
+                self.device.ple_set_rows(state, reader, tokens, (p, n), 0)?;
+            }
             self.device.begin_rows_device(
                 state,
                 p,
@@ -2127,6 +2132,12 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             return Err(
                 "prefill: a Gated DeltaNet stack's prompt reached the interleaved bulk chunks"
                     .to_owned(),
+            );
+        }
+        // A PLE stack stages its looked-up rows a pass at a time (doc 09 P2).
+        if !super::rows::ple_layers().is_empty() {
+            return Err(
+                "prefill: a PLE stack's prompt reached the interleaved bulk chunks".to_owned(),
             );
         }
         let more = inputs.bulk_more;
@@ -2660,6 +2671,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             )?,
             None => None,
         };
+        if let Some(reader) = inputs.engram {
+            self.device
+                .ple_set_rows(rows, reader, &seq.tokens, (pos, n), 0)?;
+        }
         let te = Instant::now();
         match self.exchange {
             Some(_) if queued > 0 => {
@@ -2809,6 +2824,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 n: 1,
                 row0: row,
             });
+            if let Some(reader) = inputs.engram {
+                self.device
+                    .ple_set_rows(rows, reader, &seq.tokens, (seq.pos, 1), row)?;
+            }
             if let Some(reader) = inputs.engram
                 && let Some(part) = self.device.engram_plan(
                     inputs.config,
@@ -3097,6 +3116,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                     .iter()
                     .flat_map(|id| id.to_le_bytes()),
             );
+            if let Some(reader) = inputs.engram {
+                self.device
+                    .ple_set_rows(rows, reader, &seq.tokens, (pos, n), row0)?;
+            }
             if let Some(reader) = inputs.engram
                 && let Some(part) = self.device.engram_plan(
                     inputs.config,

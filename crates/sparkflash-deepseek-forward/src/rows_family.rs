@@ -20,7 +20,9 @@
 
 use std::path::{Path, PathBuf};
 
-pub(crate) use sparkflash_kernels::rows_family::{GEMV, MISC, MMA, ROWS, STEMS, try_install};
+pub(crate) use sparkflash_kernels::rows_family::{
+    GEMV, MISC, MMA, ROWS, STEMS, is_built, try_install,
+};
 
 /// `stem` for this epoch's plan.
 #[must_use]

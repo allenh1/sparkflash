@@ -54,12 +54,29 @@ pub const AXIAL_VISION_CUBIN: &str = "axial_vision_sm121.cubin";
 /// Whether the device path serves images with the cubins in `cubins`: every rank asks the same
 /// question of the same staged directory, so every rank gives the same answer.
 #[must_use]
-pub fn vision_enabled(cubins: &Path) -> bool {
+///
+/// `values` are the served model's: the serve's front reads them from the checkpoint it planned,
+/// before an epoch installs the plan; the epoch reads the installed description's.
+pub fn vision_enabled(cubins: &Path, values: &sparkflash_engine::config::ModelConfig) -> bool {
     sparkflash_model::active_profile()
         .diagnostics
         .vision
         .unwrap_or(true)
         && cubins.join(VISION_CUBIN).is_file()
+        && tower_refusal(values).is_none()
+}
+
+/// Why the base cannot open the tower of the model `values` describe, if it cannot. Such a serve
+/// takes text only: a request carrying an image is refused by name, and the boot check judges the
+/// language parts alone.
+///
+/// A grouped-query stack with a multimodal rotary is one (Qwen3.8's): the base turns a text
+/// token's rotary with its three positions equal, and an image's positions differ by axis.
+#[must_use]
+pub fn tower_refusal(values: &sparkflash_engine::config::ModelConfig) -> Option<String> {
+    values
+        .gqa
+        .and_then(|geometry| geometry.refuse_unbuilt("vision", false).err())
 }
 
 /// The image placeholder's id, from the plan's own description.

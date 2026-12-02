@@ -27,7 +27,8 @@ use sparkflash_model::{Architecture, LayerStep};
 
 use crate::config::{ConfigError, LayerKind, Qwen4ExpConfig};
 
-const CARRIED_CONFIG: &str = include_str!("../config/qwen38_flash_next_nvfp4.hf.json");
+const CARRIED_CONFIG: &str =
+    include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json");
 
 /// Parse the shared architecture from a released Qwen3.8 `config.json`.
 ///

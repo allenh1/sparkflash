@@ -842,6 +842,13 @@ impl SafeTensorsSource {
         Ok(self)
     }
 
+    /// The stored tensors this source answers to through views ([SafeTensorsSource::with_views]):
+    /// a layer's stacked experts, which a plan walks by the views' names, one expert a name.
+    /// The index still names each, so a walk over [CheckpointIndex::names] skips these.
+    pub fn viewed(&self) -> BTreeSet<&str> {
+        self.views.values().map(StoredView::stored).collect()
+    }
+
     /// The largest tensor this source will read.
     pub fn limit(&self) -> u128 {
         self.limit

@@ -27,7 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use sparkflash_model_qwen4_exp::{Qwen4ExpConfig, QwenCodec, write_synthetic_checkpoint};
+use sparkflash_api::qwen_codec::QwenCodec;
+use sparkflash_model_qwen4_exp::{Qwen4ExpConfig, write_synthetic_checkpoint};
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_sparkflash"))

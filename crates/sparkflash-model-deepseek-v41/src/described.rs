@@ -135,8 +135,9 @@ pub const BASE_RUNS: [(&str, &str); 9] = [
 /// A, C). The sigmoid router with a learned selection-only bias and the selected scores' shares
 /// (the value table's `score_func`, `norm_topk_prob` and `route_scale`, each checked against the
 /// fact), interleaved gate and up rows, the softcapped SwiGLU's sigmoid over the uncapped gate,
-/// and the embedding's RMSNorm (doc 09 M).
-pub const HOST_RUNS: [(&str, &str); 50] = [
+/// and the embedding's RMSNorm (doc 09 M). A draft stage's mean stream fold at its entry (doc 09
+/// D1): the host drafts nothing through a stage, and the device's stage drafter runs it.
+pub const HOST_RUNS: [(&str, &str); 51] = [
     BASE_RUNS[0],
     BASE_RUNS[1],
     BASE_RUNS[2],
@@ -169,6 +170,7 @@ pub const HOST_RUNS: [(&str, &str); 50] = [
     ("language.hyper_connection.collapse", "own_mix"),
     ("language.hyper_connection.inject", "two_sigmoid"),
     ("language.hyper_connection.head_fold", "mixer"),
+    ("language.hyper_connection.draft_fold", "mean"),
     ("language.rms_norm.weight", "zero_centred"),
     ("language.rms_norm.weight_multiply", "f32"),
     ("language.moe.router", "softmax"),
@@ -193,6 +195,30 @@ pub const HOST_RUNS: [(&str, &str); 50] = [
         "uncapped_gate",
     ),
     ("language.embedding.norm", "rms"),
+];
+
+/// The stated facts a stack's crate ran at its own arithmetic, which the device's stated walk
+/// runs the crate's way until the one bit change (doc 09 N3): the gated delta scan's input-typed
+/// beta, f32 decay, recurrence and state, its output norm's plain gain multiplied in the input
+/// type behind an f32 gate, its L2 q/k norm; the grouped-query body's query-typed rotation and
+/// probabilities; the low-rank residual's BF16 coefficients; the router's logit weights; and the
+/// static NVFP4 activations. They are accepted only under the named opt-out
+/// `diagnostics.crate_arithmetic` (`SPARKFLASH_CRATE_ARITHMETIC=1`), which measures the base
+/// against its crate before N3; no default accepts them.
+pub const CRATE_ARITHMETIC: [(&str, &str); 13] = [
+    ("language.gdn_scan.beta", "input"),
+    ("language.gdn_scan.decay", "f32"),
+    ("language.gdn_scan.output_norm_gate", "f32"),
+    ("language.gdn_scan.output_norm_weight", "plain"),
+    ("language.gdn_scan.output_norm_weight_multiply", "input"),
+    ("language.gdn_scan.qk_norm", "l2"),
+    ("language.gdn_scan.recurrence", "f32"),
+    ("language.gdn_scan.state", "f32"),
+    ("language.gqa_attention.probabilities", "query"),
+    ("language.gqa_attention.rotation", "query"),
+    ("language.hyper_connection.coefficients", "bfloat16"),
+    ("language.moe.router_weights", "logits"),
+    ("language.quantize.activations", "nvfp4_static"),
 ];
 
 /// Refuse every stated wiring fact whose value is not in `runs` (`(fact, value)` pairs): a
@@ -788,6 +814,15 @@ fn stated_wiring(
                 .to_owned(),
         );
     }
+    // A draft stage entering the low-rank residual folds the streams it reads by their mean or
+    // their sum (doc 09 D1).
+    let draft_sum_fold = choose("language.hyper_connection.draft_fold", "mean", "sum")?;
+    if draft_sum_fold && !low_rank {
+        return Err(
+            "the layout states a draft stage's stream fold on a stack with no low-rank residual"
+                .to_owned(),
+        );
+    }
     let zero_centred = choose("language.rms_norm.weight", "plain", "zero_centred")?;
     // A stack of plain residuals with zero-centred gains is the low-rank mixer's one-stream case
     // (doc 09 H2, Qwen3.6): the mixer's norm is the `1 + w` one. A plain stack with plain gains
@@ -938,6 +973,7 @@ fn stated_wiring(
         index_mean_pool,
         interleaved_gate_up,
         embedding_norm,
+        draft_sum_fold,
     })
 }
 
@@ -1196,9 +1232,10 @@ pub fn from_config(text: &str) -> Result<ModelConfig, ConfigError> {
 
 /// The target stack of a described checkpoint without its draft stages: [from_config] over the
 /// architecture with its MTP stage left out, for a caller that states it runs the target alone.
-/// Inkling's drafter is a DFlare block in its own file, not stages the base walks, and the base
-/// attaches no such drafter yet (doc 09 D), so [from_config] refuses the block residual beside
-/// it by name and a target-only caller (the seam gate, a plain host walk) asks here instead.
+/// Inkling's drafter is a DFlare block in its own file, not stages the base walks: the base
+/// attaches it beside the walk (doc 09 Inkling D), so [from_config] refuses the block residual
+/// beside it by name, a checkpoint directory opens through [sparkflash_model::layout::walked],
+/// and a target-only caller (the seam gate, a plain host walk) asks here instead.
 ///
 /// # Errors
 /// As [from_config].
@@ -1253,4 +1290,30 @@ pub fn host_config(text: &str) -> Result<ModelConfig, ConfigError> {
     let architecture = Architecture::from_json(text).map_err(|error| error.to_string())?;
     refuse_unrun_wiring(&architecture.model_facts(), "the host forward", &HOST_RUNS)?;
     from_config(text)
+}
+
+/// [host_config] over a checkpoint directory: its `config.json` with the documents beside it
+/// applied ([Architecture::from_checkpoint_dir]), so a release that writes its per-layer split
+/// only in its quantization groups (Inkling's `hf_quant_config.json`) opens the classes it
+/// stores, and the walked target alone when the layout keeps the drafter in a file of its own
+/// ([sparkflash_model::layout::walked]). A directory holding `config.json` alone reads as
+/// [host_config] does.
+///
+/// # Errors
+/// As [host_config].
+pub fn host_config_dir(dir: &std::path::Path) -> Result<ModelConfig, ConfigError> {
+    let architecture = Architecture::from_checkpoint_dir(dir).map_err(|error| error.to_string())?;
+    // A drafter in a file of its own is attached beside the walk, not walked as stages: the
+    // target the host runs is the one the base's plan runs ([sparkflash_model::layout::walked]).
+    let architecture =
+        sparkflash_model::layout::walked(architecture).map_err(|error| error.to_string())?;
+    let facts = architecture.model_facts();
+    refuse_unrun_wiring(&facts, "the host forward", &HOST_RUNS)?;
+    from_facts(
+        &facts,
+        &architecture,
+        architecture
+            .stored_format(sparkflash_model::Part::DenseMlp)
+            .map(sparkflash_model::architecture::WeightFormat::stored_format),
+    )
 }

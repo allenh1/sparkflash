@@ -877,10 +877,9 @@ pub(crate) mod tests {
             )
             .to_owned(),
             "glm5_next" => include_str!("../../../models/configs/glm53_flash.hf.json").to_owned(),
-            "qwen4_exp" => include_str!(
-                "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"
-            )
-            .to_owned(),
+            "qwen4_exp" => {
+                include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json").to_owned()
+            }
             other => format!("{{\"model_type\": \"{other}\"}}"),
         }
     }
@@ -1110,9 +1109,7 @@ pub(crate) mod tests {
         for (name, text) in [
             (
                 "qwen",
-                include_str!(
-                    "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json"
-                ),
+                include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
             ),
             (
                 "glm",
@@ -1120,9 +1117,7 @@ pub(crate) mod tests {
             ),
             (
                 "qwen fp8",
-                include_str!(
-                    "../../sparkflash-model-qwen4-exp/config/qwen38_flash_next_fp8.hf.json"
-                ),
+                include_str!("../../../models/configs/qwen38_flash_next_fp8.hf.json"),
             ),
             (
                 "deepseek",

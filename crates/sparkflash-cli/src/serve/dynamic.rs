@@ -228,7 +228,7 @@ fn geometry_summary(geometry: &sparkflash_ops::plan::PartGeometry) -> String {
 /// instruction, and uses its own thinking markers on history. Delegating tokenization while
 /// rendering Dory's template keeps both halves testable.
 struct DoryCodec {
-    inner: sparkflash_model_qwen4_exp::QwenCodec,
+    inner: sparkflash_api::qwen_codec::QwenCodec,
 }
 
 impl PromptCodec for DoryCodec {
@@ -317,20 +317,20 @@ pub(super) fn codec(
         };
         return Ok((Arc::new(codec), Dialect::Inkling));
     }
-    if text.contains(sparkflash_model_qwen4_exp::codec::IM_START)
-        && text.contains(sparkflash_model_qwen4_exp::codec::IM_END)
+    if text.contains(sparkflash_api::qwen_codec::IM_START)
+        && text.contains(sparkflash_api::qwen_codec::IM_END)
     {
         // Dory's ChatML tokenizer has no Qwen <|endoftext|> or image delimiters, and its
         // released template is not Qwen's: it opens an empty system turn and never injects a
         // reasoning-effort instruction.
         if declared == Some(Dialect::Dory) {
-            let inner = sparkflash_model_qwen4_exp::QwenCodec::chatml_from_path_with_architecture(
+            let inner = sparkflash_api::qwen_codec::QwenCodec::chatml_from_path_with_architecture(
                 &tokenizer,
                 architecture,
             )?;
             return Ok((Arc::new(DoryCodec { inner }), Dialect::Dory));
         }
-        let codec = sparkflash_model_qwen4_exp::QwenCodec::from_path_with_architecture(
+        let codec = sparkflash_api::qwen_codec::QwenCodec::from_path_with_architecture(
             &tokenizer,
             architecture,
         )?;

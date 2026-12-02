@@ -97,6 +97,16 @@ FIXTURE = ROOT / "crates/sparkflash-deepseek-forward/tests/fixtures/second-shape
 # blocks split by heads, absorbed NoPE MLA with the pooled indexer, a dense prefix, the
 # noaux_tc router, FP8 128 x 128 tiles with f32 scales on dynamic activations, and the MTP layer.
 GLM_FIXTURE = ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/glm-tiny/config.json"
+# Inkling-2-Small's architecture at small widths (the base host's described-Inkling fixture): the
+# block attention residual, relative attention (windowed and global) with its short convolutions,
+# the softcapped scaled experts on the release's NVFP4/MXFP8 split, and the capped head. The split
+# and the BF16 dense class are written only in the release's quantization groups, which sit beside
+# the config as `hf_quant_config.json`.
+INKLING_FIXTURE = (
+    ROOT / "crates/sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
+)
+INKLING_QUANT = ROOT / "crates/sparkflash-model-inkling2/config/inkling2_small.hf_quant.json"
+INKLING_RELEASE = ROOT / "crates/sparkflash-model-inkling2/config/inkling2_small.hf.json"
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 # The end-of-sequence id the configuration names; the host reference stops after writing it.
 # The alternatives a reference capture records at each position (the served token included).
@@ -145,7 +155,7 @@ STORED_FORMATS = {
     # The two NVFP4 expert conventions: the dense class stays the fixture's released 32 x 32
     # power-of-two grid, and only the routed experts change format.
     "nvfp4-folded": {"expert_dtype": "nvfp4-folded"},
-    "nvfp4-inkling": {"expert_dtype": "nvfp4-inkling"},
+    "nvfp4-outer": {"expert_dtype": "nvfp4-outer"},
     # The dense class unquantized: BF16 rows as stored, and the same rows in the packed word
     # form (the escape list travels beside them). The routed experts keep their released fp4
     # arithmetic, which is the format the expert bodies in the tree read.
@@ -239,6 +249,8 @@ STORED_FORMATS = {
     # none`): nothing between the device and the host is discontinuous, so it holds the wiring to
     # the reference where the release's dynamic scheme can only report its drift (REPORTED).
     "glm-wiring": {"fixture": "glm", "host": "whole", "activation_scheme": "none"},
+    # Inkling-2-Small's own fixture with the release's quantization groups (INKLING_FIXTURE).
+    "inkling": {"fixture": "inkling", "host": "whole"},
     "gdn-decoder": {
         "quant_method": "bf16",
         "scale_fmt": "ue8m0",
@@ -331,9 +343,10 @@ def read_plan(path: Path) -> str | None:
     return plan if isinstance(plan, str) else None
 
 
-def checkpoint_reusable(checkpoint: Path, sidecar: Path, config: bytes) -> bool:
-    """True when the stamp matches and the kept checkpoint carries the config bytes it covers."""
-    if not checkpoint.is_dir() or read_plan(sidecar) != checkpoint_plan(config):
+def checkpoint_reusable(checkpoint: Path, sidecar: Path, config: bytes, stamped: bytes) -> bool:
+    """True when the stamp matches `stamped` (the config's bytes and any quantization groups
+    beside it) and the kept checkpoint carries the config bytes it covers."""
+    if not checkpoint.is_dir() or read_plan(sidecar) != checkpoint_plan(stamped):
         return False
     try:
         return (checkpoint / "config.json").read_bytes() == config
@@ -364,9 +377,136 @@ def summarise(outcomes: list[tuple[int, bool, str]]) -> int:
     return 0 if all(passed for _world, passed, _reason in outcomes) else 1
 
 
+def word_level_tokenizer(out: Path, name: str, specials: dict[str, int], vocab_size: int) -> Path:
+    """Write a word-level tokenizer spelling `specials` at their ids inside `vocab_size`."""
+    if len(set(specials.values())) != len(specials) or max(specials.values()) >= vocab_size:
+        fail(f"the {name} fixture's special ids {specials} collide or pass its vocabulary {vocab_size}")
+    vocab = {"<unk>": 0, **specials}
+    added = [
+        {
+            "id": token_id,
+            "content": spelling,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+        for spelling, token_id in specials.items()
+    ]
+    document = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added,
+        "normalizer": None,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": None,
+        "decoder": None,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "<unk>"},
+    }
+    path = out / f"tokenizer-{name}-fixture.json"
+    path.write_text(json.dumps(document, indent=1) + "\n")
+    return path
+
+
+def inkling_fixture_tokenizer(out: Path, config: dict) -> Path:
+    """Write a word-level tokenizer that spells Inkling's message markers inside the fixture's
+    unpadded vocabulary: the Inkling codec refuses a tokenizer without its user and end-of-message
+    markers, and the released one holds 201,024 ids, past the fixture's."""
+    text = config.get("text_config", config)
+    markers = [
+        "<|message_user|>",
+        "<|message_model|>",
+        "<|message_system|>",
+        "<|message_tool|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|content_image|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    ]
+    specials = {spelling: 2 + index for index, spelling in enumerate(markers)}
+    return word_level_tokenizer(out, "inkling", specials, int(text["unpadded_vocab_size"]))
+
+
+def glm_fixture_tokenizer(out: Path, config: dict) -> Path:
+    """Write a word-level tokenizer that spells GLM's specials inside the GLM fixture's vocabulary.
+
+    The prompts are token ids, so the served path only needs a tokenizer its GLM codec accepts:
+    one that spells the released specials, ends at the configuration's end-of-text id, and holds
+    no id past the fixture's vocabulary. The released tokenizer holds 154,856 ids, past the
+    fixture's, and the DeepSeek one spells none of GLM's markers, which serve refuses by name.
+    """
+    text = config.get("text_config", config)
+    vocab_size = int(text["vocab_size"])
+    eos = text["eos_token_id"]
+    endoftext = int(eos[0] if isinstance(eos, list) else eos)
+    specials = {
+        "<|endoftext|>": endoftext,
+        "[gMASK]": 10,
+        "<sop>": 11,
+        "<|system|>": 12,
+        "<|user|>": 13,
+        "<|assistant|>": 14,
+        "<|observation|>": 15,
+        "<think>": 16,
+        "</think>": 17,
+    }
+    for spelling, key in (
+        ("<|begin_of_image|>", "image_start_token_id"),
+        ("<|image|>", "image_token_id"),
+        ("<|end_of_image|>", "image_end_token_id"),
+    ):
+        if key in config:
+            specials[spelling] = int(config[key])
+    return word_level_tokenizer(out, "glm", specials, vocab_size)
+
+
 def variant_config(name: str, out: Path) -> Path:
     """Write the fixture's configuration with the variant's stored format, and return its path."""
     declared = STORED_FORMATS[name]
+    if declared is not None and declared.get("fixture") == "inkling":
+        # The release's width (the relative attention, the block residual and the NVFP4 prefill
+        # bodies are compiled at it; the base's head and embedding run width-free there) and the
+        # second shape's vocabulary, the fixture's other widths moved only where a split or a
+        # kernel needs it. The directory holds config.json and the release's groups, so the
+        # writer and the reference read it as one checkpoint.
+        document = json.loads(INKLING_FIXTURE.read_text())
+        shape = json.loads(FIXTURE.read_text())["text_config"]
+        release = json.loads(INKLING_RELEASE.read_text())
+        text = document["text_config"]
+        text["hidden_size"] = (release.get("text_config") or release)["hidden_size"]
+        text["vocab_size"] = shape["vocab_size"]
+        # The capped head scores the unpadded ids; the padding past them stays the fixture's.
+        text["unpadded_vocab_size"] = shape["vocab_size"] - 768
+        # The release's head width and group ratio (six query heads a key head), on four key
+        # heads so every rank holds one at world 4; both attentions alike.
+        for prefix in ("", "swa_"):
+            text[f"{prefix}num_attention_heads"] = 24
+            text[f"{prefix}num_key_value_heads"] = 4
+            text[f"{prefix}head_dim"] = 128
+        text["d_rel"] = 16
+        # The second shape's expert intermediate: 128 a rank at world 4.
+        text["intermediate_size"] = shape["moe_intermediate_size"]
+        # The drafter is a DFlare block in its own file (`mtp.safetensors`) that the base attaches
+        # beside the walk (doc 09 Inkling D): it reads the target's taps at the target's width,
+        # and it splits its heads and intermediate the way the target's attention and experts
+        # split, so every rank holds a share at world 4. Its depth, windows, block and taps stay
+        # the fixture's.
+        drafter = document["mtp_config"]
+        drafter["hidden_size"] = text["hidden_size"]
+        drafter["num_attention_heads"] = text["num_attention_heads"]
+        drafter["num_key_value_heads"] = text["num_key_value_heads"]
+        drafter["head_dim"] = text["head_dim"]
+        drafter["intermediate_size"] = text["intermediate_size"]
+        directory = out / f"config-{name}"
+        directory.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(INKLING_QUANT, directory / "hf_quant_config.json")
+        path = directory / "config.json"
+        path.write_text(json.dumps(document, indent=2) + "\n")
+        return path
     if declared is not None and declared.get("fixture") == "glm":
         # The base's own kernels a stated stack still runs (the rows embedding, the head, the
         # sampler) are compiled at the second shape's width and vocabulary, so the GLM stack is
@@ -411,7 +551,7 @@ def variant_config(name: str, out: Path) -> Path:
     return path
 
 
-def stage_cubins(released: Path, built: Path, out: Path, world: int) -> None:
+def stage_cubins(released: Path, built: Path, out: Path, world: int, width: int) -> None:
     """Every released cubin, then a build of the second shape over each name it covers.
 
     `scripts/instances.py --world-builds` states what the world loads under each released name:
@@ -420,6 +560,13 @@ def stage_cubins(released: Path, built: Path, out: Path, world: int) -> None:
     shape covers is replaced, and a build that is listed but not on disk refuses the world by
     name: a released cubin left under a second shape is compiled for another width, and its first
     launch reads past a row instead of refusing.
+
+    The width-bound families resolve their cubin by the plan's width
+    (`sparkflash_kernels::rows_family`): at a width the tree also builds a twin set at, the loader
+    asks for `<base>_h<width>_sm121`, not the released name. A shape at that width therefore
+    stages its build under the twin's name as well, or the loader takes the twin, compiled for
+    another model's experts and intermediate (the released second shape at hidden 4,096 ran the
+    288-expert top-8 router over its 64 experts' dots and died with CUDA 700 in warm-up).
     """
     sys.path.insert(0, str(ROOT / "scripts"))
     import instances  # noqa: PLC0415 - the reader lives beside this script
@@ -438,9 +585,16 @@ def stage_cubins(released: Path, built: Path, out: Path, world: int) -> None:
             f"({', '.join(sorted(missing)[:6])}{', ...' if len(missing) > 6 else ''}); "
             "run scripts/build-cubins.sh first"
         )
+    staged = 0
     for stem, cubin in plan.items():
-        shutil.copy2(built / f"{cubin}.cubin", out / f"{stem}.cubin")
-    staged = len(plan)
+        names = [stem]
+        base = stem.removesuffix("_sm121")
+        twin = f"{base}_h{width}_sm121" if base != stem else f"{stem}_h{width}"
+        if (released / f"{twin}.cubin").is_file():
+            names.append(twin)
+        for name in names:
+            shutil.copy2(built / f"{cubin}.cubin", out / f"{name}.cubin")
+            staged += 1
     # The NVFP4 wrappers are a new body, not a second shape of a released cubin: their instance
     # names are already the names the launch asks for, so they are staged as they are built.
     for cubin in built.glob("nvfp4_prefill_sm121_*.cubin"):
@@ -505,6 +659,11 @@ def request_completion(
 
     Under `--ids token-ids` (the device arm, which serves no logprobs) the ids are the choice's
     `token_ids` and no alternatives are known."""
+    if args.model is None:
+        try:
+            args.model = served_model(args.url)
+        except WorldFailure as error:
+            fail(str(error))
     fields: dict[str, object] = {
         "model": args.model,
         "prompt": prompt,
@@ -986,7 +1145,9 @@ def run_world(
     staged = out / "cubins"
     if args.device:
         staged = out / f"cubins-w{world}"
-        stage_cubins(Path(args.released_cubins), built, staged, world)
+        stated = json.loads(config)
+        width = int((stated.get("text_config") or stated)["hidden_size"])
+        stage_cubins(Path(args.released_cubins), built, staged, world, width)
 
     # The device arm is held to the split's own file at every world; world 1's file is
     # checked against the global reference above, so the anchor is not lost.
@@ -1026,8 +1187,9 @@ def run_world(
             args, out, checkpoint, tokenizer, staged, world, node_list, peer_list
         )
         seam_gated = args.stored_format in SEAM_GATED
+        seam_index = seam_prompt_index(args)
         seam_dir = out / f"seam-w{world}"
-        if seam_gated:
+        if seam_index is not None:
             # Rank 0's dump is the stream every rank holds after its reduce; warm-up off so the
             # first pass is the seam prompt's, on every rank (warm-up is a collective walk).
             shutil.rmtree(seam_dir, ignore_errors=True)
@@ -1043,9 +1205,8 @@ def run_world(
             if result.returncode != 0:
                 raise WorldFailure(f"the {world}-rank device group did not start")
             wait_ready(url, logs=out / f"logs-serve-{world}")
-            if seam_gated:
-                prompt = variant_prompts(args.stored_format)[SEAM_GATED[args.stored_format]["prompt"]]
-                post_prompt(url, prompt)
+            if seam_index is not None:
+                post_prompt(url, variant_prompts(args.stored_format)[seam_index])
                 check_seams(args.stored_format, world, seam_dir, out / "seam-host")
             agreed = run(
                 [
@@ -1240,10 +1401,23 @@ def seam_drift(device: Path, host: Path) -> list[tuple[str, int, float, float, i
     return table
 
 
+def served_model(url: str) -> str:
+    """The model id the server answers to (a fixture serves under its own architecture's id)."""
+    try:
+        with urllib.request.urlopen(url + "/v1/models", timeout=30) as answer:
+            listing = json.loads(answer.read())
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise WorldFailure(f"the server at {url} did not list its model: {error}") from error
+    models = [entry.get("id") for entry in listing.get("data") or [] if entry.get("id")]
+    if len(models) != 1:
+        raise WorldFailure(f"the server at {url} lists {len(models)} models, not one: {models}")
+    return models[0]
+
+
 def post_prompt(url: str, prompt: list[int]) -> None:
     """One greedy token for `prompt`, so the group's first prefill pass is that prompt's."""
     body = json.dumps(
-        {"model": MODEL, "prompt": prompt, "max_tokens": 1, "temperature": 0.0}
+        {"model": served_model(url), "prompt": prompt, "max_tokens": 1, "temperature": 0.0}
     ).encode()
     request = urllib.request.Request(
         url + "/v1/completions", data=body, headers={"content-type": "application/json"}
@@ -1258,9 +1432,18 @@ def post_prompt(url: str, prompt: list[int]) -> None:
         ) from error
 
 
+def seam_prompt_index(args: argparse.Namespace) -> int | None:
+    """The prompt whose first prefill pass both sides dump: a seam-gated variant's own, or the
+    one `run --seam-report` names for any other variant (a report, never a gate)."""
+    if args.stored_format in SEAM_GATED:
+        return SEAM_GATED[args.stored_format]["prompt"]
+    return args.seam_report
+
+
 def check_seams(variant: str, world: int, device: Path, host: Path) -> None:
-    """Hold each layer's median row to the variant's bar, and print the table."""
-    gate = SEAM_GATED[variant]
+    """Hold each layer's median row to the variant's bar, and print the table (only the table
+    for a variant run with `--seam-report`)."""
+    gate = SEAM_GATED.get(variant)
     table = seam_drift(device, host)
     worst = max(median for _, _, median, _, _ in table)
     for layer, rows, median, largest, flipped in table:
@@ -1268,6 +1451,9 @@ def check_seams(variant: str, world: int, device: Path, host: Path) -> None:
             f"  seam {layer}: median {median:.3e} max {largest:.3e} over {rows} rows; "
             f"{flipped} row(s) past {SEAM_FLIP_FACTOR:g}x the median"
         )
+    if gate is None:
+        print(f"second-shape: world {world} seam report: largest median {worst:.3e} (not gated)")
+        return
     if worst > gate["bar"]:
         raise WorldFailure(
             f"the {world}-rank device group's largest median seam is {worst:.3e}, past the bar "
@@ -1301,8 +1487,12 @@ def run_test(args: argparse.Namespace) -> int:
     # checkpoint whose own config.json is those bytes keep it; anything else rewrites it.
     config = variant_config(args.stored_format, out)
     config_bytes = config.read_bytes()
+    # The quantization groups beside the config (a release that writes its split only there)
+    # determine the checkpoint too, so the stamp covers their bytes after the config's.
+    quant = config.with_name("hf_quant_config.json")
+    stamp_bytes = config_bytes + (quant.read_bytes() if quant.is_file() else b"")
     checkpoint_stamp = out / "checkpoint.plan"
-    if checkpoint_reusable(checkpoint, checkpoint_stamp, config_bytes):
+    if checkpoint_reusable(checkpoint, checkpoint_stamp, config_bytes, stamp_bytes):
         print(
             f"second-shape: reusing {checkpoint.name}; "
             "the plan covers the same variant config"
@@ -1318,7 +1508,7 @@ def run_test(args: argparse.Namespace) -> int:
         written = checkpoint / "config.json"
         if not written.is_file() or written.read_bytes() != config_bytes:
             fail(f"{written} is not the variant config the plan covers")
-        write_plan(checkpoint_stamp, checkpoint_plan(config_bytes))
+        write_plan(checkpoint_stamp, checkpoint_plan(stamp_bytes))
     if args.build_cubins:
         result = run(
             [str(ROOT / "scripts/build-cubins.sh")],
@@ -1336,6 +1526,11 @@ def run_test(args: argparse.Namespace) -> int:
     # The reference hashes Engram n-grams over the tokenizer's compressed map, as the device does;
     # a stack with no Engram layer reads no map, so the reference is given none.
     tokenizer = args.tokenizer or str(Path(args.released) / "tokenizer.json")
+    declared_format = STORED_FORMATS[args.stored_format]
+    if args.tokenizer is None and declared_format and declared_format.get("fixture") == "glm":
+        tokenizer = str(glm_fixture_tokenizer(out, json.loads(config_bytes)))
+    if args.tokenizer is None and declared_format and declared_format.get("fixture") == "inkling":
+        tokenizer = str(inkling_fixture_tokenizer(out, json.loads(config_bytes)))
     # A multimodal config nests the language stack's keys under `text_config`.
     stated = json.loads(config_bytes)
     engram = bool(
@@ -1361,15 +1556,18 @@ def run_test(args: argparse.Namespace) -> int:
     global_file.write_text(result.stdout)
     global_ids = json.loads(global_file.read_text())
     print(f"second-shape: host reference {result.stdout.strip()}")
-    if args.stored_format in SEAM_GATED:
+    if seam_prompt_index(args) is not None:
         if not args.device:
-            fail(f"{args.stored_format} is gated on the device's seams; it runs with --device")
+            fail(f"{args.stored_format}'s seams are the device's; it runs with --device")
         # The reference's boundary table for the seam prompt's prefill, which every world's
         # device dump is held to.
         seam_host = out / "seam-host"
         shutil.rmtree(seam_host, ignore_errors=True)
         seam_prompts = out / "seam-prompt.json"
-        index = SEAM_GATED[args.stored_format]["prompt"]
+        index = seam_prompt_index(args)
+        prompts = variant_prompts(args.stored_format)
+        if not 0 <= index < len(prompts):
+            fail(f"--seam-report {index}: the variant has prompts 0..{len(prompts) - 1}")
         seam_prompts.write_text(json.dumps([variant_prompts(args.stored_format)[index]]))
         result = run(
             [
@@ -1456,6 +1654,13 @@ def main() -> int:
         help="hold the device arm to the reference at every position but its near-ties (see "
         "compare --tie-band); only for a variant in TIE_BAND_VARIANTS, at its measured band",
     )
+    run_parser.add_argument(
+        "--seam-report",
+        type=int,
+        metavar="PROMPT",
+        help="also dump the first prefill pass of prompt PROMPT on the device at every world and "
+        "print each layer's drift from the host reference's (a report, not a gate; --device only)",
+    )
     run_parser.set_defaults(func=run_test)
 
     compare_parser = subs.add_parser("compare")
@@ -1466,7 +1671,9 @@ def main() -> int:
         "--dump",
         help="write the served ids as a JSON list of lists, plus FILE.tops.json, and exit 0",
     )
-    compare_parser.add_argument("--model", default=MODEL)
+    compare_parser.add_argument(
+        "--model", help="the model id to request (default: the one the server lists)"
+    )
     compare_parser.add_argument("--max-tokens", type=int, default=8)
     compare_parser.add_argument("--ready-timeout", type=int, default=600)
     compare_parser.add_argument(

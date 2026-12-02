@@ -290,7 +290,7 @@ impl BandOut {
 /// The band's mix over `rows` rows of `partials` [row][slot][width] into `out`.
 ///
 /// Under the row split one rank holds every pick's rows, so the mix folds each expert-parallel
-/// owner's picks from zero and those in rank order (inkling_expert_mix's grouped form): the
+/// owner's picks from zero and those in rank order (epilogue_expert_mix's grouped form): the
 /// expert-parallel rank's local mix and its exchange's sum, term for term.
 pub(super) fn band_mix(
     shared: &Shared,
@@ -368,7 +368,7 @@ pub(super) const PLANNED_BAND_ROWS: usize = 5;
 /// A decode step's one row picks top-k distinct experts, and its launches cover the slots at once
 /// (grid y, slot `row * top_k + k`): a block whose slot names an expert another rank holds exits,
 /// [ExpertBody::NvFp4] and [ExpertBody::MxFp8] read the selection through `indices` and the NVFP4
-/// scale_2 through the layer's device vector, and the mix's shares come from inkling_band_shares.
+/// scale_2 through the layer's device vector, and the mix's shares come from expert_band_shares.
 /// From [PLANNED_BAND_ROWS] rows on (a deep verify, several fused lanes) rows share enough experts
 /// that moe_plan sorts this rank's slots by expert on the device and the item walk reads an expert
 /// once for every slot that picked it; fewer rows stay on the band, an expert a slot. A slot's
@@ -500,6 +500,9 @@ pub(super) fn run_steered_band(
                         scratch.items.0,
                         scratch.item_count.0,
                         row_slots as u64,
+                        // The crate's experts are one stacked tensor: the dense stride.
+                        0,
+                        0,
                     ],
                 )
                 .map_err(device_error);
@@ -525,6 +528,8 @@ pub(super) fn run_steered_band(
                     first as u64,
                     owned as u64,
                     row_slots as u64,
+                    0,
+                    0,
                 ],
             )
             .map_err(device_error)
@@ -1267,9 +1272,12 @@ impl ChunkRun {
                 if let Some(slot) = sink.slot(layer.index) {
                     sink.capture(
                         shared,
-                        scratch
-                            .x
-                            .offset(first * hidden * std::mem::size_of::<f32>()),
+                        (
+                            scratch
+                                .x
+                                .offset(first * hidden * std::mem::size_of::<f32>()),
+                            hidden,
+                        ),
                         count,
                         slot,
                     )?;
@@ -2027,7 +2035,7 @@ impl ChunkRun {
                             for &(sink, first, count) in sinks {
                                 sink.capture(
                                     shared,
-                                    scratch.final_row.offset(first * hidden * byte),
+                                    (scratch.final_row.offset(first * hidden * byte), hidden),
                                     count,
                                     FINAL_TAP,
                                 )?;
@@ -2053,7 +2061,7 @@ impl ChunkRun {
                                 rows,
                             )?;
                             run(shared.rmsnorm(scratch.q_in, gain, scratch.q_in, rows, hidden))?;
-                            sink.capture(shared, scratch.q_in, rows, FINAL_TAP)?;
+                            sink.capture(shared, (scratch.q_in, hidden), rows, FINAL_TAP)?;
                         }
                     }
                 }
@@ -2177,14 +2185,14 @@ fn conv_slot(slot: ConvSlot) -> usize {
     }
 }
 
-/// The blocks of a chunk expert projection over `rows` output rows: INKLING_GROUP_ROWS a block.
+/// The blocks of a chunk expert projection over `rows` output rows: EXPERT_GROUP_ROWS a block.
 fn pair_grid(rows: usize) -> u32 {
     u32::try_from(rows.div_ceil(PAIR_ROWS)).unwrap_or(u32::MAX)
 }
 
-/// The output rows one block of inkling_*_expert_pairs computes (INKLING_GROUP_ROWS).
+/// The output rows one block of expert_*_pairs computes (EXPERT_GROUP_ROWS).
 const PAIR_ROWS: usize = 16;
-/// The column run one thread of the pair walk reads a step (INKLING_GROUP).
+/// The column run one thread of the pair walk reads a step (EXPERT_GROUP).
 const PAIR_RUN: usize = 16;
 /// The most rows a launch grid's second dimension holds.
 const GRID_ROWS: usize = 65_535;
@@ -2199,7 +2207,7 @@ const GRID_ROWS: usize = 65_535;
 /// into items of up to 32 rows an expert, bulk_moe_gate_up_capped multiplies an item by w13 (its
 /// gate and up rows interleaved) into the softcapped SwiGLU, and bulk_moe_down by w2 into the same
 /// `[slot][hidden]` partials the pair walk writes. The router's choice never leaves the device:
-/// inkling_band_shares writes the mix's shares and the plan's local ids from it. The down pass's
+/// expert_band_shares writes the mix's shares and the plan's local ids from it. The down pass's
 /// routing weight is one, so the mix applies the share exactly as the pair walk's does.
 ///
 /// The sums are the MMA's: E2M1 x E4M3 is exact in bf16, the activation carries 16 significant

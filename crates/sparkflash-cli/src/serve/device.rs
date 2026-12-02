@@ -1685,7 +1685,11 @@ fn start_leader(
         metrics: Arc::clone(&metrics),
         seeds: RandomState::new(),
         draws: AtomicU64::new(0),
-        vision: crate::device_link::vision_enabled(&device.cubins),
+        // The plan is not installed here (the epoch installs it): the checkpoint's own values.
+        vision: crate::device_link::vision_enabled(
+            &device.cubins,
+            &super::checkpoint_values(checkpoint, tp4.world_size)?,
+        ),
         health,
     };
     let state = AppState::new(Arc::new(driver))

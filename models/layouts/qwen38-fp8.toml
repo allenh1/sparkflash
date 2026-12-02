@@ -387,6 +387,12 @@ value = "two_sigmoid"
 [[stacks.language.parts.facts]]
 name = "head_fold"
 value = "mixer"
+# The MTP stage's entry folds the normed streams of the row it reads to one by their mean
+# before fc_hidden (the crate's fold, `speculation.mtp_fold_scale` unset; the N1 capture checks
+# it against the producer).
+[[stacks.language.parts.facts]]
+name = "draft_fold"
+value = "mean"
 [[stacks.language.parts.facts]]
 name = "coefficients"
 value = { key = "text_config.dtype" }
@@ -1266,7 +1272,7 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["2 * heads * head_dim", "hidden"]
-split = "whole"
+split = "rows"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1277,7 +1283,7 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["kv_heads * head_dim", "hidden"]
-split = "whole"
+split = "kv_rows"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1288,7 +1294,7 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["kv_heads * head_dim", "hidden"]
-split = "whole"
+split = "kv_rows"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1299,7 +1305,7 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["hidden", "heads * head_dim"]
-split = "whole"
+split = "columns"
 repeat = "mtp"
 when = { attention = "gqa" }
 
@@ -1376,7 +1382,7 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["shared_width", "hidden"]
-split = "whole"
+split = "rows"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1387,7 +1393,7 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["shared_width", "hidden"]
-split = "whole"
+split = "rows"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1398,7 +1404,7 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["hidden", "shared_width"]
-split = "whole"
+split = "columns"
 repeat = "mtp"
 when = { ffn = "moe" }
 
@@ -1414,7 +1420,9 @@ repeat = "mtp"
 when = { ffn = "moe" }
 
 # The MTP stage's routed experts store FP8 E4M3 codes with one BF16 inverse scale a
-# 128x128 tile (config.json quantization_config.config_groups.group_1, tensor.rs).
+# 128x128 tile (config.json quantization_config.config_groups.group_1, tensor.rs). Past one
+# rank the stage splits as a language layer does (doc 09 D1, GLM's MTP the same): each rank
+# holds a run of whole 128-row tiles of the intermediate, its scale planes the same run.
 
 [[tensor]]
 name = "mtp.layers.{stage}.mlp.experts.{expert}.gate_proj.weight"
@@ -1423,7 +1431,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
-split = "whole"
+split = "tile_rows"
+tile = 128
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1434,7 +1443,8 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["(moe_intermediate + mtp_scale_block - 1) / mtp_scale_block", "(hidden + mtp_scale_block - 1) / mtp_scale_block"]
-split = "whole"
+split = "tile_rows"
+tile = 1
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1445,7 +1455,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
 shape = ["moe_intermediate", "hidden"]
-split = "whole"
+split = "tile_rows"
+tile = 128
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1456,7 +1467,8 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["(moe_intermediate + mtp_scale_block - 1) / mtp_scale_block", "(hidden + mtp_scale_block - 1) / mtp_scale_block"]
-split = "whole"
+split = "tile_rows"
+tile = 1
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1467,7 +1479,8 @@ part = "mtp"
 role = "mtp"
 dtype = "f8e4m3"
 shape = ["hidden", "moe_intermediate"]
-split = "whole"
+split = "tiles"
+tile = 128
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 
@@ -1478,7 +1491,8 @@ part = "mtp"
 role = "mtp"
 dtype = "bf16"
 shape = ["(hidden + mtp_scale_block - 1) / mtp_scale_block", "(moe_intermediate + mtp_scale_block - 1) / mtp_scale_block"]
-split = "whole"
+split = "tiles"
+tile = 1
 repeat = "mtp_stage_experts"
 when = { ffn = "moe" }
 

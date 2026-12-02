@@ -893,6 +893,334 @@ impl Combine {
     }
 }
 
+/// A scaled expert matrix: its codes and block scales, `[experts][rows][...]` each, expert `e`
+/// `e * stride` bytes past the first (a stride of zero is the dense stack's, one expert's bytes;
+/// an arena holds each expert as its own aligned tensor, a uniform stride apart).
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledMatrix {
+    /// Packed E2M1 nibbles (NVFP4) or E4M3 bytes (MXFP8).
+    pub codes: Deviceptr,
+    /// E4M3 multipliers a 16 columns (NVFP4) or ue8m0 codes a 32 (MXFP8).
+    pub scales: Deviceptr,
+    /// The bytes from one expert's codes to the next's; zero for the dense stack.
+    pub code_stride: u64,
+    /// The bytes from one expert's scales to the next's; zero for the dense stack.
+    pub scale_stride: u64,
+}
+
+/// A layer's routed experts in one of the scaled forms: NVFP4 with each expert's tensor-wide
+/// factor (`amax / outer denominator`, [sparkflash_model::format::NvFp4Wide::Outer]) applied to
+/// its output, a `[experts]` f32 vector a matrix; or MXFP8 with no per-expert factor. The gate/up
+/// matrix keeps the checkpoint's interleaved rows (row `2c` the gate of column `c`, `2c + 1` its
+/// up), `[experts][2 * intermediate][hidden]`; the down is `[experts][hidden][intermediate]`.
+#[derive(Clone, Copy, Debug)]
+pub enum ScaledForm {
+    /// NVFP4 under the outer convention.
+    Nvfp4 {
+        /// The gate/up matrices' factors.
+        gate_up: Deviceptr,
+        /// The down matrices' factors.
+        down: Deviceptr,
+    },
+    /// MXFP8 with 32-column ue8m0 blocks.
+    Mxfp8,
+}
+
+/// One layer's scaled experts on this rank.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledLayer {
+    /// The form and its factors.
+    pub form: ScaledForm,
+    /// The interleaved gate/up matrices.
+    pub gate_up: ScaledMatrix,
+    /// The down matrices.
+    pub down: ScaledMatrix,
+}
+
+/// The rows a scaled expert pass reads and writes. `slots` is `rows * top_k`.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledRows {
+    /// `[rows][hidden]` f32, the normed stream.
+    pub input: Deviceptr,
+    /// `[slots]` i32, the router's choice.
+    pub indices: Deviceptr,
+    /// `[slots]` f32, the router's shares.
+    pub shares: Deviceptr,
+    /// `[slots]` f32, each slot's share in the mix.
+    pub mix_shares: Deviceptr,
+    /// `[slots]` i32, each slot's expert as the plan sorts it.
+    pub local: Deviceptr,
+    /// `[slots]` i32, the plan's slot order.
+    pub sorted: Deviceptr,
+    /// `[4 * min(experts, slots)]` i32, the plan's items.
+    pub items: Deviceptr,
+    /// One i32, the plan's item count.
+    pub item_count: Deviceptr,
+    /// `[slots][2 * intermediate]` f32, the interleaved gate/up rows.
+    pub band: Deviceptr,
+    /// `[slots][intermediate]` f32, the softcapped SwiGLU.
+    pub activated: Deviceptr,
+    /// `[slots][hidden]` f32, each slot's down row.
+    pub down: Deviceptr,
+    /// `[rows][hidden]` f32, the shared mix of the slots' rows.
+    pub mix: Deviceptr,
+}
+
+/// The scaled experts' shape on this rank.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledShape {
+    /// The experts this rank holds a run of (every expert, under the intermediate split).
+    pub experts: usize,
+    /// The slots a row routes to.
+    pub top_k: usize,
+    /// A row's floats.
+    pub hidden: usize,
+    /// An expert's intermediate columns on this rank.
+    pub intermediate: usize,
+    /// The SwiGLU's gate and up softcaps, 0 for an uncapped side.
+    pub caps: (f32, f32),
+}
+
+/// The routed experts in their release's scaled forms (`kernels/scaled_experts_sm121.cu`), over
+/// the router's choice left on the device: each slot's gate/up and down, `scale_2 * (W x)` with
+/// the factor on the output, the softcapped SwiGLU between them (`epilogue_softcapped_swiglu`,
+/// the sigmoid over the uncapped gate), and the mix of a row's slots by their shares in slot
+/// order (`epilogue_expert_mix`). Below [Self::PLANNED_ROWS] rows each slot reads its expert on
+/// its own (the band walk); from there the shared plan groups the slots by expert and each
+/// expert is read once for all of its slots (the item walk). The two walks' rows are the same
+/// arithmetic in the same order. Under the intermediate split every rank holds every expert's
+/// run of columns, so the mix is this rank's partial and the group's sum completes it.
+#[derive(Clone, Copy, Debug)]
+pub struct ScaledExperts {
+    kernels: [Bound; 7],
+    plan: Bound,
+}
+
+impl ScaledExperts {
+    /// The bodies.
+    pub const TABLE: KernelTable<7> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("expert_nvfp4_band", Precision::NvFp4),
+            ("expert_nvfp4_items", Precision::NvFp4),
+            ("expert_mxfp8_band", Precision::MxFp8),
+            ("expert_mxfp8_items", Precision::MxFp8),
+            ("expert_band_shares", Precision::F32),
+            ("epilogue_softcapped_swiglu", Precision::F32),
+            ("epilogue_expert_mix", Precision::F32),
+        ],
+    };
+    /// The shared plan the item walk reads.
+    pub const PLAN: KernelTable<1> = KernelTable {
+        image: Image::MoePlan,
+        symbols: [("moe_plan", Precision::Bf16)],
+    };
+    /// The rows from which the item walk runs.
+    pub const PLANNED_ROWS: usize = 5;
+    /// The rows one block of a projection computes (`EXPERT_GROUP_ROWS`, `PAIR_ROWS`).
+    const GROUP_ROWS: usize = 16;
+    /// The columns a thread reads a step (`EXPERT_GROUP`): a row and an MXFP8 block are whole
+    /// runs of it.
+    const RUN: usize = 16;
+    /// The MXFP8 block.
+    const MXFP8_BLOCK: usize = 32;
+    /// `expert_band_shares`' block.
+    const SHARES_BLOCK: u32 = 64;
+
+    /// Opens the bodies.
+    ///
+    /// # Errors
+    /// As [KernelTable::load].
+    pub fn open(cuda: &Cuda) -> Result<Self, String> {
+        let [plan] = Self::PLAN.load(cuda)?;
+        Ok(Self {
+            kernels: Self::TABLE.load(cuda)?,
+            plan,
+        })
+    }
+
+    /// The routed experts over `rows` rows: `rows.mix` gets each row's mix of its slots.
+    ///
+    /// # Errors
+    /// A width that is not whole runs of a thread's columns, or the driver's refusal.
+    pub fn run<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        layer: &ScaledLayer,
+        buffers: &ScaledRows,
+        shape: ScaledShape,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let ScaledShape {
+            experts,
+            top_k,
+            hidden,
+            intermediate,
+            caps,
+        } = shape;
+        if !hidden.is_multiple_of(Self::RUN) || !intermediate.is_multiple_of(Self::RUN) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "scaled experts of {hidden} by {intermediate}: a row is whole runs of the {} \
+                     columns a thread reads",
+                    Self::RUN
+                ),
+            ));
+        }
+        let slots = rows * top_k;
+        let planned = rows >= Self::PLANNED_ROWS;
+        let max_items = experts.min(slots);
+        let [
+            nvfp4_band,
+            nvfp4_items,
+            mxfp8_band,
+            mxfp8_items,
+            shares,
+            swiglu,
+            mix,
+        ] = self.kernels;
+        let shares_call = |local: u64, grid: u32| {
+            cx.launch(
+                shares,
+                ((grid, 1, 1), (Self::SHARES_BLOCK, 1, 1)),
+                &[
+                    buffers.indices.0,
+                    buffers.shares.0,
+                    buffers.mix_shares.0,
+                    slots as u64,
+                    0,
+                    experts as u64,
+                    local,
+                ],
+            )
+        };
+        if planned {
+            shares_call(
+                buffers.local.0,
+                u32::try_from(slots.div_ceil(Self::SHARES_BLOCK as usize)).unwrap_or(u32::MAX),
+            )?;
+            let plan = crate::moe::MoePlanCall::items(
+                buffers.local.0,
+                buffers.sorted.0,
+                (buffers.items.0, buffers.item_count.0),
+                (slots, experts, top_k),
+                0,
+                max_items,
+            );
+            cx.launch(self.plan, crate::moe::MoePlanCall::launch(), &plan.args())?;
+        }
+        let projection = |matrix: ScaledMatrix,
+                          (input, out): (Deviceptr, Deviceptr),
+                          (outputs, columns, row_slots): (usize, usize, usize),
+                          factors: u64|
+         -> Result<(), BackendError> {
+            let (band, items, tail) = match layer.form {
+                ScaledForm::Nvfp4 { .. } => (nvfp4_band, nvfp4_items, factors),
+                ScaledForm::Mxfp8 => (mxfp8_band, mxfp8_items, Self::MXFP8_BLOCK as u64),
+            };
+            let blocks = u32::try_from(outputs.div_ceil(Self::GROUP_ROWS)).unwrap_or(u32::MAX);
+            let block = (BLOCK, 1, 1);
+            if planned {
+                cx.launch(
+                    items,
+                    (
+                        (blocks, u32::try_from(max_items).unwrap_or(u32::MAX), 1),
+                        block,
+                    ),
+                    &[
+                        matrix.codes.0,
+                        matrix.scales.0,
+                        input.0,
+                        out.0,
+                        outputs as u64,
+                        columns as u64,
+                        tail,
+                        buffers.sorted.0,
+                        buffers.items.0,
+                        buffers.item_count.0,
+                        row_slots as u64,
+                        matrix.code_stride,
+                        matrix.scale_stride,
+                    ],
+                )
+            } else {
+                cx.launch(
+                    band,
+                    ((blocks, u32::try_from(slots).unwrap_or(u32::MAX), 1), block),
+                    &[
+                        matrix.codes.0,
+                        matrix.scales.0,
+                        input.0,
+                        out.0,
+                        outputs as u64,
+                        columns as u64,
+                        tail,
+                        buffers.indices.0,
+                        0,
+                        experts as u64,
+                        row_slots as u64,
+                        matrix.code_stride,
+                        matrix.scale_stride,
+                    ],
+                )
+            }
+        };
+        let (gate_up_factors, down_factors) = match layer.form {
+            ScaledForm::Nvfp4 { gate_up, down } => (gate_up.0, down.0),
+            ScaledForm::Mxfp8 => (0, 0),
+        };
+        projection(
+            layer.gate_up,
+            (buffers.input, buffers.band),
+            (2 * intermediate, hidden, top_k),
+            gate_up_factors,
+        )?;
+        cx.launch(
+            swiglu,
+            (
+                (
+                    calls::flat_blocks(intermediate),
+                    u32::try_from(slots).unwrap_or(u32::MAX),
+                    1,
+                ),
+                (BLOCK, 1, 1),
+            ),
+            &[
+                buffers.band.0,
+                buffers.activated.0,
+                intermediate as u64,
+                u64::from(caps.0.to_bits()),
+                u64::from(caps.1.to_bits()),
+            ],
+        )?;
+        projection(
+            layer.down,
+            (buffers.activated, buffers.down),
+            (hidden, intermediate, 1),
+            down_factors,
+        )?;
+        if !planned {
+            shares_call(0, 1)?;
+        }
+        cx.launch(
+            mix,
+            ((calls::flat_blocks(hidden), rows as u32, 1), (BLOCK, 1, 1)),
+            &[
+                buffers.mix.0,
+                buffers.down.0,
+                buffers.mix_shares.0,
+                rows as u64,
+                top_k as u64,
+                hidden as u64,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
 /// A router's rule: the kernel it names and the arguments that kernel takes. Each router keeps
 /// its own scoring, its own pick order and its own weights; a rule runs only on its own kernel, so
 /// no arm's routing takes another's arithmetic.
@@ -924,7 +1252,7 @@ pub enum RouterRule {
         /// The routed scaling factor.
         scaling: f32,
     },
-    /// `inkling_router_topk` (Inkling): the sigmoid router, its shares times `scale`. A
+    /// `expert_router_topk` (Inkling): the sigmoid router, its shares times `scale`. A
     /// 128-thread block a row shares the walk over the experts and keeps the sequential scan's
     /// choice.
     InklingTopk {
@@ -943,7 +1271,7 @@ impl RouterRule {
             Self::Route { .. } => "token_route",
             Self::Softmax => "token_router",
             Self::NoauxAscending { .. } => "token_noaux_router",
-            Self::InklingTopk { .. } => "inkling_router_topk",
+            Self::InklingTopk { .. } => "expert_router_topk",
         }
     }
 }
@@ -971,7 +1299,7 @@ impl Router {
         "token_route",
         "token_router",
         "token_noaux_router",
-        "inkling_router_topk",
+        "expert_router_topk",
     ];
 
     /// `kernel`, one of [Self::SYMBOLS].
@@ -1807,6 +2135,237 @@ fn recurrent_regions(
     Ok((history, state, snapshots))
 }
 
+/// The per-layer n-gram embedding's geometry (PLE, doc 09 P1): the residual's `streams` copies of
+/// `dim`, the looked-up embedding's width and the convolution's taps and dilation (the n-gram
+/// size).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PleGeometry {
+    /// The widened residual's streams.
+    pub streams: usize,
+    /// One stream's width.
+    pub dim: usize,
+    /// The embedding a row looks up (every head's row, concatenated).
+    pub embed: usize,
+    /// The convolution's taps.
+    pub taps: usize,
+    /// The convolution's dilation.
+    pub dilation: usize,
+}
+
+impl PleGeometry {
+    /// A widened row's floats.
+    #[must_use]
+    pub const fn width(&self) -> usize {
+        self.streams * self.dim
+    }
+
+    /// The convolution history's rows: `(taps - 1) * dilation` normed rows.
+    #[must_use]
+    pub const fn history_rows(&self) -> usize {
+        self.taps.saturating_sub(1) * self.dilation
+    }
+
+    /// The bytes of one sequence's convolution history, f32.
+    #[must_use]
+    pub const fn history_bytes(&self) -> usize {
+        self.history_rows() * self.width() * 4
+    }
+}
+
+/// The f32 rows a PLE branch works in, a row a token, none aliased (the gate and the
+/// convolution read their inputs through restricted pointers).
+#[derive(Clone, Copy, Debug)]
+pub struct PleRows {
+    /// The looked-up rows widened to f32, `[rows][embed]`.
+    pub embedding: Deviceptr,
+    /// The key projection, normed in place, `[rows][width]`.
+    pub key: Deviceptr,
+    /// The shared value projection, `[rows][dim]`.
+    pub value: Deviceptr,
+    /// The residual under the query norm, `[rows][width]`.
+    pub query: Deviceptr,
+    /// The gated rows, `[rows][width]`, which gain the convolution and then join the residual.
+    pub gated: Deviceptr,
+    /// The gated rows under the convolution's norm, `[rows][width]`.
+    pub normed: Deviceptr,
+    /// The convolution's output, `[rows][width]`.
+    pub out: Deviceptr,
+}
+
+/// The PLE branch's kernels: the table rows' widening (`token_decode_f8e4m3`), the gate
+/// (`token_ple_gate`), the convolution (`token_ple_conv`), the shared norm and `token_add`.
+#[derive(Clone, Copy, Debug)]
+pub struct PleKernels {
+    widen: Bound,
+    gate: Bound,
+    conv: Bound,
+    norm: Norm,
+    add: Bound,
+}
+
+impl PleKernels {
+    /// The widening, the gate, the convolution and the sum.
+    pub const TABLE: KernelTable<4> = KernelTable {
+        image: Image::Token,
+        symbols: [
+            ("token_decode_f8e4m3", Precision::F32),
+            ("token_ple_gate", Precision::F32),
+            ("token_ple_conv", Precision::F32),
+            ("token_add", Precision::F32),
+        ],
+    };
+
+    /// The loaded [Self::TABLE] and the norm.
+    ///
+    /// # Errors
+    /// Another kernel in a place, by name.
+    pub fn new([widen, gate, conv, add]: [Bound; 4], norm: Norm) -> Result<Self, String> {
+        let [
+            (widen_symbol, _),
+            (gate_symbol, _),
+            (conv_symbol, _),
+            (add_symbol, _),
+        ] = Self::TABLE.symbols;
+        for (bound, symbol, what) in [
+            (widen, widen_symbol, "the PLE table rows' widening"),
+            (gate, gate_symbol, "the PLE gate"),
+            (conv, conv_symbol, "the PLE convolution"),
+            (add, add_symbol, "the PLE sum"),
+        ] {
+            runs(bound, symbol, what).map_err(|error| error.to_string())?;
+        }
+        Ok(Self {
+            widen,
+            gate,
+            conv,
+            norm,
+            add,
+        })
+    }
+}
+
+/// One PLE layer's weights (doc 09 P1): the key projection (`[width, embed]`, one key a stream),
+/// the shared value's (`[dim, embed]`), the key, query and convolution norms' zero-centred BF16
+/// gains (`[width]` each) and the BF16 depthwise convolution (`[width][taps]`).
+///
+/// The host walk ([sparkflash_weights::ple::ple_branch]) and every device arm run this order: the
+/// branch is added to the widened residual entering the layer, before its first mix.
+#[derive(Debug, Clone, Copy)]
+pub struct PleLayer<'a, L: ?Sized> {
+    /// The key projection.
+    pub key: &'a L,
+    /// The value projection.
+    pub value: &'a L,
+    /// The key norm's gains.
+    pub norm_key: Deviceptr,
+    /// The query norm's gains.
+    pub norm_query: Deviceptr,
+    /// The convolution norm's gains.
+    pub norm_conv: Deviceptr,
+    /// The convolution's weights.
+    pub conv: Deviceptr,
+}
+
+impl<L: ?Sized> PleLayer<'_, L> {
+    /// The branch over the pass's rows on `cx`: `codes` (`[rows][embed]` E4M3, each row's
+    /// looked-up table rows, widened times the table's one `scale`) and the widened residual
+    /// `stream` (`[rows][width]` f32), which gains the branch in place. Each segment convolves its rows over its sequence's history, its one
+    /// region; a verify pass's one snapshot slab keeps the history after each row.
+    ///
+    /// # Errors
+    /// A segment that holds other than one region, or hands other than none or one snapshot
+    /// slab; a projection the arm does not run; or the driver's refusal.
+    pub fn run<C: DeviceCx<Linear = L>>(
+        &self,
+        cx: &C,
+        kernels: &PleKernels,
+        geometry: &PleGeometry,
+        rows: &PleRows,
+        (codes, scale, stream): (Deviceptr, f32, Deviceptr),
+        eps: f32,
+    ) -> Result<(), BackendError> {
+        let count = cx.rows();
+        let PleGeometry {
+            streams,
+            dim,
+            embed,
+            taps,
+            dilation,
+        } = *geometry;
+        let width = geometry.width();
+        cx.call(
+            kernels.widen,
+            calls::decode_e4m3(codes.0, rows.embedding.0, count * embed, scale),
+        )?;
+        cx.project(self.key, rows.embedding, rows.key, count)?;
+        cx.project(self.value, rows.embedding, rows.value, count)?;
+        let norm = |input: Deviceptr, weight: Deviceptr, output: Deviceptr| {
+            calls::RmsNorm::new(input.0, weight.0, output.0, width, eps)
+                .zero_centred(true)
+                .groups(dim, false)
+        };
+        kernels
+            .norm
+            .run(cx, norm(rows.key, self.norm_key, rows.key), count)?;
+        kernels
+            .norm
+            .run(cx, norm(stream, self.norm_query, rows.query), count)?;
+        cx.call(
+            kernels.gate,
+            calls::ple_gate(
+                (rows.key.0, rows.value.0, rows.query.0),
+                self.norm_conv.0,
+                (rows.gated.0, rows.normed.0),
+                (streams, dim),
+                count,
+                eps,
+            ),
+        )?;
+        for segment in cx.segments() {
+            let &[history] = segment.regions else {
+                return Err(BackendError::new(
+                    ROLE,
+                    format!(
+                        "a PLE segment holds {} state regions, not its convolution history",
+                        segment.regions.len()
+                    ),
+                ));
+            };
+            let snapshot = match *segment.snapshots {
+                [] => (0, 0, 0),
+                [slab] => (slab.0, segment.rows, (geometry.history_bytes() / 4) as u64),
+                ref other => {
+                    return Err(BackendError::new(
+                        ROLE,
+                        format!(
+                            "a PLE segment hands {} snapshot slabs, not none or one for its history",
+                            other.len()
+                        ),
+                    ));
+                }
+            };
+            let at = (segment.first * width * 4) as u64;
+            cx.call(
+                kernels.conv,
+                calls::ple_conv(
+                    (rows.normed.0 + at, history.0, self.conv.0, rows.out.0 + at),
+                    (width, taps, dilation),
+                    segment.rows,
+                    snapshot,
+                ),
+            )?;
+        }
+        cx.call(
+            kernels.add,
+            calls::add(rows.gated.0, rows.out.0, count * width),
+        )?;
+        cx.call(
+            kernels.add,
+            calls::add(stream.0, rows.gated.0, count * width),
+        )
+    }
+}
+
 /// The f32 rows a Kimi Delta Attention layer works in, a row a token, at the rank's share of its
 /// heads (`width` = the share's heads times the head width).
 #[derive(Clone, Copy, Debug)]
@@ -2549,6 +3108,164 @@ impl LowRankMixer {
                 1,
                 u64::from(wire_bf16),
             ],
+        )
+    }
+}
+
+/// A draft stage's entry weights: the zero-centred BF16 norm gains of the hidden row it reads
+/// (`[streams * hidden]`) and of the token's embedding (`[hidden]`), the two `[hidden, hidden]`
+/// projections that mix them in the arm's projection format, and the embedding table (BF16
+/// `[vocab, hidden]`).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEntryWeights<'a, L: ?Sized> {
+    /// The hidden row's norm gains.
+    pub hidden_norm: Deviceptr,
+    /// The embedding's norm gains.
+    pub embed_norm: Deviceptr,
+    /// The projection of the normed embedding.
+    pub embedding: &'a L,
+    /// The projection of the folded hidden row.
+    pub hidden: &'a L,
+    /// The embedding table.
+    pub table: Deviceptr,
+}
+
+/// A draft stage's entry rows, f32: the normed hidden rows (`[rows][streams * hidden]`), and the
+/// folded row, the embedding and the mix (`[rows][hidden]` each).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEntryRows {
+    /// The normed hidden rows.
+    pub normed: Deviceptr,
+    /// The folded rows.
+    pub folded: Deviceptr,
+    /// The token's embedding, normed in place and then the folded row's projection.
+    pub embed: Deviceptr,
+    /// The mix, before it is widened.
+    pub mixed: Deviceptr,
+}
+
+/// The entry of a draft stage over a widened residual: the hidden row the stage reads (a main
+/// row's streams, f32 `[streams][hidden]`) normed over its whole width under zero-centred gains
+/// and folded to one stream (`scale * sum_s normed_s`), the next token's embedding normed under
+/// its own zero-centred gains, the two projected and summed
+/// (`embedding(norm(embed)) + hidden(fold)`), and the sum widened back onto every stream as the
+/// stage's residual. The arithmetic is the hyper arm's own kernels: `token_rmsnorm`,
+/// `token_fold_streams`, `token_embed`, `token_add` and `token_widen_streams`, f32 throughout.
+/// An entry is replicated: every rank enters the same rows.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamEntry {
+    geometry: LowRankGeometry,
+    fold_scale: f32,
+    kernels: [Bound; 5],
+}
+
+impl StreamEntry {
+    /// The entry's kernels: `token_rmsnorm`, `token_fold_streams`, `token_embed`, `token_add`
+    /// and `token_widen_streams`.
+    pub const TABLE: KernelTable<5> = KernelTable {
+        image: Image::Token,
+        symbols: [
+            ("token_rmsnorm", Precision::Bf16),
+            ("token_fold_streams", Precision::F32),
+            ("token_embed", Precision::Bf16),
+            ("token_add", Precision::F32),
+            ("token_widen_streams", Precision::F32),
+        ],
+    };
+
+    /// Opens the entry over a residual of `geometry` (its `norm_eps` the entry norms'), folding
+    /// by `fold_scale`.
+    ///
+    /// # Errors
+    /// A plain residual (a stage over one stream enters through its own projection, not a
+    /// fold), a non-finite or zero fold scale, each by name; or as [KernelTable::load].
+    pub fn open(cuda: &Cuda, geometry: LowRankGeometry, fold_scale: f32) -> Result<Self, String> {
+        if geometry.streams < 2 {
+            return Err(format!(
+                "a draft stage's stream entry folds a widened residual, and this one has {} stream",
+                geometry.streams
+            ));
+        }
+        if !fold_scale.is_finite() || fold_scale == 0.0 {
+            return Err(format!("the stream entry's fold scale {fold_scale}"));
+        }
+        Ok(Self {
+            geometry,
+            fold_scale,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// Enters the pass's rows: `hidden_rows` (f32 `[rows][streams * hidden]`) and the ids at
+    /// `tokens` (`[rows]` u32 on the device) into `out`, f32 `[rows][streams * hidden]`.
+    ///
+    /// # Errors
+    /// A projection the arm does not run, or the driver's refusal.
+    pub fn enter<C: DeviceCx>(
+        &self,
+        cx: &C,
+        weights: &StreamEntryWeights<'_, C::Linear>,
+        rows: StreamEntryRows,
+        (hidden_rows, tokens, out): (Deviceptr, Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
+        let LowRankGeometry {
+            streams,
+            hidden,
+            norm_eps,
+            ..
+        } = self.geometry;
+        let n = cx.rows();
+        let width = streams * hidden;
+        cx.call(
+            self.kernels[0],
+            calls::RmsNorm::new(
+                hidden_rows.0,
+                weights.hidden_norm.0,
+                rows.normed.0,
+                width,
+                norm_eps,
+            )
+            .zero_centred(true)
+            .call(n),
+        )?;
+        cx.launch(
+            self.kernels[1],
+            ((calls::flat_blocks(n * hidden), 1, 1), (BLOCK, 1, 1)),
+            &[
+                rows.normed.0,
+                rows.folded.0,
+                hidden as u64,
+                streams as u64,
+                n as u64,
+                u64::from(self.fold_scale.to_bits()),
+            ],
+        )?;
+        cx.call(
+            self.kernels[2],
+            calls::embed_rows(weights.table.0, rows.embed.0, tokens.0, (hidden, hidden), n),
+        )?;
+        cx.call(
+            self.kernels[0],
+            calls::RmsNorm::new(
+                rows.embed.0,
+                weights.embed_norm.0,
+                rows.embed.0,
+                hidden,
+                norm_eps,
+            )
+            .zero_centred(true)
+            .call(n),
+        )?;
+        cx.project(weights.embedding, rows.embed, rows.mixed, n)?;
+        cx.project(weights.hidden, rows.folded, rows.embed, n)?;
+        cx.call(
+            self.kernels[3],
+            calls::add(rows.mixed.0, rows.embed.0, n * hidden),
+        )?;
+        cx.launch(
+            self.kernels[4],
+            ((calls::flat_blocks(width), n as u32, 1), (BLOCK, 1, 1)),
+            &[rows.mixed.0, out.0, hidden as u64, streams as u64],
         )
     }
 }
@@ -3901,6 +4618,374 @@ impl EngramSide {
     }
 }
 
+/// The block-attention residual's rows, f32, a sequence row's own stack each (doc 09 R): the
+/// summaries `[rows][calls::BLOCK_RESIDUAL_MAX_BLOCKS][hidden]` and the statistics
+/// `[rows][queries][calls::BLOCK_RESIDUAL_MAX_BLOCKS + 1][2]` for the most queries an entry
+/// takes.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockResidualRows {
+    /// Each row's summary stack.
+    pub summaries: Deviceptr,
+    /// Each row's RMS inverses and scores of its stack under the entry's queries.
+    pub stats: Deviceptr,
+}
+
+impl BlockResidualRows {
+    /// The bytes of `rows` rows' summary stacks `hidden` wide.
+    #[must_use]
+    pub const fn summary_bytes(rows: usize, hidden: usize) -> usize {
+        rows * calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden * 4
+    }
+
+    /// The bytes of `rows` rows' statistics for entries of at most `queries` queries.
+    #[must_use]
+    pub const fn stats_bytes(rows: usize, queries: usize) -> usize {
+        rows * queries * (calls::BLOCK_RESIDUAL_MAX_BLOCKS + 1) * 2 * 4
+    }
+}
+
+/// The block-attention residual (Inkling's), its stream f32 `[rows][hidden]`, held to
+/// `sparkflash_weights::block_residual`: a sublayer's entry is, for each of its learned query
+/// rows, the softmax mix of the row's summaries and its partial stream, each RMS-normalised
+/// without gains, scored by its dot with the query over `sqrt(hidden)`; the leave adds the
+/// sublayer's output to the stream, or at a block start pushes the stream onto the summaries and
+/// restarts it from the output.
+///
+/// The values are f32 throughout, the crate's own kernels: the statistics
+/// `block_residual_stats`, the mix `block_residual_mix`, the push `epilogue_summary_push` and the
+/// add `epilogue_residual_add`. The dots and norms sum in the kernels' thread-strided order, so
+/// the device equals the host within its summation order, not bit for bit. A mixer is
+/// replicated: every rank mixes the same rows.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockResidualMixer {
+    hidden: usize,
+    eps: f32,
+    kernels: [Bound; 4],
+}
+
+impl BlockResidualMixer {
+    /// The residual's kernels.
+    pub const TABLE: KernelTable<4> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("block_residual_stats", Precision::Bf16),
+            ("block_residual_mix", Precision::Bf16),
+            ("epilogue_summary_push", Precision::Bf16),
+            ("epilogue_residual_add", Precision::Bf16),
+        ],
+    };
+
+    /// Opens the residual over a `hidden`-wide stream whose entries normalise at `eps`.
+    ///
+    /// # Errors
+    /// A stack that does not normalise its entries (the kernels always do), a zero width, or as
+    /// [KernelTable::load].
+    pub fn open(cuda: &Cuda, hidden: usize, normalize: bool, eps: f32) -> Result<Self, String> {
+        if !normalize {
+            return Err(
+                "a block residual whose entries are not RMS-normalised: the device's mix \
+                 normalises every entry (block_residual_stats), and no body mixes them raw"
+                    .to_owned(),
+            );
+        }
+        if hidden == 0 {
+            return Err("a block residual over a zero-wide stream".to_owned());
+        }
+        Ok(Self {
+            hidden,
+            eps,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// A sublayer's entry over the pass's rows: each row's `nq` inputs into `out`
+    /// (`[rows][nq][hidden]` f32), the mixes of its first `blocks` summaries and its `stream` row
+    /// under the query rows at `queries` (`[nq][hidden]` f32). With no queries (layer 0's
+    /// attention entry, which the producer gives no bank) every input is the stream row itself.
+    ///
+    /// # Errors
+    /// More summaries than the stack holds, no inputs, or the driver's refusal.
+    pub fn enter<C: Launcher>(
+        &self,
+        cx: &C,
+        rows: BlockResidualRows,
+        (stream, queries, out): (Deviceptr, Option<Deviceptr>, Deviceptr),
+        (blocks, nq, count): (usize, usize, usize),
+    ) -> Result<(), BackendError> {
+        let hidden = self.hidden;
+        if blocks > calls::BLOCK_RESIDUAL_MAX_BLOCKS || nq == 0 {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a block-residual entry over {blocks} summaries and {nq} queries: the stack \
+                     holds at most {} and an entry takes at least one",
+                    calls::BLOCK_RESIDUAL_MAX_BLOCKS
+                ),
+            ));
+        }
+        let [stats, mix, push, _] = self.kernels;
+        let Some(queries) = queries else {
+            for slot in 0..nq {
+                cx.call(
+                    push,
+                    calls::summary_push((stream.0, out.0), (hidden, slot, nq * hidden), count),
+                )?;
+            }
+            return Ok(());
+        };
+        let stride = calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden;
+        cx.call(
+            stats,
+            calls::block_residual_stats(
+                (rows.summaries.0, stream.0, queries.0, rows.stats.0),
+                (blocks, hidden, nq),
+                (stride, count),
+                self.eps,
+            ),
+        )?;
+        cx.call(
+            mix,
+            calls::block_residual_mix(
+                (rows.summaries.0, stream.0, rows.stats.0, out.0),
+                (blocks, hidden, nq),
+                (stride, count),
+            ),
+        )
+    }
+
+    /// A sublayer's leave over the pass's rows: `output` (`[rows][hidden]` f32) added into
+    /// `stream`, or at a block start the stream pushed as each row's summary `blocks` and then
+    /// restarted from `output`.
+    ///
+    /// # Errors
+    /// A push past the stack's last summary, or the driver's refusal.
+    pub fn leave<C: Launcher>(
+        &self,
+        cx: &C,
+        rows: BlockResidualRows,
+        (stream, output): (Deviceptr, Deviceptr),
+        (blocks, block_start, count): (usize, bool, usize),
+    ) -> Result<(), BackendError> {
+        let hidden = self.hidden;
+        let [_, _, push, add] = self.kernels;
+        if !block_start {
+            return cx.call(
+                add,
+                calls::residual_add((stream.0, output.0, stream.0), hidden, count),
+            );
+        }
+        if blocks >= calls::BLOCK_RESIDUAL_MAX_BLOCKS {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a block start pushes summary {blocks}, past the stack's {}",
+                    calls::BLOCK_RESIDUAL_MAX_BLOCKS
+                ),
+            ));
+        }
+        cx.call(
+            push,
+            calls::summary_push(
+                (stream.0, rows.summaries.0),
+                (hidden, blocks, calls::BLOCK_RESIDUAL_MAX_BLOCKS * hidden),
+                count,
+            ),
+        )?;
+        cx.call(
+            push,
+            calls::summary_push((output.0, stream.0), (hidden, 0, hidden), count),
+        )
+    }
+}
+
+/// One relative-attention layer's device tensors: the learned relative bank
+/// (`[d_rel][rel_extent]` BF16) and the clips' per-head gains (`[heads][head_dim]` and
+/// `[heads][d_rel]` f32, this rank's heads).
+#[derive(Debug, Clone, Copy)]
+pub struct RelativeLayer {
+    /// The relative bank.
+    pub bank: Deviceptr,
+    /// Distances the bank covers.
+    pub rel_extent: usize,
+    /// The query clip's gains.
+    pub q_scale: Deviceptr,
+    /// The relative clip's gains.
+    pub rel_scale: Deviceptr,
+}
+
+/// A relative-attention layer's BF16 key and value caches (`[slots][kv_heads][head_dim]`): a ring
+/// of `cache_rows` slots on a sliding layer, linear (0) on a full one.
+#[derive(Debug, Clone, Copy)]
+pub struct RelativeCache {
+    /// The key cache.
+    pub keys: Deviceptr,
+    /// The value cache.
+    pub values: Deviceptr,
+    /// The ring's slots, or 0 for an absolute cache.
+    pub cache_rows: usize,
+}
+
+/// A pass's relative-attention rows: the projected queries, gates, relative states and sinks
+/// (f32), the attention's BF16 output and its exact f32 widening.
+#[derive(Debug, Clone, Copy)]
+pub struct RelativeRows {
+    /// `[rows][heads][head_dim]` f32.
+    pub q: Deviceptr,
+    /// `[rows][heads][head_dim]` f32, before the sigmoid.
+    pub gate: Deviceptr,
+    /// `[rows][heads][d_rel]` f32.
+    pub rel: Deviceptr,
+    /// `[rows][heads]` f32.
+    pub sink: Deviceptr,
+    /// `[rows][heads][head_dim]` BF16, the body's output.
+    pub attended: Deviceptr,
+    /// `[rows][heads][head_dim]` f32, its widening (the output projection's input).
+    pub out: Deviceptr,
+}
+
+/// Relative attention (Inkling's) on the device, held to `sparkflash_weights::relative_attention`:
+/// the f32 key and value rows rounded into BF16 caches (`epilogue_kv_store`), the exact walk a
+/// warp a (head, row) (`relative_attn_prefill`, the crate's body: the clips, tau, the relative
+/// bias, the sink, the value norm and the sigmoid gate, an online softmax in the host's position
+/// order) and its BF16 output widened to f32 (`epilogue_widen_f32`). The BF16 cache and output
+/// are the release's own types; the device equals the host fed the same BF16 caches within the
+/// body's warp-reduction order and the output's rounding.
+#[derive(Debug, Clone, Copy)]
+pub struct RelativeAttention {
+    geometry: calls::RelativeGeometry,
+    kernels: [Bound; 3],
+}
+
+impl RelativeAttention {
+    /// The attention's kernels.
+    pub const TABLE: KernelTable<3> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [
+            ("epilogue_kv_store", Precision::Bf16),
+            ("relative_attn_prefill", Precision::Bf16),
+            ("epilogue_widen_f32", Precision::F32),
+        ],
+    };
+
+    /// The body's widest head and relative state (`RELATIVE_MAX_HEAD_DIM`, `RELATIVE_MAX_D_REL`).
+    pub const MAX_HEAD_DIM: usize = 128;
+    /// See [Self::MAX_HEAD_DIM].
+    pub const MAX_D_REL: usize = 32;
+
+    /// Opens the attention over `geometry` (this rank's heads).
+    ///
+    /// # Errors
+    /// A head wider than the body's, a relative state wider than a warp's, query heads that are
+    /// not whole groups of the key/value heads, or as [KernelTable::load].
+    pub fn open(cuda: &Cuda, geometry: calls::RelativeGeometry) -> Result<Self, String> {
+        let calls::RelativeGeometry {
+            heads,
+            kv_heads,
+            head_dim,
+            d_rel,
+            ..
+        } = geometry;
+        if head_dim == 0 || head_dim > Self::MAX_HEAD_DIM || d_rel > Self::MAX_D_REL {
+            return Err(format!(
+                "relative attention of heads {head_dim} wide and {d_rel} relative dimensions: the \
+                 body holds at most {} and {}",
+                Self::MAX_HEAD_DIM,
+                Self::MAX_D_REL
+            ));
+        }
+        if kv_heads == 0 || heads == 0 || !heads.is_multiple_of(kv_heads) {
+            return Err(format!(
+                "relative attention of {heads} query heads over {kv_heads} key/value heads: the \
+                 query heads must be whole groups"
+            ));
+        }
+        Ok(Self {
+            geometry,
+            kernels: Self::TABLE.load(cuda)?,
+        })
+    }
+
+    /// The pass's `rows` key and value rows (`[rows][kv_heads][head_dim]` f32) into the caches
+    /// at `position` onward. A pass stores every row before any attends, so a ring must hold the
+    /// window plus the widest pass less one.
+    ///
+    /// # Errors
+    /// The driver's refusal.
+    pub fn store<C: Launcher>(
+        &self,
+        cx: &C,
+        cache: RelativeCache,
+        (key, value): (Deviceptr, Deviceptr),
+        (rows, position): (usize, usize),
+    ) -> Result<(), BackendError> {
+        let width = self.geometry.kv_heads * self.geometry.head_dim;
+        cx.call(
+            self.kernels[0],
+            calls::kv_store(
+                (key.0, value.0, cache.keys.0, cache.values.0),
+                (rows, position),
+                (width, cache.cache_rows),
+            ),
+        )
+    }
+
+    /// The pass's attention: row `r` at `first_position + r`, reading back `window` positions
+    /// (0: every one), at `tau` or each row's own `taus` (`[rows]` f32), into `rows.out`.
+    ///
+    /// # Errors
+    /// A window wider than a ring holds, or the driver's refusal.
+    pub fn attend<C: Launcher>(
+        &self,
+        cx: &C,
+        (layer, cache): (RelativeLayer, RelativeCache),
+        pass: RelativeRows,
+        (rows, first_position, window): (usize, usize, usize),
+        (tau, taus): (f32, Option<Deviceptr>),
+    ) -> Result<(), BackendError> {
+        if cache.cache_rows > 0 && (window == 0 || window + rows - 1 > cache.cache_rows) {
+            return Err(BackendError::new(
+                ROLE,
+                format!(
+                    "a ring of {} slots under a window of {window} for a pass of {rows} rows",
+                    cache.cache_rows
+                ),
+            ));
+        }
+        let geometry = self.geometry;
+        cx.call(
+            self.kernels[1],
+            calls::relative_attention(
+                (pass.q.0, pass.gate.0, cache.keys.0, cache.values.0),
+                (
+                    pass.rel.0,
+                    layer.bank.0,
+                    pass.sink.0,
+                    layer.q_scale.0,
+                    layer.rel_scale.0,
+                    pass.attended.0,
+                ),
+                geometry,
+                (
+                    rows,
+                    first_position,
+                    window,
+                    cache.cache_rows,
+                    layer.rel_extent,
+                ),
+                (tau, taus.map_or(0, |taus| taus.0)),
+            ),
+        )?;
+        cx.call(
+            self.kernels[2],
+            calls::widen_f32(
+                pass.attended.0,
+                pass.out.0,
+                rows * geometry.heads * geometry.head_dim,
+            ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4007,6 +5092,17 @@ mod tests {
         }
         LayerNorm::TABLE.check().expect("the keys' norm");
         LowRankMixer::TABLE.check().expect("the low-rank mix");
+        StreamEntry::TABLE.check().expect("the stream entry");
+        BlockResidualMixer::TABLE
+            .check()
+            .expect("the block residual");
+        RelativeAttention::TABLE
+            .check()
+            .expect("the relative attention");
+        ScaledExperts::TABLE.check().expect("the scaled experts");
+        ScaledExperts::PLAN
+            .check()
+            .expect("the scaled experts' plan");
         for precision in [Precision::Bf16, Precision::Fp8E4M3] {
             AbsorbedMla::table(precision)
                 .check()

@@ -65,6 +65,10 @@ pub(crate) mod rows;
 #[cfg(feature = "cuda")]
 mod stated;
 #[cfg(feature = "cuda")]
+mod stated_block;
+#[cfg(feature = "cuda")]
+mod stated_dflare;
+#[cfg(feature = "cuda")]
 mod stated_draft;
 
 /// The number of hidden streams the row kernels are built for (kernels/opt_rows_sm121.cu's
@@ -5203,8 +5207,9 @@ fn routed_expert_format(layer: usize) -> Result<sparkflash_model::format::Stored
 
 /// A routed expert's rows on this rank as the launches read them. A stated stack whose layout
 /// gives its experts a split tile holds each share rounded up to that tile, zero filled (doc 09
-/// M5, the FP4 expert body's tile); the plan's own rank-local width is that share. Every other
-/// stack reads the even share, as before.
+/// M5, the FP4 expert body's tile); the plan's own rank-local width is that share. A 128-tile FP8
+/// expert's share is its run of whole tiles, which the plan also states. Every other stack reads
+/// the even share, as before.
 #[cfg(feature = "cuda")]
 fn routed_launch_inter(geometry: &RoutedGeometry, layer: usize) -> Result<usize, String> {
     // One rank's share is the whole width, which the plan states unpadded.
@@ -5214,7 +5219,15 @@ fn routed_launch_inter(geometry: &RoutedGeometry, layer: usize) -> Result<usize,
     let plan = crate::plan::description().plan();
     let tile = sparkflash_model::layout::expert_tile(plan.architecture())
         .map_err(|error| format!("layer device routed MoE: {error}"))?;
-    if tile.is_none() {
+    // A share of whole 128-wide FP8 tiles is the rank's own run (five tiles over four ranks are
+    // 2/1/1/1), which the plan states and the even width is not.
+    let run = {
+        use sparkflash_model::format::StoredFormat;
+        let format = routed_expert_format(layer)?;
+        format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128)
+            || format.same_arithmetic(StoredFormat::FP8_E4M3_TILE_128_BF16)
+    };
+    if tile.is_none() && !run {
         return Ok(geometry.local_inter);
     }
     plan.layers()
@@ -14181,9 +14194,17 @@ impl<'a> DeviceLayer<'a> {
             .map_err(|_| "layer device: the run's reduce handle is already borrowed".to_owned())?
             .has_bulk();
         // A split chunk's rows live on their own rank between the fused halves; a block that
-        // runs its parts one at a time reads every row, so such a stack keeps chunks whole.
-        let parts = (0..crate::plan::description().values().n_layers)
-            .find(|&layer| !Self::block_fused(layer));
+        // runs its parts one at a time reads every row, so such a stack keeps chunks whole. A
+        // stated block splits when its residual does ([Self::stated_splits_rows]).
+        let stated_splits = self.stated_splits_rows();
+        let parts = (0..crate::plan::description().values().n_layers).find(|&layer| {
+            !Self::block_fused(layer)
+                && !(stated_splits
+                    && matches!(
+                        crate::plan::description().block_steps(layer),
+                        Ok(crate::plan::BlockSteps::Stated(_))
+                    ))
+        });
         if let Some(layer) = parts.filter(|_| bulk && world > 1) {
             eprintln!(
                 "layer device: bulk chunks stay whole over the {world} ranks: block {layer} runs its parts one at a time, which reads every row"
@@ -14192,6 +14213,11 @@ impl<'a> DeviceLayer<'a> {
         }
         if bulk && world > 1 {
             self.prefill_sp = Some(world);
+            if stated_splits {
+                eprintln!(
+                    "layer device: a stated manifold stack's bulk chunks split by rows over the {world} ranks (SPARKFLASH_PREFILL_SP=0 keeps them whole)"
+                );
+            }
         }
         Ok(())
     }
@@ -15365,24 +15391,42 @@ impl<'a> DeviceLayer<'a> {
                     weight: Deviceptr(0),
                     scales: Deviceptr(0),
                 }; 3];
-                let wanted = [
-                    (
-                        crate::resident_weights::Matrix::Gate,
-                        "w1",
-                        [rows, geometry.dim],
-                    ),
-                    (
-                        crate::resident_weights::Matrix::Up,
-                        "w3",
-                        [rows, geometry.dim],
-                    ),
-                    (
-                        crate::resident_weights::Matrix::Down,
-                        "w2",
-                        [geometry.dim, inner],
-                    ),
-                ];
-                for (index, (matrix, leaf, shape)) in wanted.into_iter().enumerate() {
+                // A stack that interleaves its gate and up rows binds the one `w13` in the gate's
+                // slot and leaves the up's empty; its bodies read the pair from the one matrix.
+                let interleaved = crate::plan::description()
+                    .values()
+                    .stated()
+                    .interleaved_gate_up;
+                let gate_up: &[_] = if interleaved {
+                    &[(
+                        0,
+                        crate::resident_weights::Matrix::GateUp,
+                        "w13",
+                        [2 * rows, geometry.dim],
+                    )]
+                } else {
+                    &[
+                        (
+                            0,
+                            crate::resident_weights::Matrix::Gate,
+                            "w1",
+                            [rows, geometry.dim],
+                        ),
+                        (
+                            1,
+                            crate::resident_weights::Matrix::Up,
+                            "w3",
+                            [rows, geometry.dim],
+                        ),
+                    ]
+                };
+                let down = (
+                    2,
+                    crate::resident_weights::Matrix::Down,
+                    "w2",
+                    [geometry.dim, inner],
+                );
+                for &(index, matrix, leaf, shape) in gate_up.iter().chain([&down]) {
                     let (weight, scales) = routed_slice_base(
                         &bind.moe,
                         &bind.plan_index,
@@ -18672,18 +18716,43 @@ fn run_forward_loop(
     let mut position_taps: Vec<f32> = Vec::new();
     // The runtime Engram gather of a generated position (its entry is a function of tokens the
     // fixture does not hold): concurrent reads of the paged tables.
-    let engram_reader = match engram_read_source {
+    // A PLE stack's table pages on the same reader as Engram's (doc 09 P2): its shards are the
+    // checkpoint's, read a pass's rows at a time.
+    let ple_source: Option<&dyn sparkflash_engine::weights::WeightSource> = match (
+        &config.ple,
+        request.weights,
+    ) {
+        (None, _) => None,
+        (Some(_), Some(source)) => Some(source as &dyn sparkflash_engine::weights::WeightSource),
+        (Some(stack), None) => {
+            return Err(format!(
+                "forward loop: the model carries a PLE at layers {:?} but the loop was built without a checkpoint source; its table is paged, not bound into the arena",
+                stack.layers
+            ));
+        }
+    };
+    let engram_reader = match engram_read_source.or(ple_source) {
         Some(source) if generate || epoch => {
-            let tokenizer = match (request.engram_tokenizer, request.checkpoint_dir) {
-                (Some(path), _) => path.to_path_buf(),
-                (None, Some(dir)) => dir.join("tokenizer.json"),
-                (None, None) => {
-                    return Err(
-                        "engram reader: no tokenizer.json for the compressed token map".to_owned(),
-                    );
-                }
+            // Only Engram's hash reads the compressed token map.
+            let tokenizer = if config.engram_layer_ids.is_empty() {
+                None
+            } else {
+                Some(match (request.engram_tokenizer, request.checkpoint_dir) {
+                    (Some(path), _) => path.to_path_buf(),
+                    (None, Some(dir)) => dir.join("tokenizer.json"),
+                    (None, None) => {
+                        return Err(
+                            "engram reader: no tokenizer.json for the compressed token map"
+                                .to_owned(),
+                        );
+                    }
+                })
             };
-            Some(spec::EngramReader::open(config, source, &tokenizer)?)
+            Some(spec::EngramReader::open(
+                config,
+                source,
+                tokenizer.as_deref(),
+            )?)
         }
         _ => None,
     };
@@ -18736,6 +18805,14 @@ fn run_forward_loop(
         // every decode step is plain, and a profile that asks for a draft depth is refused.
         let chunk = prefill_chunk();
         let stated_k = sparkflash_model::active_profile().speculation.dspark_k;
+        // A stated stack's checkpoint may hold a DFlare drafter (doc 09 Inkling D): its
+        // `mtp.safetensors` beside the config's `mtp_config`.
+        let dflare = match request.checkpoint_dir {
+            Some(checkpoint) if dspark && crate::plan::stated_stack() => {
+                stated_dflare::checkpoint_drafter(checkpoint)?.map(|config| (checkpoint, config))
+            }
+            _ => None,
+        };
         let stated_drafter = dspark
             && crate::plan::stated_stack()
             && stated_k != Some(0)
@@ -18743,6 +18820,7 @@ fn run_forward_loop(
                 .speculation
                 .drafter
                 .is_some()
+                || dflare.is_some()
                 || (crate::plan::has_stated_mtp()
                     && arena
                         .slice(sparkflash_engine::tensor::MTP_ENTRY_NORM)
@@ -18775,7 +18853,10 @@ fn run_forward_loop(
             device.replicate_embedding(bind.tail.embed.0)?;
             Some(draft::DraftState::open_stated(
                 device,
-                arena,
+                (arena, &*rows),
+                dflare
+                    .as_ref()
+                    .map(|(checkpoint, config)| (*checkpoint, config)),
                 chunk.max(rows::R_MAX),
             )?)
         } else {
@@ -18811,6 +18892,8 @@ fn run_forward_loop(
         if let Some(ref tap) = dflash_tap {
             rows.dflash_tap = Some(tap.clone());
         }
+        let dflare_tap = drafter.as_ref().and_then(draft::DraftState::dflare_tap);
+        rows.dflare_tap = dflare_tap;
         // `sparkflash serve --tp4-device` installs a link before the epoch: serve its requests
         // instead of the one-shot generation.
         let link = crate::device_link::take();
@@ -18827,7 +18910,9 @@ fn run_forward_loop(
         }
         // Serving with the vision cubin staged takes images (DECISIONS.md D59): every rank opens the
         // routing kernel, the tower rank the tower too.
-        if link.is_some() && crate::device_link::vision_enabled(dir) {
+        if link.is_some()
+            && crate::device_link::vision_enabled(dir, crate::plan::description().values())
+        {
             device.open_vision(dir, request.weights, chunk.max(rows::R_MAX))?;
         }
         if device.embed_table.is_none() {
@@ -18838,14 +18923,26 @@ fn run_forward_loop(
         // the first launch reads past its tensors and the driver reports an illegal address.
         // Refuse by name instead, before a weight is read. A second width needs its own
         // instances, not a wider catalogue rule. Past the refusal, every cubin this epoch loads
-        // resolves at the plan's width.
-        crate::rows_family::try_install(config.dim)?;
+        // resolves at the plan's width. A stated stack is the exception: its only width-bound
+        // launches are the head and the embedding gather, which run width-free at a width the
+        // family has no build for (stated::WidthFree); its cubins load at the released width and
+        // no width-bound body of theirs launches.
+        if crate::plan::stated_stack() && !crate::rows_family::is_built(config.dim) {
+            eprintln!(
+                "rows family: no build at hidden {}; the stated stack's head and embedding run \
+                 width-free (its tiled projection, the shared logit scores, the token body)",
+                config.dim
+            );
+        } else {
+            crate::rows_family::try_install(config.dim)?;
+        }
         let lane_count = planned_lanes(link.is_some() || walk.is_some())?;
         if lane_count > 0 {
             device.attach_lanes(&lanes::LaneGeometry {
                 count: lane_count,
                 draft_ring_rows: drafter.as_ref().map_or(0, draft::DraftState::ring_rows),
                 engram_rows: chunk.max(rows::R_MAX),
+                dflare: drafter.as_ref().and_then(draft::DraftState::dflare_lane),
             })?;
         }
         // More bulk states, so SPARKFLASH_PREFILL_WAYS chunks of a long prompt (default 3) run
@@ -18922,6 +19019,25 @@ fn run_forward_loop(
                 len: pair.cap * crate::plan::hidden() * 2,
             })?;
         }
+        // A stated stack walks one chunk at a time; its chunk still splits over the ranks by rows
+        // when its residual does (as the crate's GLM did; SPARKFLASH_PREFILL_SP=0 keeps it whole).
+        if let Some(whole) = bulk_rows.as_ref().filter(|_| {
+            stated_alone
+                && ways == 1
+                && request.world > 1
+                && device.stated_splits_rows()
+                && sparkflash_model::active_profile()
+                    .diagnostics
+                    .prefill_sp
+                    .unwrap_or(true)
+        }) {
+            device.open_bulk_comm()?;
+            device.enable_prefill_sp(request.world)?;
+            device.warm_bulk_comm(crate::layer_device::DeviceSpan {
+                device: whole.b.attn_out,
+                len: whole.cap * crate::plan::hidden() * 2,
+            })?;
+        }
         for state in bulk_rows.iter_mut().chain(more_rows.iter_mut()) {
             if let Some(tap_kernel) = tap_kernel {
                 let taps = state.bulk.as_ref().map_or(0, |bulk| bulk.taps);
@@ -18930,6 +19046,7 @@ fn run_forward_loop(
             if let Some(ref tap) = dflash_tap {
                 state.dflash_tap = Some(tap.clone());
             }
+            state.dflare_tap = dflare_tap;
         }
         let inputs = spec::SpecInputs {
             bulk: bulk_rows.as_ref(),

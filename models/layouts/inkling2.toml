@@ -301,7 +301,7 @@ value = "interleaved"
 # release's groups against this statement and refuses a disagreement (doc 09 V).
 [[stacks.language.parts.facts]]
 name = "expert_formats"
-value = "nvfp4-inkling@0..=39, mxfp8-row@40..=47"
+value = "nvfp4-outer@0..=39, mxfp8-row@40..=47"
 
 [[stacks.language.parts]]
 part = "softcapped_activation"
@@ -1127,7 +1127,7 @@ shape = ["routed", "2 * intermediate", "hidden / 2"]
 split = "stacked_rows"
 tile = 2
 repeat = "layers"
-when = { ffn = "moe", expert_format = "nvfp4-inkling" }
+when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
 # The per-16-column NVFP4 block scale, a byte a block (src/tensor.rs:424-434).
 
@@ -1141,7 +1141,7 @@ shape = ["routed", "2 * intermediate", "hidden / 16"]
 split = "stacked_rows"
 tile = 2
 repeat = "layers"
-when = { ffn = "moe", expert_format = "nvfp4-inkling" }
+when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight_amax"
@@ -1152,7 +1152,7 @@ dtype = "f32"
 shape = ["routed"]
 split = "whole"
 repeat = "layers"
-when = { ffn = "moe", expert_format = "nvfp4-inkling" }
+when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w13_weight_outer_scale_denominator"
@@ -1163,7 +1163,7 @@ dtype = "f32"
 shape = ["1"]
 split = "whole"
 repeat = "layers"
-when = { ffn = "moe", expert_format = "nvfp4-inkling" }
+when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight"
@@ -1176,7 +1176,7 @@ shape = ["routed", "hidden", "intermediate / 2"]
 split = "stacked_columns"
 tile = 8
 repeat = "layers"
-when = { ffn = "moe", expert_format = "nvfp4-inkling" }
+when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_scale"
@@ -1187,7 +1187,7 @@ dtype = "f8e4m3"
 shape = ["routed", "hidden", "intermediate / 16"]
 split = "stacked_columns"
 repeat = "layers"
-when = { ffn = "moe", expert_format = "nvfp4-inkling" }
+when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_amax"
@@ -1198,7 +1198,7 @@ dtype = "f32"
 shape = ["routed"]
 split = "whole"
 repeat = "layers"
-when = { ffn = "moe", expert_format = "nvfp4-inkling" }
+when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
 [[tensor]]
 name = "model.llm.layers.{layer}.mlp.experts.w2_weight_outer_scale_denominator"
@@ -1209,7 +1209,7 @@ dtype = "f32"
 shape = ["1"]
 split = "whole"
 repeat = "layers"
-when = { ffn = "moe", expert_format = "nvfp4-inkling" }
+when = { ffn = "moe", expert_format = "nvfp4-outer" }
 
 # The MXFP8 layers (expert_formats, 40-47) store a byte a column and a ue8m0 scale every 32 (src/tensor.rs:460-491).
 

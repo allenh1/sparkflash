@@ -293,7 +293,7 @@ pub(super) struct RowsBuffers {
     group_key_f32: u64,
     group_key_bf16: u64,
     /// The head's raw logits `[R_MAX][vocab slice]` f32, for the truncated sampler.
-    logits: u64,
+    pub(super) logits: u64,
     /// `[GATHER_WORLD][R_MAX][TOPC_WORDS]` u32: each rank's opt_rows_topc slots, exchanged in place.
     topc_gather: u64,
     /// `[GATHER_WORLD][R_MAX][dim]` bf16: each rank's owned embedding rows, exchanged in place.
@@ -328,6 +328,9 @@ pub(super) struct RowsState {
     pub(super) taps: Option<(Kernel, u64, Vec<usize>)>,
     /// DFlash 2 target-layer capture for a stated stack: `(q4d_capture, features, target_layers, feature_width)`.
     pub(super) dflash_tap: Option<(Kernel, Deviceptr, Vec<usize>, usize)>,
+    /// A DFlare drafter's tap sink on a block-residual stack (doc 09 Inkling D): every row's
+    /// stream as each tap layer starts on it, and its normed output after the last layer.
+    pub(super) dflare_tap: Option<sparkflash_ops::dflare::TapSink>,
     /// The side stream the all-reduce windows' L2 prefetches run on (SPARKFLASH_L2_PREFETCH=0: none).
     side: Option<sparkflash_kernels::cuda_driver::SideStream>,
     /// The most rows a step takes: R_MAX, or a bulk prefill chunk's capacity.
@@ -707,13 +710,67 @@ pub(super) fn recurrent_geometry() -> Result<Option<sparkflash_ops::gdn::GdnGeom
 }
 
 /// Each recurrent block's two regions' bytes in block order, its conv history and then its
-/// delta-rule state: the order a lane lays them out, its checkpoint copies them and a verify pass
-/// snapshots them.
-pub(super) fn recurrent_sizes(geometry: &sparkflash_ops::gdn::GdnGeometry) -> Vec<usize> {
+/// delta-rule state, then each PLE layer's convolution history in layer order: the order a lane
+/// lays them out, its checkpoint copies them and a verify pass snapshots them.
+///
+/// # Errors
+/// As [ple_geometry].
+pub(super) fn recurrent_sizes(
+    geometry: &sparkflash_ops::gdn::GdnGeometry,
+) -> Result<Vec<usize>, String> {
     let blocks = recurrent_layers().len();
-    (0..blocks)
+    let ple = ple_geometry()?.map_or(0, |ple| ple.history_bytes());
+    Ok((0..blocks)
         .flat_map(|_| [geometry.conv_bytes(), geometry.state_bytes()])
-        .collect()
+        .chain(ple_layers().iter().map(|_| ple))
+        .collect())
+}
+
+/// The stack's PLE layers (doc 09 P), ascending; empty for a stack with none.
+pub(super) fn ple_layers() -> &'static [usize] {
+    crate::plan::description()
+        .values()
+        .ple
+        .as_ref()
+        .map_or(&[], |ple| ple.layers.as_slice())
+}
+
+/// The PLE branch's geometry over this stack's widened residual, or `None` for a stack with no
+/// PLE layer. Its convolution history rides the recurrent regions (a lane's checkpoint, a verify's
+/// snapshots), so a PLE stack must hold a recurrent block.
+///
+/// # Errors
+/// A PLE stack with no recurrent block: its history would have no checkpoint to rewind with.
+pub(super) fn ple_geometry() -> Result<Option<sparkflash_ops::roles::PleGeometry>, String> {
+    let values = crate::plan::description().values();
+    let Some(ple) = values.ple.as_ref() else {
+        return Ok(None);
+    };
+    if recurrent_layers().is_empty() {
+        return Err(format!(
+            "rows PLE: layers {:?} carry a PLE and the stack holds no recurrent block; the branch's convolution history rides the recurrent regions (checkpoint, verify snapshots), and a stack without them is refused rather than run without a rewind",
+            ple.layers
+        ));
+    }
+    Ok(Some(sparkflash_ops::roles::PleGeometry {
+        streams: values.hc_mult,
+        dim: values.dim,
+        embed: ple.embed_dim,
+        taps: ple.conv_kernel,
+        dilation: ple.ngram_size,
+    }))
+}
+
+/// Layer `layer`'s place among the stack's PLE layers: its history's region after the recurrent
+/// blocks' pairs in [recurrent_sizes].
+///
+/// # Errors
+/// A layer that carries no PLE.
+pub(super) fn ple_place(layer: usize) -> Result<usize, String> {
+    ple_layers()
+        .iter()
+        .position(|&candidate| candidate == layer)
+        .ok_or_else(|| format!("rows layer {layer}: the layer carries no PLE"))
 }
 
 /// Block `layer`'s place among the stack's recurrent blocks: its regions' pair in
@@ -834,7 +891,7 @@ impl RecurrentRows {
             }
         };
         let snapshots = if verify {
-            let sizes = recurrent_sizes(&geometry);
+            let sizes = recurrent_sizes(&geometry).map_err(what)?;
             let bytes = sparkflash_kernels::checkpoint::VerifySnapshots::slab_bytes(&sizes, R_MAX);
             let slab = Deviceptr(alloc(bytes)?);
             Some(sparkflash_kernels::checkpoint::VerifySnapshots::new(
@@ -1235,7 +1292,7 @@ impl RowsState {
         let stated = if stated_stack {
             Some(super::stated::StatedRows::open(
                 device,
-                (d, r > R_MAX),
+                (d, r > R_MAX, r == R_MAX),
                 &mut alloc,
             )?)
         } else {
@@ -1264,6 +1321,7 @@ impl RowsState {
             group_ratios: Cell::new([0; GROUP_SLOTS]),
             taps: None,
             dflash_tap: None,
+            dflare_tap: None,
             // A bulk chunk's stages read far more than the L2 holds, so it prefetches nothing.
             side: if sparkflash_model::active_profile()
                 .diagnostics
@@ -1888,6 +1946,13 @@ impl DeviceLayer<'_> {
         (_world, rank): (usize, usize),
         spans: bool,
     ) -> Result<(), String> {
+        if self
+            .stated
+            .as_ref()
+            .is_some_and(|stated| stated.width_free.is_some())
+        {
+            return self.width_free_embed(rows, embed, ids, (n, total), noise, spans);
+        }
         if self.dim != crate::plan::hidden()
             || self.hc_mult != ROWS_STREAMS
             || n == 0
@@ -2041,9 +2106,13 @@ impl DeviceLayer<'_> {
             crate::plan::BlockSteps::Parts(parts) => {
                 self.run_block_parts(rows, layer, parts, p0, n)
             }
-            crate::plan::BlockSteps::Stated(block) => {
-                self.run_block_stated(rows, layer, *block, p0, n)
-            }
+            crate::plan::BlockSteps::Stated(block) => self.run_block_stated(
+                rows,
+                (layer, *block),
+                &self.step_segs(p0, n),
+                (rows.b.stream, false),
+                (p0, n),
+            ),
         }
     }
 
@@ -2187,23 +2256,22 @@ impl DeviceLayer<'_> {
         }))
     }
 
-    /// The pass's segments over rows p0..p0+n, each with its sequence's grouped-query key/value
-    /// cache for `layer` in its lane.
+    /// The pass's segments `segs`, each with its sequence's grouped-query key/value cache for
+    /// `layer` in its lane.
     ///
     /// # Errors
     /// No lanes are attached, or a lane holds no grouped-query cache for the layer.
     pub(super) fn grouped_segments(
         &self,
         layer: usize,
-        (p0, n): (usize, usize),
+        segs: &[super::lanes::Seg],
     ) -> Result<Vec<LaneSegment>, String> {
         let lanes = self.lanes.as_ref().ok_or_else(|| {
             format!(
                 "rows layer {layer}: a grouped-query block keeps its key/value cache in the lanes, and none are attached"
             )
         })?;
-        self.step_segs(p0, n)
-            .iter()
+        segs.iter()
             .map(|seg| {
                 let lane = if seg.lane == super::lanes::NO_LANE {
                     lanes.selected
@@ -2269,7 +2337,7 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: the grouped-query block has no dense format route (attach_dense_format)"
             )
         })?;
-        let segments = self.grouped_segments(layer, (p0, n))?;
+        let segments = self.grouped_segments(layer, &self.step_segs(p0, n))?;
         let bind = self
             .attention
             .ok_or_else(|| format!("rows layer {layer}: no attention bind"))?;
@@ -2378,18 +2446,19 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: the {name} block has no dense format route (attach_dense_format)"
             )
         })?;
-        let (recurrent, segments) = self.recurrent_segments(rows, layer, (p0, n), name)?;
+        let (recurrent, segments) =
+            self.recurrent_segments(rows, layer, &self.step_segs(p0, n), name)?;
         Ok((recurrent, route, segments))
     }
 
-    /// The recurrent rows of `rows` and the pass's segments for layer `layer`'s recurrent block
-    /// over rows p0..p0+n: each sequence's conv history and state in its lane, and its snapshot
-    /// slots on a verify pass.
+    /// The recurrent rows of `rows` and the pass's segments `segs` for layer `layer`'s recurrent
+    /// block: each sequence's conv history and state in its lane, and its snapshot slots on a
+    /// verify pass.
     pub(super) fn recurrent_segments<'r>(
         &self,
         rows: &'r RowsState,
         layer: usize,
-        (p0, n): (usize, usize),
+        segs: &[super::lanes::Seg],
         name: &str,
     ) -> Result<(&'r RecurrentRows, Vec<LaneSegment>), String> {
         let recurrent = rows
@@ -2411,8 +2480,7 @@ impl DeviceLayer<'_> {
                 "rows layer {layer}: a {name} block keeps its state in the lanes, and none are attached"
             )
         })?;
-        let segments = self
-            .step_segs(p0, n)
+        let segments = segs
             .iter()
             .map(|seg| {
                 let lane = if seg.lane == super::lanes::NO_LANE {
@@ -2448,6 +2516,71 @@ impl DeviceLayer<'_> {
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok((recurrent, segments))
+    }
+
+    /// The pass's segments for PLE layer `layer` over rows p0..p0+n: each sequence's convolution
+    /// history in its lane, and on a verify pass its snapshot slot (the history's region after the
+    /// recurrent blocks' pairs, [recurrent_sizes]).
+    pub(super) fn ple_segments(
+        &self,
+        rows: &RowsState,
+        layer: usize,
+        (p0, n): (usize, usize),
+    ) -> Result<Vec<LaneSegment>, String> {
+        let place = ple_place(layer)?;
+        let region = 2 * recurrent_layers().len() + place;
+        let snapshots = match (
+            self.keep_recurrent,
+            rows.recurrent
+                .as_ref()
+                .and_then(|recurrent| recurrent.snapshots.as_ref()),
+        ) {
+            (false, _) => None,
+            (true, Some(snapshots)) => Some(snapshots),
+            (true, None) => {
+                return Err(format!(
+                    "rows layer {layer}: a verify pass ran on a rows state with no snapshot slab"
+                ));
+            }
+        };
+        let lanes = self.lanes.as_ref().ok_or_else(|| {
+            format!(
+                "rows layer {layer}: a PLE layer keeps its convolution history in the lanes, and none are attached"
+            )
+        })?;
+        self.step_segs(p0, n)
+            .iter()
+            .map(|seg| {
+                let lane = if seg.lane == super::lanes::NO_LANE {
+                    lanes.selected
+                } else {
+                    seg.lane
+                };
+                let history = lanes
+                    .pointers(lane)
+                    .ple
+                    .get(layer)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| {
+                        format!("rows layer {layer}: lane {lane} holds no PLE history")
+                    })?;
+                let snapshots = match snapshots {
+                    Some(slab) => vec![
+                        slab.slot(region, seg.row0)
+                            .map_err(|error| format!("rows layer {layer}: {error}"))?,
+                    ],
+                    None => Vec::new(),
+                };
+                Ok(LaneSegment {
+                    first: seg.row0,
+                    rows: seg.n,
+                    position: seg.p0,
+                    regions: vec![Deviceptr(history)],
+                    snapshots,
+                })
+            })
+            .collect()
     }
 
     /// A Gated DeltaNet block: the previous layer's post and the entry seam
@@ -3149,7 +3282,9 @@ impl DeviceLayer<'_> {
     /// be a rows step's (the same answer on every rank: it depends on `n` alone).
     pub(super) fn sp_rows(&self, rows: &RowsState, n: usize) -> Option<SpRows> {
         let world = self.prefill_sp?;
-        if rows.bulk.is_none() || rows.ar_done.is_none() || n <= R_MAX {
+        // A bulk chunk is one past R_MAX rows, which is when its state carries a collective
+        // event; a stated stack's chunk carves no DeepSeek bulk state, so `bulk` is not the test.
+        if rows.ar_done.is_none() || n <= R_MAX {
             return None;
         }
         let part = n.div_ceil(world);
@@ -3166,7 +3301,7 @@ impl DeviceLayer<'_> {
 
     /// A split chunk's collective on the collective stream ([DeviceLayer::bulk_collective]):
     /// paired, the chunk's next reader waits for it (`ar_pending`); alone, the run's stream at once.
-    fn sp_collective(
+    pub(super) fn sp_collective(
         &self,
         rows: &RowsState,
         stage: &'static str,
@@ -6094,6 +6229,45 @@ impl DeviceLayer<'_> {
         constraints: &[Option<&sparkflash_api::constrained::TokenConstraint>],
         scored: &[bool],
     ) -> Result<HeadScored, String> {
+        self.head_rows_from(
+            rows,
+            tail,
+            transport,
+            samplers,
+            (constraints, scored),
+            false,
+        )
+    }
+
+    /// The greedy head over rows a draft stage already folded into the BF16 rows the LM head
+    /// reads (`lm_normed`, its exit mixer's: doc 09 D1): (token, value) per row.
+    pub(super) fn head_rows_folded(
+        &self,
+        rows: &RowsState,
+        tail: &crate::tp4_tail::TailStage,
+        transport: &dyn sparkflash_comm::transport::Transport,
+        n: usize,
+    ) -> Result<Vec<(u32, f32)>, String> {
+        let samplers: Vec<_> = (0..n)
+            .map(|row| (super::sample::Sampler::GREEDY, row))
+            .collect();
+        self.head_rows_from(rows, tail, transport, &samplers, (&[], &[]), true)
+            .map(|(picks, _)| picks)
+    }
+
+    /// [`Self::head_rows_scored`] over rows whose fold into `lm_normed` is done when `folded`.
+    fn head_rows_from(
+        &self,
+        rows: &RowsState,
+        tail: &crate::tp4_tail::TailStage,
+        transport: &dyn sparkflash_comm::transport::Transport,
+        samplers: &[(super::sample::Sampler, usize)],
+        (constraints, scored): (
+            &[Option<&sparkflash_api::constrained::TokenConstraint>],
+            &[bool],
+        ),
+        folded: bool,
+    ) -> Result<HeadScored, String> {
         let n = samplers.len();
         let Some(&(sampler, index0)) = samplers.first() else {
             return Ok((Vec::new(), Vec::new()));
@@ -6123,9 +6297,11 @@ impl DeviceLayer<'_> {
             || samplers.iter().all(|(other, _)| other.is_greedy());
         let b = rows.b;
         let dim = self.dim;
-        if rows.stated.is_some() {
+        if folded {
+            // The draft stage's exit folded the rows already.
+        } else if rows.stated.is_some() {
             // A stated stack folds its streams and norms them in its producer's types.
-            self.stated_head(rows, tail.norm_weight, tail.eps, n)?;
+            self.stated_head(rows, tail.norm_weight, tail.eps, n, None)?;
         } else {
             rows.hc_collapse(
                 self.cuda,
@@ -6187,9 +6363,37 @@ impl DeviceLayer<'_> {
         let id_base = self.device_exchange().map_or(0, |(_, rank)| rank * vocab);
         // The head's noise arguments, the screen's too (tp4_tail.rs HeadNoise).
         let noise = [inv_t, seed, index0 as u64, id_base as u64, params];
+        // A capped head (`logit_softcap`, Inkling's) scores every id: its logits are capped and
+        // cut at the unpadded vocabulary in place, and the chunk maxima are the capped ones (the
+        // screen's bound is the raw logits', so it never runs under a cap).
+        let capped = self.stated.as_ref().and_then(|stated| stated.head_cap);
+        let width_free = self
+            .stated
+            .as_ref()
+            .is_some_and(|stated| stated.width_free.is_some());
+        let head_noise = sparkflash_ops::calls::HeadNoise {
+            inv_t: noise[0],
+            seed: noise[1],
+            position: noise[2],
+            id_base: noise[3],
+            row_params: noise[4],
+        };
+        // The ids a capped or width-free head scores: the unpadded vocabulary, else every id.
+        let scored = if width_free || capped.is_some() {
+            match crate::plan::description().values().unpadded_vocab {
+                0 => vocab * self.device_exchange().map_or(1, |(world, _)| world),
+                unpadded => unpadded,
+            }
+        } else {
+            0
+        };
         // One launch: HEAD_ROWS rows a block, the row groups' blocks of a chunk reading its weight
         // rows from L2 after the first.
         let full_head = || {
+            if width_free {
+                let cap = capped.map_or(0.0, |(_, cap)| cap);
+                return self.width_free_head(rows, tail.head_weight, n, (scored, cap), head_noise);
+            }
             self.cuda.launch(
                 rows.kernels.lm_head,
                 (n.div_ceil(HEAD_ROWS) as u32, chunks as u32, 1),
@@ -6201,7 +6405,7 @@ impl DeviceLayer<'_> {
                     b.lm_block_arg,
                     vocab as u64,
                     n as u64,
-                    if any_truncated || any_constrained || any_scored {
+                    if any_truncated || any_constrained || any_scored || capped.is_some() {
                         b.logits
                     } else {
                         0
@@ -6212,17 +6416,39 @@ impl DeviceLayer<'_> {
                     noise[3],
                     noise[4],
                 ],
-            )
+            )?;
+            if let Some((kernel, cap)) = capped {
+                use sparkflash_ops::roles::Launcher as _;
+                RowsCx::<TiledLinear<'_>>::new(self.cuda, n, None)
+                    .call(
+                        kernel,
+                        sparkflash_ops::calls::logit_softcap_scores(
+                            (b.logits, b.lm_block_max, b.lm_block_arg),
+                            (n, vocab, crate::tp4_tail::CHUNK as usize),
+                            (scored, cap),
+                            head_noise,
+                        ),
+                    )
+                    .map_err(|error| format!("rows head: {error}"))?;
+            }
+            Ok::<(), String>(())
         };
         // A step with no constrained or truncated row wants only each row's best score (the
         // logit, or for a temperature-sampled row the logit through its noise), so the screen
         // leaves the head's arithmetic to the entries a bound cannot rule out (tp4_tail.rs
         // HeadScreen): the chunk maxima fold to the same value and index. Every other step needs
         // the raw logits and takes the head whole.
+        if width_free && tail.head_screen.is_some() {
+            return Err(format!(
+                "rows head: the head screen's bodies are built at hidden {} only, and this \
+                 stack's head is width-free at {dim}",
+                sparkflash_kernels::rows_family::RELEASED_WIDTH
+            ));
+        }
         match tail
             .head_screen
             .as_ref()
-            .filter(|_| !any_truncated && !any_constrained && !any_scored)
+            .filter(|_| !any_truncated && !any_constrained && !any_scored && capped.is_none())
         {
             Some(screen) => {
                 let maxima = (b.lm_block_max, b.lm_block_arg);

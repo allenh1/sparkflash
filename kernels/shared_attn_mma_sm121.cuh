@@ -16,7 +16,7 @@
 //
 // The one prompt-attention body on the tensor cores: causal grouped-query attention over a BF16
 // cache, with a sliding window and a ring cache. Dory's prefill (dory_attn_mma) and Inkling's
-// (inkling_attn_mma) instantiate it; each model's own arithmetic around the softmax is a policy
+// (relative_attn_mma) instantiate it; each model's own arithmetic around the softmax is a policy
 // the body calls at fixed points, so neither carries a second staging loop.
 //
 // A block is one kv head and SHARED_ATTN_Q query positions; warp w runs query head

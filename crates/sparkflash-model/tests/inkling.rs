@@ -70,7 +70,7 @@ fn the_released_document_parses_its_hybrid_schedule_and_geometry() {
         inkling.layer_expert_formats[0],
         WeightFormat::NvFp4 {
             group_size: 16,
-            wide: sparkflash_model::format::NvFp4Wide::Inkling
+            wide: sparkflash_model::format::NvFp4Wide::Outer
         }
     );
     assert_eq!(

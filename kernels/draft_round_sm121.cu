@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// kernels/inkling_draft_sm121.cu
+// kernels/draft_round_sm121.cu
 //
 // Inkling-2-Small's DSpark drafter (the checkpoint's mtp.safetensors; the forward is written up in
 // docs/models/inkling2-small-drafter.md). The five-layer block's projections run on the token
@@ -20,15 +20,15 @@
 // (kernels/dflash2_sm121.cu, q4d_attn_span_part / _merge), on the drafter's own weights. This
 // file holds the rest:
 //
-//   - inkling_draft_capture: one of the eight target taps, a stream row rounded to BF16.
-//   - inkling_draft_mix_norm: a fusion row's weighted sum of a row's eight taps, RMS-normed.
-//   - inkling_draft_masks: the block's mask rows.
-//   - inkling_draft_round: rows rounded to BF16 in place.
-//   - inkling_draft_norm / _add_round / _swiglu: the BF16 module's RMSNorm, residual add and
+//   - draft_capture: one of the eight target taps, a stream row rounded to BF16.
+//   - draft_mix_norm: a fusion row's weighted sum of a row's eight taps, RMS-normed.
+//   - draft_masks: the block's mask rows.
+//   - draft_round: rows rounded to BF16 in place.
+//   - draft_norm / _add_round / _swiglu: the BF16 module's RMSNorm, residual add and
 //     MLP activation, rounded where the reference rounds.
-//   - inkling_draft_rope: the drafter's NeoX rotary.
-//   - inkling_draft_context: committed rows' context keys and values into a layer's rings.
-//   - inkling_draft_markov_input / _gates / _logits / _local / _last: one step of the rnn_hidden
+//   - draft_rope: the drafter's NeoX rotary.
+//   - draft_context: committed rows' context keys and values into a layer's rings.
+//   - draft_markov_input / _gates / _logits / _local / _last: one step of the rnn_hidden
 //     Markov head, and the greedy pick across the ranks' slices of the vocabulary.
 //
 // Every BF16 rounding the reference makes between its BF16 tensors is made here at the same
@@ -178,7 +178,7 @@ __device__ __forceinline__ void ikd_rope_pair(float* head, int index, int dim, f
 
 // Tap `slot` of `rows` rows: taps[row][slot] = bf16(stream[row]), the stream rows `stride`
 // floats apart and a row's taps `taps_per_row * hidden` values. Grid (hidden / 256, rows).
-extern "C" __global__ void inkling_draft_capture(const float* __restrict__ stream,
+extern "C" __global__ void draft_capture(const float* __restrict__ stream,
                                                  __nv_bfloat16* __restrict__ taps, int hidden,
                                                  int stride, int taps_per_row, int slot) {
     OPT_PDL_ENTRY();
@@ -194,7 +194,7 @@ extern "C" __global__ void inkling_draft_capture(const float* __restrict__ strea
 // out[row] = bf16(m * rsqrt(mean(m^2) + eps) * weight), m = sum over j of alpha[j] * taps[row][j]
 // in tap order, in fp32: DFlare's fused feature of a row's taps under one fusion row `alpha`
 // (BF16 softmax weights). Grid (rows), blockDim a multiple of 32.
-extern "C" __global__ void inkling_draft_mix_norm(const __nv_bfloat16* __restrict__ taps,
+extern "C" __global__ void draft_mix_norm(const __nv_bfloat16* __restrict__ taps,
                                                   const __nv_bfloat16* __restrict__ alpha,
                                                   const __nv_bfloat16* __restrict__ weight,
                                                   float* __restrict__ out, int hidden,
@@ -234,7 +234,7 @@ extern "C" __global__ void inkling_draft_mix_norm(const __nv_bfloat16* __restric
 
 // Rows 1.. of the draft block take the raw mask embedding (no embedding norm). Grid
 // (hidden / 256, rows - 1).
-extern "C" __global__ void inkling_draft_masks(const __nv_bfloat16* __restrict__ mask,
+extern "C" __global__ void draft_masks(const __nv_bfloat16* __restrict__ mask,
                                                float* __restrict__ block, int hidden) {
     OPT_PDL_ENTRY();
     float* into = block + (unsigned long long)(blockIdx.y + 1) * hidden;
@@ -245,7 +245,7 @@ extern "C" __global__ void inkling_draft_masks(const __nv_bfloat16* __restrict__
 }
 
 // values = bf16(values), in place.
-extern "C" __global__ void inkling_draft_round(float* __restrict__ values, int count) {
+extern "C" __global__ void draft_round(float* __restrict__ values, int count) {
     OPT_PDL_ENTRY();
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
          index += blockDim.x * gridDim.x) {
@@ -258,7 +258,7 @@ extern "C" __global__ void inkling_draft_round(float* __restrict__ values, int c
 // weight (one weight a group's element) and rounded again: out = bf16(bf16(x * r) * w). A row of
 // the stream is one group of the hidden width; a per-head norm is a group a head. In place is
 // fine. blockDim a multiple of 32.
-extern "C" __global__ void inkling_draft_norm(const float* __restrict__ x,
+extern "C" __global__ void draft_norm(const float* __restrict__ x,
                                               const __nv_bfloat16* __restrict__ weight,
                                               float* __restrict__ out, int group, float eps) {
     OPT_PDL_ENTRY();
@@ -277,7 +277,7 @@ extern "C" __global__ void inkling_draft_norm(const float* __restrict__ x,
 }
 
 // A residual add of a projection's sums: dst = bf16(dst + bf16(src)).
-extern "C" __global__ void inkling_draft_add_round(float* __restrict__ dst,
+extern "C" __global__ void draft_add_round(float* __restrict__ dst,
                                                    const float* __restrict__ src, int count) {
     OPT_PDL_ENTRY();
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
@@ -288,7 +288,7 @@ extern "C" __global__ void inkling_draft_add_round(float* __restrict__ dst,
 
 // The drafter's MLP activation, without the target's softcaps: out = bf16(bf16(silu(g)) * u),
 // g and u the gate and up sums rounded to BF16.
-extern "C" __global__ void inkling_draft_swiglu(const float* __restrict__ gate,
+extern "C" __global__ void draft_swiglu(const float* __restrict__ gate,
                                                 const float* __restrict__ up,
                                                 float* __restrict__ out, int count) {
     OPT_PDL_ENTRY();
@@ -303,7 +303,7 @@ extern "C" __global__ void inkling_draft_swiglu(const float* __restrict__ gate,
 
 // The drafter's rotary over a block's rows: head blockIdx.x of row blockIdx.y, rows `stride`
 // floats apart and `dim` wide heads, row t at position + t. Grid (heads, rows), dim / 2 threads.
-extern "C" __global__ void inkling_draft_rope(float* __restrict__ rows, int dim, int position,
+extern "C" __global__ void draft_rope(float* __restrict__ rows, int dim, int position,
                                               float theta, int stride) {
     OPT_PDL_ENTRY();
     float* head = rows + (unsigned long long)blockIdx.y * stride + blockIdx.x * dim;
@@ -316,9 +316,9 @@ extern "C" __global__ void inkling_draft_rope(float* __restrict__ rows, int dim,
 // Committed rows' context keys and values into one draft layer's rings: row r of `keys` and
 // `values` ([rows][kv_heads * 128], the context projections' sums) is position + r and lands at
 // ring slot (position + r) % ring. A key is rounded to BF16, normed per head by `norm` as
-// inkling_draft_norm norms (bf16(bf16(x * r) * w)) and rotated at its position (rounded again); a
+// draft_norm norms (bf16(bf16(x * r) * w)) and rotated at its position (rounded again); a
 // value is rounded. Grid (kv_heads, rows), 128 threads.
-extern "C" __global__ void inkling_draft_context(const float* __restrict__ keys,
+extern "C" __global__ void draft_context(const float* __restrict__ keys,
                                                  const float* __restrict__ values,
                                                  const __nv_bfloat16* __restrict__ norm,
                                                  float* __restrict__ key_ring,
@@ -353,7 +353,7 @@ extern "C" __global__ void inkling_draft_context(const float* __restrict__ keys,
 // values: x is `anchor` at step 0 and otherwise the pick of the last step's slots (`noisy` as
 // ikd_pick), which block 0 records at tokens[step] with its probability at confidence[step]. h is
 // the step's normed block row, rounded here; s and f already hold BF16 values. Grid (width / 256).
-extern "C" __global__ void inkling_draft_markov_input(float* __restrict__ z,
+extern "C" __global__ void draft_markov_input(float* __restrict__ z,
                                                       const float* __restrict__ state,
                                                       const __nv_bfloat16* __restrict__ embed,
                                                       unsigned* __restrict__ tokens, int anchor,
@@ -393,7 +393,7 @@ extern "C" __global__ void inkling_draft_markov_input(float* __restrict__ z,
 // The step's gates from the joint projection's sums `projected` ([gate | candidate | out], rank
 // each) and its bias, every op rounded to BF16 as the reference's eager BF16 ops: the state
 // s = g * s + (1 - g) * c in place, and the output latent tanh(out). One block.
-extern "C" __global__ void inkling_draft_markov_gates(const float* __restrict__ projected,
+extern "C" __global__ void draft_markov_gates(const float* __restrict__ projected,
                                                       const __nv_bfloat16* __restrict__ bias,
                                                       float* __restrict__ state,
                                                       float* __restrict__ latent, int rank) {
@@ -426,7 +426,7 @@ extern "C" __global__ void inkling_draft_markov_gates(const float* __restrict__ 
 // draft lands at; part_values keeps the block's largest logit, which the mass is relative to. The
 // target perturbs its row with the same noise, so a draft from a distribution close to the
 // target's tends to be the token the target samples.
-extern "C" __global__ void inkling_draft_markov_logits(const float* __restrict__ base,
+extern "C" __global__ void draft_markov_logits(const float* __restrict__ base,
                                                        const float* __restrict__ product,
                                                        const __nv_bfloat16* __restrict__ bias,
                                                        int count, int first_id, int valid,
@@ -501,7 +501,7 @@ extern "C" __global__ void inkling_draft_markov_logits(const float* __restrict__
 // every rank. The mass is the blocks' masses (`part_sums`) rescaled to the rank's best. Under a
 // sampled request's noise (`part_scores` not null) the id is the blocks' best perturbed pick and
 // word 3 its score, while the value stays the rank's largest logit for the mass. One block.
-extern "C" __global__ void inkling_draft_markov_local(const float* __restrict__ part_values,
+extern "C" __global__ void draft_markov_local(const float* __restrict__ part_values,
                                                       const int* __restrict__ part_ids, int parts,
                                                       float* __restrict__ slots, int rank,
                                                       int world,
@@ -555,7 +555,7 @@ extern "C" __global__ void inkling_draft_markov_local(const float* __restrict__ 
 
 // The last step's pick (`noisy` as ikd_pick), into tokens[step], and its probability, into
 // confidence[step]. One thread.
-extern "C" __global__ void inkling_draft_markov_last(const float* __restrict__ slots, int world,
+extern "C" __global__ void draft_markov_last(const float* __restrict__ slots, int world,
                                                      unsigned* __restrict__ tokens, int step,
                                                      float* __restrict__ confidence, int noisy) {
     OPT_PDL_ENTRY();

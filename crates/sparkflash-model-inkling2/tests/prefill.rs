@@ -18,24 +18,24 @@
 //! needs more than "both close to the reference": the two paths' kernels have to agree with
 //! *each other*. Three claims are checked here, at one TP4 rank's widths:
 //!
-//! 1. `inkling_attn_prefill` over a chunk of rows is the same bits as `inkling_attn_decode`
+//! 1. `relative_attn_prefill` over a chunk of rows is the same bits as `relative_attn_decode`
 //!    run once a row, including the three operands that are per row rather than per launch (the
 //!    query, its gate, the relative profile and the sink). A sink read from row zero would be in
 //!    bounds and plausible, which is why this is a test rather than a comment.
-//! 2. `inkling_short_conv` over a chunk, given the previous rows as its lead, is
-//!    `inkling_short_conv_decode` run once a row.
-//! 3. `inkling_conv_history_copy` moves a history between the two layouts without changing it,
+//! 2. `short_conv` over a chunk, given the previous rows as its lead, is
+//!    `short_conv_decode` run once a row.
+//! 3. `short_conv_history_copy` moves a history between the two layouts without changing it,
 //!    either way, which is what lets claim 2 hold across a chunk boundary.
 //!
-//! 4. The tensor-core prompt walk (`inkling_attn_prepare`, `inkling_attn_key_scales`, then
-//!    `inkling_attn_mma`) is `inkling_attn_prefill` to within one BF16 step of its output, over a
+//! 4. The tensor-core prompt walk (`relative_attn_prepare`, `relative_attn_key_scales`, then
+//!    `relative_attn_mma`) is `relative_attn_prefill` to within one BF16 step of its output, over a
 //!    full layer and a sliding ring, with and without sinks, per-row tau, a chunk that is not a
 //!    whole number of the walk's 16-row blocks, a bias band that ends inside the keys, and both
 //!    relative widths the walk takes. Not the same bits: the walk's products are the tensor
 //!    cores', so a value near a BF16 rounding boundary may land one step either side.
 //!
-//! 5. The split-key decode walk (`inkling_attn_part` over runs of 256 keys, then
-//!    `inkling_attn_merge`) is `inkling_attn_mix` to within one BF16 step of its output, for one
+//! 5. The split-key decode walk (`relative_attn_part` over runs of 256 keys, then
+//!    `relative_attn_merge`) is `relative_attn_mix` to within one BF16 step of its output, for one
 //!    row over a full layer and a sliding ring, with and without a sink, over one pass and
 //!    several. Not the same bits: the denominator and the value sums are added in another order.
 //!
@@ -43,7 +43,7 @@
 //! second with a number to look at.
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr};
-use sparkflash_kernels::images::inkling_cubin;
+use sparkflash_kernels::images::relative_stack_cubin;
 use sparkflash_kernels::test_io::{self, download, upload};
 use sparkflash_model_inkling2::reference::{self, AttentionParams};
 
@@ -70,7 +70,7 @@ fn f(value: f32) -> u64 {
 }
 
 fn open() -> Option<Cuda> {
-    test_io::cuda_or_skip((inkling_cubin().is_empty()).then_some("Inkling cubin"))
+    test_io::cuda_or_skip((relative_stack_cubin().is_empty()).then_some("Inkling cubin"))
 }
 
 struct Lcg(u64);
@@ -94,7 +94,7 @@ impl Lcg {
 }
 
 fn kernel(cuda: &Cuda, name: &'static str) -> sparkflash_kernels::cuda_driver::Kernel {
-    cuda.load_named(inkling_cubin(), name)
+    cuda.load_named(relative_stack_cubin(), name)
         .unwrap_or_else(|error| panic!("load {name}: {error}"))
         .1
 }
@@ -224,7 +224,7 @@ fn the_prefill_attention_is_the_decode_attention_a_row_at_a_time() {
     let rel_scale_device = upload::<f32>(&cuda, &rel_scale);
     let out = upload_bf16(&cuda, &vec![0f32; ROWS * q_width]);
     cuda.launch(
-        kernel(&cuda, "inkling_attn_prefill"),
+        kernel(&cuda, "relative_attn_prefill"),
         (HEADS as u32, ROWS as u32, 1),
         (32, 1, 1),
         &[
@@ -371,7 +371,7 @@ fn a_chunk_convolution_is_the_decode_convolution_a_row_at_a_time() {
     let buffer_device = upload::<f32>(&cuda, &buffer);
     let out = upload::<f32>(&cuda, &vec![0f32; ROWS * CHANNELS]);
     cuda.launch(
-        kernel(&cuda, "inkling_short_conv"),
+        kernel(&cuda, "short_conv"),
         (3, ROWS as u32, 1),
         (256, 1, 1),
         &[
@@ -391,7 +391,7 @@ fn a_chunk_convolution_is_the_decode_convolution_a_row_at_a_time() {
     // The same history through the copy kernel, and back, is the history it started as.
     let state_device = upload::<f32>(&cuda, &state);
     let pad_device = upload::<f32>(&cuda, &vec![0f32; history * CHANNELS]);
-    let copy = kernel(&cuda, "inkling_conv_history_copy");
+    let copy = kernel(&cuda, "short_conv_history_copy");
     cuda.launch(
         copy,
         (2, 1, 1),
@@ -450,7 +450,7 @@ fn the_expert_matvec_with_a_plan_is_the_matvec_a_pair_at_a_time() {
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>(),
     );
-    let matvec = kernel(&cuda, "inkling_nvfp4_expert_matvec");
+    let matvec = kernel(&cuda, "expert_nvfp4_matvec");
 
     // One launch for the whole plan.
     let chunked = upload::<f32>(&cuda, &vec![0f32; 4 * width]);
@@ -637,7 +637,7 @@ struct MmaCase {
     tau_rows: bool,
 }
 
-/// The tensor-core walk's dynamic shared memory at this test's group (inkling_attn_mma: q's two
+/// The tensor-core walk's dynamic shared memory at this test's group (relative_attn_mma: q's two
 /// BF16 planes for six heads of 16 rows, a key and a value tile of 32, their gains and scales, a
 /// 16 x 52 f32 bias tile a warp).
 const MMA_SHARED: u32 = ((2 * 6 * 16 + 2 * 32) * 128 * 2 + 2 * 32 * 4 + 6 * 16 * 52 * 4) as u32;
@@ -702,7 +702,7 @@ fn run_mma_case(cuda: &Cuda, case: &MmaCase, seed: u64) {
 
     // The exact walk, with the arguments the arm passes (no per-dimension key scale).
     cuda.launch(
-        kernel(cuda, "inkling_attn_prefill"),
+        kernel(cuda, "relative_attn_prefill"),
         (HEADS as u32, rows as u32, 1),
         (32, 1, 1),
         &[
@@ -741,7 +741,7 @@ fn run_mma_case(cuda: &Cuda, case: &MmaCase, seed: u64) {
     let q_ready = upload::<f32>(cuda, &vec![0f32; rows * q_width]);
     let rel_ready = upload::<f32>(cuda, &vec![0f32; rows * HEADS * 16]);
     cuda.launch(
-        kernel(cuda, "inkling_attn_prepare"),
+        kernel(cuda, "relative_attn_prepare"),
         (HEADS as u32, rows as u32, 1),
         (32, 1, 1),
         &[
@@ -773,7 +773,7 @@ fn run_mma_case(cuda: &Cuda, case: &MmaCase, seed: u64) {
     let gains = upload::<f32>(cuda, &vec![0f32; KV_HEADS * stride]);
     let scales = upload::<f32>(cuda, &vec![0f32; KV_HEADS * stride]);
     cuda.launch(
-        kernel(cuda, "inkling_attn_key_scales"),
+        kernel(cuda, "relative_attn_key_scales"),
         (span.div_ceil(16) as u32, KV_HEADS as u32, 1),
         (128, 1, 1),
         &[
@@ -795,8 +795,8 @@ fn run_mma_case(cuda: &Cuda, case: &MmaCase, seed: u64) {
     )
     .expect("attn_key_scales launch");
     let (_module, mma) = cuda
-        .load_named_shared(inkling_cubin(), "inkling_attn_mma", MMA_SHARED)
-        .expect("load inkling_attn_mma");
+        .load_named_shared(relative_stack_cubin(), "relative_attn_mma", MMA_SHARED)
+        .expect("load relative_attn_mma");
     cuda.launch(
         mma,
         (rows.div_ceil(16) as u32, KV_HEADS as u32, 1),
@@ -1008,11 +1008,11 @@ fn run_split_case(cuda: &Cuda, case: &SplitCase, seed: u64) {
     let exact_out = upload_bf16(cuda, &vec![0f32; q_width]);
     let fast_out = upload_bf16(cuda, &vec![0f32; q_width]);
     let (key_scales, scorer, mix, part, merge) = (
-        kernel(cuda, "inkling_attn_key_scales"),
-        kernel(cuda, "inkling_attn_scores"),
-        kernel(cuda, "inkling_attn_mix"),
-        kernel(cuda, "inkling_attn_part"),
-        kernel(cuda, "inkling_attn_merge"),
+        kernel(cuda, "relative_attn_key_scales"),
+        kernel(cuda, "relative_attn_scores"),
+        kernel(cuda, "relative_attn_mix"),
+        kernel(cuda, "relative_attn_part"),
+        kernel(cuda, "relative_attn_merge"),
     );
     let groups = HEADS / KV_HEADS;
 

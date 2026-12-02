@@ -127,8 +127,9 @@ fn the_baseline_list_matches_the_manifest_and_the_kernels_on_disk() {
          staging/combine pair), the S1 ratio>0 compressor pooling (the by-name \
          pool_group_f32 symbol), the nine opt decode cubins, \
          the opt bulk-prefill MMA cubin, the opt vision tower cubin, the shared \
-         routed-expert plan and Inkling-2's five sources (attention, convolution, epilogue, MoE, \
-         drafter; its tower's stages are the opt vision source's): {listed:?}"
+         routed-expert plan and the relative-attention stack's five sources (attention, \
+         convolution, epilogue, experts, drafter; Inkling-2's tower stages are the opt vision \
+         source's): {listed:?}"
     );
 
     let manifest = std::fs::read_to_string(crate_dir.join("baseline/kernel_baseline.txt"))
@@ -523,7 +524,11 @@ fn the_loader_resolves_every_name_the_pinned_baseline_uses() {
             || name == "moe_routed_device_sm121"
             || name == "moe_plan_sm121"
             || name == "pool_group_sm121"
-            || name.starts_with("inkling_")
+            || name == "relative_attention_sm121"
+            || name == "short_conv_sm121"
+            || name == "softcap_epilogue_sm121"
+            || name == "scaled_experts_sm121"
+            || name == "draft_round_sm121"
             || name.starts_with("opt_")
         {
             continue;

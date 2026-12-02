@@ -90,6 +90,7 @@ pub mod attention;
 pub mod calls;
 pub mod codec;
 pub mod collective;
+pub mod dflare;
 pub mod dflash;
 #[cfg(feature = "rdma")]
 pub mod doorbell;

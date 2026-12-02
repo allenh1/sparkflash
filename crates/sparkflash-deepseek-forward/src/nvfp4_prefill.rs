@@ -96,10 +96,10 @@ impl Nvfp4Kernels {
             cuda.load_named(&bytes, "nvfp4_prefill_folded_down_sm121")?;
         modules.push(module);
         let (module, prompt_inkling_gate_up) =
-            cuda.load_named(&bytes, "nvfp4_prefill_inkling_gate_up_sm121")?;
+            cuda.load_named(&bytes, "nvfp4_prefill_outer_gate_up_sm121")?;
         modules.push(module);
         let (module, prompt_inkling_down) =
-            cuda.load_named(&bytes, "nvfp4_prefill_inkling_down_sm121")?;
+            cuda.load_named(&bytes, "nvfp4_prefill_outer_down_sm121")?;
         modules.push(module);
         let (module, rows_qwen_gate_up) =
             cuda.load_named(&bytes, "nvfp4_rows_folded_gate_up_sm121")?;
@@ -107,10 +107,9 @@ impl Nvfp4Kernels {
         let (module, rows_qwen_down) = cuda.load_named(&bytes, "nvfp4_rows_folded_down_sm121")?;
         modules.push(module);
         let (module, rows_inkling_gate_up) =
-            cuda.load_named(&bytes, "nvfp4_rows_inkling_gate_up_sm121")?;
+            cuda.load_named(&bytes, "nvfp4_rows_outer_gate_up_sm121")?;
         modules.push(module);
-        let (module, rows_inkling_down) =
-            cuda.load_named(&bytes, "nvfp4_rows_inkling_down_sm121")?;
+        let (module, rows_inkling_down) = cuda.load_named(&bytes, "nvfp4_rows_outer_down_sm121")?;
         modules.push(module);
         Ok(Some(Self {
             prompt_qwen_gate_up,

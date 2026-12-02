@@ -102,7 +102,7 @@ fn stored_format_constant(token: &str, key: &str) -> &'static str {
         "mx-fp8-row" => "StoredFormat::MXFP8_ROW_32",
         "nvfp4" => "StoredFormat::NVFP4_16",
         "nvfp4-folded" => "StoredFormat::NVFP4_FOLDED_16",
-        "nvfp4-inkling" => "StoredFormat::NVFP4_INKLING_16",
+        "nvfp4-outer" => "StoredFormat::NVFP4_OUTER_16",
         "mx-fp4" | "mx-fp4-row" => "StoredFormat::MXFP4_ROW_32",
         "mx-fp4-grid" => "StoredFormat::MXFP4_32",
         other => panic!(

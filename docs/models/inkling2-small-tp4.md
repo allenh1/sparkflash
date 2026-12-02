@@ -216,12 +216,12 @@ single `LayerPlan` step.
 
 | kernel family | arithmetic it must add | reusable base |
 | :-- | :-- | :-- |
-| `inkling_attn` | no-RoPE GQA, relative-bias gather (`r @ proj` over 1,024 distances), sink logit, sigmoid output gate, q/k/rel L2 clip, tau log-scaling on full layers, 1,024 window | token attention body for MMA/GQA layout only |
-| `inkling_conv` | causal depthwise conv 4, static and dynamic taps, residual + `1/sqrt(k+1)` scale, decode state | none; GDN conv is recurrent, not depthwise |
-| `inkling_block_res` | normalized 8-way block mix, 1/3 queries, block append | none |
-| `inkling_moe` | 384 x top-8, NVFP4 four-over-six, MXFP8 ue8m0, softcapped SwiGLU | `moe_plan`, grouped MMA and combine |
+| `relative_attn` | no-RoPE GQA, relative-bias gather (`r @ proj` over 1,024 distances), sink logit, sigmoid output gate, q/k/rel L2 clip, tau log-scaling on full layers, 1,024 window | token attention body for MMA/GQA layout only |
+| `short_conv` | causal depthwise conv 4, static and dynamic taps, residual + `1/sqrt(k+1)` scale, decode state | none; GDN conv is recurrent, not depthwise |
+| `block_residual` | normalized 8-way block mix, 1/3 queries, block append | none |
+| `expert_` (scaled experts) | 384 x top-8, NVFP4 four-over-six, MXFP8 ue8m0, softcapped SwiGLU | `moe_plan`, grouped MMA and combine |
 | Inkling's tower (`opt_vision` padded/axial entries) | patch 20, 23-layer ViT, LayerNorm, GELU, layer scale, axial 2-D RoPE, 2x2 merger | `opt_vision` is patch 14 and no axial RoPE |
-| `inkling_dspark` | 5-layer drafter, block 8, 7 tokens, RNN Markov head | scheduler's confidence-capped verify; no model |
+| `draft_` (draft round) | 5-layer drafter, block 8, 7 tokens, RNN Markov head | scheduler's confidence-capped verify; no model |
 | LM head | final `tanh(logits/30)*30`, slice to 200,058 | existing head reduce |
 
 Every source belongs in `kernels/` and is exposed through `sparkflash_kernels::images`; no
@@ -305,7 +305,7 @@ canonical for shared parts.
   rows decoded inline instead of through a one-byte slice per value, the same request took
   **10.6 s** and produced the same token. The eight MXFP8 layers were 15.8 s each before the
   change and are 0.22 s after. `SPARKFLASH_INKLING_TRACE=1` prints the per-stage split.
-* **Routed experts and the router, verified on hardware.** `kernels/inkling_moe_sm121.cu` adds
+* **Routed experts and the router, verified on hardware.** `kernels/scaled_experts_sm121.cu` adds
   the two expert weight formats and the sigmoid router, and all three pass parity against
   `reference` on a GB10. The formats differ from DeepSeek's in what a scale multiplies:
   ModelOpt NVFP4 with a per-expert `scale_2 = amax / (6 * outer_scale_denominator)`, and MXFP8
@@ -380,7 +380,7 @@ That choice is observable: the first token for the raw completion "Hi" changed f
 `Ġ` (a space, top-1 at -2.12 nats, next `Ġwherein` at -2.67) when the dynamic order was made
 consistent. Nothing in the release settles which reading the exporter used, so this stays the
 first thing to check against a reference implementation, and the kernels follow the host either
-way — `inkling_short_conv_dynamic` and its decode form are held to the same oracle.
+way — `short_conv_dynamic` and its decode form are held to the same oracle.
 
 ### 9. The device schedule
 
@@ -398,7 +398,7 @@ Three properties are tests rather than claims:
   named twice double-counts a residual.
 * **Every named kernel is carried.** A step that names a `Part` must resolve to a catalogue entry
   on the same image and symbol (`every_named_kernel_is_carried_by_its_image`, both passes); a step
-  with no `Part` is arm-private glue and must name a symbol the Inkling image exports.
+  with no `Part` is arm-private glue and must name a symbol the relative-stack image exports.
 * **The state is accounted.** `BufferPlan` sizes the residual stream, the block-residual inputs,
   the query/gate/relative/sink projections, the expert band, the logit slice, the four
   convolution histories a layer, the block-summary stack and the KV cache at the admitted
@@ -439,12 +439,12 @@ records which is which per layer — a transposed tap table is the same size, in
 #### The two seam kernels
 
 The schedule needed two launches no shared image has, so they are additions to
-`kernels/inkling_epilogue_sm121.cu` rather than fits into an unrelated part:
+`kernels/softcap_epilogue_sm121.cu` rather than fits into an unrelated part:
 
-* `inkling_kv_store` narrows the f32 key/value projections into the BF16 cache rows the attention
+* `epilogue_kv_store` narrows the f32 key/value projections into the BF16 cache rows the attention
   body reads. The released model's cache is BF16, and the projection that feeds it is f32, so the
   narrowing is its own launch instead of a silent argument to the attention kernel.
-* `inkling_residual_add` is `out = residual + delta`, in place. The block-attention topology has
+* `epilogue_residual_add` is `out = residual + delta`, in place. The block-attention topology has
   two residual forms and the boundary layers take the other one, so this is called on every layer
   but a boundary.
 
@@ -519,9 +519,9 @@ prologue, layers, epilogue.
 
 **Three more seam kernels, for the same reason as the first two:**
 
-* \`inkling_widen_f32\` — the attention body writes BF16 (the released cache and output
+* \`epilogue_widen_f32\` — the attention body writes BF16 (the released cache and output
   precision) and the projection that follows reads f32. Exact, so it is compared bit for bit.
-* \`inkling_expert_mix\` — the mix is \`sum over slots of scale * partial\`. One body serves all
+* \`epilogue_expert_mix\` — the mix is \`sum over slots of scale * partial\`. One body serves all
   three expert formats because they differ only in where the per-expert factor comes from: an
   NVFP4 amax over six times its denominator, nothing for MXFP8, and the fixture's dense BF16. The
   arm hands the mix the router's share times that factor.
@@ -553,7 +553,7 @@ test from "the logits are NaN" to 0.26% of the row took three fixes, all of them
   computed one head. The plan now splits the head axis and scales to rows, for the projections
   and for the four key/value short-convolution tables (`weight`, `static_w`, `weight_proj`),
   whose per-head blocks are 128 channels or one kernel width.
-* **The dynamic convolution's tap projection asked for the world's heads.** `inkling_short_conv_dynamic`
+* **The dynamic convolution's tap projection asked for the world's heads.** `short_conv_dynamic`
   was launched with `num_key_value_heads * kernel` rows of `weight_proj` output while the rank's
   `weight_proj` holds one head a rank.
 
@@ -770,20 +770,20 @@ per launch, and each is why the chunked pass is a schedule of its own instead of
 * **The convolution's seam.** A row's filter reads the three rows before it; a chunk's first rows
   read the ones the previous launch ended on. Each of the four convolution inputs therefore
   carries three history rows in front of its first row, filled from the decode layout by
-  `inkling_conv_history_copy` and written back the same way. The two layouts hold the same
+  `short_conv_history_copy` and written back the same way. The two layouts hold the same
   numbers, so the copy rounds nothing.
 * **The block-summary stack.** The stack is a token's residual chain, not a history, so every row
   of a chunk builds its own: the stack is indexed by row, and the boundary layer of every row
-  pushes into it in one strided launch (`inkling_summary_push`).
+  pushes into it in one strided launch (`epilogue_summary_push`).
 * **The per-position scalars.** A full layer's log scaling is a function of the absolute
   position, so a chunk's rows differ. The table is computed on the host by the plan's own rule
   (`TauRule::at`) and passed beside the launch.
 
 `InklingDevicePlan::build(..., Pass::Prefill, rows, context)` is the same step order as the
-decode schedule with five entries swapped for row forms: `inkling_attn_decode` →
-`inkling_attn_prefill` (one block a (row, head)), `inkling_short_conv_decode` →
-`inkling_short_conv` (a `lead` of stored history rows), `inkling_short_conv_dynamic_decode` →
-`inkling_short_conv_dynamic`, `token_rmsnorm` → `token_rmsnorm_rows`, and `inkling_kv_store`
+decode schedule with five entries swapped for row forms: `relative_attn_decode` →
+`relative_attn_prefill` (one block a (row, head)), `short_conv_decode` →
+`short_conv` (a `lead` of stored history rows), `short_conv_dynamic_decode` →
+`short_conv_dynamic`, `token_rmsnorm` → `token_rmsnorm_rows`, and `epilogue_kv_store`
 writes the chunk's positions and lets the sliding layers' ring wrap each of them.
 `SPARKFLASH_INKLING_PREFILL` selects the walk: `tensor` (the default since D117, §15), `chunk`
 (the walk this section describes, with the decode step's bits), `rows` (the token-at-a-time one)
@@ -931,9 +931,9 @@ an Inkling form:
   32-column tiles (`wide_fits`); the rest stay on the batched GEMV.
 * **NVFP4 experts (layers 0-39)** take Qwen's grouped W4A16 MMA as Qwen runs it: `bulk_split_bf16`,
   the shared `moe_plan`, `bulk_moe_gate_up_capped` (the same kernel with Inkling's softcapped
-  SwiGLU as its epilogue, `inkling_softcap_sm121.cuh`, shared with the decode band) and
+  SwiGLU as its epilogue, `softcap_swiglu_sm121.cuh`, shared with the decode band) and
   `bulk_moe_down`, writing the `[slot][hidden]` partials the pair walk writes. The router's choice
-  never leaves the device: `inkling_band_shares` writes the shares and the plan's local ids.
+  never leaves the device: `expert_band_shares` writes the shares and the plan's local ids.
 * **MXFP8 experts (layers 40-47)** first stayed on the pair walk, since no grouped MXFP8 MMA
   existed in the workspace to reuse. They now take the same grouped MMA over E4M3 bytes (D120,
   "The MXFP8 layers on the grouped MMA" below); `SPARKFLASH_INKLING_MXFP8=pairs` keeps the pair
@@ -998,7 +998,7 @@ under a held 1M session has to be measured first.
 Decode, unchanged in arithmetic, is 39-40 ms a step after a five-token prompt, 45 ms after 4K and
 55-58 ms after 16K, against 112-147 ms when §14 was written. Three changes landed in between: the
 collectives moved from the TCP frames onto the device through NCCL (`RunReduce`, the communicator
-GLM's arm opens), the decode attention became the split walk in `inkling_attn_sm121.cu` (key
+GLM's arm opens), the decode attention became the split walk in `relative_attention_sm121.cu` (key
 scales, parallel scores, then the softmax recurrence alone, with the serial body's bits), and the
 sliding layers' caches became rings of their window plus the widest chunk.
 
@@ -1106,7 +1106,7 @@ request before the prompt runs. The ViT is DeepSeek's geometry (1024 wide, 16 he
 GEMMs (with their bias, GELU and residual epilogues) and attention are DeepSeek's `opt_vision_sm121`
 kernels. The same source holds Inkling's four, named by operation (`opt_vision_patchify_padded`,
 `opt_vision_layernorm_bias`, `opt_vision_rope_axial`, `opt_vision_layer_scale_add`, instanced
-from `kernels/inkling_sm121.cu`): the patch-20 patchify (each patch padded from 1,200 to 1,216 values), the LayerNorm, the interleaved
+from `kernels/relative_stack_sm121.cu`): the patch-20 patchify (each patch padded from 1,200 to 1,216 values), the LayerNorm, the interleaved
 axial RoPE and the layer-scaled residual. The class row, the half-pixel resampling of the 32x32
 position grid and the RoPE tables are made on the host by the reference's own functions and copied
 in. The release folds the temporal axis into the stored patch projection (`[1024, 1200]`), so a
@@ -1237,10 +1237,10 @@ than adding an Inkling loop:
   value sum are `m16n8k16` BF16 products accumulated in f32 over 32-key tiles, with q and the
   softmax weights carried as a BF16 head and remainder (16 significant bits), and the softmax is
   f32 in key order.
-* **Inkling's arithmetic is the policy** (`InklingAttnPolicy` in `inkling_attn_sm121.cu`), and its
-  inputs are the exact walk's own: the query side is `inkling_attn_query`'s result
-  (`inkling_attn_prepare` writes it once a chunk), each key's clip gain and value scale are
-  `inkling_attn_key_scales`' over the slots the chunk sees, the sink opens the softmax, and the
+* **Inkling's arithmetic is the policy** (`RelativeAttnPolicy` in `relative_attention_sm121.cu`), and its
+  inputs are the exact walk's own: the query side is `relative_attn_query`'s result
+  (`relative_attn_prepare` writes it once a chunk), each key's clip gain and value scale are
+  `relative_attn_key_scales`' over the slots the chunk sees, the sink opens the softmax, and the
   output is the sum over the denominator times the gate's sigmoid. The relative bias of a key
   within `rel_extent` of the block's rows is one more 16 x 16 x 48 MMA a warp a tile, the row's
   relative state split as q is.
@@ -1249,10 +1249,10 @@ A one-position tail stays a chunk under `tensor`, so it takes the tensor-core wa
 
 **A decode row** splits its keys ("flash-decoding", the partials-then-merge order of Dory's
 `dory_attn_split` and `dory_attn_combine`). The key scales and the scores are the exact walk's
-launches; then `inkling_attn_part` takes a block for each kv head and run of 256 keys, writing a
+launches; then `relative_attn_part` takes a block for each kv head and run of 256 keys, writing a
 partial per query head of the group (the run's largest score, its sum of `exp(score -
 largest)` and the value sums weighted by those terms and the keys' value scales, a value row
-read once a group), and `inkling_attn_merge` merges a head's runs in run order with the sink,
+read once a group), and `relative_attn_merge` merges a head's runs in run order with the sink,
 divides and applies the gate. What changes is the order of the denominator's and the value
 sums' additions, and that each run's terms are taken against its own maximum. The order is fixed
 by the row's key count alone. A lane row (several sessions in one step) keeps the exact mix.
@@ -1273,11 +1273,11 @@ what one argument may hold.
 
 **Checks.** `tests/prefill.rs` holds both walks to the exact ones:
 
-* The tensor-core walk runs against `inkling_attn_prefill` on full and sliding layers, a ring, a
+* The tensor-core walk runs against `relative_attn_prefill` on full and sliding layers, a ring, a
   long prefix, sinks, the tau rows, `d_rel` 0 and 16, and a short `rel_extent`. Every output is
   within one BF16 step of the exact one (or within 1e-5 of the largest), and 99.6-99.7 % carry
   its exact bits.
-* The split-key walk runs against `inkling_attn_mix` for one row: a full layer over three passes
+* The split-key walk runs against `relative_attn_mix` for one row: a full layer over three passes
   and over one pass of 157 runs, one whole run, the first position, and a ring past its wrap over
   two passes. It is held to the same bound, and 99.5-100 % carry the exact bits.
 
@@ -1307,7 +1307,7 @@ nats**. `check` on the same text gives the per-layer bound, every layer from exa
 ### Full layers keep each key's scales
 
 The split walk read each full layer's keys twice and its values twice. The first read of both
-was `inkling_attn_key_scales` (each key's clip gain and its value's RMS scale), which depends
+was `relative_attn_key_scales` (each key's clip gain and its value's RMS scale), which depends
 only on the key's own row. A full layer now writes those two numbers once, when the key is
 stored, into per-layer tables at the key's absolute slot (`KeyTables`, `[kv_heads][context]`
 f32 a table, 2 x 8 MiB a full layer at 1M). The split walk and the tensor-core walk read the
@@ -1376,11 +1376,11 @@ changes take launches and serial work out of the step without moving a bit:
   computes each output row with the same `token_row_dot_bf16` and `token_warp_sum` as the
   one-matrix GEMV, so every output is the same number. A sliding layer goes from six projection
   launches to two, a full layer to four.
-* **The block residual's rows side by side.** `inkling_block_residual` runs one block a query
+* **The block residual's rows side by side.** `block_residual` runs one block a query
   and walks the summary stack's rows one after another, two block reductions a row: about 21 µs
   a call, 96 calls a step. A call of at most eight (row, query) pairs, which is every decode row,
-  now runs `inkling_block_residual_stats` (one block a stack row: its RMS inverse and score) and
-  then `inkling_block_residual_mix` (the softmax, then the mix across the hidden width). Both use
+  now runs `block_residual_stats` (one block a stack row: its RMS inverse and score) and
+  then `block_residual_mix` (the softmax, then the mix across the hidden width). Both use
   the one-block form's row body, softmax and mix in the same orders, so the output is
   bit-identical. A chunk's pairs already fill the device and keep the one-block form. A stack
   deeper than the kernels' 17 rows is refused; the one-block kernel skipped it.
@@ -1397,8 +1397,9 @@ on all twelve D117 cuts, and the greedy ids of both prompts below equal.
 
 ### Programmatic dependent launch for the Inkling kernels
 
-The `inkling_` kernels launch with programmatic stream serialization, as the `opt_`, `token_`,
-`bulk_` and `dory_` kernels already did. Each one opens with `OPT_PDL_ENTRY`
+The relative-attention stack's kernels (`relative_attn_`, `short_conv`, `block_residual`,
+`draft_`, `epilogue_` and `expert_`) launch with programmatic stream serialization, as the
+`opt_`, `token_`, `bulk_` and `dory_` kernels already did. Each one opens with `OPT_PDL_ENTRY`
 (`griddepcontrol.launch_dependents`, then `griddepcontrol.wait`). A kernel's launch and block
 setup then overlap the tail of the grid before it, but the kernel reads and writes nothing until
 that grid has completed. `tests/pdl_entry.rs` holds every prefixed kernel to the wait.
@@ -1418,7 +1419,7 @@ identical on all twelve cuts, and the greedy ids of both prompts were equal.
 
 ### Strided score warps and held part scores
 
-`inkling_attn_scores` gave every warp one run of four keys. A 93K-key full layer launched 5,824
+`relative_attn_scores` gave every warp one run of four keys. A 93K-key full layer launched 5,824
 blocks a KV head, and every warp prepared its eight queries for just those four keys. A warp now
 prepares its queries once and walks the pass in runs of four, `gridDim.x * WARPS * RUN` keys
 apart, with the next run's key loads in flight while it scores the current one. The host caps the
@@ -1426,7 +1427,7 @@ grid at 96 blocks a row (`SCORE_GRID`): one wave of four blocks an SM at two KV 
 score is the same expression on the same operands whatever the grid; only which warp computes a
 key changes.
 
-`inkling_attn_part` read each of a thread's scores twice, once for the run's maximum and again
+`relative_attn_part` read each of a thread's scores twice, once for the run's maximum and again
 for the terms against it. A thread now holds its keys' scores (two a head) in registers across
 both phases, which are the same operations on the same values in the same order.
 
@@ -1465,15 +1466,15 @@ order, so no output word moves:
 * **`token_rmsnorm`** (shared with GLM, Qwen and the DFlash drafter) loads its gains before the
   wait and holds its row between the sum of squares and the scaled write, up to 32 values a
   thread; a wider group keeps the two-loop walk.
-* **`inkling_logit_softcap`** ran one block over the gathered row's 200,058 entries. It now takes
+* **`epilogue_logit_softcap`** ran one block over the gathered row's 200,058 entries. It now takes
   a grid of column blocks a row, each striding `gridDim.x` blocks apart.
-* **`inkling_attn_merge`** computed every run's `exp(largest_r - largest)` once in every dim's
+* **`relative_attn_merge`** computed every run's `exp(largest_r - largest)` once in every dim's
   thread. The block now takes the runs' maxima strided over its threads (`fmaxf` returns one of
   its operands, so the largest is the same in any order) and each run's factor once, into shared
   memory. Each dim's thread then folds the denominator and its value sum in run order with those
   factors, the `fmaf` chain it ran before. A row past 4,096 runs (over 1M keys) keeps the
   one-thread walk.
-* **`inkling_router_topk`** rescanned shared memory for every one of its eight picks, checking
+* **`expert_router_topk`** rescanned shared memory for every one of its eight picks, checking
   each expert against the picks so far, and thread 0 took the block's best behind a second
   barrier. A thread now holds its experts' biased scores in registers and marks its chosen ones
   in a mask. Every thread takes the block's best from the warps' bests itself, one barrier a
@@ -1484,10 +1485,10 @@ order, so no output word moves:
 | micro-bench, behind a 20 µs kernel under PDL unless noted | before | after |
 |---|---|---|
 | `token_rmsnorm`, one 4,608-wide row | 12.45 µs | 2.2 µs |
-| `inkling_router_topk`, 384 experts, top 8 | 11.9 µs | 5.7 µs |
-| `inkling_attn_merge`, 93K keys, 12 heads (alone, min of seven) | 47.4 µs | 13.6 µs |
-| `inkling_attn_merge`, 1M keys | 763.1 µs | 190.4 µs |
-| `inkling_attn_merge`, a sliding row | 3.2 µs | 4.2 µs |
+| `expert_router_topk`, 384 experts, top 8 | 11.9 µs | 5.7 µs |
+| `relative_attn_merge`, 93K keys, 12 heads (alone, min of seven) | 47.4 µs | 13.6 µs |
+| `relative_attn_merge`, 1M keys | 763.1 µs | 190.4 µs |
+| `relative_attn_merge`, a sliding row | 3.2 µs | 4.2 µs |
 
 Every output word of each micro-bench equalled the shipped kernel's. The router's inputs
 included heavy ties, NaN and infinite logits, and rows with fewer live experts than picks. On the
@@ -1596,11 +1597,11 @@ Two more changes move no bit:
   takes the rows on y and the runs on z. A verify's rows are resident together, and all but the
   first find the keys in L2. Which block or warp takes a key never changes its bits, and a decode
   step (one row) launches the grids it did.
-* **`inkling_block_residual_stats` holds its row.** It read its query only after the previous
+* **`block_residual_stats` holds its row.** It read its query only after the previous
   grid ended and read its row twice, once for the sum of squares and once for the dot. A thread
   now loads its share of the query (a weight) before the PDL wait and holds its share of the row
   in registers for both passes. The loads are predicated rather than cut short by a break, so all
-  of a pass's loads are in flight at once. The additions are `inkling_residual_row`'s in the same
+  of a pass's loads are in flight at once. The additions are `block_residual_row`'s in the same
   order. A row wider than 32 values a thread keeps the two-pass walk.
 
 On the four ranks, in one session, the teacher-forced logits were identical on all twelve cuts,
@@ -1685,15 +1686,15 @@ dense projections are a smaller share of its bytes.
 The split-key walk scores a pass's keys into DRAM, reads them back for each run's partial, and
 merges the runs. Two kernels now fold those launches together:
 
-* **A long pass's scores and partials in one block.** `inkling_attn_scored_part` scores one run
+* **A long pass's scores and partials in one block.** `relative_attn_scored_part` scores one run
   and takes its partial in the same block, with the scores held in shared memory. The scores and
-  part kernels share their helpers with it (`inkling_group_queries`, `inkling_key_gain`,
-  `inkling_score_load`, `inkling_group_score`, `inkling_part_run`), so every number is still
+  part kernels share their helpers with it (`relative_group_queries`, `relative_key_gain`,
+  `relative_score_load`, `relative_group_score`, `relative_part_run`), so every number is still
   theirs. The host takes it for a pass of at least 128 runs and a group of at most six heads:
   on the 93K-key full layer the kernel goes from 525.6 to 470.1 us (262K keys: 1,459 to
   1,310 us), but at 16K keys it is 7% slower.
 * **A sliding layer's whole walk in one cluster.** A sliding layer's row sees at most 1,024
-  keys: four runs of 256. `inkling_attn_window` runs a (KV head, row) as a cluster of four
+  keys: four runs of 256. `relative_attn_window` runs a (KV head, row) as a cluster of four
   blocks, one run a block. Each block scores and takes its run's partial, and the merge reads
   the four partials through distributed shared memory. That one launch replaces the passes and
   the merge. One row's layer goes from 38.3 to 32.4 us with the cache flushed, and a four-row
@@ -1719,11 +1720,11 @@ moving a bit:
   interleaved w13 rows (576 of the 2,304 intermediate columns, gate and up together), so it
   computes 576 activation columns of each of the eight picks.
 * **The activation is gathered.** The ranks gather those runs in place on the device leg, and
-  `inkling_join_pieces` lays them side by side as whole 2,304-wide rows. It is a copy.
+  `epilogue_join_pieces` lays them side by side as whole 2,304-wide rows. It is a copy.
 * **down** is split on its output rows: a rank holds 1,152 of w2's 4,608 hidden rows with all
   2,304 contraction columns, and its block scales on the same rows. Every output element is the
   expert-parallel walk's dot product, in the same order.
-* **The mix rebuilds expert parallelism's fold.** `inkling_expert_mix` takes the picks' expert
+* **The mix rebuilds expert parallelism's fold.** `epilogue_expert_mix` takes the picks' expert
   indices. An expert-parallel rank owns experts `96 r` to `96 r + 95`, so for each of those four
   owners in turn the kernel sums the owner's picks in slot order. It then folds the four mixes
   from 0.0 in rank order, which is the order `exchange_sum` adds the ranks' rows. The ranks then
@@ -1933,7 +1934,7 @@ stack and the current stream, scored by the layer's queries (three on a full lay
 one elsewhere). The one-block form read the stack twice for each query, once to score it and once
 to mix it, and the walk's 97 calls a chunk took 7.01 s over the 13 chunks of the 93K prompt.
 
-A chunk walk now chains them (`inkling_block_residual_chain_*`). Each call's mix pass also scores
+A chunk walk now chains them (`block_residual_chain_*`). Each call's mix pass also scores
 the next call's queries against the summary rows it reads, and leaves the scores for that call in
 the residual's statistics rows. The next call then reads only the rows the stack gained since,
 and the stream. The query counts are compile-time entries, a call's and the next call's
@@ -2109,11 +2110,11 @@ served group sends the request's sampler in its request frame, so every rank dra
 
 A stage ledger of the served build (rank 0, PDL off, so each kernel's span is its own work) puts
 a depth-7 round on the repeating prompt at 14.6 ms of device time a token. The expert items walk
-(`inkling_*_expert_items`, five rows and up) is 9.4 ms of that. Inside it, the down projection
+(`expert_*_items`, five rows and up) is 9.4 ms of that. Inside it, the down projection
 took 611 µs a layer, nearly the 670 µs of gate/up, although it reads half the bytes. Its rows are
 576 columns, so a block's work is short. It walked four pairs a group, and their accumulators held
 it to 128 registers and two blocks an SM. An item holds one slot or a few, so the extra pairs
-bought nothing. The items walk now takes one pair a group (`INKLING_ITEM_PAIRS`). Each pair's sum
+bought nothing. The items walk now takes one pair a group (`EXPERT_ITEM_PAIRS`). Each pair's sum
 is its own chain in either grouping, so no output word moves. The prefill pair walk keeps four.
 
 | micro-bench, one layer, eight rows' 64 slots, L2 flushed | four pairs | one pair |

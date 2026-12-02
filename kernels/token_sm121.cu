@@ -1821,12 +1821,14 @@ extern "C" __global__ void token_swiglu_clamped(const float* __restrict__ gate,
 }
 
 
-// Test seam exposing E4M3 decode across all 256 codes.
-extern "C" __global__ void token_decode_f8e4m3(const unsigned char* codes, float* out, int count) {
+// E4M3 codes widened to f32 times one scale, unrounded: a PLE table row's decode (the host's
+// f8e4m3_to_f32(code) * scale), and at scale 1 the test seam over all 256 codes.
+extern "C" __global__ void token_decode_f8e4m3(const unsigned char* codes, float* out, int count,
+                                               float scale) {
     OPT_PDL_ENTRY();
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
          index += blockDim.x * gridDim.x) {
-        out[index] = token_e4m3(codes[index]);
+        out[index] = token_e4m3(codes[index]) * scale;
     }
 }
 
@@ -2443,17 +2445,18 @@ extern "C" __global__ void token_copy_rows(float* __restrict__ dst, const float*
 
 // The gated activation in the producer's BF16 types (`modeling_glm5_next.py`'s MLP and the
 // release's FP8 experts): out = bf16(bf16(silu(min(gate, limit))) * clamp(up, -limit, limit)),
-// the clamps only when limit > 0, gate and up the BF16 module outputs held in f32. The host twin
-// is sparkflash-model-deepseek-v41 forward/moe.rs stated_expert_body. count values, a thread
-// each.
+// the clamps only when limit > 0, gate and up the BF16 module outputs, rounded here on the read so
+// a projection need not round them in a pass of its own (a value already held reads as itself).
+// The host twin is sparkflash-model-deepseek-v41 forward/moe.rs stated_expert_body. count values,
+// a thread each.
 extern "C" __global__ void token_swiglu_held(const float* __restrict__ gate,
                                            const float* __restrict__ up, float* __restrict__ out,
                                            int count, float limit) {
     OPT_PDL_ENTRY();
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
          index += blockDim.x * gridDim.x) {
-        float g = gate[index];
-        float u = up[index];
+        float g = token_held(gate[index]);
+        float u = token_held(up[index]);
         if (limit > 0.0f) {
             g = fminf(g, limit);
             u = fminf(fmaxf(u, -limit), limit);
@@ -2464,7 +2467,8 @@ extern "C" __global__ void token_swiglu_held(const float* __restrict__ gate,
 }
 
 // A token's routed choices and its shared expert in the producer's BF16 types: each choice's
-// held output times its BF16 weight, rounded (bf16(y bf16(w))), summed in f32 in slot order (the
+// output held (rounded here on the read, as token_swiglu_held rounds its gate and up) times its
+// BF16 weight, rounded (bf16(bf16(y) bf16(w))), summed in f32 in slot order (the
 // router writes a token's slots in ascending expert order, the host's order), the sum rounded
 // once and the shared expert's held output added in BF16. y is [rows][topk][dim], weights
 // [rows][topk], shared [rows][dim]; out [rows][dim] BF16 words. The host twin is forward/moe.rs
@@ -2483,7 +2487,7 @@ extern "C" __global__ void token_combine_held(const float* __restrict__ y,
     for (int slot = 0; slot < topk; ++slot) {
         const unsigned long long pair = (unsigned long long)row * topk + slot;
         const float weight = token_held(weights[pair]);
-        sum = __fadd_rn(sum, token_held(__fmul_rn(y[pair * dim + column], weight)));
+        sum = __fadd_rn(sum, token_held(__fmul_rn(token_held(y[pair * dim + column]), weight)));
     }
     const unsigned long long at = (unsigned long long)row * dim + column;
     out[at] = __float2bfloat16_rn(__fadd_rn(token_held(sum), shared[at]));

@@ -108,11 +108,36 @@ struct Offsets {
     /// Per layer, a Gated DeltaNet block's (conv history, state), each touched whole; `None` at
     /// every other block.
     recurrent: Vec<Option<(usize, usize)>>,
+    /// Per layer, a PLE layer's convolution history (doc 09 P), touched whole; `None` at every
+    /// other layer. It rides the recurrent regions: the checkpoint, a verify's snapshots and a
+    /// rewind keep it with the blocks' state.
+    ple: Vec<Option<usize>>,
     /// Per layer, a stated absorbed MLA block's regions ([ABSORBED_REGIONS]), position-addressed;
     /// `None` at every other block, and `None` inside the array for regions a mode or shared
     /// indexer does not carry (E4M3 scales in f32 mode; indexer caches on shared-indexer layers).
     absorbed: Vec<Option<[Option<usize>; ABSORBED_REGIONS]>>,
+    /// Per layer, a relative-attention block's regions ([RELATIVE_REGIONS]): its BF16 key and
+    /// value caches, position-addressed, then its four convolution histories (the keys', the
+    /// values' and the two sublayer outputs'), touched whole; `None` at every other block. The
+    /// histories ride the recurrent regions after the PLE layers': the checkpoint and a rewind
+    /// keep them.
+    relative: Vec<Option<[usize; RELATIVE_REGIONS]>>,
+    /// A DFlare drafter's regions ([DflareOffsets]), when the run drafts with one.
+    dflare: Option<DflareOffsets>,
 }
+
+/// A DFlare drafter's lane regions (doc 09 Inkling D): each layer's (keys, values) ring and
+/// whether it is a whole-context one (position-addressed, backed as the lane grows) or a window's
+/// (touched whole, riding the checkpoint), then the feature rows (touched whole, riding it too).
+#[derive(Clone, Debug)]
+struct DflareOffsets {
+    rings: Vec<(usize, usize, bool)>,
+    features: usize,
+}
+
+/// A relative-attention block's lane regions: the key and value caches, then the key, value,
+/// attention-output and FFN-output convolution histories.
+pub(super) const RELATIVE_REGIONS: usize = 6;
 
 /// A stated absorbed MLA block's lane regions, in the bodies' order: the latent cache and its
 /// block scales ([sparkflash_ops::roles::AbsorbedMla]), then the pooled indexer's keys, gates and
@@ -132,7 +157,10 @@ pub(super) struct LanePointers {
     pub(super) grouped: Vec<Option<(u64, u64)>>,
     pub(super) grouped_index: Vec<Option<u64>>,
     pub(super) recurrent: Vec<Option<(u64, u64)>>,
+    pub(super) ple: Vec<Option<u64>>,
     pub(super) absorbed: Vec<Option<[u64; ABSORBED_REGIONS]>>,
+    pub(super) relative: Vec<Option<[u64; RELATIVE_REGIONS]>>,
+    pub(super) dflare: Option<super::stated_dflare::DflareLanePointers>,
 }
 
 /// The host counters of a lane's device state, swapped in and out with its pointers.
@@ -163,6 +191,8 @@ pub(super) struct LaneGeometry {
     /// The most rows one step uploads Engram entries for: the Engram arena is indexed by step row
     /// from here on, with this many rows per slot.
     pub(super) engram_rows: usize,
+    /// A DFlare drafter's lane memory, when the run drafts with one.
+    pub(super) dflare: Option<super::stated_dflare::DflareLaneNeeds>,
 }
 
 /// Every lane's state: the reservation, the layout and the chunk pool ([sparkflash_kernels::
@@ -183,6 +213,9 @@ pub(super) struct Lanes<'a> {
     checkpoints: Vec<Checkpoint>,
     /// The recurrent regions' bytes, in the checkpoint's order.
     recurrent_sizes: Vec<usize>,
+    /// The checkpoint's regions' bytes: the recurrent regions', then a DFlare drafter's window
+    /// rings and feature rows ([Self::checkpoint_live]).
+    checkpoint_sizes: Vec<usize>,
 }
 
 impl Lanes<'_> {
@@ -218,23 +251,71 @@ impl Lanes<'_> {
                 .iter()
                 .map(|part| part.map(|(history, state)| (at(history), at(state))))
                 .collect(),
+            ple: o.ple.iter().map(|part| part.map(at)).collect(),
             absorbed: o
                 .absorbed
                 .iter()
                 .map(|part| part.map(|regions| regions.map(|offset| offset.map_or(0, at))))
                 .collect(),
+            relative: o
+                .relative
+                .iter()
+                .map(|part| part.map(|regions| regions.map(at)))
+                .collect(),
+            dflare: o
+                .dflare
+                .as_ref()
+                .map(|dflare| super::stated_dflare::DflareLanePointers {
+                    rings: dflare
+                        .rings
+                        .iter()
+                        .map(|&(keys, values, _)| (at(keys), at(values)))
+                        .collect(),
+                    features: at(dflare.features),
+                }),
         }
     }
 
     /// Lane `lane`'s recurrent regions in the checkpoint's order: each recurrent block's conv
-    /// history and state, in block order ([super::rows::recurrent_sizes]).
+    /// history and state, in block order, then each PLE layer's convolution history
+    /// ([super::rows::recurrent_sizes]), then each relative block's four convolution histories
+    /// ([super::stated_block::relative_history_sizes]).
     fn recurrent_live(&self, lane: usize) -> Vec<Deviceptr> {
-        self.pointers(lane)
+        let pointers = self.pointers(lane);
+        pointers
             .recurrent
             .into_iter()
             .flatten()
             .flat_map(|(history, state)| [Deviceptr(history), Deviceptr(state)])
+            .chain(pointers.ple.into_iter().flatten().map(Deviceptr))
+            .chain(
+                pointers
+                    .relative
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|regions| regions[2..].to_vec())
+                    .map(Deviceptr),
+            )
             .collect()
+    }
+
+    /// Lane `lane`'s checkpoint's regions: [Self::recurrent_live], then a DFlare drafter's window
+    /// rings (each layer's keys and values, in layer order) and its feature rows. A verify's
+    /// snapshots cover only the recurrent ones: the drafter goes back over a verify's rows past
+    /// the kept one itself ([super::stated_dflare]).
+    fn checkpoint_live(&self, lane: usize) -> Vec<Deviceptr> {
+        let mut live = self.recurrent_live(lane);
+        if let Some(dflare) = &self.offsets.dflare {
+            let base = self.base + (lane * self.shape.stride) as u64;
+            let at = |offset: usize| Deviceptr(base + offset as u64);
+            for &(keys, values, whole) in &dflare.rings {
+                if !whole {
+                    live.extend([at(keys), at(values)]);
+                }
+            }
+            live.push(at(dflare.features));
+        }
+        live
     }
 
     /// Lane `lane`'s checkpoint, when the stack has recurrent blocks.
@@ -460,6 +541,36 @@ impl<'a> DeviceLayer<'a> {
                 *slot = Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
             }
         }
+        // A stated draft stage runs as a grouped-query block past the language blocks (doc 09
+        // D1): its cache is the copied block's, at the stage's own index.
+        if let Some((at, block)) = super::stated_draft::grouped_draft_stage() {
+            let shape = self.grouped_shape()?.ok_or_else(|| {
+                format!(
+                    "lanes: the draft stage copies a grouped-query block, and the stack has none"
+                )
+            })?;
+            let row_bytes = shape.kv_width() * 2;
+            let bytes = self.max_positions * row_bytes;
+            if grouped.len() <= at {
+                grouped.resize(at + 1, None);
+            }
+            grouped[at] = Some((
+                layout.part(bytes, row_bytes, 0),
+                layout.part(bytes, row_bytes, 0),
+            ));
+            if grouped_index.len() <= at {
+                grouped_index.resize(at + 1, None);
+            }
+            if matches!(block.mixer, crate::plan::StatedMixer::Gqa { indexed: true }) {
+                let geometry = super::rows::mean_pool_geometry()?.ok_or_else(|| {
+                    format!(
+                        "lanes: the draft stage {at} runs an indexer and the stack states no pool"
+                    )
+                })?;
+                let row_bytes = geometry.head_dim * 2;
+                grouped_index[at] = Some(layout.part(self.max_positions * row_bytes, row_bytes, 0));
+            }
+        }
         // A stated absorbed MLA block's latent cache (E4M3 codes + f32 block scales by default, or
         // f32 latent when attention.latent_cache = "f32"), plus the pooled indexer's caches on
         // layers that own an indexer. The raw indexer keys and gates are only read while pooling
@@ -472,14 +583,17 @@ impl<'a> DeviceLayer<'a> {
             })?;
             *slot = Some(plan_absorbed_regions(&mut layout, self.max_positions, plan));
         }
-        // A Gated DeltaNet block's conv history and state, each a sequence's whole, then one
-        // checkpoint arena for them all: nothing at all for a stack with no recurrent block.
+        // A Gated DeltaNet block's conv history and state, each a sequence's whole, then each
+        // PLE layer's convolution history, then one checkpoint arena for them all: nothing at all
+        // for a stack with no recurrent block (which runs no PLE, [super::rows::ple_geometry]).
         let mut recurrent = vec![None; layers];
+        let mut ple = vec![None; layers];
         let mut checkpoint = None;
         let mut recurrent_sizes = Vec::new();
         if let Some(geometry) = super::rows::recurrent_geometry()? {
-            recurrent_sizes = super::rows::recurrent_sizes(&geometry);
-            for (block, &layer) in super::rows::recurrent_layers().iter().enumerate() {
+            recurrent_sizes = super::rows::recurrent_sizes(&geometry)?;
+            let blocks = super::rows::recurrent_layers();
+            for (block, &layer) in blocks.iter().enumerate() {
                 let slot = recurrent
                     .get_mut(layer)
                     .ok_or_else(|| format!("lanes: recurrent block {layer} of {layers} layers"))?;
@@ -488,7 +602,70 @@ impl<'a> DeviceLayer<'a> {
                     layout.state(recurrent_sizes[2 * block + 1]),
                 ));
             }
-            checkpoint = Some(layout.state(Checkpoint::arena_bytes(&recurrent_sizes)));
+            for (place, &layer) in super::rows::ple_layers().iter().enumerate() {
+                let slot = ple
+                    .get_mut(layer)
+                    .ok_or_else(|| format!("lanes: PLE layer {layer} of {layers} layers"))?;
+                *slot = Some(layout.state(recurrent_sizes[2 * blocks.len() + place]));
+            }
+        }
+        // A relative-attention block's BF16 key and value caches, one row of the rank's key/value
+        // heads a position, backed as far as the lane's positions reach (a windowed layer's too:
+        // its slide is a speed lever, doc 09 S), then its convolution histories after the PLE
+        // layers' in the checkpoint's order.
+        let mut relative = vec![None; layers];
+        if let Some((rank, _)) = super::stated_block::relative_rank()? {
+            let row_bytes = rank.kv_width() * 2;
+            let histories = super::stated_block::relative_history_sizes()?;
+            let relative_layers = &crate::plan::description().values().relative_layers;
+            for (place, &layer) in relative_layers.iter().enumerate() {
+                let slot = relative
+                    .get_mut(layer)
+                    .ok_or_else(|| format!("lanes: relative block {layer} of {layers} layers"))?;
+                let bytes = self.max_positions * row_bytes;
+                let mut regions = [0usize; RELATIVE_REGIONS];
+                regions[0] = layout.part(bytes, row_bytes, 0);
+                regions[1] = layout.part(bytes, row_bytes, 0);
+                for (at, &size) in histories[4 * place..4 * place + 4].iter().enumerate() {
+                    regions[2 + at] = layout.state(size);
+                }
+                *slot = Some(regions);
+            }
+            recurrent_sizes.extend(histories);
+        }
+        // A DFlare drafter's rings and feature rows: a full layer's rings position-addressed as
+        // far as the lane's positions reach (a prefix copy carries them), a local layer's window
+        // ring and the feature rows touched whole, after the stack's own regions in the
+        // checkpoint (a prompt's boundary keeps them, an adopted prefix takes them).
+        let mut checkpoint_sizes = recurrent_sizes.clone();
+        let dflare = geometry.dflare.as_ref().map(|needs| {
+            let row_bytes = needs.ring_row_bytes;
+            let rings = needs
+                .rings
+                .iter()
+                .map(|&(rows, whole)| {
+                    let bytes = rows * row_bytes;
+                    if whole {
+                        (
+                            layout.part(bytes, row_bytes, 0),
+                            layout.part(bytes, row_bytes, 0),
+                            true,
+                        )
+                    } else {
+                        checkpoint_sizes.extend([bytes, bytes]);
+                        (layout.state(bytes), layout.state(bytes), false)
+                    }
+                })
+                .collect();
+            let bytes = needs.feature_rows * needs.feature_bytes;
+            checkpoint_sizes.push(bytes);
+            DflareOffsets {
+                rings,
+                features: layout.state(bytes),
+            }
+        });
+        if !checkpoint_sizes.is_empty() {
+            checkpoint = Some(layout.state(Checkpoint::arena_bytes(&checkpoint_sizes)));
         }
         let shape = layout.finish(granularity, ROW_QUANTUM);
         let stride = shape.stride;
@@ -503,7 +680,10 @@ impl<'a> DeviceLayer<'a> {
             grouped,
             grouped_index,
             recurrent,
+            ple,
             absorbed,
+            relative,
+            dflare,
         };
 
         // The single sequence's state goes before the lanes take memory.
@@ -564,12 +744,13 @@ impl<'a> DeviceLayer<'a> {
                     .map(|lane| {
                         Checkpoint::new(
                             Deviceptr(base + (lane * stride + offset) as u64),
-                            recurrent_sizes.clone(),
+                            checkpoint_sizes.clone(),
                         )
                     })
                     .collect()
             }),
             recurrent_sizes,
+            checkpoint_sizes,
         };
         eprintln!(
             "lanes: {count} lanes of {} MiB virtual each, {} MiB physical budget, {} KiB chunks",
@@ -887,14 +1068,14 @@ impl<'a> DeviceLayer<'a> {
         else {
             return Ok(());
         };
-        let live = lanes.recurrent_live(lane);
+        let live = lanes.checkpoint_live(lane);
         let checkpoint = lanes
             .checkpoints
             .get_mut(lane)
             .ok_or_else(|| format!("lanes: no checkpoint for lane {lane}"))?;
         if start == 0 {
             checkpoint.forget();
-            for (region, &bytes) in live.iter().zip(&lanes.recurrent_sizes) {
+            for (region, &bytes) in live.iter().zip(&lanes.checkpoint_sizes) {
                 cuda.memset_d8_async(*region, 0, bytes)?;
             }
             return Ok(());
@@ -919,7 +1100,7 @@ impl<'a> DeviceLayer<'a> {
         else {
             return Ok(());
         };
-        let live = lanes.recurrent_live(lane);
+        let live = lanes.checkpoint_live(lane);
         lanes
             .checkpoints
             .get_mut(lane)
@@ -948,7 +1129,7 @@ impl<'a> DeviceLayer<'a> {
         else {
             return Ok(());
         };
-        let live = lanes.recurrent_live(dst);
+        let live = lanes.checkpoint_live(dst);
         lanes
             .checkpoint(src)
             .ok_or_else(|| format!("lanes: no checkpoint for lane {src}"))?
@@ -978,6 +1159,12 @@ impl<'a> DeviceLayer<'a> {
         rows.recurrent
             .as_ref()
             .and_then(|recurrent| recurrent.snapshots.as_ref())
+            .or_else(|| {
+                rows.stated
+                    .as_ref()
+                    .and_then(|stated| stated.block.as_ref())
+                    .and_then(|block| block.snapshots.as_ref())
+            })
             .ok_or("lanes: a verify kept fewer rows than it ran over a rows state with no snapshot slab")?
             .commit(self.cuda, None, row, &lanes.recurrent_live(lane))
             .map_err(|error| format!("lanes: lane {lane} commits row {row}: {error}"))

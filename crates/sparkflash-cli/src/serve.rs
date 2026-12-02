@@ -5201,9 +5201,16 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     );
     // Same sharing rule as the reference path: the rank-0 engine thread feeds this exporter and
     // the router serves it.
+    // The card's id is the served weights', not the released default: this path builds its own
+    // state, and it served the released id for whatever it was handed until it asked the
+    // checkpoint. A family the base serves has no pack to select it, and a coverage sweep
+    // refuses to record a dump whose model disagrees with the card, so the id is load-bearing.
+    // The numerics key names the same model, so a finetune or another family never reports the
+    // released configuration's arithmetic.
+    let descriptor = served_descriptor(options.model.as_deref(), options.checkpoint.as_deref());
     // The host twin runs the reference arithmetic on every rank; no kernel is launched.
     let numerics = match announce_numerics(ConfigKey::tp(
-        sparkflash_model::DEFAULT_MODEL_ID,
+        descriptor.id.clone(),
         tp4.world_size,
         options.numerics,
         ARCH_HOST,
@@ -5217,14 +5224,7 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
     let metrics = driver.metrics();
     let state = AppState::new(Arc::new(driver))
         .with_metrics(metrics)
-        // The card's id is the served weights', not the released default: this path builds its own
-        // state, and it served the released id for whatever it was handed until it asked the
-        // checkpoint. A family the base serves has no pack to select it, and a coverage sweep
-        // refuses to record a dump whose model disagrees with the card, so the id is load-bearing.
-        .with_model_descriptor(Arc::new(served_descriptor(
-            options.model.as_deref(),
-            options.checkpoint.as_deref(),
-        )))
+        .with_model_descriptor(Arc::new(descriptor))
         .with_max_logprobs(options.max_logprobs)
         .with_tokenizer(seam)
         .with_api_key(options.api_key.clone())
@@ -5262,25 +5262,54 @@ fn run_tp4(options: &ServeOptions, tp4: Tp4ServeOptions) -> ExitCode {
 /// The reference and host-TP4 arms run no kernel, so `Catalogue` is the honest policy there;
 /// the device arm uses `Runtime`. A missing part is named with every reason before a weight is
 /// read, the same check the packed arms make.
-pub(super) fn check_checkpoint_plan(
-    checkpoint: &Path,
-    world: usize,
-    availability: Availability,
-) -> Result<(), String> {
+/// The checkpoint's plan at TP`world` (rank 0's), and the directory that holds it.
+fn checkpoint_plan(checkpoint: &Path, world: usize) -> Result<(EnginePlan, PathBuf), String> {
     let directory = if checkpoint.is_dir() {
         checkpoint.to_path_buf()
     } else {
         checkpoint.parent().unwrap_or(Path::new(".")).to_path_buf()
     };
     let config = directory.join(CHECKPOINT_CONFIG_NAME);
-    let plan = EnginePlan::from_path(&config, Target::Sm121, world, 0)
+    let plan = EnginePlan::walk_from_path(&config, Target::Sm121, world, 0)
         .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))?;
+    Ok((plan, directory))
+}
+
+/// The model values of the checkpoint's plan at TP`world`, for a front that reads one before an
+/// epoch installs the plan.
+pub(super) fn checkpoint_values(
+    checkpoint: &Path,
+    world: usize,
+) -> Result<sparkflash_engine::config::ModelConfig, String> {
+    let (plan, directory) = checkpoint_plan(checkpoint, world)?;
+    sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+        .map_err(|error| format!("--checkpoint {}: {error}", directory.display()))
+}
+
+pub(super) fn check_checkpoint_plan(
+    checkpoint: &Path,
+    world: usize,
+    availability: Availability,
+) -> Result<(), String> {
+    let (plan, directory) = checkpoint_plan(checkpoint, world)?;
     let resolver = KernelResolver::new(Target::Sm121, availability);
     // The DeepSeek device arm loads and runs the 14-patch tower, so its serving set keeps
     // Vision: a 16-patch document is still refused at boot. (The Qwen and GLM packs use
     // [serving_language] instead.) The catalogue's own boot_check still judges the whole plan.
+    // A tower the base cannot open (`tower_refusal`) is never bound: that serve refuses images
+    // by name, so its set is the language parts alone.
+    let towerless = sparkflash_deepseek_forward::plan::values_from_plan(&plan)
+        .ok()
+        .and_then(|values| crate::device_link::tower_refusal(&values));
+    let parts = match &towerless {
+        Some(refusal) => {
+            eprintln!("sparkflash serve: text only, images are refused: {refusal}");
+            sparkflash_ops::parts::serving_language(Target::Sm121)
+        }
+        None => serving(Target::Sm121),
+    };
     let failures = resolver
-        .boot_check_serving(&plan, &serving(Target::Sm121))
+        .boot_check_serving(&plan, &parts)
         .err()
         .unwrap_or_default();
     if failures.is_empty() {
@@ -10339,6 +10368,38 @@ mod device_token_serve_tests {
         .expect("the released configuration");
         check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
             .expect("the released DeepSeek config plans and resolves at TP4");
+    }
+
+    /// The base cannot open Qwen3.8's tower (its multimodal rotary), so the device boot check
+    /// judges the language parts alone and the serve refuses images by name; DeepSeek's tower is
+    /// still judged.
+    #[test]
+    fn the_qwen_nvfp4_checkpoint_boots_text_only_on_the_device_arm() {
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        std::fs::write(
+            dir.path().join(CHECKPOINT_CONFIG_NAME),
+            include_str!("../../../models/configs/qwen38_flash_next_nvfp4.hf.json"),
+        )
+        .expect("the carried configuration");
+        let config = dir.path().join(CHECKPOINT_CONFIG_NAME);
+        let plan = EnginePlan::from_path(&config, Target::Sm121, 4, 0).expect("Qwen plans");
+        let values = sparkflash_deepseek_forward::plan::values_from_plan(&plan).expect("values");
+        let refusal = crate::device_link::tower_refusal(&values).expect("the tower is refused");
+        assert!(refusal.contains("multimodal rotary"), "{refusal}");
+        check_checkpoint_plan(dir.path(), 4, Availability::Catalogue)
+            .expect("Qwen3.8 NVFP4's language parts resolve at TP4");
+        let released = EnginePlan::from_json(
+            include_str!(
+                "../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
+            ),
+            Target::Sm121,
+            4,
+            0,
+        )
+        .expect("DeepSeek plans");
+        let values =
+            sparkflash_deepseek_forward::plan::values_from_plan(&released).expect("values");
+        assert_eq!(crate::device_link::tower_refusal(&values), None);
     }
 
     /// Rewrite every model_type in the document, including the nested text and vision configs.

@@ -50,9 +50,11 @@ They are recorded in `docs/DECISIONS.md`.
   and queries), each cited to the producer's line as doc 08 V1 did for GLM. The crate's f32 wire
   (`sparkflash_ops::tp::RowSums`, `Wire::F32`) retires with it; the rank sum takes the base's BF16
   wire and the RDMA exchange.
-* **D129. A sharded group drafts with the MTP stack held whole on every rank.** The crate refuses
-  MTP on a sharded rank ("a sharded rank has no MTP", `tp.rs`); the base already holds GLM's MTP
-  stack whole on every rank (doc 08 D1). Qwen's MTP runs the same way at TP 2 and 4. Which drafter
+* **D129. A sharded group drafts with the MTP stage run on every rank.** The crate refuses
+  MTP on a sharded rank ("a sharded rank has no MTP", `tp.rs`); the base already runs GLM's MTP
+  stage on every rank, its tensors split and reduced as a language layer's (doc 08 D1). Qwen's MTP
+  runs the same way at TP 2 and 4 (read overnight as "run on every rank, split as a layer", not
+  "held whole": see D1's shape below). Which drafter
   is the default at each world (MTP or DFlash 2) is measured, and the faster one wins.
 * **D130. Qwen3.6 moves in this milestone.** It is a config branch of the same crate (plain
   residual, full attention, no PLE, no QSA); the crate cannot be deleted while it needs it, and doc
@@ -182,8 +184,8 @@ quantizer and the layout's stated facts.
   * The MTP stage takes the base's `mtp.{stage}.*` slots, mirroring the language block's (the
     attention, its QSA indexer, the MoE, the low-rank hyper pair and its own `hc_head` mixer;
     `fc_embedding`/`fc_hidden` as `e_proj`/`h_proj`, the pre-norms as `enorm`/`hnorm`;
-    Qwen3.6's single `fc` as `eh_proj`). The MTP experts are stated whole, not `tile_rows`: D129
-    holds the stage whole on every rank, and the crate never ran it sharded.
+    Qwen3.6's single `fc` as `eh_proj`). W1 stated the MTP experts whole; D1's shape (below)
+    revised that to the FP8 run split a language layer's experts take (`f2c83c3e`).
   * Inside a block (`layers.N`, `mtp.N`) the layout's stated split governs the name's default.
     The embedding and head keep the base's vocabulary split, which computes each logit whole on
     one rank. On GLM the two agree everywhere but the embedding, so nothing of GLM's moves.
@@ -222,7 +224,7 @@ quantizer and the layout's stated facts.
   (`tp4-resident --upload`) were refused at the plan: the stage builds its own header entries from
   the open plan, and they carried neither the share tiles nor, for a tensor the plan does not
   claim, the layout's stated split. The MTP experts (the release keeps them FP8 at 128-blocks,
-  scales `[5, 20]`, stated whole by D129) fell to the expert name rule and split five blocks over
+  scales `[5, 20]`, then stated whole) fell to the expert name rule and split five blocks over
   four ranks, and the NVFP4 experts would have planned the even share the conversion did not
   write. The stage now takes the converter's description (`converted::described_shares`): the
   tiles always, the stated split where the plan claims none (`007db554`, `4215ce42`). The plan's
@@ -470,6 +472,40 @@ quantizer and the layout's stated facts.
   prefill split anywhere (an EOS inside) equals the whole one and continues into decode. Both
   crates' tests run on the lead. P2 (the device's paged table on the Engram serving path) is next
   with the device stated walk.
+* **Status (2026-11-28, P2 on the device, decided overnight).** The branch is one ops body,
+  `roles::PleLayer` (`PleKernels`, `PleGeometry`, `PleRows`), run by the stated walk before the
+  block's first mix at each layer the layout names (`run_ple_stated`). The table pages on the
+  shared Engram reader: `EngramReader` holds the PLE tables beside the Engram slots (`PleTable`,
+  its hash and scale from `forward::ple::table_hash`, the host walk's function), and `ple_plan`
+  builds an ordinary `EngramGather`, so the reads, the dedupe, the direct windows and the cache are
+  Engram's own code. Decisions:
+  * The rows are read at the Engram sites of each pass (`ple_set_rows`, beside `engram_set_rows`
+    and each `engram_plan`), into a pinned staging, then copied on the run's stream into the rows
+    state's codes. The read blocks the launch thread before the pass's layers are queued, as the
+    crate reads them inside its step. Overlapping the read with the draft (as Engram's read-ahead
+    does) is a speed lever for later, not part of the move.
+  * The codes widen on the device: `token_decode_f8e4m3` grows its scale argument (E4M3 times the
+    table's one scale, unrounded, the host's `dequantize_fp8`), rather than a second kernel. At
+    scale 1 it is the crate test's seam, as before.
+  * The projections take the tiled projection's route at the pass's rows (the row GEMV to its
+    batch, the bulk GEMM past it), unheld f32, as the crate's `gemv` does.
+  * The convolution history rides the recurrent regions: one region per PLE layer after the
+    recurrent pairs, so the lane checkpoint, the verify snapshots and the commit carry it with no
+    new code. A PLE stack with no recurrent block is refused by name (its history would have no
+    rewind). A stack whose layout states plain norm gains is refused, as on the host.
+  * A pass whose rows were never staged is refused by name, never run over stale codes. The
+    interleaved bulk chunks refuse a PLE stack (they stage nothing yet; a Gated DeltaNet stack is
+    refused there already). A bulk pass longer than 256 rows runs the branch 256 rows at a time,
+    each piece resuming from the lane's history; a piece that keeps snapshots is refused.
+  * Only a PLE stack opens the reader for PLE: DeepSeek's reader, its sites and its bits are
+    unchanged (its stack names no PLE layer, so every PLE call returns before reading).
+
+  Gates: `examples/ple-gate.rs` (ops) is the seeded stage gate, with its bar written before the
+  run: widened rows bit-equal, the gain and the history (each verify snapshot too) within 1e-4
+  relative L2 a row of the shared host body, the streams within 1e-5, and a pass in pieces within
+  the stream bar (its bit-equality with the whole pass reported). The real-checkpoint half is the
+  whole-model Qwen seam, which opens at N3. DeepSeek's Engram reads are held by the window's
+  production A/B (c1 and c8).
 
 ### M. MoE, head and the sum
 
@@ -517,14 +553,59 @@ quantizer and the layout's stated facts.
   quantised expert input and a SwiGLU clamp; the noaux route refuses a gated shared expert. The
   softmax route is held at the crate's arithmetic by the stage seam; no numerics probe is
   registered for it until N2 registers Qwen's configurations.
+* **Status (2026-11-28, M4 on the device).** The softmax route carries its experts' form
+  (`ExpertForm`): NVFP4 with the folded globals (M3), or E4M3 with the BF16 128 x 128
+  inverse-scale grid, which is every expert of the FP8 release and the MTP stage of the NVFP4 one.
+  The FP8 table is the crate's (six pointers an expert, codes then the scale grid, no globals), and
+  the walk opens the token passes of each form its layers store once, on the shared
+  `TokenExperts` role (`token_expert_{gate_up,down}_fp8`, the crate's own bodies), so the
+  arithmetic is the crate's. A 128-tile FP8 share past one rank is its run of whole tiles, which
+  the plan states (`split_tiles`), and the launch now reads that width rather than the even one;
+  GLM's experts are sixteen tiles, whole at every world, so its width does not move. The dense
+  FP8 projections already run on the tiled path (GLM's). The load and the run wait for an FP8
+  release on the cluster; the MTP stage (D1) is the first FP8 expert the cluster can run.
+* **D1's shape (decided overnight).** D129 is read as GLM runs it: every rank runs the stage, and
+  its tensors split as a language layer's do (GLM's MTP heads and experts are split and reduced;
+  doc 08 D1). So the MTP experts take the FP8 run split (`tile_rows`/`tiles`, 128), not `whole`
+  as W1 stated, and the stage runs on the stated block body as one more stated layer with its own
+  lane regions, between an entry (fold the streams, the two pre-norms, `fc_hidden` plus
+  `fc_embedding`, widen) and an exit (its own head mixer, the shared head). The architecture's
+  `replicated = false` for Qwen (the crate drafts with DFlash 2 at TP>1 and refuses MTP on a
+  sharded rank) is a crate behaviour read from a config marker; the base route states the stage
+  on every rank, and the crate keeps its refusal until S1. The base reads the stage's tensors from
+  the plan's tensor list, which plans it at every world (`ArchitectureTensorPlan::
+  served_and_stages`); the boot globals and the KV plan keep the crate's world gate until S1, and
+  the crate's own served set (`served_and_mtp`) is unchanged.
 
 ### D. Drafting
 
 * **D1.** Qwen's MTP as a stated draft stack on the GLM D1 machinery (fc_embedding, fc_hidden,
-  pre-norms, its own hyper, a QSA layer, FP8-tile MoE), whole on every rank (D129).
+  pre-norms, its own hyper, a QSA layer, FP8-tile MoE), run on every rank and split as a layer
+  (D129).
 * **D2.** DFlash 2 through `SPARKFLASH_DRAFTER` with its target taps, at worlds 1/2/4.
 * Done when drafted equals plain, the drafter is lossless, and acceptance matches the crate within
   noise (TP 1: MTP 28.3, DFlash 2 46.0 tok/s).
+* **Status (2026-11-28, D1 built, `02da9c55`; not yet run on the device).** The stage is a copy
+  of the language stack's sparse grouped-query block at its own index past the language blocks
+  (`StageDraft` on `StatedDraftState`, chosen when no DFlash 2 directory is set). Its entry is one
+  ops body, `StreamEntry` (the main row's streams normed over the whole width under the
+  zero-centred `hnorm`, folded, the token's embedding normed under `enorm`, `e_proj + h_proj`,
+  widened), replicated on every rank; the block runs split as a layer through the walk's own
+  `run_block_stated`, which now takes the pass's segments and the stream it runs on; the exit
+  folds through the stage's own `hc_head` into the greedy LM head. Decisions taken overnight:
+  1. The fold is a layout fact, `draft_fold = "mean"` (the crate's default `1 / hc`; `"sum"` is
+     the opt-out, and `speculation.mtp_fold_scale` still overrides). It is unverified against the
+     producer: N1's capture checks it.
+  2. A verify seeds the stage over the pass's rows, where the crate seeded only prompt chunks. The
+     positions a chain drafted then hold the model's rows rather than the stage's own guesses
+     (the crate leaves the second draft's position uncached), which can only change acceptance,
+     never the output; the acceptance row against the crate decides whether it stays.
+  3. A segment whose previous row the lane's ring no longer holds (a reused or rewound prefix)
+     enters on a zero row, as position 0 does.
+  4. The chain's depth is `speculation.depth`, else two (the crate's chain). Drafts carry no
+     confidence (1.0): the chain is greedy, as the crate's.
+  Left for D1: the device gate (drafted equals plain, lossless, acceptance against the crate),
+  which needs S1's base route for Qwen.
 
 ### N. Numerics
 
@@ -538,8 +619,23 @@ quantizer and the layout's stated facts.
 * **S1.** The three arms take `Route::Base`; the `SPARKFLASH_QWEN4_*` aliases map onto the base's
   fields; `QWEN4_PREFILL_PARTS` becomes a profile field or goes with the crate's prefill; the stale
   `QWEN4_FUSE_SPEC` leaves `bench_serving.py`.
+  * Status (2026-11-28, overnight): `QWEN4_FUSE_SPEC` is gone from `bench_serving.py` and the
+    model doc (a733b30c). The aliases already map onto the base's fields (`ENV_OVERRIDES` in
+    `profile.rs`: `PREFILL_CHUNK`, `PREFILL_MMA`, `MTP_FOLD`, `DFLASH2`, `PROF`, `PROBE`).
+    Decision: `QWEN4_PREFILL_PARTS` goes with the crate's prefill at S5; the base's prefill has no
+    parts switch to map it onto. The route flip waits for the device gate (D1): flipping the
+    three arms empties `TYPED_PACKS`, which retires the crate's serving, so it lands once the base
+    serves Qwen coherently. Until then the base serves Qwen through `SPARKFLASH_ON_BASE=1`.
 * **S2.** The codec and the dynamic arm's codec move to model-neutral homes; the device keeps
   refusing images (Qwen's tower was never served).
+  * Status (2026-11-28, overnight): done. The ChatML codec is `sparkflash_api::qwen_codec` and its
+    image front end `sparkflash_api::qwen_vision`, beside GLM's; both take the checkpoint's
+    `Architecture` from the caller, so the two constructors that read the crate's carried
+    configuration went. The dynamic arm (Qwen and Dory's ChatML) and the pack build the codec from
+    there. The image key keeps its prefix and the plan its budget (65,536 pixels to 576 cells), so
+    a canvas plans and keys as before. The crate keeps only the host tower and its patchify. The
+    two released descriptions moved to `models/configs/` with GLM's, so no outside test names the
+    crate's directory for them.
 * **S3.** Lanes, fusion, rewind, prefix reuse and `served-gate.py` on the base.
 * **S4.** Identity (the serve's numerics line and ledger name Qwen), the numerics registration and
   the monitors, before S5 (doc 08's lesson).
@@ -752,10 +848,94 @@ world 4 only.
   * The router facts' consistency checks cover only the values M adds (`selection_bias = learned`,
     `router_weights = selected_share`, and `router` against the score function); Qwen's
     `router_weights = logits` stays its own wiring.
+* **Status (2026-11-28, M's whole-model seam gate on the release).** `inkling_seam` (9d819ef3)
+  ran the base's host walk against the crate's f32 host forward on the released checkpoint
+  (window m5t4c, lead): two prompts, eight greedy steps each, the bar written first (the
+  reference's id, or one of its eight best within the 0.2-nat tie band). PASS: 18 of 18 positions
+  exact, no ties, relative L2 of the scored logits 8.5e-7 to 1.6e-6, every padding id negative
+  infinity. The base's host walk took 74-78 s against the crate's 167-171 s for 13-15 tokens. R,
+  A, C and M are proved on the host; the device arm (each part's body on the stated walk, held by
+  device equals host on the `inkling` tiny at worlds 1, 2 and 4) is next.
+* **Status (2026-11-28, the device arm, `4cbe9817`; built, not yet run on a GPU).** The stated
+  walk runs the block-attention stack on the device, in its own module
+  (`tp4_forward/stated_block.rs`) beside the stated walk's other parts: the block residual's
+  enter and leave (`BlockResidualMixer`), the relative attention's store and attend
+  (`RelativeAttention`) with the key and value short convolutions (`ChunkConv`, static and
+  dynamic), the branch outputs' convolutions, the scaled experts (`ScaledExperts`, NVFP4 and
+  MXFP8 by layer) on the base's `noaux_tc`-shaped router (`RouterRule::NoauxAscending` over the
+  sigmoid scores, the stored bias selecting only), and the capped head
+  (`logit_softcap_scores`, the cut ids negative infinity). Decided overnight:
+  * The experts read the arena's stride and w13 interleaved as stored; no gather and no
+    de-interleaving copy. The converter's per-rank files (W) keep the stored order.
+  * The device arm sums on the base's BF16 wire. The branch's output convolution runs after the
+    reduce: the convolution is linear, so it commutes with the sum, and moving it is part of
+    version 3's wire change, not a new bit change of its own.
+  * The block stack's projections stay f32 (`held: false`) until version 3 changes the types
+    (D128); the router is `NoauxAscending`, not a second Inkling-only rule.
+  * The relative caches are position-addressed lane parts (`Layout::part`), windowed layers too:
+    the window bounds what the attend reads, not what is kept. Sliding a windowed layer's cache
+    below the lane floor is S's lever, measured there. This revises the plan's window-region
+    reading.
+  * The conv histories ride the lanes' recurrent regions, so a rewind and a prefix reuse restore
+    them with the other recurrent state, checkpointed after PLE's. A stack with recurrent and
+    relative blocks together is refused by name (no release has one).
+  * Verify and the draft stage on the block stack are refused by name until D; the target serves
+    plain.
+  * The scaled experts' scratch is carved for 512 rows and a longer pass walks it in chunks.
+  * A capped head always takes the full head (logits, then the cap), and the rank-local head
+    screen is off under a cap or a cut: the screen's bound does not hold past `tanh`.
+  * The block summaries are large at the release's width (a lane holds every finished block's
+    row); their memory is S's to measure.
+* **Status (2026-11-28, the device check, `a8f43da4`).** The second shape gains an `inkling`
+  variant: the `inkling-tiny` fixture at the second shape's width and vocabulary (4,096 and
+  32,768, unpadded 32,000), the release's head width and group ratio (24 query heads of 128 on 4
+  key heads, both attentions), `d_rel` 16 and the second shape's expert intermediate (512, 128 a
+  rank at world 4), with the release's `hf_quant_config.json` beside it and no drafter. The writer
+  and the host reference read the checkpoint directory as the loader does
+  (`described::host_config_dir`), so the per-layer split reaches both. The bar, written before the
+  run: the device's greedy ids equal the whole-model host reference's at worlds 1, 2 and 4 (the
+  stack is a stated one, so every world is held to the unsplit sum). It is queued on the lead
+  (window m5is3, after the Qwen and GLM windows).
 * **D. Drafting.** The DFlare block on the GLM D2 attachment with Inkling's fusion and windows; the
   `rnn_hidden` head as a draft part kind; adaptive depth and joint rounds on the shared speculator.
   Done when drafted equals plain and acceptance is at least the crate's (93K d3 21.4 vs plain 29.6
   ms a token; repeat d7 12.0 vs 26.1 ms).
+* **Status (2026-11-29, D on the base: `d5277594`, `8132b927`, `71b2f0c6`; gate in window
+  m5dg2).** The DFlare block is one body in `sparkflash-ops::dflare` (`d5277594`), which the crate
+  runs as well. The base attaches it as a draft kind of the stated drafter (`stated_dflare.rs`).
+  The block-residual stack keeps verify snapshots (`8132b927`). Decided overnight:
+  * Which drafter: the profile's DFlash2 first, then a checkpoint's DFlare (an `mtp_config`
+    beside an `mtp.safetensors`; one without the other is refused by name), then a stated stage,
+    then MTP.
+  * The walk plans the target alone. A drafter that the layout keeps in a file of its own is not
+    planned as draft stages (`sparkflash_model::layout::walked`). The base's plan
+    (`EnginePlan::walk_from_path`) and the host reference (`host_config_dir`) open through that one
+    rule, and every other checkpoint plans as it did.
+  * Lane state. Each lane owns a drafter state. The full-layer rings are lane parts: they are
+    position-linear, so prefix reuse carries them. The local rings and the feature rows are lane
+    state regions appended to the checkpoint after the recurrent ones, so resume, save and adopt
+    carry them; recurrent commits still use the recurrent regions alone.
+  * The verify's overshoot. A local ring holds window + block - 1 rows, because the batched
+    verify injects every row it scores. Align moves the state to the accepted position from the
+    feature row kept for every position (depth + 1 rows).
+  * Exact routes: every drafter projection takes the row-GEMV bits, never FP8 bulk
+    quantisation, as the crate's drafter does.
+  * The sums go through the shared slot exchange (`token_sum_slots`), a no-op at world 1. The
+    embedding is the full table's row, normed by the stack's embedding norm.
+  * The `inkling` second shape keeps its drafter at the target's widths, so the device group
+    drafts on the tiny model against the host's plain walk.
+  * Width-free head and embedding (`03c2eaee`). A stated walk's only launches bound to the rows
+    family's compiled widths (5120 released, 4096 GLM) are the head and the embedding; every other
+    stated launch runs on runtime-dimension images. At a width the family has no build for (Qwen
+    2560, Inkling 4608) the head widens to f32 and runs the tiled exact projection, then the shared
+    softcap-scores epilogue (cap 0 is none), and the embedding runs the shared `Embed` role over
+    the replica table. Widths the family builds keep their images and bits.
+  * The `inkling` second shape is at the release's width, 4608 (`da0e86a6`), because the
+    relative stack's bodies and Inkling's NVFP4 prefill body are compiled at that width.
+  * Until N3 the base refuses the crate's arithmetic facts (Qwen's gdn scan, gqa, hyper,
+    router and static NVFP4 facts) unless `SPARKFLASH_CRATE_ARITHMETIC=1`; the windows set it.
+  * Describing a plan no longer moves the installed plan's world (`26cc546a`); the forward lib's
+    five order-dependent failures were that.
 * **I. Vision.** Inkling's tower as instance arguments of the tower template (patch 20 with the
   temporal fold, learned grid and axial RoPE, layer scale, qkv bias, erf-GELU, the concat merger);
   rank-0 tower and the summed-rows hand-off. Held by D118's bar on the base and the nine image
@@ -807,6 +987,28 @@ world 4 only.
   whole, token by token and in chunks across the window, with every scored logit inside the cap,
   the padding negative infinity and the greedy ids pinned. The ranks through
   `sparkflash_device::converted` come with the device arm.
+* **Status (2026-11-29, W's ranks, `010242a2`).** `sparkflash convert --base` takes an Inkling
+  checkpoint as it takes Qwen's: one rank file a rank and the base's manifest, planned from the
+  layout's stated splits. Decided overnight:
+  * The resident plan names Inkling's tensors without restating their splits: the block
+    residual's queries, the branch outputs' short convolutions, the key and value input norms and
+    the relative block's own tensors take the split the layout states
+    (`Classification::stated`); the embedding norm and the closing residual query are whole; the
+    interleaved `w13` splits by its output rows as w1 and w3 do, an even share keeping each gate
+    row beside its up row.
+  * A stacked expert tensor is planned through its views' per-expert names; the index's own
+    entry for it is skipped (`SafeTensorsSource::viewed`).
+  * A routed weight takes the format of the `expert_formats` range its block is in, so the MXFP8
+    layers 40-47 are not labelled NVFP4.
+  * A down projection's scale plane pads to the 640-wide MXFP4 row only beside a weight that pads.
+    At world 4 the release's MXFP8 down scales are 18 bytes a row, the same as DeepSeek's MXFP4
+    ones, and the name-and-row rule would have padded them.
+  * The crate's MMA table asks an MXFP8 scale row for a two-byte boundary, not four (`a5364117`):
+    its only reader, the bulk tile's `_mx8` form, takes the half-word the row's address names.
+    This admits the 48-layer tinies' four device tests.
+  Held by `base_converts_an_inkling_checkpoint_through_the_base_converter` at worlds 1, 2 and 4
+  (its experts 128 wide, so each rank holds an MXFP8 scale column), and on the device by the
+  `inkling` second shape (window m5is3, which replaced m5is2 to carry these commits).
 * **S. Serving and the deletion.** `Route::Base`; every `SPARKFLASH_INKLING_*` refused by name with
   its replacement; the codecs to the shared homes; kernels renamed by operation (`one_stack`
   inkling 79 to 0); identity and version 3 registered before the deletion.

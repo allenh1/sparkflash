@@ -3367,6 +3367,31 @@ pub fn described_tensors(
     layout.tensors(architecture).map(Some)
 }
 
+/// Whether the layout keeps `architecture`'s drafter in a file of its own beside the index's
+/// shards (Inkling's DFlare block in `mtp.safetensors`): a drafter the base attaches beside the
+/// walk from that file, not draft stages the walk runs. False when no layout describes it.
+///
+/// # Errors
+/// As [described_tensors].
+pub fn drafter_in_own_file(architecture: &Architecture) -> Result<bool, LayoutError> {
+    Ok(described_tensors(architecture)?
+        .is_some_and(|tensors| tensors.iter().any(|tensor| tensor.file.is_some())))
+}
+
+/// The architecture a walk runs: `architecture` itself, except that a drafter the layout keeps in
+/// a file of its own ([drafter_in_own_file]) leaves its draft stages out, because the walk attaches
+/// that drafter beside it rather than running it as stages. The base's plan and the host
+/// reference both open a checkpoint through this one rule.
+///
+/// # Errors
+/// As [described_tensors].
+pub fn walked(mut architecture: Architecture) -> Result<Architecture, LayoutError> {
+    if drafter_in_own_file(&architecture)? {
+        architecture.mtp = None;
+    }
+    Ok(architecture)
+}
+
 /// A scaled weight's stored companions and the base's names for them: the block scale
 /// (`weight_scale_inv` in FP8 releases, `weight_scale` in NVFP4 ones) and NVFP4's per-tensor
 /// f32s, the folded convention's and Inkling's.

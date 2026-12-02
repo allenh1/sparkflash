@@ -166,8 +166,9 @@ impl ScaleKind {
 /// factor in a different place. The folded convention (ModelOpt's, first served by Qwen3.8) stores
 /// a weight global (`weight_scale_2`) beside a static
 /// activation global (`input_scale`); its body folds the weight global into the group scale
-/// before accumulation. Inkling stores a per-expert `amax` and one outer denominator per expert
-/// tensor; its body applies `amax / denominator` to the expert's output after accumulation.
+/// before accumulation. The outer convention (first served by Inkling-2) stores a per-expert
+/// `amax` and one outer denominator per expert tensor; its body applies `amax / denominator` to
+/// the expert's output after accumulation.
 /// The products are mathematically equal but round at different points, so the two are formats a
 /// body cannot be handed for one another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,8 +178,9 @@ pub enum NvFp4Wide {
     /// The weight global folded into the group scale, and a static activation global: two f32
     /// factors (ModelOpt's export).
     Folded,
-    /// Inkling's per-expert amax and outer denominator: two f32 factors.
-    Inkling,
+    /// A per-expert amax and outer denominator applied to the output: two f32 factors
+    /// (Inkling-2's export).
+    Outer,
 }
 
 impl NvFp4Wide {
@@ -187,7 +189,7 @@ impl NvFp4Wide {
     pub const fn factors(self) -> usize {
         match self {
             Self::None => 0,
-            Self::Folded | Self::Inkling => 2,
+            Self::Folded | Self::Outer => 2,
         }
     }
 
@@ -197,7 +199,7 @@ impl NvFp4Wide {
         match self {
             Self::None => "none",
             Self::Folded => "folded",
-            Self::Inkling => "inkling",
+            Self::Outer => "outer",
         }
     }
 
@@ -209,20 +211,21 @@ impl NvFp4Wide {
         match self {
             Self::None => None,
             Self::Folded => Some(["weight_scale_2", "input_scale"]),
-            Self::Inkling => Some(["weight_amax", "weight_outer_scale_denominator"]),
+            Self::Outer => Some(["weight_amax", "weight_outer_scale_denominator"]),
         }
     }
 
     /// The factor a weight's decoded products are multiplied by, from its two stored values.
     ///
-    /// The folded convention's weight global is the factor (the second value is the activation's static global,
-    /// which the weight does not see); Inkling's is the amax over the outer denominator.
+    /// The folded convention's weight global is the factor (the second value is the activation's
+    /// static global, which the weight does not see); the outer convention's is the amax over the
+    /// outer denominator.
     #[must_use]
     pub fn factor(self, first: f32, second: f32) -> f32 {
         match self {
             Self::None => 1.0,
             Self::Folded => first,
-            Self::Inkling => first / second,
+            Self::Outer => first / second,
         }
     }
 }
@@ -365,9 +368,9 @@ impl StoredFormat {
         GROUP_AND_TENSOR,
         FormatLayout::RowMajor,
     );
-    /// NVFP4 with Inkling's two tensor-wide factors: E2M1 codes, one E4M3 scale a 16-value
-    /// group, a per-expert amax and an outer denominator applied to the expert's output.
-    pub const NVFP4_INKLING_16: Self = Self::NVFP4_FOLDED_16.with_tensor_wide(NvFp4Wide::Inkling);
+    /// NVFP4 with the outer convention's two tensor-wide factors: E2M1 codes, one E4M3 scale a
+    /// 16-value group, a per-expert amax and an outer denominator applied to the expert's output.
+    pub const NVFP4_OUTER_16: Self = Self::NVFP4_FOLDED_16.with_tensor_wide(NvFp4Wide::Outer);
     /// The plain NVFP4 name: the folded convention, ModelOpt's export.
     pub const NVFP4_16: Self = Self::NVFP4_FOLDED_16;
     /// MXFP4 in the expert arrangement: E2M1 codes with one power-of-two scale a row, every 32
@@ -418,7 +421,7 @@ impl StoredFormat {
     /// This format with a tensor-wide convention.
     ///
     /// The factors a format stores are part of its arithmetic: the folded convention's weight global is folded
-    /// into the group scale, Inkling's per-expert factor is applied to the output.
+    /// into the group scale, the outer convention's per-expert factor is applied to the output.
     #[must_use]
     pub const fn with_tensor_wide(self, wide: NvFp4Wide) -> Self {
         Self { wide, ..self }
@@ -536,9 +539,9 @@ impl StoredFormat {
             (FormatValues::Fp8E4M3, _) => "MXFP8",
             (FormatValues::Fp4E2M1, _)
                 if self.has_scale(ScaleKind::TensorWide)
-                    && self.wide as u8 == NvFp4Wide::Inkling as u8 =>
+                    && self.wide as u8 == NvFp4Wide::Outer as u8 =>
             {
-                "NVFP4-INKLING"
+                "NVFP4-OUTER"
             }
             (FormatValues::Fp4E2M1, _) if self.has_scale(ScaleKind::TensorWide) => "NVFP4",
             (FormatValues::Fp4E2M1, _) if self.has_row() => "MXFP4",
@@ -654,13 +657,33 @@ impl StoredFormat {
                 Some(Self::MXFP8_ROW_32)
             }
             "nvfp4" | "nvfp4-folded" | "nvfp4-folded-16" => Some(Self::NVFP4_FOLDED_16),
-            "nvfp4-inkling" | "nvfp4-inkling-16" => Some(Self::NVFP4_INKLING_16),
+            "nvfp4-outer" | "nvfp4-outer-16" => Some(Self::NVFP4_OUTER_16),
             "mxfp4" | "mx-fp4" | "mxfp4-row" | "mx-fp4-row" => Some(Self::MXFP4_ROW_32),
             "mx-fp4-grid" | "mxfp4-grid" => Some(Self::MXFP4_32),
             "packed" | "packed-bf16" => Some(Self::PACKED_BF16),
             _ => None,
         }
     }
+}
+
+/// Format spellings a rename retired, each beside the name that replaced it.
+///
+/// The NVFP4 conventions are named by what they do. A retired spelling is refused by name rather
+/// than read: the lenient release readers take any `nvfp4` name as the folded convention, so a
+/// leftover `nvfp4-inkling` would otherwise serve the outer convention's weights with the folded
+/// arithmetic.
+pub const RETIRED_FORMAT_NAMES: [(&str, &str); 1] = [("nvfp4-inkling", "nvfp4-outer")];
+
+/// The retired spelling a format declaration contains, and the name that replaced it.
+///
+/// The declaration may be one name or a block-part list (`nvfp4-outer@0..=39, ...`); any part
+/// that spells a retired name is found.
+#[must_use]
+pub fn retired_format_name(declared: &str) -> Option<(&'static str, &'static str)> {
+    let declared = declared.to_ascii_lowercase();
+    RETIRED_FORMAT_NAMES
+        .into_iter()
+        .find(|(retired, _)| declared.contains(retired))
 }
 
 /// A stored format stated for a range of blocks.
@@ -897,10 +920,10 @@ mod tests {
         assert_eq!((range.first, range.last), (0, 39));
         assert!(range.covers(0) && range.covers(39) && !range.covers(40));
         assert_eq!(
-            BlockPartFormat::from_name("nvfp4-inkling@0..=39")
+            BlockPartFormat::from_name("nvfp4-outer@0..=39")
                 .expect("the long range spelling")
                 .format,
-            StoredFormat::NVFP4_INKLING_16
+            StoredFormat::NVFP4_OUTER_16
         );
         assert!(BlockPartFormat::from_name("nvfp4-folded").is_none());
         assert!(BlockPartFormat::from_name("nope@0-1").is_none());
@@ -908,10 +931,7 @@ mod tests {
 
     #[test]
     fn the_two_nvfp4_conventions_round_trip_their_names() {
-        for format in [
-            StoredFormat::NVFP4_FOLDED_16,
-            StoredFormat::NVFP4_INKLING_16,
-        ] {
+        for format in [StoredFormat::NVFP4_FOLDED_16, StoredFormat::NVFP4_OUTER_16] {
             let named = StoredFormat::from_name(&format.name().to_ascii_lowercase())
                 .unwrap_or_else(|| panic!("{}", format.name()));
             assert!(named.same_arithmetic(format), "{}", format.name());
@@ -923,10 +943,32 @@ mod tests {
         // The convention is named by what it does; the model-named spellings are gone.
         assert_eq!(StoredFormat::from_name("nvfp4-qwen"), None);
         assert_eq!(StoredFormat::from_name("nvfp4-qwen-16"), None);
+        assert_eq!(StoredFormat::from_name("nvfp4-inkling"), None);
+        assert_eq!(StoredFormat::from_name("nvfp4-inkling-16"), None);
+        assert!(BlockPartFormat::from_name("nvfp4-inkling@0..=39").is_none());
         assert_eq!(
-            StoredFormat::from_name("nvfp4-inkling"),
-            Some(StoredFormat::NVFP4_INKLING_16)
+            StoredFormat::from_name("nvfp4-outer"),
+            Some(StoredFormat::NVFP4_OUTER_16)
         );
+    }
+
+    #[test]
+    fn a_retired_convention_name_is_found_by_name() {
+        assert_eq!(
+            retired_format_name("NVFP4-Inkling"),
+            Some(("nvfp4-inkling", "nvfp4-outer"))
+        );
+        assert_eq!(
+            retired_format_name("nvfp4-inkling@0..=39, mxfp8-row@40..=47"),
+            Some(("nvfp4-inkling", "nvfp4-outer"))
+        );
+        for current in [
+            "nvfp4",
+            "nvfp4-folded",
+            "nvfp4-outer@0..=39, mxfp8-row@40..=47",
+        ] {
+            assert_eq!(retired_format_name(current), None, "{current}");
+        }
     }
 
     #[test]

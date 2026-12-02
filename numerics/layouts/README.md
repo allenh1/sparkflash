@@ -24,7 +24,7 @@ coverage command does not judge them yet.
 
 The counts come from the released configuration named in each file's `source`:
 
-- `qwen38.json`: `crates/sparkflash-model-qwen4-exp/config/qwen38_flash_next_nvfp4.hf.json`,
+- `qwen38.json`: `models/configs/qwen38_flash_next_nvfp4.hf.json`,
   48 decoder layers x 512 routed experts.
 - `glm53.json`: `models/configs/glm53_flash.hf.json`, 45 decoder
   layers; the first 3 are dense and the remaining 42 have 288 routed experts.

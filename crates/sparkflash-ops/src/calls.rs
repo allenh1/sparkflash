@@ -77,6 +77,13 @@ pub const fn swiglu_clamped(gate: u64, up: u64, out: u64, count: usize, limit: f
     flat(count, [gate, up, out, count as u64, limit.to_bits() as u64])
 }
 
+/// `token_decode_f8e4m3`: `count` E4M3 codes widened to f32 times `scale`, unrounded (a PLE
+/// table row's decode, the host's `f8e4m3_to_f32(code) * scale`).
+#[must_use]
+pub const fn decode_e4m3(codes: u64, out: u64, count: usize, scale: f32) -> Call<4> {
+    flat(count, [codes, out, count as u64, scale.to_bits() as u64])
+}
+
 /// `token_copy_flat`: `count` floats from `src` to `dst`.
 #[must_use]
 pub const fn copy(dst: u64, src: u64, count: usize) -> Call<3> {
@@ -414,6 +421,70 @@ pub const fn deinterleave(
     }
 }
 
+/// `token_ple_gate`: the PLE branch's gate and its post-gate norm over `rows` rows of `streams`
+/// groups of `dim` (doc 09 P1). Per group, the gate is the normed key's dot with the normed query
+/// over `sqrt(dim)`, the signed square root of its magnitude floored at 1e-6, then a sigmoid;
+/// `gated` is the gate times the shared value, and `normed` is `gated` under a zero-centred RMSNorm
+/// with the BF16 `conv_norm` gains. A block a group, `blockIdx.y` a row. `key`, `query`, `gated`
+/// and `normed` are `[rows][streams * dim]`, `value` `[rows][dim]`, all f32 and none aliased.
+#[must_use]
+pub const fn ple_gate(
+    (key, value, query): (u64, u64, u64),
+    conv_norm: u64,
+    (gated, normed): (u64, u64),
+    (streams, dim): (usize, usize),
+    rows: usize,
+    eps: f32,
+) -> Call<9> {
+    Call {
+        grid: (streams as u32, rows as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            key,
+            value,
+            query,
+            conv_norm,
+            gated,
+            normed,
+            streams as u64,
+            dim as u64,
+            eps.to_bits() as u64,
+        ],
+    }
+}
+
+/// `token_ple_conv`: the PLE branch's dilated depthwise convolution with SiLU over `rows`
+/// consecutive rows of one sequence, `width` channels a row. `history` holds the sequence's last
+/// `(taps - 1) * dilation` normed rows (oldest first, f32) and is left holding the pass's last
+/// ones; `weight` is BF16 `[width][taps]`. With a snapshot `(slab, rows, stride)` the history as it
+/// stood after row t is copied to `slab + t * stride` floats for t below `rows`; `(0, 0, 0)` keeps
+/// none. `normed` and `out` are `[rows][width]` f32, not aliased.
+#[must_use]
+pub const fn ple_conv(
+    (normed, history, weight, out): (u64, u64, u64, u64),
+    (width, taps, dilation): (usize, usize, usize),
+    rows: usize,
+    (slab, kept, stride): (u64, usize, u64),
+) -> Call<11> {
+    Call {
+        grid: (flat_blocks(width), 1, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            normed,
+            history,
+            weight,
+            out,
+            width as u64,
+            taps as u64,
+            dilation as u64,
+            rows as u64,
+            slab,
+            kept as u64,
+            stride,
+        ],
+    }
+}
+
 /// Keys a `token_attn_full` block takes a pass (`TOKEN_FULL_TILE`).
 pub const FULL_ATTENTION_TILE: usize = 256;
 
@@ -510,6 +581,281 @@ impl FullAttention {
                 self.head_dim as u64,
             ],
         }
+    }
+}
+
+/// BLOCK_RESIDUAL_MAX_BLOCKS: the most summaries a block-attention residual stack holds
+/// (`kernels/short_conv_sm121.cu`), and the stride of its statistics.
+pub const BLOCK_RESIDUAL_MAX_BLOCKS: usize = 16;
+
+/// `block_residual_stats` (the relative stack's image): each stack row's RMS inverse and its
+/// normalised dot with each of `nq` query rows over `sqrt(hidden)`, a block a stack row, query and
+/// sequence row. The stack is a sequence row's `blocks` summaries (`[blocks][hidden]` f32 at
+/// `summaries + row * summary_stride` floats) and then its `partial` row (`[rows][hidden]` f32);
+/// `queries` is `[nq][hidden]` f32, and `stats` takes
+/// `[rows][nq][BLOCK_RESIDUAL_MAX_BLOCKS + 1][2]` f32.
+#[must_use]
+pub const fn block_residual_stats(
+    (summaries, partial, queries, stats): (u64, u64, u64, u64),
+    (blocks, hidden, nq): (usize, usize, usize),
+    (summary_stride, rows): (usize, usize),
+    eps: f32,
+) -> Call<9> {
+    Call {
+        grid: ((blocks + 1) as u32, nq as u32, rows as u32),
+        block: (BLOCK, 1, 1),
+        args: [
+            summaries,
+            partial,
+            queries,
+            stats,
+            blocks as u64,
+            hidden as u64,
+            nq as u64,
+            eps.to_bits() as u64,
+            summary_stride as u64,
+        ],
+    }
+}
+
+/// `block_residual_mix`: the softmax over [block_residual_stats]' scores (the summaries' then
+/// the partial's) and each query's mix of the normalised stack rows, into `out`
+/// (`[rows][nq][hidden]` f32). Every block softmaxes the scores itself, so the grid's column
+/// blocks hold the same probabilities.
+#[must_use]
+pub const fn block_residual_mix(
+    (summaries, partial, stats, out): (u64, u64, u64, u64),
+    (blocks, hidden, nq): (usize, usize, usize),
+    (summary_stride, rows): (usize, usize),
+) -> Call<8> {
+    Call {
+        grid: (flat_blocks(hidden), nq as u32, rows as u32),
+        block: (BLOCK, 1, 1),
+        args: [
+            summaries,
+            partial,
+            stats,
+            out,
+            blocks as u64,
+            hidden as u64,
+            nq as u64,
+            summary_stride as u64,
+        ],
+    }
+}
+
+/// `epilogue_summary_push`: each of `rows` rows of `x` (`[rows][hidden]` f32) copied to entry
+/// `slot` of that row's run at `summaries + row * stride` floats. With `stride = hidden` and slot
+/// 0 it is a stream-ordered row copy.
+#[must_use]
+pub const fn summary_push(
+    (x, summaries): (u64, u64),
+    (hidden, slot, stride): (usize, usize, usize),
+    rows: usize,
+) -> Call<5> {
+    Call {
+        grid: (flat_blocks(hidden), rows as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [x, summaries, hidden as u64, slot as u64, stride as u64],
+    }
+}
+
+/// `epilogue_residual_add`: `out = residual + delta` over `rows` rows of `width` f32, rounded once
+/// (`out` may alias either input).
+#[must_use]
+pub const fn residual_add(
+    (residual, delta, out): (u64, u64, u64),
+    width: usize,
+    rows: usize,
+) -> Call<5> {
+    Call {
+        grid: (flat_blocks(width), rows as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [residual, delta, out, rows as u64, width as u64],
+    }
+}
+
+/// The relative attention's head geometry and its per-layer constants, as `relative_attn_prefill`
+/// takes them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RelativeGeometry {
+    /// Query heads this rank holds.
+    pub heads: usize,
+    /// Key/value heads this rank holds.
+    pub kv_heads: usize,
+    /// One head's width.
+    pub head_dim: usize,
+    /// Relative dimensions a head.
+    pub d_rel: usize,
+    /// The L2 clip on queries and keys, 0 for none.
+    pub qk_clip: f32,
+    /// The L2 clip on the relative state, 0 for none.
+    pub rel_clip: f32,
+    /// Whether each value row is RMS-normalised before the mix.
+    pub value_norm: bool,
+    /// The value norm's epsilon.
+    pub eps: f32,
+}
+
+/// `epilogue_kv_store` (the relative stack's image): `rows` f32 key and value rows, `width`
+/// floats each, rounded into the BF16 caches at slot `position + row` (modulo `cache_rows` on a
+/// ring, absolute when it is 0).
+#[must_use]
+pub const fn kv_store(
+    (key, value, key_cache, value_cache): (u64, u64, u64, u64),
+    (rows, position): (usize, usize),
+    (width, cache_rows): (usize, usize),
+) -> Call<8> {
+    Call {
+        grid: (flat_blocks(width), rows as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            key,
+            value,
+            key_cache,
+            value_cache,
+            rows as u64,
+            position as u64,
+            width as u64,
+            cache_rows as u64,
+        ],
+    }
+}
+
+/// `relative_attn_prefill`: a warp a (query head, row), the exact walk. `q` and `gate` are
+/// `[rows][heads][head_dim]` f32, `rel` `[rows][heads][d_rel]` f32, `sink` `[rows][heads]` f32,
+/// the caches `[slots][kv_heads][head_dim]` BF16, `bank` the layer's `[d_rel][rel_extent]` BF16,
+/// `q_scale` `[heads][head_dim]` and `rel_scale` `[heads][d_rel]` f32 (no key scale: the release
+/// has none), into `out` `[rows][heads][head_dim]` BF16. Row `r` sits at `first_position + r`
+/// and reads back `window` positions (0: all of them) through a ring of `cache_rows` (0: linear);
+/// `taus` is `[rows]` f32 or 0 for `tau` on every row.
+#[must_use]
+pub fn relative_attention(
+    (q, gate, keys, values): (u64, u64, u64, u64),
+    (rel, bank, sink, q_scale, rel_scale, out): (u64, u64, u64, u64, u64, u64),
+    geometry: RelativeGeometry,
+    (rows, first_position, window, cache_rows, rel_extent): (usize, usize, usize, usize, usize),
+    (tau, taus): (f32, u64),
+) -> Call<27> {
+    let RelativeGeometry {
+        heads,
+        kv_heads,
+        head_dim,
+        d_rel,
+        qk_clip,
+        rel_clip,
+        value_norm,
+        eps,
+    } = geometry;
+    Call {
+        grid: (heads as u32, rows as u32, 1),
+        block: (32, 1, 1),
+        args: [
+            q,
+            gate,
+            keys,
+            values,
+            rel,
+            bank,
+            sink,
+            q_scale,
+            0,
+            rel_scale,
+            out,
+            heads as u64,
+            kv_heads as u64,
+            head_dim as u64,
+            (heads / kv_heads.max(1)) as u64,
+            rows as u64,
+            first_position as u64,
+            window as u64,
+            cache_rows as u64,
+            rel_extent as u64,
+            d_rel as u64,
+            u64::from(qk_clip.to_bits()),
+            u64::from(rel_clip.to_bits()),
+            u64::from(tau.to_bits()),
+            u64::from(value_norm),
+            u64::from(eps.to_bits()),
+            taus,
+        ],
+    }
+}
+
+/// `epilogue_position_taus`: the log-scaled temperature of each of `rows` rows at `position`
+/// onward, `1 + alpha * ln(max((position + row + 1) / floor, 1))`, into `taus` (`[rows]` f32).
+#[must_use]
+pub const fn position_taus(
+    taus: u64,
+    (rows, position): (usize, usize),
+    (floor, alpha): (f32, f32),
+) -> Call<5> {
+    Call {
+        grid: (flat_blocks(rows), 1, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            taus,
+            rows as u64,
+            position as u64,
+            floor.to_bits() as u64,
+            alpha.to_bits() as u64,
+        ],
+    }
+}
+
+/// The noise a rows head scores with: the uniform temperature's bits, seed and first position,
+/// the shard's first id and the per-row words (0 for none), as `opt_rows_lm_head` takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadNoise {
+    /// The uniform inverse temperature's f32 bits (0: greedy).
+    pub inv_t: u64,
+    /// The uniform seed.
+    pub seed: u64,
+    /// Row 0's position.
+    pub position: u64,
+    /// This shard's first vocabulary id.
+    pub id_base: u64,
+    /// `[rows][4]` u32 `{inv_t bits, position, seed low, seed high}`, or 0.
+    pub row_params: u64,
+}
+
+/// `epilogue_logit_softcap_scores`: `rows` rows of a shard's `vocab` f32 logits capped at `cap`
+/// (0: none) and cut at the unpadded vocabulary `scored` in place, with each `chunk_entries`
+/// chunk's best score and entry into `block_max` / `block_arg` (`[rows][chunks]`).
+#[must_use]
+pub const fn logit_softcap_scores(
+    (logits, block_max, block_arg): (u64, u64, u64),
+    (rows, vocab, chunk_entries): (usize, usize, usize),
+    (scored, cap): (usize, f32),
+    noise: HeadNoise,
+) -> Call<12> {
+    Call {
+        grid: (rows as u32, vocab.div_ceil(chunk_entries) as u32, 1),
+        block: (BLOCK, 1, 1),
+        args: [
+            logits,
+            block_max,
+            block_arg,
+            vocab as u64,
+            chunk_entries as u64,
+            scored as u64,
+            cap.to_bits() as u64,
+            noise.inv_t,
+            noise.seed,
+            noise.position,
+            noise.id_base,
+            noise.row_params,
+        ],
+    }
+}
+
+/// `epilogue_widen_f32`: `count` BF16 values widened to f32, exactly.
+#[must_use]
+pub const fn widen_f32(src: u64, dst: u64, count: usize) -> Call<3> {
+    Call {
+        grid: (flat_blocks(count), 1, 1),
+        block: (BLOCK, 1, 1),
+        args: [src, dst, count as u64],
     }
 }
 
