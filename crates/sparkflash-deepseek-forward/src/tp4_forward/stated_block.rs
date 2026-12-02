@@ -1853,9 +1853,12 @@ impl DeviceLayer<'_> {
             .map_or((0.0, 0.0), |caps| (caps.gate as f32, caps.up as f32));
         let dim = self.dim;
         let walk = body.walk();
-        // A prompt pass's rows take the grouped MMA; a decode or verify step's the band and
-        // item walks, whatever their count.
-        let mma = self.prompt_rows && walk.mma();
+        // A prompt pass's rows take the grouped MMA, and so do a decode or verify step's unless
+        // `decode.tensor_cores = false` keeps them on the band and item walks. A row's MMA sums
+        // are its own whatever the step's other rows, so a verified row is a decoded row's bits.
+        let mma = walk.mma()
+            && (self.prompt_rows
+                || sparkflash_model::active_profile().decode.tensor_cores != Some(false));
         // The tensor-core walk rounds its mix straight onto the BF16 wire `[n][dim]` at `wire`,
         // the narrow's bits; the band and item walks (and the check walk, which compares the f32
         // mixes) leave the f32 mix for the caller to narrow.

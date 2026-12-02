@@ -1279,6 +1279,11 @@ pub const CATALOGUE: &[PartKernel] = &[
             // The FP8 tile's few-row form, over GLM's f32 128 x 128 block scales: one to eight
             // rows, a row the tile's bits.
             tc_token("decode_fp8b128_rows", &[Precision::Fp8E4M3]),
+            // The BF16 tiled GEMV on the tensor cores: one to 32 rows a z-block, a row's bits
+            // whatever the batch (sparkflash_ops::tiled).
+            tc_token("token_gemv_tiled_bf16_mma_n1", &[Precision::Bf16, Precision::F32]),
+            tc_token("token_gemv_tiled_bf16_mma_n2", &[Precision::Bf16, Precision::F32]),
+            tc_token("token_gemv_tiled_bf16_mma_n4", &[Precision::Bf16, Precision::F32]),
             row_dec(
                 "token_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
@@ -1461,6 +1466,11 @@ pub const CATALOGUE: &[PartKernel] = &[
             // The FP8 tile's few-row form, over GLM's f32 128 x 128 block scales: one to eight
             // rows, a row the tile's bits.
             tc_token("decode_fp8b128_rows", &[Precision::Fp8E4M3]),
+            // The BF16 tiled GEMV on the tensor cores: one to 32 rows a z-block, a row's bits
+            // whatever the batch (sparkflash_ops::tiled).
+            tc_token("token_gemv_tiled_bf16_mma_n1", &[Precision::Bf16, Precision::F32]),
+            tc_token("token_gemv_tiled_bf16_mma_n2", &[Precision::Bf16, Precision::F32]),
+            tc_token("token_gemv_tiled_bf16_mma_n4", &[Precision::Bf16, Precision::F32]),
             row_dec(
                 "token_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],

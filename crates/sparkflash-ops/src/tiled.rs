@@ -21,7 +21,9 @@
 //!
 //! * up to [GEMV_GROUP_ROWS] rows, the tiled row GEMV (`token_gemv_tiled_e4m3_block`, which
 //!   quantises a row as it reads it, and `token_gemv_tiled_bf16_parts`): the decode path, whose
-//!   bits a verified row is defined by, a group of [GEMV_MAX_BATCH] rows a z-block;
+//!   bits a verified row is defined by, a group of [GEMV_MAX_BATCH] rows a z-block. A BF16
+//!   matrix's takes the tensor cores (`token_gemv_tiled_bf16_mma_n{1,2,4}`, [MMA_GROUP_ROWS]
+//!   rows a z-block, each weight read once for the group) unless `decode.tensor_cores = false`;
 //! * more rows, the bulk tiles: the rows quantised once (`block_quantise_rows`) into an E4M3 x
 //!   E4M3 MMA that folds each block's sum by its two scales (`block_prefill_q8_mma`), and a BF16
 //!   weight on the wide tile ([WideTile]) or the skinny kernels, else the row GEMV.
@@ -57,6 +59,8 @@ pub const GEMV_GROUP_ROWS: usize = 512;
 pub const GEMV_GROUPS: usize = GEMV_GROUP_ROWS / GEMV_MAX_BATCH;
 /// The rows of a tiled GEMV's tile.
 const TILE_ROWS: usize = 32;
+/// The tokens one z-block of the tensor-core row GEMV takes (`TGM_GROUP`).
+pub const MMA_GROUP_ROWS: usize = 32;
 /// The side of a block-scaled FP8 tile, and of an activation's quantised block.
 pub const FP8_BLOCK: usize = 128;
 /// BLOCK_Q8_SHARED: the q8 GEMM's cp.async stages and a column tile's weight scales.
@@ -182,6 +186,9 @@ impl TiledScratch {
 pub struct TiledProjection {
     /// `token_gemv_tiled_bf16_parts`, `token_gemv_tiled_e4m3_block`, `token_gemv_tiled_packed_parts`.
     gemv: [Bound; 3],
+    /// `token_gemv_tiled_bf16_mma_n{1,2,4}`: a BF16 matrix's row GEMV on the tensor cores, absent
+    /// under `decode.tensor_cores = false`.
+    mma: Option<[Bound; 3]>,
     /// `block_quantise_rows`, `block_prefill_fp8b128_mma(_bf16a)`, `block_prefill_exact_bf16`.
     prefill: [Bound; 4],
     /// `block_prefill_fp8b128_mma(_bf16a)_held`: the two FP8 bodies rounding on their store.
@@ -207,6 +214,16 @@ impl TiledProjection {
             ("token_gemv_tiled_bf16_parts", Precision::Bf16),
             ("token_gemv_tiled_e4m3_block", Precision::Fp8E4M3),
             ("token_gemv_tiled_packed_parts", Precision::Bf16),
+        ],
+    };
+
+    /// The BF16 row GEMV's tensor-core forms, by n8 tiles of tokens: one, two and four.
+    pub const MMA: KernelTable<3> = KernelTable {
+        image: Image::Decode,
+        symbols: [
+            ("token_gemv_tiled_bf16_mma_n1", Precision::Bf16),
+            ("token_gemv_tiled_bf16_mma_n2", Precision::Bf16),
+            ("token_gemv_tiled_bf16_mma_n4", Precision::Bf16),
         ],
     };
 
@@ -265,6 +282,12 @@ impl TiledProjection {
             );
         }
         let gemv = Self::GEMV.load(cuda)?;
+        // The decode rows take the tensor cores unless the profile turns them off.
+        let mma = if sparkflash_model::active_profile().decode.tensor_cores == Some(false) {
+            None
+        } else {
+            Some(Self::MMA.load(cuda)?)
+        };
         let [
             quantiser,
             fp8,
@@ -292,6 +315,7 @@ impl TiledProjection {
         let [hold] = Self::HOLD.load(cuda)?;
         Ok(Self {
             gemv,
+            mma,
             prefill: [quantiser, fp8, fp8_bf16a, exact],
             fp8_held: [fp8_held, fp8_bf16a_held],
             skinny: [s1, s2, s3, s4],
@@ -425,6 +449,31 @@ impl TiledProjection {
         rows: usize,
     ) -> Result<(), BackendError> {
         let tiles = matrix.rows.div_ceil(TILE_ROWS);
+        if let Some(kernel) = self.mma_kernel(matrix, rows) {
+            let mut args = vec![
+                matrix.weight.0,
+                input.0,
+                output.0,
+                matrix.rows as u64,
+                matrix.columns as u64,
+                rows as u64,
+                scratch.partials.0,
+                scratch.counters.0,
+            ];
+            args.extend(matrix.parts.map(|start| start as u64));
+            return cx.launch(
+                kernel,
+                (
+                    (
+                        tiles as u32,
+                        tiled_gemv_splits(tiles, matrix.columns) as u32,
+                        rows.div_ceil(MMA_GROUP_ROWS) as u32,
+                    ),
+                    (BLOCK, 1, 1),
+                ),
+                &args,
+            );
+        }
         let (kernel, splits, mut args) = match (matrix.scales, matrix.packed) {
             (None, Some(planes)) => (
                 self.gemv[2],
@@ -464,6 +513,22 @@ impl TiledProjection {
             ((tiles as u32, splits as u32, groups), (BLOCK, 1, 1)),
             &args,
         )
+    }
+
+    /// The tensor-core row GEMV for `rows` rows of `matrix`, when it takes them: a plain BF16
+    /// matrix (no scales, no packed copy) of whole 16-byte steps, under a profile that keeps
+    /// `decode.tensor_cores` on. The n8 tiles cover the launch's tokens, up to a group's 32.
+    fn mma_kernel(&self, matrix: &TiledMatrix, rows: usize) -> Option<Bound> {
+        let [n1, n2, n4] = self.mma?;
+        (matrix.scales.is_none()
+            && matrix.packed.is_none()
+            && matrix.columns.is_multiple_of(8)
+            && matrix.weight.0.is_multiple_of(16))
+        .then_some(match rows {
+            0..=8 => n1,
+            9..=16 => n2,
+            _ => n4,
+        })
     }
 
     /// The bulk tiles over each part: an FP8 part's input quantised once for all parts, and a
@@ -638,6 +703,16 @@ impl TiledProjection {
             self.gemv_launch(cx, scratch, matrix, (input, output), rows)?;
             if held {
                 self.hold(cx, output, rows * matrix.rows)?;
+            }
+            return Ok(());
+        }
+        // Past a launch's rows the tensor-core row GEMV keeps its own bits: each part on its own
+        // (its outputs are a run of `rows` of them), in launches of GEMV_GROUP_ROWS rows.
+        if self.mma_kernel(matrix, rows).is_some() {
+            for (first, end) in matrix.spans() {
+                let part = matrix.part(first, end);
+                let out = output.offset(rows * first * 4);
+                self.gemv_held(cx, scratch, &part, (input, out), rows, held)?;
             }
             return Ok(());
         }
