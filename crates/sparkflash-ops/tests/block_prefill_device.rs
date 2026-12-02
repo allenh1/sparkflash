@@ -1460,7 +1460,7 @@ fn the_tensor_core_tiled_gemv_keeps_a_rows_bits_whatever_the_batch() {
             let (start, end) = (starts[part], starts[part + 1]);
             batch * start + r * (end - start) + j - start
         };
-        let run = |batch: usize| -> Vec<f32> {
+        let run = |batch: usize, hold: bool| -> Vec<f32> {
             let out = upload::<f32>(&cuda, &vec![sentinel; (batch + 1) * outs]);
             let name = match batch {
                 0..=8 => "token_gemv_tiled_bf16_mma_n1",
@@ -1490,6 +1490,7 @@ fn the_tensor_core_tiled_gemv_keeps_a_rows_bits_whatever_the_batch() {
                         parts[0] as u64,
                         parts[1] as u64,
                         parts[2] as u64,
+                        u64::from(hold),
                     ],
                 );
             }
@@ -1528,13 +1529,24 @@ fn the_tensor_core_tiled_gemv_keeps_a_rows_bits_whatever_the_batch() {
                         parts[0] as u64,
                         parts[1] as u64,
                         parts[2] as u64,
+                        0,
                     ],
                 );
                 download::<f32>(&cuda, &out, outs)
             })
             .collect();
         for &batch in batches {
-            let got = run(batch);
+            let got = run(batch, false);
+            // Held: every output is the unheld one rounded to BF16, as the rounding pass
+            // (draft_round) leaves it.
+            let held = run(batch, true);
+            for (index, (plain, held)) in got.iter().zip(&held).take(batch * outs).enumerate() {
+                assert_eq!(
+                    held.to_bits(),
+                    bf16_held(*plain).to_bits(),
+                    "{outs} x {columns} batch {batch}: held output {index}"
+                );
+            }
             for (r, alone) in single.iter().enumerate().take(batch) {
                 for j in 0..outs {
                     let value = got[index(j, r, batch)];
@@ -1599,19 +1611,22 @@ fn tiled_gemv_fma_against_mma_timing() {
                     batch.div_ceil(32),
                 ),
             ] {
+                // The trailing zero is the tensor-core kernel's `hold`, an argument the FMA
+                // kernel does not have.
                 let args = [
                     w.0, input.0, out.0, outs as u64, columns as u64, batch as u64, partials.0,
-                    counters.0, outs as u64, outs as u64, outs as u64,
+                    counters.0, outs as u64, outs as u64, outs as u64, 0,
                 ];
+                let args = &args[..if form == "mma" { 12 } else { 11 }];
                 let grid = (tiles as u32, splits as u32, grid_z as u32);
                 for _ in 0..3 {
-                    launch(&cuda, name, grid, 256, &args);
+                    launch(&cuda, name, grid, 256, args);
                 }
                 cuda.synchronize().expect("sync");
                 let runs = 50;
                 let start = std::time::Instant::now();
                 for _ in 0..runs {
-                    launch(&cuda, name, grid, 256, &args);
+                    launch(&cuda, name, grid, 256, args);
                 }
                 cuda.synchronize().expect("sync");
                 let us = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
