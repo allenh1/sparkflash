@@ -1526,6 +1526,268 @@ extern "C" __global__ void __launch_bounds__(TOKEN_TG_THREADS, 2)
         group.y, partials, counters);
 }
 
+// ---------------------------------------------------------------------------------------------
+// token_gemv_tiled_bf16_mma_n{1,2,4}: token_gemv_tiled_bf16_parts on the tensor cores.
+// ---------------------------------------------------------------------------------------------
+//
+// The same operands, argument list, splits (one split a run of 256-column rounds, the host's
+// tiled_gemv_splits), scratch and TokenTgPartStore layout as the FMA kernel, with each 32-column
+// step's products on mma.sync m16n8k16 (BF16 x BF16, f32 sums): the weight's rows are the MMA's
+// A rows, the tokens its B columns. Grid (ceil(rows / 32), splits, ceil(batch / 32)), 256 threads:
+// blockIdx.z is a group of 32 tokens with its own partials (`splits * tiles * 32 * 32` floats) and
+// tile counters (`tiles`), so up to 512 tokens a launch fit the FMA kernel's scratch. N n8 tiles
+// cover a group's first 8 N tokens; the host takes N = 4 past 16 tokens.
+//
+// The activation is f32: each value goes in as a BF16 head and the BF16 of its remainder, two MMA
+// chains into the one accumulator, so a product keeps 16 significant bits of the activation (the
+// FMA kernel keeps 24) and every bit of the weight.
+//
+// A row's bits do not depend on how many tokens share the launch: an output is one warp's chain of
+// MMAs over its 32-column steps (steps w, w + 8, ... of the split's range) in ascending order from
+// zero, then the eight warp partials summed in warp order, then the splits' partials summed in
+// split order; an MMA's output element depends only on its A row, its B column and its own
+// accumulator. So neither the batch, N, nor the token's slot in its group enters it, and tokens
+// past the batch (zero operands) change nothing. The steps' K order: lane (g = lane / 4,
+// t = lane % 4) reads columns 8t..8t+7 of a step with one 16-byte load, the first four into the
+// first k16 MMA's slots 2t, 2t+1, 2t+8, 2t+9, the last four into the second's; A and B use the same
+// map, so the products are the step's 32.
+#define TGM_WARPS 8
+#define TGM_TILE 32
+#define TGM_GROUP 32
+
+__device__ __forceinline__ void tgm_mma(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},"
+        "{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Two f32 as a BF16 pair (low half the first), and their remainders' pair.
+__device__ __forceinline__ void tgm_split2(const float x0, const float x1, uint32_t& head,
+                                           uint32_t& rest) {
+    const __nv_bfloat16 h0 = __float2bfloat16_rn(x0);
+    const __nv_bfloat16 h1 = __float2bfloat16_rn(x1);
+    const __nv_bfloat16 r0 = __float2bfloat16_rn(x0 - __bfloat162float(h0));
+    const __nv_bfloat16 r1 = __float2bfloat16_rn(x1 - __bfloat162float(h1));
+    head = (uint32_t)__bfloat16_as_ushort(h0) | ((uint32_t)__bfloat16_as_ushort(h1) << 16);
+    rest = (uint32_t)__bfloat16_as_ushort(r0) | ((uint32_t)__bfloat16_as_ushort(r1) << 16);
+}
+
+// TokenTgPartStore's index of output `row` of token `token` (of the launch's `batch`).
+__device__ __forceinline__ unsigned long long tgm_part_index(int row, int token, int rows,
+                                                             int batch, int second, int third,
+                                                             int fourth) {
+    const int start = row < second ? 0 : row < third ? second : row < fourth ? third : fourth;
+    const int end = row < second ? second : row < third ? third : row < fourth ? fourth : rows;
+    return (unsigned long long)batch * start + (unsigned long long)token * (end - start) + row -
+           start;
+}
+
+template <int N>
+__device__ __forceinline__ void token_tiled_gemv_mma(
+    const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+    const int rows, const int columns, const int batch, float* __restrict__ partials,
+    unsigned int* __restrict__ counters, const int second, const int third, const int fourth) {
+    // One step's warp partials, [warp][accumulator][lane]: 2 m16 tiles x N n8 tiles x 4.
+    __shared__ float red[TGM_WARPS][2 * N * 4][32];
+    __shared__ unsigned int last;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int tile = blockIdx.x;
+    const int tiles = gridDim.x;
+    const int split = blockIdx.y;
+    const int splits = gridDim.y;
+    const int first = blockIdx.z * TGM_GROUP;
+    const int live = min(TGM_GROUP, batch - first);
+    x += (unsigned long long)first * columns;
+    partials += (unsigned long long)blockIdx.z * splits * tiles * TGM_TILE * TGM_GROUP;
+    counters += (unsigned long long)blockIdx.z * tiles;
+
+    const int rounds = (columns + 255) / 256;
+    const int share = (rounds + splits - 1) / splits;
+    const int k0 = min(columns, split * share * 256);
+    const int k1 = min(columns, (split + 1) * share * 256);
+    const int steps = (k1 - k0 + 31) / 32;
+
+    // The lane's weight rows (g, g + 8 of each m16 tile) and token rows (g of each n8 tile).
+    const __nv_bfloat16* wrow[2][2];
+    bool wok[2][2];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = tile * TGM_TILE + mt * 16 + g + 8 * h;
+            wok[mt][h] = r < rows;
+            wrow[mt][h] = w + (unsigned long long)(wok[mt][h] ? r : 0) * columns + t * 8;
+        }
+    const float* xrow[N];
+    bool xok[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int token = j * 8 + g;
+        xok[j] = token < live;
+        xrow[j] = x + (unsigned long long)(xok[j] ? token : 0) * columns + t * 8;
+    }
+
+    float acc[2][N][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[mt][j][c] = 0.0f;
+
+    // Two steps in flight: the next step's weights and activations load before this one's MMAs.
+    uint4 wq[2][2][2];
+    float4 xq[2][N][2];
+    auto fetch = [&](const int slot, const int step) {
+        const int k = k0 + step * 32 + t * 8;
+        const bool in = k + 8 <= k1;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+                wq[slot][mt][h] = in && wok[mt][h]
+                                      ? __ldcs(reinterpret_cast<const uint4*>(wrow[mt][h] + k0 +
+                                                                              step * 32))
+                                      : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const float4* p = reinterpret_cast<const float4*>(xrow[j] + k0 + step * 32);
+            const bool ok = in && xok[j];
+            xq[slot][j][0] = ok ? __ldg(p) : make_float4(0.f, 0.f, 0.f, 0.f);
+            xq[slot][j][1] = ok ? __ldg(p + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    // The weights do not depend on the previous kernel: the first step's load before the wait.
+    if (warp < steps) {
+        const int k = k0 + warp * 32 + t * 8;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+                wq[0][mt][h] = k + 8 <= k1 && wok[mt][h]
+                                   ? __ldcs(reinterpret_cast<const uint4*>(wrow[mt][h] + k0 +
+                                                                           warp * 32))
+                                   : make_uint4(0u, 0u, 0u, 0u);
+    }
+    OPT_PDL_WAIT();
+    if (warp < steps) {
+        const int k = k0 + warp * 32 + t * 8;
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const float4* p = reinterpret_cast<const float4*>(xrow[j] + k0 + warp * 32);
+            const bool ok = k + 8 <= k1 && xok[j];
+            xq[0][j][0] = ok ? __ldg(p) : make_float4(0.f, 0.f, 0.f, 0.f);
+            xq[0][j][1] = ok ? __ldg(p + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    }
+    int slot = 0;
+    for (int step = warp; step < steps; step += TGM_WARPS) {
+        const int next = step + TGM_WARPS;
+        if (next < steps) fetch(slot ^ 1, next);
+        uint32_t head[N][4];
+        uint32_t rest[N][4];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            tgm_split2(xq[slot][j][0].x, xq[slot][j][0].y, head[j][0], rest[j][0]);
+            tgm_split2(xq[slot][j][0].z, xq[slot][j][0].w, head[j][1], rest[j][1]);
+            tgm_split2(xq[slot][j][1].x, xq[slot][j][1].y, head[j][2], rest[j][2]);
+            tgm_split2(xq[slot][j][1].z, xq[slot][j][1].w, head[j][3], rest[j][3]);
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const uint4 lo = wq[slot][mt][0];
+            const uint4 hi = wq[slot][mt][1];
+            const uint32_t a0[4] = {lo.x, hi.x, lo.y, hi.y};
+            const uint32_t a1[4] = {lo.z, hi.z, lo.w, hi.w};
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                tgm_mma(acc[mt][j], a0, head[j][0], head[j][1]);
+                tgm_mma(acc[mt][j], a0, rest[j][0], rest[j][1]);
+                tgm_mma(acc[mt][j], a1, head[j][2], head[j][3]);
+                tgm_mma(acc[mt][j], a1, rest[j][2], rest[j][3]);
+            }
+        }
+        slot ^= 1;
+    }
+    OPT_PDL_LAUNCH();
+
+    // Accumulator c of (mt, j) holds weight row mt * 16 + g + 8 (c / 2), token 8j + 2t + c % 2.
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) red[warp][(mt * N + j) * 4 + c][lane] = acc[mt][j][c];
+    __syncthreads();
+    const int elements = 2 * N * 4 * 32;
+    float* const mine = partials + (unsigned long long)(split * tiles + tile) * TGM_TILE * TGM_GROUP;
+    for (int idx = threadIdx.x; idx < elements; idx += blockDim.x) {
+        const int e = idx >> 5;
+        const int l = idx & 31;
+        const int mt = e / (4 * N);
+        const int j = (e >> 2) % N;
+        const int c = e & 3;
+        const int row = mt * 16 + (l >> 2) + 8 * (c >> 1);
+        const int token = j * 8 + 2 * (l & 3) + (c & 1);
+        if (token >= live || tile * TGM_TILE + row >= rows) continue;
+        float s = 0.0f;
+#pragma unroll
+        for (int q = 0; q < TGM_WARPS; ++q) s += red[q][e][l];
+        if (splits == 1) {
+            y[tgm_part_index(tile * TGM_TILE + row, first + token, rows, batch, second, third,
+                             fourth)] = s;
+        } else {
+            mine[token * TGM_TILE + row] = s;
+        }
+    }
+    if (splits == 1) return;
+    // The last split of the tile to finish sums every split's partials in split order.
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(counters + tile, 1u) == (unsigned int)splits - 1u;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int idx = threadIdx.x; idx < TGM_TILE * TGM_GROUP; idx += blockDim.x) {
+        const int token = idx / TGM_TILE;
+        const int row = idx % TGM_TILE;
+        if (token >= live || tile * TGM_TILE + row >= rows) continue;
+        const float* p = partials + (unsigned long long)tile * TGM_TILE * TGM_GROUP + idx;
+        float s = __ldcg(p);
+        for (int q = 1; q < splits; ++q)
+            s += __ldcg(p + (unsigned long long)q * tiles * TGM_TILE * TGM_GROUP);
+        y[tgm_part_index(tile * TGM_TILE + row, first + token, rows, batch, second, third,
+                         fourth)] = s;
+    }
+    if (threadIdx.x == 0) counters[tile] = 0u;
+}
+
+#define TOKEN_GEMV_TILED_BF16_MMA(name, N)                                                        \
+    extern "C" __global__ void __launch_bounds__(TGM_WARPS * 32) name(                             \
+        const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,  \
+        int rows, int columns, int batch, float* __restrict__ partials,                           \
+        unsigned int* __restrict__ counters, int second, int third, int fourth) {                 \
+        if (columns % 8 != 0 || first_group_past(batch)) {                                        \
+            OPT_PDL_ENTRY();                                                                       \
+            return;                                                                                \
+        }                                                                                          \
+        token_tiled_gemv_mma<N>(w, x, y, rows, columns, batch, partials, counters, second, third, \
+                                fourth);                                                           \
+    }
+
+__device__ __forceinline__ bool first_group_past(const int batch) {
+    return (int)blockIdx.z * TGM_GROUP >= batch;
+}
+
+TOKEN_GEMV_TILED_BF16_MMA(token_gemv_tiled_bf16_mma_n1, 1)
+TOKEN_GEMV_TILED_BF16_MMA(token_gemv_tiled_bf16_mma_n2, 2)
+TOKEN_GEMV_TILED_BF16_MMA(token_gemv_tiled_bf16_mma_n4, 4)
+
 // y = W x_q for GLM-5.3-Flash's FP8 projections: W is E4M3 with one f32 scale a 128 x 128 block
 // (weight_scale_inv, [ceil(rows / 128)][ceil(columns / 128)]) and x_q is x quantised as the
 // checkpoint's dynamic activation scheme does it, per 128 columns (token_tg_fp8_activation), when

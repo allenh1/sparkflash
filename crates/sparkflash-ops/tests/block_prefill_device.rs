@@ -1405,3 +1405,162 @@ fn the_packed_tiled_gemv_is_the_bf16_ones_bits() {
         eprintln!("{outs} x {columns}: packed tiled sums equal the BF16 ones");
     }
 }
+
+/// The tiled BF16 GEMV's tensor-core form (token_gemv_tiled_bf16_mma_n{1,2,4}): within the
+/// two-plane activation's error of the f64 product, a row's bits the same whatever the batch, the
+/// n8 tiles and the token's slot, every output written once into TokenTgPartStore's layout
+/// (four parts), and nothing past the batch. Over a partial tile, one split and several (one of
+/// them empty), and batches of one to 600 rows (a 512-row launch and a partial one).
+#[test]
+fn the_tensor_core_tiled_gemv_keeps_a_rows_bits_whatever_the_batch() {
+    let Some(cuda) = open() else { return };
+    if sparkflash_kernels::images::decode_cubin().is_empty() {
+        eprintln!("skipped: this build embeds no GLM decode cubin");
+        return;
+    }
+    use sparkflash_ops::gemv::tiled_gemv_splits;
+    let mut rng = Lcg(0x6d6d_6120);
+    for (outs, columns, splits, parts) in [
+        (288usize, 4096usize, None, [288usize; 3]),
+        (40, 1024, None, [40; 3]),
+        (512, 4608, None, [128, 200, 384]),
+        (2048, 4608, None, [2048; 3]),
+        (288, 4096, Some(1usize), [288; 3]),
+        (288, 4096, Some(5), [96, 288, 288]),
+        (1152, 1160, None, [1152; 3]),
+    ] {
+        let tiles = outs.div_ceil(32);
+        let splits = splits.unwrap_or_else(|| tiled_gemv_splits(tiles, columns));
+        let most = 600usize;
+        let x = rng.values(most * columns);
+        let weights: Vec<u16> = (0..outs * columns)
+            .map(|_| (rng.next().to_bits() >> 16) as u16)
+            .collect();
+        let widened = |i: usize| f32::from_bits(u32::from(weights[i]) << 16);
+        let w = upload::<u8>(
+            &cuda,
+            &weights
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let input = upload::<f32>(&cuda, &x);
+        let mut total = 0;
+        let partials = cuda
+            .alloc(16 * splits * tiles * 32 * 32 * 4, &mut total)
+            .expect("alloc");
+        let counters = upload::<u8>(&cuda, &vec![0u8; 16 * tiles * 4]);
+        let sentinel = f32::from_bits(0x7FC0_1234);
+        // The part-store index of output `j` of token `r` of a batch of `batch`.
+        let index = |j: usize, r: usize, batch: usize| {
+            let starts = [0, parts[0], parts[1], parts[2], outs];
+            let part = (0..4).rev().find(|&p| j >= starts[p]).unwrap();
+            let (start, end) = (starts[part], starts[part + 1]);
+            batch * start + r * (end - start) + j - start
+        };
+        let run = |batch: usize| -> Vec<f32> {
+            let out = upload::<f32>(&cuda, &vec![sentinel; (batch + 1) * outs]);
+            let name = match batch {
+                0..=8 => "token_gemv_tiled_bf16_mma_n1",
+                9..=16 => "token_gemv_tiled_bf16_mma_n2",
+                _ => "token_gemv_tiled_bf16_mma_n4",
+            };
+            for done in (0..batch).step_by(512) {
+                let count = 512.min(batch - done);
+                assert!(
+                    done == 0 || parts == [outs; 3],
+                    "a multi-part batch past 512 runs a part at a time"
+                );
+                launch(
+                    &cuda,
+                    name,
+                    (tiles as u32, splits as u32, count.div_ceil(32) as u32),
+                    256,
+                    &[
+                        w.0,
+                        input.0 + (done * columns * 4) as u64,
+                        out.0 + (done * outs * 4) as u64,
+                        outs as u64,
+                        columns as u64,
+                        count as u64,
+                        partials.0,
+                        counters.0,
+                        parts[0] as u64,
+                        parts[1] as u64,
+                        parts[2] as u64,
+                    ],
+                );
+            }
+            let got = download::<f32>(&cuda, &out, (batch + 1) * outs);
+            assert!(
+                got[batch * outs..]
+                    .iter()
+                    .all(|v| v.to_bits() == sentinel.to_bits()),
+                "{outs} x {columns}: a write past the batch of {batch}"
+            );
+            got
+        };
+        let batches: &[usize] = if parts == [outs; 3] {
+            &[1, 3, 8, 13, 32, 40, 600]
+        } else {
+            &[1, 3, 8, 13, 32, 40]
+        };
+        let single: Vec<Vec<f32>> = (0..3)
+            .map(|r| {
+                // Row r alone: a launch over x shifted to row r.
+                let out = upload::<f32>(&cuda, &vec![sentinel; 2 * outs]);
+                launch(
+                    &cuda,
+                    "token_gemv_tiled_bf16_mma_n1",
+                    (tiles as u32, splits as u32, 1),
+                    256,
+                    &[
+                        w.0,
+                        input.0 + (r * columns * 4) as u64,
+                        out.0,
+                        outs as u64,
+                        columns as u64,
+                        1,
+                        partials.0,
+                        counters.0,
+                        parts[0] as u64,
+                        parts[1] as u64,
+                        parts[2] as u64,
+                    ],
+                );
+                download::<f32>(&cuda, &out, outs)
+            })
+            .collect();
+        for &batch in batches {
+            let got = run(batch);
+            for (r, alone) in single.iter().enumerate().take(batch) {
+                for j in 0..outs {
+                    let value = got[index(j, r, batch)];
+                    assert_eq!(
+                        value.to_bits(),
+                        alone[index(j, 0, 1)].to_bits(),
+                        "{outs} x {columns} over {splits} splits: token {r} output {j} in a \
+                         batch of {batch} is not its bits alone"
+                    );
+                }
+            }
+            // Within the two planes' error of the f64 product, on a sample.
+            let mut host = Vec::new();
+            let mut device = Vec::new();
+            for at in (0..batch * outs).step_by(61) {
+                let (r, j) = (at / outs, at % outs);
+                let exact: f64 = (0..columns)
+                    .map(|c| f64::from(widened(j * columns + c)) * f64::from(x[r * columns + c]))
+                    .sum();
+                host.push(exact as f32);
+                device.push(got[index(j, r, batch)]);
+            }
+            assert_close(
+                &format!("mma {outs} x {columns} batch {batch} splits {splits}"),
+                &host,
+                &device,
+                2e-4,
+            );
+        }
+    }
+}

@@ -445,6 +445,9 @@ impl Image {
             Self::Decode => &[
                 "decode_fp8b128_rows",
                 "token_expert_gemv_e4m3_block",
+                "token_gemv_tiled_bf16_mma_n1",
+                "token_gemv_tiled_bf16_mma_n2",
+                "token_gemv_tiled_bf16_mma_n4",
                 "token_gemv_tiled_bf16_parts",
                 "token_gemv_tiled_e4m3_block",
                 "token_gemv_tiled_packed_parts",
