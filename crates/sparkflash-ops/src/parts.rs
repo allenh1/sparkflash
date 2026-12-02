@@ -440,6 +440,14 @@ const fn tc_one(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
     )
 }
 
+/// A tensor-core token body over the one-to-eight row band, in the token pass.
+///
+/// A decode step, a speculative verify and a short chunk all run here; a row is the prompt
+/// tile's, so a continued turn resumes on the bits a cold prefill of it leaves.
+const fn tc_token(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::decode(name, precisions, ComputeClass::TensorCore, ROW_BAND)
+}
+
 /// A row body over every row count, in both passes (a non-MMA tile).
 const fn row_all(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
     KernelSymbol::both(name, precisions, ComputeClass::Row, RowBand::ALL)
@@ -827,6 +835,8 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "q4e_attn_full_combine",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
+            // The BF16 cache a boundary row appends to its lane.
+            sym("q4e_cache_bf16", &[Precision::Bf16]),
         ],
         true,
     ),
@@ -976,6 +986,9 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseMlp,
         Image::DECODE,
         &[
+            // The FP8 tile's few-row form, over GLM's f32 128 x 128 block scales: one to eight
+            // rows, a row the tile's bits.
+            tc_token("glm_decode_fp8b128_rows", &[Precision::Fp8E4M3]),
             row_dec(
                 "q4e_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
@@ -1020,6 +1033,10 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             tc_chunk("q4p_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
             tc_chunk("q4p_dense_fp8", &[Precision::Fp8E4M3]),
+            // The E4M3 token body (Qwen's bf16 block scales) and the packed BF16 token body,
+            // both on the tile's chain: one to eight rows, a row the tile's bits.
+            tc_token("q4p_dense_fp8_rows", &[Precision::Fp8E4M3]),
+            tc_token("q4p_dense_packed_rows", &[Precision::Bf16]),
             tc_rows("q4p_dense_rows", &[Precision::Bf16]),
             row_rows("q4p_gemm_rows", &[Precision::Bf16]),
             // The hyper connection's up projection and stream mix for a few rows.
@@ -1053,6 +1070,12 @@ pub const CATALOGUE: &[PartKernel] = &[
             row_dec("q4e_gemv_tiled_e4m3", &[Precision::Fp8E4M3]),
             // The Qwen3.5/3.6 FP8 release's block-scaled dense projections (BF16 tile scales).
             row_dec("q4e_gemv_tiled_e4m3_tile", &[Precision::Fp8E4M3]),
+            // The packed BF16 form's row walk and its load-time pack/unpack pair
+            // (sparkflash_ops::packed): the dense arm reads the same bits from fewer bytes.
+            row_dec("q4e_gemv_packed", &[Precision::Bf16]),
+            row_dec("q4e_gemv4_packed", &[Precision::Bf16]),
+            sym("q4e_pack_bf16", &[Precision::Bf16]),
+            sym("q4e_unpack_bf16", &[Precision::Bf16]),
         ],
         false,
     ),
@@ -1060,6 +1083,9 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseGemm,
         Image::DECODE,
         &[
+            // The FP8 tile's few-row form, over GLM's f32 128 x 128 block scales: one to eight
+            // rows, a row the tile's bits.
+            tc_token("glm_decode_fp8b128_rows", &[Precision::Fp8E4M3]),
             row_dec(
                 "q4e_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
@@ -1088,7 +1114,15 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::Activation,
         Image::TOKEN,
-        &[sym("q4e_swiglu", &[Precision::Bf16, Precision::F32])],
+        &[
+            sym("q4e_swiglu", &[Precision::Bf16, Precision::F32]),
+            sym("q4e_swiglu_clamped", &[Precision::Bf16, Precision::F32]),
+            // The residual add, the chunk's layout fan-out and the state zero the dense arm
+            // launches beside its projections.
+            sym("q4e_add", &[Precision::Bf16, Precision::F32]),
+            sym("q4e_deinterleave", &[Precision::Bf16, Precision::F32]),
+            sym("q4e_zero", &[Precision::Bf16, Precision::F32]),
+        ],
         false,
     ),
     sm121(
@@ -1357,7 +1391,11 @@ pub const CATALOGUE: &[PartKernel] = &[
     sm121(
         Part::MoeRouter,
         Image::ROUTED_EXPERTS,
-        &[sym("q4e_router", &[Precision::Bf16, Precision::F32])],
+        &[
+            sym("q4e_router", &[Precision::Bf16, Precision::F32]),
+            // The shared score/top-k/renormalise body the dense arm launches.
+            sym("q4e_route", &[Precision::Bf16, Precision::F32]),
+        ],
         false,
     ),
     sm121(
@@ -1425,6 +1463,20 @@ pub const CATALOGUE: &[PartKernel] = &[
             // resolves the grouped `q4p_moe_*_fp8` symbols below.
             row("q4e_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
             row("q4e_expert_down_fp8", &[Precision::Fp8E4M3]),
+        ],
+        false,
+    ),
+    // The BF16 token expert bodies the shared dense arm's routed layers read. They are dense
+    // GEMMs an expert run, listed apart from the grouped entries so a BF16 document does not
+    // claim a tensor-core grouped body it has none of.
+    sm121(
+        Part::DenseGemm,
+        Image::ROUTED_EXPERTS,
+        &[
+            row_dec("q4e_expert_gate_up_bf16", &[Precision::Bf16]),
+            row_dec("q4e_expert_gate_up_bf16_clamped", &[Precision::Bf16]),
+            row_dec("q4e_expert_down_bf16", &[Precision::Bf16]),
+            row_dec("q4e_expert_gate_up_fp8_clamped", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -1900,29 +1952,42 @@ pub const WAIVERS: &[Waiver] = &[
         measurement: "Qwen's FP8 head is the row body q4e_argmax_prob_slices; no tensor-core \
                       head body and no measurement recorded",
     },
-    // GLM's and Inkling's decode steps keep the row GEMV. Their prompt tiles start at nine rows
-    // (MAX_ROWS/BATCH_ROWS = 8), so the token band is the gap. The numbers are the row-count
-    // thresholds, not a speed measurement; none is recorded.
+    // GLM's block-scaled FP8 decode rows take the tile's few-row body
+    // (glm_decode_fp8b128_rows, the Image::DECODE entry above); its BF16 parts have no few-row
+    // body yet and keep the row GEMV, as Inkling's do. Their prompt tiles start at nine rows
+    // (MAX_ROWS/BATCH_ROWS = 8), so the token band is the gap that remains. The numbers are the
+    // row-count thresholds, not a speed measurement; none is recorded.
     Waiver {
         part: Some(Part::DenseGemm),
         precision: Some(Precision::Bf16),
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "GLM keeps MAX_ROWS (8) row GEMV rows before glm_prefill_bf16_*; Inkling \
-                      keeps BATCH_ROWS (8) before its tile; Dory's projections keep \
-                      q4e_gemv_bf16 on the same band \
-                      (crates/sparkflash-model-dory/src/device.rs:1910, 2265-2296). Row band \
-                      from the released constants; no one-row measurement recorded",
+        measurement: "GLM's BF16 parts keep MAX_ROWS (8) row GEMV rows before \
+                      glm_prefill_bf16_*, now that its FP8 rows take the tile's few-row body \
+                      (glm_decode_fp8b128_rows); Inkling keeps BATCH_ROWS (8) before its tile. \
+                      Row band from the released constants; no one-row measurement recorded",
     },
     Waiver {
         part: Some(Part::DenseMlp),
         precision: None,
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "GLM (MAX_ROWS = 8), Inkling (BATCH_ROWS = 8) and Dory (TOKEN_ROWS = 8) \
-                      keep the row GEMV on this band; Dory's dory_mma_wide starts at nine rows \
-                      (crates/sparkflash-model-dory/src/device.rs:60-62). No tensor-core \
-                      few-row body and no one-row measurement recorded",
+        measurement: "Inkling (BATCH_ROWS = 8) and Dory (TOKEN_ROWS = 8) keep the row GEMV \
+                      on this band; GLM's MLP rows are FP8 and now take the tile's few-row body \
+                      (glm_decode_fp8b128_rows). Dory's dory_mma_wide starts at nine rows \
+                      (crates/sparkflash-model-dory/src/device.rs:60-62). No one-row \
+                      measurement recorded",
+    },
+    // Dory's attention and head are outside this assertion's GEMM parts; its MLP gap is the
+    // DenseMlp line above. Its projections take q4e_gemv_bf16 on the same band.
+    Waiver {
+        part: Some(Part::DenseGemm),
+        precision: Some(Precision::Bf16),
+        phase: KernelPhase::Decode,
+        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
+        measurement: "Dory's projections keep q4e_gemv_bf16 on at most TOKEN_ROWS = 8 rows \
+                      (crates/sparkflash-model-dory/src/device.rs:1910, 2265-2296); no \
+                      tensor-core few-row body and no one-row measurement recorded",
     },
     // DeepSeek's row-GEMV decode bodies are the shared token bodies phase 3b will make common;
     // today the catalogue has the m1 bodies beside the tile bodies.
@@ -2012,7 +2077,7 @@ pub const WAIVERS: &[Waiver] = &[
 ///
 /// A part is GEMM-class when its arithmetic is a matrix product of weights: the dense projection,
 /// the dense MLP, the routed experts, the grouped expert GEMM and the vocabulary head.
-pub const fn is_gemm_class(part: Part) -> bool {
+const fn is_gemm_class(part: Part) -> bool {
     matches!(
         part,
         Part::DenseGemm | Part::DenseMlp | Part::Moe | Part::GroupedMoeGemm | Part::LmHead
@@ -2029,10 +2094,10 @@ const PRECISIONS: [Precision; 5] = [
 ];
 
 /// The row-count probe for the prompt pass (Qwen's chunk threshold, one bulk row count).
-pub const PROMPT_PROBE_ROWS: usize = crate::projection::QWEN_GEMM_MIN_BATCH;
+const PROMPT_PROBE_ROWS: usize = crate::projection::QWEN_GEMM_MIN_BATCH;
 
 /// The row-count probe for the token pass.
-pub const TOKEN_PROBE_ROWS: usize = 1;
+const TOKEN_PROBE_ROWS: usize = 1;
 
 const fn same_part(left: Part, right: Part) -> bool {
     left as u8 == right as u8
@@ -2047,7 +2112,7 @@ const fn same_class(left: ComputeClass, right: ComputeClass) -> bool {
 }
 
 /// Whether a catalogue entry of `part` has a tensor-core body serving the probe.
-pub const fn has_tensor_body(
+const fn has_tensor_body(
     part: Part,
     precision: Precision,
     phase: KernelPhase,
@@ -2118,25 +2183,6 @@ const fn waived(part: Part, precision: Precision, phase: KernelPhase, rows: usiz
     false
 }
 
-/// The waiver line covering a probe, when the catalogue has one.
-///
-/// This is `waived` as a value rather than a boolean: the onboarding preview prints a gap's
-/// measurement, so it must read the same first matching line the compile-time assertion accepts.
-#[must_use]
-pub fn waiver_for(
-    part: Part,
-    precision: Precision,
-    phase: KernelPhase,
-    rows: usize,
-) -> Option<&'static Waiver> {
-    WAIVERS.iter().find(|waiver| {
-        waiver.part == Some(part)
-            && waiver.precision.is_none_or(|waived| waived == precision)
-            && waiver.phase.serves(phase)
-            && waiver.rows.contains(rows)
-    })
-}
-
 /// Whether one GEMM-class part has a tensor-core body in both passes, at or below its accepted
 /// precisions, or a waiver for each gap.
 const fn gemm_part_has_bodies(part: Part) -> bool {
@@ -2163,13 +2209,13 @@ const fn gemm_part_has_bodies(part: Part) -> bool {
 /// Whether one part is allowed by the catalogue assertion.
 ///
 /// The match is exhaustive on purpose: adding a [Part] variant makes this module fail to compile
-/// until the new part is called GEMM-class or elementwise here. A GEMM-class part must agree with
-/// [is_gemm_class] and is then held to [gemm_part_has_bodies], while a non-GEMM part must disagree
-/// with [is_gemm_class], so the two statements of the classification cannot drift apart.
+/// until the new part is called GEMM-class or elementwise here. A GEMM-class part is then held to
+/// [gemm_part_has_bodies], while a non-GEMM part must also disagree with [is_gemm_class], so the
+/// two statements of the classification cannot drift apart.
 const fn part_bodies_ok(part: Part) -> bool {
     match part {
         Part::DenseGemm | Part::DenseMlp | Part::Moe | Part::GroupedMoeGemm | Part::LmHead => {
-            is_gemm_class(part) && gemm_part_has_bodies(part)
+            gemm_part_has_bodies(part)
         }
         Part::Embedding
         | Part::RmsNorm
@@ -2778,6 +2824,12 @@ fn dense_arm_reads(format: WeightFormat) -> bool {
     )
 }
 
+/// Whether the shared dense arm reads routed experts stored as `format`: [dense_arm_reads], or
+/// NVFP4 (E2M1 codes, one E4M3 scale a 16-value group and a per-tensor f32).
+fn dense_arm_reads_experts(format: WeightFormat) -> bool {
+    dense_arm_reads(format) || matches!(format, WeightFormat::NvFp4 { .. })
+}
+
 /// Why the shared dense arm's routed experts cannot execute `moe`, if they cannot.
 fn dense_moe_refusal(
     architecture: &Architecture,
@@ -2785,9 +2837,9 @@ fn dense_moe_refusal(
 ) -> Option<String> {
     use sparkflash_model::architecture::{Activation, Score};
     let format = architecture.quantization.expert_format;
-    if !dense_arm_reads(format) {
+    if !dense_arm_reads_experts(format) {
         return Some(format!(
-            "they are {}, and the arm reads BF16 or 128 x 128 block-scaled FP8 experts",
+            "they are {}, and the arm reads BF16, 128 x 128 block-scaled FP8 or NVFP4 experts",
             format.name()
         ));
     }
@@ -2813,13 +2865,13 @@ fn dense_moe_refusal(
         ));
     }
     let hidden = architecture.hidden_size;
-    let (multiple, rows) = if format == WeightFormat::Bf16 {
-        (DENSE_BF16_EXPERT_RUN, "BF16 rows eight columns at a time")
-    } else {
-        (
+    let (multiple, rows) = match format {
+        WeightFormat::Bf16 => (DENSE_BF16_EXPERT_RUN, "BF16 rows eight columns at a time"),
+        WeightFormat::NvFp4 { .. } => (16, "NVFP4 rows a 16-value scale group at a time"),
+        _ => (
             E4M3_TILE,
             "block-scaled FP8 rows a 128-column scale tile at a time",
-        )
+        ),
     };
     if !hidden.is_multiple_of(multiple)
         || moe.intermediate == 0

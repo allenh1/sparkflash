@@ -14,7 +14,7 @@
 
 //! Formats as types, and the scale layout each one needs.
 //!
-//! A weight is a `Mat<F>` for the format it was uploaded as. The format is a zero-sized type
+//! A weight is a [Mat]<F> for the format it was uploaded as. The format is a zero-sized type
 //! ([Bf16], [Fp8E4m3], [MxFp8], [NvFp4], [F32]), so a kernel body that takes `&Mat<Bf16>` cannot
 //! be handed an NVFP4 matrix by mistake: the two are different types and the compiler says so.
 //!
@@ -25,7 +25,7 @@
 //! differs from a cold one. A few-row body may be a different kernel - the released arms have
 //! one-row GEMVs beside their tiles - but it must reproduce the tile's bits. The format marker is
 //! what pins the image: [Format::PRECISION] is the arithmetic, not the stored dtype, and a
-//! widening is a record (`crate::widen`) rather than a quiet second path.
+//! widening is a record ([crate::widen]) rather than a quiet second path.
 //!
 //! # Scales are layouts, not an afterthought
 //!
@@ -54,10 +54,6 @@
 //! the same arithmetic.
 //!
 //! Activations stay f32; that is the accumulation format, not a storage choice.
-//!
-//! This slice lands the types and their upload checks.  The pack uploads and the bodies that
-//! take a `Mat<F>` move onto them in the M3b/M4/M5 slices; until then their only callers are the
-//! checks below, and `crate::widen`'s boot ledger is built by those same slices.
 
 use std::marker::PhantomData;
 
@@ -264,20 +260,19 @@ pub enum ScaleLayout {
         /// Values one block scale covers.
         group: usize,
     },
-    /// MXFP8: `weight_scale` is `[ceil(out / rows), ceil(in / columns)]` E8M0 codes, where
-    /// `rows` and `columns` are the block's shape. One code is a power of two,
-    /// `2^(code - 127)`, and the released grid covers a **32 x 32** block. This is DeepSeek's
-    /// dense grid (`[ceil(out/32), ceil(in/32)]`); its routed experts' per-row MXFP4 grid is a
-    /// different format.
+    /// MXFP8: `weight_scale` is `[ceil(rows / rows), ceil(columns / columns)]` E8M0 codes.
+    /// One code is a power of two, `2^(code - 127)`, and covers a **32 x 32** block. This is
+    /// DeepSeek's dense grid (`[ceil(out/32), ceil(in/32)]`); its routed experts' per-row
+    /// MXFP4 grid is a different format.
     MxFp8 {
         /// Rows one code covers.
         rows: usize,
         /// Columns one code covers.
         columns: usize,
     },
-    /// FP8 E4M3: `weight_scale_inv` is `[ceil(out / rows), ceil(in / columns)]`, one inverse
-    /// scale a **128 x 128** tile, where `rows` and `columns` are the tile's shape. The scalar
-    /// is f32 in GLM's release and bf16 in Qwen's; the [Scales] value carries which.
+    /// FP8 E4M3: `weight_scale_inv` is `[ceil(rows / rows), ceil(columns / columns)]`, one
+    /// inverse scale a **128 x 128** tile. The scalar is f32 in GLM's release and bf16 in
+    /// Qwen's; the [Scales] value carries which.
     Fp8Tile {
         /// Rows one scale covers.
         rows: usize,
@@ -479,10 +474,14 @@ pub struct PackedBf16 {
 }
 
 /// The two orderings of the packed BF16 plane bytes.
-///
-/// The one spelling lives in [crate::packed::Layout]; this name is the format layer's view of
-/// it, so a packed matrix's stated order and the kernel that reads it cannot drift.
-pub use crate::packed::Layout as PackedOrder;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedOrder {
+    /// The row walk's order: lane `lane`'s chunks together (the Inkling, Dory and dense arms).
+    Walk,
+    /// The tiled reader's order: a step's chunks by chunk (GLM's projections, Qwen's few-row
+    /// tile).
+    Tiled,
+}
 
 /// One stored tensor on its way to a [Mat].
 ///
@@ -718,7 +717,7 @@ pub fn upload<F: Format>(tensor: Tensor<'_>) -> Result<Mat<F>, UploadError> {
 pub enum UploadError {
     /// The logical shape is not a matrix.
     #[error(
-        "upload::<{expected}> refuses `{name}`: a Mat is a matrix, and the logical shape is {shape:?}"
+        "upload::<{expected}> refuses `{name}`: a Mat is a matrix, and the logical shape is          {shape:?}"
     )]
     NotAMatrix {
         /// The tensor's name.

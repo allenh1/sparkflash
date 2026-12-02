@@ -80,9 +80,7 @@ pub trait Arm: Sync {
     fn conversion(&self) -> Conversion;
 }
 
-/// The numerics registry's status for an arm: it reads the arm's own first weight through [Arm::weights]. The console's
-/// `sparkflash arms` classifies the registry row's `ledger.weights_ids` instead, so the
-/// two can differ for an aggregate row (Qwen's).
+/// The numerics registry's status for an arm: the same classification `sparkflash arms` prints.
 #[must_use]
 pub fn numerics_status(arm: &dyn Arm) -> &'static str {
     let registry = match crate::numerics::Registry::embedded() {
@@ -428,8 +426,8 @@ impl Arm for Dense {
 /// Every serving arm this build knows, in the console's order.
 ///
 /// One entry per serving arm: the three Qwen releases are three entries because they are three
-/// selectors with their own checkpoints, Qwen and QwenFp8 share the Qwen3.8 ledger and profile;
-/// Qwen3.6 carries its own. The dense arm is last because it serves no registry model.
+/// selectors with their own checkpoints, and they share the Qwen ledger and profile. The dense
+/// arm is last because it serves no registry model.
 pub static ARMS: &[&dyn Arm] = &[
     &DeepSeek, &Qwen, &QwenFp8, &Qwen36, &Glm, &Dory, &Inkling, &Dense,
 ];

@@ -109,7 +109,9 @@ note = "Production's launch (debug build, NCCL reduce, prefix reuse on), 128 gre
 
 # GLM-5.3-Flash serves only at world 4. Its shipped default keeps the attention window's latent
 # cache in E4M3 and prefills in bulk with FP8 operands; v1-e4m3-window.md measures that trade
-# against the f32-cache anchor below.
+# against the f32-cache anchor below. Version 2 decodes one-to-eight-row FP8 projections on the
+# shared tile's few-row body (glm_decode_fp8b128_rows), the first change to move this model's
+# bits; v2-fp8-token-body.md declares it and records that the served delta is not measured yet.
 [[config]]
 model = "zai-org/GLM-5.3-Flash"
 world = 4
@@ -120,9 +122,37 @@ version = 1
 evidence = "logprobs"
 reference = "references/glm53-tp4-sm121a.json"
 fingerprint = "827ec5f682d512ccc73f10e6145a1ada548fbc027710d09330b34da61c3bafd6"
-report = "docs/numerics/glm53/v1-e4m3-window.md"
+report = "docs/numerics/glm53/v2-fp8-token-body.md"
 captured = "2026-11-03"
-note = "The shipped default: E4M3 latent cache, bulk FP8 prefill, default context."
+note = "Version 1's reference, captured before decode moved to the tile's few-row body. The 1..=8-row FP8 token body is wired (glm_decode_fp8b128_rows) and its served delta is unmeasured; version 2 and its new reference land together with the cluster capture, because a capture cannot be withdrawn and a bump without a changed reference is a declared non-change (docs/numerics/glm53/v2-fp8-token-body.md)."
+
+# Inkling-2-Small and Dory1.0-4B are registered before their first capture: both entries name the
+# configuration, version and evidence, and leave `reference` and `fingerprint` out. That is the
+# registry's uncaptured state (docs/NUMERICS.md §5): the binary reports them unregistered and
+# `scripts/numerics.py check` says no reference has been captured, rather than comparing against
+# one. Phase 5 of docs/engine/04-onboarding.md takes their first reference after tensor-core
+# decode, so each entry is registered at the arithmetic it will be measured on.
+[[config]]
+model = "thinkingmachines/Inkling-2-Small"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+evidence = "logprobs"
+captured = "2026-11-18"
+note = "Registered, not yet captured; the four-rank device group's first reference is phase 5's."
+
+[[config]]
+model = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+evidence = "logprobs"
+captured = "2026-11-18"
+note = "Registered, not yet captured; the four-rank recurrence ring's first reference is phase 5's."
 
 # Inkling-2-Small and Dory1.0-4B are registered before their first capture: both entries name the
 # configuration, version and evidence, and leave `reference` and `fingerprint` out. That is the

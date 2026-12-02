@@ -7,10 +7,9 @@ addition.
 
 ## Scope and method
 
-The plan now names the tree at `1e3cb3a9` (plan line 3); its first revision named `101ccb9`, and
-between the two the only change is the plan itself (`git diff --stat 101ccb9..1e3cb3a9`:
-`docs/engine/04-onboarding.md`, 646 insertions), so every code citation is still at the line the
-plan saw. The review is an
+The plan says it reads the tree at `101ccb9` (plan line 3). Between `101ccb9` and `1e3cb3a9`
+the only change is the plan itself (`git diff --stat 101ccb9..1e3cb3a9`: `docs/engine/04-onboarding.md`,
+646 insertions), so every code citation is still at the line the plan saw. The review is an
 untracked file at the same tip.
 
 Counts below are measurements unless a row says otherwise. Where a plan count cannot be
@@ -96,7 +95,7 @@ where marked. Additional/uncertain ones:
 | `dense/lib.rs:2661` "the walk already has this signature" | holds only in the loose sense: `fn walk(shared, b, segments: &mut [(&mut Sequence, &[u32])], policy: Option<WidePolicy>, trace)` is segments+policy, but it is a free function, not `&self`, and has no `Pass`/`Hidden`/`head` |
 | `dense/lib.rs:2749` "copies the full logits to the host" | **wrong line**: the doc comment for the head starts at 2749; the `copy_dtoh` is at **2778** |
 | `dense/lib.rs:2785` "decodes step passes no tile policy" | **wrong line**: 2785 is `fn step`; the `walk(..., None, ...)` call is at **2799**, and the head also passes `None` at 2774 |
-| `dense/walk.rs:216` "states no drafter" | holds: `type Drafter = Absent<&'static str>` |
+| `dense/lib.rs:3043` "states no drafter" | holds: `ledger.drafting(None, false, false)` is at 3043 |
 | `projection.rs:95-117` | holds: `GLM` 95, `DORY` 102, `INKLING_TENSOR` 109, `DENSE` 116 |
 | `plan.rs:508` `KernelSymbol` has name/precision/phase and no compute class | holds (508-516) |
 | `tp.rs:60-75` `RowSums` refuses every wire but F32 | holds (refusal at 62-80) |
@@ -115,8 +114,7 @@ where marked. Additional/uncertain ones:
 ## Corrections
 
 1. **Line drift in the dense arm.** Replace `lib.rs:2749` with **2778** (the `copy_dtoh`) and
-   `lib.rs:2785` with **2799** (the `walk(..., None, ...)` call). The "no drafter" row is
-   `dense/walk.rs:216`; the old `lib.rs:3043` citation no longer exists.
+   `lib.rs:2785` with **2799** (the `walk(..., None, ...)` call). `:3043` is correct.
 2. **`design.md:117` → 118-119.** The plan cites a blank line. The review also says 117 holds;
    it does not.
 3. **`NUMERICS.md:281` → 284** for the actual resumed-lane sentence, or say "the bullet at 281".

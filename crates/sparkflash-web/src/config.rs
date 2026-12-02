@@ -1770,8 +1770,8 @@ impl SparkConfig {
             (Drafting::Default, _) => None,
             (Drafting::On, true) => Some(("SPARKFLASH_INKLING_DRAFT", "dspark")),
             (Drafting::Off, true) => Some(("SPARKFLASH_INKLING_DRAFT", "off")),
-            // The neutral switch every packed arm reads. This build refuses GLM's old name
-            // (`REFUSED_ENV`) and the console writes the neutral one.
+            // The neutral switch every packed arm reads. GLM's own name still works as an
+            // alias until phase 2 refuses it and the deployed site files move.
             (Drafting::On, false) => Some(("SPARKFLASH_DRAFT", "on")),
             (Drafting::Off, false) => Some(("SPARKFLASH_DRAFT", "off")),
         };

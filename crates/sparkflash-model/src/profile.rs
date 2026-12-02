@@ -1244,12 +1244,9 @@ impl ModelProfile {
         &mut self,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<(), ProfileError> {
-        let mut refused = None;
         for (name, replacement) in REFUSED_ENV {
-            if let Some(value) = lookup(name)
-                && refused.is_none()
-            {
-                refused = Some(ProfileError::Refused {
+            if let Some(value) = lookup(name) {
+                return Err(ProfileError::Refused {
                     name,
                     value,
                     replacement,

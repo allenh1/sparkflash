@@ -39,9 +39,9 @@ use sparkflash_model::{
     ARMS, Architecture, DEFAULTS, MEMORY_FLOOR_BYTES, NODE_MEMORY_BUDGET_BYTES, Part, Target,
     canonical_model_type, find_model_by_type, gib,
 };
-use sparkflash_ops::parts::{carried, has_tensor_body, is_gemm_class, waiver_for};
-use sparkflash_ops::plan::{KernelPhase, Precision};
-use sparkflash_ops::{EnginePlan, stored_bytes_floor};
+use sparkflash_ops::parts::{CATALOGUE, WAIVERS, Waiver, carried};
+use sparkflash_ops::plan::{ComputeClass, KernelPhase, Precision};
+use sparkflash_ops::{EnginePlan, bytes_per_token_floor, stored_bytes_floor};
 
 /// The device target the catalogue is read at. The phase-8 preview is a build-time question, so it
 /// asks the target this tree compiles kernels for.
@@ -49,6 +49,12 @@ const TARGET: Target = Target::Sm121;
 
 /// The tensor-parallel worlds the preview judges.
 const WORLDS: [usize; 3] = [1, 2, 4];
+
+/// The row count the catalogue uses for a prompt/prefill probe.
+const PROMPT_ROWS: usize = sparkflash_ops::projection::QWEN_GEMM_MIN_BATCH;
+
+/// The row count the catalogue uses for a token/decode probe.
+const TOKEN_ROWS: usize = 1;
 
 /// A checkpoint document and where it came from.
 struct Input {
@@ -388,7 +394,7 @@ fn render_parts(out: &mut String, architecture: &Architecture) {
         Err(_) => {
             let policy = sparkflash_ops::PrecisionPolicy::from_architecture(architecture);
             let all = [policy.dense, policy.experts, policy.attention, policy.mtp];
-            for part in needed.iter().filter(|part| is_gemm_class(*part)) {
+            for part in needed.iter().filter(|part| expects_tensor_core(*part)) {
                 per_part.entry(part).or_default().extend(all);
             }
         }
@@ -396,23 +402,20 @@ fn render_parts(out: &mut String, architecture: &Architecture) {
 
     let mut needing = BTreeSet::new();
     let mut waived = BTreeSet::new();
-    for part in needed.iter().filter(|part| is_gemm_class(*part)) {
+    for part in needed.iter().filter(|part| expects_tensor_core(*part)) {
         let Some(precisions) = per_part.get(&part) else {
             needing.insert(format!("{}: no TP1 requirement", part.name()));
             continue;
         };
         for precision in precisions {
             for (phase, rows) in [
-                (
-                    KernelPhase::Prefill,
-                    sparkflash_ops::parts::PROMPT_PROBE_ROWS,
-                ),
-                (KernelPhase::Decode, sparkflash_ops::parts::TOKEN_PROBE_ROWS),
+                (KernelPhase::Prefill, PROMPT_ROWS),
+                (KernelPhase::Decode, TOKEN_ROWS),
             ] {
-                if has_tensor_body(part, *precision, phase, rows) {
+                if has_tensor_core_body(part, *precision, phase, rows) {
                     continue;
                 }
-                match waiver_for(part, *precision, phase, rows) {
+                match waiver(part, *precision, phase, rows) {
                     Some(waiver) => {
                         waived.insert(format!(
                             "{} {} {}: {}",
@@ -453,6 +456,40 @@ fn render_parts(out: &mut String, architecture: &Architecture) {
     }
 }
 
+/// Whether the catalogue exports a tensor-core body for a part, precision, pass and row count.
+fn has_tensor_core_body(part: Part, precision: Precision, phase: KernelPhase, rows: usize) -> bool {
+    CATALOGUE
+        .iter()
+        .filter(|entry| entry.part == part && entry.target == TARGET)
+        .flat_map(|entry| entry.symbols)
+        .any(|symbol| {
+            symbol.class == ComputeClass::TensorCore && symbol.serves(precision, phase, rows)
+        })
+}
+
+/// The waiver that covers a gap, if one does.
+fn waiver(
+    part: Part,
+    precision: Precision,
+    phase: KernelPhase,
+    rows: usize,
+) -> Option<&'static Waiver> {
+    WAIVERS.iter().find(|waiver| {
+        waiver.part == Some(part)
+            && waiver.precision.is_none_or(|waived| waived == precision)
+            && waiver.phase.serves(phase)
+            && waiver.rows.contains(rows)
+    })
+}
+
+/// Whether a part's arithmetic is a matrix product, and so expects a tensor-core body.
+fn expects_tensor_core(part: Part) -> bool {
+    matches!(
+        part,
+        Part::DenseGemm | Part::DenseMlp | Part::Moe | Part::GroupedMoeGemm | Part::LmHead
+    )
+}
+
 /// The fit at each world and the stored-bytes-per-token floor.
 fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option<usize>) {
     let declared = architecture.max_position_embeddings;
@@ -480,6 +517,13 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
                         continue;
                     }
                 };
+                let bytes_per_token = match bytes_per_token_floor(&plan, floor) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let _ = writeln!(out, "  TP{world}: no bytes-per-token floor ({error})");
+                        continue;
+                    }
+                };
                 let kv = match architecture.kv_plan(world, false) {
                     Ok(kv) => kv,
                     Err(error) => {
@@ -488,7 +532,7 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
                             "  TP{world}: weights {}, but no KV plan ({error}); bytes/token floor \
                              {}",
                             gib_u128(floor),
-                            floor
+                            bytes_per_token.floor
                         );
                         continue;
                     }
@@ -498,7 +542,7 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
                 let _ = writeln!(
                     out,
                     "  TP{world}: weights {}, KV {} at {context} tokens, total {} of {} - {}; \
-                     bytes/token floor {} (stored_bytes_floor; no ledger measurement in the preview)",
+                     bytes/token floor {} (stored_bytes_floor; bytes_per_token_floor within floor: {})",
                     gib_u128(floor),
                     gib_u128(cache),
                     gib_u128(total),
@@ -508,7 +552,8 @@ fn render_fit(out: &mut String, architecture: &Architecture, arm_context: Option
                     } else {
                         "does not fit"
                     },
-                    floor
+                    bytes_per_token.floor,
+                    bytes_per_token.within_floor()
                 );
             }
             Err(error) => {

@@ -1,9 +1,7 @@
 # 04 — Onboarding a model: the common patterns by construction
 
-This page is a plan, read against the tree at `1e3cb3a9`. Parts of it have since landed (the
-`Walk`/`Runtime` pair, `ARMS`, `sparkflash onboard`, `conformance!` and
-`scripts/onboard-gate.sh`); where this page and the tree disagree, the tree wins. The decisions
-taken on 2026-11-18 are folded in and listed under [Decisions](#decisions).
+This page is a plan. Nothing in it is built. It reads the tree at `1e3cb3a9`. The decisions taken
+on 2026-11-18 are folded in and listed under [Decisions](#decisions).
 
 [04-onboarding-review.md](04-onboarding-review.md) reviews it and
 [04-onboarding-audit.md](04-onboarding-audit.md) measures it. Where a *(survey)* count below was
@@ -94,7 +92,7 @@ default body. Each default is a correct but degraded server:
 | `give_back` (`:374`) | drafting past the accepted row is refused |
 | `ledger` (`:398`) | boot prints "the arm does not state it" |
 
-`PackArm::OPEN_LANES` defaults to `None` (`crates/sparkflash-cli/src/serve/pack.rs:116`), and a
+`PackArm::OPEN_LANES` defaults to `None` (`crates/sparkflash-cli/src/serve/pack.rs:121`), and a
 group without it serves one request at a time. `ModelSession` has the same shape: no reusable
 prefix and zero cached tokens unless overridden.
 
@@ -134,7 +132,7 @@ Every arm also picks its own chunk size: Inkling 4096, 8192 or 65,535; GLM 4096;
 
 The arm a new family lands on is the dense arm, and it is the furthest behind. Its decode step
 passes no tile policy (`lib.rs:2799`), copies the full logits to the host every step (`:2778`),
-and states no drafter (`crates/sparkflash-model-dense/src/walk.rs:216`, `type Drafter = Absent`).
+and states no drafter (`:3043`).
 
 ### D. Format is a run-time value
 
@@ -145,7 +143,7 @@ passes because the formats agree again by then.
 
 ### E. Registration is by hand
 
-* `Pack::is_arm` is a negative match (`pack.rs:776`), so a new variant is an arm without anyone
+* `Pack::is_arm` is a negative match (`pack.rs:748`), so a new variant is an arm without anyone
   deciding it.
 * `profile_toml_for_family` (`pack.rs:73`) is a string match that ends in `None`.
 * Model names leak into shared paths. Every `--tp4-rank` group falls back to GLM's context
@@ -154,10 +152,7 @@ passes because the formats agree again by then.
 * Settings have per-model names: 19 `SPARKFLASH_GLM_*`, 22 `SPARKFLASH_QWEN4_*` and 19
   `SPARKFLASH_INKLING_*` *(survey)*. Inkling reads the environment directly in 20 places, GLM in
   2, Qwen in 1.
-
-  *(Both leak lines above describe `1e3cb3a9`. The shared-runtime stack closed them: the group
-  now selects `Pack::default_context`, and the web console writes `SPARKFLASH_DRAFT`.)*
-* `numerics/registry.toml` has captured entries for Qwen3.8, GLM and DeepSeek; Inkling and Dory are registered but uncaptured (their gap-table rows say so).
+* `numerics/registry.toml` has entries for Qwen3.8, GLM and DeepSeek. Inkling and Dory have none.
 
 ### F. The gates are a checklist, and some do not run
 
@@ -166,11 +161,8 @@ Neither CI file lists `sparkflash-ops`, `sparkflash-runtime`, `sparkflash-model-
 `sparkflash-ops/tests/one_stack.rs`, which holds the "one stack" rules, does not run per commit.
 Its 34,000-line cap on the CLI is already exceeded (35,657).
 
-*(Snapshot at `1e3cb3a9`. The stack that lands this page adds those crates to both CI files and
-waives the cap — see [#101](https://github.com/allenh1/sparkflash/issues/101).)*
-
 The checks every arm should have exist once, in one arm: Qwen's `batch_exactness.rs`,
-`few_rows.rs` and `checkpoint_roundtrip.rs`. The dense arm has no test directory; the runtime gained crates/sparkflash-runtime/tests/tick_trace.rs with this stack.
+`few_rows.rs` and `checkpoint_roundtrip.rs`. The runtime and the dense arm have no test directory.
 
 ### G. The most optimized model is a separate program
 
@@ -401,11 +393,10 @@ later (phase 7), because that is churn without new behaviour.
   * continued turn = cold; rewound turn = cold;
   * TP 1 = TP 2 = TP 4 within the arm's declared exactness;
   * no unrecorded widening; bytes per token within the floor.
-* An `ARMS` entry should need a token that only the macro can construct, so an arm without the
-  tests does not compile (planned: the `Arm` trait has no token yet).
+* An `ARMS` entry needs a token that only the macro can construct. An arm without the tests does
+  not compile.
 * `scripts/onboard-gate.sh <arm>` runs `served-gate.py all` and writes the first numerics
-  reference. The registry refusal for an arm with an unwaived gap is planned, not built: neither
-  the script nor `numerics.py` reads the catalogue today.
+  reference. The registry refuses a first reference for an arm with an unwaived gap.
 * `sparkflash onboard <hf-id>` prints, before any code is written: which parts the catalogue
   already has, which need a `PartExec`, the stored formats, the fit per TP, and the expected
   bytes-per-token floor.
@@ -638,8 +629,9 @@ yet. The rank openers did not leave `serve.rs` in this commit; that is phase 6.
 
 * The compute class, the catalogue assertion and its first `WAIVERS` table.
 * Row dispatch in `sparkflash-ops`, with each released arm's thresholds as its legacy policy.
-* The shared token bodies: Qwen's BF16 and NVFP4, DeepSeek's MX FP8, and the two to write (FP8
-  E4M3, packed BF16).
+* The shared token bodies: Qwen's BF16 and NVFP4, DeepSeek's MX FP8, and the two written in
+  this phase's kernel half (FP8 E4M3, packed BF16); see
+  [The two token bodies that were missing](#the-two-token-bodies-that-were-missing) below.
 * `Mat<F>`, the checking uploader, bound handles and the boot format ledger, used by all new
   shared code.
 * DeepSeek's uncatalogued symbols enter the catalogue (mechanism 7, step 2).
@@ -681,6 +673,38 @@ Expect the one-row step to be flat or slightly slower and the several-row step t
 on DeepSeek and Qwen. An arm whose one-row step loses more than its few-row twin can win back
 keeps a waiver for that row band, with the number.
 
+#### The two token bodies that were missing
+
+The phase-3 bullet's FP8 E4M3 and packed BF16 token bodies are written and catalogued:
+
+* `q4p_dense_fp8_rows` (Qwen's bf16 128 x 128 block scales) and `glm_decode_fp8b128_rows`
+  (GLM's f32 ones) instantiate the shared tile's few-row form
+  (`shared_prefill_mma_rows_body` in `kernels/shared_prefill_mma_sm121.cuh`): one CTA of
+  four warps, an m16 x n8 tile each, over one to eight token rows. The chain is
+  `shared_prefill_mma_body`'s: the same E4M3 to bf16 words, the head MMA and then the
+  remainder MMA for each 16-column step with K ascending, and the 128-column block's scale
+  folded into the total in ascending block order. The GLM body is in the GLM decode image; the
+  Qwen body is in the prefill image beside `q4p_dense_fp8`.
+* `q4p_dense_packed_rows` stages the packed form's tiled layout (plane A, plane B, the step's
+  top, the escape list) chunk by chunk into the same few-row tile, so a packed row is the BF16
+  tile's row from three quarters of the bytes.
+
+The catalogue carries them as `ComputeClass::TensorCore` on the token pass's one-to-eight row
+band (`tc_token`), on the `DenseGemm` entries of `Qwen4Prefill` and `GlmDecode`. The first
+`WAIVERS` table's row-GEMV lines are unchanged: they name the arms' present dispatch, and the
+new bodies are token-pass only, not the both-pass body a waiver line could be deleted for.
+
+`crates/sparkflash-kernels/tests/token_bodies_device.rs` is the gate: at 1, 2, 4 and 8 rows,
+on a shape the tile covers (256 x 512, and a 96-column partial tile) and one it does not (40
+columns, where the tile's 32-column grid loses columns 32..39), the token body's row is the
+tile's row bit for bit. The packed case also checks the copy unpacks to the BF16 rows word for
+word. Both pass on the sm_121a device (CUDA 13.4).
+
+**Speed: unmeasured.** Whether the one-, two-, four- or eight-row launch is faster, slower or
+equal to the row GEMV it replaces is not known: no cluster was available for an A/B, so no
+number is recorded rather than an invented one. Phase 5's per-arm change is where that
+measurement is taken; the gate here is the bits.
+
 ### Phase 6: DeepSeek's scheduler becomes the runtime's engine. Bit-neutral. L
 
 Mechanism 7, steps 3 to 6: transport and memory, the engine, the other arms, the CLI path. Step 4
@@ -690,6 +714,50 @@ its own A/B.
 Value: DeepSeek stops being a separate program, the other models gain batched prompts,
 tick-ahead, the time-based decode share and prefix adoption, and the CLI loses most of 14,545
 lines.
+
+#### Phase 6: what the tick trace emits now
+
+`Batch` emits the scheduler's live trace when `SPARKFLASH_TICK_TRACE=PATH` names a file. Rank 0
+writes it (the group makes the same decisions); every other rank records nothing. It is off by
+default and costs one `Option` branch a decision when off. The decisions are the ones the replay
+records: `Place` after the lane and start are fixed (lane, shared rows, start, target,
+bulk/exact), `Hold` as rank 0's answer for the tick, `Prefill` for each exact step and each bulk
+chunk (from, rows, target, bulk/exact), and `Decode` (sequences, rows, spec/shared/plain). Each
+entry takes its millisecond reading from the sink's `Clock`, never from `Instant::elapsed`:
+`WallClock` in a live process, `InjectedClock` in the CPU gate, so the replay and the live
+decisions compare as decisions. The file is rewritten at each tick's end, so a run that is still
+up has the decisions it has already made.
+
+The gate is `crates/sparkflash-deepseek-forward/src/tp4_forward/live_trace.rs`: a CPU mirror of
+`Batch::tick`'s order (place, hold, the first prefill in prompt order, decode) drives the same
+shared functions and records through the same `TickTrace`; for the fixed 30-tick workload of
+`sparkflash-runtime/tests/tick_trace.rs` its rendered trace must equal `tick::replay`'s text. It
+needs no device. The device-only decisions `Batch` makes (`resume_boundary`, lane memory and
+growth, adoption, paired chunks, preemption, the actual step, the drafter's depth) are not in
+that mirror; a device run's trace is the only check of those, and it still owes the cluster.
+
+`scripts/tick-trace-ab.py` is the served A/B. It runs the same workload through the old and new
+binaries, alternating the launch order, and diffs the decisions (ignoring the injected clock,
+which differs between two live builds); it reports the first differing decision with its tick
+index and exits non-zero. `--dry-run` prints the exact commands. It needs a release binary per
+build that emits the trace (the frozen pre-move build with this emission commit cherry-picked;
+trace only, no decision change) and a DeepSeek-V4.1 checkpoint:
+
+```
+cargo build --release -p sparkflash-cli
+scripts/tick-trace-ab.py --dry-run --old /path/old/sparkflash --new /path/new/sparkflash \
+    --checkpoint /models/DeepSeek-V4.1-Flash
+scripts/tick-trace-ab.py --old /path/old/sparkflash --new /path/new/sparkflash \
+    --checkpoint /models/DeepSeek-V4.1-Flash --streams 1,8,16 \
+    --prompt-tokens 2048,16384 --reps 3
+```
+
+**Not run here:** this host has no checkpoint, no serving build and no GPU. The served A/B still
+owes the cluster: one launch pair at each of 1, 8 and 16 streams at 2K and 16K prompts, several
+of each, and the first-difference report. Concurrent admissions depend on when rank 0's stream
+receives the requests, so a pair that differs only in an admission tick is reported, not excused;
+the trace's decision sequence is the verdict. The device-only decisions above are in the same
+cluster run, not in the CPU mirror.
 
 ### Phase 7: the released arms take the typed API. Bit-neutral. L
 

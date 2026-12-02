@@ -83,9 +83,7 @@ pub fn band(model: StepModel) -> crate::share::BandWall {
 /// The decoders' share of the device's time while long prompts prefill.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeShare {
-    /// The decoders' share of a step's time, as a fraction.
     pub most: f64,
-    /// How long a prompt may wait before the share applies (ms).
     pub deadline_ms: f64,
 }
 
@@ -160,11 +158,8 @@ pub fn prefill_order(prefills: impl IntoIterator<Item = (usize, usize)>) -> Vec<
 /// was last given up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneCandidate {
-    /// The lane's index in the group.
     pub lane: usize,
-    /// How many rows the sequence shares with this lane.
     pub shared: usize,
-    /// The tick at which the lane was last given up.
     pub used: u64,
 }
 
@@ -277,15 +272,10 @@ pub fn bulk_from(
 /// The scheduler's row caps, which [tick_rows] and [bulk_budget] read.
 #[derive(Clone, Copy, Debug)]
 pub struct TickRows {
-    /// The chunk a busy lane runs.
     pub busy_chunk: usize,
-    /// How many exact steps a busy lane runs.
     pub busy_exact_steps: usize,
-    /// The rows an exact step runs.
     pub exact_tick_rows: usize,
-    /// The most rows one step may hold.
     pub rows_max: usize,
-    /// The fewest rows a bulk chunk takes.
     pub chunk_min: usize,
 }
 
@@ -338,10 +328,7 @@ pub enum DecodePlan {
     /// The group shares one speculative step ([crate::share_rows]).
     Shared,
     /// Plain rows steps, one row a sequence, in this many groups of at most `rows_max`.
-    Plain {
-        /// The number of groups the plain rows steps run in.
-        groups: usize,
-    },
+    Plain { groups: usize },
 }
 
 /// Which decode step runs, from the number of decoding sequences and the switches that choose
@@ -370,7 +357,6 @@ pub fn decode_plan(
 /// A monotonic millisecond clock. The tick trace takes one instead of reading wall time, so a
 /// replay's boundary decisions are the same on every host.
 pub trait Clock {
-    /// The current monotonic time in milliseconds.
     fn now_ms(&self) -> u64;
 }
 
@@ -381,7 +367,6 @@ pub struct InjectedClock {
 }
 
 impl InjectedClock {
-    /// A clock starting at `start_ms`.
     #[must_use]
     pub fn new(start_ms: u64) -> Self {
         Self {
@@ -389,7 +374,6 @@ impl InjectedClock {
         }
     }
 
-    /// Advance the clock by `ms`.
     pub fn advance(&self, ms: u64) {
         self.now.set(self.now.get() + ms);
     }
@@ -401,51 +385,63 @@ impl Clock for InjectedClock {
     }
 }
 
+/// A monotonic wall clock since it was constructed: the live path's clock when a trace is asked
+/// for. The trace stores what this returns, never `Instant::elapsed` itself, so a replay can
+/// supply [InjectedClock] in its place and the decisions compare as decisions.
+#[derive(Debug)]
+pub struct WallClock {
+    origin: std::time::Instant,
+}
+
+impl WallClock {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Default for WallClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for WallClock {
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+}
+
 /// One scheduler decision, as the trace records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     /// A waiting sequence took a lane at `start` (its target and shared prefix included).
     Place {
-        /// The sequence that took the lane.
         seq: u64,
-        /// The lane it took.
         lane: usize,
-        /// The rows it shares with the lane.
         shared: usize,
-        /// The first position the prompt runs.
         start: usize,
-        /// The position the prompt ends at.
         target: usize,
-        /// Whether the run is a bulk chunk.
         bulk: bool,
     },
     /// A prefill chunk ran.
     Prefill {
-        /// The sequence the chunk belongs to.
         seq: u64,
-        /// The first position the chunk runs.
         from: usize,
-        /// The rows the chunk holds.
         rows: usize,
-        /// The position the prompt ends at.
         target: usize,
-        /// Whether the run is a bulk chunk.
         bulk: bool,
     },
     /// The tick's decode step.
     Decode {
-        /// The sequences in the step.
         seqs: usize,
-        /// The rows the step holds.
         rows: usize,
-        /// The plan the step chose, by name.
         plan: &'static str,
     },
     /// Whether a long chunk was held back for the decoders.
-    Hold {
-        /// Whether the chunk was held back.
-        hold: bool,
-    },
+    Hold { hold: bool },
 }
 
 impl Decision {
@@ -495,11 +491,8 @@ impl Decision {
 /// One tick's decisions at one clock reading.
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
-    /// The tick number.
     pub tick: u64,
-    /// The injected clock's reading at this tick (ms).
     pub clock_ms: u64,
-    /// The decision the tick took.
     pub decision: Decision,
 }
 
@@ -510,13 +503,11 @@ pub struct TickTrace {
 }
 
 impl TickTrace {
-    /// An empty trace.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Record `decision` at `tick` and `clock_ms`.
     pub fn record(&mut self, tick: u64, clock_ms: u64, decision: Decision) {
         self.entries.push(Entry {
             tick,
@@ -525,7 +516,6 @@ impl TickTrace {
         });
     }
 
-    /// The trace's entries, in order.
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -546,6 +536,52 @@ impl TickTrace {
             );
         }
         out
+    }
+}
+
+/// A live trace: the scheduler's decisions, the `Clock` that timed them, and the file they are
+/// written to. The live path holds one only when `SPARKFLASH_TICK_TRACE` names a path; when it is
+/// absent there is no allocation, no clock read and one `Option` branch a decision.
+pub struct TraceSink {
+    trace: TickTrace,
+    clock: Box<dyn Clock>,
+    path: std::path::PathBuf,
+    failed: bool,
+}
+
+impl TraceSink {
+    #[must_use]
+    pub fn new(path: impl Into<std::path::PathBuf>, clock: Box<dyn Clock>) -> Self {
+        Self {
+            trace: TickTrace::new(),
+            clock,
+            path: path.into(),
+            failed: false,
+        }
+    }
+
+    /// Records a decision at the clock's reading. The tick number is the caller's (the scheduler's
+    /// own tick counter), not the trace's entry index.
+    pub fn record(&mut self, tick: u64, decision: Decision) {
+        let clock_ms = self.clock.now_ms();
+        self.trace.record(tick, clock_ms, decision);
+    }
+
+    #[must_use]
+    pub fn trace(&self) -> &TickTrace {
+        &self.trace
+    }
+
+    /// Writes the trace as it stands, once a tick: a serving epoch that is still up has a file
+    /// that matches the decisions it has already made, and a crash loses at most the tick in
+    /// flight. A write failure is reported once, not once a tick.
+    pub fn flush(&mut self) {
+        if let Err(error) = std::fs::write(&self.path, self.trace.render())
+            && !self.failed
+        {
+            self.failed = true;
+            eprintln!("sparkflash: tick trace {}: {error}", self.path.display());
+        }
     }
 }
 
@@ -570,39 +606,22 @@ pub mod replay {
     /// same values from its profile and the device.
     #[derive(Clone, Copy, Debug)]
     pub struct Config {
-        /// The number of lanes the replay models.
         pub lanes: usize,
-        /// The most rows one step may hold.
         pub rows_max: usize,
-        /// The rows a decoder warms up with.
         pub decoder_warm: usize,
-        /// The rows an exact step runs.
         pub exact_tick_rows: usize,
-        /// The fewest rows a bulk chunk takes.
         pub chunk_min: usize,
-        /// The chunk a busy lane runs.
         pub busy_chunk: usize,
-        /// How many exact steps a busy lane runs.
         pub busy_exact_steps: usize,
-        /// The decoders' share of a step.
         pub share: DecodeShare,
-        /// The fewest shared rows a prefix match must have.
         pub prefix_reuse_min_rows: usize,
-        /// The bulk row cap, when the profile states one.
         pub bulk_cap: Option<usize>,
-        /// Whether a lane's prefix may be reused.
         pub reuse: bool,
-        /// Whether the group exchanges rows.
         pub exchange: bool,
-        /// Whether the decoder layer skip runs.
         pub decoder_skip: bool,
-        /// The batch speculative step cost, when enabled.
         pub batch_spec: Option<f64>,
-        /// The floor on the decoders' share.
         pub share_floor: f64,
-        /// The step cost model.
         pub model: StepModel,
-        /// The draft depth.
         pub k: usize,
     }
 
@@ -699,7 +718,6 @@ pub mod replay {
     }
 
     impl Replay {
-        /// A replay over `cfg`.
         #[must_use]
         pub fn new(cfg: Config) -> Self {
             Self {
@@ -733,7 +751,6 @@ pub mod replay {
             }
         }
 
-        /// The decisions recorded so far.
         #[must_use]
         pub fn trace(&self) -> &TickTrace {
             &self.trace
@@ -1149,6 +1166,43 @@ mod tests {
             decode_plan(2, false, Some(0.2), false, 64),
             DecodePlan::Plain { groups: 1 }
         );
+    }
+
+    #[test]
+    fn a_trace_sink_takes_the_clock_it_is_given_and_writes_what_it_recorded() {
+        let path = std::env::temp_dir().join(format!(
+            "sparkflash-tick-trace-{}-{}.txt",
+            std::process::id(),
+            0
+        ));
+        let mut sink = TraceSink::new(&path, Box::new(InjectedClock::new(100)));
+        sink.record(7, Decision::Hold { hold: true });
+        sink.record(
+            8,
+            Decision::Place {
+                seq: 1,
+                lane: 2,
+                shared: 3,
+                start: 4,
+                target: 5,
+                bulk: true,
+            },
+        );
+        let entries = sink.trace().entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].tick, 7);
+        // The clock is the injected one, not the host's wall time.
+        assert_eq!(entries[0].clock_ms, 100);
+        assert_eq!(entries[1].clock_ms, 100);
+        sink.flush();
+        let written = std::fs::read_to_string(&path).expect("the sink wrote its file");
+        assert_eq!(written, sink.trace().render());
+        assert!(written.contains("t=7 clock=100 hold 1"));
+        assert!(
+            written
+                .contains("t=8 clock=100 place seq=1 lane=2 shared=3 start=4 target=5 path=bulk")
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

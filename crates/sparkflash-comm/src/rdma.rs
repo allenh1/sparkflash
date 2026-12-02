@@ -118,7 +118,7 @@ pub struct RdmaConfig {
     pub control_port: u16,
     /// GID table index of the RoCEv2 GID every rail opens: `SPARK_COMM_GID_INDEX`, else the
     /// `NCCL_IB_GID_INDEX` the site gave the collective group, else [DEFAULT_GID_INDEX]. An IPv4
-    /// (`::ffff:a.b.c.d`) or an IPv6 entry, link-local or global (`open_rail` checks either
+    /// (`::ffff:a.b.c.d`) or an IPv6 entry, link-local or global ([`open_rail`] checks either
     /// against the rail's interface).
     pub gid_index: u8,
     /// HCA port number.
