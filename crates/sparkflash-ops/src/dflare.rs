@@ -100,8 +100,8 @@ fn error(message: impl std::fmt::Display) -> BackendError {
 /// The route a projection of the drafter takes on the arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// The row GEMV's walk, a group of [BATCH_ROWS] at a time: a row is the bits its own launch
-    /// gives it (the fold against the head).
+    /// The row GEMV's bits at any count of rows: a row is the bits its own launch gives it,
+    /// whatever rows share the launch (a round's blocks, the fold against the head).
     Rows,
     /// The route the target's prompt projections take at `rows` rows (the context projections
     /// of the injected rows).
@@ -118,31 +118,6 @@ pub trait DflareDevice: Launcher {
     fn world(&self) -> usize;
     /// The vocabulary rows of this rank's head slice.
     fn rank_vocab(&self) -> usize;
-    /// One dense BF16 projection of one row: `out[rows] = weight[rows][columns] input`.
-    ///
-    /// # Errors
-    /// The arm's refusal.
-    fn gemv(
-        &self,
-        weight: Deviceptr,
-        input: Deviceptr,
-        out: Deviceptr,
-        rows: usize,
-        columns: usize,
-    ) -> Result<(), String>;
-    /// One dense BF16 projection of `batch` (at most [BATCH_ROWS]) rows on the row GEMV.
-    ///
-    /// # Errors
-    /// The arm's refusal.
-    fn gemv_batch(
-        &self,
-        weight: Deviceptr,
-        input: Deviceptr,
-        out: Deviceptr,
-        rows: usize,
-        columns: usize,
-        batch: usize,
-    ) -> Result<(), String>;
     /// One dense BF16 projection of `rows` rows on `route`: `out[rows][width]` from
     /// `input[rows][inner]`.
     ///
@@ -1053,8 +1028,8 @@ impl Layout {
     }
 }
 
-/// One sequence's drafter state: each layer's context rings, the tap buffer the walks fill, and
-/// the block's and the Markov head's scratch.
+/// One sequence's drafter state: each layer's context rings, the tap buffer the walks fill, the
+/// injection's scratch and the Markov feature. A round's scratch is [BlockScratch].
 pub struct DraftState {
     arena: Deviceptr,
     arena_bytes: usize,
@@ -1066,35 +1041,6 @@ pub struct DraftState {
     context_values: Deviceptr,
     /// The Markov head's fused feature of the last committed row.
     feature: Deviceptr,
-    block: Deviceptr,
-    normed: Deviceptr,
-    queries: Deviceptr,
-    keys: Deviceptr,
-    values: Deviceptr,
-    attention: Deviceptr,
-    /// Each query's runs of the block attention, `[rows][heads][ATTENTION_CHUNKS]` of
-    /// ATTENTION_PART floats.
-    attention_parts: Deviceptr,
-    delta: Deviceptr,
-    gate: Deviceptr,
-    up: Deviceptr,
-    base: Deviceptr,
-    z: Deviceptr,
-    projected: Deviceptr,
-    state: Deviceptr,
-    latent: Deviceptr,
-    product: Deviceptr,
-    part_values: Deviceptr,
-    part_ids: Deviceptr,
-    /// Each step-logits block's mass: its sum of exp(logit - the block's best).
-    part_sums: Deviceptr,
-    /// Each step-logits block's best perturbed score under a sampled request's noise.
-    part_scores: Deviceptr,
-    slots: Deviceptr,
-    tokens: Deviceptr,
-    /// The probability the step's softmax gave each pick, beside [Self::tokens].
-    confidence: Deviceptr,
-    parts: usize,
     /// The positions whose context the rings hold: 0..committed.
     committed: usize,
 }
@@ -1141,12 +1087,7 @@ impl DraftState {
     ) -> Result<Self, String> {
         let hidden = model.hidden;
         let kv_width = model.kv_heads * HEAD_DIM;
-        let q_width = model.heads * HEAD_DIM;
-        let rows = model.block;
-        let rank_vocab = device.rank_vocab();
-        let world = device.world();
-        let tap_rows = sizes.prompt_chunk.max(rows);
-        let parts = rank_vocab.div_ceil(BLOCK as usize * LOGIT_PER_THREAD);
+        let tap_rows = sizes.prompt_chunk.max(model.block);
         let mut layout = Layout { bytes: 0 };
         let f = std::mem::size_of::<f32>();
         let rings: Vec<(Option<(Region, Region)>, usize)> = model
@@ -1171,30 +1112,6 @@ impl DraftState {
         let context_keys = layout.take(INJECT_ROWS * kv_width * f);
         let context_values = layout.take(INJECT_ROWS * kv_width * f);
         let feature = layout.take(hidden * f);
-        let block = layout.take(rows * hidden * f);
-        let normed = layout.take(rows * hidden * f);
-        let queries = layout.take(rows * q_width * f);
-        let keys = layout.take(rows * kv_width * f);
-        let values = layout.take(rows * kv_width * f);
-        let attention = layout.take(rows * q_width * f);
-        let attention_parts =
-            layout.take(rows * model.heads * ATTENTION_CHUNKS * ATTENTION_PART * f);
-        let delta = layout.take(rows * hidden * f);
-        let gate = layout.take(rows * model.intermediate * f);
-        let up = layout.take(rows * model.intermediate * f);
-        let base = layout.take(rows * rank_vocab * f);
-        let z = layout.take((2 * model.rank + 2 * hidden) * f);
-        let projected = layout.take(3 * model.rank * f);
-        let state = layout.take(model.rank * f);
-        let latent = layout.take(model.rank * f);
-        let product = layout.take(rank_vocab * f);
-        let part_values = layout.take(parts * f);
-        let part_ids = layout.take(parts * 4);
-        let part_sums = layout.take(parts * f);
-        let part_scores = layout.take(parts * f);
-        let slots = layout.take(world * PICK_SLOT * f);
-        let tokens = layout.take(rows * 4);
-        let confidence = layout.take(rows * f);
         let mut total = 0usize;
         let arena = device.cuda().alloc(layout.bytes, &mut total)?;
         let at = |region: Region| arena.offset(region.0);
@@ -1224,30 +1141,6 @@ impl DraftState {
             context_keys: at(context_keys),
             context_values: at(context_values),
             feature: lane_feature.unwrap_or_else(|| at(feature)),
-            block: at(block),
-            normed: at(normed),
-            queries: at(queries),
-            keys: at(keys),
-            values: at(values),
-            attention: at(attention),
-            attention_parts: at(attention_parts),
-            delta: at(delta),
-            gate: at(gate),
-            up: at(up),
-            base: at(base),
-            z: at(z),
-            projected: at(projected),
-            state: at(state),
-            latent: at(latent),
-            product: at(product),
-            part_values: at(part_values),
-            part_ids: at(part_ids),
-            part_sums: at(part_sums),
-            part_scores: at(part_scores),
-            slots: at(slots),
-            tokens: at(tokens),
-            confidence: at(confidence),
-            parts,
             committed: 0,
         })
     }
@@ -1458,13 +1351,172 @@ impl DraftState {
         self.committed = position + rows;
         Ok(())
     }
+}
 
-    /// Up to `depth` drafts after `anchor`, the token at position [Self::committed], and the
-    /// probability the drafter gave each: the block through the layers, its rows' base logits
-    /// through the head, and the Markov head's steps.
+/// A block's drafts and the probability the drafter gave each.
+pub type Drafts = (Vec<u32>, Vec<f32>);
+
+/// One block of a drafting round: a sequence's context, the token its drafts follow and its
+/// request's noise.
+pub struct RoundBlock<'a> {
+    /// The sequence's context; the anchor is the token at position [DraftState::committed].
+    pub state: &'a DraftState,
+    /// The token the drafts follow.
+    pub anchor: u32,
+    /// A sampled request's 1/T and seed
+    /// ([sparkflash_model::gumbel::GumbelSampler::draft_noise]); `None` picks the largest logit.
+    pub noise: Option<(f32, u64)>,
+}
+
+/// A drafting round's scratch: what a block's pass and its Markov steps write, for
+/// [Self::blocks] blocks back to back. A round's blocks take the first slots, so one launch of a
+/// projection covers every block's rows and reads its weights once.
+pub struct BlockScratch {
+    arena: Deviceptr,
+    arena_bytes: usize,
+    blocks: usize,
+    block: Deviceptr,
+    normed: Deviceptr,
+    queries: Deviceptr,
+    keys: Deviceptr,
+    values: Deviceptr,
+    attention: Deviceptr,
+    /// Each query's runs of the block attention, `[rows][heads][ATTENTION_CHUNKS]` of
+    /// ATTENTION_PART floats.
+    attention_parts: Deviceptr,
+    delta: Deviceptr,
+    gate: Deviceptr,
+    up: Deviceptr,
+    /// Every row's sums against this rank's slice of the head.
+    base: Deviceptr,
+    z: Deviceptr,
+    projected: Deviceptr,
+    state: Deviceptr,
+    latent: Deviceptr,
+    product: Deviceptr,
+    part_values: Deviceptr,
+    part_ids: Deviceptr,
+    /// Each step-logits block's mass: its sum of exp(logit - the block's best).
+    part_sums: Deviceptr,
+    /// Each step-logits block's best perturbed score under a sampled request's noise.
+    part_scores: Deviceptr,
+    slots: Deviceptr,
+    tokens: Deviceptr,
+    /// The probability the step's softmax gave each pick, beside [Self::tokens].
+    confidence: Deviceptr,
+    /// The step-logits blocks one draft block's vocabulary slice takes.
+    parts: usize,
+}
+
+// SAFETY: device addresses and counts.
+unsafe impl Send for BlockScratch {}
+// SAFETY: as above.
+unsafe impl Sync for BlockScratch {}
+
+impl BlockScratch {
+    /// Scratch for rounds of up to `blocks` blocks.
     ///
-    /// A step picks its largest logit, or under `noise` (a sampled request's 1/T and seed,
-    /// [sparkflash_model::gumbel::GumbelSampler::draft_noise]) the largest of
+    /// # Errors
+    /// The allocation.
+    pub fn allocate<D: DflareDevice + ?Sized>(
+        device: &D,
+        model: &DraftModel,
+        blocks: usize,
+    ) -> Result<Self, String> {
+        let hidden = model.hidden;
+        let kv_width = model.kv_heads * HEAD_DIM;
+        let q_width = model.heads * HEAD_DIM;
+        let rows = blocks * model.block;
+        let rank_vocab = device.rank_vocab();
+        let world = device.world();
+        let parts = rank_vocab.div_ceil(BLOCK as usize * LOGIT_PER_THREAD);
+        let f = std::mem::size_of::<f32>();
+        let mut layout = Layout { bytes: 0 };
+        let block = layout.take(rows * hidden * f);
+        let normed = layout.take(rows * hidden * f);
+        let queries = layout.take(rows * q_width * f);
+        let keys = layout.take(rows * kv_width * f);
+        let values = layout.take(rows * kv_width * f);
+        let attention = layout.take(rows * q_width * f);
+        let attention_parts =
+            layout.take(rows * model.heads * ATTENTION_CHUNKS * ATTENTION_PART * f);
+        let delta = layout.take(rows * hidden * f);
+        let gate = layout.take(rows * model.intermediate * f);
+        let up = layout.take(rows * model.intermediate * f);
+        let base = layout.take(rows * rank_vocab * f);
+        let z = layout.take(blocks * (2 * model.rank + 2 * hidden) * f);
+        let projected = layout.take(blocks * 3 * model.rank * f);
+        let state = layout.take(blocks * model.rank * f);
+        let latent = layout.take(blocks * model.rank * f);
+        let product = layout.take(blocks * rank_vocab * f);
+        let part_values = layout.take(blocks * parts * f);
+        let part_ids = layout.take(blocks * parts * 4);
+        let part_sums = layout.take(blocks * parts * f);
+        let part_scores = layout.take(blocks * parts * f);
+        let slots = layout.take(blocks * world * PICK_SLOT * f);
+        let tokens = layout.take(rows * 4);
+        let confidence = layout.take(rows * f);
+        let arena = device.cuda().alloc(layout.bytes, &mut 0)?;
+        let at = |region: Region| arena.offset(region.0);
+        Ok(Self {
+            arena,
+            arena_bytes: layout.bytes,
+            blocks,
+            block: at(block),
+            normed: at(normed),
+            queries: at(queries),
+            keys: at(keys),
+            values: at(values),
+            attention: at(attention),
+            attention_parts: at(attention_parts),
+            delta: at(delta),
+            gate: at(gate),
+            up: at(up),
+            base: at(base),
+            z: at(z),
+            projected: at(projected),
+            state: at(state),
+            latent: at(latent),
+            product: at(product),
+            part_values: at(part_values),
+            part_ids: at(part_ids),
+            part_sums: at(part_sums),
+            part_scores: at(part_scores),
+            slots: at(slots),
+            tokens: at(tokens),
+            confidence: at(confidence),
+            parts,
+        })
+    }
+
+    /// The blocks a round of this scratch holds.
+    #[must_use]
+    pub const fn blocks(&self) -> usize {
+        self.blocks
+    }
+
+    /// The device memory this scratch owns: one arena of [Self::arena_bytes].
+    #[must_use]
+    pub const fn buffers(&self) -> [Deviceptr; 1] {
+        [self.arena]
+    }
+
+    /// The bytes the arena holds.
+    #[must_use]
+    pub const fn arena_bytes(&self) -> usize {
+        self.arena_bytes
+    }
+
+    /// Up to `depth` drafts after each block's anchor and the probability the drafter gave each,
+    /// in block order: the blocks through the layers, their rows' base logits through the head,
+    /// and the Markov head's steps.
+    ///
+    /// Every projection, norm and sum is one launch over all the blocks' rows, and a row is the
+    /// bits its own launch would give it, so a block's drafts do not depend on the blocks that
+    /// share its round. What reads one sequence's context or position (the rotary, the
+    /// attention's first stage, the Markov head's kernels) is launched a block.
+    ///
+    /// A step picks its largest logit, or under a block's noise the largest of
     /// `logit / T + G(seed, index, id)` over every id, `index` the sequence index the draft lands
     /// at: the noise the target's sample takes, so a draft the drafter's distribution shares with
     /// the target's tends to be the target's sample. Every rank must be given the same noise.
@@ -1474,19 +1526,18 @@ impl DraftState {
     /// so every rank reads the same floats and a depth chosen from them is the same on each.
     ///
     /// # Errors
-    /// A sequence with no committed row (the Markov head's feature is the last one's), a depth
-    /// past the block, or a device failure.
+    /// More blocks than the scratch holds, a sequence with no committed row (the Markov head's
+    /// feature is the last one's), a depth past the block, or a device failure.
     #[allow(clippy::too_many_lines)]
     pub fn draft<D: DflareDevice + ?Sized>(
-        &mut self,
+        &self,
         device: &D,
         model: &DraftModel,
-        anchor: u32,
+        blocks: &[RoundBlock<'_>],
         depth: usize,
-        noise: Option<(f32, u64)>,
-    ) -> Result<(Vec<u32>, Vec<f32>), BackendError> {
-        if depth == 0 {
-            return Ok((Vec::new(), Vec::new()));
+    ) -> Result<Vec<Drafts>, BackendError> {
+        if depth == 0 || blocks.is_empty() {
+            return Ok(blocks.iter().map(|_| (Vec::new(), Vec::new())).collect());
         }
         if depth > model.max_depth() {
             return Err(error(format!(
@@ -1494,28 +1545,37 @@ impl DraftState {
                 model.block
             )));
         }
-        if self.committed == 0 {
-            return Err(error(
-                "the drafter drafts after a committed row: this sequence has none",
-            ));
+        let count = blocks.len();
+        if count > self.blocks {
+            return Err(error(format!(
+                "a round of {count} blocks; the scratch holds {}",
+                self.blocks
+            )));
         }
         let target = model.target;
-        if anchor as usize >= target.vocab {
-            return Err(error(format!(
-                "anchor {anchor} is outside the vocabulary {}",
-                target.vocab
-            )));
+        for block in blocks {
+            if block.state.committed == 0 {
+                return Err(error(
+                    "the drafter drafts after a committed row: this sequence has none",
+                ));
+            }
+            if block.anchor as usize >= target.vocab {
+                return Err(error(format!(
+                    "anchor {} is outside the vocabulary {}",
+                    block.anchor, target.vocab
+                )));
+            }
         }
         let kernels = &model.kernels;
         let run = |result: Result<(), String>| result.map_err(error);
         let rows = model.block;
+        let all = count * rows;
         let hidden = model.hidden;
         let heads = model.heads;
         let kv_heads = model.kv_heads;
         let q_width = heads * HEAD_DIM;
         let kv_width = kv_heads * HEAD_DIM;
         let f = std::mem::size_of::<f32>();
-        let position = self.committed;
         let world = device.world();
         let rank_vocab = device.rank_vocab();
         let first_id = device.rank() * rank_vocab;
@@ -1541,109 +1601,132 @@ impl DraftState {
         let elementwise = |entry: Bound, args: &[u64], count: usize| {
             device.launch(entry, ((flat(count), 1, 1), (ELEMENT_BLOCK, 1, 1)), args)
         };
+        let project = |weight, input, out, width, inner, rows| {
+            device.project(Route::Rows, weight, input, out, width, inner, rows)
+        };
 
-        // Row 0: the anchor's normed embedding, which only the rank that owns the id holds.
-        match (anchor as usize).checked_sub(first_id) {
-            Some(local) if local < rank_vocab => device.embed_normed(local as u32, self.block)?,
-            _ => run(cuda.memset_d8_async(self.block, 0, hidden * f))?,
+        // Row 0 of each block: its anchor's normed embedding, which only the rank that owns the
+        // id holds. The anchors are summed over the group side by side (in the delta rows, which
+        // nothing reads before the first layer writes them), then each heads its block.
+        for (index, block) in blocks.iter().enumerate() {
+            let row = self.delta.offset(index * hidden * f);
+            match (block.anchor as usize).checked_sub(first_id) {
+                Some(local) if local < rank_vocab => device.embed_normed(local as u32, row)?,
+                _ => run(cuda.memset_d8_async(row, 0, hidden * f))?,
+            }
         }
-        device.sum(self.block, hidden)?;
-        device.launch(
-            kernels.masks,
-            (
-                (grid_blocks(hidden, BLOCK as usize), (rows - 1) as u32, 1),
-                (BLOCK, 1, 1),
-            ),
-            &[model.mask.0, self.block.0, hidden as u64],
+        device.sum(self.delta, count * hidden)?;
+        elementwise(
+            kernels.round,
+            &[self.delta.0, (count * hidden) as u64],
+            count * hidden,
         )?;
-        elementwise(kernels.round, &[self.block.0, hidden as u64], hidden)?;
+        for index in 0..count {
+            let block = self.block.offset(index * rows * hidden * f);
+            run(cuda.copy_dtod_async(&block, &self.delta.offset(index * hidden * f), hidden * f))?;
+            device.launch(
+                kernels.masks,
+                (
+                    (grid_blocks(hidden, BLOCK as usize), (rows - 1) as u32, 1),
+                    (BLOCK, 1, 1),
+                ),
+                &[model.mask.0, block.0, hidden as u64],
+            )?;
+        }
 
         for (index, layer) in model.layers.iter().enumerate() {
-            let (key_ring, value_ring, ring) = self.rings[index];
-            norm(self.block, layer.input_norm, self.normed, rows, hidden)?;
+            norm(self.block, layer.input_norm, self.normed, all, hidden)?;
             for (weight, out, width) in [
                 (layer.query, self.queries, q_width),
                 (layer.key, self.keys, kv_width),
                 (layer.value, self.values, kv_width),
             ] {
-                run(device.gemv_batch(weight, self.normed, out, width, hidden, rows))?;
+                project(weight, self.normed, out, width, hidden, all)?;
             }
             norm(
                 self.queries,
                 layer.query_norm,
                 self.queries,
-                rows * heads,
+                all * heads,
                 HEAD_DIM,
             )?;
             norm(
                 self.keys,
                 layer.key_norm,
                 self.keys,
-                rows * kv_heads,
+                all * kv_heads,
                 HEAD_DIM,
             )?;
             elementwise(
                 kernels.round,
-                &[self.values.0, (rows * kv_width) as u64],
-                rows * kv_width,
+                &[self.values.0, (all * kv_width) as u64],
+                all * kv_width,
             )?;
-            for (pointer, count, stride) in [
-                (self.queries, heads, q_width),
-                (self.keys, kv_heads, kv_width),
-            ] {
+            for (at, block) in blocks.iter().enumerate() {
+                let position = block.state.committed;
+                let (key_ring, value_ring, ring) = block.state.rings[index];
+                let queries = self.queries.offset(at * rows * q_width * f);
+                let keys = self.keys.offset(at * rows * kv_width * f);
+                for (pointer, count, stride) in
+                    [(queries, heads, q_width), (keys, kv_heads, kv_width)]
+                {
+                    device.launch(
+                        kernels.rope,
+                        (
+                            (count as u32, rows as u32, 1),
+                            ((HEAD_DIM / 2) as u32, 1, 1),
+                        ),
+                        &[
+                            pointer.0,
+                            HEAD_DIM as u64,
+                            position as u64,
+                            bits(model.theta),
+                            stride as u64,
+                        ],
+                    )?;
+                }
+                // Every row of a block sees the same keys: the window's (or the whole
+                // context's) committed positions before the block, and the block's own rows. A
+                // block of the first stage walks one of a key head's ATTENTION_CHUNKS runs of
+                // them for every query reading that head, so the span is read once, not once a
+                // query.
+                let lowest = layer
+                    .window
+                    .map_or(0, |window| position.saturating_sub(window));
+                let group_queries = (heads / kv_heads) * rows;
                 device.launch(
-                    kernels.rope,
+                    kernels.attention_part,
                     (
-                        (count as u32, rows as u32, 1),
-                        ((HEAD_DIM / 2) as u32, 1, 1),
+                        (kv_heads as u32, ATTENTION_CHUNKS as u32, 1),
+                        (
+                            (group_queries.div_ceil(ATTENTION_QUERIES) * 32) as u32,
+                            1,
+                            1,
+                        ),
                     ),
                     &[
-                        pointer.0,
+                        queries.0,
+                        key_ring.0,
+                        value_ring.0,
+                        keys.0,
+                        self.values.offset(at * rows * kv_width * f).0,
+                        self.attention_parts
+                            .offset(at * rows * heads * ATTENTION_CHUNKS * ATTENTION_PART * f)
+                            .0,
+                        heads as u64,
+                        kv_heads as u64,
                         HEAD_DIM as u64,
                         position as u64,
-                        bits(model.theta),
-                        stride as u64,
+                        lowest as u64,
+                        ring as u64,
+                        rows as u64,
+                        bits(1.0 / (HEAD_DIM as f32).sqrt()),
                     ],
                 )?;
             }
-            // Every row sees the same keys: the window's (or the whole context's) committed
-            // positions before the block, and the block's own rows. A block of the first stage
-            // walks one of a key head's ATTENTION_CHUNKS runs of them for every query reading
-            // that head, so the span is read once, not once a query.
-            let lowest = layer
-                .window
-                .map_or(0, |window| position.saturating_sub(window));
-            let group_queries = (heads / kv_heads) * rows;
-            device.launch(
-                kernels.attention_part,
-                (
-                    (kv_heads as u32, ATTENTION_CHUNKS as u32, 1),
-                    (
-                        (group_queries.div_ceil(ATTENTION_QUERIES) * 32) as u32,
-                        1,
-                        1,
-                    ),
-                ),
-                &[
-                    self.queries.0,
-                    key_ring.0,
-                    value_ring.0,
-                    self.keys.0,
-                    self.values.0,
-                    self.attention_parts.0,
-                    heads as u64,
-                    kv_heads as u64,
-                    HEAD_DIM as u64,
-                    position as u64,
-                    lowest as u64,
-                    ring as u64,
-                    rows as u64,
-                    bits(1.0 / (HEAD_DIM as f32).sqrt()),
-                ],
-            )?;
             device.launch(
                 kernels.attention_merge,
-                ((heads as u32, rows as u32, 1), (32, 1, 1)),
+                ((heads as u32, all as u32, 1), (32, 1, 1)),
                 &[
                     self.attention_parts.0,
                     self.attention.0,
@@ -1654,172 +1737,196 @@ impl DraftState {
             )?;
             elementwise(
                 kernels.round,
-                &[self.attention.0, (rows * q_width) as u64],
-                rows * q_width,
+                &[self.attention.0, (all * q_width) as u64],
+                all * q_width,
             )?;
-            run(device.gemv_batch(layer.out, self.attention, self.delta, hidden, q_width, rows))?;
-            device.sum(self.delta, rows * hidden)?;
+            project(layer.out, self.attention, self.delta, hidden, q_width, all)?;
+            device.sum(self.delta, all * hidden)?;
             elementwise(
                 kernels.add_round,
-                &[self.block.0, self.delta.0, (rows * hidden) as u64],
-                rows * hidden,
+                &[self.block.0, self.delta.0, (all * hidden) as u64],
+                all * hidden,
             )?;
-            norm(self.block, layer.post_norm, self.normed, rows, hidden)?;
+            norm(self.block, layer.post_norm, self.normed, all, hidden)?;
             let inner = model.intermediate;
-            run(device.gemv_batch(layer.gate, self.normed, self.gate, inner, hidden, rows))?;
-            run(device.gemv_batch(layer.up, self.normed, self.up, inner, hidden, rows))?;
+            project(layer.gate, self.normed, self.gate, inner, hidden, all)?;
+            project(layer.up, self.normed, self.up, inner, hidden, all)?;
             elementwise(
                 kernels.swiglu,
-                &[self.gate.0, self.up.0, self.gate.0, (rows * inner) as u64],
-                rows * inner,
+                &[self.gate.0, self.up.0, self.gate.0, (all * inner) as u64],
+                all * inner,
             )?;
-            run(device.gemv_batch(layer.down, self.gate, self.delta, hidden, inner, rows))?;
-            device.sum(self.delta, rows * hidden)?;
+            project(layer.down, self.gate, self.delta, hidden, inner, all)?;
+            device.sum(self.delta, all * hidden)?;
             elementwise(
                 kernels.add_round,
-                &[self.block.0, self.delta.0, (rows * hidden) as u64],
-                rows * hidden,
+                &[self.block.0, self.delta.0, (all * hidden) as u64],
+                all * hidden,
             )?;
         }
-        norm(self.block, model.norm, self.normed, rows, hidden)?;
-        // The base logits of rows 1..=depth: this rank's slice of the head.
-        run(device.gemv_batch(
-            target.head,
-            self.normed.offset(hidden * f),
-            self.base,
-            rank_vocab,
-            hidden,
-            depth,
-        ))?;
+        norm(self.block, model.norm, self.normed, all, hidden)?;
+        // Every row's base logits, this rank's slice of the head read once: the blocks' rows are
+        // back to back, so a block's anchor row rides along and nothing reads its sums.
+        project(target.head, self.normed, self.base, rank_vocab, hidden, all)?;
 
         let markov = model.rank;
         let z_width = 2 * markov + 2 * hidden;
         let padded = rank_vocab * world;
         let valid = target.valid_vocab.min(padded).max(1);
         let cap = target.final_logit_softcap.unwrap_or(0.0);
-        let (inv_t, seed) = noise.filter(|(inv_t, _)| *inv_t > 0.0).unwrap_or((0.0, 0));
-        let noisy = inv_t > 0.0;
-        run(cuda.memset_d8_async(self.state, 0, markov * f))?;
+        let noises: Vec<(f32, u64)> = blocks
+            .iter()
+            .map(|block| {
+                block
+                    .noise
+                    .filter(|(inv_t, _)| *inv_t > 0.0)
+                    .unwrap_or((0.0, 0))
+            })
+            .collect();
+        let part = self.parts * f;
+        let slot = world * PICK_SLOT * f;
+        run(cuda.memset_d8_async(self.state, 0, count * markov * f))?;
         for step in 0..depth {
-            device.launch(
-                kernels.markov_input,
-                ((flat(z_width), 1, 1), (ELEMENT_BLOCK, 1, 1)),
-                &[
-                    self.z.0,
-                    self.state.0,
-                    model.markov_embed.0,
-                    self.tokens.0,
-                    u64::from(anchor),
-                    self.slots.0,
-                    world as u64,
-                    step as u64,
-                    self.normed.offset((step + 1) * hidden * f).0,
-                    self.feature.0,
-                    markov as u64,
-                    hidden as u64,
-                    self.confidence.0,
-                    u64::from(noisy),
-                ],
-            )?;
-            run(device.gemv(
+            for (at, block) in blocks.iter().enumerate() {
+                device.launch(
+                    kernels.markov_input,
+                    ((flat(z_width), 1, 1), (ELEMENT_BLOCK, 1, 1)),
+                    &[
+                        self.z.offset(at * z_width * f).0,
+                        self.state.offset(at * markov * f).0,
+                        model.markov_embed.0,
+                        self.tokens.offset(at * rows * 4).0,
+                        u64::from(block.anchor),
+                        self.slots.offset(at * slot).0,
+                        world as u64,
+                        step as u64,
+                        self.normed.offset((at * rows + step + 1) * hidden * f).0,
+                        block.state.feature.0,
+                        markov as u64,
+                        hidden as u64,
+                        self.confidence.offset(at * rows * f).0,
+                        u64::from(noises[at].0 > 0.0),
+                    ],
+                )?;
+            }
+            project(
                 model.rnn_weight,
                 self.z,
                 self.projected,
                 3 * markov,
                 z_width,
-            ))?;
-            device.launch(
-                kernels.markov_gates,
-                ((1, 1, 1), (BLOCK, 1, 1)),
-                &[
-                    self.projected.0,
-                    model.rnn_bias.0,
-                    self.state.0,
-                    self.latent.0,
-                    markov as u64,
-                ],
+                count,
             )?;
-            run(device.gemv(
+            for at in 0..count {
+                device.launch(
+                    kernels.markov_gates,
+                    ((1, 1, 1), (BLOCK, 1, 1)),
+                    &[
+                        self.projected.offset(at * 3 * markov * f).0,
+                        model.rnn_bias.0,
+                        self.state.offset(at * markov * f).0,
+                        self.latent.offset(at * markov * f).0,
+                        markov as u64,
+                    ],
+                )?;
+            }
+            project(
                 model.fold_weight,
                 self.latent,
                 self.product,
                 rank_vocab,
                 markov,
-            ))?;
-            device.launch(
-                kernels.markov_logits,
-                ((self.parts as u32, 1, 1), (BLOCK, 1, 1)),
-                &[
-                    self.base.offset(step * rank_vocab * f).0,
-                    self.product.0,
-                    model.fold_bias.0,
-                    rank_vocab as u64,
-                    first_id as u64,
-                    valid as u64,
-                    bits(cap),
-                    self.part_values.0,
-                    self.part_ids.0,
-                    self.part_sums.0,
-                    bits(inv_t),
-                    seed,
-                    // The draft of step `step` lands after the anchor and the drafts before it.
-                    (position + 1 + step) as u64,
-                    self.part_scores.0,
-                ],
+                count,
             )?;
-            device.launch(
-                kernels.markov_local,
-                ((1, 1, 1), (BLOCK, 1, 1)),
-                &[
-                    self.part_values.0,
-                    self.part_ids.0,
-                    self.parts as u64,
-                    self.slots.0,
-                    device.rank() as u64,
-                    world as u64,
-                    self.part_sums.0,
-                    if noisy { self.part_scores.0 } else { 0 },
-                ],
-            )?;
-            device.sum(self.slots, world * PICK_SLOT)?;
+            for (at, block) in blocks.iter().enumerate() {
+                let (inv_t, seed) = noises[at];
+                let part_values = self.part_values.offset(at * part);
+                let part_ids = self.part_ids.offset(at * self.parts * 4);
+                let part_sums = self.part_sums.offset(at * part);
+                let part_scores = self.part_scores.offset(at * part);
+                let slots = self.slots.offset(at * slot);
+                device.launch(
+                    kernels.markov_logits,
+                    ((self.parts as u32, 1, 1), (BLOCK, 1, 1)),
+                    &[
+                        self.base.offset((at * rows + step + 1) * rank_vocab * f).0,
+                        self.product.offset(at * rank_vocab * f).0,
+                        model.fold_bias.0,
+                        rank_vocab as u64,
+                        first_id as u64,
+                        valid as u64,
+                        bits(cap),
+                        part_values.0,
+                        part_ids.0,
+                        part_sums.0,
+                        bits(inv_t),
+                        seed,
+                        // The draft of step `step` lands after the anchor and the drafts before
+                        // it.
+                        (block.state.committed + 1 + step) as u64,
+                        part_scores.0,
+                    ],
+                )?;
+                device.launch(
+                    kernels.markov_local,
+                    ((1, 1, 1), (BLOCK, 1, 1)),
+                    &[
+                        part_values.0,
+                        part_ids.0,
+                        self.parts as u64,
+                        slots.0,
+                        device.rank() as u64,
+                        world as u64,
+                        part_sums.0,
+                        if inv_t > 0.0 { part_scores.0 } else { 0 },
+                    ],
+                )?;
+            }
+            device.sum(self.slots, count * world * PICK_SLOT)?;
         }
-        device.launch(
-            kernels.markov_last,
-            ((1, 1, 1), (32, 1, 1)),
-            &[
-                self.slots.0,
-                world as u64,
-                self.tokens.0,
-                depth as u64,
-                self.confidence.0,
-                u64::from(noisy),
-            ],
-        )?;
+        for (at, (inv_t, _)) in noises.iter().enumerate() {
+            device.launch(
+                kernels.markov_last,
+                ((1, 1, 1), (32, 1, 1)),
+                &[
+                    self.slots.offset(at * slot).0,
+                    world as u64,
+                    self.tokens.offset(at * rows * 4).0,
+                    depth as u64,
+                    self.confidence.offset(at * rows * f).0,
+                    u64::from(*inv_t > 0.0),
+                ],
+            )?;
+        }
         run(cuda.synchronize())?;
         run(device.check_device())?;
-        // Word 0 of each is the anchor's, which no step picks.
-        let mut bytes = vec![0u8; (depth + 1) * 4];
-        run(cuda.copy_dtoh(&mut bytes, &self.tokens))?;
-        let drafts: Vec<u32> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .skip(1)
-            .map(|word| u32::from_le_bytes(*word))
-            .collect();
-        if let Some(bad) = drafts.iter().find(|id| **id as usize >= valid) {
-            return Err(error(format!(
-                "the drafter picked {bad}, past the {valid} ids it may draft"
-            )));
+        // Word 0 of each block's is the anchor's, which no step picks.
+        let mut tokens = vec![0u8; all * 4];
+        run(cuda.copy_dtoh(&mut tokens, &self.tokens))?;
+        let mut confidence = vec![0u8; all * f];
+        run(cuda.copy_dtoh(&mut confidence, &self.confidence))?;
+        let confidence = from_bytes(&confidence);
+        let mut out = Vec::with_capacity(count);
+        for at in 0..count {
+            let picked = at * rows + 1..at * rows + 1 + depth;
+            let drafts: Vec<u32> = tokens.as_chunks::<4>().0[picked.clone()]
+                .iter()
+                .map(|word| u32::from_le_bytes(*word))
+                .collect();
+            if let Some(bad) = drafts.iter().find(|id| **id as usize >= valid) {
+                return Err(error(format!(
+                    "the drafter picked {bad}, past the {valid} ids it may draft"
+                )));
+            }
+            let confidence = confidence[picked].to_vec();
+            if let Some(bad) = confidence.iter().find(|p| !(0.0..=1.0).contains(*p)) {
+                return Err(error(format!(
+                    "the drafter gave a pick the probability {bad}"
+                )));
+            }
+            out.push((drafts, confidence));
         }
-        run(cuda.copy_dtoh(&mut bytes, &self.confidence))?;
-        let confidence: Vec<f32> = from_bytes(&bytes).into_iter().skip(1).collect();
-        if let Some(bad) = confidence.iter().find(|p| !(0.0..=1.0).contains(*p)) {
-            return Err(error(format!(
-                "the drafter gave a pick the probability {bad}"
-            )));
-        }
-        Ok((drafts, confidence))
+        Ok(out)
     }
 }
 
