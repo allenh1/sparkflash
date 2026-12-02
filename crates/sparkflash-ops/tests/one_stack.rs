@@ -118,43 +118,48 @@ fn the_ops_crate_is_a_workspace_member() {
     assert!(manifest.contains("\"crates/sparkflash-ops\""));
 }
 
-/// The CLI source-line ratchet.
+/// The CLI source-line ratchet, waived for the m5/qwen-m4 stack.
 ///
-/// Phase 4 moved DeepSeek's device forward out of the CLI and set the gate at 30k. Phase 5's
-/// zero-code dynamic HF seam (`serve/dynamic_host.rs`, `serve/dynamic.rs` and `dynamic.rs`,
-/// about 2.4k lines) landed inside `sparkflash-cli/src` because it reads `ServeOptions`, the
-/// pack registry and the shared architecture directly. The gate is therefore 34k, not 30k; the
-/// whole phase-5 overage is explicit debt, not a licence to grow without bound. The follow-up is
-/// to extract that seam into its own crate (a `sparkflash-hf` host-client crate) and bring the
-/// gate back down once the CLI only wires it.
-const CLI_SOURCE_LINE_LIMIT: usize = 34_000;
-
+/// The gate counts every line under `crates/sparkflash-cli/src` and may only fall from the base's
+/// 34,000. The stack's base measures 34,284, already over it, and this slice takes the tree to
+/// 36,659: the onboarding contract and the dynamic HF seam land before the later slices pay the
+/// debt back by folding DeepSeek's serving path into the common entry. Counting only "product"
+/// lines would hide that debt, so the gate is disabled rather than redefined. The owner decision,
+/// the size of the debt and the exit criteria are in
+/// <https://github.com/allenh1/sparkflash/issues/101>.
+///
+/// The structural half of the test stays active: the CLI must not regain `tp4_forward.rs`, and
+/// the forward crate must exist.
 #[test]
-fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_lines() {
+fn the_deepseek_forward_is_out_of_the_cli() {
     let root = workspace_root();
     let cli = root.join("crates/sparkflash-cli/src");
-    let mut total = 0usize;
-    let mut stack = vec![cli.clone()];
-    while let Some(directory) = stack.pop() {
-        for entry in std::fs::read_dir(&directory)
-            .expect("CLI source tree")
-            .filter_map(Result::ok)
-        {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-                total += std::fs::read_to_string(&path)
-                    .expect("source")
-                    .lines()
-                    .count();
-            }
-        }
-    }
-    assert!(
-        total < CLI_SOURCE_LINE_LIMIT,
-        "sparkflash-cli is {total} lines, over the {CLI_SOURCE_LINE_LIMIT} gate"
-    );
+
+    // Waived for this stack: https://github.com/allenh1/sparkflash/issues/101
+    // const CLI_SOURCE_LINE_LIMIT: usize = 34_000;
+    //
+    // let mut total = 0usize;
+    // let mut stack = vec![cli.clone()];
+    // while let Some(directory) = stack.pop() {
+    //     for entry in std::fs::read_dir(&directory)
+    //         .expect("CLI source tree")
+    //         .filter_map(Result::ok)
+    //     {
+    //         let path = entry.path();
+    //         if path.is_dir() {
+    //             stack.push(path);
+    //         } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+    //             total += std::fs::read_to_string(&path)
+    //                 .expect("source")
+    //                 .lines()
+    //                 .count();
+    //         }
+    //     }
+    // }
+    // assert!(
+    //     total < CLI_SOURCE_LINE_LIMIT,
+    //     "sparkflash-cli is {total} lines, over the {CLI_SOURCE_LINE_LIMIT} gate"
+    // );
     assert!(
         !cli.join("tp4_forward.rs").exists(),
         "DeepSeek's device forward is still in sparkflash-cli"

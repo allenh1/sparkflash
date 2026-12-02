@@ -24,6 +24,7 @@
 //! * plan is the vocabulary: dtypes, layouts, streams, OpPlan and Launch.
 //! * gemm, attention, scan, epilogue and collective are the typed plans.
 //! * images exposes the shared cubins, so no model crate compiles CUDA.
+//! * formats types a weight's stored format and its scales, and widen is the one conversion.
 //! * parts is the per-target catalogue: which image and symbols implement each model part.
 //! * parity is the bring-up harness an arm runs against its host reference.
 //! * gemv, gdn and tp are the shared launch helpers the Qwen, GLM and DeepSeek arms call.
@@ -85,15 +86,22 @@
 //!     assert_eq!(generic.geometry.hidden, 2560);
 
 pub mod attention;
+pub mod calls;
 pub mod codec;
 pub mod collective;
 pub mod dflash;
+#[cfg(feature = "rdma")]
+pub mod doorbell;
 pub mod engine_plan;
 pub mod epilogue;
 pub mod error;
+pub mod formats;
 pub mod gemm;
 pub mod images;
+pub mod indexer;
 pub mod launchers;
+pub mod moe;
+pub mod naming;
 pub mod parity;
 pub mod parts;
 pub mod parts_backend;
@@ -107,19 +115,29 @@ pub mod tensor_plan;
 
 pub mod gdn;
 pub mod gemv;
+pub mod packed;
 pub mod tower;
 pub mod tp;
+pub mod widen;
 
 pub use engine_plan::{
     EngineBuilder, EnginePlan, LayerExecution, PartRequirement, PlanError, PrecisionPolicy,
 };
 pub use error::OpError;
+pub use formats::{
+    Bf16, F32, Format, FormatKind, Fp8E4m3, Mat, MxFp8, NvFp4, PackedBf16, PackedOrder,
+    ScaleLayout, Scales, Tensor, UploadError, upload,
+};
 pub use parts::{CATALOGUE, PartKernel, carried, image_available, kernels, missing};
 pub use parts_backend::{PartsDeviceBackend, PartsDeviceRank, PartsLayer};
 pub use plan::{
-    DType, KernelId, KernelPhase, KernelSymbol, Launch, Layout, Matrix, OpKind, OpPlan, Operand,
-    PartGeometry, Precision, PrecisionMask, ShapeConstraint, StreamId,
+    ComputeClass, DType, KernelId, KernelPhase, KernelSymbol, Launch, Layout, Matrix, OpKind,
+    OpPlan, Operand, PartGeometry, Precision, PrecisionMask, RowBand, ShapeConstraint, StreamId,
 };
 pub use resolver::{Availability, KernelResolver, PlanContext, ResolveError, ResolvedKernel};
 pub use slot_pack::{PackSlot, SlotPack};
 pub use tensor_plan::{ArchitectureTensorPlan, Role as TensorRole};
+pub use widen::{
+    BytesPerToken, FormatLedger, LedgerRow, WidenError, WidenLog, WidenRecord,
+    bytes_per_token_floor, stored_bytes_floor, widen,
+};

@@ -31,15 +31,15 @@
 use sparkflash_kernels::cuda_driver::Deviceptr;
 use sparkflash_model::BackendError;
 use sparkflash_ops::attention::GqaBody;
+use sparkflash_ops::calls::{self, Rope};
+use sparkflash_ops::indexer::IndexerPass;
+use sparkflash_ops::moe::{MoePlanCall, combine_grid, token};
 
 use super::prefill::{ATTENTION_CHUNK, Projection};
 use super::{
     Dense, DeviceSequence, GEMM_MIN_BATCH, GEMV_MAX_BATCH, GpuBranch, GpuExperts, GpuMoe,
-    MAX_SELECTED_TOKENS, full_attention_splits,
+    MAX_SELECTED_TOKENS,
 };
-
-/// The indexer blocks one q4e_qsa_scores CTA scores for a row (Q4E_QSA_TILE).
-const QSA_TILE: usize = 64;
 
 impl DeviceSequence {
     /// One sparse-attention block over `batch` rows of `mixed`, whose positions start at
@@ -98,21 +98,17 @@ impl DeviceSequence {
             [self.qg, self.kv_row, self.value_row, self.index_row],
             batch,
         )?;
-        let deint_blocks = attn_width.div_ceil(256).max(1) as u32;
         // The whole chunk goes through each projection once, instead of the chunk
         // going through every projection once per token: 13 launches per chunk
         // rather than 13 per token on every sparse layer.
-        self.launch(
+        self.call(
             kernels.deinterleave,
-            (deint_blocks, batch as u32, 1),
-            (256, 1, 1),
-            &[
+            calls::deinterleave(
                 self.qg.0,
-                self.query.0,
-                self.gate.0,
-                config.num_attention_heads as u64,
-                config.head_dim as u64,
-            ],
+                (self.query.0, self.gate.0),
+                (config.num_attention_heads, config.head_dim),
+                batch,
+            ),
         )?;
         self.norm(
             self.query,
@@ -172,58 +168,53 @@ impl DeviceSequence {
         let idx_q_width = config.indexer_n_heads * config.indexer_head_dim;
         let ratio = config.indexer_compress_ratio.max(1);
         let score_stride = self.score_stride;
-        self.launch(
+        self.call(
             kernels.rope,
-            (config.num_attention_heads as u32, batch as u32, 1),
-            (128, 1, 1),
-            &[
-                self.query.0,
-                config.head_dim as u64,
-                config.rotary_dim() as u64,
-                position as u64,
-                (config.rope_theta as f32).to_bits() as u64,
-                attn_width as u64,
-                batch as u64,
-            ],
+            Rope {
+                rows: self.query.0,
+                heads: config.num_attention_heads,
+                head_dim: config.head_dim,
+                rotary: config.rotary_dim(),
+                position,
+                theta: config.rope_theta as f32,
+                row_stride: attn_width,
+                tokens: batch,
+            }
+            .call(),
         )?;
-        self.launch(
+        self.call(
             kernels.rope,
-            (config.num_key_value_heads as u32, batch as u32, 1),
-            (128, 1, 1),
-            &[
-                self.kv_row.0,
-                config.head_dim as u64,
-                config.rotary_dim() as u64,
-                position as u64,
-                (config.rope_theta as f32).to_bits() as u64,
-                kv_width as u64,
-                batch as u64,
-            ],
+            Rope {
+                rows: self.kv_row.0,
+                heads: config.num_key_value_heads,
+                head_dim: config.head_dim,
+                rotary: config.rotary_dim(),
+                position,
+                theta: config.rope_theta as f32,
+                row_stride: kv_width,
+                tokens: batch,
+            }
+            .call(),
         )?;
         // The chunk's keys and values land in the cache as one contiguous run, so the append
         // narrows batch * kv_width f32 projections to BF16 in one pass rather than one copy per
         // token. The cache holds the model dtype, not the kernels' working f32.
         let kv_elems = batch * kv_width;
-        let kv_blocks = kv_elems.div_ceil(256).max(1) as u32;
-        self.launch(
+        self.call(
             kernels.cache_bf16,
-            (kv_blocks, 1, 1),
-            (256, 1, 1),
-            &[
+            calls::cache_bf16(
                 keys.offset(position * kv_width * 2).0,
                 self.kv_row.0,
-                kv_elems as u64,
-            ],
+                kv_elems,
+            ),
         )?;
-        self.launch(
+        self.call(
             kernels.cache_bf16,
-            (kv_blocks, 1, 1),
-            (256, 1, 1),
-            &[
+            calls::cache_bf16(
                 values.offset(position * kv_width * 2).0,
                 self.value_row.0,
-                kv_elems as u64,
-            ],
+                kv_elems,
+            ),
         )?;
         if config.full_attention() {
             self.probe_finite(slot, "sparse_query", self.query, batch * attn_width)?;
@@ -254,35 +245,31 @@ impl DeviceSequence {
                 idx_q_width as u64,
             ],
         )?;
-        self.launch(
+        self.call(
             kernels.rope,
-            (config.indexer_n_heads as u32, batch as u32, 1),
-            (128, 1, 1),
-            &[
-                self.index_query.0,
-                config.indexer_head_dim as u64,
-                config.rotary_dim().min(config.indexer_head_dim) as u64,
-                position as u64,
-                (config.rope_theta as f32).to_bits() as u64,
-                idx_q_width as u64,
-                batch as u64,
-            ],
+            Rope {
+                rows: self.index_query.0,
+                heads: config.indexer_n_heads,
+                head_dim: config.indexer_head_dim,
+                rotary: config.rotary_dim().min(config.indexer_head_dim),
+                position,
+                theta: config.rope_theta as f32,
+                row_stride: idx_q_width,
+                tokens: batch,
+            }
+            .call(),
         )?;
-        self.launch(
+        self.call(
             kernels.cache_rows_bf16,
-            (
-                config.indexer_head_dim.div_ceil(256).max(1) as u32,
-                batch as u32,
-                1,
+            calls::cache_rows_bf16(
+                (
+                    index_keys.offset(position * config.indexer_head_dim * 2).0,
+                    config.indexer_head_dim,
+                ),
+                (self.index_row.offset(idx_q_width * 4).0, idx_row_width),
+                config.indexer_head_dim,
+                batch,
             ),
-            (256, 1, 1),
-            &[
-                index_keys.offset(position * config.indexer_head_dim * 2).0,
-                self.index_row.offset(idx_q_width * 4).0,
-                config.indexer_head_dim as u64,
-                config.indexer_head_dim as u64,
-                idx_row_width as u64,
-            ],
         )?;
         self.probe_finite(slot, "sparse_query", self.query, batch * attn_width)?;
         self.probe_finite(slot, "sparse_keys", self.kv_row, batch * kv_width)?;
@@ -292,13 +279,13 @@ impl DeviceSequence {
         // block scores are a context's worth of floats (65,537 at the native window), and a
         // 512-token chunk of them would be 128 MiB of scratch for a stage that is not
         // bandwidth-bound on it.
-        // Every block the chunk's last row can see is pooled once, for all the rows.
-        let pooled_blocks = (position + batch) / ratio;
-        if pooled_blocks > 0 {
+        // Every block the chunk's last row can see is pooled once, for all the rows. The grids
+        // are the shared indexer's (IndexerPass), the rule the rank's boot plan names.
+        if let Some((grid, block)) = IndexerPass::new(position, batch, ratio).qsa_pool() {
             self.launch(
                 kernels.qsa_pool,
-                (pooled_blocks as u32, 1, 1),
-                (128, 1, 1),
+                grid,
+                block,
                 &[
                     index_keys.0,
                     index_k_norm.0,
@@ -315,14 +302,12 @@ impl DeviceSequence {
         while base < batch {
             let rows = ATTENTION_CHUNK.min(batch - base);
             let at = position + base;
+            let pass = IndexerPass::new(at, rows, ratio);
+            let (grid, block) = pass.scores();
             self.launch(
                 kernels.qsa_scores,
-                (
-                    ((at + rows) / ratio).div_ceil(QSA_TILE).max(1) as u32,
-                    rows as u32,
-                    1,
-                ),
-                (256, 1, 1),
+                grid,
+                block,
                 &[
                     self.index_query.offset(base * idx_q_width * 4).0,
                     self.qsa_pooled_keys.0,
@@ -335,10 +320,11 @@ impl DeviceSequence {
                 ],
             )?;
             self.prof_mark("sparse_score")?;
+            let (grid, block) = pass.per_row();
             self.launch(
                 kernels.qsa_pick,
-                (rows as u32, 1, 1),
-                (256, 1, 1),
+                grid,
+                block,
                 &[
                     self.qsa_block_scores.0,
                     self.selected.0,
@@ -412,39 +398,27 @@ impl DeviceSequence {
         let config = &self.backend.config;
         let kernels = &*self.backend.kernels;
         let attn_width = config.attn_out_width();
-        let heads = config.num_attention_heads as u32;
         let mut base = 0usize;
         while base < batch {
             let rows = ATTENTION_CHUNK.min(batch - base);
-            let at = position + base;
-            self.launch(
-                kernels.attn_full,
-                (heads, rows as u32, full_attention_splits(at + rows) as u32),
-                (256, 1, 1),
-                &[
-                    self.query.offset(base * attn_width * 4).0,
-                    keys.0,
-                    values.0,
-                    self.qsa_block_scores.0,
-                    at as u64,
-                    config.num_attention_heads as u64,
-                    config.num_key_value_heads as u64,
-                    config.head_dim as u64,
-                    config.query_groups() as u64,
-                ],
-            )?;
-            self.launch(
+            let attention = calls::FullAttention {
+                query: self.query.offset(base * attn_width * 4).0,
+                keys: keys.0,
+                values: values.0,
+                partials: self.qsa_block_scores.0,
+                position: position + base,
+                rows,
+                heads: config.num_attention_heads,
+                kv_heads: config.num_key_value_heads,
+                head_dim: config.head_dim,
+            };
+            self.call(kernels.attn_full, attention.call())?;
+            self.call(
                 kernels.attn_full_combine,
-                (heads, rows as u32, 1),
-                (256, 1, 1),
-                &[
-                    self.qsa_block_scores.0,
+                attention.combine(
                     self.gate.offset(base * attn_width * 4).0,
                     self.attention_out.offset(base * attn_width * 4).0,
-                    at as u64,
-                    config.num_attention_heads as u64,
-                    config.head_dim as u64,
-                ],
+                ),
             )?;
             self.prof_mark("sparse_attn")?;
             base += rows;
@@ -782,14 +756,11 @@ impl DeviceSequence {
         // One rank's combination is its share of the sum: it is summed over the world before it
         // is injected, so the combine only writes it ([Self::inject_branch]).
         let sharded = self.backend.tp.is_some();
+        let (grid, block) = combine_grid(config.hidden_size, batch);
         self.launch(
             kernels.moe_combine,
-            (
-                config.hidden_size.div_ceil(256).max(1) as u32,
-                batch as u32,
-                1,
-            ),
-            (256, 1, 1),
+            grid,
+            block,
             &[
                 self.branch.0,
                 self.expert_accumulator.0,
@@ -829,11 +800,7 @@ impl DeviceSequence {
         // The expert dot is latency-bound on its weight rows, so `expert_bench` reads best with
         // rows to spare in flight: two rows per warp and eight warps a block - one sixteen-row
         // panel - beat one row per warp at every sharing level, and beat wider blocks too. The
-        // row counts mirror `Q4E_ROWS_PER_WARP` and, for the NVFP4 down pass's shorter rows,
-        // `Q4E_DOWN_ROWS_PER_WARP` in the kernel.
-        const WARPS: usize = 8;
-        const ROWS: usize = 2;
-        const DOWN_ROWS: usize = 4;
+        // shared token rule ([token]) holds those counts beside the kernel's.
         let count = batch;
         let indices = self.expert_indices;
         let weights = self.probabilities;
@@ -842,50 +809,16 @@ impl DeviceSequence {
         // The plan writes both outputs this path reads: `sorted` (the run order, which its
         // expert kernels take as `perm`) and the run bounds. Qwen passes no item list and no
         // segments, so its slice of the shared kernel is the token path's.
-        {
-            self.launch(
-                kernels.moe_plan,
-                (1, 1, 1),
-                (
-                    sparkflash_model::active_profile().plan.block_threads(),
-                    1,
-                    1,
-                ),
-                &[
-                    indices.0,
-                    self.expert_perm.0,
-                    0,
-                    0,
-                    self.expert_run.0,
-                    (count * topk) as u64,
-                    config.num_experts as u64,
-                    topk as u64,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-            )?;
-        }
-        let gate_up_grid = (
-            intermediate.div_ceil(WARPS * ROWS) as u32,
-            topk as u32,
-            count as u32,
+        let plan = MoePlanCall::runs(
+            indices.0,
+            self.expert_perm.0,
+            self.expert_run.0,
+            (count * topk, config.num_experts, topk),
         );
-        let down_grid = |rows: usize| {
-            (
-                hidden.div_ceil(WARPS * rows) as u32,
-                topk as u32,
-                count as u32,
-            )
-        };
-        let block = ((WARPS * 32) as u32, 1, 1);
+        let (grid, block) = MoePlanCall::launch();
+        self.launch(kernels.moe_plan, grid, block, &plan.args())?;
+        let (gate_up_grid, block) = token::gate_up_grid(intermediate, topk, count);
+        let (down_grid, _) = token::down_grid(hidden, topk, count);
         match *experts {
             GpuExperts::Nvfp4 { table, scales } => {
                 self.launch(
@@ -907,7 +840,7 @@ impl DeviceSequence {
                 )?;
                 self.launch(
                     kernels.expert_down,
-                    down_grid(DOWN_ROWS),
+                    down_grid,
                     block,
                     &[
                         table.0,
@@ -947,7 +880,7 @@ impl DeviceSequence {
                     // The shared body tiles Q4E_DOWN_ROWS_PER_WARP rows a warp for both formats,
                     // so this grid is the NVFP4 one; it used to launch ROWS because the FP8 body
                     // was its own copy with the narrower tile.
-                    down_grid(DOWN_ROWS),
+                    down_grid,
                     block,
                     &[
                         table.0,
@@ -985,16 +918,14 @@ impl DeviceSequence {
             // The same argument as the hyper passes: one weight pass per chunk instead of one per
             // group of eight tokens. A decode step on the chunk path comes here too, so its row
             // gets a chunk row's bits.
-            self.launch(
+            self.call(
                 kernels.swiglu,
-                ((batch * intermediate).div_ceil(256).max(1) as u32, 1, 1),
-                (256, 1, 1),
-                &[
+                calls::swiglu(
                     self.shared_hidden.0,
                     self.shared_up.0,
                     self.shared_up.0,
-                    (batch * intermediate) as u64,
-                ],
+                    batch * intermediate,
+                ),
             )?;
         } else {
             // Same register-accumulator bound as the hyper passes: one launch per group of

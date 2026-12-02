@@ -15,10 +15,11 @@
 //! The dynamic host backend: a model-independent reference forward over the parts the dynamic
 //! path supports.
 //!
-//! Phase 4's `EngineBuilder` is merged, but only the released Qwen and GLM arms implement it
-//! (`PartsDeviceBackend`), and a checkpoint that is not one of those presets has no device arm.
-//! This module is the honest host path the issue allows when a full device serve is unavailable:
-//! it runs [Architecture]'s layer walk over a [WeightSource] with f32 arithmetic, on the CPU. It
+//! A checkpoint that is not one of the released presets is served on the device by the shared
+//! dense arm (`sparkflash_model_dense`) when it is the dense grouped-query decoder that arm
+//! executes; everything else, and an operator who opts out (`SPARKFLASH_DENSE_DEVICE=0`), lands
+//! here. This module is the honest host path the issue allows when a device serve is unavailable,
+//! and the reference the dense arm's per-layer parity report is taken against: it runs [Architecture]'s layer walk over a [WeightSource] with f32 arithmetic, on the CPU. It
 //! is a correctness and bring-up path, not a performance claim; every weight is read per step, so
 //! it is meant for the tiny synthetic checkpoints the zero-code test writes.
 //!
@@ -40,7 +41,9 @@ use sparkflash_weights::linear_attention::{
 };
 use sparkflash_weights::weights::WeightSource;
 
-use crate::dynamic::{ResolvedAttention, ResolvedFfn, ResolvedNames};
+use sparkflash_ops::naming::{
+    AttentionNames, ExpertNames, FfnNames, GdnNames, LayerNames, TensorNames,
+};
 
 /// The largest per-tensor element count this host path materialises.
 const ELEMENT_LIMIT: usize = 1 << 30;
@@ -49,7 +52,7 @@ const ELEMENT_LIMIT: usize = 1 << 30;
 pub(crate) struct DynamicHostBackend {
     descriptor: ModelDescriptor,
     architecture: Arc<Architecture>,
-    names: Arc<ResolvedNames>,
+    names: Arc<TensorNames>,
     source: Arc<dyn WeightSource>,
     context: usize,
 }
@@ -171,7 +174,7 @@ fn decode_host_tensor(
 /// `EXIT_REFUSED`) rather than discovered inside a request.
 fn validate_shapes(
     architecture: &Architecture,
-    names: &ResolvedNames,
+    names: &TensorNames,
     source: &dyn WeightSource,
 ) -> Result<(), String> {
     let hidden = architecture.hidden_size;
@@ -194,7 +197,7 @@ fn validate_shapes(
                     kv_heads,
                     output_gate,
                 },
-                ResolvedAttention::Gqa {
+                AttentionNames::Gqa {
                     q,
                     k,
                     v,
@@ -227,7 +230,7 @@ fn validate_shapes(
             }
             (
                 AttentionKind::Gdn(gdn),
-                ResolvedAttention::Gdn {
+                AttentionNames::Gdn(GdnNames {
                     qkv,
                     z,
                     b,
@@ -237,7 +240,7 @@ fn validate_shapes(
                     a_log,
                     dt_bias,
                     norm,
-                },
+                }),
             ) => {
                 if gdn.key_heads == 0
                     || gdn.value_heads == 0
@@ -284,21 +287,25 @@ fn validate_shapes(
             }
         }
         match (&layer.ffn, &names.ffn) {
-            (Ffn::Dense(dense), ResolvedFfn::Dense { gate, up, down }) => {
+            (Ffn::Dense(dense), FfnNames::Dense(ExpertNames { gate, up, down })) => {
                 check(gate, &[dense.intermediate, hidden])?;
                 check(up, &[dense.intermediate, hidden])?;
                 check(down, &[hidden, dense.intermediate])?;
             }
             (
                 Ffn::Moe(moe),
-                ResolvedFfn::Moe {
+                FfnNames::Moe {
                     router,
+                    bias,
                     experts,
                     shared,
                     shared_gate,
                 },
             ) => {
                 check(router, &[moe.routed_experts, hidden])?;
+                if let Some(bias) = bias {
+                    check(bias, &[moe.routed_experts])?;
+                }
                 if experts.len() != moe.routed_experts {
                     return Err(format!(
                         "layer {layer_index} resolves {} expert bodies for {} experts",
@@ -342,6 +349,14 @@ impl ModelBackend for DynamicHostBackend {
     }
 
     fn open_session(&self) -> Result<Box<dyn ModelSession>, BackendError> {
+        Ok(Box::new(self.host_session()?))
+    }
+}
+
+impl DynamicHostBackend {
+    /// A session of its concrete type, for a caller that reads its per-layer trace (the shared
+    /// dense device arm's parity gate).
+    pub(crate) fn host_session(&self) -> Result<HostSession, BackendError> {
         let mut kv = Vec::with_capacity(self.architecture.layers.len());
         let mut gdn = Vec::with_capacity(self.architecture.layers.len());
         for layer in &self.architecture.layers {
@@ -365,7 +380,7 @@ impl ModelBackend for DynamicHostBackend {
                 }
             }
         }
-        Ok(Box::new(HostSession {
+        Ok(HostSession {
             backend: Arc::new(SessionShared {
                 architecture: Arc::clone(&self.architecture),
                 names: Arc::clone(&self.names),
@@ -376,13 +391,14 @@ impl ModelBackend for DynamicHostBackend {
             gdn,
             position: 0,
             history: Vec::new(),
-        }))
+            trace: None,
+        })
     }
 }
 
 struct SessionShared {
     architecture: Arc<Architecture>,
-    names: Arc<ResolvedNames>,
+    names: Arc<TensorNames>,
     source: Arc<dyn WeightSource>,
     context: usize,
 }
@@ -401,16 +417,35 @@ struct GdnState {
     recurrent: Vec<Vec<f32>>,
 }
 
-struct HostSession {
+pub(crate) struct HostSession {
     backend: Arc<SessionShared>,
     kv: Vec<Option<KvCache>>,
     gdn: Vec<Option<GdnState>>,
     position: usize,
     history: Vec<u32>,
+    /// Each layer's residual after it, a position at a time, while tracing.
+    trace: Option<Vec<Vec<f32>>>,
 }
 
 impl HostSession {
-    fn forward(&mut self, token: u32) -> Result<Vec<f32>, String> {
+    /// Starts (or stops) recording each layer's residual after it.
+    #[cfg(test)]
+    pub(crate) fn trace(&mut self, on: bool) {
+        self.trace = on.then(|| vec![Vec::new(); self.backend.architecture.layers.len()]);
+    }
+
+    /// The recorded residuals, a `[positions][hidden]` row-major run a layer, and a fresh record.
+    #[cfg(test)]
+    pub(crate) fn take_trace(&mut self) -> Vec<Vec<f32>> {
+        let layers = self.backend.architecture.layers.len();
+        self.trace
+            .as_mut()
+            .map(|trace| std::mem::replace(trace, vec![Vec::new(); layers]))
+            .unwrap_or_default()
+    }
+
+    /// One position: `token`'s logits after every layer.
+    pub(crate) fn forward(&mut self, token: u32) -> Result<Vec<f32>, String> {
         let shared = &self.backend;
         let architecture = &shared.architecture;
         if token as usize >= architecture.vocab_size {
@@ -479,7 +514,7 @@ impl HostSession {
                 Ffn::Dense(dense) => dense_ffn(
                     shared.source.as_ref(),
                     names,
-                    dense.activation,
+                    (dense.activation, dense.clamp),
                     &ffn_input,
                     hidden,
                     dense.intermediate,
@@ -488,6 +523,9 @@ impl HostSession {
             };
             for (value, update) in x.iter_mut().zip(&ffn) {
                 *value += update;
+            }
+            if let Some(trace) = self.trace.as_mut() {
+                trace[index].extend_from_slice(&x);
             }
         }
         let norm = decode_host_tensor(shared.source.as_ref(), &shared.names.norm, ELEMENT_LIMIT)
@@ -669,7 +707,7 @@ fn erf(value: f32) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn gqa_attention(
     source: &dyn WeightSource,
-    names: &crate::dynamic::ResolvedLayer,
+    names: &LayerNames,
     attention: &sparkflash_model::architecture::Attention,
     kv_heads: usize,
     output_gate: bool,
@@ -679,7 +717,7 @@ fn gqa_attention(
     epsilon: f32,
     zero_centered: bool,
 ) -> Result<Vec<f32>, String> {
-    let ResolvedAttention::Gqa {
+    let AttentionNames::Gqa {
         q,
         k,
         v,
@@ -867,14 +905,14 @@ fn apply_rope(
 #[allow(clippy::too_many_lines)]
 fn gdn_attention(
     source: &dyn WeightSource,
-    names: &crate::dynamic::ResolvedLayer,
+    names: &LayerNames,
     _attention: &sparkflash_model::architecture::Attention,
     gdn: &sparkflash_model::architecture::Gdn,
     input: &[f32],
     state: &mut GdnState,
     epsilon: f32,
 ) -> Result<Vec<f32>, String> {
-    let ResolvedAttention::Gdn {
+    let AttentionNames::Gdn(GdnNames {
         qkv,
         z,
         b,
@@ -884,7 +922,7 @@ fn gdn_attention(
         a_log,
         dt_bias,
         norm,
-    } = &names.attention
+    }) = &names.attention
     else {
         return Err("a GDN layer carries another attention's tensors".to_owned());
     };
@@ -1048,15 +1086,28 @@ fn matrix_or_vector(
     }
 }
 
+/// One SwiGLU value: the activated gate times up, both clamped first when the release limits
+/// them (`silu(min(gate, limit)) * clamp(up, -limit, limit)`, GLM's form; the boot refusal
+/// [sparkflash_ops::parts::host_reference_ffn_refusal] keeps a clamp to SwiGLU).
+fn gated((activation, clamp): (Activation, Option<f64>), gate: f32, up: f32) -> f32 {
+    match clamp {
+        Some(limit) => {
+            let limit = limit as f32;
+            activate(activation, gate.min(limit)) * up.clamp(-limit, limit)
+        }
+        None => activate(activation, gate) * up,
+    }
+}
+
 fn dense_ffn(
     source: &dyn WeightSource,
-    names: &crate::dynamic::ResolvedLayer,
-    activation: Activation,
+    names: &LayerNames,
+    activation: (Activation, Option<f64>),
     input: &[f32],
     hidden: usize,
     intermediate: usize,
 ) -> Result<Vec<f32>, String> {
-    let ResolvedFfn::Dense { gate, up, down } = &names.ffn else {
+    let FfnNames::Dense(ExpertNames { gate, up, down }) = &names.ffn else {
         return Err("a dense layer carries another FFN's tensors".to_owned());
     };
     let (_, _, gate_values) = matrix(source, gate, input)?;
@@ -1064,7 +1115,7 @@ fn dense_ffn(
     let activated: Vec<f32> = gate_values
         .iter()
         .zip(&up_values)
-        .map(|(gate, up)| activate(activation, *gate) * up)
+        .map(|(gate, up)| gated(activation, *gate, *up))
         .collect();
     let (_, columns, out) = matrix(source, down, &activated)?;
     if columns != intermediate || out.len() != hidden {
@@ -1078,13 +1129,14 @@ fn dense_ffn(
 
 fn moe_ffn(
     source: &dyn WeightSource,
-    names: &crate::dynamic::ResolvedLayer,
+    names: &LayerNames,
     input: &[f32],
     hidden: usize,
     moe: &sparkflash_model::architecture::Moe,
 ) -> Result<Vec<f32>, String> {
-    let ResolvedFfn::Moe {
+    let FfnNames::Moe {
         router,
+        bias,
         experts,
         shared,
         shared_gate,
@@ -1092,6 +1144,7 @@ fn moe_ffn(
     else {
         return Err("an MoE layer carries another FFN's tensors".to_owned());
     };
+    let activation = (moe.activation, moe.clamp);
     let (_, _, logits) = matrix(source, router, input)?;
     let probabilities = match moe.score {
         Score::Softmax => softmax(&logits),
@@ -1109,15 +1162,37 @@ fn moe_ffn(
         ));
     }
     let mut selected: Vec<(usize, f32)> = probabilities.iter().copied().enumerate().collect();
-    selected.sort_by(|left, right| {
-        right
-            .1
-            .partial_cmp(&left.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    selected.truncate(moe.active_experts);
-    if moe.norm_topk {
+    if let Some(bias) = bias {
+        // noaux_tc: rank by score plus the correction bias, weigh by the plain score, and
+        // renormalise only above one pick (HF's DeepSeek-V3 rule, GLM's reference). The routed
+        // scale is applied below with every other rule's.
+        let (_, _, bias) = matrix_or_vector(source, bias)?;
+        if bias.len() != probabilities.len() {
+            return Err(format!(
+                "the selection bias holds {} values for {} experts",
+                bias.len(),
+                probabilities.len()
+            ));
+        }
+        sparkflash_weights::topk::noaux_top_k(
+            &probabilities,
+            &bias,
+            moe.active_experts,
+            moe.norm_topk,
+            1.0,
+            &mut selected,
+        );
+    } else {
+        selected.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        selected.truncate(moe.active_experts);
+    }
+    if moe.norm_topk && bias.is_none() {
         let total: f32 = selected.iter().map(|(_, weight)| weight).sum();
         if total > 0.0 {
             for (_, weight) in &mut selected {
@@ -1133,7 +1208,7 @@ fn moe_ffn(
         let activated: Vec<f32> = gate
             .iter()
             .zip(&up)
-            .map(|(gate, up)| activate(moe.activation, *gate) * up)
+            .map(|(gate, up)| gated(activation, *gate, *up))
             .collect();
         let body = matrix(source, &names.down, &activated)?.2;
         for (slot, value) in out.iter_mut().zip(&body) {
@@ -1146,7 +1221,7 @@ fn moe_ffn(
         let activated: Vec<f32> = gate
             .iter()
             .zip(&up)
-            .map(|(gate, up)| activate(moe.activation, *gate) * up)
+            .map(|(gate, up)| gated(activation, *gate, *up))
             .collect();
         let body = matrix(source, &shared.down, &activated)?.2;
         let scalar = match shared_gate {
@@ -1463,9 +1538,9 @@ mod tests {
             compression: None,
             indexer: None,
         };
-        let layer = crate::dynamic::ResolvedLayer {
+        let layer = LayerNames {
             input_norm: "input_norm".to_owned(),
-            attention: crate::dynamic::ResolvedAttention::Gqa {
+            attention: AttentionNames::Gqa {
                 q: "q".to_owned(),
                 k: "k".to_owned(),
                 v: "v".to_owned(),
@@ -1474,11 +1549,11 @@ mod tests {
                 k_norm: Some("k_norm".to_owned()),
             },
             post_norm: "post_norm".to_owned(),
-            ffn: crate::dynamic::ResolvedFfn::Dense {
+            ffn: FfnNames::Dense(ExpertNames {
                 gate: "gate".to_owned(),
                 up: "up".to_owned(),
                 down: "down".to_owned(),
-            },
+            }),
         };
         let inputs: Vec<Vec<f32>> = (0..2)
             .map(|step| {

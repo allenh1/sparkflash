@@ -72,6 +72,7 @@ use sparkflash_model::{
 };
 pub(crate) use sparkflash_ops::gemv::CudaHandle;
 use sparkflash_weights::linalg::ScaleGrid;
+use sparkflash_weights::rank_file::fnv1a;
 use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
 use sparkflash_weights::tp::{TpLayout, TpRuntime};
 use sparkflash_weights::{WeightSource, check_length};
@@ -86,6 +87,7 @@ mod dflash;
 mod fusion;
 mod prefill;
 pub(crate) mod tp;
+mod walk;
 
 use dflash::DFLASH2_STEP_COST;
 pub use dflash::embedded_dflash2_cubin;
@@ -97,10 +99,11 @@ pub use prefill::{
 };
 use prefill::{PrefillKernels, PrefillScratch, Projection};
 use sparkflash_ops::attention::{GQA_GROUP_KERNELS, gqa_group_shared_bytes};
+use sparkflash_ops::calls::{self, Call, RmsNorm};
 pub use sparkflash_ops::dflash::{DraftDevice, DraftScratch, GpuDflash2};
 pub use sparkflash_ops::gemv::gemv_e4m3;
 use sparkflash_ops::gemv::gemv_e4m3_tile;
-pub use tp::{reduce_two_shot, splits_two_shot};
+use sparkflash_ops::packed::{Form, PackedSet, Placement};
 
 /// Whether `SPARKFLASH_QWEN4_PROBE=hash` asks every probe for a hash of its buffer's bytes
 /// instead of the finite check: two runs of one prompt then diff line by line, and the first line
@@ -108,13 +111,6 @@ pub use tp::{reduce_two_shot, splits_two_shot};
 fn probe_hashing() -> bool {
     sparkflash_model::active_profile().diagnostics.probe
         == Some(sparkflash_model::profile::ProbeMode::Hash)
-}
-
-/// 64-bit FNV-1a over a probed buffer's bytes.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// Per-stage device timing, enabled with `SPARKFLASH_QWEN4_PROF`.
@@ -194,12 +190,9 @@ mod prof {
     }
 }
 
-/// The QSA selection buffer the attention kernel reserves, in tokens.
-///
-/// Mirrors Q4E_MAX_SELECTED in kernels/qwen4_exp_sm121.cu. The released configuration selects at
-/// most 2,051 (512 complete blocks of four plus the incomplete tail), so the margin is small on
-/// purpose: a configuration that outgrows it is refused here rather than writing past the buffer.
-pub const MAX_SELECTED_TOKENS: usize = 2304;
+/// The QSA selection buffer and the selection kernel's pools: the shared indexer's
+/// (`Q4E_MAX_SELECTED`, `Q4E_MAX_BUDGET`), refused here when a configuration outgrows them.
+pub use sparkflash_ops::indexer::{MAX_BUDGET_BLOCKS, MAX_SELECTED_TOKENS};
 
 /// Per-row activation buffers a session exposes to a batch, in one canonical order.
 const SCRATCH_SLOTS: usize = 48;
@@ -228,19 +221,11 @@ pub(super) fn fill_plain_injection(
     cuda.copy_htod(&pointer, &ones)
 }
 
-/// Keys a q4e_attn_full CTA takes a pass (Q4E_FULL_TILE).
-pub const FULL_ATTENTION_TILE: usize = 256;
-
-/// The most CTAs q4e_attn_full splits one row's context over (Q4E_FULL_SPLITS).
-pub const FULL_ATTENTION_SPLITS: usize = 16;
-
-/// The splits a row that sees `visible` positions takes (q4e_full_splits).
-#[must_use]
-pub fn full_attention_splits(visible: usize) -> usize {
-    visible
-        .div_ceil(FULL_ATTENTION_TILE)
-        .clamp(1, FULL_ATTENTION_SPLITS)
-}
+// The split full attention's tile, split count and rule are the shared call's
+// ([sparkflash_ops::calls::FullAttention]).
+pub use sparkflash_ops::calls::{
+    FULL_ATTENTION_SPLITS, FULL_ATTENTION_TILE, full_attention_splits,
+};
 
 /// The rows an MTP verify forward takes at most: the token being decoded and two chained drafts.
 const MTP_VERIFY_ROWS: usize = 3;
@@ -252,8 +237,6 @@ pub const MAX_LOWRANK: usize = 1024;
 /// (Q4E_MAX_INTERMEDIATE).
 pub const MAX_INTERMEDIATE: usize = 1024;
 
-/// The number of indexer blocks the selection kernel folds into (Q4E_MAX_BUDGET).
-pub const MAX_BUDGET_BLOCKS: usize = 1024;
 /// The indexer heads (Q4E_QSA_MAX_HEADS) and channels a pooled key scores against.
 pub const MAX_INDEXER_HEADS: usize = 8;
 /// The widest indexer head the kernel holds (Q4E_QSA_HEAD_DIM).
@@ -552,7 +535,7 @@ struct Kernels {
     hyper_mix: Kernel,
     hyper_inject: Kernel,
     inject: Kernel,
-    /// The two-shot all-reduce's in-place sum of this rank's chunk ([tp::reduce_two_shot]).
+    /// The row sums' in-place sum of this rank's chunk ([sparkflash_ops::tp::RowSums]).
     sum_slots: Kernel,
     swiglu: Kernel,
     router: Kernel,
@@ -734,22 +717,10 @@ impl Kernels {
 
 /// The routed-expert token kernels stage Q4E_MEMBER_GROUP rows of their activation in dynamic
 /// shared memory, one padded float a column group (kernels/qwen4_moe_sm121.cu).
-const MOE_SMEM_STRIDE: usize = 33;
-const MOE_MEMBER_GROUP: usize = 2;
-
-/// The dynamic shared memory a routed-expert token launch reserves: the deeper of its gate/up
-/// (hidden wide) and down (intermediate wide) staging, for the largest geometry the config
-/// serves. The kernel computes the same padded stride from the width it is launched with.
+/// The dynamic shared memory a routed-expert token launch reserves, for the largest geometry the
+/// config serves: the shared token rule ([sparkflash_ops::moe::token::stage_bytes]).
 fn moe_expert_stage_bytes(config: &Qwen4ExpConfig) -> Result<u32, String> {
-    let pad = |columns: usize| columns.div_ceil(32) * MOE_SMEM_STRIDE;
-    let rows = pad(config.hidden_size).max(pad(config.moe_intermediate_size));
-    let bytes = MOE_MEMBER_GROUP * rows * 4;
-    // A reservation past 4 GiB cannot be expressed in cuFuncSetAttribute's int; refusing is the
-    // only honest answer, because a 0 here would load the plain kernel and silently fall back to
-    // the global staging path.
-    u32::try_from(bytes).map_err(|_| {
-        format!("the routed-expert staging reservation of {bytes} bytes does not fit 32 bits")
-    })
+    sparkflash_ops::moe::token::stage_bytes(config.hidden_size, config.moe_intermediate_size)
 }
 
 fn bytes_f32(bytes: &[u8], name: &str) -> Result<f32, String> {
@@ -2119,22 +2090,9 @@ pub struct Qwen4ExpDeviceBackend {
     context_limit: usize,
     /// The sessions-stepped-together engine, when the operator asked for one. Unset means every
     /// session runs its own forward on its own stream, the one-row-a-session path.
-    fused: Option<Fused>,
-}
-
-/// The engine a fused backend's sessions are handles on.
-enum Fused {
-    /// This rank alone ([Qwen4ExpDeviceBackend::enable_fusion]).
-    Local(Arc<sparkflash_runtime::FusedEngine<fusion::QwenFusion>>),
-    /// Rank 0 of a group: every lane's prompt and step is broadcast before it runs
-    /// ([Qwen4ExpDeviceBackend::enable_group_fusion]).
-    Group(
-        Arc<
-            sparkflash_runtime::FusedEngine<
-                sparkflash_runtime::GroupLanes<fusion::QwenFusion, sparkflash_runtime::TextWire>,
-            >,
-        >,
-    ),
+    /// The engine sessions are handles on, once [Qwen4ExpDeviceBackend::enable_fusion] or
+    /// [Qwen4ExpDeviceBackend::enable_group_fusion] ran.
+    fused: Option<sparkflash_runtime::Fusion<fusion::QwenFusion>>,
 }
 
 impl std::fmt::Debug for Qwen4ExpDeviceBackend {
@@ -2163,15 +2121,17 @@ impl sparkflash_ops::EngineBuilder for Qwen4ExpDeviceBackend {
 
     /// Open the Qwen arm from the shared execution plan.
     ///
-    /// The plan's own target and world gate the open ([EnginePlan::single_rank_context]), the
-    /// shared rank view then validates the checkpoint and proves both passes before a weight is
-    /// uploaded, and the arm opens the same plan for its numeric forward. A plan at another
-    /// target, at TP>1, or describing a different checkpoint never reaches a kernel launch; the
-    /// TP4 group opens its ranks through the pack's `OPEN_RANK` instead.
+    /// The plan's own target and world gate the open ([EnginePlan::single_rank_context]). The
+    /// caller has already run the plan's serving boot check — the serve path's `check_plan`
+    /// does so before any single-node arm opens — so the shared rank view validates the
+    /// checkpoint's tensors and kernels and records any unresolved part; the arm then opens the
+    /// same plan for its numeric forward. A plan at another target, at TP>1, or describing a
+    /// different checkpoint never reaches a kernel launch; the TP4 group opens its ranks through
+    /// the pack's `OPEN_RANK` instead.
     ///
     /// # Errors
     /// A plan this build's single-rank arm cannot open, a weight the plan names and the source
-    /// lacks, a part no catalogue kernel serves in either pass, or an arm-open refusal.
+    /// lacks, or an arm-open refusal.
     fn open(
         plan: &EnginePlan,
         weights: &dyn WeightSource,
@@ -2207,7 +2167,10 @@ impl Qwen4ExpDeviceBackend {
         // `plan.architecture().max_position_embeddings` silently served the full window whenever
         // the plan-aware path ran.
         let context = plan.admitted_context(requested_context)?;
-        let rank = sparkflash_ops::PartsDeviceRank::open(plan, weights, plan_context)?;
+        // The serve path's `check_plan` already ran the serving boot check over this plan, so
+        // the rank view does not repeat it (a synthetic fixture cannot pass a real-geometry gate).
+        let rank =
+            sparkflash_ops::PartsDeviceRank::open_after_boot_check(plan, weights, plan_context)?;
         let directory = weights.directory().ok_or_else(|| {
             sparkflash_ops::PlanError::Invalid(
                 "the Qwen arm needs the checkpoint directory beside its weight source".to_owned(),
@@ -2730,19 +2693,19 @@ impl Qwen4ExpDeviceBackend {
         if let Some(tp) = &tp {
             eprintln!(
                 "qwen4: rank {} of {}: {} query heads, {} GDN value heads, experts {} wide; {} collective",
-                tp.runtime.rank(),
-                tp.runtime.world(),
+                tp.runtime().rank(),
+                tp.runtime().world(),
                 local.num_attention_heads,
                 local.linear_num_value_heads,
                 local.moe_intermediate_size,
-                tp.runtime.label()
+                tp.runtime().label()
             );
         }
         // The prefill scan this rank's plan resolves: the arm launches the plan's kernel on the
         // plan's grid, so the boot check and the launch are one decision.
         let (world, rank) = tp
             .as_ref()
-            .map_or((1, 0), |tp| (tp.runtime.world(), tp.runtime.rank()));
+            .map_or((1, 0), |tp| (tp.runtime().world(), tp.runtime().rank()));
         // A head pair no prompt scan body takes (a fixture's narrow heads) keeps the refusal: the
         // token path still serves, and a prompt walk that reaches the scan refuses with it.
         let gdn_scan = match ScanPlan::for_architecture(
@@ -2779,11 +2742,13 @@ impl Qwen4ExpDeviceBackend {
         }
         let rewind = sparkflash_runtime::rewind()
             .map_err(|error| BackendError::new("qwen4_device", error))?;
+        let packed = pack_dense(&cuda, &weights)?;
         let shared = Arc::new(SequenceShared {
             cuda: CudaHandle::new(cuda),
             kernels: KernelSet(kernels),
             config: Arc::new(local),
             weights,
+            packed,
             dflash,
             prefill,
             pooled: std::sync::Mutex::new(None),
@@ -2827,15 +2792,15 @@ impl Qwen4ExpDeviceBackend {
                     "rank {} of {} steps fused lanes only as a group: every forward is a \
                      collective its group steps through together, so rank 0 broadcasts each \
                      step (enable_group_fusion) and the workers replay it (mirror_group)",
-                    tp.runtime.rank(),
-                    tp.runtime.world()
+                    tp.runtime().rank(),
+                    tp.runtime().world()
                 ),
             ));
         }
-        let arm = Arc::new(self.lanes(capacity)?);
-        self.fused = Some(Fused::Local(sparkflash_runtime::FusedEngine::start(
-            arm, capacity,
-        )?));
+        self.fused = Some(sparkflash_runtime::Fusion::local(
+            self.lanes(capacity)?,
+            capacity,
+        )?);
         Ok(())
     }
 
@@ -2855,14 +2820,12 @@ impl Qwen4ExpDeviceBackend {
         hub: sparkflash_comm::control::Tp4ControlHub,
     ) -> Result<(), BackendError> {
         self.group_rank()?;
-        let arm = Arc::new(sparkflash_runtime::GroupLanes::new(
+        self.fused = Some(sparkflash_runtime::Fusion::group(
             self.lanes(capacity)?,
-            sparkflash_runtime::watched_hub(hub)?,
+            hub,
             self.wire(),
-        ));
-        self.fused = Some(Fused::Group(sparkflash_runtime::FusedEngine::start(
-            arm, capacity,
-        )?));
+            capacity,
+        )?);
         Ok(())
     }
 
@@ -2961,22 +2924,23 @@ impl Qwen4ExpDeviceBackend {
             .cuda
             .copy_htod(&device_weight, &weight_bytes)
             .map_err(|error| BackendError::new("qwen4_device", error))?;
+        let norm = RmsNorm::new(
+            device_input.0,
+            device_weight.0,
+            device_output.0,
+            width,
+            1e-6,
+        )
+        .zero_centred(true)
+        .groups(width, true)
+        .call(1);
         self.shared
             .cuda
             .launch(
                 self.shared.kernels.rmsnorm,
-                (1, 1, 1),
-                (256, 1, 1),
-                &[
-                    device_input.0,
-                    device_weight.0,
-                    device_output.0,
-                    width as u64,
-                    width as u64,
-                    (1e-6f32).to_bits() as u64,
-                    1,
-                    1,
-                ],
+                norm.grid,
+                norm.block,
+                &norm.args,
             )
             .map_err(|error| BackendError::new("qwen4_device", error))?;
         let mut bytes = vec![0u8; width * 4];
@@ -3146,6 +3110,9 @@ struct DeviceSequence {
     linear_a: Deviceptr,
     linear_out: Deviceptr,
     logits: Deviceptr,
+    /// The widened row of the last prompt chunk whose head the runtime has not asked for yet
+    /// ([Self::deferred_logits]).
+    pending_head: Option<Deviceptr>,
     probabilities: Deviceptr,
     expert_indices: Deviceptr,
     /// The routed block order the shared plan writes, so the expert kernels need no inline sort.
@@ -3520,6 +3487,9 @@ struct SequenceShared {
     kernels: KernelSet,
     config: Arc<Qwen4ExpConfig>,
     weights: GpuWeights,
+    /// Packed copies of the layers' BF16 projections beside their rows ([pack_dense]), which the
+    /// few-row tensor-core tile reads for the same bits from three quarters of the bytes.
+    packed: PackedSet,
     /// The DFlash 2 drafter `SPARKFLASH_QWEN4_DFLASH2` names, which replaces the MTP head as the
     /// speculative drafter when it is loaded.
     dflash: Option<GpuDflash2>,
@@ -3561,7 +3531,7 @@ impl SequenceShared {
             .map_err(|error| BackendError::new("qwen4_device", error))
         };
         self.lanes.get(capacity, plan, |lanes| {
-            if self.tp.as_ref().is_none_or(|tp| tp.runtime.rank() == 0) {
+            if self.tp.as_ref().is_none_or(|tp| tp.runtime().rank() == 0) {
                 eprintln!(
                     "[qwen] rank 0: sequences of {capacity} positions back their caches as they \
                      grow: {}",
@@ -3599,13 +3569,93 @@ impl Drop for SequenceShared {
         }
         // A sequence still alive gives its chunks back when it goes.
         self.lanes.drain(&self.cuda);
-        if let Some(tp) = &self.tp {
-            self.cuda.free_buffers(&[&tp.slots]);
+        if let Some(tp) = &mut self.tp {
+            tp.sums.release(&self.cuda);
         }
+        let packed: Vec<Deviceptr> = self.packed.allocations().collect();
+        self.cuda.free_buffers(&packed.iter().collect::<Vec<_>>());
     }
 }
 
+/// The smallest BF16 projection the arm packs: one of at least 2^20 weights. A smaller one is
+/// a sliver of a step's bytes and not worth an arena entry.
+const PACK_MIN_WEIGHTS: usize = 1 << 20;
+
+/// Packs the layers' BF16 projections that the few-row tensor-core tile (q4p_dense_rows) reads,
+/// beside their rows: each layer's attention or GDN projections, its shared expert and its
+/// router, and the hyper-connection's bottleneck, the ones of at least [PACK_MIN_WEIGHTS] weights
+/// whose shape the tile and the form both take. The bulk prefill's MMA and every token kernel
+/// keep reading the BF16 rows, which stay. Every packed matrix is unpacked and compared with its
+/// BF16 rows here, and one differing word refuses the load. `SPARKFLASH_DENSE_WEIGHTS=checkpoint` packs
+/// nothing.
+fn pack_dense(cuda: &Cuda, weights: &GpuWeights) -> Result<PackedSet, BackendError> {
+    let refusal = |error: String| BackendError::new("qwen4_device", error);
+    let mut set = PackedSet::new(Form::from_env().map_err(refusal)?, Placement::Beside).tiled();
+    fn bf16(matrix: &Dense) -> Option<&GpuMat> {
+        match matrix {
+            Dense::Bf16(matrix) => Some(matrix),
+            Dense::Fp8(_) => None,
+        }
+    }
+    let mut candidates: Vec<&GpuMat> = Vec::new();
+    for layer in &weights.layers {
+        match &layer.branch {
+            GpuBranch::Linear {
+                in_qkv,
+                in_z,
+                out_proj,
+                ..
+            } => candidates.extend([in_qkv, in_z, out_proj].into_iter().filter_map(bf16)),
+            GpuBranch::Sparse {
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                ..
+            } => candidates.extend(
+                [q_proj, k_proj, v_proj, o_proj]
+                    .into_iter()
+                    .filter_map(bf16),
+            ),
+        }
+        let moe = &layer.moe;
+        candidates.extend(
+            [&moe.shared, &moe.shared_up, &moe.shared_down]
+                .into_iter()
+                .filter_map(bf16),
+        );
+        candidates.push(&moe.router);
+        candidates.extend(
+            [&layer.attn_hyper, &layer.mlp_hyper]
+                .into_iter()
+                .filter_map(|hyper| hyper.mix.as_ref().map(|mix| &mix.down)),
+        );
+    }
+    let matrices: Vec<(Deviceptr, usize, usize)> = candidates
+        .into_iter()
+        .filter(|matrix| {
+            matrix.rows.is_multiple_of(32)
+                && matrix.rows * matrix.columns >= PACK_MIN_WEIGHTS
+                && sparkflash_ops::packed::packable(matrix.rows, matrix.columns)
+        })
+        .map(|matrix| (matrix.pointer, matrix.rows, matrix.columns))
+        .collect();
+    if matrices.is_empty() || Form::from_env().map_err(refusal)? == Form::Checkpoint {
+        eprintln!("qwen4: {}", set.summary());
+        return Ok(set);
+    }
+    let kernels = sparkflash_ops::packed::Kernels::load(cuda).map_err(refusal)?;
+    set.pack(cuda, &kernels, &matrices, 0).map_err(refusal)?;
+    eprintln!("qwen4: {}", set.summary());
+    Ok(set)
+}
+
 impl DeviceSequence {
+    /// Launch a typed call of the shared token kernels ([sparkflash_ops::calls]).
+    fn call<const N: usize>(&self, kernel: Kernel, call: Call<N>) -> Result<(), BackendError> {
+        self.launch(kernel, call.grid, call.block, &call.args)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch(
         &self,
@@ -3943,25 +3993,18 @@ impl DeviceSequence {
         output: Deviceptr,
         batch: usize,
     ) -> Result<(), BackendError> {
-        const WARPS: usize = 8;
         let mut base = 0usize;
         while base < batch {
             let count = GEMV_MAX_BATCH.min(batch - base);
-            // Two rows a warp for a batch, one for a single row: the grid must match the kernel's
-            // row-to-warp mapping or half the blocks exit unused.
-            let rows_per_block = if count > 1 { WARPS * 2 } else { WARPS };
-            self.launch(
+            self.call(
                 self.backend.kernels.gemv_bf16,
-                (matrix.rows.div_ceil(rows_per_block) as u32, 1, 1),
-                ((WARPS * 32) as u32, 1, 1),
-                &[
+                sparkflash_ops::calls::gemv_bf16(
                     matrix.pointer.0,
                     input.offset(base * matrix.columns * 4).0,
                     output.offset(base * matrix.rows * 4).0,
-                    matrix.rows as u64,
-                    matrix.columns as u64,
-                    count as u64,
-                ],
+                    (matrix.rows, matrix.columns),
+                    count,
+                ),
             )?;
             base += count;
         }
@@ -4007,22 +4050,15 @@ impl DeviceSequence {
                 ],
             );
         }
-        // Two rows a warp for a batch, one for a single row: the grid must match the kernel's
-        // row-to-warp mapping or half the blocks exit unused.
-        const WARPS: usize = 8;
-        let rows_per_block = if batch > 1 { WARPS * 2 } else { WARPS };
-        self.launch(
+        self.call(
             self.backend.kernels.gemv_bf16,
-            (matrix.rows.div_ceil(rows_per_block) as u32, 1, 1),
-            ((WARPS * 32) as u32, 1, 1),
-            &[
+            sparkflash_ops::calls::gemv_bf16(
                 matrix.pointer.0,
                 input.0,
                 output.0,
-                matrix.rows as u64,
-                matrix.columns as u64,
-                batch as u64,
-            ],
+                (matrix.rows, matrix.columns),
+                batch,
+            ),
         )
     }
 
@@ -4165,21 +4201,16 @@ impl DeviceSequence {
         weight_per_group: bool,
         batch: usize,
     ) -> Result<(), BackendError> {
-        self.launch(
-            self.backend.kernels.rmsnorm,
-            (((batch * width) / group) as u32, 1, 1),
-            (256, 1, 1),
-            &[
-                input.0,
-                weight.0,
-                output.0,
-                width as u64,
-                group as u64,
-                (self.backend.config.rms_norm_eps as f32).to_bits() as u64,
-                u64::from(zero_centred),
-                u64::from(weight_per_group),
-            ],
+        let norm = RmsNorm::new(
+            input.0,
+            weight.0,
+            output.0,
+            width,
+            self.backend.config.rms_norm_eps as f32,
         )
+        .zero_centred(zero_centred)
+        .groups(group, weight_per_group);
+        self.call(self.backend.kernels.rmsnorm, norm.call(batch))
     }
 
     fn hyper(
@@ -4429,15 +4460,9 @@ impl DeviceSequence {
             } else {
                 self.hyper.offset((row - 1) * width * 4)
             };
-            self.launch(
+            self.call(
                 self.backend.kernels.copy_flat,
-                (width.div_ceil(256).max(1) as u32, 1, 1),
-                (256, 1, 1),
-                &[
-                    self.mtp_rows.offset(row * width * 4).0,
-                    source.0,
-                    width as u64,
-                ],
+                calls::copy(self.mtp_rows.offset(row * width * 4).0, source.0, width),
             )?;
         }
         Ok(())
@@ -4446,26 +4471,22 @@ impl DeviceSequence {
     /// Carry the drafted layer's own widened row into the MTP's stash, for the chained proposal.
     fn stash_mtp_hyper(&self) -> Result<(), BackendError> {
         let width = self.backend.config.hyper_width();
-        self.launch(
+        self.call(
             self.backend.kernels.copy_flat,
-            (width.div_ceil(256).max(1) as u32, 1, 1),
-            (256, 1, 1),
-            &[self.mtp_stash.0, self.mtp_hyper.0, width as u64],
+            calls::copy(self.mtp_stash.0, self.mtp_hyper.0, width),
         )
     }
 
     /// Carry this forward's last widened row into the MTP's stash for the next batch.
     fn stash_last_hyper(&self, count: usize) -> Result<(), BackendError> {
         let width = self.backend.config.hyper_width();
-        self.launch(
+        self.call(
             self.backend.kernels.copy_flat,
-            (width.div_ceil(256).max(1) as u32, 1, 1),
-            (256, 1, 1),
-            &[
+            calls::copy(
                 self.mtp_stash.0,
                 self.hyper.offset((count - 1) * width * 4).0,
-                width as u64,
-            ],
+                width,
+            ),
         )
     }
 
@@ -4520,18 +4541,14 @@ impl DeviceSequence {
             ],
         )?;
         for (t, &token) in tokens.iter().enumerate() {
-            self.launch(
+            self.call(
                 kernels.embed,
-                (flat(hidden), 1, 1),
-                (256, 1, 1),
-                &[
+                calls::embed(
                     weights.embed.pointer.0,
                     self.mtp_embed.offset(t * hidden * 4).0,
-                    u64::from(token),
-                    hidden as u64,
-                    hidden as u64,
-                    0,
-                ],
+                    token,
+                    (hidden, hidden),
+                ),
             )?;
         }
         self.norm(
@@ -4546,11 +4563,9 @@ impl DeviceSequence {
         )?;
         self.gemv(&mtp.fc_embedding, self.mtp_embed, self.mixed, batch)?;
         self.gemv(&mtp.fc_hidden, self.mtp_folded, self.mtp_embed, batch)?;
-        self.launch(
+        self.call(
             kernels.add,
-            (flat(batch * hidden), 1, 1),
-            (256, 1, 1),
-            &[self.mixed.0, self.mtp_embed.0, (batch * hidden) as u64],
+            calls::add(self.mixed.0, self.mtp_embed.0, batch * hidden),
         )?;
         self.launch(
             kernels.widen_streams,
@@ -4747,22 +4762,13 @@ impl DeviceSequence {
             ],
         )?;
         self.probe_finite(index, "ple_conv_out", self.ple_conv_out, batch * width)?;
-        let add_blocks = (batch * width).div_ceil(256).max(1) as u32;
-        self.launch(
+        self.call(
             kernels.add,
-            (add_blocks, 1, 1),
-            (256, 1, 1),
-            &[
-                self.ple_gated.0,
-                self.ple_conv_out.0,
-                (batch * width) as u64,
-            ],
+            calls::add(self.ple_gated.0, self.ple_conv_out.0, batch * width),
         )?;
-        self.launch(
+        self.call(
             kernels.add,
-            (add_blocks, 1, 1),
-            (256, 1, 1),
-            &[self.hyper.0, self.ple_gated.0, (batch * width) as u64],
+            calls::add(self.hyper.0, self.ple_gated.0, batch * width),
         )?;
         self.probe_finite(index, "after_ple", self.hyper, batch * width)?;
         self.prof_mark("ple")?;
@@ -4890,18 +4896,15 @@ impl DeviceSequence {
         self.token_staging
             .write_at(0, bytemuck::cast_slice::<u32, u8>(tokens))
             .map_err(|error| BackendError::new("qwen4_device", error))?;
-        self.launch(
+        self.call(
             kernels.embed,
-            (width.div_ceil(256).max(1) as u32, batch as u32, 1),
-            (256, 1, 1),
-            &[
+            calls::embed_rows(
                 weights.embed.pointer.0,
                 self.hyper.0,
-                0,
-                config.hidden_size as u64,
-                width as u64,
                 self.token_staging.device().0,
-            ],
+                (config.hidden_size, width),
+                batch,
+            ),
         )?;
         cuda.record_event_on(self.clock(), &self.tokens_staged.0)
             .map_err(|error| BackendError::new("qwen4_device", error))?;
@@ -4965,7 +4968,12 @@ impl DeviceSequence {
         } else if self.own_rows.is_some() {
             self.gather_features()?;
         }
-        let last_hyper = match logit_rows {
+        // The prompt walk defers its head to the last chunk: it asks for the last row's widened
+        // residual here and runs the mixer, the language head and the read-back in
+        // [Self::deferred_logits], when the runtime heads the finished prompt.
+        let defer = logit_rows == usize::MAX;
+        let head_rows = if defer { 1 } else { logit_rows };
+        let last_hyper = match head_rows {
             0 => None,
             rows => Some(self.head_rows(batch, rows)?),
         };
@@ -4976,17 +4984,45 @@ impl DeviceSequence {
             self.position += batch;
             return Ok(None);
         };
-        // The head sees only the logit rows; in a decode or a verify they are every row.
-        self.probe_rows = logit_rows;
-        let (mixed, _) = self.hyper(&weights.mixer, last_hyper, false, logit_rows)?;
-        self.gemv(&weights.lm_head, mixed, self.logits, logit_rows)?;
-        self.probe_finite(48, "logits", self.logits, config.vocab_size * logit_rows)?;
-        self.prof_mark("lm_head")?;
-        let logits = self.read_logits(logit_rows)?;
-        self.prof_mark("logits_dtoh")?;
+        if defer {
+            self.pending_head = Some(last_hyper);
+            prof::report(self.position + batch - 1, batch);
+            self.position += batch;
+            return Ok(None);
+        }
+        let logits = self.finish_head(last_hyper, head_rows)?;
         prof::report(self.position + batch - 1, batch);
         self.position += batch;
         Ok(Some(logits))
+    }
+
+    /// Fold the last row(s) of a forward into logits: the mixer, the language head and the
+    /// read-back. A prompt walk stores the last chunk's widened row and calls this from
+    /// [Self::deferred_logits], so a chunk's head does not run until the prompt ends.
+    fn finish_head(
+        &mut self,
+        last_hyper: Deviceptr,
+        rows: usize,
+    ) -> Result<Vec<f32>, BackendError> {
+        let config = Arc::clone(&self.backend.config);
+        let weights = &self.backend.weights;
+        // The head sees only the logit rows; in a decode or a verify they are every row.
+        self.probe_rows = rows;
+        let (mixed, _) = self.hyper(&weights.mixer, last_hyper, false, rows)?;
+        self.gemv(&weights.lm_head, mixed, self.logits, rows)?;
+        self.probe_finite(48, "logits", self.logits, config.vocab_size * rows)?;
+        self.prof_mark("lm_head")?;
+        let logits = self.read_logits(rows)?;
+        self.prof_mark("logits_dtoh")?;
+        Ok(logits)
+    }
+
+    /// The logits the last deferred prompt chunk left: the head the prompt walk did not run.
+    fn deferred_logits(&mut self) -> Result<Vec<f32>, BackendError> {
+        let hyper = self.pending_head.take().ok_or_else(|| {
+            BackendError::new("qwen4_device", "the prompt walk left no deferred head row")
+        })?;
+        self.finish_head(hyper, 1)
     }
 
     /// The first `rows` rows of the logits buffer, copied straight into the vector they are
@@ -5175,11 +5211,9 @@ impl DeviceSequence {
         let mut at = 0usize;
         for conv in self.gdn_conv.iter().flatten() {
             let snapshot = region.offset(at * 4);
-            self.launch(
+            self.call(
                 kernels.copy_flat,
-                (conv_elems.div_ceil(256).max(1) as u32, 1, 1),
-                (256, 1, 1),
-                &[conv.0, snapshot.0, conv_elems as u64],
+                calls::copy(conv.0, snapshot.0, conv_elems),
             )?;
             at += conv_elems;
         }
@@ -5192,11 +5226,9 @@ impl DeviceSequence {
                 continue;
             };
             let snapshot = region.offset(at * 4);
-            self.launch(
+            self.call(
                 kernels.copy_flat,
-                (ple_elems.div_ceil(256).max(1) as u32, 1, 1),
-                (256, 1, 1),
-                &[state.0, snapshot.0, ple_elems as u64],
+                calls::copy(state.0, snapshot.0, ple_elems),
             )?;
             at += ple_elems;
         }
@@ -5564,6 +5596,7 @@ impl DeviceSequence {
             position: 0,
             consumed: Vec::new(),
             prefill_cached: 0,
+            pending_head: None,
             prompting: None,
             score_stride,
             keys: buffers.keys,
@@ -6229,18 +6262,8 @@ impl ModelBackend for Qwen4ExpDeviceBackend {
     }
 
     fn open_session(&self) -> Result<Box<dyn ModelSession>, BackendError> {
-        match &self.fused {
-            Some(Fused::Local(engine)) => {
-                return engine
-                    .open()
-                    .map(|session| Box::new(session) as Box<dyn ModelSession>);
-            }
-            Some(Fused::Group(engine)) => {
-                return engine
-                    .open()
-                    .map(|session| Box::new(session) as Box<dyn ModelSession>);
-            }
-            None => {}
+        if let Some(fused) = &self.fused {
+            return fused.open();
         }
         DeviceSequence::allocate(Arc::clone(&self.shared), self.context_limit)
             .map(|session| Box::new(session) as Box<dyn ModelSession>)
@@ -6509,22 +6532,18 @@ pub fn device_self_test() -> Result<(), BackendError> {
         .map_err(|error| BackendError::new("qwen4_device", error))?;
     cuda.copy_htod(&device_weight, &weight_bytes)
         .map_err(|error| BackendError::new("qwen4_device", error))?;
-    cuda.launch(
-        kernels.rmsnorm,
-        (1, 1, 1),
-        (256, 1, 1),
-        &[
-            device_input.0,
-            device_weight.0,
-            device_output.0,
-            width as u64,
-            width as u64,
-            (1e-6f32).to_bits() as u64,
-            1,
-            1,
-        ],
+    let norm = RmsNorm::new(
+        device_input.0,
+        device_weight.0,
+        device_output.0,
+        width,
+        1e-6,
     )
-    .map_err(|error| BackendError::new("qwen4_device", error))?;
+    .zero_centred(true)
+    .groups(width, true)
+    .call(1);
+    cuda.launch(kernels.rmsnorm, norm.grid, norm.block, &norm.args)
+        .map_err(|error| BackendError::new("qwen4_device", error))?;
     let mut bytes = vec![0u8; width * 4];
     cuda.copy_dtoh(&mut bytes, &device_output)
         .map_err(|error| BackendError::new("qwen4_device", error))?;

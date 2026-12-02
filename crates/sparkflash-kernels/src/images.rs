@@ -253,9 +253,14 @@ impl Image {
                 "q4e_shared_gate_up",
                 "q4e_sum_slots",
                 "q4e_swiglu",
+                "q4e_swiglu_clamped",
                 "q4e_unpack_bf16",
                 "q4e_widen_streams",
                 "q4e_zero",
+                // kernels/opt_exchange_sm121.cuh: the direct-RDMA exchange's device side, every
+                // TP group's doorbell leg (sparkflash_ops::doorbell).
+                "opt_exchange_collect",
+                "opt_exchange_stage_bf16",
             ],
             Self::Qwen4Attn => &[
                 "q4e_attn",
@@ -271,10 +276,15 @@ impl Image {
             ],
             Self::Qwen4Moe => &[
                 "q4e_expert_down",
+                "q4e_expert_down_bf16",
                 "q4e_expert_down_fp8",
                 "q4e_expert_gate_up",
+                "q4e_expert_gate_up_bf16",
+                "q4e_expert_gate_up_bf16_clamped",
                 "q4e_expert_gate_up_fp8",
+                "q4e_expert_gate_up_fp8_clamped",
                 "q4e_moe_combine",
+                "q4e_route",
                 "q4e_router",
             ],
             Self::Qwen4Prefill => &[
@@ -356,6 +366,7 @@ impl Image {
                 "q4e_expert_gemv_e4m3_block",
                 "q4e_gemv_tiled_bf16_parts",
                 "q4e_gemv_tiled_e4m3_block",
+                "q4e_gemv_tiled_packed_parts",
                 "q4e_glm_index_scores",
                 "q4e_glm_mla_absorb",
                 "q4e_glm_mla_attend",

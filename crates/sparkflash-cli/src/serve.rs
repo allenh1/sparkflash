@@ -190,6 +190,8 @@ mod inkling_group;
 pub use device::DeviceServeOptions;
 #[cfg(feature = "tp4-serve")]
 use sparkflash_comm::control::*;
+#[cfg(test)]
+mod dense_parity;
 pub(crate) mod dynamic;
 mod dynamic_host;
 mod pack;
@@ -721,6 +723,9 @@ pub struct ServeOptions {
     /// default of 1 is the serial path; a value above 1 is refused for the V4.1 reference engine,
     /// which has its own [Self::continuous_batching] scheduler.
     pub concurrency: usize,
+    /// Whether `--concurrency` was given, so an arm with its own lane default (the shared dense
+    /// device arm's) tells an operator's 1 from the default.
+    pub concurrency_set: bool,
     /// Step the packed model's concurrent sessions as one batch over the weights.
     ///
     /// Only the Qwen3.8-Flash-Next device arm implements it; a packed backend without a fused
@@ -876,6 +881,9 @@ impl ServeOptions {
             1
         });
         let packed = pack.is_some_and(pack::Pack::is_arm);
+        // A model no pack names resolves through the dynamic path, whose shared dense device arm
+        // steps lanes; the dynamic path refuses the lane knobs for every other family it serves.
+        let dynamic_model = pack.is_none() && cli.model.is_some() && !cli.synthetic;
         let group = group_from_cli(
             cli.rank,
             cli.world,
@@ -1063,7 +1071,7 @@ impl ServeOptions {
         // The Inkling device group fuses its own lanes: rank 0's engine steps every waiting
         // request's row in one walk and broadcasts each step, so the group takes both knobs.
         let fused_group = fuse_batch && group.is_some();
-        if fuse_batch && !packed && !fused_group {
+        if fuse_batch && !packed && !fused_group && !dynamic_model {
             return Err("--fuse-batch is the packed model\u{27}s knob; the V4.1 engine batches with --continuous-batching".to_owned());
         }
         if fuse_batch && concurrency < 2 {
@@ -1080,7 +1088,12 @@ impl ServeOptions {
         }
         // Dory's latent-recurrence group holds one sequence lane a concurrent request on every
         // rank; one Dory process stays serial.
-        if !packed && concurrency != 1 && cli.recurrence_rank.is_none() && !fused_group {
+        if !packed
+            && concurrency != 1
+            && cli.recurrence_rank.is_none()
+            && !fused_group
+            && !dynamic_model
+        {
             return Err(
                 "--concurrency is the packed-model host driver's knob; the V4.1 engine uses --continuous-batching/--max-batch"
                     .to_owned(),
@@ -1195,17 +1208,14 @@ impl ServeOptions {
             if cli.device_token_live {
                 unsupported.push("--device-token-live");
             }
-            // Every pack with a serving arm brings a tensor-parallel arm too; any other id is
-            // refused by name when it is served, and the group flags stay off its surface.
+            // Every pack with a serving arm brings a tensor-parallel arm too. Any other id is a
+            // dynamically resolved checkpoint, whose route serves a --tp4-rank group on the
+            // shared dense device arm and refuses it by name for every other family.
             let pack = pack::Pack::named(model);
             #[cfg(feature = "tp4-serve")]
             let in_group = cli.tp4_rank.is_some() || group.is_some();
             #[cfg(not(feature = "tp4-serve"))]
             let in_group = group.is_some();
-            #[cfg(feature = "tp4-serve")]
-            if cli.tp4_rank.is_some() && pack.is_none() {
-                unsupported.push("--tp4-rank");
-            }
             if !unsupported.is_empty() {
                 return Err(format!(
                     "--model {model} serves its own pack: {} cannot be combined with it",
@@ -1262,6 +1272,7 @@ impl ServeOptions {
                 continuous_batching: cli.continuous_batching,
                 max_batch,
                 concurrency,
+                concurrency_set: cli.concurrency.is_some(),
                 fuse_batch,
                 kv_budget_gib: cli.kv_budget_gib,
                 element_limit,
@@ -4137,6 +4148,18 @@ fn tp4_rank_config(
         "--tp4-rank requires --checkpoint DIR: the four ranks serve one released sharded checkpoint"
             .to_owned()
     })?;
+    // The context belongs to the arm being served: `--model` names it, else the checkpoint's own
+    // configuration does. A group with no pack (a dynamic family) sizes its own state, and the
+    // default arm is the fallback.
+    let pack = options
+        .model
+        .as_deref()
+        .and_then(pack::Pack::named)
+        .or_else(|| pack::Pack::detect(&pack::checkpoint_directory(&checkpoint)));
+    let default_context = pack.map_or(
+        sparkflash_model::descriptor::V41_CONTEXT_TOKENS,
+        pack::Pack::default_context,
+    );
     Ok(Tp4RankConfig {
         rank: tp4.rank,
         world_size: tp4.world_size,
@@ -4145,9 +4168,7 @@ fn tp4_rank_config(
         control_port: tp4.control_port,
         checkpoint,
         element_limit: options.element_limit,
-        context: options
-            .context
-            .unwrap_or(sparkflash_model_glm5_next::DEFAULT_DEVICE_CONTEXT),
+        context: options.context.unwrap_or(default_context),
         timeout,
     })
 }
@@ -4645,9 +4666,51 @@ fn open_pack_collective(
         crate::tp4_host::tp4_seams(config.rank, config.world_size, transport, Wire::F32);
     if let Some(reduce) = reduce {
         collective = Box::new(crate::tp4_reduce::DeviceExchange::new(collective, reduce)?);
+        collective = with_group_doorbell(collective, config)?;
     }
     let tp = TpRuntime::new(layout, collective).map_err(|error| error.to_string())?;
     Ok((tp, BitGatherHandle::new(gather)))
+}
+
+/// `collective` with the direct-RDMA exchange in front of its NCCL device leg
+/// ([sparkflash_ops::doorbell]), the default for every pack model's group of two or more ranks.
+///
+/// The exchange's address table is the group's own `--tp4-peers` and its control port the one
+/// past the serve control port, unless `SPARK_COMM_PEERS` and `SPARK_COMM_CONTROL_PORT` say
+/// otherwise; `SPARKFLASH_EXCHANGE=nccl` keeps the NCCL group.
+#[cfg(feature = "tp4-serve")]
+fn with_group_doorbell(
+    collective: Box<dyn sparkflash_weights::tp::TpCollective>,
+    config: &Tp4RankConfig,
+) -> Result<Box<dyn sparkflash_weights::tp::TpCollective>, String> {
+    #[cfg(feature = "rdma")]
+    {
+        let control_port = config.control_port.checked_add(1).ok_or_else(|| {
+            format!(
+                "--tp4-control-port {} leaves no port for the direct-RDMA exchange's control plane; set SPARK_COMM_CONTROL_PORT",
+                config.control_port
+            )
+        })?;
+        let table = sparkflash_kernels::write_exchange::GroupTable {
+            peers: config.peers.iter().map(ToString::to_string).collect(),
+            control_port,
+        };
+        sparkflash_ops::doorbell::with_doorbell(collective, table)
+    }
+    #[cfg(not(feature = "rdma"))]
+    {
+        let _ = config;
+        match std::env::var("SPARKFLASH_EXCHANGE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("" | "0" | "nccl" | "off" | "NCCL" | "OFF") => Ok(collective),
+            Some(other) => Err(format!(
+                "SPARKFLASH_EXCHANGE={other:?}: this build has no direct-RDMA exchange (it was built without the rdma feature); unset it or say nccl"
+            )),
+        }
+    }
 }
 
 /// One GLM-5.3-Flash rank of a group as it comes off the disk: its weights, drafter and
@@ -8813,6 +8876,44 @@ mod tests {
 
     use super::*;
     use sparkflash_model_deepseek_v41::encoding::reference_tokenizer_path;
+
+    #[cfg(feature = "tp4-serve")]
+    #[test]
+    fn a_tp4_group_takes_the_context_from_the_arm_it_serves() {
+        let directory = tempfile::tempdir().expect("a temporary checkpoint");
+        for (model, expected) in [
+            (
+                sparkflash_model::descriptor::GLM53_FLASH_ID,
+                sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS,
+            ),
+            (
+                sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID,
+                sparkflash_model::descriptor::QWEN38_CONTEXT_TOKENS,
+            ),
+        ] {
+            let options = ServeOptions::parse(
+                [
+                    "--model",
+                    model,
+                    "--checkpoint",
+                    directory.path().to_str().expect("a UTF-8 path"),
+                    "--tp4-rank",
+                    "0",
+                    "--tp4-world-size",
+                    "2",
+                    "--tp4-peers",
+                    "127.0.0.1,127.0.0.2",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            )
+            .expect("the group options parse");
+            let tp4 = options.tp4.as_ref().expect("--tp4-rank is set");
+            let config =
+                tp4_rank_config(&options, tp4, Duration::from_secs(1)).expect("the rank config");
+            assert_eq!(config.context, expected, "{model}");
+        }
+    }
 
     #[test]
     fn a_window_is_reused_only_by_a_prompt_that_extends_all_of_it() {

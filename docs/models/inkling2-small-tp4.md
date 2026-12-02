@@ -728,7 +728,9 @@ broadcasts before each step, and the worker mirror. The control frames and the h
 `sparkflash-comm::control`, where the DeepSeek host group reads them too. Both moves were
 forced by the CLI's source-line ratchet (`sparkflash-ops/tests/one_stack.rs`, 34,000 lines):
 the CLI was already at 34,245 before this work, and the server would have taken it to 35,274. It is
-33,964 now, which is under the gate and not a licence to grow.
+33,964 at that point. The gate is waived for the m5/qwen-m4 stack
+([#101](https://github.com/allenh1/sparkflash/issues/101)) and the CLI is 36,659 lines at the
+stack's first slice, so the number is history, not a live ceiling.
 
 A group that names no `--context` admits 256K, not the released 1M window: every rank allocates
 its KV at the admitted context, and 1M is 8 GiB a rank. `--context` still reaches 1,048,576, and
@@ -1646,7 +1648,7 @@ of the widest matrix but the head. Before a group overwrites its BF16 rows, `q4e
 rebuilds the group and counts the words that differ from those rows. A single differing word
 refuses the rank. A prompt's tensor-core tiles read BF16, so `wide` and `gemm` unpack a
 projection into the scratch first; at an 8,192-row chunk that costs nothing measurable.
-`SPARKFLASH_INKLING_DENSE=bf16` keeps the checkpoint's rows, and any other value is refused.
+`SPARKFLASH_DENSE_WEIGHTS=checkpoint` keeps the checkpoint's rows (`packed`, the default, packs), and any other value is refused (the switch is shared with every arm that packs, `sparkflash_ops::packed`; its old names `SPARKFLASH_INKLING_DENSE` and `SPARKFLASH_BF16_FORM` are refused with a pointer to it).
 
 | standalone, one rank's slice (BF16 -> packed, every output word equal) | batch 1 | batch 4 |
 |---|---|---|

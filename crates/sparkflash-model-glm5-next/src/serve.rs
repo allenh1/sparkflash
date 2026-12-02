@@ -49,8 +49,8 @@ use sparkflash_model::{
 use sparkflash_ops::engine_plan::EnginePlan;
 use sparkflash_ops::sampler::Sampler;
 use sparkflash_runtime::{
-    ExpertUnionWall, FusedArm, FusedEngine, GroupLanes, Ledger, Mode, Opened, Part, Resume,
-    RoundArm, StepWall, Strategy, TextWire, mirror_until_the_group_ends, run_round, watched_hub,
+    ExpertUnionWall, FusedArm, Fusion, Ledger, Mode, Opened, Part, Resume, RoundArm, StepWall,
+    Strategy, TextWire, mirror_until_the_group_ends, run_round,
 };
 use sparkflash_weights::WeightSource;
 use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
@@ -58,26 +58,7 @@ use sparkflash_weights::tp::{BitGatherHandle, SingleRank, TpLayout, TpRuntime};
 
 use crate::config::Glm5NextConfig;
 use crate::device::{CudaHandle, DeviceRank, DeviceSequence, LatentCache, Prefill};
-
-/// How a session drafts, once the backend has been told to.
-#[derive(Debug, Clone)]
-struct SpecConfig {
-    /// The most drafts a step verifies.
-    drafts: usize,
-    /// The depth policy, when the drafter says how sure it is of each draft (the block drafter).
-    policy: Option<DepthPolicy>,
-}
-
-/// The backend's rank and the collectives every session's step runs through.
-struct Shared {
-    rank: Mutex<DeviceRank>,
-    tp: TpRuntime,
-    gather: BitGatherHandle,
-    eos: Vec<u32>,
-    /// Set once, before the first session opens: a session's sequence is a drafting one or it is
-    /// not, so the choice cannot change under a live session.
-    spec: OnceLock<SpecConfig>,
-}
+use crate::walk::{Shared, SpecConfig};
 
 /// The arm that steps GLM slots together, behind [sparkflash_runtime::FusedEngine].
 ///
@@ -119,15 +100,7 @@ pub struct Glm5NextDeviceBackend {
     context_limit: usize,
     /// Set by [Glm5NextDeviceBackend::enable_fusion] or [Glm5NextDeviceBackend::enable_group_fusion]:
     /// sessions become handles on this engine.
-    fused: Option<Fused>,
-}
-
-/// The engine a fused backend's sessions are handles on.
-enum Fused {
-    /// This rank alone.
-    Local(Arc<FusedEngine<GlmFusion>>),
-    /// Rank 0 of a group: every lane's prompt and step is broadcast before it runs.
-    Group(Arc<FusedEngine<GroupLanes<GlmFusion, TextWire>>>),
+    fused: Option<Fusion<GlmFusion>>,
 }
 
 impl GlmFusion {
@@ -383,7 +356,9 @@ impl FusedArm for GlmFusion {
     }
 
     fn ledger(&self) -> Ledger {
-        let mut ledger = Ledger::new("GLM");
+        let mut ledger = Ledger::from_declaration(
+            sparkflash_model::ledger_for_arm("GLM").expect("the GLM arm is declared"),
+        );
         ledger.set(Strategy::PromptParts, Mode::native("bulk prefill chunks"));
         let block = self
             .shared
@@ -407,6 +382,17 @@ impl FusedArm for GlmFusion {
             "a prompt that extends a lane's sequence; no rewind (SPARKFLASH_REWIND=off)"
         };
         ledger.set(Strategy::PrefixReuse, Mode::native(reuse));
+        ledger.set(
+            Strategy::Rewind,
+            if rewinds {
+                Mode::native("a prompt that goes back to the last prompt's end")
+            } else {
+                Mode::off(format!(
+                    "{}=off keeps no rewind point",
+                    sparkflash_runtime::REWIND_ENV
+                ))
+            },
+        );
         ledger
     }
 }
@@ -656,8 +642,7 @@ impl Glm5NextDeviceBackend {
     /// A slot the rank cannot allocate, a thread that cannot start, or a
     /// [sparkflash_runtime::JOINT_ROUNDS_ENV] that is neither on nor off.
     pub fn enable_fusion(&mut self, capacity: usize) -> Result<(), BackendError> {
-        let arm = Arc::new(self.lanes()?);
-        self.fused = Some(Fused::Local(FusedEngine::start(arm, capacity)?));
+        self.fused = Some(Fusion::local(self.lanes()?, capacity)?);
         Ok(())
     }
 
@@ -676,8 +661,7 @@ impl Glm5NextDeviceBackend {
         hub: Tp4ControlHub,
     ) -> Result<(), BackendError> {
         let wire = TextWire::new("glm", "GLM", self.context_limit);
-        let arm = Arc::new(GroupLanes::new(self.lanes()?, watched_hub(hub)?, wire));
-        self.fused = Some(Fused::Group(FusedEngine::start(arm, capacity)?));
+        self.fused = Some(Fusion::group(self.lanes()?, hub, wire, capacity)?);
         Ok(())
     }
 
@@ -815,15 +799,16 @@ impl sparkflash_ops::EngineBuilder for Glm5NextDeviceBackend {
 
     /// Open the GLM arm from the shared execution plan.
     ///
-    /// The plan's own target and world gate the open ([EnginePlan::single_rank_context]), the
-    /// shared rank view then validates the checkpoint and proves both passes before a weight is
-    /// uploaded, and the arm opens the same plan for its numeric forward. The TP4 group opens
-    /// its ranks through the pack's `OPEN_RANK` instead.
+    /// The plan's own target and world gate the open ([EnginePlan::single_rank_context]). The
+    /// caller has already run the plan's serving boot check — the serve path's `check_plan`
+    /// does so before any single-node arm opens — so the shared rank view validates the
+    /// checkpoint's tensors and kernels and records any unresolved part; the arm then opens the
+    /// same plan for its numeric forward. The TP4 group opens its ranks through the pack's
+    /// `OPEN_RANK` instead.
     ///
     /// # Errors
     /// A plan this build's single-rank arm cannot open, a weight the plan names and the source
-    /// lacks, a part no catalogue kernel serves in either pass, a checkpoint that does not
-    /// parse, or a device that does not open.
+    /// lacks, a checkpoint that does not parse, or a device that does not open.
     fn open(
         plan: &EnginePlan,
         weights: &dyn WeightSource,
@@ -834,7 +819,10 @@ impl sparkflash_ops::EngineBuilder for Glm5NextDeviceBackend {
         // must allocate its caches and advertise its descriptor at this width; the plan's
         // `max_position_embeddings` is the checkpoint ceiling, not the operator's request.
         let context = plan.admitted_context(context)?;
-        let rank = sparkflash_ops::PartsDeviceRank::open(plan, weights, plan_context)?;
+        // The serve path's `check_plan` already ran the serving boot check over this plan, so
+        // the rank view does not repeat it (a synthetic fixture cannot pass a real-geometry gate).
+        let rank =
+            sparkflash_ops::PartsDeviceRank::open_after_boot_check(plan, weights, plan_context)?;
         let directory = weights.directory().ok_or_else(|| {
             sparkflash_ops::PlanError::Invalid(
                 "the GLM arm needs the checkpoint directory beside its weight source".to_owned(),
@@ -868,18 +856,8 @@ impl ModelBackend for Glm5NextDeviceBackend {
     }
 
     fn open_session(&self) -> Result<Box<dyn ModelSession>, BackendError> {
-        match &self.fused {
-            Some(Fused::Local(engine)) => {
-                return engine
-                    .open()
-                    .map(|session| Box::new(session) as Box<dyn ModelSession>);
-            }
-            Some(Fused::Group(engine)) => {
-                return engine
-                    .open()
-                    .map(|session| Box::new(session) as Box<dyn ModelSession>);
-            }
-            None => {}
+        if let Some(fused) = &self.fused {
+            return fused.open();
         }
         let spec = self.shared.spec.get().cloned();
         let rank = self

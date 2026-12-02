@@ -62,6 +62,7 @@ pub(super) const DEEPSEEK_PROFILE_TOML: &str =
     include_str!("../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.toml");
 
 /// The carried profile of the Dory host-reference arm.
+#[cfg(test)]
 pub(super) const DORY_PROFILE_TOML: &str =
     include_str!("../../../sparkflash-model-dory/config/dory1_0_4b_bf16.toml");
 
@@ -71,15 +72,9 @@ pub(super) const DORY_PROFILE_TOML: &str =
 /// typed profile; a novel family gets `ModelProfile::default()` plus the declared environment
 /// overrides, which is the documented fallback (issue #17 step 2.2).
 pub(super) fn profile_toml_for_family(family: &str) -> Option<&'static str> {
-    match family {
-        "deepseek_v41" => Some(DEEPSEEK_PROFILE_TOML),
-        "qwen4_exp" | "qwen4_exp_text" => Some(QwenArm::PROFILE_TOML),
-        "qwen3_5_moe" | "qwen3_5_moe_text" => Some(Qwen36Arm::PROFILE_TOML),
-        "glm5_next" => Some(GlmArm::PROFILE_TOML),
-        "dory" => Some(DORY_PROFILE_TOML),
-        "inkling2" => Some(sparkflash_model_inkling2::PROFILE_TOML),
-        _ => None,
-    }
+    // The family spelling and the profile beside it are one fact in `ARMS`; a released pack's
+    // `PackArm::PROFILE_TOML` is the same TOML the table carries (a test holds them equal).
+    sparkflash_model::arm_for_family(family).and_then(|arm| arm.profile_toml())
 }
 
 /// Opens one rank of a pack's group stepping `lanes` fused lanes ([`PackArm::OPEN_LANES`]).
@@ -154,6 +149,18 @@ pub(super) trait PackArm {
     /// The pack's response dialect over the driver: its reasoning and tool channels.
     fn respond(driver: Arc<dyn ApiInferenceEngine>) -> Arc<dyn ApiInferenceEngine>;
 
+    /// Refuses a typed profile field this arm reads but cannot honour.
+    ///
+    /// The check runs wherever the profile is read, so the single-node arm and the group agree:
+    /// an unhonoured field is a boot refusal naming the switch, never a setting accepted and
+    /// dropped. The default honours every field.
+    ///
+    /// # Errors
+    /// A field this arm cannot serve.
+    fn check_profile(_profile: &ModelProfile) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Parse the carried profile and apply the process environment as overrides.
     ///
     /// The TOML is the source of truth; the environment only wins where an operator set one of
@@ -164,6 +171,8 @@ pub(super) trait PackArm {
             .map_err(|error| format!("the {} profile: {error}", Self::NAME))?;
         profile
             .apply_env(lookup)
+            .map_err(|error| format!("the {} profile: {error}", Self::NAME))?;
+        Self::check_profile(&profile)
             .map_err(|error| format!("the {} profile: {error}", Self::NAME))?;
         Ok(profile)
     }
@@ -485,6 +494,25 @@ impl PackArm for GlmArm {
     #[cfg(feature = "tp4-serve")]
     const OPEN_LANES: Option<GroupLanesOpen> = Some(open_glm_lanes);
 
+    fn check_profile(profile: &ModelProfile) -> Result<(), String> {
+        // The ledger's tensor-core decode row, the serving walk's capability and this refusal
+        // are one constant ([sparkflash_model_glm5_next::TOKEN_DECODE]), so the switch cannot be
+        // refused for a reason the boot ledger does not state.
+        let sparkflash_model::ledger::State::Off(why) = sparkflash_model_glm5_next::TOKEN_DECODE
+        else {
+            return Ok(());
+        };
+        if profile.decode.tensor_cores == Some(true) {
+            return Err(format!(
+                "the GLM arm ({}) cannot honour decode.tensor_cores = true: {why}. Set \
+                 SPARKFLASH_DECODE_MMA=off, or unset it, to run the row GEMV GLM serves; its \
+                 tensor-core decode is a later phase",
+                Self::MODEL_ID
+            ));
+        }
+        Ok(())
+    }
+
     fn write_fixture(directory: &Path) -> Result<Self::Config, String> {
         let config = Glm5NextConfig::tiny();
         sparkflash_model_glm5_next::checkpoint::write_synthetic_checkpoint(
@@ -754,6 +782,14 @@ impl Pack {
         self.descriptor().id.as_str()
     }
 
+    /// The context one sequence of this arm allocates when the operator gave no `--context`.
+    ///
+    /// It is the arm's own default from the registry, not another model's: the `--tp4-rank`
+    /// group used to take GLM's window whatever arm it served.
+    pub(super) fn default_context(self) -> usize {
+        self.descriptor().context_tokens
+    }
+
     /// The pack `model` names: a registry model id, weights id, family or id leaf, in any case.
     pub(super) fn named(model: &str) -> Option<Self> {
         let descriptor = sparkflash_model::find_model(model)?;
@@ -926,10 +962,10 @@ impl GlmDrafting {
 ///
 /// Either drafter says how sure it is of each draft (the block drafter's selector, the MTP
 /// layer's softmax), so the depth is DeepSeek's: adaptive unless `speculation.depth_policy` says
-/// fixed (`SPARKFLASH_GLM_DRAFT_POLICY`), at least `speculation.min_depth`, against the drafter's
-/// own step cost. The chain is `speculation.drafts` (`SPARKFLASH_GLM_DRAFTS`), else the whole
-/// block for a block drafter, else `speculation.depth` (`SPARKFLASH_GLM_SPEC_DEPTH`; the carried
-/// profile says 3), else 2. `speculation.enabled=false` (`SPARKFLASH_GLM_SPEC=off`) drafts
+/// fixed (`SPARKFLASH_DRAFT_POLICY`), at least `speculation.min_depth`, against the drafter's
+/// own step cost. The chain is `speculation.drafts` (`SPARKFLASH_DRAFT_DRAFTS`), else the whole
+/// block for a block drafter, else `speculation.depth` (`SPARKFLASH_DRAFT_DEPTH`; the carried
+/// profile says 3), else 2. `speculation.enabled=false` (`SPARKFLASH_DRAFT=off`) drafts
 /// nothing.
 ///
 /// # Errors
@@ -1535,6 +1571,26 @@ mod tests {
         "../../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json"
     );
     #[test]
+    fn the_arms_table_carries_the_same_profile_as_the_pack() {
+        for (family, toml) in [
+            ("deepseek_v41", DEEPSEEK_PROFILE_TOML),
+            ("qwen4_exp", QwenArm::PROFILE_TOML),
+            ("qwen4_exp_text", QwenArm::PROFILE_TOML),
+            ("qwen3_5_moe", Qwen36Arm::PROFILE_TOML),
+            ("glm5_next", GlmArm::PROFILE_TOML),
+            ("dory", DORY_PROFILE_TOML),
+            ("inkling2", sparkflash_model_inkling2::PROFILE_TOML),
+        ] {
+            assert_eq!(
+                profile_toml_for_family(family),
+                Some(toml),
+                "{family} moved out of ARMS"
+            );
+        }
+        assert_eq!(profile_toml_for_family("a_dynamic_family"), None);
+    }
+
+    #[test]
     fn every_carried_profile_parses_and_keeps_its_registry_identity() {
         for (name, toml) in [
             ("DeepSeek-V4.1-Flash", DEEPSEEK_PROFILE_TOML),
@@ -1578,12 +1634,26 @@ mod tests {
         assert_eq!(carried.speculation.depth, Some(7));
         let overridden = QwenArm::profile_from(|name| match name {
             "SPARKFLASH_QWEN4_PREFILL_CHUNK" => Some("2048".to_owned()),
-            "SPARKFLASH_QWEN4_SPEC_DEPTH" => Some("5".to_owned()),
+            "SPARKFLASH_DRAFT_DEPTH" => Some("5".to_owned()),
             _ => None,
         })
         .expect("an environment override is valid");
         assert_eq!(overridden.prefill.chunk, Some(2048));
         assert_eq!(overridden.speculation.depth, Some(5));
+    }
+
+    #[test]
+    fn glm_refuses_tensor_core_decode_where_its_profile_is_read() {
+        let error = GlmArm::profile_from(|name| match name {
+            "SPARKFLASH_DECODE_MMA" => Some("on".to_owned()),
+            _ => None,
+        })
+        .expect_err("GLM reads decode.tensor_cores and cannot honour it");
+        assert!(error.contains("GLM"), "{error}");
+        assert!(error.contains("SPARKFLASH_DECODE_MMA"), "{error}");
+        assert!(error.contains("row GEMV"), "{error}");
+        // The carried profile's decode.tensor_cores = false is accepted.
+        GlmArm::profile_from(|_| None).expect("the carried GLM profile boots");
     }
 
     #[test]
@@ -1985,5 +2055,17 @@ mod tests {
         .expect("the plan-aware GLM open serves the fixture");
         assert_eq!(backend.descriptor().context_tokens, context);
         assert_eq!(backend.context_limit(), context);
+    }
+
+    /// The entry, not the builder, proves a plan's served parts: the builder no longer repeats
+    /// the boot check, so `serve_host`'s `check_plan` must keep refusing a plan with a gap.
+    #[test]
+    fn the_serve_entry_boot_checks_a_plan_before_the_builder_opens_it() {
+        let directory = tempfile::tempdir().expect("a temporary Qwen checkpoint");
+        let config =
+            <QwenArm as PackArm>::write_fixture(directory.path()).expect("the Qwen fixture writes");
+        let error = check_plan::<QwenArm>(directory.path(), &config, 1)
+            .expect_err("the tiny fixture's parts have no catalogue body");
+        assert!(error.contains("cannot execute"), "{error}");
     }
 }
