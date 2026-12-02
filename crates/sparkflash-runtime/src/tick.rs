@@ -91,7 +91,9 @@ pub fn band(model: StepModel) -> crate::share::BandWall {
 /// The decoders' share of the device's time while long prompts prefill.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeShare {
+    /// The decoders' share of a step's time, as a fraction.
     pub most: f64,
+    /// How long a prompt may wait before the share applies (ms).
     pub deadline_ms: f64,
 }
 
@@ -176,8 +178,11 @@ pub fn prefill_order(prefills: impl IntoIterator<Item = (usize, usize)>) -> Vec<
 /// was last given up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneCandidate {
+    /// The lane's index in the group.
     pub lane: usize,
+    /// How many rows the sequence shares with this lane.
     pub shared: usize,
+    /// The tick at which the lane was last given up.
     pub used: u64,
 }
 
@@ -570,10 +575,15 @@ pub fn bulk_from(
 /// The scheduler's row caps, which [tick_rows] and [bulk_budget] read.
 #[derive(Clone, Copy, Debug)]
 pub struct TickRows {
+    /// The chunk a busy lane runs.
     pub busy_chunk: usize,
+    /// How many exact steps a busy lane runs.
     pub busy_exact_steps: usize,
+    /// The rows an exact step runs.
     pub exact_tick_rows: usize,
+    /// The most rows one step may hold.
     pub rows_max: usize,
+    /// The fewest rows a bulk chunk takes.
     pub chunk_min: usize,
 }
 
@@ -626,7 +636,10 @@ pub enum DecodePlan {
     /// The group shares one speculative step ([crate::share_rows]).
     Shared,
     /// Plain rows steps, one row a sequence, in this many groups of at most `rows_max`.
-    Plain { groups: usize },
+    Plain {
+        /// The number of groups the plain rows steps run in.
+        groups: usize,
+    },
 }
 
 /// Which decode step runs, from the number of decoding sequences and the switches that choose
@@ -656,6 +669,7 @@ pub fn decode_plan(
 /// replay's boundary decisions are the same on every host. It is `Send` because the tick engine
 /// that reads it runs on a serving thread.
 pub trait Clock: Send {
+    /// The current monotonic time in milliseconds.
     fn now_ms(&self) -> u64;
 }
 
@@ -666,6 +680,7 @@ pub struct InjectedClock {
 }
 
 impl InjectedClock {
+    /// A clock starting at `start_ms`.
     #[must_use]
     pub fn new(start_ms: u64) -> Self {
         Self {
@@ -673,6 +688,7 @@ impl InjectedClock {
         }
     }
 
+    /// Advance the clock by `ms`.
     pub fn advance(&self, ms: u64) {
         self.now.set(self.now.get() + ms);
     }
@@ -718,29 +734,46 @@ impl Clock for WallClock {
 pub enum Decision {
     /// A waiting sequence took a lane at `start` (its target and shared prefix included).
     Place {
+        /// The sequence that took the lane.
         seq: u64,
+        /// The lane it took.
         lane: usize,
+        /// The rows it shares with the lane.
         shared: usize,
+        /// The first position the prompt runs.
         start: usize,
+        /// The position the prompt ends at.
         target: usize,
+        /// Whether the run is a bulk chunk.
         bulk: bool,
     },
     /// A prefill chunk ran.
     Prefill {
+        /// The sequence the chunk belongs to.
         seq: u64,
+        /// The first position the chunk runs.
         from: usize,
+        /// The rows the chunk holds.
         rows: usize,
+        /// The position the prompt ends at.
         target: usize,
+        /// Whether the run is a bulk chunk.
         bulk: bool,
     },
     /// The tick's decode step.
     Decode {
+        /// The sequences in the step.
         seqs: usize,
+        /// The rows the step holds.
         rows: usize,
+        /// The plan the step chose, by name.
         plan: &'static str,
     },
     /// Whether a long chunk was held back for the decoders.
-    Hold { hold: bool },
+    Hold {
+        /// Whether the chunk was held back.
+        hold: bool,
+    },
 }
 
 impl Decision {
@@ -790,8 +823,11 @@ impl Decision {
 /// One tick's decisions at one clock reading.
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
+    /// The tick number.
     pub tick: u64,
+    /// The injected clock's reading at this tick (ms).
     pub clock_ms: u64,
+    /// The decision the tick took.
     pub decision: Decision,
 }
 
@@ -802,11 +838,13 @@ pub struct TickTrace {
 }
 
 impl TickTrace {
+    /// An empty trace.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Record `decision` at `tick` and `clock_ms`.
     pub fn record(&mut self, tick: u64, clock_ms: u64, decision: Decision) {
         self.entries.push(Entry {
             tick,
@@ -815,6 +853,7 @@ impl TickTrace {
         });
     }
 
+    /// The trace's entries, in order.
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -938,26 +977,43 @@ pub mod replay {
     /// same values from its profile and the device.
     #[derive(Clone, Copy, Debug)]
     pub struct Config {
+        /// The number of lanes the replay models.
         pub lanes: usize,
+        /// The most rows one step may hold.
         pub rows_max: usize,
+        /// The rows a decoder warms up with.
         pub decoder_warm: usize,
+        /// The rows an exact step runs.
         pub exact_tick_rows: usize,
+        /// The fewest rows a bulk chunk takes.
         pub chunk_min: usize,
+        /// The chunk a busy lane runs.
         pub busy_chunk: usize,
+        /// How many exact steps a busy lane runs.
         pub busy_exact_steps: usize,
+        /// The decoders' share of a step.
         pub share: DecodeShare,
+        /// The fewest shared rows a prefix match must have.
         pub prefix_reuse_min_rows: usize,
+        /// The bulk row cap, when the profile states one.
         pub bulk_cap: Option<usize>,
         /// The bulk rows states: how many chunks one tick may run at once, as several
         /// consecutive chunks of one prompt ([tick_chunks]) or as several prompts' whole rests
         /// ([together]). 1 runs one chunk a tick.
         pub ways: usize,
+        /// Whether a lane's prefix may be reused.
         pub reuse: bool,
+        /// Whether the group exchanges rows.
         pub exchange: bool,
+        /// Whether the decoder layer skip runs.
         pub decoder_skip: bool,
+        /// The batch speculative step cost, when enabled.
         pub batch_spec: Option<f64>,
+        /// The floor on the decoders' share.
         pub share_floor: f64,
+        /// The step cost model.
         pub model: StepModel,
+        /// The draft depth.
         pub k: usize,
     }
 
@@ -1136,6 +1192,7 @@ pub mod replay {
     }
 
     impl Replay {
+        /// A replay over `cfg`.
         #[must_use]
         pub fn new(cfg: Config) -> Self {
             Self {
@@ -1167,6 +1224,7 @@ pub mod replay {
             }
         }
 
+        /// The decisions recorded so far.
         #[must_use]
         pub fn trace(&self) -> &TickTrace {
             &self.trace

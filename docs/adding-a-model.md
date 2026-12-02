@@ -535,9 +535,11 @@ web's fit read that one plan, and:
   pair the scan is compiled for ((64, 64), (128, 128), (128, 256)), two to nine conv taps, value
   heads a multiple of the key heads and a SiLU or sigmoid gate.
   `sparkflash_ops::parts::dense_device_refusal` is its gate, and
-  it names what it refuses (a window, a rope scaling, another activation, a bias, a projection or
-  expert format other than BF16 and the 128 x 128 FP8 tile, a width that splits a scale tile, a
-  selection bias, a widened residual...). It gates on its own launch list rather than the kernel
+  it names what it refuses (a window, a rope scaling, another activation, a bias the part does
+  not carry, a projection or expert format other than BF16 and the 128 x 128 FP8 tile, a width
+  that splits a scale tile, a widened residual...). A noaux_tc selection bias is accepted; the
+  refusal list is the part's own launch list, not a ban on a bias as such. It gates on its own
+  launch list rather than the kernel
   catalogue, whose rows pin the released presets' shapes. Its check is a per-layer parity report
   against the host reference (`cli/src/serve/dense_parity.rs`), not a recorded digest: it keeps
   BF16 keys and values where the reference keeps f32. It serves at TP1 on the serving contract
