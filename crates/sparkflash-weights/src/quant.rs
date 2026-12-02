@@ -909,6 +909,73 @@ pub fn quantize_activation_fp8_tiles(
     Ok((codes, scales))
 }
 
+/// Quantises a row-major `[rows, columns]` weight to E4M3 over 128 x 128 tiles, the form of
+/// GLM-5.3-Flash's FP8 projections (`weight` E4M3, `weight_scale_inv` f32
+/// `[ceil(rows / 128)][columns / 128]`): per tile the scale is `amax * (1/448)` in f32, as
+/// [quantize_activation_fp8_tiles] takes it, and each element `e4m3(clamp(value / scale))`, ties to
+/// the even mantissa. A short last band of rows is scaled over the rows it holds; an all-zero tile
+/// gets zero codes and a zero scale. `code * scale` is the value a W8A8 projection multiplies.
+///
+/// This is for weights released only in a wider type (a BF16 drafter beside an FP8 target): the
+/// codes and scales are a quantisation of the release, not values it stored.
+///
+/// # Errors
+///
+/// [QuantError::TileWidth] when the columns are not whole 128-wide tiles, and
+/// [QuantError::Width] when `values` does not hold `rows * columns` values.
+pub fn quantize_weight_fp8_tiles(
+    values: &[f32],
+    rows: usize,
+    columns: usize,
+) -> Result<(Vec<u8>, Vec<f32>), QuantError> {
+    const TILE: usize = 128;
+    if columns == 0 || !columns.is_multiple_of(TILE) {
+        return Err(QuantError::TileWidth {
+            elements: columns,
+            tile: TILE,
+        });
+    }
+    if values.len() != rows * columns {
+        return Err(QuantError::Width {
+            expected: rows * columns,
+            actual: values.len(),
+        });
+    }
+    let across = columns / TILE;
+    let mut codes = vec![0u8; values.len()];
+    let mut scales = vec![0.0f32; rows.div_ceil(TILE) * across];
+    for (band, (band_values, band_codes)) in values
+        .chunks(TILE * columns)
+        .zip(codes.chunks_mut(TILE * columns))
+        .enumerate()
+    {
+        let band_rows = band_values.len() / columns;
+        for tile in 0..across {
+            let span = tile * TILE..(tile + 1) * TILE;
+            let amax = (0..band_rows).fold(0.0f32, |amax, row| {
+                band_values[row * columns..][span.clone()]
+                    .iter()
+                    .fold(amax, |amax, value| amax.max(value.abs()))
+            });
+            let scale = amax * (1.0f32 / FP8_E4M3_MAX);
+            scales[band * across + tile] = scale;
+            if scale == 0.0 {
+                continue;
+            }
+            for row in 0..band_rows {
+                let at = row * columns + tile * TILE;
+                for (code, &value) in band_codes[at..at + TILE]
+                    .iter_mut()
+                    .zip(&band_values[at..at + TILE])
+                {
+                    *code = e4m3_encode_bits((value / scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX));
+                }
+            }
+        }
+    }
+    Ok((codes, scales))
+}
+
 /// The values [quantize_activation_fp8_tiles] stands for: each code times its tile's scale, in
 /// f32, which is the operand a W8A8 GEMM multiplies the weight tiles by.
 ///
@@ -1419,6 +1486,44 @@ mod tests {
             })
         ));
         assert!(quantize_activation_fp8_tiles(&values, 0).is_err());
+    }
+
+    /// The weight tile quantiser scales each 128 x 128 tile over every row it holds, a short last
+    /// band over the rows left, and leaves an all-zero tile at zero codes and a zero scale.
+    #[test]
+    fn weight_tiles_scale_over_their_rows_and_columns() {
+        let (rows, columns) = (130usize, 256usize);
+        let mut values: Vec<f32> = (0..rows * columns)
+            .map(|index| ((index * 7919) % 2003) as f32 / 1001.0 - 1.0)
+            .collect();
+        values[5 * columns + 3] = -9.0;
+        values[129 * columns + 200] = 2.5;
+        for row in 128..rows {
+            values[row * columns..row * columns + 128].fill(0.0);
+        }
+        let (codes, scales) = quantize_weight_fp8_tiles(&values, rows, columns).expect("quantise");
+        assert_eq!(scales.len(), 4);
+        assert_eq!(scales[0], 9.0 * (1.0 / FP8_E4M3_MAX));
+        assert_eq!(scales[2], 0.0);
+        assert_eq!(scales[3], 2.5 * (1.0 / FP8_E4M3_MAX));
+        assert_eq!(f8e4m3_to_f32(codes[5 * columns + 3]), -448.0);
+        for (index, &value) in values.iter().enumerate() {
+            let scale = scales[(index / columns / 128) * 2 + (index % columns) / 128];
+            let expected = if scale == 0.0 {
+                0
+            } else {
+                e4m3_encode((value / scale).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX))
+            };
+            assert_eq!(codes[index], expected, "element {index}");
+        }
+        assert!(matches!(
+            quantize_weight_fp8_tiles(&values[..rows * 100], rows, 100),
+            Err(QuantError::TileWidth { .. })
+        ));
+        assert!(matches!(
+            quantize_weight_fp8_tiles(&values[1..], rows, columns),
+            Err(QuantError::Width { .. })
+        ));
     }
 
     /// Every f32 bit pattern, against the bisection. The encoder is a pure function of the bits, so

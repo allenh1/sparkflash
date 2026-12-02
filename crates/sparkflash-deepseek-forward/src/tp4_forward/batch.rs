@@ -140,16 +140,47 @@ pub(super) fn recurrent_decoder_block() -> Option<usize> {
 }
 
 /// Whether prompt rows before the last [decoder_warm] stop after the encoder layers: the
-/// profile's `prefill_decoder_skip` (on by default), off when a recurrent block sits among the
-/// decoder layers ([recurrent_decoder_block]; the ledger says so).
+/// profile's `prefill_decoder_skip` (on by default) on a stack that has an encoder half, else off
+/// ([decoder_skip_rule]).
 ///
 /// # Errors
-/// A profile that asks for the skip over such a stack: refused by name, not ignored.
+/// A profile that asks for the skip over a stack it would corrupt: refused by name, not ignored.
 fn prefill_decoder_skip() -> Result<bool, String> {
     let asked = sparkflash_model::active_profile()
         .diagnostics
         .prefill_decoder_skip;
-    match recurrent_decoder_block() {
+    let sources = !crate::plan::description()
+        .values()
+        .kv_source_layers
+        .is_empty();
+    decoder_skip_rule(asked, sources, recurrent_decoder_block())
+}
+
+/// The decoder skip's rule. The skip holds only for a stack split as DeepSeek's is: the layers up
+/// to the last one that owns compressed keys (`sources`) write every cache a later row reads past
+/// its window, and the layers after them read only their own short window beside those caches.
+/// A stack with no such layer has no encoder half: every layer reads its own keys over the whole
+/// prompt, so a prompt row that stopped halfway would leave the upper layers' caches unwritten
+/// and every later row would attend to whatever an earlier sequence left in that memory. A
+/// recurrent block among the decoder layers folds every prompt row into its state, so it rules
+/// the skip out too. Off for either; asked for over either, refused by name.
+fn decoder_skip_rule(
+    asked: Option<bool>,
+    sources: bool,
+    recurrent: Option<usize>,
+) -> Result<bool, String> {
+    if !sources {
+        return if asked == Some(true) {
+            Err("prefill_decoder_skip: no layer owns compressed keys, so the stack has no encoder \
+                 half and every layer reads its own keys over the whole prompt: a prompt row that \
+                 stopped halfway would leave the upper layers' caches unwritten (leave \
+                 prefill_decoder_skip unset or false)"
+                .to_owned())
+        } else {
+            Ok(false)
+        };
+    }
+    match recurrent {
         None => Ok(asked.unwrap_or(true)),
         Some(layer) if asked == Some(true) => Err(format!(
             "prefill_decoder_skip: block {layer} is a recurrent block among the decoder layers, \
@@ -273,6 +304,9 @@ struct Seq {
     steps: usize,
     accepted: usize,
     verified: usize,
+    /// Per draft position: the steps that verified it with every draft before it taken, and
+    /// the steps that took it (the trace's acceptance by depth).
+    reached: [(u32, u32); 16],
     draft_ms: f64,
     verify_ms: f64,
     phase_ms: [f64; 4],
@@ -287,6 +321,17 @@ struct Seq {
 }
 
 impl Seq {
+    /// Counts a step that verified `depth` drafts and took the first `taken`.
+    fn reach(&mut self, depth: usize, taken: usize) {
+        for (at, (reached, took)) in self.reached.iter_mut().enumerate().take(depth) {
+            if at > taken {
+                break;
+            }
+            *reached += 1;
+            *took += u32::from(at < taken);
+        }
+    }
+
     /// A sequence waiting for a lane, with nothing run yet.
     #[allow(clippy::too_many_arguments)]
     fn waiting(
@@ -325,6 +370,7 @@ impl Seq {
             steps: 0,
             accepted: 0,
             verified: 0,
+            reached: [(0, 0); 16],
             draft_ms: 0.0,
             verify_ms: 0.0,
             phase_ms: [0.0; 4],
@@ -1282,6 +1328,27 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         self.device.vision_release(id);
         let seq = &mut self.seqs[index];
         seq.done = true;
+        if self.print && seq.steps > 0 {
+            let per = |total: f64| total / seq.steps as f64;
+            let by_depth: Vec<String> = seq
+                .reached
+                .iter()
+                .take_while(|(reached, _)| *reached > 0)
+                .map(|&(reached, took)| {
+                    format!("{:.0}", 100.0 * f64::from(took) / f64::from(reached))
+                })
+                .collect();
+            println!(
+                "spec request {id}: {} steps, {:.3} tokens a step, {:.2} drafts verified a step, \
+                 draft {:.2} ms a step, verify {:.2} ms a step, taken by depth % {}",
+                seq.steps,
+                (seq.accepted + seq.steps) as f64 / seq.steps as f64,
+                per(seq.verified as f64),
+                per(seq.draft_ms),
+                per(seq.verify_ms),
+                by_depth.join("/"),
+            );
+        }
         if let Some(lane) = seq.lane.take() {
             let lane = &mut self.lanes[lane];
             lane.seq = None;
@@ -2650,6 +2717,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             .draft
             .ok_or("decode: a speculative step needs the drafter")?;
         let lane = self.seqs[index].lane.ok_or("decode: no lane")?;
+        // A drafter that reads the target's row before the anchor (DFly2) has none after a bulk
+        // prefill chunk: one plain step captures it.
+        if !draft.ready(lane, self.seqs[index].pos) {
+            return self.plain_step(&[index], out, ahead);
+        }
         self.enter(lane)?;
         let (id, pos) = (self.seqs[index].id, self.seqs[index].pos);
         if self
@@ -2836,6 +2908,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         seq.policy.observe(&probs, depth, m);
         seq.steps += 1;
         seq.accepted += m;
+        seq.reach(depth, m);
         let mut step = drafts[..m].to_vec();
         step.push(bonus);
         let emitted = seq.emitted() - drafts.len();
@@ -2857,9 +2930,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         }
         if self.print {
             println!(
-                "spec step {}: pos {pos} drafts {drafted:?} probs {probs:.3?} depth {depth} verify {:?} accepted {m}",
+                "spec step {}: pos {pos} drafts {drafted:?} probs {probs:.3?} depth {depth} verify {:?} accepted {m} draft {:.2} ms",
                 seq.steps,
-                picks.iter().map(|pick| pick.0).collect::<Vec<_>>()
+                picks.iter().map(|pick| pick.0).collect::<Vec<_>>(),
+                (t1 - t0).as_secs_f64() * 1e3,
             );
         }
         seq.draft_ms += (t1 - t0).as_secs_f64() * 1e3;
@@ -3073,6 +3147,16 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         if self.exchange.is_none() {
             return Err("decode: several sequences need the exchange".to_owned());
         }
+        // A sequence whose drafter has no row before its anchor (see [Self::spec_step]) takes the
+        // group onto one plain step, which captures it.
+        if let Some(draft) = self.draft
+            && group.iter().any(|&index| {
+                let seq = &self.seqs[index];
+                seq.lane.is_some_and(|lane| !draft.ready(lane, seq.pos))
+            })
+        {
+            return self.plain_step(group, out, ahead);
+        }
         let floor = self.spec_floor.unwrap_or(0.0);
         // The step's reads land in the decode staging.
         self.wait_ahead()?;
@@ -3110,6 +3194,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             seq.policy.observe(probs, depth, m);
             seq.steps += 1;
             seq.accepted += m;
+            seq.reach(depth, m);
             seq.draft_ms += draft_ms;
             seq.verify_ms += verify_ms;
             let mut step = drafts[..m].to_vec();
@@ -3462,11 +3547,29 @@ impl Drop for Batch<'_, '_, '_> {
 mod tests {
     use super::{
         DecodeShare, R_MAX, bulk_rows, common_prefix, constraint_refusal, decoder_resume,
-        decoder_warm, encoder_layers, reusable_shared, runs_decoder, share_rows, skip_end_after,
+        decoder_skip_rule, decoder_warm, encoder_layers, reusable_shared, runs_decoder,
+        share_rows, skip_end_after,
     };
     use sparkflash_api::constrained::TokenConstraint;
     use sparkflash_api::vocab::TokenBytes;
     use sparkflash_runtime::tick::PREFIX_REUSE_MIN_ROWS;
+
+    /// The decoder skip runs only on a stack with an encoder half (DeepSeek's compressed-key
+    /// owners) and no recurrent decoder block. A stack without one (Inkling, GLM, the dense arm)
+    /// never skips, and asking for it there is refused: the skipped rows would leave the upper
+    /// layers' caches holding an earlier sequence's rows.
+    #[test]
+    fn the_decoder_skip_needs_an_encoder_half() {
+        assert_eq!(decoder_skip_rule(None, true, None), Ok(true));
+        assert_eq!(decoder_skip_rule(Some(false), true, None), Ok(false));
+        assert_eq!(decoder_skip_rule(Some(true), true, None), Ok(true));
+        assert_eq!(decoder_skip_rule(None, false, None), Ok(false));
+        assert_eq!(decoder_skip_rule(Some(false), false, None), Ok(false));
+        let refused = decoder_skip_rule(Some(true), false, None).expect_err("refused by name");
+        assert!(refused.contains("no encoder half"), "{refused}");
+        assert_eq!(decoder_skip_rule(None, true, Some(30)), Ok(false));
+        assert!(decoder_skip_rule(Some(true), true, Some(30)).is_err());
+    }
 
     /// A GLM serve's kernel rows are the GLM arm's (its row GEMV decode), not the base's
     /// tensor-core decode; DeepSeek keeps its own; an undeclared family keeps the base's rows.

@@ -57,6 +57,8 @@ mod batch;
 #[cfg(feature = "cuda")]
 mod bulk;
 #[cfg(feature = "cuda")]
+mod dfly2;
+#[cfg(feature = "cuda")]
 mod draft;
 #[cfg(feature = "cuda")]
 mod lanes;
@@ -68,6 +70,8 @@ mod stated;
 mod stated_block;
 #[cfg(feature = "cuda")]
 mod stated_dflare;
+#[cfg(feature = "cuda")]
+mod stated_dfly2;
 #[cfg(feature = "cuda")]
 mod stated_draft;
 
@@ -18893,6 +18897,31 @@ fn run_forward_loop(
                         .slice(sparkflash_engine::tensor::MTP_ENTRY_NORM)
                         .is_some()));
         let dspark_drafter = dspark && crate::plan::dspark_block_size() > 0;
+        // A drafter directory on a release that drafts with its own DSpark block is a DFly2
+        // release (docs/models/ds41-dfly2-b6.md), which then drafts in DSpark's place. Any other
+        // directory is refused by name: the run would otherwise draft with DSpark while the caller
+        // believed it drafted with what they named.
+        let dfly2 = match sparkflash_model::active_profile()
+            .speculation
+            .drafter
+            .as_deref()
+        {
+            Some(dir) if dspark_drafter => {
+                let document =
+                    std::fs::read_to_string(std::path::Path::new(dir).join("config.json"))
+                        .map_err(|error| format!("speculation.drafter {dir}: {error}"))?;
+                match sparkflash_model::dfly2::Dfly2Config::from_json(&document) {
+                    Ok(config) => Some((std::path::PathBuf::from(dir), config)),
+                    Err(error) => {
+                        return Err(format!(
+                            "speculation.drafter names {dir}, but this release's plan drafts with its own DSpark block (block {}) and the directory is not a DFly2 drafter ({error}), the one other drafter this release runs. Unset SPARKFLASH_DRAFTER to draft with DSpark.",
+                            crate::plan::dspark_block_size()
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
         let staged: Vec<Option<SeamStagedWeights>> = (0..n_layers)
             .map(|layer| seam_wq_b.as_ref().and_then(|seam| seam.staged_for(layer)))
             .collect();
@@ -18912,7 +18941,25 @@ fn run_forward_loop(
             bulk_more: &[],
         };
         let counter = Cell::new(0u64);
-        let drafter = if dspark_drafter {
+        let drafter = if let Some((release, dfly2)) = dfly2.as_ref() {
+            crate::plan::set_stated_draft_block(dfly2.drafts());
+            device.replicate_embedding(bind.tail.embed.0)?;
+            let tail = inputs.tail;
+            let norm = tail
+                .norm_weight
+                .ok_or("dfly2: the target has no final norm for the drafter's context rows")?;
+            let target_config = request
+                .checkpoint_dir
+                .map(|checkpoint| checkpoint.join("config.json"))
+                .filter(|path| path.is_file());
+            Some(draft::DraftState::open_dfly2(
+                device,
+                dir,
+                release,
+                target_config.as_deref(),
+                (norm.0, tail.eps),
+            )?)
+        } else if dspark_drafter {
             let noise =
                 spec::gather_rows(&cuda, &inputs, &counter, &[config.dspark_noise_token_id])?;
             Some(draft::DraftState::open(device, arena, dir, noise)?)
@@ -18925,6 +18972,7 @@ fn run_forward_loop(
                     .as_ref()
                     .map(|(checkpoint, config)| (*checkpoint, config)),
                 chunk.max(rows::R_MAX),
+                dir,
             )?)
         } else {
             None
@@ -18955,6 +19003,7 @@ fn run_forward_loop(
             rows.taps = Some((tap_kernel, sink, config.dspark_target_layer_ids.clone()));
             Some(tap_kernel)
         });
+        rows.dfly2_sel = drafter.as_ref().and_then(draft::DraftState::dfly2_sel_tap);
         let dflash_tap = drafter.as_ref().and_then(draft::DraftState::dflash_tap);
         if let Some(ref tap) = dflash_tap {
             rows.dflash_tap = Some(tap.clone());

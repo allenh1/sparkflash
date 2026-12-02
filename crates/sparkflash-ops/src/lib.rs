@@ -93,6 +93,7 @@ pub mod collective;
 pub mod derived_layout;
 pub mod dflare;
 pub mod dflash;
+pub mod dfly2;
 #[cfg(feature = "rdma")]
 pub mod doorbell;
 pub mod engine_plan;

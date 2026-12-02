@@ -326,6 +326,13 @@ pub(super) struct RowsState {
     /// and the target layers in tap order. Before each target layer the rows' streams are
     /// hc-averaged into their tap slot.
     pub(super) taps: Option<(Kernel, u64, Vec<usize>)>,
+    /// The DFly2 drafter's selection capture (super::dfly2): a u32 copy kernel, the
+    /// `[3][R_MAX][selected_stride]` buffer, and the layers whose seams it runs before (each the
+    /// layer after a paired one, whose selections the selected buffer still holds then). Steps
+    /// over R_MAX rows are not captured. On a stated stack (super::stated_dfly2) the layers are
+    /// the paired ones themselves: the tap runs after each one's attention, keeping a pass of at
+    /// most R_MAX rows' picks and counts (`[3][R_MAX]` i32 after the selections).
+    pub(super) dfly2_sel: Option<(Kernel, u64, [usize; 3])>,
     /// DFlash 2 target-layer capture for a stated stack: `(q4d_capture, features, target_layers, feature_width)`.
     pub(super) dflash_tap: Option<(Kernel, Deviceptr, Vec<usize>, usize)>,
     /// A DFlare drafter's tap sink on a block-residual stack (doc 09 Inkling D): every row's
@@ -1385,6 +1392,7 @@ impl RowsState {
             row_tab_for: std::cell::RefCell::new(Vec::new()),
             group_ratios: Cell::new([0; GROUP_SLOTS]),
             taps: None,
+            dfly2_sel: None,
             dflash_tap: None,
             dflare_tap: None,
             // A bulk chunk's stages read far more than the L2 holds, so it prefetches nothing.
@@ -2959,6 +2967,23 @@ impl DeviceLayer<'_> {
                     own(b.stream, stream_bytes),
                     own(*taps, SP_TAPS * dim * 4),
                     tap as u64,
+                ],
+            )?;
+        }
+        if let Some((copy, tap, layers)) = rows.dfly2_sel.as_ref()
+            && sp.is_none()
+            && n <= R_MAX
+            && let Some(slot) = layers.iter().position(|&target| target == layer)
+        {
+            let words = n * crate::plan::selected_stride();
+            self.cuda.launch(
+                *copy,
+                (words.div_ceil(256).min(1024) as u32, 1, 1),
+                (256, 1, 1),
+                &[
+                    b.selected,
+                    tap + (slot * R_MAX * crate::plan::selected_stride() * 4) as u64,
+                    words as u64,
                 ],
             )?;
         }

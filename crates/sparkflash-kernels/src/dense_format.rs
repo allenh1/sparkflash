@@ -27,11 +27,23 @@
 //! Which entries a projection launches is the plan's choice, made at open from the catalogue
 //! symbols that decode the projection's class ([DenseIo::prefix]); this module loads those symbols
 //! from its image ([DenseFormat::load]) and launches them.
+//!
+//! A BF16 class may also carry decode rows (kernels/dense_rows_sm121.cu, [DenseFormat::with_rows]):
+//! one warp an output column over at most [ROWS_MAX] rows, so a decode-sized projection streams
+//! its weight over every SM instead of a few dozen 128-column tiles. A route opened with rows only
+//! ([DenseFormat::rows_only]) refuses a launch of more rows than that.
 
 use crate::cuda_driver::{Cuda, Kernel};
 
 /// The tile's step: a projection's output columns and inner width are whole multiples of it.
 pub const STEP: usize = 32;
+
+/// The most rows the decode rows entries take in one launch.
+pub const ROWS_MAX: usize = 8;
+
+/// The decode rows entries' output columns a block (one warp each), and their threads.
+const ROWS_COLS: usize = 8;
+const ROWS_THREADS: u32 = 256;
 
 /// The tile's rows and columns, and its threads.
 const TILE_ROWS: usize = 128;
@@ -160,8 +172,11 @@ impl DenseGroups {
 /// The dense format route's entries for one stored class, one a row form pair.
 #[derive(Debug, Clone, Copy)]
 pub struct DenseFormat {
-    /// `dense_format_<io>_<class>_sm121`, in [DenseIo::ALL] order.
-    pub entries: [Kernel; 4],
+    /// `dense_format_<io>_<class>_sm121`, in [DenseIo::ALL] order; `None` for a rows-only route.
+    pub entries: Option<[Kernel; 4]>,
+    /// `dense_rows_<io>_bf16_sm121` (BF16 classes only), in [DenseIo::ALL] order: launched in
+    /// place of the tile for at most [ROWS_MAX] rows.
+    pub rows: Option<[Kernel; 4]>,
     /// The square scale grid a scaled class's entries index, values a side (`None` for an
     /// unscaled class). A scale row holds `inner / block` scales, so an inner it does not divide
     /// is refused rather than read off the wrong row.
@@ -194,10 +209,61 @@ impl DenseFormat {
             entries.push(kernel);
         }
         Ok(Self {
-            entries: entries
-                .try_into()
-                .map_err(|_| "the route has four row forms".to_owned())?,
+            entries: Some(
+                entries
+                    .try_into()
+                    .map_err(|_| "the route has four row forms".to_owned())?,
+            ),
+            rows: None,
             scale_block,
+        })
+    }
+
+    /// The image the decode rows entries live in.
+    pub const ROWS_CUBIN: &str = "dense_rows_sm121.cubin";
+
+    /// The decode rows entries, in [DenseIo::ALL] order.
+    pub const ROWS_SYMBOLS: [&'static str; 4] = [
+        "dense_rows_f32a_f32o_bf16_sm121",
+        "dense_rows_f32a_bf16o_bf16_sm121",
+        "dense_rows_bf16a_f32o_bf16_sm121",
+        "dense_rows_bf16a_bf16o_bf16_sm121",
+    ];
+
+    fn load_rows(cuda: &Cuda, cubin: &[u8]) -> Result<[Kernel; 4], String> {
+        let mut rows = Vec::with_capacity(Self::ROWS_SYMBOLS.len());
+        for symbol in Self::ROWS_SYMBOLS {
+            let (_module, kernel) = cuda
+                .load_named(cubin, symbol)
+                .map_err(|error| format!("load {symbol}: {error}"))?;
+            rows.push(kernel);
+        }
+        rows.try_into()
+            .map_err(|_| "the rows entries have four row forms".to_owned())
+    }
+
+    /// This route with the decode rows entries from `cubin` ([Self::ROWS_CUBIN]'s bytes).
+    ///
+    /// # Errors
+    /// A scaled class (the rows entries read BF16 weights only), or an entry the image does not
+    /// export.
+    pub fn with_rows(mut self, cuda: &Cuda, cubin: &[u8]) -> Result<Self, String> {
+        if self.scale_block.is_some() {
+            return Err("dense format: the decode rows entries read BF16 weights only".to_owned());
+        }
+        self.rows = Some(Self::load_rows(cuda, cubin)?);
+        Ok(self)
+    }
+
+    /// A BF16 route of decode rows only ([ROWS_MAX] rows a launch at most).
+    ///
+    /// # Errors
+    /// An entry the image does not export.
+    pub fn rows_only(cuda: &Cuda, cubin: &[u8]) -> Result<Self, String> {
+        Ok(Self {
+            entries: None,
+            rows: Some(Self::load_rows(cuda, cubin)?),
+            scale_block: None,
         })
     }
 }
@@ -258,15 +324,36 @@ impl DenseFormat {
                 rows.out_stride, groups.out
             ));
         }
-        let grid = (
-            matrix.cols.div_ceil(TILE_COLS) as u32,
-            rows.tokens.div_ceil(TILE_ROWS) as u32,
-            groups.count as u32,
-        );
+        let (kernel, grid, threads) = match (self.rows, self.entries) {
+            (Some(rows_entries), _) if rows.tokens <= ROWS_MAX => (
+                rows_entries[io.index()],
+                (
+                    matrix.cols.div_ceil(ROWS_COLS) as u32,
+                    1,
+                    groups.count as u32,
+                ),
+                ROWS_THREADS,
+            ),
+            (_, Some(entries)) => (
+                entries[io.index()],
+                (
+                    matrix.cols.div_ceil(TILE_COLS) as u32,
+                    rows.tokens.div_ceil(TILE_ROWS) as u32,
+                    groups.count as u32,
+                ),
+                TILE_THREADS,
+            ),
+            (_, None) => {
+                return Err(format!(
+                    "dense format: {} rows exceed the rows-only route's {ROWS_MAX}",
+                    rows.tokens
+                ));
+            }
+        };
         cuda.launch(
-            self.entries[io.index()],
+            kernel,
             grid,
-            (TILE_THREADS, 1, 1),
+            (threads, 1, 1),
             &[
                 rows.a,
                 matrix.weight,
