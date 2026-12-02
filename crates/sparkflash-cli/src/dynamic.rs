@@ -17,7 +17,7 @@
 //! The names are the one convention [sparkflash_ops::naming] spells for every reader of a family
 //! no pack transcribes (the converter, this host backend, the web's fit and the shared tensor
 //! plan). This module adds the host path's own gate: the set is the parts this base executes on
-//! the host, and everything else the architecture names is reported by [unsupported_parts] so the
+//! the host, and everything else the architecture names is reported by `unsupported_parts` so the
 //! caller can refuse with the exact part list instead of failing at the first missing tensor.
 
 use sparkflash_model::{Architecture, Part};

@@ -14,7 +14,7 @@
 
 //! The generated arm checks, and the token that says an arm has them.
 //!
-//! [`conformance!`] expands to the checks every arm must have, lifted from Qwen's device tests:
+//! `conformance!` expands to the checks every arm must have, lifted from Qwen's device tests:
 //! whole prompt = chunked = token by token, alone = four at once, a continued turn = cold, a
 //! rewound turn = cold, TP 1 = TP 2 = TP 4 within the arm's declared exactness, and no
 //! unrecorded widening. The macro emits them `#[ignore]`d, because they boot the arm's fixture,
@@ -34,7 +34,7 @@
 //! [`TinySource`]: https://docs.rs/sparkflash-model-inkling2
 //!
 //! Every check in [`ConformanceCheck::ALL`] must be supported by the arm's declared
-//! [`WalkCapabilities`]; [`check_claims`] enforces that without booting anything.
+//! [`crate::walk::WalkCapabilities`]; [`check_claims`] enforces that without booting anything.
 
 use std::any::Any;
 
@@ -66,7 +66,7 @@ pub enum ConformanceCheck {
 }
 
 impl ConformanceCheck {
-    /// Every check [`conformance!`] emits, in the order it emits them.
+    /// Every check `conformance!` emits, in the order it emits them.
     pub const ALL: [Self; 7] = [
         Self::WholePromptEqualsChunked,
         Self::AloneEqualsFour,
@@ -241,6 +241,9 @@ pub enum CheckOutcome {
 /// Every check boots the arm's [`WalkFixture`]. `drafted = plain` needs no device when the arm's
 /// fixture is a CPU walk: it drives the same prompt through the runtime's drafted step and
 /// through a plain token loop, and requires the same tokens, rejected draft included.
+///
+/// The macro emits a test for every check, so a check the arm does not claim — drafted-equals-plain
+/// on a walk with no drafter — reports [CheckOutcome::Skipped] without touching a device.
 ///
 /// # Errors
 /// The arm's fixture is missing (code `fixture`), or a check ran and the arm disagreed.

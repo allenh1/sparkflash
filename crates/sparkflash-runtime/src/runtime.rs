@@ -136,7 +136,7 @@ impl<W: Walk> Runtime<W> {
             return Err(BackendError::new(
                 "runtime",
                 format!(
-                    "{} declares a drafter ({}) and does not declare the verify pass its round                      runs; a drafting walk's rows must be true before it serves",
+                    "{} declares a drafter ({}) and does not declare the verify pass its round runs; a drafting walk's rows must be true before it serves",
                     std::any::type_name::<W>(),
                     std::any::type_name::<W::Drafter>()
                 ),
@@ -275,6 +275,26 @@ impl<W: Walk> Runtime<W> {
         members: &mut [(RuntimeSlot<W>, u32, &[u32])],
         constraint: crate::OutputConstraint<'_>,
     ) -> Result<Vec<StepOutput>, BackendError> {
+        let rows: usize = members.iter().map(|(_, _, drafts)| 1 + drafts.len()).sum();
+        if !W::CAPABILITIES.accepts(PassKind::Verify { rows }) {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} does not accept a verify pass of {rows} rows",
+                    std::any::type_name::<W>()
+                ),
+            ));
+        }
+        if members.len() > 1 && W::CAPABILITIES.segments == Segments::One {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} accepts one segment a pass, and this verify has {} members",
+                    std::any::type_name::<W>(),
+                    members.len()
+                ),
+            ));
+        }
         let tokens: Vec<Vec<u32>> = members
             .iter()
             .map(|(_, anchor, drafts)| {
@@ -454,7 +474,14 @@ impl<W: Walk> Runtime<W> {
     /// An exhausted lane pool, or a sequence the arm cannot open.
     pub fn open_slot(&self) -> Result<RuntimeSlot<W>, BackendError> {
         let lane = self.lanes()?.acquire();
-        let seq = self.walk.open(lane)?;
+        let seq = match self.walk.open(lane) {
+            Ok(seq) => seq,
+            Err(error) => {
+                // The slot did not open, so the reservation must not outlive it.
+                self.release_lane(lane);
+                return Err(error);
+            }
+        };
         Ok(RuntimeSlot {
             seq,
             lane,
@@ -616,6 +643,24 @@ impl<W: Walk> Runtime<W> {
         &self,
         members: &mut [(RuntimeSlot<W>, u32)],
     ) -> Result<Vec<StepOutput>, BackendError> {
+        if !W::CAPABILITIES.accepts(PassKind::TokenRows) {
+            return Err(BackendError::new(
+                "runtime",
+                format!(
+                    "{} does not accept a token-row pass",
+                    std::any::type_name::<W>()
+                ),
+            ));
+        }
+        if members.len() > 1 && W::CAPABILITIES.segments == Segments::One {
+            // One segment a pass: run the members one at a time, in order.  Each member's token
+            // row is the row it would see alone, and the head runs after its own pass.
+            let mut steps = Vec::with_capacity(members.len());
+            for member in members.iter_mut() {
+                steps.extend(self.plain_step(std::slice::from_mut(member))?);
+            }
+            return Ok(steps);
+        }
         let tokens: Vec<u32> = members.iter().map(|(_, token)| *token).collect();
         let hidden = {
             let mut segments: Vec<Segment<'_, W::Seq>> = members

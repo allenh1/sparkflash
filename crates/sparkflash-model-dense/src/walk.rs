@@ -43,6 +43,11 @@ use super::{
     head_choices as dense_head_choices, walk as dense_walk,
 };
 
+/// The refusal for a sequence whose recurrent state has no arena to restore it from. The remedy
+/// is the runtime's switch, which reads `on`/`off`, not `1`.
+const NO_ARENA: &str =
+    "the sequence has recurrent state but no rewind arena; set SPARKFLASH_REWIND=on to keep one";
+
 /// The rows of one walk, as offsets into the pass's residual buffer. The existing walk and this
 /// adapter use this one layout, so a pass has the same rows whichever one runs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +172,9 @@ impl LaneState for Sequence {
             ));
         }
         let live = self.linear_regions();
+        if self.checkpoint.is_none() && !live.is_empty() {
+            return Err(BackendError::new(DEVICE, NO_ARENA));
+        }
         if let Some(checkpoint) = self.checkpoint.as_mut() {
             checkpoint
                 .save(&self.shared.cuda, None, &live, at)
@@ -187,11 +195,18 @@ impl LaneState for Sequence {
         }
         if to == 0 {
             self.clear_linear()?;
-        } else if let Some(checkpoint) = &self.checkpoint {
+        } else {
             let live = self.linear_regions();
-            checkpoint
-                .restore(&self.shared.cuda, None, &live, to)
-                .map_err(|error| BackendError::new(DEVICE, format!("the rewind point: {error}")))?;
+            if self.checkpoint.is_none() && !live.is_empty() {
+                return Err(BackendError::new(DEVICE, NO_ARENA));
+            }
+            if let Some(checkpoint) = &self.checkpoint {
+                checkpoint
+                    .restore(&self.shared.cuda, None, &live, to)
+                    .map_err(|error| {
+                        BackendError::new(DEVICE, format!("the rewind point: {error}"))
+                    })?;
+            }
         }
         self.history.truncate(to);
         self.sampler.truncate(to);
@@ -515,6 +530,16 @@ mod tests {
         let paired = row_plan(&[CHUNK_ROWS, 1, 17]);
         assert_eq!(paired.rows, CHUNK_ROWS + 18);
         assert_eq!(paired.offsets, [0, CHUNK_ROWS, CHUNK_ROWS + 1]);
+    }
+
+    #[test]
+    fn the_no_arena_refusal_names_the_switch_that_creates_one() {
+        // The message must name a value the runtime's switch accepts; `1` is refused at boot.
+        assert!(NO_ARENA.contains("SPARKFLASH_REWIND=on"));
+        assert_eq!(
+            sparkflash_runtime::fused::rewind_request(Some("on")),
+            Ok(true)
+        );
     }
 
     /// One row the runtime handed a dense-shaped walk: the pass kind and each segment's rows.

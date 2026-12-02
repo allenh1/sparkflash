@@ -16,8 +16,8 @@
 //!
 //! The binary is a thin dispatcher: each subcommand is one arm here and the logic lives in
 //! the crate that owns it, so everything the binary can do is also reachable as a library call
-//! and testable without a process. `models`, `onboard`, `doctor`, `trace`, `pack-engram` and
-//! `serve` are implemented today.
+//! and testable without a process. `arms`, `models`, `onboard`, `doctor`, `trace`,
+//! `pack-engram` and `serve` are implemented today.
 //!
 //! The arms parse differently on purpose. `doctor` parses its own arguments inside
 //! `sparkflash_cli::doctor` because it takes a repeated `--nodes` list and echoes probe output

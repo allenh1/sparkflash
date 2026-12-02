@@ -165,14 +165,14 @@ Reviewing the shared runtime against the first arm that drafts (Qwen) found a de
 could not expose, because dense has no drafter. It is recorded here because it changes phase 1's
 definition of done.
 
-* `Runtime::step` is `plain_step` (`runtime.rs:457`); nothing in the runtime calls `run_round`.
+* `Runtime::step` is `plain_step` (`runtime.rs:543-551`); nothing in the runtime calls `run_round`.
 * The loss is **all drafting**, not only joint rounds: a lone request that used to draft and verify
   its own chain now gets one plain row (`fusion.rs:249-253` was the old path).
 * **Three ledger rows were untrue**: Drafting and JointRounds from `VERIFY && Many`, and Runs
   hard-coded `true`; the joint-round row also ignored `SPARKFLASH_JOINT_ROUNDS`. Phase 8's
   `sparkflash onboard` prints the same rows.
 * `Runtime::verify` is not yet a verify: it heads only the anchor row, never compares a draft with
-  the model's choice, and appends every draft to history (`runtime.rs:202-243`); its own test
+  the model's choice, and appends every draft to history (`runtime.rs:233-294`); its own test
   asserts that shape. Wiring `step` to it as it stands would change output tokens.
 
 The decision, taken here: **a released drafting arm stays on its own fusion until the runtime

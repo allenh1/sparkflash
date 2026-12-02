@@ -961,7 +961,9 @@ fn parity_over(
     let mut report = ParityReport::new(format!("{family} dense arm against the host reference"));
     let record =
         |report: &mut ParityReport, what: &str, kind: OpKind, reference: &[f32], actual: &[f32]| {
-            let _ = report.record(what, kind, reference, actual, TOLERANCE);
+            report
+                .record(what, kind, reference, actual, TOLERANCE)
+                .unwrap_or_else(|error| panic!("{family} {what}: {error}"));
             let worst = reference
                 .iter()
                 .zip(actual)
@@ -1001,7 +1003,15 @@ fn parity_over(
                 index + 1
             );
         }
-        for (layer, (reference, actual)) in host.take_trace().iter().zip(&trace).enumerate() {
+        let host_trace = host.take_trace();
+        assert_eq!(
+            host_trace.len(),
+            trace.len(),
+            "{family} {label}: the host trace has {} layers, the device trace {}",
+            host_trace.len(),
+            trace.len()
+        );
+        for (layer, (reference, actual)) in host_trace.iter().zip(&trace).enumerate() {
             record(
                 report,
                 &format!("{label} layer {layer}"),

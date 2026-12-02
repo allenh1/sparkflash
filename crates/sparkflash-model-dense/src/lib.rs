@@ -24,7 +24,7 @@
 //! more takes the tile.
 //!
 //! A projection or expert stored as E4M3 codes under one BF16 inverse scale a 128 x 128 tile (the
-//! Qwen3 FP8 releases' form, [Proj::Fp8]) runs the kernels Qwen's and GLM's FP8 weights run: the
+//! Qwen3 FP8 releases' form, `Proj::Fp8`) runs the kernels Qwen's and GLM's FP8 weights run: the
 //! FP8 tensor-core tile ([Fp8Tile]) for a prompt chunk by [route_fp8], the tiled E4M3 GEMV for
 //! decode rows, and the token passes' FP8 form for the experts. Activations stay f32 in all of
 //! them, as in the host reference, which applies the same tile scales to the same codes.

@@ -303,7 +303,7 @@ pub enum WidenError {
     },
     /// Boot found a widening with no record.
     #[error(
-        "`{part}` is stored as {stored} and read as {arithmetic}, and no `widen` record          says why"
+        "`{part}` is stored as {stored} and read as {arithmetic}, and no `widen` record says why"
     )]
     Unrecorded {
         /// The part read at another format.

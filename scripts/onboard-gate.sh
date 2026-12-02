@@ -17,10 +17,16 @@
 #
 # The arm's generated conformance checks run first, then its served checks
 # (scripts/served-gate.py all), then the first numerics reference is captured with
-# scripts/numerics.py. The numerics tool is the registry's authority: it reads the server's
-# numerics identity and writes the entry the registry expects, so this script does not duplicate
-# the registry rules. An arm with an unwaived PartExec gap is refused there / by its registered
-# entry, exactly as docs/engine/04-onboarding.md mechanism 6 says.
+# scripts/numerics.py. The numerics tool writes the reference the registry expects from the
+# server's numerics identity; this script does not duplicate the registry rules.
+#
+# The served gate takes a port and the numerics capture takes a URL. --port N and
+# --url http://127.0.0.1:N name the same server; passing two that disagree is refused, so the
+# verdict and the written reference always describe one process.
+#
+# An arm with an unwaived PartExec gap is NOT refused here yet: neither this script nor
+# scripts/numerics.py reads the arm's catalogue, so a capture succeeds for such an arm.
+# docs/engine/04-onboarding.md mechanism 6 describes the refusal as planned, not built.
 #
 # The conformance checks boot the arm's own fixture, not a served server:
 #   dense     SPARKFLASH_CONFORMANCE_CHECKPOINT, or a synthetic checkpoint this script writes
@@ -41,7 +47,8 @@
 #       ptxas -arch=sm_121a "$ptx" -o "<scratch>/$(basename "${ptx%.ptx}").cubin"
 #   done
 #   export SPARKFLASH_KERNEL_DIR="<scratch>"
-#   cargo test -p sparkflash-runtime -- --ignored
+#   # The gate runs the arm's generated conformance checks above; this recipe only
+#   # assembles the cubins they load.
 #
 #   scripts/onboard-gate.sh <arm> [--url URL] [--port N] [--long FILE]
 #                            [--reference FILE] [--model ORG/REPO] [--world N]
@@ -54,9 +61,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# The served gate takes a port (it is loopback-only); the numerics capture takes a URL. Both are
+# derived after the flags are read, so the two halves always name one server.
 ARM=""
-URL="http://127.0.0.1:8000"
-PORT="8000"
+URL=""
+PORT=""
 LONG="$ROOT/docs/engine/04-onboarding.md"
 REFERENCE=""
 MODEL=""
@@ -100,6 +109,33 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+# The served gate addresses this host by port; the numerics capture addresses a URL. Derive each
+# from the other so the verdict and the written reference describe the same server.
+if [ -n "$URL" ]; then
+    host_port="$(printf '%s' "$URL" | sed -n 's#^[A-Za-z][A-Za-z0-9+.-]*://\([^/:]*\):\([0-9]\{1,\}\)/\{0,1\}$#\1 \2#p')"
+    if [ -z "$host_port" ]; then
+        echo "onboard-gate: --url must be http://HOST:PORT with an explicit port" >&2
+        exit 2
+    fi
+    url_host="${host_port% *}"
+    url_port="${host_port#* }"
+    case "$url_host" in
+        127.0.0.1|localhost) ;;
+        *)
+            echo "onboard-gate: --url host $url_host is not loopback; served-gate.py reaches only this host" >&2
+            exit 2
+            ;;
+    esac
+    if [ -n "$PORT" ] && [ "$PORT" != "$url_port" ]; then
+        echo "onboard-gate: --url $URL and --port $PORT name different servers" >&2
+        exit 2
+    fi
+    PORT="$url_port"
+else
+    PORT="${PORT:-8000}"
+    URL="http://127.0.0.1:$PORT"
+fi
+
 if [ -z "$ARM" ]; then
     usage >&2
     exit 2
@@ -141,6 +177,9 @@ if [ -z "$MODEL" ] && [ -n "$BIN" ] && [ -x "$BIN" ]; then
         { for (i = 1; i <= NF; i++) { gsub(/^ +| +$/, "", $i) } if ($2 == want) print $3 }')"
     if [ -n "$row" ]; then
         MODEL="$row"
+    else
+        echo "onboard-gate: no registered arm named $ARM; pass --model ORG/REPO" >&2
+        exit 2
     fi
 fi
 MODEL="${MODEL:-$ARM}"

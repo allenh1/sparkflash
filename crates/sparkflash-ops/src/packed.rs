@@ -107,9 +107,13 @@ pub enum Layout {
 /// The form's four kernels, all in the Qwen4Exp image beside `q4e_gemv_bf16`.
 #[derive(Debug, Clone, Copy)]
 pub struct Kernels {
+    /// The row-walk packer.
     pub pack: Kernel,
+    /// The row-walk unpacker.
     pub unpack: Kernel,
+    /// The one-row packed GEMV.
     pub gemv: Kernel,
+    /// The four-row packed GEMV.
     pub gemv4: Kernel,
 }
 
@@ -419,7 +423,7 @@ impl PackedSet {
     /// Packs `matrices`, (rows, row count, columns) BF16 slots, and adds them: the ones the form
     /// takes, none under [Form::Checkpoint]. In place, the slots must be ones only the GEMV walks and
     /// [Self::bf16_rows] read; the first call allocates the scratch at `scratch_bytes` (at least
-    /// [MIN_SCRATCH]) and later ones pack through it. Beside the rows, `scratch_bytes` is unused.
+    /// `MIN_SCRATCH`) and later ones pack through it. Beside the rows, `scratch_bytes` is unused.
     /// On an error this call's allocations are freed and the set is as it was.
     ///
     /// Returns the BF16 bytes the matrices packed here stand for and their packed bytes.

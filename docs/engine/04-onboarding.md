@@ -1,7 +1,9 @@
 # 04 — Onboarding a model: the common patterns by construction
 
-This page is a plan. Nothing in it is built. It reads the tree at `1e3cb3a9`. The decisions taken
-on 2026-11-18 are folded in and listed under [Decisions](#decisions).
+This page is a plan, read against the tree at `1e3cb3a9`. Parts of it have since landed (the
+`Walk`/`Runtime` pair, `ARMS`, `sparkflash onboard`, `conformance!` and
+`scripts/onboard-gate.sh`); where this page and the tree disagree, the tree wins. The decisions
+taken on 2026-11-18 are folded in and listed under [Decisions](#decisions).
 
 [04-onboarding-review.md](04-onboarding-review.md) reviews it and
 [04-onboarding-audit.md](04-onboarding-audit.md) measures it. Where a *(survey)* count below was
@@ -92,7 +94,7 @@ default body. Each default is a correct but degraded server:
 | `give_back` (`:374`) | drafting past the accepted row is refused |
 | `ledger` (`:398`) | boot prints "the arm does not state it" |
 
-`PackArm::OPEN_LANES` defaults to `None` (`crates/sparkflash-cli/src/serve/pack.rs:121`), and a
+`PackArm::OPEN_LANES` defaults to `None` (`crates/sparkflash-cli/src/serve/pack.rs:116`), and a
 group without it serves one request at a time. `ModelSession` has the same shape: no reusable
 prefix and zero cached tokens unless overridden.
 
@@ -132,7 +134,7 @@ Every arm also picks its own chunk size: Inkling 4096, 8192 or 65,535; GLM 4096;
 
 The arm a new family lands on is the dense arm, and it is the furthest behind. Its decode step
 passes no tile policy (`lib.rs:2799`), copies the full logits to the host every step (`:2778`),
-and states no drafter (`:3043`).
+and states no drafter (`crates/sparkflash-model-dense/src/walk.rs:216`, `type Drafter = Absent`).
 
 ### D. Format is a run-time value
 
@@ -143,7 +145,7 @@ passes because the formats agree again by then.
 
 ### E. Registration is by hand
 
-* `Pack::is_arm` is a negative match (`pack.rs:748`), so a new variant is an arm without anyone
+* `Pack::is_arm` is a negative match (`pack.rs:776`), so a new variant is an arm without anyone
   deciding it.
 * `profile_toml_for_family` (`pack.rs:73`) is a string match that ends in `None`.
 * Model names leak into shared paths. Every `--tp4-rank` group falls back to GLM's context
@@ -152,7 +154,10 @@ passes because the formats agree again by then.
 * Settings have per-model names: 19 `SPARKFLASH_GLM_*`, 22 `SPARKFLASH_QWEN4_*` and 19
   `SPARKFLASH_INKLING_*` *(survey)*. Inkling reads the environment directly in 20 places, GLM in
   2, Qwen in 1.
-* `numerics/registry.toml` has entries for Qwen3.8, GLM and DeepSeek. Inkling and Dory have none.
+
+  *(Both leak lines above describe `1e3cb3a9`. The shared-runtime stack closed them: the group
+  now selects `Pack::default_context`, and the web console writes `SPARKFLASH_DRAFT`.)*
+* `numerics/registry.toml` has captured entries for Qwen3.8, GLM and DeepSeek; Inkling and Dory are registered but uncaptured (their gap-table rows say so).
 
 ### F. The gates are a checklist, and some do not run
 
@@ -161,8 +166,11 @@ Neither CI file lists `sparkflash-ops`, `sparkflash-runtime`, `sparkflash-model-
 `sparkflash-ops/tests/one_stack.rs`, which holds the "one stack" rules, does not run per commit.
 Its 34,000-line cap on the CLI is already exceeded (35,657).
 
+*(Snapshot at `1e3cb3a9`. The stack that lands this page adds those crates to both CI files and
+waives the cap — see [#101](https://github.com/allenh1/sparkflash/issues/101).)*
+
 The checks every arm should have exist once, in one arm: Qwen's `batch_exactness.rs`,
-`few_rows.rs` and `checkpoint_roundtrip.rs`. The runtime and the dense arm have no test directory.
+`few_rows.rs` and `checkpoint_roundtrip.rs`. The dense arm has no test directory; the runtime gained crates/sparkflash-runtime/tests/tick_trace.rs with this stack.
 
 ### G. The most optimized model is a separate program
 
@@ -393,10 +401,11 @@ later (phase 7), because that is churn without new behaviour.
   * continued turn = cold; rewound turn = cold;
   * TP 1 = TP 2 = TP 4 within the arm's declared exactness;
   * no unrecorded widening; bytes per token within the floor.
-* An `ARMS` entry needs a token that only the macro can construct. An arm without the tests does
-  not compile.
+* An `ARMS` entry should need a token that only the macro can construct, so an arm without the
+  tests does not compile (planned: the `Arm` trait has no token yet).
 * `scripts/onboard-gate.sh <arm>` runs `served-gate.py all` and writes the first numerics
-  reference. The registry refuses a first reference for an arm with an unwaived gap.
+  reference. The registry refusal for an arm with an unwaived gap is planned, not built: neither
+  the script nor `numerics.py` reads the catalogue today.
 * `sparkflash onboard <hf-id>` prints, before any code is written: which parts the catalogue
   already has, which need a `PartExec`, the stored formats, the fit per TP, and the expected
   bytes-per-token floor.

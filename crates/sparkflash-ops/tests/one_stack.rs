@@ -120,17 +120,16 @@ fn the_ops_crate_is_a_workspace_member() {
 
 /// The CLI source-line ratchet, waived for the m5/qwen-m4 stack.
 ///
-/// Phase 4 moved DeepSeek's device forward out of the CLI and set the gate at 30k. Phase 5's
-/// zero-code dynamic HF seam (`serve/dynamic_host.rs`, `serve/dynamic.rs` and `dynamic.rs`,
-/// about 2.4k lines) landed inside `sparkflash-cli/src` because it reads `ServeOptions`, the
-/// pack registry and the shared architecture directly. The gate is 36,695 as measured at the
-/// phase-8 tip: 36,694 lines, one below the ratchet. The tip's own additions (the `arms`
-/// preview and ledger, the `onboard` command's 653 lines, the two leak tests and the `Arm`
-/// table's tests) are included. Phases 2 and 6 bring it down: the serving dispatch leaves the
-/// CLI, and DeepSeek's 14,545-line serving path folds into the common entry. This is a raise
-/// with a named end, not a licence to grow.
-const CLI_SOURCE_LINE_LIMIT: usize = 36_695;
-
+/// The gate counts every line under `crates/sparkflash-cli/src` and may only fall from the base's
+/// 34,000. The stack's base measures 34,284, already over it, and this slice takes the tree to
+/// 36,659: the onboarding contract and the dynamic HF seam land before the later slices pay the
+/// debt back by folding DeepSeek's serving path into the common entry. Counting only "product"
+/// lines would hide that debt, so the gate is disabled rather than redefined. The owner decision,
+/// the size of the debt and the exit criteria are in
+/// <https://github.com/allenh1/sparkflash/issues/101>.
+///
+/// The structural half of the test stays active: the CLI must not regain `tp4_forward.rs`, and
+/// the forward crate must exist.
 #[test]
 fn the_deepseek_forward_is_out_of_the_cli() {
     let root = workspace_root();

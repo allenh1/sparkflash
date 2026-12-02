@@ -393,7 +393,7 @@ Only what this family alone has:
 - the arithmetic of a part no other model has;
 - its weight names, tokenizer and chat template.
 
-Everything else is read from one registration or refused by the compiler:
+Some of the rest is enforced, and the rest is still hand-written:
 
 - **The compiler.** `sparkflash_ops::parts::{CATALOGUE, WAIVERS}` and the const assertion over
   `Part::ALL` make a GEMM-class part without a tensor-core body, or without a `WAIVERS` line
@@ -401,16 +401,24 @@ Everything else is read from one registration or refused by the compiler:
   description of what the model needs; `parts::missing` is the catalogue's answer.
 - **The `ARMS` table.** `sparkflash_model::ARMS` is the one model registration: arm id, model
   id, weights, profile, default context, ledger, tokenizer and chat template, and conversion
-  defaults. `MODELS` is the descriptor list. `DEFAULTS` holds DeepSeek's measured defaults; an
-  arm profile departs from one only with `measured = "docs/…"`.
+  defaults. `MODELS` is a separate descriptor list; a test enforces `MODELS -> ARMS`, but an
+  `ARMS` entry still needs its own `MODELS` row. `DEFAULTS` holds DeepSeek's measured
+  defaults; an arm profile departs from one only with `measured = "docs/…"`.
+- **Not yet one registration.** The serving paths are still per-family:
+  `docs/engine/04-onboarding.md` ("the model table is not the serving paths") and
+  `04-onboarding-audit.md` ("The registration is still not one") list the sites a new family
+  still edits by hand: the codec and its dialect, the converter's family list and
+  `default_convert_world`, the CLI's typed GLM/Qwen rank loaders, and the vision/MTP wiring.
 - **`sparkflash onboard ORG/REPO`.** Before any code is written it prints the parts `CATALOGUE`
   already has, the parts that need a `PartExec` (no tensor-core body in a pass and no `WAIVERS`
   line), the stored format of each weight class, the fit at TP 1, 2 and 4, and the stored
   bytes-per-token floor from `stored_bytes_floor`/`bytes_per_token_floor`. `--config FILE`
   reads a document from disk; otherwise it uses the hub cache and only then the Hub.
 - **`scripts/onboard-gate.sh <arm>`.** Runs `scripts/served-gate.py all` and writes the first
-  numerics reference through `scripts/numerics.py`, the registry's authority. It prints the exact
-  commands (dry run by default) and states that the generated conformance runner is still a stub.
+  numerics reference through `scripts/numerics.py`. That tool writes the reference file and
+  prints the `numerics/registry.toml` entry; it does not add the entry, so add it or
+  `numerics.py ci` fails the change. The gate prints the exact commands (dry run by default) and
+  states that the generated conformance runner is still a stub.
 
 ## 7. The dynamic Hugging Face path (no new arm)
 
@@ -465,9 +473,11 @@ web's fit read that one plan, and:
   pair the scan is compiled for ((64, 64), (128, 128), (128, 256)), two to nine conv taps, value
   heads a multiple of the key heads and a SiLU or sigmoid gate.
   `sparkflash_ops::parts::dense_device_refusal` is its gate, and
-  it names what it refuses (a window, a rope scaling, another activation, a bias, a projection or
-  expert format other than BF16 and the 128 x 128 FP8 tile, a width that splits a scale tile, a
-  selection bias, a widened residual...). It gates on its own launch list rather than the kernel
+  it names what it refuses (a window, a rope scaling, another activation, a bias the part does
+  not carry, a projection or expert format other than BF16 and the 128 x 128 FP8 tile, a width
+  that splits a scale tile, a widened residual...). A noaux_tc selection bias is accepted; the
+  refusal list is the part's own launch list, not a ban on a bias as such. It gates on its own
+  launch list rather than the kernel
   catalogue, whose rows pin the released presets' shapes. Its check is a per-layer parity report
   against the host reference (`cli/src/serve/dense_parity.rs`), not a recorded digest: it keeps
   BF16 keys and values where the reference keeps f32. It serves at TP1 on the serving contract
