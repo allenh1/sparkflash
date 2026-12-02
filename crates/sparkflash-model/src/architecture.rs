@@ -701,6 +701,8 @@ pub struct Quantization {
     pub dense_format: WeightFormat,
     /// The backbone decoder experts' stored format.
     pub expert_format: WeightFormat,
+    /// One expert format per block range, when the declaration states a joint list.
+    pub expert_formats: Vec<crate::format::BlockPartFormat>,
     /// The MTP stage's expert format, which a release may store differently from the backbone's.
     pub mtp_expert_format: Option<WeightFormat>,
 }
@@ -739,14 +741,24 @@ pub enum WeightFormat {
         /// Whether activations are quantized per block at run time.
         dynamic_activations: bool,
     },
-    /// E2M1 codes grouped with per-group E4M3 scales and a global scale.
+    /// E2M1 codes grouped with per-group E4M3 scales and tensor-wide factors.
     NvFp4 {
         /// Elements a scale covers.
         group_size: usize,
+        /// Which tensor-wide convention the release stores: Qwen's two globals or Inkling's
+        /// per-expert amax and outer denominator.
+        wide: crate::format::NvFp4Wide,
     },
     /// E4M3 codes with one power-of-two `ue8m0` scale a block.
     MxFp8 {
         /// Elements a scale covers.
+        block: usize,
+    },
+    /// E4M3 codes with one power-of-two `ue8m0` scale a row, every `block` columns: the
+    /// row-scaled MXFP8 arrangement Inkling's last layers and the DeepSeek Engram table and
+    /// drafter head use.
+    MxFp8Row {
+        /// Elements a scale covers along the contraction.
         block: usize,
     },
     /// E2M1 codes with one power-of-two `ue8m0` scale a block.
@@ -766,6 +778,7 @@ impl WeightFormat {
             Self::Fp8Tile { .. } => "FP8",
             Self::NvFp4 { .. } => "NVFP4",
             Self::MxFp8 { .. } => "MXFP8",
+            Self::MxFp8Row { .. } => "MXFP8-ROW",
             Self::MxFp4 { .. } => "MXFP4",
         }
     }
@@ -787,6 +800,18 @@ impl WeightFormat {
         if name.contains("nvfp4") {
             return Self::NvFp4 {
                 group_size: block.unwrap_or(16),
+                wide: if name.contains("inkling") {
+                    crate::format::NvFp4Wide::Inkling
+                } else {
+                    crate::format::NvFp4Wide::Qwen
+                },
+            };
+        }
+        // The row-scaled arrangement is a distinct stored format whether the producer spells it
+        // `mxfp8-row`, `mx-fp8-row` or `fp8` with a row scale.
+        if name.contains("row") && (name.contains("fp8") || name.contains("e4m3")) {
+            return Self::MxFp8Row {
+                block: block.unwrap_or(32),
             };
         }
         if name.contains("mxfp4") {
@@ -795,6 +820,13 @@ impl WeightFormat {
             };
         }
         if name.contains("mxfp8") {
+            // The row-scaled arrangement is a distinct stored format: one power-of-two scale a
+            // row, every block columns, is not the 2-D block grid.
+            if name.contains("row") {
+                return Self::MxFp8Row {
+                    block: block.unwrap_or(32),
+                };
+            }
             return Self::MxFp8 {
                 block: block.unwrap_or(32),
             };
@@ -810,6 +842,7 @@ impl WeightFormat {
             } else {
                 Self::NvFp4 {
                     group_size: block.unwrap_or(16),
+                    wide: crate::format::NvFp4Wide::Qwen,
                 }
             };
         }
@@ -1506,13 +1539,23 @@ impl Architecture {
             let format = match (compute.as_str(), output.as_str()) {
                 ("nvfp4", _) => WeightFormat::NvFp4 {
                     group_size: block.unwrap_or(16),
+                    wide: if self.inkling.is_some() {
+                        crate::format::NvFp4Wide::Inkling
+                    } else {
+                        crate::format::NvFp4Wide::Qwen
+                    },
                 },
-                ("mxfp8", _) => WeightFormat::MxFp8 {
+                ("mxfp8", _) => WeightFormat::MxFp8Row {
                     block: block.unwrap_or(32),
                 },
                 (_, "uint8") if read_key(group, "weight_scale_format").is_some() => {
                     WeightFormat::NvFp4 {
                         group_size: block.unwrap_or(16),
+                        wide: if self.inkling.is_some() {
+                            crate::format::NvFp4Wide::Inkling
+                        } else {
+                            crate::format::NvFp4Wide::Qwen
+                        },
                     }
                 }
                 (_, "float8_e4m3fn")
@@ -1520,7 +1563,7 @@ impl Architecture {
                         value.as_str().is_some_and(|name| name.contains("mxfp8"))
                     }) =>
                 {
-                    WeightFormat::MxFp8 {
+                    WeightFormat::MxFp8Row {
                         block: block.unwrap_or(32),
                     }
                 }
@@ -2947,7 +2990,9 @@ impl DeclaredFormat {
     fn format(&self, block: Option<usize>, scale: Option<&str>) -> WeightFormat {
         let format = WeightFormat::from_name(Some(&self.name), block, scale);
         match (format, self.group_size) {
-            (WeightFormat::NvFp4 { .. }, Some(group_size)) => WeightFormat::NvFp4 { group_size },
+            (WeightFormat::NvFp4 { wide, .. }, Some(group_size)) => {
+                WeightFormat::NvFp4 { group_size, wide }
+            }
             (format, _) => format,
         }
     }
@@ -3071,13 +3116,19 @@ fn quantization(root: &Value) -> Result<Quantization, ConfigError> {
     // under expert_weight.quant_algo with a top-level quant_algo of MIXED_PRECISION. A ModelOpt
     // release writes neither the expert format nor a format in quant_method at all: the producer
     // goes in quant_method and the arithmetic in quant_algo / quantized_layers.
-    let expert = optional_string(config, "expert_dtype")
+    let expert_text = optional_string(config, "expert_dtype");
+    let expert = expert_text
+        .clone()
         .or_else(|| object(config, "expert_weight").and_then(|value| string(value, "quant_algo")))
         .or_else(|| {
             object(config, "mtp_expert_weight").and_then(|value| string(value, "quant_algo"))
         })
         .map(DeclaredFormat::named)
         .or_else(|| modelopt_expert(config));
+    let expert_formats = expert_text
+        .as_deref()
+        .and_then(crate::format::block_part_formats)
+        .unwrap_or_default();
     // A producer name is not the arithmetic; ModelOpt records that in quant_algo.
     let method = match optional_string(config, "quant_method") {
         Some(name) if !names_the_producer(&name) => Some(name),
@@ -3105,7 +3156,8 @@ fn quantization(root: &Value) -> Result<Quantization, ConfigError> {
         block,
         scale,
         activation: optional_string(config, "activation_scheme"),
-        expert: expert.map(|declared| declared.name),
+        expert: expert_text.or_else(|| expert.map(|declared| declared.name)),
+        expert_formats,
         dense_format,
         expert_format,
         mtp_expert_format,
@@ -4149,7 +4201,10 @@ mod tests {
         assert_eq!(architecture.quantization.expert.as_deref(), Some("NVFP4"));
         assert_eq!(
             architecture.quantization.expert_format,
-            WeightFormat::NvFp4 { group_size: 32 },
+            WeightFormat::NvFp4 {
+                group_size: 32,
+                wide: crate::format::NvFp4Wide::Qwen
+            },
             "the group's own group_size, not weight_block_size or a default 16"
         );
         // A group whose targets are dense projections is not an expert format.
@@ -4621,10 +4676,10 @@ mod tests {
             // Inkling's layout learns the tower's rotary-plus-grid position, LayerNorm and
             // erf-GELU wiring, its relative-attention switches, and its [vars] resolve the MTP
             // and convolution shape facts.
-            0x92f9_7ff4_5a2c_d10b,
+            0xb805_2c12_749f_d1bf,
             0xe179_2f8b_9972_febb,
             0x6989_36fa_e0f3_fa07,
-            0x4810_320b_c6c3_a5a8,
+            0x2c46_752a_34ed_5194,
         ];
         for ((name, text), pin) in RELEASED.iter().zip(pinned) {
             let architecture = Architecture::from_json(text).expect("the released document parses");
@@ -4816,7 +4871,10 @@ mod tests {
         assert_eq!(qwen.quantization.dense_format, WeightFormat::Bf16);
         assert!(matches!(
             qwen.quantization.expert_format,
-            WeightFormat::NvFp4 { group_size: 16 }
+            WeightFormat::NvFp4 {
+                group_size: 16,
+                wide: crate::format::NvFp4Wide::Qwen
+            }
         ));
         assert!(matches!(
             qwen.quantization.mtp_expert_format,
@@ -4836,7 +4894,10 @@ mod tests {
         ));
         assert!(matches!(
             WeightFormat::from_name(Some("fp4"), None, None),
-            WeightFormat::NvFp4 { group_size: 16 }
+            WeightFormat::NvFp4 {
+                group_size: 16,
+                wide: crate::format::NvFp4Wide::Qwen
+            }
         ));
         assert!(matches!(
             WeightFormat::from_name(Some("mxfp4"), Some(32), None),

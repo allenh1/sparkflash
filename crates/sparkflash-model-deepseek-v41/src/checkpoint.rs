@@ -37,6 +37,17 @@ fn matrix_width(columns: usize) -> f32 {
     1.0 / (columns.max(1) as f32).sqrt()
 }
 
+/// One stored inverse scale, as a block-scale tensor holds it.
+///
+/// The values vary from block to block and are exactly representable in f32 and bf16, so a decode
+/// that reads the wrong grid entry changes the number it multiplies by: a shape-only test would
+/// not notice, and an all-ones grid would hide the index entirely.
+fn scale_at(index: usize, shape: &[usize]) -> f32 {
+    let cols = shape.get(1).copied().unwrap_or(1).max(1);
+    let (row, col) = (index / cols, index % cols);
+    0.5 + 0.5 * (((row * 13 + col * 7) % 7) as f32) / 7.0
+}
+
 /// The f32 value of one element that is not FP8/FP4 coded.
 fn value_at(spec: &TensorSpec, rng: &mut TensorRng) -> f32 {
     let name = spec.name.as_str();
@@ -68,14 +79,37 @@ fn synthetic_bytes(spec: &TensorSpec, seed: u64) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(spec.dtype.storage_bytes(elements));
     match spec.dtype {
         DType::F8E4M3 => {
-            for _ in 0..elements {
-                out.push(quant::e4m3_encode(value_at(spec, &mut rng)));
+            for index in 0..elements {
+                // NVFP4's per-16 group scale is a positive E4M3 multiplier; an E4M3 weight code
+                // is the same encoder's signed value.
+                let value = if spec.name.ends_with(".scale") {
+                    scale_at(index, &spec.shape)
+                } else {
+                    value_at(spec, &mut rng)
+                };
+                out.push(quant::e4m3_encode(value));
             }
         }
         DType::F32 => {
-            for _ in 0..elements {
+            for index in 0..elements {
                 let value = if spec.name.ends_with("weight_scale_inv") {
                     matrix_width(spec.shape.last().copied().unwrap_or(1)) * (0.5 + rng.unit())
+                } else if spec.name.ends_with("weight_scale_2") {
+                    // Qwen's weight global: one positive f32 for the whole tensor.
+                    scale_at(index, &spec.shape)
+                } else if spec.name.ends_with("input_scale") {
+                    // Qwen's static activation global: a second f32 carried beside the weight's.
+                    0.75 + 0.5 * scale_at(index, &spec.shape)
+                } else if spec.name.ends_with("weight_amax") {
+                    // Inkling's per-expert amax: one f32 for this expert's tensor.
+                    1.0 + scale_at(index, &spec.shape)
+                } else if spec.name.ends_with("weight_outer_scale_denominator") {
+                    // Inkling's denominator already carries the 6 * 448 block rescale.
+                    2688.0
+                } else if spec.name.ends_with(".scale") {
+                    // A tile or row inverse scale: one positive value a block, varying block to
+                    // block so a body that indexes the grid wrongly reads a different number.
+                    scale_at(index, &spec.shape)
                 } else {
                     value_at(spec, &mut rng)
                 };
@@ -83,8 +117,13 @@ fn synthetic_bytes(spec: &TensorSpec, seed: u64) -> Result<Vec<u8>, String> {
             }
         }
         DType::BF16 => {
-            for _ in 0..elements {
-                let bits = quant::f32_to_bf16_bits(value_at(spec, &mut rng));
+            for index in 0..elements {
+                let value = if spec.name.ends_with(".scale") {
+                    scale_at(index, &spec.shape)
+                } else {
+                    value_at(spec, &mut rng)
+                };
+                let bits = quant::f32_to_bf16_bits(value);
                 out.extend_from_slice(&bits.to_le_bytes());
             }
         }
@@ -131,11 +170,46 @@ pub fn write_synthetic_checkpoint(
     shards: usize,
 ) -> Result<(), String> {
     let plan = TensorPlan::language_model(config);
-    let tensors = plan
-        .specs()
-        .iter()
-        .map(|spec| Ok((spec.clone(), synthetic_bytes(spec, seed)?)))
-        .collect::<Result<Vec<_>, String>>()?;
+    let mut tensors: Vec<(TensorSpec, Vec<u8>)> = Vec::with_capacity(plan.specs().len());
+    for spec in plan.specs() {
+        let bytes = synthetic_bytes(spec, seed)?;
+        // The packed word form is an arrangement of the BF16 rows, not another arithmetic: the
+        // writer packs the bytes it just made, and writes the escape list the loader needs beside
+        // the packed rows. A row-major BF16 tensor is written as it is.
+        if plan
+            .weight_format(&spec.name)
+            .is_some_and(|format| format.layout() == sparkflash_model::format::FormatLayout::Packed)
+        {
+            let rows = spec.shape.first().copied().unwrap_or(0);
+            let columns = spec.shape.get(1).copied().unwrap_or(0);
+            let (packed, escapes) = sparkflash_model::packed_bf16::pack(rows, columns, &bytes)
+                .map_err(|error| format!("{}: {error}", spec.name))?;
+            let stride = sparkflash_model::packed_bf16::row_bytes(columns);
+            let escape_name = spec.name.trim_end_matches(".weight").to_owned() + ".escape";
+            let mut escape_bytes = Vec::with_capacity(escapes.len() * 4);
+            for entry in &escapes {
+                escape_bytes.extend_from_slice(&entry.to_le_bytes());
+            }
+            tensors.push((
+                TensorSpec {
+                    name: spec.name.clone(),
+                    dtype: DType::U8,
+                    shape: vec![rows, stride],
+                },
+                packed,
+            ));
+            tensors.push((
+                TensorSpec {
+                    name: escape_name,
+                    dtype: DType::U8,
+                    shape: vec![escape_bytes.len()],
+                },
+                escape_bytes,
+            ));
+        } else {
+            tensors.push((spec.clone(), bytes));
+        }
+    }
     write_checkpoint(directory, &tensors, shards).map_err(|error| error.to_string())
 }
 
@@ -264,6 +338,52 @@ mod tests {
     use sparkflash_weights::safetensors::SafeTensorsSource;
 
     #[test]
+    fn a_nvfp4_configuration_writes_the_companions_its_convention_names() {
+        for (declared, weight_global, activation_global, amax, denominator) in [
+            ("nvfp4-qwen", true, true, false, false),
+            ("nvfp4-inkling", false, false, true, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "deepseek-nvfp4-{}-{}-{}",
+                declared,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("the clock")
+                    .as_nanos()
+            ));
+            let mut config = ModelConfig::tiny();
+            config.expert_dtype = declared.to_owned();
+            write_synthetic_checkpoint(&dir, &config, 7, 1).expect("the checkpoint writes");
+            let source = SafeTensorsSource::open(&dir, &dir.join("model.safetensors.index.json"))
+                .expect("the index opens");
+            let prefix = "layers.0.ffn.experts.0.w1";
+            assert!(source.contains(&format!("{prefix}.scale")), "{declared}");
+            assert_eq!(
+                source.contains(&format!("{prefix}.weight_scale_2")),
+                weight_global,
+                "{declared}"
+            );
+            assert_eq!(
+                source.contains(&format!("{prefix}.input_scale")),
+                activation_global,
+                "{declared}"
+            );
+            assert_eq!(
+                source.contains(&format!("{prefix}.weight_amax")),
+                amax,
+                "{declared}"
+            );
+            assert_eq!(
+                source.contains(&format!("{prefix}.weight_outer_scale_denominator")),
+                denominator,
+                "{declared}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn a_tiny_configuration_writes_a_checkpoint_its_plan_reads() {
         let dir = std::env::temp_dir().join(format!(
             "deepseek-synthetic-{}-{}",
@@ -283,6 +403,96 @@ mod tests {
                 .expect("every planned tensor is stored");
             assert_eq!(bytes.len() as u128, spec.storage_bytes(), "{}", spec.name);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bf16_tiny(dense: &str) -> ModelConfig {
+        let mut config = ModelConfig::tiny();
+        // The packed row walk takes whole 256-column rounds, so the test's geometry has one.
+        config.dim = 256;
+        config.q_lora_rank = 256;
+        config.n_heads = 16;
+        config.head_dim = 16;
+        config.o_groups = 1;
+        config.o_lora_rank = 256;
+        config.moe_inter_dim = 256;
+        config.dtype = dense.to_owned();
+        config.expert_dtype = "fp4".to_owned();
+        config.weight_block = 32;
+        config.weight_scale = "ue8m0".to_owned();
+        config
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "deepseek-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock")
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn a_bf16_dense_class_writes_no_scale_plane() {
+        let dir = temp_dir("bf16");
+        let config = bf16_tiny("bf16");
+        write_synthetic_checkpoint(&dir, &config, 7, 2).expect("the checkpoint writes");
+        let source = SafeTensorsSource::open(&dir, &dir.join("model.safetensors.index.json"))
+            .expect("the index opens");
+        let spec = source
+            .spec("layers.0.attn.wq_a.weight")
+            .expect("the dense projection is planned");
+        assert_eq!(spec.dtype, DType::BF16, "the dense class is unquantized");
+        assert!(
+            !source.contains("layers.0.attn.wq_a.scale"),
+            "an unscaled weight has no scale tensor"
+        );
+        assert_eq!(
+            source
+                .read("layers.0.attn.wq_a.weight")
+                .expect("read")
+                .len(),
+            spec.shape[0] * spec.shape[1] * 2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_packed_dense_class_writes_the_rows_and_the_escape_list_it_stands_for() {
+        let dir = temp_dir("packed");
+        let config = bf16_tiny("packed-bf16");
+        let plan = TensorPlan::language_model(&config);
+        let weight = plan
+            .specs()
+            .iter()
+            .find(|spec| spec.name == "layers.0.attn.wq_a.weight")
+            .expect("the dense projection is planned");
+        let original = synthetic_bytes(weight, 7).expect("the fixture's bf16 rows");
+        write_synthetic_checkpoint(&dir, &config, 7, 2).expect("the checkpoint writes");
+        let source = SafeTensorsSource::open(&dir, &dir.join("model.safetensors.index.json"))
+            .expect("the index opens");
+        let stored = source
+            .spec("layers.0.attn.wq_a.weight")
+            .expect("the packed weight is stored");
+        assert_eq!(stored.dtype, DType::U8, "the packed rows are bytes");
+        let escape = source
+            .read("layers.0.attn.wq_a.escape")
+            .expect("the escape list travels beside the rows");
+        let escapes: Vec<u32> = escape
+            .chunks(4)
+            .map(|entry| u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]))
+            .collect();
+        let packed = source.read("layers.0.attn.wq_a.weight").expect("read");
+        let rows = weight.shape[0];
+        let columns = weight.shape[1];
+        let unpacked = sparkflash_model::packed_bf16::unpack(rows, columns, &packed, &escapes)
+            .expect("the packed rows and their escape list are one matrix");
+        assert_eq!(
+            unpacked, original,
+            "the body reads the rows the writer held"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -51,6 +51,8 @@ use std::fmt::Write as _;
 
 use sparkflash_weights::topk::noaux_top_k;
 
+use sparkflash_model::format::StoredFormat;
+
 use crate::config::{ConfigError, ModelConfig};
 use crate::dtype::DType;
 use crate::forward::weight_view::WeightView;
@@ -220,6 +222,26 @@ pub struct MoeScratch {
     name: String,
 }
 
+/// The routed experts' format for the block a checkpoint prefix names.
+///
+/// A joint declaration states one format a block range; a layer the ranges do not cover is a
+/// refusal, never the class's format. An MTP stage (`mtp.N`) takes the class's format.
+fn routed_format(cfg: &ModelConfig, prefix: &str) -> Result<StoredFormat, EngineError> {
+    let layer = prefix
+        .strip_prefix("layers.")
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|index| index.parse::<usize>().ok());
+    match layer {
+        Some(layer) => cfg.expert_format_at(layer).ok_or_else(|| {
+            shape_error(
+                "routed expert format",
+                format!("the declaration names no expert format for layer {layer}"),
+            )
+        }),
+        None => Ok(cfg.expert_format()),
+    }
+}
+
 impl MoeScratch {
     /// Zeroed scratch sized from the configuration.
     ///
@@ -255,7 +277,7 @@ impl MoeScratch {
         local_inter: Option<usize>,
     ) -> Result<ExpertWeights<'a>, EngineError> {
         let dim = cfg.dim;
-        let (inter, grid) = match body {
+        let (inter, grid, wide) = match body {
             ExpertBody::Routed(expert) => {
                 self.base.clear();
                 write!(self.base, "{prefix}.ffn.experts.{expert}")
@@ -264,9 +286,11 @@ impl MoeScratch {
                 // geometry check below then compares the local bytes against the local shape,
                 // so a source that serves the global tensor is refused here rather than
                 // producing a wrong partial sum.
+                let format = routed_format(cfg, prefix)?;
                 (
                     local_inter.unwrap_or(cfg.moe_inter_dim),
-                    ScaleGrid::PerRow32,
+                    crate::config::grid_of(format).unwrap_or(ScaleGrid::PerRow32),
+                    format.tensor_wide(),
                 )
             }
             ExpertBody::Shared => {
@@ -275,7 +299,8 @@ impl MoeScratch {
                     .expect("a String cannot fail to be written to");
                 (
                     cfg.moe_inter_dim * cfg.n_shared_experts.max(1),
-                    ScaleGrid::Block32,
+                    cfg.dense_grid().unwrap_or(ScaleGrid::Block32),
+                    sparkflash_model::format::NvFp4Wide::None,
                 )
             }
         };
@@ -297,6 +322,7 @@ impl MoeScratch {
                 rows: inter,
                 cols: dim,
                 grid,
+                wide,
             },
             limit,
         )?;
@@ -309,6 +335,7 @@ impl MoeScratch {
                 rows: inter,
                 cols: dim,
                 grid,
+                wide,
             },
             limit,
         )?;
@@ -321,6 +348,7 @@ impl MoeScratch {
                 rows: dim,
                 cols: inter,
                 grid,
+                wide,
             },
             limit,
         )?;
@@ -421,40 +449,28 @@ fn compute_routed_batched(
     let dim = cfg.dim;
     let inter = local_inter.unwrap_or(cfg.moe_inter_dim);
     let count = choices.len();
+    // This batched body's kernel reads the released per-row 32-value grid; NVFP4's per-16 group
+    // and tensor-wide factor take the generic path, which materialises the weight exactly.
+    let format = routed_format(cfg, prefix)?;
+    let grid = crate::config::grid_of(format).unwrap_or(ScaleGrid::PerRow32);
+    if grid != ScaleGrid::PerRow32 {
+        return Ok(false);
+    }
     let mut weights = Vec::with_capacity(count);
     for &(_, expert, _) in choices {
         let base = format!("{prefix}.ffn.experts.{expert}");
-        let w1 = WeightView::read_dense(
-            src,
-            &format!("{base}.w1"),
-            inter,
-            dim,
-            ScaleGrid::PerRow32,
-            limit,
-        )?;
-        let w3 = WeightView::read_dense(
-            src,
-            &format!("{base}.w3"),
-            inter,
-            dim,
-            ScaleGrid::PerRow32,
-            limit,
-        )?;
-        let w2 = WeightView::read_dense(
-            src,
-            &format!("{base}.w2"),
-            dim,
-            inter,
-            ScaleGrid::PerRow32,
-            limit,
-        )?;
+        // The batched body reads the packed F4 expert store on the checkpoint's own grid; any
+        // other stored expert format takes the generic path, which materialises the weight.
+        let w1 =
+            WeightView::read_optional_scale(src, &format!("{base}.w1"), inter, dim, grid, limit)?;
+        let w3 =
+            WeightView::read_optional_scale(src, &format!("{base}.w3"), inter, dim, grid, limit)?;
+        let w2 =
+            WeightView::read_optional_scale(src, &format!("{base}.w2"), dim, inter, grid, limit)?;
         if w1.f4_parts().is_none() || w3.f4_parts().is_none() || w2.f4_parts().is_none() {
             return Ok(false);
         }
-        if w1.grid() != Some(ScaleGrid::PerRow32)
-            || w3.grid() != Some(ScaleGrid::PerRow32)
-            || w2.grid() != Some(ScaleGrid::PerRow32)
-        {
+        if w1.grid() != Some(grid) || w3.grid() != Some(grid) || w2.grid() != Some(grid) {
             return Ok(false);
         }
         weights.push(ExpertWeights { w1, w3, w2, inter });
@@ -545,6 +561,8 @@ struct WeightGeometry {
     cols: usize,
     /// The grid of its `.scale` tensor.
     grid: ScaleGrid,
+    /// The tensor-wide convention its companions carry, if any.
+    wide: sparkflash_model::format::NvFp4Wide,
 }
 
 /// One token's routing work: the unbiased scores and the running selection.
@@ -1173,6 +1191,7 @@ pub fn shared_expert_rows(
 /// BF16 values; only the released F8-E4M3 32x32 store is accepted.
 fn native_linear(
     weight: &WeightView<'_>,
+    grid: ScaleGrid,
     x: &[f32],
     out: &mut [f32],
     rows: usize,
@@ -1180,13 +1199,13 @@ fn native_linear(
 ) -> Result<(), EngineError> {
     let released_store = matches!(
         weight,
-        WeightView::Coded { dtype, grid, .. }
-            if *dtype == DType::F8E4M3 && *grid == ScaleGrid::Block32
+        WeightView::Coded { dtype, grid: weight_grid, .. }
+            if *dtype == DType::F8E4M3 && *weight_grid == grid
     );
     if !released_store {
         return Err(shape_error(
             "the native shared expert",
-            "the released shared Expert stores F8-E4M3 weights with 32x32 E8M0 block scales (model.py:26-32, 210-236); this source does not".to_owned(),
+            "the shared Expert's body reads F8-E4M3 weights on the checkpoint's own scale grid; this source does not store them that way".to_owned(),
         ));
     }
     let quantised = crate::quant::quantize_activation_fp8(x)?;
@@ -1244,6 +1263,7 @@ pub fn add_shared_expert_native(
         }
         native_linear(
             &shared.w1,
+            cfg.dense_grid().unwrap_or(ScaleGrid::Block32),
             &stream,
             &mut scratch.gate_branch[..inter],
             inter,
@@ -1251,6 +1271,7 @@ pub fn add_shared_expert_native(
         )?;
         native_linear(
             &shared.w3,
+            cfg.dense_grid().unwrap_or(ScaleGrid::Block32),
             &stream,
             &mut scratch.up_branch[..inter],
             inter,
@@ -1266,6 +1287,7 @@ pub fn add_shared_expert_native(
         }
         native_linear(
             &shared.w2,
+            cfg.dense_grid().unwrap_or(ScaleGrid::Block32),
             &activation,
             &mut scratch.expert_out[..dim],
             dim,
@@ -1467,14 +1489,51 @@ fn read_weight<'a>(
     // source is coded, so a routed expert is never materialised as f32 on the release path.
     name.clear();
     write!(name, "{base}.{leaf}").expect("a String cannot fail to be written to");
-    WeightView::read_dense(
+    let mut view = WeightView::read_optional_scale(
         src,
         name,
         geometry.rows,
         geometry.cols,
         geometry.grid,
         limit,
-    )
+    )?;
+    let factor = tensor_wide_factor(src, name, geometry.wide, limit)?;
+    view.scale_all(factor);
+    Ok(view)
+}
+
+/// The one f32 a tensor-wide convention multiplies a matrix by.
+///
+/// Qwen's weight global is `weight_scale_2`; its `input_scale` is the activation's static
+/// global and is carried beside it, not applied to the weight (the W4A16 reference multiplies an
+/// f32 activation). Inkling's is `amax / outer_scale_denominator`; the denominator already
+/// carries the 6 x 448 block rescale. A convention whose companions are absent is refused rather
+/// than decoded with one.
+fn tensor_wide_factor(
+    src: &dyn WeightSource,
+    name: &str,
+    wide: sparkflash_model::format::NvFp4Wide,
+    limit: usize,
+) -> Result<f32, EngineError> {
+    use sparkflash_model::format::NvFp4Wide;
+    match wide {
+        NvFp4Wide::None => Ok(1.0),
+        NvFp4Wide::Qwen => {
+            let weight = linalg::decode_by_name(src, &format!("{name}.weight_scale_2"), limit)?;
+            // The second factor travels; it is the activation's, so the weight does not see it.
+            let _activation = linalg::decode_by_name(src, &format!("{name}.input_scale"), limit)?;
+            Ok(weight.first().copied().unwrap_or(1.0))
+        }
+        NvFp4Wide::Inkling => {
+            let amax = linalg::decode_by_name(src, &format!("{name}.weight_amax"), limit)?;
+            let denominator = linalg::decode_by_name(
+                src,
+                &format!("{name}.weight_outer_scale_denominator"),
+                limit,
+            )?;
+            Ok(amax.first().copied().unwrap_or(0.0) / denominator.first().copied().unwrap_or(1.0))
+        }
+    }
 }
 
 /// A shape refusal naming the operation that could not be applied.
@@ -1543,6 +1602,24 @@ mod tests {
                 DType::F4E2M1,
                 &[rows, cols],
                 fp4_bytes(values),
+            )
+            .with(
+                &format!("{base}.scale"),
+                DType::F8E8M0,
+                &scales,
+                unit_scales(scales),
+            )
+        }
+
+        /// A row-scaled MXFP8 routed expert weight `[rows, cols]` with a `1.0` `PerRow32`
+        /// plane: one scale a row, every 32 values along K.
+        fn expert_row(self, base: &str, rows: usize, cols: usize, values: &[f32]) -> Self {
+            let scales = [rows, cols / 32];
+            self.with(
+                &format!("{base}.weight"),
+                DType::F8E4M3,
+                &[rows, cols],
+                fp8_bytes(values),
             )
             .with(
                 &format!("{base}.scale"),
@@ -2818,6 +2895,143 @@ mod tests {
             "out[0] is {} against the clamped {clamped}",
             out[0]
         );
+    }
+
+    /// The row-scaled E4M3 expert sum is not regrouping-invariant: a rank split rounds
+    /// differently from the single global sum, while the released E2M1 arm regroups exactly.
+    /// This is the measured property the world-to-world reference policy rests on.
+    #[test]
+    fn the_row_scaled_expert_split_rounds_where_the_released_arm_regroups_exactly() {
+        const DIM: usize = 128;
+        const INTER: usize = 128;
+        const EXPERTS: usize = 4;
+        const TOP_K: usize = 2;
+        fn config(row: bool, world: usize) -> ModelConfig {
+            let mut config = ModelConfig::tiny();
+            config.dim = DIM;
+            config.moe_inter_dim = INTER / world;
+            config.n_routed_experts = EXPERTS;
+            config.n_activated_experts = TOP_K;
+            config.expert_dtype = if row { "mx-fp8-row" } else { "fp4" }.to_owned();
+            config
+        }
+        fn weights(row: bool, count: usize) -> Vec<f32> {
+            (0..count)
+                .map(|index| {
+                    if row {
+                        ((index % 17) as f32 - 8.0) * 0.05
+                    } else {
+                        [-1.0, -0.5, 0.0, 0.5, 1.0][index % 5]
+                    }
+                })
+                .collect()
+        }
+        fn source(prefix: &str, row: bool, world: usize, rank: usize) -> Hand {
+            let width = INTER / world;
+            let gate = weights(row, EXPERTS * DIM);
+            let mut hand = Hand::default().gate(prefix, EXPERTS, DIM, &gate).bias(
+                prefix,
+                EXPERTS,
+                &[0.0; EXPERTS],
+            );
+            for expert in 0..EXPERTS {
+                let base = format!("{prefix}.ffn.experts.{expert}");
+                let w1 = weights(row, INTER * DIM);
+                let w3 = weights(row, INTER * DIM);
+                // The released control makes the down projection a one-hot select, so both the
+                // full sum and the split have exactly one term and the regrouping is exact.
+                let w2: Vec<f32> = if row {
+                    weights(row, DIM * INTER)
+                } else {
+                    (0..DIM * INTER)
+                        .map(|index| if index % INTER == 0 { 1.0 } else { 0.0 })
+                        .collect()
+                };
+                let mut r1 = Vec::with_capacity(width * DIM);
+                let mut r3 = Vec::with_capacity(width * DIM);
+                let mut r2 = Vec::with_capacity(DIM * width);
+                for line in 0..width {
+                    let start = (rank * width + line) * DIM;
+                    r1.extend_from_slice(&w1[start..start + DIM]);
+                    r3.extend_from_slice(&w3[start..start + DIM]);
+                }
+                for line in 0..DIM {
+                    let start = line * INTER + rank * width;
+                    r2.extend_from_slice(&w2[start..start + width]);
+                }
+                hand = if row {
+                    hand.expert_row(&format!("{base}.w1"), width, DIM, &r1)
+                        .expert_row(&format!("{base}.w3"), width, DIM, &r3)
+                        .expert_row(&format!("{base}.w2"), DIM, width, &r2)
+                } else {
+                    hand.expert(&format!("{base}.w1"), width, DIM, &r1)
+                        .expert(&format!("{base}.w3"), width, DIM, &r3)
+                        .expert(&format!("{base}.w2"), DIM, width, &r2)
+                };
+            }
+            hand
+        }
+        fn run(row: bool, world: usize) -> Vec<f32> {
+            let x: Vec<f32> = (0..DIM)
+                .map(|index| {
+                    if row {
+                        0.3 + 0.001 * index as f32
+                    } else {
+                        0.25
+                    }
+                })
+                .collect();
+            let mut sum = vec![0.0f32; DIM];
+            for rank in 0..world {
+                let config = config(row, world);
+                let hand = source("layers.0", row, world, rank);
+                let mut scratch = MoeScratch::for_config(&config);
+                let mut out = vec![0.0f32; DIM];
+                routed_forward(&config, "layers.0", &x, &hand, BIG, &mut scratch, &mut out)
+                    .expect("the routed body runs");
+                for (total, value) in sum.iter_mut().zip(out.iter()) {
+                    *total += value;
+                }
+            }
+            sum
+        }
+        let released = run(false, 1);
+        for world in [2usize, 4] {
+            let split = run(false, world);
+            assert_eq!(
+                released
+                    .iter()
+                    .zip(split.iter())
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count(),
+                0,
+                "the released E2M1 arm regroups exactly at {world} ranks"
+            );
+        }
+        let row = run(true, 1);
+        let magnitude = row.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+        for world in [2usize, 4] {
+            let split = run(true, world);
+            let differing = row
+                .iter()
+                .zip(split.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let max_abs = row
+                .iter()
+                .zip(split.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let relative = max_abs / magnitude.max(f32::MIN_POSITIVE);
+            assert!(
+                differing > 0,
+                "the row-scaled split rounds at {world} ranks"
+            );
+            assert!(
+                relative <= 1.0e-5,
+                "the row-scaled regrouping band at {world} ranks is {relative:e}"
+            );
+        }
     }
 
     /// A chunk's rows are the whole block's output: the block is zero when every expert is zero,

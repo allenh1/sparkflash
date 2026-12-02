@@ -76,7 +76,7 @@ fn synthetic(
             world: 1,
             ..PartGeometry::new()
         },
-        precision,
+        format: sparkflash_ops::engine_plan::format_of_precision(precision),
     }
 }
 
@@ -90,9 +90,10 @@ fn dense(
     columns: usize,
     split_k: usize,
 ) -> DenseGemmPlan {
-    let layout = match requirement.precision {
+    let layout = match requirement.precision() {
         Precision::MxFp8 => Layout::BlockScaled { block: 32 },
         Precision::NvFp4 => Layout::BlockScaled { block: 16 },
+        Precision::MxFp4 => Layout::BlockScaled { block: 32 },
         Precision::Fp8E4M3 => Layout::BlockScaled { block: 128 },
         Precision::F32 | Precision::Bf16 => Layout::RowMajor,
     };
@@ -999,7 +1000,7 @@ fn attention_validates_before_it_divides() {
 #[test]
 fn an_nvfp4_attention_is_unsupported_not_unresolved() {
     let mut requirement = requirement(&arm(DEEPSEEK, 4), Part::MlaAttention);
-    requirement.precision = Precision::NvFp4;
+    requirement.format = sparkflash_model::format::StoredFormat::NVFP4_16;
     let error = AttentionPlan::new(
         CTX,
         &requirement,
@@ -1430,5 +1431,41 @@ fn the_deepseek_indexer_refuses_a_row_past_its_compiled_position_bound() {
     assert!(
         text.contains("reads at most") && text.contains("compressed"),
         "the refusal names the symbol and its bound: {text}"
+    );
+}
+#[test]
+fn every_released_deepseek_part_resolves_at_the_format_its_tensors_state() {
+    use sparkflash_model::format::StoredFormat;
+
+    let plan = arm(DEEPSEEK, 4);
+    // Every requirement in both passes, not only the served set: the released DeepSeek plan is
+    // the format seam's largest consumer, and a part whose format no body decodes must be caught
+    // here rather than at boot.
+    let failures = CTX.resolver().boot_check(&plan).err().unwrap_or_default();
+    assert!(
+        failures.is_empty(),
+        "the released DeepSeek plan asks for formats the catalogue does not carry: {failures:?}"
+    );
+
+    // CSA2's compressor tensors are owned by the kv-source layers (2, 8, 14, 20) and read by the
+    // layers those sources serve. A served layer claims no compressor tensor of its own, so its
+    // format must still be the compressor's bf16, not the dense MXFP8 class.
+    let mut compressed = 0;
+    for layer in plan.layers() {
+        for requirement in &layer.requirements {
+            if requirement.part == Part::Csa2Compression {
+                compressed += 1;
+                assert_eq!(
+                    requirement.format,
+                    StoredFormat::BF16,
+                    "layer {}: the compressor's tensors are bf16",
+                    layer.index
+                );
+            }
+        }
+    }
+    assert!(
+        compressed > 4,
+        "the released plan compresses {compressed} layers"
     );
 }
