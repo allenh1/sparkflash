@@ -1962,7 +1962,12 @@ pub const WAIVERS: &[Waiver] = &[
         precision: Some(Precision::Bf16),
         phase: KernelPhase::Decode,
         rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
-        measurement: "GLM's BF16 parts keep MAX_ROWS (8) row GEMV rows before                       glm_prefill_bf16_*, now that its FP8 rows take the tile's few-row body                       (glm_decode_fp8b128_rows); Inkling keeps BATCH_ROWS (8) before its tile;                       Dory's projections keep q4e_gemv_bf16 on the same band                       (crates/sparkflash-model-dory/src/device.rs:1910, 2265-2296). Row band                       from the released constants; no one-row measurement recorded"
+        measurement: "GLM's BF16 parts keep MAX_ROWS (8) row GEMV rows before \
+                      glm_prefill_bf16_*, now that its FP8 rows take the tile's few-row body \
+                      (glm_decode_fp8b128_rows); Inkling keeps BATCH_ROWS (8) before its tile; \
+                      Dory's projections keep q4e_gemv_bf16 on the same band \
+                      (crates/sparkflash-model-dory/src/device.rs:1910, 2265-2296). Row band \
+                      from the released constants; no one-row measurement recorded",
     },
     Waiver {
         part: Some(Part::DenseMlp),
