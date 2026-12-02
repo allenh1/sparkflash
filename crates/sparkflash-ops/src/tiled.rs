@@ -23,7 +23,9 @@
 //!   quantises a row as it reads it, and `token_gemv_tiled_bf16_parts`): the decode path, whose
 //!   bits a verified row is defined by, a group of [GEMV_MAX_BATCH] rows a z-block. A BF16
 //!   matrix's takes the tensor cores (`token_gemv_tiled_bf16_mma_n{1,2,4}`, [MMA_GROUP_ROWS]
-//!   rows a z-block, each weight read once for the group) unless `decode.tensor_cores = false`;
+//!   rows a z-block, each weight read once for the group) unless `decode.tensor_cores = false`,
+//!   and so does an E4M3 matrix's whose input the release does not quantise
+//!   (`token_gemv_tiled_e4m3_block_mma_n{1,2,4}`, the codes staged as the BF16 of their values);
 //! * more rows, the bulk tiles: the rows quantised once (`block_quantise_rows`) into an E4M3 x
 //!   E4M3 MMA that folds each block's sum by its two scales (`block_prefill_q8_mma`), and a BF16
 //!   weight on the wide tile ([WideTile]) or the skinny kernels, else the row GEMV.
@@ -35,6 +37,9 @@
 //!
 //! A `held` projection rounds its outputs to BF16 in place afterwards: the producer's module
 //! returns them in BF16, and a reader that does not round on its own read takes them so.
+//!
+//! [TiledProjection::quantise_weight] makes the block-scaled E4M3 form of a BF16 matrix on the
+//! device, for a reader that may trade its weights' precision for half their bytes (a drafter).
 //!
 //! These are GLM-5.3-Flash's bodies, moved here from its arm with their arguments unchanged.
 
@@ -189,6 +194,11 @@ pub struct TiledProjection {
     /// `token_gemv_tiled_bf16_mma_n{1,2,4}`: a BF16 matrix's row GEMV on the tensor cores, absent
     /// under `decode.tensor_cores = false`.
     mma: Option<[Bound; 3]>,
+    /// `token_gemv_tiled_e4m3_block_mma_n{1,2,4}`: an E4M3 matrix's, for an input the release
+    /// does not quantise; absent with [Self::mma].
+    mma_fp8: Option<[Bound; 3]>,
+    /// `token_quantise_e4m3_blocks`: a BF16 matrix to that form.
+    blocks: Bound,
     /// `block_quantise_rows`, `block_prefill_fp8b128_mma(_bf16a)`, `block_prefill_exact_bf16`.
     prefill: [Bound; 4],
     /// `block_prefill_fp8b128_mma(_bf16a)_held`: the two FP8 bodies rounding on their store.
@@ -225,6 +235,22 @@ impl TiledProjection {
             ("token_gemv_tiled_bf16_mma_n2", Precision::Bf16),
             ("token_gemv_tiled_bf16_mma_n4", Precision::Bf16),
         ],
+    };
+
+    /// The E4M3 row GEMV's tensor-core forms, as [Self::MMA].
+    pub const MMA_FP8: KernelTable<3> = KernelTable {
+        image: Image::Decode,
+        symbols: [
+            ("token_gemv_tiled_e4m3_block_mma_n1", Precision::Fp8E4M3),
+            ("token_gemv_tiled_e4m3_block_mma_n2", Precision::Fp8E4M3),
+            ("token_gemv_tiled_e4m3_block_mma_n4", Precision::Fp8E4M3),
+        ],
+    };
+
+    /// The weight quantiser ([Self::quantise_weight]).
+    pub const BLOCKS: KernelTable<1> = KernelTable {
+        image: Image::Decode,
+        symbols: [("token_quantise_e4m3_blocks", Precision::Bf16)],
     };
 
     /// The bulk bodies without a shared-memory reservation.
@@ -283,11 +309,13 @@ impl TiledProjection {
         }
         let gemv = Self::GEMV.load(cuda)?;
         // The decode rows take the tensor cores unless the profile turns them off.
-        let mma = if sparkflash_model::active_profile().decode.tensor_cores == Some(false) {
-            None
-        } else {
-            Some(Self::MMA.load(cuda)?)
-        };
+        let (mma, mma_fp8) =
+            if sparkflash_model::active_profile().decode.tensor_cores == Some(false) {
+                (None, None)
+            } else {
+                (Some(Self::MMA.load(cuda)?), Some(Self::MMA_FP8.load(cuda)?))
+            };
+        let [blocks] = Self::BLOCKS.load(cuda)?;
         let [
             quantiser,
             fp8,
@@ -316,6 +344,8 @@ impl TiledProjection {
         Ok(Self {
             gemv,
             mma,
+            mma_fp8,
+            blocks,
             prefill: [quantiser, fp8, fp8_bf16a, exact],
             fp8_held: [fp8_held, fp8_bf16a_held],
             skinny: [s1, s2, s3, s4],
@@ -455,8 +485,9 @@ impl TiledProjection {
     ) -> Result<bool, BackendError> {
         let tiles = matrix.rows.div_ceil(TILE_ROWS);
         if let Some(kernel) = self.mma_kernel(matrix, rows) {
-            let mut args = vec![
-                matrix.weight.0,
+            let mut args = vec![matrix.weight.0];
+            args.extend(matrix.scales.map(|scales| scales.0));
+            args.extend([
                 input.0,
                 output.0,
                 matrix.rows as u64,
@@ -464,7 +495,7 @@ impl TiledProjection {
                 rows as u64,
                 scratch.partials.0,
                 scratch.counters.0,
-            ];
+            ]);
             args.extend(matrix.parts.map(|start| start as u64));
             args.push(u64::from(held));
             cx.launch(
@@ -523,20 +554,86 @@ impl TiledProjection {
         Ok(false)
     }
 
-    /// The tensor-core row GEMV for `rows` rows of `matrix`, when it takes them: a plain BF16
-    /// matrix (no scales, no packed copy) of whole 16-byte steps, under a profile that keeps
-    /// `decode.tensor_cores` on. The n8 tiles cover the launch's tokens, up to a group's 32.
+    /// The tensor-core row GEMV for `rows` rows of `matrix`, when it takes them, under a profile
+    /// that keeps `decode.tensor_cores` on: a plain BF16 matrix (no packed copy) of whole 16-byte
+    /// steps, or an E4M3 matrix of whole 128-column blocks whose parts start on a band of blocks,
+    /// when the release does not quantise its input (the quantising row GEMV is the FMA one).
+    /// The n8 tiles cover the launch's tokens, up to a group's 32.
     fn mma_kernel(&self, matrix: &TiledMatrix, rows: usize) -> Option<Bound> {
-        let [n1, n2, n4] = self.mma?;
-        (matrix.scales.is_none()
-            && matrix.packed.is_none()
-            && matrix.columns.is_multiple_of(8)
-            && matrix.weight.0.is_multiple_of(16))
-        .then_some(match rows {
+        if matrix.packed.is_some() || !matrix.weight.0.is_multiple_of(16) {
+            return None;
+        }
+        let [n1, n2, n4] = if matrix.scales.is_some() {
+            let banded = |start: &usize| start.is_multiple_of(FP8_BLOCK) || *start == matrix.rows;
+            if self.quantise
+                || !matrix.columns.is_multiple_of(FP8_BLOCK)
+                || !matrix.parts.iter().all(banded)
+            {
+                return None;
+            }
+            self.mma_fp8?
+        } else {
+            if !matrix.columns.is_multiple_of(8) {
+                return None;
+            }
+            self.mma?
+        };
+        Some(match rows {
             0..=8 => n1,
             9..=16 => n2,
             _ => n4,
         })
+    }
+
+    /// Whether a row projection of an E4M3 matrix takes the tensor cores here
+    /// ([Self::mma_kernel]): what makes an FP8 copy of a BF16 matrix worth its reader's while.
+    #[must_use]
+    pub const fn fp8_rows_on_tensor_cores(&self) -> bool {
+        self.mma_fp8.is_some() && !self.quantise
+    }
+
+    /// The bytes of the codes and of the scales [Self::quantise_weight] writes for a
+    /// `rows x columns` matrix.
+    #[must_use]
+    pub const fn weight_bytes(rows: usize, columns: usize) -> (usize, usize) {
+        (
+            rows * columns,
+            rows.div_ceil(FP8_BLOCK) * (columns / FP8_BLOCK) * 4,
+        )
+    }
+
+    /// The BF16 `rows x columns` matrix at `weight` as a block-scaled E4M3 one: a code a value at
+    /// `codes` and one f32 scale a 128 x 128 block at `scales` ([Self::weight_bytes]), a block's
+    /// scale its largest magnitude over 448 and a code the value over it, rounded to nearest.
+    /// The launch is queued; the caller waits for it before it frees `weight`.
+    ///
+    /// # Errors
+    /// A matrix that is not whole 128-column blocks, or the driver's refusal.
+    pub fn quantise_weight<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        weight: Deviceptr,
+        (codes, scales): (Deviceptr, Deviceptr),
+        rows: usize,
+        columns: usize,
+    ) -> Result<(), BackendError> {
+        if !columns.is_multiple_of(FP8_BLOCK) || rows == 0 {
+            return Err(refusal(format!(
+                "a weight is quantised in whole 128-column blocks, not {rows} x {columns}"
+            )));
+        }
+        cx.launch(
+            self.blocks,
+            (
+                (
+                    (columns / FP8_BLOCK) as u32,
+                    rows.div_ceil(FP8_BLOCK) as u32,
+                    1,
+                ),
+                (BLOCK, 1, 1),
+            ),
+            &[weight.0, codes.0, scales.0, rows as u64, columns as u64],
+        )
     }
 
     /// The bulk tiles over each part: an FP8 part's input quantised once for all parts, and a
