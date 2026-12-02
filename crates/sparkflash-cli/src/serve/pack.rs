@@ -544,25 +544,6 @@ impl PackArm for GlmArm {
         Ok(())
     }
 
-    fn check_profile(profile: &ModelProfile) -> Result<(), String> {
-        // The ledger's tensor-core decode row, the serving walk's capability and this refusal
-        // are one constant ([sparkflash_model_glm5_next::TOKEN_DECODE]), so the switch cannot be
-        // refused for a reason the boot ledger does not state.
-        let sparkflash_model::ledger::State::Off(why) = sparkflash_model_glm5_next::TOKEN_DECODE
-        else {
-            return Ok(());
-        };
-        if profile.decode.tensor_cores == Some(true) {
-            return Err(format!(
-                "the GLM arm ({}) cannot honour decode.tensor_cores = true: {why}. Set \
-                 SPARKFLASH_DECODE_MMA=off, or unset it, to run the row GEMV GLM serves; its \
-                 tensor-core decode is a later phase",
-                Self::MODEL_ID
-            ));
-        }
-        Ok(())
-    }
-
     fn write_fixture(directory: &Path) -> Result<Self::Config, String> {
         let config = Glm5NextConfig::tiny();
         sparkflash_model_glm5_next::checkpoint::write_synthetic_checkpoint(
@@ -943,14 +924,6 @@ impl Pack {
     /// group used to take GLM's window whatever arm it served.
     pub(super) fn default_context(self) -> usize {
         self.descriptor.context_tokens
-    }
-
-    /// The context one sequence of this arm allocates when the operator gave no `--context`.
-    ///
-    /// It is the arm's own default from the registry, not another model's: the `--tp4-rank`
-    /// group used to take GLM's window whatever arm it served.
-    pub(super) fn default_context(self) -> usize {
-        self.descriptor().context_tokens
     }
 
     /// The pack `model` names: a registry model id, weights id, family or id leaf, in any case.

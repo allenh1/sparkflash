@@ -36,7 +36,7 @@ use crate::ledger::{Ledger, Mode, Strategy};
 use crate::pool::{LaneMemory, LanePool};
 use crate::resume::{Restore, checkpoint_after, rewind_plan};
 use crate::share::share_rows;
-use crate::walk::{Draft, Drafter, HeadRow, Pass, PassMask, Segment, Vision, Walk};
+use crate::walk::{Draft, Drafter, HeadRow, Pass, PassKind, PassMask, Segment, Segments, Vision, Walk};
 
 /// A prompt the runtime is feeding a chunk at a time.
 #[derive(Debug)]
