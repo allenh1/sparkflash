@@ -23,8 +23,11 @@
 //!
 //! # Prefill
 //!
-//! A session is the shared runtime's one-slot adapter ([sparkflash_runtime::RuntimeSession]),
-//! so its prompt takes the runtime's chunks and the walk's own widths.
+//! A session is a handle on the rank's tick engine ([sparkflash_runtime::TickServe]), so its
+//! prompt takes the runtime's chunks and the walk's own widths, and the engine decides when a
+//! chunk runs. A backend opened with `enable_fusion` serves every session on one engine;
+//! one opened without it starts a one-lane engine a session, the one sequence memory a
+//! [sparkflash_runtime::RuntimeSession] held before the move.
 //!
 //! # Tensor parallelism
 //!
@@ -57,7 +60,7 @@ use sparkflash_ops::formats::{
 };
 use sparkflash_ops::gemv::CudaHandle;
 use sparkflash_ops::projection::{WIDE_SHARED, WideTile};
-use sparkflash_runtime::{ExpertUnionWall, Opened, RuntimeSession};
+use sparkflash_runtime::{ExpertUnionWall, Opened, TickServe};
 use sparkflash_weights::quant::bf16_to_f32;
 use sparkflash_weights::{DType, WeightSource};
 
@@ -86,7 +89,7 @@ use chunk::{BandOut, Rows, band_exchange, band_mix, exchange_gather, exchange_su
 pub use draft::DRAFT_FILE;
 use draft::{DraftModel, DraftState, FINAL_TAP, TapSink};
 use packed::pack_dense;
-use sparkflash_ops::packed::{Form as DenseForm, PackedSet};
+use sparkflash_ops::packed::{Form as DenseForm, Layout, Packed, PackedSet, Tiled};
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::widen::{FormatLedger, LedgerRow, WidenLog, widen};
 pub use tower::InklingVisionTower;
@@ -727,6 +730,36 @@ fn gemv_grid(rows: usize) -> u32 {
     u32::try_from(rows.div_ceil(warps).max(1))
         .unwrap_or(u32::MAX)
         .min(4_096)
+}
+
+/// What a few-row body (`q4p_dense_rows`) reads for a dense projection: the matrix's BF16 rows,
+/// or a packed copy in the one layout its stage takes.
+///
+/// The body's stage rebuilds a row's chunks from the *tiled* packed layout (`Q4pRowsPacked`,
+/// kernels/qwen4_prefill_sm121.cu), while the arm's row GEMVs read the row walk's
+/// ([sparkflash_ops::packed::Layout]); the two lay the same bytes out differently. A matrix
+/// packed in the walk layout is therefore the row GEMV's alone, and the body must keep off it:
+/// packing in place overwrites the BF16 rows, so a body handed that pointer reads the packed
+/// bytes as if they were BF16 words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenseRowsInput {
+    /// The BF16 rows the matrix pointer names: no packed copy stands for this matrix.
+    Bf16,
+    /// The matrix's packed copy, which the arm packed in the body's tiled layout.
+    Packed,
+    /// The matrix's packed copy is the row walk's: the row GEMV must read the projection.
+    RowGemv,
+}
+
+/// The copy a projection offers the few-row body ([DenseRowsInput]), from the layout of the
+/// packed copy the arm holds for it (`None` when it holds none, so the BF16 rows are the
+/// matrix's).
+fn dense_rows_input(packed: Option<Layout>) -> DenseRowsInput {
+    match packed {
+        None => DenseRowsInput::Bf16,
+        Some(Layout::Tiled) => DenseRowsInput::Packed,
+        Some(Layout::Walk) => DenseRowsInput::RowGemv,
+    }
 }
 
 /// One f32 argument as the driver's one-word cell.
@@ -1585,9 +1618,13 @@ impl Shared {
 
     /// One dense BF16 projection of `batch` rows through `q4p_dense_rows`, the wide tile's
     /// few-row body: the row is `glm_prefill_bf16_wide`'s, the tile Inkling's prompt walk runs.
-    /// The body takes the matrix's packed copy where it has one. Only the shapes the body covers
-    /// take it (whole eight-column writes and a whole 32-column K run); everything else keeps
-    /// the row GEMV.
+    /// The body reads the matrix's packed copy only when the arm packed it in the body's tiled
+    /// layout ([DenseRowsInput::Packed]); Inkling packs in place in the row walk's layout, so a
+    /// packed projection is the row GEMV's and the body must keep off it. The set's layout types
+    /// that hand-off: [sparkflash_ops::packed::PackedSet::body_copy] is the only source of the
+    /// body's `Option<Packed<Tiled>>`, and a `PackedSet<Walk>` yields none. Only the shapes
+    /// the body covers take it (whole eight-column writes and a whole 32-column K run);
+    /// everything else keeps the row GEMV.
     fn dense_rows(
         &self,
         weight: Deviceptr,
@@ -1608,10 +1645,27 @@ impl Shared {
                  this projection is {width} x {inner}"
             ));
         }
-        let packed = self
-            .dense
-            .get(weight)
-            .filter(|copy| copy.admits(batch, inner, input).is_ok());
+        // The rows this launch reads, and the copy it reads them from. A walk-layout packed copy
+        // is refused rather than passed with a null packed pointer: in place it is the matrix's
+        // only copy, so the null form would read the packed bytes as BF16. `body_copy` is the
+        // typed hand-off: a tiled set's copy is the body's, and a walk set has none to offer.
+        let held = self.dense.get(weight);
+        let packed: Option<Packed<Tiled>> = match dense_rows_input(held.map(|copy| copy.layout())) {
+            DenseRowsInput::Bf16 => None,
+            DenseRowsInput::Packed => {
+                let copy = self.dense.body_copy(weight).unwrap_or_else(|| {
+                    unreachable!("only a tiled-layout set yields the body's copy")
+                });
+                copy.admits(batch, inner, input)?;
+                Some(copy)
+            }
+            DenseRowsInput::RowGemv => {
+                return Err(format!(
+                    "a {width} x {inner} projection is packed in the row walk's layout, which \
+                     q4p_dense_rows does not read; the row GEMV is its reader"
+                ));
+            }
+        };
         let [packed_rows, packed_offsets, packed_entries] =
             packed.map_or([0u64; 3], |copy| copy.planes());
         let packed_row_bytes = packed.map_or(0usize, |copy| copy.row_bytes());
@@ -2988,6 +3042,9 @@ impl Drop for Shared {
 pub struct InklingDeviceBackend {
     descriptor: ModelDescriptor,
     shared: Arc<Shared>,
+    /// The tick engine every session is a handle on, once `enable_fusion` opened it; `None`
+    /// means a session's own one-lane engine.
+    fused: Option<Arc<TickServe<InklingWalk>>>,
 }
 
 impl std::fmt::Debug for InklingDeviceBackend {
@@ -3269,6 +3326,7 @@ impl InklingDeviceBackend {
         }
         Ok(Self {
             descriptor,
+            fused: None,
             shared: Arc::new(Shared {
                 cuda,
                 plan,
@@ -3435,11 +3493,21 @@ impl ModelBackend for InklingDeviceBackend {
     }
 
     fn open_session(&self) -> Result<Box<dyn ModelSession>, BackendError> {
-        // A CUDA context is per-thread: [Cuda::load] makes the primary context current on the
-        // thread that opened the backend, and the generic host driver opens a sequence on its own
-        // worker thread. Without this bind the first allocation answers CUDA_ERROR_INVALID_CONTEXT
-        // (201) - which is exactly how the four-rank server failed its first request.
-        Ok(Box::new(RuntimeSession::open(self.runtime()?)?))
+        // [Self::enable_fusion]'s engine when the backend opened one, so every session is a
+        // handle on the rank's lanes; otherwise this session's own one-lane engine, which is the
+        // one sequence memory a [sparkflash_runtime::RuntimeSession] held before the move. A
+        // CUDA context is per-thread: the engine's walk calls `make_current` for the thread that
+        // runs a pass, and the sequence opens with the same bind on this one, so a session the
+        // host driver opens on its own worker thread does not answer CUDA_ERROR_INVALID_CONTEXT
+        // (201) on its first allocation - which is exactly how the four-rank server failed its
+        // first request.
+        match self.fused.as_ref() {
+            Some(engine) => Ok(Box::new(engine.open()?)),
+            None => {
+                let engine = TickServe::start(self.walk_arm()?, 1)?;
+                Ok(Box::new(engine.open()?))
+            }
+        }
     }
 }
 
@@ -3454,12 +3522,38 @@ impl InklingDeviceBackend {
     }
 
     /// The shared runtime over this rank's walk: the lanes, the prompt parts, the history,
-    /// resume and rewind, the round path and the ledger are the runtime's.
+    /// resume and rewind, the round path and the ledger are the runtime's. A group's worker
+    /// mirror drives this one, and a one-lane engine wraps it.
     ///
     /// # Errors
     /// A walk the runtime refuses, or a switch that is not a switch.
     pub fn runtime(&self) -> Result<sparkflash_runtime::Runtime<InklingWalk>, BackendError> {
         sparkflash_runtime::Runtime::new(self.walk_arm()?, 0)
+    }
+
+    /// Serves this rank's single-process sessions on the tick engine
+    /// ([sparkflash_runtime::TickServe] over [InklingWalk]): DeepSeek's scheduler with `capacity`
+    /// lanes, one a sequence, instead of a runtime per session.
+    ///
+    /// The engine's config is Inkling's profile, read from the walk: the pass rows and chunk
+    /// [InklingWalk::limits] states - 4,096, 8,192 or 65,535, the `ChunkPolicy` size over the
+    /// arm's widest width - the verify width as the member cap ([BATCH_ROWS]), the drafter's own
+    /// depth as `k` and floor, no decoder-layer skip (only DeepSeek has those layers) and no row
+    /// exchange at one rank. The executor is the runtime, so a prompt is the chunk
+    /// [InklingWalk::walk_bulk] walked and a decode is the same round: the engine chooses *when*
+    /// a chunk or a step runs, not what it computes.
+    ///
+    /// A backend that does not call this still serves: [ModelBackend::open_session] starts a
+    /// one-lane engine for each session, which is the one sequence memory a
+    /// [sparkflash_runtime::RuntimeSession] held before the move, so the batch runner and the
+    /// device tests need no opener.
+    ///
+    /// # Errors
+    /// A walk the engine refuses (a switch that is not a switch, a lane the rank cannot open), or
+    /// a thread that cannot start.
+    pub fn enable_fusion(&mut self, capacity: usize) -> Result<(), BackendError> {
+        self.fused = Some(TickServe::start(self.walk_arm()?, capacity)?);
+        Ok(())
     }
 }
 
@@ -6267,9 +6361,10 @@ impl InklingDeviceSession {
                 (Op::Gemv, Target::Project(Projection::Head)) => {
                     self.rms(&shared, "final_norm", self.state.scratch.final_row, hidden)?;
                     let weight = self.weight(step.weights[0]);
-                    // The head's one row takes the wide tile's few-row body (q4p_dense_rows),
-                    // so a decode row is the prompt tile's row; a shape it does not cover keeps
-                    // the row GEMV.
+                    // The head's one row takes the wide tile's few-row body (q4p_dense_rows)
+                    // where the body has the rows to read; the head's packed copy is the row
+                    // walk's, whose only few-row reader is the row GEMV, so a packed head keeps
+                    // the GEMV and a checkpoint-form (BF16) one takes the body.
                     let rows = plan.rank_vocab();
                     match shared.dense_rows(
                         weight,
@@ -6565,12 +6660,70 @@ impl InklingDeviceSession {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActivationPlanes, AttentionWalk, ChunkWidths, DEFAULT_PREFILL_CHUNK, DRAFT_MIN_DEPTH_ENV,
-        DRAFT_POLICY_ENV, DSPARK_STEP_COST, DepthPolicy, Drafter, LONG_PREFILL_CHUNK,
-        LONG_PREFILL_FROM, Mxfp8Walk, PrefillWalk, REWIND_ENV, depth_policy_from_env,
+        ActivationPlanes, AttentionWalk, Bound, ChunkWidths, DEFAULT_PREFILL_CHUNK,
+        DRAFT_MIN_DEPTH_ENV, DRAFT_POLICY_ENV, DSPARK_STEP_COST, DenseRowsInput, DepthPolicy,
+        Drafter, LONG_PREFILL_CHUNK, LONG_PREFILL_FROM, Mxfp8Walk, PrefillWalk,
+        RESIDUAL_CHAIN_PAIRS, REWIND_ENV, dense_rows_input, depth_policy_from_env,
         mma_attention_shared, overlap_request, residual_chain_request, rewind_request,
     };
     use crate::config::Inkling2Config;
+    use sparkflash_kernels::images::Image;
+    use sparkflash_ops::packed::Layout;
+    use sparkflash_ops::plan::Precision;
+
+    /// The few-row head body (`q4p_dense_rows`) reads a packed copy only in the tiled layout its
+    /// stage takes. Inkling packs in place in the row walk's layout (`device/packed.rs` builds
+    /// `PackedSet::new(form, Placement::InPlace)` and never calls `.tiled()`), which the body's
+    /// `Q4pRowsPacked` stage does not decode: it rebuilds a chunk's planes from the tiled
+    /// offsets, so the walk layout's bytes land in the wrong lanes.
+    ///
+    /// The 2026-11-19 window measured the consequence on one GPU. The branch tip, whose head took
+    /// `q4p_dense_rows` over the walk-layout copy, decoded eight forced prompts to multilingual
+    /// token soup, and its registered reference reproduced that output bit for bit; the first
+    /// decode row was the worst position of every prompt, with essentially all mass on `200001`.
+    /// The pre-change build, whose head read the packed rows through the row GEMV, opened a clean
+    /// chat turn on the same tokens. The routing is therefore pinned here, on the CPU, rather
+    /// than left to a device window: the walk layout must select [DenseRowsInput::RowGemv] and
+    /// never the BF16 body (packing in place overwrites the BF16 rows, so the body would read
+    /// the packed bytes as BF16 words).
+    #[test]
+    fn the_few_row_head_body_takes_only_the_tiled_packed_copy() {
+        // No packed copy: the matrix's BF16 rows are the body's
+        // (SPARKFLASH_DENSE_WEIGHTS=checkpoint).
+        assert_eq!(dense_rows_input(None), DenseRowsInput::Bf16);
+        // A tiled copy is the body's stage's own layout.
+        assert_eq!(
+            dense_rows_input(Some(Layout::Tiled)),
+            DenseRowsInput::Packed
+        );
+        // The row walk's layout is the row GEMV's alone, so the head keeps the GEMV.
+        assert_eq!(
+            dense_rows_input(Some(Layout::Walk)),
+            DenseRowsInput::RowGemv
+        );
+    }
+
+    /// The arm's catalogue rule, on the family that was missing: every symbol
+    /// [RESIDUAL_CHAIN_PAIRS] loads is one the catalogue carries at the precision the load site
+    /// names. Dense states the rule in `every_kernel_the_arm_loads_is_in_the_catalogue`; this is
+    /// Inkling's instance of it, and [Bound::carried] is the same typed lookup the boot runs.
+    ///
+    /// It prevents a released arm from reaching a device with a kernel the catalogue does not
+    /// carry. The six chained block residuals were launched and exported but not catalogued, so
+    /// the boot refused each of them with "the catalogue carries no
+    /// inkling_block_residual_chain_... accepting bf16" and the conformance gate panicked with
+    /// NEEDS-FIXTURE instead of serving. All six are checked, not one representative, because
+    /// the walk picks an entry by its (query, next) pair.
+    #[test]
+    fn every_chained_residual_the_arm_launches_is_in_the_catalogue() {
+        for &(queries, next, symbol) in &RESIDUAL_CHAIN_PAIRS {
+            Bound::carried(Image::Inkling, symbol, Precision::Bf16).unwrap_or_else(|error| {
+                panic!(
+                    "{symbol} (q{queries}_n{next}) at bf16: {error}; the arm launches it from RESIDUAL_CHAIN_PAIRS, so the catalogue's BlockAttentionResidual Inkling entry must carry it"
+                )
+            });
+        }
+    }
 
     #[test]
     fn the_mxfp8_walk_is_the_mma_under_the_tensor_walk_alone() {

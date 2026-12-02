@@ -225,7 +225,11 @@ rank_env() {
     # arm switches are the same kind of knob: a rank that walked a different schedule from its
     # peers would meet them at the wrong collective. SPARKFLASH_TICK_TRACE is the one diagnostic
     # here: every rank may carry it, and only rank 0 writes the file.
-    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|GLM|QWEN4|INKLING|SPEC|DRAFTS|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE)' || true); do
+    #
+    # SPARKFLASH_NUMERICS_* are diagnostics too (the coverage and monitor dumps): a rank that
+    # wrote its dump while its peers did not is a suite with missing inputs, and leaving them out
+    # made a GLM coverage sweep produce no file at all (the recorders are constructed per rank).
+    for knob in $(compgen -e | grep -E '^SPARKFLASH_(PREFILL|BATCH|DECODE|ENGRAM|GLM|QWEN4|INKLING|SPEC|DRAFTS|RAIL_DEVICES|DEVICE_GATHER|TWO_SHOT_ROWS|ONESHOT|HEAD_SCREEN|MOE|INDEX|LANE_MEMORY_MB|JOINT_ROUNDS|REUSE_BY_TEXT|TICK_TRACE|NUMERICS)' || true); do
         printf ' %s=%q' "$knob" "${!knob}"
     done
     return 0
@@ -352,7 +356,7 @@ case "$MODE" in
         sleep 2
         failed=0
         for rank in 0 1 2 3; do
-            if ! remote "$rank" "pgrep -f '[s]parkflash serve --checkpoint .*-rank $rank ' >/dev/null" >/dev/null 2>&1; then
+            if ! remote "$rank" "pgrep -f '[s]parkflash[^ ]* serve --checkpoint .*-rank $rank ' >/dev/null" >/dev/null 2>&1; then
                 printf 'serve-four-node: rank %s exited immediately\n' "$rank" >&2
                 remote "$rank" "tail -n 25 '$LOG_ROOT/$RUN_ID/rank$rank.log'" >&2 || true
                 failed=1
@@ -360,7 +364,7 @@ case "$MODE" in
         done
         if [ "$failed" != 0 ]; then
             for rank in 0 1 2 3; do
-                remote "$rank" "pkill -TERM -f '[s]parkflash serve --checkpoint .*-rank $rank ' >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
+                remote "$rank" "pkill -TERM -f '[s]parkflash[^ ]* serve --checkpoint .*-rank $rank ' >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
             done
             die "one or more ranks failed to start"
         fi
@@ -373,14 +377,14 @@ case "$MODE" in
             # exits 0. The pattern is the exact rank flag (`--tp4-rank R` or `--rank R`), so no
             # other serve process is matched.
             # The bracket keeps the pattern from matching the shell that carries it.
-            remote "$rank" "pkill -TERM -f '[s]parkflash serve --checkpoint .*-rank $rank ' >/dev/null 2>&1 || true" || true
+            remote "$rank" "pkill -TERM -f '[s]parkflash[^ ]* serve --checkpoint .*-rank $rank ' >/dev/null 2>&1 || true" || true
             printf 'serve-four-node: rank %s SIGTERM sent\n' "$rank"
         done
         printf 'serve-four-node: in-flight requests drain for up to %s ms\n' "$DRAIN_TIMEOUT_MS"
         ;;
     status)
         for rank in 0 1 2 3; do
-            if remote "$rank" "pgrep -f '[s]parkflash serve --checkpoint .*-rank $rank ' >/dev/null" >/dev/null 2>&1; then
+            if remote "$rank" "pgrep -f '[s]parkflash[^ ]* serve --checkpoint .*-rank $rank ' >/dev/null" >/dev/null 2>&1; then
                 printf 'serve-four-node: rank %s running on %s\n' "$rank" "${NODES[$rank]}"
             else
                 printf 'serve-four-node: rank %s not running on %s\n' "$rank" "${NODES[$rank]}"

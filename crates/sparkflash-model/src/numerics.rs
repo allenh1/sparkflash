@@ -331,22 +331,63 @@ pub enum Evidence {
     Text,
 }
 
+/// One model's committed coverage dump (docs/NUMERICS.md §5).
+///
+/// The bar is the registry's shared [Prerequisites::coverage_slots]; `min_inputs` is the coverage
+/// suite's declared input floor. A model without a row has no coverage prerequisite, so an
+/// unapproved bump on it is refused by `scripts/numerics.py ci` with the model named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageEntry {
+    /// The model the dump is for; one row a model.
+    pub model: String,
+    /// The committed dump, under `numerics/coverage/`.
+    pub dump: String,
+    /// The declared coverage suite's input floor.
+    pub min_inputs: usize,
+}
+
+/// One model's committed monitor pair (docs/NUMERICS.md §5).
+///
+/// The two dumps are judged at the declared relative-error bars. The judge compares the experts
+/// both builds routed to and reports the ones only one did, because a router may change a row's
+/// expert on a different hidden state; that divergence is a measured fact, not a malformed pair.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MonitorsEntry {
+    /// The model the pair is for; one row a model.
+    pub model: String,
+    /// The reference build's dump, under `numerics/monitors/`.
+    pub reference: String,
+    /// The candidate build's dump, under `numerics/monitors/`.
+    pub candidate: String,
+    /// The per-layer relative-error bar.
+    pub layer_bar: f64,
+    /// The per-shared-expert relative-error bar.
+    pub expert_bar: f64,
+}
+
 /// The prerequisites docs/NUMERICS.md §5 names before an arithmetic change may land.
 ///
-/// `anchor` is per model: a configuration is judged against its own model's frozen anchor and a
-/// committed capture teacher-forced from it, not against this aggregate. The other three gate
-/// every bump. This flag reports whether every `logprobs` model is anchored; a false value does
-/// not block a model that has its own anchor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// `anchor`, `coverage` and `monitors` are per model: a configuration is judged against its own
+/// model's rows, not against these aggregates. Each flag reports whether every captured `logprobs`
+/// model has its own passing row; a false value does not block a model that has its row.
+/// `declaration_check` gates every bump. [Registry::missing_for] answers the per-model question.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prerequisites {
     /// The frozen anchors and teacher-forced comparisons, reported per model (see the type docs).
     pub anchor: bool,
     /// The CI declaration check.
     pub declaration_check: bool,
-    /// Coverage inputs that reach every routed expert.
+    /// The fraction of routed (layer, expert) slots a committed coverage dump must reach.
+    ///
+    /// A fraction of the layout's slots, not a count, and not 1.0 by default: real serving
+    /// reached 92-93% of Qwen3.8's 48x512 slots, so the agreed bar is 0.93 (docs/NUMERICS.md §5).
+    pub coverage_slots: f64,
+    /// Reported per model: a [[coverage]] row that reaches [`Self::coverage_slots`].
     pub coverage: bool,
-    /// Per-layer and per-expert error monitors.
+    /// Reported per model: a [[monitors]] row that meets its bars.
     pub monitors: bool,
 }
 
@@ -410,6 +451,22 @@ impl fmt::Display for ConfigKey {
     }
 }
 
+/// An owner's recorded approval of one declared change (docs/NUMERICS.md §5).
+///
+/// It sits beside the version it let land and is part of the record, like the version:
+/// `scripts/numerics.py ci` refuses its removal, and a bump that lands under it still needs the
+/// declared change, the report and the model's anchor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    /// The decision the approval records, one line naming it.
+    pub decision: String,
+    /// The day it was taken (YYYY-MM-DD).
+    pub date: String,
+    /// The report that justifies the change, relative to the repository root.
+    pub report: String,
+}
+
 /// A configuration's declared numerics: the version it serves and the reference that proves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -444,6 +501,9 @@ pub struct ConfigEntry {
     /// What a reader should know about this entry.
     #[serde(default)]
     pub note: Option<String>,
+    /// The owner's recorded approval of the change this version declared, if it landed under one.
+    #[serde(default)]
+    pub approved: Option<Approval>,
 }
 
 impl ConfigEntry {
@@ -495,6 +555,22 @@ pub struct AnchorEntry {
     /// What a reader should know about this anchor.
     #[serde(default)]
     pub note: Option<String>,
+    /// The anchor this one replaces, when it pinned a defect: a replacement is recorded, never a
+    /// silent edit (docs/NUMERICS.md §5).
+    #[serde(default)]
+    pub replaces: Option<Replaces>,
+}
+
+/// The card and fingerprint an anchor replaced, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replaces {
+    /// The superseded anchor's reference file, relative to `numerics/`.
+    pub reference: String,
+    /// The superseded anchor's fingerprint.
+    pub fingerprint: String,
+    /// Why the old anchor was wrong.
+    pub reason: String,
 }
 
 /// A configuration that is no longer served. Re-adding it takes a version above this one, so a
@@ -516,6 +592,14 @@ pub struct RetiredEntry {
     pub version: u32,
     /// Why it was retired.
     pub reason: String,
+    /// The capture the retired version left in history, when it had one: a path under
+    /// `references/`. A retired configuration keeps its last reference named, so the declaration
+    /// check does not report that capture as orphaned (docs/NUMERICS.md §5).
+    #[serde(default)]
+    pub reference: Option<String>,
+    /// The retired capture's fingerprint, when [Self::reference] is set.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 impl RetiredEntry {
@@ -533,7 +617,7 @@ impl RetiredEntry {
 }
 
 /// The parsed registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
     /// The schema version, [SCHEMA].
@@ -543,6 +627,12 @@ pub struct Registry {
     /// The frozen anchors.
     #[serde(default)]
     pub anchor: Vec<AnchorEntry>,
+    /// The per-model coverage evidence (docs/NUMERICS.md §5); one row a model.
+    #[serde(default)]
+    pub coverage: Vec<CoverageEntry>,
+    /// The per-model monitor evidence (docs/NUMERICS.md §5); one row a model.
+    #[serde(default)]
+    pub monitors: Vec<MonitorsEntry>,
     /// The served configurations.
     #[serde(default)]
     pub config: Vec<ConfigEntry>,
@@ -586,6 +676,35 @@ impl Registry {
                 self.schema
             )));
         }
+        let bar = self.prerequisites.coverage_slots;
+        if !(bar > 0.0 && bar <= 1.0) {
+            return Err(NumericsError::Invalid(format!(
+                "prerequisites.coverage_slots {bar} is outside (0, 1]; it is the fraction of \
+                 routed (layer, expert) slots a coverage dump must reach"
+            )));
+        }
+        let mut covered = BTreeSet::new();
+        for row in &self.coverage {
+            check_model(&row.model)?;
+            check_coverage_entry(row)?;
+            if !covered.insert(row.model.clone()) {
+                return Err(NumericsError::Invalid(format!(
+                    "{} has more than one [[coverage]] row; one row a model",
+                    row.model
+                )));
+            }
+        }
+        let mut monitored = BTreeSet::new();
+        for row in &self.monitors {
+            check_model(&row.model)?;
+            check_monitors_entry(row)?;
+            if !monitored.insert(row.model.clone()) {
+                return Err(NumericsError::Invalid(format!(
+                    "{} has more than one [[monitors]] row; one row a model",
+                    row.model
+                )));
+            }
+        }
         let mut seen = BTreeSet::new();
         for entry in &self.config {
             let key = entry.key();
@@ -613,6 +732,9 @@ impl Registry {
                 return Err(NumericsError::Invalid(format!(
                     "{key}: report {report:?} is not under docs/numerics/"
                 )));
+            }
+            if let Some(approved) = &entry.approved {
+                check_approval(&key, approved)?;
             }
             if let Some(retired) = self.retired.iter().find(|retired| retired.key() == key)
                 && entry.version <= retired.version
@@ -644,6 +766,15 @@ impl Registry {
                 Some(&anchor.fingerprint),
                 &anchor.captured,
             )?;
+            if let Some(replaces) = &anchor.replaces {
+                check_reference_bits(&key, Some(&replaces.reference), Some(&replaces.fingerprint))?;
+                if replaces.reason.trim().is_empty() {
+                    return Err(NumericsError::Invalid(format!(
+                        "{}: replaces.reason is empty",
+                        anchor.model
+                    )));
+                }
+            }
             if !anchored.insert(anchor.model.clone()) {
                 return Err(NumericsError::Invalid(format!(
                     "{} has more than one anchor; an anchor is frozen, never replaced",
@@ -653,6 +784,11 @@ impl Registry {
         }
         for retired in &self.retired {
             check_key(&retired.key())?;
+            check_reference_bits(
+                &retired.key(),
+                retired.reference.as_deref(),
+                retired.fingerprint.as_deref(),
+            )?;
         }
         Ok(())
     }
@@ -668,18 +804,97 @@ impl Registry {
     pub fn anchor_for(&self, model: &str) -> Option<&AnchorEntry> {
         self.anchor.iter().find(|anchor| anchor.model == model)
     }
+
+    /// The coverage row for a model, if the registry holds one.
+    #[must_use]
+    pub fn coverage_for(&self, model: &str) -> Option<&CoverageEntry> {
+        self.coverage.iter().find(|row| row.model == model)
+    }
+
+    /// The monitors row for a model, if the registry holds one.
+    #[must_use]
+    pub fn monitors_for(&self, model: &str) -> Option<&MonitorsEntry> {
+        self.monitors.iter().find(|row| row.model == model)
+    }
+
+    /// The per-model prerequisites a bump on `model` needs that the registry does not hold.
+    ///
+    /// This answers the per-model question [Prerequisites] reports the aggregate of: the model's
+    /// own frozen anchor, its own [[coverage]] row and its own [[monitors]] row. The global
+    /// [Prerequisites::declaration_check] is not repeated here; [Prerequisites::missing] reports
+    /// it. Whether a row's dump passes its bar is `scripts/numerics.py ci`'s judgement - the
+    /// embedded registry names the evidence, it does not read it - so a present row is answered as
+    /// present here.
+    #[must_use]
+    pub fn missing_for(&self, model: &str) -> Vec<&'static str> {
+        [
+            ("anchor", self.anchor_for(model).is_some()),
+            ("coverage", self.coverage_for(model).is_some()),
+            ("monitors", self.monitors_for(model).is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, present)| (!present).then_some(name))
+        .collect()
+    }
+}
+
+fn check_coverage_entry(row: &CoverageEntry) -> Result<(), NumericsError> {
+    if !row.dump.starts_with("numerics/coverage/")
+        || !row.dump.ends_with(".json")
+        || row.dump.split('/').any(|part| part == ".." || part == ".")
+    {
+        return Err(NumericsError::Invalid(format!(
+            "[[coverage]] {:?}: dump {:?} is not a JSON dump under numerics/coverage/",
+            row.model, row.dump
+        )));
+    }
+    if row.min_inputs == 0 {
+        return Err(NumericsError::Invalid(format!(
+            "[[coverage]] {:?}: min_inputs 0; it is the declared coverage suite's input floor",
+            row.model
+        )));
+    }
+    Ok(())
+}
+
+fn check_monitors_entry(row: &MonitorsEntry) -> Result<(), NumericsError> {
+    for (field, path) in [("reference", &row.reference), ("candidate", &row.candidate)] {
+        if !path.starts_with("numerics/monitors/")
+            || !path.ends_with(".json")
+            || path.split('/').any(|part| part == ".." || part == ".")
+        {
+            return Err(NumericsError::Invalid(format!(
+                "[[monitors]] {:?}: {field} {path:?} is not a JSON dump under numerics/monitors/",
+                row.model
+            )));
+        }
+    }
+    for (field, bar) in [("layer_bar", row.layer_bar), ("expert_bar", row.expert_bar)] {
+        if !(bar.is_finite() && bar > 0.0) {
+            return Err(NumericsError::Invalid(format!(
+                "[[monitors]] {:?}: {field} {bar} is not finite and positive; it is the \
+                 relative-error bar a committed monitor row must meet",
+                row.model
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_model(model: &str) -> Result<(), NumericsError> {
+    if !crate::descriptor::MODELS
+        .iter()
+        .any(|known| known.id == model)
+    {
+        return Err(NumericsError::Invalid(format!(
+            "{model:?} is not a model id this build serves"
+        )));
+    }
+    Ok(())
 }
 
 fn check_key(key: &ConfigKey) -> Result<(), NumericsError> {
-    if !crate::descriptor::MODELS
-        .iter()
-        .any(|model| model.id == key.model)
-    {
-        return Err(NumericsError::Invalid(format!(
-            "{key}: {:?} is not a model id this build serves",
-            key.model
-        )));
-    }
+    check_model(&key.model)?;
     if key.world == 0 {
         return Err(NumericsError::Invalid(format!("{key}: world 0")));
     }
@@ -703,6 +918,21 @@ fn check_reference(
     reference: Option<&str>,
     fingerprint: Option<&str>,
     captured: &str,
+) -> Result<(), NumericsError> {
+    check_reference_bits(key, reference, fingerprint)?;
+    if !is_date(captured) {
+        return Err(NumericsError::Invalid(format!(
+            "{key}: captured {captured:?} is not a YYYY-MM-DD date"
+        )));
+    }
+    Ok(())
+}
+
+/// The reference/fingerprint pair's shape, without the capture date (a retired entry has none).
+fn check_reference_bits(
+    key: &ConfigKey,
+    reference: Option<&str>,
+    fingerprint: Option<&str>,
 ) -> Result<(), NumericsError> {
     match (reference, fingerprint) {
         (None, None) => {}
@@ -734,17 +964,43 @@ fn check_reference(
             )));
         }
     }
-    let date = captured.as_bytes();
-    let well_formed = date.len() == 10
+    Ok(())
+}
+
+/// Whether a string is a YYYY-MM-DD date: the shape both `captured` and an approval's `date` take.
+fn is_date(text: &str) -> bool {
+    let date = text.as_bytes();
+    date.len() == 10
         && date[4] == b'-'
         && date[7] == b'-'
         && date
             .iter()
             .enumerate()
-            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit());
-    if !well_formed {
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+}
+
+/// Refuse an approval that is not a usable record.
+fn check_approval(key: &ConfigKey, approval: &Approval) -> Result<(), NumericsError> {
+    if approval.decision.trim().is_empty() {
         return Err(NumericsError::Invalid(format!(
-            "{key}: captured {captured:?} is not a YYYY-MM-DD date"
+            "{key}: approved.decision is empty"
+        )));
+    }
+    if approval.decision.contains('\n') {
+        return Err(NumericsError::Invalid(format!(
+            "{key}: approved.decision is not one line"
+        )));
+    }
+    if !is_date(&approval.date) {
+        return Err(NumericsError::Invalid(format!(
+            "{key}: approved.date {:?} is not a YYYY-MM-DD date",
+            approval.date
+        )));
+    }
+    if !approval.report.starts_with("docs/numerics/") {
+        return Err(NumericsError::Invalid(format!(
+            "{key}: approved.report {:?} is not under docs/numerics/",
+            approval.report
         )));
     }
     Ok(())
@@ -854,6 +1110,11 @@ impl NumericsIdentity {
                     evidence_name(entry.evidence)
                 ));
             }
+            // Appended: the existing fields keep their order, and a reader sees that this version
+            // landed under an owner's approval and when it was taken.
+            if let Some(approved) = &entry.approved {
+                line.push_str(&format!(" approved={}", approved.date));
+            }
         }
         if !self.overrides.is_empty() {
             line.push_str(&format!(" overrides={}", self.overrides.join(",")));
@@ -875,6 +1136,7 @@ impl NumericsIdentity {
             "registered_version": entry.map(|entry| entry.version),
             "fingerprint": entry.and_then(|entry| entry.fingerprint.as_deref()),
             "evidence": entry.map(|entry| evidence_name(entry.evidence)),
+            "approved": entry.and_then(|entry| entry.approved.as_ref()),
             "world": self.key.world,
             "plan": self.key.plan,
             "arch": self.key.arch,
@@ -896,12 +1158,27 @@ mod tests {
     use super::*;
 
     const QWEN: &str = "nvidia/Qwen3.8-Flash-Next-NVFP4";
+    const GLM: &str = "zai-org/GLM-5.3-Flash";
+    const INKLING: &str = "thinkingmachines/Inkling-2-Small";
     const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const COVERAGE_ROW: &str = concat!(
+        "[[coverage]]\n",
+        "model = \"nvidia/Qwen3.8-Flash-Next-NVFP4\"\n",
+        "dump = \"numerics/coverage/q.json\"\n",
+        "min_inputs = 8\n",
+    );
+    const MONITORS_ROW: &str = concat!(
+        "[[monitors]]\n",
+        "model = \"zai-org/GLM-5.3-Flash\"\n",
+        "reference = \"numerics/monitors/r.json\"\n",
+        "candidate = \"numerics/monitors/c.json\"\n",
+        "layer_bar = 0.5\nexpert_bar = 0.5\n",
+    );
 
     fn registry_with(entries: &str) -> String {
         format!(
             "schema = 1\n[prerequisites]\nanchor = false\ndeclaration_check = true\n\
-             coverage = false\nmonitors = false\n{entries}"
+             coverage_slots = 0.93\ncoverage = false\nmonitors = false\n{entries}"
         )
     }
 
@@ -931,7 +1208,74 @@ mod tests {
         assert_eq!(card["status"], "registered");
         assert_eq!(card["version"], 1);
         assert_eq!(card["fingerprint"], FINGERPRINT);
+        assert_eq!(card["approved"], Value::Null);
         assert!(identity.boot_line().contains("status=registered"));
+        assert!(!identity.boot_line().contains("approved="));
+    }
+
+    #[test]
+    fn a_recorded_approval_parses_and_is_reported() {
+        let approved = "approved = { decision = \"The owner's recorded decision\", \
+                        date = \"2026-11-18\", report = \"docs/numerics/qwen/v2-approval.md\" }\n";
+        let registry = Registry::from_toml(&registry_with(&entry(
+            2,
+            &format!("report = \"docs/numerics/qwen/v2.md\"\n{approved}"),
+        )))
+        .expect("an entry may carry its owner's approval");
+        let key = ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a");
+        let identity = NumericsIdentity::resolve(&registry, key, |_| None);
+        let card = identity.card();
+        assert_eq!(card["approved"]["date"], "2026-11-18");
+        assert_eq!(
+            card["approved"]["decision"],
+            "The owner's recorded decision"
+        );
+        assert_eq!(
+            card["approved"]["report"],
+            "docs/numerics/qwen/v2-approval.md"
+        );
+        assert!(
+            identity.boot_line().ends_with(" approved=2026-11-18"),
+            "{}",
+            identity.boot_line()
+        );
+        assert!(identity.boot_line().contains("fingerprint="));
+    }
+
+    #[test]
+    fn a_malformed_approval_is_refused() {
+        let key = ConfigKey::tp(QWEN, 4, NumericsProfile::Reference, "sm_121a");
+        let refusal = |decision: &str, date: &str, report: &str| {
+            format!(
+                "report = \"docs/numerics/qwen/v2.md\"\n\
+                 approved = {{ decision = {decision:?}, date = {date:?}, report = {report:?} }}\n"
+            )
+        };
+        let cases = [
+            (
+                refusal("  ", "2026-11-18", "docs/numerics/qwen/a.md"),
+                "approved.decision is empty",
+            ),
+            (
+                refusal("a\nb", "2026-11-18", "docs/numerics/qwen/a.md"),
+                "one line",
+            ),
+            (
+                refusal("a decision", "18-11-2026", "docs/numerics/qwen/a.md"),
+                "YYYY-MM-DD",
+            ),
+            (
+                refusal("a decision", "2026-11-18", "numerics/a.md"),
+                "under docs/numerics/",
+            ),
+        ];
+        for (extra, needle) in cases {
+            let error = Registry::from_toml(&registry_with(&entry(2, &extra)))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(needle), "{needle}: {error}");
+            assert!(error.contains(&key.to_string()), "{error}");
+        }
     }
 
     #[test]
@@ -1076,6 +1420,22 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_configuration_may_name_the_capture_it_kept() {
+        let retired = format!(
+            "[[retired]]\nmodel = \"{QWEN}\"\nworld = 4\nprofile = \"reference\"\n\
+             plan = \"tp\"\narch = \"sm_121a\"\nversion = 2\n\
+             reference = \"references/qwen38-tp4-sm121a.json\"\n\
+             fingerprint = \"{FINGERPRINT}\"\nreason = \"test\"\n"
+        );
+        Registry::from_toml(&registry_with(&retired)).unwrap();
+        let without = retired.replace(&format!("fingerprint = \"{FINGERPRINT}\"\n"), "");
+        let error = Registry::from_toml(&registry_with(&without))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fingerprint"), "{error}");
+    }
+
+    #[test]
     fn a_re_added_configuration_must_exceed_its_retired_version() {
         let retired = "[[retired]]\nmodel = \"nvidia/Qwen3.8-Flash-Next-NVFP4\"\nworld = 4\n\
                        profile = \"reference\"\nplan = \"tp\"\narch = \"sm_121a\"\nversion = 2\n\
@@ -1090,18 +1450,174 @@ mod tests {
     }
 
     #[test]
+    fn a_coverage_bar_outside_the_unit_interval_is_refused() {
+        let text =
+            registry_with(&entry(1, "")).replace("coverage_slots = 0.93", "coverage_slots = 1.5");
+        let error = Registry::from_toml(&text).unwrap_err().to_string();
+        assert!(error.contains("coverage_slots"), "{error}");
+    }
+
+    #[test]
     fn prerequisites_name_what_is_missing() {
+        // The aggregate flags are reports of the per-model rows; derived from the registry rather
+        // than spelled out, so turning one on is one reviewed edit and not two.
         let registry = Registry::embedded().unwrap();
-        let missing = registry.prerequisites.missing();
-        assert_eq!(
-            missing.is_empty(),
-            registry.prerequisites
-                == Prerequisites {
-                    anchor: true,
-                    declaration_check: true,
-                    coverage: true,
-                    monitors: true,
-                }
+        let expected: Vec<&str> = [
+            ("anchor", registry.prerequisites.anchor),
+            (
+                "declaration_check",
+                registry.prerequisites.declaration_check,
+            ),
+            ("coverage", registry.prerequisites.coverage),
+            ("monitors", registry.prerequisites.monitors),
+        ]
+        .iter()
+        .filter(|(_, on)| !on)
+        .map(|(name, _)| *name)
+        .collect();
+        assert_eq!(registry.prerequisites.missing(), expected);
+    }
+
+    #[test]
+    fn the_per_model_rows_answer_for_their_model() {
+        let registry = Registry::embedded().unwrap();
+        // Qwen3.8 and GLM-5.3 have coverage rows (Qwen's world-1 sweep, GLM's world-4 sweep);
+        // only GLM has a monitors row, because its pair is the first judged one. Inkling-2 and
+        // Dory1.0 have neither, which is why both aggregate flags are false and an unapproved
+        // bump on them is refused today.
+        assert!(registry.coverage_for(QWEN).is_some());
+        assert!(registry.coverage_for(GLM).is_some());
+        assert!(registry.monitors_for(QWEN).is_none());
+        assert!(registry.monitors_for(GLM).is_some());
+        assert_eq!(registry.coverage_for(QWEN).unwrap().min_inputs, 8);
+        assert_eq!(registry.missing_for(QWEN), ["monitors"]);
+        assert!(
+            registry.missing_for(GLM).is_empty(),
+            "GLM has both rows now"
         );
+        assert_eq!(
+            registry.missing_for(INKLING),
+            ["coverage", "monitors"].as_slice()
+        );
+        assert_eq!(
+            registry.missing_for("acme/unknown"),
+            ["anchor", "coverage", "monitors"]
+        );
+    }
+
+    #[test]
+    fn the_per_model_tables_parse() {
+        let text = registry_with(&format!("{COVERAGE_ROW}{MONITORS_ROW}"));
+        let registry = Registry::from_toml(&text).expect("well-formed per-model rows parse");
+        assert_eq!(registry.coverage.len(), 1);
+        assert_eq!(registry.coverage[0].dump, "numerics/coverage/q.json");
+        assert_eq!(registry.coverage[0].min_inputs, 8);
+        assert_eq!(registry.monitors.len(), 1);
+        assert_eq!(registry.monitors[0].model, GLM);
+        assert_eq!(registry.monitors[0].layer_bar, 0.5);
+    }
+
+    #[test]
+    fn the_aggregate_flags_are_reports_not_rows() {
+        // A true flag makes a claim about every captured logprobs model; `scripts/numerics.py ci`
+        // judges it against the rows and their dumps. The parser only reads the rows it is given.
+        let text = registry_with(COVERAGE_ROW)
+            .replace("coverage = false", "coverage = true")
+            .replace("monitors = false", "monitors = true");
+        let registry = Registry::from_toml(&text).expect("the aggregate flags are reports");
+        assert!(registry.prerequisites.coverage);
+        assert!(registry.prerequisites.monitors);
+    }
+
+    #[test]
+    fn a_malformed_coverage_row_is_refused() {
+        Registry::from_toml(&registry_with(COVERAGE_ROW)).expect("a well-formed row parses");
+        for (bad, needle) in [
+            (
+                COVERAGE_ROW.replace("numerics/coverage/q.json", "docs/numerics/q.json"),
+                "coverage",
+            ),
+            (
+                COVERAGE_ROW.replace("numerics/coverage/q.json", "numerics/coverage/../q.json"),
+                "coverage",
+            ),
+            (
+                COVERAGE_ROW.replace("numerics/coverage/q.json", "numerics/coverage/q.txt"),
+                "coverage",
+            ),
+            (
+                COVERAGE_ROW.replace("min_inputs = 8", "min_inputs = 0"),
+                "coverage",
+            ),
+            (
+                COVERAGE_ROW.replace("min_inputs = 8", "min_inputs = -1"),
+                "min_inputs",
+            ),
+            (COVERAGE_ROW.replace("min_inputs = 8\n", ""), "min_inputs"),
+            (
+                COVERAGE_ROW.replace("model = \"nvidia/Qwen3.8-Flash-Next-NVFP4\"\n", ""),
+                "model",
+            ),
+            (
+                COVERAGE_ROW.replace(
+                    "model = \"nvidia/Qwen3.8-Flash-Next-NVFP4\"",
+                    "model = \"nvidia/Qwen3.8-Flash-Next-NVFP4\"\nunknown_key = 1",
+                ),
+                "unknown",
+            ),
+            (COVERAGE_ROW.replace(QWEN, "acme/unknown"), "not a model id"),
+            (format!("{COVERAGE_ROW}{COVERAGE_ROW}"), "more than one"),
+        ] {
+            let error = Registry::from_toml(&registry_with(&bad))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_monitors_row_is_refused() {
+        Registry::from_toml(&registry_with(MONITORS_ROW)).expect("a well-formed row parses");
+        for (bad, needle) in [
+            (
+                MONITORS_ROW.replace("numerics/monitors/r.json", "docs/numerics/r.json"),
+                "monitors",
+            ),
+            (
+                MONITORS_ROW.replace("numerics/monitors/r.json", "numerics/monitors/../r.json"),
+                "monitors",
+            ),
+            (
+                MONITORS_ROW.replace("numerics/monitors/c.json", "numerics/monitors/c.txt"),
+                "monitors",
+            ),
+            (
+                MONITORS_ROW.replace("layer_bar = 0.5", "layer_bar = 0.0"),
+                "monitors",
+            ),
+            (
+                MONITORS_ROW.replace("expert_bar = 0.5", "expert_bar = -1.0"),
+                "monitors",
+            ),
+            (
+                MONITORS_ROW.replace("expert_bar = 0.5", "expert_bar = nan"),
+                "monitors",
+            ),
+            (
+                MONITORS_ROW.replace("model = \"zai-org/GLM-5.3-Flash\"\n", ""),
+                "model",
+            ),
+            (
+                MONITORS_ROW.replace("layer_bar = 0.5", "surprise = 1"),
+                "unknown",
+            ),
+            (MONITORS_ROW.replace(GLM, "acme/unknown"), "not a model id"),
+            (format!("{MONITORS_ROW}{MONITORS_ROW}"), "more than one"),
+        ] {
+            let error = Registry::from_toml(&registry_with(&bad))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(needle), "{needle}: {error}");
+        }
     }
 }

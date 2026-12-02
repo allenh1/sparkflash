@@ -59,8 +59,8 @@ use sparkflash_ops::projection::{Fp8Tile, SPLIT_STAGE, SplitTile, fp8_tile_fits,
 use sparkflash_ops::formats::{Bf16, Fp8E4m3, Mat};
 
 use super::{
-    Bound, DeviceSequence, GEMM_MIN_BATCH, GEMM_PARTIAL_FLOATS, GEMM_SPLIT_TICKETS, GpuMatE4m3Tile,
-    split_tickets,
+    Bound, DeviceSequence, Fp8Experts, GEMM_MIN_BATCH, GEMM_PARTIAL_FLOATS, GEMM_SPLIT_TICKETS,
+    GpuMatE4m3Tile, NvFp4Experts, split_tickets,
 };
 use crate::config::Qwen4ExpConfig;
 
@@ -277,7 +277,10 @@ impl PrefillPlan {
         } else {
             TOKEN_PREFILL_CHUNK
         };
-        Ok(Self::new(chunk, tensor_cores).with_decode(profile.decode.tensor_cores.unwrap_or(true)))
+        Ok(
+            Self::new(chunk, tensor_cores)
+                .with_decode(profile.decode.tensor_cores.unwrap_or(false)),
+        )
     }
 
     /// [Self::from_env] over `lookup` instead of the installed profile, for a test that pins one
@@ -801,16 +804,12 @@ impl DeviceSequence {
             if let Some(copy) = self
                 .backend
                 .packed
-                .get(matrix.data())
+                .body_copy(matrix.data())
                 .filter(|copy| copy.admits(matrix.rows(), matrix.columns(), input).is_ok())
             {
-                let [rows, offsets, entries] = copy.planes();
-                packed[slot * 4..slot * 4 + 4].copy_from_slice(&[
-                    rows,
-                    offsets,
-                    entries,
-                    copy.row_bytes() as u64,
-                ]);
+                let [rows, offsets, entries, row_bytes] = copy.tiled_planes();
+                packed[slot * 4..slot * 4 + 4]
+                    .copy_from_slice(&[rows, offsets, entries, row_bytes]);
             }
             let target = if segments > 1 {
                 self.gemm_partials.offset(partials * 4)
@@ -979,11 +978,11 @@ impl DeviceSequence {
     /// stage pairs.
     pub(super) fn routed_experts_mma(
         &self,
-        table: Deviceptr,
-        scales: Deviceptr,
+        experts: NvFp4Experts,
         mixed: Deviceptr,
         batch: usize,
     ) -> Result<bool, BackendError> {
+        let (table, scales) = (experts.table, experts.scales);
         let config = &self.backend.config;
         let hidden = config.hidden_size;
         let intermediate = config.moe_intermediate_size;
@@ -1091,10 +1090,13 @@ impl DeviceSequence {
     /// write, so the combine is unchanged.
     pub(super) fn routed_experts_mma_fp8(
         &self,
-        table: Deviceptr,
+        experts: Fp8Experts,
         mixed: Deviceptr,
         batch: usize,
     ) -> Result<bool, BackendError> {
+        // The block-scaled E4M3 table, whose kind this type is: the grouped FP8 tile cannot be
+        // handed the NVFP4 table, whose scales are per tensor rather than a 128 x 128 grid.
+        let table = experts.table;
         let config = &self.backend.config;
         let hidden = config.hidden_size;
         let intermediate = config.moe_intermediate_size;

@@ -89,13 +89,19 @@ pub const DEFAULT_DEVICE_CONTEXT: usize = sparkflash_model::descriptor::GLM53_CO
 /// The output ceiling the serving arm advertises for one request.
 pub const MAX_OUTPUT_TOKENS: usize = sparkflash_model::descriptor::GLM53_MAX_OUTPUT_TOKENS;
 
-/// What the arm states of its token (one-to-eight row) step: the row GEMV.
+/// What the arm states of its token (one-to-eight row) step: the tiled row GEMV.
 ///
-/// The release decodes on the row GEMV, not on the tensor-core tile, so a profile that asks for
-/// `decode.tensor_cores = true` is refused. The refusal and the boot ledger's tensor-core
-/// decode row are the same constant ([crate::walk::GlmWalk]'s
-/// [sparkflash_runtime::WalkCapabilities] and the CLI's GLM profile check), so a GLM that ever
-/// decodes on the tile stops refusing the switch by the same edit.
+/// Version 2 ran a decode step's block-scaled FP8 projections on the shared tile's few-row body
+/// (`glm_decode_fp8b128_rows`); the written speed rule measured it slower at one request and at
+/// four lanes, in both alternated pairs, so version 3 goes back to the tiled GEMV the BF16
+/// projections already used - the arithmetic version 1 declared. The switch (`decode.tensor_cores`,
+/// `SPARKFLASH_DECODE_MMA`) is still read, and `=true` is refused with this row's reason: the
+/// body remains selectable only by a build that changes this constant, so the arm cannot serve
+/// arithmetic its reference does not describe (docs/numerics/glm53/v3-gemv.md).
+///
+/// The declaration, the boot ledger's tensor-core decode row ([crate::walk::GlmWalk]'s
+/// [sparkflash_runtime::WalkCapabilities]) and the CLI's GLM profile check are this one
+/// constant.
 pub const TOKEN_DECODE: sparkflash_model::ledger::State =
     sparkflash_model::ledger::State::Off("row GEMV; decode.tensor_cores=true is refused");
 
@@ -106,6 +112,7 @@ pub mod config;
 pub mod convert;
 pub mod device;
 pub mod forward;
+pub mod rank;
 pub mod serve;
 pub mod tensor;
 pub mod walk;
@@ -235,6 +242,7 @@ pub use codec::GlmCodec;
 pub use config::{ConfigError, Glm5NextConfig, IndexerKind, LayerKind, MlpKind, VisionConfig};
 pub use device::{DFLASH2_STEP_COST, DeviceRank, DeviceSequence, MAX_ROWS, MTP_STEP_COST};
 pub use forward::{Glm5NextWeights, ReferenceState};
+pub use rank::{GlmDrafting, LoadedRank, glm_drafting};
 pub use serve::Glm5NextDeviceBackend;
 pub use tensor::{Glm5NextTensorPlan, Role, Split};
 pub use walk::{GlmDrafter, GlmSequence, GlmWalk};

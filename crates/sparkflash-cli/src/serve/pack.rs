@@ -39,7 +39,6 @@ use sparkflash_ops::EngineBuilder;
 use sparkflash_ops::engine_plan::EnginePlan;
 use sparkflash_ops::parts::serving_language;
 use sparkflash_ops::resolver::{Availability, KernelResolver};
-use sparkflash_weights::rank_file::{find_converted_rank_file, rank_file_name};
 use sparkflash_weights::safetensors::{INDEX_NAME, SafeTensorsSource};
 
 use super::{CHECKPOINT_CONFIG_NAME, EXIT_REFUSED, ServeOptions, serve_with_seam};
@@ -52,7 +51,7 @@ use super::{
 };
 
 /// The variable naming a directory of Qwen3.8-Flash-Next rank files (`sparkflash convert`).
-pub(super) const QWEN_CONVERTED_DIR_ENV: &str = "SPARKFLASH_QWEN_CONVERTED_DIR";
+pub(super) use sparkflash_model_qwen4_exp::rank::CONVERTED_DIR_ENV as QWEN_CONVERTED_DIR_ENV;
 /// Where an Inkling run reads its converted rank file, when one is staged.
 pub(super) const INKLING_CONVERTED_DIR_ENV: &str = "SPARKFLASH_INKLING_CONVERTED_DIR";
 
@@ -168,8 +167,13 @@ pub(super) trait PackArm {
     ///
     /// # Errors
     /// A field this arm cannot serve.
-    fn check_profile(_profile: &ModelProfile) -> Result<(), String> {
-        Ok(())
+    fn check_profile(profile: &ModelProfile) -> Result<(), String> {
+        sparkflash_model::profile::refuse_tensor_core_decode(
+            "Qwen",
+            Self::MODEL_ID,
+            "docs/numerics/qwen38/v2-token-kernels.md",
+            profile,
+        )
     }
 
     /// Parse the carried profile and apply the process environment as overrides.
@@ -202,7 +206,7 @@ impl PackArm for QwenArm {
     type Backend = sparkflash_model_qwen4_exp::device::Qwen4ExpDeviceBackend;
 
     const MODEL_ID: &'static str = sparkflash_model::descriptor::QWEN38_FLASH_NEXT_ID;
-    const NAME: &'static str = "Qwen3.8-Flash-Next";
+    const NAME: &'static str = sparkflash_model_qwen4_exp::rank::ARM_NAME;
     const FIXTURE: &'static str = "qwen4";
     const MAX_OUTPUT_TOKENS: usize = sparkflash_model::descriptor::QWEN38_MAX_OUTPUT_TOKENS;
     const DEFAULT_CONTEXT: usize = sparkflash_model::descriptor::QWEN38_CONTEXT_TOKENS;
@@ -286,7 +290,8 @@ impl PackArm for QwenArm {
         }
         // A converted rank file is one slab read instead of 77.8 GiB of per-tensor uploads. The
         // checkpoint directory stays the configuration, tokenizer and host-paged PLE source.
-        let converted = converted_rank_file(QWEN_CONVERTED_DIR_ENV, 0, 1)?;
+        let converted =
+            sparkflash_weights::rank_file::converted_rank_file(QWEN_CONVERTED_DIR_ENV, 0, 1)?;
         let backend = match (converted.as_deref(), plan) {
             // The plan-aware open is the arm's EngineBuilder, so the plan's target/world gate
             // and the shared rank boot check run before the arm uploads a weight. The converted
@@ -507,7 +512,7 @@ impl PackArm for GlmArm {
     type Backend = sparkflash_model_glm5_next::Glm5NextDeviceBackend;
 
     const MODEL_ID: &'static str = sparkflash_model::descriptor::GLM53_FLASH_ID;
-    const NAME: &'static str = "GLM-5.3-Flash";
+    const NAME: &'static str = sparkflash_model_glm5_next::rank::ARM_NAME;
     const FIXTURE: &'static str = "glm53";
     const MAX_OUTPUT_TOKENS: usize = sparkflash_model::descriptor::GLM53_MAX_OUTPUT_TOKENS;
     const DEFAULT_CONTEXT: usize = sparkflash_model::descriptor::GLM53_CONTEXT_TOKENS;
@@ -526,22 +531,12 @@ impl PackArm for GlmArm {
     }
 
     fn check_profile(profile: &ModelProfile) -> Result<(), String> {
-        // The ledger's tensor-core decode row, the serving walk's capability and this refusal
-        // are one constant ([sparkflash_model_glm5_next::TOKEN_DECODE]), so the switch cannot be
-        // refused for a reason the boot ledger does not state.
-        let sparkflash_model::ledger::State::Off(why) = sparkflash_model_glm5_next::TOKEN_DECODE
-        else {
-            return Ok(());
-        };
-        if profile.decode.tensor_cores == Some(true) {
-            return Err(format!(
-                "the GLM arm ({}) cannot honour decode.tensor_cores = true: {why}. Set \
-                 SPARKFLASH_DECODE_MMA=off, or unset it, to run the row GEMV GLM serves; its \
-                 tensor-core decode is a later phase",
-                Self::MODEL_ID
-            ));
-        }
-        Ok(())
+        sparkflash_model::profile::refuse_tensor_core_decode(
+            "GLM",
+            Self::MODEL_ID,
+            "docs/numerics/glm53/v3-gemv.md",
+            profile,
+        )
     }
 
     fn write_fixture(directory: &Path) -> Result<Self::Config, String> {
@@ -1017,13 +1012,10 @@ fn serve_arm<A: PackArm>(options: &ServeOptions) -> Result<ExitCode, String> {
 }
 
 /// The directory a checkpoint path names: the path itself, or the directory holding the file.
-pub(super) fn checkpoint_directory(checkpoint: &Path) -> PathBuf {
-    if checkpoint.is_dir() {
-        checkpoint.to_path_buf()
-    } else {
-        checkpoint.parent().unwrap_or(Path::new(".")).to_path_buf()
-    }
-}
+///
+/// The rule is the rank seam's ([sparkflash_serve::tp4::checkpoint_directory]), because an arm's
+/// rank opener resolves the same path the single-node arm does.
+pub(super) use sparkflash_serve::tp4::checkpoint_directory;
 
 /// The configuration of the checkpoint in `directory`, with the pack named in a refusal.
 pub(super) fn read_config<A: PackArm>(directory: &Path) -> Result<A::Config, String> {
@@ -1031,16 +1023,13 @@ pub(super) fn read_config<A: PackArm>(directory: &Path) -> Result<A::Config, Str
         .map_err(|error| format!("cannot read the {} configuration: {error}", A::NAME))
 }
 
-/// The converted rank file for rank `rank` of `world` in the directory `var` names.
-///
-/// `None` when `var` is unset or empty. A configured directory that does not hold this rank's file
-/// is a refusal, not a silent fallback to the checkpoint's tensors.
 /// Turns the profile's speculation section into the GLM arm's drafter and depth.
 ///
 /// The fields are the typed ones ([sparkflash_model::profile::SpeculationProfile]) and the
 /// environment names that set them are declared in [sparkflash_model::profile::ENV_OVERRIDES], so
 /// a switch here is a documented field rather than a new variable read at the point of use. The
-/// drafts and their depth rule are [glm_drafting]'s, which the four-rank group reads too.
+/// drafts and their depth rule are [sparkflash_model_glm5_next::glm_drafting]'s, which the
+/// four-rank group reads too.
 fn apply_speculation(
     backend: &mut sparkflash_model_glm5_next::Glm5NextDeviceBackend,
     profile: &ModelProfile,
@@ -1055,86 +1044,13 @@ fn apply_speculation(
     let (block, most) = backend
         .drafting_limits()
         .map_err(|error| error.to_string())?;
-    let Some(drafting) = glm_drafting(spec, block, most)? else {
+    let Some(drafting) = sparkflash_model_glm5_next::glm_drafting(spec, block, most)? else {
         return Ok(());
     };
     eprintln!("sparkflash serve: GLM speculating {}", drafting.label());
     backend
         .enable_speculation(drafting.drafts, Some(drafting.policy))
         .map_err(|error| error.to_string())
-}
-
-/// How a GLM rank drafts: the most drafts a step verifies and the shared depth rule over them.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct GlmDrafting {
-    /// The most drafts a step proposes and verifies after its token.
-    pub(crate) drafts: usize,
-    /// [sparkflash_model::DepthPolicy::from_speculation] over [Self::drafts].
-    pub(crate) policy: sparkflash_model::DepthPolicy,
-}
-
-impl GlmDrafting {
-    /// For the serve log: the chain and its rule.
-    pub(crate) fn label(&self) -> String {
-        format!(
-            "up to {} draft(s) a step, {} depth",
-            self.drafts,
-            if self.policy.is_adaptive() {
-                "adaptive"
-            } else {
-                "fixed"
-            }
-        )
-    }
-}
-
-/// The GLM arm's drafting from the profile's speculation section, for a rank with a block drafter
-/// (`block`) or the MTP layer, drafting at most `most`. `None` drafts nothing.
-///
-/// Either drafter says how sure it is of each draft (the block drafter's selector, the MTP
-/// layer's softmax), so the depth is DeepSeek's: adaptive unless `speculation.depth_policy` says
-/// fixed (`SPARKFLASH_DRAFT_POLICY`), at least `speculation.min_depth`, against the drafter's
-/// own step cost. The chain is `speculation.drafts` (`SPARKFLASH_DRAFT_DRAFTS`), else the whole
-/// block for a block drafter, else `speculation.depth` (`SPARKFLASH_DRAFT_DEPTH`; the carried
-/// profile says 3), else 2. `speculation.enabled=false` (`SPARKFLASH_DRAFT=off`) drafts
-/// nothing.
-///
-/// # Errors
-/// A chain past what the rank drafts, or a draft count asked for with speculation off.
-pub(crate) fn glm_drafting(
-    spec: &sparkflash_model::profile::SpeculationProfile,
-    block: bool,
-    most: usize,
-) -> Result<Option<GlmDrafting>, String> {
-    let drafts = match (spec.enabled, spec.drafts) {
-        (Some(false), None | Some(0)) => return Ok(None),
-        (Some(false), Some(drafts)) => {
-            return Err(format!(
-                "speculation.enabled=false with speculation.drafts={drafts}: say one or the other"
-            ));
-        }
-        (_, Some(drafts)) => drafts,
-        (_, None) if block => most,
-        (_, None) => spec.depth.unwrap_or(2),
-    };
-    if drafts == 0 {
-        return Ok(None);
-    }
-    if drafts > most {
-        return Err(format!(
-            "{drafts} drafts a step (speculation.drafts or speculation.depth) is past the {most}              this rank's {} drafts",
-            if block { "block drafter" } else { "MTP layer" }
-        ));
-    }
-    let cost = if block {
-        sparkflash_model_glm5_next::DFLASH2_STEP_COST
-    } else {
-        sparkflash_model_glm5_next::MTP_STEP_COST
-    };
-    Ok(Some(GlmDrafting {
-        drafts,
-        policy: sparkflash_model::DepthPolicy::from_speculation(spec, drafts, cost),
-    }))
 }
 
 /// The one KV admission rule every single-node arm runs before it uploads a weight.
@@ -1161,26 +1077,6 @@ pub(super) fn admit(
         concurrency = options.concurrency,
     );
     Ok(())
-}
-
-pub(super) fn converted_rank_file(
-    var: &str,
-    rank: usize,
-    world: usize,
-) -> Result<Option<PathBuf>, String> {
-    let Some(directory) = std::env::var_os(var).filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    let directory = PathBuf::from(directory);
-    find_converted_rank_file(&directory, rank, world)
-        .map(Some)
-        .ok_or_else(|| {
-            format!(
-                "{var}={} holds no {} for rank {rank} of {world}",
-                directory.display(),
-                rank_file_name(rank, world)
-            )
-        })
 }
 
 /// The window this run serves: `--context`, else the pack's default capped by the checkpoint's.
@@ -1778,16 +1674,23 @@ mod tests {
 
     #[test]
     fn glm_refuses_tensor_core_decode_where_its_profile_is_read() {
+        // Version 3's token row is the tiled row GEMV, so the switch that would run the FP8 body
+        // is refused with that row's reason.
         let error = GlmArm::profile_from(|name| match name {
             "SPARKFLASH_DECODE_MMA" => Some("on".to_owned()),
             _ => None,
         })
-        .expect_err("GLM reads decode.tensor_cores and cannot honour it");
-        assert!(error.contains("GLM"), "{error}");
-        assert!(error.contains("SPARKFLASH_DECODE_MMA"), "{error}");
+        .expect_err("version 3 does not run the tile's few-row body");
         assert!(error.contains("row GEMV"), "{error}");
-        // The carried profile's decode.tensor_cores = false is accepted.
-        GlmArm::profile_from(|_| None).expect("the carried GLM profile boots");
+        // The carried profile leaves the field unset, and the code default is the GEMV; =off is
+        // the same route and is accepted.
+        let carried = GlmArm::profile_from(|_| None).expect("the carried GLM profile boots");
+        assert_eq!(carried.decode.tensor_cores, None);
+        GlmArm::profile_from(|name| match name {
+            "SPARKFLASH_DECODE_MMA" => Some("off".to_owned()),
+            _ => None,
+        })
+        .expect("off is the served route");
     }
 
     #[test]
