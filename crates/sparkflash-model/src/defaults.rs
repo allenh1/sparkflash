@@ -135,13 +135,23 @@ impl Defaults {
     }
 }
 
-/// The profile value for `key`, when the profile owns that field.
-fn current(profile: &ModelProfile, key: &str) -> Option<usize> {
-    match key {
-        "prefill.chunk" => profile.prefill.chunk,
-        "prefill.chunk_busy" => profile.prefill.chunk_busy,
-        "runtime.rows" => profile.runtime.rows,
-        _ => None,
+impl DefaultValue {
+    /// Whether a profile document's value for this key is the measured default.
+    fn matches_toml(self, value: &toml::Value) -> bool {
+        match (self, value) {
+            (Self::Count(count), toml::Value::Integer(found)) => {
+                usize::try_from(*found).is_ok_and(|found| found == count)
+            }
+            (Self::Count(count), toml::Value::String(found)) => {
+                found.parse::<usize>().is_ok_and(|found| found == count)
+            }
+            (Self::Milliseconds(ms), toml::Value::Integer(found)) => *found as f64 == ms,
+            (Self::Milliseconds(ms), toml::Value::Float(found)) => *found == ms,
+            (Self::Milliseconds(ms), toml::Value::String(found)) => {
+                found.parse::<f64>().is_ok_and(|found| found == ms)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -150,14 +160,17 @@ fn current(profile: &ModelProfile, key: &str) -> Option<usize> {
 /// # Errors
 /// An override of a table entry whose section (or the document root) has no
 /// `measured = "docs/…"` string, or one that names something else.
-pub fn check_profile(profile: &ModelProfile, text: &str) -> Result<(), ProfileError> {
+pub fn check_profile(_profile: &ModelProfile, text: &str) -> Result<(), ProfileError> {
     let document: toml::Value = toml::from_str(text)
         .map_err(|error| ProfileError::Parse(format!("the profile's TOML: {error}")))?;
     for default in DEFAULTS {
-        let Some(value) = current(profile, default.key) else {
+        let Some((section, field)) = default.key.split_once('.') else {
             continue;
         };
-        if Some(value) == default.value.count() {
+        let Some(value) = document.get(section).and_then(|section| section.get(field)) else {
+            continue;
+        };
+        if default.value.matches_toml(value) {
             continue;
         }
         let section = document.get(default.section);
@@ -265,5 +278,14 @@ mod tests {
         )
         .expect("a root citation");
         assert_eq!(profile.prefill.chunk, Some(2048));
+    }
+
+    #[test]
+    fn a_speculation_cost_override_needs_its_citation() {
+        let error = ModelProfile::from_toml("[speculation]\nrow_ms = \"0.75\"\n")
+            .expect_err("an uncited cost override");
+        let text = error.to_string();
+        assert!(text.contains("speculation.row_ms"), "{text}");
+        assert!(text.contains("measured"), "{text}");
     }
 }

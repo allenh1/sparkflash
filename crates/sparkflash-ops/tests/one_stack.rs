@@ -118,17 +118,16 @@ fn the_ops_crate_is_a_workspace_member() {
     assert!(manifest.contains("\"crates/sparkflash-ops\""));
 }
 
-/// The CLI product-line ratchet.
+/// The CLI source-line ratchet.
 ///
-/// The gate counts the CLI's product source, not its `#[cfg(test)]` tails: a test module is
-/// review surface, not serving code, and counting it made the old 34,000 gate move with the
-/// tests while the product grew or shrank for other reasons. At the base the product source is
-/// 17,046 lines; the current tip is 15,323, so the gate only goes down. A file's first
-/// `#[cfg(test)]` starts its test tail; every line after it is excluded.
-const CLI_SOURCE_LINE_LIMIT: usize = 17_046;
+/// The gate counts product source: a trailing `#[cfg(test)] mod ...` block is test surface and
+/// does not count, but a test-only item earlier in a file does not cut the product that follows
+/// it. The gate stays at the base's 34,000; the current tree measures 33,309, so it does not
+/// rise, and a file that adds product after an early `#[cfg(test)]` item still moves the count.
+const CLI_SOURCE_LINE_LIMIT: usize = 34_000;
 
 #[test]
-fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_17k_product_lines() {
+fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_34k_product_lines() {
     let root = workspace_root();
     let cli = root.join("crates/sparkflash-cli/src");
     let mut total = 0usize;
@@ -143,10 +142,21 @@ fn the_deepseek_forward_is_out_of_the_cli_and_the_cli_is_below_17k_product_lines
                 stack.push(path);
             } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
                 let source = std::fs::read_to_string(&path).expect("source");
-                total += source
-                    .lines()
-                    .take_while(|line| line.trim() != "#[cfg(test)]")
-                    .count();
+                let lines: Vec<&str> = source.lines().collect();
+                let mut product = lines.len();
+                for index in (0..lines.len()).rev() {
+                    if lines[index].trim() != "#[cfg(test)]" {
+                        continue;
+                    }
+                    let next = lines[index + 1..]
+                        .iter()
+                        .find(|line| !line.trim().is_empty());
+                    if next.is_some_and(|line| line.trim_start().starts_with("mod ")) {
+                        product = index;
+                        break;
+                    }
+                }
+                total += product;
             }
         }
     }
