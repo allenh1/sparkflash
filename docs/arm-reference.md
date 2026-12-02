@@ -244,6 +244,7 @@ kernel variants, the ones an arm was qualified on:
 markov_mma = true
 moe_dedup = true
 head_fp8 = true
+weights_fp8 = true
 seed_split = true
 row_table = true
 ```

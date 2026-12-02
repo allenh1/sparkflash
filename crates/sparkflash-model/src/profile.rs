@@ -348,8 +348,12 @@ pub struct DrafterProfile {
     pub seqs: Option<usize>,
     /// Dedup the routed rows before the shared experts (`false`: one row per occurrence).
     pub moe_dedup: Option<bool>,
-    /// Keep the head slice as E4M3 codes and ue8m0 scales (`false`: the bf16 head).
+    /// Keep the head slice as E4M3 codes and ue8m0 scales (`false`: the bf16 head). A DFlare
+    /// drafter's base logits read a block-scaled E4M3 copy of the target's slice.
     pub head_fp8: Option<bool>,
+    /// A DFlare drafter's dense matrices as block-scaled E4M3 codes, quantised at load (`false`:
+    /// the BF16 the drafter was released in).
+    pub weights_fp8: Option<bool>,
     /// The fewest head rows the tensor-core logits serve.
     pub logits_rows: Option<usize>,
     /// Split the seed's main_proj columns over the ranks (`false`: whole on every rank).
@@ -397,6 +401,12 @@ impl DrafterProfile {
     #[must_use]
     pub fn head_fp8(&self) -> bool {
         self.head_fp8.unwrap_or(true)
+    }
+
+    /// Whether a DFlare drafter's dense matrices are quantised to block-scaled E4M3 at load.
+    #[must_use]
+    pub fn weights_fp8(&self) -> bool {
+        self.weights_fp8.unwrap_or(true)
     }
 
     /// Whether the seed's main_proj columns split over the ranks.
@@ -901,6 +911,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_DRAFT_SEQS", "drafter.seqs"),
     ("SPARKFLASH_DRAFT_MOE_DEDUP", "drafter.moe_dedup"),
     ("SPARKFLASH_DSPARK_HEAD_FP8", "drafter.head_fp8"),
+    ("SPARKFLASH_DRAFT_WEIGHTS_FP8", "drafter.weights_fp8"),
     ("SPARKFLASH_DRAFT_LOGITS_MMA_ROWS", "drafter.logits_rows"),
     ("SPARKFLASH_DRAFT_SEED_SPLIT", "drafter.seed_split"),
     ("SPARKFLASH_DRAFT_TABLE", "drafter.row_table"),
@@ -1151,6 +1162,7 @@ const BOOL_FIELDS: &[(&str, BoolField)] = &[
     ("drafter.markov_mma", |p| &mut p.drafter.markov_mma),
     ("drafter.moe_dedup", |p| &mut p.drafter.moe_dedup),
     ("drafter.head_fp8", |p| &mut p.drafter.head_fp8),
+    ("drafter.weights_fp8", |p| &mut p.drafter.weights_fp8),
     ("drafter.seed_split", |p| &mut p.drafter.seed_split),
     ("drafter.row_table", |p| &mut p.drafter.row_table),
 ];
@@ -1679,6 +1691,7 @@ impl ModelProfile {
         row!("drafter.seqs", self.drafter.seqs);
         row!("drafter.moe_dedup", self.drafter.moe_dedup);
         row!("drafter.head_fp8", self.drafter.head_fp8);
+        row!("drafter.weights_fp8", self.drafter.weights_fp8);
         row!("drafter.logits_rows", self.drafter.logits_rows);
         row!("drafter.seed_split", self.drafter.seed_split);
         row!("drafter.row_table", self.drafter.row_table);

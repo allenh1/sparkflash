@@ -1596,9 +1596,41 @@ __device__ __forceinline__ float tgm_held(const float value) {
     return __bfloat162float(__float2bfloat16(value));
 }
 
-template <int N>
+// Two E4M3 codes (bits 0-7 and 8-15 of `pair`) as two BF16 of the same values, the first in the low
+// half: BF16 holds every code exactly. A normal code s eeee mmm is 2^(e - 7) (1 + m / 8), BF16's
+// exponent e + 120 and mantissa m << 4; a code with e = 0 is m 2^-9. Both NaN codes (0x7F, 0xFF)
+// come out as +-480: a matrix quantised to the finite codes has none.
+__device__ __forceinline__ uint32_t tgm_e4m3x2(const uint32_t pair) {
+    const uint32_t v = (pair & 0xFFu) | ((pair & 0xFF00u) << 8);
+    const uint32_t mag = v & 0x007F007Fu;
+    uint32_t bits = (mag << 4) + 0x3C003C00u;
+    // Bit 7 of each half: its exponent is not zero.
+    const uint32_t normal = ((mag & 0x00780078u) + 0x00780078u) & 0x00800080u;
+    if (normal != 0x00800080u) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            if ((normal >> (16 * h)) & 0x80u) continue;
+            const uint32_t m = (mag >> (16 * h)) & 7u;
+            // m 2^-9: the BF16 of (float)m with its exponent nine lower.
+            const uint32_t small = m ? (__float_as_uint((float)m) >> 16) - 0x0480u : 0u;
+            bits = (bits & ~(0xFFFFu << (16 * h))) | (small << (16 * h));
+        }
+    }
+    return bits | ((v & 0x00800080u) << 8);
+}
+
+// Eight E4M3 codes, the low byte of `low` first, as the 16 bytes of their eight BF16.
+__device__ __forceinline__ uint4 tgm_e4m3x8(const uint32_t low, const uint32_t high) {
+    return make_uint4(tgm_e4m3x2(low), tgm_e4m3x2(low >> 16), tgm_e4m3x2(high),
+                      tgm_e4m3x2(high >> 16));
+}
+
+// kCodes: `w` is E4M3 codes, a byte a value, with one f32 scale a 128 x 128 block at `scales`
+// ([ceil(rows / 128)][columns / 128], the block-scaled format's); else BF16 and `scales` unread.
+template <int N, bool kCodes>
 __device__ __forceinline__ void token_tiled_gemv_mma(
-    const __nv_bfloat16* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+    const unsigned char* __restrict__ w, const float* __restrict__ scales,
+    const float* __restrict__ x, float* __restrict__ y,
     const int rows, const int columns, const int batch, float* __restrict__ partials,
     unsigned int* __restrict__ counters, const int second, const int third, const int fourth,
     const int hold) {
@@ -1661,11 +1693,29 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
         for (int i = 0; i < 4; ++i) {
             const int r = tile * TGM_TILE + warp * 4 + i;
             const int k = k0 + round * 256 + lane * 8;
-            wv[i] = round < here && r < rows && k + 8 <= k1
-                        ? token_ldg(reinterpret_cast<const uint4*>(
-                              w + (unsigned long long)r * columns + k))
-                        : make_uint4(0u, 0u, 0u, 0u);
+            const bool ok = round < here && r < rows && k + 8 <= k1;
+            const unsigned char* const p =
+                w + ((unsigned long long)r * columns + k) * (kCodes ? 1 : 2);
+            if (kCodes) {
+                // A lane's eight codes, 256 contiguous bytes an instruction; widened when staged.
+                const unsigned long long codes =
+                    ok ? token_ldg(reinterpret_cast<const unsigned long long*>(p)) : 0ull;
+                wv[i] = make_uint4((uint32_t)codes, (uint32_t)(codes >> 32), 0u, 0u);
+            } else {
+                wv[i] = ok ? token_ldg(reinterpret_cast<const uint4*>(p))
+                           : make_uint4(0u, 0u, 0u, 0u);
+            }
         }
+    };
+    // The scale of the warp's step of a round: a step's 32 columns lie in one 128-column block
+    // (a split starts on a round's 256), and a tile's 32 rows in one band of blocks.
+    const float* const band =
+        kCodes ? scales + (unsigned long long)(tile * TGM_TILE / TOKEN_FP8_BLOCK) *
+                              (columns / TOKEN_FP8_BLOCK)
+               : nullptr;
+    auto fetch_s = [&](const int round) {
+        const int step = round * TGM_WARPS + warp;
+        return kCodes && step < steps ? __ldg(band + (k0 + step * 32) / TOKEN_FP8_BLOCK) : 0.0f;
     };
     auto fetch_x = [&](float4 (&xq)[N][2], const int round) {
         const int step = round * TGM_WARPS + warp;
@@ -1680,6 +1730,7 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
     };
     // The weights do not depend on the previous kernel: the first round's load before the wait.
     fetch_w(0);
+    float sc = fetch_s(0);
     OPT_PDL_WAIT();
     fetch_x(xc, 0);
     for (int round = 0; round < here; ++round) {
@@ -1687,7 +1738,8 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
         __syncthreads();
 #pragma unroll
         for (int i = 0; i < 4; ++i)
-            *reinterpret_cast<uint4*>(staged + (warp * 4 + i) * TGM_ROW_BYTES + lane * 16) = wv[i];
+            *reinterpret_cast<uint4*>(staged + (warp * 4 + i) * TGM_ROW_BYTES + lane * 16) =
+                kCodes ? tgm_e4m3x8(wv[i].x, wv[i].y) : wv[i];
         __syncthreads();
         uint4 wq[2][2];
         const unsigned char* const mine_w = staged + (warp * 4 + t) * 16;
@@ -1698,6 +1750,7 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
                 wq[mt][h] = *reinterpret_cast<const uint4*>(
                     mine_w + (mt * 16 + g + 8 * h) * TGM_ROW_BYTES);
         fetch_w(round + 1);
+        const float sn = fetch_s(round + 1);
         if (round + 1 < here) fetch_x(xn, round + 1);
         if (round * TGM_WARPS + warp < steps) {
             uint32_t head[N][4];
@@ -1717,13 +1770,27 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
                 const uint32_t a1[4] = {lo.z, hi.z, lo.w, hi.w};
 #pragma unroll
                 for (int j = 0; j < N; ++j) {
-                    tgm_mma(acc[mt][j], a0, head[j][0], head[j][1]);
-                    tgm_mma(acc[mt][j], a0, rest[j][0], rest[j][1]);
-                    tgm_mma(acc[mt][j], a1, head[j][2], head[j][3]);
-                    tgm_mma(acc[mt][j], a1, rest[j][2], rest[j][3]);
+                    if (kCodes) {
+                        // A step of codes sums on its own and joins the chain times its block's
+                        // scale: the codes' products are the step's, exact in the weight.
+                        float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        tgm_mma(part, a0, head[j][0], head[j][1]);
+                        tgm_mma(part, a0, rest[j][0], rest[j][1]);
+                        tgm_mma(part, a1, head[j][2], head[j][3]);
+                        tgm_mma(part, a1, rest[j][2], rest[j][3]);
+#pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                            acc[mt][j][c] = fmaf(sc, part[c], acc[mt][j][c]);
+                    } else {
+                        tgm_mma(acc[mt][j], a0, head[j][0], head[j][1]);
+                        tgm_mma(acc[mt][j], a0, rest[j][0], rest[j][1]);
+                        tgm_mma(acc[mt][j], a1, head[j][2], head[j][3]);
+                        tgm_mma(acc[mt][j], a1, rest[j][2], rest[j][3]);
+                    }
                 }
             }
         }
+        sc = sn;
         if (round + 1 < here) {
 #pragma unroll
             for (int j = 0; j < N; ++j) {
@@ -1796,8 +1863,30 @@ __device__ __forceinline__ void token_tiled_gemv_mma(
             OPT_PDL_ENTRY();                                                                       \
             return;                                                                                \
         }                                                                                          \
-        token_tiled_gemv_mma<N>(w, x, y, rows, columns, batch, partials, counters, second, third, \
-                                fourth, hold);                                                     \
+        token_tiled_gemv_mma<N, false>(reinterpret_cast<const unsigned char*>(w), nullptr, x, y,  \
+                                       rows, columns, batch, partials, counters, second, third,   \
+                                       fourth, hold);                                              \
+    }
+
+// token_gemv_tiled_e4m3_block_mma_n{1,2,4}: the same kernel over E4M3 codes with one f32 scale a
+// 128 x 128 block (token_gemv_tiled_e4m3_block's matrix, with x unquantised), the scales after the
+// codes in the argument list. A lane reads eight codes a row where the BF16 kernel reads eight
+// values, and stages them as the BF16 of the same values (tgm_e4m3x8), so the multiply is the BF16
+// kernel's; each 32-column step's products sum on their own and join the warp's chain times the
+// block's scale. A row's bits do not depend on the batch, as there. `columns` is a multiple of
+// 128 and `w` 8-byte aligned.
+#define TOKEN_GEMV_TILED_E4M3_BLOCK_MMA(name, N)                                                  \
+    extern "C" __global__ void __launch_bounds__(TGM_WARPS * 32) name(                             \
+        const unsigned char* __restrict__ w, const float* __restrict__ scales,                    \
+        const float* __restrict__ x, float* __restrict__ y, int rows, int columns, int batch,     \
+        float* __restrict__ partials, unsigned int* __restrict__ counters, int second, int third, \
+        int fourth, int hold) {                                                                    \
+        if (columns % TOKEN_FP8_BLOCK != 0 || first_group_past(batch)) {                          \
+            OPT_PDL_ENTRY();                                                                       \
+            return;                                                                                \
+        }                                                                                          \
+        token_tiled_gemv_mma<N, true>(w, scales, x, y, rows, columns, batch, partials, counters,  \
+                                      second, third, fourth, hold);                                \
     }
 
 __device__ __forceinline__ bool first_group_past(const int batch) {
@@ -1807,6 +1896,54 @@ __device__ __forceinline__ bool first_group_past(const int batch) {
 TOKEN_GEMV_TILED_BF16_MMA(token_gemv_tiled_bf16_mma_n1, 1)
 TOKEN_GEMV_TILED_BF16_MMA(token_gemv_tiled_bf16_mma_n2, 2)
 TOKEN_GEMV_TILED_BF16_MMA(token_gemv_tiled_bf16_mma_n4, 4)
+
+TOKEN_GEMV_TILED_E4M3_BLOCK_MMA(token_gemv_tiled_e4m3_block_mma_n1, 1)
+TOKEN_GEMV_TILED_E4M3_BLOCK_MMA(token_gemv_tiled_e4m3_block_mma_n2, 2)
+TOKEN_GEMV_TILED_E4M3_BLOCK_MMA(token_gemv_tiled_e4m3_block_mma_n4, 4)
+
+// A BF16 matrix as token_gemv_tiled_e4m3_block's: E4M3 codes at `codes`, a byte a value, and one
+// f32 scale a 128 x 128 block at `scales` ([ceil(rows / 128)][columns / 128]). A block's scale is
+// its largest magnitude times 1/448 (spark_e4m3_tile_scale), a code the value over the scale
+// rounded to the nearest finite code, and a block of zeros has scale zero and zero codes. Grid
+// (columns / 128, ceil(rows / 128)), 256 threads; `columns` a multiple of 128. A load-time pass:
+// it is launched on its own and neither waits on nor signals a neighbour.
+extern "C" __global__ void __launch_bounds__(256) token_quantise_e4m3_blocks(
+    const __nv_bfloat16* __restrict__ w, unsigned char* __restrict__ codes,
+    float* __restrict__ scales, int rows, int columns) {
+    OPT_PDL_ENTRY();
+    __shared__ float most[8];
+    const int c0 = blockIdx.x * TOKEN_FP8_BLOCK;
+    const int r0 = blockIdx.y * TOKEN_FP8_BLOCK;
+    if (columns % TOKEN_FP8_BLOCK != 0 || c0 >= columns || r0 >= rows) return;
+    const int count = min(TOKEN_FP8_BLOCK, rows - r0) * TOKEN_FP8_BLOCK;
+    const unsigned long long base = (unsigned long long)r0 * columns + c0;
+    float largest = 0.0f;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const unsigned long long at =
+            base + (unsigned long long)(i / TOKEN_FP8_BLOCK) * columns + i % TOKEN_FP8_BLOCK;
+        largest = fmaxf(largest, fabsf(__bfloat162float(w[at])));
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        largest = fmaxf(largest, __shfl_xor_sync(0xFFFFFFFFu, largest, offset));
+    }
+    if ((threadIdx.x & 31) == 0) most[threadIdx.x >> 5] = largest;
+    __syncthreads();
+#pragma unroll
+    for (int q = 0; q < 8; ++q) largest = fmaxf(largest, most[q]);
+    const float scale = spark_e4m3_tile_scale(largest);
+    if (threadIdx.x == 0) {
+        scales[(unsigned long long)blockIdx.y * (columns / TOKEN_FP8_BLOCK) + blockIdx.x] = scale;
+    }
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const unsigned long long at =
+            base + (unsigned long long)(i / TOKEN_FP8_BLOCK) * columns + i % TOKEN_FP8_BLOCK;
+        codes[at] = scale > 0.0f
+                        ? (unsigned char)__nv_cvt_float_to_fp8(__bfloat162float(w[at]) / scale,
+                                                               __NV_SATFINITE, __NV_E4M3)
+                        : (unsigned char)0u;
+    }
+}
 
 // y = W x_q for GLM-5.3-Flash's FP8 projections: W is E4M3 with one f32 scale a 128 x 128 block
 // (weight_scale_inv, [ceil(rows / 128)][ceil(columns / 128)]) and x_q is x quantised as the

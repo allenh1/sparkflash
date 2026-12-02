@@ -43,11 +43,11 @@ use sparkflash_model::backend::BackendError;
 use sparkflash_ops::calls;
 use sparkflash_ops::dflare::{
     BlockScratch, DRAFT_FILE, DflareConfig, DflareDevice, DflareTarget, DraftModel, DraftState,
-    RoundBlock, Route, StateSizes, TapSink,
+    DraftWeight, RoundBlock, Route, StateSizes, TapSink,
 };
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::roles::{Bound, KernelTable, Launcher};
-use sparkflash_ops::tiled::TiledMatrix;
+use sparkflash_ops::tiled::{TiledMatrix, TiledProjection};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -135,7 +135,7 @@ impl Arm<'_, '_> {
     /// GEMV to its batch, past it the bulk tiles, or under `exact` the row GEMV's bits there.
     fn tiled(
         &self,
-        weight: Deviceptr,
+        weight: DraftWeight,
         (input, output): (Deviceptr, Deviceptr),
         (width, inner): (usize, usize),
         rows: usize,
@@ -155,7 +155,7 @@ impl Arm<'_, '_> {
         stated.tiled.project(
             &cx,
             &state.scratch,
-            &TiledMatrix::whole(weight, None, width, inner),
+            &TiledMatrix::whole(weight.pointer, weight.scales, width, inner),
             (input, output),
             rows,
             (exact, false),
@@ -183,7 +183,7 @@ impl DflareDevice for Arm<'_, '_> {
     fn project(
         &self,
         route: Route,
-        weight: Deviceptr,
+        weight: DraftWeight,
         input: Deviceptr,
         out: Deviceptr,
         width: usize,
@@ -191,10 +191,51 @@ impl DflareDevice for Arm<'_, '_> {
         rows: usize,
     ) -> Result<(), BackendError> {
         // Every route keeps the row GEMV's bits (the exact tiles past its batch): the drafter's
-        // weights are BF16 and its sums f32, and the bulk tiles would quantise the context's
-        // injected rows ([Route::Prompt]) to FP8, a type the drafter was not trained with.
+        // sums are f32 over its rows as they are, and the bulk tiles would quantise the
+        // context's injected rows ([Route::Prompt]) to FP8, a type the drafter was not trained
+        // with. Its weights are BF16 or their E4M3 form ([DflareDevice::fp8]).
         let _ = route;
         self.tiled(weight, (input, out), (width, inner), rows, true)
+    }
+
+    fn fp8(
+        &self,
+        weight: Deviceptr,
+        rows: usize,
+        columns: usize,
+    ) -> Result<Option<DraftWeight>, String> {
+        let Some(stated) = self.device.stated.as_ref() else {
+            return Ok(None);
+        };
+        // An E4M3 matrix pays only where its rows take the tensor cores: the FMA row GEMV reads
+        // BF16 as fast.
+        if !stated.tiled.fp8_rows_on_tensor_cores() {
+            return Ok(None);
+        }
+        let cuda = self.device.cuda;
+        let (code_bytes, scale_bytes) = TiledProjection::weight_bytes(rows, columns);
+        let mut total = 0usize;
+        let codes = cuda.alloc(code_bytes, &mut total)?;
+        let scales = match cuda.alloc(scale_bytes, &mut total) {
+            Ok(scales) => scales,
+            Err(error) => {
+                cuda.free_buffers(&[&codes]);
+                return Err(error);
+            }
+        };
+        let quantised = stated
+            .tiled
+            .quantise_weight(self, weight, (codes, scales), rows, columns)
+            .map_err(|error| error.message().to_owned())
+            .and_then(|()| cuda.synchronize());
+        if let Err(error) = quantised {
+            cuda.free_buffers(&[&codes, &scales]);
+            return Err(error);
+        }
+        Ok(Some(DraftWeight {
+            pointer: codes,
+            scales: Some(scales),
+        }))
     }
 
     fn sum(&self, pointer: Deviceptr, elements: usize) -> Result<(), BackendError> {
