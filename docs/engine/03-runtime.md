@@ -38,9 +38,11 @@ weights. A **segment** is one sequence's next rows; a walk takes several segment
 | parallel drafts | N x (anchor + drafts), tentative |
 | prefill chunk | 1 x chunk, committed, bulk arithmetic allowed |
 
-An arm states which shapes its walk takes; the runtime runs everything else as loops over
-smaller shapes. An arm that only takes 1 x 1 still serves correctly, and each larger shape it
-accepts turns a strategy on without more model code. Every row of a walk must be the bits its
+An arm states which shapes its walk takes. The runtime runs a prompt as token-row passes when
+the arm does not take a bulk pass, and a decode step as one pass a member when the arm takes one
+segment at a time; each larger shape the arm accepts turns a strategy on without more model code.
+A verify pass and a multi-segment verify are refused by name when the arm does not accept them,
+rather than being run as a shape the ledger says is off. Every row of a walk must be the bits its
 sequence's row would be alone (the exact path); the conformance test checks it generically.
 
 The arm supplies:
@@ -355,7 +357,7 @@ GLM at TP=4, DFlash 2 drafting, the served lanes gate on the cluster:
 
 The one-request group drafts only for a greedy request (`GlmTp4Rank` takes the device's argmax);
 a sampled one decodes a token a step with its logits row on the host. The lanes draft both.
-With drafting off (`SPARKFLASH_GLM_DRAFTS=0`) the lanes run 27.2 tok/s alone greedy and 25.0
+With drafting off (`SPARKFLASH_DRAFT_DRAFTS=0`) the lanes run 27.2 tok/s alone greedy and 25.0
 sampled, 53.9-55.2 and 43.8-44.2 four at once.
 
 Every greedy answer alone equals the one-request server's, drafting or not, and four at once
@@ -367,18 +369,19 @@ answered differently from the lanes. It now carries the whole `Sampling` (`tp4_s
 request with a penalty does not draft. DeepSeek's host rank, which has no penalty sampler, refuses
 a request that sets one rather than ignoring it.
 
-The group used to ignore `speculation.enabled`. It read only `speculation.drafts`, so
-`SPARKFLASH_GLM_SPEC=off` was accepted and changed nothing. `enabled=false` now drafts nothing,
-and is refused beside a draft count (`pack::glm_drafting`).
+The group used to ignore `speculation.enabled`. It read only `speculation.drafts`, so the old
+per-model switch (now refused at boot; use `SPARKFLASH_DRAFT=off`) was accepted and changed
+nothing. `enabled=false` now drafts nothing, and is refused beside a draft count
+(`pack::glm_drafting`).
 
 #### How deep the MTP layer drafts
 
 The group's chain used to be a fixed two MTP drafts, a constant in the CLI. It now comes from the
 profile, as every other drafting arm's does (`pack::glm_drafting`): `speculation.drafts`
-(`SPARKFLASH_GLM_DRAFTS`), else the whole block for a DFlash 2 drafter, else `speculation.depth`
+(`SPARKFLASH_DRAFT_DRAFTS`), else the whole block for a DFlash 2 drafter, else `speculation.depth`
 (three in the carried profile). The depth policy is the shared `DepthPolicy`, adaptive unless
-`speculation.depth_policy = "fixed"` (`SPARKFLASH_GLM_DRAFT_POLICY`), with `speculation.min_depth`
-(`SPARKFLASH_GLM_DRAFT_MIN_DEPTH`) as its floor, weighed against `MTP_STEP_COST`.
+`speculation.depth_policy = "fixed"` (`SPARKFLASH_DRAFT_POLICY`), with `speculation.min_depth`
+(`SPARKFLASH_DRAFT_MIN_DEPTH`) as its floor, weighed against `MTP_STEP_COST`.
 
 The MTP layer drafts one token a pass, so its passes are what an early stop saves. Its head now
 writes each draft's probability beside the token (`q4e_argmax_prob_slices`, the same argmax plus
@@ -576,4 +579,3 @@ sparkflash serve: ledger Inkling: lanes native (4 slots); prompt parts native (c
 native; prefix reuse native; group native (inkling: rank 0 decides and broadcasts, the workers
 replay)
 ```
-

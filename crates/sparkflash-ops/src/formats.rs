@@ -54,6 +54,10 @@
 //! the same arithmetic.
 //!
 //! Activations stay f32; that is the accumulation format, not a storage choice.
+//!
+//! This slice lands the types and their upload checks.  The pack uploads and the bodies that
+//! take a `Mat<F>` move onto them in the M3b/M4/M5 slices; until then their only callers are the
+//! checks below, and [crate::widen]'s boot ledger is built by those same slices.
 
 use std::marker::PhantomData;
 
@@ -474,14 +478,10 @@ pub struct PackedBf16 {
 }
 
 /// The two orderings of the packed BF16 plane bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackedOrder {
-    /// The row walk's order: lane `lane`'s chunks together (the Inkling, Dory and dense arms).
-    Walk,
-    /// The tiled reader's order: a step's chunks by chunk (GLM's projections, Qwen's few-row
-    /// tile).
-    Tiled,
-}
+///
+/// The one spelling lives in [crate::packed::Layout]; this name is the format layer's view of
+/// it, so a packed matrix's stated order and the kernel that reads it cannot drift.
+pub use crate::packed::Layout as PackedOrder;
 
 /// One stored tensor on its way to a [Mat].
 ///
