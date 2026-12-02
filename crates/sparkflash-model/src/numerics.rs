@@ -123,6 +123,7 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "drafter.markov_mma",
     "drafter.moe_dedup",
     "drafter.head_fp8",
+    "drafter.weights_fp8",
     "drafter.logits_rows",
     "diagnostics.forward_evidence",
     "diagnostics.layer_device",

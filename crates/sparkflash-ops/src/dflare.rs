@@ -56,6 +56,7 @@ use sparkflash_weights::quant::{bf16_to_f32, f32_to_bf16_bits};
 use crate::dflash::{DraftUploader, Part, single_file_source};
 use crate::plan::Precision;
 use crate::roles::{Bound, Launcher};
+use crate::tiled::FP8_BLOCK;
 
 const DOMAIN: &str = "dflare";
 
@@ -109,6 +110,27 @@ pub enum Route {
 }
 
 /// What the drafter asks of the arm it runs on.
+/// One of the drafter's dense matrices on the device: BF16, or (with `scales`) E4M3 codes and
+/// one f32 scale a 128 x 128 block, the form `drafter.weights_fp8` quantises it to at load.
+#[derive(Debug, Clone, Copy)]
+pub struct DraftWeight {
+    /// The values, row-major: two bytes each for BF16, one for E4M3.
+    pub pointer: Deviceptr,
+    /// The E4M3 matrix's `[ceil(rows / 128)][columns / 128]` scales.
+    pub scales: Option<Deviceptr>,
+}
+
+impl DraftWeight {
+    /// A BF16 matrix.
+    #[must_use]
+    pub const fn bf16(pointer: Deviceptr) -> Self {
+        Self {
+            pointer,
+            scales: None,
+        }
+    }
+}
+
 pub trait DflareDevice: Launcher {
     /// The arm's device.
     fn cuda(&self) -> &Cuda;
@@ -118,7 +140,7 @@ pub trait DflareDevice: Launcher {
     fn world(&self) -> usize;
     /// The vocabulary rows of this rank's head slice.
     fn rank_vocab(&self) -> usize;
-    /// One dense BF16 projection of `rows` rows on `route`: `out[rows][width]` from
+    /// One dense projection of `rows` rows on `route`: `out[rows][width]` from
     /// `input[rows][inner]`.
     ///
     /// # Errors
@@ -127,13 +149,27 @@ pub trait DflareDevice: Launcher {
     fn project(
         &self,
         route: Route,
-        weight: Deviceptr,
+        weight: DraftWeight,
         input: Deviceptr,
         out: Deviceptr,
         width: usize,
         inner: usize,
         rows: usize,
     ) -> Result<(), BackendError>;
+    /// The block-scaled E4M3 form of the BF16 `[rows][columns]` matrix at `weight`, in device
+    /// buffers the caller then owns, when this arm's row projection reads that form at least as
+    /// fast as BF16; `None` when it does not, and the matrix stays BF16.
+    ///
+    /// # Errors
+    /// The device's refusal.
+    fn fp8(
+        &self,
+        _weight: Deviceptr,
+        _rows: usize,
+        _columns: usize,
+    ) -> Result<Option<DraftWeight>, String> {
+        Ok(None)
+    }
     /// An in-place sum of `elements` f32 over the group, in rank order (a no-op at world 1).
     ///
     /// # Errors
@@ -398,18 +434,18 @@ struct DraftLayer {
     post_norm: Deviceptr,
     /// The norm over this layer's fused context feature.
     fusion_norm: Deviceptr,
-    query: Deviceptr,
-    key: Deviceptr,
-    value: Deviceptr,
-    context_key: Deviceptr,
-    context_value: Deviceptr,
-    out: Deviceptr,
+    query: DraftWeight,
+    key: DraftWeight,
+    value: DraftWeight,
+    context_key: DraftWeight,
+    context_value: DraftWeight,
+    out: DraftWeight,
     query_norm: Deviceptr,
     key_norm: Deviceptr,
     context_key_norm: Deviceptr,
-    gate: Deviceptr,
-    up: Deviceptr,
-    down: Deviceptr,
+    gate: DraftWeight,
+    up: DraftWeight,
+    down: DraftWeight,
     /// A local layer's window, or a full layer's under a stated window; `None` for a full layer
     /// that reads the whole context.
     window: Option<usize>,
@@ -426,12 +462,15 @@ pub struct DraftModel {
     norm: Deviceptr,
     /// The Markov head's token table `markov_w1`, [vocabulary][rank], whole on every rank.
     markov_embed: Deviceptr,
-    rnn_weight: Deviceptr,
+    rnn_weight: DraftWeight,
     rnn_bias: Deviceptr,
     /// The fold against this rank's head slice: `bf16(W_lm W_ho)` [rank_vocab][rank] and
     /// `bf16(W_lm b_ho)` [rank_vocab].
-    fold_weight: Deviceptr,
+    fold_weight: DraftWeight,
     fold_bias: Deviceptr,
+    /// This rank's head slice as the base logits read it: the target's BF16, or under
+    /// `drafter.head_fp8` an E4M3 copy of it.
+    head: DraftWeight,
     markov_norm: Deviceptr,
     /// The target layers whose pre-layer streams are taps 0..FINAL_TAP.
     tap_layers: [usize; FINAL_TAP],
@@ -750,6 +789,8 @@ impl DraftModel {
             bytes += size;
             pointer
         };
+        let profile = &sparkflash_model::active_profile().drafter;
+        let fp8 = profile.weights_fp8();
         let q_width = heads * HEAD_DIM;
         let kv_width = kv_heads * HEAD_DIM;
         let q_total = mtp.num_attention_heads * HEAD_DIM;
@@ -767,8 +808,9 @@ impl DraftModel {
             let key_norm = vector("self_attn.k_norm.weight", HEAD_DIM)?;
             let context_key_norm = vector("self_attn.k_norm_ctx.weight", HEAD_DIM)?;
             let mut part = |tail: &str, shape: (usize, usize), part: Part| {
-                up.mat_part(&name(tail), shape, part)
-                    .map(|matrix| keep(matrix.pointer, matrix.rows * matrix.columns * 2))
+                let matrix = up.mat_part(&name(tail), shape, part)?;
+                let shape = (matrix.rows, matrix.columns);
+                dense_weight(device, fp8, &mut keep, matrix.pointer, shape, true)
             };
             let rows = |count: usize| Part::Rows(rank * count, count);
             let columns = |count: usize| Part::Columns(rank * count, count);
@@ -830,15 +872,20 @@ impl DraftModel {
             // measured slower (26.5 us against 19.5), where every other projection, the context
             // pair at a round's few fed rows included, measured as fast or faster packed.
             let layer = layers.last().expect("the layer was just pushed");
-            dense.extend([
-                (layer.query, q_width, hidden),
-                (layer.context_key, kv_width, hidden),
-                (layer.context_value, kv_width, hidden),
-                (layer.out, hidden, q_width),
-                (layer.gate, intermediate, hidden),
-                (layer.up, intermediate, hidden),
-                (layer.down, hidden, intermediate),
-            ]);
+            dense.extend(
+                [
+                    (layer.query, q_width, hidden),
+                    (layer.context_key, kv_width, hidden),
+                    (layer.context_value, kv_width, hidden),
+                    (layer.out, hidden, q_width),
+                    (layer.gate, intermediate, hidden),
+                    (layer.up, intermediate, hidden),
+                    (layer.down, hidden, intermediate),
+                ]
+                .into_iter()
+                .filter(|(weight, ..)| weight.scales.is_none())
+                .map(|(weight, rows, columns)| (weight.pointer, rows, columns)),
+            );
         }
         // The fusion rows' softmax over the taps, in fp32 and rounded to BF16 as the reference
         // keeps them.
@@ -870,17 +917,45 @@ impl DraftModel {
         let markov_embed = keep(markov_embed.pointer, vocabulary * markov * 2);
         let z_width = 2 * markov + 2 * hidden;
         let rnn = up.mat("markov_head.rnn_proj.weight", 3 * markov, z_width)?;
-        let rnn_weight = keep(rnn.pointer, 3 * markov * z_width * 2);
-        dense.push((rnn_weight, 3 * markov, z_width));
+        let rnn_weight = dense_weight(
+            device,
+            fp8,
+            &mut keep,
+            rnn.pointer,
+            (3 * markov, z_width),
+            true,
+        )?;
+        if rnn_weight.scales.is_none() {
+            dense.push((rnn_weight.pointer, 3 * markov, z_width));
+        }
         let rnn_bias = keep(
             up.vector("markov_head.rnn_proj.bias", 3 * markov)?,
             6 * markov,
         );
         let (fold_weight, fold_bias) = fold(device, &up, head, hidden, markov)?;
         let rank_vocab = device.rank_vocab();
-        let fold_weight = keep(fold_weight, rank_vocab * markov * 2);
-        dense.push((fold_weight, rank_vocab, markov));
+        let fold_weight = dense_weight(
+            device,
+            fp8,
+            &mut keep,
+            fold_weight,
+            (rank_vocab, markov),
+            true,
+        )?;
+        if fold_weight.scales.is_none() {
+            dense.push((fold_weight.pointer, rank_vocab, markov));
+        }
         let fold_bias = keep(fold_bias, rank_vocab * 2);
+        // The base logits' copy of the head slice; the target's own BF16 slice is not the
+        // drafter's to free.
+        let head = dense_weight(
+            device,
+            profile.head_fp8(),
+            &mut keep,
+            head,
+            (rank_vocab, hidden),
+            false,
+        )?;
         Ok(Self {
             kernels,
             layers,
@@ -892,6 +967,7 @@ impl DraftModel {
             rnn_bias,
             fold_weight,
             fold_bias,
+            head,
             markov_norm,
             tap_layers,
             target,
@@ -933,6 +1009,39 @@ impl DraftModel {
         cuda.free_buffers(&refs);
         self.allocations.clear();
     }
+}
+
+/// `pointer`, a BF16 `[rows][columns]` matrix on the device, as the drafter multiplies by it: its
+/// block-scaled E4M3 form when `fp8` asks for one and the arm's row projection reads it
+/// ([DflareDevice::fp8]), else itself. `owned` says the BF16 matrix is the drafter's: it is then
+/// freed for the E4M3 form or kept in `keep`'s account; the target's head slice is neither.
+fn dense_weight<D: DflareDevice + ?Sized>(
+    device: &D,
+    fp8: bool,
+    keep: &mut impl FnMut(Deviceptr, usize) -> Deviceptr,
+    pointer: Deviceptr,
+    (rows, columns): (usize, usize),
+    owned: bool,
+) -> Result<DraftWeight, String> {
+    let quantised = if fp8 && columns.is_multiple_of(FP8_BLOCK) {
+        device.fp8(pointer, rows, columns)?
+    } else {
+        None
+    };
+    let Some(weight) = quantised else {
+        if owned {
+            keep(pointer, rows * columns * 2);
+        }
+        return Ok(DraftWeight::bf16(pointer));
+    };
+    if owned {
+        device.cuda().free_buffers(&[&pointer]);
+    }
+    keep(weight.pointer, rows * columns);
+    if let Some(scales) = weight.scales {
+        keep(scales, rows.div_ceil(FP8_BLOCK) * (columns / FP8_BLOCK) * 4);
+    }
+    Ok(weight)
 }
 
 /// The Markov head's fold against this rank's head slice `head` ([rank_vocab][hidden] BF16):
@@ -978,7 +1087,7 @@ fn fold<D: DflareDevice + ?Sized>(
         device
             .project(
                 Route::Rows,
-                head,
+                DraftWeight::bf16(head),
                 inputs,
                 outputs,
                 rank_vocab,
@@ -1767,7 +1876,7 @@ impl BlockScratch {
         norm(self.block, model.norm, self.normed, all, hidden)?;
         // Every row's base logits, this rank's slice of the head read once: the blocks' rows are
         // back to back, so a block's anchor row rides along and nothing reads its sums.
-        project(target.head, self.normed, self.base, rank_vocab, hidden, all)?;
+        project(model.head, self.normed, self.base, rank_vocab, hidden, all)?;
 
         let markov = model.rank;
         let z_width = 2 * markov + 2 * hidden;
