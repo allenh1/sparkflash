@@ -383,31 +383,32 @@ time and refuses `--concurrency` and `--fuse-batch`. `--kv-budget-gib` is refuse
 and an arm without a fused batch or a KV budget says so at TP=1. A directory of rank files named by an environment variable resolves through
 `converted_rank_file`, which refuses a directory that holds no file for the rank.
 
-## 6. Checklist
+## 6. What you supply
 
-- [ ] the released `config.json` parses through `Architecture`, and every string it selects is
-      one this build knows;
-- [ ] the arm's `Architecture::parts()` is a subset of the build's catalogue, or the missing parts
-      are named in the refusal;
-- [ ] the config parses, validates, and its boot summary is in the startup log;
-- [ ] nothing in section 5 is reimplemented in the arm;
-- [ ] no `.cu`/`.cuh` and no kernel build script in the model crate;
-- [ ] no dependency on another model crate;
-- [ ] every op is a plan, validated before its first launch, and the scan launches the rank
-      plan's `ScanPlan` (section 2b);
-- [ ] the arm serves through `FusedArm` (and `RoundArm` to draft), and its ledger states every
-      strategy it runs, so the boot line shows none as `the arm does not state it`;
-- [ ] BF16 projections route through `sparkflash_ops::projection` with a `WidePolicy`; a split-K or
-      FP8 tile launches through `SplitTile` / `Fp8Tile`, and GQA attention through `GqaBody`;
-- [ ] `scripts/served-gate.py all PORT --long FILE` passes on the served arm, and its `lanes` and
-      `interleave` digests are kept (`--out`) as the baseline the next build must equal;
-- [ ] the parity harness passes layer by layer against the host reference;
-- [ ] new environment aliases are in `ENV_OVERRIDES` and documented here;
-- [ ] the arm is registered in the model registry and has a descriptor;
-- [ ] every profile override the arm adds is classified in `sparkflash_model::numerics` as
-      arithmetic or neutral, and each configuration it serves has a captured reference in
-      `numerics/registry.toml` ([NUMERICS.md](NUMERICS.md));
-- [ ] the arm's profile names its registry model (`model`, section 3).
+Only what this family alone has:
+
+- how its released config maps onto parts (`Architecture`);
+- the arithmetic of a part no other model has;
+- its weight names, tokenizer and chat template.
+
+Everything else is read from one registration or refused by the compiler:
+
+- **The compiler.** `sparkflash_ops::parts::{CATALOGUE, WAIVERS}` and the const assertion over
+  `Part::ALL` make a GEMM-class part without a tensor-core body, or without a `WAIVERS` line
+  naming the gap and its measurement, a compile error. `Architecture::parts()` is the only
+  description of what the model needs; `parts::missing` is the catalogue's answer.
+- **The `ARMS` table.** `sparkflash_model::ARMS` is the one model registration: arm id, model
+  id, weights, profile, default context, ledger, tokenizer and chat template, and conversion
+  defaults. `MODELS` is the descriptor list. `DEFAULTS` holds DeepSeek's measured defaults; an
+  arm profile departs from one only with `measured = "docs/…"`.
+- **`sparkflash onboard ORG/REPO`.** Before any code is written it prints the parts `CATALOGUE`
+  already has, the parts that need a `PartExec` (no tensor-core body in a pass and no `WAIVERS`
+  line), the stored format of each weight class, the fit at TP 1, 2 and 4, and the stored
+  bytes-per-token floor from `stored_bytes_floor`/`bytes_per_token_floor`. `--config FILE`
+  reads a document from disk; otherwise it uses the hub cache and only then the Hub.
+- **`scripts/onboard-gate.sh <arm>`.** Runs `scripts/served-gate.py all` and writes the first
+  numerics reference through `scripts/numerics.py`, the registry's authority. It prints the exact
+  commands (dry run by default) and states that the generated conformance runner is still a stub.
 
 ## 7. The dynamic Hugging Face path (no new arm)
 
@@ -424,17 +425,76 @@ overrides for a novel one. `MODELS` remains the canonical preset list, not a clo
 checkpoint goes to its pack converter, DeepSeek goes to the B12x converter, and any other
 resolved architecture goes to the generic dynamic writer.
 
-**Phase-4 status.** `EngineBuilder`, `ArchitectureTensorPlan` and `SlotPack` are merged,
-but their reach is deliberately narrow: the released Qwen and GLM arms implement `EngineBuilder`
-(`PartsDeviceBackend`), `ArchitectureTensorPlan` names only the `qwen4_exp` and `glm5_next`
-families, and `SlotPack` is plan-order TP1. A novel family has neither a plan builder nor a
-device arm, so:
+**Phase-4 status.** `EngineBuilder`, `ArchitectureTensorPlan` and `SlotPack` are merged. The
+released Qwen and GLM arms implement `EngineBuilder` (`PartsDeviceBackend`), and `SlotPack` is
+plan-order TP1. `ArchitectureTensorPlan` names every family: a released one in its pack's
+spelling, any other in the one shared convention of `sparkflash_ops::naming` (runtime step 15).
+`NamingDialect::probe` reads a checkpoint's choices inside the canonical Hugging Face spelling
+(its layer root, its post-attention norm, per-head norms, the router's and GDN projections'
+names, a shared expert's gate, a tied head) from its headers, `NamingDialect::names` spells every
+tensor from the `Architecture`, and `ArchitectureTensorPlan::named` plans them (shapes, rank
+splits, roles, FP8 tile scales) in forward order. The converter, the host reference and the
+web's fit read that one plan, and:
 
-- a novel family is served by the CPU reference backend in
+- a novel family that is a grouped-query decoder (embedding, RMSNorm, GQA with or without
+  the per-head output gate and `q_norm`/`k_norm`, plain `rotate_half` RoPE over the leading
+  rotated dimensions, Gated DeltaNet layers between them or not, a dense SwiGLU (clamped by a
+  `swiglu_limit` or not) or routed experts, a plain residual and the head), BF16 or with its projections and experts in
+  128 x 128-tile FP8, is served
+  on the device by the shared dense arm, `sparkflash-model-dense` (runtime step 19), with no code
+  of its own: it reads the `Architecture`, the shared names, `DraftUploader` and the typed
+  `sparkflash_ops::calls`, and its prompt projections take the shared wide tile
+  (`WidePolicy::DENSE`). A routed layer (runtime step 21: a softmax, sigmoid or sqrt-softplus
+  router, its top-k with or without renormalising, a sigmoid or sqrt-softplus top-k on score
+  plus a noaux_tc `e_score_correction_bias` (runtime step 25), a routed scale, one shared expert
+  with or without its sigmoid gate) runs the released arms' parts: `q4e_route`, `MoePlanCall::runs`, the
+  token path's expert passes in their BF16 form and `q4e_moe_combine`. A release that stores its
+  projections and experts as E4M3 codes under one inverse scale a 128 x 128 tile (runtime step
+  22, the Qwen3 FP8 form) runs Qwen's and GLM's FP8 kernels: the FP8 tile (`Fp8Tile`, by
+  `projection::route_fp8`) for a prompt chunk, the tiled E4M3 GEMV for decode rows, and the
+  expert passes' FP8 form; each tensor is uploaded as it is stored, through
+  `DraftUploader::mat_e4m3_tile`. A Gated DeltaNet layer (runtime step 23, a hybrid family's
+  `linear_attn`) runs the scan image's chunk kernels Qwen's prompts run, through
+  `sparkflash_ops::gdn`'s typed calls (the conv over a segment's rows and its history advanced
+  past them, the prep, the scan its `ScanPlan` resolves for the head pair, the gated norm) at
+  every row count, decode rows included, so a row's state is the same bits alone, in a prompt or
+  in a fused step; each lane holds its conv history and delta-rule state, and the rewind point
+  copies them (`Checkpoint`) at each prompt's end. Every such layer shares one geometry, at a head
+  pair the scan is compiled for ((64, 64), (128, 128), (128, 256)), two to nine conv taps, value
+  heads a multiple of the key heads and a SiLU or sigmoid gate.
+  `sparkflash_ops::parts::dense_device_refusal` is its gate, and
+  it names what it refuses (a window, a rope scaling, another activation, a bias the part does
+  not carry, a projection or expert format other than BF16 and the 128 x 128 FP8 tile, a width
+  that splits a scale tile, a widened residual...). A noaux_tc selection bias is accepted; the
+  refusal list is the part's own launch list, not a ban on a bias as such. It gates on its own
+  launch list rather than the kernel
+  catalogue, whose rows pin the released presets' shapes. Its check is a per-layer parity report
+  against the host reference (`cli/src/serve/dense_parity.rs`), not a recorded digest: it keeps
+  BF16 keys and values where the reference keeps f32. It serves at TP1 on the serving contract
+  (runtime step 20): `DenseLanes` is a `FusedArm`, so the shared `FusedEngine` steps its lanes
+  together (four by default; `--concurrency` or the profile's `runtime.concurrency` sets them,
+  and a mismatch is refused), feeds long prompts in 256-row parts between other lanes' steps,
+  keeps each conversation for its next turn, and goes back to the prompt when a turn parts from
+  the reply (`SPARKFLASH_REWIND=0` keeps only extensions). Each lane's keys and values grow in
+  `SequenceLanes` memory, and the boot prints the arm's ledger. A member of a fused step gets the
+  bits it would get alone, and `scripts/served-gate.py` gates it served
+  (`scripts/dense-synthetic-checkpoint.py` writes a random checkpoint of a family no pack names
+  for that); `SPARKFLASH_DENSE_DEVICE=0` keeps such a checkpoint on the host reference and `=1` refuses to
+  boot unless the arm opens. Unset, the boot line names which backend answers and, on the host,
+  why the arm did not. The same arm serves a `--tp4-rank` group (runtime step 24):
+  `DenseDeviceBackend::open_rank` holds the rank's share of every tensor as the shared `TpPlan`
+  splits it (query heads, key/value heads shared when the world exceeds them, both Gated DeltaNet
+  head counts, every MLP and expert width; FP8 shares on whole scale tiles), every branch's
+  partial rows are summed in rank order through `sparkflash_ops::tp::RowSums` (the host seam, or
+  NCCL's one-shot and two-shot device legs, which give the same bits), and rank 0's lanes run on
+  every rank through `GroupLanes` (`enable_group_fusion`, `mirror_group`). A worker never
+  detokenizes; the host reference runs alone, so a checkpoint the arm refuses is refused at a
+  world above one;
+- any other novel family is served by the CPU reference backend in
   `sparkflash-cli/src/serve/dynamic_host.rs`, which executes the parts in
   `sparkflash-cli/src/dynamic.rs::DYNAMIC_PARTS` (embedding, RMSNorm, GQA, Gated DeltaNet,
-  dense SwiGLU, routed/shared MoE, LM head, plain residual) with canonical Hugging Face tensor
-  names and f32 arithmetic. That list is
+  dense SwiGLU, routed/shared MoE, LM head, plain residual) with the shared names and f32
+  arithmetic. That list is
   `sparkflash_ops::parts::HOST_REFERENCE_PARTS`, and it is the capability gate for both the CLI
   and the web control plane: the CUDA catalogue answers a different question. The GQA arithmetic
   follows Hugging Face: `rotate_half` RoPE pairs dimension `i` with `i + head_dim/2`, an
@@ -443,7 +503,7 @@ device arm, so:
   `default`/`linear` and refused by name for any other rule. It is a bring-up path, not a
   throughput claim, and it plans at TP1;
 - a novel family's rank file is the same `SlotPlan`/`SlotFileWriter` container holding the raw
-  checkpoint tensors in architecture-walk order (`DynamicRecords` in `convert.rs`), not a device
+  checkpoint tensors in the shared plan's order (`DynamicRecords` in `convert.rs`), not a device
   layout. The generic writer is TP1: a world above one is refused rather than writing several
   whole copies labelled as shards. `convert --inspect` recognises the `dynamic` rank file and
   verifies it, and a conversion with no `--output-dir` writes beside the working directory,
@@ -464,9 +524,8 @@ device arm, so:
   scales, NVFP4, or an E4M3 tensor without its `_scale_inv` grid) is refused at boot with the
   format and tensor name;
 
-Replacing the remaining novel-family host walk with a shared device `EngineBuilder` and adding a
-generic `ArchitectureTensorPlan` naming path is the next step; it is a new plan builder, not a
-rebase change.
+Replacing the remaining novel-family host walk with a shared device `EngineBuilder` is runtime
+steps 18-20 ([engine/03-runtime.md](engine/03-runtime.md)).
 
 The web control plane evaluates a released family with the same `EnginePlan` +
 `KernelResolver` at every width its device arm runs (`crates/sparkflash-web/src/fit.rs`), and

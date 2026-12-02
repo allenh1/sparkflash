@@ -20,10 +20,13 @@ fn the_glm_and_qwen_packs_may_take_the_group_flags() {
 }
 
 #[test]
-fn a_packed_model_without_a_group_arm_still_refuses_the_group_flags() {
-    let error = ServeOptions::parse(tp4_args(&["--model", "example/no-group-arm"]))
-        .expect_err("a pack without a tensor-parallel arm serves TP=1 only");
-    assert!(error.contains("--tp4-rank"), "{error}");
+fn a_model_without_a_pack_takes_the_group_flags_to_the_dynamic_route() {
+    // The dynamic route resolves the checkpoint first: it serves the group on the shared dense
+    // device arm and refuses --tp4-rank by name for every other family (dynamic::serve).
+    let options = ServeOptions::parse(tp4_args(&["--model", "example/no-group-arm"]))
+        .expect("the dynamic route decides the group");
+    assert_eq!(options.model.as_deref(), Some("example/no-group-arm"));
+    assert!(options.tp4.is_some());
 }
 
 #[test]
@@ -1215,8 +1218,8 @@ fn glm_drafting_reads_the_carried_profile_and_refuses_a_count_it_cannot_draft() 
     assert_eq!(drafts(&carried, true, 7), Ok(Some((7, true))));
     // The environment picks the chain and the rule.
     let env = GlmArm::profile_from(|name| match name {
-        "SPARKFLASH_GLM_DRAFTS" => Some("2".to_owned()),
-        "SPARKFLASH_GLM_DRAFT_POLICY" => Some("fixed".to_owned()),
+        "SPARKFLASH_DRAFT_DRAFTS" => Some("2".to_owned()),
+        "SPARKFLASH_DRAFT_POLICY" => Some("fixed".to_owned()),
         _ => None,
     })
     .expect("the profile under the environment")
@@ -1229,7 +1232,7 @@ fn glm_drafting_reads_the_carried_profile_and_refuses_a_count_it_cannot_draft() 
         ..SpeculationProfile::default()
     };
     assert_eq!(drafts(&spec(None, None), false, 15), Ok(Some((2, true))));
-    // SPARKFLASH_GLM_SPEC=off decodes a token a step, as drafts=0 does.
+    // SPARKFLASH_DRAFT=off decodes a token a step, as drafts=0 does.
     assert_eq!(drafts(&spec(Some(false), None), true, 7), Ok(None));
     assert_eq!(drafts(&spec(Some(false), Some(0)), true, 7), Ok(None));
     assert_eq!(drafts(&spec(None, Some(0)), false, 15), Ok(None));

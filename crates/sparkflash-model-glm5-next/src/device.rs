@@ -99,19 +99,21 @@ use sparkflash_kernels::images;
 use sparkflash_kernels::lane_memory::{self, BackError, LanePlans, Layout, SequenceLanes};
 use sparkflash_model::{BackendError, Part, StepCost};
 use sparkflash_ops::OpPlan;
+use sparkflash_ops::calls::{self, Call, RmsNorm};
 use sparkflash_ops::dflash::{DraftDevice, DraftScratch, GpuDflash2};
-use sparkflash_ops::gdn::{
-    CONV_HISTORY, GDN_KEY, GDN_QK_ROW, GDN_VALUE, MAX_BUDGET_BLOCKS, MAX_SELECTED_TOKENS,
-};
+use sparkflash_ops::gdn::{self, CONV_HISTORY, GDN_KEY, GDN_QK_ROW, GDN_VALUE};
 use sparkflash_ops::gemv::{
     GEMV_MAX_BATCH, GemvDevice, GpuMat, GpuMatE4m3, TILED_GEMV_BLOCKS, TILED_GEMV_PARTIALS,
     TILED_GEMV_ROUND, gemv_e4m3, tiled_gemv_e4m3_splits, tiled_gemv_splits,
 };
+use sparkflash_ops::indexer::{IndexerPass, MAX_BUDGET_BLOCKS, MAX_SELECTED_TOKENS};
+use sparkflash_ops::moe::{MoePlanCall, combine_grid};
+use sparkflash_ops::packed::{self, Form, PackedSet, Placement};
 use sparkflash_ops::projection::{
     Fp8Tile, Route, WIDE_SHARED, WidePolicy, WideTile, fp8_tile_fits,
 };
 use sparkflash_ops::scan::{ScanKind, ScanPlan};
-use sparkflash_ops::tp::{reduce_scatter, reduce_two_shot, splits_two_shot};
+use sparkflash_ops::tp::{host_sum, reduce_scatter, reduce_two_shot, takes_two_shots};
 
 fn cubin_available() -> bool {
     !images::qwen4_exp_cubin().is_empty() && !images::glm_decode_cubin().is_empty()
@@ -327,20 +329,11 @@ const GEMV_GROUP_ROWS: usize = 512;
 const GEMV_GROUPS: usize = GEMV_GROUP_ROWS / MAX_ROWS;
 /// The most (copy, row) pairs of an `fn` projection q4e_mhc_post works out: Q4E_MHC_PAIRS a warp.
 const MHC_FUSED_PAIRS: usize = 8 * 12;
-/// Pools a block of q4e_glm_index_scores scores (Q4E_QSA_TILE).
-const SCORE_TILE: usize = 64;
 /// glm_prefill_exact_bf16's geometry (GPE_OUTS, GPE_ROWS, GPE_THREADS): the outputs and rows a
 /// block computes.
 const EXACT_OUTS: usize = 32;
 const EXACT_ROWS: usize = 32;
 const EXACT_THREADS: u32 = 128;
-/// glm_prefill_index_scores' geometry (GPI_HEADS, GPI_DIM, GPI_POOLS, GPI_ROWS, GPI_THREADS): the
-/// indexer shape it is compiled for, and the pools and rows a block scores.
-const INDEX_RUN_HEADS: usize = 32;
-const INDEX_RUN_DIM: usize = 128;
-const INDEX_RUN_POOLS: usize = 64;
-const INDEX_RUN_ROWS: usize = 32;
-const INDEX_RUN_THREADS: u32 = 128;
 /// glm_prefill_mla_attend's geometry (GMA_HEADS, GMA_LATENT): a rank's heads as one MMA's M, over
 /// the latent's four 128-column scale blocks.
 const GMA_HEADS: usize = 16;
@@ -475,6 +468,14 @@ fn append(into: &mut Vec<u8>, bytes: Vec<u8>) {
     }
 }
 
+/// The smallest BF16 projection GLM packs is one of more than 2^24 weights. The tiled packed GEMV
+/// reads three quarters of the bytes but rebuilds each chunk and runs two blocks an SM, so it
+/// gains on a matrix that streams long enough: streaming from DRAM on one Spark, 38,720 x 4,096
+/// (the head's slice) took 1,061 against 1,325 us at one row and 1,144 against 1,573 at eight;
+/// 6,160 x 4,096 191 against 216 us at one row, even at eight; 4,096 x 2,048 79 against 78 us at
+/// one row and 102 against 81 at eight; the 288 x 4,096 router lost at every batch.
+const PACK_MIN_WEIGHTS: usize = 1 << 24;
+
 /// The kernels a rank launches, by name from the pack's cubin.
 #[derive(Clone, Copy)]
 struct Kernels {
@@ -483,6 +484,8 @@ struct Kernels {
     /// [Self::argmax] that also reports the pick's softmax probability: an MTP draft's confidence.
     argmax_prob: Kernel,
     gemv_bf16: Kernel,
+    /// [Self::gemv_bf16] over a packed copy ([sparkflash_ops::packed]): the same sums.
+    gemv_packed: Kernel,
     gemv_fp8: Kernel,
     /// The E4M3 copy of the LM head drafts score with ([DeviceRank::draft_head]): its quantizer
     /// and its GEMV.
@@ -651,6 +654,7 @@ impl Kernels {
             argmax: named("q4e_argmax_slices")?,
             argmax_prob: named("q4e_argmax_prob_slices")?,
             gemv_bf16: decode("q4e_gemv_tiled_bf16_parts")?,
+            gemv_packed: decode("q4e_gemv_tiled_packed_parts")?,
             gemv_fp8: decode("q4e_gemv_tiled_e4m3_block")?,
             quantize_e4m3: named("q4e_quantize_e4m3_rows")?,
             gemv_e4m3: named("q4e_gemv_tiled_e4m3")?,
@@ -2224,6 +2228,9 @@ pub struct DeviceRank {
     /// Whether a sequence keeps a rewind point at the end of each prompt
     /// ([sparkflash_runtime::REWIND_ENV], on by default).
     rewind: bool,
+    /// Packed copies of the BF16 projections the tiled GEMV reads ([Self::pack_linears]), beside
+    /// the BF16 rows the bulk prefill and the drafts' E4M3 head still read.
+    packed: PackedSet,
     memory: Allocations,
 }
 
@@ -2474,12 +2481,67 @@ impl DeviceRank {
             )),
             tokens_staged,
             rewind: sparkflash_runtime::rewind().map_err(refusal)?,
+            packed: PackedSet::new(Form::from_env().map_err(refusal)?, Placement::Beside).tiled(),
             memory,
         };
         if rank.mtp.is_some() && rank.lm_head.scales.is_none() {
             rank.draft_head()?;
         }
+        rank.pack_linears()?;
         Ok(rank)
+    }
+
+    /// Packs the large BF16 projections every step reads through the tiled GEMV: of each KDA
+    /// layer's fused projection and output, the MLA and indexer projections stored as BF16, the
+    /// router and the LM head, those of more than [PACK_MIN_WEIGHTS] weights (on the released
+    /// model, the KDA fused projections and the head). A matrix only another kernel reads (the
+    /// mixers' projections, which q4e_mhc_post folds in; kv_b, which the attention absorbs) stays
+    /// BF16 alone. Every packed matrix is unpacked and compared with its BF16 rows here, and one
+    /// differing word refuses the load.
+    fn pack_linears(&mut self) -> Result<(), BackendError> {
+        let mut matrices = Vec::new();
+        let mut add = |linear: &DeviceLinear| {
+            if linear.scales.is_none() && linear.rows * linear.columns > PACK_MIN_WEIGHTS {
+                matrices.push((linear.weight, linear.rows, linear.columns));
+            }
+        };
+        for layer in &self.layers {
+            match &layer.branch {
+                DeviceBranch::Linear(kda) => [&kda.fused, &kda.o].into_iter().for_each(&mut add),
+                DeviceBranch::Sparse(dsa) => {
+                    [&dsa.fused, &dsa.q_b, &dsa.o]
+                        .into_iter()
+                        .for_each(&mut add);
+                    if let Some(indexer) = &dsa.indexer {
+                        [&indexer.fused, &indexer.wq_b]
+                            .into_iter()
+                            .for_each(&mut add);
+                    }
+                }
+            }
+            if let DeviceFfn::Moe(moe) = &layer.ffn {
+                add(&moe.router);
+            }
+        }
+        add(&self.lm_head);
+        if matrices.is_empty() || Form::from_env().map_err(refusal)? == Form::Checkpoint {
+            eprintln!("[glm] {}", self.packed.summary());
+            return Ok(());
+        }
+        let kernels = packed::Kernels::load(&self.cuda).map_err(refusal)?;
+        // The packing runs on the default stream, which this rank's uploads are not ordered
+        // against.
+        self.cuda
+            .synchronize_stream(&self.stream)
+            .map_err(cuda_error)?;
+        let (_, packed_bytes) = self
+            .packed
+            .pack(&self.cuda, &kernels, &matrices, 0)
+            .map_err(refusal)?;
+        self.memory.bytes += packed_bytes;
+        self.memory.buffers.extend(self.packed.allocations());
+        eprintln!("[glm] rank {}: {}", self.layout.rank, self.packed.summary());
+        Ok(())
     }
 
     /// The E4M3 copy of this rank's slice of the LM head that drafts score with, quantized on
@@ -2591,6 +2653,45 @@ impl DeviceRank {
     #[must_use]
     pub fn config(&self) -> &Glm5NextConfig {
         &self.config
+    }
+
+    /// The rows one bulk prefill chunk may hold: the active profile's `prefill.chunk`, or
+    /// [MAX_ROWS] when this rank takes the token path for every prompt.
+    ///
+    /// This is the rank's own scratch width ([Self::prefill_rows]), so a serving walk that sizes
+    /// its chunks from it cannot hand a chunk to scratch that was not allocated for one.
+    #[must_use]
+    pub fn prefill_rows(&self) -> usize {
+        self.prefill_rows
+    }
+
+    /// The cache plan this rank's sequences allocate: one positional row a position a sparse
+    /// layer (the release's E4M3 latent and its scales, or the f32 latent, plus the indexer's
+    /// own rows) and the linear-attention state a session.
+    ///
+    /// This is [Glm5NextConfig::architecture]'s plan at this rank's world size and the latent
+    /// representation the layers were built with, so a serving walk's [crate::walk::GlmWalk]
+    /// layout describes the caches the rank actually holds rather than a compiled-in guess.
+    ///
+    /// # Errors
+    /// A configuration the shared plan cannot model (its own error says which), which a serving
+    /// walk must not turn into an empty layout.
+    pub fn kv_plan(&self) -> Result<sparkflash_model::KvPlan, sparkflash_model::ConfigError> {
+        self.config
+            .architecture
+            .kv_plan(self.layout.world_size, self.latent_fp8())
+    }
+
+    /// Whether this rank's sparse layers store their latent cache as E4M3 codes.
+    #[must_use]
+    pub fn latent_fp8(&self) -> bool {
+        self.layers
+            .iter()
+            .find_map(|layer| match &layer.branch {
+                DeviceBranch::Sparse(dsa) => Some(dsa.quantise),
+                DeviceBranch::Linear(_) => None,
+            })
+            .unwrap_or(false)
     }
 
     /// Refuses a configuration a kernel's fixed bounds would truncate.
@@ -3235,7 +3336,11 @@ impl DeviceRank {
     /// # Errors
     /// The pool's refusal when it has too few chunks left, or a driver
     /// failure.
-    fn back(&self, sequence: &mut DeviceSequence, rows: usize) -> Result<(), BackendError> {
+    pub(crate) fn back(
+        &self,
+        sequence: &mut DeviceSequence,
+        rows: usize,
+    ) -> Result<(), BackendError> {
         sequence
             .lane
             .lane
@@ -3244,6 +3349,11 @@ impl DeviceRank {
                 BackError::Refused(error) => refusal(error),
                 BackError::Device(error) => cuda_error(error),
             })
+    }
+
+    /// Launch a typed call of the shared token kernels ([sparkflash_ops::calls]).
+    fn call<const N: usize>(&self, kernel: Kernel, call: Call<N>) -> Result<(), BackendError> {
+        self.launch(kernel, call.grid, call.block.0, &call.args)
     }
 
     fn launch(
@@ -3580,13 +3690,23 @@ impl DeviceRank {
         }
         let tiles = linear.rows.div_ceil(TILE_ROWS);
         let scratch = &self.scratch;
-        let (kernel, splits, mut args) = match linear.scales {
-            None => (
+        // A packed copy of these rows, when there is one: the same launch over the packed planes.
+        let packed = self
+            .packed
+            .get(linear.weight)
+            .filter(|packed| packed.admits(linear.rows, linear.columns, input).is_ok());
+        let (kernel, splits, mut args) = match (linear.scales, packed) {
+            (None, Some(packed)) => (
+                self.kernels.gemv_packed,
+                tiled_gemv_splits(tiles, linear.columns),
+                packed.planes().to_vec(),
+            ),
+            (None, None) => (
                 self.kernels.gemv_bf16,
                 tiled_gemv_splits(tiles, linear.columns),
                 vec![linear.weight.0],
             ),
-            Some(scales) => (
+            (Some(scales), _) => (
                 self.kernels.gemv_fp8,
                 tiled_gemv_e4m3_splits(tiles, linear.columns),
                 vec![linear.weight.0, scales.0],
@@ -3605,6 +3725,9 @@ impl DeviceRank {
             args.push(u64::from(self.config.dynamic_activations));
         }
         args.extend(linear.parts.map(|start| start as u64));
+        if let (None, Some(packed)) = (linear.scales, packed) {
+            args.push(packed.row_bytes() as u64);
+        }
         let groups = rows.div_ceil(MAX_ROWS) as u32;
         self.launch(kernel, (tiles as u32, splits as u32, groups), BLOCK, &args)
     }
@@ -3656,6 +3779,8 @@ impl DeviceRank {
         let spans: Vec<(u64, u64)> = reads
             .iter()
             .map(|&(at, bytes)| {
+                // A packed matrix's GEMV reads its packed rows, not the BF16 ones.
+                let (at, bytes) = self.packed.get(at).map_or((at, bytes), |p| p.span());
                 let bytes = bytes.min(left);
                 left -= bytes;
                 (at.0, bytes as u64)
@@ -3928,9 +4053,7 @@ impl DeviceRank {
     /// [Self::two_shot_rows] rows (0 for never) of whole float4 chunks a rank.
     fn two_shot(&self, rows: usize) -> bool {
         let world = self.layout.world_size;
-        self.two_shot_rows > 0
-            && rows >= self.two_shot_rows
-            && splits_two_shot(rows * self.geometry.dim, world)
+        takes_two_shots(self.two_shot_rows, rows, rows * self.geometry.dim, world)
     }
 
     /// [Self::mix_out] of the partials at `partial`, which the two-shot and host legs overwrite
@@ -3966,15 +4089,7 @@ impl DeviceRank {
                 .map_err(weights_error)?;
             world
         } else {
-            let mut bytes = vec![0u8; rows * hidden * 4];
-            self.cuda
-                .copy_dtoh_on(&self.stream, &mut bytes, &partial)
-                .map_err(cuda_error)?;
-            let mut values = to_f32(&bytes);
-            tp.all_reduce(&mut values).map_err(weights_error)?;
-            self.cuda
-                .copy_htod_on(&self.stream, &partial, &to_bytes(&values))
-                .map_err(cuda_error)?;
+            host_sum(&self.cuda, Some(&self.stream), tp, partial, rows * hidden)?;
             1
         };
         self.post((streams, partial, coeffs), hc, rows, world, next)
@@ -4013,34 +4128,16 @@ impl DeviceRank {
                 own.mixed.offset(floats(run.first * mixes)),
             );
             if self.bulk(run) {
-                self.launch(
-                    self.kernels.conv_rows,
-                    (blocks(mixes), run.len as u32, 1),
-                    BLOCK,
-                    &[
-                        raw.0,
-                        conv.0,
-                        kda.conv.0,
-                        mixed.0,
-                        mixes as u64,
-                        config.linear_conv_kernel_dim as u64,
-                    ],
-                )?;
+                let width = (mixes, config.linear_conv_kernel_dim);
+                let call = gdn::conv_rows(raw.0, conv.0, kda.conv.0, mixed.0, width, run.len);
+                self.launch(self.kernels.conv_rows, call.grid, call.block.0, &call.args)?;
+                // A chunk never verifies, so it keeps no windows.
+                let call = gdn::conv_history(raw.0, conv.0, width, run.len, (0, 0, 0));
                 self.launch(
                     self.kernels.conv_history,
-                    (blocks(mixes), 1, 1),
-                    BLOCK,
-                    &[
-                        raw.0,
-                        conv.0,
-                        mixes as u64,
-                        config.linear_conv_kernel_dim as u64,
-                        run.len as u64,
-                        // A chunk never verifies, so it keeps no windows.
-                        0,
-                        0,
-                        0,
-                    ],
+                    call.grid,
+                    call.block.0,
+                    &call.args,
                 )?;
                 continue;
             }
@@ -4234,22 +4331,15 @@ impl DeviceRank {
                 0,
             ],
         )?;
-        self.launch(
-            self.kernels.kda_gate,
-            (heads as u32, len as u32, 1),
-            GDN_VALUE as u32,
-            &[
-                out.0,
-                gate.0,
-                kda.o_norm.0,
-                out.0,
-                heads as u64,
-                value,
-                float(config.rms_norm_eps as f32),
-                // The sigmoid output gate.
-                1,
-            ],
-        )
+        // The sigmoid output gate.
+        let call = gdn::gated_norm(
+            (out.0, gate.0, kda.o_norm.0, out.0),
+            (heads, GDN_VALUE),
+            config.rms_norm_eps as f32,
+            true,
+            len,
+        );
+        self.launch(self.kernels.kda_gate, call.grid, call.block.0, &call.args)
     }
 
     /// KDA's recurrence over `len` rows of one sequence: `inputs` are the convolved rows, the
@@ -4324,7 +4414,7 @@ impl DeviceRank {
     ) -> Result<(), BackendError> {
         let s = &self.scratch;
         let config = &self.config;
-        let eps = float(config.rms_norm_eps as f32);
+        let eps = config.rms_norm_eps as f32;
         let (q_lora, kv_lora) = (config.q_lora_rank, config.kv_lora_rank);
         let floats = |count: usize| count * 4;
         self.gemv(&dsa.fused, s.collapsed, s.dsa_fused, rows)?;
@@ -4333,20 +4423,9 @@ impl DeviceRank {
             (s.dsa_fused, dsa.q_a_norm, q_lora),
             (latent, dsa.kv_a_norm, kv_lora),
         ] {
-            self.launch(
+            self.call(
                 self.kernels.rmsnorm,
-                (rows as u32, 1, 1),
-                BLOCK,
-                &[
-                    part.0,
-                    norm.0,
-                    part.0,
-                    width as u64,
-                    width as u64,
-                    eps,
-                    0,
-                    0,
-                ],
+                RmsNorm::new(part.0, norm.0, part.0, width, eps).call(rows),
             )?;
         }
         // The latent, not its expansion: attention reads it in latent space, and kv_b's rows are
@@ -4716,10 +4795,11 @@ impl DeviceRank {
                     (run.len * dim) as u64,
                 ],
             )?;
+            let (grid, block) = IndexerPass::new(run.position, run.len, pool).per_row();
             self.launch(
                 self.kernels.pool,
-                (run.len as u32, 1, 1),
-                BLOCK,
+                grid,
+                block.0,
                 &[
                     index_keys.0,
                     index_gates.0,
@@ -4765,22 +4845,20 @@ impl DeviceRank {
                 return Err(other_kind());
             };
             let (row, position) = (run.first, run.position);
-            // The last row scores the most pools; a block past a row's own pools is a no-op.
-            let last_pools = (position + run.len) / pool;
+            // The grids are the shared indexer's (IndexerPass), the rule the rank's boot plan
+            // names: the last row scores the most pools, and a block past a row's own pools is a
+            // no-op.
+            let pass = IndexerPass::new(position, run.len, pool);
             let query = s.index_query.offset(floats(row * heads * dim)).0;
             let weights = head_weights.offset(floats(row * heads)).0;
             let scores = s.scores.offset(floats(row * score_stride)).0;
-            if run.len > MAX_ROWS && heads == INDEX_RUN_HEADS && dim == INDEX_RUN_DIM {
+            if let Some((grid, block)) = pass.run_scores(heads, dim, MAX_ROWS) {
                 // A prefill run's rows share their pooled keys: glm_prefill_index_scores keeps a
                 // tile of them while it walks the rows, and computes the decode kernel's floats.
                 self.launch(
                     self.kernels.prefill_index_scores,
-                    (
-                        last_pools.div_ceil(INDEX_RUN_POOLS).max(1) as u32,
-                        run.len.div_ceil(INDEX_RUN_ROWS) as u32,
-                        1,
-                    ),
-                    INDEX_RUN_THREADS,
+                    grid,
+                    block.0,
                     &[
                         query,
                         weights,
@@ -4795,14 +4873,11 @@ impl DeviceRank {
                     ],
                 )?;
             } else {
+                let (grid, block) = pass.scores();
                 self.launch(
                     self.kernels.index_scores,
-                    (
-                        last_pools.div_ceil(SCORE_TILE).max(1) as u32,
-                        run.len as u32,
-                        1,
-                    ),
-                    BLOCK,
+                    grid,
+                    block.0,
                     &[
                         query,
                         weights,
@@ -4818,10 +4893,11 @@ impl DeviceRank {
                     ],
                 )?;
             }
+            let (grid, block) = pass.per_row();
             self.launch(
                 self.kernels.pick,
-                (run.len as u32, 1, 1),
-                BLOCK,
+                grid,
+                block.0,
                 &[
                     s.scores.offset(floats(row * score_stride)).0,
                     s.selected.offset(floats(row * MAX_SELECTED_TOKENS)).0,
@@ -4947,35 +5023,21 @@ impl DeviceRank {
         let slots = rows * topk;
         let items = moe_items(slots, config.n_routed_experts);
         let moe_rows = items * MOE_ITEM_ROWS;
-        self.launch(
-            self.kernels.prefill_moe_plan,
-            (1, 1, 1),
-            sparkflash_model::active_profile().plan.block_threads(),
-            &[
-                s.expert_indices.0,
-                s.moe_sorted.0,
-                s.moe_items.0,
-                s.moe_item_count.0,
-                0,
-                slots as u64,
-                config.n_routed_experts as u64,
-                topk as u64,
-                MOE_ITEM_ROWS as u64,
-                items as u64,
-                0,
-                // A slot no expert owns is left out of the plan rather than counted as expert 0.
-                // This arm's combine sums every slot's row, so a dropped slot's row is zeroed
-                // here: the down projection writes only the item rows, and would otherwise leave
-                // whatever the previous chunk left in that slot.
-                2,
-                0,
-                0,
-                0,
-                0,
-                s.expert_out.0,
-                hidden as u64,
-            ],
-        )?;
+        // A slot no expert owns is left out of the plan rather than counted as expert 0. This
+        // arm's combine sums every slot's row, so a dropped slot's row is zeroed here: the down
+        // projection writes only the item rows, and would otherwise leave whatever the previous
+        // chunk left in that slot.
+        let plan = MoePlanCall::items(
+            s.expert_indices.0,
+            s.moe_sorted.0,
+            (s.moe_items.0, s.moe_item_count.0),
+            (slots, config.n_routed_experts, topk),
+            MOE_ITEM_ROWS,
+            items,
+        )
+        .zeroing(s.expert_out.0, hidden);
+        let (grid, block) = MoePlanCall::launch();
+        self.launch(self.kernels.prefill_moe_plan, grid, block.0, &plan.args())?;
         if self.prefill_activation == PrefillActivation::Fp8
             && width.is_multiple_of(FP8_BLOCK)
             && hidden.is_multiple_of(FP8_BLOCK)
@@ -5106,10 +5168,11 @@ impl DeviceRank {
     fn combine_experts(&self, rows: usize) -> Result<(), BackendError> {
         let s = &self.scratch;
         let config = &self.config;
+        let (grid, block) = combine_grid(config.hidden_size, rows);
         self.launch(
             self.kernels.combine,
-            (blocks(config.hidden_size), rows as u32, 1),
-            BLOCK,
+            grid,
+            block.0,
             &[
                 s.partial.0,
                 s.expert_out.0,
@@ -5773,20 +5836,16 @@ impl DeviceRank {
             ],
         )?;
         let normed = row(s.head_normed, hidden);
-        self.launch(
+        self.call(
             self.kernels.rmsnorm,
-            (count as u32, 1, 1),
-            BLOCK,
-            &[
+            RmsNorm::new(
                 row(s.head, hidden).0,
                 self.norm.0,
                 normed.0,
-                hidden as u64,
-                hidden as u64,
-                float(config.rms_norm_eps as f32),
-                0,
-                0,
-            ],
+                hidden,
+                config.rms_norm_eps as f32,
+            )
+            .call(count),
         )?;
         // The LM head and the MTP layer's caches read every row's normed hidden.
         if let Some(share) = share {
@@ -6002,18 +6061,15 @@ impl DeviceRank {
             .map_err(cuda_error)?;
         slab.write_at(0, bytemuck::cast_slice(tokens))
             .map_err(cuda_error)?;
-        self.launch(
+        self.call(
             self.kernels.embed,
-            (blocks(copies * hidden), tokens.len() as u32, 1),
-            BLOCK,
-            &[
+            calls::embed_rows(
                 self.embed.0,
                 out.0,
-                0,
-                hidden as u64,
-                (copies * hidden) as u64,
                 slab.device().0,
-            ],
+                (hidden, copies * hidden),
+                tokens.len(),
+            ),
         )?;
         self.cuda
             .record_event_on(&self.stream, &self.tokens_staged.0)
@@ -6026,18 +6082,15 @@ impl DeviceRank {
         let s = &self.scratch;
         let hidden = self.config.hidden_size;
         let tokens = s.drafted.device().offset(iteration * MAX_ROWS * 4);
-        self.launch(
+        self.call(
             self.kernels.embed,
-            (blocks(hidden), rows as u32, 1),
-            BLOCK,
-            &[
+            calls::embed_rows(
                 self.embed.0,
                 s.mtp_embed.0,
-                0,
-                hidden as u64,
-                hidden as u64,
                 tokens.0,
-            ],
+                (hidden, hidden),
+                rows,
+            ),
         )
     }
 
@@ -6051,22 +6104,16 @@ impl DeviceRank {
         rows: usize,
     ) -> Result<(), BackendError> {
         let hidden = self.config.hidden_size;
-        self.launch(
+        let norm = RmsNorm::new(
+            x.0,
+            weight.0,
+            out.0,
+            hidden,
+            self.config.rms_norm_eps as f32,
+        );
+        self.call(
             self.kernels.rmsnorm_rows,
-            (1, rows as u32, 1),
-            BLOCK,
-            &[
-                x.0,
-                weight.0,
-                out.0,
-                hidden as u64,
-                hidden as u64,
-                float(self.config.rms_norm_eps as f32),
-                0,
-                0,
-                src_stride as u64,
-                dst_stride as u64,
-            ],
+            norm.rows_call(rows, src_stride, dst_stride),
         )
     }
 

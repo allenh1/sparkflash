@@ -54,7 +54,8 @@ use sparkflash_kernels::images::Image;
 use sparkflash_model::Architecture;
 use sparkflash_model::architecture::WeightFormat;
 
-use crate::plan::{KernelSymbol, Precision, ShapeConstraint};
+use crate::gemv::E4M3_TILE;
+use crate::plan::{ComputeClass, KernelPhase, KernelSymbol, Precision, RowBand, ShapeConstraint};
 use sparkflash_model::Part;
 use sparkflash_model::Target;
 use sparkflash_model::parts::PartSet;
@@ -357,18 +358,161 @@ const fn shape_for(part: Part, image: Image) -> ShapeConstraint {
 }
 
 /// A symbol accepting exactly these precisions in both passes.
+///
+/// The unqualified helpers describe elementwise bodies (norms, rope, scans, quantisers, combines).
+/// A GEMM body names its class and row band explicitly with the helpers below, so the catalogue
+/// assertion can find it.
 const fn sym(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
-    KernelSymbol::both(name, precisions)
+    KernelSymbol::both(name, precisions, ComputeClass::Elementwise, RowBand::ALL)
 }
 
 /// A bulk-prefill symbol accepting exactly these precisions.
 const fn pre(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
-    KernelSymbol::prefill(name, precisions)
+    KernelSymbol::prefill(name, precisions, ComputeClass::Elementwise, RowBand::ALL)
 }
 
 /// A token/decode symbol accepting exactly these precisions.
 const fn dec(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
-    KernelSymbol::decode(name, precisions)
+    KernelSymbol::decode(name, precisions, ComputeClass::Elementwise, RowBand::ALL)
+}
+
+/// A row GEMV's band: at most eight token rows a launch.
+const ROW_BAND: RowBand = RowBand::at_most(crate::gemv::GEMV_MAX_BATCH);
+
+/// The first row a bulk tile takes on GLM, Inkling and Dory (`MAX_ROWS`/`BATCH_ROWS` = 8).
+const TILE_FIRST: usize = crate::gemv::GEMV_MAX_BATCH + 1;
+
+/// The last row Qwen's few-row tensor tile takes (`GEMM_MIN_BATCH` = 64).
+const ROWS_TILE_LAST: usize = crate::projection::QWEN_GEMM_MIN_BATCH - 1;
+
+/// A tensor-core body over every row count, in both passes.
+const fn tc(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::both(name, precisions, ComputeClass::TensorCore, RowBand::ALL)
+}
+
+/// A tensor-core body from `TILE_FIRST` rows up, in the bulk-prefill pass.
+const fn tc_tile(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::prefill(
+        name,
+        precisions,
+        ComputeClass::TensorCore,
+        RowBand::from(TILE_FIRST),
+    )
+}
+
+/// A tensor-core body from Qwen's grouped threshold up, in the bulk-prefill pass.
+const fn tc_chunk(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::prefill(
+        name,
+        precisions,
+        ComputeClass::TensorCore,
+        RowBand::from(crate::projection::QWEN_GEMM_MIN_BATCH),
+    )
+}
+
+/// A tensor-core body over Qwen's few-row tile, in both passes.
+const fn tc_rows(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::both(
+        name,
+        precisions,
+        ComputeClass::TensorCore,
+        RowBand::at_most(ROWS_TILE_LAST),
+    )
+}
+
+/// A tensor-core body from `TILE_FIRST` rows up, in both passes.
+const fn tc_wide(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::both(
+        name,
+        precisions,
+        ComputeClass::TensorCore,
+        RowBand::from(TILE_FIRST),
+    )
+}
+
+/// A tensor-core body for one token row, in the token pass.
+const fn tc_one(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::decode(
+        name,
+        precisions,
+        ComputeClass::TensorCore,
+        RowBand::at_most(1),
+    )
+}
+
+/// A row body over every row count, in both passes (a non-MMA tile).
+const fn row_all(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::both(name, precisions, ComputeClass::Row, RowBand::ALL)
+}
+
+/// A row body over at most eight token rows, in both passes.
+const fn row(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::both(name, precisions, ComputeClass::Row, ROW_BAND)
+}
+
+/// A non-MMA few-row tile over Qwen's rows band, in both passes.
+const fn row_rows(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::both(
+        name,
+        precisions,
+        ComputeClass::Row,
+        RowBand::at_most(ROWS_TILE_LAST),
+    )
+}
+
+/// A row body over at most eight token rows, in the token pass.
+const fn row_dec(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::decode(name, precisions, ComputeClass::Row, ROW_BAND)
+}
+
+/// A row body for one token row, in the token pass.
+const fn row_one(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::decode(name, precisions, ComputeClass::Row, RowBand::at_most(1))
+}
+
+/// The most rows DeepSeek's multi-row step carries.
+///
+/// `rows::R_MAX` is 64 (`crates/sparkflash-deepseek-forward/src/tp4_forward/rows.rs:44`): the
+/// row bodies below are launched over one to sixty-four rows in either pass, and anything wider
+/// is the bulk chunk path whose tensor-core bodies are [tc_bulk].
+const DEEPSEEK_ROWS_MAX: usize = 64;
+
+/// An elementwise body over DeepSeek's multi-row step, in both passes.
+const fn elem_rows(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::both(
+        name,
+        precisions,
+        ComputeClass::Elementwise,
+        RowBand::at_most(DEEPSEEK_ROWS_MAX),
+    )
+}
+
+/// A row body over DeepSeek's multi-row step, in both passes.
+const fn row_rows_deepseek(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::both(
+        name,
+        precisions,
+        ComputeClass::Row,
+        RowBand::at_most(DEEPSEEK_ROWS_MAX),
+    )
+}
+
+/// A tensor-core body on DeepSeek's bulk-chunk path, in the prompt pass.
+///
+/// The body's grid is over token rows, so its band is every row count; the phase is the bulk
+/// path's, which only runs above [DEEPSEEK_ROWS_MAX].
+const fn tc_bulk(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::prefill(name, precisions, ComputeClass::TensorCore, RowBand::ALL)
+}
+
+/// An elementwise body in DeepSeek's draft pass.
+const fn elem_dec(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::decode(name, precisions, ComputeClass::Elementwise, RowBand::ALL)
+}
+
+/// A row body in DeepSeek's draft pass.
+const fn row_dec_all(name: &'static str, precisions: &[Precision]) -> KernelSymbol {
+    KernelSymbol::decode(name, precisions, ComputeClass::Row, RowBand::ALL)
 }
 
 /// A catalogue entry on the one target the kernels are built for today.
@@ -442,11 +586,20 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::LmHead,
         Image::Deepseek,
         &[
-            sym("cert_lm_head_sm121", &[Precision::Bf16]),
-            sym("cert_lm_head_batched_sm121", &[Precision::Bf16]),
+            row("cert_lm_head_sm121", &[Precision::Bf16]),
+            row("cert_lm_head_batched_sm121", &[Precision::Bf16]),
             sym("lm_head_reduce_sm121", &[Precision::Bf16]),
-            sym("opt_lm_head", &[Precision::Bf16]),
-            sym("opt_rows_lm_head", &[Precision::Bf16]),
+            row("opt_lm_head", &[Precision::Bf16]),
+            // The multi-row head is the same body over the whole rows step, not the eight-row
+            // GEMV band: rows::R_MAX is 64.
+            row_rows_deepseek("opt_rows_lm_head", &[Precision::Bf16]),
+            // The head's screen and sampler side: the cross-rank argmax fold/pick, the
+            // stream-order store of a host-chosen id, and the truncated sampler's slice
+            // statistics. Elementwise over one to DEEPSEEK_ROWS_MAX rows.
+            elem_rows("opt_rows_argmax_fold", &[Precision::F32]),
+            elem_rows("opt_rows_argmax_pick", &[Precision::F32]),
+            elem_rows("opt_rows_store_u32", &[Precision::F32]),
+            elem_rows("opt_rows_topc", &[Precision::F32]),
         ],
         true,
     ),
@@ -454,8 +607,8 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::LmHead,
         Image::Qwen4Exp,
         &[
-            sym("q4e_argmax_slices", &[Precision::Bf16, Precision::Fp8E4M3]),
-            sym(
+            row("q4e_argmax_slices", &[Precision::Bf16, Precision::Fp8E4M3]),
+            row(
                 "q4e_argmax_prob_slices",
                 &[Precision::Bf16, Precision::Fp8E4M3],
             ),
@@ -471,6 +624,28 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym(
                 "opt_flash_mla_csa2_seq",
                 &[Precision::MxFp8, Precision::Bf16],
+            ),
+            // The kv path and the multi-row attention bodies: the append, the fused
+            // norm/rope/window (opt_rows_kv), and the split scores/softmax/values sequence.
+            // Elementwise bodies (the reference's serial dot products), over one to
+            // DEEPSEEK_ROWS_MAX rows.
+            sym("kv_append_bf16", &[Precision::Bf16]),
+            elem_rows("opt_rows_kv", &[Precision::Bf16]),
+            elem_rows(
+                "opt_rows_attn",
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            elem_rows(
+                "opt_rows_attn_scores",
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            elem_rows(
+                "opt_rows_attn_softmax",
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            elem_rows(
+                "opt_rows_attn_values",
+                &[Precision::MxFp8, Precision::Bf16, Precision::Fp8E4M3],
             ),
         ],
         true,
@@ -530,6 +705,31 @@ pub const CATALOGUE: &[PartKernel] = &[
                 &[Precision::MxFp8, Precision::Bf16],
             ),
             sym("pool_group_f32", &[Precision::F32]),
+            // The chunk and multi-row compressor: the pooled recurrence, the groups' FP4 key
+            // and store rows, and the host-weight wkv/wgate projections. The two projection
+            // families are shared with the sparse indexer below; the bulk form is the
+            // tensor-core tile, the row form is a per-row warp GEMV.
+            sym("opt_pool_rows", &[Precision::F32]),
+            sym(
+                "opt_rows_group_pool",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            sym("opt_rows_group_keys", &[Precision::Bf16, Precision::NvFp4]),
+            sym(
+                "opt_rows_group_append",
+                &[Precision::Bf16, Precision::NvFp4],
+            ),
+            tc_bulk("opt_mma_hostw_bf16w", &[Precision::Bf16]),
+            tc_bulk("opt_mma_hostw_bf16w_f32o", &[Precision::Bf16]),
+            tc_bulk("opt_mma_hostw_f32w_f32o", &[Precision::F32]),
+            tc_bulk("opt_mma_hostw_bf16a_bf16w", &[Precision::Bf16]),
+            tc_bulk("opt_mma_hostw_bf16a_bf16w_f32o", &[Precision::Bf16]),
+            tc_bulk("opt_mma_hostw_bf16a_f32w_f32o", &[Precision::F32]),
+            row_rows_deepseek("opt_rows_hostw_bf16w", &[Precision::Bf16]),
+            row_rows_deepseek("opt_rows_hostw_bf16w_f32o", &[Precision::Bf16]),
+            row_rows_deepseek("opt_rows_hostw_f32w_f32o", &[Precision::F32]),
+            row_rows_deepseek("opt_rows_hostw_bf16w_f32o_ring", &[Precision::Bf16]),
+            row_rows_deepseek("opt_rows_hostw_f32w_f32o_ring", &[Precision::F32]),
         ],
         true,
     ),
@@ -553,6 +753,39 @@ pub const CATALOGUE: &[PartKernel] = &[
                 "flash_mla_csa2_seq_sm121",
                 &[Precision::MxFp8, Precision::Bf16],
             ),
+            // The indexer's select family: the reference's pre-pass and score routine, the
+            // multi-row score/select bodies, and the segmented score forms. Elementwise over
+            // one to DEEPSEEK_ROWS_MAX rows; the weights_proj and wk host-weight projections
+            // are the tensor-core bulk tile and the per-row warp GEMV the compressor also uses.
+            sym("opt_ref_select_pre", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("opt_select_scores", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym(
+                "opt_select_scores_rows",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            sym(
+                "opt_select_scores_seg",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            sym(
+                "opt_select_scores_segs",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            sym("opt_select_rows", &[Precision::Bf16, Precision::Fp8E4M3]),
+            sym("opt_select_rows_bf16", &[Precision::Bf16]),
+            sym(
+                "opt_select_rows_tab",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            tc_bulk("opt_mma_hostw_bf16w", &[Precision::Bf16]),
+            tc_bulk("opt_mma_hostw_bf16w_f32o", &[Precision::Bf16]),
+            tc_bulk("opt_mma_hostw_f32w_f32o", &[Precision::F32]),
+            tc_bulk("opt_mma_hostw_bf16a_bf16w", &[Precision::Bf16]),
+            tc_bulk("opt_mma_hostw_bf16a_bf16w_f32o", &[Precision::Bf16]),
+            tc_bulk("opt_mma_hostw_bf16a_f32w_f32o", &[Precision::F32]),
+            row_rows_deepseek("opt_rows_hostw_bf16w", &[Precision::Bf16]),
+            row_rows_deepseek("opt_rows_hostw_bf16w_f32o", &[Precision::Bf16]),
+            row_rows_deepseek("opt_rows_hostw_f32w_f32o", &[Precision::F32]),
         ],
         true,
     ),
@@ -682,12 +915,14 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseMlp,
         Image::Deepseek,
         &[
-            sym("b12x_mxfp8_dense_sm121", &[Precision::MxFp8]),
-            sym("b12x_mxfp8_dense_split_k_sm121", &[Precision::MxFp8]),
+            tc("b12x_mxfp8_dense_sm121", &[Precision::MxFp8]),
+            tc("b12x_mxfp8_dense_split_k_sm121", &[Precision::MxFp8]),
             sym("swiglu_mxfp8_quant_sm121", &[Precision::MxFp8]),
-            sym("opt_mma_bf16a_bf16o", &[Precision::Bf16]),
-            sym("opt_mma_f32a_f32o", &[Precision::F32]),
-            sym("opt_mma_fp8_bf16o", &[Precision::Fp8E4M3]),
+            tc("opt_mma_bf16a_bf16o", &[Precision::Bf16]),
+            tc("opt_mma_f32a_f32o", &[Precision::F32]),
+            tc("opt_mma_fp8_bf16o", &[Precision::Fp8E4M3]),
+            // The shared expert's gate/up over a split chunk's gathered bf16 rows, f32 out.
+            tc("opt_mma_bf16a_f32o", &[Precision::Bf16]),
             sym("shared_swiglu_f32", &[Precision::F32]),
         ],
         true,
@@ -696,13 +931,13 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseMlp,
         Image::BLOCK_PREFILL,
         &[
-            pre("glm_prefill_bf16_mma", &[Precision::Bf16]),
-            pre("glm_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
-            pre("glm_prefill_bf16_wide", &[Precision::Bf16]),
-            pre("glm_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
-            pre("glm_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
-            pre("glm_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
-            pre("glm_prefill_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("glm_prefill_bf16_mma", &[Precision::Bf16]),
+            tc_tile("glm_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
+            tc_tile("glm_prefill_bf16_wide", &[Precision::Bf16]),
+            tc_tile("glm_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
+            tc_tile("glm_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
+            tc_tile("glm_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("glm_prefill_q8_mma", &[Precision::Fp8E4M3]),
             pre("glm_quantise_rows", &[Precision::F32]),
         ],
         false,
@@ -714,8 +949,8 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseMlp,
         Image::PREFILL,
         &[
-            pre("q4p_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
-            pre("q4p_dense_fp8", &[Precision::Fp8E4M3]),
+            tc_chunk("q4p_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
+            tc_chunk("q4p_dense_fp8", &[Precision::Fp8E4M3]),
             pre("q4p_epilogue", &[Precision::Bf16]),
         ],
         false,
@@ -724,16 +959,16 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseMlp,
         Image::TOKEN,
         &[
-            sym("q4e_gemm_bf16", &[Precision::Bf16, Precision::F32]),
-            sym("q4e_shared_gate_up", &[Precision::Bf16, Precision::F32]),
+            row_all("q4e_gemm_bf16", &[Precision::Bf16, Precision::F32]),
+            row("q4e_shared_gate_up", &[Precision::Bf16, Precision::F32]),
             // The same body is the Activation part's; it runs over the projected chunk in
             // prefill and over a token's row in decode, so both entries describe one phase.
             sym("q4e_swiglu", &[Precision::Bf16, Precision::F32]),
             dec("q4e_quantize_e4m3_rows", &[Precision::Bf16]),
-            dec("q4e_gemv_tiled_bf16", &[Precision::Bf16]),
-            dec("q4e_gemv_tiled_e4m3", &[Precision::Fp8E4M3]),
+            row_dec("q4e_gemv_tiled_bf16", &[Precision::Bf16]),
+            row_dec("q4e_gemv_tiled_e4m3", &[Precision::Fp8E4M3]),
             // The Qwen3.5/3.6 FP8 release's block-scaled dense projections (BF16 tile scales).
-            dec("q4e_gemv_tiled_e4m3_tile", &[Precision::Fp8E4M3]),
+            row_dec("q4e_gemv_tiled_e4m3_tile", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -741,11 +976,16 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseMlp,
         Image::DECODE,
         &[
-            dec(
+            row_dec(
                 "q4e_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
             ),
-            dec("q4e_gemv_tiled_e4m3_block", &[Precision::Fp8E4M3]),
+            // The same GEMV over the packed form's planes (sparkflash_ops::packed).
+            row_dec(
+                "q4e_gemv_tiled_packed_parts",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            row_dec("q4e_gemv_tiled_e4m3_block", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -755,22 +995,22 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseGemm,
         Image::Deepseek,
         &[
-            sym("b12x_mxfp8_dense_sm121", &[Precision::MxFp8]),
-            sym("b12x_mxfp8_dense_split_k_sm121", &[Precision::MxFp8]),
-            sym("b12x_mxfp8_dense_par_k_sm121", &[Precision::MxFp8]),
-            sym("b12x_mxfp8_dense_tile_sm121", &[Precision::MxFp8]),
-            sym("b12x_mxfp8_dense_warp_sm121", &[Precision::MxFp8]),
-            dec("b12x_mxfp8_dense_m1_sm121", &[Precision::MxFp8]),
-            sym("b12x_bf16a_mxfp8w_dense_sm121", &[Precision::MxFp8]),
-            sym("b12x_bf16a_mxfp8w_wo_a_sm121", &[Precision::MxFp8]),
-            sym("b12x_mxfp8_wo_a_sm121", &[Precision::MxFp8]),
-            dec("b12x_mxfp8_gemv_m1_sm121", &[Precision::MxFp8]),
-            dec("b12x_hostw_gemv_m1_bf16w_sm121", &[Precision::Bf16]),
-            dec("b12x_hostw_gemv_m1_f32w_f32o_sm121", &[Precision::F32]),
-            sym("opt_mma_bf16a_bf16o", &[Precision::Bf16]),
-            sym("opt_mma_f32a_f32o", &[Precision::F32]),
-            sym("opt_mma_fp8_bf16o", &[Precision::Fp8E4M3]),
-            sym("opt_mma_fp8_f32o", &[Precision::Fp8E4M3]),
+            tc("b12x_mxfp8_dense_sm121", &[Precision::MxFp8]),
+            tc("b12x_mxfp8_dense_split_k_sm121", &[Precision::MxFp8]),
+            tc("b12x_mxfp8_dense_par_k_sm121", &[Precision::MxFp8]),
+            tc("b12x_mxfp8_dense_tile_sm121", &[Precision::MxFp8]),
+            tc("b12x_mxfp8_dense_warp_sm121", &[Precision::MxFp8]),
+            tc_one("b12x_mxfp8_dense_m1_sm121", &[Precision::MxFp8]),
+            tc("b12x_bf16a_mxfp8w_dense_sm121", &[Precision::MxFp8]),
+            tc("b12x_bf16a_mxfp8w_wo_a_sm121", &[Precision::MxFp8]),
+            tc("b12x_mxfp8_wo_a_sm121", &[Precision::MxFp8]),
+            row_one("b12x_mxfp8_gemv_m1_sm121", &[Precision::MxFp8]),
+            row_one("b12x_hostw_gemv_m1_bf16w_sm121", &[Precision::Bf16]),
+            row_one("b12x_hostw_gemv_m1_f32w_f32o_sm121", &[Precision::F32]),
+            tc("opt_mma_bf16a_bf16o", &[Precision::Bf16]),
+            tc("opt_mma_f32a_f32o", &[Precision::F32]),
+            tc("opt_mma_fp8_bf16o", &[Precision::Fp8E4M3]),
+            tc("opt_mma_fp8_f32o", &[Precision::Fp8E4M3]),
         ],
         true,
     ),
@@ -778,12 +1018,12 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseGemm,
         Image::PREFILL,
         &[
-            pre("q4p_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
-            pre("q4p_dense_fp8", &[Precision::Fp8E4M3]),
-            pre("q4p_dense_rows", &[Precision::Bf16]),
-            pre("q4p_gemm_rows", &[Precision::Bf16]),
+            tc_chunk("q4p_dense_mma", &[Precision::Bf16, Precision::Fp8E4M3]),
+            tc_chunk("q4p_dense_fp8", &[Precision::Fp8E4M3]),
+            tc_rows("q4p_dense_rows", &[Precision::Bf16]),
+            row_rows("q4p_gemm_rows", &[Precision::Bf16]),
             // The hyper connection's up projection and stream mix for a few rows.
-            pre("q4p_hyper_up_rows", &[Precision::Bf16]),
+            row_rows("q4p_hyper_up_rows", &[Precision::Bf16]),
             pre("q4p_split_bf16", &[Precision::Bf16]),
         ],
         false,
@@ -792,13 +1032,13 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseGemm,
         Image::BLOCK_PREFILL,
         &[
-            pre("glm_prefill_bf16_mma", &[Precision::Bf16]),
-            pre("glm_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
-            pre("glm_prefill_bf16_wide", &[Precision::Bf16]),
-            pre("glm_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
-            pre("glm_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
-            pre("glm_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
-            pre("glm_prefill_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("glm_prefill_bf16_mma", &[Precision::Bf16]),
+            tc_tile("glm_prefill_bf16_mma_bf16a", &[Precision::Bf16]),
+            tc_tile("glm_prefill_bf16_wide", &[Precision::Bf16]),
+            tc_tile("glm_prefill_bf16_wide_bf16a", &[Precision::Bf16]),
+            tc_tile("glm_prefill_fp8b128_mma", &[Precision::Fp8E4M3]),
+            tc_tile("glm_prefill_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("glm_prefill_q8_mma", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -806,13 +1046,13 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseGemm,
         Image::TOKEN,
         &[
-            sym("q4e_gemm_bf16", &[Precision::Bf16, Precision::F32]),
-            dec("q4e_gemv_bf16", &[Precision::Bf16]),
-            dec("q4e_gemv4_bf16", &[Precision::Bf16]),
-            dec("q4e_gemv_tiled_bf16", &[Precision::Bf16]),
-            dec("q4e_gemv_tiled_e4m3", &[Precision::Fp8E4M3]),
+            row_all("q4e_gemm_bf16", &[Precision::Bf16, Precision::F32]),
+            row_dec("q4e_gemv_bf16", &[Precision::Bf16]),
+            row_dec("q4e_gemv4_bf16", &[Precision::Bf16]),
+            row_dec("q4e_gemv_tiled_bf16", &[Precision::Bf16]),
+            row_dec("q4e_gemv_tiled_e4m3", &[Precision::Fp8E4M3]),
             // The Qwen3.5/3.6 FP8 release's block-scaled dense projections (BF16 tile scales).
-            dec("q4e_gemv_tiled_e4m3_tile", &[Precision::Fp8E4M3]),
+            row_dec("q4e_gemv_tiled_e4m3_tile", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -820,11 +1060,16 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::DenseGemm,
         Image::DECODE,
         &[
-            dec(
+            row_dec(
                 "q4e_gemv_tiled_bf16_parts",
                 &[Precision::Bf16, Precision::F32],
             ),
-            dec("q4e_gemv_tiled_e4m3_block", &[Precision::Fp8E4M3]),
+            // The same GEMV over the packed form's planes (sparkflash_ops::packed).
+            row_dec(
+                "q4e_gemv_tiled_packed_parts",
+                &[Precision::Bf16, Precision::F32],
+            ),
+            row_dec("q4e_gemv_tiled_e4m3_block", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -833,6 +1078,8 @@ pub const CATALOGUE: &[PartKernel] = &[
         Image::Deepseek,
         &[
             sym("swiglu_mxfp8_quant_sm121", &[Precision::MxFp8]),
+            // The same epilogue with the routing weight multiplied in before the quantiser.
+            sym("swiglu_mxfp8_quant_weighted_sm121", &[Precision::MxFp8]),
             sym("shared_swiglu_f32", &[Precision::F32]),
             sym("opt_rows_shared_swiglu", &[Precision::F32]),
         ],
@@ -950,6 +1197,10 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             sym("opt_bulk_fp4_pack", &[Precision::F32]),
             sym("mxfp8_quantize_activations_sm121", &[Precision::Bf16]),
+            // The layer's f32 and bf16 activation prologues and the kv window quantiser.
+            sym("w8a8_prologue_e4m3", &[Precision::F32]),
+            sym("opt_rows_prologue_bf16", &[Precision::Bf16]),
+            sym("window_quant_fp8_bf16", &[Precision::Bf16]),
         ],
         true,
     ),
@@ -981,15 +1232,21 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Moe,
         Image::Deepseek,
         &[
-            sym("b12x_mxfp4_moe_sm121", &[Precision::NvFp4]),
-            sym("b12x_mxfp4_moe_stored_sm121", &[Precision::NvFp4]),
-            sym("opt_moe_gate_up_sm121", &[Precision::NvFp4]),
-            sym("opt_moe_gate_up_k3_sm121", &[Precision::NvFp4]),
-            sym("opt_moe_down_combine_sm121", &[Precision::NvFp4]),
-            sym("opt_moe_down_combine_k3_sm121", &[Precision::NvFp4]),
-            sym("opt_mma_moe_gate_up", &[Precision::NvFp4]),
-            sym("opt_mma_moe_down", &[Precision::NvFp4]),
+            tc("b12x_mxfp4_moe_sm121", &[Precision::NvFp4]),
+            tc("b12x_mxfp4_moe_stored_sm121", &[Precision::NvFp4]),
+            tc("opt_moe_gate_up_sm121", &[Precision::NvFp4]),
+            tc("opt_moe_gate_up_k3_sm121", &[Precision::NvFp4]),
+            tc("opt_moe_down_combine_sm121", &[Precision::NvFp4]),
+            tc("opt_moe_down_combine_k3_sm121", &[Precision::NvFp4]),
+            tc("opt_mma_moe_gate_up", &[Precision::NvFp4]),
+            tc("opt_mma_moe_down", &[Precision::NvFp4]),
             sym("moe_expert_stage_sm121", &[Precision::Bf16]),
+            // The draft's top-3 routed experts and the layer device path's gate/up. The two
+            // dedup bodies are warp-dot rows (one weight read per distinct expert), not MMA
+            // tiles; routed_gate_up_sm121 is the same row arithmetic over the layer's slots.
+            row_dec_all("opt_moe_gate_up_dedup_k3_sm121", &[Precision::NvFp4]),
+            row_dec_all("opt_moe_down_dedup_sm121", &[Precision::NvFp4]),
+            row_all("routed_gate_up_sm121", &[Precision::NvFp4]),
         ],
         true,
     ),
@@ -1001,11 +1258,11 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Moe,
         Image::Inkling,
         &[
-            sym(
+            row_all(
                 "inkling_nvfp4_expert_matvec",
                 &[Precision::NvFp4, Precision::F32],
             ),
-            sym(
+            row_all(
                 "inkling_mxfp8_expert_matvec",
                 &[Precision::MxFp8, Precision::F32],
             ),
@@ -1019,12 +1276,12 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             // These bodies decode packed E2M1 codes, so their operand class is NVFP4 alone.
             // A BF16 or F32 document has no routed-expert body here.
-            dec("q4e_expert_gate_up", &[Precision::NvFp4]),
-            dec("q4e_expert_down", &[Precision::NvFp4]),
+            row_dec("q4e_expert_gate_up", &[Precision::NvFp4]),
+            row_dec("q4e_expert_down", &[Precision::NvFp4]),
             // The token FP8 experts are the short-batch path (a decode step and a chunk below
             // GEMM_MIN_BATCH); the grouped FP8 tile in the PREFILL entry below is the chunk path.
-            sym("q4e_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
-            sym("q4e_expert_down_fp8", &[Precision::Fp8E4M3]),
+            row("q4e_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
+            row("q4e_expert_down_fp8", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -1036,29 +1293,29 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Moe,
         Image::PREFILL,
         &[
-            pre("q4p_moe_gate_up", &[Precision::NvFp4]),
-            pre("q4p_moe_down", &[Precision::NvFp4]),
-            pre("q4p_moe_rows_gate_up", &[Precision::NvFp4]),
-            pre("q4p_moe_rows_down", &[Precision::NvFp4]),
-            pre("q4p_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
+            tc_tile("q4p_moe_gate_up", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_down", &[Precision::NvFp4]),
+            tc_rows("q4p_moe_rows_gate_up", &[Precision::NvFp4]),
+            tc_rows("q4p_moe_rows_down", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
             pre("q4p_moe_swiglu_fp8", &[Precision::Fp8E4M3]),
-            pre("q4p_moe_down_fp8", &[Precision::Fp8E4M3]),
+            tc_tile("q4p_moe_down_fp8", &[Precision::Fp8E4M3]),
             // Inkling-2-Small's gate_up pass: the same body over an interleaved w13 with the
             // softcapped SwiGLU; its down pass is q4p_moe_down.
-            pre("q4p_moe_gate_up_capped", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_gate_up_capped", &[Precision::NvFp4]),
             // The same two passes over Inkling's MXFP8 layers (E4M3 bytes, a ue8m0 code a 32).
-            pre("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
-            pre("q4p_moe_down_mx8", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_down_mx8", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
-            pre("q4p_moe_down_runs", &[Precision::NvFp4]),
-            pre("q4p_moe_down_runs_mx8", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_down_runs", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_down_runs_mx8", &[Precision::MxFp8]),
             // The six passes' head-only forms (SPARKFLASH_INKLING_PLANES=head).
-            pre("q4p_moe_gate_up_capped_head", &[Precision::NvFp4]),
-            pre("q4p_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
-            pre("q4p_moe_down_head", &[Precision::NvFp4]),
-            pre("q4p_moe_down_mx8_head", &[Precision::MxFp8]),
-            pre("q4p_moe_down_runs_head", &[Precision::NvFp4]),
-            pre("q4p_moe_down_runs_mx8_head", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_gate_up_capped_head", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_down_head", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_down_mx8_head", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_down_runs_head", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_down_runs_mx8_head", &[Precision::MxFp8]),
         ],
         false,
     ),
@@ -1066,19 +1323,19 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::Moe,
         Image::BLOCK_ROUTED_EXPERTS,
         &[
-            pre("glm_moe_fp8b128_mma", &[Precision::Fp8E4M3]),
+            tc_tile("glm_moe_fp8b128_mma", &[Precision::Fp8E4M3]),
             // `_bf16a` names the BF16 activations and accumulator, not the stored weights: the
             // body reads E4M3 codes with a 128x128 BF16 tile scale, so its operand class is FP8.
             // A BF16 document therefore has no routed-expert body in either pass.
-            pre("glm_moe_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
-            pre("glm_moe_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("glm_moe_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("glm_moe_q8_mma", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
     sm121(
         Part::Moe,
         Image::DECODE,
-        &[dec("q4e_expert_gemv_e4m3_block", &[Precision::Fp8E4M3])],
+        &[row_dec("q4e_expert_gemv_e4m3_block", &[Precision::Fp8E4M3])],
         false,
     ),
     // Router, combine and grouped GEMM are their own catalogue identities. Sharing Part::Moe
@@ -1147,12 +1404,12 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::GroupedMoeGemm,
         Image::Deepseek,
         &[
-            sym("b12x_mxfp4_moe_sm121", &[Precision::NvFp4]),
-            sym("b12x_mxfp4_moe_stored_sm121", &[Precision::NvFp4]),
-            sym("opt_moe_gate_up_sm121", &[Precision::NvFp4]),
-            sym("opt_moe_down_combine_sm121", &[Precision::NvFp4]),
-            sym("opt_mma_moe_gate_up", &[Precision::NvFp4]),
-            sym("opt_mma_moe_down", &[Precision::NvFp4]),
+            tc("b12x_mxfp4_moe_sm121", &[Precision::NvFp4]),
+            tc("b12x_mxfp4_moe_stored_sm121", &[Precision::NvFp4]),
+            tc("opt_moe_gate_up_sm121", &[Precision::NvFp4]),
+            tc("opt_moe_down_combine_sm121", &[Precision::NvFp4]),
+            tc("opt_mma_moe_gate_up", &[Precision::NvFp4]),
+            tc("opt_mma_moe_down", &[Precision::NvFp4]),
         ],
         true,
     ),
@@ -1162,12 +1419,12 @@ pub const CATALOGUE: &[PartKernel] = &[
         &[
             // These bodies decode packed E2M1 codes, so their operand class is NVFP4 alone.
             // A BF16 or F32 document has no routed-expert body here.
-            dec("q4e_expert_gate_up", &[Precision::NvFp4]),
-            dec("q4e_expert_down", &[Precision::NvFp4]),
+            row_dec("q4e_expert_gate_up", &[Precision::NvFp4]),
+            row_dec("q4e_expert_down", &[Precision::NvFp4]),
             // The token FP8 bodies serve a decode step and a short prefill chunk; a real chunk
             // resolves the grouped `q4p_moe_*_fp8` symbols below.
-            sym("q4e_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
-            sym("q4e_expert_down_fp8", &[Precision::Fp8E4M3]),
+            row("q4e_expert_gate_up_fp8", &[Precision::Fp8E4M3]),
+            row("q4e_expert_down_fp8", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
@@ -1175,29 +1432,29 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::GroupedMoeGemm,
         Image::PREFILL,
         &[
-            pre("q4p_moe_gate_up", &[Precision::NvFp4]),
-            pre("q4p_moe_down", &[Precision::NvFp4]),
-            pre("q4p_moe_rows_gate_up", &[Precision::NvFp4]),
-            pre("q4p_moe_rows_down", &[Precision::NvFp4]),
-            pre("q4p_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
+            tc_tile("q4p_moe_gate_up", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_down", &[Precision::NvFp4]),
+            tc_rows("q4p_moe_rows_gate_up", &[Precision::NvFp4]),
+            tc_rows("q4p_moe_rows_down", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_gate_up_fp8", &[Precision::Fp8E4M3]),
             pre("q4p_moe_swiglu_fp8", &[Precision::Fp8E4M3]),
-            pre("q4p_moe_down_fp8", &[Precision::Fp8E4M3]),
+            tc_tile("q4p_moe_down_fp8", &[Precision::Fp8E4M3]),
             // Inkling-2-Small's gate_up pass: the same body over an interleaved w13 with the
             // softcapped SwiGLU; its down pass is q4p_moe_down.
-            pre("q4p_moe_gate_up_capped", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_gate_up_capped", &[Precision::NvFp4]),
             // The same two passes over Inkling's MXFP8 layers (E4M3 bytes, a ue8m0 code a 32).
-            pre("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
-            pre("q4p_moe_down_mx8", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_gate_up_capped_mx8", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_down_mx8", &[Precision::MxFp8]),
             // The down passes over the row split's gathered runs, with no join before them.
-            pre("q4p_moe_down_runs", &[Precision::NvFp4]),
-            pre("q4p_moe_down_runs_mx8", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_down_runs", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_down_runs_mx8", &[Precision::MxFp8]),
             // The six passes' head-only forms (SPARKFLASH_INKLING_PLANES=head).
-            pre("q4p_moe_gate_up_capped_head", &[Precision::NvFp4]),
-            pre("q4p_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
-            pre("q4p_moe_down_head", &[Precision::NvFp4]),
-            pre("q4p_moe_down_mx8_head", &[Precision::MxFp8]),
-            pre("q4p_moe_down_runs_head", &[Precision::NvFp4]),
-            pre("q4p_moe_down_runs_mx8_head", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_gate_up_capped_head", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_gate_up_capped_mx8_head", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_down_head", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_down_mx8_head", &[Precision::MxFp8]),
+            tc_tile("q4p_moe_down_runs_head", &[Precision::NvFp4]),
+            tc_tile("q4p_moe_down_runs_mx8_head", &[Precision::MxFp8]),
         ],
         false,
     ),
@@ -1205,25 +1462,45 @@ pub const CATALOGUE: &[PartKernel] = &[
         Part::GroupedMoeGemm,
         Image::BLOCK_ROUTED_EXPERTS,
         &[
-            pre("glm_moe_fp8b128_mma", &[Precision::Fp8E4M3]),
+            tc_tile("glm_moe_fp8b128_mma", &[Precision::Fp8E4M3]),
             // `_bf16a` names the BF16 activations and accumulator, not the stored weights: the
             // body reads E4M3 codes with a 128x128 BF16 tile scale, so its operand class is FP8.
             // A BF16 document therefore has no routed-expert body in either pass.
-            pre("glm_moe_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
-            pre("glm_moe_q8_mma", &[Precision::Fp8E4M3]),
+            tc_tile("glm_moe_fp8b128_mma_bf16a", &[Precision::Fp8E4M3]),
+            tc_tile("glm_moe_q8_mma", &[Precision::Fp8E4M3]),
         ],
         false,
     ),
     sm121(
         Part::GroupedMoeGemm,
         Image::DECODE,
-        &[dec("q4e_expert_gemv_e4m3_block", &[Precision::Fp8E4M3])],
+        &[row_dec("q4e_expert_gemv_e4m3_block", &[Precision::Fp8E4M3])],
         false,
+    ),
+    // The draft's own plan builder (opt_moe_plan_sm121) sits beside the shared one; DeepSeek's
+    // entry is canonical as it is for every part DeepSeek implements.
+    sm121(
+        Part::MoePlan,
+        Image::Deepseek,
+        &[sym("opt_moe_plan_sm121", &[Precision::Bf16])],
+        true,
     ),
     sm121(
         Part::MoePlan,
         Image::MoePlan,
         &[sym("moe_plan", &[Precision::Bf16])],
+        false,
+    ),
+    // DeepSeek's own rank fold and the side-stream prefetch that runs during its all-reduce.
+    // The fold is the one-shot exchange's local sum (opt_sum_ranks_bf16); the prefetch is a
+    // hint that moves no arithmetic, kept here because it is queued against the collective.
+    sm121(
+        Part::Collective,
+        Image::Deepseek,
+        &[
+            sym("opt_sum_ranks_bf16", &[Precision::Bf16]),
+            sym("opt_rows_prefetch_l2", &[Precision::Bf16, Precision::F32]),
+        ],
         true,
     ),
     sm121(
@@ -1233,7 +1510,7 @@ pub const CATALOGUE: &[PartKernel] = &[
             "rocenante_oneshot_allreduce_bf16_tp4",
             &[Precision::Bf16],
         )],
-        true,
+        false,
     ),
     sm121(
         Part::Collective,
@@ -1279,6 +1556,18 @@ pub const CATALOGUE: &[PartKernel] = &[
             ),
             sym("mhc_entry_bf16", &[Precision::Bf16]),
             sym("mhc_ffn_seams", &[Precision::Bf16]),
+            // The layer seam's remaining bodies: the attention residual and FFN epilogue, the
+            // bulk seam derivation and the multi-row seam/post/tail/collapse forms.
+            sym("mhc_attn_residual", &[Precision::Bf16]),
+            sym("mhc_ffn_epilogue", &[Precision::Bf16]),
+            sym(
+                "opt_bulk_seam_derive",
+                &[Precision::Bf16, Precision::Fp8E4M3],
+            ),
+            elem_rows("opt_rows_mhc_post", &[Precision::Bf16]),
+            elem_rows("opt_rows_mhc_seam", &[Precision::Bf16]),
+            elem_rows("opt_rows_mhc_tail", &[Precision::Bf16]),
+            elem_rows("opt_rows_hc_pre_collapse", &[Precision::Bf16]),
         ],
         true,
     ),
@@ -1384,6 +1673,9 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("opt_rows_engram_post", &[Precision::Bf16]),
             sym("opt_rows_engram_wkv", &[Precision::Bf16]),
             sym("opt_rows_engram_wkv_s", &[Precision::Bf16]),
+            // The chunk wkv on the tensor cores and the split wkv's ranked row permute.
+            tc_bulk("opt_mma_fp8_rows_bf16o", &[Precision::MxFp8]),
+            elem_rows("opt_rows_rank_permute", &[Precision::Bf16]),
         ],
         true,
     ),
@@ -1430,6 +1722,28 @@ pub const CATALOGUE: &[PartKernel] = &[
             sym("opt_draft_head_fp8", &[Precision::Fp8E4M3]),
             sym("opt_draft_head_fp8t", &[Precision::Fp8E4M3]),
             sym("opt_draft_logits_fp8", &[Precision::Fp8E4M3]),
+            // The draft's tap capture, its normalise-and-quantise, and the three block-scaled
+            // MMA head-logit bodies (the tensor-core forms of opt_draft_logits).
+            elem_dec("opt_draft_taps", &[Precision::F32]),
+            elem_dec("opt_draft_norm_quant", &[Precision::Bf16, Precision::MxFp8]),
+            KernelSymbol::decode(
+                "opt_mma_bf16a_fp8row_f32o",
+                &[Precision::Fp8E4M3],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
+                "opt_mma_fp8_rowscale_f32o",
+                &[Precision::Fp8E4M3],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
+            KernelSymbol::decode(
+                "opt_mma_head_fp8t_f32o",
+                &[Precision::Fp8E4M3],
+                ComputeClass::TensorCore,
+                RowBand::ALL,
+            ),
         ],
         true,
     ),
@@ -1531,12 +1845,369 @@ pub const CATALOGUE: &[PartKernel] = &[
         Image::Dory,
         &[
             sym("dory_mlp_epilogue", &[Precision::Bf16]),
-            sym("dory_mma_wide", &[Precision::Bf16]),
-            sym("dory_mma_wide4", &[Precision::Bf16]),
+            tc_wide("dory_mma_wide", &[Precision::Bf16]),
+            tc_wide("dory_mma_wide4", &[Precision::Bf16]),
         ],
         false,
     ),
 ];
+
+/// One line in [WAIVERS]: a GEMM-class gap the stack may not close yet.
+///
+/// A waiver names the part, the precision and pass it stands for, the token-row band where the
+/// non-tensor-core body runs, and the evidence. `part: None` records a whole-arm property the
+/// catalogue cannot express (DeepSeek's three bit dependences). A band is where the waiver
+/// applies, not where the missing body would be; the assertion probes one token row and one
+/// prompt row, and a waiver covers a probe when the probe falls inside its band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiver {
+    /// The part the gap belongs to, or `None` for a whole-arm property.
+    pub part: Option<Part>,
+    /// The precision the gap belongs to, or `None` for every precision.
+    pub precision: Option<Precision>,
+    /// The pass the gap belongs to.
+    pub phase: KernelPhase,
+    /// The token-row band where the non-tensor-core body runs.
+    pub rows: RowBand,
+    /// Why the line stands: the registry entry or document that holds the number.
+    pub measurement: &'static str,
+}
+
+/// The catalogue's first waiver table.
+///
+/// Each line is a gap that exists today and is allowed to stand because closing it changes bits,
+/// or because no measurement has been recorded. A line citing a document names the line that
+/// holds the number; a line with no number says so. The lines below are grouped as the phase-3
+/// plan asks: GLM's and Inkling's row-GEMV decode, Dory's, the heads on row GEMVs, and
+/// DeepSeek's three bit dependences.
+pub const WAIVERS: &[Waiver] = &[
+    // The vocabulary head is a row dot product in every arm: the certified head, the per-row
+    // screen and Qwen's argmax slices are all row bodies. A tensor-core head exists nowhere yet.
+    Waiver {
+        part: Some(Part::LmHead),
+        precision: Some(Precision::Bf16),
+        phase: KernelPhase::Both,
+        rows: RowBand::ALL,
+        measurement: "heads are row GEMVs in every catalogue entry (cert_lm_head_sm121, \
+                      opt_lm_head, opt_rows_lm_head, q4e_argmax_*); no tensor-core head body and \
+                      no measurement recorded",
+    },
+    Waiver {
+        part: Some(Part::LmHead),
+        precision: Some(Precision::Fp8E4M3),
+        phase: KernelPhase::Both,
+        rows: RowBand::ALL,
+        measurement: "Qwen's FP8 head is the row body q4e_argmax_prob_slices; no tensor-core \
+                      head body and no measurement recorded",
+    },
+    // GLM's and Inkling's decode steps keep the row GEMV. Their prompt tiles start at nine rows
+    // (MAX_ROWS/BATCH_ROWS = 8), so the token band is the gap. The numbers are the row-count
+    // thresholds, not a speed measurement; none is recorded.
+    Waiver {
+        part: Some(Part::DenseGemm),
+        precision: Some(Precision::Bf16),
+        phase: KernelPhase::Decode,
+        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
+        measurement: "GLM keeps MAX_ROWS (8) row GEMV rows before glm_prefill_bf16_*; Inkling \
+                      keeps BATCH_ROWS (8) before its tile. Row band from the released \
+                      constants; no one-row measurement recorded",
+    },
+    Waiver {
+        part: Some(Part::DenseMlp),
+        precision: None,
+        phase: KernelPhase::Decode,
+        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
+        measurement: "GLM (MAX_ROWS = 8), Inkling (BATCH_ROWS = 8) and Dory (TOKEN_ROWS = 8) \
+                      keep the row GEMV on this band; Dory's dory_mma_wide starts at nine rows \
+                      (crates/sparkflash-model-dory/src/device.rs:60-62). No tensor-core \
+                      few-row body and no one-row measurement recorded",
+    },
+    // Dory's attention and head are outside this assertion's GEMM parts; its MLP gap is the
+    // DenseMlp line above. Its projections take q4e_gemv_bf16 on the same band.
+    Waiver {
+        part: Some(Part::DenseGemm),
+        precision: Some(Precision::Bf16),
+        phase: KernelPhase::Decode,
+        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
+        measurement: "Dory's projections keep q4e_gemv_bf16 on at most TOKEN_ROWS = 8 rows \
+                      (crates/sparkflash-model-dory/src/device.rs:1910, 2265-2296); no \
+                      tensor-core few-row body and no one-row measurement recorded",
+    },
+    // DeepSeek's row-GEMV decode bodies are the shared token bodies phase 3b will make common;
+    // today the catalogue has the m1 bodies beside the tile bodies.
+    Waiver {
+        part: Some(Part::DenseGemm),
+        precision: Some(Precision::MxFp8),
+        phase: KernelPhase::Decode,
+        rows: RowBand::at_most(1),
+        measurement: "DeepSeek launches b12x_mxfp8_gemv_m1_sm121 on the one-row band \
+                      (crates/sparkflash-deepseek-forward); the tile body exists from one row \
+                      and no one-row measurement of the tile is recorded",
+    },
+    // Moe f32 is the routed matvec's activation/arithmetic precision; no tensor-core body claims
+    // f32 in either pass.
+    Waiver {
+        part: Some(Part::Moe),
+        precision: Some(Precision::F32),
+        phase: KernelPhase::Both,
+        rows: RowBand::ALL,
+        measurement: "Inkling's routed experts are row matvecs (inkling_*_expert_matvec); no \
+                      tensor-core f32 routed body and no measurement recorded",
+    },
+    // The grouped FP8/MXFP8 tile is prefill-only; the token pass runs the row experts.
+    Waiver {
+        part: Some(Part::GroupedMoeGemm),
+        precision: Some(Precision::Fp8E4M3),
+        phase: KernelPhase::Decode,
+        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
+        measurement: "Qwen's q4e_expert_*_fp8 token experts are row bodies below \
+                      GEMM_MIN_BATCH = 64; the grouped FP8 tile is prefill-only \
+                      (crates/sparkflash-ops/src/parts.rs:1035-1038). No one-row measurement \
+                      recorded",
+    },
+    Waiver {
+        part: Some(Part::GroupedMoeGemm),
+        precision: Some(Precision::MxFp8),
+        phase: KernelPhase::Decode,
+        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
+        measurement: "Inkling's MXFP8 experts are row matvecs; the grouped MXFP8 bodies \
+                      (q4p_moe_*_mx8) are prefill-only. No one-row measurement recorded",
+    },
+    Waiver {
+        part: Some(Part::Moe),
+        precision: Some(Precision::Fp8E4M3),
+        phase: KernelPhase::Decode,
+        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
+        measurement: "Qwen's q4e_expert_*_fp8 token experts are row bodies below \
+                      GEMM_MIN_BATCH = 64; GLM's grouped FP8 tile is prefill-only. No one-row \
+                      measurement recorded",
+    },
+    Waiver {
+        part: Some(Part::Moe),
+        precision: Some(Precision::MxFp8),
+        phase: KernelPhase::Decode,
+        rows: RowBand::at_most(crate::gemv::GEMV_MAX_BATCH),
+        measurement: "Inkling's MXFP8 experts are row matvecs; the grouped MXFP8 bodies are \
+                      prefill-only. No one-row measurement recorded",
+    },
+    // DeepSeek's three bit dependences: documented properties of its paths, not missing bodies.
+    Waiver {
+        part: None,
+        precision: None,
+        phase: KernelPhase::Both,
+        rows: RowBand::ALL,
+        measurement: "DeepSeek's bulk path differs from its one-row path in the last bits \
+                      (docs/design.md:113)",
+    },
+    Waiver {
+        part: None,
+        precision: None,
+        phase: KernelPhase::Both,
+        rows: RowBand::ALL,
+        measurement: "a DeepSeek idle prompt over about 2.6K tokens moves its bits with the \
+                      chunk boundary (docs/optimization-strategy.md:497)",
+    },
+    Waiver {
+        part: None,
+        precision: None,
+        phase: KernelPhase::Both,
+        rows: RowBand::ALL,
+        measurement: "a DeepSeek request resumed from a reused lane can give different greedy \
+                      text than the same request prefilled whole (docs/NUMERICS.md:281)",
+    },
+];
+
+/// The part classes the catalogue assertion checks.
+///
+/// A part is GEMM-class when its arithmetic is a matrix product of weights: the dense projection,
+/// the dense MLP, the routed experts, the grouped expert GEMM and the vocabulary head.
+const fn is_gemm_class(part: Part) -> bool {
+    matches!(
+        part,
+        Part::DenseGemm | Part::DenseMlp | Part::Moe | Part::GroupedMoeGemm | Part::LmHead
+    )
+}
+
+/// Every precision a kernel can name.
+const PRECISIONS: [Precision; 5] = [
+    Precision::F32,
+    Precision::Bf16,
+    Precision::Fp8E4M3,
+    Precision::MxFp8,
+    Precision::NvFp4,
+];
+
+/// The row-count probe for the prompt pass (Qwen's chunk threshold, one bulk row count).
+const PROMPT_PROBE_ROWS: usize = crate::projection::QWEN_GEMM_MIN_BATCH;
+
+/// The row-count probe for the token pass.
+const TOKEN_PROBE_ROWS: usize = 1;
+
+const fn same_part(left: Part, right: Part) -> bool {
+    left as u8 == right as u8
+}
+
+const fn same_precision(left: Precision, right: Precision) -> bool {
+    left as u8 == right as u8
+}
+
+const fn same_class(left: ComputeClass, right: ComputeClass) -> bool {
+    left as u8 == right as u8
+}
+
+/// Whether a catalogue entry of `part` has a tensor-core body serving the probe.
+const fn has_tensor_body(
+    part: Part,
+    precision: Precision,
+    phase: KernelPhase,
+    rows: usize,
+) -> bool {
+    let mut entry_index = 0;
+    while entry_index < CATALOGUE.len() {
+        let entry = &CATALOGUE[entry_index];
+        if same_part(entry.part, part) {
+            let mut symbol_index = 0;
+            while symbol_index < entry.symbols.len() {
+                let symbol = &entry.symbols[symbol_index];
+                if same_class(symbol.class, ComputeClass::TensorCore)
+                    && symbol.serves(precision, phase, rows)
+                {
+                    return true;
+                }
+                symbol_index += 1;
+            }
+        }
+        entry_index += 1;
+    }
+    false
+}
+
+/// Whether any GEMM body of `part` claims `precision`.
+const fn part_accepts(part: Part, precision: Precision) -> bool {
+    let mut entry_index = 0;
+    while entry_index < CATALOGUE.len() {
+        let entry = &CATALOGUE[entry_index];
+        if same_part(entry.part, part) {
+            let mut symbol_index = 0;
+            while symbol_index < entry.symbols.len() {
+                let symbol = &entry.symbols[symbol_index];
+                if symbol.class.is_gemm() && symbol.accepts(precision) {
+                    return true;
+                }
+                symbol_index += 1;
+            }
+        }
+        entry_index += 1;
+    }
+    false
+}
+
+/// Whether a waiver line covers a probe.
+const fn waived(part: Part, precision: Precision, phase: KernelPhase, rows: usize) -> bool {
+    let mut index = 0;
+    while index < WAIVERS.len() {
+        let waiver = &WAIVERS[index];
+        let part_matches = match waiver.part {
+            Some(waiver_part) => same_part(waiver_part, part),
+            None => false,
+        };
+        let precision_matches = match waiver.precision {
+            Some(waiver_precision) => same_precision(waiver_precision, precision),
+            None => true,
+        };
+        if part_matches
+            && precision_matches
+            && waiver.phase.serves(phase)
+            && waiver.rows.contains(rows)
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Whether one GEMM-class part has a tensor-core body in both passes, at or below its accepted
+/// precisions, or a waiver for each gap.
+const fn gemm_part_has_bodies(part: Part) -> bool {
+    let mut index = 0;
+    while index < PRECISIONS.len() {
+        let precision = PRECISIONS[index];
+        if part_accepts(part, precision) {
+            if !has_tensor_body(part, precision, KernelPhase::Prefill, PROMPT_PROBE_ROWS)
+                && !waived(part, precision, KernelPhase::Prefill, PROMPT_PROBE_ROWS)
+            {
+                return false;
+            }
+            if !has_tensor_body(part, precision, KernelPhase::Decode, TOKEN_PROBE_ROWS)
+                && !waived(part, precision, KernelPhase::Decode, TOKEN_PROBE_ROWS)
+            {
+                return false;
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether one part is allowed by the catalogue assertion.
+///
+/// The match is exhaustive on purpose: adding a [Part] variant makes this module fail to compile
+/// until the new part is called GEMM-class or elementwise here. A GEMM-class part is then held to
+/// [gemm_part_has_bodies], while a non-GEMM part must also disagree with [is_gemm_class], so the
+/// two statements of the classification cannot drift apart.
+const fn part_bodies_ok(part: Part) -> bool {
+    match part {
+        Part::DenseGemm | Part::DenseMlp | Part::Moe | Part::GroupedMoeGemm | Part::LmHead => {
+            gemm_part_has_bodies(part)
+        }
+        Part::Embedding
+        | Part::RmsNorm
+        | Part::MlaAttention
+        | Part::Csa2Compression
+        | Part::SparseIndexer
+        | Part::GqaAttention
+        | Part::GdnScan
+        | Part::KdaScan
+        | Part::Activation
+        | Part::Rope
+        | Part::RelativeAttention
+        | Part::ShortConv
+        | Part::BlockAttentionResidual
+        | Part::SoftcappedActivation
+        | Part::Quantize
+        | Part::LayerNorm
+        | Part::MoeRouter
+        | Part::MoeCombine
+        | Part::MoePlan
+        | Part::Collective
+        | Part::HyperConnection
+        | Part::ManifoldHyperConnection
+        | Part::Engram
+        | Part::Ple
+        | Part::Mtp
+        | Part::Vision => !is_gemm_class(part),
+    }
+}
+
+/// Whether every part in [Part::ALL] satisfies the catalogue assertion.
+const fn every_part_has_bodies() -> bool {
+    let mut index = 0;
+    while index < Part::ALL.len() {
+        if !part_bodies_ok(Part::ALL[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const _: () = assert!(
+    every_part_has_bodies(),
+    "a GEMM-class part needs a tensor-core body for every precision it accepts in both passes, \
+     or a WAIVERS line naming the part, the row band and the measurement; a new Part variant \
+     must also be classified in part_bodies_ok"
+);
 
 /// The catalogue entries that implement part on target, in catalogue order.
 pub fn kernels(part: Part, target: Target) -> impl Iterator<Item = &'static PartKernel> {
@@ -1679,7 +2350,9 @@ const DORY_QWEN_SYMBOLS: &[&str] = &["q4e_embed", "q4e_gemv4_bf16", "q4e_gemv_bf
 /// reference: the Qwen3.5/3.6-MoE (`qwen3_5_moe`) arm reads the FP8 release, whose routed experts
 /// and wide dense projections are E4M3 on 128x128 tiles, but not the BF16 release's fused
 /// `mlp.experts.gate_up_proj`, which no device kernel reads yet. This is the one rule the CLI's
-/// dynamic route, the arm's own load and the web browser agree on.
+/// dynamic route, the arm's own load and the web browser agree on. A family no pack transcribes
+/// is the shared dense arm's ([DENSE_DEVICE_ARM]) when [dense_device_refusal] takes it and this
+/// build carries its kernels ([dense_device_images]).
 ///
 /// # Errors
 /// Why no device arm serves the checkpoint, so the host reference is its executor.
@@ -1719,9 +2392,15 @@ pub fn dynamic_device_arm(architecture: &Architecture) -> Result<&'static str, S
         return Ok("the Dory device arm");
     }
     if family != "qwen3_5_moe" {
-        return Err(format!(
-            "this build has no device arm for the {family} family"
-        ));
+        // A family no pack transcribes is the shared dense arm's when it is the dense
+        // grouped-query decoder that arm executes and this build carries its kernels.
+        if let Some(refusal) = dense_device_refusal(architecture) {
+            return Err(format!(
+                "this build has no device arm for the {family} family: {refusal}"
+            ));
+        }
+        dense_device_images()?;
+        return Ok(DENSE_DEVICE_ARM);
     }
     let tile = |format: WeightFormat| {
         matches!(
@@ -1750,6 +2429,419 @@ pub fn dynamic_device_arm(architecture: &Architecture) -> Result<&'static str, S
         ));
     }
     Ok("the Qwen3.5-MoE device arm")
+}
+
+/// The columns the shared dense arm's BF16 expert passes read at a time: an expert's width, and
+/// each rank's share of it, is whole runs of this many.
+pub const DENSE_BF16_EXPERT_RUN: usize = 8;
+
+/// The name [dynamic_device_arm] gives the shared dense arm.
+pub const DENSE_DEVICE_ARM: &str = "the shared dense device arm";
+
+/// The token-image kernels the shared dense arm launches.
+pub const DENSE_TOKEN_SYMBOLS: &[&str] = &[
+    "q4e_add",
+    "q4e_deinterleave",
+    "q4e_embed",
+    "q4e_gemv_bf16",
+    "q4e_gemv_tiled_e4m3_tile",
+    "q4e_rmsnorm",
+    "q4e_rope",
+    "q4e_sum_slots",
+    "q4e_swiglu",
+    "q4e_swiglu_clamped",
+    "q4e_zero",
+];
+
+/// The scan-image kernels the shared dense arm's Gated DeltaNet layers launch
+/// ([crate::gdn]): the conv and its history, the prep, the gated norm, and the scan at each head
+/// pair [crate::scan::ScanPlan] may resolve.
+pub const DENSE_GDN_SYMBOLS: &[&str] = &[
+    "q4p_gdn_conv",
+    "q4p_gdn_conv_state",
+    "q4p_gdn_gate",
+    "q4p_gdn_prep",
+    "q4p_gdn_scan",
+    "q4p_gdn_scan_128_256",
+    "q4p_gdn_scan_64_64",
+];
+
+/// The prefill-image kernel the shared dense arm's block-scaled FP8 prompt projections launch
+/// ([crate::projection::Fp8Tile]).
+pub const DENSE_FP8_TILE_SYMBOL: &str = "q4p_dense_fp8";
+
+/// The attention-image kernels the shared dense arm launches.
+pub const DENSE_ATTENTION_SYMBOLS: &[&str] =
+    &["q4e_attn_full", "q4e_attn_full_combine", "q4e_cache_bf16"];
+
+/// The routed-expert kernels the shared dense arm launches for an MoE layer: the router, the
+/// token path's BF16 and block-scaled FP8 expert passes (and their clamped forms) and the combine.
+pub const DENSE_MOE_SYMBOLS: &[&str] = &[
+    "q4e_expert_down_bf16",
+    "q4e_expert_down_fp8",
+    "q4e_expert_gate_up_bf16",
+    "q4e_expert_gate_up_bf16_clamped",
+    "q4e_expert_gate_up_fp8",
+    "q4e_expert_gate_up_fp8_clamped",
+    "q4e_moe_combine",
+    "q4e_route",
+];
+
+/// The most experts the shared arm's router and plan hold (`Q4E_MAX_EXPERTS`,
+/// `MOE_PLAN_MAX_EXPERTS`).
+pub const DENSE_MAX_EXPERTS: usize = crate::moe::MAX_EXPERTS;
+
+/// The most experts a token of the shared arm activates (`Q4E_MAX_TOPK`).
+pub const DENSE_MAX_TOP_K: usize = 64;
+
+/// The image entry of the shared wide tile the dense arm's prompt projections launch
+/// ([crate::projection::WideTile]); the Dory image carries it.
+pub const DENSE_WIDE_SYMBOL: &str = "dory_mma_wide";
+
+/// The largest head the split full attention takes (`Q4E_BLOCK`).
+pub const DENSE_MAX_HEAD_DIM: usize = 256;
+
+/// Whether this build's images carry every kernel the shared dense arm launches.
+///
+/// # Errors
+/// The image or the symbols this build is missing.
+pub fn dense_device_images() -> Result<(), String> {
+    for (image, symbols) in [
+        (Image::Qwen4Exp, DENSE_TOKEN_SYMBOLS),
+        (Image::Qwen4Attn, DENSE_ATTENTION_SYMBOLS),
+        (Image::Dory, &[DENSE_WIDE_SYMBOL][..]),
+        (Image::Qwen4Prefill, &[DENSE_FP8_TILE_SYMBOL][..]),
+        (Image::Qwen4Moe, DENSE_MOE_SYMBOLS),
+        (Image::Qwen4Scan, DENSE_GDN_SYMBOLS),
+        (Image::MoePlan, &["moe_plan"][..]),
+    ] {
+        if !image.available() {
+            return Err(format!(
+                "this build has no {image:?} cubin, which the shared dense arm launches from"
+            ));
+        }
+        let missing: Vec<&str> = symbols
+            .iter()
+            .copied()
+            .filter(|symbol| !image.exported_symbols().contains(symbol))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "the {image:?} image does not list the kernels the shared dense arm launches: \
+                 {missing:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Why the shared dense device arm cannot execute `architecture`, if it cannot.
+///
+/// The arm runs the host reference's arithmetic on the token image: a BF16 embedding, RMSNorm,
+/// grouped-query attention (with or without the per-head output gate and q/k norms, plain
+/// rotate-half RoPE over the leading rotated dimensions) or a Gated DeltaNet (the scan image's
+/// chunk kernels, every linear layer of one geometry), a dense SwiGLU or routed experts (a
+/// softmax, sigmoid or sqrt-softplus score, the top-k with or without renormalising, a routed
+/// scale, a shared expert with or without its sigmoid gate), a plain residual and the head, on
+/// one rank or as a tensor-parallel group's rank (each sharded axis split as [sparkflash_model::TpPlan]
+/// splits it, every branch's partial rows summed in rank order). Its projections and experts are BF16 or E4M3 under one inverse scale a 128 x 128
+/// tile, over widths of whole tiles; the embedding, the head and the norms are BF16. It is gated
+/// by a per-layer parity report against that reference, so it takes nothing the reference does
+/// not execute, and nothing the reference does that its kernels do not (a linear rotary rule,
+/// another activation, a clamp). Everything else is refused by name, and the host reference stays
+/// that checkpoint's executor.
+#[must_use]
+pub fn dense_device_refusal(architecture: &Architecture) -> Option<String> {
+    use sparkflash_model::architecture::{Activation, AttentionKind, Ffn, Residual};
+    if let Some(refusal) = host_reference_structure_refusal(architecture) {
+        return Some(refusal);
+    }
+    let dense_format = architecture.quantization.dense_format;
+    if !dense_arm_reads(dense_format) {
+        return Some(format!(
+            "its dense projections are {}, and the arm reads BF16 or 128 x 128 block-scaled FP8",
+            dense_format.name()
+        ));
+    }
+    let tiled = dense_format != WeightFormat::Bf16;
+    if tiled && !architecture.hidden_size.is_multiple_of(E4M3_TILE) {
+        return Some(format!(
+            "its block-scaled FP8 projections read whole {E4M3_TILE}-column scale tiles, and the \
+             hidden width {} is not one",
+            architecture.hidden_size
+        ));
+    }
+    if architecture.hidden_size == 0
+        || architecture.vocab_size == 0
+        || architecture.layers.is_empty()
+    {
+        return Some("the checkpoint declares an empty model".to_owned());
+    }
+    let whole = [
+        (architecture.looped.is_some(), "a looped recurrence"),
+        (architecture.inkling.is_some(), "Inkling-2's attention"),
+        (architecture.attention_bias, "attention biases"),
+    ];
+    if let Some((_, what)) = whole.iter().find(|(declared, _)| *declared) {
+        return Some(format!(
+            "it declares {what}, which the arm does not execute"
+        ));
+    }
+    // Every linear-attention layer takes the one scan kernel the arm loads for the first.
+    let first_gdn = architecture
+        .layers
+        .iter()
+        .find_map(|layer| match &layer.attention.kind {
+            AttentionKind::Gdn(gdn) => Some((layer.index, gdn)),
+            _ => None,
+        });
+    for layer in &architecture.layers {
+        let index = layer.index;
+        let attention = &layer.attention;
+        let kv_heads = match &attention.kind {
+            AttentionKind::Gqa { kv_heads, .. } => Some(*kv_heads),
+            AttentionKind::Gdn(gdn) => {
+                if let Some((first, geometry)) = first_gdn
+                    && geometry != gdn
+                {
+                    return Some(format!(
+                        "layer {index}'s Gated DeltaNet is not layer {first}'s, and the arm runs \
+                         every linear-attention layer on one scan"
+                    ));
+                }
+                if let Some(refusal) = dense_gdn_refusal(gdn) {
+                    return Some(format!("layer {index}'s Gated DeltaNet: {refusal}"));
+                }
+                None
+            }
+            _ => {
+                return Some(format!(
+                    "layer {index} is neither grouped-query attention nor a Gated DeltaNet, the \
+                     attentions the arm runs"
+                ));
+            }
+        };
+        let declared = [
+            (attention.window.is_some(), "a sliding window"),
+            (attention.compression.is_some(), "a compressed cache"),
+            (attention.indexer.is_some(), "a sparse indexer"),
+            (attention.rope.mrope_section.is_some(), "an mRoPE section"),
+            (!layer.sides.is_empty(), "a side table"),
+            (
+                !matches!(layer.residual, Residual::Plain),
+                "a widened residual",
+            ),
+        ];
+        if let Some((_, what)) = declared.iter().find(|(declared, _)| *declared) {
+            return Some(format!(
+                "layer {index} declares {what}, which the arm does not execute"
+            ));
+        }
+        if let Some(kv_heads) = kv_heads
+            && let Some(refusal) = dense_gqa_refusal(attention, kv_heads)
+        {
+            return Some(format!("layer {index}{refusal}"));
+        }
+        // The output projection's columns: the attended heads, or the linear attention's values.
+        let query_width = match &attention.kind {
+            AttentionKind::Gdn(gdn) => gdn.value_heads * gdn.value_dim,
+            _ => attention.heads * attention.head_dim,
+        };
+        let ffn_width = match &layer.ffn {
+            Ffn::Dense(dense) => dense.intermediate,
+            Ffn::Moe(moe) if moe.shared_experts > 0 => moe.shared_intermediate,
+            Ffn::Moe(_) => 0,
+        };
+        if tiled && !(query_width.is_multiple_of(E4M3_TILE) && ffn_width.is_multiple_of(E4M3_TILE))
+        {
+            return Some(format!(
+                "layer {index}'s block-scaled FP8 output and down projections read whole \
+                 {E4M3_TILE}-column scale tiles, and the attention width {query_width} or the MLP \
+                 width {ffn_width} is not one"
+            ));
+        }
+        match &layer.ffn {
+            Ffn::Dense(dense) if dense.activation == Activation::Silu => {}
+            Ffn::Dense(dense) => {
+                return Some(format!(
+                    "layer {index}'s MLP is {:?}, and the arm runs a SwiGLU",
+                    dense.activation
+                ));
+            }
+            Ffn::Moe(moe) => {
+                if let Some(refusal) = dense_moe_refusal(architecture, moe) {
+                    return Some(format!("layer {index}'s routed experts: {refusal}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Why the shared dense arm's split attention and rotary cannot execute a grouped-query layer's
+/// `attention` over `kv_heads`, if they cannot: the reason as it follows "layer N".
+fn dense_gqa_refusal(
+    attention: &sparkflash_model::architecture::Attention,
+    kv_heads: usize,
+) -> Option<String> {
+    if attention.heads == 0
+        || kv_heads == 0
+        || !attention.heads.is_multiple_of(kv_heads)
+        || attention.head_dim == 0
+        || attention.head_dim > DENSE_MAX_HEAD_DIM
+    {
+        return Some(format!(
+            "'s attention ({} heads over {kv_heads} key/value heads of {}) is not one the split \
+             attention takes (whole groups, heads of 1..={DENSE_MAX_HEAD_DIM})",
+            attention.heads, attention.head_dim
+        ));
+    }
+    let rope = &attention.rope;
+    if !rope.rotated_dims.min(attention.head_dim).is_multiple_of(2) {
+        return Some(format!(
+            " rotates {} dimensions a head, which is not even",
+            rope.rotated_dims
+        ));
+    }
+    if rope.rotated_dims >= 2
+        && let Some(scaling) = &rope.scaling
+        && !matches!(scaling.kind.to_ascii_lowercase().as_str(), "" | "default")
+    {
+        return Some(format!(
+            " declares rope.scaling {:?} (factor {}); the arm's rotary is the plain rule",
+            scaling.kind, scaling.factor
+        ));
+    }
+    None
+}
+
+/// Why the scan image's chunk kernels cannot execute `gdn`, if they cannot: a head pair the scan
+/// is not compiled for ([SCAN_HEAD_PAIRS]), a conv window past its history, key heads that do not
+/// divide the value heads, or an output gate other than SiLU or sigmoid.
+fn dense_gdn_refusal(gdn: &sparkflash_model::architecture::Gdn) -> Option<String> {
+    use sparkflash_model::architecture::Activation;
+    let heads = (gdn.key_dim, gdn.value_dim);
+    if !SCAN_HEAD_PAIRS.contains(&heads) {
+        return Some(format!(
+            "its (key, value) heads {heads:?} are not a pair the scan is compiled for \
+             {SCAN_HEAD_PAIRS:?}"
+        ));
+    }
+    let most = crate::gdn::CONV_HISTORY + 1;
+    if !(2..=most).contains(&gdn.conv_kernel) {
+        return Some(format!(
+            "its conv takes {} taps, and the scan carries 2..={most}",
+            gdn.conv_kernel
+        ));
+    }
+    if gdn.key_heads == 0
+        || gdn.value_heads == 0
+        || !gdn.value_heads.is_multiple_of(gdn.key_heads)
+        || gdn.value_heads / gdn.key_heads > gdn.key_dim
+    {
+        return Some(format!(
+            "its {} key heads do not divide its {} value heads into groups of at most {}",
+            gdn.key_heads, gdn.value_heads, gdn.key_dim
+        ));
+    }
+    if !matches!(gdn.output_gate, Activation::Silu | Activation::Sigmoid) {
+        return Some(format!(
+            "its output gate is {:?}, and the gated norm takes SiLU or sigmoid",
+            gdn.output_gate
+        ));
+    }
+    None
+}
+
+/// Whether the shared dense arm reads weights stored as `format`: BF16, or E4M3 codes under one
+/// inverse scale a 128 x 128 tile (the host reference's one FP8 arithmetic, whatever the release
+/// declares of its activations: both keep them f32).
+fn dense_arm_reads(format: WeightFormat) -> bool {
+    matches!(
+        format,
+        WeightFormat::Bf16
+            | WeightFormat::Fp8Tile {
+                block_m: E4M3_TILE,
+                block_n: E4M3_TILE,
+                ..
+            }
+    )
+}
+
+/// Why the shared dense arm's routed experts cannot execute `moe`, if they cannot.
+fn dense_moe_refusal(
+    architecture: &Architecture,
+    moe: &sparkflash_model::architecture::Moe,
+) -> Option<String> {
+    use sparkflash_model::architecture::{Activation, Score};
+    let format = architecture.quantization.expert_format;
+    if !dense_arm_reads(format) {
+        return Some(format!(
+            "they are {}, and the arm reads BF16 or 128 x 128 block-scaled FP8 experts",
+            format.name()
+        ));
+    }
+    if moe.activation != Activation::Silu {
+        return Some(format!(
+            "their MLP is {:?}, and the arm runs a SwiGLU",
+            moe.activation
+        ));
+    }
+    if moe.routed_experts == 0 || moe.routed_experts > DENSE_MAX_EXPERTS {
+        return Some(format!(
+            "{} experts is outside the router's 1..={DENSE_MAX_EXPERTS}",
+            moe.routed_experts
+        ));
+    }
+    if moe.active_experts == 0
+        || moe.active_experts > DENSE_MAX_TOP_K
+        || moe.active_experts > moe.routed_experts
+    {
+        return Some(format!(
+            "a token activates {} of {} experts, outside the router's 1..={DENSE_MAX_TOP_K}",
+            moe.active_experts, moe.routed_experts
+        ));
+    }
+    let hidden = architecture.hidden_size;
+    let (multiple, rows) = if format == WeightFormat::Bf16 {
+        (DENSE_BF16_EXPERT_RUN, "BF16 rows eight columns at a time")
+    } else {
+        (
+            E4M3_TILE,
+            "block-scaled FP8 rows a 128-column scale tile at a time",
+        )
+    };
+    if !hidden.is_multiple_of(multiple)
+        || moe.intermediate == 0
+        || !moe.intermediate.is_multiple_of(multiple)
+    {
+        return Some(format!(
+            "the expert passes read {rows}, and the hidden width {hidden} or the expert width {} \
+             is not a positive multiple of {multiple}",
+            moe.intermediate
+        ));
+    }
+    if moe.norm_topk
+        && moe.active_experts == 1
+        && moe.score != Score::Softmax
+        && !moe.selection_bias
+    {
+        return Some(
+            "one pick renormalised under an independent score: the router keeps its score (the \
+             top-k-above-one rule) where the host reference divides it to one"
+                .to_owned(),
+        );
+    }
+    if moe.shared_experts > 1 {
+        return Some(format!(
+            "{} shared experts; the arm adds one",
+            moe.shared_experts
+        ));
+    }
+    if moe.shared_experts == 0 && moe.shared_gated {
+        return Some("a shared-expert gate with no shared expert".to_owned());
+    }
+    None
 }
 
 /// Why the host reference backend cannot execute `architecture`, if it cannot.
@@ -1783,7 +2875,47 @@ pub fn host_reference_structure_refusal(architecture: &Architecture) -> Option<S
             names.join(", ")
         ));
     }
-    host_reference_rope_refusal(architecture)
+    host_reference_rope_refusal(architecture).or_else(|| host_reference_ffn_refusal(architecture))
+}
+
+/// The first layer whose MLP or routing rule the host reference does not apply.
+///
+/// The reference selects experts by score, or by score plus the `noaux_tc` correction bias
+/// ([sparkflash_weights::topk::noaux_top_k]), over every expert, and clamps a SwiGLU the release
+/// limits (`silu(min(gate, limit)) * clamp(up, -limit, limit)`, GLM's form). Group-limited
+/// selection (`n_group`, `topk_group`), a bias over a softmax score and a clamp on another
+/// activation would be computed as if undeclared, so they are refused at boot.
+#[must_use]
+pub fn host_reference_ffn_refusal(architecture: &Architecture) -> Option<String> {
+    use sparkflash_model::architecture::{Activation, Ffn, Score};
+    for layer in &architecture.layers {
+        let index = layer.index;
+        let (activation, clamp) = match &layer.ffn {
+            Ffn::Dense(dense) => (dense.activation, dense.clamp),
+            Ffn::Moe(moe) => {
+                if let Some(limit) = moe.group_limit {
+                    return Some(format!(
+                        "layer {index} picks its experts from the best {} of {} expert groups, \
+                         which the dynamic host path does not limit",
+                        limit.kept, limit.groups
+                    ));
+                }
+                if moe.selection_bias && moe.score == Score::Softmax {
+                    return Some(format!(
+                        "layer {index} adds a selection bias to a softmax score; the dynamic host \
+                         path adds it to independent (sigmoid or sqrt-softplus) scores"
+                    ));
+                }
+                (moe.activation, moe.clamp)
+            }
+        };
+        if clamp.is_some() && activation != Activation::Silu {
+            return Some(format!(
+                "layer {index} clamps a {activation:?} MLP; the dynamic host path clamps a SwiGLU"
+            ));
+        }
+    }
+    None
 }
 
 /// The first layer whose rotary scaling rule the host reference does not apply.
@@ -2041,6 +3173,15 @@ mod tests {
     use super::*;
     use crate::plan::PrecisionMask;
     use std::collections::HashSet;
+
+    /// The block-scaled FP8 declaration the Qwen3 FP8 releases write.
+    fn fp8() -> serde_json::Value {
+        serde_json::json!({
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128]
+        })
+    }
 
     const DEEPSEEK: &str =
         include_str!("../../sparkflash-model-deepseek-v41/config/deepseek_v41_flash.released.json");
@@ -2450,6 +3591,309 @@ mod tests {
         assert!(dynamic_device_arm(&other).is_err());
     }
 
+    /// A dense grouped-query family no pack names is the shared dense arm's, and what that arm
+    /// does not execute is refused by name.
+    #[test]
+    fn a_dense_gqa_family_is_the_shared_dense_arms_and_the_rest_is_named() {
+        let document = serde_json::json!({
+            "model_type": "acme_dense",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 256,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-6,
+            "hidden_act": "silu"
+        });
+        let parse = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut document = document.clone();
+            edit(&mut document);
+            Architecture::from_json(&document.to_string()).expect("the document parses")
+        };
+        let dense = parse(&|_| {});
+        assert_eq!(dense_device_refusal(&dense), None);
+        let tiled = parse(&|document| document["quantization_config"] = fp8());
+        assert!(matches!(
+            tiled.quantization.dense_format,
+            WeightFormat::Fp8Tile { .. }
+        ));
+        assert_eq!(dense_device_refusal(&tiled), None, "FP8 projections");
+        let arm = dynamic_device_arm(&dense);
+        if dense_device_images().is_ok() {
+            assert_eq!(arm, Ok(DENSE_DEVICE_ARM));
+        } else {
+            assert!(arm.expect_err("no images, no arm").contains("cubin"));
+        }
+        for (edit, named) in [
+            (
+                &(|document: &mut serde_json::Value| {
+                    document["sliding_window"] = serde_json::json!(128);
+                    document["use_sliding_window"] = serde_json::json!(true);
+                }) as &dyn Fn(&mut serde_json::Value),
+                "sliding window",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["rope_scaling"] = serde_json::json!({"type": "linear", "factor": 2.0});
+                },
+                "rope.scaling",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["hidden_act"] = serde_json::json!("gelu");
+                },
+                "SwiGLU",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["attention_bias"] = serde_json::json!(true);
+                },
+                "attention biases",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["head_dim"] = serde_json::json!(512);
+                },
+                "heads of 1..=256",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["quantization_config"] = fp8();
+                    document["intermediate_size"] = serde_json::json!(544);
+                },
+                "the MLP width 544",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["quantization_config"] =
+                        serde_json::json!({"quant_method": "fp8", "weight_block_size": [64, 64]});
+                },
+                "BF16 or 128 x 128 block-scaled FP8",
+            ),
+        ] {
+            let architecture = parse(edit);
+            let refusal = dense_device_refusal(&architecture)
+                .or_else(|| host_reference_structure_refusal(&architecture))
+                .expect("the shape is refused");
+            assert!(refusal.contains(named), "{named}: {refusal}");
+        }
+    }
+
+    /// A hybrid family's Gated DeltaNet layers are the shared dense arm's at every head pair the
+    /// scan is compiled for, and what its chunk kernels do not execute is refused by name.
+    #[test]
+    fn gated_deltanet_layers_are_the_shared_dense_arms_and_the_rest_is_named() {
+        let document = serde_json::json!({
+            "model_type": "acme_hybrid",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 4,
+            "layer_types": [
+                "linear_attention", "full_attention", "linear_attention", "full_attention"
+            ],
+            "linear_conv_kernel_dim": 4,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 256,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-6,
+            "hidden_act": "silu"
+        });
+        let parse = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut document = document.clone();
+            edit(&mut document);
+            Architecture::from_json(&document.to_string()).expect("the document parses")
+        };
+        let hybrid = parse(&|_| {});
+        assert!(matches!(
+            hybrid.layers[0].attention.kind,
+            sparkflash_model::architecture::AttentionKind::Gdn(_)
+        ));
+        assert_eq!(dense_device_refusal(&hybrid), None);
+        for (key, dim) in [(64, 64), (128, 256)] {
+            let pair = parse(&|document| {
+                document["linear_key_head_dim"] = serde_json::json!(key);
+                document["linear_value_head_dim"] = serde_json::json!(dim);
+                document["output_gate_type"] = serde_json::json!("sigmoid");
+            });
+            assert_eq!(dense_device_refusal(&pair), None, "({key}, {dim})");
+        }
+        let tiled = parse(&|document| document["quantization_config"] = fp8());
+        assert_eq!(dense_device_refusal(&tiled), None, "FP8 projections");
+        for (edit, named) in [
+            (
+                &(|document: &mut serde_json::Value| {
+                    document["linear_value_head_dim"] = serde_json::json!(96);
+                }) as &dyn Fn(&mut serde_json::Value),
+                "a pair the scan is compiled for",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["linear_conv_kernel_dim"] = serde_json::json!(10);
+                },
+                "2..=9",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["linear_num_value_heads"] = serde_json::json!(3);
+                },
+                "do not divide",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["output_gate_type"] = serde_json::json!("gelu");
+                },
+                "SiLU or sigmoid",
+            ),
+        ] {
+            let architecture = parse(edit);
+            let refusal = dense_device_refusal(&architecture)
+                .or_else(|| host_reference_structure_refusal(&architecture))
+                .expect("the shape is refused");
+            assert!(refusal.contains(named), "{named}: {refusal}");
+        }
+    }
+
+    /// A routed family's BF16 experts are the shared dense arm's under any score, and what its
+    /// router and expert passes do not execute is refused by name.
+    #[test]
+    fn routed_bf16_experts_are_the_shared_dense_arms_and_the_rest_is_named() {
+        let document = serde_json::json!({
+            "model_type": "acme_moe",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 256,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 256,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-6,
+            "hidden_act": "silu"
+        });
+        let parse = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut document = document.clone();
+            edit(&mut document);
+            Architecture::from_json(&document.to_string()).expect("the document parses")
+        };
+        assert_eq!(dense_device_refusal(&parse(&|_| {})), None);
+        let tiled = parse(&|document| document["quantization_config"] = fp8());
+        assert!(matches!(
+            tiled.quantization.expert_format,
+            WeightFormat::Fp8Tile { .. }
+        ));
+        assert_eq!(dense_device_refusal(&tiled), None, "FP8 experts");
+        for score in ["sigmoid", "sqrtsoftplus"] {
+            let independent = parse(&|document| {
+                document["scoring_func"] = serde_json::json!(score);
+                document["norm_topk_prob"] = serde_json::json!(false);
+                document["routed_scaling_factor"] = serde_json::json!(2.5);
+            });
+            assert_eq!(dense_device_refusal(&independent), None, "{score}");
+        }
+        // GLM's router and SwiGLU: the noaux_tc correction bias over a sigmoid score (one pick
+        // included: it keeps its score, the top-k-above-one rule), one group of every expert, and
+        // a clamp on every MLP.
+        for picks in [1, 2] {
+            let noaux = parse(&|document| {
+                document["scoring_func"] = serde_json::json!("sigmoid");
+                document["topk_method"] = serde_json::json!("noaux_tc");
+                document["n_group"] = serde_json::json!(1);
+                document["topk_group"] = serde_json::json!(1);
+                document["num_experts_per_tok"] = serde_json::json!(picks);
+                document["swiglu_limit"] = serde_json::json!(7.0);
+            });
+            let sparkflash_model::architecture::Ffn::Moe(moe) = &noaux.layers[0].ffn else {
+                panic!("a routed layer");
+            };
+            assert!(moe.selection_bias && moe.group_limit.is_none() && moe.clamp == Some(7.0));
+            assert_eq!(dense_device_refusal(&noaux), None, "noaux_tc at {picks}");
+        }
+        for (edit, named) in [
+            (
+                &(|document: &mut serde_json::Value| {
+                    document["scoring_func"] = serde_json::json!("sigmoid");
+                    document["topk_method"] = serde_json::json!("noaux_tc");
+                    document["n_group"] = serde_json::json!(4);
+                    document["topk_group"] = serde_json::json!(2);
+                }) as &dyn Fn(&mut serde_json::Value),
+                "best 2 of 4 expert groups",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["topk_method"] = serde_json::json!("noaux_tc");
+                },
+                "selection bias to a softmax score",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["hidden_act"] = serde_json::json!("gelu");
+                    document["swiglu_limit"] = serde_json::json!(7.0);
+                },
+                "clamps a",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["num_experts"] = serde_json::json!(1024);
+                },
+                "outside the router's 1..=512",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["num_experts_per_tok"] = serde_json::json!(9);
+                },
+                "a token activates 9 of 8",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["moe_intermediate_size"] = serde_json::json!(132);
+                },
+                "multiple of 8",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["quantization_config"] = fp8();
+                    document["moe_intermediate_size"] = serde_json::json!(192);
+                },
+                "positive multiple of 128",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["quantization_config"] = serde_json::json!({"quant_method": "nvfp4"});
+                },
+                "BF16 or 128 x 128 block-scaled FP8",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["scoring_func"] = serde_json::json!("sigmoid");
+                    document["num_experts_per_tok"] = serde_json::json!(1);
+                },
+                "one pick renormalised",
+            ),
+            (
+                &|document: &mut serde_json::Value| {
+                    document["n_shared_experts"] = serde_json::json!(2);
+                },
+                "2 shared experts",
+            ),
+        ] {
+            let refusal = dense_device_refusal(&parse(edit)).expect("the shape is refused");
+            assert!(refusal.contains(named), "{named}: {refusal}");
+        }
+    }
+
     /// Qwen3.6-35B-A3B is a covered host family: its vision tower and MTP stage are stored but
     /// not executed, and its 128x128 E4M3 weights are tile-scaled rather than opaque codes.
     #[test]
@@ -2792,5 +4236,99 @@ mod tests {
         let refusal =
             host_reference_rope_refusal(&architecture).expect("a non-unit default is refused");
         assert!(refusal.contains("default with factor 4"), "{refusal}");
+    }
+
+    #[test]
+    fn the_gemm_class_list_is_the_matrix_product_parts() {
+        for part in [
+            Part::DenseGemm,
+            Part::DenseMlp,
+            Part::Moe,
+            Part::GroupedMoeGemm,
+            Part::LmHead,
+        ] {
+            assert!(is_gemm_class(part), "{part} is GEMM-class");
+        }
+        for part in Part::ALL {
+            if !is_gemm_class(*part) {
+                assert!(
+                    !matches!(
+                        part,
+                        Part::DenseGemm
+                            | Part::DenseMlp
+                            | Part::Moe
+                            | Part::GroupedMoeGemm
+                            | Part::LmHead
+                    ),
+                    "{part} needs an assertion"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_waiver_table_names_the_released_gaps() {
+        for waiver in WAIVERS {
+            assert!(
+                !waiver.measurement.trim().is_empty(),
+                "a waiver line must name its evidence"
+            );
+            assert!(
+                waiver.rows.first <= waiver.rows.last,
+                "a waiver's row band must be ordered"
+            );
+        }
+        let has = |part: Part, phase: KernelPhase| {
+            WAIVERS
+                .iter()
+                .any(|waiver| waiver.part == Some(part) && waiver.phase.serves(phase))
+        };
+        // GLM's and Inkling's row-GEMV decode.
+        assert!(has(Part::DenseGemm, KernelPhase::Decode));
+        assert!(has(Part::DenseMlp, KernelPhase::Decode));
+        assert!(has(Part::Moe, KernelPhase::Decode));
+        // Dory's decode is the DenseMlp/DenseGemm row band above.
+        assert!(WAIVERS.iter().any(|waiver| {
+            waiver
+                .measurement
+                .contains("dory_mma_wide starts at nine rows")
+        }));
+        // The heads on row GEMVs.
+        assert!(has(Part::LmHead, KernelPhase::Both));
+        // DeepSeek's three bit dependences cite the documents that hold the numbers.
+        for document in [
+            "docs/design.md:113",
+            "docs/optimization-strategy.md:497",
+            "docs/NUMERICS.md:281",
+        ] {
+            assert!(
+                WAIVERS
+                    .iter()
+                    .any(|waiver| waiver.part.is_none() && waiver.measurement.contains(document)),
+                "{document} is cited"
+            );
+        }
+    }
+
+    #[test]
+    fn every_catalogue_gemm_class_body_has_a_pass_band() {
+        for entry in CATALOGUE {
+            for symbol in entry.symbols {
+                if !symbol.class.is_gemm() {
+                    continue;
+                }
+                assert!(
+                    symbol.rows.first >= 1 && symbol.rows.first <= symbol.rows.last,
+                    "{} has an empty row band",
+                    symbol.name
+                );
+                assert!(
+                    symbol.phase.serves(KernelPhase::Decode)
+                        || symbol.phase.serves(KernelPhase::Prefill),
+                    "{} serves no pass",
+                    symbol.name
+                );
+            }
+        }
     }
 }

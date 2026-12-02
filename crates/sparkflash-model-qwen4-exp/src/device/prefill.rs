@@ -49,7 +49,9 @@
 
 use sparkflash_kernels::cuda_driver::{Cuda, Deviceptr, Kernel};
 use sparkflash_model::BackendError;
-use sparkflash_ops::OpPlan;
+use sparkflash_ops::{OpPlan, gdn};
+// The routed experts' plan, grouped tile and item count are the shared rule.
+use sparkflash_ops::moe::{MAX_EXPERTS as MOE_MAX_EXPERTS, MoePlanCall, grouped};
 use sparkflash_ops::projection::{Fp8Tile, SPLIT_STAGE, SplitTile, fp8_tile_fits, split_k_slices};
 
 use super::{
@@ -112,31 +114,11 @@ pub const MIN_PREFILL_CHUNK: usize = 16;
 /// scores are a context's worth of floats, so their scratch is sized for this many rows only.
 pub const ATTENTION_CHUNK: usize = 128;
 
-/// Routed (token, slot) rows per expert item (Q4P_MOE_ROWS).
-const MOE_ROWS: usize = 32;
-/// The plan's shared histogram (Q4P_MAX_EXPERTS).
-const MOE_MAX_EXPERTS: usize = 512;
-/// Intermediate columns a gate_up CTA covers: 64 gate rows and the matching 64 up rows.
-const MOE_GATE_UP_COLUMNS: usize = 64;
-/// Output columns a down CTA covers (Q4P_BN).
-const MOE_DOWN_COLUMNS: usize = 128;
-/// K per pipeline stage (Q4P_BK): four 16-column E4M3 scale groups.
-const MOE_K_STAGE: usize = 64;
-/// q4p_moe_rows' intermediate (gate_up) and output (down) columns a CTA: four warps of 8 and 16.
-const MOE_ROWS_GATE_UP_COLUMNS: usize = 32;
-const MOE_ROWS_DOWN_COLUMNS: usize = 64;
-/// The K a q4p_moe_rows lane reads at once: two stages, 16 bytes of a packed row.
-const MOE_ROWS_K: usize = 2 * MOE_K_STAGE;
 // The scan geometry lives in the shared op library so the Qwen and GLM arms cannot drift.
 pub use sparkflash_ops::gdn::{
-    CONV_HISTORY, GDN_KEY, GDN_QK_ROW, GDN_VALUE, gdn_scan_shape, gdn_scan_shape_for,
+    CONV_HISTORY, GDN_KEY, GDN_QK_ROW, GDN_VALUE, gdn_qk_row, gdn_scan_shape, gdn_scan_shape_for,
 };
 
-/// The floats q4p_gdn_prep stages for one (token, key head): q then k, each key_dim wide with
-/// four padding floats after every 32 (Q4P_GDN_ROW).
-pub fn gdn_qk_row(key_dim: usize) -> usize {
-    2 * (key_dim + key_dim / 8)
-}
 /// q4p_dense_rows' rows (one m16 tile) and columns (four warps of 8) a CTA, for launches of fewer
 /// than GEMM_MIN_BATCH rows.
 const DENSE_ROWS_TILE: usize = 16;
@@ -444,7 +426,7 @@ impl PrefillScratch {
         total: &mut usize,
     ) -> Result<Self, String> {
         let slots = chunk * config.num_experts_per_tok;
-        let items = slots.div_ceil(MOE_ROWS) + config.num_experts.min(slots);
+        let items = grouped::items(slots, config.num_experts);
         Ok(Self {
             expert_input: cuda.alloc((chunk * config.hidden_size * 4).max(4), total)?,
             items: cuda.alloc(items.max(1) * 16, total)?,
@@ -459,12 +441,7 @@ impl PrefillScratch {
             // The most items the plan can write is ceil(slots / 32) + experts; each is padded
             // to the 32-row item and holds gate and up.
             moe_gate_up: cuda.alloc(
-                ((slots.div_ceil(MOE_ROWS) + config.num_experts.min(slots))
-                    * MOE_ROWS
-                    * 2
-                    * config.moe_intermediate_size
-                    * 4)
-                .max(4),
+                (items * grouped::ITEM_ROWS * 2 * config.moe_intermediate_size * 4).max(4),
                 total,
             )?,
         })
@@ -792,8 +769,24 @@ impl DeviceSequence {
     ) -> Result<(), BackendError> {
         let mut columns = 0usize;
         let mut matrices = [0u64; 20];
+        // Each matrix's packed copy (rows, offsets, escapes, row stride), zeros for its BF16 rows.
+        let mut packed = [0u64; 16];
         let (mut partials, mut tiles) = (0usize, 0usize);
         for (slot, &(matrix, output, segments)) in group.iter().enumerate() {
+            if let Some(copy) = self
+                .backend
+                .packed
+                .get(matrix.pointer)
+                .filter(|copy| copy.admits(matrix.rows, matrix.columns, input).is_ok())
+            {
+                let [rows, offsets, entries] = copy.planes();
+                packed[slot * 4..slot * 4 + 4].copy_from_slice(&[
+                    rows,
+                    offsets,
+                    entries,
+                    copy.row_bytes() as u64,
+                ]);
+            }
             let target = if segments > 1 {
                 self.gemm_partials.offset(partials * 4)
             } else {
@@ -862,6 +855,7 @@ impl DeviceSequence {
         args.extend_from_slice(&matrices);
         args.extend_from_slice(&[columns as u64, riders.len() as u64]);
         args.extend_from_slice(&riding);
+        args.extend_from_slice(&packed);
         self.launch(
             self.backend.kernels.prefill.dense_rows,
             (
@@ -969,11 +963,12 @@ impl DeviceSequence {
         let hidden = config.hidden_size;
         let intermediate = config.moe_intermediate_size;
         if !part("experts")
-            || !hidden.is_multiple_of(MOE_DOWN_COLUMNS)
-            || !hidden.is_multiple_of(MOE_K_STAGE)
-            || !intermediate.is_multiple_of(MOE_GATE_UP_COLUMNS)
-            || !intermediate.is_multiple_of(MOE_K_STAGE)
-            || config.num_experts > MOE_MAX_EXPERTS
+            || !grouped::fits(
+                hidden,
+                intermediate,
+                (hidden, intermediate),
+                config.num_experts,
+            )
         {
             return Ok(false);
         }
@@ -990,62 +985,33 @@ impl DeviceSequence {
         )?;
         // The most items the plan can write, and the grid's bound: past the count it wrote, a
         // CTA returns before touching anything.
-        let items = (slots.div_ceil(MOE_ROWS) + config.num_experts.min(slots)) as u32;
-        self.launch(
-            kernels.moe_plan,
-            (1, 1, 1),
-            (
-                sparkflash_model::active_profile().plan.block_threads(),
-                1,
-                1,
-            ),
-            &[
-                self.expert_indices.0,
-                self.expert_perm.0,
-                scratch.items.0,
-                scratch.item_count.0,
-                0,
-                slots as u64,
-                config.num_experts as u64,
-                topk as u64,
-                MOE_ROWS as u64,
-                items as u64,
-                0,
-                // A slot routed to no expert is left out of the items, and its partial row
-                // is zeroed so the combine still sums one row per slot.
-                2,
-                0,
-                0,
-                0,
-                0,
-                self.expert_accumulator.0,
-                hidden as u64,
-            ],
-        )?;
-        let rows = batch < GEMM_MIN_BATCH
-            && hidden.is_multiple_of(MOE_ROWS_K)
-            && intermediate.is_multiple_of(MOE_ROWS_K);
-        let (gate_up, gate_up_columns, down, down_columns, block) = if rows {
-            (
-                kernels.moe_rows_gate_up,
-                MOE_ROWS_GATE_UP_COLUMNS,
-                kernels.moe_rows_down,
-                MOE_ROWS_DOWN_COLUMNS,
-                (128, 1, 1),
-            )
+        let items = grouped::items(slots, config.num_experts);
+        // A slot routed to no expert is left out of the items, and its partial row
+        // is zeroed so the combine still sums one row per slot.
+        let plan = MoePlanCall::items(
+            self.expert_indices.0,
+            self.expert_perm.0,
+            (scratch.items.0, scratch.item_count.0),
+            (slots, config.num_experts, topk),
+            grouped::ITEM_ROWS,
+            items,
+        )
+        .zeroing(self.expert_accumulator.0, hidden);
+        let (grid, block) = MoePlanCall::launch();
+        self.launch(kernels.moe_plan, grid, block, &plan.args())?;
+        let items = items as u32;
+        let rows = batch < GEMM_MIN_BATCH && grouped::rows_fit(hidden, intermediate);
+        let (gate_up, down) = if rows {
+            (kernels.moe_rows_gate_up, kernels.moe_rows_down)
         } else {
-            (
-                kernels.moe_gate_up,
-                MOE_GATE_UP_COLUMNS,
-                kernels.moe_down,
-                MOE_DOWN_COLUMNS,
-                (256, 1, 1),
-            )
+            (kernels.moe_gate_up, kernels.moe_down)
         };
+        let ((gate_up_grid, gate_up_block), (down_grid, down_block)) =
+            grouped::grids(intermediate, hidden, items, rows);
         self.launch(
             gate_up,
-            ((intermediate / gate_up_columns) as u32, items, 1),
-            block,
+            gate_up_grid,
+            gate_up_block,
             &[
                 table.0,
                 scales.0,
@@ -1063,8 +1029,8 @@ impl DeviceSequence {
         )?;
         self.launch(
             down,
-            ((hidden / down_columns) as u32, items, 1),
-            block,
+            down_grid,
+            down_block,
             &[
                 table.0,
                 scales.0,
@@ -1123,36 +1089,19 @@ impl DeviceSequence {
         let scratch = &self.prefill;
         let topk = config.num_experts_per_tok;
         let slots = batch * topk;
-        let items = (slots.div_ceil(MOE_ROWS) + config.num_experts.min(slots)) as u32;
-        self.launch(
-            kernels.moe_plan,
-            (1, 1, 1),
-            (
-                sparkflash_model::active_profile().plan.block_threads(),
-                1,
-                1,
-            ),
-            &[
-                self.expert_indices.0,
-                self.expert_perm.0,
-                scratch.items.0,
-                scratch.item_count.0,
-                0,
-                slots as u64,
-                config.num_experts as u64,
-                topk as u64,
-                MOE_ROWS as u64,
-                items as u64,
-                0,
-                2,
-                0,
-                0,
-                0,
-                0,
-                self.expert_accumulator.0,
-                hidden as u64,
-            ],
-        )?;
+        let items = grouped::items(slots, config.num_experts);
+        let plan = MoePlanCall::items(
+            self.expert_indices.0,
+            self.expert_perm.0,
+            (scratch.items.0, scratch.item_count.0),
+            (slots, config.num_experts, topk),
+            grouped::ITEM_ROWS,
+            items,
+        )
+        .zeroing(self.expert_accumulator.0, hidden);
+        let (grid, block) = MoePlanCall::launch();
+        self.launch(kernels.moe_plan, grid, block, &plan.args())?;
+        let items = items as u32;
         // Gate and up share the one gate_up buffer: gate in the first `intermediate` columns,
         // up in the second.
         for (matrix, at) in [(0u64, 0usize), (2u64, intermediate)] {
@@ -1246,40 +1195,27 @@ impl DeviceSequence {
             return Ok(false);
         }
         let config = &self.backend.config;
-        let taps = config.linear_conv_kernel_dim;
-        let heads = config.linear_num_value_heads;
-        let width = config.linear_conv_width();
+        let geometry = config.gdn_geometry();
+        let conv = (geometry.conv_width(), geometry.taps);
         let kernels = &self.backend.kernels.prefill;
         let [conv_out, ..] = inputs;
-        let columns = width.div_ceil(256).max(1) as u32;
-        self.launch(
-            kernels.gdn_conv,
-            (columns, batch as u32, 1),
-            (256, 1, 1),
-            &[
-                self.linear_qkv.0,
-                conv_state.0,
-                conv_weight.0,
-                conv_out.0,
-                width as u64,
-                taps as u64,
-            ],
-        )?;
-        self.launch(
-            kernels.gdn_conv_state,
-            (columns, 1, 1),
-            (256, 1, 1),
-            &[
-                self.linear_qkv.0,
-                conv_state.0,
-                width as u64,
-                taps as u64,
-                batch as u64,
-                snapshot,
-                snapshot_rows as u64,
-                region_stride,
-            ],
-        )?;
+        let call = gdn::conv_rows(
+            self.linear_qkv.0,
+            conv_state.0,
+            conv_weight.0,
+            conv_out.0,
+            conv,
+            batch,
+        );
+        self.launch(kernels.gdn_conv, call.grid, call.block, &call.args)?;
+        let call = gdn::conv_history(
+            self.linear_qkv.0,
+            conv_state.0,
+            conv,
+            batch,
+            (snapshot, snapshot_rows, region_stride),
+        );
+        self.launch(kernels.gdn_conv_state, call.grid, call.block, &call.args)?;
         self.prof_mark("gdn_conv")?;
         self.gdn_recurrence(
             a_log,
@@ -1288,21 +1224,19 @@ impl DeviceSequence {
             (recurrent_state, recurrent_out),
             batch,
         )?;
-        self.launch(
-            kernels.gdn_gate,
-            (heads as u32, batch as u32, 1),
-            (config.linear_value_head_dim as u32, 1, 1),
-            &[
+        let call = gdn::gated_norm(
+            (
                 self.linear_out.0,
                 self.linear_z.0,
                 norm.0,
                 self.linear_out.0,
-                heads as u64,
-                config.linear_value_head_dim as u64,
-                u64::from((config.rms_norm_eps as f32).to_bits()),
-                u64::from(config.output_gate_is_sigmoid()),
-            ],
-        )?;
+            ),
+            (geometry.heads, geometry.value_dim),
+            config.rms_norm_eps as f32,
+            config.output_gate_is_sigmoid(),
+            batch,
+        );
+        self.launch(kernels.gdn_gate, call.grid, call.block, &call.args)?;
         self.prof_mark("gdn_recur")?;
         Ok(true)
     }
@@ -1323,33 +1257,20 @@ impl DeviceSequence {
         if !self.gdn_fits() {
             return Ok(false);
         }
-        let config = &self.backend.config;
-        let key_heads = config.linear_num_key_heads;
-        let heads = config.linear_num_value_heads;
-        let groups = config.value_groups();
-        let key_width = config.linear_key_width();
+        let geometry = self.backend.config.gdn_geometry();
         let kernels = &self.backend.kernels.prefill;
         let scratch = &self.prefill;
-        self.launch(
-            kernels.gdn_prep,
-            (key_heads as u32, rows as u32, 1),
-            (config.linear_key_head_dim as u32, 1, 1),
-            &[
-                conv.0,
-                a.0,
-                b.0,
-                a_log.0,
-                dt_bias.0,
-                scratch.gdn_qk.0,
-                scratch.gdn_decay_beta.0,
-                key_width as u64,
-                key_heads as u64,
-                heads as u64,
-                config.linear_value_head_dim as u64,
-                groups as u64,
-            ],
-        )?;
-        let value_dim = config.linear_value_head_dim;
+        let call = geometry.prep(
+            conv.0,
+            a.0,
+            b.0,
+            a_log.0,
+            dt_bias.0,
+            scratch.gdn_qk.0,
+            scratch.gdn_decay_beta.0,
+            rows,
+        );
+        self.launch(kernels.gdn_prep, call.grid, call.block, &call.args)?;
         // The plan's scan: its kernel for the head widths and its grid ([ScanPlan]).
         let plan = match &self.backend.gdn_scan {
             Ok(Some(plan)) => plan,
@@ -1367,28 +1288,13 @@ impl DeviceSequence {
             .map_err(|error| BackendError::new("qwen4_prefill", error))?;
         // The verify's windows are the conv's snapshot; the recurrent state is replayed rather
         // than saved a row at a time, so the scan writes no snapshot of its own.
-        self.launch(
-            scan,
-            launch.grid,
-            launch.block,
-            &[
-                scratch.gdn_qk.0,
-                scratch.gdn_decay_beta.0,
-                conv.0,
-                from.0,
-                to.0,
-                self.linear_out.0,
-                key_width as u64,
-                key_heads as u64,
-                heads as u64,
-                value_dim as u64,
-                groups as u64,
-                rows as u64,
-                0,
-                0,
-                0,
-            ],
-        )?;
+        let args = geometry.scan_args(
+            (scratch.gdn_qk.0, scratch.gdn_decay_beta.0, conv.0),
+            (from.0, to.0),
+            self.linear_out.0,
+            rows,
+        );
+        self.launch(scan, launch.grid, launch.block, &args)?;
         Ok(true)
     }
 }

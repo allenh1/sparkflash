@@ -53,6 +53,7 @@ use sparkflash_model::vision::{ImageSpan, VisionImage};
 use sparkflash_model::{
     Capabilities, DepthPolicy, ModelDescriptor, Speculator, StepCost, TpPlan, lookup_draft,
 };
+use sparkflash_ops::calls::{self, Call, RmsNorm};
 use sparkflash_ops::gemv::CudaHandle;
 use sparkflash_ops::projection::{WIDE_SHARED, WideTile};
 use sparkflash_runtime::{
@@ -85,7 +86,8 @@ use chunk::{
 };
 pub use draft::DRAFT_FILE;
 use draft::{DraftModel, DraftState, FINAL_TAP, TapSink};
-use packed::{DenseForm, DenseWeights, pack_dense};
+use packed::pack_dense;
+use sparkflash_ops::packed::{Form as DenseForm, PackedSet};
 pub use tower::InklingVisionTower;
 
 /// The backend name the diagnostics use.
@@ -767,10 +769,7 @@ struct Kernels {
     /// A decode row's run of projections over one input, up to [GEMV_FUSED] in one launch.
     gemv4: Entry,
     /// The same two walks over packed matrices ([packed]), and the form's packer and unpacker.
-    gemv_packed: Entry,
-    gemv4_packed: Entry,
-    pack: Entry,
-    unpack: Entry,
+    packed: sparkflash_ops::packed::Kernels,
     block_residual: Entry,
     /// The residual's two-launch form: every stack row's statistics in a block of its own,
     /// then the softmax and the mix.
@@ -963,10 +962,7 @@ impl Kernels {
             rmsnorm: load(token, "q4e_rmsnorm")?,
             gemv: load(token, "q4e_gemv_bf16")?,
             gemv4: load(token, "q4e_gemv4_bf16")?,
-            gemv_packed: load(token, "q4e_gemv_packed")?,
-            gemv4_packed: load(token, "q4e_gemv4_packed")?,
-            pack: load(token, "q4e_pack_bf16")?,
-            unpack: load(token, "q4e_unpack_bf16")?,
+            packed: sparkflash_ops::packed::Kernels::load(cuda)?,
             block_residual: load(inkling, "inkling_block_residual")?,
             block_residual_stats: load(inkling, "inkling_block_residual_stats")?,
             block_residual_mix: load(inkling, "inkling_block_residual_mix")?,
@@ -1130,7 +1126,7 @@ struct Shared {
     kernels: Kernels,
     weights: Weights,
     /// The dense projections packed in place ([packed]), by their slots' pointers.
-    dense: DenseWeights,
+    dense: PackedSet,
     clip: Vec<ClipScales>,
     clip_arena: Deviceptr,
     experts: Vec<Option<ExpertScale>>,
@@ -1240,6 +1236,11 @@ impl Shared {
 
     fn kernel_width(&self) -> usize {
         self.config.sconv_kernel_size
+    }
+
+    /// Launch a typed call of the shared token kernels ([sparkflash_ops::calls]).
+    fn call<const N: usize>(&self, entry: Entry, call: Call<N>) -> Result<(), String> {
+        self.launch(entry, call.grid, call.block, &call.args)
     }
 
     fn launch(
@@ -1402,21 +1403,14 @@ impl Shared {
         rows: usize,
         width: usize,
     ) -> Result<(), String> {
-        self.launch(
-            self.kernels.rmsnorm,
-            (rows as u32, 1, 1),
-            (TOKEN_BLOCK, 1, 1),
-            &[
-                input.0,
-                weight.0,
-                out.0,
-                width as u64,
-                width as u64,
-                bits(self.config.architecture.norm_epsilon as f32),
-                0,
-                0,
-            ],
-        )
+        let norm = RmsNorm::new(
+            input.0,
+            weight.0,
+            out.0,
+            width,
+            self.config.architecture.norm_epsilon as f32,
+        );
+        self.call(self.kernels.rmsnorm, norm.call(rows))
     }
 
     /// The block-attention residual over the summary stack plus the current stream.
@@ -1604,22 +1598,16 @@ impl Shared {
         src_stride: usize,
         dst_stride: usize,
     ) -> Result<(), String> {
-        self.launch(
+        let norm = RmsNorm::new(
+            input.0,
+            weight.0,
+            out.0,
+            width,
+            self.config.architecture.norm_epsilon as f32,
+        );
+        self.call(
             self.kernels.rmsnorm_rows,
-            (1, rows as u32, 1),
-            (TOKEN_BLOCK, 1, 1),
-            &[
-                input.0,
-                weight.0,
-                out.0,
-                width as u64,
-                width as u64,
-                bits(self.config.architecture.norm_epsilon as f32),
-                0,
-                0,
-                src_stride as u64,
-                dst_stride as u64,
-            ],
+            norm.rows_call(rows, src_stride, dst_stride),
         )
     }
 
@@ -3022,7 +3010,7 @@ impl InklingDeviceBackend {
             .unwrap_or(0);
         match shared.dense.pack(
             &shared.cuda,
-            &shared.kernels,
+            &shared.kernels.packed,
             model.dense_matrices(),
             widest,
         ) {
@@ -3492,7 +3480,9 @@ impl FusedArm for InklingLanes {
     }
 
     fn ledger(&self) -> Ledger {
-        let mut ledger = Ledger::new("Inkling");
+        let mut ledger = Ledger::from_declaration(
+            sparkflash_model::ledger_for_arm("Inkling").expect("the Inkling arm is declared"),
+        );
         ledger.set(
             Strategy::PromptParts,
             Mode::native(format!(
@@ -4451,7 +4441,10 @@ impl Scratch {
         // The two-halves band plans each half on its own: two counts, and up to one more short
         // item and one more item an expert than the whole chunk's plan.
         let owned = shared.plan.expert_range().1;
-        let items = take((chunk::moe_items(rows * top_k, owned) + owned + 1) * 4, 4);
+        let items = take(
+            (sparkflash_ops::moe::grouped::items(rows * top_k, owned) + owned + 1) * 4,
+            4,
+        );
         let item_count = take(2, 4);
         let taus = take(rows, 4);
         let attention_pass = attention_pass_slots(rows, heads, split);
@@ -6026,18 +6019,14 @@ impl InklingDeviceSession {
                     let local = (token as usize).checked_sub(first);
                     let weight = self.weight(step.weights[0]);
                     match local {
-                        Some(row) if row < rank_vocab => run(shared.launch(
+                        Some(row) if row < rank_vocab => run(shared.call(
                             shared.kernels.embed,
-                            (flat(hidden), 1, 1),
-                            (TOKEN_BLOCK, 1, 1),
-                            &[
+                            calls::embed(
                                 weight.0,
                                 self.state.scratch.x.0,
-                                row as u64,
-                                hidden as u64,
-                                hidden as u64,
-                                0,
-                            ],
+                                row as u32,
+                                (hidden, hidden),
+                            ),
                         ))?,
                         _ => run(shared
                             .cuda
