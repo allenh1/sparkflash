@@ -342,6 +342,9 @@ impl InferenceEngine for HostDriver {
         }
         let enqueued_at = Instant::now();
         let (replies, answers) = mpsc::channel(self.reply_buffer);
+        // The step that answers the prompt is scored for prompt logprobs, and every decode step
+        // for sample logprobs, so either one keeps the logits row alive.
+        let wants_logprobs = !request.logprobs.is_empty();
         let job = Job {
             prompt_tokens: request.prompt_tokens,
             images: request.vision,
@@ -356,6 +359,7 @@ impl InferenceEngine for HostDriver {
                 frequency_penalty: request.frequency_penalty,
                 seed: request.seed.unwrap_or(0),
                 prompt_len: prompt_tokens,
+                logprobs: wants_logprobs,
             },
             logprobs: request.logprobs,
             stop: request.stop,

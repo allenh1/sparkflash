@@ -72,6 +72,10 @@ SUITE_SCHEMA = "sparkflash-numerics-prompts/1"
 COMPARE_SCHEMA = "sparkflash-numerics-compare/1"
 PREREQUISITES = ("anchor", "declaration_check", "coverage", "monitors")
 KEY_FIELDS = ("model", "world", "profile", "plan", "arch")
+# An owner's recorded approval of one declared change (docs/NUMERICS.md section 5): a one-line
+# decision, the day it was taken, and the report that justifies the change. It sits beside the
+# version it lets land and is part of the record, like a version.
+APPROVAL_FIELDS = ("decision", "date", "report")
 EVIDENCE = ("logprobs", "text")
 TOKEN_ID_PREFIX = "token_id:"
 # The arm profiles (docs/adding-a-model.md §3): the defaults each arm serves. Each names the
@@ -457,6 +461,43 @@ def parse_registry(text: str, origin: str) -> dict:
     return registry
 
 
+def approval_problem(entry: dict) -> str | None:
+    """Why an entry's `approved` block is not a usable record, or None when it is well formed.
+
+    The block names the owner's decision that lets one bump land past the three global
+    prerequisites (docs/NUMERICS.md section 5). Its report's existence and freshness are judged
+    at the bump, because a carried record's report belongs to an earlier change.
+    """
+    approved = entry.get("approved")
+    if approved is None:
+        return None
+    if not isinstance(approved, dict):
+        return "approved is not a table"
+    unknown = sorted(set(approved) - set(APPROVAL_FIELDS))
+    if unknown:
+        return f"approved has unknown key(s) {unknown}"
+    missing = [field for field in APPROVAL_FIELDS if not isinstance(approved.get(field), str)]
+    if missing:
+        return f"approved {missing} are not all strings"
+    if not approved["decision"].strip():
+        return "approved.decision is empty"
+    if "\n" in approved["decision"].strip():
+        return "approved.decision is not one line"
+    if not approved["date"].strip():
+        return "approved.date is empty"
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", approved["date"]):
+        return f"approved.date {approved['date']!r} is not a YYYY-MM-DD date"
+    try:
+        datetime.date.fromisoformat(approved["date"])
+    except ValueError:
+        return f"approved.date {approved['date']!r} is not a calendar date"
+    if not approved["report"].strip():
+        return "approved.report is empty"
+    if not approved["report"].startswith("docs/numerics/"):
+        return f"approved.report {approved['report']!r} is not under docs/numerics/"
+    return None
+
+
 def entry_key(entry: dict) -> tuple:
     return tuple(entry[field] for field in KEY_FIELDS)
 
@@ -487,6 +528,10 @@ def entry_snippet(reference: dict, reference_path: str, registered: dict | None 
     ]
     if registered and registered.get("report"):
         lines.append(f"report = {json.dumps(registered['report'])}")
+    approved = (registered or {}).get("approved")
+    if isinstance(approved, dict) and all(isinstance(approved.get(field), str) for field in APPROVAL_FIELDS):
+        inline = ", ".join(f"{field} = {json.dumps(approved[field])}" for field in APPROVAL_FIELDS)
+        lines.append(f"approved = {{ {inline} }}")
     lines.append(f"captured = {json.dumps(reference['captured'])}")
     if registered and registered.get("note"):
         lines.append(f"note = {json.dumps(registered['note'])}")
@@ -626,8 +671,19 @@ def declaration_findings(
     retired = {entry_key(entry): entry for entry in head["retired"]}
     for key, entry in head_configs.items():
         name = key_text(dict(zip(KEY_FIELDS, key)))
+        approval = entry.get("approved")
+        problem = approval_problem(entry)
         old = base_configs.get(key)
         if old is None:
+            # A new configuration's first capture declares no change; an approval records one
+            # bump it lets land, so neither a malformed nor a well-formed one rides along here.
+            if problem:
+                findings.append(f"{name}: {problem}")
+            elif approval is not None:
+                findings.append(
+                    f"{name}: a new entry carries an approval at version {entry['version']} with "
+                    "no bump to record; an approval records the bump it lets land"
+                )
             continue
         bumped = entry["version"] > old["version"]
         if entry["version"] < old["version"]:
@@ -637,6 +693,21 @@ def declaration_findings(
             findings.append(f"{name}: version {old['version']} -> {entry['version']}; one declared change is one version")
         if entry["evidence"] != old["evidence"] and not bumped:
             findings.append(f"{name}: evidence {old['evidence']} -> {entry['evidence']} without a version bump")
+        # An approval is part of the record, like a version: it is well formed, its report exists,
+        # and it is neither removed nor added without the bump it records.
+        old_approval = old.get("approved")
+        if problem:
+            findings.append(f"{name}: {problem}")
+        if old_approval is not None and approval is None:
+            findings.append(
+                f"{name}: removed the approval recorded at version {entry['version']}; an approval "
+                "is part of the record, like a version"
+            )
+        if approval is not None and old_approval is None and not bumped:
+            findings.append(
+                f"{name}: approved at version {entry['version']} without a version bump; an "
+                "approval records the bump it lets land"
+            )
         # The fingerprint is the bits: a reference moved to another path with the same bits is a
         # rename, which needs no bump and is no declared change. A first capture fills an
         # uncaptured entry and is not an arithmetic change; removing one is refused.
@@ -666,17 +737,40 @@ def declaration_findings(
                 f"{name}: declared non-change: version {entry['version']} names the same bits as "
                 f"version {old['version']}; a version is bumped only by a change"
             )
+        approved_report = None
+        if approval is not None and problem is None:
+            approved_report = approval["report"]
+            if read_head(approved_report) is None:
+                findings.append(f"{name}: approved.report {approved_report} does not exist")
         if base_missing or head_missing:
-            findings.append(
-                f"{name}: version {entry['version']} declares an arithmetic change, but "
-                f"prerequisites {[name for name in PREREQUISITES if name in base_missing or name in head_missing]} "
-                "are not in place "
-                "(docs/NUMERICS.md §5); until they are, the gate is bit-exact"
-            )
+            missing = sorted(set(base_missing) | set(head_missing))
+            if approved_report is None or read_head(approved_report) is None:
+                findings.append(
+                    f"{name}: version {entry['version']} declares an arithmetic change, but "
+                    f"prerequisites {missing} are not in place "
+                    "(docs/NUMERICS.md §5); until they are, the gate is bit-exact, or record the "
+                    "owner's approval as decision, date and report beside the entry"
+                )
+            elif changed.get(approved_report) not in ("A", "M"):
+                findings.append(
+                    f"{name}: version {entry['version']} lands under the approval recorded at "
+                    f"version {old['version']}, but its report {approved_report} is not new or "
+                    "changed in this change; an approval names the report that justifies its bump"
+                )
+            elif not any(anchor["model"] == entry["model"] for anchor in head["anchor"]):
+                findings.append(
+                    f"{name}: version {entry['version']} declares an arithmetic change under an "
+                    f"approval, but the model {entry['model']!r} has no [[anchor]]; an approval "
+                    "replaces the three global flags, not the model's own anchor"
+                )
         report = entry.get("report")
         if not report:
             findings.append(f"{name}: version {entry['version']} names no report")
-        elif read_head(report) is not None and changed.get(report) != "A":
+        elif (
+            read_head(report) is not None
+            and changed.get(report) != "A"
+            and not (approved_report == report and changed.get(report) == "M")
+        ):
             findings.append(f"{name}: report {report} is not new in this change; each version writes its own")
     for key, old in base_configs.items():
         if key in head_configs:
@@ -1034,10 +1128,12 @@ def synthetic_reference(tokens: list[int], logprob: float, finish: str = "length
 ANCHOR_PATH = f"{NUMERICS}/references/anchor.json"
 
 
-def synthetic_registry(entries: list[dict], prerequisites: bool) -> dict:
+def synthetic_registry(
+    entries: list[dict], prerequisites: bool, anchored: bool | None = None
+) -> dict:
     """A registry; with its prerequisites on, it holds the anchor they need."""
     anchors = []
-    if prerequisites:
+    if prerequisites if anchored is None else anchored:
         anchor = synthetic_reference([9], -0.5)
         anchors.append(
             {
@@ -1054,7 +1150,13 @@ def synthetic_registry(entries: list[dict], prerequisites: bool) -> dict:
     }
 
 
-def synthetic_entry(version: int, reference: dict, path: str = "references/q.json", report: str | None = None) -> dict:
+def synthetic_entry(
+    version: int,
+    reference: dict,
+    path: str = "references/q.json",
+    report: str | None = None,
+    approved: dict | None = None,
+) -> dict:
     entry = {
         "model": "m",
         "world": 4,
@@ -1069,6 +1171,8 @@ def synthetic_entry(version: int, reference: dict, path: str = "references/q.jso
     }
     if report:
         entry["report"] = report
+    if approved:
+        entry["approved"] = approved
     return entry
 
 
@@ -1182,6 +1286,129 @@ def self_test() -> int:
         base = synthetic_registry([synthetic_entry(1, old)], prerequisites)
         head = synthetic_registry([entry], prerequisites)
         findings = declaration_findings(base, head, files(old), files(reference, extra), changed)
+        ok = bool(findings) == refused
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {'refused' if findings else 'passed'}")
+        for finding in findings:
+            print(f"       {finding}")
+
+    # The recorded-approval path (docs/NUMERICS.md section 5): the same bump a missing global
+    # prerequisite refuses passes when the head entry records the owner's approval of this change.
+    approval_report = "docs/numerics/m/approval.md"
+    approval = {
+        "decision": "The owner's recorded decision for this change",
+        "date": "2026-11-18",
+        "report": approval_report,
+    }
+    approved = synthetic_entry(2, flipped, report=report, approved=approval)
+    approval_cases = [
+        (
+            "a declared change under the owner's approval, prerequisites missing",
+            approved,
+            flipped,
+            {path: "M", report: "A", approval_report: "M"},
+            {report: b"x", approval_report: b"approved"},
+            True,
+            False,
+        ),
+        (
+            "the same change with no approval is refused",
+            synthetic_entry(2, flipped, report=report),
+            flipped,
+            {path: "M", report: "A"},
+            {report: b"x"},
+            True,
+            True,
+        ),
+        (
+            "an approval that is not a table",
+            synthetic_entry(2, flipped, report=report, approved="yes"),
+            flipped,
+            {path: "M", report: "A", approval_report: "M"},
+            {report: b"x", approval_report: b"approved"},
+            True,
+            True,
+        ),
+        (
+            "an approval with no decision",
+            synthetic_entry(2, flipped, report=report, approved=dict(approval, decision="")),
+            flipped,
+            {path: "M", report: "A", approval_report: "M"},
+            {report: b"x", approval_report: b"approved"},
+            True,
+            True,
+        ),
+        (
+            "an approval whose report does not exist",
+            synthetic_entry(
+                2,
+                flipped,
+                report=report,
+                approved=dict(approval, report="docs/numerics/m/missing.md"),
+            ),
+            flipped,
+            {path: "M", report: "A", approval_report: "M"},
+            {report: b"x", approval_report: b"approved"},
+            True,
+            True,
+        ),
+        (
+            "an approval added without a bump",
+            synthetic_entry(1, old, report=report, approved=approval),
+            old,
+            {report: "A", approval_report: "M"},
+            {report: b"x", approval_report: b"approved"},
+            True,
+            True,
+        ),
+        (
+            "an approval whose report did not change",
+            approved,
+            flipped,
+            {path: "M", report: "A"},
+            {report: b"x", approval_report: b"approved"},
+            True,
+            True,
+        ),
+        (
+            "an approval on a model with no anchor",
+            approved,
+            flipped,
+            {path: "M", report: "A", approval_report: "M"},
+            {report: b"x", approval_report: b"approved"},
+            False,
+            True,
+        ),
+    ]
+    for name, entry, reference, changed, extra, anchor_present, refused in approval_cases:
+        base = synthetic_registry([synthetic_entry(1, old)], False)
+        head = synthetic_registry([entry], False, anchored=anchor_present)
+        findings = declaration_findings(base, head, files(old), files(reference, extra), changed)
+        ok = bool(findings) == refused
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {'refused' if findings else 'passed'}")
+        for finding in findings:
+            print(f"       {finding}")
+
+    # A configuration the base does not have is a first capture, not a bump: an approval has no
+    # bump to record, and a malformed one is refused like any other.
+    new_entry_cases = [
+        ("a plain new entry", synthetic_entry(1, old), False),
+        (
+            "a malformed approval on a new entry",
+            synthetic_entry(1, old, approved=dict(approval, decision="")),
+            True,
+        ),
+        (
+            "a well-formed approval on a new entry",
+            synthetic_entry(1, old, approved=approval),
+            True,
+        ),
+    ]
+    for name, entry, refused in new_entry_cases:
+        base = synthetic_registry([], False)
+        head = synthetic_registry([entry], False, anchored=True)
+        findings = declaration_findings(base, head, files(old), files(old), {})
         ok = bool(findings) == refused
         failed += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}: {'refused' if findings else 'passed'}")

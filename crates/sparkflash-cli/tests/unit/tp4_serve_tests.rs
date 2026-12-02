@@ -45,7 +45,7 @@ fn a_group_refuses_the_host_drivers_knobs() {
         ] {
             let mut args = vec!["--model", model];
             args.extend_from_slice(extra);
-            // Both groups step --fuse-batch lanes (PackArm::OPEN_LANES).
+            // Both groups step --fuse-batch lanes (PackArm::open_lanes).
             if extra.contains(&"--fuse-batch") {
                 let options =
                     ServeOptions::parse(tp4_args(&args)).expect("the group steps fused lanes");
@@ -147,19 +147,25 @@ fn a_checkpoint_names_its_pack_from_its_own_config() {
 
     let glm = tempfile::tempdir().expect("tempdir");
     std::fs::write(glm.path().join(CHECKPOINT_CONFIG_NAME), GLM).expect("write");
-    assert_eq!(pack::Pack::detect(glm.path()), Some(pack::Pack::Glm));
+    assert_eq!(
+        pack::Pack::detect(glm.path()).map(pack::Pack::model_id),
+        Some(sparkflash_model_glm5_next::MODEL_ID)
+    );
 
     let qwen = tempfile::tempdir().expect("tempdir");
     std::fs::write(qwen.path().join(CHECKPOINT_CONFIG_NAME), QWEN).expect("write");
-    assert_eq!(pack::Pack::detect(qwen.path()), Some(pack::Pack::Qwen));
+    assert_eq!(
+        pack::Pack::detect(qwen.path()).map(pack::Pack::model_id),
+        Some(sparkflash_model_qwen4_exp::MODEL_ID)
+    );
 
     // The V4.1 document is the default arm's model; detection names it, and the serve path
     // routes it to the existing reference/TP4 engine rather than a PackArm.
     let deepseek = tempfile::tempdir().expect("tempdir");
     std::fs::write(deepseek.path().join(CHECKPOINT_CONFIG_NAME), DEEPSEEK).expect("write");
     assert_eq!(
-        pack::Pack::detect(deepseek.path()),
-        Some(pack::Pack::Deepseek)
+        pack::Pack::detect(deepseek.path()).map(pack::Pack::model_id),
+        Some(sparkflash_model::descriptor::DEFAULT_MODEL_ID)
     );
 
     // The same detection makes --checkpoint enough to reach the pack's arm. The parts check is
@@ -1244,6 +1250,16 @@ fn glm_drafting_reads_the_carried_profile_and_refuses_a_count_it_cannot_draft() 
 }
 
 #[test]
+fn a_group_without_concurrency_opens_the_plans_four_lanes() {
+    // The plan's four (docs/engine/03-runtime.md), not the arm's row width: at four lanes a
+    // GLM batch keeps half of `MAX_ROWS` for draft rows, and at eight it would keep none.
+    assert_eq!(group_lanes(None, 8), 4);
+    assert_eq!(group_lanes(None, 2), 2);
+    assert_eq!(group_lanes(Some(8), 8), 8);
+    assert_eq!(group_lanes(Some(1), 8), 1);
+}
+
+#[test]
 fn a_one_request_rank_gets_the_whole_sampler_and_a_penalized_request_does_not_draft() {
     let (replies, _answers) = tokio::sync::mpsc::channel(REPLY_BUFFER);
     let job = |temperature: f32, repetition_penalty: f32, replies| Job {
@@ -1279,6 +1295,7 @@ fn a_one_request_rank_gets_the_whole_sampler_and_a_penalized_request_does_not_dr
             frequency_penalty: 0.25,
             seed: 7,
             prompt_len: 2,
+            logprobs: false,
         }
     );
     assert!(!sampled.speculative);
@@ -1287,4 +1304,12 @@ fn a_one_request_rank_gets_the_whole_sampler_and_a_penalized_request_does_not_dr
     let mut plain = job(0.0, 1.0, replies);
     plain.frequency_penalty = 0.0;
     assert!(tp4_sampling(&plain).speculative);
+    // A logprob request reads each step's row, so it neither drafts nor leaves the row on the
+    // device even though its sampler is greedy.
+    let mut reading = job(0.0, 1.0, plain.replies.clone());
+    reading.frequency_penalty = 0.0;
+    reading.logprobs.sample = Some(LogprobSelection::Top(1));
+    let sampled = tp4_sampling(&reading);
+    assert!(sampled.sampling.logprobs);
+    assert!(!sampled.speculative);
 }

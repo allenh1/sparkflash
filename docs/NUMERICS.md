@@ -50,7 +50,8 @@ Defaults:
 - A change that reduces precision is **opt-in only**, as a named numerics profile, with its
   measured deltas published.
 - The default arithmetic changes only by an explicit maintainer decision recorded in
-  [DECISIONS.md](DECISIONS.md), never automatically because a bar passed.
+  [DECISIONS.md](DECISIONS.md), never automatically because a bar passed. One bump may record that
+  decision as its `approved` block in the registry (§5).
 - An unknown `--numerics` value is refused. The one profile today is `reference`.
 - DeepSeek production does not change arithmetic until it has been measured under this policy.
 
@@ -123,6 +124,17 @@ not yet captured: the binary reports it `unregistered`, and `check` refuses with
 captured yet" rather than comparing. A first capture fills both in; from then on a changed capture
 is a declared change.
 
+An entry may also carry the owner's approval of one declared change, as a nested table:
+
+```toml
+approved = { decision = "tensor-core decode is an approved arithmetic change", date = "2026-11-18", report = "docs/numerics/qwen38/v2-approval.md" }
+```
+
+The approval replaces only the global `[prerequisites]` flags (§5). The declared change, the entry's own
+`report` and the model's own `[[anchor]]` still apply. It is part of the record, like a version: the
+declaration check refuses its removal, and refuses an empty `decision` or `date`, a `report` that
+does not exist, and an approved bump that changes nothing.
+
 `[[retired]]` keeps a removed configuration's last version, so removing and re-adding one cannot
 reset it. A reference's `server` card is what the capturing binary reported, and it is outside the
 fingerprint: the registry can name a capture's fingerprint only after the capture exists, so a
@@ -166,7 +178,14 @@ the push's previous tip, or the merge base with `main`). It fails:
 - a version bump whose bits did not change (a reference moved to another path with the same
   fingerprint is a rename, which needs no bump);
 - a bump by more than one, or a version that went down;
-- a bump while any prerequisite below is false, at the base or at the head;
+- a bump while any prerequisite below is false, at the base or at the head, unless the entry
+  carries a usable `approved` record (which replaces the global flags, not the model's own
+  `[[anchor]]`);
+- an `approved` record that is not a table, whose `decision` or `date` is empty, whose `date` is
+  not `YYYY-MM-DD`, or whose `report` is not under `docs/numerics/`;
+- an approved bump whose report does not exist, is not new or changed in this change, or that
+  declares no change;
+- an approval removed from an entry that carried one, or added without the bump it records;
 - a bump without a new report;
 - any change to an anchor, its removal, or a change to its file;
 - a fingerprint that does not match its file, or a reference file no entry names;
@@ -195,7 +214,9 @@ kernel or a default set in Rust, is the bit gate's to catch.
 ### Prerequisites
 
 No version may be bumped, which is to say no arithmetic change may land, until all four are true
-in the registry's `[prerequisites]`:
+in the registry's `[prerequisites]` — or the entry carries an `approved` record, the owner's
+decision that one declared change is expected, which replaces the global `[prerequisites]`
+flags but nothing else; the bumping model's own `[[anchor]]` must still be present:
 
 | Prerequisite | State |
 | :-- | :-- |
@@ -204,7 +225,15 @@ in the registry's `[prerequisites]`:
 | `coverage`: inputs that reach every routed expert of every layer, with hit counts | not started |
 | `monitors`: per-layer and per-expert relative error against the reference | not started |
 
-Until then the gate is exactly the bit gate.
+An `approved` record accepts that one bump when its `decision` is a non-empty one line, its
+`date` is the day the decision was taken, and its `report` exists and is new or changed in the
+same diff. The declared change (a changed fingerprint), the entry's own `report` and the model's
+own `[[anchor]]` still apply. The record stays with the entry afterwards and its removal is
+refused. This is how a deliberate arithmetic change whose output shift the owner has accepted
+lands while `coverage` and `monitors` are still false. A defect is still a defect: the approval
+says a shift is expected, not that any output is acceptable.
+
+Otherwise the gate is exactly the bit gate.
 
 ### Across architectures and versions
 
@@ -250,7 +279,9 @@ ignored where they cannot be honoured:
 ## 7. Where it stands
 
 Measured 2026-11-03 on sm_121a from the official checkpoints. Every served configuration below is
-registered at version 1.
+registered at the version its entry names. GLM-5.3-Flash's row is version 1's distance from its
+anchor; the entry is now at version 2, whose anchor comparison is owed (tracked in
+[its report](numerics/glm53/v2-fp8-token-body.md)).
 
 | Configuration | Evidence | Anchor | Distance from the anchor |
 | :-- | :-- | :-- | :-- |

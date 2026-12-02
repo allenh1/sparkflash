@@ -16,6 +16,7 @@
 
 import os
 import subprocess
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -50,6 +51,26 @@ class OnboardGateTest(unittest.TestCase):
         done = self.run_gate("Dory", "--dry-run", "--url", "http://192.0.2.1:8000")
         self.assertEqual(done.returncode, 2, done.stdout)
         self.assertIn("not loopback", done.stderr)
+
+    def test_a_named_fixture_that_is_missing_is_refused(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            missing = os.path.join(scratch, "not-written-yet")
+            done = self.run_gate("dense", "--dry-run", "--fixture", missing)
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("is not a directory", done.stderr)
+        self.assertNotIn("dense-synthetic-checkpoint", done.stdout)
+
+    def test_the_dory_refusal_names_the_step_that_does_not_exist(self):
+        done = self.run_gate("Dory", "--dry-run")
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("no generated conformance checks yet", done.stderr)
+        self.assertNotIn("nothing to gate", done.stderr)
+        self.assertIn("scripts/numerics.py capture", done.stderr)
+
+    def test_an_unknown_arm_names_the_crate_flag(self):
+        done = self.run_gate("no-such-arm", "--dry-run")
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("pass --crate", done.stderr)
 
     def test_a_url_without_a_port_is_refused(self):
         done = self.run_gate("Dory", "--dry-run", "--url", "http://127.0.0.1")

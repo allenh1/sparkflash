@@ -453,6 +453,8 @@ impl Frame {
                     frequency_penalty: f32::from_bits(words[8]),
                     seed: u64::from(words[9]) | (u64::from(words[10]) << 32),
                     prompt_len: words[11] as usize,
+                    // A worker never answers a request's logprobs; rank 0's own sampler does.
+                    logprobs: false,
                 },
             },
             ROWS => Self::Rows {
@@ -1314,6 +1316,7 @@ impl DoryRecurrenceBackend {
                 }),
                 true,
                 false,
+                drafting,
             )
             .set(
                 Strategy::PrefixReuse,
@@ -3406,6 +3409,7 @@ mod tests {
             frequency_penalty: -0.5,
             seed: 0x0123_4567_89ab_cdef,
             prompt_len: 17,
+            logprobs: false,
         };
         for frame in [
             Frame::Begin {

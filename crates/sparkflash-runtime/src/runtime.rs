@@ -26,7 +26,7 @@
 
 use std::sync::Mutex;
 
-use sparkflash_model::backend::{BackendError, Sampling, Speculation, StepOutput};
+use sparkflash_model::backend::{BackendError, ModelSession, Sampling, Speculation, StepOutput};
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 
 use crate::chunk::ChunkPolicy;
@@ -35,13 +35,20 @@ use crate::layout::{LaneState, Limits, StateKind, StateLayout};
 use crate::ledger::{Ledger, Mode, Strategy};
 use crate::pool::{LaneMemory, LanePool};
 use crate::resume::{Restore, checkpoint_after, rewind_plan};
-use crate::walk::{Drafter, HeadRow, Hidden, Pass, PassKind, Segment, Segments, Vision, Walk};
+use crate::share::share_rows;
+use crate::walk::{
+    Draft, Drafter, HeadRow, Pass, PassKind, PassMask, Segment, Segments, Vision, Walk,
+};
 
 /// A prompt the runtime is feeding a chunk at a time.
 #[derive(Debug)]
 struct PromptState {
     tokens: Vec<u32>,
     next: usize,
+    /// The prompt's images, in prompt order: the spans the history holds when the prompt ends.
+    images: Vec<VisionImage>,
+    /// The images after the reused prefix, which the arm encoded once for the whole prompt.
+    fresh: Vec<VisionImage>,
 }
 
 /// One request's state: the arm's sequence, the runtime's history, and the prompt in flight.
@@ -57,6 +64,22 @@ pub struct RuntimeSlot<W: Walk> {
     cached: usize,
     prompt: Option<PromptState>,
     sampling: Sampling,
+    /// The images the reusable history holds: the last prompt's spans, as they were fed.
+    held_images: Vec<ImageSpan>,
+}
+
+/// Whether every image the state holds is fed again at the same span, grid and content key.
+fn images_hold(held: &[ImageSpan], images: &[VisionImage]) -> bool {
+    held.iter()
+        .all(|span| images.iter().any(|image| image.span == *span))
+}
+
+/// Whether every image that starts before `until` is one the state already holds; an image after
+/// it is the prompt's fresh work.
+fn images_within(images: &[VisionImage], until: usize, held: &[ImageSpan]) -> bool {
+    images
+        .iter()
+        .all(|image| image.span.start >= until || held.contains(&image.span))
 }
 
 impl<W: Walk> RuntimeSlot<W> {
@@ -93,20 +116,29 @@ pub struct Runtime<W: Walk> {
     chunk: ChunkPolicy,
     lanes: Mutex<LanePool>,
     rewind: bool,
+    /// Whether drafting members verify their rounds in one walk
+    /// ([`crate::JOINT_ROUNDS_ENV`]); off, each lane's round walks alone.
+    joint: bool,
 }
 
 impl<W: Walk> Runtime<W> {
     /// A runtime over `walk`, with `free_bytes` free for chunk sizing (zero: not measured).
     ///
+    /// A walk whose drafter is present is driven through its round path; the refusal the first
+    /// drafting phase carried is gone, because [`Drafter`] now requires every method the round
+    /// needs.
+    ///
     /// # Errors
-    /// A [`crate::REWIND_ENV`] that is not a switch, or a walk whose drafter the runtime's
-    /// step cannot drive yet.
+    /// A [`crate::REWIND_ENV`] or [`crate::JOINT_ROUNDS_ENV`] that is not a switch, or a
+    /// drafting walk that does not declare the verify pass its round runs.
     pub fn new(walk: W, free_bytes: u64) -> Result<Self, BackendError> {
-        if W::Drafter::PRESENT {
+        let joint =
+            crate::rounds::joint_rounds().map_err(|error| BackendError::new("runtime", error))?;
+        if W::Drafter::PRESENT && !W::CAPABILITIES.passes.contains(PassMask::VERIFY) {
             return Err(BackendError::new(
                 "runtime",
                 format!(
-                    "{} declares a drafter ({}), and the runtime's step has no round path for it; serve this arm on its own fused arm until the runtime drafts, or remove the drafter",
+                    "{} declares a drafter ({}) and does not declare the verify pass its round runs; a drafting walk's rows must be true before it serves",
                     std::any::type_name::<W>(),
                     std::any::type_name::<W::Drafter>()
                 ),
@@ -124,7 +156,24 @@ impl<W: Walk> Runtime<W> {
             chunk,
             lanes: Mutex::new(LanePool::new(lane_bytes)),
             rewind,
+            joint,
         })
+    }
+
+    /// Whether drafting members verify their rounds in one walk.
+    #[must_use]
+    pub const fn joint_rounds(&self) -> bool {
+        self.joint
+    }
+
+    /// The same runtime with joint rounds set to `joint`.
+    ///
+    /// This is the switch [`crate::JOINT_ROUNDS_ENV`] writes, exposed by value so a check can
+    /// run both policies without changing the process environment.
+    #[must_use]
+    pub fn with_joint_rounds(mut self, joint: bool) -> Self {
+        self.joint = joint;
+        self
     }
 
     /// The arm.
@@ -171,35 +220,18 @@ impl<W: Walk> Runtime<W> {
             .ok_or_else(|| BackendError::new("runtime", "the sequence has no prompt in parts"))?;
         let end = (prompt.next + self.chunk.rows()).min(prompt.tokens.len());
         let rows = &prompt.tokens[prompt.next..end];
-        let hidden = if W::CAPABILITIES.accepts(PassKind::Bulk { rows: rows.len() }) {
-            let mut segments = [Segment::new(&mut slot.seq, rows)];
-            self.walk.walk(&mut segments, Pass::bulk(rows.len()))?
-        } else {
-            // The arm takes token rows only.  A prompt's rows are still the exact rows the
-            // sequence would see alone, so run them one at a time and keep the last residual;
-            // only the final row feeds the head.
-            if !W::CAPABILITIES.accepts(PassKind::TokenRows) {
-                return Err(BackendError::new(
-                    "runtime",
-                    format!(
-                        "{} accepts neither a bulk pass of {} rows nor token rows",
-                        std::any::type_name::<W>(),
-                        rows.len()
-                    ),
-                ));
-            }
-            let mut hidden = Hidden::new(0);
-            for row in rows {
-                let mut segments = [Segment::new(&mut slot.seq, std::slice::from_ref(row))];
-                hidden = self.walk.walk(&mut segments, Pass::token_rows())?;
-            }
-            hidden
+        let hidden = {
+            let mut segments = [Segment::with_images(&mut slot.seq, rows, &prompt.fresh)];
+            let pass = Pass::bulk(rows.len()).with_prompt_end(prompt.tokens.len() - end);
+            self.walk.walk(&mut segments, pass)?
         };
         slot.history.extend_from_slice(rows);
         if end < prompt.tokens.len() {
             slot.prompt = Some(PromptState {
                 tokens: prompt.tokens,
                 next: end,
+                images: prompt.images,
+                fresh: prompt.fresh,
             });
             return Ok(Part::More);
         }
@@ -219,13 +251,24 @@ impl<W: Walk> Runtime<W> {
         } else {
             slot.point = None;
         }
+        slot.held_images = prompt.images.iter().map(|image| image.span).collect();
+        if W::Vision::PRESENT {
+            W::Vision::clear(&self.walk, &mut slot.seq);
+        }
         Ok(Part::Done(step))
     }
 
-    /// One verify pass over the anchor and drafts of several members: the row-level half of
-    /// the joint-round glue. The round loop decides each member's depth ([crate::run_round]);
-    /// this turns every member's anchor plus its drafts into one [`PassKind::Verify`], under the
-    /// caller's output constraint, and heads each member's anchor row.
+    /// One real verify over the anchor and drafts of several members.
+    ///
+    /// One [`PassKind::Verify`] walks every member's anchor and drafts, under the caller's output
+    /// constraint. The members' rows are then headed in order: at each row the head answers the
+    /// token the model chose, the runtime compares it with the draft after it, and the member's
+    /// run stops at the first mismatch. Only the rows up to that stop (and within
+    /// `constraint.max_rows`) reach the history, so a rejected draft is not appended. The
+    /// answer is the anchor's step, one a member.
+    ///
+    /// A head past the first mismatch is never asked for: the check that a rejected draft costs
+    /// no heading of the rows it invalidates is that the head's call count equals the kept rows.
     ///
     /// # Errors
     /// A backend failure, or a pass the walk does not accept.
@@ -279,17 +322,323 @@ impl<W: Walk> Runtime<W> {
             offsets.push(offset);
             offset += rows.len();
         }
-        let mut head_rows: Vec<HeadRow<'_, W::Seq>> = members
-            .iter_mut()
-            .zip(tokens.iter())
-            .zip(offsets.iter())
-            .map(|(((slot, anchor, _), _), row)| HeadRow::token(&mut slot.seq, *row, *anchor))
-            .collect();
-        let steps = self.walk.head(&hidden, &mut head_rows)?;
-        for ((slot, _, _), rows) in members.iter_mut().zip(tokens.iter()) {
-            slot.history.extend_from_slice(rows);
+        let mut steps = Vec::with_capacity(members.len());
+        for (index, ((slot, _, _), rows)) in members.iter_mut().zip(tokens.iter()).enumerate() {
+            let base = offsets[index];
+            let cap = constraint.max_rows.max(1).min(rows.len());
+            let mut kept = 0;
+            let mut anchor = None;
+            for row in 0..rows.len() {
+                if row >= cap {
+                    break;
+                }
+                let mut head_rows = [HeadRow::verify(&mut slot.seq, base + row, rows, row)];
+                let mut answered = self.walk.head(&hidden, &mut head_rows)?;
+                let step = answered
+                    .pop()
+                    .ok_or_else(|| BackendError::new("runtime", "a verify row answered nothing"))?;
+                if row == 0 {
+                    anchor = Some(step.clone());
+                }
+                kept = row + 1;
+                let matched = row + 1 == rows.len() || step.next_token == Some(rows[row + 1]);
+                if !matched {
+                    break;
+                }
+            }
+            if kept == 0 {
+                return Err(BackendError::new(
+                    "runtime",
+                    "a verify segment holds no rows",
+                ));
+            }
+            slot.history.extend_from_slice(&rows[..kept]);
+            steps.push(
+                anchor.ok_or_else(|| {
+                    BackendError::new("runtime", "a verify answered no anchor row")
+                })?,
+            );
         }
         Ok(steps)
+    }
+
+    /// One step with the arm's drafter: held answers are handed back with no device work; the
+    /// opened chains are verified in one pass (a joint round) or one lane at a time (a lone
+    /// member, or [`crate::JOINT_ROUNDS_ENV`] off), and settled.
+    fn draft_step(
+        &self,
+        members: &mut [(RuntimeSlot<W>, u32)],
+    ) -> Result<Vec<StepOutput>, BackendError> {
+        struct Chain {
+            confidence: Vec<f64>,
+            drafts: Vec<u32>,
+        }
+
+        let drafter = self.walk.drafter();
+        let mut answers: Vec<Option<StepOutput>> = (0..members.len()).map(|_| None).collect();
+        let mut chains: Vec<Option<Chain>> = (0..members.len()).map(|_| None).collect();
+        for (index, (slot, token)) in members.iter_mut().enumerate() {
+            match drafter.open_round(&mut slot.seq, *token)? {
+                Draft::Held(step) => answers[index] = Some(step),
+                Draft::Chain { confidence, drafts } => {
+                    chains[index] = Some(Chain { confidence, drafts });
+                }
+            }
+        }
+        let opened: Vec<usize> = chains
+            .iter()
+            .enumerate()
+            .filter_map(|(index, chain)| chain.as_ref().map(|_| index))
+            .collect();
+        // A lone member keeps the drafter's own depth: there is no other chain to share with,
+        // and trimming it through the row share would hand back a shorter run than the request
+        // drafted for.
+        let joint = self.joint && opened.len() > 1;
+        let groups: Vec<Vec<usize>> = if joint {
+            vec![opened]
+        } else {
+            opened.iter().map(|index| vec![*index]).collect()
+        };
+        for group in groups {
+            let depths: Vec<usize> = if joint {
+                let probabilities: Vec<Vec<f64>> = group
+                    .iter()
+                    .map(|&index| {
+                        chains[index]
+                            .as_ref()
+                            .map(|chain| chain.confidence.clone())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                share_rows(
+                    &probabilities,
+                    drafter.budget(group.len()),
+                    drafter.floor(),
+                    drafter.wall(),
+                )
+            } else {
+                group
+                    .iter()
+                    .map(|&index| chains[index].as_ref().map_or(0, |chain| chain.drafts.len()))
+                    .collect()
+            };
+            let rows: Vec<Vec<u32>> = group
+                .iter()
+                .zip(&depths)
+                .map(|(&index, &depth)| {
+                    let chain = chains[index].as_ref().expect("the member opened a chain");
+                    let mut rows = Vec::with_capacity(depth + 1);
+                    rows.push(members[index].1);
+                    rows.extend_from_slice(&chain.drafts[..depth]);
+                    rows
+                })
+                .collect();
+            let results = {
+                let mut segments: Vec<Segment<'_, W::Seq>> = Vec::with_capacity(group.len());
+                let mut next = 0;
+                for (index, (slot, _)) in members.iter_mut().enumerate() {
+                    if group.contains(&index) {
+                        segments.push(Segment::new(&mut slot.seq, &rows[next]));
+                        next += 1;
+                    }
+                }
+                drafter.verify(&self.walk, &mut segments, &depths)?
+            };
+            if results.len() != group.len() {
+                return Err(BackendError::new(
+                    "runtime",
+                    format!(
+                        "a verify of {} member(s) answered {} row(s)",
+                        group.len(),
+                        results.len()
+                    ),
+                ));
+            }
+            for ((&index, rows), result) in group.iter().zip(rows.iter()).zip(results) {
+                let step = drafter.settle(&mut members[index].0.seq, rows, result)?;
+                answers[index] = Some(step);
+            }
+        }
+        let mut steps = Vec::with_capacity(members.len());
+        for (index, (slot, token)) in members.iter_mut().enumerate() {
+            slot.history.push(*token);
+            steps.push(answers[index].take().ok_or_else(|| {
+                BackendError::new("runtime", "a round left a member without a step")
+            })?);
+        }
+        Ok(steps)
+    }
+
+    /// A fresh slot, with no `Send` bound: [`FusedArm::open_slot`] delegates here, and so
+    /// does a check's CPU walk.
+    ///
+    /// # Errors
+    /// An exhausted lane pool, or a sequence the arm cannot open.
+    pub fn open_slot(&self) -> Result<RuntimeSlot<W>, BackendError> {
+        let lane = self.lanes()?.acquire();
+        let seq = match self.walk.open(lane) {
+            Ok(seq) => seq,
+            Err(error) => {
+                // The slot did not open, so the reservation must not outlive it.
+                self.release_lane(lane);
+                return Err(error);
+            }
+        };
+        Ok(RuntimeSlot {
+            seq,
+            lane,
+            history: Vec::new(),
+            point: None,
+            cached: 0,
+            prompt: None,
+            sampling: Sampling::default(),
+            held_images: Vec::new(),
+        })
+    }
+
+    /// A prompt through the runtime, with no `Send` bound: the engine's [`FusedArm::prefill`]
+    /// delegates here, and so does a checks' CPU walk.
+    ///
+    /// # Errors
+    /// A backend failure, an empty prompt, or an image the arm does not take.
+    pub fn prefill_slot(
+        &self,
+        slot: &mut RuntimeSlot<W>,
+        tokens: &[u32],
+    ) -> Result<StepOutput, BackendError> {
+        let mut part = self.begin_prompt_slot(slot, tokens, &[])?;
+        loop {
+            match part {
+                Part::Done(step) => return Ok(step),
+                Part::More => part = self.next_part_slot(slot)?,
+            }
+        }
+    }
+
+    /// The first part of a prompt ([FusedArm::begin_prompt], without the join bounds).
+    ///
+    /// # Errors
+    /// An empty prompt, an image the arm does not take, or a backend failure.
+    pub fn begin_prompt_slot(
+        &self,
+        slot: &mut RuntimeSlot<W>,
+        tokens: &[u32],
+        images: &[VisionImage],
+    ) -> Result<Part, BackendError> {
+        if tokens.is_empty() {
+            return Err(BackendError::new("runtime", "the prompt has no tokens"));
+        }
+        if !images.is_empty() && !W::Vision::PRESENT {
+            return Err(BackendError::new("vision", "this arm has no vision path"));
+        }
+        // The history may lag the arm's position: a walk that verified drafts keeps their rows
+        // in the sequence while the caller has only been given the anchor's token. A prompt may
+        // extend the history only when the state ends exactly where the history does; otherwise
+        // the rewind point is the resume, as an arm that owns the rule asks for.
+        let current = slot.prompt.is_none() && slot.seq.position() == slot.history.len();
+        // A sliding cache loses the rows a rewind reads once a long reply has written past the
+        // prompt's end: the arm states how far it can still go back.
+        let point = slot.point.filter(|point| {
+            *point <= slot.history.len() && slot.history.len() - *point <= self.walk.rewind_slack()
+        });
+        let answer = resume(&slot.history, current, point, tokens);
+        // A history is ids, and an image's placeholders are the same ids whatever the image, so
+        // a resume is only one the state can honour with the images it already holds: every held
+        // span must be fed again with the same grid and content key, and every image inside the
+        // reused prefix must be one the state already holds. Otherwise the sequence starts over,
+        // exactly as the arm's own prompt path did.
+        let answer = match answer {
+            Some(Resume::Extend(held))
+                if images_hold(&slot.held_images, images)
+                    && images_within(images, held, &slot.held_images) =>
+            {
+                Some(Resume::Extend(held))
+            }
+            Some(Resume::Rewind(point))
+                if images_hold(&slot.held_images, images)
+                    && images_within(images, point, &slot.held_images) =>
+            {
+                Some(Resume::Rewind(point))
+            }
+            Some(_) => None,
+            None => None,
+        };
+        let start = match answer {
+            Some(Resume::Extend(held)) => held,
+            Some(Resume::Rewind(point)) => {
+                if !matches!(rewind_plan(&self.layout, point).restore, Restore::Nothing) {
+                    slot.seq.rewind(point)?;
+                }
+                point
+            }
+            None => 0,
+        };
+        // A prompt from the start clears the arm's state even when the history was already
+        // empty, as the arm's own prefill did: the lane may hold a rewound prefix.
+        if start == 0 && !matches!(answer, Some(Resume::Rewind(_))) {
+            slot.seq.rewind(0)?;
+        }
+        slot.history.truncate(start);
+        slot.cached = start;
+        slot.held_images.retain(|span| span.end() <= start);
+        if start == 0 {
+            slot.point = None;
+        }
+        if W::Vision::PRESENT {
+            // Drop the last prompt's encoded rows before this prompt's: the reuse branches above
+            // are the only ones that keep an image, and they carry no fresh span.
+            W::Vision::clear(&self.walk, &mut slot.seq);
+        }
+        let fresh: Vec<VisionImage> = images
+            .iter()
+            .filter(|image| image.span.start >= start)
+            .cloned()
+            .collect();
+        if W::Vision::PRESENT {
+            // The whole list, so the arm can check every span against the prompt; it encodes
+            // only the images after the reused prefix.
+            W::Vision::encode(&self.walk, &mut slot.seq, tokens, images)?;
+        }
+        slot.prompt = Some(PromptState {
+            tokens: tokens.to_vec(),
+            next: start,
+            images: images.to_vec(),
+            fresh,
+        });
+        self.run_part(slot)
+    }
+
+    /// The next part of a prompt ([FusedArm::next_part], without the join bounds).
+    ///
+    /// # Errors
+    /// A backend failure, or no prompt in parts.
+    pub fn next_part_slot(&self, slot: &mut RuntimeSlot<W>) -> Result<Part, BackendError> {
+        self.run_part(slot)
+    }
+
+    /// One step over the members ([FusedArm::step], without the join bounds): the round path
+    /// when the drafter is present, a plain token row otherwise.
+    ///
+    /// # Errors
+    /// A step before a prompt in parts finished, or a backend failure.
+    pub fn step_slots(
+        &self,
+        members: &mut [(RuntimeSlot<W>, u32)],
+    ) -> Result<Vec<StepOutput>, BackendError> {
+        if members.iter().any(|(slot, _)| slot.prompt.is_some()) {
+            return Err(BackendError::new(
+                "runtime",
+                "a prompt in parts was stepped before it finished",
+            ));
+        }
+        if W::Drafter::PRESENT && self.walk.drafter().drafts() {
+            self.draft_step(members)
+        } else {
+            // No round drafts: one plain token pass over every member, the old fused
+            // `Rows::Lanes` step. Taking this branch for a rank whose drafter is compiled in but
+            // configured off is what keeps a held decode from becoming one per lane.
+            self.plain_step(members)
+        }
     }
 
     fn plain_step(
@@ -347,14 +696,154 @@ impl<W: Walk> Runtime<W> {
     }
 }
 
-/// The ledger one [`Walk`] type states, derived from its types and its declared capabilities
-/// with no device and no instance.
-#[must_use]
-pub fn ledger_for<W: Walk>() -> Ledger {
-    runtime_ledger::<W>(None, None)
+/// One [`Walk`]'s single sequence as a [`ModelSession`].
+///
+/// A backend that serves on the runtime but whose callers speak [ModelSession] - a batch runner,
+/// a device test, the serial edge of a group - opens one of these. The sequence is a lane of
+/// [Runtime]: the prompt in [ChunkPolicy] chunks, the history, resume, rewind and the round path
+/// are the runtime's, so a session and an engine lane answer the same bits.
+pub struct RuntimeSession<W: Walk> {
+    runtime: Runtime<W>,
+    /// The one slot, taken for [`Runtime::step_slots`], which hands its member by value.
+    slot: Option<RuntimeSlot<W>>,
 }
 
-fn runtime_ledger<W: Walk>(chunk: Option<usize>, rewind: Option<bool>) -> Ledger {
+impl<W: Walk> RuntimeSession<W> {
+    /// Opens `runtime`'s first sequence.
+    ///
+    /// # Errors
+    /// An exhausted lane pool, or a sequence the arm cannot open.
+    pub fn open(runtime: Runtime<W>) -> Result<Self, BackendError> {
+        let slot = runtime.open_slot()?;
+        Ok(Self {
+            runtime,
+            slot: Some(slot),
+        })
+    }
+
+    /// The runtime the sequence is a lane of.
+    #[must_use]
+    pub fn runtime(&self) -> &Runtime<W> {
+        &self.runtime
+    }
+}
+
+impl<W> ModelSession for RuntimeSession<W>
+where
+    W: Walk + Send + Sync,
+    W::Seq: Send,
+{
+    fn set_sampling(&mut self, sampling: Sampling) {
+        let slot = self.slot.as_mut().expect("the session has its slot");
+        FusedArm::set_sampling(&self.runtime, slot, sampling);
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> Result<StepOutput, BackendError> {
+        let Self { runtime, slot } = self;
+        let slot = slot
+            .as_mut()
+            .ok_or_else(|| BackendError::new("runtime", "the session's slot is not here"))?;
+        runtime.prefill_slot(slot, tokens)
+    }
+
+    fn prefill_images(
+        &mut self,
+        tokens: &[u32],
+        images: &[VisionImage],
+    ) -> Result<StepOutput, BackendError> {
+        let mut part = {
+            let Self { runtime, slot } = self;
+            let slot = slot
+                .as_mut()
+                .ok_or_else(|| BackendError::new("runtime", "the session's slot is not here"))?;
+            runtime.begin_prompt_slot(slot, tokens, images)?
+        };
+        loop {
+            match part {
+                Part::Done(step) => return Ok(step),
+                Part::More => {
+                    let Self { runtime, slot } = self;
+                    let slot = slot.as_mut().ok_or_else(|| {
+                        BackendError::new("runtime", "the session's slot is not here")
+                    })?;
+                    part = runtime.next_part_slot(slot)?;
+                }
+            }
+        }
+    }
+
+    fn decode(&mut self, token: u32) -> Result<StepOutput, BackendError> {
+        let slot = self
+            .slot
+            .take()
+            .ok_or_else(|| BackendError::new("runtime", "the session's slot is not here"))?;
+        let mut members = [(slot, token)];
+        let answer = self.runtime.step_slots(&mut members);
+        let [pair] = members;
+        self.slot = Some(pair.0);
+        let mut steps = answer?;
+        steps
+            .pop()
+            .ok_or_else(|| BackendError::new("runtime", "a step answered no row"))
+    }
+
+    fn speculation(&self) -> Speculation {
+        let slot = self.slot.as_ref().expect("the session has its slot");
+        FusedArm::speculation(&self.runtime, slot)
+    }
+
+    fn reusable_prefix(&self) -> Option<&[u32]> {
+        let slot = self.slot.as_ref()?;
+        FusedArm::history(&self.runtime, slot)
+    }
+
+    fn rewind_prefix(&self) -> Option<&[u32]> {
+        let slot = self.slot.as_ref()?;
+        FusedArm::rewind_prefix(&self.runtime, slot)
+    }
+
+    fn held_images(&self) -> &[ImageSpan] {
+        self.slot
+            .as_ref()
+            .map_or(&[], |slot| FusedArm::held_images(&self.runtime, slot))
+    }
+
+    fn cached_tokens(&self) -> usize {
+        self.slot
+            .as_ref()
+            .map_or(0, |slot| FusedArm::cached_tokens(&self.runtime, slot))
+    }
+}
+
+/// The ledger one [`Walk`] type states, derived from its types and its declared capabilities
+/// with no device and no instance.
+///
+/// A drafter type whose [`Walk::Drafter`] drafts only on some instances (an arm whose draft
+/// switch is off in the environment) cannot be known from the type: this preview states the
+/// type's compiled-in path, and the running [`Runtime`]'s ledger is the one that reads the
+/// instance's [`crate::Drafter::drafts`]. An invalid [`crate::JOINT_ROUNDS_ENV`] is stated as the
+/// refusal it is, never as a silent default.
+#[must_use]
+pub fn ledger_for<W: Walk>() -> Ledger {
+    let joint = crate::rounds::joint_rounds();
+    let enabled = joint.as_ref().copied().unwrap_or(false);
+    let mut ledger = runtime_ledger::<W>(None, None, enabled, None, W::Drafter::PRESENT);
+    if let Err(error) = joint {
+        ledger.set(
+            Strategy::JointRounds,
+            Mode::off(format!("{error}; the runtime refuses this value")),
+        );
+    }
+    ledger
+}
+
+fn runtime_ledger<W: Walk>(
+    chunk: Option<usize>,
+    rewind: Option<bool>,
+    joint: bool,
+    drafter: Option<&str>,
+    runs: bool,
+) -> Ledger {
     let mut ledger = Ledger::new(std::any::type_name::<W>());
     let caps = W::CAPABILITIES;
     ledger.set(
@@ -375,23 +864,18 @@ fn runtime_ledger<W: Walk>(chunk: Option<usize>, rewind: Option<bool>) -> Ledger
             crate::walk::Segments::One => Mode::looped("one segment a walk"),
         },
     );
+    // The three drafting rows follow from the drafter type, the instance's own answer and the
+    // round path the runtime drives, never from a hand-written value: a present drafter has every
+    // required method, so its accepted runs reach the request; joint rounds follow the switch; a
+    // drafter whose switch is off states that reason and turns all three off; an absent drafter
+    // turns all three off with its reason.
     if W::Drafter::PRESENT {
-        // The runtime can state the arm's drafter, but its step does not drive it: the row is
-        // off until the round path lands. [Runtime::new] refuses such a walk outright, so a boot
-        // can never print a drafting strategy the step does not run.
-        let why = format!(
-            "{} declares a drafter ({}); the runtime's step has no round path yet",
-            std::any::type_name::<W>(),
-            std::any::type_name::<W::Drafter>()
-        );
-        ledger.set(Strategy::Drafting, Mode::off(why.clone()));
-        ledger.set(Strategy::JointRounds, Mode::off(why));
-        ledger.set(
-            Strategy::Runs,
-            Mode::off("the runtime's step does not draft"),
-        );
+        let name = drafter
+            .map(str::to_owned)
+            .unwrap_or_else(|| std::any::type_name::<W::Drafter>().to_owned());
+        ledger.drafting(Some(name), joint, runs, runs);
     } else {
-        ledger.drafting(None, false, false);
+        ledger.drafting(None, joint, false, false);
     }
     ledger.set(
         Strategy::PrefixReuse,
@@ -427,6 +911,8 @@ fn runtime_ledger<W: Walk>(chunk: Option<usize>, rewind: Option<bool>) -> Ledger
     ledger
 }
 
+impl<W> crate::fused::sealed::Sealed for Runtime<W> where W: Walk {}
+
 impl<W> FusedArm for Runtime<W>
 where
     W: Walk + Send + Sync,
@@ -435,24 +921,7 @@ where
     type Slot = RuntimeSlot<W>;
 
     fn open_slot(&self) -> Result<Self::Slot, BackendError> {
-        let lane = self.lanes()?.acquire();
-        let seq = match self.walk.open(lane) {
-            Ok(seq) => seq,
-            Err(error) => {
-                // The slot did not open, so the reservation must not outlive it.
-                self.release_lane(lane);
-                return Err(error);
-            }
-        };
-        Ok(RuntimeSlot {
-            seq,
-            lane,
-            history: Vec::new(),
-            point: None,
-            cached: 0,
-            prompt: None,
-            sampling: Sampling::default(),
-        })
+        Runtime::open_slot(self)
     }
 
     fn holds_request(&self, slot: &Self::Slot) -> bool {
@@ -475,13 +944,7 @@ where
     }
 
     fn prefill(&self, slot: &mut Self::Slot, tokens: &[u32]) -> Result<StepOutput, BackendError> {
-        let mut part = self.begin_prompt(slot, tokens, &[])?;
-        loop {
-            match part {
-                Part::Done(step) => return Ok(step),
-                Part::More => part = self.next_part(slot)?,
-            }
-        }
+        self.prefill_slot(slot, tokens)
     }
 
     fn begin_prompt(
@@ -490,73 +953,23 @@ where
         tokens: &[u32],
         images: &[VisionImage],
     ) -> Result<Part, BackendError> {
-        if tokens.is_empty() {
-            return Err(BackendError::new("runtime", "the prompt has no tokens"));
-        }
-        if !images.is_empty() {
-            return Err(BackendError::new(
-                "vision",
-                if W::Vision::PRESENT {
-                    "the runtime's vision path is not wired yet"
-                } else {
-                    "this arm has no vision path"
-                },
-            ));
-        }
-        // The history may lag the arm's position: a walk that verified drafts keeps their rows
-        // in the sequence while the caller has only been given the anchor's token. A prompt may
-        // extend the history only when the state ends exactly where the history does; otherwise
-        // the rewind point is the resume, as an arm that owns the rule asks for.
-        let current = slot.prompt.is_none() && slot.seq.position() == slot.history.len();
-        let answer = resume(&slot.history, current, slot.point, tokens);
-        let start = match answer {
-            Some(Resume::Extend(held)) => held,
-            Some(Resume::Rewind(point)) => {
-                if !matches!(rewind_plan(&self.layout, point).restore, Restore::Nothing) {
-                    slot.seq.rewind(point)?;
-                }
-                point
-            }
-            None => 0,
-        };
-        // A prompt from the start clears the arm's state even when the history was already
-        // empty, as the arm's own prefill did: the lane may hold a rewound prefix.
-        if start == 0 && !matches!(answer, Some(Resume::Rewind(_))) {
-            slot.seq.rewind(0)?;
-        }
-        slot.history.truncate(start);
-        slot.cached = start;
-        if start == 0 {
-            slot.point = None;
-        }
-        slot.prompt = Some(PromptState {
-            tokens: tokens.to_vec(),
-            next: start,
-        });
-        self.run_part(slot)
+        self.begin_prompt_slot(slot, tokens, images)
     }
 
     fn next_part(&self, slot: &mut Self::Slot) -> Result<Part, BackendError> {
-        self.run_part(slot)
+        self.next_part_slot(slot)
     }
 
     fn step(&self, members: &mut [(Self::Slot, u32)]) -> Result<Vec<StepOutput>, BackendError> {
-        if members.iter().any(|(slot, _)| slot.prompt.is_some()) {
-            return Err(BackendError::new(
-                "runtime",
-                "a prompt in parts was stepped before it finished",
-            ));
-        }
-        self.plain_step(members)
+        self.step_slots(members)
     }
 
     fn ready(&self, slot: &Self::Slot, token: u32) -> bool {
-        self.walk.ready(&slot.seq, token)
+        self.walk.drafter().ready(&slot.seq, token)
     }
 
     fn speculation(&self, slot: &Self::Slot) -> Speculation {
-        // The counters are the drafter's, which only the arm can read.
-        self.walk.speculation(&slot.seq)
+        self.walk.drafter().speculation(&slot.seq)
     }
 
     fn history<'s>(&self, slot: &'s Self::Slot) -> Option<&'s [u32]> {
@@ -565,13 +978,15 @@ where
 
     fn rewind_prefix<'s>(&self, slot: &'s Self::Slot) -> Option<&'s [u32]> {
         slot.point
-            .filter(|point| *point <= slot.history.len())
+            .filter(|point| {
+                *point <= slot.history.len()
+                    && slot.history.len() - *point <= self.walk.rewind_slack()
+            })
             .map(|point| &slot.history[..point])
     }
 
     fn held_images<'s>(&self, slot: &'s Self::Slot) -> &'s [ImageSpan] {
-        let _ = slot;
-        &[]
+        &slot.held_images
     }
 
     fn cached_tokens(&self, slot: &Self::Slot) -> usize {
@@ -580,10 +995,16 @@ where
 
     fn room(&self, slot: &Self::Slot, prompt: Option<&[u32]>) -> bool {
         // A prompt's final position is its own length: it either extends the history or rewinds
-        // to the point and forwards the rest. A step adds one row to the history.
+        // to the point and forwards the rest. A step adds its anchor and, for a drafting walk,
+        // the widest chain it may verify, so the reservation is the verify's rows and not one.
+        let step_rows = if W::Drafter::PRESENT && self.walk.drafter().drafts() {
+            1 + self.walk.drafter().budget(1)
+        } else {
+            1
+        };
         let positions = match prompt {
             Some(prompt) => prompt.len(),
-            None => slot.history.len().saturating_add(1),
+            None => slot.history.len().saturating_add(step_rows),
         };
         if positions > self.limits.context {
             return false;
@@ -621,19 +1042,36 @@ where
                 ),
             )
         })?;
-        self.walk.give_back(&mut slot.seq, to)?;
+        self.walk.drafter().give_back(&mut slot.seq, to)?;
         slot.history.truncate(to);
         slot.point = slot.point.filter(|point| *point <= to);
         slot.cached = slot.cached.min(to);
+        slot.held_images.retain(|span| span.end() <= to);
         Ok(())
     }
 
     fn max_batch(&self) -> usize {
-        self.walk.max_segments().clamp(1, self.limits.rows)
+        if W::Drafter::PRESENT && self.walk.drafter().drafts() {
+            // A verify refuses more rows than the rank's verify batch: a drafting walk's member
+            // cap is the arm's verify width, not its prompt chunk.
+            self.limits.members.max(1)
+        } else {
+            self.walk.max_segments().clamp(1, self.limits.rows)
+        }
     }
 
     fn ledger(&self) -> Ledger {
-        runtime_ledger::<W>(Some(self.chunk.rows()), Some(self.rewind))
+        // A present drafter type is not enough: the instance says whether this rank drafts now
+        // (Drafter::drafts), and the boot line must state what the runtime will run.
+        let runs = W::Drafter::PRESENT && self.walk.drafter().drafts();
+        let drafter = W::Drafter::PRESENT.then(|| self.walk.drafter().describe());
+        runtime_ledger::<W>(
+            Some(self.chunk.rows()),
+            Some(self.rewind),
+            self.joint,
+            drafter.as_deref(),
+            runs,
+        )
     }
 }
 
@@ -643,11 +1081,19 @@ mod tests {
 
     use sparkflash_model::backend::BackendError;
 
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use sparkflash_model::verdict;
+    use sparkflash_model::vision::{ImageGrid, ImageSpan, VisionImage};
+
     use super::*;
     use crate::chunk::CHUNK_SIZES;
     use crate::layout::{LaneState, Region, StateKind};
+    use crate::share::{BandWall, StepWall};
     use crate::walk::{
-        Absent, Hidden, NoVision, Pass, PassKind, PassMask, Segment, WalkCapabilities,
+        Absent, Draft, HeadInput, Hidden, NoVision, OutputConstraint, Pass, PassKind, PassMask,
+        Segment, WalkCapabilities,
     };
 
     /// The CPU reference walk: a sequence is the tokens it has forwarded, a walk appends rows,
@@ -702,12 +1148,7 @@ mod tests {
         /// Rows the walk keeps past the ones the caller was given tokens for, as a verify keeps
         /// its drafts' rows. Zero is the plain walk.
         kept_past: usize,
-        /// What the walk reports for a sequence's speculative counters.
-        counters: Speculation,
-        /// Tokens whose answer the walk says it already holds.
-        held: Mutex<Vec<u32>>,
-        /// The positions the runtime asked the walk to put its state back to.
-        gives: Mutex<Vec<usize>>,
+        drafter: Absent<&'static str>,
     }
 
     impl ToyWalk {
@@ -722,9 +1163,7 @@ mod tests {
                 walks: Mutex::new(Vec::new()),
                 sampling: Mutex::new(None),
                 kept_past: 0,
-                counters: Speculation::default(),
-                held: Mutex::new(Vec::new()),
-                gives: Mutex::new(Vec::new()),
+                drafter: Absent("the toy walk drafts nothing"),
             }
         }
 
@@ -759,26 +1198,16 @@ mod tests {
             self.limits
         }
 
+        fn drafter(&self) -> &Self::Drafter {
+            &self.drafter
+        }
+
         fn max_segments(&self) -> usize {
             self.segments
         }
 
         fn set_sampling(&self, _seq: &mut Self::Seq, sampling: Sampling) {
             *self.sampling.lock().expect("the toy sampler record") = Some(sampling);
-        }
-
-        fn speculation(&self, _seq: &Self::Seq) -> Speculation {
-            self.counters
-        }
-
-        fn ready(&self, _seq: &Self::Seq, token: u32) -> bool {
-            self.held.lock().expect("the held list").contains(&token)
-        }
-
-        fn give_back(&self, _seq: &mut Self::Seq, to: usize) -> Result<(), BackendError> {
-            // This walk's state cannot go back; it records the ask and stays where it is.
-            self.gives.lock().expect("the give-back list").push(to);
-            Ok(())
         }
 
         fn walk(
@@ -826,6 +1255,577 @@ mod tests {
                     })
                 })
                 .collect()
+        }
+    }
+
+    /// A walk whose image path records what the runtime did with a prompt's images: the whole
+    /// list and the fresh ones it was asked to encode, the passes that carried them, and the
+    /// clears. Its state is the toy's.
+    struct ImageWalk {
+        layout: StateLayout,
+        limits: Limits,
+        encoded: Arc<Mutex<Vec<(usize, usize)>>>,
+        cleared: Arc<Mutex<usize>>,
+        carried: Arc<Mutex<Vec<usize>>>,
+    }
+
+    /// The image contract's recorder for [ImageWalk].
+    struct ImageVision;
+
+    impl ImageWalk {
+        fn new() -> Self {
+            Self {
+                layout: StateLayout::new(vec![Region::Positional {
+                    name: "toy",
+                    bytes_per_row: 4,
+                }]),
+                limits: Limits::new(64, 4_096),
+                encoded: Arc::new(Mutex::new(Vec::new())),
+                cleared: Arc::new(Mutex::new(0)),
+                carried: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Walk for ImageWalk {
+        type Seq = ToySeq;
+        type Drafter = Absent<&'static str>;
+        type Vision = ImageVision;
+
+        const CAPABILITIES: WalkCapabilities = WalkCapabilities::all(StateKind::Positional);
+
+        fn layout(&self) -> &StateLayout {
+            &self.layout
+        }
+
+        fn open(&self, _memory: LaneMemory) -> Result<Self::Seq, BackendError> {
+            Ok(ToySeq::default())
+        }
+
+        fn limits(&self) -> Limits {
+            self.limits
+        }
+
+        fn drafter(&self) -> &Self::Drafter {
+            static ABSENT: Absent<&'static str> = Absent("the image walk drafts nothing");
+            &ABSENT
+        }
+
+        fn set_sampling(&self, _seq: &mut Self::Seq, _sampling: Sampling) {}
+
+        fn walk(
+            &self,
+            segments: &mut [Segment<'_, Self::Seq>],
+            pass: Pass<'_>,
+        ) -> Result<Hidden, BackendError> {
+            let _ = pass;
+            self.carried.lock().expect("the carry record").push(
+                segments
+                    .iter()
+                    .map(|segment| segment.images.len())
+                    .max()
+                    .unwrap_or(0),
+            );
+            let mut rows = 0;
+            for segment in segments {
+                segment.seq.rows.extend_from_slice(segment.rows);
+                rows += segment.rows.len();
+            }
+            Ok(Hidden::new(rows))
+        }
+
+        fn head(
+            &self,
+            _hidden: &Hidden,
+            rows: &mut [HeadRow<'_, Self::Seq>],
+        ) -> Result<Vec<StepOutput>, BackendError> {
+            rows.iter_mut()
+                .map(|row| {
+                    let token = row.seq.rows.last().copied().unwrap_or_default();
+                    Ok(StepOutput {
+                        logits: vec![f32::from(token as u16)],
+                        next_token: Some(token.wrapping_add(1)),
+                        draft: Vec::new(),
+                    })
+                })
+                .collect()
+        }
+    }
+
+    impl Vision<ImageWalk> for ImageVision {
+        const PRESENT: bool = true;
+
+        fn encode(
+            walk: &ImageWalk,
+            seq: &mut ToySeq,
+            _tokens: &[u32],
+            images: &[VisionImage],
+        ) -> Result<(), BackendError> {
+            let start = seq.position();
+            let fresh = images
+                .iter()
+                .filter(|image| image.span.start >= start)
+                .count();
+            walk.encoded
+                .lock()
+                .expect("the encode record")
+                .push((images.len(), fresh));
+            Ok(())
+        }
+
+        fn clear(walk: &ImageWalk, _seq: &mut ToySeq) {
+            *walk.cleared.lock().expect("the clear record") += 1;
+        }
+    }
+
+    /// A drafter compiled in but configured off: the runtime must take the plain multi-lane
+    /// token pass, not one held decode a lane.
+    struct OffDrafter {
+        opened: Arc<Mutex<usize>>,
+    }
+
+    struct OffWall;
+
+    impl StepWall for OffWall {
+        fn ms(&self, _seqs: usize, _rows: usize) -> f64 {
+            0.0
+        }
+    }
+
+    static OFF_WALL: OffWall = OffWall;
+
+    /// The passes a walk was asked to run, and their segment widths.
+    type WalkRecord = Arc<Mutex<Vec<(PassKind, Vec<usize>)>>>;
+
+    struct OffWalk {
+        layout: StateLayout,
+        limits: Limits,
+        walks: WalkRecord,
+        drafter: OffDrafter,
+    }
+
+    impl OffWalk {
+        fn new() -> Self {
+            Self {
+                layout: StateLayout::new(vec![Region::Positional {
+                    name: "toy",
+                    bytes_per_row: 4,
+                }]),
+                limits: Limits::new(16, 4_096).with_members(4),
+                walks: Arc::new(Mutex::new(Vec::new())),
+                drafter: OffDrafter {
+                    opened: Arc::new(Mutex::new(0)),
+                },
+            }
+        }
+    }
+
+    impl Walk for OffWalk {
+        type Seq = ToySeq;
+        type Drafter = OffDrafter;
+        type Vision = NoVision;
+
+        const CAPABILITIES: WalkCapabilities = WalkCapabilities::all(StateKind::Positional);
+
+        fn layout(&self) -> &StateLayout {
+            &self.layout
+        }
+
+        fn open(&self, _memory: LaneMemory) -> Result<Self::Seq, BackendError> {
+            Ok(ToySeq::default())
+        }
+
+        fn limits(&self) -> Limits {
+            self.limits
+        }
+
+        fn drafter(&self) -> &Self::Drafter {
+            &self.drafter
+        }
+
+        fn set_sampling(&self, _seq: &mut Self::Seq, _sampling: Sampling) {}
+
+        fn walk(
+            &self,
+            segments: &mut [Segment<'_, Self::Seq>],
+            pass: Pass<'_>,
+        ) -> Result<Hidden, BackendError> {
+            self.walks.lock().expect("the walk record").push((
+                pass.kind,
+                segments.iter().map(|segment| segment.rows.len()).collect(),
+            ));
+            let mut rows = 0;
+            for segment in segments {
+                segment.seq.rows.extend_from_slice(segment.rows);
+                rows += segment.rows.len();
+            }
+            Ok(Hidden::new(rows))
+        }
+
+        fn head(
+            &self,
+            _hidden: &Hidden,
+            rows: &mut [HeadRow<'_, Self::Seq>],
+        ) -> Result<Vec<StepOutput>, BackendError> {
+            rows.iter_mut()
+                .map(|row| {
+                    let token = row.seq.rows.last().copied().unwrap_or_default();
+                    Ok(StepOutput {
+                        logits: vec![f32::from(token as u16)],
+                        next_token: Some(token.wrapping_add(1)),
+                        draft: Vec::new(),
+                    })
+                })
+                .collect()
+        }
+    }
+
+    impl Drafter<OffWalk> for OffDrafter {
+        const PRESENT: bool = true;
+        type Rows = ();
+
+        fn drafts(&self) -> bool {
+            false
+        }
+
+        fn wall(&self) -> &dyn StepWall {
+            &OFF_WALL
+        }
+
+        fn open_round(&self, _seq: &mut ToySeq, token: u32) -> Result<Draft, BackendError> {
+            *self.opened.lock().expect("the open record") += 1;
+            Ok(Draft::Held(StepOutput {
+                logits: vec![f32::from(token as u16)],
+                next_token: Some(token.wrapping_add(1)),
+                draft: Vec::new(),
+            }))
+        }
+
+        fn verify(
+            &self,
+            _walk: &OffWalk,
+            _segments: &mut [Segment<'_, ToySeq>],
+            _depths: &[usize],
+        ) -> Result<Vec<Self::Rows>, BackendError> {
+            Err(BackendError::new("off", "no round drafts"))
+        }
+
+        fn settle(
+            &self,
+            _seq: &mut ToySeq,
+            _chunk: &[u32],
+            _rows: Self::Rows,
+        ) -> Result<StepOutput, BackendError> {
+            Err(BackendError::new("off", "no round drafts"))
+        }
+
+        fn budget(&self, _seqs: usize) -> usize {
+            0
+        }
+
+        fn ready(&self, _seq: &ToySeq, _token: u32) -> bool {
+            false
+        }
+
+        fn give_back(&self, seq: &mut ToySeq, to: usize) -> Result<(), BackendError> {
+            seq.rewind(to)
+        }
+
+        fn speculation(&self, _seq: &ToySeq) -> Speculation {
+            Speculation::default()
+        }
+    }
+
+    /// A sequence that also keeps the answers a verify already produced, oldest first.
+    #[derive(Debug, Default)]
+    struct DraftSeq {
+        rows: Vec<u32>,
+        checkpoint: Option<Vec<u32>>,
+        pending: VecDeque<(u32, StepOutput)>,
+        /// The positions the runtime asked its lane to hold room for.
+        rooms: Mutex<Vec<usize>>,
+    }
+
+    impl LaneState for DraftSeq {
+        fn position(&self) -> usize {
+            self.rows.len()
+        }
+
+        fn checkpoint(&mut self, at: usize) -> Result<(), BackendError> {
+            if at != self.rows.len() {
+                return Err(BackendError::new(
+                    "toy",
+                    "a checkpoint must be at the position",
+                ));
+            }
+            self.checkpoint = Some(self.rows.clone());
+            Ok(())
+        }
+
+        fn rewind(&mut self, to: usize) -> Result<(), BackendError> {
+            if to > self.rows.len() {
+                return Err(BackendError::new("toy", "rewind past the position"));
+            }
+            self.rows.truncate(to);
+            self.pending.clear();
+            Ok(())
+        }
+
+        fn room(&self, positions: usize, _reset: bool) -> bool {
+            self.rooms.lock().expect("the room record").push(positions);
+            true
+        }
+    }
+
+    /// What the toy drafter and its walk share: the chain it proposes, the passes it ran, and
+    /// the counters a request reports.
+    struct DraftShared {
+        depth: usize,
+        reject_at: Option<usize>,
+        walks: Mutex<Vec<(PassKind, Vec<usize>)>>,
+        headed: Mutex<Vec<usize>>,
+        counters: Mutex<Speculation>,
+    }
+
+    /// A toy drafting walk: the model's next token is the last row plus one, the drafter
+    /// proposes the same chain (or a wrong token at `reject_at`), and the verify settles with
+    /// the shared verdict.
+    struct DraftWalk {
+        layout: StateLayout,
+        limits: Limits,
+        shared: Arc<DraftShared>,
+        drafter: ToyDraftDrafter,
+    }
+
+    struct ToyDraftDrafter {
+        shared: Arc<DraftShared>,
+    }
+
+    impl DraftWalk {
+        fn new(depth: usize, reject_at: Option<usize>) -> Self {
+            let shared = Arc::new(DraftShared {
+                depth,
+                reject_at,
+                walks: Mutex::new(Vec::new()),
+                headed: Mutex::new(Vec::new()),
+                counters: Mutex::new(Speculation::default()),
+            });
+            Self {
+                layout: StateLayout::new(vec![Region::Positional {
+                    name: "toy",
+                    bytes_per_row: 4,
+                }]),
+                limits: Limits::new(8, 4_096).with_members(4),
+                drafter: ToyDraftDrafter {
+                    shared: Arc::clone(&shared),
+                },
+                shared,
+            }
+        }
+
+        fn passing() -> Self {
+            Self::new(3, None)
+        }
+
+        fn rejecting() -> Self {
+            Self::new(3, Some(1))
+        }
+    }
+
+    impl Walk for DraftWalk {
+        type Seq = DraftSeq;
+        type Drafter = ToyDraftDrafter;
+        type Vision = NoVision;
+
+        const CAPABILITIES: WalkCapabilities = WalkCapabilities::all(StateKind::Positional);
+
+        fn layout(&self) -> &StateLayout {
+            &self.layout
+        }
+
+        fn open(&self, _memory: LaneMemory) -> Result<Self::Seq, BackendError> {
+            Ok(DraftSeq::default())
+        }
+
+        fn limits(&self) -> Limits {
+            self.limits
+        }
+
+        fn drafter(&self) -> &Self::Drafter {
+            &self.drafter
+        }
+
+        fn cpu() -> Option<Self> {
+            Some(Self::rejecting())
+        }
+
+        fn set_sampling(&self, _seq: &mut Self::Seq, _sampling: Sampling) {}
+
+        fn walk(
+            &self,
+            segments: &mut [Segment<'_, Self::Seq>],
+            pass: Pass<'_>,
+        ) -> Result<Hidden, BackendError> {
+            let lengths = segments
+                .iter()
+                .map(|segment| segment.rows.len())
+                .collect::<Vec<_>>();
+            self.shared
+                .walks
+                .lock()
+                .expect("the toy walk record")
+                .push((pass.kind, lengths));
+            let mut rows = 0;
+            for segment in segments {
+                segment.seq.rows.extend_from_slice(segment.rows);
+                rows += segment.rows.len();
+            }
+            Ok(Hidden::new(rows))
+        }
+
+        fn head(
+            &self,
+            _hidden: &Hidden,
+            rows: &mut [HeadRow<'_, Self::Seq>],
+        ) -> Result<Vec<StepOutput>, BackendError> {
+            rows.iter_mut()
+                .map(|row| {
+                    let token = match &row.input {
+                        HeadInput::Verify { rows, row: index } => {
+                            self.shared
+                                .headed
+                                .lock()
+                                .expect("the head record")
+                                .push(*index);
+                            rows.get(*index).copied().unwrap_or_default() + 1
+                        }
+                        HeadInput::Prompt(_) | HeadInput::Token(_) => row
+                            .seq
+                            .rows
+                            .last()
+                            .copied()
+                            .ok_or_else(|| BackendError::new("toy", "no row to head"))?
+                            .wrapping_add(1),
+                    };
+                    Ok(StepOutput {
+                        logits: vec![f32::from(token as u16)],
+                        next_token: Some(token),
+                        draft: Vec::new(),
+                    })
+                })
+                .collect()
+        }
+    }
+
+    impl Drafter<DraftWalk> for ToyDraftDrafter {
+        const PRESENT: bool = true;
+        type Rows = ();
+
+        fn wall(&self) -> &dyn StepWall {
+            /// A flat wall: a draft row costs what an anchor row does, so every draft that can
+            /// be accepted is worth its row.
+            static WALL: BandWall = BandWall {
+                a0: 1.0,
+                a1: 0.0,
+                b0: 1.0,
+                b1: 0.0,
+                seq_ms: 0.0,
+                band_rows: 64,
+            };
+            &WALL
+        }
+
+        fn open_round(&self, seq: &mut DraftSeq, token: u32) -> Result<Draft, BackendError> {
+            if let Some((front, _)) = seq.pending.front()
+                && *front == token
+            {
+                let (_, step) = seq.pending.pop_front().expect("the front was just read");
+                return Ok(Draft::Held(step));
+            }
+            let depth = self.shared.depth;
+            let mut drafts = Vec::with_capacity(depth);
+            let mut confidence = Vec::with_capacity(depth);
+            for index in 0..depth {
+                let correct = token.wrapping_add(1 + index as u32);
+                drafts.push(if self.shared.reject_at == Some(index) {
+                    token.wrapping_add(101 + index as u32)
+                } else {
+                    correct
+                });
+                confidence.push(0.9 - 0.05 * index as f64);
+            }
+            Ok(Draft::Chain { confidence, drafts })
+        }
+
+        fn verify(
+            &self,
+            walk: &DraftWalk,
+            segments: &mut [Segment<'_, DraftSeq>],
+            _depths: &[usize],
+        ) -> Result<Vec<Self::Rows>, BackendError> {
+            let rows = segments.iter().map(|segment| segment.rows.len()).sum();
+            if rows > walk.limits.rows {
+                return Err(BackendError::new(
+                    "toy",
+                    format!("a verify of {rows} rows is wider than the walk's pass"),
+                ));
+            }
+            let constraint = OutputConstraint::new(&[], rows);
+            walk.walk(segments, Pass::verify(rows, constraint))?;
+            Ok(vec![(); segments.len()])
+        }
+
+        fn settle(
+            &self,
+            seq: &mut DraftSeq,
+            chunk: &[u32],
+            _rows: Self::Rows,
+        ) -> Result<StepOutput, BackendError> {
+            let picks: Vec<u32> = chunk.iter().map(|token| token.wrapping_add(1)).collect();
+            let kept = verdict(chunk, &picks);
+            let base = seq.rows.len().saturating_sub(chunk.len());
+            seq.rows.truncate(base + kept);
+            for &token in chunk.iter().take(kept).skip(1) {
+                seq.pending.push_back((
+                    token,
+                    StepOutput {
+                        logits: Vec::new(),
+                        next_token: Some(token.wrapping_add(1)),
+                        draft: Vec::new(),
+                    },
+                ));
+            }
+            let mut counters = self.shared.counters.lock().expect("the counters");
+            counters.verify_steps += 1;
+            counters.drafts_proposed += chunk.len() - 1;
+            counters.drafts_accepted += kept - 1;
+            Ok(StepOutput {
+                logits: Vec::new(),
+                next_token: Some(chunk[0].wrapping_add(1)),
+                draft: Vec::new(),
+            })
+        }
+
+        fn budget(&self, seqs: usize) -> usize {
+            // One row a member, so a joint round shares a budget narrower than the chains and a
+            // lone member still keeps its own depth.
+            seqs
+        }
+
+        fn ready(&self, seq: &DraftSeq, token: u32) -> bool {
+            seq.pending
+                .front()
+                .is_some_and(|(front, _)| *front == token)
+        }
+
+        fn give_back(&self, seq: &mut DraftSeq, to: usize) -> Result<(), BackendError> {
+            seq.rows.truncate(to.min(seq.rows.len()));
+            seq.pending.clear();
+            Ok(())
+        }
+
+        fn speculation(&self, _seq: &DraftSeq) -> Speculation {
+            *self.shared.counters.lock().expect("the counters")
         }
     }
 
@@ -909,57 +1909,47 @@ mod tests {
         assert_eq!(slot.history(), &[1, 2, 3, 9]);
     }
 
-    /// The arm's counters reach the serving layer through the runtime: the runtime cannot see
-    /// inside a walk, so a drafter's report would otherwise read as zero.
+    /// The drafter's counters reach the serving layer through the runtime: the runtime cannot
+    /// see inside a walk, so a drafter's report would otherwise read as zero.
     #[test]
-    fn the_walk_reports_a_sequence_s_speculation() {
-        let mut walk = ToyWalk::new(256, 4_096);
-        walk.counters = Speculation {
-            verify_steps: 3,
-            drafts_proposed: 9,
-            drafts_accepted: 4,
-        };
-        let runtime = Runtime::new(walk, 0).expect("the runtime starts");
+    fn the_drafter_reports_a_sequence_s_speculation() {
+        let runtime = Runtime::new(DraftWalk::new(3, None), 0).expect("the runtime starts");
+        let mut slot = runtime.open_slot().expect("a slot");
+        runtime.prefill(&mut slot, &[1]).expect("the prompt");
+        assert_eq!(runtime.speculation(&slot), Speculation::default());
+        runtime.step(&mut [(slot, 2)]).expect("the drafting step");
         let slot = runtime.open_slot().expect("a slot");
         assert_eq!(
             runtime.speculation(&slot),
             Speculation {
-                verify_steps: 3,
-                drafts_proposed: 9,
-                drafts_accepted: 4,
+                verify_steps: 1,
+                drafts_proposed: 3,
+                drafts_accepted: 3,
             }
         );
     }
 
-    /// The runtime asks the walk what a slot already holds and what a give-back does, so an
+    /// The runtime asks the drafter what a slot already holds and what a give-back does, so an
     /// arm whose caches cannot go back (they consumed the unused answers) keeps its own rule.
     #[test]
-    fn the_walk_answers_a_run_and_a_give_back() {
-        let runtime =
-            Runtime::new(ToyWalk::new(256, 4_096).keeping(2), 0).expect("the runtime starts");
+    fn the_drafter_answers_a_run_and_a_give_back() {
+        let runtime = Runtime::new(DraftWalk::new(3, None), 0).expect("the runtime starts");
         let mut slot = runtime.open_slot().expect("a slot");
-        runtime.prefill(&mut slot, &[1, 2, 3]).expect("the prompt");
-        runtime.walk().held.lock().expect("the held list").push(42);
-        assert!(runtime.ready(&slot, 42), "the walk holds this answer");
-        assert!(!runtime.ready(&slot, 41));
+        runtime.prefill(&mut slot, &[1]).expect("the prompt");
+        let mut member = [(slot, 2u32)];
+        let steps = runtime.step(&mut member).expect("the drafting step");
+        let next = steps[0].next_token.expect("a token");
+        assert!(
+            runtime.ready(&member[0].0, next),
+            "the verify holds the run"
+        );
+        assert!(!runtime.ready(&member[0].0, next.wrapping_add(100)));
         runtime
-            .give_back(&mut slot, 2)
-            .expect("the walk takes the give-back");
-        assert_eq!(slot.history(), &[1]);
-        assert_eq!(
-            runtime
-                .walk()
-                .gives
-                .lock()
-                .expect("the give-back list")
-                .as_slice(),
-            &[1]
-        );
-        assert_eq!(
-            slot.seq().rows.len(),
-            5,
-            "the walk kept its state where it was; its position says the history lags it"
-        );
+            .give_back(&mut member[0].0, 1)
+            .expect("the drafter takes the give-back");
+        assert_eq!(member[0].0.history(), &[1]);
+        assert_eq!(member[0].0.seq().rows, vec![1]);
+        assert!(!runtime.ready(&member[0].0, next));
     }
 
     #[test]
@@ -1055,27 +2045,214 @@ mod tests {
         assert_eq!(last.1, vec![1, 1, 1, 1]);
     }
 
+    /// `Runtime::verify` heads the rows in order, stops at the first draft the model did not
+    /// choose, and appends only what the caller keeps. A verify that appended every draft (the
+    /// shape this check exists to rule out) would leave `[1, 11, 12, 200, 201]` here and would
+    /// have headed five rows.
     #[test]
-    fn the_joint_round_glue_sends_one_verify_pass_and_heads_each_anchor() {
-        let runtime = runtime(256);
+    fn a_real_verify_stops_at_the_first_mismatch_and_appends_only_the_kept_rows() {
+        let runtime = Runtime::new(DraftWalk::passing(), 0).expect("the runtime starts");
         let mut slot = runtime.open_slot().expect("a slot");
         runtime.prefill(&mut slot, &[1]).expect("the prompt");
-        let mut members = [(slot, 11u32, &[12u32, 13][..])];
-        let constraint = crate::OutputConstraint::new(&[11, 12, 13], 2);
+        let mut members = [(slot, 11u32, &[12u32, 200, 201][..])];
+        let constraint = OutputConstraint::new(&[], 8);
         let steps = runtime
             .verify(&mut members, constraint)
             .expect("the verify");
         assert_eq!(steps.len(), 1);
-        let walks = runtime.walk().walks.lock().expect("the toy walk record");
+        assert_eq!(steps[0].next_token, Some(12), "the anchor's own answer");
+        assert_eq!(
+            members[0].0.history(),
+            &[1, 11, 12],
+            "only the anchor and the accepted draft remain"
+        );
+        let walks = runtime
+            .walk()
+            .shared
+            .walks
+            .lock()
+            .expect("the toy walk record");
         let last = walks.last().expect("the verify walked");
-        assert_eq!(last.0, PassKind::Verify { rows: 3 });
-        assert_eq!(last.1, vec![3]);
-        assert_eq!(members[0].0.history(), &[1, 11, 12, 13]);
+        assert_eq!(last.0, PassKind::Verify { rows: 4 });
+        assert_eq!(last.1, vec![4]);
+        let headed = runtime
+            .walk()
+            .shared
+            .headed
+            .lock()
+            .expect("the head record");
+        assert_eq!(&*headed, &[0, 1], "no row past the mismatch was headed");
+    }
+
+    /// The round path's first policy: one member verifies the drafter's own depth, with no row
+    /// share even when the joint budget is narrower.
+    #[test]
+    fn one_member_verifies_the_drafters_own_depth() {
+        let runtime = Runtime::new(DraftWalk::passing(), 0).expect("the runtime starts");
+        assert_eq!(
+            runtime.walk().drafter().budget(1),
+            1,
+            "the joint budget is narrow"
+        );
+        let mut slot = runtime.open_slot().expect("a slot");
+        runtime.prefill(&mut slot, &[10]).expect("the prompt");
+        runtime.step(&mut [(slot, 11)]).expect("the round");
+        let walks = runtime
+            .walk()
+            .shared
+            .walks
+            .lock()
+            .expect("the toy walk record");
+        let verify = walks
+            .iter()
+            .find(|(kind, _)| matches!(kind, PassKind::Verify { .. }))
+            .expect("the round verified");
+        assert_eq!(verify.1, vec![4], "the anchor and all three own drafts");
+    }
+
+    /// The round path's joint policy: four members' chains share one verify pass and one row
+    /// budget, instead of one pass each.
+    #[test]
+    fn four_members_share_one_verify_pass() {
+        let runtime = Runtime::new(DraftWalk::passing(), 0).expect("the runtime starts");
+        let mut slots = [
+            runtime.open_slot().expect("a slot"),
+            runtime.open_slot().expect("a slot"),
+            runtime.open_slot().expect("a slot"),
+            runtime.open_slot().expect("a slot"),
+        ];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            runtime
+                .prefill(slot, &[index as u32 + 1])
+                .expect("the prompt");
+        }
+        let mut members: Vec<(RuntimeSlot<DraftWalk>, u32)> = slots
+            .into_iter()
+            .enumerate()
+            .map(|(index, slot)| (slot, index as u32 + 11))
+            .collect();
+        runtime.step(&mut members).expect("one joint round");
+        let walks = runtime
+            .walk()
+            .shared
+            .walks
+            .lock()
+            .expect("the toy walk record");
+        let verifies: Vec<_> = walks
+            .iter()
+            .filter(|(kind, _)| matches!(kind, PassKind::Verify { .. }))
+            .collect();
+        assert_eq!(verifies.len(), 1, "one verify pass for the four members");
+        assert_eq!(verifies[0].1, vec![2, 2, 2, 2], "one shared draft a member");
+    }
+
+    /// The round path's second policy: with joint rounds off, each lane's round runs alone.
+    #[test]
+    fn with_joint_off_each_lane_runs_alone() {
+        let runtime = Runtime::new(DraftWalk::passing(), 0)
+            .expect("the runtime starts")
+            .with_joint_rounds(false);
+        let mut slots = [
+            runtime.open_slot().expect("a slot"),
+            runtime.open_slot().expect("a slot"),
+        ];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            runtime
+                .prefill(slot, &[index as u32 + 1])
+                .expect("the prompt");
+        }
+        let mut members: Vec<(RuntimeSlot<DraftWalk>, u32)> = slots
+            .into_iter()
+            .enumerate()
+            .map(|(index, slot)| (slot, index as u32 + 11))
+            .collect();
+        runtime.step(&mut members).expect("two lone rounds");
+        let walks = runtime
+            .walk()
+            .shared
+            .walks
+            .lock()
+            .expect("the toy walk record");
+        let verifies: Vec<_> = walks
+            .iter()
+            .filter(|(kind, _)| matches!(kind, PassKind::Verify { .. }))
+            .collect();
+        assert_eq!(verifies.len(), 2, "each lane walked its own round");
+        assert_eq!(verifies[0].1, vec![4]);
+        assert_eq!(verifies[1].1, vec![4]);
+    }
+
+    /// A step reserves the verify's rows, not one: the lane is asked to hold the anchor and the
+    /// widest chain the drafter may verify.
+    #[test]
+    fn a_step_reserves_the_verify_rows() {
+        let runtime = Runtime::new(DraftWalk::passing(), 0).expect("the runtime starts");
+        let slot = runtime.open_slot().expect("a slot");
+        assert!(runtime.room(&slot, None));
+        assert_eq!(
+            *slot
+                .seq()
+                .rooms
+                .lock()
+                .expect("the room record")
+                .last()
+                .unwrap(),
+            1 + runtime.walk().drafter().budget(1),
+            "the anchor and the drafter's chain, not one row"
+        );
+    }
+
+    /// A rejected draft gives its rows back: the state keeps the anchor and the draft the model
+    /// chose, and the rows past the mismatch do not reach the next step.
+    #[test]
+    fn a_rejected_draft_gives_back_correctly() {
+        let runtime = Runtime::new(DraftWalk::rejecting(), 0).expect("the runtime starts");
+        let mut slot = runtime.open_slot().expect("a slot");
+        runtime.prefill(&mut slot, &[1]).expect("the prompt");
+        let mut member = [(slot, 2u32)];
+        let steps = runtime.step(&mut member).expect("the round");
+        assert_eq!(steps[0].next_token, Some(3));
+        assert_eq!(
+            member[0].0.seq().rows,
+            vec![1, 2, 3],
+            "the rejected draft's rows were given back"
+        );
+        assert_eq!(member[0].0.history(), &[1, 2]);
+        let walks = runtime
+            .walk()
+            .shared
+            .walks
+            .lock()
+            .expect("the toy walk record");
+        let verifies = walks
+            .iter()
+            .filter(|(kind, _)| matches!(kind, PassKind::Verify { .. }))
+            .count();
+        drop(walks);
+        // The accepted draft's answer is held, so feeding it costs no verify.
+        member[0].1 = 3;
+        let steps = runtime.step(&mut member).expect("the held step");
+        assert_eq!(steps[0].next_token, Some(4));
+        assert_eq!(member[0].0.history(), &[1, 2, 3]);
+        let walks = runtime
+            .walk()
+            .shared
+            .walks
+            .lock()
+            .expect("the toy walk record");
+        assert_eq!(
+            walks
+                .iter()
+                .filter(|(kind, _)| matches!(kind, PassKind::Verify { .. }))
+                .count(),
+            verifies,
+            "a held answer costs no device rows"
+        );
     }
 
     #[test]
     fn the_ledger_says_when_the_rewind_switch_is_off() {
-        let ledger = runtime_ledger::<ToyWalk>(Some(256), Some(false));
+        let ledger = runtime_ledger::<ToyWalk>(Some(256), Some(false), true, None, false);
         assert_eq!(
             ledger.mode(Strategy::Rewind),
             Mode::off(format!("{}=off keeps no rewind point", crate::REWIND_ENV))
@@ -1126,98 +2303,56 @@ mod tests {
         assert_eq!(CHUNK_SIZES.iter().copied().max(), Some(65_535));
     }
 
-    /// A drafter marker for the construction refusal.
-    struct RefusedDrafter;
-
-    impl Drafter<RefusedWalk> for RefusedDrafter {
-        const PRESENT: bool = true;
-
-        fn describe(&self) -> String {
-            "toy drafts".to_owned()
-        }
-    }
-
-    /// A walk that declares a drafter; the runtime has no round path to drive it yet.
-    struct RefusedWalk {
-        layout: StateLayout,
-        limits: Limits,
-    }
-
-    impl RefusedWalk {
-        fn new() -> Self {
-            Self {
-                layout: StateLayout::new(vec![Region::Positional {
-                    name: "toy",
-                    bytes_per_row: 4,
-                }]),
-                limits: Limits::new(8, 1_024),
-            }
-        }
-    }
-
-    impl Walk for RefusedWalk {
-        type Seq = ToySeq;
-        type Drafter = RefusedDrafter;
-        type Vision = NoVision;
-
-        const CAPABILITIES: WalkCapabilities = WalkCapabilities::all(StateKind::Positional);
-
-        fn layout(&self) -> &StateLayout {
-            &self.layout
-        }
-
-        fn open(&self, _memory: LaneMemory) -> Result<Self::Seq, BackendError> {
-            Ok(ToySeq::default())
-        }
-
-        fn limits(&self) -> Limits {
-            self.limits
-        }
-
-        fn set_sampling(&self, _seq: &mut Self::Seq, _sampling: Sampling) {}
-
-        fn walk(
-            &self,
-            segments: &mut [Segment<'_, Self::Seq>],
-            _pass: Pass<'_>,
-        ) -> Result<Hidden, BackendError> {
-            let mut rows = 0;
-            for segment in segments {
-                segment.seq.rows.extend_from_slice(segment.rows);
-                rows += segment.rows.len();
-            }
-            Ok(Hidden::new(rows))
-        }
-
-        fn head(
-            &self,
-            _hidden: &Hidden,
-            rows: &mut [HeadRow<'_, Self::Seq>],
-        ) -> Result<Vec<StepOutput>, BackendError> {
-            Ok(rows
-                .iter_mut()
-                .map(|_| StepOutput {
-                    next_token: Some(0),
-                    ..StepOutput::default()
-                })
-                .collect())
-        }
-    }
-
-    /// A drafting walk cannot be constructed: the runtime's step would silently drop the draft,
-    /// so it refuses at boot and its ledger says so.
+    /// A drafting walk is constructed and served: the round path exists, so the ledger states
+    /// drafting and a run, and the joint row follows the switch rather than a constant.
+    /// The seventh generated check runs on the toy: a run with drafts (and a rejected one)
+    /// answers exactly the tokens the plain run does.
     #[test]
-    fn a_walk_with_a_drafter_is_refused_until_the_runtime_has_a_round_path() {
-        let error = match Runtime::new(RefusedWalk::new(), 0) {
-            Ok(_) => panic!("the drafter is refused"),
-            Err(error) => error,
-        };
-        assert!(error.message().contains("round path"), "{error}");
-        assert!(error.message().contains("RefusedWalk"), "{error}");
-        let ledger = ledger_for::<RefusedWalk>();
-        assert!(matches!(ledger.mode(Strategy::Drafting), Mode::Off(_)));
-        assert!(matches!(ledger.mode(Strategy::JointRounds), Mode::Off(_)));
-        assert!(matches!(ledger.mode(Strategy::Runs), Mode::Off(_)));
+    fn the_toy_drafted_run_equals_a_plain_one() {
+        crate::run_check::<DraftWalk>(crate::ConformanceCheck::DraftedEqualsPlain)
+            .expect("drafted = plain on the toy");
+    }
+
+    /// A drafter the arm configured off states no drafting: the boot line reads the instance's
+    /// `drafts()`, not the type's `PRESENT`.
+    #[test]
+    fn a_drafter_configured_off_states_no_drafting() {
+        let runtime = Runtime::new(OffWalk::new(), 0).expect("an off drafter still serves");
+        let ledger = runtime.ledger();
+        for strategy in [Strategy::Drafting, Strategy::JointRounds, Strategy::Runs] {
+            assert!(
+                !ledger.mode(strategy).runs(),
+                "the row runs while the drafter is off: {}",
+                ledger.line()
+            );
+        }
+    }
+
+    #[test]
+    fn a_drafting_walk_serves_and_its_ledger_rows_are_derived() {
+        let runtime = Runtime::new(DraftWalk::passing(), 0)
+            .expect("a drafting walk serves through the round path");
+        assert!(matches!(
+            runtime.ledger().mode(Strategy::Drafting),
+            Mode::Native(_)
+        ));
+        assert!(matches!(
+            runtime.ledger().mode(Strategy::Runs),
+            Mode::Native(_)
+        ));
+        assert!(matches!(
+            runtime.ledger().mode(Strategy::JointRounds),
+            Mode::Native(_)
+        ));
+        let lone = runtime.with_joint_rounds(false);
+        assert!(matches!(
+            lone.ledger().mode(Strategy::JointRounds),
+            Mode::Looped(_)
+        ));
+        let preview = ledger_for::<DraftWalk>();
+        assert!(matches!(preview.mode(Strategy::Drafting), Mode::Native(_)));
+        assert!(matches!(preview.mode(Strategy::Runs), Mode::Native(_)));
+        assert!(!preview.line().contains("the arm does not state it"));
     }
 
     /// Drafted-equals-plain is claimed only by an arm that declares a drafter.
@@ -1225,11 +2360,262 @@ mod tests {
     fn the_seventh_check_requires_a_drafter() {
         use crate::ConformanceCheck;
         let drafted = ConformanceCheck::DraftedEqualsPlain;
-        assert!(crate::checks_for::<RefusedWalk>().contains(&drafted));
+        assert!(crate::checks_for::<DraftWalk>().contains(&drafted));
         assert!(!crate::checks_for::<ToyWalk>().contains(&drafted));
-        assert!(crate::check_claims::<RefusedWalk>(&[drafted]).is_ok());
+        assert!(crate::check_claims::<DraftWalk>(&[drafted]).is_ok());
         assert!(crate::check_claims::<ToyWalk>(&[drafted]).is_err());
         assert_eq!(ConformanceCheck::ALL.len(), 7);
+    }
+
+    /// The one-slot session adapter is the runtime: a prompt, a decode and the history a
+    /// caller reads all come from the same scheduling an engine lane gets.
+    #[test]
+    fn a_session_adapter_drives_the_runtime() {
+        let runtime = Runtime::new(ToyWalk::new(16, 64), 0).expect("the toy runtime");
+        let mut session = RuntimeSession::open(runtime).expect("the session opens");
+        let first = session.prefill(&[1, 2, 3]).expect("the prompt");
+        let fed = first.next_token.expect("a next token");
+        let second = session.decode(fed).expect("the decode");
+        assert_eq!(second.next_token, Some(fed.wrapping_add(1)));
+        assert_eq!(
+            session.reusable_prefix(),
+            Some([1, 2, 3, fed].as_slice()),
+            "the caller's history"
+        );
+        assert_eq!(session.cached_tokens(), 0, "the prompt was forwarded whole");
+        assert!(session.held_images().is_empty());
+    }
+
+    /// An image prompt reaches the walk with its images, is held and reported, and a changed
+    /// image starts the sequence over while the same one rides the prefix.
+    #[test]
+    fn a_prompt_carries_its_images_to_the_walk_and_holds_them() {
+        let walk = ImageWalk::new();
+        let encoded = Arc::clone(&walk.encoded);
+        let carried = Arc::clone(&walk.carried);
+        let runtime = Runtime::new(walk, 0).expect("the image walk serves");
+        let mut slot = runtime.open_slot().expect("a slot");
+        let span = ImageSpan {
+            start: 1,
+            grid: ImageGrid {
+                n_llm_h: 1,
+                n_llm_w: 1,
+                best_height: 40,
+                best_width: 40,
+                line_stride: 1,
+            },
+            key: [7; 32],
+        };
+        let image = VisionImage {
+            span,
+            pixels: Arc::from(Vec::<u8>::new()),
+        };
+        let prompt = [10u32, 200_054, 200_054, 200_054, 20, 30];
+        let mut part = runtime
+            .begin_prompt_slot(&mut slot, &prompt, std::slice::from_ref(&image))
+            .expect("the image prompt");
+        while matches!(part, Part::More) {
+            part = runtime.next_part_slot(&mut slot).expect("the next part");
+        }
+        assert_eq!(runtime.held_images(&slot), &[span]);
+        assert_eq!(*encoded.lock().expect("the encode record"), vec![(1, 1)]);
+        assert_eq!(*carried.lock().expect("the carry record"), vec![1]);
+        assert_eq!(runtime.cached_tokens(&slot), 0);
+
+        let mut longer = prompt.to_vec();
+        longer.extend_from_slice(&[40, 41]);
+        let mut part = runtime
+            .begin_prompt_slot(&mut slot, &longer, std::slice::from_ref(&image))
+            .expect("the continued prompt");
+        while matches!(part, Part::More) {
+            part = runtime.next_part_slot(&mut slot).expect("the next part");
+        }
+        assert_eq!(
+            runtime.cached_tokens(&slot),
+            prompt.len(),
+            "the same image rides the prefix"
+        );
+        assert_eq!(
+            *encoded.lock().expect("the encode record"),
+            vec![(1, 1), (1, 0)],
+            "the held image is not encoded again"
+        );
+
+        let changed = VisionImage {
+            span: ImageSpan {
+                key: [9; 32],
+                ..span
+            },
+            pixels: Arc::from(Vec::<u8>::new()),
+        };
+        let mut third = longer.clone();
+        third.push(50);
+        let mut part = runtime
+            .begin_prompt_slot(&mut slot, &third, std::slice::from_ref(&changed))
+            .expect("the changed image");
+        while matches!(part, Part::More) {
+            part = runtime.next_part_slot(&mut slot).expect("the next part");
+        }
+        assert_eq!(
+            runtime.cached_tokens(&slot),
+            0,
+            "a changed image starts over"
+        );
+        assert_eq!(
+            *encoded.lock().expect("the encode record"),
+            vec![(1, 1), (1, 0), (1, 1)]
+        );
+        assert_eq!(runtime.held_images(&slot), &[changed.span]);
+    }
+
+    /// A drafter compiled in but configured off runs one plain token pass over every member,
+    /// not a held decode a lane and not the round path.
+    #[test]
+    fn a_drafter_that_is_off_takes_the_plain_multi_lane_pass() {
+        let walk = OffWalk::new();
+        let opened = Arc::clone(&walk.drafter.opened);
+        let walks = Arc::clone(&walk.walks);
+        let runtime = Runtime::new(walk, 0).expect("the walk serves");
+        let mut slots: Vec<_> = (0..3)
+            .map(|_| runtime.open_slot().expect("a slot"))
+            .collect();
+        for slot in slots.iter_mut() {
+            runtime
+                .prefill_slot(slot, &[1, 2, 3])
+                .expect("the lane's prompt");
+        }
+        walks.lock().expect("the walk record").clear();
+        let mut members: Vec<_> = slots.into_iter().map(|slot| (slot, 7u32)).collect();
+        let steps = runtime.step_slots(&mut members).expect("a step");
+        assert_eq!(steps.len(), 3);
+        assert_eq!(
+            *opened.lock().expect("the open record"),
+            0,
+            "a held round opened a lane at a time"
+        );
+        assert_eq!(
+            *walks.lock().expect("the walk record"),
+            vec![(PassKind::TokenRows, vec![1, 1, 1])],
+            "the three members share one token pass"
+        );
+    }
+
+    #[test]
+    fn a_group_of_a_runtimes_lanes_takes_its_width_from_limits() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        use sparkflash_comm::control::{Tp4ControlHub, Tp4ControlWorker};
+
+        use crate::FusedEngine;
+        use crate::group::{GroupLanes, TextWire, mirror_lanes};
+
+        // A world of two, as the group's control hub sees it; the lanes themselves are one
+        // runtime's, which is the only group width the compiler allows. Rank 1 mirrors rank 0's
+        // decisions on its own runtime, so the broadcast path is the real one.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let address = listener.local_addr().expect("the bound address");
+        let _worker = std::thread::spawn(move || {
+            let mut control = Tp4ControlWorker::connect(address, 1, 2, Duration::from_secs(5))
+                .expect("a control connection");
+            control.handshake().expect("the handshake");
+            let runtime = Runtime::new(ToyWalk::new(4, 64), 0).expect("the worker's runtime");
+            let _ = mirror_lanes(
+                &mut control,
+                &runtime,
+                &TextWire::new("toy", "the toy", 64),
+                4,
+            );
+        });
+        let hub = Tp4ControlHub::start_with_listener(listener, 2, Duration::from_secs(5))
+            .expect("the control hub");
+        let runtime = Runtime::new(ToyWalk::new(4, 64), 0).expect("the toy runtime");
+        let lanes = runtime.limits().members;
+        assert_eq!(lanes, 4, "the arm's Limits name the lane width");
+        let group = GroupLanes::new(
+            runtime,
+            Arc::new(Mutex::new(hub)),
+            TextWire::new("toy", "the toy", 64),
+        );
+        let engine = FusedEngine::start(Arc::new(group), lanes).expect("the group's engine");
+        let mut session = engine.open().expect("a lane");
+        let first = session.prefill(&[1, 2, 3]).expect("the prompt");
+        assert_eq!(first.next_token, Some(4));
+        assert_eq!(
+            session.decode(4).expect("the step").next_token,
+            Some(5),
+            "a lane of the group steps its runtime's walk"
+        );
+        session.park();
+        drop(session);
+        drop(engine);
+    }
+
+    /// The toy walk's fixture: the runtime's CPU walk, with no group on this host.
+    impl crate::WalkFixture for ToyWalk {
+        fn fixture(world: usize) -> Result<crate::Fixture<Self>, BackendError> {
+            if world > 1 {
+                return Err(BackendError::new(
+                    "group",
+                    "the toy walk has one rank; there is no TP group",
+                ));
+            }
+            Ok(crate::Fixture::new(
+                Self::new(8, 64),
+                "the runtime's toy walk",
+                4,
+                4,
+                Vec::new(),
+                None,
+            ))
+        }
+    }
+
+    /// The drafting toy's fixture: the rejecting chain, so the check covers a rejected draft.
+    impl crate::WalkFixture for DraftWalk {
+        fn fixture(world: usize) -> Result<crate::Fixture<Self>, BackendError> {
+            if world > 1 {
+                return Err(BackendError::new(
+                    "group",
+                    "the drafting toy walk has one rank; there is no TP group",
+                ));
+            }
+            Ok(crate::Fixture::new(
+                Self::rejecting(),
+                "the runtime's drafting toy walk (a rejected draft)",
+                4,
+                4,
+                Vec::new(),
+                None,
+            ))
+        }
+    }
+
+    /// Every generated check runs on the toy fixture; TP names its missing group rather than
+    /// passing vacuously.
+    #[test]
+    fn the_generated_checks_run_on_the_toy_fixture() {
+        use crate::{CheckOutcome, ConformanceCheck, run_check};
+        for check in [
+            ConformanceCheck::WholePromptEqualsChunked,
+            ConformanceCheck::AloneEqualsFour,
+            ConformanceCheck::ContinuedEqualsCold,
+            ConformanceCheck::RewoundEqualsCold,
+            ConformanceCheck::NoUnrecordedWidening,
+        ] {
+            let outcome = run_check::<ToyWalk>(check)
+                .unwrap_or_else(|error| panic!("{}: {}", check.name(), error.message()));
+            assert_eq!(outcome, CheckOutcome::Passed, "{}", check.name());
+        }
+        let tp = run_check::<ToyWalk>(ConformanceCheck::TpWithinExactness)
+            .expect("the TP check skips, it does not fail");
+        assert!(
+            matches!(&tp, CheckOutcome::Skipped(reason) if reason.contains("no TP group")),
+            "the TP check names its missing group: {tp:?}"
+        );
+        let drafted = run_check::<DraftWalk>(ConformanceCheck::DraftedEqualsPlain)
+            .expect("the drafting toy fixture runs");
+        assert_eq!(drafted, CheckOutcome::Passed);
     }
 
     crate::conformance!(ToyWalk);

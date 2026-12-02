@@ -23,14 +23,25 @@
 # bump, or whose version bumped without a change. The binary embeds this file and reports the
 # entry it serves at boot and on /v1/models.
 #
+# A bump usually waits for the [prerequisites] below. The owner may instead record an approval
+# beside the entry, which replaces the global prerequisites for that one bump:
+#
+#     approved = { decision = "<one line>", date = "YYYY-MM-DD", report = "docs/numerics/..." }
+#
+# The report must exist and be new or changed in the bump's own diff, and the decision must be
+# non-empty. The declared change, the entry's own report and the model's anchor still apply, so a
+# model with no anchor cannot bump under an approval. An approval is part of the record, like a
+# version: ci refuses its removal, an empty decision or date, and a bump that changes nothing.
+#
 # [[anchor]] entries are the frozen quality references a declared change is measured against
 # (docs/NUMERICS.md §4). They are never edited or removed.
 
 schema = 1
 
 # The four prerequisites docs/NUMERICS.md §5 names. Until every one is true, no configuration may
-# bump its version, which is to say no arithmetic change may land; `scripts/numerics.py ci`
-# enforces that. Turning one on is a reviewed edit with the tool or data it names in the same diff.
+# bump its version, which is to say no arithmetic change may land, unless its entry records the
+# owner's approval above; `scripts/numerics.py ci` enforces both. Turning one on is a reviewed edit
+# with the tool or data it names in the same diff.
 [prerequisites]
 # The frozen anchors below, plus the teacher-forced comparison (`scripts/numerics.py compare`).
 anchor = false
@@ -109,20 +120,24 @@ note = "Production's launch (debug build, NCCL reduce, prefix reuse on), 128 gre
 
 # GLM-5.3-Flash serves only at world 4. Its shipped default keeps the attention window's latent
 # cache in E4M3 and prefills in bulk with FP8 operands; v1-e4m3-window.md measures that trade
-# against the f32-cache anchor below.
+# against the f32-cache anchor below. Version 2 decodes one-to-eight-row FP8 projections on the
+# shared tile's few-row body (glm_decode_fp8b128_rows), the first change to move this model's
+# bits; v2-fp8-token-body.md declares it, with the served capture measured and the separation
+# recorded.
 [[config]]
 model = "zai-org/GLM-5.3-Flash"
 world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 1
+version = 2
 evidence = "logprobs"
-reference = "references/glm53-tp4-sm121a.json"
-fingerprint = "827ec5f682d512ccc73f10e6145a1ada548fbc027710d09330b34da61c3bafd6"
-report = "docs/numerics/glm53/v1-e4m3-window.md"
-captured = "2026-11-03"
-note = "The shipped default: E4M3 latent cache, bulk FP8 prefill, default context."
+reference = "references/glm53-tp4-sm121a-v2.json"
+fingerprint = "451be41bb5fbe34db4646d2167647fad282be34b2f144523fe4549d101be30fa"
+report = "docs/numerics/glm53/v2-fp8-token-body.md"
+captured = "2026-11-19"
+approved = { decision = "tensor-core decode on every arm is an approved arithmetic change", date = "2026-11-18", report = "docs/numerics/glm53/v2-fp8-token-body.md" }
+note = "Version 2: the one-to-eight-row FP8 projections run the shared tile's few-row body (glm_decode_fp8b128_rows) instead of the tiled row GEMV (q4e_gemv_tiled_e4m3_block). The report's separation capture attributes the delta (the off-switch pair is recorded, not committed): the same build with SPARKFLASH_DECODE_MMA=off, which runs the GEMV, reproduces version 1's reference exactly (0 of 997 positions differ, top-1 100%), so the whole +1.373e-01 mean NLL and 93.38% top-1 agreement is the body's. Decode takes f32 activations where the bulk prefill takes the q8 path; the two paths' operands differ, known and accepted. The tail is in the report: 8 positions above 5 nats on the positive NLL delta, worst 1.446e+01 at translation position 80, spread across six of the eight prompts with no shape or position pattern. The evidence is version 1's reference; version 2's distance from the frozen anchor is owed. Approved by the owner on 2026-11-18 (decision above); the coverage and monitor prerequisites are not yet on."
 
 # Inkling-2-Small and Dory1.0-4B are registered before their first capture: both entries name the
 # configuration, version and evidence, and leave `reference` and `fingerprint` out. That is the
