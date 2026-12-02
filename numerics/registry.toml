@@ -34,22 +34,37 @@
 # version: ci refuses its removal, an empty decision or date, and a bump that changes nothing.
 #
 # [[anchor]] entries are the frozen quality references a declared change is measured against
-# (docs/NUMERICS.md §4). They are never edited or removed.
+# (docs/NUMERICS.md §4). They are never edited or removed. There is one per model: a bump is
+# looked up against the bumping configuration's own anchor, not a global flag.
 
 schema = 1
 
-# The four prerequisites docs/NUMERICS.md §5 names. Until every one is true, no configuration may
-# bump its version, which is to say no arithmetic change may land, unless its entry records the
-# owner's approval above; `scripts/numerics.py ci` enforces both. Turning one on is a reviewed edit
-# with the tool or data it names in the same diff.
+# The four prerequisites docs/NUMERICS.md §5 names. The three global ones gate every bump; the
+# anchor is per model: a configuration may bump when its own model has a frozen anchor below and a
+# committed capture teacher-forced from it. `scripts/numerics.py ci` looks up the bumping entry's
+# model and names it when it is missing; it also refuses a true `anchor` flag whose coverage is
+# incomplete. Turning a prerequisite on is a reviewed edit with the tool or data it names in the
+# same diff. An entry may instead carry the owner's recorded approval (above), which replaces
+# the three global flags for that one bump; the model's own anchor and teacher-forced
+# capture still apply.
 [prerequisites]
-# The frozen anchors below, plus the teacher-forced comparison (`scripts/numerics.py compare`).
+# Per model. Qwen3.8 and GLM-5.3 have an anchor and a committed teacher-forced capture; Inkling-2
+# and Dory1.0 have no anchor, so they cannot bump; DeepSeek is exempt because its device path
+# serves no logprobs and a text reference cannot teacher-force, and a text-evidence bump is
+# refused. The flag is the aggregate and is false while Inkling-2 and Dory1.0 lack anchors; false
+# does not block a model that has its own anchor.
 anchor = false
 # The CI declaration check (`scripts/numerics.py ci`, run by the scripts-tests job).
 declaration_check = true
 # Inputs that reach every routed expert of every layer, with the per-layer hit counts to prove it.
+# Implemented: `scripts/numerics.py coverage --dump ... --min-inputs N` judges one against
+# numerics/layouts/. False because no real dump is committed yet; flip it with the first one.
 coverage = false
-# Per-layer and per-expert relative error against the reference forward.
+# Per-layer and per-expert relative error against the reference forward. Implemented:
+# `scripts/numerics.py monitors --reference ... --candidate ... --layer-bar X --expert-bar Y`, and
+# the Qwen host reference writes the dump under SPARKFLASH_NUMERICS_MONITORS. False because no real
+# reference/candidate pair is committed yet: one process's echo is not a candidate. Flip it with
+# the first pair from a reference build and a candidate build.
 monitors = false
 
 # Qwen3.8-Flash-Next: the host driver at world 1, the TP driver at 2 and 4. Each world sums in its
@@ -139,12 +154,13 @@ captured = "2026-11-19"
 approved = { decision = "tensor-core decode on every arm is an approved arithmetic change", date = "2026-11-18", report = "docs/numerics/glm53/v2-fp8-token-body.md" }
 note = "Version 2: the one-to-eight-row FP8 projections run the shared tile's few-row body (glm_decode_fp8b128_rows) instead of the tiled row GEMV (q4e_gemv_tiled_e4m3_block). The report's separation capture attributes the delta (the off-switch pair is recorded, not committed): the same build with SPARKFLASH_DECODE_MMA=off, which runs the GEMV, reproduces version 1's reference exactly (0 of 997 positions differ, top-1 100%), so the whole +1.373e-01 mean NLL and 93.38% top-1 agreement is the body's. Decode takes f32 activations where the bulk prefill takes the q8 path; the two paths' operands differ, known and accepted. The tail is in the report: 8 positions above 5 nats on the positive NLL delta, worst 1.446e+01 at translation position 80, spread across six of the eight prompts with no shape or position pattern. The evidence is version 1's reference; version 2's distance from the frozen anchor is owed. Approved by the owner on 2026-11-18 (decision above); the coverage and monitor prerequisites are not yet on."
 
-# Inkling-2-Small and Dory1.0-4B are registered before their first capture: both entries name the
-# configuration, version and evidence, and leave `reference` and `fingerprint` out. That is the
+# Inkling-2-Small and Dory1.0-4B were registered before their first capture: both entries named
+# the configuration, version and evidence and left `reference` and `fingerprint` out. That is the
 # registry's uncaptured state (docs/NUMERICS.md §5): the binary reports them unregistered and
 # `scripts/numerics.py check` says no reference has been captured, rather than comparing against
 # one. Phase 5 of docs/engine/04-onboarding.md takes their first reference after tensor-core
-# decode, so each entry is registered at the arithmetic it will be measured on.
+# decode, so each entry was registered at the arithmetic it will be measured on. Both were taken
+# on 2026-11-19; the registry has no uncaptured configuration left.
 [[config]]
 model = "thinkingmachines/Inkling-2-Small"
 world = 4
@@ -153,19 +169,40 @@ plan = "tp"
 arch = "sm_121a"
 version = 1
 evidence = "logprobs"
-captured = "2026-11-18"
-note = "Registered, not yet captured; the four-rank device group's first reference is phase 5's."
+reference = "references/inkling2-tp4-sm121a.json"
+fingerprint = "387647bcc3268572b2c4023978692fad7b150bcf63a0cfc12c7d5dfaaab23f16"
+captured = "2026-11-19"
+report = "docs/numerics/inkling2/v1-few-row-decode.md"
+note = "The four-rank group's first reference, captured on the branch at 5a092d5a with the arm launched by scripts/inkling-serve-group.sh: two runs bit-identical and the served gate's lanes check PASS. It pins the arithmetic the decode change lands (head and one-to-eight-row experts on the prompt tiles' bodies: q4p_dense_rows; q4p_moe_rows_gate_up_capped/_down, and the MXFP8 tile), so version 1 is the change itself and not a bump. Its speed and its distance from the row-GEMV decode are unmeasured (docs/numerics/inkling2/v1-few-row-decode.md)."
 
+# Dory1.0-4B's world-4 registration could not be served from the released checkpoint: it carries
+# two recurrent loops, and `DoryStage::of_rank` refuses a world that does not divide them, so the
+# ring's legal widths are 1 and 2. The entry was retired rather than served with a rewritten
+# `n_recurrent_loops`, which would have changed the model rather than measured it. The reference is
+# the world-1 configuration, which is also the numerics key the ring reports (recurrence.rs serves
+# rank 0 through `serve_backend`, world 1).
 [[config]]
+model = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+world = 1
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+evidence = "logprobs"
+reference = "references/dory10-tp1-sm121a.json"
+fingerprint = "99715d0072eab1e1cef89dbfe990faa2de2b053320c61b25726855aa460e22e3"
+captured = "2026-11-19"
+report = "docs/numerics/dory10/v1-few-row-decode.md"
+note = "The released checkpoint's first reference, single process at world 1: two captures bit-identical and `check` passing on two boots. It pins the arithmetic the decode change lands (projections on the wide tile's few-row body, q4p_dense_rows), so version 1 is the change itself and not a bump. Its speed, its distance from the row-GEMV decode, and the world-2 recurrence ring are unmeasured (docs/numerics/dory10/v1-few-row-decode.md)."
+
+[[retired]]
 model = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
 world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
 version = 1
-evidence = "logprobs"
-captured = "2026-11-18"
-note = "Registered, not yet captured; the four-rank recurrence ring's first reference is phase 5's."
+reason = "Registered before the arm was wired; the release carries two recurrent loops, so a group of four cannot split them (DoryStage::of_rank). Replaced by the world-1 entry."
 
 [[anchor]]
 model = "nvidia/Qwen3.8-Flash-Next-NVFP4"

@@ -354,6 +354,9 @@ pub fn decode_plan(
     exchange: bool,
     rows_max: usize,
 ) -> DecodePlan {
+    // A width of zero names no rows, but it still has to divide: a public replay Config may
+    // carry one, and one group a row is the plain plan's meaning at that width.
+    let rows_max = rows_max.max(1);
     match decoding {
         0 => DecodePlan::None,
         1 => DecodePlan::Spec,
@@ -368,8 +371,9 @@ pub fn decode_plan(
 }
 
 /// A monotonic millisecond clock. The tick trace takes one instead of reading wall time, so a
-/// replay's boundary decisions are the same on every host.
-pub trait Clock {
+/// replay's boundary decisions are the same on every host. It is `Send` because the tick engine
+/// that reads it runs on a serving thread.
+pub trait Clock: Send {
     /// The current monotonic time in milliseconds.
     fn now_ms(&self) -> u64;
 }
@@ -585,7 +589,7 @@ impl TickTrace {
 pub struct TraceSink {
     trace: TickTrace,
     clock: Box<dyn Clock>,
-    path: std::path::PathBuf,
+    path: Option<std::path::PathBuf>,
     failed: bool,
 }
 
@@ -596,7 +600,31 @@ impl TraceSink {
         Self {
             trace: TickTrace::new(),
             clock,
-            path: path.into(),
+            path: Some(path.into()),
+            failed: false,
+        }
+    }
+
+    /// A sink with no file: an engine that keeps its decisions in memory, as the CPU gate's
+    /// engine does. [Self::flush] writes nothing.
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self {
+            trace: TickTrace::new(),
+            clock: Box::new(InjectedClock::new(0)),
+            path: None,
+            failed: false,
+        }
+    }
+
+    /// A sink that writes to `path` and takes every reading from the caller ([Self::record_at]),
+    /// for an engine that already holds the clock its decisions are timed by.
+    #[must_use]
+    pub fn file(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            trace: TickTrace::new(),
+            clock: Box::new(InjectedClock::new(0)),
+            path: Some(path.into()),
             failed: false,
         }
     }
@@ -605,6 +633,12 @@ impl TraceSink {
     /// own tick counter), not the trace's entry index.
     pub fn record(&mut self, tick: u64, decision: Decision) {
         let clock_ms = self.clock.now_ms();
+        self.trace.record(tick, clock_ms, decision);
+    }
+
+    /// Records a decision at `clock_ms`, the reading the caller's own clock gave. The tick engine
+    /// uses this so the reading that timed the cost and the reading in the trace are one.
+    pub fn record_at(&mut self, tick: u64, clock_ms: u64, decision: Decision) {
         self.trace.record(tick, clock_ms, decision);
     }
 
@@ -618,11 +652,14 @@ impl TraceSink {
     /// that matches the decisions it has already made, and a crash loses at most the tick in
     /// flight. A write failure is reported once, not once a tick.
     pub fn flush(&mut self) {
-        if let Err(error) = std::fs::write(&self.path, self.trace.render())
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if let Err(error) = std::fs::write(&path, self.trace.render())
             && !self.failed
         {
             self.failed = true;
-            eprintln!("sparkflash: tick trace {}: {error}", self.path.display());
+            eprintln!("sparkflash: tick trace {}: {error}", path.display());
         }
     }
 }
@@ -740,7 +777,7 @@ pub mod replay {
 
     impl Seq {
         fn emitted(&self) -> usize {
-            self.tokens.len() - self.prompt_len
+            self.tokens.len().saturating_sub(self.prompt_len)
         }
 
         fn target(&self) -> usize {
@@ -778,8 +815,12 @@ pub mod replay {
 
     impl Replay {
         /// A replay over `cfg`.
+        ///
+        /// A zero [Config::rows_max] names no rows and is clamped to one: the replay divides
+        /// the rows it decides by it.
         #[must_use]
-        pub fn new(cfg: Config) -> Self {
+        pub fn new(mut cfg: Config) -> Self {
+            cfg.rows_max = cfg.rows_max.max(1);
             Self {
                 lanes: (0..cfg.lanes).map(|_| Lane::default()).collect(),
                 cfg,
@@ -797,6 +838,9 @@ pub mod replay {
         /// Admits `tokens` as sequence `id` before the next tick; `prompt_len` is how many of
         /// them are the prompt.
         pub fn admit(&mut self, id: u64, tokens: Vec<u32>, prompt_len: usize) {
+            // A prompt longer than the token list would leave `emitted` counting rows that are
+            // not there; clamp it to the tokens the sequence actually holds.
+            let prompt_len = prompt_len.min(tokens.len());
             self.pending.push_back((id, prompt_len as u64, tokens));
         }
 
@@ -931,7 +975,7 @@ pub mod replay {
                 };
                 let (lane, shared) = (candidate.lane, candidate.shared);
                 let cap = if self.seqs[index].emitted() == 0 {
-                    target - 1
+                    target.saturating_sub(1)
                 } else {
                     target
                 };
@@ -1155,7 +1199,10 @@ pub mod replay {
                             policy.chain(&probs)
                         })
                         .collect();
-                    let budget = self.cfg.rows_max - indices.len();
+                    // A shared round is only planned when the anchors fit, but Config is public:
+                    // a width narrower than the decoding set gives the chains no draft rows
+                    // rather than underflowing.
+                    let budget = self.cfg.rows_max.saturating_sub(indices.len());
                     let depths =
                         share_rows(&chains, budget, self.cfg.share_floor, &band(self.cfg.model));
                     let rows = indices.len() + depths.iter().sum::<usize>();
@@ -1178,6 +1225,24 @@ pub mod replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_public_config_and_admit_are_clamped_not_panicked() {
+        // A width of zero divides nowhere.
+        let mut cfg = replay::Config::deepseek(1);
+        cfg.rows_max = 0;
+        let mut replay = replay::Replay::new(cfg);
+        replay.admit(1, vec![1, 2, 3], 3);
+        replay.tick(0);
+        // An empty prompt has no row before its target.
+        let mut replay = replay::Replay::new(replay::Config::deepseek(1));
+        replay.admit(2, Vec::new(), 0);
+        replay.tick(0);
+        // A prompt longer than its token list cannot emit rows that are not there.
+        let mut replay = replay::Replay::new(replay::Config::deepseek(1));
+        replay.admit(3, vec![1, 2], 9);
+        replay.tick(0);
+    }
 
     #[test]
     fn the_queue_takes_the_longest_prefix_then_the_least_recent_lane() {
