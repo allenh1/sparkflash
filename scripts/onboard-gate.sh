@@ -37,7 +37,8 @@
 #       ptxas -arch=sm_121a "$ptx" -o "<scratch>/$(basename "${ptx%.ptx}").cubin"
 #   done
 #   export SPARKFLASH_KERNEL_DIR="<scratch>"
-#   cargo test -p sparkflash-runtime -- --ignored
+#   # The generated conformance tests are still stubs; they are not a gate yet, so the
+#   # recipe below deliberately does not run them.
 #
 #   scripts/onboard-gate.sh <arm> [--url URL] [--port N] [--long FILE]
 #                            [--reference FILE] [--model ORG/REPO] [--world N]

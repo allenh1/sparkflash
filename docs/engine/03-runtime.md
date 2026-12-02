@@ -43,7 +43,10 @@ the arm does not take a bulk pass, and a decode step as one pass a member when t
 segment at a time; each larger shape the arm accepts turns a strategy on without more model code.
 A verify pass and a multi-segment verify are refused by name when the arm does not accept them,
 rather than being run as a shape the ledger says is off. Every row of a walk must be the bits its
-sequence's row would be alone (the exact path); the conformance test checks it generically.
+sequence's row would be alone (the exact path). The `conformance!` token records that claim on
+the arm; its generated device runner is not wired yet (see `docs/adding-a-model.md` and
+`scripts/onboard-gate.sh`), so the exact-path comparison is a fixture still to run, not a gate
+this tree passes.
 
 The arm supplies:
 
