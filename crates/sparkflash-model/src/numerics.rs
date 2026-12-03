@@ -66,6 +66,8 @@ pub const ARITHMETIC_FIELDS: &[&str] = &[
     "prefill.tensor_cores",
     "prefill.exact",
     "prefill.activation",
+    // BF16 slot rows round each slot's down row once before the mix (D160).
+    "prefill.expert_slot_rows",
     "prefill.chunk_busy",
     "prefill.exact_busy",
     "prefill.bulk_ctas",
