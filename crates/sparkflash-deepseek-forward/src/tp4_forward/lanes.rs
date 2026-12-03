@@ -389,6 +389,12 @@ impl Lanes<'_> {
         self.tight.map_or(base, |keep| base.max(keep / 2))
     }
 
+    /// The rows a rewind may go back and still find its window behind it: what the rings keep
+    /// past [Self::window_need].
+    pub(super) fn window_slack(&self) -> usize {
+        self.tight.unwrap_or(SLIDE_KEEP) - self.window_need()
+    }
+
     /// The chunks a running sequence of `rows` positions is counted for while it runs: what it
     /// holds a reply's rows past them, its window rings as long as [Self::window_floor] lets them
     /// get (the rows kept, a reply's, a floor step and a tick's rows ahead).
@@ -533,6 +539,15 @@ impl<'a> DeviceLayer<'a> {
         // Every layer's ring at the single allocation's offsets: its codes, then its scales.
         let kv_ring = layout.reserve(window.total_bytes(layers)?);
         for layer in 0..layers {
+            // A stated block's mixer keeps its own caches (the groups below) and never runs the
+            // packed-window attention: its layer's ring keeps its place in the reservation and
+            // nothing backs it.
+            if matches!(
+                crate::plan::description().block_steps(layer),
+                Ok(crate::plan::BlockSteps::Stated(_))
+            ) {
+                continue;
+            }
             let at = kv_ring + window.layer_offset(layer);
             layout.window(at, window.codes_bytes(), WINDOW_CODE_BYTES);
             layout.window(
@@ -1200,6 +1215,14 @@ impl<'a> DeviceLayer<'a> {
         self.lanes.as_ref().map_or(
             2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW,
             |lanes| lanes.window_need(),
+        )
+    }
+
+    /// The rows a rewind may go back over the lanes' window rings ([`Lanes::window_slack`]).
+    pub(super) fn lane_window_slack(&self) -> usize {
+        self.lanes.as_ref().map_or(
+            SLIDE_KEEP - 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW,
+            |lanes| lanes.window_slack(),
         )
     }
 
