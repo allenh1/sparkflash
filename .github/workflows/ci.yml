@@ -202,7 +202,7 @@ jobs:
           cargo test -p sparkflash-model-qwen4-exp
           cargo test -p sparkflash-model-dense -p sparkflash-model-dory
           cargo test -p sparkflash-deepseek-forward
-          cargo test -p sparkflash-kv -p sparkflash-engram -p sparkflash-scheduler -p sparkflash-device -p sparkflash-web
+          cargo test -p sparkflash-kv -p sparkflash-kvpd -p sparkflash-engram -p sparkflash-scheduler -p sparkflash-device -p sparkflash-web
           cargo test -p sparkflash-weights -p sparkflash-trace
           cargo test -p sparkflash-trace --no-default-features
 

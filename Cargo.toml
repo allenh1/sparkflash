@@ -27,6 +27,7 @@ members = [
     "crates/sparkflash-serve",
     "crates/sparkflash-scheduler",
     "crates/sparkflash-kv",
+    "crates/sparkflash-kvpd",
     "crates/sparkflash-engram",
     "crates/sparkflash-comm",
     "crates/sparkflash-kernels",
@@ -60,6 +61,7 @@ sparkflash-api = { path = "crates/sparkflash-api" }
 sparkflash-serve = { path = "crates/sparkflash-serve" }
 sparkflash-scheduler = { path = "crates/sparkflash-scheduler" }
 sparkflash-kv = { path = "crates/sparkflash-kv" }
+sparkflash-kvpd = { path = "crates/sparkflash-kvpd" }
 sparkflash-engram = { path = "crates/sparkflash-engram" }
 sparkflash-comm = { path = "crates/sparkflash-comm" }
 sparkflash-kernels = { path = "crates/sparkflash-kernels" }
@@ -114,6 +116,8 @@ half = { version = "2.4", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1.21", features = ["derive"] }
 flate2 = "1.0"
 sha2 = "0.10"
+# The KV pool's model fingerprints, chained page uids and payload digests (issue 24).
+blake3 = "1.5"
 rand = "0.8"
 num_cpus = "1.16"
 tempfile = "3"

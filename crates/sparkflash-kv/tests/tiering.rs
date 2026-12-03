@@ -731,6 +731,7 @@ fn cache_at(path: &Path) -> KvCache {
         nvme_pages: 4,
         swa_tail_slots: 4,
         nvme_path: Some(path.to_path_buf()),
+        pool: None,
     })
     .expect("cache")
 }
