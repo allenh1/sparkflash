@@ -1671,7 +1671,7 @@ __device__ __forceinline__ void bulk_mma_nvf4(float d[4], const uint32_t a[4], u
           "h"((uint16_t)0), "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
 }
 
-template <bool GATE_UP, class Epi = BulkSiluSwiglu, bool MX8 = false>
+template <bool GATE_UP, class Epi = BulkSiluSwiglu, bool MX8 = false, bool NARROW = false>
 __device__ __forceinline__ void bulk_moe_native_body(
     const unsigned long long* __restrict__ table, const float* __restrict__ scales,
     const int* __restrict__ sorted, const int4* __restrict__ items,
@@ -1931,8 +1931,13 @@ __device__ __forceinline__ void bulk_moe_native_body(
                                               __fmul_rn(acc[mt][1][2 * h], o), g2, u2);
                 const float a1 = epi.activate(__fmul_rn(acc[mt][0][2 * h + 1], o),
                                               __fmul_rn(acc[mt][1][2 * h + 1], o), g2, u2);
-                *reinterpret_cast<float2*>(&out[(unsigned long long)slot * intermediate + column]) =
-                    make_float2(a0, a1);
+                const unsigned long long at = (unsigned long long)slot * intermediate + column;
+                if constexpr (NARROW) {
+                    *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) + at) =
+                        __floats2bfloat162_rn(a0, a1);
+                } else {
+                    *reinterpret_cast<float2*>(&out[at]) = make_float2(a0, a1);
+                }
             }
         }
     } else {
@@ -1952,9 +1957,15 @@ __device__ __forceinline__ void bulk_moe_native_body(
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int column = n0 - column_base + 64 * j + 8 * warp + 2 * t;
-                    *reinterpret_cast<float2*>(&out[(unsigned long long)slot * band + column]) =
-                        make_float2(bulk_routed(__fmul_rn(acc[mt][j][2 * h], o), route, d2),
-                                    bulk_routed(__fmul_rn(acc[mt][j][2 * h + 1], o), route, d2));
+                    const unsigned long long at = (unsigned long long)slot * band + column;
+                    const float d0 = bulk_routed(__fmul_rn(acc[mt][j][2 * h], o), route, d2);
+                    const float d1 = bulk_routed(__fmul_rn(acc[mt][j][2 * h + 1], o), route, d2);
+                    if constexpr (NARROW) {
+                        *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<__nv_bfloat16*>(out) +
+                                                           at) = __floats2bfloat162_rn(d0, d1);
+                    } else {
+                        *reinterpret_cast<float2*>(&out[at]) = make_float2(d0, d1);
+                    }
                 }
             }
         }
@@ -2024,6 +2035,48 @@ extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_mxf8(
         table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
         route_weights, partials, topk, hidden, intermediate, weight_stride, BulkSiluSwiglu(),
         column_base, band);
+}
+// The passes with their per-slot rows as BF16 (`_narrow`), half the bytes the pass writes and
+// the next reads. The typed gate/up's activation is a BF16 value already, so its narrow rows are
+// the f32 rows' values; the down pass rounds each slot's row once (RN) where the f32 rows carry
+// the sum to the mix, a bit change a stack takes by its profile (D160).
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_typed_nvf4_narrow(
+    BULK_NATIVE_ARGS, __nv_bfloat16* __restrict__ activated, int topk, int hidden,
+    int intermediate, float gate_cap, float up_cap) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<true, BulkSoftcapSwigluTyped, false, true>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        nullptr, reinterpret_cast<float*>(activated), topk, hidden, intermediate, 0,
+        BulkSoftcapSwigluTyped{gate_cap, up_cap});
+}
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_gate_up_capped_typed_mxf8_narrow(
+    BULK_NATIVE_ARGS, __nv_bfloat16* __restrict__ activated, int topk, int hidden,
+    int intermediate, float gate_cap, float up_cap) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<true, BulkSoftcapSwigluTyped, true, true>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        nullptr, reinterpret_cast<float*>(activated), topk, hidden, intermediate, 0,
+        BulkSoftcapSwigluTyped{gate_cap, up_cap});
+}
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_nvf4_narrow(
+    BULK_NATIVE_ARGS, const float* __restrict__ route_weights,
+    __nv_bfloat16* __restrict__ partials, int topk, int hidden, int intermediate,
+    int weight_stride, int column_base, int band) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<false, BulkSiluSwiglu, false, true>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        route_weights, reinterpret_cast<float*>(partials), topk, hidden, intermediate,
+        weight_stride, BulkSiluSwiglu(), column_base, band);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void bulk_moe_down_mxf8_narrow(
+    BULK_NATIVE_ARGS, const float* __restrict__ route_weights,
+    __nv_bfloat16* __restrict__ partials, int topk, int hidden, int intermediate,
+    int weight_stride, int column_base, int band) {
+    OPT_PDL_ENTRY();
+    bulk_moe_native_body<false, BulkSiluSwiglu, true, true>(
+        table, scales, sorted, items, item_count, a_codes, a_scales, a_outer, a_scale_stride,
+        route_weights, reinterpret_cast<float*>(partials), topk, hidden, intermediate,
+        weight_stride, BulkSiluSwiglu(), column_base, band);
 }
 #undef BULK_NATIVE_ARGS
 

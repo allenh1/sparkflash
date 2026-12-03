@@ -101,6 +101,7 @@
 //
 //   epilogue_expert_mix_wire(out, ...) is the same mix with out [rows][width] bf16: each sum
 //     rounded once (RN), the bits token_narrow_bf16 makes of the f32 row.
+//   epilogue_expert_mix_wire_narrow(out, partials, ...) is that mix over bf16 partials.
 //
 //   epilogue_join_pieces(dst, src, rows, piece, world)
 //     src  [world][rows][piece] 16-byte words, dst [rows][world * piece]
@@ -377,10 +378,10 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_widen_f32(
 }
 
 // The routed experts' mix: out = sum over the selected slots of scales[slot] * partials[slot].
-template <typename Out>
+template <typename Out, typename In = float>
 __device__ __forceinline__ void epilogue_expert_mix_body(
     Out* __restrict__ out,
-    const float* __restrict__ partials,
+    const In* __restrict__ partials,
     const float* __restrict__ scales,
     int rows,
     int slots,
@@ -393,7 +394,7 @@ __device__ __forceinline__ void epilogue_expert_mix_body(
     if (row >= rows || slots <= 0 || width <= 0) {
         return;
     }
-    const float* band = partials + (uint64_t)row * slots * width;
+    const In* band = partials + (uint64_t)row * slots * width;
     const float* shares = scales + (uint64_t)row * slots;
     const int* picks = indices != nullptr ? indices + (uint64_t)row * slots : nullptr;
     const bool grouped = owners > 0 && owner_experts > 0 && picks != nullptr;
@@ -409,8 +410,13 @@ __device__ __forceinline__ void epilogue_expert_mix_body(
                 // finite stale value, and keeps a stale non-finite one out of the row.
                 const float share = shares[slot];
                 if (share != 0.0f && (!grouped || picks[slot] / owner_experts == owner)) {
-                    value =
-                        __fadd_rn(value, __fmul_rn(share, band[(uint64_t)slot * width + column]));
+                    float partial;
+                    if constexpr (sizeof(In) == 2) {
+                        partial = __bfloat162float(band[(uint64_t)slot * width + column]);
+                    } else {
+                        partial = band[(uint64_t)slot * width + column];
+                    }
+                    value = __fadd_rn(value, __fmul_rn(share, partial));
                 }
             }
             // Ungrouped, the one mix is the row; grouped, the ranks' mixes fold from 0.0.
@@ -458,6 +464,25 @@ extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix
     OPT_PDL_ENTRY();
     epilogue_expert_mix_body(out, partials, scales, rows, slots, width, indices, owner_experts,
                              owners, out_stride);
+}
+
+// epilogue_expert_mix_wire over BF16 partials ([rows][slots][width] bf16, the block-scaled
+// passes' `_narrow` down rows): the same sum of the shares' products, each partial widened.
+extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_expert_mix_wire_narrow(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ partials,
+    const float* __restrict__ scales,
+    int rows,
+    int slots,
+    int width,
+    const int* __restrict__ indices,
+    int owner_experts,
+    int owners,
+    int out_stride) {
+    OPT_PDL_ENTRY();
+    epilogue_expert_mix_body<__nv_bfloat16, __nv_bfloat16>(out, partials, scales, rows, slots,
+                                                           width, indices, owner_experts, owners,
+                                                           out_stride);
 }
 
 extern "C" __global__ void __launch_bounds__(EPILOGUE_BLOCK) epilogue_join_pieces(
