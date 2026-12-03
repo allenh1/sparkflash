@@ -31,16 +31,20 @@
 //!
 //! | operation | request body | response body |
 //! | :--- | :--- | :--- |
-//! | [Op::Hello] | [Hello] | [HelloReply], or the section's [Hello] under [Status::GeometryMismatch] |
-//! | [Op::Probe] | n uids | n bytes, 1 when the pool holds the page |
-//! | [Op::Get] | n uids | per uid: one byte, then digest and `P` payload bytes when it is 1 |
-//! | [Op::Put] | n times uid, digest, `P` payload bytes | n bytes, each a [PutStatus] |
+//! | [Op::Challenge] | the consumer's 32-byte nonce | the pool's 32-byte nonce, then one byte: 1 when the pool asks for a secret |
+//! | [Op::Hello] | [Hello], then a 32-byte proof | [HelloReply], then a 32-byte proof; or the section's [Hello] under [Status::GeometryMismatch] |
+//! | [Op::Probe] | n uids | n bytes: 0 absent, else the [PoolTier] holding the page |
+//! | [Op::Get] | n uids | per uid: one byte as for a probe, then digest and `P` payload bytes when it is not 0 |
+//! | [Op::Put] | one byte, the [PoolTier] asked for, then n times uid, digest, `P` payload bytes | n bytes, each a [PutStatus] |
 //! | [Op::Delete] | n uids | u32, the pages removed |
 //! | [Op::Stat] | empty | [PoolStat] |
 //! | [Op::Sync] | empty | empty |
+//! | [Op::Prepare] | u64, bytes of the section to have in the RAM tier | u64, the pages moved up |
 //!
-//! A connection opens with [Op::Hello], which names the section (the fingerprint) and its
-//! geometry. Every later frame on the connection must carry the same fingerprint.
+//! A connection opens with [Op::Challenge] and then [Op::Hello], which names the section (the
+//! fingerprint) and its geometry and proves the shared secret (see [super::auth]; the proofs
+//! are zero when the pool asks for none). Every later frame on the connection must carry the
+//! same fingerprint.
 
 use std::io::{self, Read, Write};
 
@@ -50,7 +54,7 @@ use super::uid::{ModelFingerprint, POOL_ID_BYTES};
 pub const MAGIC: [u8; 4] = *b"KVP1";
 
 /// Version of this protocol, exchanged in [Op::Hello].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Bytes in a frame header.
 pub const HEADER_BYTES: usize = 32;
@@ -68,7 +72,8 @@ pub const MAX_BATCH_PAGES: usize = 256;
 #[must_use]
 pub fn batch_pages(page_bytes: usize) -> usize {
     let per_page = page_bytes + 2 * POOL_ID_BYTES + 1;
-    (MAX_BODY_BYTES / per_page).clamp(1, MAX_BATCH_PAGES)
+    // One byte of the body is the put's tier.
+    ((MAX_BODY_BYTES - 1) / per_page).clamp(1, MAX_BATCH_PAGES)
 }
 
 /// What a frame asks for.
@@ -89,6 +94,10 @@ pub enum Op {
     Stat = 6,
     /// Returns once everything acknowledged so far is on stable storage.
     Sync = 7,
+    /// Exchanges nonces before the hello.
+    Challenge = 8,
+    /// Moves the section's most recently used disk pages up into the RAM tier.
+    Prepare = 9,
 }
 
 impl Op {
@@ -103,6 +112,8 @@ impl Op {
             5 => Self::Delete,
             6 => Self::Stat,
             7 => Self::Sync,
+            8 => Self::Challenge,
+            9 => Self::Prepare,
             _ => return None,
         })
     }
@@ -122,6 +133,8 @@ pub enum Status {
     Unsupported = 3,
     /// The pool failed on its own side; the body is a message.
     Internal = 4,
+    /// The consumer did not prove the pool's secret; the body is a message.
+    Unauthorized = 5,
 }
 
 impl Status {
@@ -134,6 +147,30 @@ impl Status {
             2 => Self::BadRequest,
             3 => Self::Unsupported,
             4 => Self::Internal,
+            5 => Self::Unauthorized,
+            _ => return None,
+        })
+    }
+}
+
+/// One of the pool's two tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PoolTier {
+    /// Slab files on the pool's disk. Survives the pool's restarts.
+    Disk = 1,
+    /// The pool's memory. Faster to read, and lost when the pool stops without warning; the
+    /// pool moves its least recently used pages down to disk when the tier is full.
+    Ram = 2,
+}
+
+impl PoolTier {
+    /// Parses the wire byte.
+    #[must_use]
+    pub const fn from_wire(byte: u8) -> Option<Self> {
+        Some(match byte {
+            1 => Self::Disk,
+            2 => Self::Ram,
             _ => return None,
         })
     }
@@ -143,7 +180,7 @@ impl Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PutStatus {
-    /// The page was written and is durable.
+    /// The pool took the page.
     Stored = 0,
     /// The pool already held this uid; nothing was written.
     Exists = 1,
@@ -347,11 +384,13 @@ pub struct HelloReply {
     pub pool_pages: u64,
     /// Bytes the pool's disk tier may use, across sections.
     pub capacity_bytes: u64,
+    /// Bytes the pool's RAM tier may use, across sections; zero when it has none.
+    pub ram_capacity_bytes: u64,
 }
 
 impl HelloReply {
     /// Encoded length.
-    pub const BYTES: usize = 32;
+    pub const BYTES: usize = 40;
 
     /// Encodes the body.
     #[must_use]
@@ -362,6 +401,7 @@ impl HelloReply {
         out[8..16].copy_from_slice(&self.section_pages.to_le_bytes());
         out[16..24].copy_from_slice(&self.pool_pages.to_le_bytes());
         out[24..32].copy_from_slice(&self.capacity_bytes.to_le_bytes());
+        out[32..40].copy_from_slice(&self.ram_capacity_bytes.to_le_bytes());
         out
     }
 
@@ -379,6 +419,7 @@ impl HelloReply {
             section_pages: take_u64(bytes, 8),
             pool_pages: take_u64(bytes, 16),
             capacity_bytes: take_u64(bytes, 24),
+            ram_capacity_bytes: take_u64(bytes, 32),
         })
     }
 }
@@ -386,13 +427,13 @@ impl HelloReply {
 /// The body of an [Op::Stat] response: the pool's counters since it started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct PoolStat {
-    /// Pages the connection's section holds.
+    /// Pages the connection's section holds, in either tier.
     pub section_pages: u64,
-    /// Pages the whole pool holds.
+    /// Pages the whole pool holds, in either tier.
     pub pool_pages: u64,
     /// Bytes the pool's disk tier may use.
     pub capacity_bytes: u64,
-    /// Bytes of page payload the pool holds.
+    /// Bytes of the disk tier's budget its pages take.
     pub used_bytes: u64,
     /// Pages written.
     pub puts: u64,
@@ -410,13 +451,21 @@ pub struct PoolStat {
     pub evictions: u64,
     /// Pages removed by request.
     pub deletes: u64,
+    /// Bytes the pool's RAM tier may use; zero when it has none.
+    pub ram_capacity_bytes: u64,
+    /// Bytes of page payload in the RAM tier.
+    pub ram_used_bytes: u64,
+    /// Pages served from the RAM tier.
+    pub ram_hits: u64,
+    /// Pages moved from the RAM tier down to disk to make room.
+    pub demotions: u64,
 }
 
 impl PoolStat {
     /// Encoded length.
-    pub const BYTES: usize = 12 * 8;
+    pub const BYTES: usize = 16 * 8;
 
-    fn fields(&self) -> [u64; 12] {
+    fn fields(&self) -> [u64; 16] {
         [
             self.section_pages,
             self.pool_pages,
@@ -430,6 +479,10 @@ impl PoolStat {
             self.digest_mismatches,
             self.evictions,
             self.deletes,
+            self.ram_capacity_bytes,
+            self.ram_used_bytes,
+            self.ram_hits,
+            self.demotions,
         ]
     }
 
@@ -464,6 +517,10 @@ impl PoolStat {
             digest_mismatches: at(9),
             evictions: at(10),
             deletes: at(11),
+            ram_capacity_bytes: at(12),
+            ram_used_bytes: at(13),
+            ram_hits: at(14),
+            demotions: at(15),
         })
     }
 }
@@ -513,11 +570,12 @@ mod tests {
         };
         assert_eq!(Hello::decode(&hello.encode()).unwrap(), hello);
         let reply = HelloReply {
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             page_bytes: 56_960,
             section_pages: 5,
             pool_pages: 9,
             capacity_bytes: 1 << 39,
+            ram_capacity_bytes: 20 << 30,
         };
         assert_eq!(HelloReply::decode(&reply.encode()).unwrap(), reply);
         let stat = PoolStat {
@@ -533,6 +591,10 @@ mod tests {
             digest_mismatches: 10,
             evictions: 11,
             deletes: 12,
+            ram_capacity_bytes: 13,
+            ram_used_bytes: 14,
+            ram_hits: 15,
+            demotions: 16,
         };
         assert_eq!(PoolStat::decode(&stat.encode()).unwrap(), stat);
         assert!(Hello::decode(&[0u8; 3]).is_err());
@@ -543,6 +605,11 @@ mod tests {
         assert_eq!(batch_pages(56_960), MAX_BATCH_PAGES);
         assert_eq!(batch_pages(MAX_BODY_BYTES), 1);
         let pages = batch_pages(1 << 20);
-        assert!(pages * ((1 << 20) + 33) <= MAX_BODY_BYTES);
+        // One byte of the body names the tier.
+        assert!(pages * ((1 << 20) + 33) < MAX_BODY_BYTES);
+        assert_eq!(PoolTier::from_wire(0), None);
+        assert_eq!(PoolTier::from_wire(1), Some(PoolTier::Disk));
+        assert_eq!(PoolTier::from_wire(2), Some(PoolTier::Ram));
+        assert_eq!(PoolTier::from_wire(3), None);
     }
 }

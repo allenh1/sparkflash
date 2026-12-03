@@ -14,8 +14,9 @@
 
 //! The consumer's end of the pool: one blocking connection, and the tier built on it.
 //!
-//! [PoolClient] owns the connection. It connects when first used, says [Op::Hello] on every
-//! connection, and treats any failure as the pool being away: the stream is dropped, the tier
+//! [PoolClient] owns the connection. It connects when first used, exchanges nonces and says
+//! [Op::Hello] on every connection (proving the pool's secret when it has one, and checking
+//! the pool's proof in return), and treats any failure as the pool being away: the stream is dropped, the tier
 //! is marked degraded, and calls fail fast until [PoolConfig::retry_interval] has passed, so a
 //! pool that is down costs one connect attempt an interval rather than one per page. A request
 //! that fails on a connection that was already open is retried once on a fresh one, which is
@@ -40,9 +41,10 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use super::auth::{AUTH_BYTES, AuthKey, nonce, proofs_match};
 use super::uid::{KV_LAYOUT_VERSION, ModelFingerprint, POOL_ID_BYTES, PageDigest, PageUid};
 use super::wire::{
-    Hello, HelloReply, MAX_PROBE_UIDS, Op, PROTOCOL_VERSION, PoolStat, PutStatus, Status,
+    Hello, HelloReply, MAX_PROBE_UIDS, Op, PROTOCOL_VERSION, PoolStat, PoolTier, PutStatus, Status,
     batch_pages, read_frame, write_frame,
 };
 use crate::error::KvError;
@@ -54,6 +56,9 @@ pub const POOL_ENV: &str = "SPARKFLASH_POOL";
 
 /// Environment variable that caps the pages this consumer keeps in the pool's disk tier.
 pub const POOL_PAGES_ENV: &str = "SPARKFLASH_POOL_PAGES";
+
+/// Environment variable that names the file holding the pool's secret.
+pub const POOL_SECRET_FILE_ENV: &str = "SPARKFLASH_POOL_SECRET_FILE";
 
 /// Pages a consumer may keep in the pool's disk tier unless told otherwise: 512 GiB of
 /// 56,960-byte pages, the worked example the tier was sized against.
@@ -68,6 +73,11 @@ pub struct PoolConfig {
     pub fingerprint: ModelFingerprint,
     /// Pages this consumer may keep in the pool's disk tier.
     pub disk_pages: u64,
+    /// The key derived from the pool's secret. A consumer that has one talks only to a pool
+    /// that proves the same secret.
+    pub secret: Option<AuthKey>,
+    /// The pool tier a spill is sent to. A pool with no RAM tier stores it on disk.
+    pub spill_tier: PoolTier,
     /// Longest wait for a connection.
     pub connect_timeout: Duration,
     /// Longest wait for one read or write on the connection.
@@ -84,23 +94,32 @@ impl PoolConfig {
             addr: addr.into(),
             fingerprint,
             disk_pages: DEFAULT_POOL_DISK_PAGES,
+            secret: None,
+            spill_tier: PoolTier::Ram,
             connect_timeout: Duration::from_secs(2),
             io_timeout: Duration::from_secs(30),
             retry_interval: Duration::from_secs(5),
         }
     }
 
-    /// Reads the pool from the environment: [POOL_ENV] names it, [POOL_PAGES_ENV] caps it.
+    /// Reads the pool from the environment: [POOL_ENV] names it, [POOL_PAGES_ENV] caps it and
+    /// [POOL_SECRET_FILE_ENV] names the file with its secret.
     ///
     /// Returns `None` when [POOL_ENV] is unset or empty, which is a cache with no pool.
     ///
     /// # Errors
-    /// Returns [KvError::PoolRefused] when either variable is set to something unusable. A
-    /// pool that was asked for and cannot be configured is refused, not silently left out.
+    /// Returns [KvError::PoolRefused] when a variable is set to something unusable. A pool
+    /// that was asked for and cannot be configured is refused, not silently left out.
     pub fn from_env(fingerprint: ModelFingerprint) -> Result<Option<Self>, KvError> {
         let addr = std::env::var(POOL_ENV).ok();
         let pages = std::env::var(POOL_PAGES_ENV).ok();
-        Self::from_values(fingerprint, addr.as_deref(), pages.as_deref())
+        let secret_file = std::env::var(POOL_SECRET_FILE_ENV).ok();
+        Self::from_values(
+            fingerprint,
+            addr.as_deref(),
+            pages.as_deref(),
+            secret_file.as_deref(),
+        )
     }
 
     /// [PoolConfig::from_env] over values already read, so the parsing can be tested without
@@ -112,13 +131,21 @@ impl PoolConfig {
         fingerprint: ModelFingerprint,
         addr: Option<&str>,
         pages: Option<&str>,
+        secret_file: Option<&str>,
     ) -> Result<Option<Self>, KvError> {
         let addr = addr.map(str::trim).filter(|value| !value.is_empty());
         let pages = pages.map(str::trim).filter(|value| !value.is_empty());
+        let secret_file = secret_file.map(str::trim).filter(|value| !value.is_empty());
         let Some(addr) = addr else {
             if pages.is_some() {
                 return Err(KvError::PoolRefused(format!(
                     "{POOL_PAGES_ENV} is set but {POOL_ENV} is not: there is no pool to cap"
+                )));
+            }
+            if secret_file.is_some() {
+                return Err(KvError::PoolRefused(format!(
+                    "{POOL_SECRET_FILE_ENV} is set but {POOL_ENV} is not: there is no pool \
+                     to prove it to"
                 )));
             }
             return Ok(None);
@@ -142,6 +169,11 @@ impl PoolConfig {
                         "{POOL_PAGES_ENV}={pages:?} is not a positive page count"
                     ))
                 })?;
+        }
+        if let Some(path) = secret_file {
+            config.secret = Some(AuthKey::from_file(std::path::Path::new(path)).map_err(
+                |error| KvError::PoolRefused(format!("{POOL_SECRET_FILE_ENV}: {error}")),
+            )?);
         }
         Ok(Some(config))
     }
@@ -177,6 +209,8 @@ pub struct PoolTelemetry {
     pub bytes_received: AtomicU64,
     /// Whether the last request found the pool away.
     pub degraded: AtomicBool,
+    /// Bytes the pool's RAM tier may use, as it said at the last hello.
+    pub ram_capacity_bytes: AtomicU64,
 }
 
 /// Point-in-time copy of [PoolTelemetry].
@@ -345,14 +379,54 @@ impl PoolClient {
             protocol_version: PROTOCOL_VERSION,
             layout_version: KV_LAYOUT_VERSION,
             page_bytes,
-        };
+        }
+        .encode();
+        let fingerprint = self.config.fingerprint;
+
+        // Nonces first. The pool says whether it asks for a secret; a consumer that was given
+        // one talks only to a pool that asks, since only that pool can prove it back.
+        let ours = nonce().map_err(|error| self.away(error))?;
+        write_frame(
+            &mut stream,
+            Op::Challenge,
+            Status::Ok,
+            0,
+            fingerprint,
+            &[&ours],
+        )
+        .map_err(|error| self.away(error))?;
+        let (header, body) = read_frame(&mut stream).map_err(|error| self.away(error))?;
+        if header.status != Status::Ok || body.len() != AUTH_BYTES + 1 {
+            return Err(KvError::PoolRefused(format!(
+                "the pool at {} did not answer the challenge ({:?}): {}",
+                self.config.addr,
+                header.status,
+                String::from_utf8_lossy(&body)
+            )));
+        }
+        let theirs: [u8; AUTH_BYTES] = body[..AUTH_BYTES].try_into().expect("length checked");
+        let asked = body[AUTH_BYTES] == 1;
+        if self.config.secret.is_some() && !asked {
+            return Err(KvError::PoolRefused(format!(
+                "this consumer was given a pool secret and the pool at {} asks for none: it is \
+                 not the pool the secret belongs to",
+                self.config.addr
+            )));
+        }
+        let proof = self
+            .config
+            .secret
+            .as_ref()
+            .map_or([0u8; AUTH_BYTES], |key| {
+                key.client_proof(&ours, &theirs, fingerprint, &hello)
+            });
         write_frame(
             &mut stream,
             Op::Hello,
             Status::Ok,
             0,
-            self.config.fingerprint,
-            &[&hello.encode()],
+            fingerprint,
+            &[&hello, &proof],
         )
         .map_err(|error| self.away(error))?;
         let (header, body) = read_frame(&mut stream).map_err(|error| self.away(error))?;
@@ -371,6 +445,13 @@ impl PoolClient {
                     KV_LAYOUT_VERSION
                 )));
             }
+            Status::Unauthorized => {
+                return Err(KvError::PoolRefused(format!(
+                    "the pool at {} asks for a secret this consumer did not prove; set \
+                     {POOL_SECRET_FILE_ENV} (or --kv-pool-secret-file) to the pool's secret file",
+                    self.config.addr
+                )));
+            }
             other => {
                 return Err(KvError::PoolRefused(format!(
                     "the pool at {} refused the hello ({other:?}): {}",
@@ -379,7 +460,21 @@ impl PoolClient {
                 )));
             }
         }
-        let reply = HelloReply::decode(&body).map_err(|error| self.away(error))?;
+        if body.len() != HelloReply::BYTES + AUTH_BYTES {
+            return Err(self.malformed("hello"));
+        }
+        let (body, answer) = body.split_at(HelloReply::BYTES);
+        if let Some(key) = &self.config.secret {
+            let answer: [u8; AUTH_BYTES] = answer.try_into().expect("length checked");
+            let expected = key.server_proof(&ours, &theirs, fingerprint, &hello);
+            if !proofs_match(&answer, &expected) {
+                return Err(KvError::PoolRefused(format!(
+                    "the pool at {} did not prove the secret this consumer was given",
+                    self.config.addr
+                )));
+            }
+        }
+        let reply = HelloReply::decode(body).map_err(|error| self.away(error))?;
         // The consumer's own check: a pool that answers Ok for another geometry is refused here.
         if reply.page_bytes != page_bytes || reply.protocol_version != PROTOCOL_VERSION {
             return Err(KvError::PoolRefused(format!(
@@ -388,6 +483,9 @@ impl PoolClient {
                 self.config.addr, reply.page_bytes, reply.protocol_version, self.page_bytes
             )));
         }
+        self.telemetry
+            .ram_capacity_bytes
+            .store(reply.ram_capacity_bytes, Ordering::Relaxed);
         Ok(stream)
     }
 
@@ -494,13 +592,26 @@ impl PoolClient {
     /// # Errors
     /// Returns [KvError::PoolUnavailable] or [KvError::PoolRefused].
     pub fn probe(&self, uids: &[PageUid]) -> Result<Vec<bool>, KvError> {
+        Ok(self
+            .probe_tiers(uids)?
+            .into_iter()
+            .map(|tier| tier.is_some())
+            .collect())
+    }
+
+    /// Asks which tier of the pool holds each of a list of pages; `None` is a page it does
+    /// not hold.
+    ///
+    /// # Errors
+    /// Returns [KvError::PoolUnavailable] or [KvError::PoolRefused].
+    pub fn probe_tiers(&self, uids: &[PageUid]) -> Result<Vec<Option<PoolTier>>, KvError> {
         let mut held = Vec::with_capacity(uids.len());
         for batch in uids.chunks(MAX_PROBE_UIDS) {
             let reply = self.exchange(Op::Probe, &[&Self::uid_bytes(batch)])?;
             if reply.len() != batch.len() {
                 return Err(self.malformed("probe"));
             }
-            held.extend(reply.iter().map(|byte| *byte == 1));
+            held.extend(reply.iter().map(|byte| PoolTier::from_wire(*byte)));
             add(&self.telemetry.probes, batch.len() as u64);
         }
         Ok(held)
@@ -521,7 +632,7 @@ impl PoolClient {
             for uid in batch {
                 let present = *reply.get(at).ok_or_else(|| self.malformed("get"))?;
                 at += 1;
-                if present != 1 {
+                if present == 0 {
                     add(&self.telemetry.get_misses, 1);
                     pages.push(None);
                     continue;
@@ -551,12 +662,25 @@ impl PoolClient {
         Ok(pages)
     }
 
-    /// Stores pages. Each is sent with its digest and answered on its own.
+    /// Stores pages in the pool's disk tier, which is where a recording goes. Each is sent
+    /// with its digest and answered on its own.
+    ///
+    /// # Errors
+    /// As [PoolClient::put_to].
+    pub fn put(&self, pages: &[(PageUid, &[u8])]) -> Result<Vec<PutStatus>, KvError> {
+        self.put_to(PoolTier::Disk, pages)
+    }
+
+    /// Stores pages in the tier asked for. A pool with no RAM tier stores them on disk.
     ///
     /// # Errors
     /// Returns [KvError::InvalidLength] for a payload that is not one page long, and
     /// [KvError::PoolUnavailable] or [KvError::PoolRefused].
-    pub fn put(&self, pages: &[(PageUid, &[u8])]) -> Result<Vec<PutStatus>, KvError> {
+    pub fn put_to(
+        &self,
+        tier: PoolTier,
+        pages: &[(PageUid, &[u8])],
+    ) -> Result<Vec<PutStatus>, KvError> {
         for (_, payload) in pages {
             if payload.len() != self.page_bytes {
                 return Err(KvError::InvalidLength {
@@ -572,7 +696,9 @@ impl PoolClient {
                 .iter()
                 .map(|(_, payload)| PageDigest::of(payload))
                 .collect();
-            let mut pieces: Vec<&[u8]> = Vec::with_capacity(batch.len() * 3);
+            let tier_byte = [tier as u8];
+            let mut pieces: Vec<&[u8]> = Vec::with_capacity(batch.len() * 3 + 1);
+            pieces.push(&tier_byte);
             for ((uid, payload), digest) in batch.iter().zip(&digests) {
                 pieces.push(&uid.0);
                 pieces.push(&digest.0);
@@ -626,6 +752,27 @@ impl PoolClient {
         PoolStat::decode(&reply).map_err(|_| self.malformed("stat"))
     }
 
+    /// Asks the pool to have `bytes` of this section in its RAM tier, moving the section's
+    /// most recently used disk pages up. Returns the pages that moved.
+    ///
+    /// # Errors
+    /// Returns [KvError::PoolUnavailable] or [KvError::PoolRefused].
+    pub fn prepare(&self, bytes: u64) -> Result<u64, KvError> {
+        let reply = self.exchange(Op::Prepare, &[&bytes.to_le_bytes()])?;
+        let count: [u8; 8] = reply
+            .as_slice()
+            .try_into()
+            .map_err(|_| self.malformed("prepare"))?;
+        Ok(u64::from_le_bytes(count))
+    }
+
+    /// Bytes the pool said its RAM tier may use, as of the last connection; zero before the
+    /// first one and for a pool with none.
+    #[must_use]
+    pub fn ram_capacity_bytes(&self) -> u64 {
+        self.telemetry.ram_capacity_bytes.load(Ordering::Relaxed)
+    }
+
     /// Returns once everything the pool has acknowledged is on stable storage.
     ///
     /// # Errors
@@ -675,10 +822,12 @@ impl PageUidBook {
     }
 }
 
-/// The pool's disk tier, seen from a consumer.
+/// The pool, seen from a consumer's tier store.
 ///
-/// A page written here was accepted by the pool and made durable there before the write
-/// returned. A page read here was checked against its digest. Removing a page forgets it here
+/// The store knows one remote tier below NVMe. Which of the pool's own two tiers holds a page
+/// is the pool's business: a spill is sent to [PoolConfig::spill_tier] (its RAM tier unless
+/// told otherwise), and the pool moves it down to disk when its memory fills. A page written
+/// here was accepted by the pool before the write returned. A page read here was checked against its digest. Removing a page forgets it here
 /// and leaves the pool's copy alone: pages are named by content, another session or a later
 /// boot may want the same one, and the pool reclaims space by its own policy.
 pub struct PoolDiskBackend {
@@ -769,7 +918,8 @@ impl TierBackend for PoolDiskBackend {
             guard.refuse(page)?;
         }
         let uid = self.uid_of(page)?;
-        match self.client.put(&[(uid, data)])?.first() {
+        let tier = self.client.config().spill_tier;
+        match self.client.put_to(tier, &[(uid, data)])?.first() {
             Some(PutStatus::Stored | PutStatus::Exists) => {
                 self.resident.lock().insert(page);
                 Ok(())
@@ -820,8 +970,8 @@ impl TierBackend for PoolDiskBackend {
     }
 
     fn flush(&self) -> Result<(), KvError> {
-        // Every acknowledged put is already durable, so there is nothing of this consumer's to
-        // flush; a pool that is away has nothing to be asked.
+        // The pool makes what it acknowledged durable on its own clock, and a spill is a cache
+        // entry, not a record. There is nothing of this consumer's to flush.
         Ok(())
     }
 
@@ -841,15 +991,18 @@ mod tests {
     #[test]
     fn the_environment_names_a_pool_or_is_refused() {
         let fp = fingerprint();
-        assert_eq!(PoolConfig::from_values(fp, None, None).unwrap(), None);
-        assert_eq!(PoolConfig::from_values(fp, Some("  "), None).unwrap(), None);
-        let config = PoolConfig::from_values(fp, Some("pool.test:7411"), Some("1000"))
+        assert_eq!(PoolConfig::from_values(fp, None, None, None).unwrap(), None);
+        assert_eq!(
+            PoolConfig::from_values(fp, Some("  "), None, None).unwrap(),
+            None
+        );
+        let config = PoolConfig::from_values(fp, Some("pool.test:7411"), Some("1000"), None)
             .unwrap()
             .unwrap();
         assert_eq!(config.addr, "pool.test:7411");
         assert_eq!(config.disk_pages, 1000);
         assert_eq!(
-            PoolConfig::from_values(fp, Some("pool.test:7411"), None)
+            PoolConfig::from_values(fp, Some("pool.test:7411"), None, None)
                 .unwrap()
                 .unwrap()
                 .disk_pages,
@@ -858,7 +1011,7 @@ mod tests {
         for bad in ["pool.test", ":7411", "pool.test:port", "pool.test:70000"] {
             assert!(
                 matches!(
-                    PoolConfig::from_values(fp, Some(bad), None),
+                    PoolConfig::from_values(fp, Some(bad), None, None),
                     Err(KvError::PoolRefused(_))
                 ),
                 "{bad} was accepted"
@@ -866,13 +1019,27 @@ mod tests {
         }
         for bad in ["0", "many", "-4"] {
             assert!(matches!(
-                PoolConfig::from_values(fp, Some("pool.test:7411"), Some(bad)),
+                PoolConfig::from_values(fp, Some("pool.test:7411"), Some(bad), None),
                 Err(KvError::PoolRefused(_))
             ));
         }
+        // A secret file that is not there is refused, and so is one with no pool to prove it to.
+        assert!(matches!(
+            PoolConfig::from_values(
+                fp,
+                Some("pool.test:7411"),
+                None,
+                Some("/nonexistent/secret")
+            ),
+            Err(KvError::PoolRefused(_))
+        ));
+        assert!(matches!(
+            PoolConfig::from_values(fp, None, None, Some("/nonexistent/secret")),
+            Err(KvError::PoolRefused(_))
+        ));
         // A cap with no pool is a mistake, not a no-op.
         assert!(matches!(
-            PoolConfig::from_values(fp, None, Some("10")),
+            PoolConfig::from_values(fp, None, Some("10"), None),
             Err(KvError::PoolRefused(_))
         ));
     }

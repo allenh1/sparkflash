@@ -53,14 +53,16 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sparkflash_comm::control::Tp4ControlHub;
 use sparkflash_model::backend::{BackendError, ModelSession, Sampling, Speculation, StepOutput};
+use sparkflash_model::state::{StateImage, StateStore};
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 
 use crate::chunk::ChunkPolicy;
 use crate::group::{GroupWire, TickGroup, watched_hub};
+use crate::keep::{BUSY_BUDGET, IDLE_BUDGET, Keep, KeepCounts, worth_taking};
 use crate::ledger::{Ledger, Mode, Strategy};
 use crate::runtime::Part;
 use crate::runtime::{Runtime, RuntimeSlot, StepMode};
@@ -252,6 +254,9 @@ struct Request {
     done: bool,
     /// The request's sampler, applied to the sequence when its prompt is started.
     sampling: Sampling,
+    /// A state of a beginning of the prompt, taken up from the state store for the lane the
+    /// prompt is placed on.
+    state: Option<StateImage>,
 }
 
 impl Request {
@@ -479,6 +484,8 @@ pub struct TickEngine<W: Walk> {
     last_ms: u64,
     share_clock: ShareClock,
     next_id: u64,
+    /// The state store this engine records to, spills to and resumes from, when it has one.
+    keep: Option<Keep>,
 }
 
 /// One tick of the engine as crate::tick::tick_prefill sees it: the engine, the tick's time and
@@ -618,7 +625,111 @@ impl<W: Walk> TickEngine<W> {
             last_ms: 0,
             share_clock: ShareClock::default(),
             next_id: 0,
+            keep: None,
         })
+    }
+
+    /// The same engine with `store` for its sequences' states: a request's end records its
+    /// state, a lane given to another conversation spills it, and a prompt that goes on from
+    /// a state the engine no longer holds takes it up ([sparkflash_model::state]).
+    ///
+    /// # Errors
+    /// An engine that cannot keep its promise to the store, refused rather than served
+    /// without it: a group's rank 0 (a state is one rank's rows), an arm that does not hand
+    /// its state out, a prompt path that skips layers, or a shape the store refuses.
+    pub fn with_store(mut self, store: Arc<dyn StateStore>) -> Result<Self, BackendError> {
+        let refuse = |why: String| {
+            BackendError::new(
+                "state",
+                format!(
+                    "{} was asked for and this engine cannot use it: {why}. Serve without the \
+                     state store, or with an arm that takes one",
+                    store.describe()
+                ),
+            )
+        };
+        if self.group.is_some() {
+            return Err(refuse(
+                "it is rank 0 of a group, and a sequence's state is split over the ranks".into(),
+            ));
+        }
+        if self.config.decoder_skip {
+            return Err(refuse(
+                "its prompts skip the decoder layers below their last rows, so a lane does not \
+                 hold a position's whole state"
+                    .into(),
+            ));
+        }
+        let shape = self
+            .slots
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|slot| self.runtime.state_shape(slot))
+            .ok_or_else(|| {
+                refuse(format!(
+                    "{} does not hand its sequence state out or take one back",
+                    std::any::type_name::<W>()
+                ))
+            })?;
+        self.keep = Some(Keep::new(store, shape, self.slots.len())?);
+        Ok(self)
+    }
+
+    /// The engine's state store, when it has one.
+    #[must_use]
+    pub fn store(&self) -> Option<&Arc<dyn StateStore>> {
+        self.keep.as_ref().map(Keep::store)
+    }
+
+    /// What the engine has recorded, spilled and resumed.
+    #[must_use]
+    pub fn kept_counts(&self) -> KeepCounts {
+        self.keep.as_ref().map(Keep::counts).unwrap_or_default()
+    }
+
+    /// Hands request `id`, admitted and not yet placed, the state of a beginning of its prompt:
+    /// the lane it is placed on takes the state up when that is ahead of what the lane holds.
+    pub fn offer(&mut self, id: RequestId, state: StateImage) {
+        if let Some(request) = self
+            .requests
+            .iter_mut()
+            .find(|request| request.id == id && request.phase == Phase::Waiting)
+        {
+            request.state = Some(state);
+        }
+    }
+
+    /// How many leading ids of `tokens` a prompt would not forward as the lanes stand: the
+    /// most any lane that is free, or serves `own`, would resume it from.
+    #[must_use]
+    pub fn held(&self, tokens: &[u32], own: Option<RequestId>) -> usize {
+        self.lanes
+            .iter()
+            .zip(&self.slots)
+            .filter(|(lane, _)| lane.seq.is_none() || lane.seq == own)
+            .filter_map(|(_, slot)| slot.as_ref())
+            .map(|slot| self.runtime.held_of(slot, tokens, &[]))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether a recording waits for [Self::pump], and whether the store has room for more.
+    #[must_use]
+    pub fn keeping(&self) -> Option<bool> {
+        self.keep.as_ref().and_then(Keep::pending)
+    }
+
+    /// Hands the state store a little of a recording in progress: more while the engine has
+    /// nothing else to do than while a request waits on its next tick.
+    pub fn pump(&mut self) {
+        let budget = if self.busy() {
+            BUSY_BUDGET
+        } else {
+            IDLE_BUDGET
+        };
+        if let Some(keep) = self.keep.as_mut() {
+            keep.pump(&self.runtime, &mut self.slots, budget);
+        }
     }
 
     /// The same engine with config (a gate's fixed workload, or DeepSeek's defaults).
@@ -851,6 +962,7 @@ impl<W: Walk> TickEngine<W> {
                 prompt_len: tokens.len(),
                 ..sampling
             },
+            state: None,
         });
         self.admissions.push_back(id);
         Ok(id)
@@ -898,6 +1010,9 @@ impl<W: Walk> TickEngine<W> {
         self.lanes[lane].used = self.tick;
         if !self.free.contains(&lane) {
             self.free.push(lane);
+        }
+        if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
+            keep.parked(&self.runtime, lane, slot);
         }
     }
 
@@ -1127,6 +1242,28 @@ impl<W: Walk> TickEngine<W> {
                 return;
             };
             let lane = candidate.lane;
+            // A state from the store is taken when it is ahead of what the lane would resume
+            // from by itself. Either way the lane is about to lose what it holds past the
+            // resume, and that is spilled first.
+            let held = self.slots[lane]
+                .as_ref()
+                .map_or(0, |slot| self.runtime.held_of(slot, &wanted, &new_images));
+            let state = self.requests[index]
+                .state
+                .take()
+                .filter(|state| new_images.is_empty() && worth_taking(state, target, held));
+            if let (Some(keep), Some(slot)) = (self.keep.as_mut(), self.slots[lane].as_mut()) {
+                keep.overwriting(
+                    &self.runtime,
+                    lane,
+                    slot,
+                    if state.is_some() { 0 } else { held },
+                );
+            }
+            if state.is_some() {
+                // The lane is emptied first, so the room asked for is the whole prompt's.
+                self.empty_lane(lane);
+            }
             if !self.ensure_room(lane, &wanted) {
                 self.fail(
                     index,
@@ -1137,6 +1274,42 @@ impl<W: Walk> TickEngine<W> {
                     events,
                 );
                 continue;
+            }
+            let Some(slot) = self.slots[lane].as_mut() else {
+                self.fail(
+                    index,
+                    BackendError::new("tick", "a free lane has no slot"),
+                    events,
+                );
+                continue;
+            };
+            if let Some(state) = state {
+                let ids = &wanted[..state.position];
+                let taken = self.runtime.import_slot(slot, ids, &state);
+                match &taken {
+                    Ok(()) => {
+                        self.lanes[lane].resident.extend_from_slice(ids);
+                        if let Some(keep) = self.keep.as_mut() {
+                            keep.took(lane, ids);
+                        }
+                    }
+                    Err(error) => {
+                        // The prompt is served from its first row instead: a state that
+                        // cannot be taken costs the hit and nothing else.
+                        eprintln!(
+                            "sparkflash state: lane {lane} could not take a state of {} \
+                             positions: {error}",
+                            state.position
+                        );
+                        if let Err(error) = self.runtime.release_slot(slot) {
+                            self.fail(index, error, events);
+                            continue;
+                        }
+                    }
+                }
+                if let Some(keep) = self.keep.as_mut() {
+                    keep.resumed(taken.is_ok());
+                }
             }
             let Some(slot) = self.slots[lane].as_mut() else {
                 self.fail(
@@ -1256,6 +1429,9 @@ impl<W: Walk> TickEngine<W> {
             let Some(slot) = self.slots[victim].as_mut() else {
                 return false;
             };
+            if let Some(keep) = self.keep.as_mut() {
+                keep.overwriting(&self.runtime, victim, slot, 0);
+            }
             // Every rank gives up the same lane before rank 0's own half does: a worker that
             // kept it would hold a lane rank 0 is about to reuse for a different prompt.
             if !release_lane(self.group.as_ref(), &self.runtime, victim, slot) {
@@ -1267,11 +1443,25 @@ impl<W: Walk> TickEngine<W> {
         }
     }
 
+    /// Gives up what a free lane holds, so a state can be written into it whole.
+    fn empty_lane(&mut self, lane: usize) {
+        if let Some(slot) = self.slots[lane].as_mut()
+            && release_lane(self.group.as_ref(), &self.runtime, lane, slot)
+        {
+            self.lanes[lane].resident.clear();
+            self.lanes[lane].spans.clear();
+            self.lanes[lane].skip_end = 0;
+        }
+    }
+
     fn fail(&mut self, index: usize, error: BackendError, events: &mut Vec<TickEvent>) {
         let id = self.requests[index].id;
         if let Some(lane) = self.requests[index].lane
             && let Some(slot) = self.slots[lane].as_mut()
         {
+            if let Some(keep) = self.keep.as_mut() {
+                keep.lost_lane(lane);
+            }
             // The prompt failed before any of its rows ran, so its request frame may never have
             // gone out; a release still keeps the lane the same on every rank (fresh on rank 0,
             // fresh on a worker that held an older sequence).
@@ -1796,6 +1986,9 @@ pub struct TickServe<W: Walk> {
     thread: Mutex<Option<JoinHandle<()>>>,
     stats: Vec<Arc<Mutex<Record>>>,
     capacity: usize,
+    /// The engine's state store, for the request threads: a prompt asks it for a state before
+    /// it is admitted, so the wait on the store is never the engine thread's.
+    store: Option<Arc<dyn StateStore>>,
     marker: PhantomData<fn() -> W>,
 }
 
@@ -1816,6 +2009,13 @@ enum Work {
         tokens: Vec<u32>,
         images: Vec<VisionImage>,
         sampling: Sampling,
+        /// The state of a beginning of the prompt, from the state store.
+        state: Option<StateImage>,
+    },
+    /// Answer how many leading ids of a prompt the engine would not forward as it stands.
+    Held {
+        tokens: Vec<u32>,
+        answer: Sender<usize>,
     },
     /// Consume one token of a request whose prompt is in.
     Decode { token: u32 },
@@ -1836,6 +2036,14 @@ struct ServeJob {
 
 /// The wait for a batch to fill, as the fused engine's thread waits (FILL_WINDOW).
 const TICK_FILL_WINDOW: Duration = Duration::from_micros(300);
+
+/// The wait for the state store to make room for a recording's next page while the engine has
+/// nothing else to do.
+const KEEP_WAIT: Duration = Duration::from_millis(2);
+
+/// The fewest positions a prompt forwards for its time to count as the engine's prompt rate:
+/// a short one is its first token's wait more than its rows'.
+const RATE_POSITIONS: usize = 1_024;
 
 impl<W> TickServe<W>
 where
@@ -1873,6 +2081,28 @@ where
 
     /// [Self::start] with the engine already built: the serving thread and its handle table.
     fn start_engine(engine: TickEngine<W>, capacity: usize) -> Result<Arc<Self>, BackendError> {
+        // A store the process was given is every engine's: one that cannot use it refuses to
+        // start, rather than serve without what was asked for.
+        let engine = match sparkflash_model::state::installed() {
+            Some(store) => engine.with_store(store)?,
+            None => engine,
+        };
+        Self::start_ready(engine, capacity)
+    }
+
+    /// Starts the serving thread of an engine as it was built, with the store it was given
+    /// ([TickEngine::with_store]) and no other.
+    ///
+    /// # Errors
+    /// An incomplete boot ledger, or a thread that cannot start.
+    pub fn start_ready(engine: TickEngine<W>, capacity: usize) -> Result<Arc<Self>, BackendError> {
+        let store = engine.store().cloned();
+        if let Some(store) = &store {
+            eprintln!(
+                "sparkflash serve: sequence states in the {}",
+                store.describe()
+            );
+        }
         let ledger = engine
             .ledger()
             .map_err(|why| BackendError::new("tick", why))?;
@@ -1893,6 +2123,7 @@ where
             thread: Mutex::new(Some(thread)),
             stats,
             capacity,
+            store,
             marker: PhantomData,
         }))
     }
@@ -2008,6 +2239,32 @@ impl<W: Walk> TickSession<W> {
         });
     }
 
+    /// The state of a beginning of `tokens` from the engine's state store, when it holds one
+    /// ahead of what the engine holds itself, and the positions the engine holds itself when
+    /// the store was asked. The wait on the store is this thread's, the request's own, and no
+    /// other request's.
+    fn pooled(
+        &self,
+        tokens: &[u32],
+        images: &[VisionImage],
+    ) -> (Option<StateImage>, Option<usize>) {
+        let Some(store) = self.serve.store.as_ref() else {
+            return (None, None);
+        };
+        if !store.uses().resume || !images.is_empty() {
+            return (None, None);
+        }
+        let (answer, held) = channel();
+        self.post(Work::Held {
+            tokens: tokens.to_vec(),
+            answer,
+        });
+        let Ok(held) = held.recv() else {
+            return (None, None);
+        };
+        (store.resume(tokens, held), Some(held))
+    }
+
     fn prefix(&self, length: Option<usize>) -> Option<&[u32]> {
         if self.fresh {
             return None;
@@ -2061,13 +2318,31 @@ where
         }
         self.fresh = false;
         self.drop_run();
+        let (state, held) = self.pooled(tokens, images);
+        // What this prompt forwards itself, when the engine could say what it held.
+        let forwarded = held.map(|held| {
+            let kept = state
+                .as_ref()
+                .map_or(held, |state| state.position.max(held));
+            tokens.len().saturating_sub(kept)
+        });
+        let started = Instant::now();
         let answer = self
             .ask(Work::Prefill {
                 tokens: tokens.to_vec(),
                 images: images.to_vec(),
                 sampling: self.sampling,
+                state,
             })
             .and_then(first);
+        // A long prompt measures the engine's prompt rate, which the store weighs the wait
+        // for a state against.
+        if let (Ok(_), Some(store), Some(forwarded)) =
+            (&answer, self.serve.store.as_ref(), forwarded)
+            && forwarded >= RATE_POSITIONS
+        {
+            store.note_forward_rate(forwarded as f64 / started.elapsed().as_secs_f64());
+        }
         if let Ok(step) = &answer {
             self.fed.clear();
             self.fed.extend_from_slice(tokens);
@@ -2123,6 +2398,19 @@ where
         &self.kept.images
     }
 
+    fn stored_spelling(&self, prompt: &[u32]) -> Option<Vec<u32>> {
+        let store = self.serve.store.as_ref()?;
+        if !store.uses().resume {
+            return None;
+        }
+        let (answer, held) = channel();
+        self.post(Work::Held {
+            tokens: prompt.to_vec(),
+            answer,
+        });
+        store.spelling(prompt, held.recv().ok()?)
+    }
+
     fn cached_tokens(&self) -> usize {
         self.kept.cached
     }
@@ -2160,8 +2448,17 @@ fn serve<W>(
     let mut requests: Vec<Option<RequestId>> = vec![None; capacity];
     let mut waiting: HashMap<RequestId, Reply> = HashMap::new();
     loop {
-        let first = if engine.busy() {
-            match inbox.recv_timeout(TICK_FILL_WINDOW) {
+        // A recording in progress keeps the loop turning: at once while the store has room
+        // for its next page, and after a short wait while it has none.
+        let keeping = engine.keeping();
+        let wait = match (engine.busy(), keeping) {
+            (true, _) => Some(TICK_FILL_WINDOW),
+            (false, Some(true)) => Some(Duration::ZERO),
+            (false, Some(false)) => Some(KEEP_WAIT),
+            (false, None) => None,
+        };
+        let first = if let Some(wait) = wait {
+            match inbox.recv_timeout(wait) {
                 Ok(job) => Some(job),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -2180,10 +2477,14 @@ fn serve<W>(
         for job in jobs {
             match job.work {
                 Work::Shutdown => return,
+                Work::Held { tokens, answer } => {
+                    let _ = answer.send(engine.held(&tokens, requests[job.handle]));
+                }
                 Work::Prefill {
                     tokens,
                     images,
                     sampling,
+                    state,
                 } => {
                     // A prompt on a handle ends the handle's last request, as a park does. Its
                     // lane keeps the history, so the prompt may continue it; left open, the old
@@ -2194,6 +2495,9 @@ fn serve<W>(
                     }
                     match engine.admit(&tokens, &images, sampling) {
                         Ok(id) => {
+                            if let Some(state) = state {
+                                engine.offer(id, state);
+                            }
                             requests[job.handle] = Some(id);
                             waiting.insert(id, job.reply);
                         }
@@ -2233,6 +2537,9 @@ fn serve<W>(
                     let _ = job.reply.send(Ok(Vec::new()));
                 }
             }
+        }
+        if keeping.is_some() {
+            engine.pump();
         }
         if !engine.busy() {
             continue;

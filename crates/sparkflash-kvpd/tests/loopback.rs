@@ -36,19 +36,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sparkflash_kv::layout::{GLOBAL_PAGE_BYTES, MemoryBudget, PageId};
+use sparkflash_kv::pool::auth::AUTH_BYTES;
 use sparkflash_kv::pool::wire::{
-    Hello, HelloReply, Op, PROTOCOL_VERSION, Status, read_frame, write_frame,
+    FrameHeader, Hello, HelloReply, Op, PROTOCOL_VERSION, Status, read_frame, write_frame,
 };
 use sparkflash_kv::pool::{
-    KV_LAYOUT_VERSION, ModelFingerprint, PageDigest, PageUid, PageUidBook, PoolClient, PoolConfig,
-    PoolDiskBackend, PutStatus, chain_uids,
+    AuthKey, KV_LAYOUT_VERSION, ModelFingerprint, PageDigest, PageUid, PageUidBook, PoolClient,
+    PoolConfig, PoolDiskBackend, PoolTier, PutStatus, chain_uids,
 };
 use sparkflash_kv::telemetry::KvStoreTelemetry;
 use sparkflash_kv::tier::{InMemoryTier, Tier, TieredPageStore};
 use sparkflash_kv::{KvCache, KvCacheConfig, KvError};
 use sparkflash_kvpd::{
-    KvpdConfig, Server, ServerHandle, WAL_FILE, WAL_RECORD_BYTES, WalKind, encode_wal_record,
-    section_dir, slab_path,
+    Durability, KvpdConfig, SLOT_ALIGN, Server, ServerHandle, WAL_FILE, WAL_RECORD_BYTES, WalKind,
+    encode_wal_record, section_dir, slab_path,
 };
 
 const SMALL_PAGE: usize = 4096;
@@ -63,16 +64,61 @@ fn serve(root: &Path, disk_bytes: u64, slab_bytes: u64) -> ServerHandle {
 }
 
 fn serve_at(listen: &str, root: &Path, disk_bytes: u64, slab_bytes: u64) -> ServerHandle {
-    let config = KvpdConfig {
-        listen: listen.to_owned(),
-        root: root.to_path_buf(),
-        disk_bytes,
-        slab_bytes,
-    };
-    Server::bind(&config)
+    serve_with(&strict(listen, root, disk_bytes, slab_bytes))
+}
+
+/// A disk-only pool that makes every page durable before it acknowledges it, which is what
+/// the first milestone's tests were written against.
+fn strict(listen: &str, root: &Path, disk_bytes: u64, slab_bytes: u64) -> KvpdConfig {
+    let mut config = KvpdConfig::new(root, disk_bytes);
+    listen.clone_into(&mut config.listen);
+    config.slab_bytes = slab_bytes;
+    config.durability = Durability::Strict;
+    config
+}
+
+fn serve_with(config: &KvpdConfig) -> ServerHandle {
+    Server::bind(config)
         .expect("bind the pool")
         .spawn()
         .expect("serve the pool")
+}
+
+/// Opens a connection by hand and exchanges nonces, as every connection does before its hello.
+fn raw_connect(addr: SocketAddr, model: ModelFingerprint) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write_frame(
+        &mut stream,
+        Op::Challenge,
+        Status::Ok,
+        0,
+        model,
+        &[&[7u8; AUTH_BYTES]],
+    )
+    .expect("challenge");
+    let (header, body) = read_frame(&mut stream).expect("the pool's nonce");
+    assert_eq!(header.status, Status::Ok);
+    assert_eq!(body.len(), AUTH_BYTES + 1);
+    stream
+}
+
+/// Says hello by hand with no proof, which is what a pool with no secret expects.
+fn raw_hello(
+    stream: &mut TcpStream,
+    request_id: u32,
+    model: ModelFingerprint,
+    hello: Hello,
+) -> (FrameHeader, Vec<u8>) {
+    write_frame(
+        stream,
+        Op::Hello,
+        Status::Ok,
+        request_id,
+        model,
+        &[&hello.encode(), &[0u8; AUTH_BYTES]],
+    )
+    .expect("hello");
+    read_frame(stream).expect("reply")
 }
 
 fn pool_config(addr: SocketAddr, fingerprint: ModelFingerprint) -> PoolConfig {
@@ -141,7 +187,9 @@ fn a_page_comes_back_byte_for_byte_across_the_wire_and_a_restart() {
     assert_eq!(stat.section_pages, 10);
     assert_eq!(stat.puts, 10);
     assert_eq!(stat.put_dedups, 10);
-    assert_eq!(stat.used_bytes, (GLOBAL_PAGE_BYTES * 10) as u64);
+    // A page holds a whole number of filesystem blocks, so that it can be given back.
+    let slot_bytes = GLOBAL_PAGE_BYTES.div_ceil(SLOT_ALIGN as usize) * SLOT_ALIGN as usize;
+    assert_eq!(stat.used_bytes, (slot_bytes * 10) as u64);
     assert_eq!(stat.digest_mismatches, 0);
     for slab in 0..3 {
         assert!(slab_path(&section_dir(root.path(), model), slab).exists());
@@ -180,8 +228,8 @@ fn a_page_comes_back_byte_for_byte_across_the_wire_and_a_restart() {
     );
     assert_eq!(
         pool.stat().expect("stat").used_bytes,
-        (GLOBAL_PAGE_BYTES * 10) as u64,
-        "the freed slot was reused, not a new one allocated"
+        (slot_bytes * 8) as u64,
+        "a deleted page's room is given back, and the budget counts only pages held"
     );
 }
 
@@ -364,22 +412,13 @@ fn stored_bytes_that_no_longer_match_their_digest_are_never_served() {
     assert_eq!(stat.section_pages, 1);
 
     // The same check on the way in: a payload that is not what its digest says is refused.
-    let mut stream = TcpStream::connect(server.addr()).expect("connect");
+    let mut stream = raw_connect(server.addr(), model);
     let hello = Hello {
         protocol_version: PROTOCOL_VERSION,
         layout_version: KV_LAYOUT_VERSION,
         page_bytes: SMALL_PAGE as u32,
     };
-    write_frame(
-        &mut stream,
-        Op::Hello,
-        Status::Ok,
-        1,
-        model,
-        &[&hello.encode()],
-    )
-    .expect("hello");
-    assert_eq!(read_frame(&mut stream).expect("reply").0.status, Status::Ok);
+    assert_eq!(raw_hello(&mut stream, 1, model, hello).0.status, Status::Ok);
     let body = payload(5, SMALL_PAGE);
     let wrong = PageDigest::of(&payload(6, SMALL_PAGE));
     write_frame(
@@ -388,7 +427,7 @@ fn stored_bytes_that_no_longer_match_their_digest_are_never_served() {
         Status::Ok,
         2,
         model,
-        &[&uid(5).0, &wrong.0, &body],
+        &[&[PoolTier::Disk as u8], &uid(5).0, &wrong.0, &body],
     )
     .expect("put");
     let (header, reply) = read_frame(&mut stream).expect("reply");
@@ -424,22 +463,13 @@ fn a_section_refuses_another_page_size_on_both_sides() {
         matches!(second.probe(&[uid(1)]), Err(KvError::PoolRefused(_))),
         "a refused consumer reads nothing"
     );
-    let mut stream = TcpStream::connect(server.addr()).expect("connect");
+    let mut stream = raw_connect(server.addr(), model);
     let hello = Hello {
         protocol_version: PROTOCOL_VERSION,
         layout_version: KV_LAYOUT_VERSION,
         page_bytes: (SMALL_PAGE * 2) as u32,
     };
-    write_frame(
-        &mut stream,
-        Op::Hello,
-        Status::Ok,
-        1,
-        model,
-        &[&hello.encode()],
-    )
-    .expect("hello");
-    let (header, body) = read_frame(&mut stream).expect("reply");
+    let (header, body) = raw_hello(&mut stream, 1, model, hello);
     assert_eq!(header.status, Status::GeometryMismatch);
     let held = Hello::decode(&body).expect("the section's geometry");
     assert_eq!(held.page_bytes, SMALL_PAGE as u32);
@@ -451,42 +481,24 @@ fn a_section_refuses_another_page_size_on_both_sides() {
         Status::BadRequest
     );
     // So is another layout version at the same page size.
-    let mut stream = TcpStream::connect(server.addr()).expect("connect");
+    let mut stream = raw_connect(server.addr(), model);
     let hello = Hello {
         protocol_version: PROTOCOL_VERSION,
         layout_version: KV_LAYOUT_VERSION + 1,
         page_bytes: SMALL_PAGE as u32,
     };
-    write_frame(
-        &mut stream,
-        Op::Hello,
-        Status::Ok,
-        1,
-        model,
-        &[&hello.encode()],
-    )
-    .expect("hello");
     assert_eq!(
-        read_frame(&mut stream).expect("reply").0.status,
+        raw_hello(&mut stream, 1, model, hello).0.status,
         Status::GeometryMismatch
     );
     // And a put whose payload is not one page of the agreed size, on a good connection.
-    let mut stream = TcpStream::connect(server.addr()).expect("connect");
+    let mut stream = raw_connect(server.addr(), model);
     let hello = Hello {
         protocol_version: PROTOCOL_VERSION,
         layout_version: KV_LAYOUT_VERSION,
         page_bytes: SMALL_PAGE as u32,
     };
-    write_frame(
-        &mut stream,
-        Op::Hello,
-        Status::Ok,
-        1,
-        model,
-        &[&hello.encode()],
-    )
-    .expect("hello");
-    assert_eq!(read_frame(&mut stream).expect("reply").0.status, Status::Ok);
+    assert_eq!(raw_hello(&mut stream, 1, model, hello).0.status, Status::Ok);
     let long = payload(2, SMALL_PAGE * 2);
     write_frame(
         &mut stream,
@@ -494,7 +506,12 @@ fn a_section_refuses_another_page_size_on_both_sides() {
         Status::Ok,
         2,
         model,
-        &[&uid(2).0, &PageDigest::of(&long).0, &long],
+        &[
+            &[PoolTier::Disk as u8],
+            &uid(2).0,
+            &PageDigest::of(&long).0,
+            &long,
+        ],
     )
     .expect("put");
     assert_eq!(
@@ -516,6 +533,16 @@ fn a_section_refuses_another_page_size_on_both_sides() {
     let addr = listener.local_addr().expect("addr");
     let liar = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
+        let (header, _) = read_frame(&mut stream).expect("challenge");
+        write_frame(
+            &mut stream,
+            Op::Challenge,
+            Status::Ok,
+            header.request_id,
+            header.fingerprint,
+            &[&[9u8; AUTH_BYTES], &[0u8]],
+        )
+        .expect("nonce");
         let (header, _) = read_frame(&mut stream).expect("hello");
         let reply = HelloReply {
             protocol_version: PROTOCOL_VERSION,
@@ -523,6 +550,7 @@ fn a_section_refuses_another_page_size_on_both_sides() {
             section_pages: 0,
             pool_pages: 0,
             capacity_bytes: 1 << 30,
+            ram_capacity_bytes: 0,
         };
         write_frame(
             &mut stream,
@@ -530,7 +558,7 @@ fn a_section_refuses_another_page_size_on_both_sides() {
             Status::Ok,
             header.request_id,
             header.fingerprint,
-            &[&reply.encode()],
+            &[&reply.encode(), &[0u8; AUTH_BYTES]],
         )
         .expect("reply");
     });
@@ -552,37 +580,26 @@ fn a_request_before_the_hello_or_for_another_section_is_refused() {
         Status::BadRequest
     );
     let hello = Hello {
-        protocol_version: PROTOCOL_VERSION + 1,
+        protocol_version: PROTOCOL_VERSION,
         layout_version: KV_LAYOUT_VERSION,
         page_bytes: SMALL_PAGE as u32,
     };
-    write_frame(
-        &mut stream,
-        Op::Hello,
-        Status::Ok,
-        2,
-        model,
-        &[&hello.encode()],
-    )
-    .expect("hello");
+    // A hello with no exchange of nonces before it is out of order too.
     assert_eq!(
-        read_frame(&mut stream).expect("reply").0.status,
-        Status::Unsupported
+        raw_hello(&mut stream, 2, model, hello).0.status,
+        Status::BadRequest
     );
-    let hello = Hello {
-        protocol_version: PROTOCOL_VERSION,
+    drop(stream);
+    let mut stream = raw_connect(server.addr(), model);
+    let newer = Hello {
+        protocol_version: PROTOCOL_VERSION + 1,
         ..hello
     };
-    write_frame(
-        &mut stream,
-        Op::Hello,
-        Status::Ok,
-        3,
-        model,
-        &[&hello.encode()],
-    )
-    .expect("hello");
-    assert_eq!(read_frame(&mut stream).expect("reply").0.status, Status::Ok);
+    assert_eq!(
+        raw_hello(&mut stream, 2, model, newer).0.status,
+        Status::Unsupported
+    );
+    assert_eq!(raw_hello(&mut stream, 3, model, hello).0.status, Status::Ok);
     let other = fingerprint("another model");
     write_frame(&mut stream, Op::Probe, Status::Ok, 4, other, &[&uid(1).0]).expect("probe");
     assert_eq!(
@@ -647,13 +664,74 @@ fn a_full_pool_evicts_its_least_recently_used_page_and_says_so() {
             .expect("probe"),
         vec![true, false, true, true]
     );
-    // A second model finds the budget spent and is told the pool is full, not handed
-    // another model's room.
-    let other = client(server.addr(), fingerprint("late"), SMALL_PAGE);
+    server.shutdown();
+}
+
+#[test]
+fn a_full_pool_makes_room_from_whichever_model_was_used_longest_ago() {
+    let root = tempfile::tempdir().expect("root");
+    let (old, new) = (fingerprint("old model"), fingerprint("new model"));
+    // Room for four pages across every model.
+    let server = serve(root.path(), (SMALL_PAGE * 4) as u64, 1 << 20);
+    let first = client(server.addr(), old, SMALL_PAGE);
+    let second = client(server.addr(), new, SMALL_PAGE);
+    let pages = |base: u64| -> Vec<(PageUid, Vec<u8>)> {
+        (base..base + 3)
+            .map(|seed| (uid(seed), payload(seed, SMALL_PAGE)))
+            .collect()
+    };
+    assert_eq!(put_all(&first, &pages(0)), vec![PutStatus::Stored; 3]);
+    assert_eq!(put_all(&second, &pages(100)), vec![PutStatus::Stored; 3]);
+    // The new model's three pages took the one free slot and the old model's two oldest pages; the old model's newest page and all of the new model's stay.
     assert_eq!(
-        put_all(&other, &[(uid(50), payload(50, SMALL_PAGE))]),
-        vec![PutStatus::Full]
+        first.probe(&[uid(0), uid(1), uid(2)]).expect("probe"),
+        vec![false, false, true]
     );
+    assert_eq!(
+        second
+            .probe(&[uid(100), uid(101), uid(102)])
+            .expect("probe"),
+        vec![true; 3]
+    );
+    // Using the old model's page keeps it: the next put takes the new model's oldest instead.
+    assert!(first.get(&[uid(2)]).expect("get")[0].is_some());
+    assert_eq!(
+        put_all(&first, &[(uid(3), payload(3, SMALL_PAGE))]),
+        vec![PutStatus::Stored]
+    );
+    assert_eq!(
+        first.probe(&[uid(2), uid(3)]).expect("probe"),
+        vec![true, true]
+    );
+    assert_eq!(
+        second
+            .probe(&[uid(100), uid(101), uid(102)])
+            .expect("probe"),
+        vec![false, true, true]
+    );
+    let stat = first.stat().expect("stat");
+    assert_eq!(stat.evictions, 3);
+    assert_eq!(stat.pool_pages, 4);
+    assert!(
+        stat.used_bytes <= (SMALL_PAGE * 4) as u64,
+        "the budget held"
+    );
+    // Every page that stayed is still its own bytes, in both sections, across a restart.
+    server.shutdown();
+    let server = serve(root.path(), (SMALL_PAGE * 4) as u64, 1 << 20);
+    let first = client(server.addr(), old, SMALL_PAGE);
+    let second = client(server.addr(), new, SMALL_PAGE);
+    for (pool, seeds) in [(&first, [2u64, 3]), (&second, [101, 102])] {
+        for seed in seeds {
+            assert_eq!(
+                pool.get(&[uid(seed)]).expect("get")[0].as_deref(),
+                Some(payload(seed, SMALL_PAGE).as_slice()),
+                "page {seed}"
+            );
+        }
+    }
+    assert_eq!(first.stat().expect("stat").pool_pages, 4);
+    server.shutdown();
 }
 
 fn store_with_pool(
@@ -1110,7 +1188,7 @@ struct Daemon(std::process::Child);
 
 impl Daemon {
     /// Starts the daemon and waits until it answers.
-    fn start(addr: SocketAddr, root: &Path) -> Self {
+    fn start(addr: SocketAddr, root: &Path, extra: &[&str]) -> Self {
         let daemon = Self(
             std::process::Command::new(env!("CARGO_BIN_EXE_kvpd"))
                 .arg("--listen")
@@ -1118,6 +1196,7 @@ impl Daemon {
                 .arg("--root")
                 .arg(root)
                 .args(["--disk-bytes", "64MiB", "--slab-bytes", "1MiB"])
+                .args(extra)
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("start kvpd"),
@@ -1129,6 +1208,15 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(25));
         }
         panic!("kvpd did not start listening on {addr}");
+    }
+
+    /// SIGTERM, and a wait for the daemon to settle and leave.
+    fn stop(&mut self) {
+        let pid = libc::pid_t::try_from(self.0.id()).expect("pid");
+        // SAFETY: the pid is this test's own child, which has not been waited for.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let status = self.0.wait().expect("wait for kvpd");
+        assert!(status.success(), "kvpd left with {status}");
     }
 
     /// SIGKILL: the daemon gets no chance to flush or say goodbye.
@@ -1157,7 +1245,7 @@ fn killing_the_daemon_loses_no_acknowledged_page() {
         .collect();
     let uids: Vec<PageUid> = pages.iter().map(|(uid, _)| *uid).collect();
 
-    let mut daemon = Daemon::start(addr, root.path());
+    let mut daemon = Daemon::start(addr, root.path(), &["--durability", "strict"]);
     let pool = client(addr, model, GLOBAL_PAGE_BYTES);
     // Several puts, so the manifest is appended to more than once.
     for batch in pages.chunks(7) {
@@ -1167,11 +1255,304 @@ fn killing_the_daemon_loses_no_acknowledged_page() {
     daemon.kill();
     assert!(pool.probe(&uids).is_err(), "the pool is gone");
 
-    let _daemon = Daemon::start(addr, root.path());
+    let _daemon = Daemon::start(addr, root.path(), &["--durability", "strict"]);
     assert_eq!(pool.probe(&uids).expect("probe"), vec![true; 40]);
     for (chunk, sent) in uids.chunks(8).zip(pages.chunks(8)) {
         for (got, (_, sent)) in pool.get(chunk).expect("get").iter().zip(sent) {
             assert_eq!(got.as_deref(), Some(sent.as_slice()));
+        }
+    }
+}
+
+/// Writes a pool secret the way a pool's owner would: a file only its owner reads.
+fn secret_file(dir: &Path, name: &str, secret: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .expect("create the secret file");
+    file.write_all(secret).expect("write the secret");
+    path
+}
+
+#[test]
+fn a_pool_with_a_secret_serves_only_a_consumer_that_proves_it() {
+    let root = tempfile::tempdir().expect("root");
+    let keys = tempfile::tempdir().expect("keys");
+    let model = fingerprint("secret");
+    let right = secret_file(
+        keys.path(),
+        "right",
+        b"a secret of the pool's own, 0123456789\n",
+    );
+    let wrong = secret_file(
+        keys.path(),
+        "wrong",
+        b"some other secret entirely, 9876543210\n",
+    );
+    let mut config = strict("127.0.0.1:0", root.path(), 1 << 24, 1 << 20);
+    config.secret_file = Some(right.clone());
+    let server = serve_with(&config);
+
+    // No secret: refused, and told which setting is missing.
+    let bare = client(server.addr(), model, SMALL_PAGE);
+    let refused = bare.check().expect_err("no secret");
+    let KvError::PoolRefused(message) = &refused else {
+        panic!("expected a refusal, got {refused}");
+    };
+    assert!(message.contains("SPARKFLASH_POOL_SECRET_FILE"), "{message}");
+    assert!(matches!(
+        bare.probe(&[uid(1)]),
+        Err(KvError::PoolRefused(_))
+    ));
+    // Another secret: refused the same way.
+    let mut other = pool_config(server.addr(), model);
+    other.secret = Some(AuthKey::from_file(&wrong).expect("key"));
+    assert!(matches!(
+        PoolClient::new(other, SMALL_PAGE).check(),
+        Err(KvError::PoolRefused(_))
+    ));
+    // By hand: a hello with no proof is unauthorized, and binds the connection to nothing.
+    let mut stream = raw_connect(server.addr(), model);
+    let hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        layout_version: KV_LAYOUT_VERSION,
+        page_bytes: SMALL_PAGE as u32,
+    };
+    assert_eq!(
+        raw_hello(&mut stream, 1, model, hello).0.status,
+        Status::Unauthorized
+    );
+    write_frame(&mut stream, Op::Stat, Status::Ok, 2, model, &[]).expect("stat");
+    assert_eq!(
+        read_frame(&mut stream).expect("reply").0.status,
+        Status::BadRequest
+    );
+    // Nothing a refused consumer did opened a section.
+    assert!(server.store().sections().is_empty());
+
+    // The pool's own secret: served.
+    let mut good = pool_config(server.addr(), model);
+    good.secret = Some(AuthKey::from_file(&right).expect("key"));
+    let pool = PoolClient::new(good.clone(), SMALL_PAGE);
+    assert_eq!(
+        put_all(&pool, &[(uid(1), payload(1, SMALL_PAGE))]),
+        vec![PutStatus::Stored]
+    );
+    assert_eq!(
+        pool.get(&[uid(1)]).expect("get")[0].as_deref(),
+        Some(payload(1, SMALL_PAGE).as_slice())
+    );
+    server.shutdown();
+
+    // A consumer that was given a secret does not talk to a pool that cannot prove it: one
+    // that asks for none, or one that says Ok without the proof.
+    let open = serve(root.path(), 1 << 24, 1 << 20);
+    good.addr = open.addr().to_string();
+    let refused = PoolClient::new(good, SMALL_PAGE)
+        .check()
+        .expect_err("a pool with no secret");
+    assert!(matches!(refused, KvError::PoolRefused(_)), "{refused}");
+    open.shutdown();
+}
+
+#[test]
+fn a_pool_drops_an_address_that_is_not_on_its_allow_list() {
+    let root = tempfile::tempdir().expect("root");
+    let model = fingerprint("allow");
+    let mut config = strict("127.0.0.1:0", root.path(), 1 << 24, 1 << 20);
+    // A documentation address: nothing on this machine connects from it.
+    config.allow = vec!["192.0.2.7".to_owned()];
+    let server = serve_with(&config);
+    let outsider = client(server.addr(), model, SMALL_PAGE);
+    assert!(
+        matches!(outsider.check(), Err(KvError::PoolUnavailable { .. })),
+        "an address off the list gets no answer"
+    );
+    assert!(server.store().sections().is_empty());
+    server.shutdown();
+
+    config.allow = vec!["192.0.2.7".to_owned(), "127.0.0.0/8".to_owned()];
+    let server = serve_with(&config);
+    client(server.addr(), model, SMALL_PAGE)
+        .check()
+        .expect("an address on the list is served");
+    server.shutdown();
+}
+
+#[test]
+fn the_ram_tier_holds_pages_until_it_fills_and_then_moves_the_oldest_to_disk() {
+    let root = tempfile::tempdir().expect("root");
+    let model = fingerprint("ram");
+    let mut config = KvpdConfig::new(root.path(), 1 << 24);
+    "127.0.0.1:0".clone_into(&mut config.listen);
+    config.slab_bytes = 1 << 20;
+    config.ram_bytes = (SMALL_PAGE * 4) as u64;
+    let server = serve_with(&config);
+    let pool = client(server.addr(), model, SMALL_PAGE);
+    assert_eq!(pool.ram_capacity_bytes(), 0, "not known before the hello");
+    pool.check().expect("hello");
+    assert_eq!(pool.ram_capacity_bytes(), (SMALL_PAGE * 4) as u64);
+
+    let pages: Vec<(PageUid, Vec<u8>)> = (0..9u64)
+        .map(|seed| (uid(seed), payload(seed, SMALL_PAGE)))
+        .collect();
+    let uids: Vec<PageUid> = pages.iter().map(|(uid, _)| *uid).collect();
+    let put_ram = |pages: &[(PageUid, Vec<u8>)]| {
+        let request: Vec<(PageUid, &[u8])> = pages
+            .iter()
+            .map(|(uid, payload)| (*uid, payload.as_slice()))
+            .collect();
+        pool.put_to(PoolTier::Ram, &request).expect("put")
+    };
+    // Three pages fit in memory, and nothing is written for them.
+    assert_eq!(put_ram(&pages[..3]), vec![PutStatus::Stored; 3]);
+    assert_eq!(
+        pool.probe_tiers(&uids[..4]).expect("probe"),
+        vec![
+            Some(PoolTier::Ram),
+            Some(PoolTier::Ram),
+            Some(PoolTier::Ram),
+            None
+        ]
+    );
+    let stat = pool.stat().expect("stat");
+    assert_eq!(stat.ram_used_bytes, (SMALL_PAGE * 3) as u64);
+    assert_eq!((stat.used_bytes, stat.demotions), (0, 0));
+    assert_eq!(stat.section_pages, 3);
+    assert_eq!(put_ram(&pages[..3]), vec![PutStatus::Exists; 3]);
+    // Page 0 is read, so pages 1 and 2 are the ones used longest ago.
+    assert_eq!(
+        pool.get(&[uid(0)]).expect("get")[0].as_deref(),
+        Some(pages[0].1.as_slice())
+    );
+    // Six more do not fit: the oldest go down to disk, the pool stays inside its budget, and
+    // every page is still held.
+    assert_eq!(put_ram(&pages[3..]), vec![PutStatus::Stored; 6]);
+    let tiers = pool.probe_tiers(&uids).expect("probe");
+    assert!(tiers.iter().all(Option::is_some), "{tiers:?}");
+    let in_ram = tiers
+        .iter()
+        .filter(|tier| **tier == Some(PoolTier::Ram))
+        .count();
+    assert!((1..=4).contains(&in_ram), "{tiers:?}");
+    assert_eq!(tiers[1], Some(PoolTier::Disk), "the oldest went down first");
+    assert_eq!(tiers[8], Some(PoolTier::Ram), "the newest stayed up");
+    let stat = pool.stat().expect("stat");
+    assert!(stat.ram_used_bytes <= (SMALL_PAGE * 4) as u64);
+    assert_eq!(stat.demotions, (9 - in_ram) as u64);
+    assert_eq!(stat.section_pages, 9);
+    for (uid, sent) in &pages {
+        assert_eq!(
+            pool.get(&[*uid]).expect("get")[0].as_deref(),
+            Some(sent.as_slice())
+        );
+    }
+    assert!(pool.stat().expect("stat").ram_hits >= in_ram as u64);
+
+    // A pool that stops on purpose moves the RAM tier down first: a restart has every page.
+    server.shutdown();
+    let server = serve_with(&config);
+    let pool = client(server.addr(), model, SMALL_PAGE);
+    assert_eq!(
+        pool.probe_tiers(&uids).expect("probe"),
+        vec![Some(PoolTier::Disk); 9]
+    );
+    // Warming brings the most recently used pages back up, and no more than was asked for.
+    assert_eq!(pool.prepare((SMALL_PAGE * 2) as u64).expect("prepare"), 2);
+    assert_eq!(pool.prepare((SMALL_PAGE * 2) as u64).expect("prepare"), 0);
+    let tiers = pool.probe_tiers(&uids).expect("probe");
+    assert_eq!(
+        tiers
+            .iter()
+            .filter(|tier| **tier == Some(PoolTier::Ram))
+            .count(),
+        2
+    );
+    for (uid, sent) in &pages {
+        assert_eq!(
+            pool.get(&[*uid]).expect("get")[0].as_deref(),
+            Some(sent.as_slice())
+        );
+    }
+    server.shutdown();
+
+    // A pool with no RAM tier stores a page sent to it on disk rather than refusing it.
+    config.ram_bytes = 0;
+    let server = serve_with(&config);
+    let pool = client(server.addr(), model, SMALL_PAGE);
+    let extra = payload(77, SMALL_PAGE);
+    assert_eq!(
+        pool.put_to(PoolTier::Ram, &[(uid(77), extra.as_slice())])
+            .expect("put"),
+        vec![PutStatus::Stored]
+    );
+    assert_eq!(
+        pool.probe_tiers(&[uid(77)]).expect("probe"),
+        vec![Some(PoolTier::Disk)]
+    );
+    assert_eq!(pool.prepare(1 << 20).expect("prepare"), 0);
+    server.shutdown();
+}
+
+#[test]
+fn asking_the_daemon_to_stop_keeps_every_page_and_killing_it_serves_no_wrong_one() {
+    let root = tempfile::tempdir().expect("root");
+    let model = fingerprint("stop");
+    let addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr")
+    };
+    let pages: Vec<(PageUid, Vec<u8>)> = (0..40u64)
+        .map(|seed| (uid(seed), payload(seed, GLOBAL_PAGE_BYTES)))
+        .collect();
+    let uids: Vec<PageUid> = pages.iter().map(|(uid, _)| *uid).collect();
+    // The defaults: pages are acknowledged once written and synced a moment later. Half go to
+    // the RAM tier, which is never written until it fills or the pool stops.
+    let flags = ["--ram-bytes", "16MiB", "--sync-interval-ms", "3600000"];
+
+    let mut daemon = Daemon::start(addr, root.path(), &flags);
+    let pool = client(addr, model, GLOBAL_PAGE_BYTES);
+    for (index, batch) in pages.chunks(5).enumerate() {
+        let request: Vec<(PageUid, &[u8])> = batch
+            .iter()
+            .map(|(uid, payload)| (*uid, payload.as_slice()))
+            .collect();
+        let tier = if index % 2 == 0 {
+            PoolTier::Ram
+        } else {
+            PoolTier::Disk
+        };
+        assert_eq!(
+            pool.put_to(tier, &request).expect("put"),
+            vec![PutStatus::Stored; batch.len()]
+        );
+    }
+    // SIGTERM: the pool settles before it leaves, so nothing it acknowledged is lost.
+    daemon.stop();
+    let mut daemon = Daemon::start(addr, root.path(), &flags);
+    assert_eq!(pool.probe(&uids).expect("probe"), vec![true; 40]);
+    for (chunk, sent) in uids.chunks(8).zip(pages.chunks(8)) {
+        for (got, (_, sent)) in pool.get(chunk).expect("get").iter().zip(sent) {
+            assert_eq!(got.as_deref(), Some(sent.as_slice()));
+        }
+    }
+
+    // SIGKILL with unsynced pages behind it: what was acknowledged may be gone, and whatever
+    // is still there is exactly what was sent.
+    let late: Vec<(PageUid, Vec<u8>)> = (100..120u64)
+        .map(|seed| (uid(seed), payload(seed, GLOBAL_PAGE_BYTES)))
+        .collect();
+    assert_eq!(put_all(&pool, &late), vec![PutStatus::Stored; 20]);
+    daemon.kill();
+    let _daemon = Daemon::start(addr, root.path(), &flags);
+    assert_eq!(pool.probe(&uids).expect("probe"), vec![true; 40]);
+    for (uid, sent) in &late {
+        if let Some(got) = pool.get(&[*uid]).expect("get").pop().flatten() {
+            assert_eq!(&got, sent);
         }
     }
 }

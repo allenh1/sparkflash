@@ -28,11 +28,14 @@
 //! The module is compiled into the library, as [`mod@crate::conformance`] is, so every arm's test
 //! module can name it. Nothing here is on a serving path.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use sparkflash_model::backend::{BackendError, Sampling, Speculation, StepOutput};
 use sparkflash_model::ledger::{Strategy, ledger_for_arm};
+use sparkflash_model::state::{
+    STATE_PAGE_TOKENS, StateImage, StateShape, StateStore, StateTier, StateUses,
+};
 use sparkflash_model::verdict;
 
 use crate::chunk::ChunkPolicy;
@@ -99,6 +102,8 @@ pub struct ShapeWalk {
     chunks: Mutex<Vec<usize>>,
     /// Every verify pass, one entry a member's rows.
     verifies: Mutex<Vec<Vec<usize>>>,
+    /// Whether the walk's sequences hand their state out ([`ShapeWalk::with_state`]).
+    state: bool,
 }
 
 impl ShapeWalk {
@@ -121,7 +126,19 @@ impl ShapeWalk {
             },
             chunks: Mutex::new(Vec::new()),
             verifies: Mutex::new(Vec::new()),
+            state: false,
         }
+    }
+
+    /// The same walk whose sequences hand their state out and take one back
+    /// ([`LaneState::state_shape`]): a position's row is its id and the count of ids before
+    /// it, and the recurrent state at a rewind point is the sum of the ids below it. A state
+    /// that is not the ids' own is refused when it is taken back, so a test that resumes one
+    /// has checked every byte of it.
+    #[must_use]
+    pub fn with_state(mut self) -> Self {
+        self.state = true;
+        self
     }
 
     /// The same walk whose errors carry `code`, so a failure names the arm that drove it.
@@ -181,6 +198,40 @@ pub struct ShapeSeq {
     rows: Vec<u32>,
     pending: VecDeque<(u32, StepOutput)>,
     point: Option<Vec<u32>>,
+    /// Whether the sequence hands its state out.
+    state: bool,
+    /// Rows written by [`LaneState::import_rows`] and not yet named a position.
+    staged: Vec<u8>,
+}
+
+/// Bytes of one position of a [`ShapeSeq`]'s state: its id, then the count of ids before it.
+pub const SHAPE_ROW_BYTES: usize = 8;
+
+fn shape_row(position: usize, token: u32) -> [u8; SHAPE_ROW_BYTES] {
+    let mut row = [0u8; SHAPE_ROW_BYTES];
+    row[..4].copy_from_slice(&token.to_le_bytes());
+    row[4..].copy_from_slice(&(position as u32).to_le_bytes());
+    row
+}
+
+fn shape_point(tokens: &[u32]) -> Vec<u8> {
+    let sum = tokens
+        .iter()
+        .fold(0u64, |sum, token| sum + u64::from(*token));
+    sum.to_le_bytes().to_vec()
+}
+
+impl ShapeSeq {
+    fn stateful(&self) -> Result<(), BackendError> {
+        if self.state {
+            Ok(())
+        } else {
+            Err(BackendError::new(
+                self.code,
+                "the shape walk was not built with a state",
+            ))
+        }
+    }
 }
 
 impl LaneState for ShapeSeq {
@@ -207,6 +258,77 @@ impl LaneState for ShapeSeq {
 
     fn room(&self, _positions: usize, _reset: bool) -> bool {
         true
+    }
+
+    fn state_shape(&self) -> Option<StateShape> {
+        self.state.then(|| StateShape {
+            row_bytes: SHAPE_ROW_BYTES,
+            signature: "shape walk: id, position".to_owned(),
+        })
+    }
+
+    fn export_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        self.stateful()?;
+        let rows = self.rows.get(first..first + count).ok_or_else(|| {
+            BackendError::new(self.code, format!("no rows {first}..{}", first + count))
+        })?;
+        let (out, _) = out.as_chunks_mut::<SHAPE_ROW_BYTES>();
+        for ((index, token), out) in rows.iter().enumerate().zip(out) {
+            *out = shape_row(first + index, *token);
+        }
+        Ok(())
+    }
+
+    fn import_rows(&mut self, first: usize, count: usize, rows: &[u8]) -> Result<(), BackendError> {
+        self.stateful()?;
+        if rows.len() != count * SHAPE_ROW_BYTES {
+            return Err(BackendError::new(self.code, "rows of another shape"));
+        }
+        let end = (first + count) * SHAPE_ROW_BYTES;
+        if self.staged.len() < end {
+            self.staged.resize(end, 0xff);
+        }
+        self.staged[first * SHAPE_ROW_BYTES..end].copy_from_slice(rows);
+        Ok(())
+    }
+
+    fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError> {
+        self.stateful()?;
+        match &self.point {
+            Some(rows) if rows.len() == at => Ok(shape_point(rows)),
+            held => Err(BackendError::new(
+                self.code,
+                format!(
+                    "no rewind point at {at} (one at {:?})",
+                    held.as_ref().map(Vec::len)
+                ),
+            )),
+        }
+    }
+
+    fn import_point(&mut self, tokens: &[u32], point: &[u8]) -> Result<(), BackendError> {
+        self.stateful()?;
+        let staged = std::mem::take(&mut self.staged);
+        let own: Vec<u8> = tokens
+            .iter()
+            .enumerate()
+            .flat_map(|(position, token)| shape_row(position, *token))
+            .collect();
+        if staged != own || point != shape_point(tokens) {
+            return Err(BackendError::new(
+                self.code,
+                "the state handed back is not the one these ids left",
+            ));
+        }
+        self.rows = tokens.to_vec();
+        self.point = Some(tokens.to_vec());
+        self.pending.clear();
+        Ok(())
     }
 }
 
@@ -238,6 +360,8 @@ impl Walk for ShapeWalk {
             rows: Vec::new(),
             pending: VecDeque::new(),
             point: None,
+            state: self.state,
+            staged: Vec::new(),
         })
     }
 
@@ -419,6 +543,180 @@ impl Drafter<ShapeWalk> for ShapeDrafter {
 
     fn speculation(&self, _seq: &ShapeSeq) -> Speculation {
         Speculation::default()
+    }
+}
+
+/// One call a [`MemoryStateStore`] took, for a test to read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorePut {
+    /// Whole pages of a sequence of `ids` ids, from page `first`.
+    Pages {
+        /// The ids of the sequence the pages are of.
+        ids: usize,
+        /// The first page handed over.
+        first: usize,
+        /// How many pages.
+        count: usize,
+        /// The tier asked for.
+        tier: StateTier,
+    },
+    /// The tail of the position `ids`.
+    Tail {
+        /// The position.
+        ids: usize,
+        /// The tier asked for.
+        tier: StateTier,
+    },
+}
+
+#[derive(Default)]
+struct MemoryStates {
+    shape: Option<StateShape>,
+    /// A page by the ids up to its end.
+    pages: HashMap<Vec<u32>, Vec<u8>>,
+    /// A tail (the partial rows, the recurrent state) by the ids of its position.
+    tails: HashMap<Vec<u32>, (Vec<u8>, Vec<u8>)>,
+    puts: Vec<StorePut>,
+    room: usize,
+}
+
+/// A [`StateStore`] in this process's memory: what an engine's test hands states to and takes
+/// them back from, with every call kept for the test to read. It holds a position only once
+/// its tail is in, and answers one only when every page below it is too, as the pool does.
+pub struct MemoryStateStore {
+    uses: StateUses,
+    inner: Mutex<MemoryStates>,
+}
+
+impl MemoryStateStore {
+    /// A store used for `uses`, with room for `room` bytes a call.
+    #[must_use]
+    pub fn new(uses: StateUses, room: usize) -> Arc<Self> {
+        Arc::new(Self {
+            uses,
+            inner: Mutex::new(MemoryStates {
+                room,
+                ..MemoryStates::default()
+            }),
+        })
+    }
+
+    fn states(&self) -> std::sync::MutexGuard<'_, MemoryStates> {
+        self.inner.lock().expect("the memory store")
+    }
+
+    /// Every call the store took, in order.
+    #[must_use]
+    pub fn puts(&self) -> Vec<StorePut> {
+        self.states().puts.clone()
+    }
+
+    /// The positions the store holds a tail for, lowest first.
+    #[must_use]
+    pub fn positions(&self) -> Vec<usize> {
+        let mut positions: Vec<usize> = self.states().tails.keys().map(Vec::len).collect();
+        positions.sort_unstable();
+        positions
+    }
+
+    /// Sets the bytes the store says it has room for.
+    pub fn set_room(&self, room: usize) {
+        self.states().room = room;
+    }
+
+    /// Drops the page that ends at position `end`, as a pool that evicted it would.
+    pub fn drop_page(&self, end: usize) {
+        self.states().pages.retain(|ids, _| ids.len() != end);
+    }
+}
+
+impl StateStore for MemoryStateStore {
+    fn bind(&self, shape: &StateShape) -> Result<(), String> {
+        let mut states = self.states();
+        match &states.shape {
+            Some(bound) if bound != shape => Err("bound to another shape".to_owned()),
+            _ => {
+                states.shape = Some(shape.clone());
+                Ok(())
+            }
+        }
+    }
+
+    fn uses(&self) -> StateUses {
+        self.uses
+    }
+
+    fn room(&self) -> usize {
+        self.states().room
+    }
+
+    fn put_pages(
+        &self,
+        tokens: &Arc<[u32]>,
+        first_page: usize,
+        pages: Vec<u8>,
+        tier: StateTier,
+    ) -> bool {
+        let mut states = self.states();
+        let Some(page_bytes) = states.shape.as_ref().map(StateShape::page_bytes) else {
+            return false;
+        };
+        if pages.len() > states.room {
+            return false;
+        }
+        let count = pages.len() / page_bytes;
+        for (index, page) in pages.chunks_exact(page_bytes).enumerate() {
+            let end = (first_page + index + 1) * STATE_PAGE_TOKENS;
+            states.pages.insert(tokens[..end].to_vec(), page.to_vec());
+        }
+        states.puts.push(StorePut::Pages {
+            ids: tokens.len(),
+            first: first_page,
+            count,
+            tier,
+        });
+        true
+    }
+
+    fn put_tail(
+        &self,
+        tokens: &Arc<[u32]>,
+        partial: Vec<u8>,
+        point: Vec<u8>,
+        tier: StateTier,
+    ) -> bool {
+        let mut states = self.states();
+        if partial.len() + point.len() > states.room {
+            return false;
+        }
+        states.tails.insert(tokens.to_vec(), (partial, point));
+        states.puts.push(StorePut::Tail {
+            ids: tokens.len(),
+            tier,
+        });
+        true
+    }
+
+    fn resume(&self, prompt: &[u32], above: usize) -> Option<StateImage> {
+        let states = self.states();
+        let limit = prompt.len().checked_sub(1)?;
+        (above + 1..=limit).rev().find_map(|position| {
+            let (partial, point) = states.tails.get(&prompt[..position])?;
+            let mut pages = Vec::new();
+            for page in 1..=position / STATE_PAGE_TOKENS {
+                pages.extend_from_slice(states.pages.get(&prompt[..page * STATE_PAGE_TOKENS])?);
+            }
+            Some(StateImage {
+                position,
+                pages,
+                partial: partial.clone(),
+                point: point.clone(),
+            })
+        })
+    }
+
+    fn describe(&self) -> String {
+        "memory state store".to_owned()
     }
 }
 

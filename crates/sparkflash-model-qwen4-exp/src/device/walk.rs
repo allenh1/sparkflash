@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sparkflash_model::TpPlan;
 use sparkflash_model::backend::{BackendError, Speculation, StepOutput};
 use sparkflash_model::ledger::State;
+use sparkflash_model::state::StateShape;
 use sparkflash_runtime::{
     ChunkPolicy, ComputeDeclaration, Draft, DraftBudget, Drafter, ExpertUnionWall, Limits,
     NoVision, OutputConstraint, PartExec, PartHost, Pass, PassKind, PassMask, PlanBranch, PlanHost,
@@ -138,6 +139,35 @@ impl PlanLane for QwenLane {
         if let Ok(mut device) = self.lock() {
             device.spec.reset();
         }
+    }
+
+    fn state_shape(&self) -> Option<StateShape> {
+        self.lock().ok()?.state_shape()
+    }
+
+    fn export_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        self.lock()?.export_state_rows(first, count, out)
+    }
+
+    fn import_rows(&mut self, first: usize, count: usize, rows: &[u8]) -> Result<(), BackendError> {
+        self.lock()?.import_state_rows(first, count, rows)
+    }
+
+    fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError> {
+        self.lock()?.export_state_point(at)
+    }
+
+    fn import_point(&mut self, tokens: &[u32], point: &[u8]) -> Result<(), BackendError> {
+        self.lock()?.import_state_point(tokens, point)?;
+        // The sequence is at a prompt's end with nothing proposed and nothing settled.
+        self.drafted = false;
+        self.settled = None;
+        Ok(())
     }
 }
 
@@ -1635,6 +1665,172 @@ impl DeviceSequence {
             point.forget();
         }
         Ok(())
+    }
+}
+
+/// A sequence's state outside it ([sparkflash_model::state]): the attention caches' rows below
+/// its rewind point, and the rewind point's copies. The n-gram windows are not carried: they
+/// are a function of the ids, and the import pushes the ids through fresh ones.
+impl DeviceSequence {
+    /// The attention caches in the order a state's rows are laid out, each with its bytes a
+    /// position: each sparse layer's keys, values and indexer keys, then the MTP layer's.
+    fn state_caches(&self) -> Vec<(Deviceptr, usize)> {
+        let config = &self.backend.config;
+        let kv = config.kv_proj_width() * 2;
+        let index = config.indexer_head_dim * 2;
+        let mut caches = Vec::new();
+        for ((keys, values), index_keys) in self.keys.iter().zip(&self.values).zip(&self.index_keys)
+        {
+            if let (Some(keys), Some(values), Some(index_keys)) = (keys, values, index_keys) {
+                caches.extend([(*keys, kv), (*values, kv), (*index_keys, index)]);
+            }
+        }
+        caches
+    }
+
+    /// What a position of the sequence's state takes, while it keeps a rewind point: a
+    /// sequence that keeps none ([sparkflash_runtime::REWIND_ENV]) has no state to hand out
+    /// whole.
+    fn state_shape(&self) -> Option<StateShape> {
+        let point = self.point.as_ref()?;
+        let config = &self.backend.config;
+        let caches = self.state_caches();
+        Some(StateShape {
+            row_bytes: caches.iter().map(|(_, bytes)| bytes).sum(),
+            signature: format!(
+                "qwen4 device sequence, layout 1: {} caches of {}+{}+{} bytes a position \
+                 (keys, values, indexer keys); rewind point regions {:?}",
+                caches.len() / 3,
+                config.kv_proj_width() * 2,
+                config.kv_proj_width() * 2,
+                config.indexer_head_dim * 2,
+                point.sizes()
+            ),
+        })
+    }
+
+    /// Everything queued for the sequence has run, and the context is this thread's.
+    fn settle_device(&self) -> Result<(), BackendError> {
+        let cuda = &self.backend.cuda;
+        cuda.make_current()
+            .and_then(|()| cuda.synchronize())
+            .map_err(|error| BackendError::new(DEVICE, error))
+    }
+
+    /// Positions `[first, first + count)` of every cache into `out`, a cache after another.
+    fn export_state_rows(
+        &self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        let caches = self.state_caches();
+        let row_bytes: usize = caches.iter().map(|(_, bytes)| bytes).sum();
+        if first + count > self.position || out.len() != count * row_bytes {
+            return Err(BackendError::new(
+                DEVICE,
+                format!(
+                    "positions {first}..{} into {} byte(s) were asked of a sequence at {} with \
+                     {row_bytes} byte(s) a position",
+                    first + count,
+                    out.len(),
+                    self.position
+                ),
+            ));
+        }
+        self.settle_device()?;
+        let cuda = &self.backend.cuda;
+        let mut at = 0usize;
+        for (cache, bytes) in caches {
+            let len = count * bytes;
+            cuda.copy_dtoh_on(
+                self.clock(),
+                &mut out[at..at + len],
+                &cache.offset(first * bytes),
+            )
+            .map_err(|error| BackendError::new(DEVICE, error))?;
+            at += len;
+        }
+        Ok(())
+    }
+
+    /// Writes positions `[first, first + count)` of every cache from `rows`, backing the lane
+    /// that far. The sequence's position does not move.
+    fn import_state_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        rows: &[u8],
+    ) -> Result<(), BackendError> {
+        let caches = self.state_caches();
+        let row_bytes: usize = caches.iter().map(|(_, bytes)| bytes).sum();
+        if rows.len() != count * row_bytes || first + count > self.context_limit {
+            return Err(BackendError::new(
+                DEVICE,
+                format!(
+                    "{} byte(s) were handed for positions {first}..{} of a sequence with \
+                     {row_bytes} byte(s) a position and {} position(s)",
+                    rows.len(),
+                    first + count,
+                    self.context_limit
+                ),
+            ));
+        }
+        self.settle_device()?;
+        self.back(first + count)?;
+        let cuda = &self.backend.cuda;
+        let mut at = 0usize;
+        for (cache, bytes) in caches {
+            let len = count * bytes;
+            cuda.copy_htod_on(
+                self.clock(),
+                &cache.offset(first * bytes),
+                &rows[at..at + len],
+            )
+            .map_err(|error| BackendError::new(DEVICE, error))?;
+            at += len;
+        }
+        Ok(())
+    }
+
+    /// The rewind point's copies for `at`, as host bytes.
+    fn export_state_point(&self, at: usize) -> Result<Vec<u8>, BackendError> {
+        self.settle_device()?;
+        self.point
+            .as_ref()
+            .ok_or_else(|| "the sequence keeps no rewind point".to_owned())
+            .and_then(|point| point.read(&self.backend.cuda, Some(self.clock()), at))
+            .map_err(|error| BackendError::new(DEVICE, error))
+    }
+
+    /// Makes the sequence the one that forwarded `tokens` as a prompt: `point` becomes its
+    /// rewind point's copies and its live state, its n-gram windows are the ids' own, and its
+    /// position and history are theirs. Its caches' rows are already written
+    /// ([Self::import_state_rows]).
+    fn import_state_point(&mut self, tokens: &[u32], point: &[u8]) -> Result<(), BackendError> {
+        let at = tokens.len();
+        self.settle_device()?;
+        let mut hashers = fresh_hashers(&self.backend.config)?;
+        for hasher in hashers.iter_mut().flatten() {
+            hasher
+                .push(tokens, None)
+                .map_err(|error| BackendError::new(DEVICE, error))?;
+        }
+        let cuda = &self.backend.cuda;
+        let stream = self.batch_stream.as_ref().unwrap_or(&self.stream);
+        self.point
+            .as_mut()
+            .ok_or_else(|| "the sequence keeps no rewind point".to_owned())
+            .and_then(|kept| kept.write(cuda, Some(stream), at, point))
+            .map_err(|error| BackendError::new(DEVICE, error))?;
+        self.point_hashers = hashers;
+        self.position = at;
+        self.consumed.clear();
+        self.consumed.extend_from_slice(tokens);
+        self.prefill_cached = 0;
+        self.pending_head = None;
+        // The copies into the live regions, the windows, and every queue emptied.
+        DeviceSequence::rewind(self, at)
     }
 }
 

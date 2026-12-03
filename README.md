@@ -334,7 +334,7 @@ crates/
   sparkflash-engine/     compatibility facade re-exporting the V4.1 host pack
   sparkflash-engram/     Engram n-gram hashing and table storage
   sparkflash-kv/         KV cache planning
-  sparkflash-kvpd/       `kvpd`: the remote KV cache pool daemon (disk slabs, manifest WAL)
+  sparkflash-kvpd/       `kvpd`: the remote KV cache pool daemon (RAM and disk tiers, manifest WAL)
   sparkflash-scheduler/  batching and speculation scheduling
   sparkflash-serve/      model-agnostic host driver and request lifecycle
   sparkflash-vision/     image decoding and resizing for the vision path

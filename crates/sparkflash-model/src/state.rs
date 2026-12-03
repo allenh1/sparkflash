@@ -1,0 +1,250 @@
+// Copyright (c) 2026 Hunter L. Allen
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A sequence's state as bytes, and somewhere outside the process to keep it.
+//!
+//! A serving engine holds each sequence's state in device memory: the rows every position
+//! added (its attention keys and values, say) and whatever recurrent state it carries. A
+//! [StateStore] keeps that state beyond the process, so a prompt whose beginning another
+//! process (or this one, before a restart or an eviction) already forwarded takes its state up
+//! there instead of forwarding it again.
+//!
+//! The engine and the store meet here because neither depends on the other: the engine reads
+//! rows out of an arm's lane and hands them over as [STATE_PAGE_TOKENS]-position pages, the
+//! store names each page by the ids before and in it and decides where the bytes go. A state is
+//! complete once its pages and its tail are both held: the tail is the rows past the last whole
+//! page and the recurrent state at the position, and it is written last, so a store never
+//! answers a position whose pages are missing.
+//!
+//! Two rules bound what a store may do. It can only lose hits: a state it does not hold, or
+//! cannot fetch, is a prompt forwarded from the start, never an error and never other bytes.
+//! And nothing in a decode step waits on it: [StateStore::put_pages] and
+//! [StateStore::put_tail] queue and return, and [StateStore::resume] is called by the thread
+//! of the request that wants the state, before its prompt is handed to the engine.
+
+use std::sync::{Arc, OnceLock};
+
+/// Positions in one page of a state. A page is named by a hash chained over the ids of every
+/// page before it, so two prompts share exactly the pages of their common whole-page prefix.
+pub const STATE_PAGE_TOKENS: usize = crate::telemetry::DEFAULT_KV_PAGE_TOKENS;
+
+/// What an arm's exported state looks like: enough for a store to size its pages and to tell
+/// one arm's bytes from another's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateShape {
+    /// The bytes one position's rows take, across every positional region.
+    pub row_bytes: usize,
+    /// The arm and the layout of its rows and recurrent state, spelled out. Two engines whose
+    /// signatures differ never read each other's states.
+    pub signature: String,
+}
+
+impl StateShape {
+    /// The bytes of one whole page.
+    #[must_use]
+    pub const fn page_bytes(&self) -> usize {
+        self.row_bytes * STATE_PAGE_TOKENS
+    }
+}
+
+/// Which of a store's tiers a state is sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateTier {
+    /// Kept for a later process: a recording.
+    Durable,
+    /// Kept because this process ran out of room for it: a spill, wanted back soon.
+    Fast,
+}
+
+/// A sequence's state at a position.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StateImage {
+    /// The position: the ids `..position` of the prompt are the ones the state holds.
+    pub position: usize,
+    /// The whole pages, one after another: `position / STATE_PAGE_TOKENS` of them.
+    pub pages: Vec<u8>,
+    /// The rows past the last whole page: `position % STATE_PAGE_TOKENS` of them.
+    pub partial: Vec<u8>,
+    /// The recurrent state at the position, as the arm wrote it.
+    pub point: Vec<u8>,
+}
+
+/// What a store is used for. Each use is asked for by name; none is implied by another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateUses {
+    /// A prompt takes up a state the store holds.
+    pub resume: bool,
+    /// The end of each prompt is sent to the store once its request is over.
+    pub record: bool,
+    /// A sequence about to be given up for another is sent to the store first.
+    pub spill: bool,
+}
+
+impl StateUses {
+    /// Every use.
+    pub const ALL: Self = Self {
+        resume: true,
+        record: true,
+        spill: true,
+    };
+
+    /// The uses a comma-separated list names: `resume`, `record` and `spill`. Unset or empty
+    /// is every use.
+    ///
+    /// ```
+    /// use sparkflash_model::state::StateUses;
+    /// assert_eq!(StateUses::parse(None), Ok(StateUses::ALL));
+    /// let uses = StateUses::parse(Some("resume, record")).unwrap();
+    /// assert!(uses.resume && uses.record && !uses.spill);
+    /// assert!(StateUses::parse(Some("resume,all")).is_err());
+    /// ```
+    ///
+    /// # Errors
+    /// A name that is not a use.
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::ALL);
+        };
+        let mut uses = Self {
+            resume: false,
+            record: false,
+            spill: false,
+        };
+        for name in value.split(',').map(str::trim) {
+            match name {
+                "resume" => uses.resume = true,
+                "record" => uses.record = true,
+                "spill" => uses.spill = true,
+                other => {
+                    return Err(format!(
+                        "{other:?} is not a use of the pool: name any of resume, record and \
+                         spill, separated by commas"
+                    ));
+                }
+            }
+        }
+        Ok(uses)
+    }
+}
+
+/// Somewhere outside the process that keeps sequence states.
+pub trait StateStore: Send + Sync {
+    /// Fixes the shape of the states this process reads and writes. The engine calls it once,
+    /// before any other method, with its arm's shape.
+    ///
+    /// # Errors
+    /// A shape the store cannot hold (a page too large for it, say), or a second, different
+    /// shape.
+    fn bind(&self, shape: &StateShape) -> Result<(), String>;
+
+    /// What the store is used for.
+    fn uses(&self) -> StateUses;
+
+    /// The bytes of pages and tails the store takes now without dropping them.
+    fn room(&self) -> usize;
+
+    /// Queues whole pages of the sequence whose ids are `tokens`, from page `first_page` on:
+    /// `pages` is one page after another. Returns at once; false says the store dropped them.
+    fn put_pages(
+        &self,
+        tokens: &Arc<[u32]>,
+        first_page: usize,
+        pages: Vec<u8>,
+        tier: StateTier,
+    ) -> bool;
+
+    /// Queues the tail of the state at position `tokens.len()`: the rows past the last whole
+    /// page, then the recurrent state. It is written after every page queued before it, and it
+    /// is what makes the position resumable. Returns at once; false says the store dropped it.
+    fn put_tail(
+        &self,
+        tokens: &Arc<[u32]>,
+        partial: Vec<u8>,
+        point: Vec<u8>,
+        tier: StateTier,
+    ) -> bool;
+
+    /// The positions a second the engine forwarded a long prompt at, each time it measures
+    /// one: what a store weighs the wait for a state against.
+    fn note_forward_rate(&self, _positions_per_second: f64) {}
+
+    /// Whether, since the last call, the store found a page missing that it had been handed
+    /// before: the pool gave it up, or dropped it on the way. The engine then records the
+    /// sequences it holds from their first page again, rather than trust what it sent.
+    fn lost(&self) -> bool {
+        false
+    }
+
+    /// The state of the longest beginning of `prompt` the store holds whole, when one ends
+    /// past position `above` and before the prompt's last id. This is the one method that may
+    /// wait on a network; the request's own thread calls it.
+    fn resume(&self, prompt: &[u32], above: usize) -> Option<StateImage>;
+
+    /// The ids of the longest state the store holds past position `above` that agree with
+    /// `prompt` id for id up to their last, when that last id is another than the prompt's
+    /// there.
+    ///
+    /// A chat template may end a prompt on an id that its next turn merges into another, so a
+    /// conversation's next prompt parts from its recorded state at that one id. A caller that
+    /// can spell the prompt with these ids instead (the same bytes) hands that spelling to
+    /// [Self::resume]. `None` - the default - when the longest state is the prompt's own
+    /// spelling or there is none. It may wait on a network, as [Self::resume] may.
+    fn spelling(&self, _prompt: &[u32], _above: usize) -> Option<Vec<u32>> {
+        None
+    }
+
+    /// One line for the boot log: where the store is and what it is used for.
+    fn describe(&self) -> String;
+}
+
+static INSTALLED: OnceLock<Arc<dyn StateStore>> = OnceLock::new();
+
+/// Makes `store` the process's state store. A serving engine started afterwards records to it
+/// and resumes from it.
+///
+/// # Errors
+/// A store is already installed: a process serves one model against one store.
+pub fn install(store: Arc<dyn StateStore>) -> Result<(), String> {
+    INSTALLED
+        .set(store)
+        .map_err(|_| "a state store is already installed in this process".to_owned())
+}
+
+/// The process's state store, when one was installed.
+#[must_use]
+pub fn installed() -> Option<Arc<dyn StateStore>> {
+    INSTALLED.get().cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_sixty_four_positions_of_rows() {
+        let shape = StateShape {
+            row_bytes: 1000,
+            signature: "toy".to_owned(),
+        };
+        assert_eq!(shape.page_bytes(), 64_000);
+    }
+
+    #[test]
+    fn the_uses_are_named_one_by_one() {
+        assert_eq!(StateUses::parse(Some("  ")), Ok(StateUses::ALL));
+        let spill = StateUses::parse(Some("spill")).unwrap();
+        assert!(spill.spill && !spill.resume && !spill.record);
+        assert!(StateUses::parse(Some("resume;record")).is_err());
+    }
+}

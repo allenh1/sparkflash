@@ -23,6 +23,7 @@
 use std::sync::Mutex;
 
 use sparkflash_model::backend::{BackendError, ModelSession, Sampling, Speculation, StepOutput};
+use sparkflash_model::state::{STATE_PAGE_TOKENS, StateImage, StateShape};
 use sparkflash_model::vision::{ImageSpan, VisionImage};
 
 use crate::chunk::ChunkPolicy;
@@ -737,6 +738,167 @@ impl<W: Walk> Runtime<W> {
         self.run_part(slot)
     }
 
+    /// How `tokens` takes up what `slot` holds, when it can: the answer
+    /// [Self::start_prompt_slot] acts on, with nothing moved.
+    fn resume_of(
+        &self,
+        slot: &RuntimeSlot<W>,
+        tokens: &[u32],
+        images: &[VisionImage],
+    ) -> Option<Resume> {
+        // The history may lag the arm's position: a walk that verified drafts keeps their rows
+        // in the sequence while the caller has only been given the anchor's token. A prompt may
+        // extend the history only when the state ends exactly where the history does; otherwise
+        // the rewind point is the resume, as an arm that owns the rule asks for.
+        let current = slot.prompt.is_none() && slot.seq.position() == slot.history.len();
+        // A sliding cache loses the rows a rewind reads once a long reply has written past the
+        // prompt's end: the arm states how far it can still go back.
+        let point = slot.point.filter(|point| {
+            *point <= slot.history.len() && slot.history.len() - *point <= self.walk.rewind_slack()
+        });
+        let answer = resume(&slot.history, current, point, tokens);
+        // A history is ids, and an image's placeholders are the same ids whatever the image, so
+        // a resume is only one the state can honour with the images it already holds: every held
+        // span must be fed again with the same grid and content key, and every image inside the
+        // reused prefix must be one the state already holds. Otherwise the sequence starts over,
+        // exactly as the arm's own prompt path did.
+        match answer {
+            Some(Resume::Extend(held))
+                if images_hold(&slot.held_images, images)
+                    && images_within(images, held, &slot.held_images) =>
+            {
+                Some(Resume::Extend(held))
+            }
+            Some(Resume::Rewind(point))
+                if images_hold(&slot.held_images, images)
+                    && images_within(images, point, &slot.held_images) =>
+            {
+                Some(Resume::Rewind(point))
+            }
+            Some(_) => None,
+            None => None,
+        }
+    }
+
+    /// The position a prompt of `tokens` would resume `slot` from ([Self::start_prompt_slot]),
+    /// with nothing moved: what the slot already holds of it.
+    #[must_use]
+    pub fn held_of(&self, slot: &RuntimeSlot<W>, tokens: &[u32], images: &[VisionImage]) -> usize {
+        match self.resume_of(slot, tokens, images) {
+            Some(Resume::Extend(held) | Resume::Rewind(held)) => held,
+            None => 0,
+        }
+    }
+
+    /// The position `slot`'s state can be handed out at ([sparkflash_model::state]): its
+    /// rewind point, while the sequence can still reach it and holds no image below it. The
+    /// rows below it and the recurrent state the arm kept there are that position's whole
+    /// state.
+    #[must_use]
+    pub fn state_point(&self, slot: &RuntimeSlot<W>) -> Option<usize> {
+        let point = slot.point.filter(|point| {
+            *point <= slot.history.len() && slot.history.len() - *point <= self.walk.rewind_slack()
+        })?;
+        (self.rewind && slot.prompt.is_none() && slot.held_images.is_empty()).then_some(point)
+    }
+
+    /// What one position of `slot`'s state takes outside it, when its arm hands states out.
+    #[must_use]
+    pub fn state_shape(&self, slot: &RuntimeSlot<W>) -> Option<StateShape> {
+        self.rewind.then(|| slot.seq.state_shape()).flatten()
+    }
+
+    /// Positions `[first, first + count)` of `slot`'s rows ([LaneState::export_rows]).
+    ///
+    /// # Errors
+    /// As [LaneState::export_rows].
+    pub fn export_rows_slot(
+        &self,
+        slot: &mut RuntimeSlot<W>,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        slot.seq.export_rows(first, count, out)
+    }
+
+    /// The recurrent state `slot` keeps for its rewind point `at`
+    /// ([LaneState::export_point]).
+    ///
+    /// # Errors
+    /// As [LaneState::export_point].
+    pub fn export_point_slot(
+        &self,
+        slot: &mut RuntimeSlot<W>,
+        at: usize,
+    ) -> Result<Vec<u8>, BackendError> {
+        slot.seq.export_point(at)
+    }
+
+    /// Replaces what `slot` holds with `image`, the state of `tokens`: afterwards the slot is
+    /// the one that forwarded `tokens` as a prompt and kept its rewind point at their end, so
+    /// a prompt that goes on from them starts there ([Self::start_prompt_slot]).
+    ///
+    /// # Errors
+    /// An image that is not `tokens`' or not this arm's shape, or the arm's own failure. The
+    /// slot then holds nothing a prompt may take up: the caller gives it up
+    /// ([Self::release_slot]).
+    pub fn import_slot(
+        &self,
+        slot: &mut RuntimeSlot<W>,
+        tokens: &[u32],
+        image: &StateImage,
+    ) -> Result<(), BackendError> {
+        let refuse = |why: String| BackendError::new("state", why);
+        let shape = self
+            .state_shape(slot)
+            .ok_or_else(|| refuse("this arm takes no sequence state back".to_owned()))?;
+        let at = image.position;
+        let whole = at / STATE_PAGE_TOKENS;
+        let rest = at - whole * STATE_PAGE_TOKENS;
+        if tokens.len() != at
+            || at == 0
+            || image.pages.len() != whole * shape.page_bytes()
+            || image.partial.len() != rest * shape.row_bytes
+        {
+            return Err(refuse(format!(
+                "a state of {at} positions ({} page bytes, {} more) was handed for {} ids of {} \
+                 bytes a position",
+                image.pages.len(),
+                image.partial.len(),
+                tokens.len(),
+                shape.row_bytes
+            )));
+        }
+        slot.seq.rewind(0)?;
+        slot.history.clear();
+        slot.point = None;
+        slot.prompt = None;
+        slot.cached = 0;
+        slot.held_images.clear();
+        if W::Vision::PRESENT {
+            W::Vision::clear(&self.walk, &mut slot.seq);
+        }
+        for (page, rows) in image.pages.chunks_exact(shape.page_bytes()).enumerate() {
+            slot.seq
+                .import_rows(page * STATE_PAGE_TOKENS, STATE_PAGE_TOKENS, rows)?;
+        }
+        if rest > 0 {
+            slot.seq
+                .import_rows(whole * STATE_PAGE_TOKENS, rest, &image.partial)?;
+        }
+        slot.seq.import_point(tokens, &image.point)?;
+        if slot.seq.position() != at {
+            return Err(refuse(format!(
+                "the arm took a state of {at} positions and stands at {}",
+                slot.seq.position()
+            )));
+        }
+        slot.history.extend_from_slice(tokens);
+        slot.point = Some(at);
+        Ok(())
+    }
+
     /// Starts a prompt on `slot` without running any of its rows: the resume or rewind, the
     /// history and image bookkeeping, and the prompt in parts. Returns the position the prompt
     /// resumes from, which the tick engine records as its placement.
@@ -758,38 +920,7 @@ impl<W: Walk> Runtime<W> {
         if !images.is_empty() && !W::Vision::PRESENT {
             return Err(BackendError::new("vision", "this arm has no vision path"));
         }
-        // The history may lag the arm's position: a walk that verified drafts keeps their rows
-        // in the sequence while the caller has only been given the anchor's token. A prompt may
-        // extend the history only when the state ends exactly where the history does; otherwise
-        // the rewind point is the resume, as an arm that owns the rule asks for.
-        let current = slot.prompt.is_none() && slot.seq.position() == slot.history.len();
-        // A sliding cache loses the rows a rewind reads once a long reply has written past the
-        // prompt's end: the arm states how far it can still go back.
-        let point = slot.point.filter(|point| {
-            *point <= slot.history.len() && slot.history.len() - *point <= self.walk.rewind_slack()
-        });
-        let answer = resume(&slot.history, current, point, tokens);
-        // A history is ids, and an image's placeholders are the same ids whatever the image, so
-        // a resume is only one the state can honour with the images it already holds: every held
-        // span must be fed again with the same grid and content key, and every image inside the
-        // reused prefix must be one the state already holds. Otherwise the sequence starts over,
-        // exactly as the arm's own prompt path did.
-        let answer = match answer {
-            Some(Resume::Extend(held))
-                if images_hold(&slot.held_images, images)
-                    && images_within(images, held, &slot.held_images) =>
-            {
-                Some(Resume::Extend(held))
-            }
-            Some(Resume::Rewind(point))
-                if images_hold(&slot.held_images, images)
-                    && images_within(images, point, &slot.held_images) =>
-            {
-                Some(Resume::Rewind(point))
-            }
-            Some(_) => None,
-            None => None,
-        };
+        let answer = self.resume_of(slot, tokens, images);
         let start = match answer {
             Some(Resume::Extend(held)) => held,
             Some(Resume::Rewind(point)) => {

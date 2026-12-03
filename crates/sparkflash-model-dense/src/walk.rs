@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use sparkflash_model::backend::BackendError;
 use sparkflash_model::ledger::State;
+use sparkflash_model::state::StateShape;
 use sparkflash_ops::calls::{self, RmsNorm};
 use sparkflash_ops::projection::WidePolicy;
 use sparkflash_ops::roles::{Embed, Launcher};
@@ -96,6 +97,31 @@ impl PlanLane for DenseLane {
 
     fn room(&self, positions: usize, reset: bool) -> bool {
         self.memory.room(positions, reset)
+    }
+
+    fn state_shape(&self) -> Option<StateShape> {
+        DenseLane::state_shape(self)
+    }
+
+    fn export_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        DenseLane::export_rows(self, first, count, out)
+    }
+
+    fn import_rows(&mut self, first: usize, count: usize, rows: &[u8]) -> Result<(), BackendError> {
+        DenseLane::import_rows(self, first, count, rows)
+    }
+
+    fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError> {
+        DenseLane::export_point(self, at)
+    }
+
+    fn import_point(&mut self, tokens: &[u32], point: &[u8]) -> Result<(), BackendError> {
+        DenseLane::import_point(self, tokens.len(), point)
     }
 }
 
