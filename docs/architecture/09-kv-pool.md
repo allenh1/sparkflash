@@ -241,7 +241,10 @@ off:
   first, to the RAM tier, or drops it when the store's queue has no room.
 * **resume.** A prompt's thread asks the store for the state of the longest beginning of the
   prompt that ends past what the engine holds itself. The lane imports it and forwards the
-  rest. A state the lane cannot take costs the hit and nothing else.
+  rest. A state the lane cannot take costs the hit and nothing else. The state is written into
+  the lane's own sequence, cleared in place as a prompt from the start clears it: releasing
+  the lane for a fresh sequence would open a second one beside it, and a sequence holds
+  buffers of its own (2.2 GiB on Qwen3.6, about twice that on Qwen3.8).
 
 A state is whole in the pool or not there: pages are named by the chained uid of their ids, a
 tail (the rows past the last whole page, then the point, in 1 MiB parts) is written only once
@@ -342,8 +345,9 @@ is away or a full queue costs the recording and nothing else.
 
 `crates/sparkflash-runtime/tests/tick_engine_state.rs` holds the engine: a finished request is
 recorded and another engine goes on from it; a conversation that stays on its lane hands over
-only its new pages; a lane given to another conversation spills first; a state the lane cannot
-take costs the hit; an engine that cannot use a store refuses it; a served session records at
+only its new pages; a lane given to another conversation spills first, and the state that
+comes back is written into the lane's own sequence with no other opened; a state the lane
+cannot take costs the hit; an engine that cannot use a store refuses it; a served session records at
 its park and the next process resumes.
 
 ---
@@ -370,19 +374,25 @@ Each model served one conversation of three turns over a 6.5k-token document (gr
 tokens a turn) with the pool, was restarted and asked turn 3 again with the default weighing,
 restarted and asked it with `--kv-pool-resume always`, and restarted and asked it with no pool.
 
-| | Dory1.0-4B (single-process arm) | Qwen3.6-35B-A3B FP8 (`--fuse-batch --concurrency 2`) |
-| :--- | ---: | ---: |
-| state a position | 56 KiB | 19.5 KiB |
-| tail a recorded position | 172 MiB | 63 MiB |
-| first token, nothing held | 2.83 to 2.99 s | 6.2 to 6.9 s |
-| first token, restarted, default | 2.97 to 3.00 s, state left in the pool | 6.6 s, state left in the pool |
-| first token, restarted, `always` | 23.9 s: 6,593 of 6,594 positions, 531 MiB | 8.9 to 9.4 s: 6,527 of 6,558 positions, 190 MiB |
-| the weighing's estimate | | fetch 9.3 s, forward 6.2 s |
-| reply after the resume | equal to the in-process turn and to no pool | equal to forwarding the same ids from nothing |
+The Qwen arms ran with `--fuse-batch --concurrency 2`, Qwen3.8 with a 16,384-token context so
+that two lanes fit beside its weights.
 
-Qwen3.6 is the model whose template merges a prompt's last id (section 6.2): the restarted
-turn 3 was found through two spellings, the first turn's state and then the second's. Its
-reply differs from the no-pool run's, as an in-process continuation's does, because the
+| | Dory1.0-4B (single-process arm) | Qwen3.6-35B-A3B FP8 | Qwen3.8-Flash-Next NVFP4 |
+| :--- | ---: | ---: | ---: |
+| state a position | 56 KiB | 19.5 KiB | 40 KiB |
+| tail a recorded position | 172 MiB | 63 MiB | 126 MiB |
+| first token, nothing held | 2.83 to 2.99 s | 6.2 to 6.9 s | 7.3 to 8.5 s |
+| first token, restarted, default | 2.97 to 3.00 s, state left in the pool | 6.6 s, state left in the pool | 8.5 s, state left in the pool |
+| first token, restarted, `always` | 23.9 s: 6,593 of 6,594 positions, 531 MiB | 8.9 to 9.4 s: 6,527 of 6,558 positions, 190 MiB | 15.7 s: 6,527 of 6,558 positions, 379 MiB |
+| the weighing's estimate | | fetch 9.3 s, forward 6.2 s | fetch 18.3 s, forward 7.3 s |
+| reply after the resume | equal to the in-process turn and to no pool | equal to forwarding the same ids from nothing | equal to forwarding the same ids from nothing and to the in-process turn |
+
+On both Qwen models the restart was also asked turn 3 after two other conversations had taken
+both lanes, so the state was written into a lane that had held another conversation: the reply
+was the same again.
+
+Qwen's template merges a prompt's last id (section 6.2): the restarted turn 3 was found
+through two spellings, the first turn's state and then the second's. Qwen3.6's reply differs from the no-pool run's, as an in-process continuation's does, because the
 conversation's spelling is other ids than the template's; forwarding that spelling from
 nothing gives the resumed reply token for token.
 
@@ -393,12 +403,18 @@ end has no row to read the first token from and forwards the prompt.
 On this link the pool is correct and not worth using for these models: fetching a state is
 slower than forwarding it, and the default leaves it in the pool at a cost of about a tenth of
 a second. The arithmetic turns on the link. These prompts break even at about 30 MiB/s for
-Qwen3.6 and 180 MiB/s for Dory, which a wired 2.5 GbE link passes for the first and a 10 GbE
-link for both several times over.
+Qwen3.6, 52 MiB/s for Qwen3.8 and 180 MiB/s for Dory, which a wired 2.5 GbE link passes for
+the Qwen models and a 10 GbE link for all three several times over.
 
-Not measured: the shared dense arm (no checkpoint for it on the model host) and
-Qwen3.8-Flash-Next NVFP4 (the model host ran out of memory loading it beside the test
-harness).
+Memory is the other cost, and Qwen3.8 is where it shows: its weights leave this host about
+7.5 GiB. A resume lowered the host's available memory by 1.0 GiB on Qwen3.6 and 1.7 GiB on
+Qwen3.8 at its lowest (the fetched state, its copies on the way into the lane, and the lane's
+own rows), against 1.4 GiB for forwarding the same prompt on Qwen3.8 with no pool. The first
+build took 3.1 GiB on Qwen3.6 and more than the host had left on Qwen3.8, because the engine
+released the lane before it wrote the state (section 6.2); a gating test now counts the
+sequences an engine opens across a resume.
+
+Not measured: the shared dense arm (no checkpoint for it on the model host).
 
 ---
 

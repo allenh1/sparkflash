@@ -29,6 +29,7 @@
 //! module can name it. Nothing here is on a serving path.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sparkflash_model::backend::{BackendError, Sampling, Speculation, StepOutput};
@@ -104,6 +105,8 @@ pub struct ShapeWalk {
     verifies: Mutex<Vec<Vec<usize>>>,
     /// Whether the walk's sequences hand their state out ([`ShapeWalk::with_state`]).
     state: bool,
+    /// The sequences the walk opened.
+    opened: AtomicUsize,
 }
 
 impl ShapeWalk {
@@ -127,6 +130,7 @@ impl ShapeWalk {
             chunks: Mutex::new(Vec::new()),
             verifies: Mutex::new(Vec::new()),
             state: false,
+            opened: AtomicUsize::new(0),
         }
     }
 
@@ -187,6 +191,13 @@ impl ShapeWalk {
     #[must_use]
     pub fn verifies(&self) -> Vec<Vec<usize>> {
         self.verifies.lock().expect("the verify record").clone()
+    }
+
+    /// The sequences the walk opened so far: a real arm's sequence holds device buffers of
+    /// its own, so an engine opens one a lane and another only where it must.
+    #[must_use]
+    pub fn opened(&self) -> usize {
+        self.opened.load(Ordering::Relaxed)
     }
 }
 
@@ -355,6 +366,7 @@ impl Walk for ShapeWalk {
     }
 
     fn open(&self) -> Result<Self::Seq, BackendError> {
+        self.opened.fetch_add(1, Ordering::Relaxed);
         Ok(ShapeSeq {
             code: self.code,
             rows: Vec::new(),
