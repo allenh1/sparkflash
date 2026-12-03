@@ -214,7 +214,7 @@ test-workspace:
     - cargo test -p sparkflash-model-qwen4-exp
     - cargo test -p sparkflash-model-dense -p sparkflash-model-dory
     - cargo test -p sparkflash-deepseek-forward
-    - cargo test -p sparkflash-kv -p sparkflash-engram -p sparkflash-scheduler -p sparkflash-device -p sparkflash-web
+    - cargo test -p sparkflash-kv -p sparkflash-kvpd -p sparkflash-engram -p sparkflash-scheduler -p sparkflash-device -p sparkflash-web
     - cargo test -p sparkflash-weights -p sparkflash-trace
     # The trace crate's no-default-features build is a different configuration of the same tests,
     # and it is cheap once the crate is compiled.
