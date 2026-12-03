@@ -27,15 +27,19 @@
 //! the pool and again on the way into the consumer; and nothing a decode step does waits on it.
 //! The design record is docs/architecture/09-kv-pool.md.
 
+pub mod auth;
 pub mod client;
+pub mod state;
 pub mod uid;
 pub mod wire;
 
+pub use auth::AuthKey;
 pub use client::{
-    DEFAULT_POOL_DISK_PAGES, POOL_ENV, POOL_PAGES_ENV, PageUidBook, PoolClient, PoolConfig,
-    PoolDiskBackend, PoolSnapshot, PoolTelemetry,
+    DEFAULT_POOL_DISK_PAGES, POOL_ENV, POOL_PAGES_ENV, POOL_SECRET_FILE_ENV, PageUidBook,
+    PoolClient, PoolConfig, PoolDiskBackend, PoolSnapshot, PoolTelemetry,
 };
+pub use state::{PoolStateConfig, PoolStateStore, PoolStateTelemetry, state_sections};
 pub use uid::{
     KV_LAYOUT_VERSION, ModelFingerprint, POOL_ID_BYTES, PageDigest, PageUid, UidChain, chain_uids,
 };
-pub use wire::{PoolStat, PutStatus, batch_pages};
+pub use wire::{PoolStat, PoolTier, PutStatus, batch_pages};

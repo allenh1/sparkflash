@@ -170,6 +170,12 @@ struct Recorder {
     ahead: bool,
     /// How long a park takes, as a fused session's does while the engine finishes a step.
     park: Duration,
+    /// The ids of the states a store outside the sessions holds, as a KV pool does after a
+    /// restart: a fresh session handed a prompt that starts with one takes it up.
+    stored: Vec<Vec<u32>>,
+    /// The store names its states and the sessions then leave them where they are, as one does
+    /// whose state would take longer to fetch than to forward.
+    stored_left: bool,
 }
 
 impl Recorder {
@@ -270,6 +276,18 @@ impl ModelSession for PrefixSession {
         {
             let _ = gate.recv();
         }
+        // A fresh sequence takes up the longest stored state its prompt goes past.
+        if self.consumed.is_empty()
+            && !self.recorder.stored_left
+            && let Some(state) = self
+                .recorder
+                .stored
+                .iter()
+                .filter(|state| state.len() < tokens.len() && tokens.starts_with(state))
+                .max_by_key(|state| state.len())
+        {
+            self.consumed.clone_from(state);
+        }
         // The driver only hands a kept sequence a prompt that extends it, or one that goes past
         // its rewind point; anything else is a backend contract violation, as it is on the real
         // arm.
@@ -351,6 +369,22 @@ impl ModelSession for PrefixSession {
 
     fn held_images(&self) -> &[ImageSpan] {
         &self.images
+    }
+
+    fn stored_spelling(&self, prompt: &[u32]) -> Option<Vec<u32>> {
+        // The longest state that agrees with the prompt up to its last id, when that id is
+        // another than the prompt's.
+        let state = self
+            .recorder
+            .stored
+            .iter()
+            .filter(|state| {
+                !state.is_empty()
+                    && state.len() <= prompt.len()
+                    && state[..state.len() - 1] == prompt[..state.len() - 1]
+            })
+            .max_by_key(|state| state.len())?;
+        (state.last() != prompt.get(state.len() - 1)).then(|| state.clone())
     }
 
     fn cached_tokens(&self) -> usize {
@@ -441,6 +475,64 @@ fn host_driver_with(
         },
     )
     .expect("the host driver starts")
+}
+
+/// A conversation recorded in a state store, two turns of it, each state in the ids its turn
+/// left: the first prompt ended on `<t>` and `\n`, the second on the first with the newline the
+/// host spelled past it, its reply's end, a user turn and `<t>` and `\n` again.
+fn stored_turns() -> Vec<Vec<u32>> {
+    vec![vec![5, 40, 41], vec![5, 40, 41, 41, 43, 9, 40, 41]]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_sequence_spells_its_prompt_with_a_stored_states_ids() {
+    // The third turn as the template writes it after a restart: both newlines merged.
+    let third = vec![5u32, 40, 42, 43, 9, 40, 42, 43, 8];
+    let recorder = Arc::new(Recorder {
+        stored: stored_turns(),
+        ..Recorder::default()
+    });
+    let driver = host_driver_with(Arc::clone(&recorder), Arc::new(Merging), true);
+    let answered = answer(&driver, request("a", third.clone(), 2)).await;
+    assert_eq!(
+        recorder.prefills(),
+        vec![vec![41, 43, 8]],
+        "the second turn's state was taken up and the prompt forwarded past it"
+    );
+    assert_eq!(
+        answered.cached, 0,
+        "a stored state is no hit before the sequence has taken it up"
+    );
+    assert_eq!(
+        answered.usage_cached, 6,
+        "the prompt's ids the stored ones stand for"
+    );
+    assert_eq!(answered.usage_miss, third.len() - 6);
+
+    // A store whose state the sequence leaves where it is costs the hit and nothing else: the
+    // conversation's own spelling is forwarded whole.
+    let recorder = Arc::new(Recorder {
+        stored: stored_turns(),
+        stored_left: true,
+        ..Recorder::default()
+    });
+    let left = host_driver_with(Arc::clone(&recorder), Arc::new(Merging), true);
+    let answered = answer(&left, request("a", third.clone(), 2)).await;
+    assert_eq!(
+        recorder.prefills(),
+        vec![vec![5, 40, 41, 41, 43, 9, 40, 41, 41, 43, 8]]
+    );
+    assert_eq!((answered.cached, answered.usage_cached), (0, 0));
+
+    // Off, the prompt is forwarded as it was written.
+    let recorder = Arc::new(Recorder {
+        stored: stored_turns(),
+        ..Recorder::default()
+    });
+    let off = host_driver_with(Arc::clone(&recorder), Arc::new(Merging), false);
+    let cold = answer(&off, request("a", third.clone(), 2)).await;
+    assert_eq!(cold.usage_cached, 0);
+    assert_eq!(recorder.prefills(), vec![third]);
 }
 
 /// A first turn that writes `10`,`11` (`abc`) after the prompt `5 6 7`, so the sequence holds

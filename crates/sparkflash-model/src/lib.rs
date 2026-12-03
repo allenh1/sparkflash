@@ -61,6 +61,7 @@ pub mod settings;
 pub mod spec;
 pub mod speculation;
 pub mod stack;
+pub mod state;
 pub mod telemetry;
 pub mod tp_plan;
 pub mod vision;

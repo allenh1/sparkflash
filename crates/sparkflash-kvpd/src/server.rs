@@ -14,10 +14,15 @@
 
 //! The pool's listener: one thread a connection, one frame in, one frame out.
 //!
-//! A connection opens with a hello that names a section and its geometry, and from then on
-//! serves that section only. A frame for another section, or any operation before the hello,
-//! is answered [Status::BadRequest]. A frame that is not of this protocol at all closes the
-//! connection.
+//! A peer the allow-list does not name is dropped before a byte is read. A connection opens
+//! with a challenge (an exchange of nonces) and a hello that names a section and its geometry
+//! and, when the pool has a secret, proves it; from then on it serves that section only. A
+//! frame for another section, or any operation before the hello, is answered
+//! [Status::BadRequest]. A frame that is not of this protocol at all closes the connection.
+//!
+//! A second thread makes what was acknowledged durable, about once a second
+//! ([Durability::Background](crate::store::Durability)). A pool that is stopped on purpose
+//! moves its RAM tier down to disk and syncs before it goes.
 
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter};
@@ -28,14 +33,24 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use sparkflash_kv::pool::auth::{AUTH_BYTES, AuthKey, nonce, proofs_match};
 use sparkflash_kv::pool::wire::{
-    FrameHeader, Hello, MAX_PROBE_UIDS, Op, PROTOCOL_VERSION, Status, batch_pages, read_frame,
-    write_frame,
+    FrameHeader, Hello, MAX_PROBE_UIDS, Op, PROTOCOL_VERSION, PoolTier, Status, batch_pages,
+    read_frame, write_frame,
 };
 use sparkflash_kv::pool::{ModelFingerprint, POOL_ID_BYTES, PageDigest, PageUid};
 
-use crate::config::KvpdConfig;
+use crate::config::{AllowEntry, KvpdConfig};
 use crate::store::{OpenError, PoolStore, PutPage};
+
+/// What a connection has done so far.
+#[derive(Debug, Default)]
+struct Session {
+    /// The consumer's nonce and the pool's, once exchanged.
+    nonces: Option<([u8; AUTH_BYTES], [u8; AUTH_BYTES])>,
+    /// The section the connection serves, once its hello was accepted.
+    bound: Option<Bound>,
+}
 
 /// The section a connection serves, fixed by its hello.
 #[derive(Debug, Clone, Copy)]
@@ -84,8 +99,32 @@ fn uids(body: &[u8], limit: usize) -> Result<Vec<PageUid>, Reply> {
         .collect())
 }
 
-fn hello(store: &PoolStore, bound: &mut Option<Bound>, header: &FrameHeader, body: &[u8]) -> Reply {
-    let hello = match Hello::decode(body) {
+fn challenge(session: &mut Session, body: &[u8], secret: bool) -> Reply {
+    let Ok(theirs) = <[u8; AUTH_BYTES]>::try_from(body) else {
+        return bad(format!("a challenge is one {AUTH_BYTES}-byte nonce"));
+    };
+    let ours = match nonce() {
+        Ok(ours) => ours,
+        Err(error) => return failed(&error),
+    };
+    session.nonces = Some((theirs, ours));
+    let mut reply = ours.to_vec();
+    reply.push(u8::from(secret));
+    (Status::Ok, reply)
+}
+
+fn hello(
+    store: &PoolStore,
+    auth: Option<&AuthKey>,
+    session: &mut Session,
+    header: &FrameHeader,
+    body: &[u8],
+) -> Reply {
+    if body.len() != Hello::BYTES + AUTH_BYTES {
+        return bad("a hello is the section's geometry and a proof");
+    }
+    let (geometry, proof) = body.split_at(Hello::BYTES);
+    let hello = match Hello::decode(geometry) {
         Ok(hello) => hello,
         Err(error) => return bad(error.to_string()),
     };
@@ -99,18 +138,37 @@ fn hello(store: &PoolStore, bound: &mut Option<Bound>, header: &FrameHeader, bod
             .into_bytes(),
         );
     }
-    if let Some(held) = bound
+    let Some((theirs, ours)) = session.nonces else {
+        return bad("a hello follows a challenge");
+    };
+    let mut answer = [0u8; AUTH_BYTES];
+    if let Some(key) = auth {
+        let proof: [u8; AUTH_BYTES] = proof.try_into().expect("length checked above");
+        let expected = key.client_proof(&theirs, &ours, header.fingerprint, geometry);
+        if !proofs_match(&proof, &expected) {
+            // A fresh challenge is needed for another try.
+            session.nonces = None;
+            return (
+                Status::Unauthorized,
+                b"the hello does not prove this pool's secret".to_vec(),
+            );
+        }
+        answer = key.server_proof(&theirs, &ours, header.fingerprint, geometry);
+    }
+    if let Some(held) = session.bound
         && held.fingerprint != header.fingerprint
     {
         return bad("a connection serves one section; open another for another model");
     }
     match store.open_section(header.fingerprint, hello) {
         Ok(reply) => {
-            *bound = Some(Bound {
+            session.bound = Some(Bound {
                 fingerprint: header.fingerprint,
                 page_bytes: hello.page_bytes as usize,
             });
-            (Status::Ok, reply.encode().to_vec())
+            let mut body = reply.encode().to_vec();
+            body.extend_from_slice(&answer);
+            (Status::Ok, body)
         }
         Err(OpenError::GeometryMismatch(held)) => {
             (Status::GeometryMismatch, held.encode().to_vec())
@@ -123,14 +181,17 @@ fn hello(store: &PoolStore, bound: &mut Option<Bound>, header: &FrameHeader, bod
 /// Carries out one request and builds its reply.
 fn handle(
     store: &PoolStore,
-    bound: &mut Option<Bound>,
+    auth: Option<&AuthKey>,
+    session: &mut Session,
     header: &FrameHeader,
     body: &[u8],
 ) -> Reply {
-    if header.op == Op::Hello {
-        return hello(store, bound, header, body);
+    match header.op {
+        Op::Challenge => return challenge(session, body, auth.is_some()),
+        Op::Hello => return hello(store, auth, session, header, body),
+        _ => {}
     }
-    let Some(section) = *bound else {
+    let Some(section) = session.bound else {
         return bad("the connection has not said hello");
     };
     if header.fingerprint != section.fingerprint {
@@ -139,14 +200,19 @@ fn handle(
     let fingerprint = section.fingerprint;
     let batch = batch_pages(section.page_bytes);
     match header.op {
-        Op::Hello => unreachable!("answered above"),
+        Op::Challenge | Op::Hello => unreachable!("answered above"),
         Op::Probe => {
             let uids = match uids(body, MAX_PROBE_UIDS) {
                 Ok(uids) => uids,
                 Err(reply) => return reply,
             };
             match store.probe(fingerprint, &uids) {
-                Ok(held) => (Status::Ok, held.into_iter().map(u8::from).collect()),
+                Ok(held) => (
+                    Status::Ok,
+                    held.into_iter()
+                        .map(|tier| tier.map_or(0, |tier| tier as u8))
+                        .collect(),
+                ),
                 Err(error) => failed(&error),
             }
         }
@@ -160,9 +226,9 @@ fn handle(
             for uid in uids {
                 match store.get(fingerprint, uid) {
                     Ok(Some((digest, payload))) => {
-                        reply.push(1);
+                        reply.push(payload.tier() as u8);
                         reply.extend_from_slice(&digest.0);
-                        reply.extend_from_slice(&payload);
+                        reply.extend_from_slice(payload.as_slice());
                     }
                     Ok(None) => reply.push(0),
                     Err(error) => return failed(&error),
@@ -171,6 +237,12 @@ fn handle(
             (Status::Ok, reply)
         }
         Op::Put => {
+            let Some((tier, body)) = body.split_first() else {
+                return bad("a put names its tier first");
+            };
+            let Some(tier) = PoolTier::from_wire(*tier) else {
+                return bad(format!("{tier} is not a pool tier"));
+            };
             let each = 2 * POOL_ID_BYTES + section.page_bytes;
             if !body.len().is_multiple_of(each) {
                 return bad(format!(
@@ -192,7 +264,7 @@ fn handle(
                     payload: &chunk[2 * POOL_ID_BYTES..],
                 })
                 .collect();
-            match store.put(fingerprint, &pages) {
+            match store.put(fingerprint, tier, &pages) {
                 Ok(statuses) => (
                     Status::Ok,
                     statuses.into_iter().map(|status| status as u8).collect(),
@@ -225,22 +297,35 @@ fn handle(
                 Err(error) => failed(&error),
             }
         }
+        Op::Prepare => {
+            let Ok(bytes) = <[u8; 8]>::try_from(body) else {
+                return bad("a prepare request is one u64, the bytes to warm");
+            };
+            match store.prepare(fingerprint, u64::from_le_bytes(bytes)) {
+                Ok(warmed) => (Status::Ok, warmed.to_le_bytes().to_vec()),
+                Err(error) => failed(&error),
+            }
+        }
     }
 }
 
 /// Serves one connection until the peer closes it.
-fn serve_connection(store: &PoolStore, stream: TcpStream) -> io::Result<()> {
+fn serve_connection(
+    store: &PoolStore,
+    auth: Option<&AuthKey>,
+    stream: TcpStream,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    let mut reader = BufReader::with_capacity(1 << 16, stream.try_clone()?);
-    let mut writer = BufWriter::with_capacity(1 << 16, stream);
-    let mut bound = None;
+    let mut reader = BufReader::with_capacity(1 << 20, stream.try_clone()?);
+    let mut writer = BufWriter::with_capacity(1 << 20, stream);
+    let mut session = Session::default();
     loop {
         let (header, body) = match read_frame(&mut reader) {
             Ok(frame) => frame,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(error) => return Err(error),
         };
-        let (status, reply) = handle(store, &mut bound, &header, &body);
+        let (status, reply) = handle(store, auth, &mut session, &header, &body);
         write_frame(
             &mut writer,
             header.op,
@@ -255,7 +340,20 @@ fn serve_connection(store: &PoolStore, stream: TcpStream) -> io::Result<()> {
 /// Connections being served, so a shutdown can close them.
 type Live = Arc<Mutex<HashMap<u64, TcpStream>>>;
 
-fn accept_loop(listener: &TcpListener, store: &Arc<PoolStore>, stop: &AtomicBool, live: &Live) {
+/// Who may connect and what they must prove.
+#[derive(Debug, Default)]
+struct Gate {
+    auth: Option<AuthKey>,
+    allow: Vec<AllowEntry>,
+}
+
+fn accept_loop(
+    listener: &TcpListener,
+    store: &Arc<PoolStore>,
+    gate: &Arc<Gate>,
+    stop: &AtomicBool,
+    live: &Live,
+) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut next_id = 0u64;
     loop {
@@ -273,6 +371,16 @@ fn accept_loop(listener: &TcpListener, store: &Arc<PoolStore>, stop: &AtomicBool
             }
         };
         workers.retain(|worker| !worker.is_finished());
+        if !gate.allow.is_empty() && !gate.allow.iter().any(|entry| entry.contains(peer.ip())) {
+            if !stop.load(Ordering::Acquire) {
+                tracing::warn!(%peer, "kvpd dropped a connection from outside the allow-list");
+            }
+            drop(stream);
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            continue;
+        }
         let id = next_id;
         next_id += 1;
         {
@@ -293,12 +401,13 @@ fn accept_loop(listener: &TcpListener, store: &Arc<PoolStore>, stop: &AtomicBool
             }
         }
         let store = Arc::clone(store);
+        let gate = Arc::clone(gate);
         let table = Arc::clone(live);
         let spawned = thread::Builder::new()
             .name(format!("kvpd-conn-{id}"))
             .spawn(move || {
                 tracing::debug!(%peer, "kvpd connection opened");
-                if let Err(error) = serve_connection(&store, stream) {
+                if let Err(error) = serve_connection(&store, gate.auth.as_ref(), stream) {
                     tracing::warn!(%error, %peer, "kvpd connection ended on an error");
                 }
                 table.lock().remove(&id);
@@ -318,28 +427,59 @@ fn accept_loop(listener: &TcpListener, store: &Arc<PoolStore>, stop: &AtomicBool
     }
 }
 
+/// Makes what was acknowledged durable every `interval`, until told to stop.
+fn sync_loop(store: &PoolStore, interval: Duration, stop: &AtomicBool) {
+    let step = Duration::from_millis(20).min(interval);
+    let mut waited = Duration::ZERO;
+    while !stop.load(Ordering::Acquire) {
+        thread::sleep(step);
+        waited += step;
+        if waited < interval {
+            continue;
+        }
+        waited = Duration::ZERO;
+        if let Err(error) = store.sync() {
+            tracing::error!(%error, "kvpd could not sync; the section takes no more writes");
+        }
+    }
+}
+
 /// A bound pool, not yet serving.
 #[derive(Debug)]
 pub struct Server {
     listener: TcpListener,
     store: Arc<PoolStore>,
+    gate: Arc<Gate>,
+    sync_interval: Duration,
 }
 
 impl Server {
-    /// Opens the pool's storage (replaying every section's manifest) and binds its listener.
+    /// Opens the pool's storage (replaying every section's manifest), reads its secret and
+    /// binds its listener.
     ///
     /// # Errors
-    /// Returns an error when the configuration is refused, the storage cannot be opened or
-    /// the address cannot be bound.
+    /// Returns an error when the configuration is refused, the secret cannot be read, the
+    /// storage cannot be opened or the address cannot be bound.
     pub fn bind(config: &KvpdConfig) -> io::Result<Self> {
-        config
-            .validate()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        let store = PoolStore::open(&config.root, config.disk_bytes, config.slab_bytes)?;
+        let invalid = |error: crate::ConfigError| {
+            io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+        };
+        config.validate().map_err(invalid)?;
+        let gate = Gate {
+            auth: config
+                .secret_file
+                .as_deref()
+                .map(AuthKey::from_file)
+                .transpose()?,
+            allow: config.allow_list().map_err(invalid)?,
+        };
+        let store = PoolStore::open(&config.root, config.store_options())?;
         let listener = TcpListener::bind(&config.listen)?;
         Ok(Self {
             listener,
             store: Arc::new(store),
+            gate: Arc::new(gate),
+            sync_interval: Duration::from_millis(config.sync_interval_ms),
         })
     }
 
@@ -357,47 +497,54 @@ impl Server {
         &self.store
     }
 
-    /// Serves until the process ends.
-    pub fn run(self) {
-        let stop = AtomicBool::new(false);
-        let live = Live::default();
-        accept_loop(&self.listener, &self.store, &stop, &live);
+    /// Whether consumers must prove a secret.
+    #[must_use]
+    pub fn asks_for_a_secret(&self) -> bool {
+        self.gate.auth.is_some()
     }
 
-    /// Serves on a thread of its own and returns a handle that stops it.
+    /// Serves on threads of its own and returns a handle that stops it.
     ///
     /// # Errors
-    /// Returns an error when the address cannot be read back or the thread cannot be started.
+    /// Returns an error when the address cannot be read back or a thread cannot be started.
     pub fn spawn(self) -> io::Result<ServerHandle> {
         let addr = self.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let live = Live::default();
         let store = Arc::clone(&self.store);
+        let syncer = {
+            let stop = Arc::clone(&stop);
+            let store = Arc::clone(&self.store);
+            let interval = self.sync_interval;
+            thread::Builder::new()
+                .name("kvpd-sync".to_owned())
+                .spawn(move || sync_loop(&store, interval, &stop))?
+        };
         let thread = {
             let stop = Arc::clone(&stop);
             let live = Arc::clone(&live);
             thread::Builder::new()
                 .name("kvpd-accept".to_owned())
-                .spawn(move || accept_loop(&self.listener, &self.store, &stop, &live))?
+                .spawn(move || accept_loop(&self.listener, &self.store, &self.gate, &stop, &live))?
         };
         Ok(ServerHandle {
             addr,
             store,
             stop,
             live,
-            thread: Some(thread),
+            threads: vec![thread, syncer],
         })
     }
 }
 
-/// A pool serving on its own thread. Dropping the handle stops it.
+/// A pool serving on its own threads. Dropping the handle stops it.
 #[derive(Debug)]
 pub struct ServerHandle {
     addr: SocketAddr,
     store: Arc<PoolStore>,
     stop: Arc<AtomicBool>,
     live: Live,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl ServerHandle {
@@ -413,18 +560,16 @@ impl ServerHandle {
         &self.store
     }
 
-    /// Stops accepting, closes every connection and waits for their threads.
-    ///
-    /// Nothing is flushed here because nothing needs to be: a page the pool acknowledged was
-    /// durable before the acknowledgement.
+    /// Stops accepting, closes every connection, waits for their threads, moves the RAM tier
+    /// down to disk and makes everything durable.
     pub fn shutdown(mut self) {
         self.stop_now();
     }
 
     fn stop_now(&mut self) {
-        let Some(thread) = self.thread.take() else {
+        if self.threads.is_empty() {
             return;
-        };
+        }
         self.stop.store(true, Ordering::Release);
         for stream in self.live.lock().values() {
             let _ = stream.shutdown(Shutdown::Both);
@@ -438,7 +583,12 @@ impl ServerHandle {
             });
         }
         let _ = TcpStream::connect_timeout(&wake, Duration::from_secs(2));
-        let _ = thread.join();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        if let Err(error) = self.store.settle() {
+            tracing::error!(%error, "kvpd could not make its pages durable on the way out");
+        }
     }
 }
 

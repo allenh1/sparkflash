@@ -12,49 +12,56 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The pool's disk tier: per-model sections of fixed-size slots, admitted through a manifest WAL.
+//! The pool's storage: per-model sections, each with pages in memory and pages in slab files.
 //!
 //! ```text
 //! <root>/sections/<fingerprint hex>/
-//!     section.toml     page size, layout version and slots per slab, written once
+//!     section.toml     page size, slot size, layout version and slots per slab, written once
 //!     manifest.wal     64-byte records: which uid lives in which slot, with which digest
-//!     slab-000000.dat  slots_per_slab pages, back to back
+//!     slab-000000.dat  slots_per_slab slots, back to back
 //!     slab-000001.dat  ...
 //! ```
 //!
-//! # What "admitted" means
+//! # The two tiers
 //!
-//! A page is in the pool exactly when the manifest says so. A put writes the payload into a
-//! free slot, makes that write durable (`fdatasync` on the slab), and only then appends the
-//! manifest record and makes *it* durable. The put is acknowledged after both. So:
+//! The RAM tier is a map from uid to bytes, under one budget for the whole pool. It is where a
+//! spill lands and what a read is quickest from. When it is over its budget the pool's least
+//! recently used RAM pages, whichever model they belong to, are written to the disk tier and
+//! dropped from memory. A pool that is stopped with a signal moves all of it down first; a
+//! pool that dies loses it, and that is a cache miss.
 //!
-//! * a crash before the record is durable leaves bytes in a slot nothing points at, and the
-//!   slot is free again when the manifest is replayed;
-//! * a record that is durable names a payload that was durable before it;
-//! * a torn record at the end of the manifest fails its check, and replay stops there and cuts
-//!   the manifest back to the last whole record.
+//! The disk tier is slab files of fixed-size slots, admitted through a manifest. Its budget
+//! counts the slots that hold pages. When a put needs a slot and the budget is spent, the
+//! pool's least recently used disk page gives way, again whichever model it belongs to; a slot
+//! freed in one section is handed back to the filesystem (a hole is punched in the slab file)
+//! so another section's pages can use the space. A slot is the page rounded up to 4096 bytes,
+//! which is what lets a hole give all of it back.
 //!
-//! The daemon therefore needs no shutdown step. Killing it is the same as a crash, and neither
-//! loses an acknowledged page.
+//! # What the manifest promises
 //!
-//! Replay does not read payloads (that is the size of the disk tier), so the one thing it takes
-//! on trust is that a durable payload stays as written. It does not have to: every get reads the
-//! payload, digests it and compares with the manifest before a byte is sent, and a page that no
-//! longer matches is removed and answered as a miss. The consumer checks the same digest again
-//! on arrival. A record whose slot lies beyond the end of its slab file is refused at replay
-//! outright, since no payload can be there.
+//! A page is in the disk tier when the manifest says so *and* the bytes in its slot match the
+//! digest in the record. The second half is checked on every read, before a byte is sent, and
+//! a page that fails is removed and answered as a miss. That check is what everything below
+//! rests on.
 //!
-//! # Space
+//! By default ([Durability::Background]) a put is acknowledged once its payload and its record
+//! are written, and a thread makes both durable about once a second. A crash of the machine
+//! can therefore lose pages that were acknowledged. It cannot make the pool serve a wrong
+//! page: a record whose payload never reached the disk fails the digest check, and a torn
+//! record fails its own check, at which replay stops and cuts the manifest back. Killing the
+//! daemon alone loses nothing that was written, since the kernel still holds it.
 //!
-//! The budget counts allocated slots, which is what the files occupy. A section grows until the
-//! pool's allocation reaches the budget; after that a put into it evicts the section's
-//! least-recently-used page and takes its slot. Reclaiming one section's slots for another is
-//! not built yet, so a section that arrives when the budget is already allocated elsewhere is
-//! told the pool is full.
+//! Under [Durability::Strict] the payload is made durable, then the record, and only then is
+//! the put acknowledged; an acknowledged page then survives a crash of the machine too.
+//!
+//! Replay does not read payloads (that is the size of the disk tier). A record whose slot lies
+//! beyond the end of its slab file is refused at replay outright, since no payload can be
+//! there.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -62,7 +69,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use sparkflash_kv::pool::wire::{Hello, HelloReply, PROTOCOL_VERSION, PoolStat, PutStatus};
+use sparkflash_kv::pool::wire::{
+    Hello, HelloReply, PROTOCOL_VERSION, PoolStat, PoolTier, PutStatus,
+};
 use sparkflash_kv::pool::{ModelFingerprint, POOL_ID_BYTES, PageDigest, PageUid};
 
 /// Name of a section's manifest.
@@ -79,6 +88,71 @@ pub const MAX_PAGE_BYTES: u32 = 16 * 1024 * 1024;
 
 /// Default size of one slab file.
 pub const DEFAULT_SLAB_BYTES: u64 = 1 << 30;
+
+/// What a slot's size is a multiple of: the block a filesystem can give back.
+pub const SLOT_ALIGN: u64 = 4096;
+
+/// When the pool makes what it acknowledged durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Durability {
+    /// Acknowledge once written; a thread syncs behind. A machine crash can lose the last
+    /// moments of acknowledged pages.
+    #[default]
+    Background,
+    /// Sync the payload, then the record, then acknowledge.
+    Strict,
+}
+
+/// What a pool's storage is opened with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreOptions {
+    /// Bytes the disk tier's pages may take, across sections.
+    pub disk_bytes: u64,
+    /// Bytes the RAM tier's pages may take, across sections. Zero is a pool with no RAM tier.
+    pub ram_bytes: u64,
+    /// Size of one slab file.
+    pub slab_bytes: u64,
+    /// When acknowledged pages become durable.
+    pub durability: Durability,
+}
+
+/// Gives a byte range of a file back to the filesystem. False when it could not.
+fn punch_hole(file: &File, offset: u64, len: u64) -> bool {
+    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the descriptor is open for the life of `file`, and the call takes no pointers.
+        let done = unsafe {
+            libc::fallocate(
+                file.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                offset,
+                len,
+            )
+        };
+        done == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let range = libc::fpunchhole_t {
+            fp_flags: 0,
+            reserved: 0,
+            fp_offset: offset,
+            fp_length: len,
+        };
+        // SAFETY: the descriptor is open for the life of `file`, and `range` outlives the call.
+        let done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &raw const range) };
+        done == 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (file.as_raw_fd(), offset, len);
+        false
+    }
+}
 
 const WAL_MAGIC: [u8; 4] = *b"KVWL";
 const WAL_CHECK_CONTEXT: &str = "sparkflash kv pool 2026-12 manifest record check v1";
@@ -194,8 +268,18 @@ pub enum OpenError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct SectionMeta {
     page_bytes: u32,
+    /// The page rounded up to [SLOT_ALIGN]: how far apart slots are in a slab file.
+    slot_bytes: u64,
     layout_version: u32,
     slots_per_slab: u64,
+}
+
+/// A page in the RAM tier.
+#[derive(Debug, Clone)]
+struct RamEntry {
+    digest: PageDigest,
+    payload: Arc<[u8]>,
+    stamp: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -209,7 +293,7 @@ struct Section {
     dir: PathBuf,
     meta: SectionMeta,
     slabs: Vec<Arc<File>>,
-    wal: File,
+    wal: Arc<File>,
     /// Records in the manifest file, live or not.
     wal_records: u64,
     pages: HashMap<PageUid, Entry>,
@@ -217,8 +301,16 @@ struct Section {
     lru: BTreeMap<u64, PageUid>,
     /// Slots below next_slot that hold no admitted page and are not reserved by a put in flight.
     free: Vec<u64>,
-    /// One past the highest slot ever allocated: what the slab files occupy.
+    /// One past the highest slot ever allocated.
     next_slot: u64,
+    /// Slots a put in flight has taken and not yet admitted.
+    reserved: u64,
+    /// Pages in the RAM tier.
+    ram: HashMap<PageUid, RamEntry>,
+    /// Recency stamp to uid for the RAM tier, oldest first.
+    ram_lru: BTreeMap<u64, PageUid>,
+    /// Slab files written since they were last synced.
+    dirty_slabs: Vec<Arc<File>>,
     /// The manifest holds records that are not on stable storage yet.
     wal_dirty: bool,
     /// The manifest could not be kept whole; the section takes no more writes until a restart.
@@ -239,8 +331,54 @@ impl Section {
     fn slab_of(&self, slot: u64) -> (u64, u64) {
         (
             slot / self.meta.slots_per_slab,
-            (slot % self.meta.slots_per_slab) * self.page_bytes(),
+            (slot % self.meta.slots_per_slab) * self.meta.slot_bytes,
         )
+    }
+
+    /// Bytes of the disk budget this section's pages and reservations take.
+    fn disk_held_bytes(&self) -> u64 {
+        (self.pages.len() as u64 + self.reserved) * self.meta.slot_bytes
+    }
+
+    /// Frees a slot whose page is gone: the filesystem gets the bytes back when it can.
+    fn release_slot(&mut self, slot: u64) {
+        let (index, offset) = self.slab_of(slot);
+        if let Some(file) = self.slabs.get(index as usize) {
+            // Best effort. Without the hole the slot is reused all the same; the space just
+            // stays with this section until then.
+            let _ = punch_hole(file, offset, self.meta.slot_bytes);
+        }
+        self.free.push(slot);
+    }
+
+    fn mark_dirty(&mut self, file: &Arc<File>) {
+        if !self.dirty_slabs.iter().any(|held| Arc::ptr_eq(held, file)) {
+            self.dirty_slabs.push(Arc::clone(file));
+        }
+    }
+
+    fn touch_ram(&mut self, uid: PageUid, stamp: u64) {
+        if let Some(entry) = self.ram.get_mut(&uid) {
+            self.ram_lru.remove(&entry.stamp);
+            entry.stamp = stamp;
+            self.ram_lru.insert(stamp, uid);
+        }
+    }
+
+    fn forget_ram(&mut self, uid: PageUid) -> Option<RamEntry> {
+        let entry = self.ram.remove(&uid)?;
+        self.ram_lru.remove(&entry.stamp);
+        Some(entry)
+    }
+
+    /// Pages the section holds in either tier.
+    fn held_pages(&self) -> u64 {
+        let ram_only = self
+            .ram
+            .keys()
+            .filter(|uid| !self.pages.contains_key(uid))
+            .count();
+        (self.pages.len() + ram_only) as u64
     }
 
     /// The slab file holding a slot, created when it does not exist yet.
@@ -281,7 +419,7 @@ impl Section {
         }
         let bytes: Vec<u8> = records.iter().flatten().copied().collect();
         // One write for the batch: a crash can still tear it, and replay stops at the tear.
-        if let Err(error) = self.wal.write_all(&bytes) {
+        if let Err(error) = (&*self.wal).write_all(&bytes) {
             // A write that stopped part way would leave every later record off the record
             // boundary, and replay would stop at it. Cut the manifest back to its last whole
             // record; if even that fails, the section stops taking writes.
@@ -352,7 +490,7 @@ impl Section {
         file.sync_all()?;
         fs::rename(&staging, &path)?;
         sync_dir(&self.dir)?;
-        self.wal = OpenOptions::new().append(true).open(&path)?;
+        self.wal = Arc::new(OpenOptions::new().append(true).open(&path)?);
         self.wal_records = live;
         self.wal_dirty = false;
         Ok(())
@@ -379,12 +517,16 @@ impl Section {
             dir,
             meta,
             slabs: Vec::new(),
-            wal,
+            wal: Arc::new(wal),
             wal_records: 0,
             pages: HashMap::new(),
             lru: BTreeMap::new(),
             free: Vec::new(),
             next_slot: 0,
+            reserved: 0,
+            ram: HashMap::new(),
+            ram_lru: BTreeMap::new(),
+            dirty_slabs: Vec::new(),
             wal_dirty: false,
             broken: false,
             put_gate: Arc::new(Mutex::new(())),
@@ -400,7 +542,11 @@ impl Section {
                 format!("{}: {error}", dir.join(SECTION_FILE).display()),
             )
         })?;
-        if meta.page_bytes == 0 || meta.page_bytes > MAX_PAGE_BYTES || meta.slots_per_slab == 0 {
+        if meta.page_bytes == 0
+            || meta.page_bytes > MAX_PAGE_BYTES
+            || meta.slots_per_slab == 0
+            || meta.slot_bytes < u64::from(meta.page_bytes)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -410,6 +556,7 @@ impl Section {
             ));
         }
         let page_bytes = u64::from(meta.page_bytes);
+        let slot_bytes = meta.slot_bytes;
 
         let mut slabs = Vec::new();
         let mut slab_lens = Vec::new();
@@ -445,7 +592,7 @@ impl Section {
                     // A record is only as good as the payload under it: a slot past the end of
                     // its slab file was never written, whatever the manifest says.
                     let slab = slot / meta.slots_per_slab;
-                    let end = (slot % meta.slots_per_slab + 1) * page_bytes;
+                    let end = (slot % meta.slots_per_slab) * slot_bytes + page_bytes;
                     let backed = slab_lens.get(slab as usize).is_some_and(|len| *len >= end);
                     if let Some(old) = pages.remove(&uid) {
                         lru.remove(&old.stamp);
@@ -496,7 +643,7 @@ impl Section {
         let next_slot = slab_lens
             .iter()
             .enumerate()
-            .map(|(index, len)| index as u64 * meta.slots_per_slab + len.div_ceil(page_bytes))
+            .map(|(index, len)| index as u64 * meta.slots_per_slab + len.div_ceil(slot_bytes))
             .max()
             .unwrap_or(0)
             .max(
@@ -512,12 +659,16 @@ impl Section {
             dir,
             meta,
             slabs,
-            wal,
+            wal: Arc::new(wal),
             wal_records: whole as u64,
             pages,
             lru,
             free,
             next_slot,
+            reserved: 0,
+            ram: HashMap::new(),
+            ram_lru: BTreeMap::new(),
+            dirty_slabs: Vec::new(),
             wal_dirty: false,
             broken: false,
             put_gate: Arc::new(Mutex::new(())),
@@ -534,35 +685,94 @@ struct Counters {
     put_refusals: AtomicU64,
     gets: AtomicU64,
     get_hits: AtomicU64,
+    ram_hits: AtomicU64,
     digest_mismatches: AtomicU64,
     evictions: AtomicU64,
+    demotions: AtomicU64,
     deletes: AtomicU64,
 }
 
 struct State {
     sections: HashMap<ModelFingerprint, Section>,
     clock: u64,
+    /// Bytes of payload in the RAM tier, across sections.
+    ram_used: u64,
 }
 
 impl State {
-    fn allocated_bytes(&self) -> u64 {
-        self.sections
-            .values()
-            .map(|section| section.next_slot * section.page_bytes())
-            .sum()
+    fn disk_held_bytes(&self) -> u64 {
+        self.sections.values().map(Section::disk_held_bytes).sum()
     }
 
     fn pages(&self) -> u64 {
-        self.sections
-            .values()
-            .map(|section| section.pages.len() as u64)
-            .sum()
+        self.sections.values().map(Section::held_pages).sum()
     }
 
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock
     }
+
+    /// The section holding the pool's least recently used disk page.
+    fn oldest_disk(&self) -> Option<ModelFingerprint> {
+        self.sections
+            .iter()
+            .filter_map(|(fingerprint, section)| {
+                section
+                    .lru
+                    .first_key_value()
+                    .map(|(stamp, _)| (*stamp, *fingerprint))
+            })
+            .min()
+            .map(|(_, fingerprint)| fingerprint)
+    }
+
+    /// The pool's least recently used RAM pages, oldest first, until they add up to `bytes`.
+    fn oldest_ram(&self, bytes: u64) -> Vec<Demotion> {
+        let mut heads: Vec<_> = self
+            .sections
+            .iter()
+            .map(|(fingerprint, section)| {
+                (*fingerprint, section, section.ram_lru.iter().peekable())
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut taken = 0u64;
+        while taken < bytes {
+            let Some(next) = heads
+                .iter_mut()
+                .filter_map(|(_, _, pages)| pages.peek().map(|(stamp, _)| **stamp))
+                .min()
+            else {
+                break;
+            };
+            for (fingerprint, section, pages) in &mut heads {
+                if pages.peek().is_some_and(|(stamp, _)| **stamp == next) {
+                    let (stamp, uid) = pages.next().expect("peeked");
+                    let entry = &section.ram[uid];
+                    taken += entry.payload.len() as u64;
+                    out.push(Demotion {
+                        fingerprint: *fingerprint,
+                        uid: *uid,
+                        digest: entry.digest,
+                        payload: Arc::clone(&entry.payload),
+                        stamp: *stamp,
+                    });
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A RAM page on its way down to disk.
+struct Demotion {
+    fingerprint: ModelFingerprint,
+    uid: PageUid,
+    digest: PageDigest,
+    payload: Arc<[u8]>,
+    stamp: u64,
 }
 
 /// One page of a put: its name, the digest that came with it, and its bytes.
@@ -576,12 +786,49 @@ pub struct PutPage<'a> {
     pub payload: &'a [u8],
 }
 
-/// The pool's disk tier.
+/// One section's share of a sync: the files written since the last one.
+struct SyncWork {
+    fingerprint: ModelFingerprint,
+    slabs: Vec<Arc<File>>,
+    wal: Option<Arc<File>>,
+}
+
+/// The bytes of a page a get found.
+#[derive(Debug, Clone)]
+pub enum PageBytes {
+    /// Shared with the RAM tier.
+    Ram(Arc<[u8]>),
+    /// Read from a slab file.
+    Disk(Vec<u8>),
+}
+
+impl PageBytes {
+    /// The page's bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Ram(bytes) => bytes,
+            Self::Disk(bytes) => bytes,
+        }
+    }
+
+    /// The tier the page came from.
+    #[must_use]
+    pub const fn tier(&self) -> PoolTier {
+        match self {
+            Self::Ram(_) => PoolTier::Ram,
+            Self::Disk(_) => PoolTier::Disk,
+        }
+    }
+}
+
+/// The pool's storage: every section, both tiers.
 pub struct PoolStore {
     root: PathBuf,
-    capacity_bytes: u64,
-    slab_bytes: u64,
+    options: StoreOptions,
     state: Mutex<State>,
+    /// One demotion pass at a time.
+    demote_gate: Mutex<()>,
     counters: Counters,
 }
 
@@ -589,7 +836,7 @@ impl std::fmt::Debug for PoolStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolStore")
             .field("root", &self.root)
-            .field("capacity_bytes", &self.capacity_bytes)
+            .field("options", &self.options)
             .finish_non_exhaustive()
     }
 }
@@ -598,12 +845,16 @@ fn no_section() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "the pool has no such section")
 }
 
+fn remove_record(slot: u64, uid: PageUid) -> [u8; WAL_RECORD_BYTES] {
+    encode_wal_record(WalKind::Remove, slot, uid, PageDigest([0; POOL_ID_BYTES]))
+}
+
 impl PoolStore {
     /// Opens the pool at a root directory, replaying every section's manifest.
     ///
     /// # Errors
     /// Returns an error when the root cannot be created or a section cannot be read.
-    pub fn open(root: &Path, capacity_bytes: u64, slab_bytes: u64) -> io::Result<Self> {
+    pub fn open(root: &Path, options: StoreOptions) -> io::Result<Self> {
         let sections_dir = root.join("sections");
         fs::create_dir_all(&sections_dir)?;
         let mut sections = HashMap::new();
@@ -622,9 +873,16 @@ impl PoolStore {
         }
         Ok(Self {
             root: root.to_path_buf(),
-            capacity_bytes,
-            slab_bytes: slab_bytes.max(1),
-            state: Mutex::new(State { sections, clock }),
+            options: StoreOptions {
+                slab_bytes: options.slab_bytes.max(1),
+                ..options
+            },
+            state: Mutex::new(State {
+                sections,
+                clock,
+                ram_used: 0,
+            }),
+            demote_gate: Mutex::new(()),
             counters: Counters::default(),
         })
     }
@@ -635,13 +893,19 @@ impl PoolStore {
         &self.root
     }
 
-    /// Bytes the disk tier may allocate.
+    /// What the pool was opened with.
     #[must_use]
-    pub const fn capacity_bytes(&self) -> u64 {
-        self.capacity_bytes
+    pub const fn options(&self) -> StoreOptions {
+        self.options
     }
 
-    /// The sections the pool holds, with the pages in each.
+    /// Bytes the disk tier's pages may take.
+    #[must_use]
+    pub const fn capacity_bytes(&self) -> u64 {
+        self.options.disk_bytes
+    }
+
+    /// The sections the pool holds, with the page size and the pages in each.
     #[must_use]
     pub fn sections(&self) -> Vec<(ModelFingerprint, u32, u64)> {
         let state = self.state.lock();
@@ -649,11 +913,7 @@ impl PoolStore {
             .sections
             .iter()
             .map(|(fingerprint, section)| {
-                (
-                    *fingerprint,
-                    section.meta.page_bytes,
-                    section.pages.len() as u64,
-                )
+                (*fingerprint, section.meta.page_bytes, section.held_pages())
             })
             .collect();
         out.sort_unstable();
@@ -689,10 +949,12 @@ impl PoolStore {
                 }));
             }
         } else {
+            let slot_bytes = u64::from(hello.page_bytes).div_ceil(SLOT_ALIGN) * SLOT_ALIGN;
             let meta = SectionMeta {
                 page_bytes: hello.page_bytes,
+                slot_bytes,
                 layout_version: hello.layout_version,
-                slots_per_slab: (self.slab_bytes / u64::from(hello.page_bytes)).max(1),
+                slots_per_slab: (self.options.slab_bytes / slot_bytes).max(1),
             };
             let section = Section::create(section_dir(&self.root, fingerprint), meta)?;
             state.sections.insert(fingerprint, section);
@@ -700,28 +962,41 @@ impl PoolStore {
         Ok(HelloReply {
             protocol_version: PROTOCOL_VERSION,
             page_bytes: hello.page_bytes,
-            section_pages: state.sections[&fingerprint].pages.len() as u64,
+            section_pages: state.sections[&fingerprint].held_pages(),
             pool_pages: state.pages(),
-            capacity_bytes: self.capacity_bytes,
+            capacity_bytes: self.options.disk_bytes,
+            ram_capacity_bytes: self.options.ram_bytes,
         })
     }
 
-    /// Which of a list of pages the section holds. Asking is not a use: recency is unchanged.
+    /// Where each of a list of pages is, the RAM tier first. Asking is not a use: recency is
+    /// unchanged.
     ///
     /// # Errors
     /// Returns `NotFound` when the section was never opened.
-    pub fn probe(&self, fingerprint: ModelFingerprint, uids: &[PageUid]) -> io::Result<Vec<bool>> {
+    pub fn probe(
+        &self,
+        fingerprint: ModelFingerprint,
+        uids: &[PageUid],
+    ) -> io::Result<Vec<Option<PoolTier>>> {
         let state = self.state.lock();
         let section = state.sections.get(&fingerprint).ok_or_else(no_section)?;
         Ok(uids
             .iter()
-            .map(|uid| section.pages.contains_key(uid))
+            .map(|uid| {
+                if section.ram.contains_key(uid) {
+                    Some(PoolTier::Ram)
+                } else if section.pages.contains_key(uid) {
+                    Some(PoolTier::Disk)
+                } else {
+                    None
+                }
+            })
             .collect())
     }
 
-    /// Reads one page, checked against the digest it was admitted with.
-    ///
-    /// A page whose stored bytes no longer match is removed and reported as absent.
+    /// Reads one page. A page read from disk is checked against the digest it was admitted
+    /// with, and one whose stored bytes no longer match is removed and reported as absent.
     ///
     /// # Errors
     /// Returns `NotFound` when the section was never opened, and any error from the slab file.
@@ -729,7 +1004,7 @@ impl PoolStore {
         &self,
         fingerprint: ModelFingerprint,
         uid: PageUid,
-    ) -> io::Result<Option<(PageDigest, Vec<u8>)>> {
+    ) -> io::Result<Option<(PageDigest, PageBytes)>> {
         self.counters.gets.fetch_add(1, Ordering::Relaxed);
         let (entry, file, offset, page_bytes) = {
             let mut state = self.state.lock();
@@ -738,6 +1013,14 @@ impl PoolStore {
                 .sections
                 .get_mut(&fingerprint)
                 .ok_or_else(no_section)?;
+            if let Some(held) = section.ram.get(&uid) {
+                let found = (held.digest, PageBytes::Ram(Arc::clone(&held.payload)));
+                section.touch_ram(uid, stamp);
+                section.touch(uid, stamp);
+                self.counters.get_hits.fetch_add(1, Ordering::Relaxed);
+                self.counters.ram_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(found));
+            }
             let Some(entry) = section.pages.get(&uid).copied() else {
                 return Ok(None);
             };
@@ -745,8 +1028,9 @@ impl PoolStore {
             let (file, offset) = section.slab(entry.slot)?;
             (entry, file, offset, section.meta.page_bytes as usize)
         };
-        // Read without the lock. If the page is evicted and its slot reused meanwhile, the
-        // digest below does not match and the answer is a miss, which is also the truth.
+        // Read without the lock. If the page is evicted and its slot reused or given back
+        // meanwhile, the digest below does not match and the answer is a miss, which is also
+        // the truth.
         let mut payload = vec![0u8; page_bytes];
         let intact = match file.read_exact_at(&mut payload, offset) {
             Ok(()) => PageDigest::of(&payload) == entry.digest,
@@ -755,7 +1039,7 @@ impl PoolStore {
         };
         if intact {
             self.counters.get_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some((entry.digest, payload)));
+            return Ok(Some((entry.digest, PageBytes::Disk(payload))));
         }
         let mut state = self.state.lock();
         if let Some(section) = state.sections.get_mut(&fingerprint)
@@ -763,15 +1047,10 @@ impl PoolStore {
         {
             // Still the same page in the same slot, so the bytes on disk are wrong.
             section.forget(uid);
-            section.free.push(entry.slot);
+            section.release_slot(entry.slot);
             // Best effort: a removal that misses the manifest only means a later replay admits
             // the page again and the next get finds the same mismatch.
-            let _ = section.append(&[encode_wal_record(
-                WalKind::Remove,
-                entry.slot,
-                uid,
-                PageDigest([0; POOL_ID_BYTES]),
-            )]);
+            let _ = section.append(&[remove_record(entry.slot, uid)]);
             self.counters
                 .digest_mismatches
                 .fetch_add(1, Ordering::Relaxed);
@@ -779,7 +1058,11 @@ impl PoolStore {
         Ok(None)
     }
 
-    /// Stores a batch of pages. Every page answered [PutStatus::Stored] is durable on return.
+    /// Stores a batch of pages in the tier asked for.
+    ///
+    /// A put into the RAM tier of a pool that has none, or of a page larger than that tier,
+    /// goes to disk. Every page answered [PutStatus::Stored] is in the pool on return; under
+    /// [Durability::Strict] a page stored on disk is durable as well.
     ///
     /// # Errors
     /// Returns `NotFound` when the section was never opened, `InvalidInput` for a payload of
@@ -788,7 +1071,160 @@ impl PoolStore {
     pub fn put(
         &self,
         fingerprint: ModelFingerprint,
+        tier: PoolTier,
         pages: &[PutPage<'_>],
+    ) -> io::Result<Vec<PutStatus>> {
+        let page_bytes = {
+            let state = self.state.lock();
+            let section = state.sections.get(&fingerprint).ok_or_else(no_section)?;
+            section.page_bytes()
+        };
+        if pages
+            .iter()
+            .any(|page| page.payload.len() as u64 != page_bytes)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a put payload is not one page long",
+            ));
+        }
+        let statuses = if tier == PoolTier::Ram && self.options.ram_bytes >= page_bytes {
+            let statuses = self.put_ram(fingerprint, pages)?;
+            self.make_ram_room(self.options.ram_bytes);
+            statuses
+        } else {
+            self.put_disk(fingerprint, pages, None)?
+        };
+        for status in &statuses {
+            let counter = match status {
+                PutStatus::Stored => &self.counters.puts,
+                PutStatus::Exists => &self.counters.put_dedups,
+                PutStatus::Full | PutStatus::DigestMismatch => &self.counters.put_refusals,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(statuses)
+    }
+
+    fn put_ram(
+        &self,
+        fingerprint: ModelFingerprint,
+        pages: &[PutPage<'_>],
+    ) -> io::Result<Vec<PutStatus>> {
+        // Hash and copy before the lock is taken.
+        let staged: Vec<Option<Arc<[u8]>>> = pages
+            .iter()
+            .map(|page| (PageDigest::of(page.payload) == page.digest).then(|| page.payload.into()))
+            .collect();
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
+        let section = state
+            .sections
+            .get_mut(&fingerprint)
+            .ok_or_else(no_section)?;
+        let mut statuses = Vec::with_capacity(pages.len());
+        for (page, payload) in pages.iter().zip(staged) {
+            let Some(payload) = payload else {
+                statuses.push(PutStatus::DigestMismatch);
+                continue;
+            };
+            state.clock += 1;
+            let stamp = state.clock;
+            if section.ram.contains_key(&page.uid) || section.pages.contains_key(&page.uid) {
+                section.touch_ram(page.uid, stamp);
+                section.touch(page.uid, stamp);
+                statuses.push(PutStatus::Exists);
+                continue;
+            }
+            state.ram_used += payload.len() as u64;
+            section.ram.insert(
+                page.uid,
+                RamEntry {
+                    digest: page.digest,
+                    payload,
+                    stamp,
+                },
+            );
+            section.ram_lru.insert(stamp, page.uid);
+            statuses.push(PutStatus::Stored);
+        }
+        Ok(statuses)
+    }
+
+    /// Moves the least recently used RAM pages down to disk until the tier holds at most
+    /// `budget` bytes. Returns how many pages left the RAM tier.
+    ///
+    /// A page stays readable from memory until its disk copy is admitted. A page the disk
+    /// tier will not take is dropped all the same: the pool can only lose cache hits.
+    pub fn make_ram_room(&self, budget: u64) -> u64 {
+        if self.state.lock().ram_used <= budget {
+            return 0;
+        }
+        let _one_pass = self.demote_gate.lock();
+        // Go a little under the budget, so not every put that follows demotes again.
+        let target = budget - budget / 16;
+        let mut moved = 0u64;
+        loop {
+            let victims = {
+                let state = self.state.lock();
+                if state.ram_used <= budget {
+                    break;
+                }
+                state.oldest_ram(state.ram_used - target)
+            };
+            if victims.is_empty() {
+                break;
+            }
+            let mut at = 0;
+            while at < victims.len() {
+                let fingerprint = victims[at].fingerprint;
+                let run = victims[at..]
+                    .iter()
+                    .take_while(|victim| victim.fingerprint == fingerprint)
+                    .count();
+                let batch = &victims[at..at + run];
+                let pages: Vec<PutPage<'_>> = batch
+                    .iter()
+                    .map(|victim| PutPage {
+                        uid: victim.uid,
+                        digest: victim.digest,
+                        payload: &victim.payload,
+                    })
+                    .collect();
+                let stamps: Vec<u64> = batch.iter().map(|victim| victim.stamp).collect();
+                if let Err(error) = self.put_disk(fingerprint, &pages, Some(&stamps)) {
+                    tracing::warn!(%error, "kvpd could not move RAM pages down to disk; they are dropped");
+                }
+                at += run;
+            }
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
+            for victim in &victims {
+                let Some(section) = state.sections.get_mut(&victim.fingerprint) else {
+                    continue;
+                };
+                if section
+                    .ram
+                    .get(&victim.uid)
+                    .is_some_and(|held| Arc::ptr_eq(&held.payload, &victim.payload))
+                {
+                    section.forget_ram(victim.uid);
+                    state.ram_used -= victim.payload.len() as u64;
+                    moved += 1;
+                }
+            }
+        }
+        self.counters.demotions.fetch_add(moved, Ordering::Relaxed);
+        moved
+    }
+
+    /// Stores pages in the disk tier. `stamps`, when given, are the recency the pages keep
+    /// (a page moved down from RAM is as old as it was there).
+    fn put_disk(
+        &self,
+        fingerprint: ModelFingerprint,
+        pages: &[PutPage<'_>],
+        stamps: Option<&[u64]>,
     ) -> io::Result<Vec<PutStatus>> {
         struct Reserved {
             index: usize,
@@ -796,6 +1232,7 @@ impl PoolStore {
             file: Arc<File>,
             offset: u64,
         }
+        let strict = self.options.durability == Durability::Strict;
         let mut statuses = vec![PutStatus::Stored; pages.len()];
         // Digests are checked before anything is reserved: a payload that is not what its
         // sender hashed must never reach a slot.
@@ -819,63 +1256,66 @@ impl PoolStore {
         {
             let mut guard = self.state.lock();
             let state = &mut *guard;
-            let mut allocated = state.allocated_bytes();
-            let clock = &mut state.clock;
-            let section = state
-                .sections
-                .get_mut(&fingerprint)
-                .ok_or_else(no_section)?;
-            section.refuse_broken()?;
-            let page_bytes = section.page_bytes();
-            if pages
-                .iter()
-                .any(|page| page.payload.len() as u64 != page_bytes)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "a put payload is not one page long",
-                ));
-            }
+            let slot_bytes = {
+                let section = state.sections.get(&fingerprint).ok_or_else(no_section)?;
+                section.refuse_broken()?;
+                section.meta.slot_bytes
+            };
             let planned = (|| -> io::Result<()> {
                 let mut seen: HashSet<PageUid> = HashSet::new();
                 for (index, page) in pages.iter().enumerate() {
                     if statuses[index] != PutStatus::Stored {
                         continue;
                     }
+                    let section = state.sections.get_mut(&fingerprint).expect("checked above");
                     if section.pages.contains_key(&page.uid) || seen.contains(&page.uid) {
-                        *clock += 1;
-                        section.touch(page.uid, *clock);
+                        if stamps.is_none() {
+                            state.clock += 1;
+                            section.touch(page.uid, state.clock);
+                        }
                         statuses[index] = PutStatus::Exists;
                         continue;
                     }
-                    let slot = if let Some(slot) = section.free.pop() {
-                        slot
-                    } else if allocated + page_bytes <= self.capacity_bytes {
-                        allocated += page_bytes;
-                        section.next_slot += 1;
-                        section.next_slot - 1
-                    } else if let Some((_, victim)) = section.lru.pop_first() {
-                        // Full: the section's least recently used page gives up its slot.
-                        let entry = section.pages.remove(&victim).expect("lru and pages agree");
-                        section.append(&[encode_wal_record(
-                            WalKind::Remove,
-                            entry.slot,
-                            victim,
-                            PageDigest([0; POOL_ID_BYTES]),
-                        )])?;
+                    // Find a slot inside the budget, evicting the pool's least recently used
+                    // disk pages, whichever section they are in, until one fits.
+                    let slot = loop {
+                        if state.disk_held_bytes() + slot_bytes <= self.options.disk_bytes {
+                            let section =
+                                state.sections.get_mut(&fingerprint).expect("checked above");
+                            break Some(section.free.pop().unwrap_or_else(|| {
+                                section.next_slot += 1;
+                                section.next_slot - 1
+                            }));
+                        }
+                        let Some(owner) = state.oldest_disk() else {
+                            break None;
+                        };
+                        let victim = state.sections.get_mut(&owner).expect("named by the scan");
+                        let (_, uid) = victim.lru.pop_first().expect("named by the scan");
+                        let entry = victim.pages.remove(&uid).expect("lru and pages agree");
+                        victim.append(&[remove_record(entry.slot, uid)])?;
                         self.counters.evictions.fetch_add(1, Ordering::Relaxed);
-                        entry.slot
-                    } else {
+                        if owner == fingerprint {
+                            // The section's own page: its slot is taken over as it is.
+                            break Some(entry.slot);
+                        }
+                        victim.release_slot(entry.slot);
+                    };
+                    let Some(slot) = slot else {
                         statuses[index] = PutStatus::Full;
                         continue;
                     };
+                    let section = state.sections.get_mut(&fingerprint).expect("checked above");
                     match section.slab(slot) {
-                        Ok((file, offset)) => reserved.push(Reserved {
-                            index,
-                            slot,
-                            file,
-                            offset,
-                        }),
+                        Ok((file, offset)) => {
+                            section.reserved += 1;
+                            reserved.push(Reserved {
+                                index,
+                                slot,
+                                file,
+                                offset,
+                            });
+                        }
                         Err(error) => {
                             section.free.push(slot);
                             return Err(error);
@@ -883,18 +1323,24 @@ impl PoolStore {
                     }
                     seen.insert(page.uid);
                 }
-                // Every removal so far (evictions here, deletes before) is made durable before
-                // a freed slot is written again, so the manifest never names a uid over bytes
-                // that belong to another.
-                section.sync_wal()
+                if strict {
+                    // Every removal so far is made durable before a freed slot is written
+                    // again, so the manifest never names a uid over another page's bytes.
+                    for section in state.sections.values_mut() {
+                        section.sync_wal()?;
+                    }
+                }
+                Ok(())
             })();
             if let Err(error) = planned {
+                let section = state.sections.get_mut(&fingerprint).expect("checked above");
+                section.reserved -= reserved.len() as u64;
                 section.free.extend(reserved.iter().map(|slot| slot.slot));
                 return Err(error);
             }
         }
 
-        // Phase two, without the lock: payloads into their slots, and onto stable storage.
+        // Phase two, without the lock: payloads into their slots.
         let written = (|| -> io::Result<()> {
             let mut touched: Vec<&Arc<File>> = Vec::new();
             for slot in &reserved {
@@ -904,20 +1350,23 @@ impl PoolStore {
                     touched.push(&slot.file);
                 }
             }
-            for file in touched {
-                file.sync_data()?;
+            if strict {
+                for file in touched {
+                    file.sync_data()?;
+                }
             }
             Ok(())
         })();
 
-        // Phase three, under the lock again: the manifest learns of the pages, durably, and
-        // only then does the index.
+        // Phase three, under the lock again: the manifest learns of the pages, and only then
+        // does the index.
         let mut guard = self.state.lock();
         let state = &mut *guard;
         let section = state
             .sections
             .get_mut(&fingerprint)
             .ok_or_else(no_section)?;
+        section.reserved -= reserved.len() as u64;
         let admitted = written.and_then(|()| {
             let records: Vec<_> = reserved
                 .iter()
@@ -927,18 +1376,26 @@ impl PoolStore {
                 })
                 .collect();
             section.append(&records)?;
-            section.sync_wal()
+            if strict {
+                section.sync_wal()?;
+            }
+            Ok(())
         });
         if let Err(error) = admitted {
             // Nothing was admitted, and the slots go back. A record that reached the manifest
-            // all the same is harmless: its payload was durable first, and if its slot is given
-            // to another page the later record wins at replay.
+            // all the same is harmless: if its slot is given to another page the later record
+            // wins at replay, and a read checks the digest whatever the manifest says.
             section.free.extend(reserved.iter().map(|slot| slot.slot));
             return Err(error);
         }
         for slot in &reserved {
-            state.clock += 1;
-            let stamp = state.clock;
+            let stamp = match stamps {
+                Some(stamps) => stamps[slot.index],
+                None => {
+                    state.clock += 1;
+                    state.clock
+                }
+            };
             let page = &pages[slot.index];
             section.pages.insert(
                 page.uid,
@@ -949,59 +1406,178 @@ impl PoolStore {
                 },
             );
             section.lru.insert(stamp, page.uid);
+            if !strict {
+                section.mark_dirty(&slot.file);
+            }
         }
         section.compact_if_stale()?;
-        for status in &statuses {
-            let counter = match status {
-                PutStatus::Stored => &self.counters.puts,
-                PutStatus::Exists => &self.counters.put_dedups,
-                PutStatus::Full | PutStatus::DigestMismatch => &self.counters.put_refusals,
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
         Ok(statuses)
     }
 
-    /// Removes pages, returning how many the section held.
+    /// Removes pages from both tiers, returning how many the section held.
     ///
     /// # Errors
     /// Returns `NotFound` when the section was never opened, and any error from the manifest.
     pub fn delete(&self, fingerprint: ModelFingerprint, uids: &[PageUid]) -> io::Result<u32> {
-        let mut state = self.state.lock();
+        let mut guard = self.state.lock();
+        let state = &mut *guard;
         let section = state
             .sections
             .get_mut(&fingerprint)
             .ok_or_else(no_section)?;
         let mut records = Vec::new();
+        let mut removed = 0u32;
         for uid in uids {
-            if let Some(entry) = section.forget(*uid) {
-                section.free.push(entry.slot);
-                records.push(encode_wal_record(
-                    WalKind::Remove,
-                    entry.slot,
-                    *uid,
-                    PageDigest([0; POOL_ID_BYTES]),
-                ));
+            let in_ram = section.forget_ram(*uid);
+            if let Some(entry) = &in_ram {
+                state.ram_used -= entry.payload.len() as u64;
+            }
+            let on_disk = section.forget(*uid);
+            if let Some(entry) = on_disk {
+                section.release_slot(entry.slot);
+                records.push(remove_record(entry.slot, *uid));
+            }
+            if in_ram.is_some() || on_disk.is_some() {
+                removed += 1;
             }
         }
         section.append(&records)?;
-        let removed = records.len() as u32;
         self.counters
             .deletes
             .fetch_add(u64::from(removed), Ordering::Relaxed);
         Ok(removed)
     }
 
-    /// Makes every section's manifest durable, removals included.
+    /// Copies the section's most recently used disk pages up into the RAM tier until the
+    /// section has `bytes` there, and returns how many pages moved up.
+    ///
+    /// This is what warms a model that is about to be served: its pages come up while another
+    /// model is still serving, and that model's least recently used RAM pages go down to make
+    /// room.
     ///
     /// # Errors
-    /// Returns any error from a manifest file.
-    pub fn sync(&self) -> io::Result<()> {
-        let mut state = self.state.lock();
-        for section in state.sections.values_mut() {
-            section.sync_wal()?;
+    /// Returns `NotFound` when the section was never opened, and any error from a slab file.
+    pub fn prepare(&self, fingerprint: ModelFingerprint, bytes: u64) -> io::Result<u64> {
+        let wanted = bytes.min(self.options.ram_bytes);
+        let (picks, page_bytes) = {
+            let mut guard = self.state.lock();
+            let section = guard
+                .sections
+                .get_mut(&fingerprint)
+                .ok_or_else(no_section)?;
+            let page_bytes = section.page_bytes();
+            let have = section.ram.len() as u64 * page_bytes;
+            let count = (wanted.saturating_sub(have) / page_bytes.max(1)) as usize;
+            let uids: Vec<PageUid> = section
+                .lru
+                .values()
+                .rev()
+                .filter(|uid| !section.ram.contains_key(uid))
+                .take(count)
+                .copied()
+                .collect();
+            let mut picks = Vec::with_capacity(uids.len());
+            for uid in uids {
+                let entry = section.pages[&uid];
+                let (file, offset) = section.slab(entry.slot)?;
+                picks.push((uid, entry, file, offset));
+            }
+            (picks, page_bytes as usize)
+        };
+        let mut warmed = 0u64;
+        for (uid, entry, file, offset) in picks {
+            let mut payload = vec![0u8; page_bytes];
+            match file.read_exact_at(&mut payload, offset) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => continue,
+                Err(error) => return Err(error),
+            }
+            if PageDigest::of(&payload) != entry.digest {
+                // Left for the next get to find and remove.
+                continue;
+            }
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
+            let Some(section) = state.sections.get_mut(&fingerprint) else {
+                break;
+            };
+            // Still the page that was read, and not brought up by someone else meanwhile.
+            if section.pages.get(&uid).map(|held| held.slot) != Some(entry.slot)
+                || section.ram.contains_key(&uid)
+            {
+                continue;
+            }
+            state.clock += 1;
+            let stamp = state.clock;
+            state.ram_used += payload.len() as u64;
+            section.ram.insert(
+                uid,
+                RamEntry {
+                    digest: entry.digest,
+                    payload: payload.into(),
+                    stamp,
+                },
+            );
+            section.ram_lru.insert(stamp, uid);
+            warmed += 1;
         }
-        Ok(())
+        self.make_ram_room(self.options.ram_bytes);
+        Ok(warmed)
+    }
+
+    /// Makes everything written so far durable: slab files first, then manifests.
+    ///
+    /// # Errors
+    /// Returns the first error from a slab file or a manifest. A manifest that could not be
+    /// synced leaves its section refusing writes until a restart.
+    pub fn sync(&self) -> io::Result<()> {
+        let work: Vec<SyncWork> = {
+            let mut state = self.state.lock();
+            state
+                .sections
+                .iter_mut()
+                .filter(|(_, section)| !section.broken)
+                .map(|(fingerprint, section)| {
+                    let wal = section.wal_dirty.then(|| Arc::clone(&section.wal));
+                    section.wal_dirty = false;
+                    SyncWork {
+                        fingerprint: *fingerprint,
+                        slabs: std::mem::take(&mut section.dirty_slabs),
+                        wal,
+                    }
+                })
+                .collect()
+        };
+        let mut first = None;
+        for SyncWork {
+            fingerprint,
+            slabs,
+            wal,
+        } in work
+        {
+            let outcome = slabs
+                .iter()
+                .try_for_each(|file| file.sync_data())
+                .and_then(|()| wal.map_or(Ok(()), |wal| wal.sync_data()));
+            if let Err(error) = outcome {
+                // After a failed sync nothing is known about what reached the disk.
+                if let Some(section) = self.state.lock().sections.get_mut(&fingerprint) {
+                    section.broken = true;
+                }
+                first.get_or_insert(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// What a pool does before it stops on purpose: every RAM page goes down to disk, and
+    /// everything is made durable.
+    ///
+    /// # Errors
+    /// Returns any error from [PoolStore::sync].
+    pub fn settle(&self) -> io::Result<()> {
+        self.make_ram_room(0);
+        self.sync()
     }
 
     /// The pool's counters, with one section's page count.
@@ -1012,10 +1588,10 @@ impl PoolStore {
         PoolStat {
             section_pages: fingerprint
                 .and_then(|fingerprint| state.sections.get(&fingerprint))
-                .map_or(0, |section| section.pages.len() as u64),
+                .map_or(0, Section::held_pages),
             pool_pages: state.pages(),
-            capacity_bytes: self.capacity_bytes,
-            used_bytes: state.allocated_bytes(),
+            capacity_bytes: self.options.disk_bytes,
+            used_bytes: state.disk_held_bytes(),
             puts: load(&self.counters.puts),
             put_dedups: load(&self.counters.put_dedups),
             put_refusals: load(&self.counters.put_refusals),
@@ -1024,6 +1600,10 @@ impl PoolStore {
             digest_mismatches: load(&self.counters.digest_mismatches),
             evictions: load(&self.counters.evictions),
             deletes: load(&self.counters.deletes),
+            ram_capacity_bytes: self.options.ram_bytes,
+            ram_used_bytes: state.ram_used,
+            ram_hits: load(&self.counters.ram_hits),
+            demotions: load(&self.counters.demotions),
         }
     }
 }

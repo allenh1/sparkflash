@@ -190,6 +190,7 @@ use sparkflash_comm::control::*;
 mod dense_parity;
 pub(crate) mod dynamic;
 mod dynamic_host;
+pub mod kv_pool;
 mod pack;
 mod recurrence;
 pub use recurrence::{RECURRENCE_DEFAULT_PORT, RecurrenceNet, RecurrenceServeOptions};
@@ -653,6 +654,9 @@ pub struct ServeOptions {
     /// Unset takes the arm's laptop slice; a node with more room under the weights raises it
     /// rather than shortening the context.
     pub kv_budget_gib: Option<usize>,
+    /// The remote KV pool this serve keeps its sequence states in, when `--kv-pool` (or
+    /// `SPARKFLASH_POOL`) names one. See [kv_pool].
+    pub kv_pool: Option<kv_pool::KvPoolOptions>,
     /// The element cap the reference pass applies to one tensor. Above it, a tensor is refused
     /// rather than materialised.
     ///
@@ -1169,6 +1173,32 @@ impl ServeOptions {
                 }
             }
         }
+        let kv_pool = kv_pool::KvPoolOptions::from_flags(
+            cli.kv_pool,
+            cli.kv_pool_secret_file,
+            cli.kv_pool_pages,
+            cli.kv_pool_uses.as_deref(),
+            cli.kv_pool_queue_mib,
+            cli.kv_pool_namespace,
+            cli.kv_pool_resume.as_deref(),
+        )?;
+        if kv_pool.is_some() {
+            // The pool keeps one process's sequence states: a group's ranks each hold a share
+            // of a state, and a fixture has no identity to keep one under.
+            let refused = [
+                (cli.synthetic, "--synthetic"),
+                (cli.tp4_rank.is_some(), "--tp4-rank"),
+                (cli.recurrence_rank.is_some(), "--recurrence-rank"),
+            ]
+            .into_iter()
+            .find_map(|(given, flag)| given.then_some(flag));
+            if let Some(flag) = refused {
+                return Err(format!(
+                    "--kv-pool cannot be combined with {flag}: the pool keeps the sequence \
+                     states of one process serving a checkpoint"
+                ));
+            }
+        }
         match (cli.synthetic, checkpoint) {
             (true, Some(_)) => Err(
                 "--synthetic and --checkpoint cannot both be given: --synthetic serves the tiny synthetic plan and --checkpoint serves a real sharded checkpoint, so choose one"
@@ -1191,6 +1221,7 @@ impl ServeOptions {
                 concurrency_set: cli.concurrency.is_some(),
                 fuse_batch,
                 kv_budget_gib: cli.kv_budget_gib,
+                kv_pool,
                 element_limit,
                 engine: cli.engine,
                 device_cubin: cli.device_cubin,
@@ -1421,6 +1452,40 @@ struct ServeArgs {
     /// worker count or window may then grow without the caches alone exhausting memory.
     #[arg(long, value_name = "GIB")]
     kv_budget_gib: Option<usize>,
+    /// The remote KV pool (a `kvpd`) this serve keeps its sequence states in.
+    ///
+    /// With it, a conversation's state is recorded to the pool when its request ends, a lane's
+    /// state is spilled there before another conversation takes the lane, and a prompt that
+    /// goes on from a state this process no longer holds takes it back instead of forwarding
+    /// its beginning again. The pool can only lose cache hits: with it away, every prompt is
+    /// forwarded as without it. Single-process serves on the tick engine use it; any other is
+    /// refused with the flag rather than served without it.
+    #[arg(long, value_name = "HOST:PORT", env = "SPARKFLASH_POOL")]
+    kv_pool: Option<String>,
+    /// The file holding the pool's shared secret, when the pool asks for one. The secret is
+    /// proven at the hello and never sent.
+    #[arg(long, value_name = "FILE", env = "SPARKFLASH_POOL_SECRET_FILE")]
+    kv_pool_secret_file: Option<String>,
+    /// The most pages this process may keep in the pool's disk tier; unset leaves the pool's
+    /// own budget as the only bound.
+    #[arg(long, value_name = "PAGES", env = "SPARKFLASH_POOL_PAGES")]
+    kv_pool_pages: Option<String>,
+    /// What the pool is used for, comma separated: resume, record, spill. Default all three.
+    #[arg(long, value_name = "USES", env = "SPARKFLASH_POOL_USES")]
+    kv_pool_uses: Option<String>,
+    /// How many MiB of state may wait in host memory for the network; a state that does not
+    /// fit is dropped (a lost hit) rather than making a request wait. Default 1024.
+    #[arg(long, value_name = "MIB", env = "SPARKFLASH_POOL_QUEUE_MIB")]
+    kv_pool_queue_mib: Option<usize>,
+    /// A name of the operator's own for this deployment's states: serves under different
+    /// namespaces never see each other's. Default empty.
+    #[arg(long, value_name = "NAME", env = "SPARKFLASH_POOL_NAMESPACE")]
+    kv_pool_namespace: Option<String>,
+    /// When a prompt takes its state from the pool: faster (the default) leaves a state where
+    /// it is when fetching it is estimated to take longer than forwarding its positions, by
+    /// the link's and the engine's measured rates; always takes every state the pool holds.
+    #[arg(long, value_name = "WHEN", env = "SPARKFLASH_POOL_RESUME")]
+    kv_pool_resume: Option<String>,
     /// The element cap the reference pass applies to one tensor; the default follows the source.
     ///
     /// `--synthetic` keeps the reference guard, [REFERENCE_TENSOR_LIMIT], which the tiny plan fits
@@ -5277,6 +5342,12 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
                 return serve_pack(&model, &options);
             }
         }
+    }
+    // Past this point is the V4.1 reference engine and its TP=4 group, neither of which hands a
+    // sequence's state out.
+    if options.kv_pool.is_some() {
+        eprintln!("sparkflash serve: {}", kv_pool::unused_refusal());
+        return ExitCode::from(EXIT_REFUSED);
     }
     #[cfg(feature = "tp4-serve")]
     if let ServeEngine::Tp4(tp4) = serve_engine(&options) {

@@ -2567,9 +2567,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "clap",
+ "libc",
  "parking_lot",
  "serde",
  "sparkflash-kv",
+ "sparkflash-model",
  "tempfile",
  "thiserror 2.0.21",
  "toml",

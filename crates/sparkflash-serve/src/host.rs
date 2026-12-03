@@ -763,6 +763,9 @@ struct Continuation {
     /// The session goes back to its rewind point ([ModelSession::rewind_prefix]) and forwards
     /// the prompt past it.
     rewound: bool,
+    /// The held ids are a state store's ([ModelSession::stored_spelling]), not the session's:
+    /// whether it takes them up is the session's to say once it has the prompt.
+    stored: bool,
 }
 
 impl Continuation {
@@ -773,6 +776,7 @@ impl Continuation {
         covered: 0,
         resume: false,
         rewound: false,
+        stored: false,
     };
 }
 
@@ -833,6 +837,7 @@ fn continuation(
         covered,
         resume,
         rewound: false,
+        stored: false,
     })
 }
 
@@ -864,7 +869,53 @@ fn rewound(kept: &Held, job: &Job, codec: &dyn PromptCodec, by_text: bool) -> Op
         covered,
         resume: false,
         rewound: true,
+        stored: false,
     })
+}
+
+/// How many times a fresh sequence's prompt is spelled again with a stored state's ids: once
+/// for every turn of the conversation whose prompt ended on an id the next turn merged.
+const STORED_SPELLINGS: usize = 64;
+
+/// How `job` continues a state the fresh `session`'s store holds under another spelling, when
+/// it does: the prompt with the stored ids in place of its own that spell the same bytes
+/// ([respelled_prompt]).
+///
+/// A conversation whose prompts each ended on an id the next turn merged was recorded once a
+/// turn, each state in the spelling the turn before left. So the prompt is spelled again for
+/// as long as the store names a longer state for the spelling so far.
+fn stored(session: &dyn ModelSession, codec: &dyn PromptCodec, job: &Job) -> Option<Continuation> {
+    if !job.images.is_empty() {
+        return None;
+    }
+    let prompt = job.prompt_tokens.as_slice();
+    let mut plan: Option<Continuation> = None;
+    for _ in 0..STORED_SPELLINGS {
+        let (handed, held) = plan.as_ref().map_or((prompt, 0), |plan| {
+            (plan.respelled.as_deref().unwrap_or(prompt), plan.held)
+        });
+        let Some(history) = session.stored_spelling(handed) else {
+            break;
+        };
+        if history.len() <= held {
+            break;
+        }
+        let Some((ids, covered)) = respelled_prompt(codec, &history, prompt) else {
+            break;
+        };
+        if ids.len() <= history.len() {
+            break;
+        }
+        plan = Some(Continuation {
+            respelled: Some(ids),
+            held: history.len(),
+            covered,
+            resume: false,
+            rewound: false,
+            stored: true,
+        });
+    }
+    plan
 }
 
 /// Whether `images` carry exactly the `held` images among those that start before `end`: every
@@ -1005,10 +1056,22 @@ fn run_request(
             let session = backend
                 .open_session()
                 .map_err(|error| format!("the backend could not open a sequence: {error}"))?;
-            (session, None, Continuation::COLD)
+            let plan = by_text
+                .then(|| stored(session.as_ref(), codec, &job))
+                .flatten()
+                .unwrap_or(Continuation::COLD);
+            (session, None, plan)
         }
     };
-    if let Some(ids) = &plan.respelled {
+    if let (true, Some(ids)) = (plan.stored, &plan.respelled) {
+        eprintln!(
+            "sparkflash serve: prefix reuse from the state store: the prompt spells a stored state's ids with others; {} stored ids stand for {} of its {}, {} to forward when the sequence takes the state up",
+            plan.held,
+            plan.covered,
+            job.prompt_tokens.len(),
+            ids.len() - plan.held,
+        );
+    } else if let Some(ids) = &plan.respelled {
         eprintln!(
             "sparkflash serve: prefix reuse by text: the prompt spells the held reply with other ids; {} held ids stand for {} of its {}, {} to forward",
             plan.held,
@@ -1086,8 +1149,9 @@ fn serve_request(
     };
     // The worker owns the decision, so the client learns the hit before the prefill runs and the
     // event stays first in the stream.
+    // A stored state is a hit only once the session has taken it up.
     if let Err(ending) = send(Reply::Started {
-        cached_tokens: plan.covered,
+        cached_tokens: if plan.stored { 0 } else { plan.covered },
     }) {
         return (Err(ending), None);
     }

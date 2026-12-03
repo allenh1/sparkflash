@@ -50,6 +50,8 @@ use std::sync::Arc;
 
 use sparkflash_model::backend::BackendError;
 use sparkflash_model::ledger::State;
+use sparkflash_kernels::cuda_driver::Deviceptr;
+use sparkflash_model::state::StateShape;
 use sparkflash_model::{TpPlan, argmax};
 use sparkflash_runtime::{
     Absent, ComputeDeclaration, Limits, NoVision, PartExec, PartHost, PassKind, PassMask,
@@ -61,7 +63,8 @@ use crate::config::KvCacheMode;
 
 use super::{
     DEVICE, DeviceShared, Edge, LANE_BATCH, OwnedScratch, PREFILL_BATCH, PREFILL_Q, Scratch,
-    StageCore, Step, TOKEN_ROWS, edge, embed_rows, floats, head_rows, logits_rows, mlp, schedule,
+    StageCore, Step, TOKEN_ROWS, cache_rows, edge, embed_rows, floats, head_rows, logits_rows,
+    mlp, schedule,
 };
 
 /// The single-process Dory arm, exposed to the shared runtime as a Walk.
@@ -94,6 +97,239 @@ impl PlanLane for StageCore {
 
     fn room(&self, positions: usize, _reset: bool) -> bool {
         positions <= self.shared().context
+    }
+
+    fn state_shape(&self) -> Option<StateShape> {
+        Some(StageCore::state_shape(self))
+    }
+
+    fn export_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        self.export_state_rows(first, count, out)
+    }
+
+    fn import_rows(&mut self, first: usize, count: usize, rows: &[u8]) -> Result<(), BackendError> {
+        self.import_state_rows(first, count, rows)
+    }
+
+    fn export_point(&mut self, at: usize) -> Result<Vec<u8>, BackendError> {
+        self.export_state_point(at)
+    }
+
+    fn import_point(&mut self, tokens: &[u32], point: &[u8]) -> Result<(), BackendError> {
+        self.import_state_point(tokens.len(), point)
+    }
+}
+
+/// One plane (the keys or the values) of one of a sequence's caches, as a state names it.
+#[derive(Debug, Clone, Copy)]
+struct StatePlane {
+    plane: Deviceptr,
+    /// The rows the plane holds: position `p`'s row is row `p % rows`.
+    rows: usize,
+    /// The block's window, when it slides.
+    window: Option<usize>,
+}
+
+/// A sequence's state outside it ([sparkflash_model::state]).
+///
+/// A full-attention block's cache keeps every position's row, so its keys and values are the
+/// state's rows. A sliding block's cache is a ring that keeps the window and one prompt chunk:
+/// its rows below the window are gone and nothing reads them, so the rows a prompt going on
+/// from a position reads ([StageCore::POINT_ROWS_PAST_WINDOW] past the window) are that
+/// position's point instead, carried with it and written back to the places in the ring the
+/// positions name.
+impl StageCore {
+    /// Rows before a block's window a point carries too: a prompt that goes on from a position
+    /// off a [PREFILL_Q] boundary re-runs its first tile's rows, whose key window is the
+    /// tile's first row's.
+    const POINT_ROWS_PAST_WINDOW: usize = PREFILL_Q;
+
+    fn kv_bytes(&self) -> usize {
+        let config = &self.shared.config;
+        config.num_key_value_heads * config.head_dim * 2
+    }
+
+    /// Every cache plane the sequence keeps, in block and slot order, the keys before the
+    /// values.
+    fn state_planes(&self) -> Vec<StatePlane> {
+        let kv = self.kv_bytes();
+        let mut planes = Vec::new();
+        for (block, slots) in self.shared.config.blocks.iter().zip(&self.caches) {
+            let rows = cache_rows(block, self.shared.context);
+            for keys in slots.iter().flatten() {
+                for plane in [*keys, keys.offset(rows * kv)] {
+                    planes.push(StatePlane {
+                        plane,
+                        rows,
+                        window: block.window,
+                    });
+                }
+            }
+        }
+        planes
+    }
+
+    fn state_shape(&self) -> StateShape {
+        let planes = self.state_planes();
+        let kv = self.kv_bytes();
+        let full = planes.iter().filter(|plane| plane.window.is_none()).count();
+        let windows: Vec<usize> = planes.iter().filter_map(|plane| plane.window).collect();
+        StateShape {
+            row_bytes: full * kv,
+            signature: format!(
+                "dory stage, layout 1: {full} full-attention planes of {kv} bytes a position; \
+                 sliding planes with windows {windows:?} in the point"
+            ),
+        }
+    }
+
+    fn state_error(error: String) -> BackendError {
+        BackendError::new(DEVICE, format!("the sequence's state: {error}"))
+    }
+
+    /// The context is this thread's and every launch on its null stream has run.
+    fn settle_device(&self) -> Result<(), BackendError> {
+        let cuda = &self.shared.cuda;
+        cuda.make_current()
+            .and_then(|()| cuda.synchronize())
+            .map_err(Self::state_error)
+    }
+
+    fn export_state_rows(
+        &self,
+        first: usize,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), BackendError> {
+        let kv = self.kv_bytes();
+        let planes = self.state_planes();
+        let full = planes.iter().filter(|plane| plane.window.is_none());
+        if first + count > self.position || out.len() != full.clone().count() * count * kv {
+            return Err(Self::state_error(format!(
+                "positions {first}..{} into {} byte(s) were asked of a sequence at {}",
+                first + count,
+                out.len(),
+                self.position
+            )));
+        }
+        self.settle_device()?;
+        for (plane, out) in full.zip(out.chunks_exact_mut((count * kv).max(1))) {
+            self.shared
+                .cuda
+                .copy_dtoh(out, &plane.plane.offset(first * kv))
+                .map_err(Self::state_error)?;
+        }
+        Ok(())
+    }
+
+    fn import_state_rows(
+        &mut self,
+        first: usize,
+        count: usize,
+        rows: &[u8],
+    ) -> Result<(), BackendError> {
+        let kv = self.kv_bytes();
+        let planes = self.state_planes();
+        let full = planes.iter().filter(|plane| plane.window.is_none());
+        if first + count > self.shared.context || rows.len() != full.clone().count() * count * kv {
+            return Err(Self::state_error(format!(
+                "{} byte(s) were handed for positions {first}..{} of a context of {}",
+                rows.len(),
+                first + count,
+                self.shared.context
+            )));
+        }
+        self.settle_device()?;
+        for (plane, rows) in full.zip(rows.chunks_exact((count * kv).max(1))) {
+            self.shared
+                .cuda
+                .copy_htod(&plane.plane.offset(first * kv), rows)
+                .map_err(Self::state_error)?;
+        }
+        Ok(())
+    }
+
+    /// The runs of a ring of `rows` rows that hold positions `[from, to)`, in position order:
+    /// each the ring row it starts at and its length.
+    fn ring_runs(rows: usize, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let mut position = from;
+        while position < to {
+            let row = position % rows;
+            let run = (rows - row).min(to - position);
+            runs.push((row, run));
+            position += run;
+        }
+        runs
+    }
+
+    /// The sliding planes' rows for the window before `at`, a plane after another in position
+    /// order. The sequence may stand past `at` by what the ring keeps beside its window.
+    fn export_state_point(&self, at: usize) -> Result<Vec<u8>, BackendError> {
+        // A ring keeps its window and one prompt chunk, so a sequence further past `at` than
+        // this has overwritten rows the point carries.
+        if at > self.position || self.position - at > PREFILL_BATCH - Self::POINT_ROWS_PAST_WINDOW
+        {
+            return Err(Self::state_error(format!(
+                "the window before position {at} was asked of a sequence at {}, whose sliding \
+                 caches no longer hold it",
+                self.position
+            )));
+        }
+        self.settle_device()?;
+        let kv = self.kv_bytes();
+        let mut point = Vec::new();
+        for plane in self.state_planes() {
+            let Some(window) = plane.window else { continue };
+            let from = at.saturating_sub(window + Self::POINT_ROWS_PAST_WINDOW);
+            for (row, run) in Self::ring_runs(plane.rows, from, at) {
+                let start = point.len();
+                point.resize(start + run * kv, 0);
+                self.shared
+                    .cuda
+                    .copy_dtoh(&mut point[start..], &plane.plane.offset(row * kv))
+                    .map_err(Self::state_error)?;
+            }
+        }
+        Ok(point)
+    }
+
+    /// Writes `point` ([Self::export_state_point] at `at`) into the sliding planes and stands
+    /// the sequence at `at`.
+    fn import_state_point(&mut self, at: usize, point: &[u8]) -> Result<(), BackendError> {
+        let kv = self.kv_bytes();
+        let planes = self.state_planes();
+        let wanted: usize = planes
+            .iter()
+            .filter_map(|plane| plane.window)
+            .map(|window| (window + Self::POINT_ROWS_PAST_WINDOW).min(at) * kv)
+            .sum();
+        if at > self.shared.context || point.len() != wanted {
+            return Err(Self::state_error(format!(
+                "{} byte(s) were handed for the windows before position {at}, which take {wanted}",
+                point.len()
+            )));
+        }
+        self.settle_device()?;
+        let mut from = 0usize;
+        for plane in planes {
+            let Some(window) = plane.window else { continue };
+            let first = at.saturating_sub(window + Self::POINT_ROWS_PAST_WINDOW);
+            for (row, run) in Self::ring_runs(plane.rows, first, at) {
+                self.shared
+                    .cuda
+                    .copy_htod(&plane.plane.offset(row * kv), &point[from..from + run * kv])
+                    .map_err(Self::state_error)?;
+                from += run * kv;
+            }
+        }
+        self.position = at;
+        Ok(())
     }
 }
 
