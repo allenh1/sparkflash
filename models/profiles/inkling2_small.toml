@@ -36,7 +36,7 @@ expert_down_bands = 4
 # That walk's per-slot rows travel as BF16: the typed activation is a BF16 value already, and each
 # slot's down row is rounded once before the mix. Half the bytes the passes write and read back
 # (the down rows alone were more than the down weights a pass reads). A declared bit change on
-# the owner's rule that this stack carries nothing wider than BF16 (D160); `f32` keeps the old
+# the owner's rule that nothing is carried wider than the producer carries it (D160); `f32` keeps the old
 # bits (SPARKFLASH_EXPERT_SLOT_ROWS).
 expert_slot_rows = "bf16"
 tensor_cores = true
