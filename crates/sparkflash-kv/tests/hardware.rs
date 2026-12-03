@@ -81,6 +81,7 @@ fn the_default_pool_can_be_instantiated_on_the_target_node() {
         nvme_pages: 256,
         swa_tail_slots: 4,
         nvme_path: Some(std::path::PathBuf::from(path)),
+        pool: None,
     };
     let cache = KvCache::new(config).expect("cache");
     assert_eq!(cache.snapshot().cache.total_kv_pages, 256);

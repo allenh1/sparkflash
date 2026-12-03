@@ -42,7 +42,10 @@
 //! * crate::cache wires them together. Its replay methods hold only the SWA lock, and the
 //!   store refuses a global-KV write from a replaying thread on both the publish path and
 //!   every backend it owns, so a bounded replay cannot touch cached global KV even by
-//!   accident.
+//!   accident;
+//! * crate::pool is the consumer side of the remote KV pool: a fourth tier below NVMe, on a
+//!   machine that stays on, which takes what NVMe spills, keeps what is recorded to it across
+//!   this node's reboots, and can only ever cost cache hits.
 
 pub mod cache;
 pub mod config;
@@ -54,6 +57,7 @@ pub mod fp4;
 pub mod layout;
 pub mod paged;
 pub mod plan;
+pub mod pool;
 pub mod radix;
 pub mod schedule;
 pub mod swa;
@@ -61,8 +65,8 @@ pub mod telemetry;
 pub mod tier;
 
 pub use cache::{
-    CacheOutcome, KvCache, KvCacheConfig, KvCacheSnapshot, Sequence, replay_layer_count,
-    usable_cached_tokens,
+    ArchiveOutcome, CacheOutcome, KvCache, KvCacheConfig, KvCacheSnapshot, ResumeOutcome, Sequence,
+    replay_layer_count, usable_cached_tokens,
 };
 pub use config::{
     CANDIDATE_BLOCK_SIZE, CANDIDATE_POSITIONS, CANDIDATE_SOURCE_LAYER, CANDIDATE_TOPK_BLOCKS,
@@ -94,6 +98,10 @@ pub use paged::{
     PagingError, SeqId, SequenceState,
 };
 pub use plan::{KvCacheStatsSnapshot, KvCacheTelemetry, PrefixMatchPlan};
+pub use pool::{
+    ModelFingerprint, PageDigest, PageUid, PageUidBook, PoolClient, PoolConfig, PoolDiskBackend,
+    PoolSnapshot, PoolTelemetry,
+};
 pub use radix::{InsertOutcome, NodeId, PrefixMatch, RadixTree, block_hash};
 pub use schedule::{
     CedSchedule, DECODER_FIRST_LAYER, ENCODER_LAST_LAYER, LayerSchedule, Publication,
