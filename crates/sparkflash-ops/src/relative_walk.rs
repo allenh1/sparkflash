@@ -129,13 +129,17 @@ impl RelativeWalk {
 
 /// The tensor-core walk's query positions a block (`SHARED_ATTN_Q`), keys a tile
 /// (`SHARED_ATTN_KEYS`), the head width it is built for, the relative state it takes
-/// (`RELATIVE_MMA_D_REL`), the f32 a row of a warp's bias tile (`RELATIVE_MMA_REL_STRIDE`) and
-/// the opt-in ceiling on one block's dynamic shared memory on sm_121.
+/// (`RELATIVE_MMA_D_REL`), the f32 a row of a warp's bias tile (`RELATIVE_MMA_REL_STRIDE`; the
+/// tile holds half the block's rows at a time), the query heads a kv head its launch bounds
+/// are built for (`RELATIVE_MMA_GROUPS`) and the opt-in ceiling on one block's dynamic shared
+/// memory on sm_121. At [MMA_GROUPS] heads on one plane a block takes under half an SM's shared
+/// memory and registers, so two run an SM: one left the SM idle while its key tile landed.
 const MMA_Q: usize = 16;
 const MMA_KEYS: usize = 32;
 const MMA_HEAD_DIM: usize = 128;
 const MMA_D_REL: usize = 16;
-const MMA_REL_STRIDE: usize = 52;
+const MMA_REL_STRIDE: usize = 36;
+const MMA_GROUPS: usize = 6;
 const MMA_SHARED_LIMIT: usize = 101_376;
 /// The key-scale and score launches' threads (32 * `RELATIVE_SCORE_WARPS`), the keys one block
 /// covers, and the most blocks a row's score launch takes along its keys (it strides its warps
@@ -143,8 +147,6 @@ const MMA_SHARED_LIMIT: usize = 101_376;
 const SCORE_BLOCK: u32 = 128;
 const SCORE_KEYS: usize = 16;
 const SCORE_GRID: u32 = 96;
-/// The query heads one KV group may hold (`RELATIVE_MAX_GROUPS`).
-const SCORE_GROUPS: usize = 8;
 /// The split-key walk's keys a run and threads a block (`RELATIVE_PART_KEYS`,
 /// `RELATIVE_PART_THREADS`).
 pub const PART_KEYS: usize = 256;
@@ -197,11 +199,11 @@ impl PromptPlanes {
 
 /// `relative_attn_mma`'s dynamic shared memory for `groups` query heads a kv head: q's BF16
 /// planes for the group's rows, a key and a value tile, the tile's key gains and value scales,
-/// and a bias tile a warp.
+/// and a bias tile of half the rows a warp.
 const fn mma_shared(groups: usize, planes: PromptPlanes) -> usize {
     (planes.count() * groups * MMA_Q + 2 * MMA_KEYS) * MMA_HEAD_DIM * 2
         + 2 * MMA_KEYS * 4
-        + groups * MMA_Q * MMA_REL_STRIDE * 4
+        + groups * (MMA_Q / 2) * MMA_REL_STRIDE * 4
 }
 
 /// The tensor-core walk's dynamic shared memory for `geometry`, or why the fast walks are not
@@ -209,7 +211,7 @@ const fn mma_shared(groups: usize, planes: PromptPlanes) -> usize {
 ///
 /// # Errors
 /// A head that is not [MMA_HEAD_DIM] wide, a relative state wider than [MMA_D_REL], or groups
-/// past [SCORE_GROUPS] or the shared-memory ceiling.
+/// past [MMA_GROUPS] or the shared-memory ceiling.
 pub fn fits(geometry: &RelativeGeometry, planes: PromptPlanes) -> Result<u32, String> {
     let groups = geometry.heads / geometry.kv_heads.max(1);
     if geometry.head_dim != MMA_HEAD_DIM {
@@ -226,9 +228,9 @@ pub fn fits(geometry: &RelativeGeometry, planes: PromptPlanes) -> Result<u32, St
         ));
     }
     let shared = mma_shared(groups, planes);
-    if groups == 0 || groups > SCORE_GROUPS || shared > MMA_SHARED_LIMIT {
+    if groups == 0 || groups > MMA_GROUPS || shared > MMA_SHARED_LIMIT {
         return Err(format!(
-            "the fast walks serve 1..={SCORE_GROUPS} query heads a kv head within \
+            "the fast walks serve 1..={MMA_GROUPS} query heads a kv head within \
              {MMA_SHARED_LIMIT} bytes of shared memory, and this rank holds {groups} ({shared} \
              bytes)"
         ));
@@ -907,6 +909,9 @@ mod tests {
             mma_shared(6, PromptPlanes::Split) - mma_shared(6, PromptPlanes::Bf16),
             6 * 16 * 128 * 2
         );
+        // On one plane two blocks share an SM's 100 KiB of shared memory.
+        assert!(2 * mma_shared(MMA_GROUPS, PromptPlanes::Bf16) <= 102_400);
+        assert!(fits(&geometry(14, 2, 128, 16), PromptPlanes::Bf16).is_err());
         assert_eq!(RelativeWalk::choose(None, &inkling), Ok(RelativeWalk::Fast));
         assert_eq!(
             RelativeWalk::choose(Some(""), &inkling),

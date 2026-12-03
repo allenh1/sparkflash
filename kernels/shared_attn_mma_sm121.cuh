@@ -47,6 +47,8 @@
 //                                        the softmax's opening maximum and this thread's share
 //                                        of the opening denominator for block row `row`
 //   tile(extra, warp, pos0, base, g, t4) once a key tile's scores are in, before any is read
+//   rows(extra, warp, half, g, t4)       before the logits of the thread's row g + 8 half are
+//                                        taken (half 0, then half 1)
 //   score(scaled, extra, warp, n, e, g, t4)
 //                                        the logit of score s[n][e] (rows g + 8 (e / 2), key
 //                                        8 n + 2 t4 + e % 2), given the dot over sqrt(D)
@@ -232,17 +234,24 @@ __device__ __forceinline__ void shared_attn_mma_body(
         // Scale and mask: thread rows g and g + 8, keys 8n + 2 t4 + {0, 1}.
         float x0 = -INFINITY, x1 = -INFINITY;
 #pragma unroll
-        for (int n = 0; n < 4; ++n) {
+        for (int half = 0; half < 2; ++half) {
+            policy.rows(extra, warp, half, g, t4);
+            const int row = g + 8 * half;
+            const int query = pos0 + row;
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int row = g + 8 * (e >> 1);
-                const int key = base + 8 * n + 2 * t4 + (e & 1);
-                const int query = pos0 + row;
-                const bool live = row < count_q && key <= query &&
-                                  (window == 0 || key + window > query);
-                s[n][e] = live ? policy.score(s[n][e] * score_scale, extra, warp, n, e, g, t4)
-                               : -INFINITY;
+            for (int n = 0; n < 4; ++n) {
+#pragma unroll
+                for (int e = 2 * half; e < 2 * half + 2; ++e) {
+                    const int key = base + 8 * n + 2 * t4 + (e & 1);
+                    const bool live = row < count_q && key <= query &&
+                                      (window == 0 || key + window > query);
+                    s[n][e] = live ? policy.score(s[n][e] * score_scale, extra, warp, n, e, g, t4)
+                                   : -INFINITY;
+                }
             }
+        }
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
             x0 = fmaxf(x0, fmaxf(s[n][0], s[n][1]));
             x1 = fmaxf(x1, fmaxf(s[n][2], s[n][3]));
         }
