@@ -1,11 +1,12 @@
 # Qwen3.8-Flash-Next (NVFP4)
 
 Status: **served at TP=1 on an RTX Spark (GB10), and at TP=2 and TP=4 over DGX Sparks
-([Tensor parallel](#tensor-parallel-tp2-and-tp4)), with a tensor-core prefill and the DFlash 2
-block drafter.** Version 2 changed the decode route for every world, but the speed rule measured
-it at world 1: the world-2 and world-4 numerics entries are retired with their tensor-core
-captures, so those boots report `unregistered` until a capture lands
-([the version 2 report](../numerics/qwen38/v2-token-kernels.md)). The pack is `sparkflash-model-qwen4-exp`, registered as
+([Tensor parallel](#tensor-parallel-tp2-and-tp4)), with a tensor-core prefill, the tensor-core
+decode (numerics version 3) and the DFlash 2 block drafter.** Version 2 served the token kernels
+for the speed rule's 2.45% at world 1, but they compute a row a tolerance off the tile's bits, so
+a resumed turn stopped matching a cold prefill; version 3 restores version 1's arithmetic on
+version 1's captures, for every world
+([the version 3 report](../numerics/qwen38/v3-tensor-core-decode.md)). The pack is `sparkflash-model-qwen4-exp`, registered as
 `nvidia/Qwen3.8-Flash-Next-NVFP4` (weight selector `qwen3.8-flash-next-nvfp4`). There is no host
 forward arm: the model runs on the device or not at all. The current rates are in
 [Where it stands](#where-it-stands); the sections after it record how the arm got there.
@@ -156,16 +157,17 @@ bytes in request order, from four threads at once.
 | `SPARKFLASH_QWEN4_PREFILL_MMA=0` | every chunk on the token kernels, at their 128-token chunk |
 | `SPARKFLASH_QWEN4_PREFILL_CHUNK=N` | tokens per chunk, clamped to 16..4,096 and, past 512, rounded down to a multiple of 512; the scratch is about 0.85 MiB a token |
 | `SPARKFLASH_QWEN4_PREFILL_PARTS=dense,experts,gdn` | which of the image's three paths a chunk may take, for bisecting a difference against the token kernels |
-| `SPARKFLASH_DECODE_MMA=off` | decode steps, verifies and chunks under 64 rows on the token kernels ([Decode on the tensor cores](#decode-on-the-tensor-cores)); the shipped default since numerics version 2, and the serving check refuses `on` |
+| `SPARKFLASH_DECODE_MMA=off` | decode steps, verifies and chunks under 64 rows on the token kernels ([Decode on the tensor cores](#decode-on-the-tensor-cores)); the shipped profile declares version 3's tensor-core decode, so `off` reports the configuration as overridden |
 
 ### Decode on the tensor cores
 
-**The shipped profile decodes on the token kernels since numerics version 2.** The speed rule
-measured the tensor-core route 2.45% behind the token kernels at the arm's default one lane, so
-`[decode] tensor_cores` is `false`, the arm's ledger row states the row GEMV, and the serving
-check refuses `decode.tensor_cores = true` ([v2-token-kernels.md](../numerics/qwen38/v2-token-kernels.md)).
-What follows describes the tensor-core route, which the plan still carries: `PrefillPlan::new(chunk,
-true)` puts every forward on the image, and a later route takes it back by passing the rule.
+**The shipped profile decodes on the tensor cores since numerics version 3.** Version 2 served
+the token kernels for the speed rule's 2.45% at one lane, but they compute a row a tolerance off
+the tile's bits, so a resumed turn stopped matching a cold prefill; version 3 restores version 1's
+arithmetic on version 1's own capture
+([v3-tensor-core-decode.md](../numerics/qwen38/v3-tensor-core-decode.md)). The FP8 release's own
+profile keeps the token-kernel decode (`decode.tensor_cores = false`). What follows describes the
+tensor-core route: `PrefillPlan::new(chunk, true)` puts every forward on the image.
 
 `[decode] tensor_cores` (the DeepSeek arm's switch, spelling and default,
 `SPARKFLASH_DECODE_MMA`) puts every forward on the tensor-core image: a decode step, a
@@ -1251,4 +1253,3 @@ resident size, and the server is the largest such task by construction. Two cons
 measurement as well as for serving: any compile, build or page-cache-heavy job moves decode
 throughput by 30-40% (15.5 tok/s idle against 8.3 contended) because both the PLE `pread` and the
 memory system are shared, and a benchmark taken during one is not comparable to one taken idle.
-

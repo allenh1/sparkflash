@@ -29,7 +29,7 @@ use std::fmt;
 /// One strategy the runtime offers an arm, in the order the ledger prints it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Strategy {
-    /// Several requests' rows in one walk (`sparkflash_runtime::FusedEngine`).
+    /// Several requests' rows in one walk ([sparkflash_runtime::TickEngine]).
     Lanes,
     /// A long prompt a chunk at a time between the decoders' steps.
     PromptParts,
@@ -217,10 +217,8 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::TensorCoreDecode,
-                State::Off(
-                    "row GEMV on Qwen3.8-Flash-Next (decode.tensor_cores=true is refused); \
-                     Qwen3.6-35B-A3B declares the tensor-core decode (its FP8 dense rows stay \
-                     on the tiled GEMV)",
+                State::Native(
+                    "few-row twins of the tile at every row count on Qwen3.8-Flash-Next's NVFP4 weights; Qwen3.8-Flash-Next-FP8 keeps the token kernels (decode.tensor_cores = false), and Qwen3.6-35B-A3B declares the tile's decode with its FP8 dense rows on the tiled GEMV",
                 ),
             ),
             (Strategy::Drafting, State::Native("DFlash 2 or MTP")),
@@ -344,7 +342,7 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             (
                 Strategy::Group,
                 State::Native(
-                    "a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows; a rank 0 that holds the vision tower keeps the fused group, whose request frame is ordered before its image encode",
+                    "a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows; a rank 0 that holds the vision tower sends its request frame before its own prompt start, whose image encode is a collective every rank joins, and names that start in the frame after it",
                 ),
             ),
         ],
@@ -353,13 +351,10 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
         arm: "Dory",
         weights_ids: &[crate::descriptor::DORY1_0_4B_BF16_WEIGHTS_ID],
         rows: &[
-            (
-                Strategy::Lanes,
-                State::Native("eight lanes, up to 32 rows a pass, a batch on every rank"),
-            ),
+            (Strategy::Lanes, State::Native("several segments a walk")),
             (
                 Strategy::PromptParts,
-                State::Native("chunks of up to 4096 rows between the other lanes' steps"),
+                State::Native("chunks from ChunkPolicy"),
             ),
             (
                 Strategy::TensorCorePrompt,
@@ -371,25 +366,18 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
                 Strategy::TensorCoreDecode,
                 State::Off("warp-dot row kernels; decode.tensor_cores=true is refused"),
             ),
-            (
-                Strategy::Drafting,
-                State::Native("loop-1 exit on the drafter rank while at most its lanes run"),
-            ),
-            (
-                Strategy::JointRounds,
-                State::Native("one verify walk over the ring's lanes"),
-            ),
-            (
-                Strategy::Runs,
-                State::Off("the ring hands back one token a lane"),
-            ),
+            (Strategy::Drafting, State::Off("no drafter configured")),
+            (Strategy::JointRounds, State::Off("no drafter configured")),
+            (Strategy::Runs, State::Off("no drafter configured")),
             (
                 Strategy::PrefixReuse,
-                State::Native("a prompt that extends a lane's sequence"),
+                State::Native("positional state, truncated to the prefix"),
             ),
             (
                 Strategy::Rewind,
-                State::Native("a prompt that goes back to the last prompt's end"),
+                State::Native(
+                    "a prompt that goes back to its last prompt's end, all but its last id",
+                ),
             ),
             (
                 Strategy::StoredArithmetic,
@@ -397,7 +385,7 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::Group,
-                State::Native("a rank ring: each rank runs its loops, rank 0 schedules"),
+                State::Off("a single process; the ring is its multi-rank shape"),
             ),
         ],
     },

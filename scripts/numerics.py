@@ -1014,6 +1014,115 @@ def entry_key(entry: dict) -> tuple:
     return tuple(entry[field] for field in KEY_FIELDS)
 
 
+_UNSET = object()
+
+
+def same_arithmetic(served: dict, head: dict, neutral: set) -> bool:
+    """Whether two profile settings agree on every field the neutral list does not hold.
+
+    A field the neutral list names is one an invariance gate holds to the same bits, so a
+    difference there is not a difference in arithmetic. Every other field - including one only
+    one side sets, because an absent field takes the arm's default and the default is part of
+    the arithmetic - has to agree.
+    """
+    fields = {name for name in (*served, *head) if name not in neutral}
+    return all(served.get(name, _UNSET) == head.get(name, _UNSET) for name in fields)
+
+
+def profile_at(commit: str, path: str) -> dict | None:
+    """One arm profile's settings as of `commit`, or None when that tree does not hold it."""
+    shown = git("show", f"{commit}:{path}", check=False)
+    if shown.returncode != 0:
+        return None
+    return profile_settings(shown.stdout, f"{commit}:{path}")
+
+
+def shallow_boundary(commit: str) -> bool:
+    """Whether `commit` looks parentless only because the clone is depth-limited.
+
+    A shallow clone reports the file as added by the boundary commit, whose tree is the change
+    that was cut, not the one the capture entered with; judging a capture under that profile
+    would refuse an honest revert in a shallow CI clone.
+    """
+    shallow = git("rev-parse", "--is-shallow-repository", check=False)
+    if shallow.returncode != 0 or shallow.stdout.decode().strip() != "true":
+        return False
+    listed = git("rev-parse", "--git-path", "shallow", check=False)
+    if listed.returncode != 0:
+        return False
+    path = Path(listed.stdout.decode().strip())
+    if not path.is_absolute():
+        path = REPO / path
+    try:
+        return commit in path.read_text().split()
+    except OSError:
+        return False
+
+
+def deepen_history() -> bool:
+    """Fetches the history a shallow clone cut, returning whether the clone is now complete."""
+    for fetch in (
+        ["fetch", "--unshallow", "--no-tags", "origin"],
+        ["fetch", "--no-tags", "origin"],
+    ):
+        git(*fetch, check=False)
+        shallow = git("rev-parse", "--is-shallow-repository", check=False)
+        if shallow.returncode == 0 and shallow.stdout.decode().strip() == "false":
+            return True
+    return False
+
+
+def capture_provenance(reference: str, path: str) -> tuple[str, dict] | None:
+    """The commit that introduced a capture, and the arm profile that commit served it with.
+
+    A reference card is committed with the change that produced it (the registry header), so the
+    profile in its adding commit is the arithmetic the captured bits were served by. `git log`
+    is newest-first; the oldest addition is the one the file entered history with, and a later
+    delete-and-re-add cannot move it. None when the history is not here to ask.
+    """
+    added = git("log", "--diff-filter=A", "--format=%H", "--", f"{NUMERICS}/{reference}", check=False)
+    if added.returncode != 0:
+        return None
+    commits = added.stdout.decode().split()
+    if not commits:
+        return None
+    if shallow_boundary(commits[-1]):
+        # The boundary commit is not where the capture entered; without the history to find
+        # that commit, the capture cannot be held to the profile it was served under.
+        if not deepen_history():
+            return None
+        added = git(
+            "log", "--diff-filter=A", "--format=%H", "--", f"{NUMERICS}/{reference}", check=False
+        )
+        commits = added.stdout.decode().split() if added.returncode == 0 else []
+        if not commits:
+            return None
+    introduced = commits[-1]
+    settings = profile_at(introduced, path)
+    return None if settings is None else (introduced, settings)
+
+
+def carries_its_capture(entry: dict, carried: set, path: str, head: dict, neutral: set) -> bool:
+    """Whether the capture this configuration names is the base's own and serves its arithmetic.
+
+    A declared revert names an earlier declaration's reference and fingerprint again, so the bits
+    it serves are that capture's own. The recapture the profile rule asks for is therefore
+    evidence the project already held before this change, not a claim that has to be measured
+    again. Only the base's retired table counts: a change that could mint its own retirement row
+    would exempt itself, so the head's rows are not read here. A capture the base does not retire
+    is a new claim and stays refused.
+
+    Naming a retired capture is not enough on its own: the head has to serve the arithmetic that
+    capture was taken under. The profile at the capture's adding commit is that arithmetic, and
+    every setting the neutral list does not hold has to agree with the head's. Without this, a
+    change to one arithmetic field could cite a capture taken under another and never recapture.
+    """
+    if (*entry_key(entry), entry.get("reference"), entry.get("fingerprint")) not in carried:
+        return False
+    provenance = capture_provenance(entry["reference"], path)
+    return provenance is not None and same_arithmetic(provenance[1], head, neutral)
+
+
 def lookup(registry: dict, key: dict) -> dict | None:
     wanted = tuple(key[field] for field in KEY_FIELDS)
     return next((entry for entry in registry["config"] if entry_key(entry) == wanted), None)
@@ -1649,12 +1758,23 @@ def declaration_findings(
         )
         if not moved:
             continue
+        # A capture the base's registry retires for this key is carried evidence: the head names an
+        # earlier declaration's reference and fingerprint again, and its profile has to serve the
+        # arithmetic that capture was taken under (carries_its_capture reads the profile at the
+        # capture's adding commit). The head's own retired rows are deliberately not read: a change
+        # that could record its own retirement would exempt itself, so the evidence has to predate
+        # it. A reference with no base retirement is a new claim and stays refused.
+        carried = {
+            (*entry_key(entry), entry.get("reference"), entry.get("fingerprint"))
+            for entry in base["retired"]
+        }
         stale = [
             f"{NUMERICS}/{entry['reference']}"
             for entry in head["config"]
             if entry["model"] in models
             and "reference" in entry
             and changed.get(f"{NUMERICS}/{entry['reference']}") not in ("A", "M")
+            and not carries_its_capture(entry, carried, path, after, neutral)
         ]
         if stale:
             what = ", ".join(moved) if before and after else "adding the profile" if after else "removing the profile"

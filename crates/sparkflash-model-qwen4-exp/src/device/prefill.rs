@@ -17,8 +17,8 @@
 //!
 //! A prompt chunk runs its dense projections, its routed experts and its Gated DeltaNet recurrence
 //! here, as a decode step and a speculative verify do when the plan takes them on the image
-//! ([PrefillPlan::decode]; the shipped profile leaves it off since numerics version 2, and the
-//! serving check refuses `decode.tensor_cores = true`).
+//! ([PrefillPlan::decode]; the NVFP4 profile declares it on since numerics version 3, and the
+//! FP8 release's own profile leaves it off).
 //! Every form computes a row from that row alone, in an order the matrix fixes: a dense
 //! projection splits K as a DENSE_ROWS piece does and a token GEMM as a GEMM_TILE_TOKENS tile
 //! does, whatever the launch's row count. So a row gets the same bits in a 4,096-row chunk, a
@@ -242,7 +242,9 @@ impl PrefillPlan {
     ///
     /// # Errors
     /// A value outside its switch's domain, or `SPARKFLASH_DECODE_MMA=on` where the chunks are
-    /// not on the tensor cores (`SPARKFLASH_QWEN4_PREFILL_MMA=0`, or a build without the image).
+    /// not on the tensor cores (`SPARKFLASH_QWEN4_PREFILL_MMA=0`). A build that carries no image
+    /// plans its rows on the token kernels, decode included, and [PrefillKernels::load] refuses to
+    /// serve it rather than run one route's bits under the other's name.
     pub fn from_env() -> Result<Self, BackendError> {
         Self::from_active()
     }
@@ -279,10 +281,7 @@ impl PrefillPlan {
         } else {
             TOKEN_PREFILL_CHUNK
         };
-        Ok(
-            Self::new(chunk, tensor_cores)
-                .with_decode(profile.decode.tensor_cores.unwrap_or(false)),
-        )
+        Ok(Self::new(chunk, tensor_cores).with_decode(profile.decode.tensor_cores.unwrap_or(true)))
     }
 
     /// [Self::from_env] over `lookup` instead of the installed profile, for a test that pins one
@@ -1342,15 +1341,20 @@ mod tests {
     }
 
     #[test]
-    fn the_decode_steps_use_the_token_kernels_by_default() {
+    fn the_decode_steps_take_the_tensor_core_image_by_default() {
         let plan = plan(&[]).expect("the default plan");
-        assert!(!plan.decode, "version 2 serves decode on the token kernels");
         // The prefill follows the image this build carries (empty without a toolkit), so the
-        // chunk route is a build fact, not a profile one; the decode route above is not.
+        // chunk route is a build fact, not a profile one. The decode step runs on the same image
+        // (version 3 is version 1's arithmetic again), so it follows that image too: with_decode
+        // refuses a decode route the build cannot run.
+        let image = !embedded_prefill_cubin().is_empty();
         assert_eq!(
-            plan.tensor_cores,
-            !embedded_prefill_cubin().is_empty(),
+            plan.tensor_cores, image,
             "the prefill runs on the image when the build carries one"
+        );
+        assert_eq!(
+            plan.decode, image,
+            "version 3 decodes on that same image, and only where the build carries it"
         );
     }
 

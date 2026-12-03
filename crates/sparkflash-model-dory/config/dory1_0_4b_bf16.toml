@@ -10,7 +10,6 @@ weights = "dory1.0-4b-bf16"
 
 [runtime]
 context_tokens = 262144
-concurrency = 1
 
 [prefill]
 enabled = true

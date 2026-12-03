@@ -880,6 +880,135 @@ class DeclarationTests(unittest.TestCase):
                 self.assertEqual(NUMERICS.run_ci(base), 1)
             self.assertIn("decode.tensor_cores can change m's arithmetic", out.getvalue())
 
+    def test_ci_allows_the_capture_the_base_retires_and_nothing_it_mints(self):
+        # A declared revert names an earlier declaration's capture again, so the bits it serves are
+        # that capture's own: the recapture the profile rule asks for is evidence the project already
+        # held when the change started. The head's own retirement rows are not evidence, so a change
+        # cannot mint the exemption it needs.
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            git, _ = self.profile_repo(repo)
+            profile = repo / "crates" / "sparkflash-model-m" / "config" / "m.toml"
+            registry = repo / "numerics" / "registry.toml"
+            retired_row = "\n" + rows_toml("retired", [NUMERICS.synthetic_entry(1, self.old)])
+            for with_retired, refused in ((False, True), (True, False)):
+                with self.subTest(retired_in_base=with_retired):
+                    if with_retired:
+                        registry.write_text(registry.read_text() + retired_row)
+                    profile.write_text(
+                        'model = "m"\n[runtime]\nconcurrency = 1\n[decode]\ntensor_cores = false\n'
+                    )
+                    git("commit", "-qam", "version 2")
+                    base = git("rev-parse", "HEAD")
+                    with mock.patch.object(NUMERICS, "REPO", repo), contextlib.redirect_stdout(
+                        io.StringIO()
+                    ) as out:
+                        profile.write_text(
+                            'model = "m"\n[runtime]\nconcurrency = 1\n[decode]\ntensor_cores = true\n'
+                        )
+                        git("commit", "-qam", "the revert")
+                        self.assertEqual(NUMERICS.run_ci(base), 1 if refused else 0, out.getvalue())
+                        if refused:
+                            self.assertIn("not recaptured", out.getvalue())
+
+    def test_ci_does_not_let_a_change_mint_its_own_retirement(self):
+        # The exploit the base-only rule closes: the change adds the retirement row that would
+        # exempt it, in the same commit as the profile edit it excuses.
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            git, _ = self.profile_repo(repo)
+            profile = repo / "crates" / "sparkflash-model-m" / "config" / "m.toml"
+            registry = repo / "numerics" / "registry.toml"
+            profile.write_text('model = "m"\n[runtime]\nconcurrency = 1\n[decode]\ntensor_cores = false\n')
+            git("commit", "-qam", "version 2")
+            base = git("rev-parse", "HEAD")
+            with mock.patch.object(NUMERICS, "REPO", repo), contextlib.redirect_stdout(io.StringIO()) as out:
+                profile.write_text('model = "m"\n[runtime]\nconcurrency = 1\n[decode]\ntensor_cores = true\n')
+                registry.write_text(
+                    registry.read_text() + "\n" + rows_toml("retired", [NUMERICS.synthetic_entry(1, self.old)])
+                )
+                git("commit", "-qam", "the revert and its own retirement")
+                self.assertEqual(NUMERICS.run_ci(base), 1, out.getvalue())
+            self.assertIn("not recaptured", out.getvalue())
+
+    def test_ci_holds_a_carried_capture_to_the_arithmetic_it_was_taken_under(self):
+        # The retired capture is evidence for the profile it was captured with, not a wildcard. A
+        # change that cites it while moving another arithmetic field - or while leaving the field
+        # it was captured under at the current version's setting - has not served those bits and
+        # owes its own recapture. Both edits below leave the head's profile different from the
+        # adding commit's profile on a field the neutral list does not hold.
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            git, _ = self.profile_repo(repo)
+            profile = repo / "crates" / "sparkflash-model-m" / "config" / "m.toml"
+            registry = repo / "numerics" / "registry.toml"
+            registry.write_text(registry.read_text() + rows_toml("retired", [NUMERICS.synthetic_entry(1, self.old)]))
+            profile.write_text('model = "m"\n[runtime]\nconcurrency = 1\n[decode]\ntensor_cores = false\n')
+            git("commit", "-qam", "version 2")
+            base = git("rev-parse", "HEAD")
+            edits = {
+                "another field moves, decode stays at version 2": (
+                    'model = "m"\n[runtime]\nconcurrency = 1\n[decode]\ntensor_cores = false\n'
+                    '[attention]\nlatent_cache = "off"\n'
+                ),
+                "decode reverts and another field moves": (
+                    'model = "m"\n[runtime]\nconcurrency = 1\n[decode]\ntensor_cores = true\n'
+                    '[attention]\nlatent_cache = "off"\n'
+                ),
+            }
+            for case, text in edits.items():
+                with self.subTest(case=case):
+                    profile.write_text(text)
+                    git("commit", "-qam", case)
+                    with mock.patch.object(NUMERICS, "REPO", repo), contextlib.redirect_stdout(
+                        io.StringIO()
+                    ) as out:
+                        self.assertEqual(NUMERICS.run_ci(base), 1, out.getvalue())
+                    self.assertIn("not recaptured", out.getvalue())
+                    git("reset", "-q", "--soft", base)
+
+    def test_ci_reads_the_capture_provenance_through_a_shallow_clone(self):
+        # A depth-limited clone reports the boundary commit as the reference's addition, and that
+        # tree is the version-2 change rather than the capture, so the gate has to fetch the
+        # history it needs instead of refusing the honest revert.
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "source"
+            repo.mkdir()
+            git, _ = self.profile_repo(repo)
+            registry = repo / "numerics" / "registry.toml"
+            registry.write_text(
+                registry.read_text() + rows_toml("retired", [NUMERICS.synthetic_entry(1, self.old)])
+            )
+            git("commit", "-qam", "the retirement")
+            profile = repo / "crates" / "sparkflash-model-m" / "config" / "m.toml"
+            profile.write_text('model = "m"\n[runtime]\nconcurrency = 1\n[decode]\ntensor_cores = false\n')
+            git("commit", "-qam", "version 2")
+            clone = Path(directory) / "clone"
+            subprocess.run(
+                ["git", "clone", "-q", "--depth", "1", f"file://{repo}", str(clone)],
+                check=True,
+            )
+
+            def cloned(*args: str) -> str:
+                return subprocess.run(
+                    [
+                        "git", "-C", str(clone), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid", *args,
+                    ],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            clone_profile = clone / "crates" / "sparkflash-model-m" / "config" / "m.toml"
+            clone_profile.write_text('model = "m"\n[runtime]\nconcurrency = 1\n[decode]\ntensor_cores = true\n')
+            cloned("commit", "-qam", "the revert")
+            self.assertTrue(cloned("rev-parse", "--is-shallow-repository") == "true")
+            base = cloned("rev-parse", "HEAD~1")
+            with mock.patch.object(NUMERICS, "REPO", clone), contextlib.redirect_stdout(
+                io.StringIO()
+            ) as out:
+                self.assertEqual(NUMERICS.run_ci(base), 0, out.getvalue())
+            self.assertFalse(cloned("rev-parse", "--is-shallow-repository") == "true")
+
     def test_ci_judges_the_neutral_list_it_trusts(self):
         # The review's bypass: one change makes a field neutral, so a later one can flip it in a
         # profile with no recapture. The first change is where it stops.

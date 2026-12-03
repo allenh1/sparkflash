@@ -143,40 +143,35 @@ if [ -z "$ARM" ]; then
     exit 2
 fi
 
-# The arm's conformance crate. A new arm names its crate with --crate; the four landed arms are
-# derived from their names so the gate cannot run another crate's checks by accident.
-if [ -z "$CRATE" ]; then
-    lower="$(printf '%s' "$ARM" | tr '[:upper:]' '[:lower:]')"
-    case "$lower" in
-        dense|acme-dense) CRATE="sparkflash-model-dense" ;;
-        glm|glm5|glm5-next|glm-5.3-flash|glm53-flash|glm5_next)
-            CRATE="sparkflash-model-glm5-next" ;;
-        qwen|qwen4|qwen4-exp|qwen3.8-flash-next|qwen4_exp)
-            CRATE="sparkflash-model-qwen4-exp" ;;
-        inkling|inkling2|inkling-2-small|inkling2-small)
-            CRATE="sparkflash-model-inkling2" ;;
-        runtime) CRATE="sparkflash-runtime" ;;
-        dory|dory1|dory-1)
-            # The served checks and the capture are real; the conformance step is what does not
-            # exist yet, and this gate runs it first by contract.
-            echo "onboard-gate: the Dory arm has no generated conformance checks yet, so this gate cannot run its first step; run scripts/served-gate.py and scripts/numerics.py capture directly, or add Dory's conformance fixture first" >&2
-            exit 2
-            ;;
-        *)
-            echo "onboard-gate: no conformance crate for arm \"$ARM\"; pass --crate" >&2
-            exit 2
-            ;;
-    esac
-fi
-
-# The binary the gate reads ARMS through. A dry run on a host without a build still prints the
-# commands; the arm is then its own slug unless --model is supplied.
+# The binary the gate reads ARMS through. Without a build the conformance crate must be named
+# directly (`--crate`), because the crate is read from the registration; the arm is its own
+# slug unless --model is supplied.
 BIN="${SPARKFLASH_BIN:-}"
 if [ -z "$BIN" ]; then
     if [ -x "$ROOT/target/release/sparkflash" ]; then
         BIN="$ROOT/target/release/sparkflash"
     elif [ -x "$ROOT/target/debug/sparkflash" ]; then
         BIN="$ROOT/target/debug/sparkflash"
+    fi
+fi
+
+# The arm's conformance crate, read from the registration (`sparkflash arms --crate`, which
+# matches an arm's id, its model id or its crate's name). --crate names one directly, for an arm
+# not registered yet; `runtime` is the runtime's own toy walk.
+if [ -z "$CRATE" ]; then
+    lower="$(printf '%s' "$ARM" | tr '[:upper:]' '[:lower:]')"
+    if [ "$lower" = "runtime" ]; then
+        CRATE="sparkflash-runtime"
+    elif [ -n "$BIN" ] && [ -x "$BIN" ]; then
+        CRATE="$("$BIN" arms --crate "$ARM")" || {
+            echo "onboard-gate: no registered arm named \"$ARM\"; pass --crate CRATE for one the" \
+                "registration does not carry yet" >&2
+            exit 2
+        }
+    else
+        echo "onboard-gate: no sparkflash binary to read arm \"$ARM\"'s crate from;" \
+            "build it, set SPARKFLASH_BIN, or pass --crate" >&2
+        exit 2
     fi
 fi
 

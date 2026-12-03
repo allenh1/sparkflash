@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sparkflash_model::{ARMS, ModelProfile, Strategy, arm_for_weights};
+use sparkflash_model::{ARMS, Arm as _, ModelProfile, Strategy, arm_for_weights};
 
 /// The model crates whose arms still read the environment at the point of use.
 ///
@@ -34,8 +34,9 @@ const ENV_READ_EXCEPTIONS: &[(&str, usize)] = &[
     // The generated conformance checks name the dense arm's synthetic checkpoint by
     // SPARKFLASH_CONFORMANCE_CHECKPOINT and the tokenizer it is written from by
     // SPARKFLASH_TOKENIZER_DIR; both are the check's fixture, not a served setting, so they stay
-    // out of the profile.
-    ("sparkflash-model-dense", 2),
+    // out of the profile. The third is the part plug-in's integration test, which boots the same
+    // synthetic checkpoint through the same switch.
+    ("sparkflash-model-dense", 3),
     // Two are the L2 prefetch knobs. The third is the monitor dump's switches, read once when
     // the rank loads (`SPARKFLASH_NUMERICS_MONITORS` and its `_MODEL`/`_SAMPLE` overrides,
     // `crates/sparkflash-model-glm5-next/src/device/numerics.rs`); they select a diagnostic dump
@@ -169,6 +170,31 @@ fn every_carried_profile_parses() {
 }
 
 #[test]
+fn the_fp8_release_keeps_its_own_decode_switch() {
+    // The two Qwen3.8 releases share the arm's code, not the profile: version 3's tensor-core
+    // decode is the NVFP4 checkpoint's declared change, and the FP8 release has no [[config]]
+    // row, so it keeps version 2's token kernels rather than moving uncaptured.
+    let nvfp4 = ModelProfile::from_toml(
+        sparkflash_model::Qwen
+            .profile_toml()
+            .expect("the NVFP4 release carries a profile"),
+    )
+    .expect("the NVFP4 profile parses");
+    let fp8 = ModelProfile::from_toml(
+        sparkflash_model::QwenFp8
+            .profile_toml()
+            .expect("the FP8 release carries a profile"),
+    )
+    .expect("the FP8 profile parses");
+    assert_eq!(nvfp4.decode.tensor_cores, Some(true));
+    assert_eq!(fp8.decode.tensor_cores, Some(false));
+    assert_eq!(
+        fp8.weights.as_deref(),
+        Some(sparkflash_model::descriptor::QWEN38_FLASH_NEXT_FP8_WEIGHTS_ID)
+    );
+}
+
+#[test]
 fn every_model_crate_is_named_in_both_ci_files() {
     let gitlab = fs::read_to_string(root().join(".gitlab-ci.yml")).expect("the GitLab pipeline");
     let github = fs::read_to_string(root().join(".github/workflows/ci.yml"))
@@ -213,6 +239,89 @@ fn a_model_crate_reads_no_environment_beyond_the_recorded_table() {
         assert_eq!(
             measured, expected,
             "{name} has {measured} direct environment reads; {expected} are in the exception table (move the rest through profile.rs, or record them here)"
+        );
+    }
+}
+
+#[test]
+fn every_model_crate_is_an_arms_crate() {
+    let named = ARMS
+        .iter()
+        .map(|arm| arm.source().crate_name)
+        .collect::<BTreeSet<_>>();
+    for name in &named {
+        assert!(
+            root()
+                .join("crates")
+                .join(name)
+                .join("Cargo.toml")
+                .is_file(),
+            "an arm names the crate {name}, which the workspace does not hold"
+        );
+    }
+    for path in model_crates() {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("a crate name");
+        assert!(named.contains(name), "{name} is no ARMS entry's crate");
+    }
+}
+
+/// The onboarding gate reads an arm's conformance crate from the registration
+/// (`sparkflash arms --crate`), so it keeps no list of arm crates that could fall behind `ARMS`.
+#[test]
+fn the_onboard_gate_reads_an_arms_crate_from_the_registration() {
+    let script =
+        fs::read_to_string(root().join("scripts/onboard-gate.sh")).expect("the onboarding gate");
+    assert!(
+        script.contains("arms --crate"),
+        "scripts/onboard-gate.sh reads the crate through `sparkflash arms --crate`"
+    );
+    for arm in ARMS {
+        let name = arm.source().crate_name;
+        assert!(
+            !script.contains(&format!("CRATE=\"{name}\"")),
+            "scripts/onboard-gate.sh names {name} by hand; ARMS states it"
+        );
+    }
+}
+
+/// Every rank of a group must see the same value of an arm's own switches, so the group
+/// launcher forwards each prefix an arm states; a switch that reached rank 0 alone would make it
+/// a different program from its peers.
+#[test]
+fn the_group_launcher_forwards_every_arms_switches() {
+    let script = fs::read_to_string(root().join("scripts/serve-four-node.sh"))
+        .expect("the four-node launcher");
+    let pattern = script
+        .lines()
+        .find_map(|line| {
+            line.split_once("grep -E '^SPARKFLASH_(")?
+                .1
+                .split_once(")'")
+        })
+        .map(|(alternatives, _)| alternatives.split('|').collect::<Vec<_>>())
+        .expect("the launcher forwards SPARKFLASH_ knobs by one pattern");
+    for arm in ARMS {
+        for switch in arm.source().switches {
+            let name = switch.strip_prefix("SPARKFLASH_").unwrap_or_else(|| {
+                panic!("{}'s switch {switch} is not a SPARKFLASH_ name", arm.id())
+            });
+            assert!(
+                pattern.iter().any(|forwarded| name.starts_with(forwarded)),
+                "scripts/serve-four-node.sh does not forward {switch}* ({}) to every rank",
+                arm.id()
+            );
+        }
+    }
+    // Inkling's site launcher forwards the arm's own prefix the same way.
+    let inkling = fs::read_to_string(root().join("scripts/inkling-env.sh"))
+        .expect("the Inkling launcher's environment");
+    for switch in sparkflash_model::Inkling.source().switches {
+        assert!(
+            inkling.contains(&format!("grep '^{switch}'")),
+            "scripts/inkling-env.sh does not forward {switch}*"
         );
     }
 }
