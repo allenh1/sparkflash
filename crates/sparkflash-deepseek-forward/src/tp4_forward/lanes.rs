@@ -49,10 +49,26 @@ pub(super) const SLIDE_KEEP: usize = 16384;
 /// The rows a lane's floor advances by at a time, so a slide (which waits for the device) is rare.
 pub(super) const SLIDE_STEP: usize = 4096;
 
+/// The rows a tight floor advances by at a time ([`Lanes::window_floor`]): a slide waits for the
+/// device, once a thousand positions.
+const TIGHT_STEP: usize = 1024;
+/// The reply rows a sequence's promise counts past its prompt ([`Lanes::promised_chunks`]).
+const PROMISED_REPLY_ROWS: usize = 4096;
+
 /// The window floor of a lane at position `pos`: [`SLIDE_KEEP`] rows behind it, in [`SLIDE_STEP`]
 /// steps.
 pub(super) fn slide_floor(pos: usize) -> usize {
     pos.saturating_sub(SLIDE_KEEP) / SLIDE_STEP * SLIDE_STEP
+}
+
+/// The window floor of a lane at position `pos` that resumes only at `point` or at `pos`: `keep`
+/// rows behind the earlier one, in [`TIGHT_STEP`] steps. A point more than [`SLIDE_KEEP`] rows
+/// behind the position is no longer kept.
+fn tight_floor(pos: usize, point: Option<usize>, keep: usize) -> usize {
+    let anchor = point
+        .filter(|&at| at <= pos && pos - at <= SLIDE_KEEP)
+        .unwrap_or(pos);
+    anchor.saturating_sub(keep) / TIGHT_STEP * TIGHT_STEP
 }
 
 /// Reserves one absorbed MLA block's lane regions in [ABSORBED_REGIONS]'s order:
@@ -218,6 +234,10 @@ pub(super) struct Lanes<'a> {
     /// The checkpoint's regions' bytes: the recurrent regions', then a DFlare drafter's window
     /// rings and feature rows ([Self::checkpoint_live]).
     checkpoint_sizes: Vec<usize>,
+    /// The window ring rows a lane keeps behind its resume point when the stack resumes only at
+    /// a saved or live point and every window ring is a relative layer's ([Self::window_floor]);
+    /// None keeps [`SLIDE_KEEP`] rows behind the position.
+    tight: Option<usize>,
 }
 
 impl Lanes<'_> {
@@ -350,6 +370,38 @@ impl Lanes<'_> {
         self.shape.peak_chunks(rows, ahead, SLIDE_KEEP, SLIDE_STEP)
     }
 
+    /// Where a lane at position `pos` whose checkpoint holds `point` starts its window rings. A
+    /// stack whose rows resume anywhere keeps [`SLIDE_KEEP`] rows behind the position
+    /// ([slide_floor]). One that resumes only at its saved or live point reads no row further
+    /// behind either than its window, so it keeps `tight` rows behind the earlier of the two,
+    /// while the saved point is within [`SLIDE_KEEP`] rows of the position (past that the point
+    /// goes, as it did).
+    pub(super) fn window_floor(&self, pos: usize, point: Option<usize>) -> usize {
+        match self.tight {
+            None => slide_floor(pos),
+            Some(keep) => tight_floor(pos, point, keep),
+        }
+    }
+
+    /// The rows a resume at `start` reads behind it: the lane's floor must sit that far below.
+    pub(super) fn window_need(&self) -> usize {
+        let base = 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW;
+        self.tight.map_or(base, |keep| base.max(keep / 2))
+    }
+
+    /// The chunks a running sequence of `rows` positions is counted for while it runs: what it
+    /// holds a reply's rows past them, its window rings as long as [Self::window_floor] lets them
+    /// get (the rows kept, a reply's, a floor step and a tick's rows ahead).
+    pub(super) fn promised_chunks(&self, rows: usize, ahead: usize) -> usize {
+        let (keep, step) = match self.tight {
+            None => (SLIDE_KEEP, SLIDE_STEP),
+            Some(keep) => (keep + PROMISED_REPLY_ROWS, TIGHT_STEP),
+        };
+        let rows = rows + PROMISED_REPLY_ROWS;
+        self.shape
+            .chunks_for(rows, rows.saturating_sub(keep + step + ahead))
+    }
+
     /// Backs lane `lane` for sequences of up to `rows` positions. Returns false, mapping nothing
     /// more, when the budget has too few chunks left (the caller frees a lane and retries).
     ///
@@ -474,6 +526,8 @@ impl<'a> DeviceLayer<'a> {
             .vmm_granularity()
             .ok_or("lanes: the device has no virtual memory management")?;
         let mut layout = Layout::default();
+        // Where each group of regions ends, for the memory line below.
+        let mut groups: Vec<(&'static str, usize)> = Vec::new();
         let layers = self.appended_rows.len();
         let window = self.kv_ring;
         // Every layer's ring at the single allocation's offsets: its codes, then its scales.
@@ -487,6 +541,7 @@ impl<'a> DeviceLayer<'a> {
                 WINDOW_SCALE_BYTES,
             );
         }
+        groups.push(("window rings", layout.regions()));
         let owners = self.kv_source_layers.len().max(1);
         let ring_span = ring.map_or(0, |ring| owners * ring.rows * ring.head_dim * 4);
         let wkv = layout.part(ring_span, 0, 0);
@@ -513,6 +568,7 @@ impl<'a> DeviceLayer<'a> {
             0
         };
         let index_keys = owner_parts(key_bytes, self.index_head_dim * 4, 0);
+        groups.push(("compressor rings and stores", layout.regions()));
         let mut draft = vec![(0usize, 0usize); crate::plan::n_mtp_layers()];
         let draft_rows = geometry.draft_ring_rows.max(1);
         let latent = self.head_width as usize;
@@ -522,6 +578,7 @@ impl<'a> DeviceLayer<'a> {
             stage.1 = layout.reserve(draft_rows * latent / 32);
             layout.window(stage.1, draft_rows * latent / 32, latent / 32);
         }
+        groups.push(("draft stage rings", layout.regions()));
         // A grouped-query block's BF16 keys and values, one row of the rank's key/value heads a
         // position, backed as far as the lane's positions reach.
         let mut grouped = vec![None; layers];
@@ -584,6 +641,7 @@ impl<'a> DeviceLayer<'a> {
         // layers that own an indexer. The raw indexer keys and gates are only read while pooling
         // the incomplete tail of kpool tokens, so they slide behind SLIDE_KEEP; pooled keys hold
         // one row per kpool positions.
+        groups.push(("grouped-query caches", layout.regions()));
         let mut absorbed = vec![None; layers];
         for plan in super::stated::absorbed_regions()? {
             let slot = absorbed.get_mut(plan.layer).ok_or_else(|| {
@@ -594,6 +652,7 @@ impl<'a> DeviceLayer<'a> {
         // A Gated DeltaNet block's conv history and state, each a sequence's whole, then each
         // PLE layer's convolution history, then one checkpoint arena for them all: nothing at all
         // for a stack with no recurrent block (which runs no PLE, [super::rows::ple_geometry]).
+        groups.push(("absorbed latent caches", layout.regions()));
         let mut recurrent = vec![None; layers];
         let mut ple = vec![None; layers];
         let mut checkpoint = None;
@@ -622,8 +681,11 @@ impl<'a> DeviceLayer<'a> {
         // windowed layer's a window ring that slides (its attend reads the last window, far
         // above the floor), then its convolution histories after the PLE layers' in the
         // checkpoint's order.
+        groups.push(("recurrent states", layout.regions()));
         let mut relative = vec![None; layers];
+        let mut relative_window = None;
         if let Some((rank, _)) = super::stated_block::relative_rank()? {
+            relative_window = Some(rank.window);
             let row_bytes = rank.kv_width() * 2;
             let histories = super::stated_block::relative_history_sizes()?;
             let tables = super::stated_block::relative_table_layers()?;
@@ -666,6 +728,7 @@ impl<'a> DeviceLayer<'a> {
         // far as the lane's positions reach (a prefix copy carries them), a local layer's window
         // ring and the feature rows touched whole, after the stack's own regions in the
         // checkpoint (a prompt's boundary keeps them, an adopted prefix takes them).
+        groups.push(("relative caches", layout.regions()));
         let mut checkpoint_sizes = recurrent_sizes.clone();
         let dflare = geometry.dflare.as_ref().map(|needs| {
             let row_bytes = needs.ring_row_bytes;
@@ -693,10 +756,28 @@ impl<'a> DeviceLayer<'a> {
                 features: layout.state(bytes),
             }
         });
+        groups.push(("drafter rings", layout.regions()));
         if !checkpoint_sizes.is_empty() {
             checkpoint = Some(layout.state(Checkpoint::arena_bytes(&checkpoint_sizes)));
         }
+        groups.push(("checkpoint", layout.regions()));
         let shape = layout.finish(granularity, ROW_QUANTUM);
+        // A stack that resumes only at a saved or live point (it has a checkpoint) and whose
+        // window rings are all its relative layers' keeps two windows behind that point.
+        let relative_from = groups
+            .iter()
+            .position(|&(name, _)| name == "recurrent states")
+            .map_or(0, |at| groups[at].1);
+        let relative_to = groups
+            .iter()
+            .position(|&(name, _)| name == "relative caches")
+            .map_or(0, |at| groups[at].1);
+        let slides_elsewhere = shape.regions.iter().enumerate().any(|(at, region)| {
+            region.slides && region.len > 0 && !(relative_from..relative_to).contains(&at)
+        });
+        let tight = relative_window
+            .filter(|&window| window > 0 && checkpoint.is_some() && !slides_elsewhere)
+            .map(|window| 2 * window);
         let stride = shape.stride;
         let offsets = Offsets {
             kv_ring,
@@ -780,6 +861,7 @@ impl<'a> DeviceLayer<'a> {
             }),
             recurrent_sizes,
             checkpoint_sizes,
+            tight,
         };
         eprintln!(
             "lanes: {count} lanes of {} MiB virtual each, {} MiB physical budget, {} KiB chunks",
@@ -802,6 +884,43 @@ impl<'a> DeviceLayer<'a> {
             "lanes: a sequence adds {growing} bytes a position past its windows; one of 1K holds {} MiB",
             (lanes.shape.chunks_for(short, 0) * lanes.shape.granularity) >> 20,
         );
+        // Where it goes, group by group: what a sequence holds whole, what a position adds, and
+        // what a window ring's row costs while it is kept.
+        let mut from = 0;
+        let mut parts = Vec::new();
+        for &(name, to) in &groups {
+            let regions = &lanes.shape.regions[from..to];
+            from = to;
+            let whole: usize = regions
+                .iter()
+                .filter(|region| region.row_bytes == 0)
+                .map(|region| region.len)
+                .sum();
+            let row = |slides: bool| -> usize {
+                regions
+                    .iter()
+                    .filter(|region| region.slides == slides && region.len > 0)
+                    .map(|region| region.row_bytes)
+                    .sum()
+            };
+            if whole + row(false) + row(true) > 0 {
+                parts.push(format!(
+                    "{name} {} MiB whole + {} a position + {} a kept row",
+                    whole >> 20,
+                    row(false),
+                    row(true)
+                ));
+            }
+        }
+        eprintln!("lanes: by group, bytes: {}", parts.join("; "));
+        match lanes.tight {
+            Some(keep) => eprintln!(
+                "lanes: window rings keep {keep} rows behind a lane's resume point (a saved point up to {SLIDE_KEEP} rows back), sliding {TIGHT_STEP} rows at a time"
+            ),
+            None => eprintln!(
+                "lanes: window rings keep {SLIDE_KEEP} rows behind a lane's position, sliding {SLIDE_STEP} rows at a time"
+            ),
+        }
         self.lanes = Some(Box::new(lanes));
         self.positions_begun = 0;
         self.appended_rows.iter_mut().for_each(|count| *count = 0);
@@ -1068,6 +1187,29 @@ impl<'a> DeviceLayer<'a> {
         self.lanes.as_ref().map_or(0, |lanes| lanes.floor(lane))
     }
 
+    /// Where lane `lane` at position `pos` starts its window rings ([`Lanes::window_floor`], with
+    /// the point its checkpoint holds); 0 without lanes.
+    pub(super) fn lane_window_floor(&self, lane: usize, pos: usize) -> usize {
+        self.lanes.as_ref().map_or(0, |lanes| {
+            lanes.window_floor(pos, lanes.checkpoint(lane).and_then(Checkpoint::point))
+        })
+    }
+
+    /// The rows a resume reads behind its start ([`Lanes::window_need`]).
+    pub(super) fn lane_window_need(&self) -> usize {
+        self.lanes.as_ref().map_or(
+            2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW,
+            |lanes| lanes.window_need(),
+        )
+    }
+
+    /// The chunks a running sequence of `rows` positions is counted for
+    /// ([`Lanes::promised_chunks`]) and the budget's chunks; None without lanes.
+    pub(super) fn lane_promise(&self, rows: usize, ahead: usize) -> Option<(usize, usize)> {
+        let lanes = self.lanes.as_ref()?;
+        Some((lanes.promised_chunks(rows, ahead), lanes.pool.budget()))
+    }
+
     /// Gives back lane `lane`'s window ring rows below `floor` (waiting for the device first when
     /// that unmaps anything). Returns the chunks given back.
     ///
@@ -1268,5 +1410,38 @@ impl<'a> DeviceLayer<'a> {
             .ok_or("lanes: a verify kept fewer rows than it ran over a rows state with no snapshot slab")?
             .commit(self.cuda, None, row, &lanes.recurrent_live(lane))
             .map_err(|error| format!("lanes: lane {lane} commits row {row}: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tight_floor_keeps_the_rows_behind_the_saved_point_until_it_is_too_far_back() {
+        // No saved point: the rows behind the position.
+        assert_eq!(tight_floor(100_000, None, 2048), 97_280);
+        // A saved point a reply behind the position: the rows behind the point, whatever the
+        // reply's length, so a resume at the point always finds its window.
+        assert_eq!(tight_floor(100_000, Some(96_000), 2048), 93_184);
+        assert_eq!(tight_floor(96_000 + SLIDE_KEEP, Some(96_000), 2048), 93_184);
+        // Past SLIDE_KEEP rows the point is no longer kept.
+        let pos = 96_000 + SLIDE_KEEP + 1;
+        assert_eq!(
+            tight_floor(pos, Some(96_000), 2048),
+            (pos - 2048) / 1024 * 1024
+        );
+        // A point above the position (the lane resumed below it) holds nothing up, and a short
+        // sequence keeps every row.
+        assert_eq!(tight_floor(1000, Some(5000), 2048), 0);
+        assert_eq!(tight_floor(3000, Some(2900), 2048), 0);
+        // A floor is a whole number of steps and never past what a resume at the anchor reads.
+        for pos in [2048usize, 5000, 77_777, 1_000_000] {
+            for point in [None, Some(pos - 1), Some(pos.saturating_sub(9000))] {
+                let floor = tight_floor(pos, point, 2048);
+                assert_eq!(floor % TIGHT_STEP, 0);
+                assert!(floor + 2048 <= point.unwrap_or(pos).min(pos).max(2048));
+            }
+        }
     }
 }
