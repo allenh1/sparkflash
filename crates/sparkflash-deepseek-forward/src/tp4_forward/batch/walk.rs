@@ -80,8 +80,7 @@ impl Batch<'_, '_, '_> {
             prompt_rows: super::super::prefill_chunk(),
             resume_step: self.device.resume_step(),
             exchange: self.exchange.is_some(),
-            slack: super::super::lanes::SLIDE_KEEP
-                .saturating_sub(2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW),
+            slack: self.device.lane_window_slack(),
             row_bytes: self.device.lane_row_bytes(),
             recurrent_bytes: self.device.recurrent_bytes(),
             bulk_rows: if self.inputs.bulk.is_some() && self.exchange.is_some() {
