@@ -54,7 +54,7 @@
 //! (the same place, grid and canvas key).
 
 use super::draft::{self, AnchorRow, DraftBlock, DraftState};
-use super::lanes::{NO_LANE, SLIDE_STEP, Seg, slide_floor};
+use super::lanes::{NO_LANE, SLIDE_STEP, Seg};
 use super::rows::{R_MAX, RowsState};
 use super::sample::Sampler;
 use super::spec::{
@@ -493,8 +493,8 @@ fn in_vocabulary(ids: &[u32]) -> Result<(), String> {
 
 /// Whether a lane whose window rings start at `floor` has slid past a resume at `start`: the rows
 /// a resume starts read both windows behind it, the layers' and the drafter's.
-fn slid_past(floor: usize, start: usize) -> bool {
-    floor > 0 && start < floor + 2 * sparkflash_kernels::flash_mla_csa2_seq_launch::SWA_WINDOW
+fn slid_past(floor: usize, start: usize, need: usize) -> bool {
+    floor > 0 && start < floor + need
 }
 
 /// The ledger line's name and declared rows for a serve of `family`: the base scheduler's rows
@@ -1286,8 +1286,8 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         Ok(out)
     }
 
-    /// Gives back the window ring rows a long running sequence no longer reads (SLIDE_KEEP behind
-    /// its position, SLIDE_STEP rows at a time).
+    /// Gives back the window ring rows a long running sequence no longer reads
+    /// ([DeviceLayer::lane_window_floor]).
     fn slide(&mut self) -> Result<(), String> {
         if !self.attached {
             return Ok(());
@@ -1296,7 +1296,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             let Some(lane) = seq.lane else {
                 continue;
             };
-            let floor = slide_floor(seq.pos);
+            let floor = self.device.lane_window_floor(lane, seq.pos);
             if floor > self.device.lane_floor(lane) {
                 self.device.slide_lane(lane, floor)?;
             }
@@ -1654,7 +1654,11 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             }
             // A lane whose window rings slid past the resume point cannot resume there (the rows
             // start reads need both windows, the layers' and the drafter's, behind it).
-            if slid_past(self.device.lane_floor(lane), start) {
+            if slid_past(
+                self.device.lane_floor(lane),
+                start,
+                self.device.lane_window_need(),
+            ) {
                 self.forget(lane)?;
                 start = 0;
             }
@@ -1666,6 +1670,10 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             let ahead = self.tick_rows(bulk, false);
             let outgrew = self.seqs[index].outgrew;
             let fits = outgrew.is_none() && self.device.lane_fits(end, self.lane_ahead(bulk));
+            if fits && !self.admits(end, bulk) {
+                // It waits for a running sequence's memory rather than take it mid-run.
+                return Ok(());
+            }
             if !fits
                 || !self.grow(
                     lane,
@@ -1738,6 +1746,35 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 bulk,
             });
         }
+    }
+
+    /// Whether the budget holds a sequence of `end` rows beside what every running sequence is
+    /// counted for ([DeviceLayer::lane_promise]). A sequence placed without that room grew until
+    /// the budget was spent and a running sequence was preempted, its prompt's rows recomputed
+    /// from the start (and preempted again by the next one to grow). A sequence with nothing
+    /// running beside it is always placed: the placement refuses one that cannot fit alone.
+    fn admits(&self, end: usize, bulk: bool) -> bool {
+        let Some((own, budget)) = self.device.lane_promise(end, self.lane_ahead(bulk)) else {
+            return true;
+        };
+        let mut running = self
+            .seqs
+            .iter()
+            .filter(|seq| !seq.done && seq.lane.is_some())
+            .peekable();
+        if running.peek().is_none() {
+            return true;
+        }
+        let held: usize = running
+            .map(|seq| {
+                let bulk = matches!(seq.phase, Phase::Prefill { bulk: true, .. });
+                let rows = seq.target().max(seq.tokens.len()) + draft::draft_block() + self.k + 2;
+                self.device
+                    .lane_promise(rows, self.lane_ahead(bulk))
+                    .map_or(0, |(chunks, _)| chunks)
+            })
+            .sum();
+        own + held <= budget
     }
 
     /// Where a prefill to `target` saves a recurrent stack's state: the last resume boundary
@@ -1860,7 +1897,7 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
             return Ok(());
         }
         let floor = self.device.lane_floor(src).max(self.device.lane_floor(own));
-        if slid_past(floor, start) {
+        if slid_past(floor, start, self.device.lane_window_need()) {
             return Ok(());
         }
         if !self.device.copy_lane_prefix(own, src, start)? {

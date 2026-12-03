@@ -169,7 +169,11 @@ impl Batch<'_, '_, '_> {
         if self.device.has_recurrent() {
             start = recurrent_start(start, self.device.recurrent_point(lane), None);
         }
-        if slid_past(self.device.lane_floor(lane), start) {
+        if slid_past(
+            self.device.lane_floor(lane),
+            start,
+            self.device.lane_window_need(),
+        ) {
             start = 0;
         }
         if start == 0 {
