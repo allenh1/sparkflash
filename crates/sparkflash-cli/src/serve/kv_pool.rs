@@ -23,7 +23,7 @@
 //! The pool is the engine's, so it serves the arms whose lanes the tick engine owns and whose
 //! sequences hand their state out: at TP=1, the Qwen arm with `--fuse-batch`, the shared dense
 //! arm and the single-process Dory arm. A serve that was given a pool and opens no such engine
-//! is refused ([check_bound]) rather than served without it.
+//! is refused (`check_bound`) rather than served without it.
 //!
 //! A model's states are kept apart by its section ([section]): the arm, the checkpoint's
 //! configuration and tokenizer, its weight files' names and sizes, and the operator's
