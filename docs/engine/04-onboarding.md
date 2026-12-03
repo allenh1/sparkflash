@@ -125,15 +125,16 @@ Every arm also picks its own chunk size: Inkling 4096, 8192 or 65,535; GLM 4096;
   (`crates/sparkflash-ops/src/projection.rs:95-117`).
 * Tensor-core decode exists twice and separately: DeepSeek's `opt_gemv_mma_*` and Qwen's
   `q4p_dense_rows` with `q4p_moe_rows_gate_up/_down`.
-* `decode.tensor_cores=true` is refused by every arm that serves off the tile: dense, Dory,
-  Inkling, GLM and Qwen3.8-Flash-Next. GLM reads the switch but version 3 serves the tiled GEMV;
-  `on` selects the tile's few-row body at the device level only, and the serving check refuses it
-  (the ledger's row and the check are one constant, so a build that flips it accepts the switch).
+* `decode.tensor_cores=true` is refused by every arm whose decode is the row GEMV: dense,
+  Dory, Inkling and GLM. GLM reads the switch but version 3 serves the tiled GEMV; `on` selects
+  the tile's few-row body at the device level only, and the serving check refuses it (the
+  ledger's row and the check are one constant, so a build that flips it accepts the switch).
   Inkling reads it too and refuses `on` where its profile is read (the dynamic path,
-  `crates/sparkflash-cli/src/serve/dynamic.rs`). Qwen's weights split: Qwen3.8, in both weight
-  formats, serves the token kernels and refuses the switch at the serving check until a route
-  passes the speed rule, while Qwen3.6-35B-A3B declares the tensor-core decode (its FP8 dense
-  rows stay on the tiled GEMV).
+  `crates/sparkflash-cli/src/serve/dynamic.rs`). Qwen's weights split: Qwen3.8-Flash-Next's NVFP4
+  profile declares version 3's tensor-core decode (the v3 report measures it), its FP8 release
+  carries its own profile with the token-kernel decode and accepts the switch (setting `on`
+  reports the configuration as overridden), and Qwen3.6-35B-A3B declares the tensor-core decode
+  (its FP8 dense rows stay on the tiled GEMV).
 * `KernelSymbol` (`crates/sparkflash-ops/src/plan.rs:508`) records a name, the precisions it
   accepts and a phase. It has no notion of "runs on the tensor cores", so nothing can ask whether
   a part has such a body.
@@ -231,6 +232,8 @@ Replace the per-strategy hooks with one small required trait. Sketch:
 pub trait Walk: 'static {
     /// One sequence's device state.
     type Seq;
+    /// What `walk` hands `head`; the runtime reads only its row count.
+    type Hidden: Residual;
     /// The draft source. An arm without one names `Absent<Reason>`; there is no default.
     type Drafter: Drafter<Self>;
     /// The image path, on the same terms.
@@ -238,14 +241,15 @@ pub trait Walk: 'static {
 
     /// Which state grows with position (a KV cache) and which is recurrent.
     fn layout(&self) -> &StateLayout;
-    fn open(&self, memory: LaneMemory) -> Result<Self::Seq, BackendError>;
+    fn open(&self) -> Result<Self::Seq, BackendError>;
     /// Most rows one pass may hold, and the context.
     fn limits(&self) -> Limits;
     /// Run these rows of these sequences through the layers, in one pass.
     fn walk(&self, segments: &mut [Segment<'_, Self::Seq>], pass: Pass)
-        -> Result<Hidden, BackendError>;
+        -> Result<Self::Hidden, BackendError>;
     /// Turn the last rows into tokens, on the device.
-    fn head(&self, hidden: &Hidden, rows: &[HeadRow<'_>]) -> Result<Vec<StepOutput>, BackendError>;
+    fn head(&self, hidden: &mut Self::Hidden, rows: &mut [HeadRow<'_, Self::Seq>])
+        -> Result<Vec<StepOutput>, BackendError>;
 }
 ```
 
@@ -324,12 +328,14 @@ or never.
   written.
 
 **The default for a one-to-eight-row step is the row GEMV over the arm's packed copy.** A
-tensor-core decode route is optional: an arm adopts one only by passing the written speed rule
-(docs/NUMERICS.md, *The speed rule*), and the four measured arms did not - Inkling's tiled head,
-GLM's FP8 few-row body, Dory's few-row body and Qwen's tensor-core decode all lost at the served
-concurrency or at one request, and each arm's report records the numbers. The shared token bodies,
-the typed operands and their `compile_fail` pins stay, and DeepSeek's `opt_gemv_mma` path is the
-one tensor-core decode in service.
+tensor-core decode route is optional: an arm adopts one by declaring it - the written speed rule
+(docs/NUMERICS.md, *The speed rule*), or the §1 invariance amendment when the speed number
+compares a route that breaks an invariance. Inkling's tiled head, GLM's FP8 few-row body and
+Dory's few-row body lost at the served concurrency or at one request and serve the row GEMV;
+Qwen3.8's version 3 returns to the tensor-core decode because the token kernels are a tolerance
+off the tile and break resumed = fresh, and its report records both numbers. The shared token
+bodies, the typed operands and their `compile_fail` pins stay, and DeepSeek's `opt_gemv_mma`
+path is the other tensor-core decode in service.
 
 One rule still comes with the shared bodies, learned on Qwen (D68): **where a few-row body runs, a
 part has one arithmetic image per precision, and it is the tile's.** A few-row body may be a
@@ -415,8 +421,13 @@ later (phase 7), because that is churn without new behaviour.
   * continued turn = cold; rewound turn = cold;
   * TP 1 = TP 2 = TP 4 within the arm's declared exactness;
   * no unrecorded widening; bytes per token within the floor.
-* An `ARMS` entry should need a token that only the macro can construct, so an arm without the
-  tests does not compile (planned: the `Arm` trait has no token yet).
+* `conformance!(Arm, profile: stated())` also emits the CPU tests an arm used to copy, from one
+  `testing::ArmProfile`: the compute rows against the ledger entry, the tick engine's config and
+  the stated prompts' chunks. With `rounds`, a drafting arm gets the budget and round tests too.
+* An `ARMS` entry is a `&'static dyn Arm`; the checks the macro emits live in the crate that
+  invokes it, and nothing at compile time forces an arm to invoke it. A token on `Arm` that only
+  the macro can construct is owed, so today an arm can join `ARMS` with no `conformance!` and
+  still build.
 * `scripts/onboard-gate.sh <arm>` runs `served-gate.py all` and writes the first numerics
   reference. The registry refusal for an arm with an unwaived gap is planned, not built: neither
   the script nor `numerics.py` reads the catalogue today.
@@ -460,8 +471,10 @@ In order:
    crate behind `Walk`. Its constants (4096-row idle chunk, 2048 busy, 64 rows a step, the band
    wall, the queue) become the `Defaults` table of mechanism 5.
 5. **The other arms move onto it**, one at a time, dense first. `FusedEngine` and `GroupLanes`
-   are deleted when the last arm has left. An arm that measures slower on the tick engine stays
-   where it is, and the plan records why.
+   are deleted when the last arm has left: done for the single-process and group engines, every
+   `Walk` arm's group now being the tick group, with `fused.rs` deleted; DeepSeek's `Batch`
+   still has not moved. An arm that measures slower on the tick engine stays where it is, and the
+   plan records why.
 6. **The CLI path folds** into the common entry.
 
 What `Walk` needs for this, beyond the first sketch:
@@ -549,17 +562,18 @@ The order puts speed for the next model first (phases 1, 3, 4), then the approve
 #### Phase 0: the gap table
 
 `sparkflash arms --ledger` generated this table at the phase-0 tip; it opens no device. The rows
-are `sparkflash_model::ARM_LEDGERS`, the same declaration each arm's `FusedArm::ledger` returns
-at boot, and an arm that leaves a row out is refused at boot. Paste the command's output here
-when a row changes.
+are `sparkflash_model::ARM_LEDGERS`, the declaration `Ledger::from_declaration` reads at boot (a
+tick arm's boot ledger derives from the same rows through its walk, and Dory's ring overrides
+the live lanes, prompt schedule and drafting); an arm that leaves a row out is refused at boot.
+Paste the command's output here when a row changes.
 
 | arm | numerics | lanes | chunked prefill | tensor-core prompt | tensor-core decode | drafting | joint rounds | multi-token runs | prefix reuse | rewind | stored-format arithmetic | group |
 | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- | :-- |
 | DeepSeek | captured | native (32 lanes in a 64-deep queue, rows gathered on the device) | native (bulk chunks, 4096 rows a tick when idle and 2048 busy) | native (bulk chunks on the FP8 x FP4/FP8 MMAs) | native (one-to-eight-row steps on the MMA (opt_gemv_mma)) | native (DSpark block drafter) | native (up to 32 lanes share one speculative step) | native (an accepted run reaches the request at once) | native (a lane keeps its sequence and resumes from the longest shared prefix) | native (positional state: a changed turn moves its counters back) | native (FP8 projections, FP4 and MXFP8 experts in their stored formats) | native (a tensor-parallel group: rank 0 decides each tick and broadcasts) |
-| Qwen | captured | native (four fused lanes) | native (the prefill plan's chunks) | native (prompt chunks on the wide tile and the grouped expert MMAs) | off (row GEMV on Qwen3.8-Flash-Next (decode.tensor_cores=true is refused); Qwen3.6-35B-A3B declares the tensor-core decode (its FP8 dense rows stay on the tiled GEMV)) | native (DFlash 2 or MTP) | native (lanes' rounds share one verify) | native (an accepted run reaches the request at once) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (NVFP4 weights with BF16 activation pairs) | native (a tensor-parallel group on the tick engine: rank 0 decides each tick and the workers replay its rows) |
+| Qwen | captured | native (four fused lanes) | native (the prefill plan's chunks) | native (prompt chunks on the wide tile and the grouped expert MMAs) | native (few-row twins of the tile at every row count on Qwen3.8-Flash-Next's NVFP4 weights; Qwen3.8-Flash-Next-FP8 keeps the token kernels (decode.tensor_cores = false), and Qwen3.6-35B-A3B declares the tile's decode with its FP8 dense rows on the tiled GEMV) | native (DFlash 2 or MTP) | native (lanes' rounds share one verify) | native (an accepted run reaches the request at once) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (NVFP4 weights with BF16 activation pairs) | native (a tensor-parallel group on the tick engine: rank 0 decides each tick and the workers replay its rows) |
 | GLM | captured | native (four fused lanes) | native (bulk prefill chunks of 4096 rows) | native (bulk GEMMs on the FP8 E4M3 MMAs; BF16 as head and remainder) | off (row GEMV; decode.tensor_cores=true is refused) | native (MTP or DFlash 2) | native (lanes' rounds share one verify) | native (an accepted run reaches the request at once) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (FP8 E4M3 projections and experts run E4M3 x E4M3; BF16 stays BF16) | native (a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows) |
-| Inkling | captured | native (four fused lanes) | native (bulk chunks of up to 8,192 tokens: 4,096 until 16,384 positions remain) | native (dense projections and NVFP4/MXFP8 experts on the grouped MMAs) | off (row token GEMV; decode.tensor_cores=true is refused) | native (prompt lookup or the DSpark stage) | native (lanes' rounds share one verify) | native (an accepted run reaches the request at once) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (NVFP4 and MXFP8 experts, BF16 dense, in their stored formats) | native (a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows; a rank 0 that holds the vision tower keeps the fused group, whose request frame is ordered before its image encode) |
-| Dory | captured | native (eight lanes, up to 32 rows a pass, a batch on every rank) | native (chunks of up to 4096 rows between the other lanes' steps) | native (prompt projections over eight rows on dory_mma_wide; attention on the MMA instances) | off (warp-dot row kernels; decode.tensor_cores=true is refused) | native (loop-1 exit on the drafter rank while at most its lanes run) | native (one verify walk over the ring's lanes) | off (the ring hands back one token a lane) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (BF16 weights and a BF16 KV cache throughout) | native (a rank ring: each rank runs its loops, rank 0 schedules) |
+| Inkling | captured | native (four fused lanes) | native (bulk chunks of up to 8,192 tokens: 4,096 until 16,384 positions remain) | native (dense projections and NVFP4/MXFP8 experts on the grouped MMAs) | off (row token GEMV; decode.tensor_cores=true is refused) | native (prompt lookup or the DSpark stage) | native (lanes' rounds share one verify) | native (an accepted run reaches the request at once) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (NVFP4 and MXFP8 experts, BF16 dense, in their stored formats) | native (a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows; a rank 0 that holds the vision tower sends its request frame before its own prompt start, whose image encode is a collective every rank joins, and names that start in the frame after it) |
+| Dory | captured | native (several segments a walk) | native (chunks from ChunkPolicy) | native (prompt projections over eight rows on dory_mma_wide; attention on the MMA instances) | off (warp-dot row kernels; decode.tensor_cores=true is refused) | off (no drafter configured) | off (no drafter configured) | off (no drafter configured) | native (positional state, truncated to the prefix) | native (a prompt that goes back to its last prompt's end, all but its last id) | native (BF16 weights and a BF16 KV cache throughout) | off (a single process; the ring is its multi-rank shape) |
 | dense | none (no entry) | native (four fused lanes) | native (256-row chunks) | native (prompt projections on the shared wide tile) | off (row GEMV; decode.tensor_cores=true is refused) | off (no drafter) | off (no drafter configured) | off (the arm holds no answers past a step) | native (a prompt that extends a lane's sequence) | native (a prompt that goes back to the last prompt's end) | native (BF16, FP8 E4M3 and NVFP4 parts run in their stored formats) | native (a tensor-parallel group over the shared RDMA exchange) |
 
 Gate: unit tests, and each arm's boot line. Value: the list of what each model lacks stops living
@@ -705,11 +719,13 @@ slower and the several-row step to be faster, as on DeepSeek and Qwen; the writt
   `docs/numerics/glm53/v3-gemv.md`.
 - Dory's few-row body: 0.679/0.671 at one lane -
   `docs/numerics/dory10/v2-gemv.md`.
-- Qwen's tensor-core decode: 0.9731/0.9780 at its default one lane -
-  `docs/numerics/qwen38/v2-token-kernels.md`.
+- Qwen's tensor-core decode: 0.9731/0.9780 at its default one lane, so version 2 served the
+  token kernels - until the resumed = fresh test refused them; version 3 keeps the tensor-core
+  decode (`docs/numerics/qwen38/v3-tensor-core-decode.md`).
 
-Every arm therefore serves its row GEMV (or token kernels for Qwen's decode) and the optional
-tensor-core route is a typed, measured, held-back path. **For a later attempt**, start from
+Every arm therefore serves its row GEMV, except Qwen's decode, whose tensor-core route is kept
+for §1's invariance; the optional tensor-core route is otherwise a typed, measured, held-back
+path. **For a later attempt**, start from
 DeepSeek's `opt_gemv_mma`, which is the one tensor-core decode in service - not from the prompt
 tiles, whose few-row bodies lost on every released arm. Not scheduled.
 
@@ -775,6 +791,16 @@ second slice moved both into `sparkflash_model` and the adapters into their arms
 DeepSeek's 14,545-line serving path (`device_chain.rs`, `tp4_host.rs`, `tp4_chain.rs`,
 `tp4_device_runner.rs`, `serve/device.rs`) is untouched and is the rest of step 6.
 
+#### Phase 6: the fused engine retired
+
+The last two users of the fused engine left it. The tick group's wire already carried a prompt
+chunk's rows (`LaneRows`), so the dense arm's group needed nothing new. A prompt whose start
+encodes images (Inkling's tower) now sends its request frame before rank 0's start and the start
+after it (`TickGroup::begin`, `TickGroup::started`, `LaneStart`), so every rank joins the
+encode from the frame. Both serve on the tick group, and `fused.rs`, `FusedArm`, `FusedEngine`,
+`FusedSession`, `GroupLanes`, `Fusion` and `GroupEngine` are deleted. This removes the second
+scheduler phase 6 step 5 waited on; it is not DeepSeek's move, which still owes its A/B.
+
 #### Phase 6: what the tick trace emits now
 
 `Batch` emits the scheduler's live trace when `SPARKFLASH_TICK_TRACE=PATH` names a file. Rank 0
@@ -789,10 +815,13 @@ decisions compare as decisions. The file is rewritten at each tick's end, so a r
 up has the decisions it has already made.
 
 The gate is `crates/sparkflash-deepseek-forward/src/tp4_forward/live_trace.rs`: a CPU mirror of
-`Batch::tick`'s order (place, hold, the first prefill in prompt order, decode) drives the same
-shared functions and records through the same `TickTrace`; for the fixed 30-tick workload of
+`Batch::tick`'s order (place, hold, the prompt half, decode) drives the same shared functions and
+records through the same `TickTrace`; for the fixed 30-tick workload of
 `sparkflash-runtime/tests/tick_trace.rs` its rendered trace must equal `tick::replay`'s text. It
-needs no device. The device-only decisions `Batch` makes (`resume_boundary`, lane memory and
+needs no device. Since 2026-11-20 the prompt half is not mirrored at all: `Batch`, the engine,
+the replay and the mirror all run `sparkflash_runtime::tick::tick_prefill`, each as a host of it
+([04-onboarding-review.md](04-onboarding-review.md#the-2026-11-20-pass-one-prompt-half-for-every-scheduler-and-where-onboarding-cost-sits)),
+so the mirror now models only `place`, the two prefills and `decode`. The device-only decisions `Batch` makes (`resume_boundary`, lane memory and
 growth, adoption, paired chunks, preemption, the actual step, the drafter's depth) are not in
 that mirror; a device run's trace is the only check of those, and it still owes the cluster.
 

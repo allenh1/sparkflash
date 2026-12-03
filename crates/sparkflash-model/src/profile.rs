@@ -1142,7 +1142,7 @@ pub fn refuse_tensor_core_decode(
         return Ok(());
     }
     Err(format!(
-        "the {arm} arm ({model}) serves its decode on the row GEMV since the speed rule ({report}); \
+        "the {arm} arm ({model}) serves its decode on the row GEMV ({report}); \
          the tensor-core decode route is measured and held back. Unset SPARKFLASH_DECODE_MMA, or \
          set it to off, to run the arithmetic the reference describes"
     ))

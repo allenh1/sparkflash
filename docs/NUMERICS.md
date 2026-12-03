@@ -223,6 +223,9 @@ tests the wrong thing. One rule judges every arm, written here before any run:
 > than 3% worse, both pairs agreeing. Otherwise the arm keeps its row GEMV for that route,
 > recorded with the numbers.
 
+The rule compares only routes that both meet §1's invariances; a route whose speed comes from
+changing the bits a resumed request sees is judged by §1, not by this rule.
+
 Served concurrency is the arm's default lane count (Inkling 4, GLM 4, Dory 1, Qwen its
 default), with drafting as served. The measurement itself:
 
@@ -312,8 +315,18 @@ the push's previous tip, or the merge base with `main`). It fails:
 - an edited or deleted file under `numerics/captures/`, which holds the evidence behind reports;
 - a changed setting in an arm profile (`crates/sparkflash-model-*/config/*.toml`) that
   `sparkflash_model::numerics::NEUTRAL_FIELDS` does not list, at the base and at the head, unless
-  every reference of that model is recaptured in the same change. The rules above then judge the
-  recaptured bits. The profile names its model (`model`, held to its weights' descriptor by a
+  every reference of that model is recaptured in the same change or the configuration names a
+  capture the registry already retires for its key and the head's profile serves the arithmetic
+  that capture was taken under. The second is a declared revert: the head names an earlier
+  declaration's reference and fingerprint again, so the bits it serves are that capture's own and
+  a recapture would reproduce it bit for bit. Naming the capture is not enough on its own: the
+  profile at the commit that introduced the reference has to agree with the changed profile on
+  every setting `NEUTRAL_FIELDS` does not hold, or an edit to one arithmetic field could cite a
+  capture taken under another and never recapture. A reference with no retirement record for its
+  key is a new claim and still needs the recapture; a depth-limited clone fetches the history the
+  judgement needs, and one whose history cannot be fetched is refused. The rules above then judge
+  the recaptured
+  bits. The profile names its model (`model`, held to its weights' descriptor by a
   `sparkflash-model` test), and a profile that names none fails. A profile moved to another path
   with every setting kept is a rename and needs nothing. Only Qwen3.8's profile is compiled into
   a binary today; GLM-5.3 and DeepSeek take their defaults from code, and their profiles are gated
@@ -987,18 +1000,18 @@ ignored where they cannot be honoured:
 ## 7. Where it stands
 
 Measured on sm_121a from the official checkpoints: 2026-11-03 for the first round, 2026-11-19 for
-the version-2 windows. Every served configuration below is registered at the version its entry
-names. Qwen3.8-Flash-Next's row is version 2, whose
-reference carries the anchor's token ids and logprobs on all eight prompts; the world-1 version-1
-capture is retired, and the worlds 2 and 4 entries stay retired with their tensor-core captures
-(those worlds are still served, at `unregistered`, because the change was measured at world 1) ([the version 2 report](numerics/qwen38/v2-token-kernels.md)). GLM-5.3-Flash's
+the version-2 windows and 2026-11-20 for the version-3 revert. Every served configuration below is
+registered at the version its entry names. Qwen3.8-Flash-Next's row is version 3, which serves
+version 1's arithmetic again on version 1's own reference and restores worlds 2 and 4 on their
+tensor-core captures; version 2 is retired with its own card ([the version 3
+report](numerics/qwen38/v3-tensor-core-decode.md)). GLM-5.3-Flash's
 row is version 1's distance from its anchor; the entry is now at version 3, which serves version
 1's own arithmetic on version 1's reference, so that distance is the entry's. The retired version
 2's anchor comparison remains owed ([its report](numerics/glm53/v2-fp8-token-body.md)).
 
 | Configuration | Evidence | Anchor | Distance from the anchor |
 | :-- | :-- | :-- | :-- |
-| Qwen3.8-Flash-Next, world 1 | logprobs | world 1, token-kernel decode | 0: its token ids and logprobs are `references/qwen38-anchor.json`'s on all eight prompts (its top-k lists are 8 wide, the anchor's 20) ([report](numerics/qwen38/v2-token-kernels.md)) |
+| Qwen3.8-Flash-Next, world 1 | logprobs | world 1, token-kernel decode | mean KL 2.8e-04, 24% above the TP=4 floor, with 6 top-1 flips in 988 each within 0.072 nats: version 3 serves version 1's tensor-core arithmetic again ([report](numerics/qwen38/v3-tensor-core-decode.md), [the route](numerics/qwen38/v1-tc-decode.md)) |
 | GLM-5.3-Flash, world 4 | logprobs | world 4, f32 latent cache | mean KL 1.7e-02, top-1 96.70% ([report](numerics/glm53/v1-e4m3-window.md)) |
 | Inkling-2-Small, world 4 | logprobs | world 4, the fixed head | 0 over the anchor's 128 scored positions: the version-2 reference is teacher-forced from it ([report](numerics/inkling2/v2-clean-head.md)) |
 | Dory1.0-4B-BF16, world 1 | logprobs | world 1, version 1's few-row body | mean NLL delta -3.062e-05, top-1 100% over the 1,024-position floor against version 1's reference, whose 128 positions are the anchor's ([report](numerics/dory10/v2-gemv.md)) |
@@ -1019,16 +1032,16 @@ What the round established:
   decode the anchor keeps, TP=2 sits at mean KL 1.3e-04 and TP=4 at 2.3e-04 from it, and every
   top-1 flip sits where the anchor's top two tokens were within 0.02 nats
   ([report](numerics/qwen38/v1-tp-floor.md)).
-- **Qwen3.8 decodes on the token kernels (D124), the anchor's own arithmetic.** Version 1 ran
-  decode steps and verifies through the tensor-core image its prefill already used, in few-row
-  forms that give each row the wide tiles' bits: against the anchor, world 1 sat 24% above the
-  TP=4 floor's KL with 6 top-1 flips in 988, every one within 0.072 nats, and worlds 2 and 4 sat
-  on their floors. The speed rule then measured that route 2.45% behind the token kernels at one
-  lane, so version 2 returned decode to the kernels the anchor was captured on: the entry's
-  reference carries the anchor's token ids and logprobs, and the retired capture's distance
-  stays as what the
-  tensor-core route costs. The plan still carries the route; the arm's serving check refuses
-  `decode.tensor_cores = true` (`SPARKFLASH_DECODE_MMA=on`) until a route passes the rule.
+- **Qwen3.8 decodes on its tensor-core image again (D124, withdrawn by version 3).** The token
+  kernels version 2 served match the tile to a tolerance rather than to its bits, so a continued
+  turn stopped being a cold prefill's: `a_continued_conversation_is_the_bits_of_a_cold_prefill`,
+  built from the shipped profile, fails 64 of 64 logits on the 73-token prompt. The speed rule now
+  compares only routes that both hold §1, so version 2's 2.45% does not keep it. Version 3 is
+  version 1's arithmetic on version 1's reference: against the anchor it sits at mean KL 2.8e-04,
+  24% above the TP=4 reassociation floor, with 6 top-1 flips in 988, each within 0.072 nats, and
+  worlds 2 and 4 sit on their floors ([the route](numerics/qwen38/v1-tc-decode.md)). The arm's
+  serving check accepts `decode.tensor_cores = true` for Qwen again and still refuses it for
+  Inkling, GLM and Dory, whose token kernels are not the tile's twins.
 - **GLM-5.3's shipped E4M3 window is a real quality change.** It sits about 75 times above
   Qwen3.8's floor, and some of its flips are confident. Nearly all of the distance is the E4M3
   cache, not the bulk FP8 prefill. The report says what the measurement cannot settle.
@@ -1041,18 +1054,16 @@ What the round established:
   comparison of the resumed and whole prefills, can. Until it is fixed, DeepSeek's reference is the
   suite's first pass on a freshly booted server, so its check needs one too: the operator boots the
   server and runs `numerics.py check` before any other request, since the tool only takes `--url`.
-- **Qwen3.8's continued turns are not the bits of cold ones (D124, amending D68).** The host
-  driver's prefix reuse (D66) continues a chat turn from the sequence a worker kept and prefills
-  only the new suffix. On the token-kernel decode the continued turn's history had been computed
-  in different arithmetic from a cold prefill of the same transcript: on the suite, continued
-  turns sat at mean KL 6.4e-04 from cold ones and changed the greedy text of 2 of 8 prompts (3 of
-  8 without speculation). D68's tensor-core decode closed that - 8 of 8 continued turns bit-exact,
-  with and without speculation - and version 2 reopens it, because the decode steps are back on
-  the token kernels: the shipped configuration holds the pre-D68 relation, not the 8-of-8 result.
-  `a_continued_conversation_is_the_bits_of_a_cold_prefill` pins the tensor-core route
-  (`PrefillPlan::new(CHUNK, true)`), which the plan keeps while the serving check refuses `on`.
-  The host driver
-  also serves GLM-5.3 on a single node, which no registered configuration covers; whether its bulk
+- **Qwen3.8's continued turns are the bits of cold ones again.** The host driver's prefix reuse
+  (D66) continues a chat turn from the sequence a worker kept and prefills only the new suffix. On
+  the token-kernel decode (version 2) the continued turn's history had been computed in different
+  arithmetic from a cold prefill of the same transcript: on the suite, continued turns sat at mean
+  KL 6.4e-04 from cold ones and changed the greedy text of 2 of 8 prompts (3 of 8 without
+  speculation). Version 3 returns the decode to the tensor-core image, whose few-row twins give a
+  row the wide tiles' bits, so D68's hold is back: 8 of 8 continued turns bit-exact, with and
+  without speculation. `a_continued_conversation_is_the_bits_of_a_cold_prefill` now builds its
+  plan from the shipped profile, so the shipped route is the one it pins. The host driver also
+  serves GLM-5.3 on a single node, which no registered configuration covers; whether its bulk
   prefill and token path agree bit for bit was not measured here.
 - **A capture must ask for greedy.** The API samples at its default temperature of 1.0 when a
   request names none, so `numerics.py` sends `temperature: 0` explicitly.

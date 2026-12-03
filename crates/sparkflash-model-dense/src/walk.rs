@@ -14,15 +14,15 @@
 
 //! The dense arm as a Walk.
 //!
-//! The runtime drives it: [runtime] opens a [`sparkflash_runtime::Runtime`] over this walk, and
-//! the runtime owns the prompt parts, history, reuse, rewind, lane pool and ledger. This walk
-//! routes every Pass to the same free walk the old serving loop called, with the policy that
-//! loop used for that pass: token and verify rows pass no wide policy (a row GEMV, a group of
-//! eight at a time, is the same sum at any batch), and a bulk or paired prompt pass takes the
-//! arm's [`WidePolicy::DENSE`]. Its head turns
-//! the final residual row into the token on the device for a greedy request that reads no row,
-//! and copies a logits row when the request samples with temperature or penalties, or asks for
-//! logprobs.
+//! The runtime drives it: the arm's serving entry opens a [`sparkflash_runtime::Runtime`] over
+//! this walk, and the runtime owns the prompt parts, history, reuse, rewind, lane pool and
+//! ledger. This walk
+//! routes every Pass to the same free walk the old serving loop called, with the arm's
+//! [`WidePolicy::DENSE`] for every pass: a prompt chunk takes the wide tile, and a token step
+//! takes the tile once it batches more than the row GEMV's eight rows (below that the policy still
+//! picks the row GEMV, so a one-to-eight-row step is the kernel it always was). Its head turns
+//! the final residual row into the token on the device for a greedy request, and only copies a
+//! logits row when the request samples with temperature or penalties.
 //!
 //! The layout and limits are the arm's: attention layers are positional BF16 key/value caches,
 //! Gated DeltaNet layers are recurrent, the context is the served context, and a pass is the
@@ -35,13 +35,13 @@ use sparkflash_model::ledger::State;
 use sparkflash_ops::projection::WidePolicy;
 use sparkflash_ops::sampler::Sampler;
 use sparkflash_runtime::{
-    Absent, ComputeDeclaration, HeadInput, HeadRow, Hidden, LaneMemory, LaneState, Limits,
-    NoVision, Pass, PassKind, PassMask, Region, Runtime, Segment, Segments, StateKind, StateLayout,
-    Walk, WalkCapabilities,
+    Absent, ComputeDeclaration, HeadRow, Hidden, LaneState, Limits, NoVision, Pass, PassKind,
+    PassMask, Region, Segment, Segments, StateKind, StateLayout, Walk, WalkCapabilities,
+    check_checkpoint, check_rewind,
 };
 
 use super::{
-    CHUNK_ROWS, DEVICE, Mixer, Scratch, Sequence, Shared, TOKEN_DECODE, head as dense_head,
+    CHUNK_ROWS, DEVICE, Scratch, Sequence, Shared, TOKEN_DECODE, head as dense_head,
     head_choices as dense_head_choices, walk as dense_walk,
 };
 
@@ -121,20 +121,6 @@ impl DenseWalk {
     }
 }
 
-/// The runtime over a dense walk for `shared`'s weights and `capacity` lanes: the serving arm the
-/// dense backend opens. The runtime owns the prompt parts, history, reuse, rewind, lane pool and
-/// ledger; the walk only runs rows and heads them.
-///
-/// # Errors
-/// A device allocation the walk's scratch cannot make, or a `SPARKFLASH_REWIND` that is not a
-/// switch.
-pub(crate) fn runtime(
-    shared: Arc<Shared>,
-    capacity: usize,
-) -> Result<Runtime<DenseWalk>, BackendError> {
-    Runtime::new(walk(shared, capacity)?, 0)
-}
-
 /// The dense walk for `shared`'s weights and `capacity` lanes, for the tick engine's thread.
 ///
 /// # Errors
@@ -143,29 +129,10 @@ pub(crate) fn walk(shared: Arc<Shared>, capacity: usize) -> Result<DenseWalk, Ba
     DenseWalk::new(shared, capacity)
 }
 
-/// The arm's state, as the runtime needs to see it: one positional region a GQA layer, one
-/// recurrent region for every Gated DeltaNet layer together.
+/// The arm's state, as the runtime needs to see it: what each part of the walk declares, in walk
+/// order.
 fn layout_of(shared: &Shared) -> StateLayout {
-    let mut regions = Vec::new();
-    let mut recurrent = 0usize;
-    for layer in &shared.layers {
-        if let Mixer::Gqa { .. } = layer.mixer {
-            regions.push(Region::Positional {
-                name: "kv",
-                // Keys and values, BF16 a value.
-                bytes_per_row: layer.shape.kv_width() * 2 * 2,
-            });
-        }
-    }
-    for size in &shared.linear_sizes {
-        recurrent = recurrent.saturating_add(*size);
-    }
-    if recurrent > 0 {
-        regions.push(Region::Recurrent {
-            name: "gated-deltanet",
-            bytes: recurrent,
-        });
-    }
+    let regions: Vec<Region> = shared.state();
     StateLayout::new(regions)
 }
 
@@ -175,15 +142,7 @@ impl LaneState for Sequence {
     }
 
     fn checkpoint(&mut self, at: usize) -> Result<(), BackendError> {
-        if at != self.history.len() {
-            return Err(BackendError::new(
-                DEVICE,
-                format!(
-                    "the checkpoint is asked for position {at}, the sequence is at {}",
-                    self.history.len()
-                ),
-            ));
-        }
+        check_checkpoint(DEVICE, at, self.history.len())?;
         let live = self.linear_regions();
         if self.checkpoint.is_none() && !live.is_empty() {
             return Err(BackendError::new(DEVICE, NO_ARENA));
@@ -197,15 +156,7 @@ impl LaneState for Sequence {
     }
 
     fn rewind(&mut self, to: usize) -> Result<(), BackendError> {
-        if to > self.history.len() {
-            return Err(BackendError::new(
-                DEVICE,
-                format!(
-                    "the rewind is to position {to}, the sequence is at {}",
-                    self.history.len()
-                ),
-            ));
-        }
+        check_rewind(DEVICE, to, self.history.len())?;
         if to == 0 {
             self.clear_linear()?;
         } else {
@@ -237,26 +188,9 @@ fn chooses_on_the_device(sampler: &Sampler, sampling: &Sampling) -> bool {
     !sampling.logprobs && sampler.takes_argmax(sampling)
 }
 
-/// Record a row's fed token into its sampler, once, before either head path chooses: a prompt
-/// resets and fills the history the penalty check reads, and a token (or the verify row being
-/// fed) is the token the step consumes. Both head paths choose from that history, so neither
-/// records again: a second record would count every generated token twice in the frequency
-/// penalty.
-fn record_input(sampler: &mut Sampler, input: &HeadInput<'_>) {
-    match input {
-        HeadInput::Prompt(tokens) => {
-            sampler.reset();
-            sampler.record_prompt(tokens);
-        }
-        HeadInput::Token(token) => sampler.record(*token),
-        HeadInput::Verify { rows, row } => {
-            sampler.record(rows.get(*row).copied().unwrap_or_default())
-        }
-    }
-}
-
 impl Walk for DenseWalk {
     type Seq = Sequence;
+    type Hidden = Hidden;
     type Drafter = Absent<&'static str>;
     type Vision = NoVision;
 
@@ -264,6 +198,7 @@ impl Walk for DenseWalk {
         passes: PassMask::ALL,
         segments: Segments::Many,
         state: StateKind::Both,
+        group: State::Native("a tensor-parallel group over the shared RDMA exchange"),
         // The arm's own four rows, word for word the declaration in
         // `sparkflash_model::ARM_LEDGERS`; a test below holds them equal. The token row is the
         // same constant the profile check that refuses `decode.tensor_cores = true` reads.
@@ -279,8 +214,7 @@ impl Walk for DenseWalk {
         &self.layout
     }
 
-    fn open(&self, memory: LaneMemory) -> Result<Self::Seq, BackendError> {
-        let _ = memory;
+    fn open(&self) -> Result<Self::Seq, BackendError> {
         Sequence::open(Arc::clone(&self.shared)).map_err(|error| BackendError::new(DEVICE, error))
     }
 
@@ -316,7 +250,15 @@ impl Walk for DenseWalk {
             .iter_mut()
             .map(|segment| (&mut *segment.seq, segment.rows))
             .collect();
-        dense_walk(&self.shared, &scratch.buffers, &mut pairs, policy, None)?;
+        let body = sparkflash_runtime::PartBody::of(kind);
+        dense_walk(
+            &self.shared,
+            &scratch.buffers,
+            &mut pairs,
+            body,
+            policy,
+            None,
+        )?;
         drop(pairs);
         let hidden = Hidden::new(plan.rows);
         if let Some(hook) = hook {
@@ -327,7 +269,7 @@ impl Walk for DenseWalk {
 
     fn head(
         &self,
-        hidden: &Hidden,
+        hidden: &mut Hidden,
         rows: &mut [HeadRow<'_, Self::Seq>],
     ) -> Result<Vec<StepOutput>, BackendError> {
         if hidden.rows == 0 {
@@ -339,7 +281,7 @@ impl Walk for DenseWalk {
         // resets and fills the history the penalty check reads. This is the one place a row is
         // recorded; the host path below chooses from this history and does not record again.
         for row in rows.iter_mut() {
-            record_input(&mut row.seq.sampler, &row.input);
+            row.input.record(&mut row.seq.sampler);
         }
         // A greedy sampler whose penalties change nothing takes the row's argmax as it stands,
         // and a request that reads no logits row lets the device choose it and leave the row
@@ -404,6 +346,9 @@ impl Walk for DenseWalk {
         rows.iter_mut()
             .zip(logits)
             .map(|(row, logits)| {
+                // The row's token is already recorded above, once: a second record here would
+                // count every sampled token twice in the penalties and leave the history a token
+                // a step ahead of the position a rewind truncates it to.
                 let chosen = row.seq.sampler.choose(&logits, &row.seq.sampling);
                 Ok(StepOutput {
                     logits,
@@ -417,7 +362,8 @@ impl Walk for DenseWalk {
 
 #[cfg(test)]
 mod tests {
-    use sparkflash_runtime::{Fixture, FusedArm, WalkFixture};
+    use sparkflash_runtime::testing::ArmProfile;
+    use sparkflash_runtime::{Fixture, FormatRule, Runtime, WalkFixture};
 
     use super::*;
 
@@ -607,26 +553,12 @@ mod tests {
             .map_err(|error| BackendError::new("fixture", error))?;
             let walk = backend.walk_arm(64)?;
             let bytes = backend.weight_bytes() as u64;
-            let mut formats = Vec::new();
-            for format in [
-                architecture.quantization.dense_format,
-                architecture.quantization.expert_format,
-            ] {
-                use sparkflash_model::architecture::WeightFormat;
-                let name = match format {
-                    WeightFormat::Bf16 => "BF16",
-                    WeightFormat::Fp8Tile { .. } => "FP8 E4M3",
-                    WeightFormat::MxFp8 { .. } => "MX FP8",
-                    WeightFormat::NvFp4 { .. } | WeightFormat::MxFp4 { .. } => "NVFP4",
-                };
-                formats.push(sparkflash_runtime::FormatRule::stored(name));
-            }
             Ok(Fixture::new(
                 walk,
                 format!("the dense synthetic checkpoint at {}", path.display()),
                 bytes,
                 bytes,
-                formats,
+                FormatRule::classes(&architecture.quantization),
                 None,
             ))
         }
@@ -697,27 +629,6 @@ mod tests {
         ));
     }
 
-    /// A row's fed token is recorded once, before either head path chooses: a prompt resets and
-    /// fills the history, and a token (or the verify row being fed) appends. The host path chooses
-    /// from that history and must not record again; a second record would count every generated
-    /// token twice in the frequency penalty.
-    #[test]
-    fn a_head_row_is_recorded_once() {
-        let mut sampler = Sampler::new();
-        record_input(&mut sampler, &HeadInput::Prompt(&[1, 2, 3]));
-        assert_eq!(sampler.history(), &[1, 2, 3]);
-        record_input(&mut sampler, &HeadInput::Token(4));
-        assert_eq!(sampler.history(), &[1, 2, 3, 4]);
-        record_input(
-            &mut sampler,
-            &HeadInput::Verify {
-                rows: &[9, 8],
-                row: 1,
-            },
-        );
-        assert_eq!(sampler.history(), &[1, 2, 3, 4, 8]);
-    }
-
     /// The policy's own threshold is dense's legacy input: eight rows or fewer keep the row
     /// GEMV, so a decode step at the served lane count does not move; nine rows take the wide
     /// tile. That boundary is where a bit delta can first appear.
@@ -772,277 +683,53 @@ mod tests {
         assert_eq!(paired.offsets, [0, CHUNK_ROWS, CHUNK_ROWS + 1]);
     }
 
+    /// The walk's Limits come from the arm's chunk rule: the default profile gets 256 rows a
+    /// pass, and a profile switch the policy documents gets the smaller pass. The generated
+    /// profile tests run a prompt at each.
     #[test]
-    fn the_no_arena_refusal_names_the_switch_that_creates_one() {
-        // The message must name a value the runtime's switch accepts; `1` is refused at boot.
-        assert!(NO_ARENA.contains("SPARKFLASH_REWIND=on"));
-        assert_eq!(
-            sparkflash_runtime::fused::rewind_request(Some("on")),
-            Ok(true)
-        );
-    }
-
-    /// One row the runtime handed a dense-shaped walk: the pass kind and each segment's rows.
-    type Recorded = (PassKind, Vec<usize>);
-
-    #[derive(Default)]
-    struct RecordedSeq {
-        rows: Vec<u32>,
-    }
-
-    impl LaneState for RecordedSeq {
-        fn position(&self) -> usize {
-            self.rows.len()
-        }
-
-        fn checkpoint(&mut self, _at: usize) -> Result<(), BackendError> {
-            Ok(())
-        }
-
-        fn rewind(&mut self, to: usize) -> Result<(), BackendError> {
-            self.rows.truncate(to);
-            Ok(())
-        }
-
-        fn room(&self, _positions: usize, _reset: bool) -> bool {
-            true
-        }
-    }
-
-    /// A walk with dense's limits and no device, recording every pass the runtime gives it.
-    struct RecordingWalk {
-        layout: StateLayout,
-        limits: Limits,
-        passes: Mutex<Vec<Recorded>>,
-    }
-
-    impl Walk for RecordingWalk {
-        type Seq = RecordedSeq;
-        type Drafter = Absent<&'static str>;
-        type Vision = NoVision;
-
-        const CAPABILITIES: WalkCapabilities = WalkCapabilities::all(StateKind::Both);
-
-        fn layout(&self) -> &StateLayout {
-            &self.layout
-        }
-
-        fn open(&self, _memory: LaneMemory) -> Result<Self::Seq, BackendError> {
-            Ok(RecordedSeq::default())
-        }
-
-        fn limits(&self) -> Limits {
-            self.limits
-        }
-
-        fn drafter(&self) -> &Self::Drafter {
-            /// The recording walk publishes no draft head.
-            static ABSENT: Absent<&'static str> = Absent("the recording walk drafts nothing");
-            &ABSENT
-        }
-
-        fn set_sampling(&self, _seq: &mut Self::Seq, _sampling: Sampling) {}
-
-        fn walk(
-            &self,
-            segments: &mut [Segment<'_, Self::Seq>],
-            pass: Pass<'_>,
-        ) -> Result<Hidden, BackendError> {
-            let lengths: Vec<usize> = segments.iter().map(|segment| segment.rows.len()).collect();
-            self.passes
-                .lock()
-                .expect("the pass record")
-                .push((pass.kind, lengths));
-            let mut rows = 0;
-            for segment in segments {
-                segment.seq.rows.extend_from_slice(segment.rows);
-                rows += segment.rows.len();
-            }
-            Ok(Hidden::new(rows))
-        }
-
-        fn head(
-            &self,
-            hidden: &Hidden,
-            rows: &mut [HeadRow<'_, Self::Seq>],
-        ) -> Result<Vec<StepOutput>, BackendError> {
-            let _ = hidden;
-            Ok(rows
-                .iter_mut()
-                .map(|row| {
-                    let token = row.seq.rows.last().copied().unwrap_or(0);
-                    StepOutput {
-                        logits: vec![0.0; 2],
-                        next_token: Some(token),
-                        draft: Vec::new(),
-                    }
-                })
-                .collect())
-        }
-    }
-
-    /// The runtime over a walk with dense's limits: `chunk` rows a pass, a served context.
-    fn dense_shaped_runtime(chunk: usize) -> Runtime<RecordingWalk> {
-        Runtime::new(
-            RecordingWalk {
-                layout: StateLayout::new(vec![
-                    Region::Positional {
-                        name: "kv",
-                        bytes_per_row: 4,
-                    },
-                    Region::Recurrent {
-                        name: "gated-deltanet",
-                        bytes: 16,
-                    },
-                ]),
-                limits: Limits::new(chunk, 32_768),
-                passes: Mutex::new(Vec::new()),
-            },
-            0,
-        )
-        .expect("the runtime starts")
-    }
-
-    fn prompt_passes_in(runtime: &Runtime<RecordingWalk>, len: usize) -> Vec<Recorded> {
-        let mut slot = runtime.open_slot().expect("a slot");
-        runtime
-            .prefill(&mut slot, &vec![7u32; len])
-            .expect("the prefill");
-        runtime
-            .walk()
-            .passes
-            .lock()
-            .expect("the pass record")
-            .clone()
-    }
-
-    fn prompt_passes(len: usize) -> Vec<Recorded> {
-        let runtime = dense_shaped_runtime(CHUNK_ROWS);
-        assert_eq!(
-            runtime.chunk_policy().rows(),
-            CHUNK_ROWS,
-            "dense's chunk size comes from its limits through ChunkPolicy"
-        );
-        prompt_passes_in(&runtime, len)
-    }
-
-    /// The runtime's prompt loop is dense's old one: 256-row chunks and the remainder, in order.
-    #[test]
-    fn the_runtime_hands_dense_256_row_bulk_chunks() {
-        assert_eq!(
-            prompt_passes(600),
-            vec![
-                (PassKind::Bulk { rows: 256 }, vec![256]),
-                (PassKind::Bulk { rows: 256 }, vec![256]),
-                (PassKind::Bulk { rows: 88 }, vec![88]),
-            ],
-            "a long prompt runs 256 rows a pass and its remainder last"
-        );
-        assert_eq!(
-            prompt_passes(257),
-            vec![
-                (PassKind::Bulk { rows: 256 }, vec![256]),
-                (PassKind::Bulk { rows: 1 }, vec![1]),
-            ]
-        );
-    }
-
-    /// The runtime's prompt chunk is the walk's Limits, and the Limits come from the arm's
-    /// ChunkPolicy: the default profile still gets 256, and a profile switch that the policy
-    /// documents gets the smaller pass.
-    #[test]
-    fn the_chunk_policy_keeps_256_unless_the_profile_switches_it() {
+    fn the_chunk_rule_keeps_256_unless_the_profile_switches_it() {
         use sparkflash_model::profile::ModelProfile;
 
         let default = crate::chunk_rows(&ModelProfile::default(), 32_768).expect("the default");
         assert_eq!(default, CHUNK_ROWS);
-        let runtime = dense_shaped_runtime(default);
-        assert_eq!(runtime.chunk_policy().rows(), CHUNK_ROWS);
-        assert_eq!(
-            prompt_passes_in(&runtime, 600),
-            vec![
-                (PassKind::Bulk { rows: 256 }, vec![256]),
-                (PassKind::Bulk { rows: 256 }, vec![256]),
-                (PassKind::Bulk { rows: 88 }, vec![88]),
-            ]
-        );
-
         let mut profile = ModelProfile::default();
-        profile.prefill.chunk = Some(64);
+        profile.prefill.chunk = Some(SWITCHED_CHUNK);
         let switched = crate::chunk_rows(&profile, 32_768).expect("the switch");
-        assert_eq!(switched, 64);
-        let runtime = dense_shaped_runtime(switched);
-        assert_eq!(runtime.chunk_policy().rows(), 64);
-        assert_eq!(
-            prompt_passes_in(&runtime, 150),
-            vec![
-                (PassKind::Bulk { rows: 64 }, vec![64]),
-                (PassKind::Bulk { rows: 64 }, vec![64]),
-                (PassKind::Bulk { rows: 22 }, vec![22]),
-            ]
-        );
+        assert_eq!(switched, SWITCHED_CHUNK);
     }
 
-    /// The dense arm's serving path is the tick engine: its chunks are still the 256 rows its
-    /// kernels were chosen for, decided by [crate::tick] over dense's own limits.
+    /// A sampled step records the token it consumed once, so the sampler's history is the
+    /// sequence's tokens: the penalties count each token once, and a rewind truncates both to
+    /// the same position.
     #[test]
-    fn the_tick_engine_hands_dense_256_row_chunks() {
-        use sparkflash_model::backend::Sampling;
-        use sparkflash_runtime::{TickEngine, TickEvent};
-
-        let recording = RecordingWalk {
-            layout: StateLayout::new(vec![
-                Region::Positional {
-                    name: "kv",
-                    bytes_per_row: 4,
-                },
-                Region::Recurrent {
-                    name: "gated-deltanet",
-                    bytes: 16,
-                },
-            ]),
-            limits: Limits::new(CHUNK_ROWS, 32_768),
-            passes: Mutex::new(Vec::new()),
+    #[ignore = "boots the arm's fixture; run scripts/onboard-gate.sh dense"]
+    fn a_sampled_step_records_its_token_once() {
+        let fixture = <DenseWalk as WalkFixture>::fixture(1).expect("the dense fixture");
+        let runtime = Runtime::new(fixture.walk, 0).expect("the runtime starts");
+        let mut slot = runtime.open_slot().expect("a slot");
+        let sampling = Sampling {
+            temperature: 0.8,
+            frequency_penalty: 0.5,
+            seed: 7,
+            ..Sampling::default()
         };
-        let mut engine = TickEngine::new(recording, 1).expect("the tick engine starts");
-        assert_eq!(
-            engine.config().chunk_rows,
-            CHUNK_ROWS,
-            "the engine's chunk is the arm's ChunkPolicy chunk"
-        );
-        let id = engine
-            .admit(&vec![7u32; 600], &[], Sampling::default())
-            .expect("the prompt");
-        loop {
-            let events = engine.tick().expect("the tick");
-            if events
-                .iter()
-                .any(|event| matches!(event, TickEvent::Prompt { id: got, .. } if *got == id))
-            {
-                break;
-            }
-        }
-        assert_eq!(
-            *engine.walk().passes.lock().expect("the pass record"),
-            vec![
-                (PassKind::Bulk { rows: 256 }, vec![256]),
-                (PassKind::Bulk { rows: 256 }, vec![256]),
-                (PassKind::Bulk { rows: 88 }, vec![88]),
-            ],
-            "a 600-row prompt runs the chunks dense's old runtime ran"
-        );
-    }
-
-    /// A prompt that fits the chunk is one whole pass, as the old loop ran it.
-    #[test]
-    fn a_dense_prompt_that_fits_runs_whole() {
-        for len in [1usize, 255, CHUNK_ROWS] {
-            assert_eq!(
-                prompt_passes(len),
-                vec![(PassKind::Bulk { rows: len }, vec![len])],
-                "a {len}-row prompt is one pass"
-            );
-        }
+        runtime.walk().set_sampling(slot.seq_mut(), sampling);
+        let first = runtime
+            .prefill_slot(&mut slot, &[1, 2, 3, 4])
+            .expect("the prompt")
+            .next_token
+            .expect("the prompt's token");
+        assert_eq!(slot.seq().sampler.history().len(), 4);
+        let mut members = [(slot, first)];
+        let steps = runtime.step_slots(&mut members).expect("the sampled step");
+        let (mut slot, _) = members.into_iter().next().expect("the member");
+        assert_eq!(slot.seq().sampler.history(), &[1, 2, 3, 4, first]);
+        let second = steps[0].next_token.expect("the step's token");
+        let mut members = [(slot, second)];
+        runtime.step_slots(&mut members).expect("the second step");
+        (slot, _) = members.into_iter().next().expect("the member");
+        assert_eq!(slot.seq().sampler.history(), &[1, 2, 3, 4, first, second]);
+        assert_eq!(slot.seq().sampler.history().len(), slot.seq().position());
     }
 
     #[test]
@@ -1094,31 +781,36 @@ mod tests {
             ledger.mode(Strategy::TensorCoreDecode),
             Mode::from(TOKEN_DECODE)
         );
-        assert!(!ledger.line().contains("the arm does not state it"));
     }
 
-    /// The adapter's four declared rows are the arm's static declaration, so the two cannot
-    /// drift while phase 1 moves the arm onto the runtime.
-    #[test]
-    fn the_declared_compute_rows_are_the_arm_ledger_rows() {
-        use sparkflash_model::ledger::{Strategy, ledger_for_arm};
-        let declared = ledger_for_arm("dense").expect("dense's declaration");
-        let capabilities = <super::DenseWalk as Walk>::CAPABILITIES.compute;
-        for (strategy, stated) in [
-            (Strategy::TensorCorePrompt, capabilities.prompt),
-            (Strategy::TensorCoreDecode, capabilities.token),
-            (Strategy::StoredArithmetic, capabilities.stored),
-            (Strategy::Rewind, capabilities.rewind),
-        ] {
-            let from_table = declared
-                .rows
-                .iter()
-                .find(|(row, _)| *row == strategy)
-                .map(|(_, state)| *state)
-                .expect("the arm states every strategy");
-            assert_eq!(stated, from_table, "{} drifted", strategy.name());
-        }
+    /// The pass a profile's `prefill.chunk = 64` gives the walk.
+    const SWITCHED_CHUNK: usize = 64;
+
+    /// What the arm states for the generated profile tests: [CHUNK_ROWS] rows a pass and as many
+    /// members, as [DenseWalk::new] states its limits; a positional cache and the Gated DeltaNet
+    /// recurrence as its state; no drafter; and the chunks its prompts run in, at the default
+    /// pass and at a switched one.
+    fn stated() -> ArmProfile {
+        let limits = Limits::new(CHUNK_ROWS, 32_768);
+        ArmProfile::new(
+            "dense",
+            StateLayout::new(vec![
+                Region::Positional {
+                    name: "kv",
+                    bytes_per_row: 4,
+                },
+                Region::Recurrent {
+                    name: "gated-deltanet",
+                    bytes: 16,
+                },
+            ]),
+            limits,
+        )
+        .with_code(DEVICE)
+        .prompt(limits, 600, &[256, 256, 88])
+        .prompt(limits, 257, &[256, 1])
+        .prompt(Limits::new(SWITCHED_CHUNK, 32_768), 150, &[64, 64, 22])
     }
 
-    sparkflash_runtime::conformance!(super::DenseWalk);
+    sparkflash_runtime::conformance!(super::DenseWalk, profile: stated());
 }

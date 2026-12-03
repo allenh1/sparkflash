@@ -24,12 +24,15 @@ SCRIPT = os.path.join(ROOT, "scripts", "onboard-gate.sh")
 
 
 class OnboardGateTest(unittest.TestCase):
-    def run_gate(self, *args):
+    def run_gate(self, *args, env=None):
+        merged = dict(os.environ)
+        merged.update(env or {})
         return subprocess.run(
             ["bash", SCRIPT, *args],
             cwd=ROOT,
             capture_output=True,
             text=True,
+            env=merged,
         )
 
     def test_help_prints_the_comment_block_only(self):
@@ -55,20 +58,30 @@ class OnboardGateTest(unittest.TestCase):
     def test_a_named_fixture_that_is_missing_is_refused(self):
         with tempfile.TemporaryDirectory() as scratch:
             missing = os.path.join(scratch, "not-written-yet")
-            done = self.run_gate("dense", "--dry-run", "--fixture", missing)
+            done = self.run_gate(
+                "dense", "--dry-run", "--fixture", missing, "--crate", "sparkflash-model-dense"
+            )
         self.assertEqual(done.returncode, 2, done.stdout)
         self.assertIn("is not a directory", done.stderr)
         self.assertNotIn("dense-synthetic-checkpoint", done.stdout)
 
-    def test_the_dory_refusal_names_the_step_that_does_not_exist(self):
-        done = self.run_gate("Dory", "--dry-run")
-        self.assertEqual(done.returncode, 2, done.stdout)
-        self.assertIn("no generated conformance checks yet", done.stderr)
-        self.assertNotIn("nothing to gate", done.stderr)
-        self.assertIn("scripts/numerics.py capture", done.stderr)
+    def test_a_dry_run_names_the_crate_the_arm_states_and_runs_nothing(self):
+        # The gate reads an arm's conformance crate from the registration; --crate names one for an
+        # arm the registration does not carry yet. A dry run prints the commands and starts nothing.
+        done = self.run_gate(
+            "Dory", "--dry-run",
+            "--crate", "sparkflash-model-dory",
+            "--model", "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("sparkflash-model-dory", done.stdout)
+        self.assertIn("scripts/numerics.py capture", done.stdout)
 
     def test_an_unknown_arm_names_the_crate_flag(self):
-        done = self.run_gate("no-such-arm", "--dry-run")
+        # With no binary the gate cannot read the registration, and it says how to proceed.
+        done = self.run_gate(
+            "no-such-arm", "--dry-run", env={"SPARKFLASH_BIN": os.path.join(ROOT, "no-binary-here")}
+        )
         self.assertEqual(done.returncode, 2, done.stdout)
         self.assertIn("pass --crate", done.stderr)
 
