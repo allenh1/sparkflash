@@ -957,6 +957,7 @@ fn serve_host<R: Release>(options: &ServeOptions) -> Result<ExitCode, String> {
         })?;
     // One pooled session a concurrent request: the driver opens exactly `concurrency` sessions, so
     // a smaller pool would make a request wait for a slot it asked for at start-up.
+    super::kv_pool::install(options, R::NAME, &directory)?;
     if options.fuse_batch {
         R::Arm::fuse(&mut backend, options.concurrency)
             .map_err(|error| format!("cannot fuse the batch: {error}"))?;
@@ -1006,6 +1007,7 @@ pub(super) fn serve_backend(
     banner: &str,
     concurrency: usize,
 ) -> Result<ExitCode, String> {
+    super::kv_pool::check_bound(options)?;
     let driver = sparkflash_serve::HostDriver::start(
         backend,
         Arc::clone(&seam),
@@ -1087,6 +1089,7 @@ pub(super) fn serve_arm_identity<R: Release>(
                 directory.display()
             )
         })?;
+    super::kv_pool::install(options, R::NAME, &directory)?;
     if options.fuse_batch {
         R::Arm::fuse(&mut backend, options.concurrency)
             .map_err(|error| format!("cannot fuse the batch: {error}"))?;

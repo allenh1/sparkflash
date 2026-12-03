@@ -38,6 +38,7 @@ pub const KV_LAYOUT_VERSION: u32 = 1;
 pub const POOL_ID_BYTES: usize = 16;
 
 const FINGERPRINT_CONTEXT: &str = "sparkflash kv pool 2026-12 model fingerprint v1";
+const DERIVED_CONTEXT: &str = "sparkflash kv pool 2026-12 derived section fingerprint v1";
 const UID_CONTEXT: &str = "sparkflash kv pool 2026-12 chained page uid v1";
 const DIGEST_CONTEXT: &str = "sparkflash kv pool 2026-12 page payload digest v1";
 
@@ -73,6 +74,20 @@ impl ModelFingerprint {
             hasher.update(field);
         }
         hasher.update(&KV_LAYOUT_VERSION.to_le_bytes());
+        Self(truncate(&hasher.finalize()))
+    }
+
+    /// The fingerprint of one kind of thing this model keeps in a pool: a section of its own
+    /// for each `label` and `detail`. A consumer that stores more than one page shape for a
+    /// model derives a section for each, so no shape is read as another.
+    #[must_use]
+    pub fn derive(&self, label: &str, detail: &[u8]) -> Self {
+        let mut hasher = blake3::Hasher::new_derive_key(DERIVED_CONTEXT);
+        hasher.update(&self.0);
+        for field in [label.as_bytes(), detail] {
+            hasher.update(&(field.len() as u64).to_le_bytes());
+            hasher.update(field);
+        }
         Self(truncate(&hasher.finalize()))
     }
 

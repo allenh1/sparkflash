@@ -122,6 +122,74 @@ impl Checkpoint {
         })
     }
 
+    /// The bytes each region holds, in the layout's order.
+    #[must_use]
+    pub fn sizes(&self) -> &[usize] {
+        &self.sizes
+    }
+
+    /// The bytes [Checkpoint::read] answers and [Checkpoint::write] takes: every region's, one
+    /// after another with nothing between them.
+    #[must_use]
+    pub fn packed_bytes(&self) -> usize {
+        self.sizes.iter().sum()
+    }
+
+    /// The copies the arena holds for `point`, as host bytes: each region's, in the layout's
+    /// order, with nothing between them. The read is ordered on `stream` (the stream the
+    /// copies were saved on; the default stream when `None`) and waits for it.
+    ///
+    /// # Errors
+    /// A point the copies do not hold, or a driver failure.
+    pub fn read(
+        &self,
+        cuda: &Cuda,
+        stream: Option<&RunStream>,
+        point: usize,
+    ) -> Result<Vec<u8>, String> {
+        if self.point != Some(point) {
+            return Err(match self.point {
+                Some(held) => format!("the checkpoint holds position {held}, not {point}"),
+                None => format!("the checkpoint holds no position to read {point} from"),
+            });
+        }
+        let mut arena = vec![0u8; Self::arena_bytes(&self.sizes)];
+        match stream {
+            Some(stream) => cuda.copy_dtoh_on(stream, &mut arena, &self.arena)?,
+            None => {
+                cuda.synchronize()?;
+                cuda.copy_dtoh(&mut arena, &self.arena)?;
+            }
+        }
+        Ok(pack(&self.sizes, &arena))
+    }
+
+    /// Makes `packed` ([Checkpoint::read]'s bytes of a checkpoint with this layout) the copies
+    /// the arena holds, as the state at `point`. The write is ordered on `stream` and waits
+    /// for it; the live regions are untouched until a [Checkpoint::restore].
+    ///
+    /// # Errors
+    /// Bytes that are not this layout's, or a driver failure (the copies then hold no point).
+    pub fn write(
+        &mut self,
+        cuda: &Cuda,
+        stream: Option<&RunStream>,
+        point: usize,
+        packed: &[u8],
+    ) -> Result<(), String> {
+        let arena = unpack(&self.sizes, packed)?;
+        self.point = None;
+        match stream {
+            Some(stream) => cuda.copy_htod_on(stream, &self.arena, &arena)?,
+            None => {
+                cuda.synchronize()?;
+                cuda.copy_htod(&self.arena, &arena)?;
+            }
+        }
+        self.point = Some(point);
+        Ok(())
+    }
+
     /// [Checkpoint::save] through `copy(dst, src, bytes)`.
     ///
     /// # Errors
@@ -184,6 +252,36 @@ impl Checkpoint {
         }
         Ok(regions)
     }
+}
+
+/// The regions of `sizes` bytes out of an arena's bytes, one after another.
+fn pack(sizes: &[usize], arena: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(sizes.iter().sum());
+    let mut at = 0usize;
+    for &bytes in sizes {
+        packed.extend_from_slice(&arena[at..at + bytes]);
+        at += bytes.next_multiple_of(ALIGN);
+    }
+    packed
+}
+
+/// An arena's bytes for the regions of `sizes` bytes that `packed` holds one after another.
+fn unpack(sizes: &[usize], packed: &[u8]) -> Result<Vec<u8>, String> {
+    let wanted: usize = sizes.iter().sum();
+    if packed.len() != wanted {
+        return Err(format!(
+            "the checkpoint's regions hold {wanted} byte(s) and were handed {}",
+            packed.len()
+        ));
+    }
+    let mut arena = vec![0u8; Checkpoint::arena_bytes(sizes)];
+    let (mut at, mut from) = (0usize, 0usize);
+    for &bytes in sizes {
+        arena[at..at + bytes].copy_from_slice(&packed[from..from + bytes]);
+        at += bytes.next_multiple_of(ALIGN);
+        from += bytes;
+    }
+    Ok(arena)
 }
 
 /// One copy on `stream`, or on the default stream.
@@ -322,6 +420,28 @@ mod tests {
                 copies.borrow_mut().push((dst.0, src.0, bytes));
             },
         )
+    }
+
+    /// The host bytes of a checkpoint are its regions with the arena's padding left out, and
+    /// they go back to the same places; bytes of another layout are refused.
+    #[test]
+    fn regions_pack_out_of_an_arena_and_back_into_their_places() {
+        let sizes = [100usize, 0, 300, 256];
+        let mut arena = vec![0xEEu8; Checkpoint::arena_bytes(&sizes)];
+        arena[..100].fill(1);
+        arena[256..556].fill(3);
+        arena[768..1024].fill(4);
+        let packed = pack(&sizes, &arena);
+        assert_eq!(packed.len(), 656);
+        assert!(packed[..100].iter().all(|byte| *byte == 1));
+        assert!(packed[100..400].iter().all(|byte| *byte == 3));
+        assert!(packed[400..].iter().all(|byte| *byte == 4));
+        let back = unpack(&sizes, &packed).expect("the layout's bytes");
+        assert_eq!(back.len(), arena.len());
+        assert_eq!(pack(&sizes, &back), packed);
+        // The padding is not carried: it comes back as zeros.
+        assert!(back[100..256].iter().all(|byte| *byte == 0));
+        assert!(unpack(&sizes, &packed[1..]).is_err());
     }
 
     /// A save copies each region to its aligned place and a restore copies it back; an empty

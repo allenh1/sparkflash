@@ -652,6 +652,11 @@ fn serve_novel(
                     options.concurrency_set.then_some(options.concurrency),
                     sparkflash_model::active_profile().runtime.concurrency,
                 )?;
+                super::kv_pool::install(
+                    options,
+                    sparkflash_ops::parts::DENSE_DEVICE_ARM,
+                    &checkpoint.directory,
+                )?;
                 backend
                     .enable_fusion(lanes)
                     .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?;
@@ -978,6 +983,7 @@ fn serve_dory_host(
             options.concurrency_set.then_some(options.concurrency),
             sparkflash_model::active_profile().runtime.concurrency,
         )?;
+        super::kv_pool::install(&options, "dory device", &checkpoint.directory)?;
         backend
             .enable_fusion(lanes)
             .map_err(|error| format!("--model {}: {error}", checkpoint.model_id))?;

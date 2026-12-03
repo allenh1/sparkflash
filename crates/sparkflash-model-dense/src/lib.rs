@@ -78,6 +78,7 @@ use sparkflash_model::architecture::{Activation, AttentionKind, Ffn, WeightForma
 use sparkflash_model::backend::{BackendError, ModelBackend, ModelSession, Sampling, StepOutput};
 use sparkflash_model::compose::{LayerStep, StepRole};
 use sparkflash_model::ledger::State;
+use sparkflash_model::state::StateShape;
 use sparkflash_model::{Architecture, Capabilities, ModelDescriptor, TpAxis, TpPlan};
 use sparkflash_ops::OpPlan;
 use sparkflash_ops::calls::{self, FullAttention, RmsNorm};
@@ -3169,6 +3170,9 @@ pub struct DenseLane {
     recurrent: Vec<Deviceptr>,
     /// The Gated DeltaNet layers' rewind point, when a layer is one and the sequence keeps one.
     checkpoint: Option<Checkpoint>,
+    /// The positional regions in walk order, each with its name and its bytes a position: what
+    /// a state's rows are ([sparkflash_model::state]).
+    positional: Vec<(Deviceptr, &'static str, usize)>,
 }
 
 /// One sequence of the dense walk: its lane, and the ids and sampler the shared walk keeps.
@@ -3195,6 +3199,16 @@ impl DenseLane {
             .filter(|(region, _)| !region.is_positional())
             .map(|(_, pointer)| *pointer)
             .collect();
+        let positional = branches(&shared.layers)
+            .flat_map(|branch| branch.part.state().iter().zip(&regions[branch.slot]))
+            .filter_map(|(region, pointer)| match *region {
+                Region::Positional {
+                    name,
+                    bytes_per_row,
+                } => Some((*pointer, name, bytes_per_row)),
+                Region::Recurrent { .. } => None,
+            })
+            .collect();
         let checkpoint = parts
             .arena
             .map(|arena| Checkpoint::new(base.offset(arena), shared.linear_sizes.clone()));
@@ -3204,7 +3218,114 @@ impl DenseLane {
             regions,
             recurrent,
             checkpoint,
+            positional,
         })
+    }
+
+    /// What a position of the lane's state takes outside it. A lane with recurrent layers and
+    /// no rewind point ([sparkflash_runtime::REWIND_ENV]) has no state to hand out whole.
+    fn state_shape(&self) -> Option<StateShape> {
+        if self.checkpoint.is_none() && !self.recurrent.is_empty() {
+            return None;
+        }
+        let rows: Vec<(&str, usize)> = self
+            .positional
+            .iter()
+            .map(|(_, name, bytes)| (*name, *bytes))
+            .collect();
+        Some(StateShape {
+            row_bytes: rows.iter().map(|(_, bytes)| bytes).sum(),
+            signature: format!(
+                "dense lane, layout 1: rows {rows:?}; rewind point regions {:?}",
+                self.shared.linear_sizes
+            ),
+        })
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.positional.iter().map(|(_, _, bytes)| bytes).sum()
+    }
+
+    /// Positions `[first, first + count)` of every positional region into `out`, a region
+    /// after another. The lane's copies run on the default stream, which this waits for.
+    fn export_rows(&self, first: usize, count: usize, out: &mut [u8]) -> Result<(), BackendError> {
+        let state = |error: String| BackendError::new(DEVICE, format!("the lane's state: {error}"));
+        if out.len() != count * self.row_bytes() || first + count > self.memory.span().backed() {
+            return Err(state(format!(
+                "positions {first}..{} into {} byte(s) were asked of a lane backed for {}",
+                first + count,
+                out.len(),
+                self.memory.span().backed()
+            )));
+        }
+        let cuda = &self.shared.cuda;
+        cuda.synchronize().map_err(state)?;
+        let mut at = 0usize;
+        for (region, _, bytes) in &self.positional {
+            let len = count * bytes;
+            cuda.copy_dtoh(&mut out[at..at + len], &region.offset(first * bytes))
+                .map_err(state)?;
+            at += len;
+        }
+        Ok(())
+    }
+
+    /// Writes positions `[first, first + count)` of every positional region from `rows`,
+    /// backing the lane that far.
+    fn import_rows(&mut self, first: usize, count: usize, rows: &[u8]) -> Result<(), BackendError> {
+        let state = |error: String| BackendError::new(DEVICE, format!("the lane's state: {error}"));
+        if rows.len() != count * self.row_bytes() {
+            return Err(state(format!(
+                "{} byte(s) were handed for {count} position(s) of {} byte(s) each",
+                rows.len(),
+                self.row_bytes()
+            )));
+        }
+        let cuda = &self.shared.cuda;
+        self.memory
+            .back(cuda, first + count)
+            .map_err(|error| state(error.to_string()))?;
+        cuda.synchronize().map_err(state)?;
+        let mut at = 0usize;
+        for (region, _, bytes) in &self.positional {
+            let len = count * bytes;
+            cuda.copy_htod(&region.offset(first * bytes), &rows[at..at + len])
+                .map_err(state)?;
+            at += len;
+        }
+        Ok(())
+    }
+
+    /// The rewind point's copies for `at`; no bytes for a lane with no recurrent layer.
+    fn export_point(&self, at: usize) -> Result<Vec<u8>, BackendError> {
+        match &self.checkpoint {
+            Some(checkpoint) => checkpoint
+                .read(&self.shared.cuda, None, at)
+                .map_err(|error| BackendError::new(DEVICE, format!("the rewind point: {error}"))),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Makes `point` the rewind point's copies at `at` and the lane's live recurrent state.
+    fn import_point(&mut self, at: usize, point: &[u8]) -> Result<(), BackendError> {
+        let refuse =
+            |error: String| BackendError::new(DEVICE, format!("the rewind point: {error}"));
+        let live = self.linear_regions();
+        match self.checkpoint.as_mut() {
+            Some(checkpoint) => {
+                checkpoint
+                    .write(&self.shared.cuda, None, at, point)
+                    .map_err(refuse)?;
+                checkpoint
+                    .restore(&self.shared.cuda, None, &live, at)
+                    .map_err(refuse)
+            }
+            None if point.is_empty() => Ok(()),
+            None => Err(refuse(format!(
+                "{} byte(s) were handed to a lane with no recurrent layer",
+                point.len()
+            ))),
+        }
     }
 
     /// The live recurrent regions in walk order, as [Shared::linear_sizes] counts them: each

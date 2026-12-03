@@ -18,7 +18,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "kvpd: the remote KV cache pool daemon (disk slabs and a manifest WAL)"
+description = "kvpd: the remote KV cache pool daemon (a RAM tier, disk slabs and a manifest WAL)"
 
 [[bin]]
 name = "kvpd"
@@ -27,6 +27,7 @@ path = "src/main.rs"
 [dependencies]
 blake3 = { workspace = true }
 clap = { workspace = true }
+libc = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 sparkflash-kv = { workspace = true }
@@ -36,4 +37,5 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+sparkflash-model = { workspace = true }
 tempfile = { workspace = true }
