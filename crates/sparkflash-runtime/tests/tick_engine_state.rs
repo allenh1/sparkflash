@@ -278,8 +278,12 @@ fn a_lane_given_to_another_conversation_spills_its_state_first() {
         .admit(&next, &[], Sampling::default())
         .expect("admitted");
     engine.offer(id, state);
+    let opened = engine.walk().opened();
     first_step(&mut engine, id);
     assert_eq!(engine.cached(id), Some(200));
+    // The state is written into the lane's own sequence, cleared in place: a second
+    // sequence beside it would hold a second set of the arm's buffers.
+    assert_eq!(engine.walk().opened(), opened);
     // The lane it displaced (the second conversation's) was spilled in its turn.
     assert_eq!(engine.kept_counts().spilled, 2);
     assert_eq!(store.positions(), [100, 200]);

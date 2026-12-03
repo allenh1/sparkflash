@@ -1261,8 +1261,9 @@ impl<W: Walk> TickEngine<W> {
                 );
             }
             if state.is_some() {
-                // The lane is emptied first, so the room asked for is the whole prompt's.
-                self.empty_lane(lane);
+                // The lane holds nothing the state keeps, so the room asked for is the whole
+                // prompt's.
+                self.forget_lane(lane);
             }
             if !self.ensure_room(lane, &wanted) {
                 self.fail(
@@ -1443,15 +1444,14 @@ impl<W: Walk> TickEngine<W> {
         }
     }
 
-    /// Gives up what a free lane holds, so a state can be written into it whole.
-    fn empty_lane(&mut self, lane: usize) {
-        if let Some(slot) = self.slots[lane].as_mut()
-            && release_lane(self.group.as_ref(), &self.runtime, lane, slot)
-        {
-            self.lanes[lane].resident.clear();
-            self.lanes[lane].spans.clear();
-            self.lanes[lane].skip_end = 0;
-        }
+    /// Forgets what a free lane holds, so a state can be written into it whole. The sequence
+    /// itself is cleared where the state is written ([Runtime::import_slot]), in place as a
+    /// prompt from the start clears it: a release would open a second sequence beside this
+    /// one, and an arm's sequence holds gigabytes of buffers of its own.
+    fn forget_lane(&mut self, lane: usize) {
+        self.lanes[lane].resident.clear();
+        self.lanes[lane].spans.clear();
+        self.lanes[lane].skip_end = 0;
     }
 
     fn fail(&mut self, index: usize, error: BackendError, events: &mut Vec<TickEvent>) {
