@@ -217,7 +217,11 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::TensorCoreDecode,
-                State::Native("few-row twins of the tile at every row count"),
+                State::Off(
+                    "row GEMV on Qwen3.8-Flash-Next (decode.tensor_cores=true is refused); \
+                     Qwen3.6-35B-A3B declares the tensor-core decode (its FP8 dense rows stay \
+                     on the tiled GEMV)",
+                ),
             ),
             (Strategy::Drafting, State::Native("DFlash 2 or MTP")),
             (
@@ -242,7 +246,9 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::Group,
-                State::Native("a tensor-parallel group over the shared RDMA exchange"),
+                State::Native(
+                    "a tensor-parallel group on the tick engine: rank 0 decides each tick and the workers replay its rows",
+                ),
             ),
         ],
     },
@@ -261,9 +267,7 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::TensorCoreDecode,
-                State::Native(
-                    "the FP8 parts on the tile's few-row body, the BF16 parts on the tiled GEMV",
-                ),
+                State::Off("row GEMV; decode.tensor_cores=true is refused"),
             ),
             (Strategy::Drafting, State::Native("MTP or DFlash 2")),
             (
@@ -288,7 +292,9 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::Group,
-                State::Native("a four-rank group over the shared RDMA exchange"),
+                State::Native(
+                    "a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows",
+                ),
             ),
         ],
     },
@@ -299,7 +305,9 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             (Strategy::Lanes, State::Native("four fused lanes")),
             (
                 Strategy::PromptParts,
-                State::Native("chunks of up to 4096 tokens"),
+                State::Native(
+                    "bulk chunks of up to 8,192 tokens: 4,096 until 16,384 positions remain",
+                ),
             ),
             (
                 Strategy::TensorCorePrompt,
@@ -335,7 +343,9 @@ pub static ARM_LEDGERS: &[ArmLedger] = &[
             ),
             (
                 Strategy::Group,
-                State::Native("a four-rank group over the shared RDMA exchange"),
+                State::Native(
+                    "a four-rank group on the tick engine: rank 0 decides each tick and the workers replay its rows; a rank 0 that holds the vision tower keeps the fused group, whose request frame is ordered before its image encode",
+                ),
             ),
         ],
     },

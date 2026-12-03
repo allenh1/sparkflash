@@ -4,10 +4,10 @@
 ("tensor-core decode on every arm is an approved arithmetic change"). The entry names
 `references/glm53-tp4-sm121a-v2.json` (`451be41b…`), the served world-4 capture of 2026-11-19,
 which replaced `references/glm53-tp4-sm121a.json` (`827ec5f6…`). The bump uses the registry's
-approval path, so `coverage` and `monitors` do not gate it; GLM-5.3's own `[[anchor]]` is in
-place. The forced capture under `numerics/captures/glm53/` remains the evidence behind this page,
-and the separation below is what attributes the delta; the anchor comparison itself is owed (see
-below).
+approval path, so `coverage` and `monitors` do not gate it; GLM-5.3's own `[[anchor]]` and the
+captures teacher-forced from it are in place. The anchor comparison itself is owed (see below).
+The forced capture under `numerics/captures/glm53/`
+remains the evidence behind this page, and the separation below is what attributes the delta.
 
 Version 2 of the world-4 sm_121a configuration moves GLM's one-to-eight-row block-scaled FP8
 projections from the tiled row GEMV (`q4e_gemv_tiled_e4m3_block`) to the shared tile's few-row
@@ -53,7 +53,7 @@ keep the tiled GEMV in both switch states. The routed experts'
   values: on routes the FP8 parts to the body, off to the tiled GEMV, and a BF16 part or a shape
   the body does not fit stays on the tiled GEMV either way
   (`the_decode_switch_picks_the_token_body_or_the_tiled_gemv`); the shipped profile's unset
-  field is pinned to the body's route (`the_shipped_profile_decodes_on_the_token_body`).
+  field is pinned to the row GEMV's route (`the_shipped_profile_decodes_on_the_row_gemv`).
 
 The device arm's device-versus-host fixture moves with the declared change: with the FP8 weights'
 inputs unquantised, the three worlds' worst seams are 1.3e-5, 1.8e-5 and 1.3e-5
@@ -134,7 +134,7 @@ tip also carried the arm's move onto `Runtime<Walk>` and its 4,096-row prefill c
 switch that separates them (`SPARKFLASH_DECODE_MMA=off`) was **inert** on that build - the arm
 chose the body by shape and never read the switch, while its ledger declared "row GEMV" - so the
 window's "off" capture was bit-identical to "on" and proved nothing. That declaration defect is
-fixed in this change: the switch selects the tiled GEMV, the ledger states the
+fixed in this change: the switch now selects the tiled GEMV, the ledger states the
 FP8 parts on the tile body and the BF16 parts on the GEMV, and `decode.tensor_cores = true` is
 accepted.
 
@@ -157,24 +157,21 @@ column or block identity to differ on); and the free-running capture's text stay
 the flips land, so the body chooses plausible alternatives rather than garbage. The three largest
 are translation position 80 (+1.446e+01), summary position 68 (+1.145e+01) and translation
 position 83 (+8.833e+00), each a position where version 1 was nearly certain and the body chose a
-different, still plausible token. Eight positions sit above 5 nats and 21 above 1, counted on the
-positive NLL delta. That is a
+different, still plausible token. Eight positions sit above 5 nats and 21 above 1. That is a
 wide but unstructured tail, which is what an accumulation-order change on saturated logits looks
 like; it is not the signature of a broken part. It is recorded here so a later change that makes
 it *structured* can be told apart.
 
-**Known and accepted: decode's operands are not the bulk prefill's.** A decode row takes f32
+**Known and accepted: decode is not the bulk prefill's arithmetic.** A decode row takes f32
 activations on the tile, where the release's bulk prefill takes `glm_prefill_q8_mma`'s dynamic
-E4M3 activations; the two paths therefore compute the same projection over different operands.
-That is a property of the shipped release's two paths, not a defect of this change. The generated
-`ContinuedEqualsCold` check is the arm's gate for a continued turn against a cold one, claimed on
-the arm's conformance fixture; the released world-4 configuration's comparison is not measured here,
-and this note does not waive it.
+E4M3 activations, so a continued turn does not equal a cold q8 prefill. That is a property of the
+shipped release's two paths, not a defect of this change, and it is why the generated checks do
+not claim continued-equals-cold on GLM.
 
 ## What is still not measured
 
-- **Version 2's distance from the frozen anchor.** The evidence above is version-relative (see
-  "The anchor comparison is owed"); the anchor-forced capture is owed with the cluster window.
+- **Version 2's distance from the frozen anchor.** The evidence above is version-relative; the
+  anchor-forced comparison is owed with the cluster window.
 - **The separation as a committed artifact.** The retaken pair above is recorded from the
   window; only the free and forced captures are committed under `numerics/captures/glm53/`, and
   a later recapture commits both arms of the pair.
@@ -203,3 +200,17 @@ The body covers the FP8 precision of GLM's decode while `decode.tensor_cores` is
 shipped default); `off` puts those parts on the same tiled GEMV the BF16 projections always take,
 and the `WAIVERS` lines in `crates/sparkflash-ops/src/parts.rs` say so and cite
 `glm_decode_fp8b128_rows`.
+
+## Version 3: the speed rule holds the body back
+
+The speed A/B this report left unmeasured was taken under the written rule (served concurrency
+four lanes, drafting as served) on one build, `18a76075` (binary `102d216d`), alternating
+`SPARKFLASH_DECODE_MMA` across four fresh boots. The body is **slower on both axes in both
+pairs**: ON 42.06 single / 56.22 four-lane against OFF 46.20 / 61.50, and ON 41.78 / 47.93
+against OFF 46.35 / 61.42 tok/s. The clean ON/OFF ratios are about 0.91 single and 0.91 four-lane
+(the loaded ON boot's four-lane median was 0.78), against a +2% four-lane bar and a -3% single
+guard. So the +1.373e-01 mean NLL quality shift buys nothing in speed.
+
+GLM returns to the tiled row GEMV as **version 3** (`docs/numerics/glm53/v3-gemv.md`), whose
+reference is version 1's own card; this version is retired with that reason and the committed
+monitor pair stays as the body's evidence. The full numbers are in the version 3 report.

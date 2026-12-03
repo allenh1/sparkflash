@@ -16,7 +16,9 @@
 //! Gated DeltaNet / Kimi Delta Attention scan in its own image (kernels/qwen4_scan_sm121.cu).
 //!
 //! A prompt chunk runs its dense projections, its routed experts and its Gated DeltaNet recurrence
-//! here, and so do a decode step and a speculative verify ([PrefillPlan::decode], on by default).
+//! here, as a decode step and a speculative verify do when the plan takes them on the image
+//! ([PrefillPlan::decode]; the shipped profile leaves it off since numerics version 2, and the
+//! serving check refuses `decode.tensor_cores = true`).
 //! Every form computes a row from that row alone, in an order the matrix fixes: a dense
 //! projection splits K as a DENSE_ROWS piece does and a token GEMM as a GEMM_TILE_TOKENS tile
 //! does, whatever the launch's row count. So a row gets the same bits in a 4,096-row chunk, a
@@ -59,8 +61,8 @@ use sparkflash_ops::projection::{Fp8Tile, SPLIT_STAGE, SplitTile, fp8_tile_fits,
 use sparkflash_ops::formats::{Bf16, Fp8E4m3, Mat};
 
 use super::{
-    Bound, DeviceSequence, GEMM_MIN_BATCH, GEMM_PARTIAL_FLOATS, GEMM_SPLIT_TICKETS, GpuMatE4m3Tile,
-    split_tickets,
+    Bound, DeviceSequence, Fp8Experts, GEMM_MIN_BATCH, GEMM_PARTIAL_FLOATS, GEMM_SPLIT_TICKETS,
+    GpuMatE4m3Tile, NvFp4Experts, split_tickets,
 };
 use crate::config::Qwen4ExpConfig;
 
@@ -277,7 +279,10 @@ impl PrefillPlan {
         } else {
             TOKEN_PREFILL_CHUNK
         };
-        Ok(Self::new(chunk, tensor_cores).with_decode(profile.decode.tensor_cores.unwrap_or(true)))
+        Ok(
+            Self::new(chunk, tensor_cores)
+                .with_decode(profile.decode.tensor_cores.unwrap_or(false)),
+        )
     }
 
     /// [Self::from_env] over `lookup` instead of the installed profile, for a test that pins one
@@ -801,16 +806,12 @@ impl DeviceSequence {
             if let Some(copy) = self
                 .backend
                 .packed
-                .get(matrix.data())
+                .body_copy(matrix.data())
                 .filter(|copy| copy.admits(matrix.rows(), matrix.columns(), input).is_ok())
             {
-                let [rows, offsets, entries] = copy.planes();
-                packed[slot * 4..slot * 4 + 4].copy_from_slice(&[
-                    rows,
-                    offsets,
-                    entries,
-                    copy.row_bytes() as u64,
-                ]);
+                let [rows, offsets, entries, row_bytes] = copy.tiled_planes();
+                packed[slot * 4..slot * 4 + 4]
+                    .copy_from_slice(&[rows, offsets, entries, row_bytes]);
             }
             let target = if segments > 1 {
                 self.gemm_partials.offset(partials * 4)
@@ -979,11 +980,11 @@ impl DeviceSequence {
     /// stage pairs.
     pub(super) fn routed_experts_mma(
         &self,
-        table: Deviceptr,
-        scales: Deviceptr,
+        experts: NvFp4Experts,
         mixed: Deviceptr,
         batch: usize,
     ) -> Result<bool, BackendError> {
+        let (table, scales) = (experts.table, experts.scales);
         let config = &self.backend.config;
         let hidden = config.hidden_size;
         let intermediate = config.moe_intermediate_size;
@@ -1091,10 +1092,13 @@ impl DeviceSequence {
     /// write, so the combine is unchanged.
     pub(super) fn routed_experts_mma_fp8(
         &self,
-        table: Deviceptr,
+        experts: Fp8Experts,
         mixed: Deviceptr,
         batch: usize,
     ) -> Result<bool, BackendError> {
+        // The block-scaled E4M3 table, whose kind this type is: the grouped FP8 tile cannot be
+        // handed the NVFP4 table, whose scales are per tensor rather than a 128 x 128 grid.
+        let table = experts.table;
         let config = &self.backend.config;
         let hidden = config.hidden_size;
         let intermediate = config.moe_intermediate_size;
@@ -1338,9 +1342,16 @@ mod tests {
     }
 
     #[test]
-    fn the_decode_steps_follow_the_chunks_by_default() {
+    fn the_decode_steps_use_the_token_kernels_by_default() {
         let plan = plan(&[]).expect("the default plan");
-        assert_eq!(plan.decode, plan.tensor_cores);
+        assert!(!plan.decode, "version 2 serves decode on the token kernels");
+        // The prefill follows the image this build carries (empty without a toolkit), so the
+        // chunk route is a build fact, not a profile one; the decode route above is not.
+        assert_eq!(
+            plan.tensor_cores,
+            !embedded_prefill_cubin().is_empty(),
+            "the prefill runs on the image when the build carries one"
+        );
     }
 
     #[test]

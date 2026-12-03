@@ -85,6 +85,7 @@
 //! half the BF16 head's bytes, and a draft is only a proposal the verify checks against the BF16
 //! head, so the copy changes how many drafts a verify keeps, never what it keeps.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -102,7 +103,8 @@ use sparkflash_ops::OpPlan;
 use sparkflash_ops::calls::{self, Call, RmsNorm};
 use sparkflash_ops::dflash::{DraftDevice, DraftScratch, GpuDflash2};
 use sparkflash_ops::formats::{
-    Bf16, F32 as F32Format, FormatKind, Fp8E4m3, Mat, Scales, Tensor, upload as upload_format,
+    Bf16, CodePlanes, F32 as F32Format, FormatKind, Fp8E4m3, Mat, Scales, Tensor,
+    upload as upload_format,
 };
 use sparkflash_ops::gdn::{self, CONV_HISTORY, GDN_KEY, GDN_QK_ROW, GDN_VALUE};
 use sparkflash_ops::gemv::{
@@ -111,7 +113,7 @@ use sparkflash_ops::gemv::{
 };
 use sparkflash_ops::indexer::{IndexerPass, MAX_BUDGET_BLOCKS, MAX_SELECTED_TOKENS};
 use sparkflash_ops::moe::{MoePlanCall, combine_grid};
-use sparkflash_ops::packed::{self, Form, PackedSet, Placement};
+use sparkflash_ops::packed::{self, Form, PackedSet, Placement, Tiled};
 use sparkflash_ops::plan::Precision;
 use sparkflash_ops::projection::{
     Fp8Tile, Route, WIDE_SHARED, WidePolicy, WideTile, fp8_tile_fits,
@@ -119,6 +121,8 @@ use sparkflash_ops::projection::{
 use sparkflash_ops::scan::{ScanKind, ScanPlan};
 use sparkflash_ops::tp::{host_sum, reduce_scatter, reduce_two_shot, takes_two_shots};
 use sparkflash_ops::widen::{FormatLedger, LedgerRow, WidenLog, widen};
+
+mod numerics;
 
 fn cubin_available() -> bool {
     !images::qwen4_exp_cubin().is_empty() && !images::glm_decode_cubin().is_empty()
@@ -157,7 +161,7 @@ use sparkflash_weights::rank_file::SlotCursor;
 use sparkflash_weights::tp::{BitGatherHandle, TpLayout, TpRuntime, Wire};
 use sparkflash_weights::{DType, TensorSpec, WeightSource, check_length};
 
-use crate::config::{Glm5NextConfig, IndexerKind, LayerKind};
+use crate::config::{Glm5NextConfig, IndexerKind, LayerKind, MlpKind};
 use crate::convert::{ConvertedIndex, ConvertedSpecs};
 use crate::forward::{INDEX_KEY_NORM_EPS, inverse_sqrt};
 use crate::tensor::{Glm5NextTensorPlan, LM_PREFIX, Split};
@@ -1180,6 +1184,15 @@ impl LinearWeight {
         matches!(self, Self::Fp8(_))
     }
 
+    /// The block-scaled FP8 matrix, when the weight is one: the typed codes and the f32 128 x 128
+    /// scale plane the tile's few-row body reads. A BF16 part has none.
+    fn fp8(&self) -> Option<&Mat<Fp8E4m3>> {
+        match self {
+            Self::Bf16(_) => None,
+            Self::Fp8(matrix) => Some(matrix),
+        }
+    }
+
     /// One value's stored bytes: one for E4M3, two for BF16.
     fn element(&self) -> usize {
         if self.is_fp8() { 1 } else { 2 }
@@ -1258,12 +1271,27 @@ impl DeviceLinear {
         output.offset(rows * start * 4)
     }
 
+    /// The code planes the tile's few-row FP8 body reads, when the weight is a block-scaled FP8
+    /// matrix: the E4M3 codes and their f32 128 x 128 scale plane, typed by the upload. A BF16
+    /// part has none, so no route can choose the FP8 body over it.
+    fn fp8_planes(&self) -> Option<CodePlanes<'_, Fp8E4m3>> {
+        CodePlanes::of(self.weight.fp8()?)
+    }
+
     /// The weight's bytes, one a value for E4M3 and two for BF16, as a [DeviceRank::prefetch]
     /// span.
     fn span(&self) -> (Deviceptr, usize) {
         let size = if self.weight.is_fp8() { 1 } else { 2 };
         (self.weight.data(), self.rows * self.columns * size)
     }
+}
+
+/// Whether the arm's decode steps take the tile's few-row body: `decode.tensor_cores`, off by
+/// default since version 3 returned the decode to the row GEMV. `SPARKFLASH_DECODE_MMA=on`
+/// still selects the body at the device level; the serve check refuses it on version 3. The
+/// value is fixed when the rank loads, as the profile is.
+fn decode_tensor_cores(profile: &sparkflash_model::ModelProfile) -> bool {
+    profile.decode.tensor_cores.unwrap_or(false)
 }
 
 /// The FP8 tile body's row rule: one to [MAX_ROWS] token rows take it, and a prefill-sized
@@ -1273,14 +1301,21 @@ fn fp8_token_body_rows(rows: usize) -> bool {
     (1..=MAX_ROWS).contains(&rows)
 }
 
-/// Whether the FP8 tile body takes this projection at `rows` rows: the row rule, an E4M3
-/// weight with f32 128 x 128 block scales, a K run of whole 128-column blocks, and parts of
-/// whole eight-column output writes whose scales start on a 128-row block. A shape it does not
-/// take keeps the tiled GEMV.
-fn fp8_token_body_fits(linear: &DeviceLinear, rows: usize) -> bool {
-    if !linear.weight.is_fp8()
-        || !fp8_token_body_rows(rows)
+/// Whether the FP8 tile body takes this projection at `rows` rows: the row rule, a K run of
+/// whole 128-column blocks, and parts of whole eight-column output writes whose scales start on a
+/// 128-row block.
+///
+/// The weight is the operand, not a shape: only [CodePlanes]<[Fp8E4m3]> reaches this rule, which
+/// only an E4M3 weight with its block-scale plane produces ([DeviceLinear::fp8_planes]). A shape
+/// it does not take, and a BF16 part, keep the tiled GEMV.
+fn fp8_token_body_fits(
+    planes: CodePlanes<'_, Fp8E4m3>,
+    linear: &DeviceLinear,
+    rows: usize,
+) -> bool {
+    if !fp8_token_body_rows(rows)
         || !linear.columns.is_multiple_of(FP8_BLOCK)
+        || planes.matrix().columns() != linear.columns
     {
         return false;
     }
@@ -1297,46 +1332,42 @@ fn fp8_token_body_fits(linear: &DeviceLinear, rows: usize) -> bool {
     })
 }
 
-/// Whether the arm's decode steps take the tile's few-row body: `decode.tensor_cores`, on by
-/// default and in the shipped `glm53_flash.toml`, where `SPARKFLASH_DECODE_MMA=off` is the
-/// only opt-out. The value is fixed when the rank loads, as the profile is.
-fn decode_tensor_cores(profile: &sparkflash_model::ModelProfile) -> bool {
-    profile.decode.tensor_cores.unwrap_or(true)
-}
-
 /// The body a projection takes inside a walk: the bulk GEMM past the arm's step, the tile's
 /// few-row FP8 body, or the tiled GEMV.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenRoute {
+#[derive(Debug, Clone, Copy)]
+enum TokenRoute<'a> {
     /// Past [MAX_ROWS] rows: the bulk tensor-core GEMM.
     Bulk,
-    /// The shared tile's few-row body over each part of an FP8 projection.
-    TokenBody,
+    /// The shared tile's few-row body over each part of an FP8 projection, with the code planes
+    /// the admission proved: the E4M3 codes and their 128 x 128 scale plane.
+    TokenBody(CodePlanes<'a, Fp8E4m3>),
     /// The tiled GEMV, whose bits a verified row is defined by.
     TiledGemv,
 }
 
 /// Which body `linear` takes for `rows` rows under the decode switch.
 ///
-/// The tile's few-row body takes an FP8 part only when `decode_tensor_cores` is on and the
-/// part fits ([fp8_token_body_fits]), the operands are eight-byte aligned and the batch is one
-/// to [MAX_ROWS] rows. A BF16 part and a shape the body does not fit keep the tiled GEMV in
-/// both switch states; a batch past [MAX_ROWS] takes the bulk GEMM whatever the switch says.
+/// The tile's few-row body takes an FP8 part only when `decode_tensor_cores` is on, the weight
+/// is the code planes an FP8 matrix produces ([DeviceLinear::fp8_planes]), the part fits
+/// ([fp8_token_body_fits]), the operands are eight-byte aligned and the batch is one to
+/// [MAX_ROWS] rows. A BF16 part and a shape the body does not fit keep the tiled GEMV in both
+/// switch states; a batch past [MAX_ROWS] takes the bulk GEMM whatever the switch says.
 fn token_route(
     linear: &DeviceLinear,
     input: Deviceptr,
     rows: usize,
     decode_tensor_cores: bool,
-) -> TokenRoute {
+) -> TokenRoute<'_> {
     if rows > MAX_ROWS {
         return TokenRoute::Bulk;
     }
     if decode_tensor_cores
-        && fp8_token_body_fits(linear, rows)
+        && let Some(planes) = linear.fp8_planes()
+        && planes.codes().0.is_multiple_of(8)
         && input.0.is_multiple_of(8)
-        && linear.weight.data().0.is_multiple_of(8)
+        && fp8_token_body_fits(planes, linear, rows)
     {
-        return TokenRoute::TokenBody;
+        return TokenRoute::TokenBody(planes);
     }
     TokenRoute::TiledGemv
 }
@@ -1345,20 +1376,19 @@ fn token_route(
 /// weight rows, its 128-column scale block and its outputs for all `rows` rows. The body's
 /// arguments are the prompt tile's (`w, ws, a, out, cols, inner, tokens`) and its activations
 /// are the f32 rows the GEMV read, so nothing is converted between the two.
+#[allow(clippy::too_many_arguments)]
 fn launch_fp8_token_body(
     cuda: &Cuda,
     stream: &RunStream,
     kernel: Kernel,
+    planes: CodePlanes<'_, Fp8E4m3>,
     linear: &DeviceLinear,
     input: Deviceptr,
     output: Deviceptr,
     rows: usize,
 ) -> Result<(), BackendError> {
     let columns = linear.columns;
-    let scales = linear
-        .weight
-        .scales()
-        .ok_or_else(|| refusal("the FP8 token body takes a block-scaled weight"))?;
+    let scales = planes.blocks();
     let starts = [
         0,
         linear.parts[0],
@@ -1372,7 +1402,7 @@ fn launch_fp8_token_body(
             continue;
         }
         let part_rows = end - first;
-        let weight = linear.weight.data().offset(first * columns);
+        let weight = planes.codes().offset(first * columns);
         let part_scales =
             scales.offset((first / FP8_BLOCK) * (columns / FP8_BLOCK) * std::mem::size_of::<f32>());
         let out = output.offset(rows * first * 4);
@@ -2632,8 +2662,9 @@ pub struct DeviceRank {
     /// How the bulk prefill's GEMMs take their f32 activations.
     prefill_activation: PrefillActivation,
     /// Whether a decode step's one-to-eight-row block-scaled FP8 projections take the tile's
-    /// few-row body (`decode.tensor_cores`, on by default and in the shipped profile); off
-    /// (`SPARKFLASH_DECODE_MMA=off`) puts them back on the tiled GEMV.
+    /// few-row body (`decode.tensor_cores`, off by default since version 3 and in the shipped
+    /// profile); `on` puts them on the tile's few-row body at the device level, which the serving
+    /// check refuses on version 3, and the default keeps the tiled GEMV.
     decode_tensor_cores: bool,
     /// The fewest rows a device-leg all-reduce takes in two shots ([Self::reduce_into]).
     two_shot_rows: usize,
@@ -2648,6 +2679,14 @@ pub struct DeviceRank {
     steps: u64,
     /// LM heads this rank has run, a step's or a draft's: each overwrites the last one's logits.
     heads: AtomicU64,
+    /// The numerics switches, read once when the rank loads (docs/NUMERICS.md section 5).
+    numerics: numerics::Switches,
+    /// This step's recorders; `None` between steps and with both switches off.
+    record: RefCell<Option<numerics::Forward>>,
+    /// Whether `SPARKFLASH_NUMERICS_COVERAGE` names a path, checked a layer without a borrow.
+    covering: bool,
+    /// Whether `SPARKFLASH_NUMERICS_MONITORS` names a path, checked a layer without a borrow.
+    monitoring: bool,
     /// The side stream [Self::prefetch] warms the L2 from, unless SPARKFLASH_L2_PREFETCH=0.
     prefetch: Option<Prefetch>,
     /// Recorded after each embedding launch that reads a token slab ([Self::embed_rows]).
@@ -2657,7 +2696,7 @@ pub struct DeviceRank {
     rewind: bool,
     /// Packed copies of the BF16 projections the tiled GEMV reads ([Self::pack_linears]), beside
     /// the BF16 rows the bulk prefill and the drafts' E4M3 head still read.
-    packed: PackedSet,
+    packed: PackedSet<Tiled>,
     memory: Allocations,
 }
 
@@ -2868,6 +2907,21 @@ impl DeviceRank {
         let prefetch = Prefetch::new(&cuda)?;
         let tokens_staged = TokenFence(cuda.stream_event().map_err(cuda_error)?);
         let kda_scan = Self::kda_scan_plan(config, layout)?;
+        // The numerics switches are read once, when the rank loads: a forward then pays one
+        // `Option` check and a layer one, and off does no formatting or allocation. The coverage
+        // recorder is seeded with the model's per-layer routed-expert counts: a dense layer is
+        // listed with none, as the committed layout is.
+        let experts = config
+            .mlp_layer_types
+            .iter()
+            .map(|kind| match kind {
+                MlpKind::Moe => config.n_routed_experts,
+                MlpKind::Dense => 0,
+            })
+            .collect();
+        let numerics = numerics::Switches::from_env(crate::MODEL_ID, experts, config.hidden_size);
+        let covering = numerics.coverage_enabled();
+        let monitoring = numerics.monitors_enabled();
         let mut rank = Self {
             cuda,
             stream,
@@ -2908,6 +2962,10 @@ impl DeviceRank {
                 .unwrap_or(1.0 / config.hc_mult as f32),
             steps: 0,
             heads: AtomicU64::new(0),
+            numerics,
+            record: RefCell::new(None),
+            covering,
+            monitoring,
             prefetch,
             prof: Mutex::new(sparkflash_model::StageProfiler::new(
                 Self::profile_enabled()?
@@ -3815,7 +3873,9 @@ impl DeviceRank {
     ) -> Result<(), BackendError> {
         match token_route(linear, input, rows, self.decode_tensor_cores) {
             TokenRoute::Bulk => self.bulk_gemm(linear, input, output, rows),
-            TokenRoute::TokenBody => self.fp8_token_body(linear, input, output, rows),
+            TokenRoute::TokenBody(planes) => {
+                self.fp8_token_body(planes, linear, input, output, rows)
+            }
             TokenRoute::TiledGemv => self.gemv_small(linear, input, output, rows),
         }
     }
@@ -3826,6 +3886,7 @@ impl DeviceRank {
     /// activations are the f32 rows the GEMV read, so nothing is converted between the two.
     fn fp8_token_body(
         &self,
+        planes: CodePlanes<'_, Fp8E4m3>,
         linear: &DeviceLinear,
         input: Deviceptr,
         output: Deviceptr,
@@ -3835,6 +3896,7 @@ impl DeviceRank {
             &self.cuda,
             &self.stream,
             self.kernels.prefill_dense_fp8_rows.kernel,
+            planes,
             linear,
             input,
             output,
@@ -4144,7 +4206,7 @@ impl DeviceRank {
             (None, Some(packed)) => (
                 self.kernels.gemv_packed.kernel,
                 tiled_gemv_splits(tiles, linear.columns),
-                packed.planes().to_vec(),
+                packed.tiled_planes()[..3].to_vec(),
             ),
             (None, None) => (
                 self.kernels.gemv_bf16.kernel,
@@ -4171,7 +4233,7 @@ impl DeviceRank {
         }
         args.extend(linear.parts.map(|start| start as u64));
         if let (None, Some(packed)) = (linear.weight.scales(), packed) {
-            args.push(packed.row_bytes() as u64);
+            args.push(packed.tiled_planes()[3]);
         }
         let groups = rows.div_ceil(MAX_ROWS) as u32;
         self.launch(kernel, (tiles as u32, splits as u32, groups), BLOCK, &args)
@@ -5389,7 +5451,7 @@ impl DeviceRank {
 
     /// Each row's routed experts in ascending expert order, each times its weight, then the shared
     /// expert, into `partial`.
-    fn moe(&self, moe: &DeviceMoe, rows: usize) -> Result<(), BackendError> {
+    fn moe(&self, moe: &DeviceMoe, layer: Option<usize>, rows: usize) -> Result<(), BackendError> {
         let s = &self.scratch;
         let config = &self.config;
         let (hidden, width, topk) = (
@@ -5425,7 +5487,7 @@ impl DeviceRank {
         )?;
         self.prof_mark("moe_router");
         if rows > MAX_ROWS {
-            return self.bulk_moe(moe, rows);
+            return self.bulk_moe(moe, layer, rows);
         }
         self.expert_gemv(
             moe.gate_up,
@@ -5460,14 +5522,19 @@ impl DeviceRank {
             rows,
         )?;
         self.prof_mark("moe_down");
-        self.combine_experts(rows)
+        self.combine_experts(layer, rows)
     }
 
     /// The routed experts over a prefill chunk, grouped by expert: one item (up to
     /// [MOE_ITEM_ROWS] slots) a block set, the same tensor-core body as a dense projection. The
     /// gate/up GEMM reads each item row from its token's row, and the down GEMM writes each kept
     /// row, times its routing weight, to its slot's row.
-    fn bulk_moe(&self, moe: &DeviceMoe, rows: usize) -> Result<(), BackendError> {
+    fn bulk_moe(
+        &self,
+        moe: &DeviceMoe,
+        layer: Option<usize>,
+        rows: usize,
+    ) -> Result<(), BackendError> {
         let s = &self.scratch;
         let config = &self.config;
         let (hidden, width, topk) = (
@@ -5503,7 +5570,7 @@ impl DeviceRank {
             && hidden.is_multiple_of(FP8_BLOCK)
         {
             self.bulk_moe_q8(moe, rows, items)?;
-            return self.combine_experts(rows);
+            return self.combine_experts(layer, rows);
         }
         let mma = if self.prefill_activation == PrefillActivation::Bf16 {
             self.kernels.prefill_moe_mma_bf16a.kernel
@@ -5554,7 +5621,7 @@ impl DeviceRank {
                 s.expert_weights.0,
             ],
         )?;
-        self.combine_experts(rows)
+        self.combine_experts(layer, rows)
     }
 
     /// [Self::bulk_moe]'s GEMMs over the release's dynamic activation: the chunk's rows quantised
@@ -5625,7 +5692,10 @@ impl DeviceRank {
     }
 
     /// The routed experts' rows and the shared expert's into each row's partial.
-    fn combine_experts(&self, rows: usize) -> Result<(), BackendError> {
+    ///
+    /// `layer` is the decoder layer, for the monitor probe (docs/NUMERICS.md section 5); `None` is
+    /// the MTP layer's draft pass, which is not recorded. The layer index changes no arithmetic.
+    fn combine_experts(&self, layer: Option<usize>, rows: usize) -> Result<(), BackendError> {
         let s = &self.scratch;
         let config = &self.config;
         let (grid, block) = combine_grid(config.hidden_size, rows);
@@ -5644,7 +5714,162 @@ impl DeviceRank {
                 config.hidden_size as u64,
                 config.hc_mult as u64,
             ],
-        )
+        )?;
+        // Coverage counts each layer's routed ids after its router launch; the monitor samples
+        // the layer's row after the combine kernel. Both are diagnostics, and both read-backs
+        // leave the layer's arithmetic untouched.
+        self.record_routing(layer, rows);
+        if let Some(layer) = layer {
+            self.record_layer(layer);
+        }
+        Ok(())
+    }
+
+    /// Open this forward's recorders, when a switch names a path.
+    ///
+    /// Coverage opens an input on every forward, rank 0 or not: the router's chosen ids are the
+    /// same view of the layer on every rank, and the coverage format has no rank field. The
+    /// monitor dump is rank 0's slot of the tensor-parallel expert sum: the shared expert and the
+    /// routed experts' columns are split, so `partial` and `expert_out` hold this rank's partial
+    /// products. Every rank computes its slot the same way, and a reference build and a candidate
+    /// run the same split, so the judge compares like with like. `rows` is this step's row count:
+    /// only a decode step can be the probe, so a prompt's prefill leaves it for the first decode
+    /// step after it. With a switch off, this is one `Option` check.
+    fn begin_numerics(&self, tokens: &[u32], position: usize, rows: usize) {
+        self.record.replace(
+            self.numerics
+                .begin(tokens, position, rows, self.layout.rank == 0),
+        );
+    }
+
+    /// Write the dumps this step filled, if it had any. A write that fails is logged once and
+    /// serving continues; the dumps are diagnostics, not part of the answer.
+    fn finish_numerics(&self) {
+        if let Some(forward) = self.record.replace(None) {
+            forward.finish();
+        }
+    }
+
+    /// Count this layer's chosen experts in the coverage dump: copy the router's
+    /// `[rows][top-k]` ids back and hand them to [numerics::record_routing].
+    ///
+    /// With the switch off this is one `bool` check a layer. `layer` is the decoder layer; the
+    /// MTP layer's draft pass passes `None` and records nothing, not even the ids' read-back. A
+    /// read-back failure is a diagnostic's failure: it is logged once, the recorder is dropped and
+    /// the layer's arithmetic is untouched.
+    fn record_routing(&self, layer: Option<usize>, rows: usize) {
+        let Some(layer) = layer else {
+            return;
+        };
+        if !self.covering {
+            return;
+        }
+        {
+            let record = self.record.borrow();
+            let Some(forward) = record.as_ref() else {
+                return;
+            };
+            if !forward.coverage_enabled() {
+                return;
+            }
+        }
+        let count = rows * self.config.num_experts_per_tok;
+        let mut bytes = vec![0u8; count * 4];
+        match self
+            .cuda
+            .copy_dtoh_on(&self.stream, &mut bytes, &self.scratch.expert_indices)
+        {
+            Ok(()) => {
+                numerics::record_routing(
+                    &mut self.record.borrow_mut(),
+                    Some(layer),
+                    &numerics::experts(&bytes),
+                );
+            }
+            Err(error) => {
+                numerics::warn_coverage_read_back(&format!(
+                    "layer {layer}: the router ids: {error}"
+                ));
+                self.record.replace(None);
+            }
+        }
+    }
+
+    /// Record this layer's probe row: the combined output and each routed expert's body.
+    ///
+    /// With the switch off this is one `bool` check a layer. On, it copies back the probe's row of
+    /// the router's ids and weights, the layer's combined row and each slot's weighted expert row,
+    /// and hands them to [numerics::record_probe]. A read-back failure is a diagnostic's failure:
+    /// it is logged once, the recorder is dropped and the layer's arithmetic is untouched.
+    fn record_layer(&self, layer: usize) {
+        if !self.monitoring || self.record.borrow().is_none() {
+            return;
+        }
+        match self.read_probe_row(layer) {
+            Ok(probe) => {
+                numerics::record_probe(
+                    &mut self.record.borrow_mut(),
+                    layer,
+                    &probe.routed,
+                    &probe.values,
+                    &probe.experts,
+                );
+            }
+            Err(error) => {
+                numerics::warn_monitor_read_back(&error);
+                self.record.replace(None);
+            }
+        }
+    }
+
+    /// Read back the probe row: `(expert id, combine weight)` and each slot's row as the down
+    /// projection wrote it, `weight * body`.
+    fn read_probe_row(&self, layer: usize) -> Result<numerics::ProbeRow, String> {
+        let s = &self.scratch;
+        let config = &self.config;
+        let (hidden, topk) = (config.hidden_size, config.num_experts_per_tok);
+        let mut ids = vec![0u8; topk * 4];
+        self.cuda
+            .copy_dtoh_on(&self.stream, &mut ids, &s.expert_indices)
+            .map_err(|error| format!("layer {layer}: the router ids: {error}"))?;
+        let mut weights = vec![0u8; topk * 4];
+        self.cuda
+            .copy_dtoh_on(&self.stream, &mut weights, &s.expert_weights)
+            .map_err(|error| format!("layer {layer}: the router weights: {error}"))?;
+        let mut row = vec![0u8; hidden * 4];
+        self.cuda
+            .copy_dtoh_on(&self.stream, &mut row, &s.partial)
+            .map_err(|error| format!("layer {layer}: the combined row: {error}"))?;
+        let ids: Vec<i32> = ids
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| i32::from_le_bytes(*chunk))
+            .collect();
+        let weights = numerics::floats(&weights);
+        let mut routed = Vec::with_capacity(topk);
+        let mut experts = Vec::with_capacity(topk);
+        for (slot, id) in ids.iter().enumerate() {
+            let Ok(expert) = usize::try_from(*id) else {
+                continue;
+            };
+            let weight = weights.get(slot).copied().unwrap_or(0.0);
+            let mut bytes = vec![0u8; hidden * 4];
+            self.cuda
+                .copy_dtoh_on(
+                    &self.stream,
+                    &mut bytes,
+                    &s.expert_out.offset(slot * hidden * 4),
+                )
+                .map_err(|error| format!("layer {layer} expert {expert}: {error}"))?;
+            experts.push(numerics::floats(&bytes));
+            routed.push((expert, weight));
+        }
+        Ok(numerics::ProbeRow {
+            routed,
+            values: numerics::floats(&row),
+            experts,
+        })
     }
 
     /// Refuses a sequence this rank cannot run `tokens` through.
@@ -6225,6 +6450,13 @@ impl DeviceRank {
         let config = &self.config;
         let (hc, hidden) = (config.hc_mult, config.hidden_size);
         let rows = tokens.len();
+        // This forward is one named coverage input, and the first decode step through the rank is
+        // the monitor probe (docs/NUMERICS.md section 5): a prompt's prefill is wider than the
+        // few-row band and does not consume it, so the step after it is what a pair measures.
+        // With both switches off, this is one `Option` check a forward.
+        if let Some(run) = runs.first() {
+            self.begin_numerics(tokens, run.position, rows);
+        }
         // A sequence-parallel step widens, mixes and folds this rank's rows alone.
         let share = self.sequence_parallel(tp, runs, rows, device_leg);
         let (first, count) = share.map_or((0, rows), |share| (share.first, share.live));
@@ -6262,7 +6494,7 @@ impl DeviceRank {
                     self.prof_mark("mlp");
                 }
                 DeviceFfn::Moe(moe) => {
-                    self.moe(moe, rows)?;
+                    self.moe(moe, Some(index), rows)?;
                     self.prof_mark("moe");
                 }
             }
@@ -6281,6 +6513,7 @@ impl DeviceRank {
             )?;
             self.capture(index, runs)?;
         }
+        self.finish_numerics();
         self.prof_mark("tail");
         self.launch(
             self.kernels.fold.kernel,
@@ -6819,7 +7052,8 @@ impl DeviceRank {
                 (s.collapsed, hidden),
                 rows,
             )?;
-            self.moe(&mtp.moe, rows)?;
+            // The MTP layer is a draft pass, not a decoder layer: it records no probe.
+            self.moe(&mtp.moe, None, rows)?;
             match self.draft_head {
                 Some(head) => self.prefetch(&[(head.weight, head.rows * head.columns)])?,
                 None => self.prefetch(&[self.lm_head.span()])?,
@@ -7333,7 +7567,8 @@ mod tests {
                 ],
             )
             .expect("the prompt tile");
-            launch_fp8_token_body(&cuda, &run, body, &linear, input, body_out, count)
+            let planes = linear.fp8_planes().expect("an FP8 projection's planes");
+            launch_fp8_token_body(&cuda, &run, body, planes, &linear, input, body_out, count)
                 .expect("the token body");
             let expected: Vec<u32> = test_io::download::<u32>(&cuda, &tile_out, count * COLS);
             let got: Vec<u32> = test_io::download::<u32>(&cuda, &body_out, count * COLS);
@@ -7373,16 +7608,19 @@ mod tests {
             assert!(!fp8_token_body_rows(rows), "{rows} rows do not");
         }
 
+        // The operand is the weight's code planes: a BF16 weight has none, so the rule is never
+        // reached with it (the type says so; this pins the refusal at the accessor).
         let fits = |weight: u8, rows: usize, parts: [usize; 3]| {
             let scales = (weight != 0).then_some(Deviceptr(0));
-            fp8_token_body_fits(
-                &DeviceLinear::view(Deviceptr(0), rows, 512, weight != 0, scales).parted(parts),
-                8,
-            )
+            let linear =
+                DeviceLinear::view(Deviceptr(0), rows, 512, weight != 0, scales).parted(parts);
+            linear
+                .fp8_planes()
+                .is_some_and(|planes| fp8_token_body_fits(planes, &linear, 8))
         };
         assert!(fits(1, 8, [8, 8, 8]), "one eight-row part");
         assert!(fits(1, 256, [128, 256, 256]), "whole-tile parts");
-        assert!(!fits(0, 8, [8, 8, 8]), "a BF16 weight stays on the GEMV");
+        assert!(!fits(0, 8, [8, 8, 8]), "a BF16 weight has no FP8 operand");
         assert!(
             !fits(1, 196, [128, 196, 196]),
             "a part that is not whole eight-column writes"
@@ -7408,34 +7646,43 @@ mod tests {
         let narrow = || DeviceLinear::view(Deviceptr(0), 256, 500, true, Some(Deviceptr(0)));
         let input = Deviceptr(8);
         for rows in 1..=MAX_ROWS {
-            assert_eq!(
-                token_route(&fp8(), input, rows, true),
-                TokenRoute::TokenBody,
+            assert!(
+                matches!(
+                    token_route(&fp8(), input, rows, true),
+                    TokenRoute::TokenBody(_)
+                ),
                 "{rows} FP8 rows with the switch on"
             );
-            assert_eq!(
-                token_route(&fp8(), input, rows, false),
-                TokenRoute::TiledGemv,
+            assert!(
+                matches!(
+                    token_route(&fp8(), input, rows, false),
+                    TokenRoute::TiledGemv
+                ),
                 "{rows} FP8 rows with the switch off"
             );
             for switch in [true, false] {
-                assert_eq!(
-                    token_route(&bf16(), input, rows, switch),
-                    TokenRoute::TiledGemv,
+                // The body's operand is the FP8 code planes: a BF16 part produces none, so the
+                // route keeps the tiled GEMV whatever the switch says.
+                assert!(
+                    matches!(
+                        token_route(&bf16(), input, rows, switch),
+                        TokenRoute::TiledGemv
+                    ),
                     "{rows} BF16 rows, switch {switch}"
                 );
-                assert_eq!(
-                    token_route(&narrow(), input, rows, switch),
-                    TokenRoute::TiledGemv,
+                assert!(
+                    matches!(
+                        token_route(&narrow(), input, rows, switch),
+                        TokenRoute::TiledGemv
+                    ),
                     "{rows} narrow rows, switch {switch}"
                 );
             }
         }
         for rows in [MAX_ROWS + 1, 512] {
             for switch in [true, false] {
-                assert_eq!(
-                    token_route(&fp8(), input, rows, switch),
-                    TokenRoute::Bulk,
+                assert!(
+                    matches!(token_route(&fp8(), input, rows, switch), TokenRoute::Bulk),
                     "{rows} rows, switch {switch}"
                 );
             }
@@ -7443,26 +7690,43 @@ mod tests {
     }
 
     /// The shipped `glm53_flash.toml` leaves `decode.tensor_cores` unset and the code default
-    /// is on, so the one-to-eight-row FP8 parts take the tile's few-row body: the value version
-    /// 2's capture measured. A future edit that moved either default would move the served bits
-    /// with no capture, so this test holds both the field and the routing by value.
+    /// is now off, so the one-to-eight-row FP8 parts take the tiled row GEMV: version 3's
+    /// arithmetic, and version 1's bits. A future edit that moved either default would move the
+    /// served bits with no capture, so this test holds both the field and the routing by value.
     #[test]
-    fn the_shipped_profile_decodes_on_the_token_body() {
-        let profile =
+    fn the_shipped_profile_decodes_on_the_row_gemv() {
+        let mut profile =
             sparkflash_model::ModelProfile::from_toml(include_str!("../config/glm53_flash.toml"))
                 .expect("the shipped GLM profile");
         assert_eq!(profile.decode.tensor_cores, None, "the file names no value");
         assert!(
-            decode_tensor_cores(&profile),
-            "the code default is the body"
+            !decode_tensor_cores(&profile),
+            "the code default is the tiled GEMV"
         );
-        let fp8 = DeviceLinear::view(Deviceptr(0), 256, 512, true, Some(Deviceptr(0)))
-            .parted([128, 256, 256]);
+        let fp8 = DeviceLinear::view(Deviceptr(0), 256, 512, true, Some(Deviceptr(0)));
         for rows in 1..=MAX_ROWS {
-            assert_eq!(
-                token_route(&fp8, Deviceptr(8), rows, decode_tensor_cores(&profile)),
-                TokenRoute::TokenBody,
+            assert!(
+                matches!(
+                    token_route(&fp8, Deviceptr(8), rows, decode_tensor_cores(&profile)),
+                    TokenRoute::TiledGemv
+                ),
                 "{rows} rows of the shipped profile"
+            );
+        }
+        // `SPARKFLASH_DECODE_MMA=on` is the same typed field and still selects the tile's
+        // few-row body at the device level; the serve check refuses it on version 3, whose
+        // reference is the GEMV.
+        profile
+            .apply_env(|name| (name == "SPARKFLASH_DECODE_MMA").then(|| "on".to_owned()))
+            .expect("on is a switch value");
+        assert_eq!(profile.decode.tensor_cores, Some(true));
+        for rows in 1..=MAX_ROWS {
+            assert!(
+                matches!(
+                    token_route(&fp8, Deviceptr(8), rows, decode_tensor_cores(&profile)),
+                    TokenRoute::TokenBody(_)
+                ),
+                "{rows} rows with SPARKFLASH_DECODE_MMA=on"
             );
         }
     }

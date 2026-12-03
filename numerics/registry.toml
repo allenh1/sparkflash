@@ -23,8 +23,9 @@
 # bump, or whose version bumped without a change. The binary embeds this file and reports the
 # entry it serves at boot and on /v1/models.
 #
-# A bump usually waits for the [prerequisites] below. The owner may instead record an approval
-# beside the entry, which replaces the global prerequisites for that one bump:
+# A bump waits for the prerequisites below: the global declaration check and the bumping model's
+# own anchor, coverage and monitor rows. The owner may instead record an approval beside the entry,
+# which replaces the model's coverage and monitors prerequisites for that one bump:
 #
 #     approved = { decision = "<one line>", date = "YYYY-MM-DD", report = "docs/numerics/..." }
 #
@@ -39,33 +40,65 @@
 
 schema = 1
 
-# The four prerequisites docs/NUMERICS.md §5 names. The three global ones gate every bump; the
-# anchor is per model: a configuration may bump when its own model has a frozen anchor below and a
-# committed capture teacher-forced from it. `scripts/numerics.py ci` looks up the bumping entry's
-# model and names it when it is missing; it also refuses a true `anchor` flag whose coverage is
-# incomplete. Turning a prerequisite on is a reviewed edit with the tool or data it names in the
-# same diff. An entry may instead carry the owner's recorded approval (above), which replaces
-# the three global flags for that one bump; the model's own anchor and teacher-forced
-# capture still apply.
+# The prerequisites docs/NUMERICS.md §5 names. `anchor`, `coverage` and `monitors` are per model,
+# and each flag below is the aggregate report over every model whose captured evidence is logprobs:
+# it is true only when every such model has its own row and that row passes. The flags are reports,
+# not gates: `scripts/numerics.py ci` looks up the bumping entry's own model and names it when the
+# model's row is missing, malformed or below its bar. Only `declaration_check` gates every bump.
+# Turning an aggregate flag on is a reviewed edit that adds the rows it rests on in the same change.
 [prerequisites]
-# Per model. Qwen3.8 and GLM-5.3 have an anchor and a committed teacher-forced capture; Inkling-2
-# and Dory1.0 have no anchor, so they cannot bump; DeepSeek is exempt because its device path
-# serves no logprobs and a text reference cannot teacher-force, and a text-evidence bump is
-# refused. The flag is the aggregate and is false while Inkling-2 and Dory1.0 lack anchors; false
-# does not block a model that has its own anchor.
-anchor = false
+# Per model. Qwen3.8, GLM-5.3, Inkling-2 and Dory1.0 each have an anchor and a committed
+# teacher-forced capture; DeepSeek is exempt because its device path serves no logprobs, so a text
+# reference cannot teacher-force and a text-evidence bump is refused. The aggregate is true because
+# every captured logprobs model is anchored; a model without its own anchor still cannot bump.
+anchor = true
 # The CI declaration check (`scripts/numerics.py ci`, run by the scripts-tests job).
 declaration_check = true
-# Inputs that reach every routed expert of every layer, with the per-layer hit counts to prove it.
-# Implemented: `scripts/numerics.py coverage --dump ... --min-inputs N` judges one against
-# numerics/layouts/. False because no real dump is committed yet; flip it with the first one.
+# The coverage bar: the fraction of (layer, routed-expert) slots a committed coverage dump must
+# reach. It is a fraction of the layout's routed slots, not a count, and it is deliberately below
+# 1.0: real serving reached 92-93% of Qwen3.8's 48x512 slots after 240-330 inputs and every layer
+# still carried gaps, so "every routed expert of every layer" was an unstated bar that a real run
+# cannot meet. 0.93 is the owner's agreed bar (this session's decision, docs/NUMERICS.md §5); a
+# bar of 1.0 would still mean every slot. It must be in (0, 1]; `scripts/numerics.py coverage`
+# prints the achieved fraction and the per-layer missing experts and fails below this value.
+coverage_slots = 0.93
+# Per model. The aggregate is false because the registry holds two [[coverage]] rows (Qwen3.8
+# world 1, GLM-5.3 world 4) and two captured logprobs models (Inkling-2, Dory1.0) without one; a
+# model with no row has coverage missing, so an unapproved bump on it is refused with the model
+# named.
 coverage = false
-# Per-layer and per-expert relative error against the reference forward. Implemented:
-# `scripts/numerics.py monitors --reference ... --candidate ... --layer-bar X --expert-bar Y`, and
-# the Qwen host reference writes the dump under SPARKFLASH_NUMERICS_MONITORS. False because no real
-# reference/candidate pair is committed yet: one process's echo is not a candidate. Flip it with
-# the first pair from a reference build and a candidate build.
+# Per model. The aggregate is false because the registry holds one [[monitors]] row (GLM-5.3's
+# pair) and three captured logprobs models (Qwen3.8, Inkling-2, Dory1.0) without one; a model with
+# no pair row has monitors missing. GLM-5.3 has both rows, so its unapproved bump passes both; an
+# unapproved bump on any other model is refused; an approved bump needs neither (docs/NUMERICS.md
+# §5).
 monitors = false
+
+# The per-model coverage evidence: one row a model, the dump committed under numerics/coverage/ and
+# the suite's declared input floor. The bar is the shared `coverage_slots` above. Qwen3.8 world 1's
+# swept dump reaches 24,494 of 24,576 routed slots (99.67%) over 416 inputs; `ci` judges it and
+# refuses a true aggregate flag whose captured logprobs models lack a passing row.
+[[coverage]]
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+dump = "numerics/coverage/qwen38-world1.json"
+min_inputs = 8
+
+[[coverage]]
+model = "zai-org/GLM-5.3-Flash"
+dump = "numerics/coverage/glm53-world4.json"
+min_inputs = 8
+
+# The per-model monitor evidence: one row a model, the committed reference/candidate pair and the
+# relative-error bars it is judged at. The pair below is GLM-5.3 at world 4: the tiled row GEMV
+# (the shipped default since version 3) against the retired FP8 few-row body (version 2). It passes at its bars (maxima 3.158e-01 per layer, 3.511e-01 per shared expert, 7 of 42
+# layers routing one row to a different expert and 14 experts unshared of 343); the bars are a
+# regression guard sitting just above those maxima, not a quality claim.
+[[monitors]]
+model = "zai-org/GLM-5.3-Flash"
+reference = "numerics/monitors/glm53-tp4-v1-reference.json"
+candidate = "numerics/monitors/glm53-tp4-v2-candidate.json"
+layer_bar = 0.5
+expert_bar = 0.5
 
 # Qwen3.8-Flash-Next: the host driver at world 1, the TP driver at 2 and 4. Each world sums in its
 # own order, so each has its own reference. Version 1 decodes on the tensor cores, in the
@@ -79,41 +112,14 @@ world = 1
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 1
+version = 2
 evidence = "logprobs"
-reference = "references/qwen38-tp1-sm121a.json"
-fingerprint = "37578a09102537e51b3ff5ba0d5bef2becbf1c7578459e5fbe9c5e53c872901b"
-report = "docs/numerics/qwen38/v1-tc-decode.md"
-captured = "2026-11-03"
-note = "NVFP4 weights; tensor-core prefill and decode (each activation a BF16 head and remainder, FP32 sums); BF16 KV cache; context 65,536."
-
-[[config]]
-model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
-world = 2
-profile = "reference"
-plan = "tp"
-arch = "sm_121a"
-version = 1
-evidence = "logprobs"
-reference = "references/qwen38-tp2-sm121a.json"
-fingerprint = "d1d546aed4e8f285494cddcdcd1b9b788a60af3494ee260ba68deda5f936b425"
-report = "docs/numerics/qwen38/v1-tc-decode.md"
-captured = "2026-11-03"
-note = "The TP driver on two nodes over NCCL, context 65,536."
-
-[[config]]
-model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
-world = 4
-profile = "reference"
-plan = "tp"
-arch = "sm_121a"
-version = 1
-evidence = "logprobs"
-reference = "references/qwen38-tp4-sm121a.json"
-fingerprint = "007e70467d0d4b0667191ffc5e896b34cd1769c333bf42916b0eef2327bbca5b"
-report = "docs/numerics/qwen38/v1-tc-decode.md"
-captured = "2026-11-03"
-note = "The TP driver on four nodes over NCCL, context 65,536."
+reference = "references/qwen38-tp1-sm121a-v2.json"
+fingerprint = "9e122aa7c12b1c13bc5d338a5f16c65b9af463dbdc544e888bbfffdf49835381"
+captured = "2026-11-19"
+report = "docs/numerics/qwen38/v2-token-kernels.md"
+approved = { decision = "The tensor-core decode is 2.45% behind the token kernels at one lane; Qwen returns to the token kernels as version 2", date = "2026-11-19", report = "docs/numerics/qwen38/v2-token-kernels.md" }
+note = "Version 2 returns the decode step to the token kernels (SPARKFLASH_DECODE_MMA=off) on the same build 18a76075 (binary 102d216d). The speed rule measured the tensor-core decode 35.82/35.96 tok/s against the token kernels' 36.81/36.77 at the arm's default one lane (ratios 0.9731/0.9780): the single-request guard passes but the served-concurrency aggregate is not +2% better, so the route is held back. The floor's forced comparison against version 1 over 982 positions is a precision tail: mean delta +8.361e-04, mean absolute 4.991e-03, max 1.109e-01, top-1 99.3890%; the templated known answers are 4, Paris and READY. The reference's own mean NLL is 0.2228 a token. The world-2 and world-4 entries are retired with their tensor-core captures: those worlds are still served, but the change was measured at world 1 and no version-2 capture exists there, so their boots report `unregistered` until one lands."
 
 # DeepSeek-V4.1-Flash's TP=4 device path serves greedy text only, so its evidence is text and it
 # has no anchor. Its greedy text depends on the server's history: a request resumed from the
@@ -145,14 +151,14 @@ world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 2
+version = 3
 evidence = "logprobs"
-reference = "references/glm53-tp4-sm121a-v2.json"
-fingerprint = "451be41bb5fbe34db4646d2167647fad282be34b2f144523fe4549d101be30fa"
-report = "docs/numerics/glm53/v2-fp8-token-body.md"
-captured = "2026-11-19"
-approved = { decision = "tensor-core decode on every arm is an approved arithmetic change", date = "2026-11-18", report = "docs/numerics/glm53/v2-fp8-token-body.md" }
-note = "Version 2: the one-to-eight-row FP8 projections run the shared tile's few-row body (glm_decode_fp8b128_rows) instead of the tiled row GEMV (q4e_gemv_tiled_e4m3_block). The report's separation capture attributes the delta (the off-switch pair is recorded, not committed): the same build with SPARKFLASH_DECODE_MMA=off, which runs the GEMV, reproduces version 1's reference exactly (0 of 997 positions differ, top-1 100%), so the whole +1.373e-01 mean NLL and 93.38% top-1 agreement is the body's. Decode takes f32 activations where the bulk prefill takes the q8 path; the two paths' operands differ, known and accepted. The tail is in the report: 8 positions above 5 nats on the positive NLL delta, worst 1.446e+01 at translation position 80, spread across six of the eight prompts with no shape or position pattern. The evidence is version 1's reference; version 2's distance from the frozen anchor is owed. Approved by the owner on 2026-11-18 (decision above); the coverage and monitor prerequisites are not yet on."
+reference = "references/glm53-tp4-sm121a.json"
+fingerprint = "827ec5f682d512ccc73f10e6145a1ada548fbc027710d09330b34da61c3bafd6"
+report = "docs/numerics/glm53/v3-gemv.md"
+captured = "2026-11-05"
+approved = { decision = "The FP8 tile body is slower in both measured pairs; GLM returns to the row GEMV as version 3", date = "2026-11-19", report = "docs/numerics/glm53/v3-gemv.md" }
+note = "Version 3 returns the one-to-eight-row FP8 projections to the tiled row GEMV, which are version 1's bits; the reference is version 1's own card and the v2 report's separation capture showed SPARKFLASH_DECODE_MMA=off reproduces it exactly. The speed rule decided it: one build (18a76075) alternating the switch across four fresh boots gave ON 42.06/56.22 and 41.78/47.93 tok/s against OFF 46.20/61.50 and 46.35/61.42 (single/four-lane); the body is 9.0-9.9% worse single and 8.6% worse at four lanes in the clean pair (-22% in the loaded one), against a +2% four-lane bar and a -3% single guard. The code default for decode.tensor_cores is now off and the serving check refuses =true; the body stays in the catalogue and in the committed monitor pair (glm53-tp4-v2-candidate.json), which still passes at its bars."
 
 # Inkling-2-Small and Dory1.0-4B were registered before their first capture: both entries named
 # the configuration, version and evidence and left `reference` and `fingerprint` out. That is the
@@ -167,13 +173,14 @@ world = 4
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 1
+version = 2
 evidence = "logprobs"
-reference = "references/inkling2-tp4-sm121a.json"
-fingerprint = "387647bcc3268572b2c4023978692fad7b150bcf63a0cfc12c7d5dfaaab23f16"
+reference = "references/inkling2-tp4-sm121a-v2.json"
+fingerprint = "acd86d46e35be58a11556252278219e3f3171de278f9af74588ae61c9c277652"
 captured = "2026-11-19"
-report = "docs/numerics/inkling2/v1-few-row-decode.md"
-note = "The four-rank group's first reference, captured on the branch at 5a092d5a with the arm launched by scripts/inkling-serve-group.sh: two runs bit-identical and the served gate's lanes check PASS. It pins the arithmetic the decode change lands (head and one-to-eight-row experts on the prompt tiles' bodies: q4p_dense_rows; q4p_moe_rows_gate_up_capped/_down, and the MXFP8 tile), so version 1 is the change itself and not a bump. Its speed and its distance from the row-GEMV decode are unmeasured (docs/numerics/inkling2/v1-few-row-decode.md)."
+report = "docs/numerics/inkling2/v2-clean-head.md"
+approved = { decision = "The head layout defect fix (6dd347c9, 158f5723) restores Inkling's clean arithmetic; version 1 pinned token soup", date = "2026-11-19", report = "docs/numerics/inkling2/v2-clean-head.md" }
+note = "Version 2 is the fixed build b62e2fcb (binary 23666b8d), captured after 6dd347c9 and 158f5723 put the head back on the row GEMV: two free captures are bit-identical and the card names its commit. The correctness floor (docs/NUMERICS.md section 5) records the forced comparison against 7850cffc, the pre-change row-GEMV build: 970 positions, top-1 agreement 100.00%, mean |delta NLL| 1.691e-04, max 7.307e-02 nat, 0 of the worst 20 positions at position 0 and the worst 20 spread over 7 of the 8 prompts, so the remaining expert few-row and MXFP8 change is a precision tail, not a defect. Known answers: 'The capital of France is' decodes ' Paris...' and 'Hello, who are you?' decodes a coherent English opener; '2+2=' decodes '5', identically on the pre-change build, recorded in the floor as the model's own answer rather than a regression. The reference's own mean NLL is 0.1806 a token. The anchor is replaced because the version-1 anchor pinned the soup. The head remains the row GEMV (tensor-core head restoration is docs/numerics/inkling2/v2-clean-head.md's open item); the model's coverage and monitors rows are still missing, so this bump carries the owner's approval."
 
 # Dory1.0-4B's world-4 registration could not be served from the released checkpoint: it carries
 # two recurrent loops, and `DoryStage::of_rank` refuses a world that does not divide them, so the
@@ -187,13 +194,84 @@ world = 1
 profile = "reference"
 plan = "tp"
 arch = "sm_121a"
-version = 1
+version = 2
 evidence = "logprobs"
+reference = "references/dory10-tp1-sm121a-v2.json"
+fingerprint = "4f3af7e00edbf29f5d649a519fe258dd77e412725fb292acd4addbfee3955abc"
+captured = "2026-11-19"
+report = "docs/numerics/dory10/v2-gemv.md"
+approved = { decision = "The few-row body is 33% slower at one lane; Dory returns to the row GEMV as version 2", date = "2026-11-19", report = "docs/numerics/dory10/v2-gemv.md" }
+note = "Version 2 returns Dory's one-to-eight-row projections to the row GEMV, on the pre-change build 84f07db7 (binary 4de25a5e still). The speed rule decided it: body 17.77 and 17.55 tok/s against GEMV 26.19 and 26.15 at world 1, one process, context 8192 (ratios 0.679 and 0.671), and one-process Dory serves one lane (its profile's concurrency = 1), so the rule's concurrency half is the single number. The floor's forced comparison against version 1's reference over 1024 positions is a precision tail: mean delta -3.062e-05, mean absolute 4.962e-04, max 1.006e-02, top-1 100%; the capital known answer is Paris, and the two empty probes are a 128-token reasoning-budget artifact recorded in the report. The reference's own mean NLL is 0.1616 a token. The committed world-2 ring capture's token ids and logprobs are version 1's reference's (numerics/captures/dory10/world2-ring.json; its top-k lists are 20 wide against the reference's 8, so the fingerprints differ). The ring shares version 2's decode change, so a version-2 ring capture is owed and the ring keeps no entry of its own until one lands."
+
+# Qwen3.8's worlds 2 and 4 are still served (docs/models/qwen38-flash-next-nvfp4.md, "Tensor
+# parallel"), but version 2's decode profile changes their arithmetic and the change was measured at
+# world 1 only, so their version-1 entries are retired with the tensor-core captures they name: a
+# world-2 or world-4 boot reports `unregistered` until a version-2 capture lands.
+[[retired]]
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+world = 2
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+reference = "references/qwen38-tp2-sm121a.json"
+fingerprint = "d1d546aed4e8f285494cddcdcd1b9b788a60af3494ee260ba68deda5f936b425"
+reason = "version 2's profile change is measured at world 1; the world is still served, and its version-1 tensor-core capture is retired here because no version-2 capture exists, so a world-2 boot reports unregistered"
+
+[[retired]]
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+reference = "references/qwen38-tp4-sm121a.json"
+fingerprint = "007e70467d0d4b0667191ffc5e896b34cd1769c333bf42916b0eef2327bbca5b"
+reason = "version 2's profile change is measured at world 1; the world is still served, and its version-1 tensor-core capture is retired here because no version-2 capture exists, so a world-4 boot reports unregistered"
+
+[[retired]]
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+world = 1
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+reference = "references/qwen38-tp1-sm121a.json"
+fingerprint = "37578a09102537e51b3ff5ba0d5bef2becbf1c7578459e5fbe9c5e53c872901b"
+reason = "the tensor-core decode is 2.45% behind the token kernels at one lane; version 2 returns to the token kernels"
+
+[[retired]]
+model = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+world = 1
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
 reference = "references/dory10-tp1-sm121a.json"
 fingerprint = "99715d0072eab1e1cef89dbfe990faa2de2b053320c61b25726855aa460e22e3"
-captured = "2026-11-19"
-report = "docs/numerics/dory10/v1-few-row-decode.md"
-note = "The released checkpoint's first reference, single process at world 1: two captures bit-identical and `check` passing on two boots. It pins the arithmetic the decode change lands (projections on the wide tile's few-row body, q4p_dense_rows), so version 1 is the change itself and not a bump. Its speed, its distance from the row-GEMV decode, and the world-2 recurrence ring are unmeasured (docs/numerics/dory10/v1-few-row-decode.md)."
+reason = "the few-row body is 33% slower at one lane; version 2 returns to the row GEMV"
+
+[[retired]]
+model = "zai-org/GLM-5.3-Flash"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 2
+reference = "references/glm53-tp4-sm121a-v2.json"
+fingerprint = "451be41bb5fbe34db4646d2167647fad282be34b2f144523fe4549d101be30fa"
+reason = "the FP8 few-row body is slower in both measured pairs; version 3 returns to the row GEMV"
+
+[[retired]]
+model = "thinkingmachines/Inkling-2-Small"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+version = 1
+reference = "references/inkling2-tp4-sm121a.json"
+fingerprint = "387647bcc3268572b2c4023978692fad7b150bcf63a0cfc12c7d5dfaaab23f16"
+reason = "pinned degenerate output from the head layout defect (6dd347c9)"
 
 [[retired]]
 model = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
@@ -230,3 +308,42 @@ note = """\
 SPARKFLASH_GLM_KV_CACHE=f32 at --context 131072, top-20 logprobs. GLM has no world-1 device arm, \
 so the anchor is the smallest world with the attention window's latent cache in f32; an f32 cache \
 takes the token-path prefill."""
+
+[[anchor]]
+model = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+world = 1
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+evidence = "logprobs"
+reference = "references/dory10-anchor.json"
+fingerprint = "4ef5a65d741aee49ca1152e8ef88838fd50707fb66966be1afd86e90bab1152b"
+captured = "2026-11-19"
+note = """
+World 1 is Dory's only served world, so the anchor is its arithmetic as served: the same
+configuration as the reference above, taken as its own capture with top-20 logprobs at
+--context 8192. The teacher-forced capture beside it
+(numerics/captures/dory10/v1-anchor-forced.json) scores exactly zero against this anchor,
+which is what makes the comparison harness add nothing to a measured distance. The card carries
+no `build_source` and no `floor`: it was captured before those became mandatory for a new pin, and
+the zero-score forced replay beside it is the floor a recapture would write into the card."""
+
+[[anchor]]
+model = "thinkingmachines/Inkling-2-Small"
+world = 4
+profile = "reference"
+plan = "tp"
+arch = "sm_121a"
+evidence = "logprobs"
+reference = "references/inkling2-anchor-v2.json"
+fingerprint = "a6f415ff97ee8f58ef939e2fc3099e1db671562cf94e4fd4ab5755c4e62ba541"
+captured = "2026-11-19"
+replaces = { reference = "references/inkling2-anchor.json", fingerprint = "c5ffbac96581dbe54e86995e641870fba386d98b57cd561cfbeced2777cf370e", reason = "pinned degenerate output from the head layout defect (6dd347c9)" }
+note = """
+World 4 is Inkling's only served world, so the anchor is its arithmetic as served: the same
+configuration as the reference above, captured separately on the fixed build b62e2fcb (binary
+23666b8d) with top-20 logprobs and 16 tokens a prompt, with the launcher the capture used
+(LANES=4, tensor prefill, context 1,048,576). Two anchor captures are bit-identical, and the
+teacher-forced capture beside it (numerics/captures/inkling2/v2-anchor-forced.json) scores
+exactly zero against this anchor over 128 scored positions. It replaces the version-1 anchor,
+which was a prefix of the defective build's token soup; that card stays in history, unchanged."""
