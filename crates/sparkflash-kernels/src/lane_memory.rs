@@ -184,6 +184,12 @@ impl Layout {
         offset
     }
 
+    /// The regions laid out so far: a caller marks where a group of them ends.
+    #[must_use]
+    pub fn regions(&self) -> usize {
+        self.regions.len()
+    }
+
     /// The finished shape: a span as long as the layout, in whole chunks of `granularity`, backed
     /// in steps of `quantum` rows.
     #[must_use]
