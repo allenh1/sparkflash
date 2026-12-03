@@ -1125,12 +1125,13 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
         let Some(index) = self.seqs.iter().position(|seq| seq.id == id) else {
             return Ok(None);
         };
-        // Between ticks a decoding sequence's state stands at its position; a prefilling one's
-        // chunks may have run ahead of it.
+        // Between ticks a sequence's state stands at its position, a prefilling one's too: a tick
+        // moves the position past the chunks it ran, and what runs ahead of it are the next
+        // chunk's reads, which [Self::end] drops. So a prompt asked again after its client gave
+        // up resumes where the prefill stopped.
         let (valid, settled) = match self.seqs[index].phase {
             Phase::Waiting => (0, false),
-            Phase::Prefill { .. } => (self.seqs[index].pos, false),
-            Phase::Decode => (self.seqs[index].pos, true),
+            Phase::Prefill { .. } | Phase::Decode => (self.seqs[index].pos, true),
         };
         let outcome = self.end(index, DeviceFinish::Aborted, valid, settled)?;
         self.seqs.remove(index);
