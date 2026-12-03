@@ -33,6 +33,12 @@ enabled = true
 # The block-scaled expert walk's down pass and mix run over four column bands of 1152, so the
 # per-slot f32 down rows carve 151 MiB for a 4096-row walk instead of 604. Output-neutral.
 expert_down_bands = 4
+# That walk's per-slot rows travel as BF16: the typed activation is a BF16 value already, and each
+# slot's down row is rounded once before the mix. Half the bytes the passes write and read back
+# (the down rows alone were more than the down weights a pass reads). A declared bit change on
+# the owner's rule that this stack carries nothing wider than BF16 (D160); `f32` keeps the old
+# bits (SPARKFLASH_EXPERT_SLOT_ROWS).
+expert_slot_rows = "bf16"
 tensor_cores = true
 exact = false
 # The dense projections take one BF16 copy of their inputs, the release's stated bfloat16 compute

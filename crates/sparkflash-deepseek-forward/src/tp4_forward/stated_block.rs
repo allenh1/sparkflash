@@ -1973,10 +1973,15 @@ pub(super) fn open_scaled<'f>(
             }
         )
     }) {
-        // On a BF16 stream the experts' projections and activation round (doc 09 D128).
-        Ok(Some(ScaledExperts::open_typed(
+        // On a BF16 stream the experts' projections and activation round (doc 09 D128); the
+        // profile names the type a prompt pass's per-slot rows travel in (D160).
+        Ok(Some(ScaledExperts::open_rows(
             cuda,
             crate::plan::description().values().stated().bf16_stream,
+            sparkflash_model::active_profile()
+                .prefill
+                .expert_slot_rows
+                .unwrap_or(sparkflash_model::profile::SlotRows::F32),
         )?))
     } else {
         Ok(None)

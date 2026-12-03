@@ -124,6 +124,19 @@ pub enum ActivationMode {
     Bf16,
 }
 
+/// The type a bulk chunk's block-scaled expert walk carries its per-slot rows in between its
+/// passes: the activation the gate/up pass hands the down pass, and the down pass's row a slot
+/// that the mix sums.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotRows {
+    /// f32 rows: the down pass's sums reach the mix unrounded.
+    F32,
+    /// BF16 rows, half the bytes: a typed activation's value as it is, and each slot's down row
+    /// rounded once before the mix (a bit change, D160).
+    Bf16,
+}
+
 /// The prefill section.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -148,6 +161,8 @@ pub struct PrefillProfile {
     /// one after another (unset: 1, whole rows). Output-neutral: each column is the same sum in
     /// the same order at any count; more bands carve less per-slot scratch for more launches.
     pub expert_down_bands: Option<usize>,
+    /// The type that walk's per-slot rows travel in between its passes (unset: f32).
+    pub expert_slot_rows: Option<SlotRows>,
     /// Steps whose cost the ledger reports apart from steady state.
     pub warmup_steps: Option<usize>,
     /// Exact steps per tick while another sequence decodes.
@@ -731,6 +746,7 @@ pub const ENV_OVERRIDES: &[(&str, &str)] = &[
     ("SPARKFLASH_PREFILL_EXACT", "prefill.exact"),
     ("SPARKFLASH_PREFILL_CHUNK_BUSY", "prefill.chunk_busy"),
     ("SPARKFLASH_EXPERT_DOWN_BANDS", "prefill.expert_down_bands"),
+    ("SPARKFLASH_EXPERT_SLOT_ROWS", "prefill.expert_slot_rows"),
     ("SPARKFLASH_PREFILL_EXACT_BUSY", "prefill.exact_busy"),
     ("SPARKFLASH_PREFILL_READ_THREADS", "prefill.read_threads"),
     ("SPARKFLASH_BULK_CTAS", "prefill.bulk_ctas"),
@@ -1371,6 +1387,7 @@ pub fn refuse_stated_unreached_images(model: &str, profile: &ModelProfile) -> Re
 #[cfg(test)]
 const ENUM_FIELDS: &[&str] = &[
     "prefill.activation",
+    "prefill.expert_slot_rows",
     "attention.latent_cache",
     "numerics.activations",
     "diagnostics.probe",
@@ -1569,6 +1586,13 @@ impl ModelProfile {
                     other => return Err(env_error(name, other, field, "fp8, split or bf16")),
                 });
             }
+            "prefill.expert_slot_rows" => {
+                self.prefill.expert_slot_rows = Some(match value {
+                    "f32" => SlotRows::F32,
+                    "bf16" => SlotRows::Bf16,
+                    other => return Err(env_error(name, other, field, "f32 or bf16")),
+                });
+            }
             "attention.latent_cache" => {
                 self.attention.latent_cache = Some(match value {
                     "auto" => LatentCacheMode::Auto,
@@ -1652,6 +1676,7 @@ impl ModelProfile {
         row!("prefill.chunk", self.prefill.chunk);
         row!("prefill.tensor_cores", self.prefill.tensor_cores);
         row!("prefill.activation", self.prefill.activation);
+        row!("prefill.expert_slot_rows", self.prefill.expert_slot_rows);
         row!("prefill.exact", self.prefill.exact);
         row!("prefill.drafting_prompt", self.prefill.drafting_prompt);
         row!("decode.tensor_cores", self.decode.tensor_cores);
@@ -1956,6 +1981,7 @@ probe = "hash"
         } else {
             match field {
                 "prefill.activation" | "attention.latent_cache" | "drafter.logits" => "fp8",
+                "prefill.expert_slot_rows" => "bf16",
                 "diagnostics.probe" => "hash",
                 "numerics.activations" => "wide",
                 "speculation.depth_policy" => "fixed",

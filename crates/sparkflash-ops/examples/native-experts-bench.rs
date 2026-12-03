@@ -21,7 +21,10 @@
 //! GB10, with `SPARKFLASH_CUBINS` naming the cubins and `SPARKFLASH_EXPERT_WALK` the walk (default
 //! `mma`). `--bands N` runs the down pass and mix over N column bands ([ScaledRows::down_columns]);
 //! the slot rows then hold the last band only, so its dump and compare are the mix alone (a
-//! whole-row file's mix is its tail).
+//! whole-row file's mix is its tail). `--wire` mixes onto the BF16 wire as a serve's prompt pass
+//! does (the dump is then the wire's rows widened, alone), `--slot-rows bf16` carries the
+//! per-slot rows as BF16 (D160; it implies the wire), and `--distance FILE` prints how far the
+//! mix is from a dumped one where `--compare` demands every bit.
 
 use std::time::Instant;
 
@@ -160,7 +163,12 @@ fn read(cuda: &Cuda, pointer: Deviceptr, floats: usize) -> Result<Vec<f32>, Stri
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = || format!("{BENCH}: nvfp4|mxfp8 ROWS ITERS [--dump FILE] [--compare FILE]");
+    let usage = || {
+        format!(
+            "{BENCH}: nvfp4|mxfp8 ROWS ITERS [--bands N] [--wire] [--slot-rows f32|bf16] \
+             [--dump FILE] [--compare FILE] [--distance FILE]"
+        )
+    };
     let mxfp8 = match args.get(1).map(String::as_str) {
         Some("nvfp4") => false,
         Some("mxfp8") => true,
@@ -174,7 +182,14 @@ fn main() -> Result<(), String> {
             .and_then(|at| args.get(at + 1).cloned())
     };
     let cuda = Cuda::load()?;
-    let body = ScaledExperts::open_typed(&cuda, true)?;
+    let slot_rows = match flag("--slot-rows").as_deref() {
+        None | Some("f32") => sparkflash_model::profile::SlotRows::F32,
+        Some("bf16") => sparkflash_model::profile::SlotRows::Bf16,
+        Some(other) => return Err(format!("{BENCH}: --slot-rows {other}: f32 or bf16")),
+    };
+    let wired = slot_rows == sparkflash_model::profile::SlotRows::Bf16
+        || args.iter().any(|a| a == "--wire");
+    let body = ScaledExperts::open_rows(&cuda, true, slot_rows)?;
     let mut seeded = Seeded(0x9e37_79b9_7f4a_7c15 ^ u64::from(mxfp8));
     let gate_up = matrix(&cuda, &mut seeded, (2 * INTERMEDIATE, HIDDEN), mxfp8)?;
     let down = matrix(&cuda, &mut seeded, (HIDDEN, INTERMEDIATE), mxfp8)?;
@@ -265,7 +280,11 @@ fn main() -> Result<(), String> {
         down_columns,
         mix: alloc(&cuda, rows * HIDDEN * 4)?,
         amax: alloc(&cuda, slots * 4)?,
-        wire: Deviceptr(0),
+        wire: if wired {
+            alloc(&cuda, rows * HIDDEN * 2)?
+        } else {
+            Deviceptr(0)
+        },
     };
     let input: Vec<f32> = (0..rows * HIDDEN).map(|_| seeded.uniform(2.0)).collect();
     cuda.copy_htod(&buffers.input, &bytes_of(&input))?;
@@ -324,8 +343,19 @@ fn main() -> Result<(), String> {
         };
         println!("  {at} {name:<10} {:8.3} ms", time / iters as f64 * 1e3);
     }
-    let got_mix = read(&cuda, buffers.mix, rows * HIDDEN)?;
-    let mut out = if bands == 1 {
+    let got_mix = if wired {
+        let mut bytes = vec![0u8; rows * HIDDEN * 2];
+        cuda.copy_dtoh(&mut bytes, &buffers.wire)?;
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16))
+            .collect()
+    } else {
+        read(&cuda, buffers.mix, rows * HIDDEN)?
+    };
+    let mut out = if bands == 1 && !wired {
         bytes_of(&read(&cuda, buffers.down, slots * HIDDEN)?)
     } else {
         Vec::new()
@@ -338,6 +368,32 @@ fn main() -> Result<(), String> {
     });
     if let Some(path) = flag("--dump") {
         std::fs::write(&path, &out).map_err(|error| format!("{path}: {error}"))?;
+    }
+    if let Some(path) = flag("--distance") {
+        let want = std::fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
+        let tail = want.len().saturating_sub(got_mix.len() * 4);
+        let want: Vec<f32> = want[tail..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect();
+        if want.len() != got_mix.len() {
+            return Err(format!("{BENCH}: {path} holds {} mix values, the pass {}", want.len(), got_mix.len()));
+        }
+        let (mut differ, mut gap2, mut norm2, mut worst) = (0usize, 0f64, 0f64, 0f64);
+        for (a, b) in want.iter().zip(&got_mix) {
+            let gap = f64::from(a - b).abs();
+            differ += usize::from(a.to_bits() != b.to_bits());
+            gap2 += gap * gap;
+            norm2 += f64::from(*a).powi(2);
+            worst = worst.max(gap);
+        }
+        println!(
+            "  distance {path}: {differ} of {} values differ, relative L2 {:.3e}, largest gap {worst:.3e}",
+            want.len(),
+            (gap2 / norm2.max(f64::MIN_POSITIVE)).sqrt()
+        );
     }
     if let Some(path) = flag("--compare") {
         let mut want = std::fs::read(&path).map_err(|error| format!("{path}: {error}"))?;

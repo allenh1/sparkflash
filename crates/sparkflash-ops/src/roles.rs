@@ -1384,9 +1384,11 @@ pub struct ScaledRows {
     pub item_count: Deviceptr,
     /// `[slots][2 * intermediate]` f32, the interleaved gate/up rows.
     pub band: Deviceptr,
-    /// `[slots][intermediate]` f32, the softcapped SwiGLU.
+    /// `[slots][intermediate]` f32, the softcapped SwiGLU (BF16 in the same span under
+    /// [ScaledExperts::slot_rows]' BF16 rows).
     pub activated: Deviceptr,
-    /// `[slots][down_columns]` f32, each slot's down row, or a band of its columns.
+    /// `[slots][down_columns]` f32, each slot's down row, or a band of its columns (BF16 in the
+    /// same span under [ScaledExperts::slot_rows]' BF16 rows).
     pub down: Deviceptr,
     /// The columns `down` holds a slot: `hidden`, or a band of them (a divisor of `hidden` and a
     /// multiple of [crate::moe::grouped::DOWN_COLUMNS]) that the block-scaled walk
@@ -1434,6 +1436,12 @@ pub struct ScaledShape {
 /// rounded to BF16, as a producer whose projections and activation return BF16 rounds them; the
 /// down projection's per-slot outputs stay f32 (a rank's partial under the split, so the wire is
 /// where the sum rounds).
+///
+/// BF16 slot rows ([Self::open_rows], D160): a bulk prompt pass's block-scaled walk carries the
+/// activation and each slot's down row as BF16, half the bytes the passes write and read back
+/// (a slot's down row is `hidden` floats, eight of them a prompt row). The typed activation is a
+/// BF16 value already; each slot's down row is rounded once before the mix, which the f32 rows
+/// are not. Decode and verify rows, and a layer with no activation rule, keep f32 rows.
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledExperts {
     kernels: [Bound; 7],
@@ -1452,10 +1460,15 @@ pub struct ScaledExperts {
 struct Native {
     pack: [Bound; 2],
     passes: [Bound; 4],
+    /// Under BF16 slot rows: the mix over them, and `passes` their `_narrow` forms.
+    narrow_mix: Option<Bound>,
 }
 
 /// The grouped MMA's K stage (`BULK_BK`): a packed row is whole stages.
 const BULK_K: usize = 64;
+
+/// The quantizers' `planes` for BF16 rows read whole (`epilogue_quant_read`).
+const BF16_ROWS: u64 = 3;
 
 impl ScaledExperts {
     /// The bodies.
@@ -1532,6 +1545,21 @@ impl ScaledExperts {
             ("bulk_moe_gate_up_capped_typed_mxf8", Precision::MxFp8),
         ],
     };
+    /// The block-scaled passes with BF16 slot rows, in [Self::NATIVE]'s order (typed gate/up).
+    pub const NATIVE_NARROW: KernelTable<4> = KernelTable {
+        image: Image::BulkPrefill,
+        symbols: [
+            ("bulk_moe_gate_up_capped_typed_nvf4_narrow", Precision::NvFp4),
+            ("bulk_moe_down_nvf4_narrow", Precision::NvFp4),
+            ("bulk_moe_gate_up_capped_typed_mxf8_narrow", Precision::MxFp8),
+            ("bulk_moe_down_mxf8_narrow", Precision::MxFp8),
+        ],
+    };
+    /// The mix of BF16 slot rows onto the BF16 wire.
+    pub const WIRE_NARROW: KernelTable<1> = KernelTable {
+        image: Image::RelativeStack,
+        symbols: [("epilogue_expert_mix_wire_narrow", Precision::Bf16)],
+    };
     /// The grouped MMA's typed gate/up passes (NVFP4, MXFP8), in place of [Self::MMA]'s.
     pub const MMA_TYPED: KernelTable<2> = KernelTable {
         image: Image::BulkPrefill,
@@ -1565,8 +1593,33 @@ impl ScaledExperts {
     /// # Errors
     /// As [KernelTable::load].
     pub fn open_typed(cuda: &Cuda, typed: bool) -> Result<Self, String> {
+        Self::open_rows(cuda, typed, sparkflash_model::profile::SlotRows::F32)
+    }
+
+    /// [Self::open_typed] with the block-scaled walk's per-slot rows in `slot_rows` (see the
+    /// type's note).
+    ///
+    /// # Errors
+    /// As [KernelTable::load]; BF16 slot rows on experts that are not typed (an activation that
+    /// is no BF16 value would be rounded), or under a walk with no block-scaled pass.
+    pub fn open_rows(
+        cuda: &Cuda,
+        typed: bool,
+        slot_rows: sparkflash_model::profile::SlotRows,
+    ) -> Result<Self, String> {
+        use sparkflash_model::profile::SlotRows;
         let [plan] = Self::PLAN.load(cuda)?;
         let walk = ExpertWalk::from_env()?;
+        if slot_rows == SlotRows::Bf16 && !(typed && walk.native()) {
+            return Err(format!(
+                "prefill.expert_slot_rows = bf16 (SPARKFLASH_EXPERT_SLOT_ROWS): BF16 slot rows                  are the block-scaled walk's over typed experts, and {}; set it to f32",
+                if typed {
+                    format!("{EXPERT_WALK_ENV} names a walk without that pass")
+                } else {
+                    "this stack's experts are not typed".to_owned()
+                }
+            ));
+        }
         let mma = if walk.mma() {
             let mut mma = Self::MMA.load(cuda)?;
             if typed {
@@ -1581,9 +1634,17 @@ impl ScaledExperts {
             if typed {
                 [passes[0], passes[2]] = Self::NATIVE_TYPED.load(cuda)?;
             }
+            let narrow_mix = if slot_rows == SlotRows::Bf16 {
+                passes = Self::NATIVE_NARROW.load(cuda)?;
+                let [mix] = Self::WIRE_NARROW.load(cuda)?;
+                Some(mix)
+            } else {
+                None
+            };
             Some(Native {
                 pack: Self::PACK.load(cuda)?,
                 passes,
+                narrow_mix,
             })
         } else {
             None
@@ -1605,6 +1666,18 @@ impl ScaledExperts {
             native,
             typed,
         })
+    }
+
+    /// The type a bulk prompt pass's block-scaled walk carries its per-slot rows in.
+    #[must_use]
+    pub fn slot_rows(&self) -> sparkflash_model::profile::SlotRows {
+        match self.native {
+            Some(Native {
+                narrow_mix: Some(_),
+                ..
+            }) => sparkflash_model::profile::SlotRows::Bf16,
+            _ => sparkflash_model::profile::SlotRows::F32,
+        }
     }
 
     /// Whether the experts are typed ([Self::open_typed]).
@@ -1809,20 +1882,23 @@ impl ScaledExperts {
         (width / block).next_multiple_of(4)
     }
 
-    /// `rule` over `rows` f32 rows of `width` at `x`, written as its codes, block scales and
-    /// (NVFP4) row outer scales into `at`, laid out as the block-scaled passes read them: codes,
-    /// then scales, then outer scales. Returns the three addresses and the scale stride.
+    /// `rule` over `rows` rows of `width` at `x` (f32, or BF16 when `narrow`), written as its
+    /// codes, block scales and (NVFP4) row outer scales into `at`, laid out as the block-scaled
+    /// passes read them: codes, then scales, then outer scales. Returns the three addresses and
+    /// the scale stride.
     #[allow(clippy::too_many_arguments)] // the rule, both sides and the shape
     fn pack_rows<L: Launcher + ?Sized>(
         cx: &L,
         native: Native,
         rule: sparkflash_model::format::ActivationRule,
-        x: Deviceptr,
+        (x, narrow): (Deviceptr, bool),
         amax: Option<Deviceptr>,
         at: Deviceptr,
         (rows, width): (usize, usize),
     ) -> Result<(Deviceptr, Deviceptr, Deviceptr, usize), BackendError> {
         use sparkflash_model::format::ActivationRule;
+        // The quantizers' row forms: f32, or BF16 rows read whole (`planes == 3`).
+        let planes = if narrow { BF16_ROWS } else { 1 };
         let grid = (
             (u32::try_from(rows).unwrap_or(u32::MAX), 1, 1),
             (Self::QUANTIZE_BLOCK, 1, 1),
@@ -1847,7 +1923,7 @@ impl ScaledExperts {
                     &[
                         x.0,
                         0,
-                        1,
+                        planes,
                         amax.map_or(0, |amax| amax.0),
                         codes.0,
                         scales.0,
@@ -1875,7 +1951,7 @@ impl ScaledExperts {
                     &[
                         x.0,
                         0,
-                        1,
+                        planes,
                         codes.0,
                         scales.0,
                         rows as u64,
@@ -1896,6 +1972,7 @@ impl ScaledExperts {
     /// [Self::run_mma] on the block-scaled tensor cores (doc 09 D156), the shares already
     /// written: the input packed by `rule` into `band`, the plan, gate/up into `activated` as
     /// f32, the down input's row maxima folded over the group, packed into `band`, down, mix.
+    /// Under BF16 slot rows `activated` and `down` hold BF16 and the mix needs the wire.
     #[allow(clippy::too_many_arguments)] // the layer, the rows and the group
     fn run_native<L: Launcher + ?Sized>(
         &self,
@@ -1940,11 +2017,18 @@ impl ScaledExperts {
             ScaledForm::Nvfp4 { .. } => (gate_up_nvf4, down_nvf4),
             ScaledForm::Mxfp8 => (gate_up_mxf8, down_mxf8),
         };
+        let narrow = native.narrow_mix.is_some();
+        if narrow && buffers.wire.0 == 0 {
+            return Err(BackendError::new(
+                ROLE,
+                "BF16 slot rows mix onto the BF16 wire, and this pass has none",
+            ));
+        }
         let (codes, scales, outer, stride) = Self::pack_rows(
             cx,
             native,
             rule,
-            buffers.input,
+            (buffers.input, false),
             None,
             buffers.band,
             (rows, hidden),
@@ -1996,7 +2080,7 @@ impl ScaledExperts {
                         buffers.amax.0,
                         slots as u64,
                         intermediate as u64,
-                        1,
+                        if narrow { BF16_ROWS } else { 1 },
                     ],
                 )?;
                 fold(buffers.amax, slots)?;
@@ -2009,7 +2093,7 @@ impl ScaledExperts {
             cx,
             native,
             rule,
-            buffers.activated,
+            (buffers.activated, narrow),
             maxima,
             buffers.band,
             (slots, intermediate),
@@ -2042,18 +2126,24 @@ impl ScaledExperts {
                     band as u64,
                 ],
             )?;
-            self.mix_rows(cx, mix, buffers, (rows, top_k, hidden), (base, band))?;
+            self.mix_rows(
+                cx,
+                (mix, native.narrow_mix),
+                buffers,
+                (rows, top_k, hidden),
+                (base, band),
+            )?;
         }
         Ok(())
     }
 
     /// The tensor-core walks' mix of each row's slots over the columns `[base, base + band)`
     /// that `buffers.down` holds: into `buffers.mix` (f32), or, with a [ScaledRows::wire],
-    /// rounded once onto it.
+    /// rounded once onto it (`narrow`: the wire's mix over BF16 down rows).
     fn mix_rows<L: Launcher + ?Sized>(
         &self,
         cx: &L,
-        mix: Bound,
+        (mix, narrow): (Bound, Option<Bound>),
         buffers: &ScaledRows,
         (rows, top_k, hidden): (usize, usize, usize),
         (base, band): (usize, usize),
@@ -2061,7 +2151,10 @@ impl ScaledExperts {
         let (kernel, out) = if buffers.wire.0 == 0 {
             (mix, Deviceptr(buffers.mix.0 + (base * 4) as u64))
         } else {
-            (self.wire_mix, Deviceptr(buffers.wire.0 + (base * 2) as u64))
+            (
+                narrow.unwrap_or(self.wire_mix),
+                Deviceptr(buffers.wire.0 + (base * 2) as u64),
+            )
         };
         cx.launch(
             kernel,
@@ -2267,7 +2360,7 @@ impl ScaledExperts {
                 0,
             ],
         )?;
-        self.mix_rows(cx, mix, buffers, (rows, top_k, hidden), (0, hidden))
+        self.mix_rows(cx, (mix, None), buffers, (rows, top_k, hidden), (0, hidden))
     }
 
     /// The routed experts over `rows` rows: `rows.mix` gets each row's mix of its slots.
