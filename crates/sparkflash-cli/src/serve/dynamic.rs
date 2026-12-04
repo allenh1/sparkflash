@@ -317,6 +317,15 @@ pub(super) fn codec(
             )?;
             return Ok((Arc::new(DoryCodec { inner }), Dialect::Dory));
         }
+        // Qwen4's release renders its turns in segments, not through Qwen3.8's template: the
+        // family's registration says which protocol the checkpoint was trained on.
+        if declared == Some(Dialect::Qwen4) {
+            let codec = sparkflash_api::qwen_codec::QwenCodec::qwen4_from_path_with_architecture(
+                &tokenizer,
+                architecture,
+            )?;
+            return Ok((Arc::new(codec), Dialect::Qwen4));
+        }
         let codec = sparkflash_api::qwen_codec::QwenCodec::from_path_with_architecture(
             &tokenizer,
             architecture,
@@ -887,7 +896,9 @@ pub(crate) fn respond(
         // Splits the model reasoning block into reasoning_content and lifts its <tool_call> XML
         // into native tool calls (sparkflash_api::glm).
         Dialect::Glm => sparkflash_api::glm::GlmResponseEngine::layer(driver),
-        Dialect::Qwen | Dialect::Dory => sparkflash_api::qwen::QwenResponseEngine::layer(driver),
+        Dialect::Qwen | Dialect::Qwen4 | Dialect::Dory => {
+            sparkflash_api::qwen::QwenResponseEngine::layer(driver)
+        }
         Dialect::Deepseek => driver,
         Dialect::Inkling => sparkflash_api::inkling::InklingResponseEngine::layer(driver),
     }
@@ -904,6 +915,10 @@ pub(crate) fn respond_device(
 ) -> Arc<dyn ApiInferenceEngine> {
     match dialect {
         Dialect::Inkling => respond(dialect, driver),
+        // The driver closes Qwen4's reasoning channel on the `</think>` id, but its
+        // `<tool_call>` markers are control tokens of this release's tokenizer: a reply decoded
+        // without them reached the client as bare `<function=...>` text and no call was lifted.
+        Dialect::Qwen4 => sparkflash_api::qwen::QwenResponseEngine::calls(driver),
         Dialect::Deepseek | Dialect::Qwen | Dialect::Glm | Dialect::Dory => driver,
     }
 }

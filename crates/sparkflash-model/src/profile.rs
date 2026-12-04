@@ -1182,7 +1182,9 @@ const COUNT_FIELDS: &[(&str, CountField)] = &[
     ("runtime.rows_from", |p| &mut p.runtime.rows_from),
     ("prefill.chunk", |p| &mut p.prefill.chunk),
     ("prefill.chunk_busy", |p| &mut p.prefill.chunk_busy),
-    ("prefill.expert_down_bands", |p| &mut p.prefill.expert_down_bands),
+    ("prefill.expert_down_bands", |p| {
+        &mut p.prefill.expert_down_bands
+    }),
     ("prefill.exact_busy", |p| &mut p.prefill.exact_busy),
     ("prefill.read_threads", |p| &mut p.prefill.read_threads),
     ("prefill.bulk_ctas", |p| &mut p.prefill.bulk_ctas),

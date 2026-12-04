@@ -233,6 +233,9 @@ pub fn run_lines(args: &[&str]) -> Result<Vec<String>, String> {
             // without --base: the flag states what they already do. Inkling's expert stacks split
             // by the layout's stated intermediate share, read in their stored order.
             Converter::DeepSeek | Converter::Glm | Converter::Inkling => {}
+            // A family with no converter but the base's: its registration's world (or the
+            // flag's), with or without --base.
+            Converter::Base => base_world = Some(world),
             // W1: Qwen's ranks in the base's converted format, planned from the layout's stated
             // splits; the PLE table shards stay on disk (the Engram table's placement).
             Converter::Qwen if base => base_world = Some(world),
@@ -747,8 +750,7 @@ mod tests {
         const CONFIG: &str = include_str!(
             "../../sparkflash-model-deepseek-v41/tests/fixtures/inkling-tiny/config.json"
         );
-        const QUANT: &str =
-            include_str!("../../../models/configs/inkling2_small.hf_quant.json");
+        const QUANT: &str = include_str!("../../../models/configs/inkling2_small.hf_quant.json");
         let directory = tempfile::tempdir().expect("a temporary directory");
         // The tiny's 32-wide experts hold one MXFP8 scale column a down row, which no split
         // past one rank divides; 128 gives four ranks one each.

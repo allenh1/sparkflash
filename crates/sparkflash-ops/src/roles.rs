@@ -1549,9 +1549,15 @@ impl ScaledExperts {
     pub const NATIVE_NARROW: KernelTable<4> = KernelTable {
         image: Image::BulkPrefill,
         symbols: [
-            ("bulk_moe_gate_up_capped_typed_nvf4_narrow", Precision::NvFp4),
+            (
+                "bulk_moe_gate_up_capped_typed_nvf4_narrow",
+                Precision::NvFp4,
+            ),
             ("bulk_moe_down_nvf4_narrow", Precision::NvFp4),
-            ("bulk_moe_gate_up_capped_typed_mxf8_narrow", Precision::MxFp8),
+            (
+                "bulk_moe_gate_up_capped_typed_mxf8_narrow",
+                Precision::MxFp8,
+            ),
             ("bulk_moe_down_mxf8_narrow", Precision::MxFp8),
         ],
     };
@@ -4623,7 +4629,7 @@ pub struct StreamEntryWeights<'a, L: ?Sized> {
     pub embed_norm: Deviceptr,
     /// The projection of the normed embedding.
     pub embedding: &'a L,
-    /// The projection of the folded hidden row.
+    /// The projection of the folded hidden row, or of each of its streams.
     pub hidden: &'a L,
     /// The embedding table.
     pub table: Deviceptr,
@@ -4643,18 +4649,32 @@ pub struct StreamEntryRows {
     pub mixed: Deviceptr,
 }
 
+/// How a draft stage's entry carries the streams of the row it reads into its hidden projection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StreamFold {
+    /// Folded to one stream, `scale * sum_s normed_s`, projected once; the sum with the
+    /// embedding's projection is widened onto every stream.
+    Scaled(f32),
+    /// Not folded: the projection runs over each stream on its own, and the embedding's
+    /// projection is added to every one (the Qwen4 release's entry: vLLM's
+    /// `Qwen4ExpMultiTokenPredictor.forward`, where `fc_hidden` is shared by the streams and the
+    /// embedding enters as a pending block output combined with unit weight).
+    Each,
+}
+
 /// The entry of a draft stage over a widened residual: the hidden row the stage reads (a main
-/// row's streams, f32 `[streams][hidden]`) normed over its whole width under zero-centred gains
-/// and folded to one stream (`scale * sum_s normed_s`), the next token's embedding normed under
-/// its own zero-centred gains, the two projected and summed
-/// (`embedding(norm(embed)) + hidden(fold)`), and the sum widened back onto every stream as the
-/// stage's residual. The arithmetic is the hyper arm's own kernels: `token_rmsnorm`,
-/// `token_fold_streams`, `token_embed`, `token_add` and `token_widen_streams`, f32 throughout.
-/// An entry is replicated: every rank enters the same rows.
+/// row's streams, f32 `[streams][hidden]`) normed over its whole width under zero-centred gains,
+/// the next token's embedding normed under its own zero-centred gains, and the two projected and
+/// summed onto every stream as the stage's residual. Under [StreamFold::Scaled] the normed
+/// streams fold to one first (`embedding(norm(embed)) + hidden(fold)`, widened); under
+/// [StreamFold::Each] stream `s` is `hidden(normed_s) + embedding(norm(embed))`. The arithmetic
+/// is the hyper arm's own kernels: `token_rmsnorm`, `token_fold_streams`, `token_embed`,
+/// `token_add` and `token_widen_streams`, f32 throughout. An entry is replicated: every rank
+/// enters the same rows.
 #[derive(Debug, Clone, Copy)]
 pub struct StreamEntry {
     geometry: LowRankGeometry,
-    fold_scale: f32,
+    fold: StreamFold,
     kernels: [Bound; 5],
 }
 
@@ -4672,25 +4692,27 @@ impl StreamEntry {
         ],
     };
 
-    /// Opens the entry over a residual of `geometry` (its `norm_eps` the entry norms'), folding
-    /// by `fold_scale`.
+    /// Opens the entry over a residual of `geometry` (its `norm_eps` the entry norms'), carrying
+    /// the streams as `fold` says.
     ///
     /// # Errors
     /// A plain residual (a stage over one stream enters through its own projection, not a
     /// fold), a non-finite or zero fold scale, each by name; or as [KernelTable::load].
-    pub fn open(cuda: &Cuda, geometry: LowRankGeometry, fold_scale: f32) -> Result<Self, String> {
+    pub fn open(cuda: &Cuda, geometry: LowRankGeometry, fold: StreamFold) -> Result<Self, String> {
         if geometry.streams < 2 {
             return Err(format!(
                 "a draft stage's stream entry folds a widened residual, and this one has {} stream",
                 geometry.streams
             ));
         }
-        if !fold_scale.is_finite() || fold_scale == 0.0 {
-            return Err(format!("the stream entry's fold scale {fold_scale}"));
+        if let StreamFold::Scaled(scale) = fold
+            && (!scale.is_finite() || scale == 0.0)
+        {
+            return Err(format!("the stream entry's fold scale {scale}"));
         }
         Ok(Self {
             geometry,
-            fold_scale,
+            fold,
             kernels: Self::TABLE.load(cuda)?,
         })
     }
@@ -4727,18 +4749,20 @@ impl StreamEntry {
             .zero_centred(true)
             .call(n),
         )?;
-        cx.launch(
-            self.kernels[1],
-            ((calls::flat_blocks(n * hidden), 1, 1), (BLOCK, 1, 1)),
-            &[
-                rows.normed.0,
-                rows.folded.0,
-                hidden as u64,
-                streams as u64,
-                n as u64,
-                u64::from(self.fold_scale.to_bits()),
-            ],
-        )?;
+        if let StreamFold::Scaled(scale) = self.fold {
+            cx.launch(
+                self.kernels[1],
+                ((calls::flat_blocks(n * hidden), 1, 1), (BLOCK, 1, 1)),
+                &[
+                    rows.normed.0,
+                    rows.folded.0,
+                    hidden as u64,
+                    streams as u64,
+                    n as u64,
+                    u64::from(scale.to_bits()),
+                ],
+            )?;
+        }
         cx.call(
             self.kernels[2],
             calls::embed_rows(weights.table.0, rows.embed.0, tokens.0, (hidden, hidden), n),
@@ -4756,16 +4780,35 @@ impl StreamEntry {
             .call(n),
         )?;
         cx.project(weights.embedding, rows.embed, rows.mixed, n)?;
-        cx.project(weights.hidden, rows.folded, rows.embed, n)?;
-        cx.call(
-            self.kernels[3],
-            calls::add(rows.mixed.0, rows.embed.0, n * hidden),
-        )?;
-        cx.launch(
-            self.kernels[4],
-            ((calls::flat_blocks(width), n as u32, 1), (BLOCK, 1, 1)),
-            &[rows.mixed.0, out.0, hidden as u64, streams as u64],
-        )
+        let widen = |to: Deviceptr| {
+            cx.launch(
+                self.kernels[4],
+                ((calls::flat_blocks(width), n as u32, 1), (BLOCK, 1, 1)),
+                &[rows.mixed.0, to.0, hidden as u64, streams as u64],
+            )
+        };
+        match self.fold {
+            StreamFold::Scaled(_) => {
+                cx.project(weights.hidden, rows.folded, rows.embed, n)?;
+                cx.call(
+                    self.kernels[3],
+                    calls::add(rows.mixed.0, rows.embed.0, n * hidden),
+                )?;
+                widen(out)
+            }
+            StreamFold::Each => {
+                // The normed rows are `n * streams` packed rows of the projection's input.
+                // They go a pass's row count at a time, so the linear meets no more rows than a
+                // pass holds. The normed rows are free once projected and take the embedding's
+                // projection, widened, for the add onto every stream.
+                for part in 0..streams {
+                    let at = part * n * hidden * 4;
+                    cx.project(weights.hidden, rows.normed.offset(at), out.offset(at), n)?;
+                }
+                widen(rows.normed)?;
+                cx.call(self.kernels[3], calls::add(out.0, rows.normed.0, n * width))
+            }
+        }
     }
 }
 

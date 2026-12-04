@@ -533,6 +533,10 @@ pub struct StatedWiring {
     /// (`hyper_connection.draft_fold = sum`), not their mean.
     #[serde(default, skip_serializing_if = "is_false")]
     pub draft_sum_fold: bool,
+    /// A draft stage's entry folds nothing: it projects each stream of the row it reads and adds
+    /// the embedding's projection to every one (`hyper_connection.draft_fold = each`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub draft_each: bool,
     /// On a BF16 stream, an RMSNorm multiplies the normalised f32 row by its gain widened to f32
     /// and rounds the product once (`rms_norm.weight_multiply = f32`, Inkling's RMSNorm), not
     /// GLM's normalise-round-multiply-round. The f32 stream multiplies in f32 already and never

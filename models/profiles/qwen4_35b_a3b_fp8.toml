@@ -1,0 +1,42 @@
+# Qwen4-35B-A3B (FP8) runtime profile.
+#
+# The typed source of truth for this arm. A field left unset takes the base's default; the
+# environment variables listed in sparkflash_model::profile::ENV_OVERRIDES remain overrides and
+# are documented in docs/arm-reference.md.
+
+model = "Qwen/Qwen4-35B-A3B-FP8"
+family = "qwen4-moe"
+weights = "qwen4-35b-a3b-fp8"
+
+[runtime]
+context_tokens = 1048576
+concurrency = 1
+
+[prefill]
+enabled = true
+chunk = 4096
+tensor_cores = true
+exact = false
+
+[decode]
+tensor_cores = true
+
+[attention]
+latent_cache = "auto"
+# config.json text_config.indexer_budget: the sparse attention reads at most 2048 selected
+# blocks' tokens plus the incomplete tail.
+selected_tokens = 2304
+
+[speculation]
+enabled = true
+# The release's own MTP stage is the drafter (no DFlash 2 block exists at hidden 2048).
+depth = 3
+
+[sequence]
+parallel = true
+overlap = true
+
+[diagnostics]
+profile = false
+trace = false
+spec_trace = false

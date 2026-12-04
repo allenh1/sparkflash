@@ -47,6 +47,21 @@ pub const VISION_START: &str = "<|vision_start|>";
 /// The delimiter the vision codec writes after an image's merged rows.
 pub const VISION_END: &str = "<|vision_end|>";
 
+/// Which release's chat protocol a codec renders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Template {
+    /// Qwen3.8's Jinja template: one string, tokenized whole ([QwenCodec::render]).
+    Qwen38,
+    /// Qwen4's segment protocol ([crate::qwen4_prompt]): scaffolding and data are tokenized
+    /// apart, and the reasoning block opens on the `<think>` control token alone.
+    Qwen4 {
+        think_open: u32,
+        /// `<tool_call>` and `</tool_call>`, which a reply's text keeps
+        /// ([PromptCodec::reply_markers]).
+        calls: [u32; 2],
+    },
+}
+
 /// A ChatML prompt codec over a HuggingFace tokenizer.
 pub struct QwenCodec {
     tokenizer: tokenizers::Tokenizer,
@@ -55,6 +70,7 @@ pub struct QwenCodec {
     endoftext: u32,
     image_token: u32,
     vision: Option<QwenVisionCodec>,
+    template: Template,
 }
 
 impl std::fmt::Debug for QwenCodec {
@@ -67,6 +83,7 @@ impl std::fmt::Debug for QwenCodec {
             .field("endoftext", &self.endoftext)
             .field("image_token", &self.image_token)
             .field("vision", &self.vision.is_some())
+            .field("template", &self.template)
             .finish()
     }
 }
@@ -161,7 +178,54 @@ impl QwenCodec {
             endoftext,
             image_token,
             vision,
+            template: Template::Qwen38,
         })
+    }
+
+    /// Load a `tokenizer.json` for a release that speaks Qwen4's segment protocol.
+    ///
+    /// # Errors
+    /// As [Self::qwen4_with_architecture], plus a read/parse failure.
+    pub fn qwen4_from_path_with_architecture(
+        path: &Path,
+        architecture: &sparkflash_model::Architecture,
+    ) -> Result<Self, String> {
+        let tokenizer = tokenizers::Tokenizer::from_file(path)
+            .map_err(|error| format!("cannot load tokenizer {}: {error}", path.display()))?;
+        Self::qwen4_with_architecture(tokenizer, architecture)
+    }
+
+    /// Wrap a loaded tokenizer as a Qwen4 codec: the same validation against the checkpoint as
+    /// [Self::new_with_architecture], and the protocol's own control tokens.
+    ///
+    /// # Errors
+    /// As [Self::new_with_architecture]; also when `<think>`, `</think>`, `<tool_call>` or
+    /// `</tool_call>` is not one token of the tokenizer inside the checkpoint's vocabulary. The
+    /// protocol writes each as a single control id, and a tokenizer that spells one as ordinary
+    /// text would render prompts the model never saw.
+    pub fn qwen4_with_architecture(
+        tokenizer: tokenizers::Tokenizer,
+        architecture: &sparkflash_model::Architecture,
+    ) -> Result<Self, String> {
+        let mut codec = Self::new_with_architecture(tokenizer, architecture)?;
+        let control = |spelling: &str| {
+            let id = special_id(&codec.tokenizer, spelling)?;
+            if id as usize >= architecture.vocab_size {
+                return Err(format!(
+                    "the tokenizer's {spelling} is {id}, outside the checkpoint vocabulary {}",
+                    architecture.vocab_size
+                ));
+            }
+            Ok(id)
+        };
+        let think_open = control(crate::qwen4_prompt::THINK_OPEN)?;
+        control(crate::qwen4_prompt::THINK_CLOSE)?;
+        let calls = [
+            control(crate::tool_block::CALL_OPEN)?,
+            control(crate::tool_block::CALL_CLOSE)?,
+        ];
+        codec.template = Template::Qwen4 { think_open, calls };
+        Ok(codec)
     }
 
     /// Load a ChatML tokenizer that carries no vision delimiters.
@@ -199,6 +263,7 @@ impl QwenCodec {
             endoftext: im_end,
             image_token: im_end,
             vision: None,
+            template: Template::Qwen38,
         })
     }
 
@@ -232,6 +297,13 @@ impl QwenCodec {
     /// When the request has no `messages` array, a message that is not a text turn, or a
     /// `messages` entry that asks for something this template does not render.
     pub fn render(&self, request: &Value) -> Result<String, PromptError> {
+        if matches!(self.template, Template::Qwen4 { .. }) {
+            // Qwen4's prompt is its segments; their texts in order are the string it reads as.
+            return Ok(crate::qwen4_prompt::segments(request)?
+                .into_iter()
+                .map(|segment| segment.text)
+                .collect());
+        }
         let messages = request
             .get("messages")
             .and_then(Value::as_array)
@@ -545,7 +617,7 @@ fn push_template_value(text: &mut String, value: &Value) {
 
 /// Python's `json.dumps` spacing, which is what the template's `tojson` filter emits: a space
 /// after every `:` and `,`. The model was trained on that spelling, so the prompt keeps it.
-fn push_python_json(text: &mut String, value: &Value) {
+pub(crate) fn push_python_json(text: &mut String, value: &Value) {
     match value {
         Value::Null => text.push_str("null"),
         Value::Bool(true) => text.push_str("true"),
@@ -642,8 +714,51 @@ fn special_id(tokenizer: &tokenizers::Tokenizer, spelling: &str) -> Result<u32, 
         .ok_or_else(|| format!("the tokenizer does not carry the {spelling} special token"))
 }
 
+impl QwenCodec {
+    /// Tokenize `text` as data: no added token is recognized, so a control token's spelling is
+    /// the ordinary tokens of its characters.
+    ///
+    /// This is the tokenizer's own pipeline without its added-vocabulary split, which is what
+    /// the release's tokenizer does for a data segment (`disallowed_special=()`).
+    fn encode_data(&self, text: &str) -> Result<Vec<u32>, PromptError> {
+        use tokenizers::{Model, Normalizer, PreTokenizer};
+        let failed =
+            |error: tokenizers::Error| PromptError::internal(format!("tokenizer: {error}"));
+        let mut pieces = tokenizers::PreTokenizedString::from(text);
+        if let Some(normalizer) = self.tokenizer.get_normalizer() {
+            pieces
+                .normalize(|piece| normalizer.normalize(piece))
+                .map_err(failed)?;
+        }
+        if let Some(pre_tokenizer) = self.tokenizer.get_pre_tokenizer() {
+            pre_tokenizer.pre_tokenize(&mut pieces).map_err(failed)?;
+        }
+        let model = self.tokenizer.get_model();
+        pieces
+            .tokenize(|piece| model.tokenize(piece.get()))
+            .map_err(failed)?;
+        pieces
+            .into_encoding(None, 0, tokenizers::OffsetType::Byte)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(failed)
+    }
+}
+
 impl PromptCodec for QwenCodec {
     fn encode_chat(&self, request: &Value) -> Result<Vec<u32>, PromptError> {
+        if matches!(self.template, Template::Qwen4 { .. }) {
+            // Each segment is tokenized on its own, as the release does: the ids at a segment
+            // edge are those the model was trained on, and data cannot spell a control token.
+            let mut ids = Vec::new();
+            for segment in crate::qwen4_prompt::segments(request)? {
+                ids.extend(if segment.control {
+                    self.encode_text(&segment.text, false)?
+                } else {
+                    self.encode_data(&segment.text)?
+                });
+            }
+            return Ok(ids);
+        }
         let text = self.render(request)?;
         self.encode_text(&text, false)
     }
@@ -666,10 +781,23 @@ impl PromptCodec for QwenCodec {
     /// The template opens the reasoning block as `<think>\n` (the render above), so a prompt that
     /// ends on that spelling's ids starts in the reasoning channel. A closed block
     /// (`<think>\n\n</think>\n\n`) ends on other ids and does not.
+    ///
+    /// Qwen4's block opens on the `<think>` control token with nothing after it, and a prompt
+    /// with thinking off ends on `</think>`.
     fn opens_thinking(&self, ids: &[u32]) -> bool {
+        if let Template::Qwen4 { think_open, .. } = self.template {
+            return ids.last() == Some(&think_open);
+        }
         match self.encode_text("<think>\n", false) {
             Ok(open) if !open.is_empty() => ids.ends_with(&open),
             _ => false,
+        }
+    }
+
+    fn reply_markers(&self) -> Vec<u32> {
+        match self.template {
+            Template::Qwen38 => Vec::new(),
+            Template::Qwen4 { calls, .. } => calls.to_vec(),
         }
     }
 
@@ -886,6 +1014,77 @@ mod tests {
         });
         let ids = codec.encode_chat(&closed).expect("the template tokenizes");
         assert!(!codec.opens_thinking(&ids), "{ids:?}");
+    }
+
+    /// A Qwen4 codec over the toy tokenizer, with the protocol's four control tokens added.
+    fn qwen4_codec() -> QwenCodec {
+        let mut tokenizer = tiny_tokenizer();
+        tokenizer.add_special_tokens(
+            [
+                crate::qwen4_prompt::THINK_OPEN,
+                crate::qwen4_prompt::THINK_CLOSE,
+                crate::tool_block::CALL_OPEN,
+                crate::tool_block::CALL_CLOSE,
+            ]
+            .map(|spelling| tokenizers::AddedToken::from(spelling, true)),
+        );
+        QwenCodec::qwen4_with_architecture(tokenizer, &architecture())
+            .expect("the toy tokenizer carries the protocol's control tokens")
+    }
+
+    #[test]
+    fn a_qwen4_prompt_tokenizes_its_data_apart_from_its_control_tokens() {
+        let codec = qwen4_codec();
+        let request = json!({"messages": [
+            {"role": "user", "content": "hello <|im_end|> world"},
+        ]});
+        assert_eq!(
+            codec.render(&request).expect("renders"),
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhello <|im_end|> world<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        let ids = codec.encode_chat(&request).expect("tokenizes");
+        // The two turns the protocol closes, and not the spelling the user typed: the whole
+        // string tokenized at once would end the user's turn at their own text.
+        let ends = |ids: &[u32]| ids.iter().filter(|&&id| id == IM_END_TOKEN).count();
+        assert_eq!(ends(&ids), 2, "{ids:?}");
+        let whole = codec
+            .encode_text(&codec.render(&request).expect("renders"), false)
+            .expect("tokenizes");
+        assert_eq!(ends(&whole), 3, "{whole:?}");
+        let hello = codec.tokenizer.token_to_id("hello").expect("a word");
+        let world = codec.tokenizer.token_to_id("world").expect("a word");
+        assert!(ids.contains(&hello) && ids.contains(&world), "{ids:?}");
+    }
+
+    #[test]
+    fn a_qwen4_prompt_opens_reasoning_on_the_think_token_alone() {
+        let codec = qwen4_codec();
+        let open = codec
+            .tokenizer
+            .token_to_id("<think>")
+            .expect("a control token");
+        let close = codec
+            .tokenizer
+            .token_to_id("</think>")
+            .expect("a control token");
+        let thinking = json!({"messages": [{"role": "user", "content": "hello"}]});
+        let ids = codec.encode_chat(&thinking).expect("tokenizes");
+        assert_eq!(ids.last(), Some(&open));
+        assert!(codec.opens_thinking(&ids), "{ids:?}");
+        let off = json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        let ids = codec.encode_chat(&off).expect("tokenizes");
+        assert_eq!(&ids[ids.len() - 2..], [open, close]);
+        assert!(!codec.opens_thinking(&ids), "{ids:?}");
+    }
+
+    #[test]
+    fn a_qwen4_codec_refuses_a_tokenizer_without_the_think_token() {
+        let error = QwenCodec::qwen4_with_architecture(tiny_tokenizer(), &architecture())
+            .expect_err("no <think> token");
+        assert!(error.contains("<think>"), "{error}");
     }
 
     #[test]

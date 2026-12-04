@@ -255,6 +255,9 @@ struct Pending {
     /// Whether the template opened a reasoning block: the output starts in the reasoning channel.
     reasoning: bool,
     skip_special_tokens: bool,
+    /// The control tokens the text keeps when special tokens are skipped: the codec's
+    /// [`sparkflash_model::prompt::PromptCodec::reply_markers`].
+    markers: Arc<[u32]>,
     stop: Vec<String>,
     enqueued_at: Instant,
     events: tokio::sync::mpsc::UnboundedSender<EngineEvent>,
@@ -268,6 +271,8 @@ pub struct DeviceDriver {
     vocab_size: usize,
     /// The checkpoint's prompt codec: whether a prompt left its thinking block open.
     codec: Arc<dyn sparkflash_model::prompt::PromptCodec>,
+    /// The codec's reply markers: control tokens every stream's text keeps.
+    markers: Arc<[u32]>,
     end_of_sequence: u32,
     /// The end-of-sequence id, then the checkpoint's other turn ends (`Tokens::turn_ends`).
     stop_ids: Vec<u32>,
@@ -481,6 +486,7 @@ impl ApiInferenceEngine for DeviceDriver {
             logprobs: request.logprobs,
             reasoning,
             skip_special_tokens: request.skip_special_tokens,
+            markers: Arc::clone(&self.markers),
             stop: request.stop,
             enqueued_at: Instant::now(),
             events,
@@ -642,7 +648,20 @@ impl Live {
             &mut self.decode.prefix,
             &mut self.decode.prefix_index,
         )
-        .map(|piece| piece.filter(|piece| !piece.is_empty()))
+        .map(|piece| {
+            // A reply marker is a control token the dialect's response layer frames a call
+            // with: it is spelled out where the detokeniser skipped it.
+            let marker = (self.pending.skip_special_tokens
+                && self.pending.markers.contains(&token))
+            .then(|| tokenizer.tokenizer().id_to_token(token))
+            .flatten();
+            match (piece, marker) {
+                (Some(piece), Some(marker)) => Some(piece + &marker),
+                (None, marker) => marker,
+                (piece, None) => piece,
+            }
+            .filter(|piece| !piece.is_empty())
+        })
         .map_err(|error| format!("the tokenizer could not decode token {token}: {error}"))
     }
 
@@ -1398,6 +1417,40 @@ fn epoch_args(
     chain_args(checkpoint, options.tokenizer.clone(), tp4, device)
 }
 
+/// The tokenizer a device serve reads: `--tokenizer` when given; else, for a checkpoint whose
+/// family is not DeepSeek's, the file the checkpoint ships (`tokenizer.json`, or the
+/// `tokenizer-compat/tokenizer.json` a release whose own tokenizer is not a HuggingFace file
+/// puts beside it); else the staged reference tokenizer ([`default_tokenizer`]).
+///
+/// DeepSeek keeps the staged file first because its deployments stage it and its checkpoint
+/// directories need not carry one. Every other family used to need the flag on every launch,
+/// and a launch without it either failed or, beside a staged DeepSeek file, read the wrong
+/// vocabulary until the codec refused it.
+fn serve_tokenizer(
+    configured: Option<PathBuf>,
+    checkpoint: Option<&std::path::Path>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = configured {
+        return Ok(path);
+    }
+    let own = checkpoint.and_then(|checkpoint| {
+        let architecture = sparkflash_model::Architecture::from_checkpoint_dir(checkpoint).ok()?;
+        let dialect = sparkflash_model::arm_for_family(&architecture.family)
+            .and_then(|arm| arm.tokenizer().dialect);
+        if dialect == Some(sparkflash_model::Dialect::Deepseek) {
+            return None;
+        }
+        ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
+            .iter()
+            .map(|name| checkpoint.join(name))
+            .find(|path| path.is_file())
+    });
+    match own {
+        Some(path) => Ok(path),
+        None => default_tokenizer(),
+    }
+}
+
 /// [`epoch_args`] for `checkpoint` and `tokenizer` (the default tokenizer when `None`).
 fn chain_args(
     checkpoint: &std::path::Path,
@@ -1417,10 +1470,7 @@ fn chain_args(
     // one-token prompt (id 0, the BOS), which the serving loop never runs.
     let ids = vec!["0"; positions].join(",");
     // The Engram n-grams hash the compressed ids of the tokenizer the requests are encoded with.
-    let tokenizer = match tokenizer {
-        Some(path) => path,
-        None => default_tokenizer()?,
-    };
+    let tokenizer = serve_tokenizer(tokenizer, Some(checkpoint))?;
     let args: Vec<String> = [
         "--run-stage",
         "tp4-chain",
@@ -1558,8 +1608,7 @@ pub(super) fn run(
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
-    if let Err(message) = install_carried_prefill(options.checkpoint.as_deref(), tp4.world_size)
-    {
+    if let Err(message) = install_carried_prefill(options.checkpoint.as_deref(), tp4.world_size) {
         eprintln!("sparkflash serve: {message}");
         return ExitCode::from(EXIT_REFUSED);
     }
@@ -1630,10 +1679,7 @@ pub(super) fn run(
 /// an admit frame can carry a schema on the first tick; rank 0 installs it beside its seam in
 /// [`start_leader`].
 fn install_constraint_vocabulary(options: &ServeOptions) -> Result<(), String> {
-    let tokenizer_path = match options.tokenizer.clone() {
-        Some(path) => path,
-        None => default_tokenizer()?,
-    };
+    let tokenizer_path = serve_tokenizer(options.tokenizer.clone(), options.checkpoint.as_deref())?;
     let seam = TokenizerSeam::new(load_tokenizer(&tokenizer_path)?);
     crate::device_link::install_vocabulary(Arc::new(
         sparkflash_api::vocab::TokenBytes::from_codec(&seam, seam.tokenizer().get_vocab_size(true)),
@@ -1662,10 +1708,7 @@ fn start_leader(
         options.numerics,
         sparkflash_kernels::images::CUDA_ARCH,
     ))?;
-    let tokenizer_path = match options.tokenizer.clone() {
-        Some(path) => path,
-        None => default_tokenizer()?,
-    };
+    let tokenizer_path = serve_tokenizer(options.tokenizer.clone(), options.checkpoint.as_deref())?;
     let tokenizer = load_tokenizer(&tokenizer_path)?;
     // The prompt codec the served checkpoint names, not this path's own: it is the checkpoint's
     // template that renders the turns and the checkpoint's front end that plans an image. A GLM
@@ -1765,6 +1808,7 @@ fn start_leader(
         max_model_len: device.max_model_len,
         // The checkpoint's own rows: a forced id is bounded by the model served, not DeepSeek's.
         vocab_size: architecture.vocab_size,
+        markers: codec.0.reply_markers().into(),
         codec: Arc::clone(&codec.0),
         end_of_sequence,
         stop_ids: architecture.tokens.turn_ends(end_of_sequence),
@@ -2153,6 +2197,7 @@ mod tests {
             logprobs: sparkflash_api::LogprobsRequest::default(),
             reasoning: true,
             skip_special_tokens: true,
+            markers: Arc::from([]),
             stop: Vec::new(),
             enqueued_at: Instant::now(),
             events,
