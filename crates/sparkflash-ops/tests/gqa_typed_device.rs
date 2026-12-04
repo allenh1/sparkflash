@@ -482,3 +482,124 @@ fn measure_the_typed_attention_bodies() {
         println!("{line}");
     }
 }
+
+/// The typed index scores on tensor cores (`token_qsa_scores_mma`, D169) against the scalar body
+/// and an f64 host sum, on BF16 queries and pooled keys at Qwen4's indexer (four heads of 128,
+/// pools of four). The bar, written before the first run: both bodies write exactly the pools
+/// each row sees and nothing past them; every score is within 2^-20 of its terms' magnitude of
+/// the host's (each dot's f32 sum is the only difference: the head fold and the divide are the
+/// scalar body's); and the tensor-core body is no further from the host than four times the
+/// scalar body's worst.
+#[test]
+fn the_typed_index_scores_on_tensor_cores_hold_the_host() {
+    use sparkflash_ops::indexer::{
+        IndexerPass, QSA_MMA_DIM, QSA_MMA_HEADS, QSA_MMA_KERNEL, qsa_mma_takes,
+    };
+    let Some(cuda) = open() else { return };
+    let (heads, dim, ratio) = (QSA_MMA_HEADS, QSA_MMA_DIM, 4usize);
+    assert!(qsa_mma_takes(true, heads, dim) && !qsa_mma_takes(false, heads, dim));
+    let mut rng = Lcg(0x7173_615f_6d6d_61);
+    let (_, scalar) = cuda
+        .load_named(Image::TokenAttention.bytes(), "token_qsa_scores")
+        .expect("token_qsa_scores");
+    let (_, mma) = cuda
+        .load_named(Image::TokenAttention.bytes(), QSA_MMA_KERNEL)
+        .expect(QSA_MMA_KERNEL);
+    for (position, rows) in [(4000usize, 128usize), (0, 77), (8190, 33), (130, 128)] {
+        let pass = IndexerPass::new(position, rows, ratio);
+        let pools = pass.pools().max(1);
+        let stride = pools.next_multiple_of(64) + 64;
+        let queries: Vec<f32> = (0..rows * heads * dim).map(|_| rng.bf16(1.5)).collect();
+        let keys: Vec<f32> = (0..(pools + 16) * dim).map(|_| rng.bf16(1.5)).collect();
+        let q = upload::<f32>(&cuda, &queries);
+        let k = upload::<f32>(&cuda, &keys);
+        let sentinel = f32::from_bits(0x7FC0_1234);
+        let run =
+            |kernel, launch: ((u32, u32, u32), (u32, u32, u32)), args: &dyn Fn(u64) -> Vec<u64>| {
+                let out = upload::<f32>(&cuda, &vec![sentinel; rows * stride]);
+                cuda.launch(kernel, launch.0, launch.1, &args(out.0))
+                    .expect("score launch");
+                download::<f32>(&cuda, &out, rows * stride)
+            };
+        let scalar_out = run(scalar, pass.scores(), &|out| {
+            vec![
+                q.0,
+                k.0,
+                out,
+                position as u64,
+                heads as u64,
+                dim as u64,
+                ratio as u64,
+                stride as u64,
+            ]
+        });
+        let mma_out = run(mma, pass.scores_mma(), &|out| {
+            vec![
+                q.0,
+                k.0,
+                out,
+                position as u64,
+                rows as u64,
+                ratio as u64,
+                stride as u64,
+            ]
+        });
+        let (mut worst_scalar, mut worst_mma, mut equal, mut written) = (0.0f64, 0.0f64, 0, 0);
+        for row in 0..rows {
+            let sees = (position + row + 1) / ratio;
+            for pool in 0..stride {
+                let (s, m) = (
+                    scalar_out[row * stride + pool],
+                    mma_out[row * stride + pool],
+                );
+                if pool >= sees {
+                    assert!(
+                        s.to_bits() == sentinel.to_bits() && m.to_bits() == sentinel.to_bits(),
+                        "row {row} pool {pool}: written past the {sees} pools the row sees"
+                    );
+                    continue;
+                }
+                written += 1;
+                let (mut score, mut magnitude) = (0.0f64, 0.0f64);
+                for head in 0..heads {
+                    let query = &queries[(row * heads + head) * dim..][..dim];
+                    let key = &keys[pool * dim..][..dim];
+                    let dot: f64 = query
+                        .iter()
+                        .zip(key)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum();
+                    magnitude += query
+                        .iter()
+                        .zip(key)
+                        .map(|(&a, &b)| f64::from(a * b).abs())
+                        .sum::<f64>();
+                    score += dot.max(0.0);
+                }
+                let root = (dim as f64).sqrt();
+                let (score, bar) = (score / root, magnitude / root * f64::powi(2.0, -20));
+                let (es, em) = (
+                    (f64::from(s) - score).abs() / bar,
+                    (f64::from(m) - score).abs() / bar,
+                );
+                assert!(
+                    es <= 1.0 && em <= 1.0,
+                    "row {row} pool {pool}: scalar {s}, tensor cores {m}, host {score} (bar {bar:.3e})"
+                );
+                worst_scalar = worst_scalar.max(es);
+                worst_mma = worst_mma.max(em);
+                equal += usize::from(s.to_bits() == m.to_bits());
+            }
+        }
+        println!(
+            "{rows} rows at {position}: {written} scores, {equal} equal the scalar body's; worst \
+             {worst_scalar:.3} (scalar) and {worst_mma:.3} (tensor cores) of the bar"
+        );
+        assert!(written > 0, "{rows} rows at {position}: nothing scored");
+        assert!(
+            worst_mma <= 4.0 * worst_scalar.max(1e-3),
+            "the tensor-core scores sit {worst_mma:.3} of the bar from the host's, the scalar \
+             body's {worst_scalar:.3}"
+        );
+    }
+}

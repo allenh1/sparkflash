@@ -1186,3 +1186,117 @@ extern "C" __global__ void __launch_bounds__(TOKEN_ATTN_MMA_THREADS, 2) token_at
     token_attn_group_mma_body(q, gate, keys, values, selected, selected_count, out, heads,
                               kv_heads, head_dim, groups, select_stride);
 }
+
+// token_qsa_scores_mma: token_qsa_scores on tensor cores, for a typed stack whose index queries
+// and pooled keys are BF16 values (their norms, rotaries and pool round each one), at four index
+// heads of 128 channels (Qwen4's indexer). A row's score for a pool is the scalar body's: per
+// head relu(q . k), folded over the heads in ascending order from zero, over sqrt(dim). The dots
+// are the MMA's (exact products, f32 sums in the tensor cores' order); the fold and the divide
+// are the scalar body's own, so only each dot's summation order differs from it.
+//
+// m16n8k16 BF16: A is sixteen pools' keys (rows) by sixteen channels, B one tile of two rows'
+// four heads (columns: row 2t + n / 4, head n % 4) by the same channels. Within a sixteen-channel
+// step lane c's four k slots are channels 4c .. 4c + 3 in both operands (a dot does not depend on
+// which slot carries which channel), so each operand is one 16-byte load a lane a step.
+//
+// Grid (ceil(pools / TOKEN_QSA_MMA_POOLS), ceil(rows / TOKEN_QSA_MMA_ROWS)), 128 threads: warp w
+// of block y owns rows 32 y + 8 w .. + 7 (four B tiles held in registers over the whole walk) and
+// walks the block's pools sixteen at a time, up to its widest row's reach; a row writes only the
+// pools it sees, as the scalar body does. The keys stream from global (the block's other warps
+// find them in L1).
+#define TOKEN_QSA_MMA_HEADS 4
+#define TOKEN_QSA_MMA_DIM 128
+#define TOKEN_QSA_MMA_WARP_ROWS 8
+#define TOKEN_QSA_MMA_THREADS 128
+#define TOKEN_QSA_MMA_ROWS 32
+#define TOKEN_QSA_MMA_POOLS 128
+
+__device__ __forceinline__ uint32_t token_qsa_bf16x2(float lo, float hi) {
+    return ob_pack(__float2bfloat16_rn(lo), __float2bfloat16_rn(hi));
+}
+
+extern "C" __global__ void __launch_bounds__(TOKEN_QSA_MMA_THREADS) token_qsa_scores_mma(
+    const float* __restrict__ index_q, const float* __restrict__ pooled_keys,
+    float* __restrict__ scores, int position, int rows, int ratio, int score_stride) {
+    OPT_PDL_ENTRY();
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int g = lane >> 2;
+    const int c = lane & 3;
+    const int row0 = blockIdx.y * TOKEN_QSA_MMA_ROWS + warp * TOKEN_QSA_MMA_WARP_ROWS;
+    if (row0 >= rows || ratio <= 0) return;
+    const int last_row = min(row0 + TOKEN_QSA_MMA_WARP_ROWS, rows) - 1;
+    const int reach = (position + last_row + 1) / ratio;
+    const int first = blockIdx.x * TOKEN_QSA_MMA_POOLS;
+    const int end = min(first + TOKEN_QSA_MMA_POOLS, reach);
+    if (first >= end) return;
+
+    // B: tile t, column g = row row0 + 2t + g / 4, head g % 4; step s, channels 16 s + 4 c ...
+    uint32_t query[4][8][2];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int row = row0 + 2 * t + (g >> 2);
+        const float* qv =
+            index_q + ((unsigned long long)row * TOKEN_QSA_MMA_HEADS + (g & 3)) * TOKEN_QSA_MMA_DIM;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            if (row < rows) {
+                const float4 v = __ldg(reinterpret_cast<const float4*>(qv + 16 * s + 4 * c));
+                query[t][s][0] = token_qsa_bf16x2(v.x, v.y);
+                query[t][s][1] = token_qsa_bf16x2(v.z, v.w);
+            } else {
+                query[t][s][0] = 0u;
+                query[t][s][1] = 0u;
+            }
+        }
+    }
+    const float root = sqrtf((float)TOKEN_QSA_MMA_DIM);
+    for (int base = first; base < end; base += 16) {
+        // A: rows g and g + 8 are pools base + g and base + g + 8 (a pool past the reach reads the
+        // last one; its outputs are never written).
+        const float* key_lo =
+            pooled_keys + (unsigned long long)min(base + g, reach - 1) * TOKEN_QSA_MMA_DIM;
+        const float* key_hi =
+            pooled_keys + (unsigned long long)min(base + g + 8, reach - 1) * TOKEN_QSA_MMA_DIM;
+        float acc[4][4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const float4 lo = __ldg(reinterpret_cast<const float4*>(key_lo + 16 * s + 4 * c));
+            const float4 hi = __ldg(reinterpret_cast<const float4*>(key_hi + 16 * s + 4 * c));
+            const uint32_t a[4] = {token_qsa_bf16x2(lo.x, lo.y), token_qsa_bf16x2(hi.x, hi.y),
+                                   token_qsa_bf16x2(lo.z, lo.w), token_qsa_bf16x2(hi.z, hi.w)};
+#pragma unroll
+            for (int t = 0; t < 4; ++t) ob_mma(acc[t], a, query[t][s][0], query[t][s][1]);
+        }
+        // acc[t][e]: pool base + g + 8 (e / 2), column 2c + e % 2 = row 2t + c / 2, head
+        // 2 (c % 2) + e % 2. An even lane folds its two heads and its odd neighbour's two.
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float relu[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) relu[e] = fmaxf(acc[t][e], 0.0f);
+            float next[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) next[e] = __shfl_down_sync(0xffffffffu, relu[e], 1);
+            const int row = row0 + 2 * t + (c >> 1);
+            if ((c & 1) == 0 && row < rows) {
+                const int sees = (position + row + 1) / ratio;
+                float* out = scores + (unsigned long long)row * score_stride;
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const int pool = base + g + 8 * half;
+                    float score = 0.0f;
+                    score += relu[2 * half];
+                    score += relu[2 * half + 1];
+                    score += next[2 * half];
+                    score += next[2 * half + 1];
+                    if (pool < sees) out[pool] = score / root;
+                }
+            }
+        }
+    }
+}
