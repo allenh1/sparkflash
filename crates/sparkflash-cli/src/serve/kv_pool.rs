@@ -246,12 +246,14 @@ pub(super) fn install_group(
     if pool.uses.fork {
         if pool.uses_named {
             return Err(
-                "--kv-pool-uses names fork, and a device group does not stop a prompt at a fork:                  name resume, record and spill only"
+                "--kv-pool-uses names fork, and a device group does not stop a prompt at a fork: \
+                 name resume, record and spill only"
                     .to_owned(),
             );
         }
         eprintln!(
-            "sparkflash serve: kv pool uses resume, record and spill: a device group does not              stop a prompt at a fork"
+            "sparkflash serve: kv pool uses resume, record and spill: a device group does not \
+             stop a prompt at a fork"
         );
     }
     let mut options = options.clone();

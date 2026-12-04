@@ -1482,21 +1482,24 @@ impl<'b, 'a, 'r> Batch<'b, 'a, 'r> {
                 }
                 if decoder_skip {
                     return Some(
-                    "the prefill's decoder skip leaves rows only the encoder layers ran                      (SPARKFLASH_PREFILL_DECODER_SKIP); turn it off to keep states"
-                        .to_owned(),
-                );
+                        "the prefill's decoder skip leaves rows only the encoder layers ran \
+                         (SPARKFLASH_PREFILL_DECODER_SKIP); turn it off to keep states"
+                            .to_owned(),
+                    );
                 }
                 if uses.fork {
                     return Some(
-                    "this scheduler does not stop a prompt at a fork: name --kv-pool-uses                      without fork"
-                        .to_owned(),
-                );
+                        "this scheduler does not stop a prompt at a fork: name --kv-pool-uses \
+                         without fork"
+                            .to_owned(),
+                    );
                 }
                 if uses.resume
                     && let Some(why) = draft.and_then(DeviceLayer::draft_state_refusal)
                 {
                     return Some(format!(
-                        "{why}: name --kv-pool-uses record,spill to keep states without taking                      them up, or serve another drafter"
+                        "{why}: name --kv-pool-uses record,spill to keep states without taking \
+                         them up, or serve another drafter"
                     ));
                 }
                 None
