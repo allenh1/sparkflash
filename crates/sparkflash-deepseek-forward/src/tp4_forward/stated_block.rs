@@ -30,7 +30,7 @@
 use super::rows::{RowsCx, RowsState, TiledLinear, span};
 use sparkflash_engine::tensor::STACK_TENSORS as STACK;
 
-use super::stated::{FfnTensors, StatedDevice, StatedRoute, StatedRows, claim, matrix, named};
+use super::stated::{FfnTensors, StatedDevice, StatedRoute, StatedRows, claim, named};
 use super::*;
 use sparkflash_kernels::images::Image;
 use sparkflash_ops::calls;
@@ -592,7 +592,7 @@ impl DeviceLayer<'_> {
             d_rel,
             ..
         } = rank.body;
-        let m = |tail: &str, shape: (usize, usize)| matrix(arena, claim(layer, tail)?, shape);
+        let m = |tail: &str, shape: (usize, usize)| self.matrix(arena, claim(layer, tail)?, shape);
         let mut vector = |tail: &str, shape: (usize, bool)| {
             self.stated_vector(arena, claim(layer, tail)?, shape, allocations)
         };

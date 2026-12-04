@@ -81,10 +81,14 @@ __device__ __forceinline__ TokenPackedRow token_packed_row(const unsigned char* 
 
 // The eight BF16 words of one chunk from its plane-A bytes, its plane-B word and the step's top
 // exponent in every byte of `top4`. An escape's word comes out wrong here and is patched after.
+// The exponents are one subtraction of four bytes at once: an offset is the top less an exponent
+// that is not negative, and reads 15 only where that difference is 15 or more
+// (token_pack_bf16), so no byte of it is above its top and no byte borrows from the next. The
+// round trip every packed matrix takes at load (token_unpack_bf16) runs these lines.
 __device__ __forceinline__ uint4 token_packed_chunk(uint2 mant, unsigned int nib,
                                                   unsigned int top4) {
-    const unsigned int e_lo = __vsub4(top4, nib & 0x0F0F0F0Fu);
-    const unsigned int e_hi = __vsub4(top4, (nib >> 4) & 0x0F0F0F0Fu);
+    const unsigned int e_lo = top4 - (nib & 0x0F0F0F0Fu);
+    const unsigned int e_hi = top4 - ((nib >> 4) & 0x0F0F0F0Fu);
     const unsigned int h0 = (mant.x & 0x80808080u) | ((e_lo >> 1) & 0x7F7F7F7Fu);
     const unsigned int l0 = (mant.x & 0x7F7F7F7Fu) | ((e_lo << 7) & 0x80808080u);
     const unsigned int h1 = (mant.y & 0x80808080u) | ((e_hi >> 1) & 0x7F7F7F7Fu);
@@ -256,21 +260,35 @@ struct TokenTgPacked {
     __device__ __forceinline__ static bool present(const TokenTgPackedRow& row) {
         return row.a != nullptr;
     }
+    // The two halves of `load`, for a reader that walks a step's rounds in order and so takes
+    // the step's top once: chunk `at`'s plane-A bytes and plane-B word (the loaded uint4's x, y
+    // and z; w zero), and its (step, lane)'s top.
+    template <typename RowOf>
+    __device__ __forceinline__ static uint4 load_planes(const RowOf& of,
+                                                        const TokenTgPackedRow& row,
+                                                        const TokenPackedAt& at, int lane) {
+        const unsigned char* b = row.a + of.columns;
+        const uint2 mant =
+            __ldg(reinterpret_cast<const uint2*>(row.a + token_packed_tiled_a(at, lane)));
+        const unsigned int nib =
+            __ldg(reinterpret_cast<const unsigned int*>(b + token_packed_tiled_b(at, lane)));
+        return make_uint4(mant.x, mant.y, nib, 0u);
+    }
+    template <typename RowOf>
+    __device__ __forceinline__ static unsigned int load_top(const RowOf& of,
+                                                            const TokenTgPackedRow& row,
+                                                            const TokenPackedAt& at, int lane) {
+        return (unsigned int)__ldg(row.a + of.columns + of.columns / 2 + at.step * 32 + lane);
+    }
     template <typename RowOf>
     __device__ __forceinline__ static uint4 load(const RowOf& of, const TokenTgPackedRow& row,
                                                  int column) {
         const int chunk = column >> 3;
         const int lane = chunk & 31;
-        const int columns = of.columns;
-        const TokenPackedAt at = token_packed_at(chunk, columns >> 3);
-        const unsigned char* b = row.a + columns;
-        const unsigned char* c = b + columns / 2;
-        const uint2 mant =
-            __ldg(reinterpret_cast<const uint2*>(row.a + token_packed_tiled_a(at, lane)));
-        const unsigned int nib =
-            __ldg(reinterpret_cast<const unsigned int*>(b + token_packed_tiled_b(at, lane)));
-        const unsigned int top = (unsigned int)__ldg(c + at.step * 32 + lane);
-        return make_uint4(mant.x, mant.y, nib, top);
+        const TokenPackedAt at = token_packed_at(chunk, of.columns >> 3);
+        uint4 loaded = load_planes(of, row, at, lane);
+        loaded.w = load_top(of, row, at, lane);
+        return loaded;
     }
     template <typename RowOf>
     __device__ __forceinline__ static uint4 decode(const RowOf& of, const TokenTgPackedRow& row,

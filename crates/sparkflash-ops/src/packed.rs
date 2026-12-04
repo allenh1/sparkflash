@@ -496,6 +496,13 @@ impl<L: MatrixLayout> PackedSet<L> {
         self.placement == Placement::Beside
     }
 
+    /// Whether the set packs what it is handed ([Form::Packed]); a [Form::Checkpoint] set packs
+    /// nothing and needs no kernels.
+    #[must_use]
+    pub fn packs(&self) -> bool {
+        self.form == Form::Packed
+    }
+
     /// The allocations to free.
     pub fn allocations(&self) -> impl Iterator<Item = Deviceptr> + '_ {
         self.arenas
