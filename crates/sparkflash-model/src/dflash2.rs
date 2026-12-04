@@ -15,7 +15,7 @@
 //! The DFlash 2 block drafter's configuration.
 //!
 //! DFlash drafts a whole block at once: the token the target just chose (the anchor) and
-//! `block_size - 1` mask positions run through a small non-causal transformer whose keys and
+//! `block_size - 1` mask positions run through a small transformer whose keys and
 //! values for the committed context come from the target's own hidden states, captured at a few
 //! of its layers. DFlash 2 wraps each sublayer in a grouped causal convolution across the block
 //! and, instead of reading one token per mask row, walks a low-rank selector through the target
@@ -98,6 +98,10 @@ pub struct Dflash2Config {
     pub window_left: usize,
     /// The block's rows: the anchor and `block_size - 1` drafts.
     pub block_size: usize,
+    /// Whether a block row sees only the block rows up to itself (`is_causal: true`, SGLang's
+    /// decoder attention) rather than all of them (`is_causal: false`, the released Inco AI
+    /// drafters). The committed context is seen alike either way.
+    pub causal: bool,
     /// Channels one grouped-convolution tap covers; the hidden width is a whole number of them.
     pub conv_group_size: usize,
     /// Taps a grouped convolution takes, which is at most the block's rows.
@@ -175,7 +179,7 @@ impl Dflash2Config {
     ///
     /// # Errors
     /// [ConfigError::Json] for a malformed document and [ConfigError::Invalid] for a drafter this
-    /// arm does not run: another architecture, causal or full attention, an option whose
+    /// arm does not run: another architecture, unstated causality or full attention, an option whose
     /// arithmetic is not implemented, or a shape past the kernels' limits.
     pub fn from_json(text: &str) -> Result<Self, ConfigError> {
         let root: RootConfig =
@@ -197,9 +201,11 @@ impl Dflash2Config {
                 root.hidden_act
             ));
         }
-        if root.is_causal != Some(false) {
-            return invalid("the drafter must be non-causal (is_causal: false)".to_owned());
-        }
+        let Some(causal) = root.is_causal else {
+            return invalid(
+                "is_causal must be stated: the block's own rows are masked by it".to_owned(),
+            );
+        };
         if root.attention_bias {
             return invalid("attention_bias is not implemented".to_owned());
         }
@@ -256,6 +262,7 @@ impl Dflash2Config {
             vocab_size: root.vocab_size,
             window_left: sliding_window - 1,
             block_size: section.block_size,
+            causal,
             conv_group_size: section.conv_group_size,
             conv_kernel_size: section.conv_kernel_size,
             mask_token_id: section.mask_token_id,
@@ -587,9 +594,11 @@ mod tests {
     }
 
     #[test]
-    fn a_causal_or_unimplemented_drafter_is_refused() {
+    fn an_unstated_or_unimplemented_drafter_is_refused() {
         let causal = RELEASED.replace("\"is_causal\": false", "\"is_causal\": true");
-        assert!(Dflash2Config::from_json(&causal).is_err());
+        assert!(Dflash2Config::from_json(&causal).is_ok_and(|config| config.causal));
+        let unstated = RELEASED.replace("\"is_causal\": false,", "");
+        assert!(Dflash2Config::from_json(&unstated).is_err());
         let capped = RELEASED.replace(
             "\"block_size\": 8,",
             "\"block_size\": 8, \"final_logit_softcapping\": 30.0,",
