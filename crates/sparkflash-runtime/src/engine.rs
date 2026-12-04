@@ -404,7 +404,7 @@ fn release_lane<W: Walk>(
     group: Option<&TickGroup>,
     runtime: &Runtime<W>,
     lane: usize,
-    slot: &mut RuntimeSlot<W>,
+    slot: &mut Option<RuntimeSlot<W>>,
 ) -> bool {
     if let Some(group) = group {
         if let Err(error) = group.release(lane) {
@@ -1302,7 +1302,7 @@ impl<W: Walk> TickEngine<W> {
                              positions: {error}",
                             state.position
                         );
-                        if let Err(error) = self.runtime.release_slot(slot) {
+                        if let Err(error) = self.runtime.release_slot(&mut self.slots[lane]) {
                             self.fail(index, error, events);
                             continue;
                         }
@@ -1435,6 +1435,7 @@ impl<W: Walk> TickEngine<W> {
             }
             // Every rank gives up the same lane before rank 0's own half does: a worker that
             // kept it would hold a lane rank 0 is about to reuse for a different prompt.
+            let slot = &mut self.slots[victim];
             if !release_lane(self.group.as_ref(), &self.runtime, victim, slot) {
                 return false;
             }
@@ -1456,15 +1457,15 @@ impl<W: Walk> TickEngine<W> {
 
     fn fail(&mut self, index: usize, error: BackendError, events: &mut Vec<TickEvent>) {
         let id = self.requests[index].id;
-        if let Some(lane) = self.requests[index].lane
-            && let Some(slot) = self.slots[lane].as_mut()
-        {
+        if let Some(lane) = self.requests[index].lane {
             if let Some(keep) = self.keep.as_mut() {
                 keep.lost_lane(lane);
             }
             // The prompt failed before any of its rows ran, so its request frame may never have
             // gone out; a release still keeps the lane the same on every rank (fresh on rank 0,
-            // fresh on a worker that held an older sequence).
+            // fresh on a worker that held an older sequence). A lane whose sequence could not be
+            // opened is opened here.
+            let slot = &mut self.slots[lane];
             release_lane(self.group.as_ref(), &self.runtime, lane, slot);
             self.lanes[lane].resident.clear();
             self.lanes[lane].spans.clear();
