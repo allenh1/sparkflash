@@ -1143,6 +1143,66 @@ fn the_wide_bf16_gemm_is_the_128_column_tiles_bit_for_bit() {
     }
 }
 
+/// On rows whose every value is a BF16 already (a typed stream's activations), the split body's
+/// low plane is zero and its second chain adds exact zeros: the one-plane `_bf16a` bodies give
+/// the split bodies' bits, plain and held (D168). Signed zeros among the rows, partial row and
+/// column tiles.
+#[test]
+fn the_one_plane_bodies_are_the_split_bits_on_bf16_rows() {
+    let Some(cuda) = open() else { return };
+    let mut rng = Lcg(0x6266_3161);
+    for (rows, outs, columns) in [
+        (300usize, 512usize, 512usize),
+        (17, 768, 2048),
+        (513, 256, 1024),
+    ] {
+        let mut x: Vec<f32> = (0..rows * columns)
+            .map(|i| bf16_held(rng.next() * f32::powi(2.0, (i / columns % 17) as i32 - 8)))
+            .collect();
+        for (i, value) in x.iter_mut().enumerate().step_by(89) {
+            *value = if i % 2 == 0 { 0.0 } else { -0.0 };
+        }
+        let weights: Vec<u8> = (0..outs * columns)
+            .flat_map(|_| (((rng.next() * 0.05).to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let w = upload::<u8>(&cuda, &weights);
+        let input = upload::<f32>(&cuda, &x);
+        let grid = (outs.div_ceil(256) as u32, rows.div_ceil(128) as u32, 1);
+        for held in ["", "_held"] {
+            let run = |name: String| {
+                let name: &'static str = Box::leak(name.into_boxed_str());
+                let out = upload::<f32>(&cuda, &vec![f32::NAN; rows * outs]);
+                let args = [
+                    w.0,
+                    input.0,
+                    out.0,
+                    outs as u64,
+                    columns as u64,
+                    rows as u64,
+                ];
+                launch(&cuda, name, grid, 256, &args);
+                download::<f32>(&cuda, &out, rows * outs)
+            };
+            let split = run(format!("block_prefill_bf16_wide{held}"));
+            let one = run(format!("block_prefill_bf16_wide_bf16a{held}"));
+            assert!(
+                split.iter().all(|v| v.is_finite()) && split.iter().any(|v| *v != 0.0),
+                "{rows} x {outs} x {columns}{held}: an output the split body did not write"
+            );
+            for (at, (one, split)) in one.iter().zip(&split).enumerate() {
+                assert_eq!(
+                    one.to_bits(),
+                    split.to_bits(),
+                    "{rows} x {outs} x {columns}{held}: row {} output {} is {one} against the \
+                     split's {split}",
+                    at / outs,
+                    at % outs
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn the_exact_projection_is_the_tiled_gemvs_bit_for_bit() {
     let Some(cuda) = open() else { return };

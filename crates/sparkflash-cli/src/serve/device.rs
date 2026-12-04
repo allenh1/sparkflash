@@ -1538,7 +1538,9 @@ unsafe fn epoch_env(device: &DeviceServeOptions) {
 /// Every other family's device epoch keeps reading the default profile with the environment's
 /// overrides, as it always has: its carried profile was written for its own crate's arm and has
 /// not been checked against this one, so installing it would change what that model serves.
-const CARRIED_PREFILL_FAMILIES: &[&str] = &["inkling2"];
+/// Qwen4 was written for the base (it never had a crate arm); its prefill section names the
+/// base's own chunk and the one-plane BF16 activation (D168).
+const CARRIED_PREFILL_FAMILIES: &[&str] = &["inkling2", "qwen4_moe"];
 
 /// Installs the default profile with the checkpoint's carried `prefill` section (and its
 /// identity) on this rank when its family is in [CARRIED_PREFILL_FAMILIES], the environment's
