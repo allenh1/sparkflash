@@ -2699,6 +2699,14 @@ fn bf16_choices() -> bool {
     *BF16.get_or_init(|| std::env::var("SPARKFLASH_BF16_CHOICES").ok().as_deref() != Some("0"))
 }
 
+/// Whether the bulk low-rank mix stores its typed normed rows as BF16 words (`token_rmsnorm_bf16o`,
+/// read by the down, injection and fused up projections; the same values in half the bytes);
+/// SPARKFLASH_BF16_NORMED=0 stores and reads f32 rows.
+fn bf16_normed() -> bool {
+    static BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BF16.get_or_init(|| std::env::var("SPARKFLASH_BF16_NORMED").ok().as_deref() != Some("0"))
+}
+
 fn chunk_segments(segments: &[LaneSegment], first: usize, rows: usize) -> Vec<LaneSegment> {
     segments
         .iter()
@@ -2865,6 +2873,7 @@ impl DeviceLayer<'_> {
                         mix: bottleneck.as_ref().map(|(down, up)| (down, up)),
                         inject: None,
                         up_interleaved: None,
+                        bf16_normed: false,
                     },
                     mix,
                     (Deviceptr(stream), state.head),
@@ -3228,6 +3237,7 @@ impl DeviceLayer<'_> {
                                 .map(|(down, up)| (down, up)),
                             inject: mix.inject.map(raw).as_ref(),
                             up_interleaved: mix.up_interleaved.map(raw).as_ref(),
+                            bf16_normed: bf16_normed(),
                         },
                         own_low_rank(rows_mix, mixer.geometry_of()),
                         (

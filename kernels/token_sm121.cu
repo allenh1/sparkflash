@@ -1450,7 +1450,8 @@ extern "C" __global__ void token_shared_gate_up(
 // with the kernel before it instead of a dependent one an element. The arithmetic is the unheld
 // walk's: the same sum in the same order, the same block tree, the same products. `hold` false,
 // or a group wider than TOKEN_NORM_HELD a thread, takes the unheld walk. src and dst may be the same
-// row.
+// row. kBf16Out stores each (rounded) value as a BF16 word at dst read as BF16 words.
+template <bool kBf16Out = false>
 __device__ __forceinline__ void token_rmsnorm_group(const float* src,
                                                   const __nv_bfloat16* __restrict__ weight,
                                                   float* dst, int weight_start, int width,
@@ -1472,7 +1473,12 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
             const float value =
                 ((zero_centred & TOKEN_NORM_TYPED_INPUT) ? token_bf16_round(normed) : normed) *
                 ((zero_centred & 1) ? (1.0f + gain) : gain);
-            dst[offset] = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
+            const float stored = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
+            if constexpr (kBf16Out) {
+                reinterpret_cast<__nv_bfloat16*>(dst)[offset] = __float2bfloat16_rn(stored);
+            } else {
+                dst[offset] = stored;
+            }
         }
         return;
     }
@@ -1512,7 +1518,12 @@ __device__ __forceinline__ void token_rmsnorm_group(const float* src,
             const float normed = held[k] * scale;
             const float value =
                 ((zero_centred & TOKEN_NORM_TYPED_INPUT) ? token_bf16_round(normed) : normed) * gains[k];
-            dst[offset] = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
+            const float stored = (zero_centred & TOKEN_NORM_ROUNDED) ? token_bf16_round(value) : value;
+            if constexpr (kBf16Out) {
+                reinterpret_cast<__nv_bfloat16*>(dst)[offset] = __float2bfloat16_rn(stored);
+            } else {
+                dst[offset] = stored;
+            }
         }
     }
 }
@@ -1529,6 +1540,19 @@ extern "C" __global__ void token_rmsnorm(const float* x, const __nv_bfloat16* __
     __shared__ float scratch[TOKEN_BLOCK];
     token_rmsnorm_group(x + start, weight, out + start, start, width, group, eps, zero_centred,
                       weight_per_group, true, scratch);
+}
+
+// token_rmsnorm with its output stored as BF16 words (out [rows][width] of them): a typed norm's
+// rounded values (TOKEN_NORM_ROUNDED), the same bits in half the bytes, for a reader that takes
+// BF16 rows (the low-rank mix's bulk projections).
+extern "C" __global__ void token_rmsnorm_bf16o(const float* x, const __nv_bfloat16* __restrict__ weight,
+                                             __nv_bfloat16* out, int width, int group, float eps,
+                                             int zero_centred, int weight_per_group) {
+    OPT_PDL_ENTRY();
+    const int start = blockIdx.x * group;
+    __shared__ float scratch[TOKEN_BLOCK];
+    token_rmsnorm_group<true>(x + start, weight, reinterpret_cast<float*>(out + start), start,
+                              width, group, eps, zero_centred, weight_per_group, true, scratch);
 }
 
 // RMSNorm over a row-strided buffer: blockIdx.x is the group inside the row, blockIdx.y the row.

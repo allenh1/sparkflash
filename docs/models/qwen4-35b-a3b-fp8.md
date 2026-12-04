@@ -57,7 +57,13 @@ projection's E4M3 codes and scales from the accumulators: the gate, up and activ
 (about 400 MB a 4,096-row chunk) are never written. The same bits, `SPARKFLASH_FUSED_SWIGLU=0`
 runs the four launches. The down projection stores each slot's row as BF16 words
 (`block_experts_q8_mma_bf16o`, read by `token_combine_held_bf16y`), the value the combine held
-on its read of the f32 row, in half the bytes; `SPARKFLASH_BF16_CHOICES=0` stores f32 rows.
+on its read of the f32 row, in half the bytes; `SPARKFLASH_BF16_CHOICES=0` stores f32 rows. The
+hyper-connection mix's normed streams (typed, so BF16 values already) are stored as BF16 words
+(`token_rmsnorm_bf16o`) and read as such by all three of their readers: the bottleneck's down
+projection (`block_prefill_bf16_wide_a16`, the words as the tile's fragments), the injection
+weights (`block_prefill_skinny_bf16_a16_*`) and the mix in the up projection's store
+(`block_prefill_bf16_wide_bf16a_mix16`); 64 KiB a row less traffic, the same bits.
+`SPARKFLASH_BF16_NORMED=0` stores f32 rows.
 
 ## Serving
 
@@ -127,6 +133,7 @@ one stream.
 | Cold prose prompt, 8,132 / 33,661 tokens, the mix in the up projection's store (off / on, back to back) | 3.44 / 3.36 s, 13.98 / 13.45 s (2.50K tok/s), same bits (held-out paired diff 0, same top choice on every token) |
 | Cold prose prompt, 8,132 / 33,661 tokens, the experts' gate, up, SwiGLU and quantisation in one launch (off / on, back to back) | 3.39 / 3.15 s, 13.71 / 12.51 s (2.69K tok/s), same bits (held-out paired diff 0, same top choice on every token; greedy turns 6 of 6 identical) |
 | Cold prose prompt, 8,132 / 33,661 tokens, the experts' slot rows as BF16 words (off / on, back to back) | 3.16 / 3.11 s, 12.64 / 12.36 s (2.72K tok/s), same bits (held-out paired diff 0, same top choice on every token; greedy turns 6 of 6 identical) |
+| Cold prose prompt, 8,132 / 33,661 tokens, the mix's normed streams as BF16 words (off / on, back to back) | 3.13 / 2.92 s, 12.51 / 11.49 s (2.93K tok/s), same bits (held-out paired diff 0, same top choice on every token; greedy turns 6 of 6 identical) |
 | Drafted decode, MTP / the DFlash 2 drafter, same build back to back | 51.0 / 55.7-56.1 tok/s, 2.28 / 2.32 tokens a step, both identical to plain on 6 of 6 turns |
 
 A drafted step's device time (47 ms with every launch timed, three rows), by the stage ledger

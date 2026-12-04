@@ -323,6 +323,55 @@ pub trait DeviceCx: Launcher {
         Ok(false)
     }
 
+    /// Whether [Self::project_bf16_rows] takes `linear` over `rows` rows.
+    fn takes_bf16_rows(&self, linear: &Self::Linear, rows: usize) -> bool {
+        let _ = (linear, rows);
+        false
+    }
+
+    /// Whether [Self::project_mix16] takes `linear` over `rows` rows.
+    fn takes_mix16(&self, linear: &Self::Linear, rows: usize) -> bool {
+        let _ = (linear, rows);
+        false
+    }
+
+    /// [Self::project] over input rows stored as BF16 words, the bits of f32 rows holding the
+    /// same (BF16) values, where [Self::takes_bf16_rows] says the host reads them.
+    ///
+    /// # Errors
+    /// A projection the host does not read BF16 rows into, or the driver's refusal.
+    fn project_bf16_rows(
+        &self,
+        linear: &Self::Linear,
+        input: Deviceptr,
+        output: Deviceptr,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let _ = (linear, input, output);
+        Err(BackendError::new(
+            ROLE,
+            format!("this host does not project {rows} rows of BF16 words"),
+        ))
+    }
+
+    /// [Self::project_mix] over normed rows stored as BF16 words, where [Self::takes_mix16]
+    /// says the host fuses it.
+    ///
+    /// # Errors
+    /// A projection the host does not fuse so, or the driver's refusal.
+    fn project_mix16(
+        &self,
+        linear: &Self::Linear,
+        mix: (Deviceptr, Deviceptr, Deviceptr),
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        let _ = (linear, mix);
+        Err(BackendError::new(
+            ROLE,
+            format!("this host does not fuse the mix over {rows} BF16 normed rows"),
+        ))
+    }
+
     /// Sums `rows` rows of `width` partial floats at `partial` over the group in rank order, in
     /// place: nothing at one rank.
     ///
@@ -4313,6 +4362,10 @@ pub struct LowRankWeights<'a, L: ?Sized> {
     /// `4 * column + stream`), for a host that fuses the typed mix into it
     /// ([DeviceCx::project_mix]); `None` projects and mixes apart.
     pub up_interleaved: Option<&'a L>,
+    /// On a typed four-stream mix with `up_interleaved`, store the normed rows as BF16 words
+    /// (the same values in half the bytes) where the host's down, injection and fused up
+    /// projections all read them ([DeviceCx::takes_bf16_rows], [DeviceCx::takes_mix16]).
+    pub bf16_normed: bool,
 }
 
 /// A low-rank mix's rows, f32: the normed streams and the up projection's raw sums
@@ -4354,19 +4407,20 @@ pub struct LowRankMixer {
     /// whether a plain residual's gain multiplies the BF16-rounded normalised row
     /// ([Self::with_gains]).
     gains: (bool, bool),
-    kernels: [Bound; 4],
+    kernels: [Bound; 5],
 }
 
 impl LowRankMixer {
-    /// The mix's kernels: `token_rmsnorm`, `token_hyper_gates`, `token_hyper_mix` and
-    /// `token_inject`.
-    pub const TABLE: KernelTable<4> = KernelTable {
+    /// The mix's kernels: `token_rmsnorm`, `token_hyper_gates`, `token_hyper_mix`,
+    /// `token_inject` and the norm storing BF16 words, `token_rmsnorm_bf16o`.
+    pub const TABLE: KernelTable<5> = KernelTable {
         image: Image::Token,
         symbols: [
             ("token_rmsnorm", Precision::Bf16),
             ("token_hyper_gates", Precision::F32),
             ("token_hyper_mix", Precision::Bf16),
             ("token_inject", Precision::F32),
+            ("token_rmsnorm_bf16o", Precision::Bf16),
         ],
     };
 
@@ -4488,6 +4542,16 @@ impl LowRankMixer {
         cx: &C,
         (streams, norm, out): (Deviceptr, Deviceptr, Deviceptr),
     ) -> Result<(), BackendError> {
+        self.norm_with(cx, self.kernels[0], (streams, norm, out))
+    }
+
+    /// [Self::norm] through `kernel` (`token_rmsnorm` or its BF16-word store).
+    fn norm_with<C: DeviceCx>(
+        &self,
+        cx: &C,
+        kernel: Bound,
+        (streams, norm, out): (Deviceptr, Deviceptr, Deviceptr),
+    ) -> Result<(), BackendError> {
         let LowRankGeometry {
             streams: count,
             hidden,
@@ -4495,7 +4559,7 @@ impl LowRankMixer {
             ..
         } = self.geometry;
         cx.launch(
-            self.kernels[0],
+            kernel,
             (((cx.rows() * count) as u32, 1, 1), (BLOCK, 1, 1)),
             &[
                 streams.0,
@@ -4551,11 +4615,31 @@ impl LowRankMixer {
                 "a plain residual was given a bottleneck",
             ));
         }
-        self.norm(cx, (streams, weights.norm, rows.normed))?;
-        cx.project(down, rows.normed, rows.low, n)?;
+        // A typed norm's values are BF16 already: stored as words where every reader takes them.
+        let normed16 = weights.bf16_normed
+            && self.typed
+            && count == 4
+            && weights
+                .up_interleaved
+                .is_some_and(|interleaved| cx.takes_mix16(interleaved, n))
+            && cx.takes_bf16_rows(down, n)
+            && weights
+                .inject
+                .is_none_or(|inject| cx.takes_bf16_rows(inject, n));
+        if normed16 {
+            self.norm_with(cx, self.kernels[4], (streams, weights.norm, rows.normed))?;
+            cx.project_bf16_rows(down, rows.normed, rows.low, n)?;
+        } else {
+            self.norm(cx, (streams, weights.norm, rows.normed))?;
+            cx.project(down, rows.normed, rows.low, n)?;
+        }
         let injected = match weights.inject {
             Some(inject) => {
-                cx.project(inject, rows.normed, rows.injection, n)?;
+                if normed16 {
+                    cx.project_bf16_rows(inject, rows.normed, rows.injection, n)?;
+                } else {
+                    cx.project(inject, rows.normed, rows.injection, n)?;
+                }
                 n * count
             }
             None => 0,
@@ -4573,6 +4657,9 @@ impl LowRankMixer {
                 u64::from(self.typed),
             ],
         )?;
+        if normed16 && let Some(interleaved) = weights.up_interleaved {
+            return cx.project_mix16(interleaved, (rows.low, rows.normed, out), n);
+        }
         if self.typed
             && count == 4
             && let Some(interleaved) = weights.up_interleaved
