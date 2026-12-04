@@ -55,7 +55,9 @@ chunk's routed experts run gate and up in one launch (`block_experts_q8_swiglu_m
 over the gate's and the up's same 128 columns), which applies the held SwiGLU and writes the down
 projection's E4M3 codes and scales from the accumulators: the gate, up and activation rows
 (about 400 MB a 4,096-row chunk) are never written. The same bits, `SPARKFLASH_FUSED_SWIGLU=0`
-runs the four launches.
+runs the four launches. The down projection stores each slot's row as BF16 words
+(`block_experts_q8_mma_bf16o`, read by `token_combine_held_bf16y`), the value the combine held
+on its read of the f32 row, in half the bytes; `SPARKFLASH_BF16_CHOICES=0` stores f32 rows.
 
 ## Serving
 
@@ -124,6 +126,7 @@ one stream.
 | Cold prose prompt, 8,132 / 33,661 tokens, each chunk's PLE rows read under the chunk before | 3.77 s / 14.65 s (2.30K tok/s), same bits |
 | Cold prose prompt, 8,132 / 33,661 tokens, the mix in the up projection's store (off / on, back to back) | 3.44 / 3.36 s, 13.98 / 13.45 s (2.50K tok/s), same bits (held-out paired diff 0, same top choice on every token) |
 | Cold prose prompt, 8,132 / 33,661 tokens, the experts' gate, up, SwiGLU and quantisation in one launch (off / on, back to back) | 3.39 / 3.15 s, 13.71 / 12.51 s (2.69K tok/s), same bits (held-out paired diff 0, same top choice on every token; greedy turns 6 of 6 identical) |
+| Cold prose prompt, 8,132 / 33,661 tokens, the experts' slot rows as BF16 words (off / on, back to back) | 3.16 / 3.11 s, 12.64 / 12.36 s (2.72K tok/s), same bits (held-out paired diff 0, same top choice on every token; greedy turns 6 of 6 identical) |
 | Drafted decode, MTP / the DFlash 2 drafter, same build back to back | 51.0 / 55.7-56.1 tok/s, 2.28 / 2.32 tokens a step, both identical to plain on 6 of 6 turns |
 
 A drafted step's device time (47 ms with every launch timed, three rows), by the stage ledger

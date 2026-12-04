@@ -443,8 +443,9 @@ pub(super) struct StatedDevice {
     pub(super) expert: Bound,
     /// The softmax route's expert bodies, opened when a layer routes by softmax.
     pub(super) experts: Option<StatedExperts>,
-    /// `token_copy_rows`, `token_swiglu_held`, `token_combine_held` and `token_narrow_bf16`.
-    pub(super) token: [Bound; 4],
+    /// `token_copy_rows`, `token_swiglu_held`, `token_combine_held`, `token_narrow_bf16` and
+    /// `token_combine_held_bf16y`.
+    pub(super) token: [Bound; 5],
     /// The bulk prefill's routed experts, opened when a stack with routed experts quantises its
     /// activations and the profile's chunk takes bulk rows.
     pub(super) grouped: Option<GroupedBulk>,
@@ -1636,6 +1637,7 @@ impl DeviceLayer<'_> {
                 ("token_swiglu_held", Precision::Bf16),
                 ("token_combine_held", Precision::Bf16),
                 ("token_narrow_bf16", Precision::Bf16),
+                ("token_combine_held_bf16y", Precision::Bf16),
             ],
         }
         .load(cuda)?;
@@ -2689,6 +2691,14 @@ impl StatedRows {
 fn fused_swiglu() -> bool {
     static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FUSED.get_or_init(|| std::env::var("SPARKFLASH_FUSED_SWIGLU").ok().as_deref() != Some("0"))
+}
+
+/// Whether the bulk routed experts' down projection stores each slot's row as BF16 words
+/// (`block_experts_q8_mma_bf16o`, read by `token_combine_held_bf16y`; the same bits in half the
+/// bytes); SPARKFLASH_BF16_CHOICES=0 stores and reads f32 rows.
+fn bf16_choices() -> bool {
+    static BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BF16.get_or_init(|| std::env::var("SPARKFLASH_BF16_CHOICES").ok().as_deref() != Some("0"))
 }
 
 fn chunk_segments(segments: &[LaneSegment], first: usize, rows: usize) -> Vec<LaneSegment> {
@@ -3949,7 +3959,7 @@ impl DeviceLayer<'_> {
             |error: sparkflash_model::backend::BackendError| format!("rows layer {layer}: {error}");
         let dim = self.dim;
         let limit = crate::plan::description().values().swiglu_limit as f32;
-        let [_, swiglu, combine, narrow] = stated.token;
+        let [_, swiglu, combine, narrow, combine_bf16] = stated.token;
         let bulk = self.stated_bulk(state, n);
         let linear = |matrix: TiledMatrix, held: bool| TiledLinear::<'s> {
             body: &stated.tiled,
@@ -4337,7 +4347,8 @@ impl DeviceLayer<'_> {
                 let combine_rows =
                     |cx: &RowsCx<'_, TiledLinear<'s>>,
                      first: usize,
-                     count: usize|
+                     count: usize,
+                     combine: Bound|
                      -> Result<(), sparkflash_model::backend::BackendError> {
                         use sparkflash_ops::roles::DeviceCx;
                         let out = b.attn_out + (first * dim * 2) as u64;
@@ -4404,6 +4415,9 @@ impl DeviceLayer<'_> {
                     let item_values = max_items * ITEM_ROWS * inter;
                     let scratch = &state.scratch;
                     let codes = (scratch.codes, scratch.code_scales, scratch.code_capacity);
+                    // By default the down projection stores each slot's row as BF16 words, the
+                    // value token_combine_held holds on its read, and the combine reads those.
+                    let bf16_rows = bf16_choices();
                     let run = || -> Result<(), sparkflash_model::backend::BackendError> {
                         // A slot no expert owns is dropped from the plan and its row zeroed: the
                         // down projection writes only the planned slots' rows.
@@ -4417,17 +4431,17 @@ impl DeviceLayer<'_> {
                                 ITEM_ROWS,
                                 max_items,
                             )
-                            .zeroing(state.expert_out.0, dim),
+                            .zeroing(state.expert_out.0, if bf16_rows { dim / 2 } else { dim }),
                         )?;
                         let items = (plan.items, plan.sorted, max_items);
                         // gate and up over the chunk's rows quantised once, each output held, as
                         // the producer's FP8 experts return BF16: token_swiglu_held, their one
                         // reader, rounds them on the read.
                         stated.tiled.quantise_into(&cx, normed, codes, n, dim)?;
-                        // By default one launch computes the same codes the four below do: the
-                        // activation's codes land in `act`, its scales in `gate`, both unread
-                        // otherwise, while `codes` still holds the chunk's input.
-                        if fused_swiglu() {
+                        // By default one launch computes the same codes the four in the other
+                        // arm do: the activation's codes land in `act`, its scales in `gate`,
+                        // both unread otherwise, while `codes` still holds the chunk's input.
+                        let activation = if fused_swiglu() {
                             grouped.body.project_swiglu(
                                 &cx,
                                 (tables[0], tables[1]),
@@ -4437,64 +4451,67 @@ impl DeviceLayer<'_> {
                                 (inter, dim, top_k),
                                 limit,
                             )?;
+                            (state.act, state.gate)
+                        } else {
+                            for (table, out) in [(tables[0], state.gate), (tables[1], state.up)] {
+                                grouped.body.project(
+                                    &cx,
+                                    table,
+                                    items,
+                                    (codes.0, codes.1),
+                                    out,
+                                    (inter, dim, top_k),
+                                    None,
+                                )?;
+                            }
+                            cx.call(
+                                swiglu,
+                                calls::swiglu_held(
+                                    state.gate.0,
+                                    state.up.0,
+                                    state.act.0,
+                                    item_values,
+                                    limit,
+                                ),
+                            )?;
+                            stated.tiled.quantise_into(
+                                &cx,
+                                state.act,
+                                codes,
+                                max_items * ITEM_ROWS,
+                                inter,
+                            )?;
+                            (codes.0, codes.1)
+                        };
+                        // down over the item rows' activations into each slot's own row, at a
+                        // unit route, then held by token_combine_held on the read, which applies
+                        // the router's weight.
+                        let down = (dim, inter, top_k);
+                        if bf16_rows {
+                            grouped.body.project_bf16_rows(
+                                &cx,
+                                tables[2],
+                                items,
+                                activation,
+                                state.expert_out,
+                                down,
+                                grouped.ones,
+                            )?;
+                        } else {
                             grouped.body.project(
                                 &cx,
                                 tables[2],
                                 items,
-                                (state.act, state.gate),
+                                activation,
                                 state.expert_out,
-                                (dim, inter, top_k),
+                                down,
                                 Some(grouped.ones),
                             )?;
-                            if let Some(body) = shared {
-                                mlp(&cx, body, normed, state.shared, n)?;
-                            }
-                            return combine_rows(&cx, 0, n);
                         }
-                        for (table, out) in [(tables[0], state.gate), (tables[1], state.up)] {
-                            grouped.body.project(
-                                &cx,
-                                table,
-                                items,
-                                (codes.0, codes.1),
-                                out,
-                                (inter, dim, top_k),
-                                None,
-                            )?;
-                        }
-                        cx.call(
-                            swiglu,
-                            calls::swiglu_held(
-                                state.gate.0,
-                                state.up.0,
-                                state.act.0,
-                                item_values,
-                                limit,
-                            ),
-                        )?;
-                        // down over the item rows' activations into each slot's own row, at a
-                        // unit route, then held by token_combine_held on the read, which applies
-                        // the router's weight.
-                        stated.tiled.quantise_into(
-                            &cx,
-                            state.act,
-                            codes,
-                            max_items * ITEM_ROWS,
-                            inter,
-                        )?;
-                        grouped.body.project(
-                            &cx,
-                            tables[2],
-                            items,
-                            (codes.0, codes.1),
-                            state.expert_out,
-                            (dim, inter, top_k),
-                            Some(grouped.ones),
-                        )?;
                         if let Some(body) = shared {
                             mlp(&cx, body, normed, state.shared, n)?;
                         }
-                        combine_rows(&cx, 0, n)
+                        combine_rows(&cx, 0, n, if bf16_rows { combine_bf16 } else { combine })
                     };
                     return run().map_err(what);
                 }
@@ -4575,7 +4592,7 @@ impl DeviceLayer<'_> {
                     if let Some(body) = shared {
                         mlp(&cx, body, input, state.shared, count).map_err(what)?;
                     }
-                    combine_rows(&cx, first, count).map_err(what)?;
+                    combine_rows(&cx, first, count, combine).map_err(what)?;
                 }
                 // The monitor probe: one row, read once the layer's combine has written it. The
                 // recorder's own checks make this a no-op outside the probe step and off rank 0, and

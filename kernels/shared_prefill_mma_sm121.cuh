@@ -939,7 +939,7 @@ __device__ __forceinline__ void shared_prefill_wide_body(const __nv_bfloat16 *__
 // BLOCK_Q8_STAGES cp.async stages. The FP8 weight scale is f32 (GLM) or bf16 (a caller that has
 // one); the activation scale is f32.
 template <bool MOE, typename ScaleT = float, int kTableStride = 2, int kTableOffset = 0,
-          bool kHeld = false>
+          bool kHeld = false, bool kBf16Out = false>
 __device__ __forceinline__ void shared_prefill_q8_body(
     const uint8_t *__restrict__ a, const float *__restrict__ as, const uint8_t *__restrict__ w,
     const void *__restrict__ ws, const unsigned long long *__restrict__ table,
@@ -1131,6 +1131,14 @@ __device__ __forceinline__ void shared_prefill_q8_body(
             for (uint32_t nt = 0; nt < 4u; ++nt) {
                 float2 v = make_float2(acc[mt][nt][2u * half], acc[mt][nt][2u * half + 1u]);
                 if (scaled) v = make_float2(__fmul_rn(v.x, weight), __fmul_rn(v.y, weight));
+                if constexpr (kBf16Out) {
+                    // The value rounded to BF16 once and stored as the word: the held f32
+                    // value's bits, in half the bytes.
+                    *reinterpret_cast<__nv_bfloat162 *>(
+                        reinterpret_cast<__nv_bfloat16 *>(out) + base + nt * 8u) =
+                        __floats2bfloat162_rn(v.x, v.y);
+                    continue;
+                }
                 if constexpr (kHeld) v = make_float2(spm_held(v.x), spm_held(v.y));
                 *reinterpret_cast<float2 *>(out + base + nt * 8u) = v;
             }

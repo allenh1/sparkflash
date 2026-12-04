@@ -130,6 +130,18 @@ extern "C" __global__ __launch_bounds__(OM_THREADS) void block_experts_q8_mma(
                       sorted, topk, route);
 }
 
+// block_experts_q8_mma's down projection (route given) with each slot row stored as BF16 words,
+// out ([slots][cols] of them): the value token_combine_held_bf16y reads is the one
+// token_combine_held holds on its read of the f32 row, in half the bytes written and read.
+extern "C" __global__ __launch_bounds__(OM_THREADS) void block_experts_q8_mma_bf16o(
+    const unsigned long long *__restrict__ table, const int4 *__restrict__ items,
+    const uint8_t *__restrict__ a, const float *__restrict__ as, float *__restrict__ out,
+    uint32_t cols, uint32_t inner, const int *__restrict__ sorted, uint32_t topk,
+    const float *__restrict__ route) {
+    block_q8_body<true, float, false, true>(a, as, nullptr, nullptr, table, items, out, cols,
+                                            inner, BLOCK_MOE_ROWS, sorted, topk, route);
+}
+
 
 // ---- gate and up in one launch, the activation quantised in its store ----
 //

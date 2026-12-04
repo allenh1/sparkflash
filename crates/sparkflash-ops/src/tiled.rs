@@ -992,6 +992,9 @@ pub const fn grouped_items(slots: usize, experts: usize) -> usize {
 pub struct GroupedExperts {
     plan: Bound,
     mma: Bound,
+    /// `block_experts_q8_mma_bf16o`: the down projection's slot rows as BF16 words,
+    /// [Self::project_bf16_rows].
+    mma_bf16o: Bound,
     /// `block_experts_q8_swiglu_mma`: gate, up, the held SwiGLU and the activation's E4M3
     /// codes in one launch, [Self::project_swiglu].
     swiglu: Bound,
@@ -1021,6 +1024,14 @@ impl GroupedExperts {
             Precision::Fp8E4M3,
             Q8_SHARED,
         )?;
+        let mma_bf16o = Bound::shared(
+            cuda,
+            image,
+            image.bytes(),
+            "block_experts_q8_mma_bf16o",
+            Precision::Fp8E4M3,
+            Q8_SHARED,
+        )?;
         let swiglu = Bound::shared(
             cuda,
             image,
@@ -1029,7 +1040,12 @@ impl GroupedExperts {
             Precision::Fp8E4M3,
             SWIGLU_Q8_SHARED,
         )?;
-        Ok(Self { plan, mma, swiglu })
+        Ok(Self {
+            plan,
+            mma,
+            mma_bf16o,
+            swiglu,
+        })
     }
 
     /// Orders and cuts the slots `call` names.
@@ -1065,6 +1081,65 @@ impl GroupedExperts {
         (cols, inner, top_k): (usize, usize, usize),
         route: Option<Deviceptr>,
     ) -> Result<(), BackendError> {
+        self.launch_q8(
+            cx,
+            self.mma,
+            table,
+            (items, sorted, max_items),
+            (codes, scales),
+            out,
+            (cols, inner, top_k),
+            route,
+        )
+    }
+
+    /// [Self::project] with `route`, each slot's row stored as `cols` BF16 words at `out`
+    /// (`token_combine_held_bf16y` reads them): the f32 row's value rounded once, which
+    /// `token_combine_held` would round on its read.
+    ///
+    /// # Errors
+    /// As [Self::project].
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_bf16_rows<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        table: Deviceptr,
+        items: (Deviceptr, Deviceptr, usize),
+        activation: (Deviceptr, Deviceptr),
+        out: Deviceptr,
+        shape: (usize, usize, usize),
+        route: Deviceptr,
+    ) -> Result<(), BackendError> {
+        if !shape.0.is_multiple_of(2) {
+            return Err(refusal(format!(
+                "BF16 slot rows of an odd {} columns",
+                shape.0
+            )));
+        }
+        self.launch_q8(
+            cx,
+            self.mma_bf16o,
+            table,
+            items,
+            activation,
+            out,
+            shape,
+            Some(route),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_q8<L: Launcher + ?Sized>(
+        &self,
+        cx: &L,
+        kernel: Bound,
+        table: Deviceptr,
+        (items, sorted, max_items): (Deviceptr, Deviceptr, usize),
+        (codes, scales): (Deviceptr, Deviceptr),
+        out: Deviceptr,
+        (cols, inner, top_k): (usize, usize, usize),
+        route: Option<Deviceptr>,
+    ) -> Result<(), BackendError> {
         if !cols.is_multiple_of(32) || !inner.is_multiple_of(FP8_BLOCK) || inner > Q8_MAX_INNER {
             return Err(refusal(format!(
                 "a grouped expert tile of {cols} outputs over {inner} columns: the q8 tile takes \
@@ -1072,7 +1147,7 @@ impl GroupedExperts {
             )));
         }
         cx.launch(
-            self.mma,
+            kernel,
             (
                 (cols.div_ceil(FP8_BLOCK) as u32, 1, max_items as u32),
                 (BLOCK, 1, 1),
