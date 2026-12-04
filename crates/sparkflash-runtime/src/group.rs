@@ -756,7 +756,7 @@ pub fn mirror_tick_lanes_seen<W: Walk>(
             Tp4ControlFrame::LaneRelease { lane } => {
                 let slot = pool
                     .get_mut(lane as usize)
-                    .and_then(Option::as_mut)
+                    .filter(|slot| slot.is_some())
                     .ok_or_else(|| out_of_step(lane))?;
                 if wire.trace() {
                     eprintln!("[{name}] serve worker lane {lane} release");

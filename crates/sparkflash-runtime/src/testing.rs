@@ -107,6 +107,11 @@ pub struct ShapeWalk {
     state: bool,
     /// The sequences the walk opened.
     opened: AtomicUsize,
+    /// The sequences open now, and the most that were open at once.
+    alive: Arc<AtomicUsize>,
+    most: AtomicUsize,
+    /// The chunks of lane memory no sequence holds ([`ShapeWalk::with_chunks`]).
+    spare: Option<Arc<AtomicUsize>>,
 }
 
 impl ShapeWalk {
@@ -131,7 +136,21 @@ impl ShapeWalk {
             verifies: Mutex::new(Vec::new()),
             state: false,
             opened: AtomicUsize::new(0),
+            alive: Arc::new(AtomicUsize::new(0)),
+            most: AtomicUsize::new(0),
+            spare: None,
         }
+    }
+
+    /// The same walk with `chunks` chunks of lane memory for all its sequences: a sequence
+    /// takes one with its first row and gives it back when it is cleared or dropped, and one
+    /// that holds none has room only while a chunk is spare. An arm whose lanes share their
+    /// memory answers [`LaneState::room`] this way, and the engine gives up an idle lane to
+    /// make room.
+    #[must_use]
+    pub fn with_chunks(mut self, chunks: usize) -> Self {
+        self.spare = Some(Arc::new(AtomicUsize::new(chunks)));
+        self
     }
 
     /// The same walk whose sequences hand their state out and take one back
@@ -199,6 +218,13 @@ impl ShapeWalk {
     pub fn opened(&self) -> usize {
         self.opened.load(Ordering::Relaxed)
     }
+
+    /// The most sequences that were open at once: an engine that opens a lane's next sequence
+    /// before it gives up the last holds one more than its lanes.
+    #[must_use]
+    pub fn most_alive(&self) -> usize {
+        self.most.load(Ordering::Relaxed)
+    }
 }
 
 /// A [`ShapeWalk`]'s sequence: the tokens it forwarded and still holds, plus the answers a
@@ -213,6 +239,11 @@ pub struct ShapeSeq {
     state: bool,
     /// Rows written by [`LaneState::import_rows`] and not yet named a position.
     staged: Vec<u8>,
+    /// The walk's count of open sequences.
+    alive: Arc<AtomicUsize>,
+    /// The walk's spare chunks, and whether this sequence holds one.
+    spare: Option<Arc<AtomicUsize>>,
+    chunk: bool,
 }
 
 /// Bytes of one position of a [`ShapeSeq`]'s state: its id, then the count of ids before it.
@@ -232,7 +263,37 @@ fn shape_point(tokens: &[u32]) -> Vec<u8> {
     sum.to_le_bytes().to_vec()
 }
 
+impl Drop for ShapeSeq {
+    fn drop(&mut self) {
+        self.give_up_chunk();
+        self.alive.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl ShapeSeq {
+    /// Takes a chunk for the sequence's rows, when it holds none.
+    fn take_chunk(&mut self) -> Result<(), BackendError> {
+        let Some(spare) = self.spare.as_ref().filter(|_| !self.chunk) else {
+            return Ok(());
+        };
+        if spare.load(Ordering::Relaxed) == 0 {
+            return Err(BackendError::new(
+                self.code,
+                "no chunk of lane memory is spare",
+            ));
+        }
+        spare.fetch_sub(1, Ordering::Relaxed);
+        self.chunk = true;
+        Ok(())
+    }
+
+    fn give_up_chunk(&mut self) {
+        if let Some(spare) = self.spare.as_ref().filter(|_| self.chunk) {
+            spare.fetch_add(1, Ordering::Relaxed);
+            self.chunk = false;
+        }
+    }
+
     fn stateful(&self) -> Result<(), BackendError> {
         if self.state {
             Ok(())
@@ -259,7 +320,10 @@ impl LaneState for ShapeSeq {
     fn rewind(&mut self, to: usize) -> Result<(), BackendError> {
         check_rewind(self.code, to, self.rows.len())?;
         match (to, self.point.take()) {
-            (0, _) => self.rows.clear(),
+            (0, _) => {
+                self.rows.clear();
+                self.give_up_chunk();
+            }
             (_, Some(rows)) if rows.len() >= to => self.rows = rows[..to].to_vec(),
             _ => self.rows.truncate(to),
         }
@@ -268,7 +332,11 @@ impl LaneState for ShapeSeq {
     }
 
     fn room(&self, _positions: usize, _reset: bool) -> bool {
-        true
+        self.chunk
+            || self
+                .spare
+                .as_ref()
+                .is_none_or(|spare| spare.load(Ordering::Relaxed) > 0)
     }
 
     fn state_shape(&self) -> Option<StateShape> {
@@ -336,6 +404,7 @@ impl LaneState for ShapeSeq {
                 "the state handed back is not the one these ids left",
             ));
         }
+        self.take_chunk()?;
         self.rows = tokens.to_vec();
         self.point = Some(tokens.to_vec());
         self.pending.clear();
@@ -367,6 +436,8 @@ impl Walk for ShapeWalk {
 
     fn open(&self) -> Result<Self::Seq, BackendError> {
         self.opened.fetch_add(1, Ordering::Relaxed);
+        let alive = self.alive.fetch_add(1, Ordering::Relaxed) + 1;
+        self.most.fetch_max(alive, Ordering::Relaxed);
         Ok(ShapeSeq {
             code: self.code,
             rows: Vec::new(),
@@ -374,6 +445,9 @@ impl Walk for ShapeWalk {
             point: None,
             state: self.state,
             staged: Vec::new(),
+            alive: Arc::clone(&self.alive),
+            spare: self.spare.clone(),
+            chunk: false,
         })
     }
 
@@ -426,6 +500,7 @@ impl Walk for ShapeWalk {
         }
         let mut rows = 0;
         for segment in segments {
+            segment.seq.take_chunk()?;
             segment.seq.rows.extend_from_slice(segment.rows);
             rows += segment.rows.len();
         }

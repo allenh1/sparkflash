@@ -299,6 +299,24 @@ fn a_lane_given_to_another_conversation_spills_its_state_first() {
 }
 
 #[test]
+fn a_lane_given_up_for_room_gives_its_sequence_up_before_another_is_opened() {
+    // Two lanes share one chunk of memory. The first conversation holds it on its lane; the
+    // second is placed on the empty lane, which has room only once the first lane is given up.
+    let mut engine = TickEngine::new(walk().with_chunks(1), 2).expect("the engine");
+    turn(&mut engine, &ids(400, 200));
+    assert_eq!((engine.walk().opened(), engine.walk().most_alive()), (2, 2));
+    turn(&mut engine, &ids(90_000, 100));
+    // The lane was given a fresh sequence, and at no moment was there one beside the lanes': a
+    // real arm's sequence holds gigabytes of device buffers, and an arm that keeps a dropped
+    // one's for the next would have kept that third set for good.
+    assert_eq!(engine.walk().opened(), 3, "the idle lane was given up");
+    assert_eq!(engine.walk().most_alive(), 2);
+    // The lane that was given up serves again.
+    turn(&mut engine, &ids(7, 300));
+    assert_eq!(engine.walk().most_alive(), 2);
+}
+
+#[test]
 fn a_state_the_lane_cannot_take_costs_the_hit_and_nothing_else() {
     let store = MemoryStateStore::new(StateUses::ALL, usize::MAX);
     let mut engine = engine(&store, 1);
@@ -319,6 +337,8 @@ fn a_state_the_lane_cannot_take_costs_the_hit_and_nothing_else() {
     assert_eq!(engine.cached(id), Some(0));
     assert_eq!(engine.history(id).expect("a lane"), tokens.as_slice());
     assert_eq!(engine.kept_counts().refused, 1);
+    // The lane that could not take the state is given a fresh sequence in the old one's place.
+    assert_eq!((engine.walk().opened(), engine.walk().most_alive()), (2, 1));
 
     // A state that is behind what the lane holds, or that leaves no row to head, is not taken.
     engine.finish(id);
